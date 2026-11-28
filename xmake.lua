@@ -32,7 +32,7 @@ target("tau_shora")
     add_files("src/**.cpp")
 target("shora")
     set_kind("binary")
-    add_files("apps/shora/main.cpp")
+    add_files("apps/shora/*.cpp")
     add_deps("tau_shora")
 if has_config("benchmarks") then
     target("shora_block_steady")
