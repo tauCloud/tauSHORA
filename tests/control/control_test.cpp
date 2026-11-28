@@ -1,3 +1,8 @@
+#include "../support/cases.hpp"
+#include "../support/fixtures.hpp"
+
+namespace tau::shora::test
+{
 // Included after the storage fixtures in main.cpp.
 void control_socket_tests()
 {
@@ -315,3 +320,4 @@ void control_concurrency_tests()
         "competing sequence claims never duplicate a mutation"
     );
 }
+} // namespace tau::shora::test

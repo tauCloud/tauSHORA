@@ -1,3 +1,8 @@
+#include "../support/cases.hpp"
+#include "../support/fixtures.hpp"
+
+namespace tau::shora::test
+{
 void offline_translated_growth()
 {
     for (bool pooled : {false, true})
@@ -74,7 +79,7 @@ void offline_translated_growth()
     );
 }
 
-void paged_block_tests(bool checkpointed = false)
+void paged_block_tests(bool checkpointed)
 {
     for (auto config : layouts)
     {
@@ -185,7 +190,7 @@ void paged_block_tests(bool checkpointed = false)
     }
 }
 
-void paged_block_faults(bool paged_checksums = false, bool checkpointed = false, bool packed = false)
+void paged_block_faults(bool paged_checksums, bool checkpointed, bool packed)
 {
     std::size_t scenarios = 0;
     for (auto config : layouts)
@@ -315,7 +320,7 @@ void paged_block_faults(bool paged_checksums = false, bool checkpointed = false,
     std::cout << "  " << scenarios << " integrated paged-block data/map/GC crash and member-loss scenarios\n";
 }
 
-void paged_block_scaling(bool checkpointed = false)
+void paged_block_scaling(bool checkpointed)
 {
     temp_directory dir;
     std::vector<std::string> paths;
@@ -370,7 +375,7 @@ void paged_block_scaling(bool checkpointed = false)
     }
 }
 
-void paged_block_rebuild(bool checkpointed = false)
+void paged_block_rebuild(bool checkpointed)
 {
     for (auto config : layouts)
     {
@@ -528,7 +533,7 @@ void paged_block_rebuild_faults()
     std::cout << "  " << scenarios << " paged metadata reconstruction fault/member-loss scenarios\n";
 }
 
-void paged_block_concurrency(bool paged_checksums = false, bool checkpointed = false)
+void paged_block_concurrency(bool paged_checksums, bool checkpointed)
 {
     pool_rig rig({layouts[2], layouts[2]});
     std::shared_ptr<storage_pool> pool = storage_pool::create(rig.create(0, paged_checksums), "paged-concurrent");
@@ -623,3 +628,4 @@ void paged_block_concurrency(bool paged_checksums = false, bool checkpointed = f
     );
     block.scrub();
 }
+} // namespace tau::shora::test

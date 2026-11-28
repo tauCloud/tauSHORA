@@ -1,3 +1,8 @@
+#include "../support/cases.hpp"
+#include "../support/fixtures.hpp"
+
+namespace tau::shora::test
+{
 // Reuse the same array through multiple generations of every zone. Verify
 // partial stripes while degraded, then reattach members and continue the log.
 void raid6_geometry_history()
@@ -132,3 +137,4 @@ void raid6_geometry_history()
         }
     }
 }
+} // namespace tau::shora::test

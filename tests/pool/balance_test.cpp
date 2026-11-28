@@ -1,40 +1,8 @@
-std::shared_ptr<storage_pool> balance_pool_open(pool_rig& rig, bool repair = false, bool writable = true)
-{
-    std::vector<std::shared_ptr<stripe_array>> arrays;
-    for (std::size_t g = 0; g < rig.groups.size(); ++g)
-    {
-        auto array = rig.open(g, repair, writable);
-        if (repair)
-        {
-            while (!array->prepare_index_step())
-            {
-            }
-        }
-        arrays.push_back(std::move(array));
-    }
-    return std::make_shared<storage_pool>(std::move(arrays));
-}
+#include "../support/cases.hpp"
+#include "../support/fixtures.hpp"
 
-long double pool_balance_potential(const storage_pool& pool)
+namespace tau::shora::test
 {
-    auto groups = pool.groups();
-    std::vector<unsigned> counts(groups.size());
-    for (const auto& [name, v] : pool.volumes())
-    {
-        (void)name;
-        for (const auto& x : v.extents)
-        {
-            ++counts[x.group];
-        }
-    }
-    long double total = 0;
-    for (std::size_t i = 0; i < groups.size(); ++i)
-    {
-        total += static_cast<long double>(counts[i]) * counts[i] / groups[i].zones;
-    }
-    return total;
-}
-
 void pool_balance_tests()
 {
     for (auto config : layouts)
@@ -544,3 +512,4 @@ void pool_balance_format_tests()
         "empty v2 balance extension survives cancellation and restart"
     );
 }
+} // namespace tau::shora::test

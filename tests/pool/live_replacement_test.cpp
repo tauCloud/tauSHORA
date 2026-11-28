@@ -1,3 +1,8 @@
+#include "../support/cases.hpp"
+#include "../support/fixtures.hpp"
+
+namespace tau::shora::test
+{
 void live_pool_replacement_tests()
 {
     for (auto config : layouts)
@@ -534,3 +539,4 @@ void live_pool_replacement_enrollment_faults()
     }
     std::cout << "  " << scenarios << " pool replacement enrollment persistence-fault scenarios\n";
 }
+} // namespace tau::shora::test

@@ -1,77 +1,8 @@
-// Construct a durable native suffix without publishing the block map. This is
-// the boundary exposed by a process death between data and map transactions.
-byte_buffer checkpointed_record(std::uint64_t sequence, std::uint64_t lba, std::uint8_t value)
+#include "../support/cases.hpp"
+#include "../support/fixtures.hpp"
+
+namespace tau::shora::test
 {
-    byte_buffer data(4096, value);
-    encoder e;
-    e.string("tauSHORA-block-record");
-    e.u32(1);
-    e.u64(sequence);
-    e.u64(lba);
-    e.u8(0);
-    e.u32(crc32c(data));
-    auto bytes = frame(e.bytes);
-    bytes.resize(512);
-    bytes.insert(bytes.end(), data.begin(), data.end());
-    return bytes;
-}
-
-// Models two address ranges of the same drive. A barrier on the CMR view
-// drains all earlier writes to both ranges, just as fsync on the shared fd does.
-class shared_flush_metadata final : public storage_device
-{
-    std::shared_ptr<storage_device> meta_, data_;
-
-public:
-    unsigned barriers = 0, durable_writes = 0;
-
-    shared_flush_metadata(std::shared_ptr<storage_device> meta, std::shared_ptr<storage_device> data)
-        : meta_(std::move(meta))
-        , data_(std::move(data))
-    {
-    }
-
-    const std::string& identity() const override
-    {
-        return meta_->identity();
-    }
-
-    std::uint64_t size() const override
-    {
-        return meta_->size();
-    }
-
-    const void* flush_domain() const override
-    {
-        return data_.get();
-    }
-
-    byte_buffer read(std::uint64_t offset, std::size_t count) const override
-    {
-        return meta_->read(offset, count);
-    }
-
-    void write(std::uint64_t offset, std::span<const std::uint8_t> bytes) override
-    {
-        meta_->write(offset, bytes);
-    }
-
-    void flush() override
-    {
-        ++barriers;
-        data_->flush();
-        meta_->flush();
-    }
-
-    void write_durable(std::uint64_t offset, std::span<const std::uint8_t> bytes) override
-    {
-        ++durable_writes;
-        meta_->write(offset, bytes);
-        data_->flush();
-        meta_->flush();
-    }
-};
-
 void native_stripe_verify_on_read()
 {
     constexpr unsigned stripe = 4096;
@@ -1265,3 +1196,4 @@ void checkpointed_large_summary()
         }
     }
 }
+} // namespace tau::shora::test

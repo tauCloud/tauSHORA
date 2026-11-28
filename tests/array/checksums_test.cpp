@@ -1,20 +1,8 @@
-std::vector<std::set<std::uint32_t>> checksum_losses(raid_config config)
-{
-    std::vector<std::set<std::uint32_t>> losses{{}};
-    for (std::uint32_t a = 0; a < config.members; ++a)
-    {
-        losses.push_back({a});
-        if (config.parity() == 2)
-        {
-            for (std::uint32_t b = a + 1; b < config.members; ++b)
-            {
-                losses.push_back({a, b});
-            }
-        }
-    }
-    return losses;
-}
+#include "../support/cases.hpp"
+#include "../support/fixtures.hpp"
 
+namespace tau::shora::test
+{
 void paged_checksum_width()
 {
     for (auto layout : {raid_layout::raid5, raid_layout::raid6})
@@ -752,3 +740,4 @@ void native_checksum_rebuild_faults()
     }
     std::cout << "  " << scenarios << " native checksum and block-map reconstruction crash-plus-loss scenarios\n";
 }
+} // namespace tau::shora::test

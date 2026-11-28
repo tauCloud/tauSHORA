@@ -1,19 +1,8 @@
-// Included inside the main harness namespace to reuse durable media/oracle helpers.
-paged_index::index_payload index_value(std::uint64_t n)
-{
-    paged_index::index_payload value{};
-    for (unsigned i = 0; i < 8; ++i)
-    {
-        value[i] = static_cast<std::uint8_t>(n >> (8 * i));
-    }
-    return value;
-}
+#include "../support/cases.hpp"
+#include "../support/fixtures.hpp"
 
-void index_apply(paged_index& index, std::initializer_list<paged_index::index_change> changes)
+namespace tau::shora::test
 {
-    index.apply(std::span(changes.begin(), changes.size()));
-}
-
 void batched_metadata_io()
 {
     test_rig rig({raid_layout::raid5, 4}, checkpoint_store::media_size + 64 * paged_index::page_size);
@@ -55,67 +44,6 @@ void batched_metadata_io()
     rejects([&] { reopened.set_cache_pages(0); });
     rejects([&] { reopened.set_cache_pages(paged_index::max_cache_pages + 1); });
 }
-
-// Each device has an independent fault scheduler, as real adapters have independent I/O.
-class parallel_metadata_device final : public storage_device
-{
-public:
-    std::shared_ptr<simulation_scheduler> scheduler = std::make_shared<simulation_scheduler>();
-    memory_device dev;
-    bool sector_aligned = true;
-    bool drop_auxiliary_writes = false;
-    std::function<void()> on_first_write;
-
-    explicit parallel_metadata_device(std::shared_ptr<media_image> media)
-        : dev(std::move(media), scheduler)
-    {
-    }
-
-    const std::string& identity() const override
-    {
-        return dev.identity();
-    }
-
-    std::uint64_t size() const override
-    {
-        return dev.size();
-    }
-
-    mutable std::atomic<unsigned> auxiliary_reads{0};
-
-    byte_buffer read(std::uint64_t pos, std::size_t len) const override
-    {
-        if (pos >= checkpoint_store::media_size)
-        {
-            ++auxiliary_reads;
-        }
-        return dev.read(pos, len);
-    }
-
-    void write(std::uint64_t pos, std::span<const std::uint8_t> data) override
-    {
-        if (on_first_write)
-        {
-            auto first = std::move(on_first_write);
-            first();
-        }
-        sector_aligned &= pos % 4096 == 0 && data.size() % 4096 == 0;
-        if (!drop_auxiliary_writes || pos < checkpoint_store::media_size)
-        {
-            dev.write(pos, data);
-        }
-    }
-
-    void flush() override
-    {
-        dev.flush();
-    }
-
-    bool independent_member_io() const override
-    {
-        return true;
-    }
-};
 
 void cold_metadata_replica_distribution()
 {
@@ -649,3 +577,4 @@ void paged_index_faults()
     }
     std::cout << "  " << scenarios << " paged-index crash/member-loss recovery scenarios\n";
 }
+} // namespace tau::shora::test
