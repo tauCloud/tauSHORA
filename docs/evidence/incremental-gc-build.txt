@@ -1,0 +1,44 @@
+2026-11-21 incremental GC and deferred conventional I/O
+
+Core/full-suite source: source-incremental-gc-core.sha256
+Final scheduler/VM source: source-incremental-gc.sha256
+Only apps/ublk_pending.hpp and tests/main.cpp differ: the final follow-up holds
+later disjoint mutations behind an earlier deferred mutation, preventing small
+writes from starving its larger reservation, and adds a scheduler regression.
+All library sources, headers, the CLI and daemon source are identical between
+these manifests. The daemon includes the scheduler header and is relinked for
+the final snapshot. No core fault tests were removed or weakened.
+
+Host full core: Clang 18.1.3, all src/**/*.cpp + tests/main.cpp,
+  -std=c++20 -O2 -g -Wall -Wextra -Werror -pthread -Iinclude
+  tests-final (core snapshot): complete suite, 606795 assertions.
+Final scheduler: same Clang command, 'deferred IO': 20 assertions.
+Host CLI: same flags without -g, apps/taushora.cpp; ordinary block and pool
+  block file/process/migration/member-loss regressions.
+
+GCC 13.3 ASan/UBSan core: all library sources + tests/main.cpp,
+  -std=c++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
+  -Wall -Wextra -Werror -pthread -Iinclude
+  ASAN_OPTIONS=detect_leaks=0; 'incremental GC' (23574),
+  'physical block faults' (90968, including 36630 fault/member-loss scenarios).
+Final scheduler is rebuilt with these same sanitizer flags and passes 20 checks.
+An earlier 18-check scheduler run remains in the core sanitizer log.
+
+GCC 13.3 TSan core: all library sources + tests/main.cpp,
+  -std=c++20 -O1 -g -fsanitize=thread -fno-omit-frame-pointer
+  -Wall -Wextra -Werror -pthread -Iinclude
+Baseline VM uses guest libtsan2 and per-process 'setarch x86_64 -R';
+  'incremental GC': 23574 assertions, including concurrent foreground/GC.
+No TSan suppression. LeakSanitizer is disabled only for ASan/UBSan runs.
+
+Baseline Debian GCC 14: all core objects -std=c++20 -O2 -g -Wall -Wextra
+  -Werror -Iinclude -pthread, archived as build/core.a. Tests, CLI and ublk
+  linked separately; daemon additionally links -luring. The final scheduler
+  header and tests are rebuilt against that unchanged core archive. The same
+  final CLI/daemon binaries are copied to the enhanced guest, with SHA256 checks.
+
+VM harnesses: incremental-gc-ublk.py on reserved 30/31; enhanced additionally
+  reruns block-cache-ublk.py and pool-paired-ublk.py. Baseline runs ordinary
+  ext4/mirror and XFS/RAID6 with complete external-cache loss on reserved 29.
+Completed logs determine per-layout claims; no physical hardware or performance
+qualification is implied by these TCG process/file-device experiments.

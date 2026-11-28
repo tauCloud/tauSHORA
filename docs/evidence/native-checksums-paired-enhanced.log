@@ -1,0 +1,5 @@
+paged_mapping=True
+paged_checksums=True
+PASS: mirror paired pool ublk; deferred zoned source write, translated metadata and unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL and independently degraded read-only export and pending-request shutdown
+PASS: raid5 paired pool ublk; deferred zoned source write, translated metadata and unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL and independently degraded read-only export and pending-request shutdown
+PASS: raid6 paired pool ublk; deferred zoned source write, translated metadata and unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL and independently degraded read-only export and pending-request shutdown

@@ -1,0 +1,112 @@
+PASS 104 groups, 6770012 assertions
+pool balance faults mirror complete | PASS 354576 assertions
+pool balance faults mirror cancel | PASS 230246 assertions
+pool balance faults raid5 complete | PASS 597256 assertions
+pool balance faults raid5 cancel | PASS 358081 assertions
+pool balance faults raid6 complete | PASS 2232976 assertions
+pool balance faults raid6 cancel | PASS 1337316 assertions
+pool balance format | PASS 11 assertions
+pool balance | PASS 159 assertions
+live pool replacement enrollment faults | PASS 2939 assertions
+live pool replacement restarts | PASS 1404 assertions
+live pool replacement concurrency | PASS 85 assertions
+live pool replacement | PASS 1393 assertions
+checkpointed large summary | PASS 28 assertions
+checkpointed format | PASS 12416 assertions
+joined block checkpoints | PASS 118 assertions
+packed array faults | PASS 75816 assertions
+packed pool faults | PASS 166413 assertions
+checkpointed boundaries | PASS 94 assertions
+checkpointed array faults | PASS 94320 assertions
+checkpointed pool faults | PASS 176715 assertions
+checkpointed scaling | PASS 6 assertions
+checkpointed rebuild | PASS 395 assertions
+checkpointed concurrency | PASS 14 assertions
+checkpointed block | PASS 1459 assertions
+control socket | PASS 37 assertions
+control concurrency | PASS 4 assertions
+live pool leases | PASS 40 assertions
+live pool faults | PASS 28906 assertions
+double paged array faults | PASS 66990 assertions
+double paged pool faults | PASS 147315 assertions
+native checksums concurrency | PASS 14 assertions
+native checksums rebuild faults | PASS 16634 assertions
+native checksums geometry | PASS 2333 assertions
+RAID6 geometry history | PASS 45163 assertions
+native checksums faults | PASS 37861 assertions
+native checksums batches | PASS 2458 assertions
+native checksums scaling | PASS 6 assertions
+native checksums rebuild | PASS 398 assertions
+native checksums pool | PASS 1753 assertions
+paged pool block faults | PASS 117319 assertions
+paged block concurrency | PASS 14 assertions
+paged block rebuild | PASS 395 assertions
+paged block rebuild faults | PASS 3702 assertions
+paged block scaling | PASS 5 assertions
+paged block | PASS 1246 assertions
+paged block faults | PASS 61682 assertions
+batched metadata IO | PASS 30 assertions
+parallel checkpoint fault | PASS 12 assertions
+paged index | PASS 7930 assertions
+paged index faults | PASS 13785 assertions
+base | PASS 1208 assertions
+device | PASS 7 assertions
+file device | PASS 21 assertions
+physical zones | PASS 157 assertions
+pool block open budget | PASS 6 assertions
+physical report hot paths | PASS 12 assertions
+raid | PASS 209 assertions
+store faults | PASS 5899 assertions
+file zoned | PASS 21 assertions
+Linux guards | PASS 8 assertions
+store corruption | PASS 7 assertions
+engine | PASS 60 assertions
+block pressure | PASS 3 assertions
+member maintenance | PASS 245 assertions
+maintenance step restarts | PASS 218 assertions
+maintenance faults | PASS 29539 assertions
+corrupt rebuild progress | PASS 24 assertions
+native stripe streaming | PASS 59 assertions
+native placement | PASS 145 assertions
+native faults | PASS 71635 assertions
+native volumes | PASS 196 assertions
+native replicated tails | PASS 34 assertions
+native replacement | PASS 151 assertions
+native replacement faults | PASS 10626 assertions
+native replacement interference | PASS 7 assertions
+native replacement foreground | PASS 8949 assertions
+native replacement resources | PASS 7 assertions
+native replacement scan budget | PASS 3189 assertions
+native replacement scan mutations | PASS 534 assertions
+record cache | PASS 29 assertions
+block cache | PASS 2738 assertions
+deferred IO | PASS 76 assertions
+incremental GC | PASS 23574 assertions
+physical block | PASS 11892 assertions
+physical block faults | PASS 75377 assertions
+cache HDD faults | PASS 75377 assertions
+shared native volumes | PASS 115 assertions
+native multi-group pool | PASS 69 assertions
+full-zone append bounds | PASS 31 assertions
+pool frontend | PASS 100 assertions
+pool block translation | PASS 1781 assertions
+pool block faults | PASS 73729 assertions
+native multi-group faults | PASS 66276 assertions
+native multi-group format | PASS 7546 assertions
+native maintenance | PASS 751 assertions
+native maintenance faults | PASS 72126 assertions
+native maintenance preemption | PASS 9714 assertions
+engine crashes | PASS 799 assertions
+oracle histories | PASS 14401 assertions
+frontend | PASS 8 assertions
+paged checksum width | PASS 21 assertions
+maintenance index replicas | PASS 11 assertions
+maintenance index foreground write | PASS 6 assertions
+offline translated growth | PASS 21 assertions
+
+ASan + UBSan with LeakSanitizer
+RUN joined block checkpoints
+  1.875 MiB RAID5 aligned window, legacy/packed member flushes 16/4, durable writes 16/4, verified data bytes 5242880/2621440
+PASS 118 assertions
+RUN native stripe streaming
+PASS 59 assertions

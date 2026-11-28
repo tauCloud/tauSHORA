@@ -1,0 +1,3 @@
+PASS: native maintenance mirror; pause/resume, process-per-zone steps, cancellation, foreground native/block writes, every maximal member-loss set and absent-member replacement preemption
+PASS: native maintenance raid5; pause/resume, process-per-zone steps, cancellation, foreground native/block writes, every maximal member-loss set and absent-member replacement preemption
+PASS: native maintenance raid6; pause/resume, process-per-zone steps, cancellation, foreground native/block writes, every maximal member-loss set and absent-member replacement preemption

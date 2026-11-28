@@ -1,0 +1,48 @@
+HC620 hardware qualification, 2026-11-22 UTC
+
+Linux 7.3.4+deb13-amd64. Four SAS HSH721414AL42M0 HDDs, firmware A10B,
+4Kn, 256 MiB zones. The inventory and pre-test condition counts are in
+m0-hc620-inventory.log. The system disk and NVMe namespace were excluded.
+Every write target was named by its WWN. The setup checked each whole disk
+under an exclusive descriptor, then reset the sequential range and zeroed
+and flushed the 131 GiB conventional prefix on each HDD.
+On each disk the first sequential zone passed explicit open, one 4 KiB write,
+fsync, an O_DIRECT data readback, close, finish, reset and a write-pointer check.
+linux-member-create then independently checked for empty sequential zones and
+read every byte of each conventional prefix before writing member labels.
+
+CLI SHA256 bb297a3ea85a75f039b44bc281aea7acbc08723085362867fbd5ae0c69117d84
+Created an eight-logical-zone paged-checksum native RAID6 array. Two zones
+belong to the native test volume and five to the checkpointed translation.
+The first native write returned a member-lock conflict while opening devices.
+The continuation checked the existing array, volumes and readable payload,
+waited for udev, and retained the exclusive-open and lock checks. It did
+not reinitialize the HDDs or retry an ambiguously submitted write.
+
+The native oracle comprised 132 KiB (one full 128 KiB RAID6 stripe plus a
+4 KiB tail). The translated oracle comprised four 4 KiB blocks including
+one discarded block expected to return zeroes. Each CLI process reopened
+the array. The healthy read reversed member order. Each degraded read was
+given exactly the two recorded surviving WWNs. All disks remained powered
+and connected. No external cache was present.
+
+2026-11-22T02:13:04Z PASS separate-process recovery hdd4,hdd3,hdd2,hdd1 3f4160b7ed221fa93aea00365d9582ff59c751e194639c44c937f76408f79bdc 793f43e3f14f8b8b66937e72adeb1dee3322e12f2bc003e08e14bf249b4c3d24
+2026-11-22T02:13:14Z PASS separate-process recovery hdd1,hdd2 3f4160b7ed221fa93aea00365d9582ff59c751e194639c44c937f76408f79bdc 793f43e3f14f8b8b66937e72adeb1dee3322e12f2bc003e08e14bf249b4c3d24
+2026-11-22T02:13:24Z PASS separate-process recovery hdd1,hdd3 3f4160b7ed221fa93aea00365d9582ff59c751e194639c44c937f76408f79bdc 793f43e3f14f8b8b66937e72adeb1dee3322e12f2bc003e08e14bf249b4c3d24
+2026-11-22T02:13:34Z PASS separate-process recovery hdd1,hdd4 3f4160b7ed221fa93aea00365d9582ff59c751e194639c44c937f76408f79bdc 793f43e3f14f8b8b66937e72adeb1dee3322e12f2bc003e08e14bf249b4c3d24
+2026-11-22T02:13:45Z PASS separate-process recovery hdd2,hdd3 3f4160b7ed221fa93aea00365d9582ff59c751e194639c44c937f76408f79bdc 793f43e3f14f8b8b66937e72adeb1dee3322e12f2bc003e08e14bf249b4c3d24
+2026-11-22T02:13:55Z PASS separate-process recovery hdd2,hdd4 3f4160b7ed221fa93aea00365d9582ff59c751e194639c44c937f76408f79bdc 793f43e3f14f8b8b66937e72adeb1dee3322e12f2bc003e08e14bf249b4c3d24
+2026-11-22T02:14:05Z PASS separate-process recovery hdd3,hdd4 3f4160b7ed221fa93aea00365d9582ff59c751e194639c44c937f76408f79bdc 793f43e3f14f8b8b66937e72adeb1dee3322e12f2bc003e08e14bf249b4c3d24
+2026-11-22T02:14:36Z final {"pool":"hc620-acceptance","sequence":14,"membership_epoch":0,"metadata_pending":false,"block_size":4096,"volumes":[{"id":"raw","zones":2,"zone_blocks":131072,"capacity_blocks":131072},{"id":"translated","zones":5,"zone_blocks":131072,"capacity_blocks":131072}],"redundancy_restored":true,"rebuild":null,"maintenance":null,"paged_checksums":true,"checksum_cached_pages":4,"checksum_allocator_bytes":8360,"checksum_entries":1}
+2026-11-22T02:14:36Z PASS HC620 native RAID6 / checkpointed translation, all six two-member omissions, native and block scrub
+
+Hardware power interruption and physical removal were excluded by request.
+This is a small data-integrity fixture. The tested logical volumes do not
+span the full 14 TB disks. Throughput, endurance and power-loss ordering
+were not measured in this run.
+
+4d70595063f8794711dcc84760d7ac094773b8836a65177726784f8a454f6e58  hardware-zones.log
+b24e4da5b49f8ee24b4be87c5b6ec5cf44ebf0d0487c8f6cd0704e0d9e5c8d2b  hc620-run.log
+17392afd1d763c72c2143628651795a9dc9521511a55e069d6651c6f9c9dffb0  hc620-resumed.log
+98bde0012a9097450cf6f833ebe3eb427bc994d1424db7186c045b6e695cc9ea  hc620-run.py
+93f1fa06fd2a003a258a7ca3c94a52ab18bc4c9cd2260d5fa7e89c37b8ab0fc8  hc620-resume.py

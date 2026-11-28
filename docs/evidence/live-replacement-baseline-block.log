@@ -1,0 +1,9 @@
+mirror group 0: pause/SIGKILL/reassembly/resume, concurrent writes/flush and 15 reads PASS
+mirror group 1: pause/SIGKILL/reassembly/resume, concurrent writes/flush and 5 reads PASS
+PASS mirror: both pool groups replaced, maximum-loss independent combinations=4, HDD-only v3 map and native checksum scrub
+raid5 group 0: pause/SIGKILL/reassembly/resume, concurrent writes/flush and 8 reads PASS
+raid5 group 1: pause/SIGKILL/reassembly/resume, concurrent writes/flush and 5 reads PASS
+PASS raid5: both pool groups replaced, maximum-loss independent combinations=9, HDD-only v3 map and native checksum scrub
+raid6 group 0: pause/SIGKILL/reassembly/resume, concurrent writes/flush and 9 reads PASS
+raid6 group 1: pause/SIGKILL/reassembly/resume, concurrent writes/flush and 7 reads PASS
+PASS raid6: both pool groups replaced, maximum-loss independent combinations=36, HDD-only v3 map and native checksum scrub

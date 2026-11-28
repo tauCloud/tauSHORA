@@ -1,0 +1,11 @@
+{"member":"36966d15-c691-4ecb-8dd3-666c2a58f980","zone_bytes":16777216}
+{"member":"b8736d85-cbf6-4a97-b4ab-5fbc9d284a72","zone_bytes":16777216}
+{"member":"f9696325-da15-47a5-9e86-74c641e7fa49","zone_bytes":16777216}
+{"member":"450f2d94-ccb6-4b36-a117-f177542f92a7","zone_bytes":16777216}
+{"member":"c6c209d6-9247-481a-88db-70f2ed275cac","zone_bytes":16777216}
+{"member":"1bb7899a-a840-4443-9426-220a2a3d0ca3","zone_bytes":16777216}
+{"member":"c9d67a86-21fa-4761-bca1-46b03f9469b2","zone_bytes":16777216}
+{"member":"bf445f77-8a34-4cf1-9768-8fa53d55c094","zone_bytes":16777216}
+{"id":"5576b537-70e9-4b58-81e8-f52c31d7ae30","name":"block-fs","sequence":1,"groups":[{"id":"46d2dc24-ea27-420d-8177-a640589f04fa","layout":"raid6","members":4,"block_size":512,"zones":40,"zone_blocks":65536,"capacity_blocks":65536,"available":true,"writable":true}],"volumes":[],"move":null}
+taushora: mapping checkpoint cannot cover advertised native capacity
+cat: /var/tmp/taushora-pool-block-fs.M9vCKA/daemon.log: No such file or directory

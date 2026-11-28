@@ -1,0 +1,7 @@
+RUN control socket
+PASS 37 assertions
+RUN control concurrency
+PASS 4 assertions
+RUN live pool leases
+PASS 40 assertions
+PASS: 70 registered cases partition exactly once into 8 nonempty shards; invalid selectors rejected; selected cases executed

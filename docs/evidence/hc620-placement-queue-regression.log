@@ -1,0 +1,345 @@
+GCC 13, C++20, -O2, -DNDEBUG, -Wall -Wextra -Werror, pthread.
+The two local socket tests ran with permission to bind AF_UNIX.
+33ce17480408e392e1db80b4bee8b058473d64807f19241a286035663f4a6e29  cli
+5bbe754776d2f1a611943eb7559e3b97b20155ae675514d61ec663955db78304  daemon
+a3f84b12739a77bd48e97bb0efab5c29d541f85266c8b113a1a420af3e749f47  tests
+ccf17187eb28e8b54e7fc21c9405413d26344d2059632a7ac5c02e9cc821c4f1  new-probe
+
+RUN pool balance faults mirror complete
+  balance 2 members, complete: 1080 persistence boundaries, 9 independent loss sets
+  shard 0/1: 5405 workflows, 48645 balance workflow persistence-fault and independent member-loss scenarios
+PASS 354576 assertions
+RUN pool balance faults mirror cancel
+  balance 2 members, cancel: 710 persistence boundaries, 9 independent loss sets
+  shard 0/1: 3555 workflows, 31995 balance workflow persistence-fault and independent member-loss scenarios
+PASS 230246 assertions
+RUN pool balance faults raid5 complete
+  balance 3 members, complete: 1125 persistence boundaries, 16 independent loss sets
+  shard 0/1: 5630 workflows, 90080 balance workflow persistence-fault and independent member-loss scenarios
+PASS 597256 assertions
+RUN pool balance faults raid5 cancel
+  balance 3 members, cancel: 690 persistence boundaries, 16 independent loss sets
+  shard 0/1: 3455 workflows, 55280 balance workflow persistence-fault and independent member-loss scenarios
+PASS 358081 assertions
+RUN pool balance faults raid6 complete
+  balance 4 members, complete: 1500 persistence boundaries, 49 independent loss sets
+  shard 0/1: 7505 workflows, 367745 balance workflow persistence-fault and independent member-loss scenarios
+PASS 2232976 assertions
+RUN pool balance faults raid6 cancel
+  balance 4 members, cancel: 920 persistence boundaries, 49 independent loss sets
+  shard 0/1: 4605 workflows, 225645 balance workflow persistence-fault and independent member-loss scenarios
+PASS 1337316 assertions
+RUN pool balance format
+PASS 11 assertions
+RUN pool balance
+PASS 159 assertions
+RUN live pool replacement enrollment faults
+  210 pool replacement enrollment persistence-fault scenarios
+PASS 2939 assertions
+RUN live pool replacement restarts
+  324 pool replacement durable-step restart scenarios
+PASS 1404 assertions
+RUN live pool replacement concurrency
+PASS 85 assertions
+RUN live pool replacement
+PASS 1393 assertions
+RUN checkpointed large summary
+PASS 28 assertions
+RUN checkpointed format
+  6965 interrupted checkpointed-format and member-loss scenarios
+PASS 12416 assertions
+RUN joined block checkpoints
+PASS 38 assertions
+RUN checkpointed boundaries
+PASS 94 assertions
+RUN checkpointed array faults
+  27330 integrated paged-block data/map/GC crash and member-loss scenarios
+PASS 94320 assertions
+RUN checkpointed pool faults
+  29100 paged pool block write/discard/GC crash and independent-group-loss scenarios
+PASS 176715 assertions
+RUN checkpointed scaling
+PASS 6 assertions
+RUN checkpointed rebuild
+PASS 395 assertions
+RUN checkpointed concurrency
+PASS 14 assertions
+RUN checkpointed block
+PASS 1459 assertions
+RUN live pool leases
+PASS 40 assertions
+RUN live pool faults
+  8200 multi-group catalog/allocation/migration crash and independent-group-loss scenarios
+PASS 28906 assertions
+RUN double paged array faults
+  27330 integrated paged-block data/map/GC crash and member-loss scenarios
+PASS 66990 assertions
+RUN double paged pool faults
+  29100 paged pool block write/discard/GC crash and independent-group-loss scenarios
+PASS 147315 assertions
+RUN native checksums concurrency
+PASS 14 assertions
+RUN native checksums rebuild faults
+  5260 native checksum and block-map reconstruction crash-plus-loss scenarios
+PASS 16634 assertions
+RUN native checksums geometry
+PASS 2333 assertions
+RUN RAID6 geometry history
+  width=4 sector=512 appends=700 two-member-loss reassemblies=48
+  width=4 sector=4096 appends=695 two-member-loss reassemblies=48
+  width=5 sector=512 appends=1253 two-member-loss reassemblies=80
+  width=5 sector=4096 appends=1307 two-member-loss reassemblies=80
+  width=6 sector=512 appends=2099 two-member-loss reassemblies=120
+  width=6 sector=4096 appends=2016 two-member-loss reassemblies=120
+  width=7 sector=512 appends=2950 two-member-loss reassemblies=168
+  width=7 sector=4096 appends=2936 two-member-loss reassemblies=168
+  width=8 sector=512 appends=4028 two-member-loss reassemblies=224
+  width=8 sector=4096 appends=3978 two-member-loss reassemblies=224
+PASS 45163 assertions
+RUN native checksums faults
+  15510 native paged-checksum append/reset/finish/remap crash-plus-loss scenarios
+PASS 37861 assertions
+RUN native checksums batches
+  1860 multi-batch checksum publication crash-plus-loss scenarios
+PASS 2458 assertions
+RUN native checksums scaling
+PASS 6 assertions
+RUN native checksums rebuild
+PASS 398 assertions
+RUN native checksums pool
+PASS 1753 assertions
+RUN paged pool block faults
+  22940 paged pool block write/discard/GC crash and independent-group-loss scenarios
+PASS 117319 assertions
+RUN paged block concurrency
+PASS 14 assertions
+RUN paged block rebuild
+PASS 395 assertions
+RUN paged block rebuild faults
+  2415 paged metadata reconstruction fault/member-loss scenarios
+PASS 3702 assertions
+RUN paged block scaling
+PASS 5 assertions
+RUN paged block
+PASS 1246 assertions
+RUN paged block faults
+  24910 integrated paged-block data/map/GC crash and member-loss scenarios
+PASS 61682 assertions
+RUN batched metadata IO
+PASS 6 assertions
+RUN parallel checkpoint fault
+PASS 12 assertions
+RUN paged index
+PASS 7930 assertions
+RUN paged index faults
+  5140 paged-index crash/member-loss recovery scenarios
+PASS 13785 assertions
+RUN base
+PASS 56 assertions
+RUN device
+PASS 7 assertions
+RUN file device
+PASS 21 assertions
+RUN physical zones
+PASS 157 assertions
+RUN pool block open budget
+PASS 6 assertions
+RUN physical report hot paths
+PASS 12 assertions
+RUN raid
+PASS 170 assertions
+RUN store faults
+  1950 crash/member-loss recovery scenarios
+PASS 5899 assertions
+RUN file zoned
+PASS 21 assertions
+RUN Linux guards
+PASS 8 assertions
+RUN store corruption
+PASS 7 assertions
+RUN engine
+PASS 60 assertions
+RUN block pressure
+PASS 3 assertions
+RUN member maintenance
+PASS 245 assertions
+RUN maintenance step restarts
+PASS 218 assertions
+RUN maintenance faults
+  1505 interrupted replacement/resume scenarios
+PASS 29539 assertions
+RUN corrupt rebuild progress
+PASS 24 assertions
+RUN native placement
+PASS 145 assertions
+RUN native faults
+  20380 native append/remap/reset/finish crash/member-loss scenarios
+PASS 71635 assertions
+RUN native volumes
+PASS 196 assertions
+RUN native replicated tails
+PASS 34 assertions
+RUN native replacement
+PASS 151 assertions
+RUN native replacement faults
+  1988 interrupted native enrollment/data/tail rebuild scenarios
+PASS 10626 assertions
+RUN native replacement interference
+PASS 7 assertions
+RUN native replacement foreground
+  2035 foreground append/reset/finish faults during native rebuild
+PASS 8949 assertions
+RUN native replacement resources
+PASS 7 assertions
+RUN native replacement scan budget
+PASS 3189 assertions
+RUN native replacement scan mutations
+PASS 534 assertions
+RUN record cache
+PASS 29 assertions
+RUN block cache
+PASS 2738 assertions
+RUN deferred IO
+PASS 44 assertions
+RUN incremental GC
+  GC pressure sector=512 members=2 deferrals=50 restarts=0 cancels=0
+  GC pressure sector=4096 members=2 deferrals=137 restarts=41 cancels=11
+  GC pressure sector=512 members=3 deferrals=24 restarts=0 cancels=0
+  GC pressure sector=4096 members=3 deferrals=3 restarts=0 cancels=0
+  GC pressure sector=512 members=4 deferrals=24 restarts=0 cancels=0
+  GC pressure sector=4096 members=4 deferrals=3 restarts=0 cancels=0
+PASS 23574 assertions
+RUN physical block
+PASS 11892 assertions
+RUN physical block faults
+  29940 physical block overwrite/discard/GC crash/member-loss scenarios
+PASS 75377 assertions
+RUN cache HDD faults
+  29940 physical block overwrite/discard/GC crash/member-loss scenarios
+PASS 75377 assertions
+RUN shared native volumes
+PASS 115 assertions
+RUN native multi-group pool
+PASS 69 assertions
+RUN full-zone append bounds
+PASS 31 assertions
+RUN pool frontend
+PASS 100 assertions
+RUN pool block translation
+PASS 1781 assertions
+RUN pool block faults
+  14840 pool block write/discard/GC crash and independent-group-loss scenarios
+PASS 73729 assertions
+RUN native multi-group faults
+  19110 multi-group catalog/allocation/migration crash and independent-group-loss scenarios
+PASS 66276 assertions
+RUN native multi-group format
+  2290 resumable pool format fault scenarios
+PASS 7546 assertions
+RUN native maintenance
+PASS 751 assertions
+RUN native maintenance faults
+  23040 native scrub/rebalance lifecycle crash/member-loss scenarios
+PASS 72126 assertions
+RUN native maintenance preemption
+  2310 native maintenance-to-replacement enrollment fault scenarios
+PASS 9714 assertions
+RUN engine crashes
+PASS 799 assertions
+RUN oracle histories
+PASS 14401 assertions
+RUN frontend
+PASS 8 assertions
+RUN paged checksum width
+PASS 21 assertions
+RUN maintenance index replicas
+PASS 11 assertions
+RUN maintenance index foreground write
+PASS 6 assertions
+RUN offline translated growth
+PASS 21 assertions
+RUN control socket
+RUN control concurrency
+PASS 40 assertions
+
+Clang ASan/UBSan, detect_leaks=0, halt_on_error=1
+RUN joined block checkpoints
+PASS 38 assertions
+RUN checkpointed boundaries
+PASS 94 assertions
+RUN native checksums batches
+  1860 multi-batch checksum publication crash-plus-loss scenarios
+PASS 2458 assertions
+RUN batched metadata IO
+PASS 6 assertions
+RUN parallel checkpoint fault
+PASS 12 assertions
+RUN native placement
+PASS 145 assertions
+RUN deferred IO
+PASS 44 assertions
+
+Source files
+58046b6462c19c85232e95316c448c56770051ef779c97fc8ff1ba2cc9b28a8d  apps/pool_balance_json.hpp
+b4d13cfc48bf092a223699f195baccd5b6320f74e58d7ee3eb72cad604bc035c  apps/pool_control.hpp
+ec4f65e64db43dfd6ec2ce16f721fcac3499ffc83e7353c92f1dc5c6582f938c  apps/pool_zone_budget.hpp
+6cbc9b97e51741096d9f963b93dcf7aba73d28b2c36526a14c2f3a13a08bef51  apps/taushora.cpp
+27a36f22338f7125381efeaa1b9a437cb114cc5081501506cc30ab9cdcb429c8  apps/ublk_lab.cpp
+c03e590e8e1b55997435aa67bd9de1f3a2bd9f30c1fea830abeda696d9e5f399  apps/ublk_pending.hpp
+5e6ad2b3134ade6b05525a501940d93d159b95a71aacf4e58d63aa7b4d65952d  apps/ublk_read_workers.hpp
+54ec13c03809ae0e300a7a16c77b96ad6db946a0b43768fb9db5cdcb5cec76d0  include/taushora/base.hpp
+21573eda3bd6ed233bc1756045b16d4e32211670bcd541b4420b348377e83b33  include/taushora/block_volume.hpp
+d815f513a7d84fe346eff7d4193d43c5808f2c45e6910cf0d0fa51600b00e532  include/taushora/control.hpp
+9e91866a40e9c7e8fe8b3c73b87232f394064c2124dab76a02375c11e6125375  include/taushora/device.hpp
+06dab1948d4e6be57be5dae9db2ab513fb9a438fd8beaa5d1b804519b35d2c3c  include/taushora/discovery.hpp
+a435836e1610cd9be174fec34a28544e9942bdae280a37cdeed80fb8f0183c97  include/taushora/engine.hpp
+e2a6ac78db34a272953a6ac80aa84da6c8eeff11064a6f8670c05227d94395b7  include/taushora/file_device.hpp
+ecf68a9cc46394aff1c42522b8128000a519ff25370379255bf76e294b5e67ec  include/taushora/file_zoned.hpp
+2daedebe8443c25dc448f89fc6ddba002a5c40b10ed92c390dd1f2617906b35a  include/taushora/frontend.hpp
+f0e3ab00ece65e4eb21d3a7abfa5fdf98c0976b9c90f26dfbe7b21079afb6ad0  include/taushora/linux_zoned.hpp
+98653c8aef65654588794dc81677ce12389dda06554b85f32b22a3e7dc692bf6  include/taushora/member_phase.hpp
+0b97c949af6a4b58bad900a0ea589155e7430751e5f5d196c00fba99db5dac86  include/taushora/native.hpp
+09b643bfb84d0c4dc8f222ee210e1e2573006caa2a14b7de0125ff475f68c918  include/taushora/native_pool.hpp
+a49b8e8833c02fc29bcf0f5e5ff3f1af5db84d052df29e06669796d6649749c2  include/taushora/paged_index.hpp
+a1bae76ba1e3c68c4100c8c5882d6cf906b95bd71bd5b2912fa122d32240a38a  include/taushora/raid.hpp
+66346ba55ed5ae9de7b5ef3d886ae6d1afd8c8d23dcacd81699d9037b68a0f26  include/taushora/record_cache.hpp
+18aabfd93735b13b41f3fe51ae5a270927a50ff4a9dec92d9ccbee46ebcf93be  include/taushora/store.hpp
+f682a69ba27237b8c4ddd2f53d49e264c92f1fb01c63935c923c4a80be412950  include/taushora/zoned_device.hpp
+d3b0b1939ca37e74a4be4533721bfcce7aab10a8cf5dcf4930d73dcd4668a1d9  src/base/base.cpp
+6a3a0a13d8fe380e3e0dad5ebb1b1e83d26438483bf3c5d2a542f4bc541617c1  src/device/discovery.cpp
+1de05678d7490107dd79058d5967a18171eae7cc3b557f8bdae705dc4a34bfea  src/device/file.cpp
+15dc899ff7c77904a5707550c3c06ceb5d953a23a8005e63fb9964698c8b7516  src/device/file_zoned.cpp
+bec7cd03315e78e4d81129bc0dc33cd0ee06906fb85b1ba5d39e901379269595  src/device/linux_zoned.cpp
+fdf1ef73a739aa6a2f153e4eae072850e42c11b2faf65eb82a937ac6bcf93dbc  src/device/memory.cpp
+bcc36493959d9ddd4929cee699059248ef7d86f59a8f34522ca04cea2827eef7  src/device/zone.cpp
+2e9893b84c586e29e88d41151aa0cd618d3f684897a8cf56b6af77ba74a7ce50  src/device/zoned_memory.cpp
+40fdb4711d18cc548f808cbba2e043340333f4d84fa1129ef31ba3b07a360d56  src/frontend/dispatch.cpp
+75e1992467a51219203c420360f1cd5845913fd535823c2ea2b10f7a371ba8ee  src/management/control.cpp
+d77a3bf8b831b76821a3f49e15342b5534bad569675806432a2228f9f4303f82  src/metadata/paged_index.cpp
+3c340f21e89af7aafe54f275fa7b28a508993d2baa9bdc217ca2e211d7fe3cb0  src/metadata/store.cpp
+9ee353303b4a9cf2bc6c6564ee20777eb4fec867973051eb5d6496f917aac556  src/pool/block_map.cpp
+d97c77fde3ac60c367ee90ed60f5f4853e695351ca8ba26d73c97fdd2688f6c2  src/pool/block_recovery.cpp
+b6fedcc4685e3e74d701f96ce801b9ab60af5bb1010c54f38b21bb5bf160fa4a  src/pool/block_volume.cpp
+5a89d78454c2d6678db0bf589b88f244b9a2c10861e93e14943b54b566b1181b  src/pool/engine.cpp
+ef7489a640a49a45a69dcb1440146e25302b24103cacd7eddab4147531a850ea  src/pool/native_pool.cpp
+2add7d03a5a3aeb0fbce6ca3b44eba517e0c82aa59d7cd9a1e673d1bb6f14744  src/pool/pool_balance.cpp
+2d08c6ca0c780c23bef4424972ca59299219995dd173a510b63f5bd1328830af  src/pool/pool_index.cpp
+e6bf3c6eb0ab3e7e28a49ca6d2977e70fc3bec1cd63ade517344ad2af25b3d3b  src/pool/pool_rebuild.cpp
+ea61908840841cb37bcb27de1c41ba25266ae8d70101a58279d964c3e95823fb  src/pool/record_cache.cpp
+8ec330e8e31a6dbfb37670d04e7ea136ec6c76d197cdbe88d1f5fd989a416e1a  src/raid/codec.cpp
+deccd6974e52644a5286c6c920354556725a9a5f93e9ee83863354a5b3fc8245  src/raid/maintenance.cpp
+b38746f606a206488f56b2d607b154cfb17c31cbc52dad48992685706e148c1c  src/raid/native.cpp
+0a4fccebf9c3825edc674f698146180e0cc3353c1af89419be46884c6a239b9e  src/raid/native_checksums.cpp
+658936f057cb2e3d3dcd9ef6bba970d6b7e006b4d34d6bcd6d149af48e8c84c8  src/raid/native_index.cpp
+c53f3229d3ea3644bed2521e2d4ee19adbc3b1eb5571d3059d2a09aa91cc7b76  tests/checkpointed_block.inc
+7b6200f69cb51f6ebe1004b55d65286d3f9d6277005e81230f430dd773b148e8  tests/control.inc
+5a02f6629894a0ae6ff000c1ae18adcaf54052b982435070c31d06dd989301ce  tests/fuzz/native-checkpoint.cpp
+5fa0875fdccade39753dd731cad34d0bccc467a9d8451b4d6cdac724605bfb45  tests/integration/linux-device.cpp
+9be4991909e4d7a8bfc7576f1ab45750a3c5145beb1f23b31b6d90b7f8ff8f00  tests/integration/paged-replay.cpp
+2f3af1871d5d15ddd775f708ae2b387f4679b97b1d2b826777031a796674e718  tests/main.cpp
+04128ad4ea61adbbeb8f784ed466ba64445e2060695b37a220a2e79199995307  tests/native_checksums.inc
+1cda4e55e6bff9d124181e0c93d8a09b9c5e18e7cc945b8cdc8973b40ebfb735  tests/paged_block.inc
+79782faa2b05dcbf011a6af345fd0ff4719b86c0522b3b1e151d244776e5ed5e  tests/paged_index.inc
+c229e204007663f491c26a64802da2e6facf8432062bb7c3ef54a79d01d9ec83  tests/pool_balance.inc
+a370a2e765497b1439757c1f6337a43a195ae4e4132c8d63da1c68b961a686f7  tests/pool_rebuild.inc
+fa184041035002a21bed5c907fdb09fd7a57538310724a41526b4b0a03d72645  tests/raid6_geometry_history.inc

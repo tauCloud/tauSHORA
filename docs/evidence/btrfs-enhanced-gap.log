@@ -1,0 +1,91 @@
+Linux taushora-lab 7.3.4+deb13-cloud-amd64 #1 SMP PREEMPT_DYNAMIC Debian 7.3.4-1~bpo13+1 (2026-11-15) x86_64 GNU/Linux
+mkfs.btrfs, part of btrfs-progs v6.14
+-EXPERIMENTAL -INJECT -STATIC +LZO +ZSTD +UDEV +FSVERITY +ZONED CRYPTO=builtin
+  start: 0x000000000, len 0x020000, cap 0x020000, wptr 0x000008 reset:0 non-seq:0, zcond: 2(oi) [type: 2(SEQ_WRITE_REQUIRED)]
+btrfs-progs v6.14
+See https://btrfs.readthedocs.io for more information.
+
+Resetting device zones /dev/mapper/taushora-lab (16 zones) ...
+NOTE: several default settings have changed in version 5.15, please make sure
+      this does not affect your deployments:
+      - DUP for metadata (-m dup)
+      - enabled no-holes (-O no-holes)
+      - enabled free-space-tree (-R free-space-tree)
+
+Label:              (null)
+UUID:               966d6ecd-3e0a-4c5a-a213-78c48a041cb4
+Node size:          16384
+Sector size:        4096	(CPU page size: 4096)
+Filesystem size:    1.00GiB
+Block group profiles:
+  Data:             single           64.00MiB
+  Metadata:         DUP              64.00MiB
+  System:           DUP              64.00MiB
+SSD detected:       yes
+Zoned device:       yes
+  Zone size:        64.00MiB
+Features:           extref, skinny-metadata, no-holes, free-space-tree, zoned
+Checksum:           crc32c
+Number of devices:  1
+Devices:
+   ID        SIZE  ZONES  PATH                    
+    1     1.00GiB     16  /dev/mapper/taushora-lab
+
+[<0>] cow_file_range+0x5e4/0x6d0 [btrfs]
+[<0>] run_delalloc_cow+0x91/0xd0 [btrfs]
+[<0>] writepage_delalloc+0x31b/0x6a0 [btrfs]
+[<0>] extent_write_cache_pages+0x2af/0x880 [btrfs]
+[<0>] btrfs_writepages+0x75/0x120 [btrfs]
+[<0>] do_writepages+0xca/0x170
+[<0>] filemap_writeback+0xb8/0xe0
+[<0>] btrfs_fdatawrite_range+0x27/0x60 [btrfs]
+[<0>] start_ordered_ops.constprop.0+0x4d/0x80 [btrfs]
+[<0>] btrfs_sync_file+0xa2/0x590 [btrfs]
+[<0>] do_fsync+0x50/0xc0
+[<0>] __x64_sys_fsync+0x13/0x20
+[<0>] do_syscall_64+0xc2/0x520
+[<0>] entry_SYSCALL_64_after_hwframe+0x76/0x7e
+btrfs-progs v6.14
+See https://btrfs.readthedocs.io for more information.
+
+Resetting device zones /dev/ublkb24 (16 zones) ...
+NOTE: several default settings have changed in version 5.15, please make sure
+      this does not affect your deployments:
+      - DUP for metadata (-m dup)
+      - enabled no-holes (-O no-holes)
+      - enabled free-space-tree (-R free-space-tree)
+
+Label:              (null)
+UUID:               63d5e6bc-6c8d-4a7e-9d74-cd78e02c4226
+Node size:          16384
+Sector size:        4096	(CPU page size: 4096)
+Filesystem size:    1.00GiB
+Block group profiles:
+  Data:             single           64.00MiB
+  Metadata:         DUP              64.00MiB
+  System:           DUP              64.00MiB
+SSD detected:       yes
+Zoned device:       yes
+  Zone size:        64.00MiB
+Features:           extref, skinny-metadata, no-holes, free-space-tree, zoned
+Checksum:           crc32c
+Number of devices:  1
+Devices:
+   ID        SIZE  ZONES  PATH        
+    1     1.00GiB     16  /dev/ublkb24
+
+[  484.432446]  ? clockevents_program_event+0xf9/0x1e0
+[  484.432492]  ? count_memcg_events+0xdb/0x1a0
+[  484.432527]  ? handle_mm_fault+0x1b6/0x300
+[  484.432555]  ? do_user_addr_fault+0x2bd/0x810
+[  484.432585]  ? irqentry_exit+0x48/0x740
+[  484.432611]  ? do_syscall_64+0x35/0x520
+[  484.432636]  entry_SYSCALL_64_after_hwframe+0x76/0x7e
+[  484.432765] RIP: 0033:0x7fcfbeb3d3a7
+[  484.432950] RSP: 002b:00007ffee52b4540 EFLAGS: 00000202 ORIG_RAX: 000000000000004a
+[  484.433025] RAX: ffffffffffffffda RBX: 00007fcfbeaa9780 RCX: 00007fcfbeb3d3a7
+[  484.433063] RDX: 0000000000000000 RSI: 0000000000000000 RDI: 0000000000000003
+[  484.433096] RBP: 0000000000000003 R08: 0000000000000000 R09: 0000000000000000
+[  484.433128] R10: 0000000000000000 R11: 0000000000000202 R12: 00007fcfbe8e2080
+[  484.433162] R13: 0000000000a84590 R14: 0000000000a84590 R15: 00007fcfbe8e2088
+[  484.433208]  </TASK>

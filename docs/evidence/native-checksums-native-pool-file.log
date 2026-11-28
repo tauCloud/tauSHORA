@@ -1,0 +1,3 @@
+PASS: mirror multi-group pool; stable growth, frozen-source migration, unrelated writes, cancellation, reordered discovery, 8 independent maximal-loss combinations and unavailable-group isolation
+PASS: raid5 multi-group pool; stable growth, frozen-source migration, unrelated writes, cancellation, reordered discovery, 27 independent maximal-loss combinations and unavailable-group isolation
+PASS: raid6 multi-group pool; stable growth, frozen-source migration, unrelated writes, cancellation, reordered discovery, 216 independent maximal-loss combinations and unavailable-group isolation

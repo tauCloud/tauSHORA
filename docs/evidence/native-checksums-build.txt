@@ -1,0 +1,98 @@
+2026-11-21 paged native checksum tables (native checkpoint v5)
+
+Core source: source-native-checksums-core.sha256, 72 files.
+Final source: source-native-checksums.sha256, 72 files.
+All production sources/headers are identical. The final snapshot adds two
+combined native-checksum/block-map fault registrations through existing test
+helpers (tests/main.cpp and tests/paged_block.inc), and environment selection
+for both paged formats in tests/integration/linux-zoned.py. That harness also
+waits for udev discovery of newly created null_blk scratch before exclusive
+adapter access. The initial baseline lock conflict is archived separately;
+the enhanced Linux run predates this wait-only harness adjustment and its exact
+72-file snapshot is source-native-checksums-linux-enhanced.sha256. Production
+device locking is unchanged. Existing test helper
+defaults retain their old behavior. The full core run uses the core snapshot;
+the combined fault matrices use the final snapshot. Guest CLI/ublk binaries
+are built from the core snapshot and match every final production source.
+
+Host Clang 18:
+  clang++ -std=c++20 -O2 -g -Wall -Wextra -Werror -Iinclude -pthread
+    src/*/*.cpp tests/main.cpp -o tests-final
+  ./tests-final
+Complete core passes 949862 assertions. The same binary
+passes 'native checksums rebuild' (17031 assertions, including 5260 combined
+index-reconstruction fault/loss cases) and 'native checksums concurrency' (14).
+An earlier focused run passes 47896 assertions but predates those two test
+registrations; retain it only as preliminary evidence, not the core snapshot.
+
+Host GCC 13 ASan/UBSan, core snapshot:
+  g++ -std=c++20 -O1 -g -Wall -Wextra -Werror -Iinclude -pthread
+    -fsanitize=address,undefined -fno-omit-frame-pointer
+    src/*/*.cpp tests/main.cpp -o asan
+  ASAN_OPTIONS=detect_leaks=0 ./asan 'native checksums'
+PASS 64542 assertions: wide/sector geometries, 16930 native append/reset/finish/
+remap fault-plus-loss cases, 1860 three-batch publication fault-plus-loss cases,
+25000-stripe sparse-file scaling/restart/reset, 5260 double-index reconstruction
+fault/loss cases, foreground reconstruction, independently degraded pool block
+volumes and concurrent foreground/GC. Leak detection is disabled.
+
+Final-snapshot combined array and pool fault matrices:
+  clang++ [optimized flags above] src/*/*.cpp tests/main.cpp -o tests-combined
+  ./tests-combined 'double paged'
+  g++ [ASan/UBSan flags above] src/*/*.cpp tests/main.cpp -o asan-combined
+  ASAN_OPTIONS=detect_leaks=0 ./asan-combined 'double paged'
+These are additional checks with BOTH native checksums and block maps paged.
+They are not included in the earlier complete-core or 64542-assertion totals.
+Clang passes 333376 assertions (68490 array and 33380 pool fault/loss scenarios).
+The additional GCC 13 ASan/UBSan run passes 333376 assertions on the same
+final source (native-checksums-combined-asan.log). It is separate from the
+earlier 64542-assertion focused sanitizer claim. Leak detection is disabled.
+
+Final CLI (same Clang flags, apps/taushora.cpp instead of tests/main.cpp):
+  TAUSHORA_PAGED_CHECKSUMS=1 TAUSHORA_PAGED_MAP=1 python3
+    tests/integration/{native-file,block-file,pool-block-file,
+      native-maintenance-file,native-pool-file}.py taushora-final
+Run each named script separately. Native file harnesses choose paged native
+arrays; only the block and pool-block harnesses also select paged block maps.
+  TAUSHORA_PAGED_CHECKSUMS=1 python3
+    tests/integration/native-rebuild-file.py taushora-final
+The latter tests new native checksum tables with legacy block maps, including
+pause/resume, foreground writes and repeated separate-process native-step calls.
+All use new disposable regular-file members, never host raw disks.
+
+Debian GCC 14.2 baseline VM:
+Compile every src/*/*.cpp with -std=c++20 -O2 -g -Wall -Wextra -Werror
+-Iinclude -pthread, archive into build/core.a, then link tests/main.cpp,
+apps/taushora.cpp and apps/ublk_lab.cpp; ublk additionally links -luring.
+Focused checks select native checksums geometry, batches, concurrency and
+rebuild. No complete Debian core run or VM scaling timing is implied.
+The independent tests/integration/linux-device.cpp adapter probe is linked
+against that same archive for the Linux null_blk integration harness.
+
+GCC 13 ThreadSanitizer, baseline VM:
+  g++ -std=c++20 -O1 -g -Wall -Wextra -Werror -Iinclude -pthread
+    -fsanitize=thread -fno-omit-frame-pointer src/*/*.cpp tests/main.cpp -o tsan
+  setarch x86_64 -R ./tsan 'native checksums concurrency'
+PASS 14 assertions, no race report or suppressions. Both paged indexes are
+active during foreground writes, disjoint reads and incremental GC in a RAID6 pool.
+
+VM runs use sudo env TAUSHORA_PAGED_CHECKSUMS=1 TAUSHORA_PAGED_MAP=1:
+Both kernels:
+  python3 tests/integration/incremental-gc-ublk.py build/taushora build/ublk
+Enhanced kernel subsequently runs block-cache-ublk.py and pool-paired-ublk.py
+with the same two arguments. Baseline filesystem checks:
+  bash tests/integration/block-filesystem.sh build/taushora build/ublk ext4 mirror rebuild
+  bash tests/integration/pool-block-filesystem.sh build/taushora build/ublk xfs raid6 cache
+The version-5 XFS fixture retains 40 logical volume zones and exports 512 MiB;
+the preceding version-4 fixture had to use 39 zones for checkpoint headroom.
+
+The baseline Linux adapter harness creates only new memory-backed null_blk
+devices in configfs and removes them afterwards. It accepts no pre-existing
+device path; the VM marker, root and QEMU guards remain enabled.
+  python3 tests/integration/linux-zoned.py build/taushora build/linux-device
+    --ublk build/ublk
+
+Core/final source checks, compiler/kernel versions and binary hashes accompany
+the logs. Sanitizer, process-restart, kernel-I/O and emulator fault injection
+have distinct scopes. None establishes HM-SMR firmware or hardware power-cut
+behavior, production latency, or complete M0-M5 release qualification.

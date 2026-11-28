@@ -1,0 +1,57 @@
+{"member":"230d42ea-fcd5-4e00-a621-39d74002d463","zone_bytes":33554432}
+{"member":"25a4a633-33d0-4992-93a4-ea350b65d65f","zone_bytes":33554432}
+{"member":"65e4a8fd-c732-416d-92c6-2433364e9b95","zone_bytes":33554432}
+{"member":"79784f99-2b36-487b-a474-e38a4931f74f","zone_bytes":33554432}
+{"member":"4503ee73-0c5f-4f4f-8866-a6a9fac4b26d","zone_bytes":33554432}
+{"member":"24f97128-8bfe-4000-94d8-d981d9afffc6","zone_bytes":33554432}
+{"id":"895bcaf1-8269-4319-9ccd-0beece21b8b2","name":"filesystem","sequence":1,"groups":[{"id":"1e8ff111-e89a-48a0-9b64-608742bd7478","layout":"raid5","members":3,"block_size":512,"zones":28,"zone_blocks":131072,"capacity_blocks":131072,"available":true,"writable":true}],"volumes":[],"move":null}
+Linux taushora-lab 6.12.117+deb13-cloud-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.117-1 (2026-11-12) x86_64 GNU/Linux
+btrfs-progs v6.14
+See https://btrfs.readthedocs.io for more information.
+
+Resetting device zones /dev/ublkb28 (16 zones) ...
+NOTE: several default settings have changed in version 5.15, please make sure
+      this does not affect your deployments:
+      - DUP for metadata (-m dup)
+      - enabled no-holes (-O no-holes)
+      - enabled free-space-tree (-R free-space-tree)
+
+Label:              (null)
+UUID:               ff142843-a39d-4da4-902b-8fd9f4d9e759
+Node size:          16384
+Sector size:        4096	(CPU page size: 4096)
+Filesystem size:    1.00GiB
+Block group profiles:
+  Data:             single           64.00MiB
+  Metadata:         DUP              64.00MiB
+  System:           DUP              64.00MiB
+SSD detected:       yes
+Zoned device:       yes
+  Zone size:        64.00MiB
+Features:           extref, skinny-metadata, no-holes, free-space-tree, zoned
+Checksum:           crc32c
+Number of devices:  1
+Devices:
+   ID        SIZE  ZONES  PATH        
+    1     1.00GiB     16  /dev/ublkb28
+
+/var/tmp/taushora-pool-fs.Lrzslk/mount/preserved: OK
+Resize device id 1 (/dev/ublkb28) from 1.00GiB to max
+Label: none  uuid: ff142843-a39d-4da4-902b-8fd9f4d9e759
+	Total devices 1 FS bytes used 1196032
+	devid    1 size 2147483648 used 469762048 path /dev/ublkb28
+expanded payload: 1 MiB
+expanded payload: 129 MiB
+expanded payload: 257 MiB
+expanded payload: 385 MiB
+expanded payload: 513 MiB
+expanded payload: 641 MiB
+expanded payload: 769 MiB
+expanded payload: 897 MiB
+expanded payload: 1025 MiB
+expanded payload sha256: 5c54721876308f1b5f051187832a41f44c9d548caad5b00adc5f99585259671c
+/var/tmp/taushora-pool-fs.Lrzslk/mount/preserved: OK
+/var/tmp/taushora-pool-fs.Lrzslk/mount/concurrent: OK
+/var/tmp/taushora-pool-fs.Lrzslk/mount/expanded: OK
+/var/tmp/taushora-pool-fs.Lrzslk/mount/expected: OK
+PASS: Btrfs pool raid5; offline group enrollment, stable 1-to-2 GiB volume growth, online filesystem resize with fsync, 1025 MiB payload beyond original device capacity, SIGKILL re-export and complete payload hashes

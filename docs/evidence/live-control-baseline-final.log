@@ -1,0 +1,6 @@
+Linux taushora-lab 6.12.117+deb13-cloud-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.117-1 (2026-11-12) x86_64 GNU/Linux
+a40ab102e35061cef605bcd8db957bc32e60bcd791517dcea0693b326a913ebb  build/taushora
+e30b59daf55a6bd4aaaf42bf5ae4a0faccaea9dbd50822a24c7583263e222f9a  build/ublk-final
+PASS: live mirror; enroll/grow without restart, stale sequence/lease/range rejection, fixed old view and new zone table, paused migration ordering in both views, SIGKILL/re-export, independently degraded HDD recovery
+PASS: live raid5; enroll/grow without restart, stale sequence/lease/range rejection, fixed old view and new zone table, paused migration ordering in both views, SIGKILL/re-export, independently degraded HDD recovery
+PASS: live raid6; enroll/grow without restart, stale sequence/lease/range rejection, fixed old view and new zone table, paused migration ordering in both views, SIGKILL/re-export, independently degraded HDD recovery

@@ -1,0 +1,25 @@
+GCC 13 host debug, ASan/UBSan, detect_leaks=0
+RUN base
+RUN device
+RUN file device
+RUN physical zones
+RUN raid
+RUN store faults
+  1950 crash/member-loss recovery scenarios
+RUN file zoned
+RUN store corruption
+RUN engine
+RUN block pressure
+RUN member maintenance
+RUN maintenance faults
+  1505 interrupted replacement/resume scenarios
+RUN corrupt rebuild progress
+RUN native placement
+RUN native faults
+  16480 native append/remap/reset/finish crash/member-loss scenarios
+RUN native volumes
+RUN native replicated tails
+RUN engine crashes
+RUN oracle histories
+RUN frontend
+PASS 110223 assertions

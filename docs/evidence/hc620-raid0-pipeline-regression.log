@@ -1,0 +1,185 @@
+RAID0 overlapping certified writes regression
+101d0eb1f2248969744d6ffa21efd43c032331ab34eb2c14b2398ec13dab37ec  /tmp/tpipe.c2o4x2eh/cli
+c90f1790b5b0763941ba964977afd939f9e3728039c23ee3f51127623862a43b  /tmp/tpipe.c2o4x2eh/daemon
+4adc727a8cd24a3d5ebc0bf935d3bd06dfd70d73302666e7dc93da91db38852a  /tmp/tpipe.c2o4x2eh/tests
+
+PASS 102 groups, 6527758 assertions
+PASS pool balance faults mirror cancel 230246
+PASS pool balance faults raid5 cancel 358081
+PASS pool balance format 11
+PASS pool balance 159
+PASS live pool replacement enrollment faults 2939
+PASS pool balance faults mirror complete 354576
+PASS live pool replacement concurrency 85
+PASS live pool replacement 1393
+PASS live pool replacement restarts 1404
+PASS checkpointed large summary 28
+PASS joined block checkpoints 100
+PASS checkpointed boundaries 94
+PASS checkpointed format 12416
+PASS checkpointed array faults 94320
+PASS checkpointed scaling 6
+PASS checkpointed rebuild 395
+PASS checkpointed concurrency 14
+PASS checkpointed block 1459
+PASS live pool leases 40
+PASS pool balance faults raid5 complete 597256
+PASS double paged array faults 66990
+PASS live pool faults 28906
+PASS native checksums concurrency 14
+PASS native checksums rebuild faults 16634
+PASS native checksums geometry 2333
+PASS RAID6 geometry history 45163
+PASS native checksums faults 37861
+PASS native checksums batches 2458
+PASS native checksums scaling 6
+PASS native checksums rebuild 398
+PASS native checksums pool 1753
+PASS checkpointed pool faults 176715
+PASS paged block concurrency 14
+PASS paged block rebuild 395
+PASS paged block rebuild faults 3702
+PASS paged block scaling 5
+PASS paged block 1246
+PASS paged block faults 61682
+PASS batched metadata IO 30
+PASS parallel checkpoint fault 12
+PASS paged index 7930
+PASS paged index faults 13785
+PASS base 1208
+PASS device 7
+PASS file device 21
+PASS physical zones 157
+PASS pool block open budget 6
+PASS physical report hot paths 12
+PASS raid 209
+PASS store faults 5899
+PASS file zoned 21
+PASS Linux guards 8
+PASS store corruption 7
+PASS engine 60
+PASS block pressure 3
+PASS member maintenance 245
+PASS maintenance step restarts 218
+PASS maintenance faults 29539
+PASS corrupt rebuild progress 24
+PASS native stripe streaming 53
+PASS native placement 145
+PASS native faults 71635
+PASS native volumes 196
+PASS native replicated tails 34
+PASS native replacement 151
+PASS native replacement faults 10626
+PASS native replacement interference 7
+PASS double paged pool faults 147315
+PASS native replacement resources 7
+PASS native replacement scan budget 3189
+PASS native replacement scan mutations 534
+PASS record cache 29
+PASS native replacement foreground 8949
+PASS deferred IO 76
+PASS block cache 2738
+PASS physical block 11892
+PASS incremental GC 23574
+PASS cache HDD faults 75377
+PASS shared native volumes 115
+PASS native multi-group pool 69
+PASS full-zone append bounds 31
+PASS physical block faults 75377
+PASS pool frontend 100
+PASS pool block translation 1781
+PASS paged pool block faults 117319
+PASS native multi-group format 7546
+PASS native maintenance 751
+PASS native maintenance faults 72126
+PASS native maintenance preemption 9714
+PASS engine crashes 799
+PASS oracle histories 14401
+PASS frontend 8
+PASS paged checksum width 21
+PASS maintenance index replicas 11
+PASS maintenance index foreground write 6
+PASS offline translated growth 21
+PASS pool block faults 73729
+PASS pool balance faults raid6 cancel 1337316
+PASS native multi-group faults 66276
+PASS pool balance faults raid6 complete 2232976
+RUN control socket
+RUN control concurrency
+PASS 40 assertions
+
+{"member":"14404aef-3b3c-4d1a-8894-dd62283d415e","zone_bytes":67108864}
+{"member":"cad00a1b-84fb-4551-8ba2-e2c6581dd962","zone_bytes":67108864}
+{"member":"d1a0d28f-84c1-4695-a224-41d984e0b6f7","zone_bytes":67108864}
+{"member":"131ce0c0-fd20-4d7c-936b-8c64447e4d17","zone_bytes":67108864}
+meta-data=/dev/ublkb29           isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=4096  attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=4096  sunit=1 blks, lazy-count=1
+realtime =/dev/ublkb28           extsz=4096   blocks=2097152, rtextents=2097152
+         =                       rgcount=32   rgsize=65536 extents
+         =                       zoned=1      start=0 reserved=0
+Discarding blocks...Done.
+Resetting zones...Done.
+negotiated_features=2097151
+/dev/ublkb28 ready; persistent native file members; pid=93941
+/dev/ublkb29 ready; persistent native file members; pid=93941
+paired native/block exports ready; pid=93941
+native_write_cache runs=1 bytes=166723584 largest=166723584
+native_read batches=0 coalesced_tags=0
+block_batch joined_writes=21 parallel_reads=0
+block_gc steps=0 copies=0 reclaimed=0 deferrals=0
+PASS flushed and committed a single buffered run larger than 64 MiB
+mount/testfile: OK
+negotiated_features=2097151
+/dev/ublkb28 ready; persistent native file members; pid=96725
+/dev/ublkb29 ready; persistent native file members; pid=96725
+paired native/block exports ready; pid=96725
+native_read batches=27 coalesced_tags=158
+block_batch joined_writes=16 parallel_reads=0
+block_gc steps=0 copies=0 reclaimed=0 deferrals=0
+PASS 160 MiB Linux zoned null_blk native zoned XFS realtime write, end_fsync, both exports reopened, read-only mount, fio CRC32C and SHA-256
+seed 56.83836555480957 MiB/s 167772160
+read 91.42857074737549 MiB/s 167772160
+
+{"member":"ae516d29-06a2-4040-a7c2-9a56b2c1281a","zone_bytes":4194304}
+{"member":"f3ea2cf8-2a4f-4816-a8dd-e051833d4588","zone_bytes":4194304}
+{"member":"9ff9ef08-0366-497b-9f61-f1bee38a470a","zone_bytes":4194304}
+{"member":"0dbc2c83-2aee-4673-947e-25d1e234495f","zone_bytes":4194304}
+host-managed
+write back
+1024
+vm-stream: line 61: 98884 Killed                  "$daemon" --disposable-vm 28 "$@" --xfs data meta "${members[@]}" > daemon.log 2>&1
+host-managed
+write through
+1024
+65bf17059eccaf393a70650f255681576eca31b94e4fb52a7791d4ead1ee8454  expected
+65bf17059eccaf393a70650f255681576eca31b94e4fb52a7791d4ead1ee8454  actual
+negotiated_features=2097151
+/dev/ublkb28 ready; persistent native file members; pid=98912
+/dev/ublkb29 ready; persistent native file members; pid=98912
+paired native/block exports ready; pid=98912
+native_read batches=2 coalesced_tags=10
+block_batch joined_writes=0 parallel_reads=0
+block_gc steps=0 copies=0 reclaimed=0 deferrals=0
+PASS 11 MiB direct 1 MiB writes, flush, dsync, abrupt daemon exit, durable fresh assembly, QD16 direct reads
+
+RUN native stripe streaming
+PASS 53 assertions
+RUN joined block checkpoints
+PASS 100 assertions
+RUN paged index faults
+  5140 paged-index crash/member-loss recovery scenarios
+PASS 13785 assertions
+RUN native checksums batches
+  1860 multi-batch checksum publication crash-plus-loss scenarios
+PASS 2458 assertions
+RUN parallel checkpoint fault
+PASS 12 assertions
+

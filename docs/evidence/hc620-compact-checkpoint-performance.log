@@ -1,0 +1,161 @@
+Four HC620 physical RAID5, compact checkpoints and verified record reads (first iteration)
+sha256 of programs used on the guest
+6539ceb65cc6aa98b6c511b0b22831ac283d60a7334d876fb1f93b3c39a4f145  daemon
+9b29be31106ca22f2563f1e165566155cc963b2035dbc3ffdef413ab7e684975  cli
+03c9eab1d6fabcde685493a9c526c705aeeee3b7a3c1bd3cb3699b9bb3e0ce4b  old-probe
+8d534d4e154011908c572d41330bbdbde609f0e0481478db961629470ec7774e  new-probe
+bc828a133c52226b21f66c4ae7994ed57f4aa1627fd25d4a996853ed3425ed61  layout.py
+62c0006c08b42f4672f4f4ceba7bad75a68bcfe2aa2261bd7365e3654603295a  compare.py
+2f1034ee60cf6bedfd7cd2ccf0ad97b2754acf5f49d2339688bd0b88ab5aeef8  workload.py
+
+results /var/tmp/tauext4-root.YqNlUvjN
+cli: OK
+daemon: OK
+old-probe: OK
+new-probe: OK
+layout.py: OK
+compare.py: OK
+workload.py: OK
+fio.tar.gz: OK
+xfs.tar.gz: OK
+{"event": "environment", "kernel": "7.3.4+deb13-amd64", "mkfs": "mkfs.xfs version 6.15.0", "pool": "92eef680-d417-49be-b4bd-7083dae9d5fc", "wwn": ["REDACTED-HDD1", "REDACTED-HDD2", "REDACTED-HDD3", "REDACTED-HDD4"]}
+{"event": "probe", "name": "old-probe"}
+blocks=1 sample=0 wall_ms=49.5693 checkpoints=1 write_bank=12/49152/3.26725 write_aux=16/98304/4.36941 write_data=0/0/0 read_bank=0/0/0 read_aux=16/98304/2.24017 read_data=0/0/0 fsync=12/0/150.197 data_sync_ms=0 invalid_sync_ms=18.6984 prepare_sync_ms=18.3493 cert_sync_ms=7.18914 reads_writes_ms=2.60643 zone_ioctl_ms=0 residual_ms=2.72601
+blocks=1 sample=1 wall_ms=44.4034 checkpoints=1 write_bank=12/49152/3.21016 write_aux=16/131072/4.46569 write_data=0/0/0 read_bank=0/0/0 read_aux=16/131072/2.29953 read_data=0/0/0 fsync=12/0/116.661 data_sync_ms=0 invalid_sync_ms=8.42621 prepare_sync_ms=22.2854 cert_sync_ms=8.32727 reads_writes_ms=2.61723 zone_ioctl_ms=0 residual_ms=2.74726
+blocks=1 sample=2 wall_ms=45.828 checkpoints=1 write_bank=12/49152/3.41162 write_aux=16/163840/4.43589 write_data=0/0/0 read_bank=0/0/0 read_aux=16/163840/2.23689 read_data=0/0/0 fsync=12/0/129.693 data_sync_ms=0 invalid_sync_ms=9.85389 prepare_sync_ms=23.2888 cert_sync_ms=7.22262 reads_writes_ms=2.55945 zone_ioctl_ms=0 residual_ms=2.90316
+blocks=1 sample=3 wall_ms=39.6249 checkpoints=1 write_bank=12/49152/3.49925 write_aux=16/196608/4.40086 write_data=0/0/0 read_bank=0/0/0 read_aux=16/196608/2.24008 read_data=0/0/0 fsync=12/0/110.326 data_sync_ms=0 invalid_sync_ms=8.55321 prepare_sync_ms=18.5011 cert_sync_ms=7.19991 reads_writes_ms=2.62646 zone_ioctl_ms=0 residual_ms=2.74419
+blocks=1 sample=4 wall_ms=42.2447 checkpoints=1 write_bank=12/49152/3.33921 write_aux=16/229376/4.6882 write_data=0/0/0 read_bank=0/0/0 read_aux=16/229376/2.57198 read_data=0/0/0 fsync=12/0/115.122 data_sync_ms=0 invalid_sync_ms=6.1937 prepare_sync_ms=23.3859 cert_sync_ms=7.06004 reads_writes_ms=2.7044 zone_ioctl_ms=0 residual_ms=2.90073
+blocks=1 sample=5 wall_ms=39.6911 checkpoints=1 write_bank=12/49152/3.05985 write_aux=16/262144/4.78223 write_data=0/0/0 read_bank=0/0/0 read_aux=16/262144/2.34468 read_data=0/0/0 fsync=12/0/110.75 data_sync_ms=0 invalid_sync_ms=8.59165 prepare_sync_ms=18.4068 cert_sync_ms=7.27111 reads_writes_ms=2.6038 zone_ioctl_ms=0 residual_ms=2.81779
+blocks=32 sample=0 wall_ms=149.26 checkpoints=2 write_bank=24/98304/6.14637 write_aux=32/589824/9.57206 write_data=4/262144/2.01366 read_bank=0/0/0 read_aux=32/589824/4.24043 read_data=4/262144/1.35178 fsync=28/0/396.988 data_sync_ms=23.8576 invalid_sync_ms=33.7332 prepare_sync_ms=47.5194 cert_sync_ms=17.1287 reads_writes_ms=5.97498 zone_ioctl_ms=13.0178 residual_ms=8.0281
+blocks=32 sample=1 wall_ms=114.494 checkpoints=1 write_bank=12/49152/3.03375 write_aux=32/851968/10.1877 write_data=4/262144/2.13101 read_bank=0/0/0 read_aux=32/851968/4.68666 read_data=4/262144/1.31527 fsync=16/0/306.97 data_sync_ms=23.0064 invalid_sync_ms=24.7803 prepare_sync_ms=30.9525 cert_sync_ms=9.78224 reads_writes_ms=5.46489 zone_ioctl_ms=13.2594 residual_ms=7.24812
+blocks=32 sample=2 wall_ms=108.248 checkpoints=1 write_bank=12/49152/3.14592 write_aux=32/327680/9.41191 write_data=4/524288/2.45887 read_bank=0/0/0 read_aux=32/327680/3.79055 read_data=4/524288/1.71801 fsync=16/0/288.455 data_sync_ms=21.7911 invalid_sync_ms=24.5888 prepare_sync_ms=24.7524 cert_sync_ms=11.9996 reads_writes_ms=5.12791 zone_ioctl_ms=13.3769 residual_ms=6.61161
+blocks=32 sample=3 wall_ms=114.325 checkpoints=1 write_bank=12/49152/3.48813 write_aux=32/589824/9.4527 write_data=4/262144/2.06267 read_bank=0/0/0 read_aux=32/589824/4.27976 read_data=4/262144/1.39654 fsync=16/0/307.991 data_sync_ms=23.0737 invalid_sync_ms=24.2459 prepare_sync_ms=32.9999 cert_sync_ms=8.9793 reads_writes_ms=5.20863 zone_ioctl_ms=13.4188 residual_ms=6.39906
+blocks=32 sample=4 wall_ms=110.921 checkpoints=1 write_bank=12/49152/3.27456 write_aux=32/851968/10.0413 write_data=4/262144/2.05692 read_bank=0/0/0 read_aux=32/851968/4.38162 read_data=4/262144/1.40388 fsync=16/0/305.706 data_sync_ms=22.2932 invalid_sync_ms=21.7925 prepare_sync_ms=29.3709 cert_sync_ms=11.6206 reads_writes_ms=5.38342 zone_ioctl_ms=13.3198 residual_ms=7.1402
+blocks=32 sample=5 wall_ms=110.69 checkpoints=1 write_bank=12/49152/3.06762 write_aux=32/327680/9.63078 write_data=4/524288/2.61506 read_bank=0/0/0 read_aux=32/327680/3.81662 read_data=4/524288/1.74058 fsync=16/0/314.207 data_sync_ms=24.5964 invalid_sync_ms=23.4045 prepare_sync_ms=28.1752 cert_sync_ms=9.02285 reads_writes_ms=5.37857 zone_ioctl_ms=13.347 residual_ms=6.7652
+{"event": "probe", "name": "new-probe"}
+blocks=1 sample=0 wall_ms=47.9335 checkpoints=1 write_bank=0/0/0 write_aux=8/294912/2.42939 write_data=0/0/0 read_bank=0/0/0 read_aux=8/294912/1.75406 read_data=0/0/0 fsync=4/0/102.047 data_sync_ms=0 invalid_sync_ms=0 prepare_sync_ms=31.6744 cert_sync_ms=11.9634 reads_writes_ms=1.03227 zone_ioctl_ms=0 residual_ms=3.2635
+blocks=1 sample=1 wall_ms=29.0727 checkpoints=1 write_bank=0/0/0 write_aux=8/327680/2.2904 write_data=0/0/0 read_bank=0/0/0 read_aux=8/327680/1.55086 read_data=0/0/0 fsync=4/0/39.7835 data_sync_ms=0 invalid_sync_ms=0 prepare_sync_ms=11.8205 cert_sync_ms=13.3821 reads_writes_ms=0.994061 zone_ioctl_ms=0 residual_ms=2.87606
+blocks=1 sample=2 wall_ms=31.1526 checkpoints=1 write_bank=0/0/0 write_aux=8/360448/2.38075 write_data=0/0/0 read_bank=0/0/0 read_aux=8/360448/1.71023 read_data=0/0/0 fsync=4/0/40.6237 data_sync_ms=0 invalid_sync_ms=0 prepare_sync_ms=14.8474 cert_sync_ms=12.0893 reads_writes_ms=1.00266 zone_ioctl_ms=0 residual_ms=3.21329
+blocks=1 sample=3 wall_ms=34.0651 checkpoints=1 write_bank=0/0/0 write_aux=8/393216/2.56643 write_data=0/0/0 read_bank=0/0/0 read_aux=8/393216/1.93607 read_data=0/0/0 fsync=4/0/47.4821 data_sync_ms=0 invalid_sync_ms=0 prepare_sync_ms=16.5365 cert_sync_ms=13.1541 reads_writes_ms=1.18613 zone_ioctl_ms=0 residual_ms=3.18828
+blocks=1 sample=4 wall_ms=31.4108 checkpoints=1 write_bank=0/0/0 write_aux=8/425984/2.55463 write_data=0/0/0 read_bank=0/0/0 read_aux=8/425984/1.83974 read_data=0/0/0 fsync=4/0/41.5885 data_sync_ms=0 invalid_sync_ms=0 prepare_sync_ms=15.1086 cert_sync_ms=12.0946 reads_writes_ms=1.0744 zone_ioctl_ms=0 residual_ms=3.13324
+blocks=1 sample=5 wall_ms=34.0137 checkpoints=1 write_bank=0/0/0 write_aux=8/458752/2.66379 write_data=0/0/0 read_bank=0/0/0 read_aux=8/458752/1.98346 read_data=0/0/0 fsync=4/0/46.4692 data_sync_ms=0 invalid_sync_ms=0 prepare_sync_ms=16.3118 cert_sync_ms=13.2296 reads_writes_ms=1.15112 zone_ioctl_ms=0 residual_ms=3.32119
+blocks=32 sample=0 wall_ms=111.809 checkpoints=1 write_bank=0/0/0 write_aux=12/786432/4.24415 write_data=0/0/0 read_bank=0/0/0 read_aux=12/786432/2.77908 read_data=4/262144/1.23837 fsync=4/0/142.095 data_sync_ms=36.43 invalid_sync_ms=0 prepare_sync_ms=41.439 cert_sync_ms=11.4994 reads_writes_ms=2.06442 zone_ioctl_ms=13.4052 residual_ms=6.97074
+blocks=32 sample=1 wall_ms=111.87 checkpoints=1 write_bank=0/0/0 write_aux=16/262144/4.41708 write_data=0/0/0 read_bank=0/0/0 read_aux=16/262144/2.27289 read_data=4/524288/1.70782 fsync=4/0/156.467 data_sync_ms=30.6054 invalid_sync_ms=0 prepare_sync_ms=44.8318 cert_sync_ms=15.0492 reads_writes_ms=2.16469 zone_ioctl_ms=13.2918 residual_ms=5.92747
+blocks=32 sample=2 wall_ms=103.448 checkpoints=1 write_bank=0/0/0 write_aux=16/524288/5.09863 write_data=0/0/0 read_bank=0/0/0 read_aux=16/524288/2.88349 read_data=4/262144/1.29482 fsync=4/0/135.042 data_sync_ms=32.9169 invalid_sync_ms=0 prepare_sync_ms=36.3403 cert_sync_ms=13.1421 reads_writes_ms=2.40427 zone_ioctl_ms=13.1133 residual_ms=5.53136
+blocks=32 sample=3 wall_ms=109.843 checkpoints=1 write_bank=0/0/0 write_aux=16/786432/5.26569 write_data=0/0/0 read_bank=0/0/0 read_aux=16/786432/3.10173 read_data=4/262144/1.40518 fsync=4/0/134.697 data_sync_ms=34.5703 invalid_sync_ms=0 prepare_sync_ms=41.5208 cert_sync_ms=11.6282 reads_writes_ms=2.39621 zone_ioctl_ms=13.1742 residual_ms=6.55386
+blocks=32 sample=4 wall_ms=104.311 checkpoints=1 write_bank=0/0/0 write_aux=16/262144/4.48635 write_data=0/0/0 read_bank=0/0/0 read_aux=16/262144/2.30424 read_data=4/524288/1.65055 fsync=4/0/145.031 data_sync_ms=30.2771 invalid_sync_ms=0 prepare_sync_ms=41.9719 cert_sync_ms=10.5639 reads_writes_ms=2.14954 zone_ioctl_ms=13.2548 residual_ms=6.09411
+blocks=32 sample=5 wall_ms=105.914 checkpoints=1 write_bank=0/0/0 write_aux=16/524288/4.81367 write_data=0/0/0 read_bank=0/0/0 read_aux=16/524288/2.72187 read_data=4/262144/1.44022 fsync=4/0/134.489 data_sync_ms=31.6112 invalid_sync_ms=0 prepare_sync_ms=41.412 cert_sync_ms=11.7121 reads_writes_ms=2.22767 zone_ioctl_ms=13.3395 residual_ms=5.6116
+{"event": "mode", "name": "original-placement"}
+{"event": "start", "volume": "baseline"}
+{"event": "array", "group": {"available": true, "block_size": 4096, "capacity_blocks": 196608, "id": "4a70cffe-ba32-4e48-b2c9-3da7442384af", "layout": "raid5", "members": 4, "writable": false, "zone_blocks": 262144, "zones": 20}, "mode": "baseline", "pool": "92eef680-d417-49be-b4bd-7083dae9d5fc"}
+{"event": "hot_read_4k", "max_ms": 0.616164, "n": 256, "p50_ms": 0.18511, "p95_ms": 0.293695, "p99_ms": 0.504364}
+{"event": "hot_read_rate", "iops": 4570.525402962336}
+{"event": "fsync_4k", "max_ms": 189.488374, "n": 128, "p50_ms": 120.510769, "p95_ms": 186.307045, "p99_ms": 189.394197}
+{"event": "write_plus_fsync_4k", "max_ms": 189.5138, "n": 128, "p50_ms": 120.548534, "p95_ms": 186.346289, "p99_ms": 189.415559}
+{"event": "stream_window", "mib": 8, "seconds": 7.277645172958728, "window": 1}
+{"event": "stream_window", "mib": 8, "seconds": 7.152921781002078, "window": 2}
+{"event": "stream_window", "mib": 8, "seconds": 7.344891873013694, "window": 3}
+{"event": "stream_window", "mib": 8, "seconds": 7.469542609993368, "window": 4}
+{"event": "stream_window", "mib": 8, "seconds": 7.391572939988691, "window": 5}
+{"event": "stream_window", "mib": 8, "seconds": 7.438750978035387, "window": 6}
+{"event": "stream_window", "mib": 8, "seconds": 7.644507043994963, "window": 7}
+{"event": "stream_window", "mib": 8, "seconds": 7.513635402021464, "window": 8}
+{"event": "direct_write_128k", "max_ms": 201.270251, "n": 512, "p50_ms": 112.556098, "p95_ms": 122.811454, "p99_ms": 190.293647}
+{"event": "stream", "last32_mib_s": 1.0670769092203911, "mib": 64, "mib_s": 1.0804429249866503, "seconds": 59.234966068004724}
+{"event": "stream_to_origin", "mib": 64, "mib_s": 1.0767922767031488, "seconds": 59.43579034198774}
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+/dev/ublkb28: 15/32768 files (6.7% non-contiguous), 22969/32768 blocks
+{"event": "verified", "file": "hot", "sha256": "0ecfc7601425928420f4d030e7887136fa90d5ae404adcd7c9db4bd98888cdbd"}
+{"event": "verified", "file": "sync", "sha256": "f9af504457a192ceb89d6c6aeaa57e5da3d5609b038f32155a5a6e1d0cb692a6"}
+{"event": "verified", "file": "stream", "sha256": "3ea77dd289906ef638572b6919c0681440d314b3b320016cad540792122e4358"}
+{"event": "pass", "mode": "baseline"}
+{"bs": "4k", "event": "fio", "iops": 6504.56193, "mib_s": 25.408203125, "mode": "original-placement", "p50_us": 146.432, "p99_us": 234.496, "qd": 1, "rw": "randread"}
+{"bs": "4k", "event": "fio", "iops": 8262.276646, "mib_s": 32.2890625, "mode": "original-placement", "p50_us": 3784.704, "p99_us": 5406.72, "qd": 32, "rw": "randread"}
+{"bs": "128k", "event": "fio", "iops": 8.680754, "mib_s": 1.298828125, "mode": "original-placement", "p50_us": 1702887.424, "p99_us": 2868903.936, "qd": 16, "rw": "write"}
+{"event": "batch_counters", "lines": ["block_batch joined_writes=144 parallel_reads=6", "block_batch joined_writes=0 parallel_reads=0", "block_batch joined_writes=30 parallel_reads=34114"], "mode": "original-placement"}
+{"event": "mode", "name": "single-ext4"}
+{"event": "hot_read_4k", "max_ms": 0.181555, "n": 256, "p50_ms": 0.114299, "p95_ms": 0.135222, "p99_ms": 0.157209}
+{"event": "hot_read_rate", "iops": 7982.455311580332}
+{"event": "fsync_4k", "max_ms": 41.698739, "n": 128, "p50_ms": 25.002584, "p95_ms": 25.081798, "p99_ms": 25.265172}
+{"event": "write_plus_fsync_4k", "max_ms": 41.737863, "n": 128, "p50_ms": 25.021532, "p95_ms": 25.100034, "p99_ms": 25.291994}
+{"event": "stream_window", "mib": 8, "seconds": 0.08255713601829484, "window": 1}
+{"event": "stream_window", "mib": 8, "seconds": 0.08336544700432569, "window": 2}
+{"event": "stream_window", "mib": 8, "seconds": 0.08324889396317303, "window": 3}
+{"event": "stream_window", "mib": 8, "seconds": 0.08333409001352265, "window": 4}
+{"event": "stream_window", "mib": 8, "seconds": 0.08327136700972915, "window": 5}
+{"event": "stream_window", "mib": 8, "seconds": 0.08324039599392563, "window": 6}
+{"event": "stream_window", "mib": 8, "seconds": 0.0832478980300948, "window": 7}
+{"event": "stream_window", "mib": 8, "seconds": 0.08328270097263157, "window": 8}
+{"event": "direct_write_128k", "max_ms": 1.633662, "n": 512, "p50_ms": 0.298918, "p95_ms": 0.644076, "p99_ms": 1.503974}
+{"event": "stream", "last32_mib_s": 96.08387295603816, "mib": 64, "mib_s": 96.04616665225191, "seconds": 0.666346219019033}
+{"event": "stream_to_origin", "mib": 64, "mib_s": 87.67606538999357}
+{"event": "verified", "file": "hot", "sha256": "0ecfc7601425928420f4d030e7887136fa90d5ae404adcd7c9db4bd98888cdbd"}
+{"event": "verified", "file": "sync", "sha256": "f9af504457a192ceb89d6c6aeaa57e5da3d5609b038f32155a5a6e1d0cb692a6"}
+{"event": "verified", "file": "stream", "sha256": "3ea77dd289906ef638572b6919c0681440d314b3b320016cad540792122e4358"}
+{"bs": "4k", "event": "fio", "iops": 9743.032121, "mib_s": 38.05859375, "mode": "single-ext4", "p50_us": 94.72, "p99_us": 150.528, "qd": 1, "rw": "randread"}
+{"bs": "4k", "event": "fio", "iops": 12955.136216, "mib_s": 50.62109375, "mode": "single-ext4", "p50_us": 2473.984, "p99_us": 2703.36, "qd": 32, "rw": "randread"}
+{"bs": "128k", "event": "fio", "iops": 980.178394, "mib_s": 122.75390625, "mode": "single-ext4", "p50_us": 2473.984, "p99_us": 125304.832, "qd": 16, "rw": "write"}
+{"event": "mode", "name": "single-zoned-xfs"}
+-K not support for zoned file systems.
+meta-data=/dev/loop0             isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=4096  attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=4096  sunit=1 blks, lazy-count=1
+realtime =/dev/mapper/tau-layout-265185r extsz=4096   blocks=3145728, rtextents=3145728
+         =                       rgcount=48   rgsize=65536 extents
+         =                       zoned=1      start=0 reserved=0
+device-mapper: remove ioctl on tau-layout-265185m  failed: Device or resource busy
+Command failed.
+{"error": "Command '['dmsetup', 'remove', 'tau-layout-265185m']' returned non-zero exit status 1.", "event": "experiment_error", "mode": "single"}
+Traceback (most recent call last):
+  File "/var/tmp/tauext4-root.YqNlUvjN/layout.py", line 101, in single
+    run(*xfs,'-K','-f','-r',f'rtdev={rt},zoned=1',loop)
+    ~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/var/tmp/tauext4-root.YqNlUvjN/compare.py", line 22, in run
+    out=subprocess.run(list(map(str,cmd)),stdout=subprocess.PIPE if capture else None,check=True,text=True)
+  File "/var/tmp/taushora-hc620-root.OUGRs95s/runtime/lib/python3.13/subprocess.py", line 577, in run
+    raise CalledProcessError(retcode, process.args,
+                             output=stdout, stderr=stderr)
+subprocess.CalledProcessError: Command '['/var/tmp/tauext4-root.YqNlUvjN/xfs-libs/ld-linux-x86-64.so.2', '--library-path', '/var/tmp/tauext4-root.YqNlUvjN/xfs-libs', '/var/tmp/tauext4-root.YqNlUvjN/xfs-libs/mkfs.xfs', '-K', '-f', '-r', 'rtdev=/dev/mapper/tau-layout-265185r,zoned=1', '/dev/loop0']' returned non-zero exit status 1.
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/var/tmp/tauext4-root.YqNlUvjN/layout.py", line 141, in <module>
+    try:test()
+        ~~~~^^
+  File "/var/tmp/tauext4-root.YqNlUvjN/layout.py", line 121, in single
+    for dev in reversed(devices):run('dmsetup','remove',dev.name)
+                                 ~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/var/tmp/tauext4-root.YqNlUvjN/compare.py", line 22, in run
+    out=subprocess.run(list(map(str,cmd)),stdout=subprocess.PIPE if capture else None,check=True,text=True)
+  File "/var/tmp/taushora-hc620-root.OUGRs95s/runtime/lib/python3.13/subprocess.py", line 577, in run
+    raise CalledProcessError(retcode, process.args,
+                             output=stdout, stderr=stderr)
+subprocess.CalledProcessError: Command '['dmsetup', 'remove', 'tau-layout-265185m']' returned non-zero exit status 1.
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/var/tmp/tauext4-root.YqNlUvjN/layout.py", line 145, in <module>
+    for d in physical:verify_disk(d)
+                      ~~~~~~~~~~~^^^
+  File "/var/tmp/tauext4-root.YqNlUvjN/layout.py", line 56, in verify_disk
+    check((sys/'device/model').read_text().strip()=='HSH721414AL42M0' and not list((sys/'holders').iterdir()) and not list(sys.glob('*/partition')),'device in use')
+    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/var/tmp/tauext4-root.YqNlUvjN/compare.py", line 26, in check
+    if not ok: raise RuntimeError(msg)
+               ^^^^^^^^^^^^^^^^^^^^^^^
+RuntimeError: device in use
+HW_RC 1

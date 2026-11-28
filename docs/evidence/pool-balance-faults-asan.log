@@ -1,0 +1,167 @@
+Shard 0, exit 0
+RUN pool balance faults mirror complete
+  balance 2 members, complete: 1540 persistence boundaries, 9 independent loss sets
+  shard 0/8: 964 workflows, 8676 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults mirror cancel
+  balance 2 members, cancel: 1016 persistence boundaries, 9 independent loss sets
+  shard 0/8: 636 workflows, 5724 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid5 complete
+  balance 3 members, complete: 1452 persistence boundaries, 16 independent loss sets
+  shard 0/8: 909 workflows, 14544 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid5 cancel
+  balance 3 members, cancel: 906 persistence boundaries, 16 independent loss sets
+  shard 0/8: 567 workflows, 9072 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid6 complete
+  balance 4 members, complete: 1936 persistence boundaries, 49 independent loss sets
+  shard 0/8: 1211 workflows, 59339 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid6 cancel
+  balance 4 members, cancel: 1208 persistence boundaries, 49 independent loss sets
+  shard 0/8: 756 workflows, 37044 balance workflow persistence-fault and independent member-loss scenarios
+PASS 835627 assertions
+
+Shard 1, exit 0
+RUN pool balance faults mirror complete
+  balance 2 members, complete: 1540 persistence boundaries, 9 independent loss sets
+  shard 1/8: 963 workflows, 8667 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults mirror cancel
+  balance 2 members, cancel: 1016 persistence boundaries, 9 independent loss sets
+  shard 1/8: 636 workflows, 5724 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid5 complete
+  balance 3 members, complete: 1452 persistence boundaries, 16 independent loss sets
+  shard 1/8: 908 workflows, 14528 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid5 cancel
+  balance 3 members, cancel: 906 persistence boundaries, 16 independent loss sets
+  shard 1/8: 567 workflows, 9072 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid6 complete
+  balance 4 members, complete: 1936 persistence boundaries, 49 independent loss sets
+  shard 1/8: 1211 workflows, 59339 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid6 cancel
+  balance 4 members, cancel: 1208 persistence boundaries, 49 independent loss sets
+  shard 1/8: 756 workflows, 37044 balance workflow persistence-fault and independent member-loss scenarios
+PASS 836265 assertions
+
+Shard 2, exit 0
+RUN pool balance faults mirror complete
+  balance 2 members, complete: 1540 persistence boundaries, 9 independent loss sets
+  shard 2/8: 963 workflows, 8667 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults mirror cancel
+  balance 2 members, cancel: 1016 persistence boundaries, 9 independent loss sets
+  shard 2/8: 636 workflows, 5724 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid5 complete
+  balance 3 members, complete: 1452 persistence boundaries, 16 independent loss sets
+  shard 2/8: 908 workflows, 14528 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid5 cancel
+  balance 3 members, cancel: 906 persistence boundaries, 16 independent loss sets
+  shard 2/8: 567 workflows, 9072 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid6 complete
+  balance 4 members, complete: 1936 persistence boundaries, 49 independent loss sets
+  shard 2/8: 1211 workflows, 59339 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid6 cancel
+  balance 4 members, cancel: 1208 persistence boundaries, 49 independent loss sets
+  shard 2/8: 756 workflows, 37044 balance workflow persistence-fault and independent member-loss scenarios
+PASS 839790 assertions
+
+Shard 3, exit 0
+RUN pool balance faults mirror complete
+  balance 2 members, complete: 1540 persistence boundaries, 9 independent loss sets
+  shard 3/8: 963 workflows, 8667 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults mirror cancel
+  balance 2 members, cancel: 1016 persistence boundaries, 9 independent loss sets
+  shard 3/8: 636 workflows, 5724 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid5 complete
+  balance 3 members, complete: 1452 persistence boundaries, 16 independent loss sets
+  shard 3/8: 908 workflows, 14528 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid5 cancel
+  balance 3 members, cancel: 906 persistence boundaries, 16 independent loss sets
+  shard 3/8: 567 workflows, 9072 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid6 complete
+  balance 4 members, complete: 1936 persistence boundaries, 49 independent loss sets
+  shard 3/8: 1211 workflows, 59339 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid6 cancel
+  balance 4 members, cancel: 1208 persistence boundaries, 49 independent loss sets
+  shard 3/8: 756 workflows, 37044 balance workflow persistence-fault and independent member-loss scenarios
+PASS 839013 assertions
+
+Shard 4, exit 0
+RUN pool balance faults mirror complete
+  balance 2 members, complete: 1540 persistence boundaries, 9 independent loss sets
+  shard 4/8: 963 workflows, 8667 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults mirror cancel
+  balance 2 members, cancel: 1016 persistence boundaries, 9 independent loss sets
+  shard 4/8: 636 workflows, 5724 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid5 complete
+  balance 3 members, complete: 1452 persistence boundaries, 16 independent loss sets
+  shard 4/8: 908 workflows, 14528 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid5 cancel
+  balance 3 members, cancel: 906 persistence boundaries, 16 independent loss sets
+  shard 4/8: 567 workflows, 9072 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid6 complete
+  balance 4 members, complete: 1936 persistence boundaries, 49 independent loss sets
+  shard 4/8: 1211 workflows, 59339 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid6 cancel
+  balance 4 members, cancel: 1208 persistence boundaries, 49 independent loss sets
+  shard 4/8: 756 workflows, 37044 balance workflow persistence-fault and independent member-loss scenarios
+PASS 835670 assertions
+
+Shard 5, exit 0
+RUN pool balance faults mirror complete
+  balance 2 members, complete: 1540 persistence boundaries, 9 independent loss sets
+  shard 5/8: 963 workflows, 8667 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults mirror cancel
+  balance 2 members, cancel: 1016 persistence boundaries, 9 independent loss sets
+  shard 5/8: 635 workflows, 5715 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid5 complete
+  balance 3 members, complete: 1452 persistence boundaries, 16 independent loss sets
+  shard 5/8: 908 workflows, 14528 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid5 cancel
+  balance 3 members, cancel: 906 persistence boundaries, 16 independent loss sets
+  shard 5/8: 567 workflows, 9072 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid6 complete
+  balance 4 members, complete: 1936 persistence boundaries, 49 independent loss sets
+  shard 5/8: 1210 workflows, 59290 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid6 cancel
+  balance 4 members, cancel: 1208 persistence boundaries, 49 independent loss sets
+  shard 5/8: 755 workflows, 36995 balance workflow persistence-fault and independent member-loss scenarios
+PASS 836090 assertions
+
+Shard 6, exit 0
+RUN pool balance faults mirror complete
+  balance 2 members, complete: 1540 persistence boundaries, 9 independent loss sets
+  shard 6/8: 963 workflows, 8667 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults mirror cancel
+  balance 2 members, cancel: 1016 persistence boundaries, 9 independent loss sets
+  shard 6/8: 635 workflows, 5715 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid5 complete
+  balance 3 members, complete: 1452 persistence boundaries, 16 independent loss sets
+  shard 6/8: 908 workflows, 14528 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid5 cancel
+  balance 3 members, cancel: 906 persistence boundaries, 16 independent loss sets
+  shard 6/8: 567 workflows, 9072 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid6 complete
+  balance 4 members, complete: 1936 persistence boundaries, 49 independent loss sets
+  shard 6/8: 1210 workflows, 59290 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid6 cancel
+  balance 4 members, cancel: 1208 persistence boundaries, 49 independent loss sets
+  shard 6/8: 755 workflows, 36995 balance workflow persistence-fault and independent member-loss scenarios
+PASS 839304 assertions
+
+Shard 7, exit 0
+RUN pool balance faults mirror complete
+  balance 2 members, complete: 1540 persistence boundaries, 9 independent loss sets
+  shard 7/8: 963 workflows, 8667 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults mirror cancel
+  balance 2 members, cancel: 1016 persistence boundaries, 9 independent loss sets
+  shard 7/8: 635 workflows, 5715 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid5 complete
+  balance 3 members, complete: 1452 persistence boundaries, 16 independent loss sets
+  shard 7/8: 908 workflows, 14528 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid5 cancel
+  balance 3 members, cancel: 906 persistence boundaries, 16 independent loss sets
+  shard 7/8: 566 workflows, 9056 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid6 complete
+  balance 4 members, complete: 1936 persistence boundaries, 49 independent loss sets
+  shard 7/8: 1210 workflows, 59290 balance workflow persistence-fault and independent member-loss scenarios
+RUN pool balance faults raid6 cancel
+  balance 4 members, cancel: 1208 persistence boundaries, 49 independent loss sets
+  shard 7/8: 755 workflows, 36995 balance workflow persistence-fault and independent member-loss scenarios
+PASS 838427 assertions

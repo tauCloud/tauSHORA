@@ -1,0 +1,1 @@
+PASS 1200 assertions: maximum 32-record handoff replay, all supported member losses, no read-only writes, continued durable writes

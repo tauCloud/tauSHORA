@@ -1,0 +1,5 @@
+RUN control socket
+RUN control concurrency
+PASS 40 assertions
+RUN live pool leases
+PASS 40 assertions

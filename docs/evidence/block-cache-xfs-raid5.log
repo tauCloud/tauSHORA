@@ -1,0 +1,53 @@
+{"member":"4d2861b6-ba5b-4c85-abbd-e8e413d7996f","zone_bytes":16777216}
+{"member":"8ab15e03-13a1-469b-a4c4-c080fa271d43","zone_bytes":16777216}
+{"member":"873568ef-c506-4651-a04b-04a01340ae7d","zone_bytes":16777216}
+{"member":"f230e57b-0f99-4fb6-a61a-4b5a05f83c58","zone_bytes":16777216}
+{"member":"1318a62b-1870-4d29-81ff-d59d7ea0b823","zone_bytes":16777216}
+{"member":"ba082950-3c9c-4673-9c1f-307c9747b96d","zone_bytes":16777216}
+{"id":"d60a1a56-a83c-4f81-8c39-5eb5bfee850a","name":"block-fs","sequence":1,"groups":[{"id":"6b6848de-de40-4aca-8555-619ba10397e8","layout":"raid5","members":3,"block_size":512,"zones":40,"zone_blocks":65536,"capacity_blocks":65536,"available":true,"writable":true}],"volumes":[],"move":null}
+{"mode":"disposable-write-through","slots":8}
+Linux taushora-lab 6.12.117+deb13-cloud-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.117-1 (2026-11-12) x86_64 GNU/Linux
+meta-data=/dev/ublkb29           isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=4096  attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=1    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=0   metadir=0
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=4096  sunit=1 blks, lazy-count=1
+realtime =none                   extsz=4096   blocks=0, rtextents=0
+         =                       rgcount=0    rgsize=0 extents
+/var/tmp/taushora-pool-block-fs.oZkWBi/mount: 512 MiB (536870912 bytes) trimmed
+/var/tmp/taushora-pool-block-fs.oZkWBi/mount/preserved: OK
+Phase 1 - find and verify superblock...
+Phase 2 - using internal log
+        - zero log...
+        - scan filesystem freespace and inode maps...
+        - found root inode chunk
+Phase 3 - for each AG...
+        - scan (but don't clear) agi unlinked lists...
+        - process known inodes and perform inode discovery...
+        - agno = 0
+        - agno = 1
+        - agno = 2
+        - agno = 3
+        - process newly discovered inodes...
+Phase 4 - check for duplicate blocks...
+        - setting up duplicate extent list...
+        - check for inodes claiming duplicate blocks...
+        - agno = 0
+        - agno = 1
+        - agno = 2
+        - agno = 3
+No modify flag set, skipping phase 5
+Phase 6 - check inode connectivity...
+        - traversing filesystem ...
+        - traversal finished ...
+        - moving disconnected inodes to lost+found ...
+Phase 7 - verify link counts...
+No modify flag set, skipping filesystem flush and exiting.
+{"collected":true}
+/var/tmp/taushora-pool-block-fs.oZkWBi/mount/preserved: OK
+PASS: pool conventional xfs on raid5; two-group translated storage, random overwrite/fsync, trim, daemon-death recovery, fsck and cross-group GC; cache mode=cache (cache mode removes the complete external cache before recovery)

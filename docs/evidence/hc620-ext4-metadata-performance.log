@@ -1,0 +1,129 @@
+Four-member HC620 RAID5 with ext4, Debian 13 Backports 7.3.4+deb13-amd64.
+QD1. Separate, matched 128 MiB --pool-block volumes for cache off/on in the same physical group.
+Each revision used the same enrolled group, logical volumes, workload source, ext4 format options and content.
+The optimized trials reformatted the same test volumes and reseeded them. The underlying append positions advanced.
+SSD writeback uses 16 MiB from 1 GiB offset on P4801X REDACTED-OPTANE, 4 KiB blocks,
+high/low watermarks 50/45 percent, writeback_jobs 16. 64 MiB sequential overwrite exceeds available SSD space.
+stream measures application completion. stream_to_origin includes filesystem unmount, complete cache drain, and origin flush.
+Each result includes independent HDD-only reopen, read-only e2fsck and deterministic comparison of all three files.
+Profile uses same-data rewrites at LBA 1024 outside a mounted filesystem. Counts report calls/bytes/cumulative syscall milliseconds.
+The six samples include different positions within the append stripe. Parallel syscall times may exceed elapsed time.
+
+c49e907911483b0cde9b33672bc68f9b44a20f500958e0f48ceaac25937faa87  original daemon
+9eaced83a3db4cca6ae31a2a344bfcb271b05fcb81900c8f2b6d4e7106e34382  optimized daemon
+a715fcc6535a0261ef7bf66a27fede4bbba08cb599f4227437d14d4538c78414  original CLI
+4b3f2907a76b21ebc9dd520d27e5d8a9aca74e89b53346df4c45adbaf2735eb7  optimized CLI
+1ed7be9c347093d4aaf78f2698ccf88d18a8605716437d097e41ee240c6f5248  benchmark workload
+bd253662e9f309ae96871b0b1c8f044ea35eb07c6362f7b7064347697efd2d49  original probe
+607a979bac977ab2e1e1e5881398a8e384205c952a707d1645b94bbd0e4350f7  optimized probe
+
+PROFILE old-probe
+blocks=1 sample=0 wall_ms=304.725 checkpoints=2 write_bank=24/98304/6.56251 write_aux=16/851968/5.16859 write_data=0/0/0 read_bank=16/65536/3.92712 read_aux=15/61440/3.31176 read_data=0/0/0 fsync=40/0/277.203
+blocks=1 sample=1 wall_ms=316.24 checkpoints=2 write_bank=24/98304/6.67389 write_aux=16/851968/4.98919 write_data=0/0/0 read_bank=16/65536/3.91981 read_aux=15/61440/3.23002 read_data=0/0/0 fsync=40/0/288.709
+blocks=1 sample=2 wall_ms=316.54 checkpoints=2 write_bank=24/98304/6.46175 write_aux=16/851968/5.11276 write_data=0/0/0 read_bank=16/65536/3.93392 read_aux=15/61440/3.05814 read_data=0/0/0 fsync=40/0/288.718
+blocks=1 sample=3 wall_ms=316.591 checkpoints=2 write_bank=24/98304/6.62516 write_aux=16/851968/4.9589 write_data=0/0/0 read_bank=16/65536/3.95196 read_aux=15/61440/3.15549 read_data=0/0/0 fsync=40/0/288.133
+blocks=1 sample=4 wall_ms=316.507 checkpoints=2 write_bank=24/98304/6.32801 write_aux=16/851968/4.86022 write_data=0/0/0 read_bank=16/65536/3.68178 read_aux=15/61440/3.08506 read_data=0/0/0 fsync=40/0/287.733
+blocks=1 sample=5 wall_ms=308.301 checkpoints=2 write_bank=24/98304/6.28555 write_aux=16/851968/4.94756 write_data=0/0/0 read_bank=16/65536/3.68832 read_aux=15/61440/3.19463 read_data=0/0/0 fsync=40/0/279.434
+blocks=32 sample=0 wall_ms=706.561 checkpoints=3 write_bank=36/147456/10.0433 write_aux=32/917504/9.37722 write_data=4/262144/2.01782 read_bank=24/98304/5.80095 read_aux=31/126976/6.56077 read_data=4/262144/1.31258 fsync=72/0/627.049
+blocks=32 sample=1 wall_ms=727.65 checkpoints=3 write_bank=36/147456/10.0348 write_aux=32/917504/9.2505 write_data=8/524288/3.4625 read_bank=24/98304/5.85336 read_aux=31/126976/6.60062 read_data=8/524288/2.36589 fsync=76/0/640.135
+blocks=32 sample=2 wall_ms=633.715 checkpoints=3 write_bank=36/147456/10.4165 write_aux=32/917504/9.285 write_data=4/262144/1.79766 read_bank=24/98304/5.92109 read_aux=31/126976/6.48286 read_data=4/262144/1.13755 fsync=72/0/559.008
+blocks=32 sample=3 wall_ms=625.402 checkpoints=3 write_bank=36/147456/10.115 write_aux=32/917504/8.84864 write_data=4/262144/1.8679 read_bank=24/98304/5.89563 read_aux=31/126976/6.59592 read_data=4/262144/1.16859 fsync=72/0/547.488
+blocks=32 sample=4 wall_ms=721.112 checkpoints=3 write_bank=36/147456/10.258 write_aux=32/917504/9.2838 write_data=8/524288/3.48425 read_bank=24/98304/5.82611 read_aux=31/126976/6.69588 read_data=8/524288/2.3813 fsync=76/0/633.617
+blocks=32 sample=5 wall_ms=628.644 checkpoints=3 write_bank=36/147456/10.2583 write_aux=32/917504/8.89254 write_data=4/262144/1.73056 read_bank=24/98304/5.86321 read_aux=31/126976/6.76872 read_data=4/262144/1.17732 fsync=72/0/553.993
+PROFILE new-probe
+blocks=1 sample=0 wall_ms=98.35 checkpoints=2 write_bank=24/98304/6.47482 write_aux=16/589824/4.94783 write_data=0/0/0 read_bank=0/0/0 read_aux=15/61440/1.98443 read_data=0/0/0 fsync=32/0/253.601
+blocks=1 sample=1 wall_ms=91.5211 checkpoints=2 write_bank=24/98304/5.94328 write_aux=16/622592/5.35799 write_data=0/0/0 read_bank=0/0/0 read_aux=15/61440/1.98326 read_data=0/0/0 fsync=32/0/220.709
+blocks=1 sample=2 wall_ms=91.6487 checkpoints=2 write_bank=24/98304/6.61532 write_aux=16/655360/5.29252 write_data=0/0/0 read_bank=0/0/0 read_aux=15/61440/2.16019 read_data=0/0/0 fsync=32/0/219.622
+blocks=1 sample=3 wall_ms=91.5152 checkpoints=2 write_bank=24/98304/6.51696 write_aux=16/688128/5.25682 write_data=0/0/0 read_bank=0/0/0 read_aux=15/61440/2.27366 read_data=0/0/0 fsync=32/0/216.937
+blocks=1 sample=4 wall_ms=91.6177 checkpoints=2 write_bank=24/98304/6.31468 write_aux=16/720896/5.72783 write_data=0/0/0 read_bank=0/0/0 read_aux=15/61440/2.28036 read_data=0/0/0 fsync=32/0/216.971
+blocks=1 sample=5 wall_ms=91.479 checkpoints=2 write_bank=24/98304/6.55345 write_aux=16/753664/5.59215 write_data=0/0/0 read_bank=0/0/0 read_aux=15/61440/2.29444 read_data=0/0/0 fsync=32/0/212.629
+blocks=32 sample=0 wall_ms=231.969 checkpoints=3 write_bank=36/147456/9.24328 write_aux=32/294912/9.36209 write_data=8/524288/3.43815 read_bank=0/0/0 read_aux=31/126976/4.10545 read_data=8/524288/2.46855 fsync=56/0/438.564
+blocks=32 sample=1 wall_ms=200.25 checkpoints=3 write_bank=36/147456/9.27892 write_aux=32/557056/10.0433 write_data=4/262144/1.85028 read_bank=0/0/0 read_aux=31/126976/4.07339 read_data=4/262144/1.22991 fsync=52/0/419.402
+blocks=32 sample=2 wall_ms=206.593 checkpoints=3 write_bank=36/147456/9.22835 write_aux=32/819200/9.68586 write_data=4/262144/1.5766 read_bank=0/0/0 read_aux=31/126976/3.96747 read_data=4/262144/1.14276 fsync=52/0/417.104
+blocks=32 sample=3 wall_ms=269.022 checkpoints=3 write_bank=36/147456/9.75312 write_aux=32/294912/9.834 write_data=8/524288/3.38559 read_bank=0/0/0 read_aux=31/126976/4.11805 read_data=8/524288/2.41127 fsync=56/0/481.644
+blocks=32 sample=4 wall_ms=198.329 checkpoints=3 write_bank=36/147456/9.50792 write_aux=32/557056/9.83059 write_data=4/262144/1.73183 read_bank=0/0/0 read_aux=31/126976/4.07547 read_data=4/262144/1.26307 fsync=52/0/405.798
+blocks=32 sample=5 wall_ms=209.193 checkpoints=3 write_bank=36/147456/9.47144 write_aux=32/819200/10.6864 write_data=4/262144/1.79395 read_bank=0/0/0 read_aux=31/126976/4.15857 read_data=4/262144/1.1107 fsync=52/0/427.522
+{"event": "start", "volume": "baseline"}
+{"event": "array", "group": {"available": true, "block_size": 4096, "capacity_blocks": 196608, "id": "1014e759-92e6-4735-9225-3b10239e668b", "layout": "raid5", "members": 4, "writable": false, "zone_blocks": 262144, "zones": 12}, "mode": "baseline", "pool": "99862db7-3a53-4223-9703-aaa2a637b2d7"}
+{"event": "hot_read_4k", "max_ms": 122.690099, "n": 256, "p50_ms": 15.523357, "p95_ms": 16.699881, "p99_ms": 108.129783}
+{"event": "hot_read_rate", "iops": 59.59207698121637}
+{"event": "fsync_4k", "max_ms": 490.235612, "n": 128, "p50_ms": 266.767131, "p95_ms": 423.227665, "p99_ms": 443.194868}
+{"event": "write_plus_fsync_4k", "max_ms": 490.262388, "n": 128, "p50_ms": 266.822378, "p95_ms": 423.270513, "p99_ms": 443.22673}
+{"event": "stream_window", "mib": 8, "seconds": 18.756892753997818, "window": 1}
+{"event": "stream_window", "mib": 8, "seconds": 19.039912628999446, "window": 2}
+{"event": "stream_window", "mib": 8, "seconds": 18.4166271519789, "window": 3}
+{"event": "stream_window", "mib": 8, "seconds": 18.63264923900715, "window": 4}
+{"event": "stream_window", "mib": 8, "seconds": 18.742978215013864, "window": 5}
+{"event": "stream_window", "mib": 8, "seconds": 18.6083394390007, "window": 6}
+{"event": "stream_window", "mib": 8, "seconds": 18.689930947992252, "window": 7}
+{"event": "stream_window", "mib": 8, "seconds": 18.626406034978572, "window": 8}
+{"event": "direct_write_128k", "max_ms": 599.898187, "n": 512, "p50_ms": 273.678436, "p95_ms": 356.787203, "p99_ms": 476.353817}
+{"event": "stream", "last32_mib_s": 0.4285657578984586, "mib": 64, "mib_s": 0.4280489253984621, "seconds": 149.51561889899313}
+{"event": "stream_to_origin", "mib": 64, "mib_s": 0.42685204849136815, "seconds": 149.93485500701354}
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+/dev/ublkb28: 15/32768 files (6.7% non-contiguous), 22969/32768 blocks
+{"event": "verified", "file": "hot", "sha256": "0ecfc7601425928420f4d030e7887136fa90d5ae404adcd7c9db4bd98888cdbd"}
+{"event": "verified", "file": "sync", "sha256": "f9af504457a192ceb89d6c6aeaa57e5da3d5609b038f32155a5a6e1d0cb692a6"}
+{"event": "verified", "file": "stream", "sha256": "3ea77dd289906ef638572b6919c0681440d314b3b320016cad540792122e4358"}
+{"event": "pass", "mode": "baseline"}
+{"event": "start", "volume": "writeback"}
+{"event": "array", "group": {"available": true, "block_size": 4096, "capacity_blocks": 196608, "id": "1014e759-92e6-4735-9225-3b10239e668b", "layout": "raid5", "members": 4, "writable": false, "zone_blocks": 262144, "zones": 12}, "mode": "writeback", "pool": "99862db7-3a53-4223-9703-aaa2a637b2d7"}
+{"event": "verified_cache_range", "length": 16777216, "offset": 1073741824, "serial": "REDACTED-OPTANE"}
+{"event": "writecache_status", "line": "0 262144 writecache 0 4080 4080 0 163 0 0 0 0 0 0 0 0 0", "phase": "empty"}
+{"event": "hot_read_4k", "max_ms": 16.456077, "n": 256, "p50_ms": 15.357518, "p95_ms": 15.884034, "p99_ms": 16.285617}
+{"event": "hot_read_rate", "iops": 64.7630818106782}
+{"event": "writecache_status", "line": "0 262144 writecache 0 4080 4075 0 713 0 5 0 0 0 5 0 1 0", "phase": "after_hot_read"}
+{"event": "fsync_4k", "max_ms": 0.497951, "n": 128, "p50_ms": 0.118175, "p95_ms": 0.169898, "p99_ms": 0.384567}
+{"event": "write_plus_fsync_4k", "max_ms": 0.516694, "n": 128, "p50_ms": 0.125004, "p95_ms": 0.177573, "p99_ms": 0.408095}
+{"event": "writecache_status", "line": "0 262144 writecache 0 4080 3932 0 713 0 148 0 0 0 148 0 129 0", "phase": "after_fsync"}
+{"event": "stream_window", "mib": 8, "seconds": 0.008041539986152202, "window": 1}
+{"event": "stream_window", "mib": 8, "seconds": 1.8026380529918242, "window": 2}
+{"event": "stream_window", "mib": 8, "seconds": 18.279218970012153, "window": 3}
+{"event": "stream_window", "mib": 8, "seconds": 18.0584389680007, "window": 4}
+{"event": "stream_window", "mib": 8, "seconds": 18.22520479001105, "window": 5}
+{"event": "stream_window", "mib": 8, "seconds": 18.231467891979264, "window": 6}
+{"event": "stream_window", "mib": 8, "seconds": 19.421708592999494, "window": 7}
+{"event": "stream_window", "mib": 8, "seconds": 19.283275616005994, "window": 8}
+{"event": "direct_write_128k", "max_ms": 525.05189, "n": 512, "p50_ms": 262.384241, "p95_ms": 363.342153, "p99_ms": 442.965779}
+{"event": "stream", "last32_mib_s": 0.4257489965449861, "mib": 64, "mib_s": 0.5648151775849589, "seconds": 113.31140263201087}
+{"event": "writecache_status", "line": "0 262144 writecache 0 4080 0 0 713 0 16611 0 1 12530 4080 0 155 0", "phase": "after_stream"}
+{"event": "writecache_status", "line": "0 262144 writecache 0 4080 0 0 713 0 16616 0 5 12531 4080 0 162 0", "phase": "unmounted"}
+{"event": "writecache_status", "line": "0 262144 writecache 0 4080 4080 0 713 0 16616 0 5 12531 4080 0 162 0", "phase": "suspended_clean"}
+{"event": "drain", "seconds": 39.834779833996436}
+{"event": "stream_to_origin", "mib": 64, "mib_s": 0.41761417450159494, "seconds": 153.2515032000083}
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+/dev/ublkb28: 15/32768 files (6.7% non-contiguous), 22969/32768 blocks
+{"event": "verified", "file": "hot", "sha256": "0ecfc7601425928420f4d030e7887136fa90d5ae404adcd7c9db4bd98888cdbd"}
+{"event": "verified", "file": "sync", "sha256": "f9af504457a192ceb89d6c6aeaa57e5da3d5609b038f32155a5a6e1d0cb692a6"}
+{"event": "verified", "file": "stream", "sha256": "3ea77dd289906ef638572b6919c0681440d314b3b320016cad540792122e4358"}
+{"event": "restored_cache_range", "length": 16777216, "offset": 1073741824}
+{"event": "pass", "mode": "writeback"}
+PASS optimized ext4 cache off/on, drained HDD-only checksums and cleared SSD slice
+HW_RC 0
+
+Original backend, uncached read-only seed verification on the writeback volume before SSD attachment.
+Ten-second samples of /sys/class/block/DEVICE/stat. ublk completed 5,120 read sectors, the four HDDs completed 339,536 read sectors combined (66.3x); HDD writes were unchanged.
+Mon Nov 23 16:45:43 UTC 2026
+ublkb28      408        0    86296   322679        0        0        0        0        2   162464   322679        0        0        0        0        0        0
+sdb  2688856        0 2493057504 31133560   589955        0 279099368 12350363        0  9558800 44461423        0        0        0        0   132017   977499
+sdc  2631764        0 2492746336 31504428   591501        0 279117000 12434173        0  9745472 45027707        0        0        0        0   132789  1089105
+sdd  2249658        0 2206883208 27849068   456352        0 277513032 11871716        0  8275804 40222112        0        0        0        0    66234   501328
+sde  2237001        0 2205558272 27807176   454208        0 277424536 11760124        0  8253044 40093473        0        0        0        0    65214   526172
+nvme0n1      258        0    37032       10        0        0        0        0        0        4       10        0        0        0        0        0        0
+Mon Nov 23 16:45:53 UTC 2026
+ublkb28      428        0    91416   342023        0        0        0        0        2   172476   342023        0        0        0        0        0        0
+sdb  2689529        0 2493142448 31133654   589955        0 279099368 12350363        0  9558896 44461517        0        0        0        0   132017   977499
+sdc  2632427        0 2492831200 31504518   591501        0 279117000 12434173        0  9745560 45027797        0        0        0        0   132789  1089105
+sdd  2250321        0 2206968072 27849186   456352        0 277513032 11871716        0  8275908 40222230        0        0        0        0    66234   501328
+sde  2237664        0 2205643136 27807265   454208        0 277424536 11760124        0  8253168 40093562        0        0        0        0    65214   526172
+nvme0n1      258        0    37032       10        0        0        0        0        0        4       10        0        0        0        0        0        0

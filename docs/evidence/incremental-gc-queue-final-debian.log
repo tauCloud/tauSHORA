@@ -1,0 +1,2 @@
+RUN deferred IO
+PASS 20 assertions

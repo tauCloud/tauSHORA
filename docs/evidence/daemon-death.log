@@ -1,0 +1,2 @@
+dd: failed to open '/dev/ublkb22': No such file or directory
+read_after_daemon_death_status=1

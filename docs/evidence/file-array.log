@@ -1,0 +1,4 @@
+Host GCC 13 ASan/UBSan CLI; separate-process file-array.py acceptance
+PASS mirror: process restart, replacement, repair, 1-member loss
+PASS raid5: process restart, replacement, repair, 1-member loss
+PASS raid6: process restart, replacement, repair, 2-member loss

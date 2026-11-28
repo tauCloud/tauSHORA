@@ -1,0 +1,192 @@
+Native RAID0 Linux member runs
+SHA-256 of tested binaries
+642ec38b41bb609ee01e63e370b8a5df79b90bb5f956c6b0c66b4a487e866bfd  daemon
+a9bbbc872c58598cd1f1e497e5a30e7f113e416417e5b8a1cfd7dd979915a08a  cli
+4c3105075973f0863c658fae1ba56f6636dab587a68646445e57d3b9507039e1  tests
+a532c512f35817212a62772133130e170d373d10c9b2b4d29e9e658e69d3cc45  adapter
+PASS 102 core test groups, 6527728 assertions
+pool balance faults mirror complete: 354576
+pool balance faults mirror cancel: 230246
+pool balance faults raid5 complete: 597256
+pool balance faults raid5 cancel: 358081
+pool balance faults raid6 complete: 2232976
+pool balance faults raid6 cancel: 1337316
+pool balance format: 11
+pool balance: 159
+live pool replacement enrollment faults: 2939
+live pool replacement restarts: 1404
+live pool replacement concurrency: 85
+live pool replacement: 1393
+checkpointed large summary: 28
+checkpointed format: 12416
+joined block checkpoints: 94
+checkpointed boundaries: 94
+checkpointed array faults: 94320
+checkpointed pool faults: 176715
+checkpointed scaling: 6
+checkpointed rebuild: 395
+checkpointed concurrency: 14
+checkpointed block: 1459
+live pool leases: 40
+live pool faults: 28906
+double paged array faults: 66990
+double paged pool faults: 147315
+native checksums concurrency: 14
+native checksums rebuild faults: 16634
+native checksums geometry: 2333
+RAID6 geometry history: 45163
+native checksums faults: 37861
+native checksums batches: 2458
+native checksums scaling: 6
+native checksums rebuild: 398
+native checksums pool: 1753
+paged pool block faults: 117319
+paged block concurrency: 14
+paged block rebuild: 395
+paged block rebuild faults: 3702
+paged block scaling: 5
+paged block: 1246
+paged block faults: 61682
+batched metadata IO: 30
+parallel checkpoint fault: 12
+paged index: 7930
+paged index faults: 13785
+base: 1208
+device: 7
+file device: 21
+physical zones: 157
+pool block open budget: 6
+physical report hot paths: 12
+raid: 209
+store faults: 5899
+file zoned: 21
+Linux guards: 8
+store corruption: 7
+engine: 60
+block pressure: 3
+member maintenance: 245
+maintenance step restarts: 218
+maintenance faults: 29539
+corrupt rebuild progress: 24
+native stripe streaming: 29
+native placement: 145
+native faults: 71635
+native volumes: 196
+native replicated tails: 34
+native replacement: 151
+native replacement faults: 10626
+native replacement interference: 7
+native replacement foreground: 8949
+native replacement resources: 7
+native replacement scan budget: 3189
+native replacement scan mutations: 534
+record cache: 29
+block cache: 2738
+deferred IO: 76
+incremental GC: 23574
+physical block: 11892
+physical block faults: 75377
+cache HDD faults: 75377
+shared native volumes: 115
+native multi-group pool: 69
+full-zone append bounds: 31
+pool frontend: 100
+pool block translation: 1781
+pool block faults: 73729
+native multi-group faults: 66276
+native multi-group format: 7546
+native maintenance: 751
+native maintenance faults: 72126
+native maintenance preemption: 9714
+engine crashes: 799
+oracle histories: 14401
+frontend: 8
+paged checksum width: 21
+maintenance index replicas: 11
+maintenance index foreground write: 6
+offline translated growth: 21
+RUN control socket
+RUN control concurrency
+PASS 40 assertions
+
+ASan, UBSan, LSan
+RUN native stripe streaming
+PASS 29 assertions
+RUN joined block checkpoints
+PASS 94 assertions
+RUN paged index faults
+  5140 paged-index crash/member-loss recovery scenarios
+PASS 13785 assertions
+RUN native checksums batches
+  1860 multi-batch checksum publication crash-plus-loss scenarios
+PASS 2458 assertions
+RUN parallel checkpoint fault
+PASS 12 assertions
+
+VM Linux adapter, memory-backed null_blk
+paged_checksums=False
+paged_mapping=False
+PASS Linux adapter 512-byte sectors: 74 assertions; direct I/O, metadata RMW, exclusive open, budgets, full/reset, fork, bootstrap recovery
+PASS Linux adapter 4096-byte sectors: 74 assertions; direct I/O, metadata RMW, exclusive open, budgets, full/reset, fork, bootstrap recovery
+{"member":"276ce415-0703-4b51-8adf-1a76c2d15f87","zone_bytes":67108864}
+{"member":"cba00993-dd87-493c-b3b5-17cda73c0f83","zone_bytes":67108864}
+{"member":"100bb5d4-242d-4ee6-8aec-825677c66179","zone_bytes":67108864}
+{"member":"7bb22746-68c7-4315-97a3-f70df493b482","zone_bytes":67108864}
+meta-data=/dev/ublkb29           isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=4096  attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=4096  sunit=1 blks, lazy-count=1
+realtime =/dev/ublkb28           extsz=4096   blocks=2097152, rtextents=2097152
+         =                       rgcount=32   rgsize=65536 extents
+         =                       zoned=1      start=0 reserved=0
+Discarding blocks...Done.
+Resetting zones...Done.
+negotiated_features=2097151
+/dev/ublkb28 ready; persistent native file members; pid=83150
+/dev/ublkb29 ready; persistent native file members; pid=83150
+paired native/block exports ready; pid=83150
+native_write_cache runs=3 bytes=166723584 largest=67108864
+native_read batches=0 coalesced_tags=0
+block_batch joined_writes=19 parallel_reads=4
+block_gc steps=0 copies=0 reclaimed=0 deferrals=0
+mount/testfile: OK
+negotiated_features=2097151
+/dev/ublkb28 ready; persistent native file members; pid=85987
+/dev/ublkb29 ready; persistent native file members; pid=85987
+paired native/block exports ready; pid=85987
+native_read batches=21 coalesced_tags=157
+block_batch joined_writes=16 parallel_reads=0
+block_gc steps=0 copies=0 reclaimed=0 deferrals=0
+PASS 160 MiB Linux zoned null_blk native zoned XFS realtime write, end_fsync, both exports reopened, read-only mount, fio CRC32C and SHA-256
+seed 61.63328170776367 MiB/s 167772160
+read 83.3333330154419 MiB/s 167772160
+
+VM fsync, FUA and crash recovery
+{"member":"2682b624-628c-402b-9d2d-f5d6ac11b503","zone_bytes":4194304}
+{"member":"62721f8e-6df9-4d91-a186-7f8e9a0c0ce2","zone_bytes":4194304}
+{"member":"8f9cc317-ae87-439d-a0f5-9b5728a8a72c","zone_bytes":4194304}
+{"member":"6886b3ed-f87b-4b79-8f44-12fe08e127a2","zone_bytes":4194304}
+host-managed
+write back
+1024
+vm-stream: line 57: 88173 Killed                  "$daemon" --disposable-vm 28 "$@" --xfs data meta "${members[@]}" > daemon.log 2>&1
+host-managed
+write through
+1024
+775d0886e69585f18b4964873daaf7a7d2661b874f3c3be47d3dcbd2d5000328  expected
+775d0886e69585f18b4964873daaf7a7d2661b874f3c3be47d3dcbd2d5000328  actual
+negotiated_features=2097151
+/dev/ublkb28 ready; persistent native file members; pid=88197
+/dev/ublkb29 ready; persistent native file members; pid=88197
+paired native/block exports ready; pid=88197
+native_read batches=2 coalesced_tags=10
+block_batch joined_writes=0 parallel_reads=0
+block_gc steps=0 copies=0 reclaimed=0 deferrals=0
+PASS 11 MiB direct 1 MiB writes, flush, dsync, abrupt daemon exit, durable fresh assembly, QD16 direct reads
+

@@ -1,0 +1,28 @@
+2026-11-22 UTC. Four HC620 SAS HDDs on Debian 13 Backports, 7.3.4+deb13-amd64.
+Each RAID layout omitted slot 0, enrolled a different physical drive and reopened the replacement roster.
+Native v5, 64 KiB rebuild quanta, single foreground issuer: three 4 KiB reads per durable 4 KiB append.
+Foreground and worker threads yielded for 1 and 2 ms between operations during background measurements.
+Percentiles are nearest-rank milliseconds. write_gate is the interval before foreground writes were admitted.
+The fixed read LBA was in a sealed stripe. No optional cache or filesystem frontend.
+
+latency phase=raid5_idle op=read4k n=96 p50_ms=9.511080 p95_ms=10.372938 p99_ms=10.801072 max_ms=10.801072
+latency phase=raid5_idle op=append4k n=32 p50_ms=86.479025 p95_ms=97.086246 p99_ms=12039.817330 max_ms=12039.817330
+write_gate phase=raid5_rebuild elapsed_ms=9739.187355 steps=21
+job phase=raid5_rebuild elapsed_s=210.879566 quantum_bytes=65536 worker_gap_ms=2 foreground_gap_ms=1
+latency phase=raid5_rebuild op=maintenance_step n=46 p50_ms=3998.042611 p95_ms=6613.256593 p99_ms=6714.514225 max_ms=6714.514225
+latency phase=raid5_rebuild op=read4k n=36 p50_ms=3990.977547 p95_ms=6617.319461 p99_ms=6633.012691 max_ms=6633.012691
+latency phase=raid5_rebuild op=append4k n=11 p50_ms=4046.685846 p95_ms=5430.869062 p99_ms=5430.869062 max_ms=5430.869062
+PASS raid5 rebuild full roster reassembly, seeded 2 MiB and 43 durable foreground appends
+2026-11-22T17:06:40Z PASS post-rebuild degraded reopen raid5 ['hdd4', 'hdd2']
+2026-11-22T17:06:51Z PASS post-rebuild degraded reopen raid5 ['hdd4', 'hdd3']
+2026-11-22T17:07:01Z PASS post-rebuild degraded reopen raid5 ['hdd2', 'hdd3']
+latency phase=mirror_idle op=read4k n=96 p50_ms=3.695671 p95_ms=4.261250 p99_ms=4.369764 max_ms=4.369764
+latency phase=mirror_idle op=append4k n=32 p50_ms=39.489045 p95_ms=7955.467695 p99_ms=7973.735080 max_ms=7973.735080
+write_gate phase=mirror_rebuild elapsed_ms=6854.563744 steps=18
+job phase=mirror_rebuild elapsed_s=277.964751 quantum_bytes=65536 worker_gap_ms=2 foreground_gap_ms=1
+latency phase=mirror_rebuild op=maintenance_step n=82 p50_ms=2665.396118 p95_ms=5254.870654 p99_ms=10540.345286 max_ms=10540.345286
+latency phase=mirror_rebuild op=read4k n=63 p50_ms=2664.615817 p95_ms=5251.605637 p99_ms=6372.297126 max_ms=6372.297126
+latency phase=mirror_rebuild op=append4k n=20 p50_ms=2678.304629 p95_ms=4020.119724 p99_ms=10543.330309 max_ms=10543.330309
+PASS mirror rebuild full roster reassembly, seeded 2 MiB and 52 durable foreground appends
+2026-11-22T17:30:03Z PASS post-rebuild degraded reopen mirror ['hdd3']
+2026-11-22T17:30:08Z PASS post-rebuild degraded reopen mirror ['hdd2']

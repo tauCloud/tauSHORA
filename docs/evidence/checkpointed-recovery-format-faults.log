@@ -1,0 +1,3 @@
+RUN checkpointed format
+  6965 interrupted checkpointed-format and member-loss scenarios
+PASS 12416 assertions

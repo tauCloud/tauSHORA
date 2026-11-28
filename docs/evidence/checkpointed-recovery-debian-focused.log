@@ -1,0 +1,14 @@
+RUN checkpointed boundaries
+PASS 94 assertions
+RUN checkpointed format
+  6965 interrupted checkpointed-format and member-loss scenarios
+PASS 12416 assertions
+RUN checkpointed block
+PASS 1459 assertions
+RUN checkpointed rebuild
+PASS 395 assertions
+RUN checkpointed concurrency
+PASS 14 assertions
+ef92282f73713800b3e73ba611c18cd8635535a81ba5edae788f63f25ea62ac8  build/taushora
+f8b8ee47f174e5e295613cb3070b5b6a83a8d6c1dbf8cd4fc3c90f46bd9d3a56  build/ublk
+Linux taushora-lab 6.12.117+deb13-cloud-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.117-1 (2026-11-12) x86_64 GNU/Linux

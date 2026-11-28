@@ -1,0 +1,49 @@
+Linux host-managed adapter validation, 2026-11-21
+Source: docs/evidence/source-linux-zoned.sha256
+
+Host fresh full-source builds:
+Clang 18: -std=c++20 -O2 -g -Wall -Wextra -Werror -Iinclude -pthread
+GCC 13: -std=c++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Iinclude -pthread
+ASAN_OPTIONS=detect_leaks=0
+Focused tests: Linux guards, file zoned, frontend. Individual logs retain counts.
+Optimized CLI: native-file.py, native-pool-file.py, native-rebuild-file.py.
+No new complete fault-suite run is claimed; earlier source-pool full results remain historical.
+
+Guest GCC 14.2.0-19: -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude -pthread
+ublk additionally links -luring. Core archive adds freshly compiled linux_zoned.cpp.
+All 15 reused core sources and 13 existing headers were byte-compared against
+that guest's previously validated final pool-frontend build: identical.
+Both final source manifests verified; copied logs retained separately.
+Freshly linked CLI, ublk and linux-device test, both guests.
+
+Guest matrix:
+Baseline 6.12.117+deb13-cloud-amd64
+Enhanced 7.3.4+deb13-amd64
+Command: sudo python3 tests/integration/linux-zoned.py build/taushora build/linux-device --ublk build/ublk
+Both command exit statuses 0; all 14 result lines PASS per kernel.
+512/4096-byte sectors; 8 MiB zone length, 6 MiB capacity, one conventional prefix zone.
+Raw checks: 4 sequential zones, max_open=2/max_active=3, 58 assertions per sector.
+Native/block tests: 10 sequential zones, unlimited resources, mirror/RAID5/RAID6.
+Two-group pool tests: 12 sequential zones/group, unlimited resources; independent
+maximum-loss combinations 4/9/36 per layout at each sector size.
+All ublk exports use initially unused ID 31, direct client I/O, fsync, SIGKILL,
+then remove only the test's kernel-confirmed DEAD control object and reassemble.
+Only fresh memory-backed null_blk devices; no host or physical disk accessed.
+
+Enhanced guest sanitizer command:
+g++ -std=c++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Iinclude src/device/linux_zoned.cpp tests/integration/linux-device.cpp build/core.a -pthread -o build/linux-device-asan
+sudo env ASAN_OPTIONS=detect_leaks=0 python3 tests/integration/linux-zoned.py build/taushora build/linux-device-asan
+Exit 0, both raw tests PASS with no sanitizer finding. Only the adapter and raw
+test are instrumented; the CLI/core archive used by the other harness checks are not.
+
+Guest SHA256:
+Both core.a: 8e067b988a3b9df097bc14bd2ccd16748b2b6b6fa36616850fec3e63a2e379b5
+Both taushora: f8b0c9ab89a0f18522a02120af7602387342e1ea856a38cc658f71e186cf99b4
+Both linux-device: affe35c6ef354e9a8db8621e0ac115f78bedd5b2f6daa71ed1ec7279208a9c0d
+Enhanced ublk: 81ceadc7e4aac9de06d4b8048c817b56c3508995580069321dc8e49ea958afed
+Baseline ublk: 37a6a62cb98ac68d6f1332a3f02fc83e470a0fc8470a4e6e28db43c2553c8cf6
+cf69d6cb193aafea642ad5449f7bece1fb4082c2ac5dfa0ea551fd4c9f323274  /tmp/taushora-linux/tests-clang-final
+3597d0feeaf2383cbc79d2a324d5282137da0d54ba182a07d8f38520b1622932  /tmp/taushora-linux/tests-asan-final
+41f94868a1c7b354964e11fef8c49baf0d133ff334ce1888d12e8e1cdba182d8  /tmp/taushora-linux/taushora-clang
+
+After final completion, both guests had no test null_blk configurations or export 31.

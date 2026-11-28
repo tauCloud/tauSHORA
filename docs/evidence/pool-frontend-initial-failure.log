@@ -1,0 +1,34 @@
+negotiated_features=2097151
+/dev/ublkb30 ready; persistent native file members; pid=6854
+
+Traceback (most recent call last):
+  File "/home/lab/native-pool-frontend/tests/integration/native-pool-ublk.py", line 104, in <module>
+    assert not barrier.done(), 'flush must not pass the earlier deferred write'
+           ^^^^^^^^^^^^^^^^^^
+AssertionError: flush must not pass the earlier deferred write
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/home/lab/native-pool-frontend/tests/integration/native-pool-ublk.py", line 143, in <module>
+    process.wait(timeout=30)
+    ~~~~~~~~~~~~^^^^^^^^^^^^
+  File "/usr/lib/python3.13/subprocess.py", line 1280, in wait
+    return self._wait(timeout=timeout)
+           ~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.13/subprocess.py", line 2058, in _wait
+    raise TimeoutExpired(self.args, timeout)
+subprocess.TimeoutExpired: Command '['/home/lab/native-pool-frontend/build/ublk', '--disposable-vm', '30', '--pool', 'v', '/var/tmp/taushora-pool-ublk-tvjr6goo/g0-m0', '/var/tmp/taushora-pool-ublk-tvjr6goo/g0-m1', '--group', '/var/tmp/taushora-pool-ublk-tvjr6goo/g1-m0', '/var/tmp/taushora-pool-ublk-tvjr6goo/g1-m1']' timed out after 30 seconds
+
+During handling of the above exception, another exception occurred:
+
+Traceback (most recent call last):
+  File "/home/lab/native-pool-frontend/tests/integration/native-pool-ublk.py", line 146, in <module>
+    process.wait(timeout=30)
+    ~~~~~~~~~~~~^^^^^^^^^^^^
+  File "/usr/lib/python3.13/subprocess.py", line 1280, in wait
+    return self._wait(timeout=timeout)
+           ~~~~~~~~~~^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.13/subprocess.py", line 2058, in _wait
+    raise TimeoutExpired(self.args, timeout)
+subprocess.TimeoutExpired: Command '['/home/lab/native-pool-frontend/build/ublk', '--disposable-vm', '30', '--pool', 'v', '/var/tmp/taushora-pool-ublk-tvjr6goo/g0-m0', '/var/tmp/taushora-pool-ublk-tvjr6goo/g0-m1', '--group', '/var/tmp/taushora-pool-ublk-tvjr6goo/g1-m0', '/var/tmp/taushora-pool-ublk-tvjr6goo/g1-m1']' timed out after 30 seconds

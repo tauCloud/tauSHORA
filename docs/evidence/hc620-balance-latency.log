@@ -1,0 +1,15 @@
+2026-11-22 UTC. 2 x two-member physical mirror groups on four 4Kn SAS HC620 disks.
+Native pool directory v2, 64 KiB work quanta. Independent single-issuer probes to the disjoint foreground volume.
+Idle and balance use three fixed-address 4 KiB reads per durable 4 KiB append. Nearest-rank percentiles in milliseconds.
+Hardware workload source: hc620-hardware-workload.cpp.
+
+2026-11-22T17:45:59Z START hardware benchmark balance
+latency phase=mirror_pool_idle op=read4k n=96 p50_ms=3.433255 p95_ms=4.019609 p99_ms=4.502911 max_ms=4.502911
+latency phase=mirror_pool_idle op=append4k n=32 p50_ms=65.005972 p95_ms=7981.276651 p99_ms=7996.886141 max_ms=7996.886141
+job_progress phase=mirror_pool_balance steps=32
+job phase=mirror_pool_balance elapsed_s=264.636596 quantum_bytes=65536 worker_gap_ms=2 foreground_gap_ms=1
+latency phase=mirror_pool_balance op=maintenance_step n=55 p50_ms=7922.937437 p95_ms=8095.225464 p99_ms=16006.664294 max_ms=16006.664294
+latency phase=mirror_pool_balance op=read4k n=42 p50_ms=7913.607391 p95_ms=8080.205449 p99_ms=8096.822914 max_ms=8096.822914
+latency phase=mirror_pool_balance op=append4k n=14 p50_ms=7968.296690 p95_ms=16071.209853 p99_ms=16071.209853 max_ms=16071.209853
+PASS two-group mirror balance moved_extents=3 extent_payload_bytes=524288 verified_appends=46 HDD-only reopen and scrub
+2026-11-22T17:52:41Z END hardware benchmark balance

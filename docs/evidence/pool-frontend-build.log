@@ -1,0 +1,10 @@
+Pool zoned frontend build record
+Source: docs/evidence/source-pool-frontend.sha256
+Host Clang tests: -std=c++20 -O2 -g -Wall -Wextra -Werror -Iinclude -pthread
+Host GCC tests: -std=c++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Iinclude -pthread
+ASAN_OPTIONS=detect_leaks=0; host leak checks excluded
+Guest GCC: -std=c++20 -O2 -g -Wall -Wextra -Werror -Iinclude -pthread; ublk links -luring
+Guest core library reuses the pool-core objects except src/frontend/dispatch.cpp, which was rebuilt and replaced in the archive. The source manifests confirm this is the only changed core source; include/taushora/frontend.hpp adds the new overload. Both guest test and ublk executables were relinked. CLI is unchanged and reused from the pool-core build.
+Focused runs select frontend and pool frontend (83 assertions). Full pool-core fault runs are pinned separately in source-pool.sha256.
+4ddf681fc1ff085f844066dfbc2c1bfb1d2350a4478445b9010d74ac7be6cecb  /tmp/taushora-pool-frontend-tests
+11e4ba883a2a978fff159b79fd8554a7249f99955af2575aae51215280ee9c00  /tmp/taushora-pool-frontend-asan

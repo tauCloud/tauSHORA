@@ -1,0 +1,4 @@
+RUN pool balance faults raid6 cancel
+  balance 4 members, cancel: 1208 persistence boundaries, 49 independent loss sets
+  shard 6/8: 755 workflows, 36995 balance workflow persistence-fault and independent member-loss scenarios
+PASS 219860 assertions

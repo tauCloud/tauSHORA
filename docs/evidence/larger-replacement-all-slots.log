@@ -1,0 +1,9 @@
+PASS mirror: absent-member enrollment, durable pause/resume, concurrent-volume mutations, data/tail rebuild, stale-member quarantine, 1-member loss
+PASS mirror: all 2 members replaced with 14+ zones, original 10-zone prefix preserved after reopening and growth, short and incompatible disks rejected
+PASS mirror: separate-process native-step crosses multi-quantum prefixes, completes and survives member loss
+PASS raid5: absent-member enrollment, durable pause/resume, concurrent-volume mutations, data/tail rebuild, stale-member quarantine, 1-member loss
+PASS raid5: all 3 members replaced with 14+ zones, original 10-zone prefix preserved after reopening and growth, short and incompatible disks rejected
+PASS raid5: separate-process native-step crosses multi-quantum prefixes, completes and survives member loss
+PASS raid6: absent-member enrollment, durable pause/resume, concurrent-volume mutations, data/tail rebuild, stale-member quarantine, 2-member loss
+PASS raid6: all 4 members replaced with 14+ zones, original 10-zone prefix preserved after reopening and growth, short and incompatible disks rejected
+PASS raid6: separate-process native-step crosses multi-quantum prefixes, completes and survives member loss

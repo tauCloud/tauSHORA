@@ -1,0 +1,4 @@
+RUN record cache
+PASS 29 assertions
+RUN block cache
+PASS 2738 assertions

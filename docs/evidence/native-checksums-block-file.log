@@ -1,0 +1,3 @@
+PASS mirror: random overwrite, discard, physical GC, process recovery, 1-member loss
+PASS raid5: random overwrite, discard, physical GC, process recovery, 1-member loss
+PASS raid6: random overwrite, discard, physical GC, process recovery, 2-member loss

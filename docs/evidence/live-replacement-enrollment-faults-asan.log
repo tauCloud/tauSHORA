@@ -1,0 +1,3 @@
+RUN live pool replacement enrollment faults
+  210 pool replacement enrollment persistence-fault scenarios
+PASS 2939 assertions

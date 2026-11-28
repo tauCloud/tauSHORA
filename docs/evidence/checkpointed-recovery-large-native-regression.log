@@ -1,0 +1,6 @@
+RUN native checksums geometry
+PASS 2297 assertions
+RUN checkpointed block
+PASS 1459 assertions
+RUN checkpointed rebuild
+PASS 395 assertions

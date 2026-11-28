@@ -1,0 +1,32 @@
+Independent replay of the seven earlier WSL SIGSEGV invocations, 2026-11-22 UTC
+Debian 13 lab guest, Linux 7.3.4+deb13-amd64, ordinary user, x86_64.
+Release ELF SHA256 882783f032c78fed39c45c03c0c4be3160646ac042d4f0a960b6c397747065f0.
+Registry indices 0, 2, 3, 5, 15, 16 and 84 of 96. Balance uses the exact
+zero-based inner shard shown below out of 12. Faults are simulated in RAM.
+
+taushora_tests: OK
+RUN pool balance faults mirror complete
+  balance 2 members, complete: 1540 persistence boundaries, 9 independent loss sets
+  shard 6/12: 642 workflows, 5778 balance workflow persistence-fault and independent member-loss scenarios
+PASS 42135 assertions
+RUN pool balance faults raid5 complete
+  balance 3 members, complete: 1452 persistence boundaries, 16 independent loss sets
+  shard 4/12: 606 workflows, 9696 balance workflow persistence-fault and independent member-loss scenarios
+PASS 64018 assertions
+RUN pool balance faults raid5 cancel
+  balance 3 members, cancel: 906 persistence boundaries, 16 independent loss sets
+  shard 9/12: 378 workflows, 6048 balance workflow persistence-fault and independent member-loss scenarios
+PASS 39079 assertions
+RUN pool balance faults raid6 cancel
+  balance 4 members, cancel: 1208 persistence boundaries, 49 independent loss sets
+  shard 2/12: 504 workflows, 24696 balance workflow persistence-fault and independent member-loss scenarios
+PASS 146691 assertions
+RUN checkpointed array faults
+  68490 integrated paged-block data/map/GC crash and member-loss scenarios
+PASS 233724 assertions
+RUN checkpointed pool faults
+  33380 paged pool block write/discard/GC crash and independent-group-loss scenarios
+PASS 201903 assertions
+RUN native multi-group faults
+  26880 multi-group catalog/allocation/migration crash and independent-group-loss scenarios
+PASS 86478 assertions

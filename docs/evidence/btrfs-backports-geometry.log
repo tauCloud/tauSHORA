@@ -1,0 +1,74 @@
+Debian 13 Backports Btrfs geometry verification, 2026-11-22 UTC
+
+QEMU TCG, two vCPUs, no network and no attached disks. Guest booted the
+7.3.4+deb13-amd64 kernel and Btrfs/ublk modules copied from the Debian 13
+Backports VM. btrfs-progs v6.14. Backing members were sparse regular files
+on a fresh tmpfs. Every VM boot created a fresh paged-checksum native array.
+Zoned Btrfs used its default data=single, metadata=DUP. Each case exercised
+one 1 MiB write and fsync, followed by unmount, remount, size and SHA256.
+Small geometry controls used an external deadline to terminate only that VM.
+Main comparison used 1792 MiB of guest RAM. The last two controls used 1280 MiB.
+
+large-mirror: exit=0, host timeout=300s
+geometry test mirror: 64 exported zones, 64 MiB per physical zone
+root/data: OK
+PASS Backports Btrfs mirror 64 x 64 MiB per physical member, fsync/remount/hash
+TAU_RESULT rc=0
+serial log SHA256 38196a4fa7d3dae2a1a913ecc372dc9ddbde29058301e48e244a2449b9ce3727
+
+large-raid5: exit=0, host timeout=300s
+geometry test raid5: 64 exported zones, 32 MiB per physical zone
+root/data: OK
+PASS Backports Btrfs raid5 64 x 32 MiB per physical member, fsync/remount/hash
+TAU_RESULT rc=0
+serial log SHA256 be1a760f1324ceca6cd7613d0a57eef7aa3921cc61964ff59b5f74c42462be87
+
+small-mirror: exit=124, host timeout=180s
+geometry test mirror: 16 exported zones, 64 MiB per physical zone
+writer stack after 45s
+[<0>] cow_file_range+0x5e4/0x6d0 [btrfs]
+[<0>] btrfs_sync_file+0xa2/0x590 [btrfs]
+serial log SHA256 5b0854466b8a5a9327246da7da9c79e5617a3e69417553cb31ac6f8674b34a6d
+
+small-raid5: exit=124, host timeout=180s
+geometry test raid5: 16 exported zones, 32 MiB per physical zone
+writer stack after 45s
+[<0>] cow_file_range+0x5e4/0x6d0 [btrfs]
+[<0>] btrfs_sync_file+0xa2/0x590 [btrfs]
+serial log SHA256 ddfe656ca3856e8d56176e78f70ea375aac203b3185aee8519146822aade7d15
+
+control-16x256: exit=124, host timeout=150s
+geometry test mirror: 16 exported zones, 256 MiB per physical zone
+writer stack after 45s
+[<0>] cow_file_range+0x5e4/0x6d0 [btrfs]
+[<0>] btrfs_sync_file+0xa2/0x590 [btrfs]
+serial log SHA256 81140f4524f0f4b3a934ffe77a75fade9c1ca32304ecf571e84f7ef085052667
+
+control-32x64: exit=124, host timeout=150s
+geometry test mirror: 32 exported zones, 64 MiB per physical zone
+writer stack after 45s
+[<0>] cow_file_range+0x5e4/0x6d0 [btrfs]
+[<0>] btrfs_sync_file+0xa2/0x590 [btrfs]
+serial log SHA256 1dfa35f866969f30ca13fd6b00ea40b80df4f6763e056674294766fd3b527fd5
+
+954e792b6f3772e3e73ce4b91dd1ef322cbbc0f330249c79c831ae0c8ce0a6b0  vmlinuz-backports
+f7d383104be96c5722c5e2de42f5429f9375f4a8607d115b049996b3f7e48165  btrfs-mini.gz
+dccfa3a6781b4ffa091a3eea4e7fdf84ffc696f8d6796a7a0e780b1d76c91a9b  large-init
+bb297a3ea85a75f039b44bc281aea7acbc08723085362867fbd5ae0c69117d84  physical-cli
+bb10fb64bb0ae06c1b0ca0ce4def223df1ecafdeaf8b5de1f21bc5ab4f784306  ublk_lab
+
+16-zone mirror, explicit mkfs.btrfs -m single, two vCPUs and 1792 MiB RAM:
+geometry test mirror: 16 exported zones, 64 MiB per physical zone
+  Metadata:         single           64.00MiB
+root/data: OK
+PASS Backports Btrfs mirror 16 x 64 MiB per physical member, fsync/remount/hash
+TAU_RESULT rc=0
+serial log SHA256 281bc0e8638a16e10f9069569967045ecf457fe793c1c880b46f659619270cb5
+
+16-zone raid5, explicit mkfs.btrfs -m single, two vCPUs and 1792 MiB RAM:
+geometry test raid5: 16 exported zones, 32 MiB per physical zone
+  Metadata:         single           64.00MiB
+root/data: OK
+PASS Backports Btrfs raid5 16 x 32 MiB per physical member, fsync/remount/hash
+TAU_RESULT rc=0
+serial log SHA256 0393b03d3a93b9db00514dfea04ebf674f2222649d4911c1f0ab3be38aa3005b

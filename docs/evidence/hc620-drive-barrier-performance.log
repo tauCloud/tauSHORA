@@ -1,0 +1,277 @@
+results /var/tmp/tauext4-root.e2Oz68Mn
+cli: OK
+daemon: OK
+locality.py: OK
+compare.py: OK
+workload.py: OK
+fio.tar.gz: OK
+xfs.tar.gz: OK
+btrfs.tar.gz: OK
+Waiting for earlier same-device matrix and read depth tests to release all devices.
+{"daemon_sha256": "d9cb61a41e072dd88c22c55b66359e016b805b3a117eae990f6a4461fd14a600", "event": "build"}
+{"event": "begin", "row": "single/xfs/zoned/off/reference"}
+meta-data=/dev/loop0             isize=512    agcount=4, agsize=65536 blks
+         =                       sectsz=4096  attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=262144, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=4096  sunit=1 blks, lazy-count=1
+realtime =/dev/mapper/tau-matrix-1939558r extsz=4096   blocks=4194304, rtextents=4194304
+         =                       rgcount=64   rgsize=65536 extents
+         =                       zoned=1      start=0 reserved=0
+Discarding blocks...Done.
+Resetting zones...Done.
+{"columns": ["read_ios", "read_merges", "read_sectors", "read_ms", "write_ios", "write_merges", "write_sectors", "write_ms", "in_flight_delta", "io_ms", "weighted_ms", "discard_ios", "discard_merges", "discard_sectors", "discard_ms", "flush_ios", "flush_ms"], "deltas": [[4, 0, 80, 1, 580, 0, 1048584, 2121, 0, 2112, 2168, 0, 0, 0, 0, 3, 46], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "event": "member_times", "phase": "seqwrite", "row": "single/xfs/zoned/off/reference", "seconds": 2.4709968710085377}
+{"bytes": 536870912, "depth": {"1": 0.195312, "16": 97.070312, "2": 0.390625, "32": 0.0, "4": 0.78125, "8": 1.5625, ">=64": 0.0}, "event": "result", "iops": 231.464738, "member_read_ios": [4, 0, 0, 0, 0], "member_write_ios": [580, 0, 0, 0, 0], "mib_s": 231.46473693847656, "p50_us": 66846.72, "p99_us": 84410.368, "phase": "seqwrite", "qd": 16, "row": "single/xfs/zoned/off/reference", "seconds": 2.4709968710085377, "size": 536870912, "sync_lat": {"N": 0, "max": 0, "mean": 0.0, "min": 0, "stddev": 0.0}}
+{"event": "to_origin", "mib_s": 191.38868995333488, "row": "single/xfs/zoned/off/reference"}
+{"columns": ["read_ios", "read_merges", "read_sectors", "read_ms", "write_ios", "write_merges", "write_sectors", "write_ms", "in_flight_delta", "io_ms", "weighted_ms", "discard_ios", "discard_merges", "discard_sectors", "discard_ms", "flush_ios", "flush_ms"], "deltas": [[577, 0, 1048608, 37927, 0, 0, 0, 0, 0, 2152, 37927, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "event": "member_times", "phase": "seqread", "row": "single/xfs/zoned/off/reference", "seconds": 2.43007712502731}
+{"bytes": 536870912, "depth": {"1": 0.195312, "16": 97.070312, "2": 0.390625, "32": 0.0, "4": 0.78125, "8": 1.5625, ">=64": 0.0}, "event": "result", "iops": 237.80771, "member_read_ios": [577, 0, 0, 0, 0], "member_write_ios": [0, 0, 0, 0, 0], "mib_s": 237.8077096939087, "p50_us": 66846.72, "p99_us": 104333.312, "phase": "seqread", "qd": 16, "row": "single/xfs/zoned/off/reference", "seconds": 2.43007712502731, "size": 536870912, "sync_lat": {"N": 0, "max": 0, "mean": 0.0, "min": 0, "stddev": 0.0}}
+{"event": "verified", "row": "single/xfs/zoned/off/reference", "sha256": "369bf46aa1e100f0a968975375c91d78d4ca9eca3ddbcb8058f3e9e4f3eaa148"}
+{"event": "released", "row": "single/xfs/zoned/off/reference"}
+{"event": "begin", "row": "raid0/xfs/zoned/off/volatile"}
+{"member":"d5504ebc-ed8a-4663-b41a-133aa79ea612","zone_bytes":268435456}
+{"member":"25bf8e07-a513-49e5-a5ee-a51880efbe95","zone_bytes":268435456}
+{"member":"1c4e3398-8011-4bb9-ae1c-3478b408751b","zone_bytes":268435456}
+{"member":"8fa03059-251a-492c-b350-f71ecc2bb1e7","zone_bytes":268435456}
+meta-data=/dev/ublkb29           isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=4096  attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=4096  sunit=1 blks, lazy-count=1
+realtime =/dev/ublkb28           extsz=4096   blocks=8388608, rtextents=8388608
+         =                       rgcount=32   rgsize=262144 extents
+         =                       zoned=1      start=0 reserved=0
+Discarding blocks...Done.
+Resetting zones...Done.
+{"device": "ublkb28", "event": "queue", "phase": "seqwrite", "row": "raid0/xfs/zoned/off/volatile", "values": {"max_hw_sectors_kb": "1024", "max_sectors_kb": "1024", "write_cache": "write back", "zoned": "host-managed"}}
+{"device": "ublkb29", "event": "queue", "phase": "seqwrite", "row": "raid0/xfs/zoned/off/volatile", "values": {"max_hw_sectors_kb": "128", "max_sectors_kb": "128", "write_cache": "write back", "zoned": "none"}}
+{"columns": ["read_ios", "read_merges", "read_sectors", "read_ms", "write_ios", "write_merges", "write_sectors", "write_ms", "in_flight_delta", "io_ms", "weighted_ms", "discard_ios", "discard_merges", "discard_sectors", "discard_ms", "flush_ios", "flush_ms"], "deltas": [[80, 0, 263120, 3470, 120, 0, 263096, 1189, 0, 1804, 5080, 0, 0, 0, 0, 23, 421], [71, 0, 262992, 2688, 112, 0, 263096, 1233, 0, 1872, 4365, 0, 0, 0, 0, 23, 445], [81, 0, 263024, 3079, 116, 0, 263096, 1229, 0, 1820, 4750, 0, 0, 0, 0, 23, 442], [88, 0, 263120, 3642, 116, 0, 263096, 1185, 0, 1760, 5242, 0, 0, 0, 0, 23, 416], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "event": "member_times", "phase": "seqwrite", "row": "raid0/xfs/zoned/off/volatile", "seconds": 2.7513191220350564}
+{"bytes": 536870912, "depth": {"1": 0.195312, "16": 97.070312, "2": 0.390625, "32": 0.0, "4": 0.78125, "8": 1.5625, ">=64": 0.0}, "event": "result", "iops": 211.308296, "member_read_ios": [80, 71, 81, 88, 0], "member_write_ios": [120, 112, 116, 116, 0], "mib_s": 211.30829524993896, "p50_us": 7438.336, "p99_us": 270532.608, "phase": "seqwrite", "qd": 16, "row": "raid0/xfs/zoned/off/volatile", "seconds": 2.7513191220350564, "size": 536870912, "sync_lat": {"N": 0, "max": 0, "mean": 0.0, "min": 0, "stddev": 0.0}}
+{"event": "to_origin", "mib_s": 162.85072991541836, "row": "raid0/xfs/zoned/off/volatile"}
+{"device": "ublkb28", "event": "queue", "phase": "seqread", "row": "raid0/xfs/zoned/off/volatile", "values": {"max_hw_sectors_kb": "1024", "max_sectors_kb": "1024", "write_cache": "write back", "zoned": "host-managed"}}
+{"device": "ublkb29", "event": "queue", "phase": "seqread", "row": "raid0/xfs/zoned/off/volatile", "values": {"max_hw_sectors_kb": "128", "max_sectors_kb": "128", "write_cache": "write back", "zoned": "none"}}
+{"columns": ["read_ios", "read_merges", "read_sectors", "read_ms", "write_ios", "write_merges", "write_sectors", "write_ms", "in_flight_delta", "io_ms", "weighted_ms", "discard_ios", "discard_merges", "discard_sectors", "discard_ms", "flush_ios", "flush_ms"], "deltas": [[89, 0, 262272, 193, 0, 0, 0, 0, 0, 184, 194, 0, 0, 0, 0, 0, 0], [87, 0, 262144, 384, 0, 0, 0, 0, 0, 380, 384, 0, 0, 0, 0, 0, 0], [87, 0, 262144, 179, 0, 0, 0, 0, 0, 180, 179, 0, 0, 0, 0, 0, 0], [88, 0, 262272, 171, 0, 0, 0, 0, 0, 156, 172, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "event": "member_times", "phase": "seqread", "row": "raid0/xfs/zoned/off/volatile", "seconds": 0.887844247976318}
+{"bytes": 536870912, "depth": {"1": 0.195312, "16": 97.070312, "2": 0.390625, "32": 0.0, "4": 0.78125, "8": 1.5625, ">=64": 0.0}, "event": "result", "iops": 878.216123, "member_read_ios": [89, 87, 87, 88, 0], "member_write_ios": [0, 0, 0, 0, 0], "mib_s": 878.2161226272583, "p50_us": 16580.608, "p99_us": 33816.576, "phase": "seqread", "qd": 16, "row": "raid0/xfs/zoned/off/volatile", "seconds": 0.887844247976318, "size": 536870912, "sync_lat": {"N": 0, "max": 0, "mean": 0.0, "min": 0, "stddev": 0.0}}
+{"event": "verified", "row": "raid0/xfs/zoned/off/volatile", "sha256": "369bf46aa1e100f0a968975375c91d78d4ca9eca3ddbcb8058f3e9e4f3eaa148"}
+{"event": "write_daemon_counters", "lines": ["negotiated_features=2097151", "/dev/ublkb28 ready; persistent native file members; pid=1939769", "/dev/ublkb29 ready; persistent native file members; pid=1939769", "paired native/block exports ready; pid=1939769", "native_write_cache runs=8 bytes=535822336 largest=67108864", "native_read batches=86 coalesced_tags=511", "block_batch joined_writes=53 parallel_reads=8", "block_gc steps=0 copies=0 reclaimed=0 deferrals=0"], "row": "raid0/xfs/zoned/off/volatile"}
+{"event": "reopen_ready", "row": "raid0/xfs/zoned/off/volatile", "seconds": 0.5161508449818939}
+{"device": "ublkb28", "event": "queue", "phase": "seqread_reopen", "row": "raid0/xfs/zoned/off/volatile", "values": {"max_hw_sectors_kb": "1024", "max_sectors_kb": "1024", "write_cache": "write through", "zoned": "host-managed"}}
+{"device": "ublkb29", "event": "queue", "phase": "seqread_reopen", "row": "raid0/xfs/zoned/off/volatile", "values": {"max_hw_sectors_kb": "128", "max_sectors_kb": "128", "write_cache": "write through", "zoned": "none"}}
+{"columns": ["read_ios", "read_merges", "read_sectors", "read_ms", "write_ios", "write_merges", "write_sectors", "write_ms", "in_flight_delta", "io_ms", "weighted_ms", "discard_ios", "discard_merges", "discard_sectors", "discard_ms", "flush_ios", "flush_ms"], "deltas": [[257, 0, 262272, 355, 0, 0, 0, 0, 0, 180, 355, 0, 0, 0, 0, 0, 0], [256, 0, 262144, 748, 0, 0, 0, 0, 0, 400, 748, 0, 0, 0, 0, 0, 0], [256, 0, 262144, 380, 0, 0, 0, 0, 0, 176, 381, 0, 0, 0, 0, 0, 0], [257, 0, 262272, 368, 0, 0, 0, 0, 0, 172, 368, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "event": "member_times", "phase": "seqread_reopen", "row": "raid0/xfs/zoned/off/volatile", "seconds": 0.8961430419585668}
+{"bytes": 536870912, "depth": {"1": 0.195312, "16": 97.070312, "2": 0.390625, "32": 0.0, "4": 0.78125, "8": 1.5625, ">=64": 0.0}, "event": "result", "iops": 875.213675, "member_read_ios": [257, 256, 256, 257, 0], "member_write_ios": [0, 0, 0, 0, 0], "mib_s": 875.2136745452881, "p50_us": 17170.432, "p99_us": 40108.032, "phase": "seqread_reopen", "qd": 16, "row": "raid0/xfs/zoned/off/volatile", "seconds": 0.8961430419585668, "size": 536870912, "sync_lat": {"N": 0, "max": 0, "mean": 0.0, "min": 0, "stddev": 0.0}}
+{"event": "cold_verified", "row": "raid0/xfs/zoned/off/volatile", "sha256": "369bf46aa1e100f0a968975375c91d78d4ca9eca3ddbcb8058f3e9e4f3eaa148"}
+{"event": "daemon_counters", "lines": ["negotiated_features=2097151", "/dev/ublkb28 ready; persistent native file members; pid=1953403", "/dev/ublkb29 ready; persistent native file members; pid=1953403", "paired native/block exports ready; pid=1953403", "native_read batches=86 coalesced_tags=512", "block_batch joined_writes=0 parallel_reads=0", "block_gc steps=0 copies=0 reclaimed=0 deferrals=0"], "row": "raid0/xfs/zoned/off/volatile"}
+{"event": "released", "row": "raid0/xfs/zoned/off/volatile"}
+{"event": "begin", "row": "raid0/xfs/zoned/off/drive"}
+{"member":"cbdadf37-33b2-4e68-96eb-ec2ccebca51f","zone_bytes":268435456}
+{"member":"d8127c64-090b-4c3d-b318-9eb74bcee9f6","zone_bytes":268435456}
+{"member":"5844fed8-3947-4a41-8120-2961be2ced1d","zone_bytes":268435456}
+{"member":"52006f81-0ead-4da0-b66c-9597be53e457","zone_bytes":268435456}
+meta-data=/dev/ublkb29           isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=4096  attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=4096  sunit=1 blks, lazy-count=1
+realtime =/dev/ublkb28           extsz=4096   blocks=8388608, rtextents=8388608
+         =                       rgcount=32   rgsize=262144 extents
+         =                       zoned=1      start=0 reserved=0
+Discarding blocks...Done.
+Resetting zones...Done.
+{"device": "ublkb28", "event": "queue", "phase": "seqwrite", "row": "raid0/xfs/zoned/off/drive", "values": {"max_hw_sectors_kb": "1024", "max_sectors_kb": "1024", "write_cache": "write back", "zoned": "host-managed"}}
+{"device": "ublkb29", "event": "queue", "phase": "seqwrite", "row": "raid0/xfs/zoned/off/drive", "values": {"max_hw_sectors_kb": "128", "max_sectors_kb": "128", "write_cache": "write back", "zoned": "none"}}
+{"columns": ["read_ios", "read_merges", "read_sectors", "read_ms", "write_ios", "write_merges", "write_sectors", "write_ms", "in_flight_delta", "io_ms", "weighted_ms", "discard_ios", "discard_merges", "discard_sectors", "discard_ms", "flush_ios", "flush_ms"], "deltas": [[20, 0, 976, 4, 101, 0, 263096, 1246, 0, 1252, 1677, 0, 0, 0, 0, 23, 427], [19, 0, 848, 3, 108, 0, 263096, 1273, 0, 1284, 1722, 0, 0, 0, 0, 23, 446], [21, 0, 880, 3, 116, 0, 263096, 1247, 0, 1264, 1683, 0, 0, 0, 0, 23, 433], [20, 0, 976, 4, 120, 0, 263096, 1217, 0, 1220, 1639, 0, 0, 0, 0, 23, 418], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "event": "member_times", "phase": "seqwrite", "row": "raid0/xfs/zoned/off/drive", "seconds": 2.0517695699818432}
+{"bytes": 536870912, "depth": {"1": 0.195312, "16": 97.070312, "2": 0.390625, "32": 0.0, "4": 0.78125, "8": 1.5625, ">=64": 0.0}, "event": "result", "iops": 286.193404, "member_read_ios": [20, 19, 21, 20, 0], "member_write_ios": [101, 108, 116, 120, 0], "mib_s": 286.19340324401855, "p50_us": 8093.696, "p99_us": 185597.952, "phase": "seqwrite", "qd": 16, "row": "raid0/xfs/zoned/off/drive", "seconds": 2.0517695699818432, "size": 536870912, "sync_lat": {"N": 0, "max": 0, "mean": 0.0, "min": 0, "stddev": 0.0}}
+{"event": "to_origin", "mib_s": 201.9979473333565, "row": "raid0/xfs/zoned/off/drive"}
+{"device": "ublkb28", "event": "queue", "phase": "seqread", "row": "raid0/xfs/zoned/off/drive", "values": {"max_hw_sectors_kb": "1024", "max_sectors_kb": "1024", "write_cache": "write back", "zoned": "host-managed"}}
+{"device": "ublkb29", "event": "queue", "phase": "seqread", "row": "raid0/xfs/zoned/off/drive", "values": {"max_hw_sectors_kb": "128", "max_sectors_kb": "128", "write_cache": "write back", "zoned": "none"}}
+{"columns": ["read_ios", "read_merges", "read_sectors", "read_ms", "write_ios", "write_merges", "write_sectors", "write_ms", "in_flight_delta", "io_ms", "weighted_ms", "discard_ios", "discard_merges", "discard_sectors", "discard_ms", "flush_ios", "flush_ms"], "deltas": [[87, 0, 262272, 169, 0, 0, 0, 0, 0, 172, 170, 0, 0, 0, 0, 0, 0], [256, 0, 262144, 646, 0, 0, 0, 0, 0, 320, 645, 0, 0, 0, 0, 0, 0], [256, 0, 262144, 620, 0, 0, 0, 0, 0, 320, 619, 0, 0, 0, 0, 0, 0], [257, 0, 262272, 459, 0, 0, 0, 0, 0, 236, 459, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "event": "member_times", "phase": "seqread", "row": "raid0/xfs/zoned/off/drive", "seconds": 0.834032020997256}
+{"bytes": 536870912, "depth": {"1": 0.195312, "16": 97.070312, "2": 0.390625, "32": 0.0, "4": 0.78125, "8": 1.5625, ">=64": 0.0}, "event": "result", "iops": 887.348354, "member_read_ios": [87, 256, 256, 257, 0], "member_write_ios": [0, 0, 0, 0, 0], "mib_s": 887.3483533859253, "p50_us": 16908.288, "p99_us": 36438.016, "phase": "seqread", "qd": 16, "row": "raid0/xfs/zoned/off/drive", "seconds": 0.834032020997256, "size": 536870912, "sync_lat": {"N": 0, "max": 0, "mean": 0.0, "min": 0, "stddev": 0.0}}
+{"event": "verified", "row": "raid0/xfs/zoned/off/drive", "sha256": "369bf46aa1e100f0a968975375c91d78d4ca9eca3ddbcb8058f3e9e4f3eaa148"}
+{"event": "write_daemon_counters", "lines": ["negotiated_features=2097151", "/dev/ublkb28 ready; persistent native file members; pid=1960766", "/dev/ublkb29 ready; persistent native file members; pid=1960766", "paired native/block exports ready; pid=1960766", "native_write_cache runs=8 bytes=535822336 largest=67108864", "native_read batches=86 coalesced_tags=512", "block_batch joined_writes=53 parallel_reads=8", "block_gc steps=0 copies=0 reclaimed=0 deferrals=0"], "row": "raid0/xfs/zoned/off/drive"}
+{"event": "reopen_ready", "row": "raid0/xfs/zoned/off/drive", "seconds": 0.5152631669770926}
+{"device": "ublkb28", "event": "queue", "phase": "seqread_reopen", "row": "raid0/xfs/zoned/off/drive", "values": {"max_hw_sectors_kb": "1024", "max_sectors_kb": "1024", "write_cache": "write through", "zoned": "host-managed"}}
+{"device": "ublkb29", "event": "queue", "phase": "seqread_reopen", "row": "raid0/xfs/zoned/off/drive", "values": {"max_hw_sectors_kb": "128", "max_sectors_kb": "128", "write_cache": "write through", "zoned": "none"}}
+{"columns": ["read_ios", "read_merges", "read_sectors", "read_ms", "write_ios", "write_merges", "write_sectors", "write_ms", "in_flight_delta", "io_ms", "weighted_ms", "discard_ios", "discard_merges", "discard_sectors", "discard_ms", "flush_ios", "flush_ms"], "deltas": [[258, 0, 262272, 544, 0, 0, 0, 0, 0, 264, 543, 0, 0, 0, 0, 0, 0], [257, 0, 262144, 695, 0, 0, 0, 0, 0, 336, 694, 0, 0, 0, 0, 0, 0], [257, 0, 262144, 435, 0, 0, 0, 0, 0, 180, 435, 0, 0, 0, 0, 0, 0], [258, 0, 262272, 431, 0, 0, 0, 0, 0, 180, 432, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "event": "member_times", "phase": "seqread_reopen", "row": "raid0/xfs/zoned/off/drive", "seconds": 0.8651602420140989}
+{"bytes": 536870912, "depth": {"1": 0.195312, "16": 97.070312, "2": 0.390625, "32": 0.0, "4": 0.78125, "8": 1.5625, ">=64": 0.0}, "event": "result", "iops": 860.504202, "member_read_ios": [258, 257, 257, 258, 0], "member_write_ios": [0, 0, 0, 0, 0], "mib_s": 860.5042009353638, "p50_us": 16908.288, "p99_us": 42205.184, "phase": "seqread_reopen", "qd": 16, "row": "raid0/xfs/zoned/off/drive", "seconds": 0.8651602420140989, "size": 536870912, "sync_lat": {"N": 0, "max": 0, "mean": 0.0, "min": 0, "stddev": 0.0}}
+{"event": "cold_verified", "row": "raid0/xfs/zoned/off/drive", "sha256": "369bf46aa1e100f0a968975375c91d78d4ca9eca3ddbcb8058f3e9e4f3eaa148"}
+{"event": "daemon_counters", "lines": ["negotiated_features=2097151", "/dev/ublkb28 ready; persistent native file members; pid=1974657", "/dev/ublkb29 ready; persistent native file members; pid=1974657", "paired native/block exports ready; pid=1974657", "native_read batches=85 coalesced_tags=511", "block_batch joined_writes=0 parallel_reads=0", "block_gc steps=0 copies=0 reclaimed=0 deferrals=0"], "row": "raid0/xfs/zoned/off/drive"}
+{"event": "released", "row": "raid0/xfs/zoned/off/drive"}
+{"event": "begin", "row": "raid0/xfs/zoned/off/drive256"}
+{"member":"c3a24635-c98e-447f-8576-1f41cb3d5e63","zone_bytes":268435456}
+{"member":"42ccb014-c98d-4d9e-9ba9-132e494c0c2e","zone_bytes":268435456}
+{"member":"4074ce36-3111-4cb2-ac4b-acfc3447d7f1","zone_bytes":268435456}
+{"member":"b4a7cd48-eae5-4dac-89e7-ea050a12f230","zone_bytes":268435456}
+meta-data=/dev/ublkb29           isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=4096  attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=4096  sunit=1 blks, lazy-count=1
+realtime =/dev/ublkb28           extsz=4096   blocks=8388608, rtextents=8388608
+         =                       rgcount=32   rgsize=262144 extents
+         =                       zoned=1      start=0 reserved=0
+Discarding blocks...Done.
+Resetting zones...Done.
+{"device": "ublkb28", "event": "queue", "phase": "seqwrite", "row": "raid0/xfs/zoned/off/drive256", "values": {"max_hw_sectors_kb": "1024", "max_sectors_kb": "1024", "write_cache": "write back", "zoned": "host-managed"}}
+{"device": "ublkb29", "event": "queue", "phase": "seqwrite", "row": "raid0/xfs/zoned/off/drive256", "values": {"max_hw_sectors_kb": "128", "max_sectors_kb": "128", "write_cache": "write back", "zoned": "none"}}
+{"columns": ["read_ios", "read_merges", "read_sectors", "read_ms", "write_ios", "write_merges", "write_sectors", "write_ms", "in_flight_delta", "io_ms", "weighted_ms", "discard_ios", "discard_merges", "discard_sectors", "discard_ms", "flush_ios", "flush_ms"], "deltas": [[8, 0, 832, 2, 67, 0, 262904, 790, 0, 784, 971, 0, 0, 0, 0, 11, 180], [7, 0, 704, 2, 67, 0, 262904, 821, 0, 820, 1019, 0, 0, 0, 0, 11, 195], [9, 0, 736, 2, 67, 0, 262904, 803, 0, 796, 987, 0, 0, 0, 0, 11, 182], [8, 0, 832, 2, 66, 0, 262904, 783, 0, 792, 961, 0, 0, 0, 0, 11, 178], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "event": "member_times", "phase": "seqwrite", "row": "raid0/xfs/zoned/off/drive256", "seconds": 1.5348534809891135}
+{"bytes": 536870912, "depth": {"1": 0.195312, "16": 97.070312, "2": 0.390625, "32": 0.0, "4": 0.78125, "8": 1.5625, ">=64": 0.0}, "event": "result", "iops": 415.247364, "member_read_ios": [8, 7, 9, 8, 0], "member_write_ios": [67, 67, 67, 66, 0], "mib_s": 415.24736404418945, "p50_us": 7110.656, "p99_us": 417333.248, "phase": "seqwrite", "qd": 16, "row": "raid0/xfs/zoned/off/drive256", "seconds": 1.5348534809891135, "size": 536870912, "sync_lat": {"N": 0, "max": 0, "mean": 0.0, "min": 0, "stddev": 0.0}}
+{"event": "to_origin", "mib_s": 270.4451582356429, "row": "raid0/xfs/zoned/off/drive256"}
+{"device": "ublkb28", "event": "queue", "phase": "seqread", "row": "raid0/xfs/zoned/off/drive256", "values": {"max_hw_sectors_kb": "1024", "max_sectors_kb": "1024", "write_cache": "write back", "zoned": "host-managed"}}
+{"device": "ublkb29", "event": "queue", "phase": "seqread", "row": "raid0/xfs/zoned/off/drive256", "values": {"max_hw_sectors_kb": "128", "max_sectors_kb": "128", "write_cache": "write back", "zoned": "none"}}
+{"columns": ["read_ios", "read_merges", "read_sectors", "read_ms", "write_ios", "write_merges", "write_sectors", "write_ms", "in_flight_delta", "io_ms", "weighted_ms", "discard_ios", "discard_merges", "discard_sectors", "discard_ms", "flush_ios", "flush_ms"], "deltas": [[257, 0, 262272, 485, 0, 0, 0, 0, 0, 192, 485, 0, 0, 0, 0, 0, 0], [257, 0, 262144, 923, 0, 0, 0, 0, 0, 432, 923, 0, 0, 0, 0, 0, 0], [257, 0, 262144, 481, 0, 0, 0, 0, 0, 200, 481, 0, 0, 0, 0, 0, 0], [258, 0, 262272, 507, 0, 0, 0, 0, 0, 208, 506, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "event": "member_times", "phase": "seqread", "row": "raid0/xfs/zoned/off/drive256", "seconds": 0.8737466579768807}
+{"bytes": 536870912, "depth": {"1": 0.195312, "16": 97.070312, "2": 0.390625, "32": 0.0, "4": 0.78125, "8": 1.5625, ">=64": 0.0}, "event": "result", "iops": 876.712329, "member_read_ios": [257, 257, 257, 258, 0], "member_write_ios": [0, 0, 0, 0, 0], "mib_s": 876.7123279571533, "p50_us": 17432.576, "p99_us": 43253.76, "phase": "seqread", "qd": 16, "row": "raid0/xfs/zoned/off/drive256", "seconds": 0.8737466579768807, "size": 536870912, "sync_lat": {"N": 0, "max": 0, "mean": 0.0, "min": 0, "stddev": 0.0}}
+{"event": "verified", "row": "raid0/xfs/zoned/off/drive256", "sha256": "369bf46aa1e100f0a968975375c91d78d4ca9eca3ddbcb8058f3e9e4f3eaa148"}
+{"event": "write_daemon_counters", "lines": ["negotiated_features=2097151", "/dev/ublkb28 ready; persistent native file members; pid=1983751", "/dev/ublkb29 ready; persistent native file members; pid=1983751", "paired native/block exports ready; pid=1983751", "native_write_cache runs=2 bytes=535822336 largest=268435456", "native_read batches=64 coalesced_tags=511", "block_batch joined_writes=53 parallel_reads=8", "block_gc steps=0 copies=0 reclaimed=0 deferrals=0"], "row": "raid0/xfs/zoned/off/drive256"}
+{"event": "reopen_ready", "row": "raid0/xfs/zoned/off/drive256", "seconds": 0.5164889579755254}
+{"device": "ublkb28", "event": "queue", "phase": "seqread_reopen", "row": "raid0/xfs/zoned/off/drive256", "values": {"max_hw_sectors_kb": "1024", "max_sectors_kb": "1024", "write_cache": "write through", "zoned": "host-managed"}}
+{"device": "ublkb29", "event": "queue", "phase": "seqread_reopen", "row": "raid0/xfs/zoned/off/drive256", "values": {"max_hw_sectors_kb": "128", "max_sectors_kb": "128", "write_cache": "write through", "zoned": "none"}}
+{"columns": ["read_ios", "read_merges", "read_sectors", "read_ms", "write_ios", "write_merges", "write_sectors", "write_ms", "in_flight_delta", "io_ms", "weighted_ms", "discard_ios", "discard_merges", "discard_sectors", "discard_ms", "flush_ios", "flush_ms"], "deltas": [[257, 0, 262272, 375, 0, 0, 0, 0, 0, 160, 375, 0, 0, 0, 0, 0, 0], [256, 0, 262144, 764, 0, 0, 0, 0, 0, 396, 764, 0, 0, 0, 0, 0, 0], [256, 0, 262144, 383, 0, 0, 0, 0, 0, 164, 383, 0, 0, 0, 0, 0, 0], [257, 0, 262272, 396, 0, 0, 0, 0, 0, 176, 395, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "event": "member_times", "phase": "seqread_reopen", "row": "raid0/xfs/zoned/off/drive256", "seconds": 0.8562694570282474}
+{"bytes": 536870912, "depth": {"1": 0.195312, "16": 97.070312, "2": 0.390625, "32": 0.0, "4": 0.78125, "8": 1.5625, ">=64": 0.0}, "event": "result", "iops": 870.748299, "member_read_ios": [257, 256, 256, 257, 0], "member_write_ios": [0, 0, 0, 0, 0], "mib_s": 870.7482986450195, "p50_us": 17170.432, "p99_us": 36962.304, "phase": "seqread_reopen", "qd": 16, "row": "raid0/xfs/zoned/off/drive256", "seconds": 0.8562694570282474, "size": 536870912, "sync_lat": {"N": 0, "max": 0, "mean": 0.0, "min": 0, "stddev": 0.0}}
+{"event": "cold_verified", "row": "raid0/xfs/zoned/off/drive256", "sha256": "369bf46aa1e100f0a968975375c91d78d4ca9eca3ddbcb8058f3e9e4f3eaa148"}
+{"event": "daemon_counters", "lines": ["negotiated_features=2097151", "/dev/ublkb28 ready; persistent native file members; pid=1997513", "/dev/ublkb29 ready; persistent native file members; pid=1997513", "paired native/block exports ready; pid=1997513", "native_read batches=86 coalesced_tags=512", "block_batch joined_writes=0 parallel_reads=0", "block_gc steps=0 copies=0 reclaimed=0 deferrals=0"], "row": "raid0/xfs/zoned/off/drive256"}
+{"event": "released", "row": "raid0/xfs/zoned/off/drive256"}
+{"event": "begin", "row": "raid5/ext4/translated/off/cache-0"}
+{"member":"49bbe4ae-e340-432f-8602-50d2e8121153","zone_bytes":268435456}
+{"member":"3c165532-fc2d-49a2-a8df-b4d8c05cc55c","zone_bytes":268435456}
+{"member":"d0b96a2b-e7b8-4847-ae0e-f93fbdf591e5","zone_bytes":268435456}
+{"member":"f564b222-c9c9-4d95-90f4-cb218966068c","zone_bytes":268435456}
+{"id":"d7342f28-f6e6-4ab9-a031-80e58b905c3b","name":"lab-pool","sequence":1,"groups":[{"id":"88758dbb-6d8c-445f-bd7c-5d5df2147cd3","layout":"raid5","members":4,"block_size":4096,"zones":44,"zone_blocks":262144,"capacity_blocks":196608,"available":true,"writable":true}],"volumes":[],"move":null,"directory_version":1,"balance":null}
+{"device": "ublkb28", "event": "queue", "phase": "seqwrite", "row": "raid5/ext4/translated/off/cache-0", "values": {"max_hw_sectors_kb": "128", "max_sectors_kb": "128", "write_cache": "write through", "zoned": "none"}}
+{"columns": ["read_ios", "read_merges", "read_sectors", "read_ms", "write_ios", "write_merges", "write_sectors", "write_ms", "in_flight_delta", "io_ms", "weighted_ms", "discard_ios", "discard_merges", "discard_sectors", "discard_ms", "flush_ios", "flush_ms"], "deltas": [[9880, 0, 1052480, 1934, 10472, 0, 1036824, 85230, 0, 86780, 164964, 0, 0, 0, 0, 2549, 77800], [7267, 0, 1031576, 1464, 10472, 0, 1036824, 86556, 0, 87812, 167285, 0, 0, 0, 0, 2549, 79265], [7757, 0, 1035752, 1547, 10472, 0, 1036824, 83930, 0, 85168, 162282, 0, 0, 0, 0, 2549, 76804], [8154, 0, 1038680, 1624, 10472, 0, 1036824, 84815, 0, 86096, 163967, 0, 0, 0, 0, 2549, 77528], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "event": "member_times", "phase": "seqwrite", "row": "raid5/ext4/translated/off/cache-0", "seconds": 113.79348984902026}
+{"bytes": 536870912, "depth": {"1": 0.195312, "16": 97.070312, "2": 0.390625, "32": 0.0, "4": 0.78125, "8": 1.5625, ">=64": 0.0}, "event": "result", "iops": 4.510656, "member_read_ios": [9880, 7267, 7757, 8154, 0], "member_write_ios": [10472, 10472, 10472, 10472, 0], "mib_s": 4.510655403137207, "p50_us": 3472883.712, "p99_us": 5402263.552, "phase": "seqwrite", "qd": 16, "row": "raid5/ext4/translated/off/cache-0", "seconds": 113.79348984902026, "size": 536870912, "sync_lat": {"N": 0, "max": 0, "mean": 0.0, "min": 0, "stddev": 0.0}}
+{"event": "to_origin", "mib_s": 4.4894587484532265, "row": "raid5/ext4/translated/off/cache-0"}
+{"device": "ublkb28", "event": "queue", "phase": "seqread", "row": "raid5/ext4/translated/off/cache-0", "values": {"max_hw_sectors_kb": "128", "max_sectors_kb": "128", "write_cache": "write through", "zoned": "none"}}
+{"columns": ["read_ios", "read_merges", "read_sectors", "read_ms", "write_ios", "write_merges", "write_sectors", "write_ms", "in_flight_delta", "io_ms", "weighted_ms", "discard_ios", "discard_merges", "discard_sectors", "discard_ms", "flush_ios", "flush_ms"], "deltas": [[5367, 0, 619648, 1698, 21, 0, 344, 102, 0, 1764, 1888, 0, 0, 0, 0, 6, 89], [5982, 0, 698976, 1807, 21, 0, 344, 123, 0, 1868, 2041, 0, 0, 0, 0, 6, 110], [5563, 0, 645568, 1569, 21, 0, 344, 93, 0, 1568, 1743, 0, 0, 0, 0, 6, 80], [5800, 0, 676144, 1720, 21, 0, 344, 126, 0, 1664, 1959, 0, 0, 0, 0, 6, 113], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "event": "member_times", "phase": "seqread", "row": "raid5/ext4/translated/off/cache-0", "seconds": 9.088105530012399}
+{"bytes": 536870912, "depth": {"1": 0.195312, "16": 97.070312, "2": 0.390625, "32": 0.0, "4": 0.78125, "8": 1.5625, ">=64": 0.0}, "event": "result", "iops": 58.049887, "member_read_ios": [5367, 5982, 5563, 5800, 0], "member_write_ios": [21, 21, 21, 21, 0], "mib_s": 58.049885749816895, "p50_us": 263192.576, "p99_us": 488636.416, "phase": "seqread", "qd": 16, "row": "raid5/ext4/translated/off/cache-0", "seconds": 9.088105530012399, "size": 536870912, "sync_lat": {"N": 0, "max": 0, "mean": 0.0, "min": 0, "stddev": 0.0}}
+{"event": "verified", "row": "raid5/ext4/translated/off/cache-0", "sha256": "369bf46aa1e100f0a968975375c91d78d4ca9eca3ddbcb8058f3e9e4f3eaa148"}
+{"event": "daemon_counters", "lines": ["negotiated_features=2097151", "/dev/ublkb28 ready; persistent native file members; pid=2007032", "block_batch joined_writes=3851 parallel_reads=2", "block_gc steps=0 copies=0 reclaimed=0 deferrals=0"], "row": "raid5/ext4/translated/off/cache-0"}
+{"event": "released", "row": "raid5/ext4/translated/off/cache-0"}
+{"event": "begin", "row": "raid5/ext4/translated/wb/cache-256"}
+{"member":"62779c8d-84b4-40f7-b8c7-bee0e7ef2c01","zone_bytes":268435456}
+{"member":"1dcc3af4-a1ea-4360-8d2f-eb588ba7938d","zone_bytes":268435456}
+{"member":"8cd05412-3b70-43d5-96f7-498101da8352","zone_bytes":268435456}
+{"member":"9f25a08b-1334-4208-bc4f-16e400df923d","zone_bytes":268435456}
+{"id":"caa84766-8438-4995-ac8a-c424454fe7d4","name":"lab-pool","sequence":1,"groups":[{"id":"fdf992ed-f081-41bb-a41d-4db5d40e8d84","layout":"raid5","members":4,"block_size":4096,"zones":44,"zone_blocks":262144,"capacity_blocks":196608,"available":true,"writable":true}],"volumes":[],"move":null,"directory_version":1,"balance":null}
+{"event": "verified_cache_range", "length": 268435456, "offset": 1073741824, "serial": "REDACTED-OPTANE"}
+{"event": "writecache_status", "line": "0 2097152 writecache 0 65280 65280 0 163 0 0 0 0 0 0 0 0 0", "phase": "empty"}
+{"event": "writecache_status", "line": "0 2097152 writecache 0 65280 65279 0 231 0 1 0 0 0 1 0 0 0", "phase": "raid5/ext4/translated/wb/cache-256/seqwrite/start"}
+{"device": "ublkb28", "event": "queue", "phase": "seqwrite", "row": "raid5/ext4/translated/wb/cache-256", "values": {"max_hw_sectors_kb": "128", "max_sectors_kb": "128", "write_cache": "write through", "zoned": "none"}}
+{"event": "writecache_status", "line": "0 2097152 writecache 0 65280 0 0 239 0 131142 0 0 65605 65537 0 12 0", "phase": "raid5/ext4/translated/wb/cache-256/seqwrite/end"}
+{"columns": ["read_ios", "read_merges", "read_sectors", "read_ms", "write_ios", "write_merges", "write_sectors", "write_ms", "in_flight_delta", "io_ms", "weighted_ms", "discard_ios", "discard_merges", "discard_sectors", "discard_ms", "flush_ios", "flush_ms"], "deltas": [[5374, 0, 530832, 1020, 5678, 0, 522528, 44879, 0, 45652, 86868, 0, 0, 0, 0, 1342, 40969], [4097, 0, 520616, 785, 5678, 0, 522528, 45534, 0, 46152, 87995, 0, 0, 0, 0, 1342, 41677], [4083, 0, 520760, 782, 5678, 0, 522528, 45225, 0, 45860, 87189, 0, 0, 0, 0, 1342, 41183], [4743, 0, 525792, 907, 5678, 0, 522528, 45081, 0, 45784, 87222, 0, 0, 0, 0, 1342, 41235], [9, 0, 2056, 5, 2071, 12, 527272, 11471, 0, 112, 11475, 0, 0, 0, 0, 0, 0]], "event": "member_times", "phase": "seqwrite", "row": "raid5/ext4/translated/wb/cache-256", "seconds": 61.12478012096835}
+{"bytes": 536870912, "depth": {"1": 0.195312, "16": 97.070312, "2": 0.390625, "32": 0.0, "4": 0.78125, "8": 1.5625, ">=64": 0.0}, "event": "result", "iops": 8.419391, "member_read_ios": [5374, 4097, 4083, 4743, 9], "member_write_ios": [5678, 5678, 5678, 5678, 2071], "mib_s": 8.419390678405762, "p50_us": 1652555.776, "p99_us": 5737807.872, "phase": "seqwrite", "qd": 16, "row": "raid5/ext4/translated/wb/cache-256", "seconds": 61.12478012096835, "size": 536870912, "sync_lat": {"N": 0, "max": 0, "mean": 0.0, "min": 0, "stddev": 0.0}}
+{"event": "writecache_status", "line": "0 2097152 writecache 0 65280 65280 0 239 0 131148 0 0 65611 65537 0 19 0", "phase": "suspended_clean"}
+{"event": "to_origin", "mib_s": 4.629870033637335, "row": "raid5/ext4/translated/wb/cache-256"}
+{"event": "restored_cache_range", "length": 268435456, "offset": 1073741824}
+{"event": "verified_cache_range", "length": 268435456, "offset": 1073741824, "serial": "REDACTED-OPTANE"}
+{"event": "writecache_status", "line": "0 2097152 writecache 0 65280 65280 0 163 0 0 0 0 0 0 0 0 0", "phase": "empty"}
+{"event": "writecache_status", "line": "0 2097152 writecache 0 65280 65279 0 231 0 1 0 0 0 1 0 0 0", "phase": "raid5/ext4/translated/wb/cache-256/seqread/start"}
+{"device": "ublkb28", "event": "queue", "phase": "seqread", "row": "raid5/ext4/translated/wb/cache-256", "values": {"max_hw_sectors_kb": "128", "max_sectors_kb": "128", "write_cache": "write through", "zoned": "none"}}
+{"event": "writecache_status", "line": "0 2097152 writecache 0 65280 65275 0 131311 0 5 0 0 0 5 0 1 0", "phase": "raid5/ext4/translated/wb/cache-256/seqread/end"}
+{"columns": ["read_ios", "read_merges", "read_sectors", "read_ms", "write_ios", "write_merges", "write_sectors", "write_ms", "in_flight_delta", "io_ms", "weighted_ms", "discard_ios", "discard_merges", "discard_sectors", "discard_ms", "flush_ios", "flush_ms"], "deltas": [[6277, 0, 738416, 1679, 0, 0, 0, 0, 0, 1580, 1678, 0, 0, 0, 0, 0, 0], [5280, 0, 610800, 1461, 0, 0, 0, 0, 0, 1408, 1461, 0, 0, 0, 0, 0, 0], [5832, 0, 680992, 1717, 0, 0, 0, 0, 0, 1628, 1717, 0, 0, 0, 0, 0, 0], [5247, 0, 606464, 1574, 0, 0, 0, 0, 0, 1528, 1575, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 7, 1, 304, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "event": "member_times", "phase": "seqread", "row": "raid5/ext4/translated/wb/cache-256", "seconds": 8.549952329020016}
+{"bytes": 536870912, "depth": {"1": 0.195312, "16": 97.070312, "2": 0.390625, "32": 0.0, "4": 0.78125, "8": 1.5625, ">=64": 0.0}, "event": "result", "iops": 61.790973, "member_read_ios": [6277, 5280, 5832, 5247, 0], "member_write_ios": [0, 0, 0, 0, 7], "mib_s": 61.79097270965576, "p50_us": 252706.816, "p99_us": 417333.248, "phase": "seqread", "qd": 16, "row": "raid5/ext4/translated/wb/cache-256", "seconds": 8.549952329020016, "size": 536870912, "sync_lat": {"N": 0, "max": 0, "mean": 0.0, "min": 0, "stddev": 0.0}}
+{"event": "writecache_status", "line": "0 2097152 writecache 0 65280 65280 0 262383 0 9 0 4 0 5 0 7 0", "phase": "suspended_clean"}
+{"event": "restored_cache_range", "length": 268435456, "offset": 1073741824}
+{"event": "verified", "row": "raid5/ext4/translated/wb/cache-256", "sha256": "369bf46aa1e100f0a968975375c91d78d4ca9eca3ddbcb8058f3e9e4f3eaa148"}
+{"event": "daemon_counters", "lines": ["negotiated_features=2097151", "/dev/ublkb28 ready; persistent native file members; pid=2020569", "block_batch joined_writes=3950 parallel_reads=0", "block_gc steps=0 copies=0 reclaimed=0 deferrals=0"], "row": "raid5/ext4/translated/wb/cache-256"}
+{"event": "released", "row": "raid5/ext4/translated/wb/cache-256"}
+{"event": "begin", "row": "raid5/ext4/translated/wb/cache-768"}
+{"member":"052d3191-eef3-4850-95e9-ac9867a5c14a","zone_bytes":268435456}
+{"member":"dd231d10-ca55-468c-b387-579e48893000","zone_bytes":268435456}
+{"member":"5c2b6474-b7f8-4828-81a9-a4935f78d3c3","zone_bytes":268435456}
+{"member":"1cd15099-5f5b-4ab5-a463-55acbf1a4c37","zone_bytes":268435456}
+{"id":"b56f11af-fa08-4001-8246-7bf034b03b95","name":"lab-pool","sequence":1,"groups":[{"id":"e149f99d-3611-4193-b87a-03e1f97e5f90","layout":"raid5","members":4,"block_size":4096,"zones":44,"zone_blocks":262144,"capacity_blocks":196608,"available":true,"writable":true}],"volumes":[],"move":null,"directory_version":1,"balance":null}
+{"event": "daemon_counters", "lines": ["negotiated_features=2097151", "/dev/ublkb28 ready; persistent native file members; pid=2033485", "block_batch joined_writes=15 parallel_reads=0", "block_gc steps=0 copies=0 reclaimed=0 deferrals=0"], "row": "raid5/ext4/translated/wb/cache-768"}
+Traceback (most recent call last):
+  File "/var/tmp/tauext4-root.e2Oz68Mn/locality.py", line 233, in <module>
+    case('raid5','ext4',False,bool(size_mib))
+    ~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/var/tmp/tauext4-root.e2Oz68Mn/locality.py", line 193, in case
+    expected=filesystem(row,fs,native,cache,dev,rt)
+  File "/var/tmp/tauext4-root.e2Oz68Mn/locality.py", line 135, in filesystem
+    d=attach() if cache else dev
+      ~~~~~~^^
+  File "/var/tmp/tauext4-root.e2Oz68Mn/locality.py", line 93, in attach
+    c['setup_slice']()
+    ~~~~~~~~~~~~~~~~^^
+  File "/var/tmp/tauext4-root.e2Oz68Mn/compare.py", line 65, in setup_slice
+    assert_unused_ssd()
+    ~~~~~~~~~~~~~~~~~^^
+  File "/var/tmp/tauext4-root.e2Oz68Mn/compare.py", line 60, in assert_unused_ssd
+    zero_range(fd,prefix)
+    ~~~~~~~~~~^^^^^^^^^^^
+  File "/var/tmp/tauext4-root.e2Oz68Mn/compare.py", line 44, in zero_range
+    check(os.pread(fd,len(chunk),start+pos)==chunk,'unexpected SSD test range contents')
+    ~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/var/tmp/tauext4-root.e2Oz68Mn/compare.py", line 26, in check
+    if not ok: raise RuntimeError(msg)
+               ^^^^^^^^^^^^^^^^^^^^^^^
+RuntimeError: unexpected SSD test range contents
+HW_RC 1
+
+--- Separate run of 768 MiB cache and bare Optane ---
+results /var/tmp/tauext4-root.6VIkq8KO
+cli: OK
+daemon: OK
+locality.py: OK
+compare.py: OK
+workload.py: OK
+fio.tar.gz: OK
+xfs.tar.gz: OK
+btrfs.tar.gz: OK
+Waiting for earlier same-device matrix and read depth tests to release all devices.
+{"daemon_sha256": "d9cb61a41e072dd88c22c55b66359e016b805b3a117eae990f6a4461fd14a600", "event": "build"}
+{"event": "initialized", "length": 805306368, "offset": 1073741824, "serial": "REDACTED-OPTANE"}
+{"event": "begin", "row": "raid5/ext4/translated/wb/cache-768"}
+{"member":"b13a3e44-883e-4bef-845c-b93b8a2894cd","zone_bytes":268435456}
+{"member":"a057940d-3843-4a72-8c38-e91d33b0b129","zone_bytes":268435456}
+{"member":"6595ed4f-5d62-4c78-9e3f-f76d7001993f","zone_bytes":268435456}
+{"member":"8a50a711-5e74-41e2-98d9-6566ee1a2cd0","zone_bytes":268435456}
+{"id":"27e44875-76a9-4459-a097-6c2ef667c66e","name":"lab-pool","sequence":1,"groups":[{"id":"efa91deb-547b-4826-a576-c6e9421dfa4e","layout":"raid5","members":4,"block_size":4096,"zones":44,"zone_blocks":262144,"capacity_blocks":196608,"available":true,"writable":true}],"volumes":[],"move":null,"directory_version":1,"balance":null}
+{"event": "verified_cache_range", "length": 805306368, "offset": 1073741824, "serial": "REDACTED-OPTANE"}
+{"event": "writecache_status", "line": "0 2097152 writecache 0 195842 195842 0 163 0 0 0 0 0 0 0 0 0", "phase": "empty"}
+{"event": "writecache_status", "line": "0 2097152 writecache 0 195842 195841 0 231 0 1 0 0 0 1 0 0 0", "phase": "raid5/ext4/translated/wb/cache-768/seqwrite/start"}
+{"device": "ublkb28", "event": "queue", "phase": "seqwrite", "row": "raid5/ext4/translated/wb/cache-768", "values": {"max_hw_sectors_kb": "128", "max_sectors_kb": "128", "write_cache": "write through", "zoned": "none"}}
+{"event": "writecache_status", "line": "0 2097152 writecache 0 195842 64754 0 239 0 131088 0 0 0 131088 0 1 0", "phase": "raid5/ext4/translated/wb/cache-768/seqwrite/end"}
+{"columns": ["read_ios", "read_merges", "read_sectors", "read_ms", "write_ios", "write_merges", "write_sectors", "write_ms", "in_flight_delta", "io_ms", "weighted_ms", "discard_ios", "discard_merges", "discard_sectors", "discard_ms", "flush_ios", "flush_ms"], "deltas": [[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [4, 0, 288, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [1, 0, 16, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 4123, 12, 1053336, 22951, 0, 220, 22951, 0, 0, 0, 0, 0, 0]], "event": "member_times", "phase": "seqwrite", "row": "raid5/ext4/translated/wb/cache-768", "seconds": 0.47991200303658843}
+{"bytes": 536870912, "depth": {"1": 0.195312, "16": 97.070312, "2": 0.390625, "32": 0.0, "4": 0.78125, "8": 1.5625, ">=64": 0.0}, "event": "result", "iops": 2316.742081, "member_read_ios": [0, 0, 4, 1, 0], "member_write_ios": [0, 0, 0, 0, 4123], "mib_s": 2316.7420806884766, "p50_us": 6520.832, "p99_us": 13303.808, "phase": "seqwrite", "qd": 16, "row": "raid5/ext4/translated/wb/cache-768", "seconds": 0.47991200303658843, "size": 536870912, "sync_lat": {"N": 0, "max": 0, "mean": 0.0, "min": 0, "stddev": 0.0}}
+{"event": "writecache_status", "line": "0 2097152 writecache 0 195842 195842 0 239 0 131103 0 4 0 131099 0 7 0", "phase": "suspended_clean"}
+{"event": "to_origin", "mib_s": 5.269771438280303, "row": "raid5/ext4/translated/wb/cache-768"}
+{"event": "restored_cache_range", "length": 805306368, "offset": 1073741824}
+{"event": "verified_cache_range", "length": 805306368, "offset": 1073741824, "serial": "REDACTED-OPTANE"}
+{"event": "writecache_status", "line": "0 2097152 writecache 0 195842 195842 0 163 0 0 0 0 0 0 0 0 0", "phase": "empty"}
+{"event": "writecache_status", "line": "0 2097152 writecache 0 195842 195841 0 231 0 1 0 0 0 1 0 0 0", "phase": "raid5/ext4/translated/wb/cache-768/seqread/start"}
+{"device": "ublkb28", "event": "queue", "phase": "seqread", "row": "raid5/ext4/translated/wb/cache-768", "values": {"max_hw_sectors_kb": "128", "max_sectors_kb": "128", "write_cache": "write through", "zoned": "none"}}
+{"event": "writecache_status", "line": "0 2097152 writecache 0 195842 195837 0 131311 0 5 0 0 0 5 0 1 0", "phase": "raid5/ext4/translated/wb/cache-768/seqread/end"}
+{"columns": ["read_ios", "read_merges", "read_sectors", "read_ms", "write_ios", "write_merges", "write_sectors", "write_ms", "in_flight_delta", "io_ms", "weighted_ms", "discard_ios", "discard_merges", "discard_sectors", "discard_ms", "flush_ios", "flush_ms"], "deltas": [[6663, 0, 787824, 1848, 0, 0, 0, 0, 0, 1720, 1847, 0, 0, 0, 0, 0, 0], [4640, 0, 528768, 1003, 0, 0, 0, 0, 0, 884, 1003, 0, 0, 0, 0, 0, 0], [6715, 0, 794016, 1959, 0, 0, 0, 0, 0, 1788, 1959, 0, 0, 0, 0, 0, 0], [4637, 0, 528616, 1062, 0, 0, 0, 0, 0, 1008, 1062, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 7, 1, 304, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0]], "event": "member_times", "phase": "seqread", "row": "raid5/ext4/translated/wb/cache-768", "seconds": 8.105434867960867}
+{"bytes": 536870912, "depth": {"1": 0.195312, "16": 97.070312, "2": 0.390625, "32": 0.0, "4": 0.78125, "8": 1.5625, ">=64": 0.0}, "event": "result", "iops": 65.289467, "member_read_ios": [6663, 4640, 6715, 4637, 0], "member_write_ios": [0, 0, 0, 0, 7], "mib_s": 65.28946685791016, "p50_us": 240123.904, "p99_us": 383778.816, "phase": "seqread", "qd": 16, "row": "raid5/ext4/translated/wb/cache-768", "seconds": 8.105434867960867, "size": 536870912, "sync_lat": {"N": 0, "max": 0, "mean": 0.0, "min": 0, "stddev": 0.0}}
+{"event": "writecache_status", "line": "0 2097152 writecache 0 195842 195842 0 262383 0 9 0 4 0 5 0 7 0", "phase": "suspended_clean"}
+{"event": "restored_cache_range", "length": 805306368, "offset": 1073741824}
+{"event": "verified", "row": "raid5/ext4/translated/wb/cache-768", "sha256": "369bf46aa1e100f0a968975375c91d78d4ca9eca3ddbcb8058f3e9e4f3eaa148"}
+{"event": "daemon_counters", "lines": ["negotiated_features=2097151", "/dev/ublkb28 ready; persistent native file members; pid=2075833", "block_batch joined_writes=4116 parallel_reads=0", "block_gc steps=0 copies=0 reclaimed=0 deferrals=0"], "row": "raid5/ext4/translated/wb/cache-768"}
+{"event": "released", "row": "raid5/ext4/translated/wb/cache-768"}
+{"event": "verified_cache_range", "length": 805306368, "offset": 1073741824, "serial": "REDACTED-OPTANE"}
+{"columns": ["read_ios", "read_merges", "read_sectors", "read_ms", "write_ios", "write_merges", "write_sectors", "write_ms", "in_flight_delta", "io_ms", "weighted_ms", "discard_ios", "discard_merges", "discard_sectors", "discard_ms", "flush_ios", "flush_ms"], "deltas": [[0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], [86, 0, 2608, 2, 4096, 0, 1048576, 24850, 0, 216, 24852, 0, 0, 0, 0, 0, 0]], "event": "member_times", "phase": "seqwrite", "row": "raw/p4801x", "seconds": 0.47655259899329394}
+{"bytes": 536870912, "depth": {"1": 0.195312, "16": 97.070312, "2": 0.390625, "32": 0.0, "4": 0.78125, "8": 1.5625, ">=64": 0.0}, "event": "result", "iops": 2359.447005, "member_read_ios": [0, 0, 0, 0, 86], "member_write_ios": [0, 0, 0, 0, 4096], "mib_s": 2359.4470043182373, "p50_us": 6520.832, "p99_us": 10420.224, "phase": "seqwrite", "qd": 16, "row": "raw/p4801x", "seconds": 0.47655259899329394, "size": 536870912, "sync_lat": {"N": 0, "max": 0, "mean": 0.0, "min": 0, "stddev": 0.0}}
+{"event": "verified", "row": "raw/p4801x", "sha256": "369bf46aa1e100f0a968975375c91d78d4ca9eca3ddbcb8058f3e9e4f3eaa148"}
+{"event": "restored_cache_range", "length": 805306368, "offset": 1073741824}
+{"cases": 1, "errors": [], "event": "complete"}
+HW_RC 0

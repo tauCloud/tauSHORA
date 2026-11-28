@@ -1,0 +1,3 @@
+RUN checkpointed array faults
+  68490 integrated paged-block data/map/GC crash and member-loss scenarios
+PASS 233724 assertions

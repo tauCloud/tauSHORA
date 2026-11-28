@@ -1,0 +1,13 @@
+
+This GDB supports auto-downloading debuginfo from the following URLs:
+  <https://debuginfod.ubuntu.com>
+Enable debuginfod for this session? (y or [n]) [answered N; input not from terminal]
+Debuginfod has been disabled.
+To make this setting permanent, add 'set debuginfod enabled off' to .gdbinit.
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/lib/x86_64-linux-gnu/libthread_db.so.1".
+RUN pool balance faults raid6 cancel
+  balance 4 members, cancel: 1208 persistence boundaries, 49 independent loss sets
+  shard 6/8: 755 workflows, 36995 balance workflow persistence-fault and independent member-loss scenarios
+PASS 219860 assertions
+[Inferior 1 (process 498175) exited normally]

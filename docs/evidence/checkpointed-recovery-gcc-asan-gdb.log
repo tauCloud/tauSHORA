@@ -1,0 +1,63 @@
+
+This GDB supports auto-downloading debuginfo from the following URLs:
+  <https://debuginfod.ubuntu.com>
+Enable debuginfod for this session? (y or [n]) [answered N; input not from terminal]
+Debuginfod has been disabled.
+To make this setting permanent, add 'set debuginfod enabled off' to .gdbinit.
+[Thread debugging using libthread_db enabled]
+Using host libthread_db library "/lib/x86_64-linux-gnu/libthread_db.so.1".
+RUN checkpointed format
+
+Program received signal SIGSEGV, Segmentation fault.
+0x00007ffff7841968 in __sanitizer::SizeClassAllocator64<__asan::AP64<__sanitizer::LocalAddressSpaceView> >::GetFromAllocator (this=this@entry=0x3, stat=stat@entry=0x7ffff7f68c30, class_id=class_id@entry=3, chunks=chunks@entry=0x7ffff7f5bd10, n_chunks=n_chunks@entry=128) at ../../../../src/libsanitizer/sanitizer_common/sanitizer_allocator_primary64.h:228
+warning: 228	../../../../src/libsanitizer/sanitizer_common/sanitizer_allocator_primary64.h: No such file or directory
+#0  0x00007ffff7841968 in __sanitizer::SizeClassAllocator64<__asan::AP64<__sanitizer::LocalAddressSpaceView> >::GetFromAllocator (this=this@entry=0x3, stat=stat@entry=0x7ffff7f68c30, class_id=class_id@entry=3, chunks=chunks@entry=0x7ffff7f5bd10, n_chunks=n_chunks@entry=128) at ../../../../src/libsanitizer/sanitizer_common/sanitizer_allocator_primary64.h:228
+#1  0x00007ffff7841bd5 in __sanitizer::SizeClassAllocator64LocalCache<__sanitizer::SizeClassAllocator64<__asan::AP64<__sanitizer::LocalAddressSpaceView> > >::Refill (this=this@entry=0x7ffff7f5b0d0, c=c@entry=0x7ffff7f5bd00, allocator=allocator@entry=0x3, class_id=class_id@entry=3) at ../../../../src/libsanitizer/sanitizer_common/sanitizer_allocator_local_cache.h:103
+#2  0x00007ffff7841ea9 in __sanitizer::SizeClassAllocator64LocalCache<__sanitizer::SizeClassAllocator64<__asan::AP64<__sanitizer::LocalAddressSpaceView> > >::Allocate (this=0x7ffff7f5b0d0, allocator=0x3, class_id=3) at ../../../../src/libsanitizer/sanitizer_common/sanitizer_allocator_local_cache.h:39
+#3  __sanitizer::CombinedAllocator<__sanitizer::SizeClassAllocator64<__asan::AP64<__sanitizer::LocalAddressSpaceView> >, __sanitizer::LargeMmapAllocatorPtrArrayDynamic>::Allocate (this=this@entry=0x7ffff799cec0 <__asan::instance>, cache=cache@entry=0x7ffff7f5b0d0, size=<optimized out>, size@entry=40, alignment=alignment@entry=8) at ../../../../src/libsanitizer/sanitizer_common/sanitizer_allocator_combined.h:69
+#4  0x00007ffff7842085 in __asan::Allocator::Allocate (this=this@entry=0x7ffff799cec0 <__asan::instance>, size=size@entry=17, alignment=<optimized out>, alignment@entry=0, stack=stack@entry=0x7fffffff51d0, alloc_type=__asan::FROM_NEW, can_fill=can_fill@entry=true) at ../../../../src/libsanitizer/asan/asan_allocator.cpp:582
+#5  0x00007ffff783ee31 in __asan::asan_memalign (alignment=alignment@entry=0, size=size@entry=17, stack=stack@entry=0x7fffffff51d0, alloc_type=alloc_type@entry=__asan::FROM_NEW) at ../../../../src/libsanitizer/asan/asan_allocator.cpp:1059
+#6  0x00007ffff78fe502 in operator new (size=size@entry=17) at ../../../../src/libsanitizer/asan/asan_new_delete.cpp:95
+#7  0x000055555648d520 in std::__new_allocator<char>::allocate (__n=17, this=0x7ffff4874fc0) at /usr/include/c++/13/bits/new_allocator.h:151
+#8  std::allocator<char>::allocate (__n=17, this=0x7ffff4874fc0) at /usr/include/c++/13/bits/allocator.h:198
+#9  std::allocator_traits<std::allocator<char> >::allocate (__n=17, __a=...) at /usr/include/c++/13/bits/alloc_traits.h:482
+#10 std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >::_S_allocate (__n=17, __a=...) at /usr/include/c++/13/bits/basic_string.h:126
+#11 std::__cxx11::basic_string<char, std::char_traits<char>, std::allocator<char> >::_M_create (this=0x7ffff4874fc0, __capacity=<optimized out>, __old_capacity=<optimized out>) at /usr/include/c++/13/bits/basic_string.tcc:159
+rax            0x7ffff7f5bd98      140737353465240
+rbx            0x7ffff7f5bd10      140737353465104
+rcx            0xffff8030080c5644  -140531194898876
+rdx            0x4030000213d8      70574902744024
+rsi            0x500e00000000      88021059764224
+rdi            0x7ffff7f5bf10      140737353465616
+rbp            0x7fffffff5090      0x7fffffff5090
+rsp            0x7fffffff5050      0x7fffffff5050
+r8             0x10000000000fffff  1152921504607895551
+r9             0x7ffff799cec0      140737347440320
+r10            0x3                 3
+r11            0x100               256
+r12            0xc00000000         51539607552
+r13            0x80                128
+r14            0x540000000180      92358976733568
+r15            0x7ffff799cec0      140737347440320
+rip            0x7ffff7841968      0x7ffff7841968 <__sanitizer::SizeClassAllocator64<__asan::AP64<__sanitizer::LocalAddressSpaceView> >::GetFromAllocator(__sanitizer::AllocatorStats*, unsigned long, unsigned int*, unsigned long)+168>
+eflags         0x10202             [ IF RF ]
+cs             0x33                51
+ss             0x2b                43
+ds             0x0                 0
+es             0x0                 0
+fs             0x0                 0
+gs             0x0                 0
+fs_base        0x7ffff7f78c40      140737353583680
+gs_base        0x0                 0
+   0x7ffff7841950 <_ZN11__sanitizer20SizeClassAllocator64IN6__asan4AP64INS_21LocalAddressSpaceViewEEEE16GetFromAllocatorEPNS_14AllocatorStatsEmPjm+144>:	(bad)
+   0x7ffff7841951 <_ZN11__sanitizer20SizeClassAllocator64IN6__asan4AP64INS_21LocalAddressSpaceViewEEEE16GetFromAllocatorEPNS_14AllocatorStatsEmPjm+145>:	push   %rax
+   0x7ffff7841952 <_ZN11__sanitizer20SizeClassAllocator64IN6__asan4AP64INS_21LocalAddressSpaceViewEEEE16GetFromAllocatorEPNS_14AllocatorStatsEmPjm+146>:	add    %al,(%rax)
+   0x7ffff7841954 <_ZN11__sanitizer20SizeClassAllocator64IN6__asan4AP64INS_21LocalAddressSpaceViewEEEE16GetFromAllocatorEPNS_14AllocatorStatsEmPjm+148>:	add    %r12,%rcx
+   0x7ffff7841957 <_ZN11__sanitizer20SizeClassAllocator64IN6__asan4AP64INS_21LocalAddressSpaceViewEEEE16GetFromAllocatorEPNS_14AllocatorStatsEmPjm+151>:	shl    $0x2,%rcx
+   0x7ffff784195b <_ZN11__sanitizer20SizeClassAllocator64IN6__asan4AP64INS_21LocalAddressSpaceViewEEEE16GetFromAllocatorEPNS_14AllocatorStatsEmPjm+155>:	sub    %rbx,%rcx
+   0x7ffff784195e <_ZN11__sanitizer20SizeClassAllocator64IN6__asan4AP64INS_21LocalAddressSpaceViewEEEE16GetFromAllocatorEPNS_14AllocatorStatsEmPjm+158>:	xchg   %ax,%ax
+   0x7ffff7841960 <_ZN11__sanitizer20SizeClassAllocator64IN6__asan4AP64INS_21LocalAddressSpaceViewEEEE16GetFromAllocatorEPNS_14AllocatorStatsEmPjm+160>:	lea    (%rcx,%rax,1),%rdx
+   0x7ffff7841964 <_ZN11__sanitizer20SizeClassAllocator64IN6__asan4AP64INS_21LocalAddressSpaceViewEEEE16GetFromAllocatorEPNS_14AllocatorStatsEmPjm+164>:	add    $0x4,%rax
+=> 0x7ffff7841968 <_ZN11__sanitizer20SizeClassAllocator64IN6__asan4AP64INS_21LocalAddressSpaceViewEEEE16GetFromAllocatorEPNS_14AllocatorStatsEmPjm+168>:	mov    (%rdx,%rsi,1),%edx
+   0x7ffff784196b <_ZN11__sanitizer20SizeClassAllocator64IN6__asan4AP64INS_21LocalAddressSpaceViewEEEE16GetFromAllocatorEPNS_14AllocatorStatsEmPjm+171>:	mov    %edx,-0x4(%rax)
+   0x7ffff784196e <_ZN11__sanitizer20SizeClassAllocator64IN6__asan4AP64INS_21LocalAddressSpaceViewEEEE16GetFromAllocatorEPNS_14AllocatorStatsEmPjm+174>:	cmp    %rax,%rdi

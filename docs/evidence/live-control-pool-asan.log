@@ -1,0 +1,4 @@
+RUN live pool leases
+RUN live pool faults
+  10820 multi-group catalog/allocation/migration crash and independent-group-loss scenarios
+PASS 35757 assertions

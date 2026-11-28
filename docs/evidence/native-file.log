@@ -1,0 +1,4 @@
+Separate-process native-file.py acceptance, host ASan/UBSan CLI
+PASS mirror: persistent stripes/tails, process restart, isolated reset/growth, 1-member loss
+PASS raid5: persistent stripes/tails, process restart, isolated reset/growth, 1-member loss
+PASS raid6: persistent stripes/tails, process restart, isolated reset/growth, 2-member loss

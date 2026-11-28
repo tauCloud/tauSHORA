@@ -1,0 +1,9 @@
+PASS: 83 registered cases assigned exactly once across 8 shards
+shard 0: 11 cases
+shard 1: 11 cases
+shard 2: 11 cases
+shard 3: 10 cases
+shard 4: 10 cases
+shard 5: 10 cases
+shard 6: 10 cases
+shard 7: 10 cases

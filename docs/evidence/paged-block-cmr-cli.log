@@ -1,0 +1,4 @@
+{"member":"495794f8-1b6d-4177-8176-efa5668c3e94","zone_bytes":1048576}
+{"member":"385649bc-5dc7-4993-8813-142a0cd1d518","zone_bytes":1048576}
+{"block_size":4096,"blocks":64,"paged_mapping":true,"mapping_cached_pages":0,"mapping_used_pages":0,"mapping_allocator_bytes":8}
+PASS explicit 8 MiB CMR reservation: file members, native array/volume, paged block create and reopen

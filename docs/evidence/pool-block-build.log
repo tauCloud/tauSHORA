@@ -1,0 +1,44 @@
+Pool block translation and shared exports, 2026-11-21
+Source: docs/evidence/source-pool-block.sha256
+
+All core sources rebuilt for each host configuration:
+Clang 18: -std=c++20 -O2 -g -Wall -Wextra -Werror -Iinclude -pthread
+GCC 13 ASan/UBSan: -std=c++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Iinclude -pthread
+ASAN_OPTIONS=detect_leaks=0
+GCC 13 TSan: -std=c++20 -O1 -g -fsanitize=thread -fno-omit-frame-pointer -Wall -Wextra -Werror -Iinclude -pthread
+No TSan suppressions; host runtime could not start (unexpected memory mapping).
+The identical TSan binary passed in Debian baseline VM, using guest libtsan2
+and setarch x86_64 -R for the test process (no system-wide ASLR change).
+
+Full Clang run: PASS 489473 assertions.
+ASan/UBSan: PASS 75755 pool block assertions, then PASS 107 frontend assertions.
+TSan in VM: PASS 1781 pool block translation assertions, then PASS 115 shared native assertions.
+New fault matrix includes 14900 overwrite/discard/GC crash and independently
+rotating maximal member losses in both groups; every operation event, all five fault modes.
+The positive simulator matrix and CLI enumerate all independent maximal-loss
+combinations (4 mirror, 9 RAID5, 36 RAID6) across two groups.
+CLI test migrates every backing zone, including the header and live data after GC.
+
+Guest builds (both fresh, no reused core archive):
+Debian GCC 14: -std=c++20 -O2 -g -Wall -Wextra -Werror -Iinclude -pthread
+ublk additionally links -luring.
+Baseline: 6.12.117+deb13-cloud-amd64. Enhanced: 7.3.4+deb13-amd64.
+Paired pool raw kernel test passes all three layouts on each kernel.
+Original zoned-pool raw regression and Linux null_blk end-to-end regression pass on baseline.
+XFS growth is a separate long-running acceptance; consult completed filesystem logs.
+
+After building, the process-level test expands migration from selected
+zones to every backing zone, and a standalone pool filesystem harness was added. Product/core-test sources and all binaries stayed
+unchanged; the strengthened CLI test was rerun and both guests received it.
+2ae6beba142102deff732adfb2320ced9898963a426fac5ec13dd03bf1b73049  /tmp/taushora-pool-block/final-tests
+3b85718e10acd4d13116b9e7f411682be94d48a7910559241214a33ad45668b1  /tmp/taushora-pool-block/final-asan
+ee33cdc76567ca2b62194f04912bf0ba963f4e05d41fd291eaf6c4abbc7e68e4  /tmp/taushora-pool-block/final-tsan
+029df16eba4762ddeaba5eeffae24824d6198a4d4fc1ba11ad16b751dd3fc8d5  /tmp/taushora-pool-block/taushora
+
+Baseline ordinary filesystem acceptance: ext4 and XFS, mirror/RAID5/RAID6 all PASS.
+This covers --pool-block registration, 4096-byte sectors, overwrite/fsync, trim,
+daemon-death reassembly, filesystem check, GC and post-GC hashes. The six-test
+sequence exited 0. It does not qualify translated-volume growth.
+
+Enhanced native XFS mirror: completed actual pool realtime growth, 1025 MiB
+payload recovery and strict scrub. RAID5/RAID6 native XFS qualification is pending.

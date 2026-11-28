@@ -1,0 +1,50 @@
+{"member":"274e8087-4c2a-4d72-a537-ee4316f0797a","zone_bytes":67108864}
+{"member":"c38304c8-98a4-4468-804d-c0383a4cccff","zone_bytes":67108864}
+{"member":"40c788f8-0903-4c7c-8ecb-8edcd323aeb7","zone_bytes":67108864}
+{"member":"617922e1-f458-49d8-8bc6-c7057b087bab","zone_bytes":67108864}
+btrfs-progs v6.14
+See https://btrfs.readthedocs.io for more information.
+
+Resetting device zones /dev/ublkb28 (32 zones) ...
+NOTE: several default settings have changed in version 5.15, please make sure
+      this does not affect your deployments:
+      - DUP for metadata (-m dup)
+      - enabled no-holes (-O no-holes)
+      - enabled free-space-tree (-R free-space-tree)
+
+Label:              (null)
+UUID:               d29267cf-bc0b-46d9-9645-e9ed6cb17d19
+Node size:          16384
+Sector size:        4096	(CPU page size: 4096)
+Filesystem size:    8.00GiB
+Block group profiles:
+  Data:             single          256.00MiB
+  Metadata:         single          256.00MiB
+  System:           single          256.00MiB
+SSD detected:       yes
+Zoned device:       yes
+  Zone size:        256.00MiB
+Features:           extref, skinny-metadata, no-holes, free-space-tree, zoned
+Checksum:           crc32c
+Number of devices:  1
+Devices:
+   ID        SIZE  ZONES  PATH        
+    1     8.00GiB     32  /dev/ublkb28
+
+PASS btrfs file backend
+meta-data=/dev/ublkb29           isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=4096  attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=4096  sunit=1 blks, lazy-count=1
+realtime =/dev/ublkb28           extsz=4096   blocks=1572864, rtextents=1572864
+         =                       rgcount=32   rgsize=49152 extents
+         =                       zoned=1      start=0 reserved=0
+Discarding blocks...Done.
+Resetting zones...Done.
+PASS xfs file backend

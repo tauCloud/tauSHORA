@@ -1,0 +1,3 @@
+PASS mirror: separate-process pause/cancel/resume, v2 HDD-only reassembly, 3 capacity-weighted moves, 4 independent maximum-loss combinations
+PASS raid5: separate-process pause/cancel/resume, v2 HDD-only reassembly, 3 capacity-weighted moves, 9 independent maximum-loss combinations
+PASS raid6: separate-process pause/cancel/resume, v2 HDD-only reassembly, 3 capacity-weighted moves, 36 independent maximum-loss combinations

@@ -1,0 +1,4 @@
+RUN native checksums rebuild faults
+  5260 native checksum and block-map reconstruction crash-plus-loss scenarios
+RUN native checksums rebuild
+PASS 17031 assertions

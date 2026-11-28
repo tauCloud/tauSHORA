@@ -1,0 +1,9 @@
+RUN native checksums geometry
+RUN native checksums faults
+  16930 native paged-checksum append/reset/finish/remap crash-plus-loss scenarios
+RUN native checksums batches
+  1860 multi-batch checksum publication crash-plus-loss scenarios
+RUN native checksums scaling
+RUN native checksums rebuild
+RUN native checksums pool
+PASS 47896 assertions

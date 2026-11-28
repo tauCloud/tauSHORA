@@ -1,0 +1,9 @@
+0 262144 writecache 0 8160 8160 0 163 0 0 0 0 0 0 0 0 0
+origin queue: host-managed
+  start: 0x000000000, len 0x020000, cap 0x020000, wptr 0x000000 reset:0 non-seq:0, zcond: 1(em) [type: 2(SEQ_WRITE_REQUIRED)]
+device-mapper: reload ioctl on tau-zcache-probe-60096 (252:0) failed: Invalid argument
+Command failed.
+zoned writecache create exit=1
+[247716.175090] device-mapper: table: 252:0: zoned model is not consistent across all devices
+[247716.176152] device-mapper: core: Cannot calculate initial queue limits
+[247716.177289] device-mapper: ioctl: unable to set up device queue for new table.

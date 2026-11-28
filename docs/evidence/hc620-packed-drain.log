@@ -1,0 +1,13 @@
+345846.42 {"event": "to_origin", "hdd_flush": 1744, "hdd_read_mib": 830.359375, "hdd_write_mib": 829.390625, "mib_s": 23.57434599902232, "row": "raid5/ext4/translated/off/packed/new"}
+346096.97 {"event": "writecache_status", "line": "0 2097152 writecache 0 65280 0 0 239 0 131092 0 0 65555 65537 0 2 0", "phase": "raid5/ext4/translated/wb/packed/new/seqwrite/end"}
+346145.26 {"event": "writecache_status", "line": "0 2097152 writecache 0 65280 65280 0 239 0 131108 0 0 65571 65537 0 9 0", "phase": "suspended_clean"}
+346145.58 {"event": "to_origin", "hdd_flush": 5320, "hdd_read_mib": 1086.78125, "hdd_write_mib": 1083.703125, "mib_s": 8.199482317419202, "row": "raid5/ext4/translated/wb/packed/new"}
+346561.99 {"event": "writecache_status", "line": "0 2097152 writecache 0 65280 65280 0 404613 64087 133522 0 65282 2829 65411 0 108 0", "phase": "suspended_clean"}
+346772.88 {"event": "to_origin", "hdd_flush": 92, "hdd_read_mib": 3.125, "hdd_write_mib": 515.125, "mib_s": 287.12511051565207, "row": "raid0/xfs/zoned/off/drive256/new"}
+348027.07 {"event": "to_origin", "hdd_flush": 10252, "hdd_read_mib": 2022.9296875, "hdd_write_mib": 2017.578125, "mib_s": 4.280545311396431, "row": "raid5/ext4/translated/off/legacy/old"}
+348349.93 {"event": "writecache_status", "line": "0 2097152 writecache 0 65280 0 0 239 0 131142 0 0 65605 65537 0 12 0", "phase": "raid5/ext4/translated/wb/legacy/old/seqwrite/end"}
+348398.93 {"event": "writecache_status", "line": "0 2097152 writecache 0 65280 65280 0 239 0 131148 0 0 65611 65537 0 19 0", "phase": "suspended_clean"}
+348399.21 {"event": "to_origin", "hdd_flush": 9500, "hdd_read_mib": 1986.44140625, "hdd_write_mib": 1979.75, "mib_s": 4.6309079118798175, "row": "raid5/ext4/translated/wb/legacy/old"}
+348950.29 {"event": "writecache_status", "line": "0 2097152 writecache 0 65280 65280 0 402390 63685 133019 0 65283 2325 65411 0 107 0", "phase": "suspended_clean"}
+349187.28 {"event": "to_origin", "hdd_flush": 92, "hdd_read_mib": 3.125, "hdd_write_mib": 515.125, "mib_s": 282.62598567962334, "row": "raid0/xfs/zoned/off/drive256/old"}
+351599.81 HW_RC 0

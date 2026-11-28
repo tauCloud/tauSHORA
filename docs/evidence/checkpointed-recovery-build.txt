@@ -1,0 +1,128 @@
+Checkpointed BlockVolume recovery, 2026-11-21; qualification in progress.
+
+Source: source-checkpointed-recovery.sha256 (production, tests, harnesses, CI).
+The intermediate source-checkpointed-recovery-pre-large.sha256 adds three VM
+harness selectors over source-checkpointed-recovery-core.sha256: the
+incremental-GC/cache/paired scripts select and print the new
+format through TAUSHORA_CHECKPOINTED_RECOVERY=1. At that point production sources, compiled tests and the separate-process/
+filesystem harnesses are identical. Final source additionally raises the native
+embedded-root limit to max_context+4096 and reserves max(8192, actual root size)
+for each index in normal publication and member replacement. All smaller roots
+retain their previous reserve; serialized small-root formats do not change.
+The large-summary registration and test are new in the final snapshot.
+Block format v3 is opt-in. The initial Clang runs below use identical pre-large
+production source. The separately identified final large-root checks use the
+corrected source. Earlier matrix binaries predate only the added boundary/format
+registrations and the test fixture correction that skips full native scrub on
+missing-member recovery. That correction does not change production behavior;
+full strict scrub deliberately rejects missing redundancy.
+
+Host Clang 18, C++20 -O2 -g -Wall -Wextra -Werror -pthread -Iinclude:
+  compile src/**/*.cpp; ar core.a; link tests/main.cpp or apps/taushora.cpp.
+  tests 'checkpointed array faults': PASS 233724 assertions, 68490 combined
+    native-append/map/GC fault and member-loss scenarios.
+  tests 'checkpointed pool faults': PASS 201903 assertions, 33380 combined
+    write/discard/GC fault and independent-group-loss scenarios.
+  tests 'checkpointed boundaries': PASS 94 assertions, full 32-record replay,
+    read-only overlay, maximum member loss, second clean reopen, sequence/LBA/
+    CRC/context/geometry violations. Large fixture uses 4 MiB metadata/member.
+  tests 'checkpointed format': PASS 12416 assertions, 6965 interrupted-format
+    plus member-loss scenarios; retry or reopen according to durable header.
+  tests 'checkpointed block': PASS 1459 assertions.
+  tests 'checkpointed scaling': PASS 6; exceeds legacy RAM-map LBA capacity.
+  tests 'checkpointed rebuild': PASS 395; foreground and replacement recovery.
+  tests 'checkpointed concurrency': PASS 14; writer/reader/incremental GC.
+  tests 'paged index': PASS 23242 including its fault matrix and new 32 KiB
+    context/rejection checks; substring selector runs two registered cases.
+  tests 'paged block': PASS 127691 including rebuild, scaling, GC/concurrency
+    and 50790 write/discard/GC fault/loss plus 2415 reconstruction cases.
+  tests 'pool block translation': PASS 1781. The regression log repeats this
+    subset because the earlier 'block translation' selector also selects it;
+    do not add these two identical runs to coverage totals.
+Legacy physical-block regression: PASS 102859 assertions, including 36630
+overwrite/discard/GC crash and member-loss scenarios (legacy-physical log).
+No full current core suite result is claimed.
+
+Separate-process integration, same CLI source and Clang flags:
+  TAUSHORA_CHECKPOINTED_RECOVERY=1 TAUSHORA_PAGED_CHECKSUMS=1 python3
+    tests/integration/block-file.py CLI
+  same environment, tests/integration/pool-block-file.py CLI
+Both pass mirror, RAID5 and RAID6. Pool covers migration of header and data,
+unrelated zoned data, and 4/9/36 independent maximum-member-loss combinations.
+All media are newly created disposable regular files. Inspect checks v3 and
+zero historical record reads on clean open. These are not timing benchmarks.
+
+GCC 13 dynamic ASan/UBSan:
+  -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
+  ASAN_OPTIONS=detect_leaks=0 tests-final 'checkpointed ...'
+Long matrices abort in the GCC ASan allocator, including outside the sandbox.
+These runs are NOT PASSED. A standalone standard-library string allocation
+probe, containing no project code, reproduces the same allocator crash:
+  g++ -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer
+    checkpointed-recovery-gcc-asan-allocator-probe.cpp -o allocator-probe
+  ASAN_OPTIONS=detect_leaks=0 ./allocator-probe
+Installed compiler is GCC 13.3; dynamic libasan8 package is Ubuntu 14.2.0.
+Package verification reports no changed libasan files. This observation is not
+proof of a specific compiler/runtime compatibility defect. The identical probe
+passes Clang 18 ASan/UBSan. Logs, minimal source and debugger trace are retained.
+The same standalone probe also passes GCC 13 with -static-libasan. The
+Clang focused sanitizer suite passes 94 boundary, 12416 format, 1459 block,
+6 scaling, 395 rebuild, 14 concurrency and 23242 paged-index assertions.
+Both full Clang fault matrices pass: array233724 and pool201903 assertions,
+68490 and33380 fault/loss scenarios respectively. Matching static GCC runtime
+verification is still running.
+Leak detection is disabled, not claimed as tested.
+
+Debian GCC 14 VM compilation passes, followed by 94 boundary, 12416 format,
+1459 block, 395 rebuild and 14 concurrency assertions. CLI/ublk hashes are in
+checkpointed-recovery-debian-focused.log. Filesystem acceptance is pending. Source is
+isolated in /home/lab/checkpointed-recovery, preserving prior live-control runs.
+The baseline QEMU process exited unexpectedly during a RAID6 live-control run
+and initial new-phase compile; both interrupted jobs are unqualified. Restart
+uses the same disposable overlay; fresh test fixtures are used on retry.
+
+The final 79-case registry partitions exactly once into 8 CI shards.
+CI now also runs both separate-process block harnesses with checkpointed
+recovery and paged native checksums enabled. No remote CI run is claimed.
+
+Clang 18 full array ASan/UBSan matrix now passes 233724 assertions, including
+68490 scenarios. Pool matrix also passes201903 assertions/33380 scenarios. Same -O1 sanitizer flags; no
+suppressions; ASAN_OPTIONS=detect_leaks=0.
+
+Disposable warm-file-cache recovery benchmark:
+  clang++ [optimized flags above] checkpointed-recovery-benchmark.cpp core.a
+  ./recovery-benchmark
+Source and JSONL results are archived alongside this record. Mirror, two sparse
+regular-file members, 11 logical zones, 96 MiB conventional metadata/member,
+legacy native checksums, paged block maps, 1025 historical records and 33 live
+LBAs. Three read-only reopens per format/size, no cache flush and no device power
+cut. Block-only median open time (excludes native/index assembly):
+  65536 logical blocks: v2 305.157 ms, v3 0.009963 ms.
+  1048577 logical blocks: v2 402.845 ms, v3 0.011564 ms.
+Native/index open times were 0.73–1.14 ms across individual samples (see raw
+rows; this range describes samples, not a service guarantee). v2 decodes 1025
+historical records on every open; v3 decodes zero. This demonstrates eliminated
+block-layer scans in this sparse, warm-cache fixture. It does not establish
+cold-HDD recovery performance, sustained throughput or tail latency.
+
+Baseline kernel 6.12.117, final Debian GCC 14 CLI/ublk:
+  sudo env TAUSHORA_CHECKPOINTED_RECOVERY=1 TAUSHORA_PAGED_CHECKSUMS=1
+    bash tests/integration/block-filesystem.sh build/taushora build/ublk ext4 mirror
+PASS conventional ext4 on persistent mirror: random overwrite/fsync, trim,
+daemon-death recovery, fsck and physical GC. Newly created regular-file members,
+reserved ublk ID 29. The corresponding pool XFS/RAID6 run also passes: two-group storage, random
+overwrite/fsync, trim, daemon-death recovery, xfs_repair -n and cross-group GC.
+Command uses the same environment with pool-block-filesystem.sh, xfs raid6.
+Both filesystem runs use the pre-large-root binary; its hashes are above.
+
+Final large-root correction:
+  tests-large-final 'checkpointed large summary': PASS 28 assertions.
+Three layouts, 600 data/header zones, >8192-byte protected context, write/discard,
+HDD-only zero-record recovery, maximum member losses, and persisted replacement
+intent. Final native checksum geometry (2297), checkpointed block (1459) and
+checkpointed rebuild (395) regressions pass separately. Final Clang ASan/UBSan large-root suite passes the same 28 assertions
+(checkpointed-recovery-large-asan.log), leak detection disabled. Debian GCC 14 final compilation and focused tests also pass: 28 large-root,
+94 boundary, 1459 block, 395 rebuild and 2297 native-checksum geometry assertions.
+See checkpointed-recovery-debian-final.log for final binary hashes. Earlier
+long persistence matrices and VM filesystems use the pre-large snapshot; those
+fixtures all have roots below 8192 bytes and exercise unchanged reserve values.

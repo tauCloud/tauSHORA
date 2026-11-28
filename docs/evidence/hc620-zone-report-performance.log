@@ -1,0 +1,191 @@
+HC620 zone report performance regression, Debian 13.7, Linux 7.3.4+deb13-amd64, 4Kn SAS HDDs.
+Physical workloads and percentile calculation use the unchanged baseline driver.
+Two-member mirror and three-member RAID5 replacement use a spare. Balance
+and near-full translation use two mirror groups. No external record cache.
+Each diagnostic sample rewrites 128 KiB of existing logical data and verifies it.
+Report time is time inside BLKREPORTZONE; it is part of the request duration.
+Old and new probes re-open the same initialized near-full volume separately.
+The diagnostic wrapper is absent from both full hardware workload binaries.
+
+ff533a918e83203b32813adc970ab02375f0291d1e64ee10bbbe4abcbda98492  workload source (both)
+2e60528c2d93c1b002f7d33dd6b6c73b5b04e5f4daafad6f61c142d3cd025afa  baseline workload ELF
+d95db0cd55b6811a38f22ef86cf1ece7a12fa8b68c0478c12725722c1011b1b9  fixed workload ELF
+7d8521e429c852832d981b44c990d1921c2195d2a57501e56304dcc0d3d390a3  baseline diagnostic ELF
+0c0faf8eb2bfb192c012c29532e3e81da3de4cf96a5b465818afa1b3e9e49f3e  fixed diagnostic ELF
+
+START old-probe
+rewrite128k sample=1 elapsed_ms=8073.18 report_ms=7693.24 batch_reports=4842 single_reports=10
+rewrite128k sample=2 elapsed_ms=8027.01 report_ms=7686.5 batch_reports=4842 single_reports=10
+2026-11-23T01:32:05Z PASS old-probe
+2026-11-23T01:32:05Z START new-probe
+rewrite128k sample=1 elapsed_ms=308.155 report_ms=12.515 batch_reports=0 single_reports=14
+rewrite128k sample=2 elapsed_ms=310.541 report_ms=12.8149 batch_reports=0 single_reports=14
+2026-11-23T01:32:17Z PASS new-probe
+
+root-owned results /var/tmp/taushora-hw2-root.CLosO3aB
+recovery.py: OK
+hw-bench: OK
+new-probe: OK
+old-probe: OK
+maintenance.py: OK
+2026-11-23T01:34:24Z preflight hc620-anchor 7296 ['hdd1', 'hdd2']
+2026-11-23T01:34:29Z preflight hc620-second 2118 ['hdd3', 'hdd4']
+2026-11-23T01:34:30Z verified WWN and exclusive descriptor wwn-0xREDACTED-HDD1 8:16
+2026-11-23T01:34:32Z verified WWN and exclusive descriptor wwn-0xREDACTED-HDD2 8:32
+2026-11-23T01:34:33Z verified WWN and exclusive descriptor wwn-0xREDACTED-HDD3 8:48
+2026-11-23T01:34:35Z verified WWN and exclusive descriptor wwn-0xREDACTED-HDD4 8:64
+2026-11-23T01:34:35Z CMR scan hdd4 0 GiB
+2026-11-23T01:34:35Z CMR scan hdd3 0 GiB
+2026-11-23T01:34:35Z CMR scan hdd1 0 GiB
+2026-11-23T01:34:35Z CMR scan hdd2 0 GiB
+2026-11-23T01:38:14Z CMR scan hdd1 32 GiB
+2026-11-23T01:38:15Z CMR scan hdd4 32 GiB
+2026-11-23T01:38:16Z CMR scan hdd3 32 GiB
+2026-11-23T01:38:16Z CMR scan hdd2 32 GiB
+2026-11-23T01:41:55Z CMR scan hdd1 64 GiB
+2026-11-23T01:41:58Z CMR scan hdd4 64 GiB
+2026-11-23T01:41:59Z CMR scan hdd2 64 GiB
+2026-11-23T01:42:00Z CMR scan hdd3 64 GiB
+2026-11-23T01:45:36Z CMR scan hdd1 96 GiB
+2026-11-23T01:45:41Z CMR scan hdd4 96 GiB
+2026-11-23T01:45:42Z CMR scan hdd2 96 GiB
+2026-11-23T01:45:44Z CMR scan hdd3 96 GiB
+2026-11-23T01:49:17Z CMR scan hdd1 128 GiB
+2026-11-23T01:49:24Z CMR scan hdd4 128 GiB
+2026-11-23T01:49:25Z CMR scan hdd2 128 GiB
+2026-11-23T01:49:28Z CMR scan hdd3 128 GiB
+2026-11-23T01:49:38Z fixture cleared, member label retained hdd1 CMR bytes written 16777216 sequential zones reset 4
+2026-11-23T01:49:45Z fixture cleared, member label retained hdd4 CMR bytes written 8388608 sequential zones reset 4
+2026-11-23T01:49:47Z fixture cleared, member label retained hdd2 CMR bytes written 16777216 sequential zones reset 4
+2026-11-23T01:49:49Z fixture cleared, member label retained hdd3 CMR bytes written 8388608 sequential zones reset 4
+2026-11-23T01:51:12Z START hw-bench raid5
+latency phase=raid5_idle op=read4k n=96 p50_ms=9.141053 p95_ms=10.024609 p99_ms=10.490421 max_ms=10.490421
+latency phase=raid5_idle op=append4k n=32 p50_ms=72.257543 p95_ms=80.228933 p99_ms=381.968297 max_ms=381.968297
+write_gate phase=raid5_rebuild elapsed_ms=9641.365106 steps=21
+job_progress phase=raid5_rebuild steps=32
+job phase=raid5_rebuild elapsed_s=3.812113 quantum_bytes=65536 worker_gap_ms=2 foreground_gap_ms=1
+latency phase=raid5_rebuild op=maintenance_step n=46 p50_ms=83.055061 p95_ms=181.163494 p99_ms=181.269817 max_ms=181.269817
+latency phase=raid5_rebuild op=read4k n=36 p50_ms=67.055530 p95_ms=117.583677 p99_ms=118.169655 max_ms=118.169655
+latency phase=raid5_rebuild op=append4k n=11 p50_ms=122.502814 p95_ms=180.767413 p99_ms=180.767413 max_ms=180.767413
+PASS raid5 rebuild full roster reassembly, seeded 2 MiB and 43 durable foreground appends
+2026-11-23T01:51:53Z PASS hw-bench raid5
+2026-11-23T01:51:55Z verified WWN and exclusive descriptor wwn-0xREDACTED-HDD1 8:16
+2026-11-23T01:51:56Z verified WWN and exclusive descriptor wwn-0xREDACTED-HDD2 8:32
+2026-11-23T01:51:58Z verified WWN and exclusive descriptor wwn-0xREDACTED-HDD3 8:48
+2026-11-23T01:51:59Z verified WWN and exclusive descriptor wwn-0xREDACTED-HDD4 8:64
+2026-11-23T01:51:59Z CMR scan hdd4 0 GiB
+2026-11-23T01:51:59Z CMR scan hdd1 0 GiB
+2026-11-23T01:51:59Z CMR scan hdd3 0 GiB
+2026-11-23T01:51:59Z CMR scan hdd2 0 GiB
+2026-11-23T01:55:38Z CMR scan hdd1 32 GiB
+2026-11-23T01:55:40Z CMR scan hdd4 32 GiB
+2026-11-23T01:55:40Z CMR scan hdd2 32 GiB
+2026-11-23T01:55:40Z CMR scan hdd3 32 GiB
+2026-11-23T01:59:19Z CMR scan hdd1 64 GiB
+2026-11-23T01:59:22Z CMR scan hdd4 64 GiB
+2026-11-23T01:59:23Z CMR scan hdd2 64 GiB
+2026-11-23T01:59:24Z CMR scan hdd3 64 GiB
+2026-11-23T02:03:00Z CMR scan hdd1 96 GiB
+2026-11-23T02:03:05Z CMR scan hdd4 96 GiB
+2026-11-23T02:03:07Z CMR scan hdd2 96 GiB
+2026-11-23T02:03:08Z CMR scan hdd3 96 GiB
+2026-11-23T02:06:41Z CMR scan hdd1 128 GiB
+2026-11-23T02:06:48Z CMR scan hdd4 128 GiB
+2026-11-23T02:06:50Z CMR scan hdd2 128 GiB
+2026-11-23T02:06:52Z CMR scan hdd3 128 GiB
+2026-11-23T02:07:02Z fixture cleared, member label retained hdd1 CMR bytes written 12582912 sequential zones reset 3
+2026-11-23T02:07:09Z fixture cleared, member label retained hdd4 CMR bytes written 12582912 sequential zones reset 3
+2026-11-23T02:07:11Z fixture cleared, member label retained hdd2 CMR bytes written 12582912 sequential zones reset 3
+2026-11-23T02:07:13Z fixture cleared, member label retained hdd3 CMR bytes written 12582912 sequential zones reset 3
+2026-11-23T02:08:09Z START hw-bench mirror
+latency phase=mirror_idle op=read4k n=96 p50_ms=3.393559 p95_ms=3.925716 p99_ms=4.269369 max_ms=4.269369
+latency phase=mirror_idle op=append4k n=32 p50_ms=57.781879 p95_ms=238.765142 p99_ms=291.146548 max_ms=291.146548
+write_gate phase=mirror_rebuild elapsed_ms=6914.781304 steps=18
+job_progress phase=mirror_rebuild steps=32
+job_progress phase=mirror_rebuild steps=64
+job phase=mirror_rebuild elapsed_s=5.803638 quantum_bytes=65536 worker_gap_ms=2 foreground_gap_ms=1
+latency phase=mirror_rebuild op=maintenance_step n=82 p50_ms=69.265487 p95_ms=156.241053 p99_ms=252.345510 max_ms=252.345510
+latency phase=mirror_rebuild op=read4k n=63 p50_ms=56.847197 p95_ms=100.277422 p99_ms=116.906267 max_ms=116.906267
+latency phase=mirror_rebuild op=append4k n=20 p50_ms=119.693832 p95_ms=161.871909 p99_ms=252.424034 max_ms=252.424034
+PASS mirror rebuild full roster reassembly, seeded 2 MiB and 52 durable foreground appends
+2026-11-23T02:08:41Z PASS hw-bench mirror
+2026-11-23T02:08:42Z verified WWN and exclusive descriptor wwn-0xREDACTED-HDD1 8:16
+2026-11-23T02:08:44Z verified WWN and exclusive descriptor wwn-0xREDACTED-HDD2 8:32
+2026-11-23T02:08:45Z verified WWN and exclusive descriptor wwn-0xREDACTED-HDD3 8:48
+2026-11-23T02:08:47Z verified WWN and exclusive descriptor wwn-0xREDACTED-HDD4 8:64
+2026-11-23T02:08:47Z CMR scan hdd4 0 GiB
+2026-11-23T02:08:47Z CMR scan hdd3 0 GiB
+2026-11-23T02:08:47Z CMR scan hdd2 0 GiB
+2026-11-23T02:08:47Z CMR scan hdd1 0 GiB
+2026-11-23T02:12:26Z CMR scan hdd1 32 GiB
+2026-11-23T02:12:27Z CMR scan hdd4 32 GiB
+2026-11-23T02:12:28Z CMR scan hdd2 32 GiB
+2026-11-23T02:12:28Z CMR scan hdd3 32 GiB
+2026-11-23T02:16:06Z CMR scan hdd1 64 GiB
+2026-11-23T02:16:10Z CMR scan hdd4 64 GiB
+2026-11-23T02:16:11Z CMR scan hdd2 64 GiB
+2026-11-23T02:16:12Z CMR scan hdd3 64 GiB
+2026-11-23T02:19:47Z CMR scan hdd1 96 GiB
+2026-11-23T02:19:53Z CMR scan hdd4 96 GiB
+2026-11-23T02:19:54Z CMR scan hdd2 96 GiB
+2026-11-23T02:19:56Z CMR scan hdd3 96 GiB
+2026-11-23T02:23:28Z CMR scan hdd1 128 GiB
+2026-11-23T02:23:36Z CMR scan hdd4 128 GiB
+2026-11-23T02:23:38Z CMR scan hdd2 128 GiB
+2026-11-23T02:23:40Z CMR scan hdd3 128 GiB
+2026-11-23T02:23:49Z fixture cleared, member label retained hdd1 CMR bytes written 12582912 sequential zones reset 3
+2026-11-23T02:23:57Z fixture cleared, member label retained hdd4 CMR bytes written 0 sequential zones reset 0
+2026-11-23T02:23:59Z fixture cleared, member label retained hdd2 CMR bytes written 12582912 sequential zones reset 3
+2026-11-23T02:24:01Z fixture cleared, member label retained hdd3 CMR bytes written 12582912 sequential zones reset 3
+2026-11-23T02:24:27Z START hw-bench balance
+latency phase=mirror_pool_idle op=read4k n=96 p50_ms=3.496839 p95_ms=3.919756 p99_ms=4.557962 max_ms=4.557962
+latency phase=mirror_pool_idle op=append4k n=32 p50_ms=65.088087 p95_ms=222.419199 p99_ms=231.483841 max_ms=231.483841
+job_progress phase=mirror_pool_balance steps=32
+job phase=mirror_pool_balance elapsed_s=10.134470 quantum_bytes=65536 worker_gap_ms=2 foreground_gap_ms=1
+latency phase=mirror_pool_balance op=maintenance_step n=55 p50_ms=256.093084 p95_ms=353.332028 p99_ms=481.327927 max_ms=481.327927
+latency phase=mirror_pool_balance op=read4k n=42 p50_ms=249.003603 p95_ms=342.992328 p99_ms=354.752343 max_ms=354.752343
+latency phase=mirror_pool_balance op=append4k n=14 p50_ms=307.970035 p95_ms=546.458513 p99_ms=546.458513 max_ms=546.458513
+PASS two-group mirror balance moved_extents=3 extent_payload_bytes=524288 verified_appends=46 HDD-only reopen and scrub
+2026-11-23T02:25:06Z PASS hw-bench balance
+2026-11-23T02:25:06Z START hw-bench steady
+nearfull logical_blocks=32768 occupied_blocks=31104 physical_zone_bytes=268435456 volume_zones=4 cache=none qd=1
+prefill logical_blocks=32/31104
+prefill logical_blocks=4128/31104
+prefill logical_blocks=8224/31104
+prefill logical_blocks=12320/31104
+prefill logical_blocks=16416/31104
+prefill logical_blocks=20512/31104
+prefill logical_blocks=24608/31104
+prefill logical_blocks=28704/31104
+warmup rewrites_128k=128 reclaimed=0
+warmup rewrites_128k=256 reclaimed=0
+warmup rewrites_128k=384 reclaimed=0
+warmup rewrites_128k=512 reclaimed=0
+warmup rewrites_128k=640 reclaimed=0
+warmup rewrites_128k=768 reclaimed=0
+warmup rewrites_128k=896 reclaimed=0
+warmup rewrites_128k=1024 reclaimed=0
+warmup complete rewrites_128k=1077 reclaimed=1
+steady_window=1 writes_128k=128 reads_4k=42 seconds=50.442011 write_MiB_s=0.317196 reclaimed=0
+steady_window=2 writes_128k=128 reads_4k=42 seconds=48.916575 write_MiB_s=0.327087 reclaimed=0
+steady_window=3 writes_128k=128 reads_4k=42 seconds=50.758656 write_MiB_s=0.315217 reclaimed=0
+steady_window=4 writes_128k=128 reads_4k=42 seconds=51.300350 write_MiB_s=0.311889 reclaimed=0
+steady_window=5 writes_128k=128 reads_4k=42 seconds=48.366882 write_MiB_s=0.330805 reclaimed=0
+steady_window=6 writes_128k=128 reads_4k=42 seconds=49.166792 write_MiB_s=0.325423 reclaimed=0
+steady_window=7 writes_128k=128 reads_4k=42 seconds=49.991781 write_MiB_s=0.320053 reclaimed=0
+steady_window=8 writes_128k=128 reads_4k=42 seconds=48.925153 write_MiB_s=0.327030 reclaimed=1
+steady_result seconds=397.869748 windows=8 write_MiB_s=0.321713 total_iops=3.418204 gc_reclaimed=1 gc_copies=0
+latency phase=nearfull op=read4k n=336 p50_ms=23.995554 p95_ms=48.902189 p99_ms=56.105176 max_ms=63.518085
+latency phase=nearfull op=rewrite128k n=1024 p50_ms=382.010162 p95_ms=401.314266 p99_ms=407.100412 max_ms=523.548985
+verified logical_blocks=32/32768
+verified logical_blocks=4128/32768
+verified logical_blocks=8224/32768
+verified logical_blocks=12320/32768
+verified logical_blocks=16416/32768
+verified logical_blocks=20512/32768
+verified logical_blocks=24608/32768
+verified logical_blocks=28704/32768
+PASS near-full full logical address space verified after HDD-only reopen, cached_map_pages=64 recovery_records=0
+2026-11-23T02:46:50Z PASS hw-bench steady
+2026-11-23T02:46:50Z PASS all four HDD performance workloads
+HW_RC 0

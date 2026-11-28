@@ -1,0 +1,134 @@
+2026-11-22 UTC — Debian 13 M0–M5 acceptance revalidation
+
+Stable kernel 6.12.117+deb13-amd64. Backports kernel 7.3.4+deb13-amd64.
+Both guests used the following SHA256-verified executables.
+bb10fb64bb0ae06c1b0ca0ce4def223df1ecafdeaf8b5de1f21bc5ab4f784306  ublk_lab
+bb297a3ea85a75f039b44bc281aea7acbc08723085362867fbd5ae0c69117d84  taushora
+882783f032c78fed39c45c03c0c4be3160646ac042d4f0a960b6c397747065f0  taushora_tests
+6e7c832e3ca9f46b6792554b55b91576a69cc5c00ebd82e8e65381cbdbca48ce  apps/ublk_lab.cpp
+
+Mounted pool growth, initial two cases on the corrected binary
+Stable Btrfs device-add RAID5: PASS; concurrent fsync, 1,025 MiB expanded
+payload, checked before and after exporter SIGKILL, HDD reassembly, scrub
+and clean teardown.
+Backports zoned XFS RAID6: PASS; dm-linear 16+16 zones, realtime growth,
+same expanded payload, fsync, hashes, reassembly, scrub and clean teardown.
+Guest dirty_ratio=20, dirty_background_ratio=10; both dirty byte limits 0.
+No BDI tuning. Backports exporter /proc task flags, mask 0x180000:
+PID 20250 0x580100; TIDs 20252,20256,20291 each 0x580140.
+
+M0 failure injection and growth
+Stable zoned Btrfs on two volatile ublk exports: unregistered dm target
+tau-no-target rejected by the kernel, original 1 GiB map retained, oversized
+filesystem resize rejected, preserved hash checked, I/O continued during
+valid reload and growth to 2 GiB, remount and hash passed.
+Backports zoned XFS: oversized realtime resize on original map rejected;
+preserved hash, concurrent fsync, valid 1-to-2 GiB growth, remount passed.
+Backports small Btrfs with single metadata: ordinary dm suspend/resume
+reported btrfs_unfreeze errno=-11 (super block on devid 1 got modified
+unexpectedly); filesystem switched to read-only, writer and growth failed.
+Repeat on the same Backports kernel, single metadata, using dmsetup suspend
+--nolockfs for both reloads: the invalid kernel target and premature resize
+were rejected, correct reload and resize to 2 GiB succeeded, and concurrent
+data and the preserved digest passed. This small M0 test did not fill 1 GiB.
+
+fstests source: kernel.org xfstests v2025.05.25,
+b7680adf9ff7bdc962fb95b5cbd304abd3137b69.
+Selected generic/002, generic/023, generic/024, generic/080; four tests per
+profile; skipped cases rejected. Test driver: tests/integration/fstests-smoke.sh.
+Coverage: hard-link counts, renameat2 with zero flags, RENAME_NOREPLACE
+and modification time updates from writes to mmap-ed pages.
+Stable: native Btrfs mirror 4/4, native Btrfs RAID5 4/4, translated ext4
+mirror 4/4. Each Btrfs export used 64 x 64 MiB logical zones, metadata DUP.
+Backports: zoned XFS over paired exports on mirror 4/4 and RAID5 4/4;
+native Btrfs with DUP on 64-zone mirror 4/4 and RAID5 4/4; native Btrfs
+with single metadata on 16-zone mirror 4/4 and RAID5 4/4. Total 36 passes
+in nine profiles across both kernels, using four distinct generic tests.
+
+Linux adapter SIGKILL teardown
+On the first stable pass the block node disappeared before the kernel
+accepted --delete-dead for export 31. The Linux adapter fixture now waits
+up to ten seconds for the exact transient refusal and for the control node
+to disappear after deletion. The daemon still requires a confirmed DEAD
+device. Both kernel replays passed both sector sizes (512, 4096), all six
+native and six pool layout checks, and verified clean export teardown.
+
+Backports XFS RAID5 first attempt
+All three files verified after exporter SIGKILL and remount. After the
+last unmount, dmsetup remove received EBUSY. Guest fuser identified the
+holder as the distribution's xfs_scrub_media service launched by
+xfs_scrub_all.timer at 03:11 UTC. It still held the test filesystem in a
+separate mount namespace. The mapping was removed and the exporter stopped
+after the scan released the device. A continuation using /proc fd paths
+failed the file backend's O_NOFOLLOW check before the native metadata scrub.
+The first attempt therefore did not pass the complete suite.
+The test now creates a private mount namespace; guest PID 1's mountinfo was
+checked against the running test's mountinfo to verify isolation. The new
+run starts from fresh file members and repeats the entire workload.
+The independent full replay passed with the same exporter ELF, default
+writeback parameters, 1,025 MiB of data, all pre/post-SIGKILL file hashes,
+native metadata scrub and clean teardown. The private-namespace test driver
+had SHA256 433402f5eea4116ab3c553febc820f51390534133e5e65bd58b368eb64c9e3a3.
+
+Default-writeback matrix on corrected exporter (19 suite invocations per kernel)
+
+st:
+p1-width: first rc=0, 0s
+p1-replicas: first rc=0, 0s
+p1-foreground: first rc=0, 0s
+p1-growth: first rc=0, 1s
+linux-adapter: first rc=1, 49s; final adapter harness PASS 12 layout/sector checks, clean teardown
+native-pool: first rc=0, 38s
+wide-raid6: first rc=0, 128s
+paired: first rc=0, 50s
+live-control: first rc=0, 48s
+balance: first rc=0, 135s
+replacement: first rc=0, 306s
+paired-replacement: first rc=0, 338s
+cache: first rc=0, 58s
+gc: first rc=0, 1348s
+ext4: first rc=0, 489s
+ordinary-xfs: first rc=0, 826s
+raw suite archive SHA256 bd9dd6196b9b7c1a9134b559a345e26037950acbf80220e32af858429fb163ae
+btrfs-add-mirror: first rc=0, 4392s
+raw suite archive SHA256 c35be05e5980348fc70f4e265747d777a32ca8406085967b992f88ed11ca0122
+btrfs-add-raid6: first rc=0, 5685s
+raw suite archive SHA256 804322964ea32fd4fde47be6ee105b0403f61cecc802cee0fbb124c69bd535fb
+PASS: btrfs-add live raid5; mounted group enrollment, two stable 16-zone volumes / Btrfs device add, concurrent fsync, 1025 MiB beyond old capacity, SIGKILL/reassembly and full payload hashes; paged HDD indexes
+raw mounted growth log SHA256 b443da3254141a9cb25a9217ab1843e2aaed870a7f3256f0de68455b4c7b71fa
+Passed 19/19 suites including documented replays.
+
+bp:
+p1-width: first rc=0, 0s
+p1-replicas: first rc=0, 1s
+p1-foreground: first rc=0, 0s
+p1-growth: first rc=0, 0s
+linux-adapter: first rc=0, 99s; final adapter harness PASS 12 layout/sector checks, clean teardown
+native-pool: first rc=0, 40s
+wide-raid6: first rc=0, 133s
+paired: first rc=0, 56s
+live-control: first rc=0, 51s
+balance: first rc=0, 125s
+replacement: first rc=0, 301s
+paired-replacement: first rc=0, 335s
+cache: first rc=0, 60s
+gc: first rc=0, 1341s
+ext4: first rc=0, 487s
+ordinary-xfs: first rc=0, 830s
+raw suite archive SHA256 0e08dee0ffb3576d50a85fffb701629959918927b1b772ab96c448ea96637f6a
+xfs-mirror: first rc=0, 4296s
+raw suite archive SHA256 3b1a90ca47eaf6284e5aa2fa932acfeaa7a1d1e5ac9b25a9478125ac9c7c08df
+xfs-raid5: first rc=1, 4631s; independent full workload replay PASS, clean teardown
+raw suite archive SHA256 d01243eab172ab67588963ba92de6643dec0384eae3f1cce86a0a5cd4e19ab7d
+PASS: xfs live raid6; mounted group enrollment, 16+16 physical export zones / 32 dm zones, concurrent fsync, 1025 MiB beyond old capacity, SIGKILL/reassembly and full payload hashes; paged HDD indexes
+raw mounted growth log SHA256 0ea4effc4e0b0a51b9b32e62c926837d468d2282e7b66d2901b450ced5bd7800
+Passed 19/19 suites including documented replays.
+3b30b6520b6fcfbb93abdb77953cd2099e7f9eb42ebfa15c9e3b3e1c94caadf8  bp-raid5/replay.log
+9a41f606d744a33da546175f9b9d44e4a299dd53e49fdcef9b00caf0b2756bd5  bp-raid5/mountns.log
+4017ee2f44ad2da004c8f078aa6512a378f9f837fae525924f723036002da048  st-core/linux-adapter-replay.log
+4017ee2f44ad2da004c8f078aa6512a378f9f837fae525924f723036002da048  bp-core/linux-adapter-replay.log
+163d1b94fe4de79d6d076b43a0afaf0c8ee6d8150e35af30baf4473b79628fd2  growth-final-baseline.log
+9f590743452e623391784ab4f53ad2b90d5fb7033162dd52a7b1c19a00fae461  growth-final-enhanced.log
+2552e126daafbef2eb9b9b1012fcc26640d88e419db198d10d85b79b5341eb60  fstests-enhanced-final.log
+8f62b60cfbb1ebc032f5092acf375bb35f5333a6984efa040801e2793bd358ad  other-baseline.log
+4d093fde65460debe8ecad3b2d99921776ce510dbae34edf466f470173183f8c  other-enhanced.log

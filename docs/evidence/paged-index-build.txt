@@ -1,0 +1,68 @@
+2026-11-21 protected paged-index foundation
+
+Core source: source-paged-index-core.sha256 (65 files).
+Final source: source-paged-index.sha256 (65 files).
+The final follow-up adds a persisted index membership epoch, read-only fencing
+after generic Store member replacement, and a replacement regression (10 additional assertions). Native,
+block, cache and other pre-existing library sources are unchanged.
+Existing core library sources/headers match source-incremental-gc.sha256 exactly;
+the only new library files are include/taushora/paged_index.hpp and
+src/metadata/paged_index.cpp. tests/main.cpp includes tests/paged_index.inc and
+registers its two test groups. No native/block code or on-disk format changed.
+
+Host Clang 18.1.3:
+  clang++ -std=c++20 -O2 -g -Wall -Wextra -Werror -Iinclude -pthread
+    src/*/*.cpp tests/main.cpp -o tests-final
+  ./tests-final 'paged index'
+  ./tests-final
+The focused final run passes 23223 assertions and 5760 crash/member-loss cases.
+The complete suite passes 630019 assertions (core snapshot).
+
+Host GCC 13.3 ASan/UBSan:
+  g++ -std=c++20 -O1 -g -Wall -Wextra -Werror -Iinclude -pthread
+    -fsanitize=address,undefined -fno-omit-frame-pointer
+    src/*/*.cpp tests/main.cpp -o tests-asan-final
+  ASAN_OPTIONS=detect_leaks=0 ./tests-asan-final 'paged index'
+Passes 23223 assertions. LeakSanitizer is not enabled.
+
+GCC 13.3 TSan binary, run in baseline Debian VM:
+  g++ -std=c++20 -O1 -g -Wall -Wextra -Werror -Iinclude -pthread
+    -fsanitize=thread src/*/*.cpp tests/main.cpp -o tests-tsan
+  setarch x86_64 -R ./tests-tsan 'paged index'
+No suppressions. Passes 23223 assertions including the full fault matrix and
+concurrent reader/publication checks; completion is recorded in the separate log.
+
+Debian GCC 14.2.0-19, kernel 6.12.117+deb13-cloud-amd64:
+  sha256sum -c docs/evidence/source-paged-index.sha256
+  g++ -std=c++20 -O2 -g -Wall -Wextra -Werror -Iinclude -pthread
+    -c src/metadata/paged_index.cpp -o paged-index.o
+  g++ -std=c++20 -O2 -g -Wall -Wextra -Werror -Iinclude -pthread
+    tests/main.cpp paged-index.o ../incremental-gc/build/core.a -o core-tests
+  ./core-tests 'paged index'
+The previously validated core.a is reused only after checking that every prior
+library source/header is identical to its recorded source manifest. The new
+index object is linked explicitly. Focused suite passes 23223 assertions.
+An initial link used output name 'tests', which collided with the source
+directory; relinking to core-tests fixed the invocation without source changes.
+
+Host binary hashes: paged-index-host-binaries.sha256.
+The ordinary native/block CLI and ublk daemon do not yet use this standalone
+index. Existing filesystem evidence retains its original snapshots; these tests
+do not claim that consumer integration or bounded-RAM block maps are complete.
+
+Enhanced Btrfs recheck:
+  sudo bash enhanced-btrfs-probe.sh
+Uses the preceding final incremental-GC daemon on 7.3.4+deb13-amd64, exports 20/21,
+and a 150-second bounded btrfs-growth.sh run. The first fsync waited in
+cow_file_range, as on enhanced cloud; result remains NOT QUALIFIED. Logs and
+kernel stacks were archived before cleanup. Normal forced reboot also waited
+in sync, so the disposable guest was reset using SysRq after separately syncing
+its root filesystem. It rebooted into the same generic kernel with no probe
+mount or ublk/mapper devices left. No physical host disks were used.
+
+Final follow-up uses the same Clang and ASan/UBSan command lines with outputs
+ tests-epoch and epoch-asan. Debian rebuilds paged-index.o and core-tests in
+ paged-index-final against the same unchanged core.a. The final focused suite
+passes 23233 assertions on Clang, ASan/UBSan and Debian GCC 14, including
+the member-epoch guard regression; separate final logs and hashes are recorded. The full-suite and TSan runs above precede this small follow-up.
+Store membership epochs start at zero, and the final guard accepts zero.

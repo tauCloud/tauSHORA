@@ -1,0 +1,18 @@
+Native maintenance build flags
+Clang: -std=c++20 -O2 -g -Wall -Wextra -Werror -Iinclude -pthread
+GCC host: -std=c++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Iinclude -pthread
+ASAN_OPTIONS=detect_leaks=0 (host sandbox limitation)
+VM GCC: -std=c++20 -O2 -g -Wall -Wextra -Wpedantic -Werror -Iinclude -pthread; ublk links -luring
+All src/**/*.cpp compiled.
+Ubuntu clang version 18.1.3 (1ubuntu1)
+Target: x86_64-pc-linux-gnu
+Thread model: posix
+InstalledDir: /usr/bin
+g++ (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+Copyright (C) 2023 Free Software Foundation, Inc.
+This is free software; see the source for copying conditions.  There is NO
+warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+
+4b2a313b899a375b20b6ce7e671814138a16f793fa7cd8c4febf8f052708bae4  /tmp/taushora-maintenance-tests
+f2bb8bb3b52fc78d4c4c90849307c29c16f52cc07aedebd7ce3eeea6065b99b3  /tmp/taushora-maintenance-cli
+81e877b81f1804021f1d5d0d93008484c999a74d939a3994cd3fc5ad8a963a84  /tmp/taushora-maintenance-asan

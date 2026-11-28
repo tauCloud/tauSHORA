@@ -1,0 +1,238 @@
+Debian 13 Backports real HC620 four-member RAID5; same ext4 test volumes and previous test methodology.
+Baseline / writeback repeat the previous 64 MiB overwrite, clean hot reads and 128 fsyncs with no SSD or 16 MiB SSD cache.
+A third ext4 run increases the P4801X cache to 256 MiB (90/75 percent, writeback_jobs 128).
+The raw SSD stream uses identical 128 KiB data and eight fsyncs in a serial-checked range at 2 GiB.
+All writeback runs explicitly drain and independently reopen HDD-only for e2fsck and content checks.
+fio 3.36, libaio, direct I/O, one job, common 8 MiB working set, 1 s ramp, 8 s measured, except full-set seed.
+All fio writes end with fsync. random-write-fsync additionally flushes each write.
+Read-after-write follows a full overwrite. Clean random/sequential reads precede any cached data writes.
+Raw SSD uses byte offset 2 GiB. ext4 uses a separately seeded ordinary file. Rates include application and transport overhead.
+The marker and ublk device are scoped to the lab experiment. No physical power or hotplug operations.
+
+22de9913301dab04911040a6ef768c53144a688a4ead1a7ebf29d0a74d206c88  cli
+2462e99c44a6d0fe5b3a0ef2752b76acca0a8ba7dbe7a9a03d9fff037db5815a  daemon
+607a979bac977ab2e1e1e5881398a8e384205c952a707d1645b94bbd0e4350f7  before-probe
+1daf81e2651de87fbbcdd242b288a0a4c34bbcae134919b9bbd24331f9e043c2  new-probe
+837c4593da8ac8bac3a4d45ecf40b98d73e5faf02111ecba9f67bd447b893a30  matrix.py
+1ed7be9c347093d4aaf78f2698ccf88d18a8605716437d097e41ee240c6f5248  workload.py
+
+results /var/tmp/tauext4-root.5GveaAOh
+cli: OK
+daemon: OK
+before-probe: OK
+new-probe: OK
+perf.py: OK
+compare.py: OK
+workload.py: OK
+matrix.py: OK
+fio.tar.gz: OK
+{"event": "environment", "fio": "3.36", "kernel": "7.3.4+deb13-amd64", "pool": "99862db7-3a53-4223-9703-aaa2a637b2d7", "serial": "REDACTED-OPTANE", "wwn": ["REDACTED-HDD1", "REDACTED-HDD2", "REDACTED-HDD3", "REDACTED-HDD4"]}
+PROFILE before-probe
+blocks=1 sample=0 wall_ms=104.707 checkpoints=2 write_bank=24/98304/6.32932 write_aux=16/262144/4.58008 write_data=0/0/0 read_bank=0/0/0 read_aux=15/61440/2.00342 read_data=0/0/0 fsync=32/0/277.931
+blocks=1 sample=1 wall_ms=91.5263 checkpoints=2 write_bank=24/98304/6.13779 write_aux=16/294912/5.03854 write_data=0/0/0 read_bank=0/0/0 read_aux=15/61440/2.09652 read_data=0/0/0 fsync=32/0/226.608
+blocks=1 sample=2 wall_ms=91.4384 checkpoints=2 write_bank=24/98304/6.32828 write_aux=16/327680/4.50167 write_data=0/0/0 read_bank=0/0/0 read_aux=15/61440/2.13463 read_data=0/0/0 fsync=32/0/224.643
+blocks=1 sample=3 wall_ms=107.97 checkpoints=2 write_bank=24/98304/6.3254 write_aux=16/360448/4.60912 write_data=0/0/0 read_bank=0/0/0 read_aux=15/61440/2.15121 read_data=0/0/0 fsync=32/0/241.981
+blocks=1 sample=4 wall_ms=91.7858 checkpoints=2 write_bank=24/98304/7.0861 write_aux=16/393216/4.67504 write_data=0/0/0 read_bank=0/0/0 read_aux=15/61440/2.26723 read_data=0/0/0 fsync=32/0/222.509
+blocks=1 sample=5 wall_ms=91.5543 checkpoints=2 write_bank=24/98304/6.55251 write_aux=16/425984/5.04209 write_data=0/0/0 read_bank=0/0/0 read_aux=15/61440/2.27423 read_data=0/0/0 fsync=32/0/219.867
+blocks=32 sample=0 wall_ms=276.379 checkpoints=3 write_bank=36/147456/9.81096 write_aux=32/753664/9.4467 write_data=4/262144/1.77346 read_bank=0/0/0 read_aux=32/131072/4.39811 read_data=4/262144/1.17829 fsync=52/0/501.192
+blocks=32 sample=1 wall_ms=271.656 checkpoints=3 write_bank=36/147456/8.87531 write_aux=36/245760/10.6825 write_data=8/524288/3.59226 read_bank=0/0/0 read_aux=35/143360/4.52441 read_data=8/524288/2.3388 fsync=56/0/477.754
+blocks=32 sample=2 wall_ms=210.86 checkpoints=3 write_bank=36/147456/9.62129 write_aux=32/491520/9.9434 write_data=4/262144/1.69462 read_bank=0/0/0 read_aux=31/126976/4.18444 read_data=4/262144/1.18426 fsync=52/0/461.517
+blocks=32 sample=3 wall_ms=202.866 checkpoints=3 write_bank=36/147456/9.46834 write_aux=32/753664/9.69819 write_data=4/262144/1.67632 read_bank=0/0/0 read_aux=31/126976/4.17479 read_data=4/262144/1.1967 fsync=52/0/426.705
+blocks=32 sample=4 wall_ms=277.158 checkpoints=3 write_bank=36/147456/9.81231 write_aux=32/229376/9.36468 write_data=8/524288/3.34185 read_bank=0/0/0 read_aux=31/126976/4.34532 read_data=8/524288/2.19929 fsync=56/0/497.46
+blocks=32 sample=5 wall_ms=205.298 checkpoints=3 write_bank=36/147456/9.61244 write_aux=32/491520/9.85937 write_data=4/262144/1.75277 read_bank=0/0/0 read_aux=31/126976/3.9958 read_data=4/262144/1.09724 fsync=52/0/426.605
+PROFILE new-probe
+blocks=1 sample=0 wall_ms=61.9443 checkpoints=1 write_bank=12/49152/3.26387 write_aux=16/458752/4.97529 write_data=0/0/0 read_bank=0/0/0 read_aux=16/458752/2.80842 read_data=0/0/0 fsync=16/0/179.452
+blocks=1 sample=1 wall_ms=47.9116 checkpoints=1 write_bank=12/49152/3.36673 write_aux=16/491520/4.76669 write_data=0/0/0 read_bank=0/0/0 read_aux=16/491520/2.77509 read_data=0/0/0 fsync=16/0/144.434
+blocks=1 sample=2 wall_ms=50.8512 checkpoints=1 write_bank=12/49152/3.35512 write_aux=16/524288/5.11481 write_data=0/0/0 read_bank=0/0/0 read_aux=16/524288/2.73879 read_data=0/0/0 fsync=16/0/145.832
+blocks=1 sample=3 wall_ms=47.8059 checkpoints=1 write_bank=12/49152/3.20911 write_aux=16/557056/5.09869 write_data=0/0/0 read_bank=0/0/0 read_aux=16/557056/2.90745 read_data=0/0/0 fsync=16/0/142.231
+blocks=1 sample=4 wall_ms=50.8592 checkpoints=1 write_bank=12/49152/3.29525 write_aux=16/589824/5.14278 write_data=0/0/0 read_bank=0/0/0 read_aux=16/589824/2.94302 read_data=0/0/0 fsync=16/0/144.305
+blocks=1 sample=5 wall_ms=47.7993 checkpoints=1 write_bank=12/49152/3.32075 write_aux=16/622592/5.18778 write_data=0/0/0 read_bank=0/0/0 read_aux=16/622592/2.7538 read_data=0/0/0 fsync=16/0/142.488
+blocks=32 sample=0 wall_ms=222.67 checkpoints=1 write_bank=12/49152/3.60708 write_aux=32/163840/8.95497 write_data=8/524288/3.73532 read_bank=0/0/0 read_aux=32/163840/4.05699 read_data=8/524288/2.35677 fsync=28/0/329.964
+blocks=32 sample=1 wall_ms=183.509 checkpoints=1 write_bank=12/49152/3.4921 write_aux=32/425984/9.29595 write_data=4/262144/1.92613 read_bank=0/0/0 read_aux=32/425984/4.54662 read_data=4/262144/1.24669 fsync=24/0/318.923
+blocks=32 sample=2 wall_ms=196.87 checkpoints=1 write_bank=12/49152/3.1435 write_aux=32/688128/9.6468 write_data=4/262144/1.83899 read_bank=0/0/0 read_aux=32/688128/4.97883 read_data=4/262144/1.26448 fsync=24/0/349.407
+blocks=32 sample=3 wall_ms=218.746 checkpoints=1 write_bank=12/49152/3.55184 write_aux=32/163840/9.25029 write_data=8/524288/3.63782 read_bank=0/0/0 read_aux=32/163840/4.16769 read_data=8/524288/2.48073 fsync=28/0/333.801
+blocks=32 sample=4 wall_ms=194.791 checkpoints=1 write_bank=12/49152/3.66438 write_aux=32/425984/9.19842 write_data=4/262144/1.98686 read_bank=0/0/0 read_aux=32/425984/4.49149 read_data=4/262144/1.18691 fsync=24/0/334.403
+blocks=32 sample=5 wall_ms=194.023 checkpoints=1 write_bank=12/49152/3.14527 write_aux=32/688128/9.85867 write_data=4/262144/1.96587 read_bank=0/0/0 read_aux=32/688128/5.13329 read_data=4/262144/1.25528 fsync=24/0/340.752
+{"event": "start", "volume": "baseline"}
+{"event": "array", "group": {"available": true, "block_size": 4096, "capacity_blocks": 196608, "id": "1014e759-92e6-4735-9225-3b10239e668b", "layout": "raid5", "members": 4, "writable": false, "zone_blocks": 262144, "zones": 12}, "mode": "baseline", "pool": "99862db7-3a53-4223-9703-aaa2a637b2d7"}
+{"event": "hot_read_4k", "max_ms": 2.326858, "n": 256, "p50_ms": 1.871731, "p95_ms": 2.152009, "p99_ms": 2.28688}
+{"event": "hot_read_rate", "iops": 517.2256361157067}
+{"event": "fsync_4k", "max_ms": 281.911138, "n": 128, "p50_ms": 151.388967, "p95_ms": 273.570559, "p99_ms": 281.878173}
+{"event": "write_plus_fsync_4k", "max_ms": 281.937989, "n": 128, "p50_ms": 151.427138, "p95_ms": 273.61222, "p99_ms": 281.9082}
+{"event": "stream_window", "mib": 8, "seconds": 13.239483177982038, "window": 1}
+{"event": "stream_window", "mib": 8, "seconds": 13.708210696990136, "window": 2}
+{"event": "stream_window", "mib": 8, "seconds": 13.083331573026953, "window": 3}
+{"event": "stream_window", "mib": 8, "seconds": 12.9414680970076, "window": 4}
+{"event": "stream_window", "mib": 8, "seconds": 13.233066979009891, "window": 5}
+{"event": "stream_window", "mib": 8, "seconds": 13.433214997989126, "window": 6}
+{"event": "stream_window", "mib": 8, "seconds": 12.841610261995811, "window": 7}
+{"event": "stream_window", "mib": 8, "seconds": 12.741562943992903, "window": 8}
+{"event": "direct_write_128k", "max_ms": 340.123315, "n": 512, "p50_ms": 193.169485, "p95_ms": 234.779202, "p99_ms": 306.829707}
+{"event": "stream", "last32_mib_s": 0.6124465774414257, "mib": 64, "mib_s": 0.6082292988585988, "seconds": 105.22347430500668}
+{"event": "stream_to_origin", "mib": 64, "mib_s": 0.6067675579004955, "seconds": 105.47696422901936}
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+/dev/ublkb28: 15/32768 files (6.7% non-contiguous), 22969/32768 blocks
+{"event": "verified", "file": "hot", "sha256": "0ecfc7601425928420f4d030e7887136fa90d5ae404adcd7c9db4bd98888cdbd"}
+{"event": "verified", "file": "sync", "sha256": "f9af504457a192ceb89d6c6aeaa57e5da3d5609b038f32155a5a6e1d0cb692a6"}
+{"event": "verified", "file": "stream", "sha256": "3ea77dd289906ef638572b6919c0681440d314b3b320016cad540792122e4358"}
+{"event": "pass", "mode": "baseline"}
+{"event": "start", "volume": "writeback"}
+{"event": "array", "group": {"available": true, "block_size": 4096, "capacity_blocks": 196608, "id": "1014e759-92e6-4735-9225-3b10239e668b", "layout": "raid5", "members": 4, "writable": false, "zone_blocks": 262144, "zones": 12}, "mode": "writeback", "pool": "99862db7-3a53-4223-9703-aaa2a637b2d7"}
+{"event": "verified_cache_range", "length": 16777216, "offset": 1073741824, "serial": "REDACTED-OPTANE"}
+{"event": "writecache_status", "line": "0 262144 writecache 0 4080 4080 0 163 0 0 0 0 0 0 0 0 0", "phase": "empty"}
+{"event": "hot_read_4k", "max_ms": 2.441777, "n": 256, "p50_ms": 1.866883, "p95_ms": 2.191585, "p99_ms": 2.275936}
+{"event": "hot_read_rate", "iops": 516.796400832836}
+{"event": "writecache_status", "line": "0 262144 writecache 0 4080 4079 0 712 0 1 0 0 0 1 0 0 0", "phase": "after_hot_read"}
+{"event": "fsync_4k", "max_ms": 0.50346, "n": 128, "p50_ms": 0.118939, "p95_ms": 0.201968, "p99_ms": 0.32105}
+{"event": "write_plus_fsync_4k", "max_ms": 0.528871, "n": 128, "p50_ms": 0.12612, "p95_ms": 0.214116, "p99_ms": 0.333336}
+{"event": "writecache_status", "line": "0 262144 writecache 0 4080 3931 0 712 0 149 0 0 0 149 0 128 0", "phase": "after_fsync"}
+{"event": "stream_window", "mib": 8, "seconds": 0.008251221006503329, "window": 1}
+{"event": "stream_window", "mib": 8, "seconds": 1.1510621049965266, "window": 2}
+{"event": "stream_window", "mib": 8, "seconds": 12.824967358988943, "window": 3}
+{"event": "stream_window", "mib": 8, "seconds": 13.349905709997984, "window": 4}
+{"event": "stream_window", "mib": 8, "seconds": 13.308427498006495, "window": 5}
+{"event": "stream_window", "mib": 8, "seconds": 12.79980617799447, "window": 6}
+{"event": "stream_window", "mib": 8, "seconds": 13.391156435012817, "window": 7}
+{"event": "stream_window", "mib": 8, "seconds": 13.399981844006106, "window": 8}
+{"event": "direct_write_128k", "max_ms": 374.878537, "n": 512, "p50_ms": 190.106409, "p95_ms": 241.508821, "p99_ms": 266.667767}
+{"event": "stream", "last32_mib_s": 0.6049221156578091, "mib": 64, "mib_s": 0.7976577448659739, "seconds": 80.23491329699755}
+{"event": "writecache_status", "line": "0 262144 writecache 0 4080 0 0 713 0 16594 0 1 12513 4080 0 148 0", "phase": "after_stream"}
+{"event": "writecache_status", "line": "0 262144 writecache 0 4080 0 0 713 0 16599 0 5 12514 4080 0 155 0", "phase": "unmounted"}
+{"event": "writecache_status", "line": "0 262144 writecache 0 4080 4080 0 713 0 16599 0 5 12514 4080 0 155 0", "phase": "suspended_clean"}
+{"event": "drain", "seconds": 27.516448267007945}
+{"event": "stream_to_origin", "mib": 64, "mib_s": 0.5935981399159502, "seconds": 107.81704944200465}
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+/dev/ublkb28: 15/32768 files (6.7% non-contiguous), 22969/32768 blocks
+{"event": "verified", "file": "hot", "sha256": "0ecfc7601425928420f4d030e7887136fa90d5ae404adcd7c9db4bd98888cdbd"}
+{"event": "verified", "file": "sync", "sha256": "f9af504457a192ceb89d6c6aeaa57e5da3d5609b038f32155a5a6e1d0cb692a6"}
+{"event": "verified", "file": "stream", "sha256": "3ea77dd289906ef638572b6919c0681440d314b3b320016cad540792122e4358"}
+{"event": "restored_cache_range", "length": 16777216, "offset": 1073741824}
+{"event": "pass", "mode": "writeback"}
+{"cache_mib": 256, "event": "profile_start", "high": 90, "jobs": 128, "low": 75, "mode": "burst-256MiB"}
+{"event": "start", "volume": "writeback"}
+{"event": "array", "group": {"available": true, "block_size": 4096, "capacity_blocks": 196608, "id": "1014e759-92e6-4735-9225-3b10239e668b", "layout": "raid5", "members": 4, "writable": false, "zone_blocks": 262144, "zones": 12}, "mode": "writeback", "pool": "99862db7-3a53-4223-9703-aaa2a637b2d7"}
+{"event": "verified_cache_range", "length": 268435456, "offset": 1073741824, "serial": "REDACTED-OPTANE"}
+{"event": "writecache_status", "line": "0 262144 writecache 0 65280 65280 0 163 0 0 0 0 0 0 0 0 0", "phase": "empty"}
+{"event": "hot_read_4k", "max_ms": 2.324954, "n": 256, "p50_ms": 1.891877, "p95_ms": 2.220474, "p99_ms": 2.278234}
+{"event": "hot_read_rate", "iops": 512.5390547502086}
+{"event": "writecache_status", "line": "0 262144 writecache 0 65280 65279 0 713 0 1 0 0 0 1 0 0 0", "phase": "after_hot_read"}
+{"event": "fsync_4k", "max_ms": 0.529561, "n": 128, "p50_ms": 0.133772, "p95_ms": 0.224899, "p99_ms": 0.337516}
+{"event": "write_plus_fsync_4k", "max_ms": 0.579871, "n": 128, "p50_ms": 0.141914, "p95_ms": 0.232802, "p99_ms": 0.352551}
+{"event": "writecache_status", "line": "0 262144 writecache 0 65280 65131 0 713 0 149 0 0 0 149 0 128 0", "phase": "after_fsync"}
+{"event": "stream_window", "mib": 8, "seconds": 0.008132685004966334, "window": 1}
+{"event": "stream_window", "mib": 8, "seconds": 0.007674424996366724, "window": 2}
+{"event": "stream_window", "mib": 8, "seconds": 0.007668809994356707, "window": 3}
+{"event": "stream_window", "mib": 8, "seconds": 0.007566416985355318, "window": 4}
+{"event": "stream_window", "mib": 8, "seconds": 0.007784993998939171, "window": 5}
+{"event": "stream_window", "mib": 8, "seconds": 0.007710406993282959, "window": 6}
+{"event": "stream_window", "mib": 8, "seconds": 0.007554076000815257, "window": 7}
+{"event": "stream_window", "mib": 8, "seconds": 0.007882739999331534, "window": 8}
+{"event": "direct_write_128k", "max_ms": 0.174648, "n": 512, "p50_ms": 0.087279, "p95_ms": 0.120612, "p99_ms": 0.138789}
+{"event": "stream", "last32_mib_s": 1034.520093011584, "mib": 64, "mib_s": 1027.6846356694512, "seconds": 0.06227591400966048}
+{"event": "writecache_status", "line": "0 262144 writecache 0 65280 48723 0 713 0 16557 0 0 0 16557 0 136 0", "phase": "after_stream"}
+{"event": "writecache_status", "line": "0 262144 writecache 0 65280 48722 0 713 0 16563 0 5 0 16558 0 143 0", "phase": "unmounted"}
+{"event": "writecache_status", "line": "0 262144 writecache 0 65280 65280 0 713 0 16563 0 5 0 16558 0 143 0", "phase": "suspended_clean"}
+{"event": "drain", "seconds": 103.76875714102061}
+{"event": "stream_to_origin", "mib": 64, "mib_s": 0.6163345718423193, "seconds": 103.8397048030165}
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+/dev/ublkb28: 15/32768 files (6.7% non-contiguous), 22969/32768 blocks
+{"event": "verified", "file": "hot", "sha256": "0ecfc7601425928420f4d030e7887136fa90d5ae404adcd7c9db4bd98888cdbd"}
+{"event": "verified", "file": "sync", "sha256": "f9af504457a192ceb89d6c6aeaa57e5da3d5609b038f32155a5a6e1d0cb692a6"}
+{"event": "verified", "file": "stream", "sha256": "3ea77dd289906ef638572b6919c0681440d314b3b320016cad540792122e4358"}
+{"event": "restored_cache_range", "length": 268435456, "offset": 1073741824}
+{"event": "pass", "mode": "writeback"}
+{"event": "raw_stream", "last32_mib_s": 1146.9839503633325, "mib": 64, "mib_s": 1113.952463604107, "seconds": 0.05745307999313809}
+{"bs": "4k", "bytes": 8388608, "depth": {"1": 100.0, "16": 0.0, "2": 0.0, "32": 0.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.0, "event": "fio", "mode": "raw-ssd", "qd": 1, "rw": "randread", "scenario": "clean-random-read", "stats": {"read": {"iops": 43741.28234, "ios": 349974, "kib_s": 174965, "p50_us": 21.12, "p99_us": 38.656}}, "version": "fio-3.36"}
+{"bs": "4k", "bytes": 8388608, "depth": {"1": 0.0, "16": 0.0, "2": 0.0, "32": 100.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.0, "event": "fio", "mode": "raw-ssd", "qd": 32, "rw": "randread", "scenario": "clean-random-read", "stats": {"read": {"iops": 198437.820272, "ios": 1587701, "kib_s": 793767, "p50_us": 156.672, "p99_us": 209.92}}, "version": "fio-3.36"}
+{"bs": "128k", "bytes": 8388608, "depth": {"1": 100.0, "16": 0.0, "2": 0.0, "32": 0.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.0, "event": "fio", "mode": "raw-ssd", "qd": 1, "rw": "read", "scenario": "sequential-read", "stats": {"read": {"iops": 12916.260467, "ios": 103343, "kib_s": 1653281, "p50_us": 72.192, "p99_us": 113.152}}, "version": "fio-3.36"}
+{"bs": "4k", "bytes": 8388608, "depth": {"1": 100.0, "16": 0.0, "2": 0.0, "32": 0.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.0, "event": "fio", "mode": "raw-ssd", "qd": 1, "rw": "randwrite", "scenario": "random-write", "stats": {"write": {"iops": 44987.126609, "ios": 359942, "kib_s": 179948, "p50_us": 20.352, "p99_us": 39.68}}, "version": "fio-3.36"}
+{"bs": "4k", "bytes": 8388608, "depth": {"1": 0.0, "16": 0.0, "2": 0.0, "32": 100.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.0, "event": "fio", "mode": "raw-ssd", "qd": 32, "rw": "randwrite", "scenario": "random-write", "stats": {"write": {"iops": 212850.768654, "ios": 1703019, "kib_s": 851418, "p50_us": 144.384, "p99_us": 203.776}}, "version": "fio-3.36"}
+{"bs": "4k", "bytes": 8388608, "depth": {"1": 199.999707, "16": 0.0, "2": 0.0, "32": 0.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.0, "event": "fio", "mode": "raw-ssd", "qd": 1, "rw": "randwrite", "scenario": "random-write-fsync", "stats": {"sync": {"iops": null, "ios": 341475, "kib_s": null, "p50_us": 18.56, "p99_us": 36.096}, "write": {"iops": 42679.165104, "ios": 341476, "kib_s": 170716, "p50_us": 20.096, "p99_us": 38.656}}, "version": "fio-3.36"}
+{"bs": "4k", "bytes": 8388608, "depth": {"1": 0.0, "16": 0.0, "2": 0.0, "32": 100.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.0, "event": "fio", "mode": "raw-ssd", "qd": 32, "rw": "randrw", "scenario": "mixed-70r30w", "stats": {"read": {"iops": 141662.417198, "ios": 1133441, "kib_s": 566663, "p50_us": 152.576, "p99_us": 209.92}, "write": {"iops": 60633.545807, "ios": 485129, "kib_s": 242536, "p50_us": 150.528, "p99_us": 209.92}}, "version": "fio-3.36"}
+{"bs": "128k", "bytes": 8388608, "depth": {"1": 100.0, "16": 0.0, "2": 0.0, "32": 0.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.0, "event": "fio", "mode": "raw-ssd", "qd": 1, "rw": "write", "scenario": "sequential-write", "stats": {"write": {"iops": 11264.091989, "ios": 90124, "kib_s": 1441803, "p50_us": 79.36, "p99_us": 134.144}}, "version": "fio-3.36"}
+{"bs": "128k", "bytes": 8388608, "depth": {"1": 100.0, "16": 0.0, "2": 0.0, "32": 0.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 0.006, "event": "fio", "mode": "raw-ssd", "qd": 1, "rw": "write", "scenario": "seed-written-set", "stats": {"write": {"iops": 9142.857143, "ios": 64, "kib_s": 1170285, "p50_us": 82.432, "p99_us": 144.384}}, "version": "fio-3.36"}
+{"bs": "4k", "bytes": 8388608, "depth": {"1": 0.0, "16": 0.0, "2": 0.0, "32": 100.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.0, "event": "fio", "mode": "raw-ssd", "qd": 32, "rw": "randread", "scenario": "read-after-write", "stats": {"read": {"iops": 205573.053368, "ios": 1644790, "kib_s": 822308, "p50_us": 150.528, "p99_us": 205.824}}, "version": "fio-3.36"}
+{"event": "raw_range_cleared", "length": 8388608, "offset": 2147483648}
+{"bs": "4k", "bytes": 8388608, "depth": {"1": 100.0, "16": 0.0, "2": 0.0, "32": 0.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.001, "event": "fio", "mode": "uncached", "qd": 1, "rw": "randread", "scenario": "clean-random-read", "stats": {"read": {"iops": 492.251937, "ios": 3939, "kib_s": 1969, "p50_us": 1941.504, "p99_us": 2408.448}}, "version": "fio-3.36"}
+{"bs": "4k", "bytes": 8388608, "depth": {"1": 0.0, "16": 0.0, "2": 0.0, "32": 100.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.06, "event": "fio", "mode": "uncached", "qd": 32, "rw": "randread", "scenario": "clean-random-read", "stats": {"read": {"iops": 543.605012, "ios": 4382, "kib_s": 2189, "p50_us": 55836.672, "p99_us": 132644.864}}, "version": "fio-3.36"}
+{"bs": "128k", "bytes": 8388608, "depth": {"1": 100.0, "16": 0.0, "2": 0.0, "32": 0.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.001, "event": "fio", "mode": "uncached", "qd": 1, "rw": "read", "scenario": "sequential-read", "stats": {"read": {"iops": 186.453387, "ios": 1492, "kib_s": 23866, "p50_us": 4882.432, "p99_us": 7307.264}}, "version": "fio-3.36"}
+{"bs": "4k", "bytes": 8388608, "depth": {"1": 100.0, "16": 0.0, "2": 0.0, "32": 0.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.151, "event": "fio", "mode": "uncached", "qd": 1, "rw": "randwrite", "scenario": "random-write", "stats": {"write": {"iops": 16.192345, "ios": 132, "kib_s": 64, "p50_us": 51642.368, "p99_us": 193986.56}}, "version": "fio-3.36"}
+{"bs": "4k", "bytes": 8388608, "depth": {"1": 0.0, "16": 0.0, "2": 0.0, "32": 100.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 10.064, "event": "fio", "mode": "uncached", "qd": 32, "rw": "randwrite", "scenario": "random-write", "stats": {"write": {"iops": 13.512171, "ios": 136, "kib_s": 66, "p50_us": 1870659.584, "p99_us": 6140461.056}}, "version": "fio-3.36"}
+{"bs": "4k", "bytes": 8388608, "depth": {"1": 200.0, "16": 0.0, "2": 0.0, "32": 0.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.081, "event": "fio", "mode": "uncached", "qd": 1, "rw": "randwrite", "scenario": "random-write-fsync", "stats": {"sync": {"iops": null, "ios": 45, "kib_s": null, "p50_us": 160432.128, "p99_us": 320864.256}, "write": {"iops": 5.567929, "ios": 45, "kib_s": 22, "p50_us": 51118.08, "p99_us": 62128.128}}, "version": "fio-3.36"}
+{"bs": "4k", "bytes": 8388608, "depth": {"1": 0.0, "16": 0.0, "2": 0.0, "32": 100.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 9.378, "event": "fio", "mode": "uncached", "qd": 32, "rw": "randrw", "scenario": "mixed-70r30w", "stats": {"read": {"iops": 32.199595, "ios": 302, "kib_s": 136, "p50_us": 497025.024, "p99_us": 1451229.184}, "write": {"iops": 13.007783, "ios": 122, "kib_s": 57, "p50_us": 859832.32, "p99_us": 3808428.032}}, "version": "fio-3.36"}
+{"bs": "128k", "bytes": 8388608, "depth": {"1": 100.0, "16": 0.0, "2": 0.0, "32": 0.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.248, "event": "fio", "mode": "uncached", "qd": 1, "rw": "write", "scenario": "sequential-write", "stats": {"write": {"iops": 4.727846, "ios": 39, "kib_s": 605, "p50_us": 198180.864, "p99_us": 242221.056}}, "version": "fio-3.36"}
+{"bs": "128k", "bytes": 8388608, "depth": {"1": 100.0, "16": 0.0, "2": 0.0, "32": 0.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 13.268, "event": "fio", "mode": "uncached", "qd": 1, "rw": "write", "scenario": "seed-written-set", "stats": {"write": {"iops": 4.823272, "ios": 64, "kib_s": 617, "p50_us": 198180.864, "p99_us": 320864.256}}, "version": "fio-3.36"}
+{"bs": "4k", "bytes": 8388608, "depth": {"1": 0.0, "16": 0.0, "2": 0.0, "32": 100.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.058, "event": "fio", "mode": "uncached", "qd": 32, "rw": "randread", "scenario": "read-after-write", "stats": {"read": {"iops": 539.024693, "ios": 4344, "kib_s": 2171, "p50_us": 55836.672, "p99_us": 141557.76}}, "version": "fio-3.36"}
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+/dev/ublkb28: 16/32768 files (6.3% non-contiguous), 25017/32768 blocks
+{"event": "matrix_verified", "mode": "uncached", "sha256": "2f8e354cd93506ed33457e5ad59c88d7f73f50701e9e20b6a624bcff8e3c6398"}
+{"event": "verified_cache_range", "length": 16777216, "offset": 1073741824, "serial": "REDACTED-OPTANE"}
+{"event": "writecache_status", "line": "0 262144 writecache 0 4080 4080 0 163 0 0 0 0 0 0 0 0 0", "phase": "empty-reference-16MiB"}
+{"bs": "4k", "bytes": 8388608, "depth": {"1": 100.0, "16": 0.0, "2": 0.0, "32": 0.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.001, "event": "fio", "mode": "reference-16MiB", "qd": 1, "rw": "randread", "scenario": "clean-random-read", "stats": {"read": {"iops": 505.373657, "ios": 4044, "kib_s": 2021, "p50_us": 1925.12, "p99_us": 2375.68}}, "version": "fio-3.36"}
+{"bs": "4k", "bytes": 8388608, "depth": {"1": 0.0, "16": 0.0, "2": 0.0, "32": 100.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.059, "event": "fio", "mode": "reference-16MiB", "qd": 32, "rw": "randread", "scenario": "clean-random-read", "stats": {"read": {"iops": 543.548387, "ios": 4381, "kib_s": 2189, "p50_us": 55836.672, "p99_us": 132644.864}}, "version": "fio-3.36"}
+{"bs": "128k", "bytes": 8388608, "depth": {"1": 100.0, "16": 0.0, "2": 0.0, "32": 0.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.002, "event": "fio", "mode": "reference-16MiB", "qd": 1, "rw": "read", "scenario": "sequential-read", "stats": {"read": {"iops": 188.179433, "ios": 1506, "kib_s": 24086, "p50_us": 4816.896, "p99_us": 7110.656}}, "version": "fio-3.36"}
+{"bs": "4k", "bytes": 8388608, "depth": {"1": 100.0, "16": 0.0, "2": 0.0, "32": 0.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.0, "event": "fio", "mode": "reference-16MiB", "qd": 1, "rw": "randwrite", "scenario": "random-write", "stats": {"write": {"iops": 33898.012748, "ios": 271218, "kib_s": 135592, "p50_us": 26.752, "p99_us": 51.968}}, "version": "fio-3.36"}
+{"bs": "4k", "bytes": 8388608, "depth": {"1": 0.0, "16": 0.0, "2": 0.0, "32": 100.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.0, "event": "fio", "mode": "reference-16MiB", "qd": 32, "rw": "randwrite", "scenario": "random-write", "stats": {"write": {"iops": 136971.753531, "ios": 1095911, "kib_s": 547903, "p50_us": 220.16, "p99_us": 309.248}}, "version": "fio-3.36"}
+{"bs": "4k", "bytes": 8388608, "depth": {"1": 200.0, "16": 0.0, "2": 0.0, "32": 0.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.023, "event": "fio", "mode": "reference-16MiB", "qd": 1, "rw": "randwrite", "scenario": "random-write-fsync", "stats": {"sync": {"iops": null, "ios": 27480, "kib_s": null, "p50_us": 44.8, "p99_us": 309.248}, "write": {"iops": 3424.725823, "ios": 27480, "kib_s": 13698, "p50_us": 28.8, "p99_us": 57.6}}, "version": "fio-3.36"}
+{"bs": "4k", "bytes": 8388608, "depth": {"1": 0.0, "16": 0.0, "2": 0.0, "32": 100.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 9.2, "event": "fio", "mode": "reference-16MiB", "qd": 32, "rw": "randrw", "scenario": "mixed-70r30w", "stats": {"read": {"iops": 27398.978372, "ios": 252098, "kib_s": 109605, "p50_us": 209.92, "p99_us": 292.864}, "write": {"iops": 11695.033149, "ios": 107606, "kib_s": 46784, "p50_us": 211.968, "p99_us": 292.864}}, "version": "fio-3.36"}
+{"bs": "128k", "bytes": 8388608, "depth": {"1": 100.0, "16": 0.0, "2": 0.0, "32": 0.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.15, "event": "fio", "mode": "reference-16MiB", "qd": 1, "rw": "write", "scenario": "sequential-write", "stats": {"write": {"iops": 329.775488, "ios": 2688, "kib_s": 42211, "p50_us": 110.08, "p99_us": 60555.264}}, "version": "fio-3.36"}
+{"bs": "128k", "bytes": 8388608, "depth": {"1": 100.0, "16": 0.0, "2": 0.0, "32": 0.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 0.276, "event": "fio", "mode": "reference-16MiB", "qd": 1, "rw": "write", "scenario": "seed-written-set", "stats": {"write": {"iops": 231.046931, "ios": 64, "kib_s": 29574, "p50_us": 109.056, "p99_us": 64749.568}}, "version": "fio-3.36"}
+{"bs": "4k", "bytes": 8388608, "depth": {"1": 0.0, "16": 0.0, "2": 0.0, "32": 100.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.227, "event": "fio", "mode": "reference-16MiB", "qd": 32, "rw": "randread", "scenario": "read-after-write", "stats": {"read": {"iops": 46148.274186, "ios": 379708, "kib_s": 184608, "p50_us": 203.776, "p99_us": 280.576}}, "version": "fio-3.36"}
+{"event": "writecache_status", "line": "0 262144 writecache 0 4080 139 52 952641 887118 1837516 10426 1821629 364 4465 7 43854 0", "phase": "before-drain-reference-16MiB"}
+{"event": "writecache_status", "line": "0 262144 writecache 0 4080 4080 0 952641 887118 1837516 10426 1821629 364 4465 7 43854 0", "phase": "drained-reference-16MiB"}
+{"event": "matrix_drain", "mode": "reference-16MiB", "seconds": 94.92208351500449}
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+/dev/ublkb28: 16/32768 files (6.3% non-contiguous), 25017/32768 blocks
+{"event": "restored_cache_range", "length": 16777216, "offset": 1073741824}
+{"event": "matrix_verified", "mode": "reference-16MiB", "sha256": "8def4fa0188134b511350a580d08b545ce8d10b20e26ee2463e5563f860d709a"}
+{"event": "verified_cache_range", "length": 268435456, "offset": 1073741824, "serial": "REDACTED-OPTANE"}
+{"event": "writecache_status", "line": "0 262144 writecache 0 65280 65280 0 163 0 0 0 0 0 0 0 0 0", "phase": "empty-burst-256MiB"}
+{"bs": "4k", "bytes": 8388608, "depth": {"1": 100.0, "16": 0.0, "2": 0.0, "32": 0.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.001, "event": "fio", "mode": "burst-256MiB", "qd": 1, "rw": "randread", "scenario": "clean-random-read", "stats": {"read": {"iops": 508.622844, "ios": 4070, "kib_s": 2034, "p50_us": 1908.736, "p99_us": 2342.912}}, "version": "fio-3.36"}
+{"bs": "4k", "bytes": 8388608, "depth": {"1": 0.0, "16": 0.0, "2": 0.0, "32": 100.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.054, "event": "fio", "mode": "burst-256MiB", "qd": 32, "rw": "randread", "scenario": "clean-random-read", "stats": {"read": {"iops": 547.858473, "ios": 4413, "kib_s": 2206, "p50_us": 55836.672, "p99_us": 131596.288}}, "version": "fio-3.36"}
+{"bs": "128k", "bytes": 8388608, "depth": {"1": 100.0, "16": 0.0, "2": 0.0, "32": 0.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.003, "event": "fio", "mode": "burst-256MiB", "qd": 1, "rw": "read", "scenario": "sequential-read", "stats": {"read": {"iops": 188.405797, "ios": 1508, "kib_s": 24115, "p50_us": 4882.432, "p99_us": 7176.192}}, "version": "fio-3.36"}
+{"bs": "4k", "bytes": 8388608, "depth": {"1": 100.0, "16": 0.0, "2": 0.0, "32": 0.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.0, "event": "fio", "mode": "burst-256MiB", "qd": 1, "rw": "randwrite", "scenario": "random-write", "stats": {"write": {"iops": 37031.621047, "ios": 296290, "kib_s": 148126, "p50_us": 25.216, "p99_us": 46.336}}, "version": "fio-3.36"}
+{"bs": "4k", "bytes": 8388608, "depth": {"1": 0.0, "16": 0.0, "2": 0.0, "32": 100.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.0, "event": "fio", "mode": "burst-256MiB", "qd": 32, "rw": "randwrite", "scenario": "random-write", "stats": {"write": {"iops": 132611.92351, "ios": 1061028, "kib_s": 530463, "p50_us": 232.448, "p99_us": 313.344}}, "version": "fio-3.36"}
+{"bs": "4k", "bytes": 8388608, "depth": {"1": 200.0, "16": 0.0, "2": 0.0, "32": 0.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.0, "event": "fio", "mode": "burst-256MiB", "qd": 1, "rw": "randwrite", "scenario": "random-write-fsync", "stats": {"sync": {"iops": null, "ios": 139722, "kib_s": null, "p50_us": 43.776, "p99_us": 154.624}, "write": {"iops": 17463.067117, "ios": 139722, "kib_s": 69852, "p50_us": 27.776, "p99_us": 50.432}}, "version": "fio-3.36"}
+{"bs": "4k", "bytes": 8388608, "depth": {"1": 0.0, "16": 0.0, "2": 0.0, "32": 100.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.0, "event": "fio", "mode": "burst-256MiB", "qd": 32, "rw": "randrw", "scenario": "mixed-70r30w", "stats": {"read": {"iops": 101163.854518, "ios": 809412, "kib_s": 404665, "p50_us": 214.016, "p99_us": 288.768}, "write": {"iops": 43312.210974, "ios": 346541, "kib_s": 173253, "p50_us": 214.016, "p99_us": 288.768}}, "version": "fio-3.36"}
+{"bs": "128k", "bytes": 8388608, "depth": {"1": 100.0, "16": 0.0, "2": 0.0, "32": 0.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.0, "event": "fio", "mode": "burst-256MiB", "qd": 1, "rw": "write", "scenario": "sequential-write", "stats": {"write": {"iops": 9553.930759, "ios": 76441, "kib_s": 1222919, "p50_us": 99.84, "p99_us": 144.384}}, "version": "fio-3.36"}
+{"bs": "128k", "bytes": 8388608, "depth": {"1": 100.0, "16": 0.0, "2": 0.0, "32": 0.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 0.007, "event": "fio", "mode": "burst-256MiB", "qd": 1, "rw": "write", "scenario": "seed-written-set", "stats": {"write": {"iops": 8000.0, "ios": 64, "kib_s": 1024000, "p50_us": 103.936, "p99_us": 138.24}}, "version": "fio-3.36"}
+{"bs": "4k", "bytes": 8388608, "depth": {"1": 0.0, "16": 0.0, "2": 0.0, "32": 100.0, "4": 0.0, "8": 0.0, ">=64": 0.0}, "elapsed_s": 8.0, "event": "fio", "mode": "burst-256MiB", "qd": 32, "rw": "randread", "scenario": "read-after-write", "stats": {"read": {"iops": 143120.359955, "ios": 1145106, "kib_s": 572497, "p50_us": 216.064, "p99_us": 280.576}}, "version": "fio-3.36"}
+{"event": "writecache_status", "line": "0 262144 writecache 0 65280 59134 0 2270190 2206128 4842377 36423 4774235 0 6146 0 157152 0", "phase": "before-drain-burst-256MiB"}
+{"event": "writecache_status", "line": "0 262144 writecache 0 65280 65280 0 2270190 2206128 4842377 36423 4774235 0 6146 0 157152 0", "phase": "drained-burst-256MiB"}
+{"event": "matrix_drain", "mode": "burst-256MiB", "seconds": 39.34029816198745}
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+/dev/ublkb28: 16/32768 files (6.3% non-contiguous), 25017/32768 blocks
+{"event": "restored_cache_range", "length": 268435456, "offset": 1073741824}
+{"event": "matrix_verified", "mode": "burst-256MiB", "sha256": "9fce25d3fb55aed7f672a0caec5fea25db4af25c2b9033b6db20cf6af710f362"}
+PASS merged checkpoints, ext4 comparison, fio matrices and HDD-only verification
+HW_RC 0

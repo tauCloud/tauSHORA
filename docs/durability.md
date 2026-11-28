@@ -1,0 +1,209 @@
+# HDD durability and failure simulation
+
+Status: initial design requirements, 2026-11-20. These are implementation and
+release gates, not claims of completed validation. This specification applies
+to native mirror and RAID5 volumes from their first implementation, and later
+to block translation and the object engine.
+
+## Safety contract
+
+1. HDD members are the durable authority for array identity, membership, volume
+   allocation, layout, data, logs, checkpoints, and resumable jobs. A new host
+   must be able to assemble a supported healthy array using only its HDD members.
+2. Default successful write completion means the payload and all recovery state
+   are protected on HDD against the advertised member-failure budget. A protected
+   HDD redo log may satisfy this before final stripe or segment placement.
+3. A successful flush/FUA must persist its required data, mapping, and ordering
+   dependencies on HDD. It is not satisfied by flushing an external cache.
+4. No sole durable state may remain permanently on SSD/Optane. Caches must be
+   drainable, removable, and reconstructible from HDD. Historical log bytes need
+   not be retained forever: a committed HDD checkpoint may replace their state.
+5. Recover acknowledged data within the specified fault model. Beyond it, detect
+   uncertainty and stop or return explicit errors; never manufacture successful
+   reads, silently select conflicting history, or repair from untrusted data.
+6. Reclaim/reset may not destroy the last recoverable committed version. Metadata
+   protection must be at least as strong as the advertised data protection.
+
+Mirrors tolerate one lost member per two-way group. RAID5 tolerates one lost member
+per group, including a crash at any supported persistence boundary. Additional
+unrecoverable sectors or corruption can exceed that budget. Multiple metadata
+copies on the same HDD do not create independent member-failure protection.
+The initial design assumes devices honor successful persistence barriers;
+simulate dishonest barriers as an out-of-contract detection experiment, without
+claiming software alone can guarantee data that the hardware never persisted.
+
+## Array metadata on HDD
+
+The first format RFC must describe byte layouts, checksums, update ordering,
+validity rules, and recovery decisions for each record below.
+
+| Record family | Required durable information |
+| --- | --- |
+| Bootstrap/superblock | Magic, format version, incompatible features, array/member UUIDs, device identity, geometry and metadata locations |
+| Membership | Group membership, slot/role, layout version, epochs, committed transitions and stale/removed member status |
+| Volume map | UUID, mode, logical geometry, ownership, extent map and allocation generation |
+| Zone/stripe map | Physical placement, logical generation, committed prefix, stripe membership, checksum locations and pending log-backed data |
+| Journal/checkpoint | Transaction identity, predecessor/sequence, record length/checksum, commit state, checkpoint roots and covered log range |
+| Background jobs | Operation identity, source/destination generation, progress, reservations and publication state |
+
+Reserve metadata and recovery capacity before advertising usable volume space.
+CMR metadata regions on HDD members are the first profile. Disks without enough
+CMR need a separately qualified append-only metadata profile: discoverable
+rotating anchors, at least two checkpoint areas, and log-zone reclamation that
+always leaves a recoverable root. Cache devices cannot supply missing HDD space.
+
+Replicate bootstrap and recovery-critical records across independent HDD members.
+For the initial one-member-failure policy, a committed redo payload and its map
+must retain a complete recoverable copy after any one member is removed; two
+independent copies are a lower bound, not a substitute for a full commit protocol.
+Metadata placement, record generations, and degraded-mode rules must be specified
+alongside the data layout. Reserve resources for repairing metadata itself.
+
+Prefer explicit binary encodings and bounded lengths. Validate arithmetic,
+addresses, format features, and checksums before allocating memory or issuing
+I/O from an on-disk record. Unknown incompatible versions fail safely. Checksums
+include logical identity and generation so a valid record at the wrong address
+cannot be mistaken for the intended one.
+
+## Assembly and recovery
+
+Assembly begins read-only. Inspect independent bootstrap copies, identify pool
+and member identities, validate geometry and format compatibility, and establish
+the authoritative committed history before enabling writes. Device path changes
+or cable reorder must not change member roles. Reject foreign or duplicate member
+identities and quarantine stale members instead of automatically incorporating
+them into reads or rebuild sources.
+
+Do not use the largest generation number or a checksum-valid isolated record as
+sufficient proof of authority. The M1 RFC must specify commit evidence, expected
+participants, and the rules for interrupted membership transitions. If surviving
+evidence cannot distinguish histories, refuse writable assembly and preserve
+diagnostics for operator-directed recovery. Initial degraded writes are disabled
+unless their authority and recovery rules have separately passed testing.
+
+Select a consistent checkpoint and replay its valid committed log. Reconcile
+each logical zone with the physical write pointers and pending intents. Resolve
+or quarantine partial writes/resets before exposing the volume. Incomplete
+transactions can leave orphan records; they must not publish a mixed mapping or
+overwrite an unrelated committed version. Repeated recovery must be idempotent.
+
+An offline inspector must report members, metadata copies, rejected records,
+and recovery decisions without modifying disks. Repair writes are explicit and
+preserve the original evidence where possible. Losing the host configuration or
+external cache must not force array creation, formatting, or data initialization.
+
+## Mirror and RAID5 transaction boundaries
+
+The shared transaction protocol records intent, protects payload/recovery
+evidence on HDD, publishes committed mappings, and retires obsolete records only
+after readers and recovery no longer need them. Conventional HDD metadata
+overwrites require journaling too; mirroring alone does not make an interrupted
+overwrite atomic.
+
+For RAID5, the protocol must distinguish log-backed committed partial stripes
+from sealed parity stripes. A small write may complete from a replicated HDD
+redo log before the final stripe fills. Its published state must identify which
+bytes are authoritative and how they are recovered with any one member absent.
+On sealing, persist data/parity/checksums, then the mapping transition, then retire
+the redo log. A crash at each step must recover either the log-backed state or
+the sealed state without losing an acknowledged update.
+
+Parity consistency alone cannot identify the correct history or always locate
+corruption. Use checksums and transaction versions; if reconstruction exceeds
+the available redundancy, return an explicit error. Rebuild and scrub cannot
+silently declare success while dropping unreadable ranges.
+
+## External cache semantics
+
+The default cache can accelerate reads, coalesce writes, and stage transfers.
+Write completion still waits for recoverability on HDD. This can reduce random
+work and improve batching, but does not promise SSD-only durable write latency.
+Disk CMR regions may hold the protected redo log and later destage into SMR.
+
+Every cached entry carries array/volume identity, logical generation, version,
+and integrity information. On restart or reattachment, validate it against HDD
+authority; invalidate stale or foreign entries. Dirty eviction may occur only
+after the required HDD state is durable. Use bounded occupancy and age policies
+for destage. If HDD destage is blocked or space is exhausted, apply backpressure
+or fail pending operations; never discard the only recoverable payload.
+
+If a future optional volatile write-back mode is introduced, ordinary completion
+must explicitly mean accepted into a volatile cache. Flush/FUA and any explicit
+durable acknowledgement still require HDD persistence. Cache loss may lose
+unflushed writes in that mode, even if the SSD had power-loss protection. It is
+excluded from the first release and cannot silently replace the default policy.
+
+## Deterministic in-memory virtual devices
+
+Implement a production-compatible device interface with an in-memory backend.
+Tests must use the actual storage engine, metadata codec, and recovery code,
+replacing only the device, clock, and scheduling adapters.
+
+Each virtual HDD or cache has two distinct layers: durable media bytes and zone
+state, plus volatile device-cache/pending-command state. The test harness owns
+the media layer independently of the engine. A simulated power cut destroys the
+engine, host queues, and volatile device state but retains the selected persisted
+media image. Restart constructs a fresh engine from that image. RAM allocation
+does not mean the simulated device is volatile; this separation models durability.
+
+Parameterize sector size, zone length/capacity, conventional regions, open/active
+limits, write caching, persistence behavior, and device identity. Include profiles
+where payload persistence and observed pointer progress diverge after failure,
+subject to the chosen device model. Do not implement a convenient simulator
+whose writes always persist atomically or whose errors always leave state intact.
+
+The scheduler can stop between submission, physical effects, persistence, and
+completion. Test accepted writes with lost completions, late completions after
+timeouts, torn sectors/records, and out-of-order persistence before a barrier.
+Successful barriers enforce the modeled durability guarantees. Virtual time
+keeps timeouts reproducible without real sleeps.
+
+Support seeded random histories, exhaustive short traces around transactions,
+and explicit scripted scenarios. A failure artifact records the seed, device
+profile, operation/fault trace, completion history, and media snapshots. Minimize
+failing traces and keep them as regression fixtures. An optional file-backed
+snapshot adapter allows reproduction across actual test-process restarts.
+
+## Required fault matrix
+
+| Fault or interruption | Required observation |
+| --- | --- |
+| Process crash versus whole-system power cut | Distinct volatile-state loss; committed HDD state remains recoverable |
+| Torn/reordered/dropped writes before persistence | No acceptance of partially valid metadata or mixed transaction state |
+| Completed write with lost response; late completion | Recovery follows commit evidence; no duplicate append or stale-buffer use |
+| One mirror member advances or resets alone | Preserve the committed prefix; rebuild/remap before normal writes resume |
+| RAID5 data/parity partially written | Recover from protected HDD log or a fully committed stripe |
+| Crash plus any one RAID5 member missing | Preserve all durable acknowledgements, including partial-stripe data |
+| Bit flips, bad sectors, misdirected or stale reads | Detect using checksums/identity; repair within budget or return explicit errors |
+| Missing/corrupted superblock or checkpoint copy | Assemble from valid independent evidence, or stop with diagnosis |
+| All external caches disappear during any operation | Default mode recovers all acknowledged data from HDD alone |
+| Stale cache or member reattached, disks reordered | Reject stale authority and preserve identity-based placement |
+| Crash during checkpoint rotation, reset or GC | At least one recoverable root/version; no cross-volume data resurrection |
+| Crash during rebuild, replace, grow or rebalance | Job resumes consistently; incomplete destination never becomes trusted |
+| Journal full, spare exhaustion, zone limits | Bounded backpressure/errors; protected reserve prevents unsafe reclamation |
+| Device timeout/offline, short I/O, flush failure | No false durable completion; dependent operations respect failed ordering |
+| More failures than protection permits | Detect affected uncertainty and stop/error without invented repair |
+
+Exercise faults on metadata paths as well as user data paths, with combinations
+such as a crash during rebuild, cache disappearance during checkpoint rotation,
+and a surviving-member read error during degraded RAID5 reconstruction.
+
+## Independent oracle and release evidence
+
+The oracle stores logical operation history, successful durability boundaries,
+volume ownership, and expected zone generations. It must not use the engine's
+mapping/recovery algorithm to decide correctness. Model ambiguous unacknowledged
+operations as allowed outcomes while enforcing order and atomic publication.
+
+After restart, compare reads, mappings exposed through the public contract,
+write pointers, zone state, capacity, and job state against the oracle. Check
+that no physical allocation is simultaneously owned by unrelated volumes and
+that reset never exposes a previous generation. Repeat recovery and scrub to
+verify that they do not alter valid data.
+
+Before M2 release, both mirror and RAID5 must pass the common fault suite, their
+layout-specific cases, and HDD-only assembly with empty host configuration and
+all external caches absent. Btrfs and XFS workloads add end-to-end evidence.
+Simulation explores schedules and fault boundaries; real disks and controlled
+power-cut tests are still required for actual controller/firmware persistence
+claims. No finite test campaign proves recovery from every possible corruption.

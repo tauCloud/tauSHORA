@@ -1,0 +1,6 @@
+PASS mirror: absent-member enrollment, durable pause/resume, concurrent-volume mutations, data/tail rebuild, stale-member quarantine, 1-member loss
+PASS mirror: separate-process native-step crosses multi-quantum prefixes, completes and survives member loss
+PASS raid5: absent-member enrollment, durable pause/resume, concurrent-volume mutations, data/tail rebuild, stale-member quarantine, 1-member loss
+PASS raid5: separate-process native-step crosses multi-quantum prefixes, completes and survives member loss
+PASS raid6: absent-member enrollment, durable pause/resume, concurrent-volume mutations, data/tail rebuild, stale-member quarantine, 2-member loss
+PASS raid6: separate-process native-step crosses multi-quantum prefixes, completes and survives member loss
