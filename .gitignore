@@ -1,0 +1,4 @@
+build/
+.xmake/
+*.snapshot
+__pycache__/
