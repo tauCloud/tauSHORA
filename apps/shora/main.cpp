@@ -7,7 +7,7 @@
 #include <tau/shora/device/linux_zoned.hpp>
 #include <tau/shora/legacy/engine.hpp>
 #include <tau/shora/pool/pool.hpp>
-#include "pool_balance_json.hpp"
+#include "../common/pool_balance_json.hpp"
 
 #include <algorithm>
 #include <bit>

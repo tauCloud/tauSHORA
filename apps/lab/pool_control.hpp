@@ -1,5 +1,10 @@
-// Included inside the VM frontend namespace, after pool_backend and Export.
-std::uint64_t control_number(const std::string& text)
+#pragma once
+// Live pool administration commands served on the control socket.
+#include "ublk_export.hpp"
+
+namespace tau::shora::lab
+{
+inline std::uint64_t control_number(const std::string& text)
 {
     std::uint64_t value = 0;
     auto [end, error] = std::from_chars(text.data(), text.data() + text.size(), value);
@@ -11,14 +16,14 @@ std::uint64_t control_number(const std::string& text)
     return value;
 }
 
-std::uint32_t control_small(const std::string& text)
+inline std::uint32_t control_small(const std::string& text)
 {
     auto value = control_number(text);
     tau::shora::require(value <= UINT32_MAX, tau::shora::errc::bounds, "control argument exceeds 32 bits");
     return static_cast<std::uint32_t>(value);
 }
 
-std::uint32_t control_group(const tau::shora::storage_pool& pool, const std::string& id)
+inline std::uint32_t control_group(const tau::shora::storage_pool& pool, const std::string& id)
 {
     auto groups = pool.groups();
     for (std::uint32_t i = 0; i < groups.size(); ++i)
@@ -31,7 +36,7 @@ std::uint32_t control_group(const tau::shora::storage_pool& pool, const std::str
     throw tau::shora::error(tau::shora::errc::invalid, "unknown pool group identity");
 }
 
-std::string pool_group_status(const tau::shora::storage_pool& pool, std::uint32_t group)
+inline std::string pool_group_status(const tau::shora::storage_pool& pool, std::uint32_t group)
 {
     using namespace tau::shora;
     auto info = pool.group_members(group);
@@ -69,7 +74,10 @@ std::string pool_group_status(const tau::shora::storage_pool& pool, std::uint32_
     return out + "]}}";
 }
 
-std::string pool_control_status(const pool_session& session, const std::vector<std::unique_ptr<ublk_export>>& exports)
+inline std::string pool_control_status(
+    const pool_session& session,
+    const std::vector<std::unique_ptr<ublk_export>>& exports
+)
 {
     using namespace tau::shora;
     auto pool = session.pool;
@@ -136,7 +144,7 @@ std::string pool_control_status(const pool_session& session, const std::vector<s
     return out + "]}";
 }
 
-std::string pool_control_command(
+inline std::string pool_control_command(
     const std::vector<std::string>& args,
     pool_session& session,
     const std::shared_ptr<pool_session>& shared_session,
@@ -376,3 +384,4 @@ std::string pool_control_command(
     }
     return pool_control_status(session, exports);
 }
+} // namespace tau::shora::lab

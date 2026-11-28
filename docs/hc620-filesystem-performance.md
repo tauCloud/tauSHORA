@@ -132,8 +132,8 @@ RAID0 覆写后四盘累计读取 8,193 MiB，平均每个成员请求约 64 KiB
 | 上述顺读的成员盘读取量，MiB | 606.56 | 301.68 | 160.95 |
 | 上述顺读的成员盘读请求数 | 9,741 | 4,861 | 16,533 |
 
-- **普通块卷。** ublk 可按逻辑地址整理同一批内互不覆盖的写请求，共用一次持久化映射提交。处理 FLUSH、配对设备 FUA 和重叠覆写时保留其顺序约束。packed 卷可按实际需要读取碎片中的块，通过已有块校验和验证数据。卷内定位单个 zone 可直接查询其状态，减少前台读写的元数据遍历。[队列处理](../apps/ublk_pending.hpp) · [块卷](../src/pool/block_volume.cpp)
-- **原生阵列。** 原生导出可复用同一成员、zone 代际及校验和下已验证的分片，数据缓存上限为每阵列 32 MiB。RAID10 分散小读到健康镜像；RAID5 和 RAID10 支持合并受保护写入，在提交时校验。新建 paged 阵列可显式指定 `--stripe-unit-kib 4`。混合负载下它减少了冷读字节数，同时增加了请求数。现有卷无需重新格式化，HDD 默认条带单元仍为 64 KiB。[原生读写](../src/raid/native.cpp) · [CLI](../apps/taushora.cpp)
+- **普通块卷。** ublk 可按逻辑地址整理同一批内互不覆盖的写请求，共用一次持久化映射提交。处理 FLUSH、配对设备 FUA 和重叠覆写时保留其顺序约束。packed 卷可按实际需要读取碎片中的块，通过已有块校验和验证数据。卷内定位单个 zone 可直接查询其状态，减少前台读写的元数据遍历。[队列处理](../apps/lab/ublk_pending.hpp) · [块卷](../src/pool/block_volume.cpp)
+- **原生阵列。** 原生导出可复用同一成员、zone 代际及校验和下已验证的分片，数据缓存上限为每阵列 32 MiB。RAID10 分散小读到健康镜像；RAID5 和 RAID10 支持合并受保护写入，在提交时校验。新建 paged 阵列可显式指定 `--stripe-unit-kib 4`。混合负载下它减少了冷读字节数，同时增加了请求数。现有卷无需重新格式化，HDD 默认条带单元仍为 64 KiB。[原生读写](../src/raid/native.cpp) · [CLI](../apps/shora/main.cpp)
 - **傲腾写回。** 对已有普通块卷和专用缓存切片，`writecache-table.py` 可以生成三种 dm-writecache 表。legacy 为 90/75 水位、128 个 4 KiB 回写块，window 只调整回写并发，early 再改为 70/45 水位。模拟测试在 ext4、XFS 和 Btrfs 分别验证三种配置，九组均排空并从源卷读回。实盘应依据到盘速度及 fsync p99 选参数。[写回参数生成器](../benchmarks/writecache-table.py) · [排空与读回测试](../tests/integration/translated-writeback.sh)
 
 核心套件共 105 组，首次并行运行有两组 balance 故障注入用例收到 SIGSEGV，同一二进制分别完整重跑通过。另用 ASan/UBSan 各重测 1/64 的场景，两组均通过，首次退出原因尚未确认。文件模拟成员上的原生 RAID0/10/5 和 packed RAID5/ext4 均通过已同步写入后强制终止导出进程、重新组装并核对数据的测试。进程终止覆盖守护进程恢复路径，整机断电的持久性需另测。[回归与恢复日志](evidence/m5-simulated-io.tar.gz)

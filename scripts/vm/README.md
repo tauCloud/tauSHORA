@@ -48,7 +48,7 @@ For a minimal guest without xmake, build and link the core sources as well:
 
 ```sh
 g++ -std=c++20 -Wall -Wextra -Werror -O2 -pthread -Iinclude \
-  apps/ublk_lab.cpp $(find src -name '*.cpp' -print) -luring -o ublk-lab
+  apps/lab/main.cpp $(find src -name '*.cpp' -print) -luring -o ublk-lab
 sudo ./ublk-lab --disposable-vm 20
 ```
 
