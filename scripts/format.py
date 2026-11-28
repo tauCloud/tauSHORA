@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Format PACE C++ sources with the pinned clang-format, or check that they are formatted.
+"""Format tauSHORA C++ sources with the pinned clang-format, or check that they are formatted.
 
     python3 scripts/format.py            # rewrite files in place
     python3 scripts/format.py --check    # exit 1 and list files that would change
-    python3 scripts/format.py src/runtime/poller.cpp   # only the given files
+    python3 scripts/format.py src/raid/parity.cpp   # only the given files
 
 Set CLANG_FORMAT to choose the executable. CI installs the pinned version with
 `pip install clang-format==<REQUIRED_VERSION>`.
@@ -19,10 +19,10 @@ import sys
 
 REQUIRED_VERSION = "22.1.8"
 ROOT = Path(__file__).resolve().parent.parent
-SOURCE_DIRECTORIES = ("include", "src", "modules", "tests", "examples", "benchmarks")
+SOURCE_DIRECTORIES = ("include", "src", "apps", "tests", "benchmarks")
 SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".cppm", ".h", ".hpp", ".ipp", ".inl"}
 # Archived measurement sources stay byte-for-byte as recorded.
-EXCLUDED_PREFIXES = ("benchmarks/results/",)
+EXCLUDED_PREFIXES = ("benchmarks/results/", "docs/evidence/")
 
 
 def find_clang_format():
@@ -34,7 +34,7 @@ def find_clang_format():
     version = match.group(1) if match else "unknown"
     if version != REQUIRED_VERSION:
         sys.exit(
-            f"{candidate} is clang-format {version}; PACE requires {REQUIRED_VERSION} "
+            f"{candidate} is clang-format {version}; tauSHORA requires {REQUIRED_VERSION} "
             f"(pip install clang-format=={REQUIRED_VERSION}, then set CLANG_FORMAT)"
         )
     return candidate

@@ -7,7 +7,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: pace-style-${{ github.ref }}
+  group: taushora-style-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   format:

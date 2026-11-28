@@ -1,5 +1,5 @@
 name: Static analysis
-# clang-tidy on the lines a change touches, with every protocol enabled on Linux. Existing code is
+# clang-tidy on the lines a change touches, with every optional target enabled on Linux. Existing code is
 # held to the same rules once someone edits it; see .clang-tidy for the checks and the reasons for
 # the ones that are off.
 on:
@@ -10,7 +10,7 @@ on:
 permissions:
   contents: read
 concurrency:
-  group: pace-tidy-${{ github.ref }}
+  group: taushora-tidy-${{ github.ref }}
   cancel-in-progress: true
 jobs:
   clang-tidy:
@@ -32,9 +32,11 @@ jobs:
           actions-cache-folder: '.xmake-cache'
           package-cache: true
           package-cache-key: tidy
-      - name: Configure every protocol and export compile commands
+      - name: Install optional target dependencies
+        run: sudo apt-get update && sudo apt-get install -y liburing-dev
+      - name: Configure every optional target and export compile commands
         run: |
-          xmake f -c -m debug --tls=y --dns=y --quic=y --http2=y --http3=y --tests=y --examples=y -y
+          xmake f -c -m debug --tests=y --benchmarks=y --ublk_lab=y -y
           xmake project -k compile_commands build/cdb
       - name: Find the base revision
         id: base
@@ -48,9 +50,9 @@ jobs:
           fi
       - name: Run clang-tidy on the changed lines
         run: |
-          git diff -U0 "${{ steps.base.outputs.sha }}" HEAD -- include src \
+          git diff -U0 "${{ steps.base.outputs.sha }}" HEAD -- include src apps \
             | clang-tidy-diff.py -p1 -path build/cdb -iregex '.*\.(cpp|hpp)' -quiet -j 4 | tee tidy.txt
-          if grep -E "^(include|src|/).*: (warning|error):" tidy.txt; then
+          if grep -E "^(include|src|apps|/).*: (warning|error):" tidy.txt; then
             echo "::error::clang-tidy reported problems on changed lines"
             exit 1
           fi
