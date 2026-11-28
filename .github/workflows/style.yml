@@ -23,3 +23,11 @@ jobs:
         run: python -m pip install clang-format==22.1.8
       - name: Check that every C++ source is formatted
         run: python scripts/format.py --check
+  layers:
+    name: module layering
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check that modules do not include each other in a cycle
+        run: python3 scripts/check_layers.py --graph

@@ -1,6 +1,6 @@
-#include <tau/shora/block/block_volume.hpp>
+#include <tau/shora/array/stripe_array.hpp>
+#include <tau/shora/array/translated_volume.hpp>
 #include <tau/shora/device/member_phase.hpp>
-#include <tau/shora/raid/stripe_array.hpp>
 
 #include <algorithm>
 #include <bit>
@@ -104,7 +104,7 @@ std::size_t stripe_array::indexed_write_limit(std::uint64_t stripe)
     return std::max<std::size_t>(
         max_io,
         std::min<std::uint64_t>(
-            paged_index::max_contiguous_changes * block_volume::block_size,
+            paged_index::max_contiguous_changes * translated_block_size,
             stripe * paged_index::max_changes
         )
     );
@@ -1769,7 +1769,7 @@ void stripe_array::grow_volume(const std::string& id, std::uint32_t count)
             "cannot grow a translated backing volume"
         );
         auto sector = read_locked(checked_mul(owned.front(), zone_blocks()), 1);
-        require(!block_volume::has_header(sector, id), errc::unsupported, "cannot grow a translated backing volume");
+        require(!has_translated_header(sector, id), errc::unsupported, "cannot grow a translated backing volume");
     }
     auto extents = allocate(count);
     auto next = volumes_;

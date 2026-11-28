@@ -1,5 +1,5 @@
 #pragma once
-#include <tau/shora/raid/stripe_array.hpp>
+#include <tau/shora/array/stripe_array.hpp>
 
 #include <algorithm>
 #include <future>

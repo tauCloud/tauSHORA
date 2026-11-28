@@ -1,3 +1,4 @@
+#include <tau/shora/array/stripe_array.hpp>
 #include <tau/shora/block/block_volume.hpp>
 #include <tau/shora/control/control.hpp>
 #include <tau/shora/device/discovery.hpp>
@@ -8,7 +9,6 @@
 #include <tau/shora/frontend/dispatch.hpp>
 #include <tau/shora/meta/paged_index.hpp>
 #include <tau/shora/pool/pool.hpp>
-#include <tau/shora/raid/stripe_array.hpp>
 #include "../apps/native_write_buffer.hpp"
 #include "../apps/pool_zone_budget.hpp"
 #include "../apps/ublk_pending.hpp"

@@ -8,6 +8,10 @@
 
 namespace tau::shora
 {
+// Bytes the checkpoint store occupies at the start of every protected metadata
+// device. Device adapters reject metadata reservations smaller than this.
+inline constexpr std::size_t checkpoint_reservation_bytes = 2 * 256 * 1024 + 2 * 16 * 1024;
+
 // All offsets here are bytes. Linux sector conversion belongs in the frontend.
 class storage_device
 {

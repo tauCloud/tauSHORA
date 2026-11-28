@@ -1,3 +1,4 @@
+#include <tau/shora/array/translated_volume.hpp>
 #include <tau/shora/device/file_device.hpp>
 #include <tau/shora/pool/pool.hpp>
 
@@ -181,8 +182,8 @@ byte_buffer storage_pool::encode(const state_data& s)
         }
     }
     auto bytes = frame(e.bytes);
-    require(bytes.size() <= bank_blocks * block_volume::block_size, errc::no_space, "bounded pool directory is full");
-    bytes.resize(bank_blocks * block_volume::block_size);
+    require(bytes.size() <= bank_blocks * translated_block_size, errc::no_space, "bounded pool directory is full");
+    bytes.resize(bank_blocks * translated_block_size);
     return bytes;
 }
 
@@ -388,8 +389,8 @@ std::unique_ptr<storage_pool> storage_pool::create(std::shared_ptr<stripe_array>
     auto total = anchor->report_zones().size();
     require(total >= 6, errc::no_space, "pool anchor needs four catalog zones and two data zones");
     require(
-        anchor->block_size() <= block_volume::block_size && block_volume::block_size % anchor->block_size() == 0
-            && anchor->report_zones()[0].capacity / (1 + block_volume::block_size / anchor->block_size())
+        anchor->block_size() <= translated_block_size && translated_block_size % anchor->block_size() == 0
+            && anchor->report_zones()[0].capacity / (1 + translated_block_size / anchor->block_size())
                    >= catalog_blocks,
         errc::no_space,
         "anchor zones cannot hold the protected pool catalog and its GC reserve"
@@ -417,11 +418,11 @@ std::unique_ptr<storage_pool> storage_pool::create(std::shared_ptr<stripe_array>
     }
     if (empty)
     {
-        pool->catalog_ = std::make_unique<block_volume>(anchor, b.catalog, catalog_blocks);
+        pool->catalog_ = open_pool_catalog(anchor, b.catalog, catalog_blocks);
     }
     else
     {
-        pool->catalog_ = std::make_unique<block_volume>(anchor, b.catalog);
+        pool->catalog_ = open_pool_catalog(anchor, b.catalog, std::nullopt);
     }
     require(pool->catalog_->blocks() == catalog_blocks, errc::corrupt, "pool catalog allocation mismatch");
     auto root = pool->catalog_->read(0, 1);
@@ -457,7 +458,7 @@ storage_pool::storage_pool(std::vector<std::shared_ptr<stripe_array>> arrays)
         bindings.push_back(b);
     }
     require(anchor < arrays.size(), errc::unavailable, "pool catalog anchor is unavailable");
-    catalog_ = std::make_unique<block_volume>(arrays[anchor], bindings[anchor].catalog);
+    catalog_ = open_pool_catalog(arrays[anchor], bindings[anchor].catalog, std::nullopt);
     require(catalog_->blocks() == catalog_blocks, errc::corrupt, "pool catalog allocation mismatch");
     auto pointer = unframe(catalog_->read(0, 1));
     decoder d{pointer};
@@ -519,7 +520,7 @@ void storage_pool::commit(state_data next)
     e.u8(static_cast<std::uint8_t>(bank));
     e.u32(crc32c(bytes));
     auto root = frame(e.bytes);
-    root.resize(block_volume::block_size);
+    root.resize(translated_block_size);
     try
     {
         catalog_->write(1 + bank * bank_blocks, bytes);
@@ -873,7 +874,7 @@ void storage_pool::grow_volume(const std::string& name, std::uint32_t count, con
         const auto& group = attached(first.group);
         auto sector =
             group.array->read_volume(group.volume, checked_mul(first.zone, state_.groups[first.group].zone_blocks), 1);
-        require(!block_volume::has_header(sector, name), errc::unsupported, "cannot grow a translated backing volume");
+        require(!has_translated_header(sector, name), errc::unsupported, "cannot grow a translated backing volume");
     }
     auto xs = allocate(state_.groups[v.extents[0].group], count);
     auto next = state_;

@@ -1,5 +1,4 @@
 #include <tau/shora/device/file_zoned.hpp>
-#include <tau/shora/meta/checkpoint_store.hpp>
 
 #include <algorithm>
 
@@ -64,7 +63,7 @@ void validate_layout(const physical_geometry& g, std::uint32_t count, std::uint6
     g.validate();
     require(count && count <= 65536, errc::bounds, "invalid persistent zone count");
     require(
-        metadata_bytes >= checkpoint_store::media_size && metadata_bytes % page == 0 && metadata_bytes <= (1ULL << 30),
+        metadata_bytes >= checkpoint_reservation_bytes && metadata_bytes % page == 0 && metadata_bytes <= (1ULL << 30),
         errc::bounds,
         "invalid conventional metadata reservation"
     );

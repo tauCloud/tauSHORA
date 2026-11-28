@@ -1,3 +1,4 @@
+#include <tau/shora/array/stripe_array.hpp>
 #include <tau/shora/block/block_volume.hpp>
 #include <tau/shora/control/control.hpp>
 #include <tau/shora/device/discovery.hpp>
@@ -6,7 +7,6 @@
 #include <tau/shora/device/linux_zoned.hpp>
 #include <tau/shora/legacy/engine.hpp>
 #include <tau/shora/pool/pool.hpp>
-#include <tau/shora/raid/stripe_array.hpp>
 #include "pool_balance_json.hpp"
 
 #include <algorithm>

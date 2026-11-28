@@ -1,7 +1,7 @@
 #pragma once
+#include <tau/shora/array/stripe_array.hpp>
 #include <tau/shora/legacy/engine.hpp>
 #include <tau/shora/pool/pool.hpp>
-#include <tau/shora/raid/stripe_array.hpp>
 
 namespace tau::shora
 {

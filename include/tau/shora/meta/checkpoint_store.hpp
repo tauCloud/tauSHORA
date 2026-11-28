@@ -17,6 +17,7 @@ public:
     static constexpr std::size_t maintenance_page_size = 16 * 1024;
     static constexpr std::size_t maintenance_offset = 2 * bank_size;
     static constexpr std::size_t media_size = maintenance_offset + 2 * maintenance_page_size;
+    static_assert(media_size == checkpoint_reservation_bytes);
     static constexpr std::size_t max_payload = 192 * 1024;
     static checkpoint_store create(
         std::vector<std::shared_ptr<storage_device>> devices,

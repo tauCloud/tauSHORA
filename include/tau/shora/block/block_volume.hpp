@@ -1,6 +1,7 @@
 #pragma once
+#include <tau/shora/array/stripe_array.hpp>
+#include <tau/shora/array/translated_volume.hpp>
 #include <tau/shora/cache/record_cache.hpp>
-#include <tau/shora/raid/stripe_array.hpp>
 
 #include <memory>
 
@@ -32,7 +33,7 @@ struct block_recovery_stats
 class block_volume
 {
 public:
-    static constexpr std::uint32_t block_size = 4096;
+    static constexpr std::uint32_t block_size = translated_block_size;
     // A 4Kn record has a 4 KiB header and 4 KiB payload. 128 records fit
     // into a single 1 MiB native transaction even on this largest geometry.
     static constexpr unsigned max_joined_blocks = 128;
@@ -56,7 +57,6 @@ public:
         bool packed = false
     );
     block_volume(std::shared_ptr<storage_pool> pool, std::string id);
-    static bool has_header(std::span<const std::uint8_t> sector, const std::string& volume);
 
     std::uint64_t blocks() const
     {

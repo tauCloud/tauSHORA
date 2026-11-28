@@ -1,5 +1,4 @@
 #include <tau/shora/device/linux_zoned.hpp>
-#include <tau/shora/meta/checkpoint_store.hpp>
 
 #include <algorithm>
 #include <bit>
@@ -294,7 +293,7 @@ linux_layout discover(int fd, dev_t device)
         }
     }
     require(
-        result.zones && result.conventional_bytes >= labels_size + checkpoint_store::media_size,
+        result.zones && result.conventional_bytes >= labels_size + checkpoint_reservation_bytes,
         errc::unsupported,
         "insufficient conventional prefix or sequential zones"
     );

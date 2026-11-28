@@ -24,7 +24,7 @@ block_header decode_header(std::span<const std::uint8_t> sector, const std::stri
 {
     auto payload = unframe(sector);
     decoder d{payload};
-    require(d.string() == "tauSHORA-block-volume", errc::unsupported, "unknown translation format");
+    require(d.string() == translated_volume_magic, errc::unsupported, "unknown translation format");
     auto version = d.u32();
     require(version >= 1 && version <= 4, errc::unsupported, "unknown translation version");
     require(
@@ -49,20 +49,6 @@ block_header decode_header(std::span<const std::uint8_t> sector, const std::stri
     return header;
 }
 } // namespace
-
-bool block_volume::has_header(std::span<const std::uint8_t> sector, const std::string& volume)
-{
-    // Raw zoned volumes may contain arbitrary user data in their first sector.
-    try
-    {
-        (void)decode_header(sector, volume);
-        return true;
-    }
-    catch (const error&)
-    {
-        return false;
-    }
-}
 
 void block_volume::geometry()
 {
@@ -105,7 +91,7 @@ void block_volume::geometry()
 byte_buffer block_volume::header(std::uint64_t blocks) const
 {
     encoder e;
-    e.string("tauSHORA-block-volume");
+    e.string(std::string(translated_volume_magic));
     e.u32(packed_ ? 4 : checkpointed_ ? 3 : paged_ ? 2 : 1);
     e.string(id_);
     e.u32(block_size);

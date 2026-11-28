@@ -1,5 +1,5 @@
 #pragma once
-#include <tau/shora/block/block_volume.hpp>
+#include <tau/shora/pool/catalog.hpp>
 
 #include <set>
 
@@ -174,7 +174,7 @@ private:
     };
 
     std::vector<attached_group> attached_;
-    std::unique_ptr<block_volume> catalog_;
+    std::unique_ptr<pool_catalog> catalog_;
     mutable std::mutex mutex_;
     mutable std::mutex block_transaction_mutex_;
     std::map<std::string, std::weak_ptr<void>> volume_leases_;
