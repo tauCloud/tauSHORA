@@ -1,0 +1,72 @@
+#pragma once
+#include <tau/shora/array/stripe_array.hpp>
+#include <tau/shora/array/translated_volume.hpp>
+#include <tau/shora/device/member_phase.hpp>
+
+#include <algorithm>
+#include <bit>
+#include <set>
+
+// Internal to src/array; not a public header.
+namespace tau::shora
+{
+// Largest single member transfer and per-member copy budget.
+inline constexpr std::size_t max_io = 1024 * 1024;
+inline constexpr std::size_t member_transfer = 2 * 1024 * 1024;
+
+inline bool same_geometry(const physical_geometry& a, const physical_geometry& b)
+{
+    return a.block_size == b.block_size && a.zone_blocks == b.zone_blocks && a.capacity_blocks == b.capacity_blocks
+           && a.max_open == b.max_open && a.max_active == b.max_active;
+}
+
+// Cache only verified, sealed shards used for partial reads. Each set owns its
+// lock so two workers fetching the same shard share one physical read.
+struct stripe_array::fragment_cache
+{
+    struct stripe_slot
+    {
+        std::mutex mutex;
+        std::shared_ptr<zoned_device> device;
+        std::uint64_t address = 0, generation = 0;
+        std::uint32_t zone = 0, checksum = 0;
+        byte_buffer shard;
+    };
+
+    explicit fragment_cache(std::size_t unit)
+        : slots(std::min<std::size_t>(4096, (32U << 20) / unit))
+    {
+    }
+
+    std::vector<stripe_slot> slots;
+
+    byte_buffer read(
+        const std::shared_ptr<zoned_device>& device,
+        std::uint32_t member,
+        std::uint32_t zone,
+        std::uint64_t generation,
+        std::uint64_t address,
+        std::size_t unit,
+        std::uint32_t checksum,
+        std::size_t offset,
+        std::size_t length
+    )
+    {
+        auto& slot = slots[(address / unit + 997ULL * member) % slots.size()];
+        std::lock_guard lock(slot.mutex);
+        if (slot.device != device || slot.address != address || slot.zone != zone || slot.generation != generation
+            || slot.checksum != checksum)
+        {
+            auto shard = device->read(address, unit);
+            require(shard.size() == unit && crc32c(shard) == checksum, errc::corrupt, "invalid native data shard");
+            slot.shard = std::move(shard);
+            slot.device = device;
+            slot.address = address;
+            slot.zone = zone;
+            slot.generation = generation;
+            slot.checksum = checksum;
+        }
+        return byte_buffer(slot.shard.begin() + offset, slot.shard.begin() + offset + length);
+    }
+};
+} // namespace tau::shora
