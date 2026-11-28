@@ -2,3 +2,5 @@ build/
 .xmake/
 *.snapshot
 __pycache__/
+# Personal working plan (Chinese), intentionally untracked
+docs/PLAN.md
