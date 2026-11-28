@@ -4,23 +4,23 @@ void raid6_geometry_history() {
     constexpr unsigned zone_count = 4;
     for (unsigned width = 4; width <= 8; ++width) {
         for (unsigned sector : {512U, 4096U}) {
-            RaidConfig config{Layout::raid6, width};
-            NativeRig rig(config, sector, zone_count + 2);
-            for (auto& disk : rig.metadata.media) disk->bytes.resize(Store::media_size + 4 * 1024 * 1024);
+            raid_config config{raid_layout::raid6, width};
+            native_rig rig(config, sector, zone_count + 2);
+            for (auto& disk : rig.metadata.media) disk->bytes.resize(checkpoint_store::media_size + 4 * 1024 * 1024);
             rig.restart();
-            auto array = std::make_unique<NativeArray>(rig.metadata.create(), rig.devices, zone_count, 2 * sector, true);
+            auto array = std::make_unique<stripe_array>(rig.metadata.create(), rig.devices, zone_count, 2 * sector, true);
             array->create_volume("work", zone_count);
             const unsigned data_members = width - 2;
             const unsigned capacity = 28 * data_members;
             unsigned length = 32;
             while (length < 32 * data_members) length *= 2;
-            struct Expected {
-                Bytes data;
+            struct expected_state {
+                byte_buffer data;
                 unsigned written = 0;
                 unsigned generation = 0;
-                ZoneState state = ZoneState::empty;
+                zone_state state = zone_state::empty;
             };
-            std::vector<Expected> oracle(zone_count);
+            std::vector<expected_state> oracle(zone_count);
             for (auto& zone : oracle) zone.data.resize(length * sector);
             std::mt19937 random(68133 + width * 4096 + sector);
             unsigned writes = 0;
@@ -28,13 +28,13 @@ void raid6_geometry_history() {
                 auto& zone = oracle[z];
                 while (zone.written < end) {
                     unsigned count = std::min<unsigned>(end - zone.written, 1 + random() % (3 * data_members + 1));
-                    Bytes payload(count * sector);
+                    byte_buffer payload(count * sector);
                     for (auto& byte : payload) byte = static_cast<std::uint8_t>(random());
                     const auto lba = array->append_volume("work", z, payload);
                     check(lba == z * length + zone.written, "wide RAID6 append at expected address");
                     std::copy(payload.begin(), payload.end(), zone.data.begin() + zone.written * sector);
                     zone.written += count;
-                    zone.state = zone.written == capacity ? ZoneState::full : ZoneState::implicit_open;
+                    zone.state = zone.written == capacity ? zone_state::full : zone_state::implicit_open;
                     ++writes;
                 }
             };
@@ -44,7 +44,7 @@ void raid6_geometry_history() {
                 for (unsigned z = 0; z < zone_count; ++z) {
                     const auto& expected = oracle[z];
                     const auto& report = reports[z];
-                    unsigned wp = expected.state == ZoneState::full ? capacity : expected.written;
+                    unsigned wp = expected.state == zone_state::full ? capacity : expected.written;
                     check(report.start == z * length && report.length == length && report.capacity == capacity &&
                           report.wp == report.start + wp && report.generation == expected.generation &&
                           report.state == expected.state, "wide RAID6 zone report matches independent history");
@@ -60,26 +60,26 @@ void raid6_geometry_history() {
             for (unsigned round = 0; round < 8 * pairs.size(); ++round) {
                 unsigned z = round % zone_count;
                 auto& zone = oracle[z];
-                array->manage_volume("work", z, ZoneOp::reset);
+                array->manage_volume("work", z, zone_op::reset);
                 ++zone.generation;
                 zone.written = 0;
                 std::fill(zone.data.begin(), zone.data.end(), 0);
                 append_to(z, (1 + round % 10) * 2 * data_members + 1);
-                array->manage_volume("work", z, ZoneOp::close);
-                zone.state = ZoneState::closed;
+                array->manage_volume("work", z, zone_op::close);
+                zone.state = zone_state::closed;
                 array->flush();
                 array.reset();
                 rig.restart(pairs[round % pairs.size()]);
-                array = std::make_unique<NativeArray>(Store::assemble(rig.metadata.devices, false), rig.devices);
+                array = std::make_unique<stripe_array>(checkpoint_store::assemble(rig.metadata.devices, false), rig.devices);
                 verify();
                 array.reset();
                 rig.restart();
-                array = std::make_unique<NativeArray>(Store::assemble(rig.metadata.devices), rig.devices);
+                array = std::make_unique<stripe_array>(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
                 append_to(z, round % 2 ? capacity : capacity - 3);
-                array->manage_volume("work", z, ZoneOp::finish);
-                zone.state = ZoneState::full;
+                array->manage_volume("work", z, zone_op::finish);
+                zone.state = zone_state::full;
                 if ((round + 1) % pairs.size() == 0) {
-                    array->begin_maintenance(NativeMaintenanceKind::rebalance);
+                    array->begin_maintenance(stripe_maintenance_kind::rebalance);
                     unsigned steps = 0;
                     while (!array->step_maintenance(2 * sector))
                         check(++steps < 500, "wide RAID6 relocation terminates");

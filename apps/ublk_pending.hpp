@@ -8,7 +8,7 @@
 
 namespace tau::shora::lab {
 inline constexpr int deferred_io = INT32_MIN;
-struct Completion { int result = 0; std::uint64_t append = 0; };
+struct completion { int result = 0; std::uint64_t append = 0; };
 inline bool block_conflicts(const ublksrv_io_desc& earlier, const ublksrv_io_desc& later) {
     auto mutates = [](const auto& io) {
         auto op = io.op_flags & 0xff;
@@ -68,7 +68,7 @@ bool drain_pending(std::vector<unsigned>& pending, const ublksrv_io_desc* descri
         if (!stopping && (io.op_flags & 0xff) == UBLK_IO_OP_FLUSH && !deferred.empty()) break;
         bool overlaps = std::any_of(deferred.begin(), deferred.end(), [&](auto prior) { return conflict(descriptors[prior], io); });
         if (!stopping && (overlaps || !ready(io))) { deferred.push_back(tag); ++it; continue; }
-        auto result = stopping ? Completion{-EIO, 0} : execute(tag, io);
+        auto result = stopping ? completion{-EIO, 0} : execute(tag, io);
         if (result.result == deferred_io) { deferred.push_back(tag); ++it; continue; }
         complete(tag, io, result); submitted = true; it = pending.erase(it);
     }

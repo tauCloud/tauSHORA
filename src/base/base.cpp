@@ -8,10 +8,10 @@
 
 namespace tau::shora {
 std::uint64_t checked_add(std::uint64_t a, std::uint64_t b) {
-    require(b <= UINT64_MAX - a, Errc::bounds, "integer addition overflow"); return a + b;
+    require(b <= UINT64_MAX - a, errc::bounds, "integer addition overflow"); return a + b;
 }
 std::uint64_t checked_mul(std::uint64_t a, std::uint64_t b) {
-    require(a == 0 || b <= UINT64_MAX / a, Errc::bounds, "integer multiplication overflow"); return a * b;
+    require(a == 0 || b <= UINT64_MAX / a, errc::bounds, "integer multiplication overflow"); return a * b;
 }
 #if defined(__x86_64__)
 __attribute__((target("sse4.2"))) static std::uint32_t hardware_crc32c(std::span<const std::uint8_t> bytes) {
@@ -43,30 +43,30 @@ std::uint32_t crc32c(std::span<const std::uint8_t> data) {
     for (auto byte : data) crc = (crc >> 8) ^ table[(crc ^ byte) & 255U];
     return ~crc;
 }
-void Encoder::u8(std::uint8_t v) { bytes.push_back(v); }
-void Encoder::u32(std::uint32_t v) { for (int i = 0; i < 4; ++i) u8(static_cast<std::uint8_t>(v >> (8 * i))); }
-void Encoder::u64(std::uint64_t v) { for (int i = 0; i < 8; ++i) u8(static_cast<std::uint8_t>(v >> (8 * i))); }
-void Encoder::blob(std::span<const std::uint8_t> v) {
-    require(v.size() <= UINT32_MAX, Errc::bounds, "blob too large");
+void encoder::u8(std::uint8_t v) { bytes.push_back(v); }
+void encoder::u32(std::uint32_t v) { for (int i = 0; i < 4; ++i) u8(static_cast<std::uint8_t>(v >> (8 * i))); }
+void encoder::u64(std::uint64_t v) { for (int i = 0; i < 8; ++i) u8(static_cast<std::uint8_t>(v >> (8 * i))); }
+void encoder::blob(std::span<const std::uint8_t> v) {
+    require(v.size() <= UINT32_MAX, errc::bounds, "blob too large");
     u32(static_cast<std::uint32_t>(v.size())); bytes.insert(bytes.end(), v.begin(), v.end());
 }
-void Encoder::string(const std::string& v) { blob({reinterpret_cast<const std::uint8_t*>(v.data()), v.size()}); }
-std::uint8_t Decoder::u8() { require(pos < bytes.size(), Errc::corrupt, "truncated record"); return bytes[pos++]; }
-std::uint32_t Decoder::u32() { std::uint32_t v = 0; for (int i = 0; i < 4; ++i) v |= std::uint32_t(u8()) << (8 * i); return v; }
-std::uint64_t Decoder::u64() { std::uint64_t v = 0; for (int i = 0; i < 8; ++i) v |= std::uint64_t(u8()) << (8 * i); return v; }
-Bytes Decoder::blob(std::size_t max) {
-    auto n = u32(); require(n <= max && n <= bytes.size() - pos, Errc::corrupt, "invalid blob length");
-    Bytes out(bytes.begin() + pos, bytes.begin() + pos + n); pos += n; return out;
+void encoder::string(const std::string& v) { blob({reinterpret_cast<const std::uint8_t*>(v.data()), v.size()}); }
+std::uint8_t decoder::u8() { require(pos < bytes.size(), errc::corrupt, "truncated record"); return bytes[pos++]; }
+std::uint32_t decoder::u32() { std::uint32_t v = 0; for (int i = 0; i < 4; ++i) v |= std::uint32_t(u8()) << (8 * i); return v; }
+std::uint64_t decoder::u64() { std::uint64_t v = 0; for (int i = 0; i < 8; ++i) v |= std::uint64_t(u8()) << (8 * i); return v; }
+byte_buffer decoder::blob(std::size_t max) {
+    auto n = u32(); require(n <= max && n <= bytes.size() - pos, errc::corrupt, "invalid blob length");
+    byte_buffer out(bytes.begin() + pos, bytes.begin() + pos + n); pos += n; return out;
 }
-std::string Decoder::string() { auto b = blob(256); return {b.begin(), b.end()}; }
-void Decoder::end() const { require(pos == bytes.size(), Errc::corrupt, "trailing record bytes"); }
-Bytes frame(std::span<const std::uint8_t> payload) {
-    Encoder e; e.u32(0x54415553); e.u32(1); e.blob(payload); e.u32(crc32c(e.bytes)); return e.bytes;
+std::string decoder::string() { auto b = blob(256); return {b.begin(), b.end()}; }
+void decoder::end() const { require(pos == bytes.size(), errc::corrupt, "trailing record bytes"); }
+byte_buffer frame(std::span<const std::uint8_t> payload) {
+    encoder e; e.u32(0x54415553); e.u32(1); e.blob(payload); e.u32(crc32c(e.bytes)); return e.bytes;
 }
-Bytes unframe(std::span<const std::uint8_t> record) {
-    Decoder d{record}; require(d.u32() == 0x54415553 && d.u32() == 1, Errc::corrupt, "unknown record format");
+byte_buffer unframe(std::span<const std::uint8_t> record) {
+    decoder d{record}; require(d.u32() == 0x54415553 && d.u32() == 1, errc::corrupt, "unknown record format");
     auto b = d.blob(); auto end = d.pos;
-    require(d.u32() == crc32c(record.first(end)), Errc::corrupt, "record checksum mismatch"); return b;
+    require(d.u32() == crc32c(record.first(end)), errc::corrupt, "record checksum mismatch"); return b;
 }
 std::string json_quote(const std::string& s) {
     const char* hex = "0123456789abcdef"; std::string out = "\"";

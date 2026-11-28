@@ -11,18 +11,18 @@
 namespace tau::shora::lab {
 // One queue owner submits a bounded batch and waits for every read, including
 // failures, before returning tags to Linux or allowing a following mutation.
-class ReadWorkers {
+class read_workers {
 public:
-    using Read = std::function<Bytes()>;
-    struct Result { Bytes bytes; std::exception_ptr error; };
+    using read_function = std::function<byte_buffer()>;
+    struct read_result { byte_buffer bytes; std::exception_ptr error; };
 
-    explicit ReadWorkers(unsigned count) {
-        require(count > 0, Errc::invalid, "empty read worker pool");
+    explicit read_workers(unsigned count) {
+        require(count > 0, errc::invalid, "empty read worker pool");
         for (unsigned i = 0; i < count; ++i)
             workers_.emplace_back([this](std::stop_token stop) { worker(stop); });
     }
-    std::vector<Result> run(std::span<const Read> requests) {
-        std::vector<Result> output(requests.size());
+    std::vector<read_result> run(std::span<const read_function> requests) {
+        std::vector<read_result> output(requests.size());
         std::unique_lock lock(mutex_);
         requests_ = requests;
         results_ = output;
@@ -51,8 +51,8 @@ private:
     std::mutex mutex_;
     std::condition_variable_any ready_;
     std::condition_variable done_;
-    std::span<const Read> requests_;
-    std::span<Result> results_;
+    std::span<const read_function> requests_;
+    std::span<read_result> results_;
     std::size_t next_ = 0, remaining_ = 0;
     // Destroy and join the threads before destroying the condition variables.
     std::vector<std::jthread> workers_;

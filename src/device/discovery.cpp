@@ -23,10 +23,10 @@ std::string read_text(const std::filesystem::path& path) {
     return value;
 }
 std::string nullable(const std::string& s) { return s.empty() ? "null" : json_quote(s); }
-struct Fd { int value; ~Fd() { if (value >= 0) ::close(value); } };
+struct file_descriptor { int value; ~file_descriptor() { if (value >= 0) ::close(value); } };
 }
 std::string inventory_json(const std::string& sysfs) {
-    struct utsname u{}; require(uname(&u) == 0, Errc::io, "uname failed"); std::ostringstream out;
+    struct utsname u{}; require(uname(&u) == 0, errc::io, "uname failed"); std::ostringstream out;
     out << "{\"schema\":1,\"read_only\":true,\"kernel\":" << json_quote(u.release)
         << ",\"ublk_control_present\":" << (std::filesystem::exists("/dev/ublk-control") ? "true" : "false")
         << ",\"ublk_features_negotiated\":false,\"devices\":[";
@@ -49,12 +49,12 @@ std::string inventory_json(const std::string& sysfs) {
     out << "]}"; return out.str();
 }
 std::string report_device_json(const std::string& path) {
-    Fd fd{::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK)};
-    require(fd.value >= 0, Errc::io, "read-only device open failed: " + std::string(std::strerror(errno)));
-    struct stat st{}; require(fstat(fd.value, &st) == 0 && S_ISBLK(st.st_mode), Errc::invalid, "zone report requires a block device");
+    file_descriptor fd{::open(path.c_str(), O_RDONLY | O_CLOEXEC | O_NONBLOCK)};
+    require(fd.value >= 0, errc::io, "read-only device open failed: " + std::string(std::strerror(errno)));
+    struct stat st{}; require(fstat(fd.value, &st) == 0 && S_ISBLK(st.st_mode), errc::invalid, "zone report requires a block device");
     std::uint64_t size = 0; int logical = 0, physical = 0;
     require(ioctl(fd.value, BLKGETSIZE64, &size) == 0 && ioctl(fd.value, BLKSSZGET, &logical) == 0 &&
-            ioctl(fd.value, BLKPBSZGET, &physical) == 0, Errc::io, "block geometry query failed");
+            ioctl(fd.value, BLKPBSZGET, &physical) == 0, errc::io, "block geometry query failed");
     std::ostringstream out; out << "{\"path\":" << json_quote(path) << ",\"bytes\":" << size
         << ",\"logical_block_bytes\":" << logical << ",\"physical_block_bytes\":" << physical << ",\"zones\":[";
     constexpr std::size_t batch = 64;
@@ -64,11 +64,11 @@ std::string report_device_json(const std::string& path) {
     while (sector < size / 512) {
         auto* report = reinterpret_cast<blk_zone_report*>(buffer.data());
         *report = {}; report->sector = sector; report->nr_zones = batch;
-        require(ioctl(fd.value, BLKREPORTZONE, report) == 0, Errc::io, "BLKREPORTZONE failed: " + std::string(std::strerror(errno)));
-        require(report->nr_zones > 0 && report->nr_zones <= batch, Errc::io, "invalid zone report count");
+        require(ioctl(fd.value, BLKREPORTZONE, report) == 0, errc::io, "BLKREPORTZONE failed: " + std::string(std::strerror(errno)));
+        require(report->nr_zones > 0 && report->nr_zones <= batch, errc::io, "invalid zone report count");
         for (std::uint32_t i = 0; i < report->nr_zones; ++i) {
             const auto& z = report->zones[i];
-            require(z.len && z.start == sector && z.len <= size / 512 - sector, Errc::io, "invalid zone boundary");
+            require(z.len && z.start == sector && z.len <= size / 512 - sector, errc::io, "invalid zone boundary");
             if (!first) out << ',';
             first = false;
             out << "{\"start_512_sectors\":" << z.start << ",\"length_512_sectors\":" << z.len

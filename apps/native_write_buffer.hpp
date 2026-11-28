@@ -6,24 +6,24 @@
 namespace tau::shora::lab {
 // Pending and submitted runs are contiguous in one admitted zone. The volume
 // lease prevents another writer from changing the durable prefix.
-class NativeWriteBuffer {
+class native_write_buffer {
 public:
-    struct Stats { std::uint64_t runs = 0, bytes = 0; std::size_t largest = 0; };
+    struct statistics { std::uint64_t runs = 0, bytes = 0; std::size_t largest = 0; };
 private:
-    Stats stats_;
-    NativeArray& array_;
+    statistics stats_;
+    stripe_array& array_;
     std::string volume_;
     std::shared_ptr<void> lease_;
     const std::size_t limit_;
-    StripeVerification verification_;
+    stripe_verification verification_;
     const std::uint64_t zone_length_;
     std::mutex mutex_;
-    Bytes pending_;
+    byte_buffer pending_;
     std::uint64_t start_ = 0;
     bool failed_ = false;
-    Bytes spare_;
-    std::future<Bytes> in_flight_;
-    NativeZoneReport submitted_{};
+    byte_buffer spare_;
+    std::future<byte_buffer> in_flight_;
+    stripe_zone_report submitted_{};
     std::size_t submitted_bytes_ = 0;
     void account(std::size_t bytes) {
         ++stats_.runs;
@@ -31,7 +31,7 @@ private:
         stats_.largest = std::max(stats_.largest, bytes);
     }
     void wait_for_submission() {
-        require(!failed_, Errc::io, "write cache needs recovery");
+        require(!failed_, errc::io, "write cache needs recovery");
         if (!in_flight_.valid()) return;
         try {
             auto reusable = in_flight_.get();
@@ -48,7 +48,7 @@ private:
         account(pending_.size());
         pending_.clear();
     }
-    void submit(NativeZoneReport report) {
+    void submit(stripe_zone_report report) {
         wait_for_submission(); // Only one transaction can extend the certified prefix.
         submitted_bytes_ = pending_.size();
         report.wp = start_ + submitted_bytes_ / array_.block_size();
@@ -63,19 +63,19 @@ private:
         pending_.swap(spare_);
     }
 public:
-    NativeWriteBuffer(NativeArray& array, std::string volume, std::shared_ptr<void> lease,
-                      StripeVerification verification = StripeVerification::on_commit, std::size_t batch_bytes = 64U << 20)
+    native_write_buffer(stripe_array& array, std::string volume, std::shared_ptr<void> lease,
+                      stripe_verification verification = stripe_verification::on_commit, std::size_t batch_bytes = 64U << 20)
         : array_(array), volume_(std::move(volume)), lease_(std::move(lease)),
           limit_(std::min(batch_bytes,array.stripe_write_limit(verification))), verification_(verification),
           zone_length_(array.report_volume_zone(volume_, 0).length) {
-        require(array.writable(), Errc::invalid, "native write cache requires a writable volume");
-        require(verification_ == StripeVerification::on_commit ||
-                (array.group_info().config.layout == Layout::stripe && array.checksum_stats().has_value()), Errc::invalid,
+        require(array.writable(), errc::invalid, "native write cache requires a writable volume");
+        require(verification_ == stripe_verification::on_commit ||
+                (array.group_info().config.layout == raid_layout::stripe && array.checksum_stats().has_value()), errc::invalid,
                 "verify-on-read requires a paged checksum index");
-        require(limit_ >= 1024 * 1024, Errc::invalid, "native batch must accept a full frontend request");
+        require(limit_ >= 1024 * 1024, errc::invalid, "native batch must accept a full frontend request");
         pending_.reserve(limit_);
     }
-    Stats stats() { std::lock_guard lock(mutex_); return stats_; }
+    statistics stats() { std::lock_guard lock(mutex_); return stats_; }
     void flush() {
         std::lock_guard lock(mutex_);
         commit();
@@ -92,11 +92,11 @@ public:
     template<class Fill>
     std::uint64_t write_from(std::uint64_t lba, std::size_t size, bool append, bool fua, Fill fill) {
         std::lock_guard lock(mutex_);
-        require(!failed_, Errc::io, "write cache needs recovery");
+        require(!failed_, errc::io, "write cache needs recovery");
         auto bs = array_.block_size();
-        require(size != 0 && size % bs == 0 && size <= limit_, Errc::invalid, "invalid buffered write size");
+        require(size != 0 && size % bs == 0 && size <= limit_, errc::invalid, "invalid buffered write size");
         const auto zone = lba / zone_length_;
-        require(!append || lba % zone_length_ == 0, Errc::bounds, "invalid buffered append zone address");
+        require(!append || lba % zone_length_ == 0, errc::bounds, "invalid buffered append zone address");
         if (in_flight_.valid() && (zone != submitted_.start / zone_length_ ||
             in_flight_.wait_for(std::chrono::seconds(0)) == std::future_status::ready)) wait_for_submission();
         // While a full batch is being certified, the lease protects the
@@ -107,12 +107,12 @@ public:
         }
         if (!pending_.empty() && start_ / zone_length_ != zone) commit();
         auto wp = pending_.empty() ? report.wp : start_ + pending_.size() / bs;
-        require(report.state != ZoneState::full && (append || wp == lba) && wp <= report.start + report.capacity &&
-                size / bs <= report.start + report.capacity - wp, Errc::bounds, "buffered write pointer or capacity mismatch");
-        if (report.state != ZoneState::implicit_open && report.state != ZoneState::explicit_open) {
+        require(report.state != zone_state::full && (append || wp == lba) && wp <= report.start + report.capacity &&
+                size / bs <= report.start + report.capacity - wp, errc::bounds, "buffered write pointer or capacity mismatch");
+        if (report.state != zone_state::implicit_open && report.state != zone_state::explicit_open) {
             // Admit a new or closed zone through the ordinary resource checks
             // before acknowledging a later volatile append to this zone.
-            Bytes data(size);
+            byte_buffer data(size);
             fill(std::span(data));
             array_.write_volume(volume_, wp, data, lease_, nullptr, verification_);
             return wp;
@@ -126,7 +126,7 @@ public:
         catch (...) { pending_.resize(previous); throw; }
         if (fua || wp + size / bs == report.start + report.capacity) commit();
         else if (pending_.size() == limit_) {
-            if (verification_ == StripeVerification::on_read) submit(report);
+            if (verification_ == stripe_verification::on_read) submit(report);
             else commit();
         }
         return wp;

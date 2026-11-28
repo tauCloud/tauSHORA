@@ -28,16 +28,16 @@ extern "C" int __wrap_ioctl(int fd, unsigned long request, ...) {
 #endif
 namespace {
 unsigned checks = 0;
-void check(bool ok, const char* message) { ++checks; require(ok,Errc::invalid,message); }
-template<class F> void rejects(F f) { bool rejected = false; try { f(); } catch (const Error&) { rejected = true; } check(rejected,"expected rejection"); }
+void check(bool ok, const char* message) { ++checks; require(ok,errc::invalid,message); }
+template<class F> void rejects(F f) { bool rejected = false; try { f(); } catch (const error&) { rejected = true; } check(rejected,"expected rejection"); }
 std::string read_text(const std::filesystem::path& p) { std::ifstream in(p); std::string s; std::getline(in,s); return s; }
-void raw_write(const std::string& path, std::uint64_t offset, const Bytes& bytes) {
+void raw_write(const std::string& path, std::uint64_t offset, const byte_buffer& bytes) {
     int fd = ::open(path.c_str(),O_RDWR|O_EXCL|O_CLOEXEC); check(fd >= 0,"raw scratch open");
     auto n = ::pwrite(fd,bytes.data(),bytes.size(),offset); auto flushed = ::fsync(fd); ::close(fd);
     check(n == static_cast<ssize_t>(bytes.size()) && flushed == 0,"raw scratch write");
 }
-Bytes raw_read(const std::string& path, std::uint64_t offset, std::size_t count) {
-    int fd = ::open(path.c_str(),O_RDONLY|O_EXCL|O_CLOEXEC); check(fd >= 0,"raw scratch read open"); Bytes b(count);
+byte_buffer raw_read(const std::string& path, std::uint64_t offset, std::size_t count) {
+    int fd = ::open(path.c_str(),O_RDONLY|O_EXCL|O_CLOEXEC); check(fd >= 0,"raw scratch read open"); byte_buffer b(count);
     auto n = ::pread(fd,b.data(),b.size(),offset); ::close(fd); check(n == static_cast<ssize_t>(count),"raw scratch read"); return b;
 }
 }
@@ -51,30 +51,30 @@ int main(int argc, char** argv) {
         check(read_text(config/"memory_backed") == "1" && read_text(config/"power") == "1","powered memory-backed scratch required");
         auto path = "/dev/" + config.filename().string();
         if (!std::filesystem::exists(path)) path = "/dev/nullb" + read_text(config/"index");
-        raw_write(path,0,Bytes(4096,17)); rejects([&] { LinuxZonedDevice::create_empty(path); });
-        check(raw_read(path,0,4096) == Bytes(4096,17),"format refusal preserves bytes"); raw_write(path,0,Bytes(4096));
-        raw_write(path,8*1024*1024,Bytes(4096,19)); rejects([&] { LinuxZonedDevice::create_empty(path); });
-        check(raw_read(path,8*1024*1024,4096) == Bytes(4096,19),"format refusal preserves sequential data");
+        raw_write(path,0,byte_buffer(4096,17)); rejects([&] { linux_zoned_device::create_empty(path); });
+        check(raw_read(path,0,4096) == byte_buffer(4096,17),"format refusal preserves bytes"); raw_write(path,0,byte_buffer(4096));
+        raw_write(path,8*1024*1024,byte_buffer(4096,19)); rejects([&] { linux_zoned_device::create_empty(path); });
+        check(raw_read(path,8*1024*1024,4096) == byte_buffer(4096,19),"format refusal preserves sequential data");
         int initial = ::open(path.c_str(),O_RDWR|O_EXCL|O_CLOEXEC); check(initial >= 0,"scratch reset open");
         blk_zone_range range{8*2048,8*2048}; auto reset = ioctl(initial,BLKRESETZONE,&range); ::close(initial); check(reset == 0,"scratch initial reset");
-        auto d = LinuxZonedDevice::create_empty(path); auto id = d->identity(); auto g = d->geometry();
+        auto d = linux_zoned_device::create_empty(path); auto id = d->identity(); auto g = d->geometry();
         auto zone = g.zone_blocks*g.block_size, capacity = g.capacity_blocks*g.block_size;
         check(g.max_open == 2 && g.max_active == 3 && capacity < zone,"finite test geometry");
         check(d->report_zones().size() == 4,"zone count excludes conventional prefix");
-        rejects([&] { LinuxZonedDevice::open(path,true); }); rejects([&] { LinuxZonedDevice::open(path); });
+        rejects([&] { linux_zoned_device::open(path,true); }); rejects([&] { linux_zoned_device::open(path); });
         char temporary[] = "/tmp/taushora-linux-alias-XXXXXX"; auto directory = mkdtemp(temporary); check(directory,"alias directory");
         auto alias = std::string(directory)+"/device"; struct stat st{};
         check(stat(path.c_str(),&st) == 0 && mknod(alias.c_str(),S_IFBLK|0600,st.st_rdev) == 0,"independent device-node alias");
-        rejects([&] { LinuxZonedDevice::open(alias,true); }); std::filesystem::remove_all(directory);
-        auto meta = d->metadata(); meta->write(0,Bytes(8192,37)); meta->write(509,Bytes(4103,91)); meta->flush();
-        Bytes expected(8192,37); std::fill(expected.begin()+509,expected.begin()+4612,91);
+        rejects([&] { linux_zoned_device::open(alias,true); }); std::filesystem::remove_all(directory);
+        auto meta = d->metadata(); meta->write(0,byte_buffer(8192,37)); meta->write(509,byte_buffer(4103,91)); meta->flush();
+        byte_buffer expected(8192,37); std::fill(expected.begin()+509,expected.begin()+4612,91);
         check(meta->read(0,8192) == expected,"unaligned metadata preserves both neighboring sectors");
         check(d->nonempty_zones().empty(), "empty inventory after format");
         rejects([&] { d->report_zone(4); });
 #ifdef TAUSHORA_TEST_REPORT_BUDGET
         batch_reports = 0;
 #endif
-        Bytes data(g.block_size,73); d->write(0,data); d->flush();
+        byte_buffer data(g.block_size,73); d->write(0,data); d->flush();
         auto dirty = d->nonempty_zones();
         check(dirty.size() == 1 && dirty.at(0).wp == data.size() &&
               d->report_zone(0).state == dirty.at(0).state, "first write enters writer inventory");
@@ -82,31 +82,31 @@ int main(int argc, char** argv) {
         check(batch_reports == 0, "opening a writable band and checking inventory must not scan all zones");
 #endif
         check(d->read(0,data.size()) == data && d->report_zones()[0].wp == data.size(),"direct data and kernel write pointer");
-        rejects([&] { d->write(0,data); }); rejects([&] { d->write(data.size(),Bytes(1)); });
-        d->manage_zone(0,ZoneOp::close); check(d->report_zones()[0].state == ZoneState::closed,"close state");
-        d->manage_zone(1,ZoneOp::open); d->manage_zone(2,ZoneOp::open);
-        rejects([&] { d->manage_zone(0,ZoneOp::open); });
-        d->manage_zone(2,ZoneOp::close);
+        rejects([&] { d->write(0,data); }); rejects([&] { d->write(data.size(),byte_buffer(1)); });
+        d->manage_zone(0,zone_op::close); check(d->report_zones()[0].state == zone_state::closed,"close state");
+        d->manage_zone(1,zone_op::open); d->manage_zone(2,zone_op::open);
+        rejects([&] { d->manage_zone(0,zone_op::open); });
+        d->manage_zone(2,zone_op::close);
         // Empty explicit-open close frees an active slot; kernel state is authority.
         auto after_close = d->nonempty_zones();
         auto closed = d->report_zone(2);
-        check(after_close.contains(2) == (closed.state != ZoneState::empty),
+        check(after_close.contains(2) == (closed.state != zone_state::empty),
               "closing an unwritten open zone records the kernel state");
-        if (closed.state == ZoneState::closed) d->manage_zone(2,ZoneOp::reset);
-        d->manage_zone(0,ZoneOp::open); d->manage_zone(0,ZoneOp::close);
-        d->write(zone,data); d->manage_zone(1,ZoneOp::close); d->write(2*zone,data); d->manage_zone(2,ZoneOp::close);
+        if (closed.state == zone_state::closed) d->manage_zone(2,zone_op::reset);
+        d->manage_zone(0,zone_op::open); d->manage_zone(0,zone_op::close);
+        d->write(zone,data); d->manage_zone(1,zone_op::close); d->write(2*zone,data); d->manage_zone(2,zone_op::close);
         rejects([&] { d->write(3*zone,data); });
-        rejects([&] { d->write_run(3*zone,Bytes(capacity),false); });
+        rejects([&] { d->write_run(3*zone,byte_buffer(capacity),false); });
         check(d->report_zone(3).wp == 0,"full-zone run respects transient active budget");
         check(d->write_enabled(),"preflight rejection does not poison device");
-        d->manage_zone(0,ZoneOp::finish); check(d->report_zones()[0].wp == capacity && d->report_zones()[0].state == ZoneState::full,"finish capacity normalization");
-        rejects([&] { d->write(capacity,data); }); d->manage_zone(0,ZoneOp::reset);
-        check(d->report_zones()[0].wp == 0 && d->report_zones()[0].state == ZoneState::empty,"reset state");
+        d->manage_zone(0,zone_op::finish); check(d->report_zones()[0].wp == capacity && d->report_zones()[0].state == zone_state::full,"finish capacity normalization");
+        rejects([&] { d->write(capacity,data); }); d->manage_zone(0,zone_op::reset);
+        check(d->report_zones()[0].wp == 0 && d->report_zones()[0].state == zone_state::empty,"reset state");
         check(!d->nonempty_zones().contains(0), "reset removes the physical band from inventory");
-        Bytes run(capacity,113);
+        byte_buffer run(capacity,113);
         run.back() = 114;
         rejects([&] { d->write(0,run); }); // Single-command API retains its 2 MiB limit.
-        rejects([&] { d->write_run(0,Bytes(capacity+g.block_size),false); });
+        rejects([&] { d->write_run(0,byte_buffer(capacity+g.block_size),false); });
         rejects([&] { d->write_run(g.block_size,run,false); });
         check(d->report_zone(0).wp == 0 && d->write_enabled(),"rejected member runs leave the band usable");
 #ifdef TAUSHORA_TEST_REPORT_BUDGET
@@ -119,31 +119,31 @@ int main(int argc, char** argv) {
 #endif
         run.back() ^= 1;
         bool corrupt = false;
-        try { d->verify_run(0,run); } catch (const Error& e) { corrupt = e.code == Errc::corrupt; }
+        try { d->verify_run(0,run); } catch (const error& e) { corrupt = e.code == errc::corrupt; }
         check(corrupt,"member verification compares the final sector");
         run.back() ^= 1;
         rejects([&] { d->verify_run(g.block_size,run); });
-        check(d->report_zones()[0].state == ZoneState::full && d->report_zones()[0].wp == capacity,"natural full at reduced capacity");
-        rejects([&] { d->write(capacity-g.block_size,Bytes(g.block_size*2)); });
+        check(d->report_zones()[0].state == zone_state::full && d->report_zones()[0].wp == capacity,"natural full at reduced capacity");
+        rejects([&] { d->write(capacity-g.block_size,byte_buffer(g.block_size*2)); });
         auto child = fork(); check(child >= 0,"fork");
-        if (!child) { try { if (d->write_enabled() || meta->write_enabled()) _exit(2); d->manage_zone(0,ZoneOp::reset); _exit(3); } catch (const Error&) { _exit(0); } }
+        if (!child) { try { if (d->write_enabled() || meta->write_enabled()) _exit(2); d->manage_zone(0,zone_op::reset); _exit(3); } catch (const error&) { _exit(0); } }
         int status = 0; check(waitpid(child,&status,0) == child && WIFEXITED(status) && WEXITSTATUS(status) == 0,"fork writer guard");
         d->flush(); meta.reset(); d.reset();
-        d = LinuxZonedDevice::open(path,true);
+        d = linux_zoned_device::open(path,true);
         d->verify_run(0,run);
         auto recovered = d->nonempty_zones();
-        check(recovered.size() == 3 && recovered.at(0).state == ZoneState::full &&
+        check(recovered.size() == 3 && recovered.at(0).state == zone_state::full &&
               recovered.at(1).wp == data.size() && recovered.at(2).wp == data.size(),
               "new writer discovers previously closed and full bands");
         d.reset();
-        d = LinuxZonedDevice::open(path); check(d->identity() == id && d->metadata()->read(0,8192) == expected,"reopen identity and RMW persistence");
-        check(d->read(0,4096) == Bytes(4096,113),"reopen full data"); rejects([&] { d->manage_zone(0,ZoneOp::reset); }); d.reset();
-        rejects([&] { LinuxZonedDevice::create_empty(path); });
+        d = linux_zoned_device::open(path); check(d->identity() == id && d->metadata()->read(0,8192) == expected,"reopen identity and RMW persistence");
+        check(d->read(0,4096) == byte_buffer(4096,113),"reopen full data"); rejects([&] { d->manage_zone(0,zone_op::reset); }); d.reset();
+        rejects([&] { linux_zoned_device::create_empty(path); });
         auto first = raw_read(path,0,4096), second = raw_read(path,4096,4096);
-        raw_write(path,4096,Bytes(4096)); d = LinuxZonedDevice::open(path); check(d->identity() == id,"one bootstrap loss"); d.reset();
+        raw_write(path,4096,byte_buffer(4096)); d = linux_zoned_device::open(path); check(d->identity() == id,"one bootstrap loss"); d.reset();
         auto payload = unframe(first); payload.back() ^= 1; auto conflict = frame(payload); conflict.resize(4096); raw_write(path,4096,conflict);
-        rejects([&] { LinuxZonedDevice::open(path); }); raw_write(path,4096,second);
-        d = LinuxZonedDevice::open(path,true); for (std::uint32_t i = 0; i < 4; ++i) d->manage_zone(i,ZoneOp::reset); d->flush(); d.reset();
+        rejects([&] { linux_zoned_device::open(path); }); raw_write(path,4096,second);
+        d = linux_zoned_device::open(path,true); for (std::uint32_t i = 0; i < 4; ++i) d->manage_zone(i,zone_op::reset); d->flush(); d.reset();
         std::cout << "PASS Linux adapter " << g.block_size << "-byte sectors: " << checks << " assertions; direct I/O, metadata RMW, exclusive open, budgets, full/reset, fork, bootstrap recovery\n";
     } catch (const std::exception& e) { std::cerr << "FAIL after " << checks << " assertions: " << e.what() << '\n'; return 1; }
 }

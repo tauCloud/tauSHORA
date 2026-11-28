@@ -2,9 +2,9 @@
 #include <algorithm>
 
 namespace tau::shora {
-std::uint32_t NativePool::directory_version() const { std::lock_guard lock(mutex_); return state_.version; }
-std::optional<PoolBalance> NativePool::balance_status() const { std::lock_guard lock(mutex_); return state_.balance; }
-std::vector<std::string> NativePool::movable_volumes() const {
+std::uint32_t storage_pool::directory_version() const { std::lock_guard lock(mutex_); return state_.version; }
+std::optional<pool_balance> storage_pool::balance_status() const { std::lock_guard lock(mutex_); return state_.balance; }
+std::vector<std::string> storage_pool::movable_volumes() const {
     std::vector<std::string> result;
     for (const auto& [name,v]:state_.volumes) {
         (void)v; auto owner=volume_leases_.find(name);
@@ -13,11 +13,11 @@ std::vector<std::string> NativePool::movable_volumes() const {
     }
     return result;
 }
-std::optional<PoolBalancePlan> NativePool::balance_plan_locked(const std::vector<std::string>& scope) const {
-    require(!state_.move,Errc::resource,"a zone migration is already active");
+std::optional<pool_balance_plan> storage_pool::balance_plan_locked(const std::vector<std::string>& scope) const {
+    require(!state_.move,errc::resource,"a zone migration is already active");
     std::vector<std::uint32_t> counts(state_.groups.size());
     for (const auto& [name,v]:state_.volumes) { (void)name; for (const auto& x:v.extents) ++counts[x.group]; }
-    std::optional<PoolBalancePlan> best; std::int64_t best_gain=0,best_denominator=1;
+    std::optional<pool_balance_plan> best; std::int64_t best_gain=0,best_denominator=1;
     std::uint64_t best_bytes=0;
     // A move must strictly reduce sum(assigned_zones^2 / group_data_zones).
     // Comparing rational gains avoids floating-point ties and oscillation.
@@ -36,41 +36,41 @@ std::optional<PoolBalancePlan> NativePool::balance_plan_locked(const std::vector
                 auto zone=report(v.extents[z]); auto blocks=zone.wp-zone.start;
                 auto bytes=checked_mul(blocks,from.block_size);
                 if (best && gain*best_denominator==best_gain*denominator && bytes>=best_bytes) continue;
-                best=PoolBalancePlan{state_.sequence,blocks,name,z,source,target};
+                best=pool_balance_plan{state_.sequence,blocks,name,z,source,target};
                 best_gain=gain; best_denominator=denominator; best_bytes=bytes;
             }
         }
     }
     return best;
 }
-std::optional<PoolBalancePlan> NativePool::balance_plan() const {
+std::optional<pool_balance_plan> storage_pool::balance_plan() const {
     std::lock_guard lock(mutex_);
     return balance_plan_locked(state_.balance?state_.balance->volumes:movable_volumes());
 }
-void NativePool::balance_writable() const {
+void storage_pool::balance_writable() const {
     can_modify();
     for (std::uint32_t i=0;i<attached_.size();++i) {
         const auto& array=attached(i).array;
-        require(array->writable() && !array->rebuild_status(),Errc::resource,"balance requires writable groups without member replacement");
+        require(array->writable() && !array->rebuild_status(),errc::resource,"balance requires writable groups without member replacement");
     }
 }
-bool NativePool::begin_balance(std::uint64_t sequence,const VolumeLeases& leases,bool paused) {
+bool storage_pool::begin_balance(std::uint64_t sequence,const volume_leases& leases,bool paused) {
     std::lock_guard lock(mutex_); balance_writable();
-    require(sequence==state_.sequence,Errc::resource,"pool catalog sequence changed");
-    require(!state_.balance && !state_.move,Errc::resource,"pool already has balance or migration work");
+    require(sequence==state_.sequence,errc::resource,"pool catalog sequence changed");
+    require(!state_.balance && !state_.move,errc::resource,"pool already has balance or migration work");
     auto scope=movable_volumes();
     for (const auto& name:scope) {
         auto token=leases.find(name); authorize_volume(name,token==leases.end()?std::shared_ptr<void>{}:token->second);
     }
     if (!balance_plan_locked(scope)) return false;
     auto next=state_; next.version=2;
-    next.balance=PoolBalance{checked_add(state_.sequence,1),0,paused,std::move(scope)};
+    next.balance=pool_balance{checked_add(state_.sequence,1),0,paused,std::move(scope)};
     commit(std::move(next)); return true;
 }
-bool NativePool::step_balance(std::size_t max_bytes,const VolumeLeases& leases) {
+bool storage_pool::step_balance(std::size_t max_bytes,const volume_leases& leases) {
     std::lock_guard lock(mutex_); balance_writable();
-    require(state_.balance.has_value(),Errc::invalid,"no pool balance campaign");
-    require(max_bytes>=4096 && max_bytes<=1024*1024,Errc::bounds,"invalid balance copy budget");
+    require(state_.balance.has_value(),errc::invalid,"no pool balance campaign");
+    require(max_bytes>=4096 && max_bytes<=1024*1024,errc::bounds,"invalid balance copy budget");
     if (state_.balance->paused) return false;
     if (state_.move) { (void)step_move_locked(max_bytes); return false; }
     auto plan=balance_plan_locked(state_.balance->volumes);
@@ -80,15 +80,15 @@ bool NativePool::step_balance(std::size_t max_bytes,const VolumeLeases& leases) 
                       token==leases.end()?std::shared_ptr<void>{}:token->second,false);
     return false;
 }
-void NativePool::pause_balance(std::uint64_t epoch,bool paused) {
+void storage_pool::pause_balance(std::uint64_t epoch,bool paused) {
     std::lock_guard lock(mutex_); can_modify();
-    require(state_.balance && state_.balance->epoch==epoch,Errc::resource,"balance epoch changed or completed");
+    require(state_.balance && state_.balance->epoch==epoch,errc::resource,"balance epoch changed or completed");
     if (state_.balance->paused==paused) return;
     auto next=state_; next.balance->paused=paused; if (next.move) next.move->paused=paused; commit(std::move(next));
 }
-void NativePool::cancel_balance(std::uint64_t epoch) {
+void storage_pool::cancel_balance(std::uint64_t epoch) {
     std::lock_guard lock(mutex_); can_modify();
-    require(state_.balance && state_.balance->epoch==epoch,Errc::resource,"balance epoch changed or completed");
+    require(state_.balance && state_.balance->epoch==epoch,errc::resource,"balance epoch changed or completed");
     auto next=state_; next.balance.reset(); next.move.reset(); commit(std::move(next)); scan_={};
 }
 }
