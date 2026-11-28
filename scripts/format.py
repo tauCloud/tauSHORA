@@ -20,7 +20,7 @@ import sys
 REQUIRED_VERSION = "22.1.8"
 ROOT = Path(__file__).resolve().parent.parent
 SOURCE_DIRECTORIES = ("include", "src", "apps", "tests", "benchmarks")
-SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".cppm", ".h", ".hpp", ".ipp", ".inl"}
+SOURCE_SUFFIXES = {".c", ".cc", ".cpp", ".cppm", ".h", ".hpp", ".inc", ".ipp", ".inl"}
 # Archived measurement sources stay byte-for-byte as recorded.
 EXCLUDED_PREFIXES = ("benchmarks/results/", "docs/evidence/")
 
