@@ -1,0 +1,255 @@
+# Disposable VM laboratory
+
+No integration script is a host hardware test. They require root, a QEMU DMI
+vendor and `/etc/taushora-disposable-vm` inside the guest. The ublk frontend
+exports only requested IDs 20–31 and never opens physical disks. Its default
+anonymous-file backend is volatile. `--native VOLUME FILE...` instead assembles
+persistent file-backed NativeArray members; `--block VOLUME FILE...` exposes
+conventional translation over those members. Both persistent modes test recovery.
+
+Provision Debian 13 with QEMU, an overlay of the official genericcloud image,
+and a cloud-init seed containing an ephemeral SSH key. Use user networking with
+SSH bound to `127.0.0.1`; do not bridge the guest onto the LAN. KVM is optional;
+TCG works. Allocate 2 vCPUs, 2 GiB RAM and a 12 GiB overlay. Verify the image
+against the official SHA512SUMS before booting. Keep images, keys and guest logs
+outside the repository. Exact versions used are in `docs/vm-validation.md`.
+
+`python3 scripts/vm/create.py --image IMAGE --sha512 OFFICIAL_DIGEST
+--directory NEW_DIRECTORY` automates checksum verification, key/seed/overlay
+creation and boot. The directory must not exist. Wait for the guest marker
+`/var/tmp/taushora-ready` before compiling. A different `--port` permits a second
+independent guest. Shut down through guest `sudo poweroff` when finished.
+
+Install inside the guest:
+
+```sh
+sudo apt-get update
+sudo apt-get install -y g++ make liburing-dev linux-image-amd64 \
+  btrfs-progs xfsprogs fio dmsetup kmod
+sudo touch /etc/taushora-disposable-vm
+sudo modprobe ublk_drv
+sudo modprobe null_blk nr_devices=0
+```
+
+Installing a kernel does not select the running kernel. Before baseline tests,
+boot the installed Debian 6.12 generic kernel through the guest bootloader and
+record `uname -r` plus its `/boot/config-*`. The genericcloud image initially
+boots a cloud kernel; the image name does not qualify the generic kernel variant.
+The recorded generic-baseline rebuild runs used `6.12.117+deb13-amd64`.
+
+Build with the optional xmake target:
+
+```sh
+xmake f --ublk_lab=y
+xmake taushora_ublk_lab
+```
+
+For a minimal guest without xmake, build and link the core sources as well:
+
+```sh
+g++ -std=c++20 -Wall -Wextra -Werror -O2 -pthread -Iinclude \
+  apps/ublk_lab.cpp $(find src -name '*.cpp' -print) -luring -o ublk-lab
+sudo ./ublk-lab --disposable-vm 20
+```
+
+Run another instance on ID 21, then run:
+
+```sh
+sudo bash tests/integration/btrfs-growth.sh
+```
+
+The script erases **only the disposable exports 20 and 21**. It tests zone
+management, overwrite rejection, Btrfs formatting/remount, dm-linear extension
+under a concurrent fsync workload, filesystem resize, and payload verification.
+Stop the daemons with SIGTERM after unmounting/removing the test mapping. The
+daemon deletes its own kernel ublk device. Unexpected daemon death deliberately
+has no replay/recovery policy; it is not the future persistent frontend.
+
+Enhanced-profile work requires booting a separately installed newer kernel and
+matching xfsprogs in the guest. Never upgrade the host as part of these tests.
+
+For XFS, run `tests/integration/xfs-zoned.sh MKFS_XFS XFS_GROWFS` as root in the
+guest, with matching zoned-capable tools. The script creates a disposable
+conventional metadata image on the guest disk and uses exports 20/21 for realtime
+data. This is a platform experiment, not protected array metadata qualification.
+
+To compare direct growth, start a fresh ID 22–31 with `--probe-grow`, then run
+`tests/integration/direct-growth.sh ID DAEMON_PID` as guest root. SIGUSR1 requests
+one expansion to 2 GiB. The script verifies the old payload and checks the
+kernel's zone count, not just capacity. Exit 2 records an unqualified growth
+path. On the tested enhanced kernel, the capacity updated but zone count did
+not; use the demonstrated dm-linear path for subsequent work.
+
+For persistent filesystem acceptance, build `taushora` and the frontend, then run
+inside the marked guest:
+
+```sh
+sudo bash tests/integration/native-filesystem.sh /path/to/taushora /path/to/ublk-lab btrfs raid5
+sudo bash tests/integration/native-filesystem.sh /path/to/taushora /path/to/ublk-lab xfs mirror /path/to/mkfs.xfs /path/to/xfs_growfs
+```
+
+Repeat with mirror, RAID5 and RAID6. Btrfs uses the qualified baseline kernel;
+zoned XFS uses the enhanced kernel and tools. The script creates its own member
+files, exports ID 28, validates daemon-death reassembly and remount, then grows a
+dm-linear view over existing capacity during fsync writes. Cleanup removes only
+its own files after successful unmount and device removal. Native startup may
+reclaim a DEAD ublk registration only when its marker, UID and exited owner PID
+match; it never takes over a live export.
+
+`tests/integration/native-guest-restart.py prepare CLI NEW_DIRECTORY` creates a
+separate acknowledged-write fixture. After an intentionally ungraceful reboot of
+this disposable guest, run its `verify` mode with the same CLI and directory.
+It checks independent expected bytes with each permitted single-member loss.
+This is a guest-cache-loss test; the host/QEMU remain running.
+
+Conventional ext4/XFS acceptance uses
+`tests/integration/block-filesystem.sh CLI UBLK ext4|xfs mirror|raid5|raid6`.
+It reserves ID 29 and creates new file members. Both filesystem data and metadata
+are stored on the translated device. Tests include random overwrite/fsync, trim,
+daemon-death reassembly, read-only filesystem checks and post-GC remount. Manual
+exports use `--block VOLUME FILE...`; the volume must first be formatted by the
+CLI's `block-create` command. There is no live translated-volume growth yet.
+
+Append `rebuild` as argument 5 of `block-filesystem.sh`, or argument 7 of
+`native-filesystem.sh` (after the XFS tool paths), to include member rebuilding.
+The script enrolls a new member while the export is closed, persists a pause,
+then re-exports and mounts. Once a foreground fsync workload is running, SIGUSR2
+resumes copying in the daemon's control thread. It verifies job completion and
+payloads; the native script also grows the dm-linear view during the copy.
+This validates foreground I/O during rebuilding, not a live enrollment RPC.
+
+For example, on the baseline kernel:
+
+```sh
+sudo bash tests/integration/native-filesystem.sh /path/to/taushora /path/to/ublk-lab btrfs raid5 "" "" rebuild
+sudo bash tests/integration/block-filesystem.sh /path/to/taushora /path/to/ublk-lab ext4 raid5 rebuild
+```
+
+To protect both devices of zoned XFS on the same array, use the enhanced generic
+kernel and run:
+
+```sh
+sudo bash tests/integration/protected-xfs.sh /path/to/taushora /path/to/ublk-lab mirror /path/to/mkfs.xfs /path/to/xfs_growfs
+```
+
+Repeat for `raid5` and `raid6`. This reserves IDs 28/29 and creates new regular-file
+members. The frontend's `--xfs DATA METADATA FILE...` mode exports two distinct
+volumes from one array; `--xfs-read-only` accepts surviving members for a
+`ro,norecovery` mount. Both volumes must exist, and metadata must already be
+formatted with `block-create`. The script performs that setup itself, including
+a startup rollback test with the second ID occupied. It then checks fsync and
+realtime growth during rebuilding and one maximal-loss read-only recovery per
+layout. The previous `native-filesystem.sh ... xfs` experiment remains useful
+for transport comparison but keeps its separate unprotected metadata loopfile.
+
+The same protected-XFS harness accepts `scrub` or `rebalance` as argument 6,
+after the XFS tool paths. It starts and pauses a native maintenance job, mounts
+both protected exports, then resumes via SIGUSR2 while writing/fsyncing and
+growing the realtime dm view. The final maximum-tolerance read-only mount
+checks both devices. This mode exercises intra-group band relocation; it does
+not create additional redundancy groups.
+
+## Multi-group core and CLI acceptance
+
+The pool tests currently exercise the in-memory simulator and persistent member
+files. They can run unprivileged in the guest after building the core/CLI:
+
+```sh
+./core-tests 'native multi-group'
+./core-tests 'full-zone append'
+python3 tests/integration/native-pool-file.py ./taushora
+```
+
+The file test creates its own temporary members, adds groups, grows volumes,
+pauses/resumes/cancels cross-group movement, and reopens after every command.
+It checks all independent maximum-loss combinations across three groups and
+missing-group isolation. Run the full core suite as well for shared NativeArray
+and BlockVolume regressions. Record the source manifest and compiler flags.
+
+The `--pool VOLUME GROUPS...` and `--pool-read-only VOLUME GROUPS...` modes export
+one zoned pool volume; separate member groups with `--group`. The raw kernel
+acceptance uses reserved export 30:
+
+```sh
+sudo python3 tests/integration/native-pool-ublk.py ./taushora ./ublk-lab
+```
+
+It checks deferred source writes, unrelated-zone progress, flush ordering,
+resume, SIGKILL recovery, degraded read-only exports and shutdown with a deferred
+request. Close client descriptors after their I/O completes/fails; synchronous
+baseline deletion waits for them. The original native/block/protected-XFS
+scripts validate single NativeArrays and cannot qualify multi-group growth.
+
+The separate baseline Btrfs pool harness enrolls a second group with the export
+closed, grows the actual volume from 1 to 2 GiB, re-exports with a new zone count,
+resizes the mounted filesystem and writes 1025 MiB with compression disabled:
+
+```sh
+sudo bash tests/integration/native-pool-btrfs.sh ./taushora ./ublk-lab mirror
+```
+
+Repeat with `raid5` and `raid6` and record results individually. This uses export
+28 and sparse file members. It proves more than exposing preallocated capacity;
+it does not provide live in-daemon group enrollment. A completed successful log
+is required before claiming that layout's filesystem growth qualification.
+
+## Linux host-managed adapter acceptance
+
+Build the core and CLI normally, then link the dedicated adapter test against
+that exact core library:
+
+```sh
+g++ -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude \
+  -DTAUSHORA_TEST_REPORT_BUDGET -Wl,--wrap=ioctl \
+  tests/integration/linux-device.cpp path/to/libtaushora_core.a -pthread -o linux-device
+sudo python3 tests/integration/linux-zoned.py ./taushora ./linux-device --ublk ./ublk-lab
+```
+
+The script requires the disposable-QEMU marker and root. It loads null_blk with
+no default devices, creates its own memory-backed configfs devices, tests both
+512/4096 sectors with reduced zone capacities, and removes its configurations.
+It accepts no pre-existing block-device argument. The raw adapter tests use
+finite open/active limits; array tests use unlimited limits. Null_blk data survives
+process reopen, not guest power loss. See RFC 0012 for admission restrictions and
+hardware qualification gaps. Do not substitute host or existing guest disks.
+
+## Pool block translation and paired XFS
+
+Create the pool's native metadata volume first, then use `pool-block-create`
+to format its translated view. `--pool-xfs DATA METADATA GROUPS...` exports the
+two views through a single pool session; its read-only counterpart accepts
+independent member loss within every group's protection budget.
+
+```sh
+./core-tests 'pool block'
+python3 tests/integration/pool-block-file.py ./taushora
+sudo python3 tests/integration/pool-paired-ublk.py ./taushora ./ublk-lab
+sudo bash tests/integration/native-pool-xfs.sh ./taushora ./ublk-lab mirror \
+  /path/to/mkfs.xfs /path/to/xfs_growfs
+```
+
+The paired raw test reserves IDs 30–31 and checks metadata progress while a
+native data request is deferred for migration. The XFS harness reserves IDs
+28–29, uses fresh file members, a 512 MiB protected metadata device and an actual
+1-to-2 GiB realtime-volume growth onto a new group. Repeat the filesystem test
+for RAID5 and RAID6 on the qualified enhanced kernel/xfsprogs profile. It writes
+1025 MiB and verifies hashes after daemon death, then scrubs both pool and
+translation. Enrollment is offline; mounted XFS resize is online. No filesystem
+PASS may be claimed until that layout's full log completes.
+
+Translated pool volumes have a fixed backing-zone count. Close a translated
+view before moving its backing zones; finish/cancel a pending move before
+reopening it. The paired native data volume can migrate while translated
+metadata writes continue. See RFC 0013 for the exact ownership contract.
+
+For ordinary ext4/XFS directly on a translated pool volume (no separate zoned
+realtime export), use the baseline-compatible harness on reserved ID 29:
+
+```sh
+sudo bash tests/integration/pool-block-filesystem.sh ./taushora ./ublk-lab ext4 mirror
+sudo bash tests/integration/pool-block-filesystem.sh ./taushora ./ublk-lab xfs raid5
+```
+
+Run both filesystems on each layout. This checks overwrite/fsync, discard via
+trim, daemon restart, filesystem check, pool translation GC and payload hashes;
+it does not qualify in-place translated-volume growth.
