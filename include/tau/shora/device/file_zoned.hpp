@@ -2,27 +2,56 @@
 #include <tau/shora/device/file_device.hpp>
 #include <tau/shora/device/zoned_device.hpp>
 
-namespace tau::shora {
+namespace tau::shora
+{
 // Persistent, regular-file-backed physical-zone emulator. One file contains
 // member identity, conventional metadata/log space, pointer journals and data.
-class file_zoned_device final : public zoned_device {
+class file_zoned_device final : public zoned_device
+{
 public:
-    static std::shared_ptr<file_zoned_device> create(const std::string& path, physical_geometry geometry,
-                                                 std::uint32_t zones, std::uint64_t metadata_bytes = 64ULL * 1024 * 1024);
+    static std::shared_ptr<file_zoned_device> create(
+        const std::string& path,
+        physical_geometry geometry,
+        std::uint32_t zones,
+        std::uint64_t metadata_bytes = 64ULL * 1024 * 1024
+    );
     static std::shared_ptr<file_zoned_device> open(const std::string& path, bool writable = false);
-    std::shared_ptr<storage_device> metadata() const { return metadata_; }
-    const std::string& identity() const override { return file_->identity(); }
+
+    std::shared_ptr<storage_device> metadata() const
+    {
+        return metadata_;
+    }
+
+    const std::string& identity() const override
+    {
+        return file_->identity();
+    }
+
     std::uint64_t size() const override;
-    const physical_geometry& geometry() const override { return geometry_; }
-    bool write_enabled() const override { return file_->write_enabled() && !poisoned_; }
+
+    const physical_geometry& geometry() const override
+    {
+        return geometry_;
+    }
+
+    bool write_enabled() const override
+    {
+        return file_->write_enabled() && !poisoned_;
+    }
+
     byte_buffer read(std::uint64_t offset, std::size_t length) const override;
     void write(std::uint64_t offset, std::span<const std::uint8_t> bytes) override;
     void flush() override;
     std::vector<physical_zone> report_zones() const override;
     void manage_zone(std::uint32_t zone, zone_op operation) override;
+
 private:
-    file_zoned_device(std::shared_ptr<file_device> file, physical_geometry geometry,
-                    std::uint32_t count, std::uint64_t metadata_bytes);
+    file_zoned_device(
+        std::shared_ptr<file_device> file,
+        physical_geometry geometry,
+        std::uint32_t count,
+        std::uint64_t metadata_bytes
+    );
     std::shared_ptr<file_device> file_;
     std::shared_ptr<storage_device> metadata_;
     physical_geometry geometry_;
@@ -35,9 +64,12 @@ private:
     byte_buffer pointer_record(std::uint32_t zone, physical_zone next, std::uint64_t version) const;
     void load_pointers();
 };
-struct zoned_file_set {
+
+struct zoned_file_set
+{
     std::vector<std::shared_ptr<storage_device>> metadata;
     std::vector<std::shared_ptr<zoned_device>> data;
 };
+
 zoned_file_set open_zoned_files(std::span<const std::string> paths, bool writable = false);
-}
+} // namespace tau::shora

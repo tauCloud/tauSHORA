@@ -1,12 +1,16 @@
-#include <tau/shora/meta/checkpoint_store.hpp>
 #include <tau/shora/device/file_device.hpp>
+#include <tau/shora/device/member_phase.hpp>
+#include <tau/shora/meta/checkpoint_store.hpp>
+
 #include <algorithm>
 #include <set>
-#include <tau/shora/device/member_phase.hpp>
 
-namespace tau::shora {
-namespace {
-struct store_descriptor {
+namespace tau::shora
+{
+namespace
+{
+struct store_descriptor
+{
     std::string pool;
     raid_config config;
     std::uint64_t sequence = 0;
@@ -18,213 +22,479 @@ struct store_descriptor {
     std::uint64_t epoch = 0, transition_sequence = 0;
     std::vector<std::string> previous_members;
 };
-byte_buffer encode_descriptor(const store_descriptor& d) {
+
+byte_buffer encode_descriptor(const store_descriptor& d)
+{
     encoder e;
-    e.string(d.pool); e.u8(static_cast<std::uint8_t>(d.config.layout)); e.u32(d.config.members);
-    e.u64(d.sequence); e.u64(d.sequence - 1); e.u64(d.inline_payload ? 3 : 1);
-    for (const auto& m : d.members) e.string(m);
-    e.u32(d.length); e.u32(d.checksum);
-    for (auto sum : d.shard_checksums) e.u32(sum);
-    e.string(d.incarnation); e.u64(d.epoch); e.u64(d.transition_sequence);
-    for (const auto& m : d.previous_members) e.string(m);
-    if (d.inline_payload) e.blob(*d.inline_payload);
+    e.string(d.pool);
+    e.u8(static_cast<std::uint8_t>(d.config.layout));
+    e.u32(d.config.members);
+    e.u64(d.sequence);
+    e.u64(d.sequence - 1);
+    e.u64(d.inline_payload ? 3 : 1);
+    for (const auto& m : d.members)
+    {
+        e.string(m);
+    }
+    e.u32(d.length);
+    e.u32(d.checksum);
+    for (auto sum : d.shard_checksums)
+    {
+        e.u32(sum);
+    }
+    e.string(d.incarnation);
+    e.u64(d.epoch);
+    e.u64(d.transition_sequence);
+    for (const auto& m : d.previous_members)
+    {
+        e.string(m);
+    }
+    if (d.inline_payload)
+    {
+        e.blob(*d.inline_payload);
+    }
     return e.bytes;
 }
-std::vector<std::string> decode_members(decoder& r, std::uint32_t count) {
+
+std::vector<std::string> decode_members(decoder& r, std::uint32_t count)
+{
     std::vector<std::string> members;
     std::set<std::string> ids;
-    for (std::uint32_t i = 0; i < count; ++i) {
+    for (std::uint32_t i = 0; i < count; ++i)
+    {
         auto id = r.string();
-        require(!id.empty() && id.size() <= 128 && ids.insert(id).second, errc::corrupt, "invalid/duplicate member identity");
+        require(
+            !id.empty() && id.size() <= 128 && ids.insert(id).second,
+            errc::corrupt,
+            "invalid/duplicate member identity"
+        );
         members.push_back(std::move(id));
     }
     return members;
 }
-std::size_t differences(const std::vector<std::string>& a, const std::vector<std::string>& b) {
+
+std::size_t differences(const std::vector<std::string>& a, const std::vector<std::string>& b)
+{
     require(a.size() == b.size(), errc::corrupt, "membership width changed");
     std::size_t n = 0;
-    for (std::size_t i = 0; i < a.size(); ++i) n += a[i] != b[i];
+    for (std::size_t i = 0; i < a.size(); ++i)
+    {
+        n += a[i] != b[i];
+    }
     return n;
 }
-store_descriptor decode_descriptor(const byte_buffer& bytes) {
-    decoder r{bytes}; store_descriptor d;
-    d.pool = r.string(); d.config.layout = static_cast<raid_layout>(r.u8());
-    d.config.members = r.u32(); d.config.validate(); d.sequence = r.u64();
+
+store_descriptor decode_descriptor(const byte_buffer& bytes)
+{
+    decoder r{bytes};
+    store_descriptor d;
+    d.pool = r.string();
+    d.config.layout = static_cast<raid_layout>(r.u8());
+    d.config.members = r.u32();
+    d.config.validate();
+    d.sequence = r.u64();
     require(d.sequence && r.u64() == d.sequence - 1, errc::corrupt, "invalid checkpoint generation");
     auto features = r.u64();
     require(features == 1 || features == 3, errc::unsupported, "unsupported checkpoint descriptor features");
     require(!d.pool.empty() && d.pool.size() <= 128, errc::corrupt, "invalid pool identity");
     d.members = decode_members(r, d.config.members);
-    d.length = r.u32(); d.checksum = r.u32();
+    d.length = r.u32();
+    d.checksum = r.u32();
     require(d.length <= checkpoint_store::max_payload, errc::corrupt, "payload exceeds store limit");
-    for (std::uint32_t i = 0; i < d.config.members; ++i) d.shard_checksums.push_back(r.u32());
-    d.incarnation = r.string(); d.epoch = r.u64(); d.transition_sequence = r.u64();
+    for (std::uint32_t i = 0; i < d.config.members; ++i)
+    {
+        d.shard_checksums.push_back(r.u32());
+    }
+    d.incarnation = r.string();
+    d.epoch = r.u64();
+    d.transition_sequence = r.u64();
     d.previous_members = decode_members(r, d.config.members);
-    if (features == 3) {
+    if (features == 3)
+    {
         d.inline_payload = r.blob(checkpoint_store::page_size);
-        require(d.inline_payload->size() == d.length && crc32c(*d.inline_payload) == d.checksum,
-                errc::corrupt, "invalid self-contained checkpoint");
+        require(
+            d.inline_payload->size() == d.length && crc32c(*d.inline_payload) == d.checksum,
+            errc::corrupt,
+            "invalid self-contained checkpoint"
+        );
     }
     r.end();
     require(d.incarnation.size() == 36, errc::corrupt, "invalid pool incarnation");
     auto changed = differences(d.members, d.previous_members);
     if (d.epoch == 0)
+    {
         require(d.transition_sequence == 0 && changed == 0, errc::corrupt, "invalid initial membership");
+    }
     else
-        require(d.epoch < d.sequence && d.transition_sequence >= 2 && d.transition_sequence <= d.sequence &&
-                changed > 0 && changed <= d.config.parity(), errc::corrupt, "invalid membership transition");
+    {
+        require(
+            d.epoch < d.sequence && d.transition_sequence >= 2 && d.transition_sequence <= d.sequence && changed > 0
+                && changed <= d.config.parity(),
+            errc::corrupt,
+            "invalid membership transition"
+        );
+    }
     return d;
 }
-byte_buffer certificate(const byte_buffer& descriptor) {
-    encoder e; e.u8(2); e.blob(descriptor); return frame(e.bytes);
+
+byte_buffer certificate(const byte_buffer& descriptor)
+{
+    encoder e;
+    e.u8(2);
+    e.blob(descriptor);
+    return frame(e.bytes);
 }
-byte_buffer preparation(const byte_buffer& descriptor, std::uint32_t slot, const byte_buffer& shard) {
-    encoder e; e.u8(1); e.blob(descriptor); e.u32(slot); e.blob(shard); return frame(e.bytes);
+
+byte_buffer preparation(const byte_buffer& descriptor, std::uint32_t slot, const byte_buffer& shard)
+{
+    encoder e;
+    e.u8(1);
+    e.blob(descriptor);
+    e.u32(slot);
+    e.blob(shard);
+    return frame(e.bytes);
 }
-std::optional<byte_buffer> read_certificate(const storage_device& dev, std::size_t bank) {
-    try {
-        auto b = unframe(dev.read(bank * checkpoint_store::bank_size, checkpoint_store::page_size)); decoder r{b};
-        require(r.u8() == 2, errc::corrupt, "not a certificate"); auto raw = r.blob(checkpoint_store::page_size); r.end();
+
+std::optional<byte_buffer> read_certificate(const storage_device& dev, std::size_t bank)
+{
+    try
+    {
+        auto b = unframe(dev.read(bank * checkpoint_store::bank_size, checkpoint_store::page_size));
+        decoder r{b};
+        require(r.u8() == 2, errc::corrupt, "not a certificate");
+        auto raw = r.blob(checkpoint_store::page_size);
+        r.end();
         auto d = decode_descriptor(raw);
         require(d.sequence % 2 == bank, errc::corrupt, "misdirected certificate");
-        require(std::find(d.members.begin(), d.members.end(), dev.identity()) != d.members.end(), errc::corrupt, "foreign certificate location");
+        require(
+            std::find(d.members.begin(), d.members.end(), dev.identity()) != d.members.end(),
+            errc::corrupt,
+            "foreign certificate location"
+        );
         return raw;
-    } catch (const error& e) { if (e.code == errc::unsupported) throw; return {}; }
+    }
+    catch (const error& e)
+    {
+        if (e.code == errc::unsupported)
+        {
+            throw;
+        }
+        return {};
+    }
 }
-std::optional<byte_buffer> read_shard(const storage_device& dev, const byte_buffer& raw, std::uint32_t slot, const store_descriptor& d) {
-    try {
-        auto b = unframe(dev.read((d.sequence % 2) * checkpoint_store::bank_size + checkpoint_store::page_size, checkpoint_store::bank_size - checkpoint_store::page_size));
+
+std::optional<byte_buffer> read_shard(
+    const storage_device& dev,
+    const byte_buffer& raw,
+    std::uint32_t slot,
+    const store_descriptor& d
+)
+{
+    try
+    {
+        auto b = unframe(dev.read(
+            (d.sequence % 2) * checkpoint_store::bank_size + checkpoint_store::page_size,
+            checkpoint_store::bank_size - checkpoint_store::page_size
+        ));
         decoder r{b};
-        require(r.u8() == 1 && r.blob(checkpoint_store::page_size) == raw && r.u32() == slot, errc::corrupt, "preparation identity mismatch");
-        auto shard = r.blob(checkpoint_store::max_payload); r.end();
+        require(
+            r.u8() == 1 && r.blob(checkpoint_store::page_size) == raw && r.u32() == slot,
+            errc::corrupt,
+            "preparation identity mismatch"
+        );
+        auto shard = r.blob(checkpoint_store::max_payload);
+        r.end();
         require(crc32c(shard) == d.shard_checksums[slot], errc::corrupt, "shard checksum mismatch");
         return shard;
-    } catch (const error& e) { if (e.code == errc::unsupported) throw; return {}; }
+    }
+    catch (const error& e)
+    {
+        if (e.code == errc::unsupported)
+        {
+            throw;
+        }
+        return {};
+    }
 }
-void validate_job(const checkpoint_store::maintenance_state& j) {
+
+void validate_job(const checkpoint_store::maintenance_state& j)
+{
     auto a = decode_descriptor(j.base_descriptor), b = decode_descriptor(j.next_descriptor);
-    require(a.sequence < UINT64_MAX && b.sequence == a.sequence + 1 && a.pool == b.pool && a.incarnation == b.incarnation &&
-            a.config.layout == b.config.layout && a.config.members == b.config.members &&
-            j.payload_suffix.size() <= 4096 && b.length == a.length + j.payload_suffix.size(), errc::corrupt, "invalid maintenance descriptors");
+    require(
+        a.sequence < UINT64_MAX && b.sequence == a.sequence + 1 && a.pool == b.pool && a.incarnation == b.incarnation
+            && a.config.layout == b.config.layout && a.config.members == b.config.members
+            && j.payload_suffix.size() <= 4096 && b.length == a.length + j.payload_suffix.size(),
+        errc::corrupt,
+        "invalid maintenance descriptors"
+    );
     if (j.payload_suffix.empty())
-        require(a.checksum == b.checksum && a.shard_checksums == b.shard_checksums, errc::corrupt, "repair changed payload checksums");
+    {
+        require(
+            a.checksum == b.checksum && a.shard_checksums == b.shard_checksums,
+            errc::corrupt,
+            "repair changed payload checksums"
+        );
+    }
     auto changed = differences(a.members, b.members);
     require(j.payload_suffix.empty() || changed, errc::corrupt, "payload annotation needs a membership change");
     if (changed)
-        require(changed <= a.config.parity() && a.epoch < UINT64_MAX && b.epoch == a.epoch + 1 &&
-                b.previous_members == a.members && b.transition_sequence == b.sequence, errc::corrupt, "invalid replacement intent");
+    {
+        require(
+            changed <= a.config.parity() && a.epoch < UINT64_MAX && b.epoch == a.epoch + 1
+                && b.previous_members == a.members && b.transition_sequence == b.sequence,
+            errc::corrupt,
+            "invalid replacement intent"
+        );
+    }
     else
-        require(b.epoch == a.epoch && b.previous_members == a.previous_members && b.transition_sequence == a.transition_sequence,
-                errc::corrupt, "invalid repair intent");
-    require(j.version && j.phase <= checkpoint_store::maintenance_state::phase_kind::publish && j.member < b.config.members &&
-            j.offset <= checkpoint_store::bank_size - checkpoint_store::page_size &&
-            (j.phase == checkpoint_store::maintenance_state::phase_kind::copy || j.offset == 0), errc::corrupt, "invalid maintenance cursor");
+    {
+        require(
+            b.epoch == a.epoch && b.previous_members == a.previous_members
+                && b.transition_sequence == a.transition_sequence,
+            errc::corrupt,
+            "invalid repair intent"
+        );
+    }
+    require(
+        j.version && j.phase <= checkpoint_store::maintenance_state::phase_kind::publish && j.member < b.config.members
+            && j.offset <= checkpoint_store::bank_size - checkpoint_store::page_size
+            && (j.phase == checkpoint_store::maintenance_state::phase_kind::copy || j.offset == 0),
+        errc::corrupt,
+        "invalid maintenance cursor"
+    );
 }
-byte_buffer encode_job(const checkpoint_store::maintenance_state& j) {
+
+byte_buffer encode_job(const checkpoint_store::maintenance_state& j)
+{
     validate_job(j);
-    encoder e; e.u8(3); e.blob(j.base_descriptor); e.blob(j.next_descriptor);
-    e.u64(j.version); e.u8(static_cast<std::uint8_t>(j.phase)); e.u32(j.member); e.u64(j.offset);
-    if (!j.payload_suffix.empty()) { e.u32(1); e.blob(j.payload_suffix); }
+    encoder e;
+    e.u8(3);
+    e.blob(j.base_descriptor);
+    e.blob(j.next_descriptor);
+    e.u64(j.version);
+    e.u8(static_cast<std::uint8_t>(j.phase));
+    e.u32(j.member);
+    e.u64(j.offset);
+    if (!j.payload_suffix.empty())
+    {
+        e.u32(1);
+        e.blob(j.payload_suffix);
+    }
     auto bytes = frame(e.bytes);
-    require(bytes.size() <= checkpoint_store::maintenance_page_size, errc::no_space, "maintenance descriptor too large");
-    bytes.resize(checkpoint_store::maintenance_page_size); return bytes;
+    require(
+        bytes.size() <= checkpoint_store::maintenance_page_size,
+        errc::no_space,
+        "maintenance descriptor too large"
+    );
+    bytes.resize(checkpoint_store::maintenance_page_size);
+    return bytes;
 }
-std::optional<checkpoint_store::maintenance_state> read_job(const storage_device& dev, std::size_t slot) {
-    try {
-        auto b = unframe(dev.read(checkpoint_store::maintenance_offset + slot * checkpoint_store::maintenance_page_size, checkpoint_store::maintenance_page_size));
-        decoder r{b}; require(r.u8() == 3, errc::corrupt, "not a maintenance record"); checkpoint_store::maintenance_state j;
-        j.base_descriptor = r.blob(checkpoint_store::page_size); j.next_descriptor = r.blob(checkpoint_store::page_size);
-        j.version = r.u64(); j.phase = static_cast<checkpoint_store::maintenance_state::phase_kind>(r.u8()); j.member = r.u32(); j.offset = r.u64();
-        if (r.pos != r.bytes.size()) {
-            require(r.u32() == 1, errc::unsupported, "unknown maintenance annotation version"); j.payload_suffix = r.blob(4096);
+
+std::optional<checkpoint_store::maintenance_state> read_job(const storage_device& dev, std::size_t slot)
+{
+    try
+    {
+        auto b = unframe(dev.read(
+            checkpoint_store::maintenance_offset + slot * checkpoint_store::maintenance_page_size,
+            checkpoint_store::maintenance_page_size
+        ));
+        decoder r{b};
+        require(r.u8() == 3, errc::corrupt, "not a maintenance record");
+        checkpoint_store::maintenance_state j;
+        j.base_descriptor = r.blob(checkpoint_store::page_size);
+        j.next_descriptor = r.blob(checkpoint_store::page_size);
+        j.version = r.u64();
+        j.phase = static_cast<checkpoint_store::maintenance_state::phase_kind>(r.u8());
+        j.member = r.u32();
+        j.offset = r.u64();
+        if (r.pos != r.bytes.size())
+        {
+            require(r.u32() == 1, errc::unsupported, "unknown maintenance annotation version");
+            j.payload_suffix = r.blob(4096);
             require(!j.payload_suffix.empty(), errc::corrupt, "empty maintenance annotation");
         }
         r.end();
-        validate_job(j); auto next = decode_descriptor(j.next_descriptor);
-        require(j.version % 2 == slot && std::find(next.members.begin(), next.members.end(), dev.identity()) != next.members.end(),
-                errc::corrupt, "misdirected maintenance record");
+        validate_job(j);
+        auto next = decode_descriptor(j.next_descriptor);
+        require(
+            j.version % 2 == slot
+                && std::find(next.members.begin(), next.members.end(), dev.identity()) != next.members.end(),
+            errc::corrupt,
+            "misdirected maintenance record"
+        );
         return j;
-    } catch (const error& e) { if (e.code == errc::unsupported) throw; return {}; }
-}
-bool all_zero(const byte_buffer& bytes) { return std::all_of(bytes.begin(), bytes.end(), [](auto b) { return b == 0; }); }
+    }
+    catch (const error& e)
+    {
+        if (e.code == errc::unsupported)
+        {
+            throw;
+        }
+        return {};
+    }
 }
 
-std::shared_ptr<storage_device> checkpoint_store::find_device(const std::string& id) const {
+bool all_zero(const byte_buffer& bytes)
+{
+    return std::all_of(bytes.begin(), bytes.end(), [](auto b) { return b == 0; });
+}
+} // namespace
+
+std::shared_ptr<storage_device> checkpoint_store::find_device(const std::string& id) const
+{
     auto it = std::find_if(devices_.begin(), devices_.end(), [&](const auto& dev) { return dev->identity() == id; });
     return it == devices_.end() ? nullptr : *it;
 }
-std::vector<std::shared_ptr<storage_device>> checkpoint_store::current_devices() const {
+
+std::vector<std::shared_ptr<storage_device>> checkpoint_store::current_devices() const
+{
     std::vector<std::shared_ptr<storage_device>> result;
-    for (const auto& id : members_) result.push_back(find_device(id));
+    for (const auto& id : members_)
+    {
+        result.push_back(find_device(id));
+    }
     return result;
 }
-bool checkpoint_store::own_writers(const std::vector<std::string>& members) const {
+
+bool checkpoint_store::own_writers(const std::vector<std::string>& members) const
+{
     return std::all_of(members.begin(), members.end(), [&](const auto& id) { return writer_leases_.contains(id); });
 }
-bool checkpoint_store::acquire_writers(const std::vector<std::string>& members) {
-    if (!allow_writes_) return false;
+
+bool checkpoint_store::acquire_writers(const std::vector<std::string>& members)
+{
+    if (!allow_writes_)
+    {
+        return false;
+    }
     auto leases = writer_leases_;
-    for (const auto& id : members) {
+    for (const auto& id : members)
+    {
         auto device = find_device(id);
-        if (!device || !device->write_enabled()) return false;
-        if (!leases.contains(id)) {
+        if (!device || !device->write_enabled())
+        {
+            return false;
+        }
+        if (!leases.contains(id))
+        {
             auto lease = device->try_acquire_writer();
-            if (!lease) return false;
+            if (!lease)
+            {
+                return false;
+            }
             leases.emplace(id, std::move(lease));
         }
     }
-    writer_leases_ = std::move(leases); return true;
+    writer_leases_ = std::move(leases);
+    return true;
 }
-bool checkpoint_store::writable() const { return healthy_ && !poisoned_ && !maintenance_ && own_writers(members_); }
-checkpoint_store checkpoint_store::create(std::vector<std::shared_ptr<storage_device>> devices, raid_config config, std::string pool) {
-    config.validate(); require(devices.size() == config.members, errc::invalid, "member count mismatch");
+
+bool checkpoint_store::writable() const
+{
+    return healthy_ && !poisoned_ && !maintenance_ && own_writers(members_);
+}
+
+checkpoint_store checkpoint_store::create(
+    std::vector<std::shared_ptr<storage_device>> devices,
+    raid_config config,
+    std::string pool
+)
+{
+    config.validate();
+    require(devices.size() == config.members, errc::invalid, "member count mismatch");
     require(!pool.empty() && pool.size() <= 128, errc::invalid, "invalid pool identity");
-    checkpoint_store s; s.devices_ = std::move(devices); s.config_ = config; s.pool_ = std::move(pool); s.incarnation_ = random_uuid();
+    checkpoint_store s;
+    s.devices_ = std::move(devices);
+    s.config_ = config;
+    s.pool_ = std::move(pool);
+    s.incarnation_ = random_uuid();
     std::set<std::string> ids;
-    for (const auto& dev : s.devices_) {
+    for (const auto& dev : s.devices_)
+    {
         require(dev && dev->size() >= media_size, errc::invalid, "member too small");
-        require(!dev->identity().empty() && dev->identity().size() <= 128 && ids.insert(dev->identity()).second,
-                errc::invalid, "invalid/duplicate device identity");
+        require(
+            !dev->identity().empty() && dev->identity().size() <= 128 && ids.insert(dev->identity()).second,
+            errc::invalid,
+            "invalid/duplicate device identity"
+        );
         require(all_zero(dev->read(0, media_size)), errc::invalid, "refusing to initialize nonempty media");
         s.members_.push_back(dev->identity());
     }
     require(s.acquire_writers(s.members_), errc::resource, "members are read-only or owned by another writer");
-    s.healthy_ = true; return s;
+    s.healthy_ = true;
+    return s;
 }
+
 // A native publication may nest the checksum-root and map-root publishers.
 // Keep their borrowed page buffers only for the synchronous checkpoint call.
-void checkpoint_store::publish_with_pages(std::span<const auxiliary_page> pages, const std::function<void()>& publish) {
+void checkpoint_store::publish_with_pages(std::span<const auxiliary_page> pages, const std::function<void()>& publish)
+{
     auto size = auxiliary_size();
     for (const auto& page : pages)
-        require(page.offset <= size && page.bytes.size() <= size - page.offset, errc::bounds, "checkpoint page out of bounds");
+    {
+        require(
+            page.offset <= size && page.bytes.size() <= size - page.offset,
+            errc::bounds,
+            "checkpoint page out of bounds"
+        );
+    }
     auto saved = checkpoint_pages_.size();
     checkpoint_pages_.insert(checkpoint_pages_.end(), pages.begin(), pages.end());
-    try { publish(); }
-    catch (...) { checkpoint_pages_.resize(saved); throw; }
+    try
+    {
+        publish();
+    }
+    catch (...)
+    {
+        checkpoint_pages_.resize(saved);
+        throw;
+    }
     checkpoint_pages_.resize(saved);
 }
-bool checkpoint_store::shares_flush_domain(std::size_t slot, const storage_device& data) const {
+
+bool checkpoint_store::shares_flush_domain(std::size_t slot, const storage_device& data) const
+{
     const auto meta = find_device(members_.at(slot));
     return meta && data.flush_domain() && data.flush_domain() == meta->flush_domain();
 }
-void checkpoint_store::commit(std::span<const std::uint8_t> payload) { commit(payload, nullptr); }
-void checkpoint_store::commit(std::span<const std::uint8_t> payload, const dependent_writes* data) {
+
+void checkpoint_store::commit(std::span<const std::uint8_t> payload)
+{
+    commit(payload, nullptr);
+}
+
+void checkpoint_store::commit(std::span<const std::uint8_t> payload, const dependent_writes* data)
+{
     require(writable(), errc::read_only, "store requires healthy exclusive assembly before writes");
     require(payload.size() <= max_payload, errc::no_space, "experimental checkpoint budget exhausted");
     store_descriptor d;
-    if (sequence_) d = decode_descriptor(descriptor_);
-    else {
-        d.pool = pool_; d.config = config_; d.members = members_;
-        d.previous_members = members_; d.incarnation = incarnation_;
+    if (sequence_)
+    {
+        d = decode_descriptor(descriptor_);
     }
-    d.sequence = checked_add(sequence_, 1); d.length = static_cast<std::uint32_t>(payload.size()); d.checksum = crc32c(payload);
-    auto shards = encode_shards(config_, payload); d.shard_checksums.clear();
-    for (const auto& shard : shards) d.shard_checksums.push_back(crc32c(shard));
+    else
+    {
+        d.pool = pool_;
+        d.config = config_;
+        d.members = members_;
+        d.previous_members = members_;
+        d.incarnation = incarnation_;
+    }
+    d.sequence = checked_add(sequence_, 1);
+    d.length = static_cast<std::uint32_t>(payload.size());
+    d.checksum = crc32c(payload);
+    auto shards = encode_shards(config_, payload);
+    d.shard_checksums.clear();
+    for (const auto& shard : shards)
+    {
+        d.shard_checksums.push_back(crc32c(shard));
+    }
     d.inline_payload.reset();
     auto descriptor = encode_descriptor(d), cert = certificate(descriptor);
     // A whole protected root that fits in the certificate sector needs no
     // separate prepared shard. Torn copies fail the outer frame checksum.
-    if (!checkpoint_pages_.empty() && cert.size() + sizeof(std::uint32_t) + payload.size() <= page_size) {
+    if (!checkpoint_pages_.empty() && cert.size() + sizeof(std::uint32_t) + payload.size() <= page_size)
+    {
         d.inline_payload.emplace(payload.begin(), payload.end());
         descriptor = encode_descriptor(d);
         cert = certificate(descriptor);
@@ -232,7 +502,8 @@ void checkpoint_store::commit(std::span<const std::uint8_t> payload, const depen
     require(cert.size() <= page_size, errc::no_space, "certificate too large");
     cert.resize(page_size);
     std::vector<byte_buffer> prepared;
-    for (std::uint32_t i = 0; !d.inline_payload && i < config_.members; ++i) {
+    for (std::uint32_t i = 0; !d.inline_payload && i < config_.members; ++i)
+    {
         auto prep = preparation(descriptor, i, shards[i]);
         require(prep.size() <= bank_size - page_size, errc::no_space, "preparation too large");
         prep.resize((prep.size() + page_size - 1) / page_size * page_size);
@@ -241,275 +512,614 @@ void checkpoint_store::commit(std::span<const std::uint8_t> payload, const depen
     const auto offset = (d.sequence % 2) * bank_size;
     const auto devices = current_devices();
     auto pages = checkpoint_pages_;
-    std::sort(pages.begin(),pages.end(),[](const auto& a, const auto& b) { return a.offset < b.offset; });
+    std::sort(pages.begin(), pages.end(), [](const auto& a, const auto& b) { return a.offset < b.offset; });
     std::vector<byte_buffer> buffers;
     std::vector<auxiliary_page> runs;
-    for (std::size_t i = 0; i < pages.size();) {
+    for (std::size_t i = 0; i < pages.size();)
+    {
         const auto start = i++;
-        auto end = checked_add(pages[start].offset,pages[start].bytes.size());
-        while (i < pages.size() && pages[i].offset == end &&
-               end - pages[start].offset + pages[i].bytes.size() <= 1024*1024) {
-            end += pages[i].bytes.size(); ++i;
+        auto end = checked_add(pages[start].offset, pages[start].bytes.size());
+        while (i < pages.size() && pages[i].offset == end
+               && end - pages[start].offset + pages[i].bytes.size() <= 1024 * 1024)
+        {
+            end += pages[i].bytes.size();
+            ++i;
         }
-        if (i == start + 1) runs.push_back(pages[start]);
-        else {
+        if (i == start + 1)
+        {
+            runs.push_back(pages[start]);
+        }
+        else
+        {
             auto& buf = buffers.emplace_back();
             buf.reserve(end - pages[start].offset);
-            for (auto j=start; j<i; ++j) buf.insert(buf.end(),pages[j].bytes.begin(),pages[j].bytes.end());
-            runs.push_back({pages[start].offset,buf});
+            for (auto j = start; j < i; ++j)
+            {
+                buf.insert(buf.end(), pages[j].bytes.begin(), pages[j].bytes.end());
+            }
+            runs.push_back({pages[start].offset, buf});
         }
     }
     const byte_buffer invalid(page_size);
-    try {
+    try
+    {
         if (!d.inline_payload)
+        {
             member_phase(devices, [&](storage_device& dev, std::size_t) { dev.write_durable(offset, invalid); });
-        member_phase(devices, [&](storage_device& dev, std::size_t slot) {
-            if (!d.inline_payload) dev.write(offset + page_size, prepared[slot]);
-            for (const auto& page : runs) dev.write(media_size + page.offset, page.bytes);
-            if (data) data->write(slot);
-            dev.flush();
-            if (data) data->verify(slot);
-            for (auto it = runs.rbegin(); it != runs.rend(); ++it) {
-                const auto& page = *it;
-                require(std::ranges::equal(dev.read(media_size + page.offset, page.bytes.size()), page.bytes),
-                        errc::io, "checkpoint page write verification failed");
+        }
+        member_phase(
+            devices,
+            [&](storage_device& dev, std::size_t slot)
+            {
+                if (!d.inline_payload)
+                {
+                    dev.write(offset + page_size, prepared[slot]);
+                }
+                for (const auto& page : runs)
+                {
+                    dev.write(media_size + page.offset, page.bytes);
+                }
+                if (data)
+                {
+                    data->write(slot);
+                }
+                dev.flush();
+                if (data)
+                {
+                    data->verify(slot);
+                }
+                for (auto it = runs.rbegin(); it != runs.rend(); ++it)
+                {
+                    const auto& page = *it;
+                    require(
+                        std::ranges::equal(dev.read(media_size + page.offset, page.bytes.size()), page.bytes),
+                        errc::io,
+                        "checkpoint page write verification failed"
+                    );
+                }
             }
-        });
+        );
         member_phase(devices, [&](storage_device& dev, std::size_t) { dev.write_durable(offset, cert); });
-    } catch (...) { poisoned_ = true; throw; }
-    sequence_ = d.sequence; descriptor_ = std::move(descriptor); payload_.assign(payload.begin(), payload.end());
+    }
+    catch (...)
+    {
+        poisoned_ = true;
+        throw;
+    }
+    sequence_ = d.sequence;
+    descriptor_ = std::move(descriptor);
+    payload_.assign(payload.begin(), payload.end());
 }
-checkpoint_store checkpoint_store::assemble(std::vector<std::shared_ptr<storage_device>> devices, bool allow_writes) {
+
+checkpoint_store checkpoint_store::assemble(std::vector<std::shared_ptr<storage_device>> devices, bool allow_writes)
+{
     require(!devices.empty(), errc::unavailable, "no members supplied");
     std::map<std::string, std::shared_ptr<storage_device>> by_id;
     std::map<std::uint64_t, byte_buffer> candidates;
     std::vector<maintenance_state> jobs;
-    for (auto& dev : devices) {
-        require(dev && dev->size() >= media_size && by_id.emplace(dev->identity(), dev).second, errc::invalid, "invalid/duplicate device supplied");
-        for (std::size_t bank = 0; bank < 2; ++bank) {
-            if (auto raw = read_certificate(*dev, bank)) {
-                auto d = decode_descriptor(*raw); auto [it, inserted] = candidates.emplace(d.sequence, *raw);
+    for (auto& dev : devices)
+    {
+        require(
+            dev && dev->size() >= media_size && by_id.emplace(dev->identity(), dev).second,
+            errc::invalid,
+            "invalid/duplicate device supplied"
+        );
+        for (std::size_t bank = 0; bank < 2; ++bank)
+        {
+            if (auto raw = read_certificate(*dev, bank))
+            {
+                auto d = decode_descriptor(*raw);
+                auto [it, inserted] = candidates.emplace(d.sequence, *raw);
                 require(inserted || it->second == *raw, errc::corrupt, "conflicting certificates at same generation");
             }
-            if (auto job = read_job(*dev, bank)) jobs.push_back(std::move(*job));
+            if (auto job = read_job(*dev, bank))
+            {
+                jobs.push_back(std::move(*job));
+            }
         }
     }
     require(!candidates.empty(), errc::corrupt, "no valid commit certificate");
-    auto raw = candidates.rbegin()->second; auto current = decode_descriptor(raw);
+    auto raw = candidates.rbegin()->second;
+    auto current = decode_descriptor(raw);
     std::map<std::uint64_t, store_descriptor> epochs;
     std::set<std::string> known(current.members.begin(), current.members.end());
     std::uint64_t prior_epoch = 0;
-    for (const auto& [sequence, bytes] : candidates) {
-        (void)sequence; auto d = decode_descriptor(bytes);
-        require(d.pool == current.pool && d.incarnation == current.incarnation && d.config.layout == current.config.layout &&
-                d.config.members == current.config.members && d.epoch >= prior_epoch, errc::corrupt, "conflicting pool or regressing membership evidence");
+    for (const auto& [sequence, bytes] : candidates)
+    {
+        (void)sequence;
+        auto d = decode_descriptor(bytes);
+        require(
+            d.pool == current.pool && d.incarnation == current.incarnation && d.config.layout == current.config.layout
+                && d.config.members == current.config.members && d.epoch >= prior_epoch,
+            errc::corrupt,
+            "conflicting pool or regressing membership evidence"
+        );
         prior_epoch = d.epoch;
         auto [it, inserted] = epochs.emplace(d.epoch, d);
-        require(inserted || (it->second.members == d.members && it->second.previous_members == d.previous_members &&
-                            it->second.transition_sequence == d.transition_sequence), errc::corrupt, "conflicting membership within epoch");
-        if (!inserted) it->second = d;
+        require(
+            inserted
+                || (it->second.members == d.members && it->second.previous_members == d.previous_members
+                    && it->second.transition_sequence == d.transition_sequence),
+            errc::corrupt,
+            "conflicting membership within epoch"
+        );
+        if (!inserted)
+        {
+            it->second = d;
+        }
         known.insert(d.members.begin(), d.members.end());
     }
-    for (const auto& [epoch, d] : epochs) if (epoch && epochs.contains(epoch - 1))
-        require(d.previous_members == epochs.at(epoch - 1).members && epochs.at(epoch - 1).sequence < d.transition_sequence,
-                errc::corrupt, "membership ancestry mismatch");
+    for (const auto& [epoch, d] : epochs)
+    {
+        if (epoch && epochs.contains(epoch - 1))
+        {
+            require(
+                d.previous_members == epochs.at(epoch - 1).members
+                    && epochs.at(epoch - 1).sequence < d.transition_sequence,
+                errc::corrupt,
+                "membership ancestry mismatch"
+            );
+        }
+    }
     std::optional<maintenance_state> forward, finishing;
-    for (const auto& j : jobs) {
+    for (const auto& j : jobs)
+    {
         auto base = decode_descriptor(j.base_descriptor), next = decode_descriptor(j.next_descriptor);
-        require(base.pool == current.pool && base.incarnation == current.incarnation, errc::corrupt, "foreign maintenance evidence");
-        require(base.sequence <= current.sequence, errc::corrupt, "maintenance proves a newer base than surviving certificates");
+        require(
+            base.pool == current.pool && base.incarnation == current.incarnation,
+            errc::corrupt,
+            "foreign maintenance evidence"
+        );
+        require(
+            base.sequence <= current.sequence,
+            errc::corrupt,
+            "maintenance proves a newer base than surviving certificates"
+        );
         known.insert(next.members.begin(), next.members.end());
-        if (j.base_descriptor != raw && j.next_descriptor != raw) continue;
+        if (j.base_descriptor != raw && j.next_descriptor != raw)
+        {
+            continue;
+        }
         // The previous job's last page can survive the first page of a new
         // intent. Group by direction before comparing progress versions:
         // versions are local to one job, not global sequence numbers.
         auto& pending = j.base_descriptor == raw ? forward : finishing;
-        if (pending) {
-            require(pending->base_descriptor == j.base_descriptor && pending->next_descriptor == j.next_descriptor,
-                    errc::corrupt, "conflicting maintenance intents");
+        if (pending)
+        {
+            require(
+                pending->base_descriptor == j.base_descriptor && pending->next_descriptor == j.next_descriptor,
+                errc::corrupt,
+                "conflicting maintenance intents"
+            );
             require(pending->payload_suffix == j.payload_suffix, errc::corrupt, "conflicting maintenance annotations");
-            if (pending->version == j.version) require(encode_job(*pending) == encode_job(j), errc::corrupt, "conflicting maintenance progress");
+            if (pending->version == j.version)
+            {
+                require(encode_job(*pending) == encode_job(j), errc::corrupt, "conflicting maintenance progress");
+            }
         }
-        if (!pending || j.version > pending->version) pending = j;
+        if (!pending || j.version > pending->version)
+        {
+            pending = j;
+        }
     }
     auto pending = forward ? forward : finishing;
     for (const auto& [id, dev] : by_id)
-        require(known.contains(id) || all_zero(dev->read(0, media_size)), errc::invalid, "foreign/unclaimed member supplied");
+    {
+        require(
+            known.contains(id) || all_zero(dev->read(0, media_size)),
+            errc::invalid,
+            "foreign/unclaimed member supplied"
+        );
+    }
     std::vector<std::optional<byte_buffer>> shards(current.config.members);
     byte_buffer committed(current.config.members);
-    checkpoint_store s; s.devices_ = std::move(devices); s.allow_writes_ = allow_writes;
-    s.pool_ = current.pool; s.incarnation_ = current.incarnation; s.members_ = current.members;
-    s.config_ = current.config; s.sequence_ = current.sequence; s.epoch_ = current.epoch; s.descriptor_ = raw;
+    checkpoint_store s;
+    s.devices_ = std::move(devices);
+    s.allow_writes_ = allow_writes;
+    s.pool_ = current.pool;
+    s.incarnation_ = current.incarnation;
+    s.members_ = current.members;
+    s.config_ = current.config;
+    s.sequence_ = current.sequence;
+    s.epoch_ = current.epoch;
+    s.descriptor_ = raw;
     s.healthy_ = true;
-    for (std::uint32_t i = 0; i < current.config.members; ++i) {
+    for (std::uint32_t i = 0; i < current.config.members; ++i)
+    {
         auto dev = s.find_device(current.members[i]);
-        if (!dev) { s.healthy_ = false; continue; }
-        if (!current.inline_payload) shards[i] = read_shard(*dev, raw, i, current);
+        if (!dev)
+        {
+            s.healthy_ = false;
+            continue;
+        }
+        if (!current.inline_payload)
+        {
+            shards[i] = read_shard(*dev, raw, i, current);
+        }
         auto cert = read_certificate(*dev, current.sequence % 2);
         committed[i] = (current.inline_payload || shards[i]) && cert && *cert == raw;
         s.healthy_ &= committed[i] != 0;
     }
-    if (current.inline_payload) {
-        const auto present = std::count_if(current.members.begin(), current.members.end(), [&](const auto& id) { return by_id.contains(id); });
-        require(present >= current.config.data_members(), errc::unavailable, "checkpoint assembly exceeds RAID failure budget");
-        if (current.config.layout == raid_layout::raid10) {
+    if (current.inline_payload)
+    {
+        const auto present = std::count_if(
+            current.members.begin(),
+            current.members.end(),
+            [&](const auto& id) { return by_id.contains(id); }
+        );
+        require(
+            present >= current.config.data_members(),
+            errc::unavailable,
+            "checkpoint assembly exceeds RAID failure budget"
+        );
+        if (current.config.layout == raid_layout::raid10)
+        {
             const auto pairs = current.config.data_members();
-            for (unsigned i=0;i<pairs;++i)
-                require(by_id.contains(current.members[i]) || by_id.contains(current.members[i+pairs]),
-                        errc::unavailable,"RAID10 pair unavailable during checkpoint assembly");
+            for (unsigned i = 0; i < pairs; ++i)
+            {
+                require(
+                    by_id.contains(current.members[i]) || by_id.contains(current.members[i + pairs]),
+                    errc::unavailable,
+                    "RAID10 pair unavailable during checkpoint assembly"
+                );
+            }
         }
         s.payload_ = *current.inline_payload;
-    } else s.payload_ = decode_shards(current.config, shards, current.length);
+    }
+    else
+    {
+        s.payload_ = decode_shards(current.config, shards, current.length);
+    }
     require(crc32c(s.payload_) == current.checksum, errc::corrupt, "reconstructed snapshot checksum mismatch");
-    if (pending && pending->next_descriptor == raw && s.healthy_) pending.reset();
-    if (pending) {
-        if (pending->next_descriptor == raw) {
-            pending->phase = maintenance_state::phase_kind::publish; pending->offset = 0;
+    if (pending && pending->next_descriptor == raw && s.healthy_)
+    {
+        pending.reset();
+    }
+    if (pending)
+    {
+        if (pending->next_descriptor == raw)
+        {
+            pending->phase = maintenance_state::phase_kind::publish;
+            pending->offset = 0;
             // Reconstruct publication progress from verified certificates, not
             // the hint in the journal. Restarting at member zero forever makes
             // one-step-per-process maintenance stall after its first certificate.
-            pending->member = static_cast<std::uint32_t>(std::find(committed.begin(), committed.end(), 0) - committed.begin());
-            require(pending->member < current.config.members, errc::corrupt, "pending publication has no incomplete member");
+            pending->member =
+                static_cast<std::uint32_t>(std::find(committed.begin(), committed.end(), 0) - committed.begin());
+            require(
+                pending->member < current.config.members,
+                errc::corrupt,
+                "pending publication has no incomplete member"
+            );
         }
         s.maintenance_ = pending;
         s.acquire_writers(decode_descriptor(pending->next_descriptor).members);
         (void)s.maintenance_payload();
-    } else if (s.healthy_) s.acquire_writers(s.members_);
+    }
+    else if (s.healthy_)
+    {
+        s.acquire_writers(s.members_);
+    }
     return s;
 }
-void checkpoint_store::scrub() const {
+
+void checkpoint_store::scrub() const
+{
     auto verified = assemble(devices_, false);
     require(verified.sequence_ == sequence_ && verified.payload_ == payload_, errc::corrupt, "scrub state mismatch");
     require(verified.healthy(), errc::unavailable, "scrub found degraded or stale members");
 }
-std::uint64_t checkpoint_store::auxiliary_size() const {
+
+std::uint64_t checkpoint_store::auxiliary_size() const
+{
     std::uint64_t size = UINT64_MAX;
-    for (const auto& id : members_) if (auto dev = find_device(id)) size = std::min(size, dev->size() - media_size);
+    for (const auto& id : members_)
+    {
+        if (auto dev = find_device(id))
+        {
+            size = std::min(size, dev->size() - media_size);
+        }
+    }
     return size == UINT64_MAX ? 0 : size;
 }
-byte_buffer checkpoint_store::read_auxiliary(std::uint32_t member, std::uint64_t offset, std::size_t length) const {
+
+byte_buffer checkpoint_store::read_auxiliary(std::uint32_t member, std::uint64_t offset, std::size_t length) const
+{
     require(member < members_.size(), errc::bounds, "auxiliary member out of bounds");
-    auto dev = find_device(members_[member]); require(bool(dev), errc::unavailable, "auxiliary member missing");
-    require(offset <= dev->size() - media_size && length <= dev->size() - media_size - offset, errc::bounds, "auxiliary read out of bounds");
+    auto dev = find_device(members_[member]);
+    require(bool(dev), errc::unavailable, "auxiliary member missing");
+    require(
+        offset <= dev->size() - media_size && length <= dev->size() - media_size - offset,
+        errc::bounds,
+        "auxiliary read out of bounds"
+    );
     return dev->read(media_size + offset, length);
 }
-void checkpoint_store::write_auxiliary(std::uint64_t offset, std::span<const std::uint8_t> bytes) {
+
+void checkpoint_store::write_auxiliary(std::uint64_t offset, std::span<const std::uint8_t> bytes)
+{
     require(writable(), errc::read_only, "auxiliary write needs every member writable");
-    auto size = auxiliary_size(); require(offset <= size && bytes.size() <= size - offset, errc::bounds, "auxiliary write out of bounds");
-    try {
-        member_phase(current_devices(), [&](storage_device& dev, std::size_t) {
-            dev.write(media_size + offset, bytes);
-            dev.flush();
-        });
-    } catch (...) { poisoned_ = true; throw; }
+    auto size = auxiliary_size();
+    require(offset <= size && bytes.size() <= size - offset, errc::bounds, "auxiliary write out of bounds");
+    try
+    {
+        member_phase(
+            current_devices(),
+            [&](storage_device& dev, std::size_t)
+            {
+                dev.write(media_size + offset, bytes);
+                dev.flush();
+            }
+        );
+    }
+    catch (...)
+    {
+        poisoned_ = true;
+        throw;
+    }
 }
-void checkpoint_store::write_verified_pages(std::span<const auxiliary_page> pages) {
-    if (pages.empty()) return;
+
+void checkpoint_store::write_verified_pages(std::span<const auxiliary_page> pages)
+{
+    if (pages.empty())
+    {
+        return;
+    }
     require(writable(), errc::read_only, "auxiliary write needs every member writable");
     const auto size = auxiliary_size();
     for (const auto& page : pages)
-        require(page.offset <= size && page.bytes.size() <= size - page.offset, errc::bounds, "auxiliary page out of bounds");
-    try {
-        member_phase(current_devices(), [&](storage_device& dev, std::size_t) {
-            for (const auto& page : pages) dev.write(media_size + page.offset, page.bytes);
-            dev.flush();
-            for (const auto& page : pages) {
-                const auto copy = dev.read(media_size + page.offset, page.bytes.size());
-                require(std::ranges::equal(copy, page.bytes), errc::io, "index page write verification failed");
+    {
+        require(
+            page.offset <= size && page.bytes.size() <= size - page.offset,
+            errc::bounds,
+            "auxiliary page out of bounds"
+        );
+    }
+    try
+    {
+        member_phase(
+            current_devices(),
+            [&](storage_device& dev, std::size_t)
+            {
+                for (const auto& page : pages)
+                {
+                    dev.write(media_size + page.offset, page.bytes);
+                }
+                dev.flush();
+                for (const auto& page : pages)
+                {
+                    const auto copy = dev.read(media_size + page.offset, page.bytes.size());
+                    require(std::ranges::equal(copy, page.bytes), errc::io, "index page write verification failed");
+                }
             }
-        });
-    } catch (...) { poisoned_ = true; throw; }
+        );
+    }
+    catch (...)
+    {
+        poisoned_ = true;
+        throw;
+    }
 }
-void checkpoint_store::write_auxiliary_member(std::uint32_t member, std::uint64_t offset, std::span<const std::uint8_t> bytes) {
-    require(writable() && member < members_.size(), errc::read_only, "auxiliary repair needs writable current membership");
+
+void checkpoint_store::write_auxiliary_member(
+    std::uint32_t member,
+    std::uint64_t offset,
+    std::span<const std::uint8_t> bytes
+)
+{
+    require(
+        writable() && member < members_.size(),
+        errc::read_only,
+        "auxiliary repair needs writable current membership"
+    );
     auto dev = find_device(members_[member]);
-    require(offset <= dev->size() - media_size && bytes.size() <= dev->size() - media_size - offset, errc::bounds, "auxiliary repair out of bounds");
-    try { dev->write(media_size + offset, bytes); dev->flush(); }
-    catch (...) { poisoned_ = true; throw; }
+    require(
+        offset <= dev->size() - media_size && bytes.size() <= dev->size() - media_size - offset,
+        errc::bounds,
+        "auxiliary repair out of bounds"
+    );
+    try
+    {
+        dev->write(media_size + offset, bytes);
+        dev->flush();
+    }
+    catch (...)
+    {
+        poisoned_ = true;
+        throw;
+    }
 }
-std::vector<std::string> checkpoint_store::proposed_members() const {
+
+std::vector<std::string> checkpoint_store::proposed_members() const
+{
     return maintenance_ ? decode_descriptor(maintenance_->next_descriptor).members : members_;
 }
-bool checkpoint_store::maintenance_writable() const {
+
+bool checkpoint_store::maintenance_writable() const
+{
     return allow_writes_ && !poisoned_ && maintenance_ && own_writers(proposed_members());
 }
-byte_buffer checkpoint_store::maintenance_payload() const {
+
+byte_buffer checkpoint_store::maintenance_payload() const
+{
     require(bool(maintenance_), errc::invalid, "no maintenance payload");
-    auto result = payload_; const auto& job = *maintenance_; auto next = decode_descriptor(job.next_descriptor);
-    if (descriptor_ == job.base_descriptor) result.insert(result.end(), job.payload_suffix.begin(), job.payload_suffix.end());
-    else {
-        require(descriptor_ == job.next_descriptor && result.size() >= job.payload_suffix.size(), errc::corrupt, "maintenance base changed");
-        require(std::equal(job.payload_suffix.rbegin(), job.payload_suffix.rend(), result.rbegin()), errc::corrupt, "maintenance annotation differs from committed payload");
+    auto result = payload_;
+    const auto& job = *maintenance_;
+    auto next = decode_descriptor(job.next_descriptor);
+    if (descriptor_ == job.base_descriptor)
+    {
+        result.insert(result.end(), job.payload_suffix.begin(), job.payload_suffix.end());
     }
-    require(result.size() == next.length && crc32c(result) == next.checksum, errc::corrupt, "maintenance annotated payload mismatch");
+    else
+    {
+        require(
+            descriptor_ == job.next_descriptor && result.size() >= job.payload_suffix.size(),
+            errc::corrupt,
+            "maintenance base changed"
+        );
+        require(
+            std::equal(job.payload_suffix.rbegin(), job.payload_suffix.rend(), result.rbegin()),
+            errc::corrupt,
+            "maintenance annotation differs from committed payload"
+        );
+    }
+    require(
+        result.size() == next.length && crc32c(result) == next.checksum,
+        errc::corrupt,
+        "maintenance annotated payload mismatch"
+    );
     auto shards = encode_shards(config_, result);
     for (std::size_t i = 0; i < shards.size(); ++i)
+    {
         require(crc32c(shards[i]) == next.shard_checksums[i], errc::corrupt, "maintenance annotated shard mismatch");
+    }
     return result;
 }
-void checkpoint_store::persist_maintenance() {
-    auto next = decode_descriptor(maintenance_->next_descriptor); auto record = encode_job(*maintenance_);
+
+void checkpoint_store::persist_maintenance()
+{
+    auto next = decode_descriptor(maintenance_->next_descriptor);
+    auto record = encode_job(*maintenance_);
     auto offset = maintenance_offset + (maintenance_->version % 2) * maintenance_page_size;
     // An interrupted first intent must never leave a nonempty, unclaimed
     // replacement. Establish its identity on a retained member before touching
     // the new device; recovery can then recognize and resume that destination.
     auto ordered = next.members;
-    std::stable_sort(ordered.begin(), ordered.end(), [&](const auto& a, const auto& b) {
-        auto retained = [&](const auto& id) { return std::find(members_.begin(), members_.end(), id) != members_.end(); };
-        return retained(a) > retained(b);
-    });
-    for (const auto& id : ordered) { auto dev = find_device(id); dev->write(offset, record); dev->flush(); }
+    std::stable_sort(
+        ordered.begin(),
+        ordered.end(),
+        [&](const auto& a, const auto& b)
+        {
+            auto retained = [&](const auto& id)
+            { return std::find(members_.begin(), members_.end(), id) != members_.end(); };
+            return retained(a) > retained(b);
+        }
+    );
+    for (const auto& id : ordered)
+    {
+        auto dev = find_device(id);
+        dev->write(offset, record);
+        dev->flush();
+    }
 }
-void checkpoint_store::begin_replacement(const std::map<std::uint32_t, std::shared_ptr<storage_device>>& replacements, std::span<const std::uint8_t> suffix) {
-    require(!replacements.empty(), errc::invalid, "no replacement devices supplied"); begin_maintenance(replacements, suffix);
+
+void checkpoint_store::begin_replacement(
+    const std::map<std::uint32_t, std::shared_ptr<storage_device>>& replacements,
+    std::span<const std::uint8_t> suffix
+)
+{
+    require(!replacements.empty(), errc::invalid, "no replacement devices supplied");
+    begin_maintenance(replacements, suffix);
 }
-void checkpoint_store::begin_repair() { begin_maintenance({}); }
-void checkpoint_store::begin_maintenance(const std::map<std::uint32_t, std::shared_ptr<storage_device>>& replacements, std::span<const std::uint8_t> suffix) {
-    require(allow_writes_ && !poisoned_ && sequence_ && !maintenance_, errc::read_only, "maintenance requires a clean recovered store");
+
+void checkpoint_store::begin_repair()
+{
+    begin_maintenance({});
+}
+
+void checkpoint_store::begin_maintenance(
+    const std::map<std::uint32_t, std::shared_ptr<storage_device>>& replacements,
+    std::span<const std::uint8_t> suffix
+)
+{
+    require(
+        allow_writes_ && !poisoned_ && sequence_ && !maintenance_,
+        errc::read_only,
+        "maintenance requires a clean recovered store"
+    );
     require(replacements.size() <= config_.parity(), errc::invalid, "replacement exceeds failure budget");
-    auto next = decode_descriptor(descriptor_); next.inline_payload.reset(); next.sequence = checked_add(sequence_, 1);
-    auto candidates = devices_; std::set<std::string> target_ids(members_.begin(), members_.end());
-    for (const auto& [slot, dev] : replacements) {
-        require(slot < config_.members && dev && dev->size() >= media_size && dev->write_enabled(), errc::invalid, "invalid replacement destination");
-        require(!dev->identity().empty() && dev->identity().size() <= 128 && !find_device(dev->identity()) &&
-                target_ids.insert(dev->identity()).second, errc::invalid, "replacement identity is not new");
+    auto next = decode_descriptor(descriptor_);
+    next.inline_payload.reset();
+    next.sequence = checked_add(sequence_, 1);
+    auto candidates = devices_;
+    std::set<std::string> target_ids(members_.begin(), members_.end());
+    for (const auto& [slot, dev] : replacements)
+    {
+        require(
+            slot < config_.members && dev && dev->size() >= media_size && dev->write_enabled(),
+            errc::invalid,
+            "invalid replacement destination"
+        );
+        require(
+            !dev->identity().empty() && dev->identity().size() <= 128 && !find_device(dev->identity())
+                && target_ids.insert(dev->identity()).second,
+            errc::invalid,
+            "replacement identity is not new"
+        );
         require(all_zero(dev->read(0, media_size)), errc::invalid, "replacement destination is not empty");
-        next.members[slot] = dev->identity(); candidates.push_back(dev);
+        next.members[slot] = dev->identity();
+        candidates.push_back(dev);
     }
-    if (!replacements.empty()) {
-        next.epoch = checked_add(epoch_, 1); next.previous_members = members_; next.transition_sequence = next.sequence;
+    if (!replacements.empty())
+    {
+        next.epoch = checked_add(epoch_, 1);
+        next.previous_members = members_;
+        next.transition_sequence = next.sequence;
     }
-    require(suffix.size() <= 4096 && payload_.size() + suffix.size() <= max_payload, errc::no_space, "maintenance annotation exceeds checkpoint budget");
-    auto proposed_payload = payload_; proposed_payload.insert(proposed_payload.end(), suffix.begin(), suffix.end());
-    next.length = static_cast<std::uint32_t>(proposed_payload.size()); next.checksum = crc32c(proposed_payload);
+    require(
+        suffix.size() <= 4096 && payload_.size() + suffix.size() <= max_payload,
+        errc::no_space,
+        "maintenance annotation exceeds checkpoint budget"
+    );
+    auto proposed_payload = payload_;
+    proposed_payload.insert(proposed_payload.end(), suffix.begin(), suffix.end());
+    next.length = static_cast<std::uint32_t>(proposed_payload.size());
+    next.checksum = crc32c(proposed_payload);
     next.shard_checksums.clear();
-    for (const auto& shard : encode_shards(config_, proposed_payload)) next.shard_checksums.push_back(crc32c(shard));
-    maintenance_state job; job.base_descriptor = descriptor_; job.next_descriptor = encode_descriptor(next); job.payload_suffix.assign(suffix.begin(), suffix.end());
+    for (const auto& shard : encode_shards(config_, proposed_payload))
+    {
+        next.shard_checksums.push_back(crc32c(shard));
+    }
+    maintenance_state job;
+    job.base_descriptor = descriptor_;
+    job.next_descriptor = encode_descriptor(next);
+    job.payload_suffix.assign(suffix.begin(), suffix.end());
     (void)encode_job(job);
-    auto original = devices_; devices_ = std::move(candidates);
-    if (!acquire_writers(next.members)) {
-        devices_ = std::move(original); throw error(errc::resource, "all proposed members must be present and exclusively writable");
+    auto original = devices_;
+    devices_ = std::move(candidates);
+    if (!acquire_writers(next.members))
+    {
+        devices_ = std::move(original);
+        throw error(errc::resource, "all proposed members must be present and exclusively writable");
     }
     maintenance_ = std::move(job);
-    try { persist_maintenance(); } catch (...) { poisoned_ = true; throw; }
+    try
+    {
+        persist_maintenance();
+    }
+    catch (...)
+    {
+        poisoned_ = true;
+        throw;
+    }
 }
-bool checkpoint_store::step_maintenance(std::size_t max_bytes) {
+
+bool checkpoint_store::step_maintenance(std::size_t max_bytes)
+{
     require(!poisoned_ && maintenance_, errc::invalid, "no resumable maintenance job");
     require(max_bytes > 0 && max_bytes <= bank_size, errc::bounds, "invalid rebuild step size");
     auto next = decode_descriptor(maintenance_->next_descriptor);
     require(own_writers(next.members), errc::read_only, "maintenance needs every proposed member exclusively writable");
-    auto next_payload = maintenance_payload(); auto shards = encode_shards(config_, next_payload); auto offset = (next.sequence % 2) * bank_size;
+    auto next_payload = maintenance_payload();
+    auto shards = encode_shards(config_, next_payload);
+    auto offset = (next.sequence % 2) * bank_size;
     auto& job = *maintenance_;
-    try {
+    try
+    {
         // Progress cannot substitute for verified bytes. A stale/corrupt cursor
         // can cause rework, never promotion of an incomplete preparation.
         bool prefix_valid = true;
-        if (job.phase != maintenance_state::phase_kind::publish) {
+        if (job.phase != maintenance_state::phase_kind::publish)
+        {
             auto cleared = job.phase == maintenance_state::phase_kind::invalidate ? job.member : next.config.members;
             for (std::uint32_t i = 0; i < cleared; ++i)
+            {
                 prefix_valid &= all_zero(find_device(next.members[i])->read(offset, page_size));
-            if (job.phase == maintenance_state::phase_kind::copy) {
-                for (std::uint32_t i = 0; i <= job.member; ++i) {
+            }
+            if (job.phase == maintenance_state::phase_kind::copy)
+            {
+                for (std::uint32_t i = 0; i <= job.member; ++i)
+                {
                     auto expected = preparation(job.next_descriptor, i, shards[i]);
                     auto length = i < job.member ? expected.size() : static_cast<std::size_t>(job.offset);
                     require(length <= expected.size(), errc::corrupt, "rebuild cursor exceeds preparation");
@@ -517,37 +1127,80 @@ bool checkpoint_store::step_maintenance(std::size_t max_bytes) {
                     prefix_valid &= find_device(next.members[i])->read(offset + page_size, length) == expected;
                 }
             }
-            if (!prefix_valid) { job.phase = maintenance_state::phase_kind::invalidate; job.member = 0; job.offset = 0; }
+            if (!prefix_valid)
+            {
+                job.phase = maintenance_state::phase_kind::invalidate;
+                job.member = 0;
+                job.offset = 0;
+            }
         }
         auto dev = find_device(next.members[job.member]);
-        if (job.phase == maintenance_state::phase_kind::invalidate) {
-            dev->write(offset, byte_buffer(page_size)); dev->flush();
-            if (++job.member == config_.members) { job.phase = maintenance_state::phase_kind::copy; job.member = 0; }
-        } else if (job.phase == maintenance_state::phase_kind::copy) {
+        if (job.phase == maintenance_state::phase_kind::invalidate)
+        {
+            dev->write(offset, byte_buffer(page_size));
+            dev->flush();
+            if (++job.member == config_.members)
+            {
+                job.phase = maintenance_state::phase_kind::copy;
+                job.member = 0;
+            }
+        }
+        else if (job.phase == maintenance_state::phase_kind::copy)
+        {
             auto bytes = preparation(job.next_descriptor, job.member, shards[job.member]);
             auto length = std::min<std::size_t>(max_bytes, bytes.size() - job.offset);
-            dev->write(offset + page_size + job.offset, std::span(bytes).subspan(job.offset, length)); dev->flush();
+            dev->write(offset + page_size + job.offset, std::span(bytes).subspan(job.offset, length));
+            dev->flush();
             job.offset += length;
-            if (job.offset == bytes.size()) {
+            if (job.offset == bytes.size())
+            {
                 job.offset = 0;
-                if (++job.member == config_.members) { job.phase = maintenance_state::phase_kind::publish; job.member = 0; }
+                if (++job.member == config_.members)
+                {
+                    job.phase = maintenance_state::phase_kind::publish;
+                    job.member = 0;
+                }
             }
-        } else {
+        }
+        else
+        {
             for (std::uint32_t i = 0; i < config_.members; ++i)
-                require(read_shard(*find_device(next.members[i]), job.next_descriptor, i, next) == std::optional<byte_buffer>(shards[i]),
-                        errc::corrupt, "rebuilt preparation failed verification");
-            auto cert = certificate(job.next_descriptor); dev->write(offset, cert); dev->flush();
-            if (++job.member == config_.members) {
-                sequence_ = next.sequence; epoch_ = next.epoch; members_ = next.members; descriptor_ = job.next_descriptor;
+            {
+                require(
+                    read_shard(*find_device(next.members[i]), job.next_descriptor, i, next)
+                        == std::optional<byte_buffer>(shards[i]),
+                    errc::corrupt,
+                    "rebuilt preparation failed verification"
+                );
+            }
+            auto cert = certificate(job.next_descriptor);
+            dev->write(offset, cert);
+            dev->flush();
+            if (++job.member == config_.members)
+            {
+                sequence_ = next.sequence;
+                epoch_ = next.epoch;
+                members_ = next.members;
+                descriptor_ = job.next_descriptor;
                 payload_ = std::move(next_payload);
-                healthy_ = true; maintenance_.reset();
-                std::erase_if(writer_leases_, [&](const auto& entry) {
-                    return std::find(members_.begin(), members_.end(), entry.first) == members_.end();
-                });
+                healthy_ = true;
+                maintenance_.reset();
+                std::erase_if(
+                    writer_leases_,
+                    [&](const auto& entry)
+                    { return std::find(members_.begin(), members_.end(), entry.first) == members_.end(); }
+                );
                 return true;
             }
         }
-        job.version = checked_add(job.version, 1); persist_maintenance(); return false;
-    } catch (...) { poisoned_ = true; throw; }
+        job.version = checked_add(job.version, 1);
+        persist_maintenance();
+        return false;
+    }
+    catch (...)
+    {
+        poisoned_ = true;
+        throw;
+    }
 }
-}
+} // namespace tau::shora

@@ -1,34 +1,57 @@
 #pragma once
 #include <tau/shora/meta/checkpoint_store.hpp>
+
 #include <mutex>
 
-namespace tau::shora {
-enum class volume_mode : std::uint8_t { zoned, conventional };
-struct block_record { std::uint64_t lba = 0; byte_buffer data; };
-struct legacy_volume {
+namespace tau::shora
+{
+enum class volume_mode : std::uint8_t
+{
+    zoned,
+    conventional
+};
+
+struct block_record
+{
+    std::uint64_t lba = 0;
+    byte_buffer data;
+};
+
+struct legacy_volume
+{
     std::string id;
     volume_mode mode = volume_mode::zoned;
     std::vector<std::uint32_t> extents;
     std::vector<block_record> log;
     std::map<std::uint64_t, byte_buffer> base;
 };
-enum class legacy_job_kind : std::uint8_t { scrub, rebalance };
-struct legacy_job {
+enum class legacy_job_kind : std::uint8_t
+{
+    scrub,
+    rebalance
+};
+
+struct legacy_job
+{
     legacy_job_kind kind = legacy_job_kind::scrub;
     std::string volume;
     std::uint32_t progress = 0;
     bool paused = false;
     bool complete = false;
 };
-struct legacy_pool_state {
+
+struct legacy_pool_state
+{
     device_geometry geometry;
     std::vector<zone_descriptor> zones;
     std::map<std::string, legacy_volume> volumes;
     std::optional<legacy_job> job;
 };
+
 // Synchronous single-writer prototype. Every public mutation is serialized and
 // durably published before return. No physical-device frontend is attached.
-class legacy_engine {
+class legacy_engine
+{
 public:
     legacy_engine(checkpoint_store store, device_geometry geometry, std::uint32_t zones);
     explicit legacy_engine(checkpoint_store recovered);
@@ -53,6 +76,7 @@ public:
     void set_cache_capacity(std::size_t blocks);
     void drop_cache();
     static constexpr std::size_t log_limit = 32;
+
 private:
     checkpoint_store store_;
     legacy_pool_state state_;
@@ -69,4 +93,4 @@ private:
     static std::uint64_t capacity(const legacy_pool_state& state, const legacy_volume& volume);
     static void compact(legacy_volume& volume);
 };
-}
+} // namespace tau::shora
