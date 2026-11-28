@@ -1,0 +1,7 @@
+#pragma once
+#include <string>
+namespace taushora {
+// All discovery is read-only. An empty device path uses sysfs only.
+std::string inventory_json(const std::string& sysfs = "/sys/class/block");
+std::string report_device_json(const std::string& path);
+}
