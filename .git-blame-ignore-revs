@@ -1,0 +1,5 @@
+# Purely mechanical commits; use with: git config blame.ignoreRevsFile .git-blame-ignore-revs
+# Rename types to lower_case per the clang-tidy naming rules
+dbb44b6ceba70ca0af88d0c910d73b23e9a23d0d
+# Format all C++ sources with clang-format 22.1.8
+081c86be5dbd3a7841e074ab69b4b16cce5f23f2
