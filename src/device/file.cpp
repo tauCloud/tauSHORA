@@ -1,4 +1,4 @@
-#include "taushora/file_device.hpp"
+#include <tau/shora/device/file_device.hpp>
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
@@ -9,7 +9,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
-namespace taushora {
+namespace tau::shora {
 namespace {
 constexpr std::uint64_t max_size = 1ULL << 40;
 struct OwnedFd {

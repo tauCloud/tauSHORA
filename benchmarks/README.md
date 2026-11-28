@@ -8,8 +8,8 @@ Build with the repository's pinned xmake and a supported compiler:
 
 ```sh
 xmake f -m release --benchmarks=y --sanitizers=n
-xmake -j2 taushora_block_steady
-python3 benchmarks/block-steady.py build/linux/x86_64/release/taushora_block_steady > steady.jsonl
+xmake -j2 shora_block_steady
+python3 benchmarks/block-steady.py build/linux/x86_64/release/shora_block_steady > steady.jsonl
 ```
 
 The Python runner creates a private temporary directory per profile. It removes

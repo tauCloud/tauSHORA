@@ -1,4 +1,4 @@
-#include "taushora/native.hpp"
+#include <tau/shora/raid/stripe_array.hpp>
 #include <algorithm>
 #include <array>
 #include <cstdlib>
@@ -7,7 +7,7 @@
 #include <iostream>
 #include <sys/random.h>
 
-using namespace taushora;
+using namespace tau::shora;
 namespace {
 thread_local bool fixture_entropy=false;
 thread_local std::uint64_t entropy_state=0;

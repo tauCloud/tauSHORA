@@ -1,6 +1,6 @@
-#include "taushora/device.hpp"
+#include <tau/shora/device/device.hpp>
 
-namespace taushora {
+namespace tau::shora {
 void Geometry::validate() const {
     require(block_size == 512 || block_size == 4096, Errc::invalid, "unsupported block size");
     require(zone_blocks && capacity_blocks && capacity_blocks <= zone_blocks, Errc::invalid, "invalid zone capacity");

@@ -1,5 +1,5 @@
-#include "taushora/block_volume.hpp"
-#include "taushora/file_zoned.hpp"
+#include <tau/shora/block/block_volume.hpp>
+#include <tau/shora/device/file_zoned.hpp>
 #include <algorithm>
 #include <charconv>
 #include <chrono>
@@ -9,7 +9,7 @@
 #include <sys/resource.h>
 #include <unistd.h>
 
-using namespace taushora;
+using namespace tau::shora;
 namespace {
 using Clock=std::chrono::steady_clock;
 std::uint64_t number(const char* text) {

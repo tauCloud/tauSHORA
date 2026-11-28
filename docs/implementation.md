@@ -247,15 +247,15 @@ the CI workflow builds GCC 14 and Clang 18 on Ubuntu 24.04.
 ```sh
 xmake f -m debug --tests=y
 xmake
-xmake run taushora_tests
-xmake run taushora inventory
-xmake run taushora demo mirror
-xmake run taushora demo raid5
-xmake run taushora demo raid6
+xmake run shora_tests
+xmake run shora inventory
+xmake run shora demo mirror
+xmake run shora demo raid5
+xmake run shora demo raid6
 ```
 
-The deterministic suite supports `taushora_tests --list` and
-`taushora_tests --shard INDEX COUNT [--list]`; indices are zero-based. CI runs
+The deterministic suite supports `shora_tests --list` and
+`shora_tests --shard INDEX COUNT [--list]`; indices are zero-based. CI runs
 eight whole-case shards per compiler with optimized sanitizer builds. This
 retains every case while allowing the joint fault matrices, which exceed the
 old one-hour limit, to finish. The workflow has not been run remotely as part
@@ -270,11 +270,11 @@ from a kernel version or control-node presence.
 ```sh
 xmake f -m debug --sanitizers=y -o build/asan
 xmake
-xmake run taushora_tests
+xmake run shora_tests
 ```
 
 Some ptrace-based sandboxes cannot run LeakSanitizer. In that environment use
-`ASAN_OPTIONS=detect_leaks=0 xmake run taushora_tests` and report the leak-check
+`ASAN_OPTIONS=detect_leaks=0 xmake run shora_tests` and report the leak-check
 limitation separately. This still runs AddressSanitizer and UndefinedBehaviorSanitizer.
 
 ## Protected paged block mappings
@@ -361,15 +361,15 @@ ownership, crash recovery and bounded-directory limits.
 Use already initialized, empty native file arrays as the group candidates:
 
 ```sh
-taushora pool-create lab a0 a1
-taushora pool-volume-create data 2 a0 a1
-taushora pool-add-group a0 a1 --new b0 b1
-taushora pool-grow-volume data 2 a0 a1 --group b0 b1
-taushora pool-inspect a0 a1 --group b0 b1
-taushora pool-move-start data 0 TARGET_GROUP_UUID a0 a1 --group b0 b1
-taushora pool-move-step a0 a1 --group b0 b1
-taushora pool-scrub a0 a1 --group b0 b1
-python3 tests/integration/native-pool-file.py build/linux/x86_64/debug/taushora
+shora pool-create lab a0 a1
+shora pool-volume-create data 2 a0 a1
+shora pool-add-group a0 a1 --new b0 b1
+shora pool-grow-volume data 2 a0 a1 --group b0 b1
+shora pool-inspect a0 a1 --group b0 b1
+shora pool-move-start data 0 TARGET_GROUP_UUID a0 a1 --group b0 b1
+shora pool-move-step a0 a1 --group b0 b1
+shora pool-scrub a0 a1 --group b0 b1
+python3 tests/integration/native-pool-file.py build/linux/x86_64/debug/shora
 ```
 
 `pool-move-step` completes one zone using bounded core steps; `pool-move-pause`,
@@ -404,8 +404,8 @@ owned 0700 parent directory first. The same-user client reads live state without
 reopening member devices:
 
 ```sh
-taushora admin /private/lab/admin status
-taushora admin /private/lab/admin extents data 0 32
+shora admin /private/lab/admin status
+shora admin /private/lab/admin extents data 0 32
 ```
 
 Mutations require the exact catalog sequence returned by status. Supported
@@ -440,10 +440,10 @@ zones, then complete or cancel any pending migration before reopening. The
 existing fixed block/zone count and bounded RAM-map limits still apply.
 
 ```sh
-taushora pool-volume-create metadata 5 A0 A1 --group B0 B1
-taushora pool-block-create metadata 32 A0 A1 --group B0 B1
-taushora pool-block-inspect metadata A0 A1 --group B0 B1
-python3 tests/integration/pool-block-file.py /path/to/taushora
+shora pool-volume-create metadata 5 A0 A1 --group B0 B1
+shora pool-block-create metadata 32 A0 A1 --group B0 B1
+shora pool-block-inspect metadata A0 A1 --group B0 B1
+python3 tests/integration/pool-block-file.py /path/to/shora
 ```
 
 Pool block read/write/discard/GC/scrub commands follow the single-array block
@@ -462,7 +462,7 @@ The CLI accepts either labelled emulator files or Linux member block nodes for
 native arrays, block translation and pools. Linux initialization is explicit:
 
 ```text
-taushora linux-member-create --confirm-empty PATH
+shora linux-member-create --confirm-empty PATH
 ```
 
 This writes labels only after verifying zero conventional space and empty
@@ -489,21 +489,21 @@ uses temporary files, separate CLI processes, all three layouts, replacement and
 same-roster repair, and member loss after successful repair:
 
 ```sh
-python3 tests/integration/file-array.py build/linux/x86_64/debug/taushora
+python3 tests/integration/file-array.py build/linux/x86_64/debug/shora
 ```
 
 Use the binary path for your configured output directory. For manual experiments:
 
 ```sh
-xmake run taushora file-create /tmp/member-a
-xmake run taushora file-create /tmp/member-b
-xmake run taushora file-array-create mirror lab /tmp/member-a /tmp/member-b
-xmake run taushora file-volume-create data conventional 2 /tmp/member-a /tmp/member-b
-xmake run taushora file-inspect /tmp/member-b /tmp/member-a
-xmake run taushora file-create /tmp/member-new
-xmake run taushora file-replace 0 /tmp/member-new /tmp/member-b
-xmake run taushora file-step /tmp/member-new /tmp/member-b
-xmake run taushora file-resume /tmp/member-new /tmp/member-b
+xmake run shora file-create /tmp/member-a
+xmake run shora file-create /tmp/member-b
+xmake run shora file-array-create mirror lab /tmp/member-a /tmp/member-b
+xmake run shora file-volume-create data conventional 2 /tmp/member-a /tmp/member-b
+xmake run shora file-inspect /tmp/member-b /tmp/member-a
+xmake run shora file-create /tmp/member-new
+xmake run shora file-replace 0 /tmp/member-new /tmp/member-b
+xmake run shora file-step /tmp/member-new /tmp/member-b
+xmake run shora file-resume /tmp/member-new /tmp/member-b
 ```
 
 Inspection is read-only and reports health separately from write ownership.
@@ -599,8 +599,8 @@ Checkpoint member replacement does **not** rebuild outboard native stripe data;
 a native replacement protocol must copy that data before publishing membership.
 
 ```sh
-xmake run taushora_tests native
-python3 tests/integration/native-file.py build/linux/x86_64/debug/taushora
+xmake run shora_tests native
+python3 tests/integration/native-file.py build/linux/x86_64/debug/shora
 ```
 
 This runs native placement, fault and volume tests. The fault suite includes
@@ -611,17 +611,17 @@ native data/tails, volume growth/reset and permitted member loss.
 For a native mirror experiment, create two new files with 64 MiB physical zones:
 
 ```sh
-xmake run taushora native-member-create /tmp/native-a 64 34
-xmake run taushora native-member-create /tmp/native-b 64 34
-xmake run taushora native-array-create mirror native-pool 32 /tmp/native-a /tmp/native-b
-xmake run taushora native-volume-create data 32 /tmp/native-a /tmp/native-b
-xmake run taushora native-inspect /tmp/native-b /tmp/native-a
+xmake run shora native-member-create /tmp/native-a 64 34
+xmake run shora native-member-create /tmp/native-b 64 34
+xmake run shora native-array-create mirror native-pool 32 /tmp/native-a /tmp/native-b
+xmake run shora native-volume-create data 32 /tmp/native-a /tmp/native-b
+xmake run shora native-inspect /tmp/native-b /tmp/native-a
 ```
 
 In the designated QEMU VM, build with `--ublk_lab=y` and export an existing volume:
 
 ```sh
-sudo ./build/linux/x86_64/debug/taushora_ublk_lab --disposable-vm 28 --native data /tmp/native-a /tmp/native-b
+sudo ./build/linux/x86_64/debug/shora_ublk_lab --disposable-vm 28 --native data /tmp/native-a /tmp/native-b
 ```
 
 `tests/integration/native-filesystem.sh CLI DAEMON xfs|btrfs mirror|raid5|raid6`
@@ -663,13 +663,13 @@ requests and the remaining native I/O/latency limits.
 After creating an empty native volume with at least four zones:
 
 ```sh
-xmake run taushora block-create data 16384 /tmp/member-a /tmp/member-b
-xmake run taushora block-inspect data /tmp/member-a /tmp/member-b
-xmake run taushora block-write data 0 /tmp/4096-byte-input /tmp/member-a /tmp/member-b
-xmake run taushora block-read data 0 1 /tmp/member-a /tmp/member-b
-xmake run taushora block-discard data 0 1 /tmp/member-a /tmp/member-b
-xmake run taushora block-gc data /tmp/member-a /tmp/member-b
-xmake run taushora block-scrub data /tmp/member-a /tmp/member-b
+xmake run shora block-create data 16384 /tmp/member-a /tmp/member-b
+xmake run shora block-inspect data /tmp/member-a /tmp/member-b
+xmake run shora block-write data 0 /tmp/4096-byte-input /tmp/member-a /tmp/member-b
+xmake run shora block-read data 0 1 /tmp/member-a /tmp/member-b
+xmake run shora block-discard data 0 1 /tmp/member-a /tmp/member-b
+xmake run shora block-gc data /tmp/member-a /tmp/member-b
+xmake run shora block-scrub data /tmp/member-a /tmp/member-b
 ```
 
 The requested capacity must fit the admitted native geometry; the example's
@@ -679,11 +679,11 @@ native commands still use the array's physical block size. Formats v1–v3 admit
 issue raw native reset/write/growth commands on the underlying translated volume.
 
 ```sh
-python3 tests/integration/block-file.py build/linux/x86_64/debug/taushora
+python3 tests/integration/block-file.py build/linux/x86_64/debug/shora
 # Only inside the marked disposable QEMU guest:
-sudo ./taushora_ublk_lab --disposable-vm 29 --block data /tmp/member-a /tmp/member-b
-sudo bash tests/integration/block-filesystem.sh ./taushora ./taushora_ublk_lab ext4 mirror
-sudo bash tests/integration/block-filesystem.sh ./taushora ./taushora_ublk_lab xfs raid5
+sudo ./shora_ublk_lab --disposable-vm 29 --block data /tmp/member-a /tmp/member-b
+sudo bash tests/integration/block-filesystem.sh ./shora ./shora_ublk_lab ext4 mirror
+sudo bash tests/integration/block-filesystem.sh ./shora ./shora_ublk_lab xfs raid5
 ```
 
 The filesystem scripts create their own separate members and require ID 29 to be
@@ -737,12 +737,12 @@ and surviving current members. `native-inspect` distinguishes pending checkpoint
 handoff, physical rebuild progress, persisted pause, and restored redundancy.
 
 ```sh
-xmake run taushora native-replace 0 /tmp/new-member /tmp/member-b
-xmake run taushora native-pause /tmp/new-member /tmp/member-b
-xmake run taushora native-inspect /tmp/new-member /tmp/member-b
-xmake run taushora native-resume /tmp/new-member /tmp/member-b
-xmake run taushora native-scrub /tmp/new-member /tmp/member-b
-python3 tests/integration/native-rebuild-file.py build/linux/x86_64/debug/taushora
+xmake run shora native-replace 0 /tmp/new-member /tmp/member-b
+xmake run shora native-pause /tmp/new-member /tmp/member-b
+xmake run shora native-inspect /tmp/new-member /tmp/member-b
+xmake run shora native-resume /tmp/new-member /tmp/member-b
+xmake run shora native-scrub /tmp/new-member /tmp/member-b
+python3 tests/integration/native-rebuild-file.py build/linux/x86_64/debug/shora
 ```
 
 Enrollment alone does not restore the original failure budget. Pending targets
@@ -772,7 +772,7 @@ are in [RFC 0008](rfcs/0008-shared-native-and-block-exports.md).
 
 ```sh
 # Marked disposable enhanced-profile QEMU guest only; IDs 28 and 29 must be free.
-sudo bash tests/integration/protected-xfs.sh ./taushora ./ublk mirror /path/to/mkfs.xfs /path/to/xfs_growfs
+sudo bash tests/integration/protected-xfs.sh ./shora ./ublk mirror /path/to/mkfs.xfs /path/to/xfs_growfs
 # Manual export of already-created/formatted volumes:
 sudo ./ublk --disposable-vm 28 --xfs data metadata /tmp/member-a /tmp/member-b
 # Degraded read-only recovery; mount XFS with ro,norecovery:
@@ -798,13 +798,13 @@ RFC 0022 adds an opt-in capacity-weighted policy. [RFC 0009](rfcs/0009-native-sc
 describes promotion, cancellation, foreground interference and I/O budget scope.
 
 ```sh
-xmake run taushora native-job-start scrub /tmp/member-a /tmp/member-b
-xmake run taushora native-job-step /tmp/member-a /tmp/member-b
-xmake run taushora native-job-pause /tmp/member-a /tmp/member-b
-xmake run taushora native-job-resume /tmp/member-a /tmp/member-b
-xmake run taushora native-job-start rebalance /tmp/member-a /tmp/member-b
-xmake run taushora native-job-cancel /tmp/member-a /tmp/member-b
-python3 tests/integration/native-maintenance-file.py build/linux/x86_64/debug/taushora
+xmake run shora native-job-start scrub /tmp/member-a /tmp/member-b
+xmake run shora native-job-step /tmp/member-a /tmp/member-b
+xmake run shora native-job-pause /tmp/member-a /tmp/member-b
+xmake run shora native-job-resume /tmp/member-a /tmp/member-b
+xmake run shora native-job-start rebalance /tmp/member-a /tmp/member-b
+xmake run shora native-job-cancel /tmp/member-a /tmp/member-b
+python3 tests/integration/native-maintenance-file.py build/linux/x86_64/debug/shora
 ```
 
 The CLI step runs until a durable zone checkpoint changes; the core microstep
@@ -818,7 +818,7 @@ fsync and dm-linear realtime growth. The default remains member rebuilding.
 
 ## Reclaiming-workload measurement
 
-The optional `taushora_block_steady` xmake target and
+The optional `shora_block_steady` xmake target and
 [benchmark runner](../benchmarks/README.md) measure a finite regular-file
 translation workload after logical-volume population, cache saturation and at
 least four segment reclaims. Measurements include request latency, GC work,

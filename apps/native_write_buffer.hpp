@@ -1,9 +1,9 @@
 #pragma once
-#include "taushora/native.hpp"
+#include <tau/shora/raid/stripe_array.hpp>
 #include <algorithm>
 #include <future>
 
-namespace taushora::lab {
+namespace tau::shora::lab {
 // Pending and submitted runs are contiguous in one admitted zone. The volume
 // lease prevents another writer from changing the durable prefix.
 class NativeWriteBuffer {

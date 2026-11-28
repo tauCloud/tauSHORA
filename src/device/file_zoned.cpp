@@ -1,8 +1,8 @@
-#include "taushora/file_zoned.hpp"
-#include "taushora/store.hpp"
+#include <tau/shora/device/file_zoned.hpp>
+#include <tau/shora/meta/checkpoint_store.hpp>
 #include <algorithm>
 
-namespace taushora {
+namespace tau::shora {
 namespace {
 constexpr std::uint64_t page = 4096, label_bytes = 2 * page;
 class MetadataSlice final : public Device {

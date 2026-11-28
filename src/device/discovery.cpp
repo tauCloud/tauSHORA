@@ -1,5 +1,5 @@
-#include "taushora/discovery.hpp"
-#include "taushora/base.hpp"
+#include <tau/shora/device/discovery.hpp>
+#include <tau/shora/base/base.hpp>
 #include <algorithm>
 #include <cerrno>
 #include <cstring>
@@ -15,7 +15,7 @@
 #include <sys/utsname.h>
 #include <unistd.h>
 
-namespace taushora {
+namespace tau::shora {
 namespace {
 std::string read_text(const std::filesystem::path& path) {
     std::ifstream in(path); std::string value; std::getline(in, value);

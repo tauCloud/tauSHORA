@@ -1,7 +1,7 @@
-#include "taushora/zoned_device.hpp"
+#include <tau/shora/device/zoned_device.hpp>
 #include <algorithm>
 
-namespace taushora {
+namespace tau::shora {
 namespace {
 constexpr std::size_t member_transfer = 2 * 1024 * 1024;
 template<class F>

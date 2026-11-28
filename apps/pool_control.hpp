@@ -1,19 +1,19 @@
 // Included inside the VM frontend namespace, after PoolBackend and Export.
 std::uint64_t control_number(const std::string& text) {
     std::uint64_t value=0; auto [end,error]=std::from_chars(text.data(),text.data()+text.size(),value);
-    taushora::require(error==std::errc{} && end==text.data()+text.size(),taushora::Errc::invalid,"invalid unsigned control argument"); return value;
+    tau::shora::require(error==std::errc{} && end==text.data()+text.size(),tau::shora::Errc::invalid,"invalid unsigned control argument"); return value;
 }
 std::uint32_t control_small(const std::string& text) {
-    auto value=control_number(text); taushora::require(value<=UINT32_MAX,taushora::Errc::bounds,"control argument exceeds 32 bits");
+    auto value=control_number(text); tau::shora::require(value<=UINT32_MAX,tau::shora::Errc::bounds,"control argument exceeds 32 bits");
     return static_cast<std::uint32_t>(value);
 }
-std::uint32_t control_group(const taushora::NativePool& pool,const std::string& id) {
+std::uint32_t control_group(const tau::shora::NativePool& pool,const std::string& id) {
     auto groups=pool.groups();
     for (std::uint32_t i=0;i<groups.size();++i) if (groups[i].id==id) return i;
-    throw taushora::Error(taushora::Errc::invalid,"unknown pool group identity");
+    throw tau::shora::Error(tau::shora::Errc::invalid,"unknown pool group identity");
 }
-std::string pool_group_status(const taushora::NativePool& pool,std::uint32_t group) {
-    using namespace taushora;
+std::string pool_group_status(const tau::shora::NativePool& pool,std::uint32_t group) {
+    using namespace tau::shora;
     auto info=pool.group_members(group); auto job=pool.group_rebuild_status(group);
     std::string out="{\"group\":"+json_quote(pool.groups().at(group).id)+",\"sequence\":"+std::to_string(pool.sequence())+
         ",\"writable\":"+(pool.group_writable(group)?"true":"false")+",\"members\":[";
@@ -35,7 +35,7 @@ std::string pool_group_status(const taushora::NativePool& pool,std::uint32_t gro
     return out+"]}}";
 }
 std::string pool_control_status(const PoolSession& session,const std::vector<std::unique_ptr<Export>>& exports) {
-    using namespace taushora;
+    using namespace tau::shora;
     auto pool=session.pool; auto groups=pool->groups(); auto volumes=pool->volumes();
     std::string out="{\"pool\":"+json_quote(pool->id())+",\"sequence\":"+std::to_string(pool->sequence())+
         ",\"read_only\":"+(session.read_only?"true":"false")+",\"failed\":"+(session.failed?"true":"false")+",\"groups\":[";
@@ -71,7 +71,7 @@ std::string pool_control_status(const PoolSession& session,const std::vector<std
 std::string pool_control_command(const std::vector<std::string>& args,PoolSession& session,
                                  const std::shared_ptr<PoolSession>& shared_session,
                                  std::vector<std::unique_ptr<Export>>& exports,Ring& ring,int fd,__u64 features) {
-    using namespace taushora;
+    using namespace tau::shora;
     require(!args.empty(),Errc::invalid,"control command is missing"); auto pool=session.pool;
     if (args[0]=="status") { require(args.size()==1,Errc::invalid,"status takes no arguments"); return pool_control_status(session,exports); }
     if (args[0]=="group-status") {

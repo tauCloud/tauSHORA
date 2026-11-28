@@ -6,7 +6,7 @@
 #include <vector>
 #include <span>
 
-namespace taushora::lab {
+namespace tau::shora::lab {
 inline constexpr int deferred_io = INT32_MIN;
 struct Completion { int result = 0; std::uint64_t append = 0; };
 inline bool block_conflicts(const ublksrv_io_desc& earlier, const ublksrv_io_desc& later) {

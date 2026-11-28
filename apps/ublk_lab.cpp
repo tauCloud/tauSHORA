@@ -1,11 +1,11 @@
 // Disposable-VM ublk transport. Default mode is volatile; --native connects
 // the persistent native engine to designated file or Linux zoned members.
-#include "taushora/file_zoned.hpp"
-#include "taushora/file_device.hpp"
-#include "taushora/linux_zoned.hpp"
-#include "taushora/frontend.hpp"
-#include "taushora/block_volume.hpp"
-#include "taushora/control.hpp"
+#include <tau/shora/device/file_zoned.hpp>
+#include <tau/shora/device/file_device.hpp>
+#include <tau/shora/device/linux_zoned.hpp>
+#include <tau/shora/frontend/dispatch.hpp>
+#include <tau/shora/block/block_volume.hpp>
+#include <tau/shora/control/control.hpp>
 #include "ublk_pending.hpp"
 #include "native_write_buffer.hpp"
 #include "ublk_read_workers.hpp"
@@ -87,7 +87,7 @@ void submit(Ring& ring, int fd, unsigned tag, bool commit, int result = 0, std::
 }
 class Backend {
 public:
-    static constexpr int deferred = taushora::lab::deferred_io; // Internal result, never sent to Linux.
+    static constexpr int deferred = tau::shora::lab::deferred_io; // Internal result, never sent to Linux.
     virtual ~Backend() = default;
     virtual unsigned queue_depth() const { return default_depth; }
     virtual bool poll() { return false; }
@@ -196,11 +196,11 @@ public:
     }
 };
 struct NativeSession {
-    std::shared_ptr<taushora::NativeArray> array;
-    taushora::PhysicalGeometry geometry;
+    std::shared_ptr<tau::shora::NativeArray> array;
+    tau::shora::PhysicalGeometry geometry;
 };
 NativeSession open_native(const std::vector<std::string>& paths, bool read_only = false) {
-    using namespace taushora;
+    using namespace tau::shora;
     auto members = open_zoned_members(paths, !read_only); auto store = Store::assemble(members.metadata, !read_only);
     if (!read_only && (!store.healthy() || store.maintenance())) {
         std::cout << "recovering incomplete metadata publication" << std::endl;
@@ -215,17 +215,17 @@ NativeSession open_native(const std::vector<std::string>& paths, bool read_only 
     return {std::move(array), members.data.front()->geometry()};
 }
 class NativeBackend final : public Backend {
-    std::shared_ptr<taushora::NativeArray> array_;
+    std::shared_ptr<tau::shora::NativeArray> array_;
     std::shared_ptr<void> lease_;
     std::string volume_;
     ublk_params parameters_{};
     std::uint64_t read_batches_ = 0, read_tags_ = 0, random_tags_ = 0;
-    std::optional<taushora::lab::ReadWorkers> read_workers_;
+    std::optional<tau::shora::lab::ReadWorkers> read_workers_;
     bool read_only_;
-    std::shared_ptr<taushora::lab::NativeWriteBuffer> write_buffer_;
+    std::shared_ptr<tau::shora::lab::NativeWriteBuffer> write_buffer_;
 public:
-    static int error_code(taushora::Errc code) {
-        using taushora::Errc;
+    static int error_code(tau::shora::Errc code) {
+        using tau::shora::Errc;
         switch (code) {
             case Errc::invalid: case Errc::bounds: return -EINVAL;
             case Errc::no_space: return -ENOSPC;
@@ -241,9 +241,9 @@ public:
     }
 public:
     NativeBackend(std::string volume, const NativeSession& session, std::uint32_t reserved_zones = 0, bool read_only = false, bool buffered = false,
-                  taushora::StripeVerification verification = taushora::StripeVerification::on_commit, unsigned batch_mib = 64)
+                  tau::shora::StripeVerification verification = tau::shora::StripeVerification::on_commit, unsigned batch_mib = 64)
         : array_(session.array), lease_(array_->acquire_volume(volume)), volume_(std::move(volume)), read_only_(read_only) {
-        using namespace taushora;
+        using namespace tau::shora;
         array_->enable_fragment_cache();
         if (buffered) write_buffer_ = std::make_shared<lab::NativeWriteBuffer>(*array_, volume_, lease_, verification, std::size_t(batch_mib) << 20);
         auto zones = array_->report_volume(volume_); auto factor = array_->block_size() / 512;
@@ -260,15 +260,15 @@ public:
         p.zoned.max_open_zones = geometry.max_open ? geometry.max_open - reserved_zones : 0;
         p.zoned.max_active_zones = geometry.max_active ? geometry.max_active - active_reserve : 0;
     }
-    static std::vector<int> complete_reads(taushora::lab::ReadWorkers& workers,
-                                           std::span<const taushora::lab::ReadWorkers::Read> reads,
+    static std::vector<int> complete_reads(tau::shora::lab::ReadWorkers& workers,
+                                           std::span<const tau::shora::lab::ReadWorkers::Read> reads,
                                            int fd, std::span<const unsigned> tags) {
         const auto completed = workers.run(reads);
         std::vector<int> result(reads.size());
         for (std::size_t i = 0; i < reads.size(); ++i) {
             if (completed[i].error) {
                 try { std::rethrow_exception(completed[i].error); }
-                catch (const taushora::Error& e) { result[i] = error_code(e.code); }
+                catch (const tau::shora::Error& e) { result[i] = error_code(e.code); }
             } else {
                 const auto& bytes = completed[i].bytes;
                 auto pos = static_cast<off_t>(UBLKSRV_IO_BUF_OFFSET + (std::uint64_t(tags[i]) << UBLK_TAG_OFF));
@@ -278,7 +278,7 @@ public:
         return result;
     }
     std::vector<int> batch(int fd, std::span<const unsigned> tags, const ublksrv_io_desc* desc) override {
-        using namespace taushora;
+        using namespace tau::shora;
         const auto& first = desc[tags.front()];
         const auto factor = array_->block_size() / 512;
         if ((first.op_flags & 0xff) != UBLK_IO_OP_READ || first.start_sector % factor) return {};
@@ -348,7 +348,7 @@ public:
     void resume_maintenance() override { ensure(!read_only_, "read-only export cannot resume rebuilding"); if (array_->rebuild_status()) array_->pause_rebuild(false); if (array_->maintenance_status()) array_->pause_maintenance(false); }
     ublk_params parameters() const override { return parameters_; }
     int process(int cfd, unsigned tag, const ublksrv_io_desc& io, std::uint64_t& append) override {
-        using namespace taushora;
+        using namespace tau::shora;
         try {
             auto op = io.op_flags & 0xff; auto position = static_cast<off_t>(UBLKSRV_IO_BUF_OFFSET + (std::uint64_t(tag) << UBLK_TAG_OFF));
             const bool write = op == UBLK_IO_OP_WRITE || op == UBLK_IO_OP_ZONE_APPEND;
@@ -419,7 +419,7 @@ public:
 
 struct PoolSession {
     std::vector<NativeSession> sessions;
-    std::shared_ptr<taushora::NativePool> pool;
+    std::shared_ptr<tau::shora::NativePool> pool;
     bool read_only;
     std::atomic<bool> failed{false};
     // Serialize enrollment/migration starts with the final readiness check and I/O.
@@ -427,24 +427,24 @@ struct PoolSession {
     std::mutex administration;
     // Accessed only by the main/management thread; workers hold their own token.
     std::map<std::string,std::weak_ptr<void>> zoned_leases;
-    taushora::NativePool::VolumeLeases owning_leases() const {
-        taushora::NativePool::VolumeLeases result;
+    tau::shora::NativePool::VolumeLeases owning_leases() const {
+        tau::shora::NativePool::VolumeLeases result;
         for (const auto& [name,weak]:zoned_leases) if (auto token=weak.lock()) result.emplace(name,std::move(token));
         return result;
     }
     bool block_only;
     void check_group(const NativeSession& group, bool conventional_only) const {
-        taushora::lab::check_pool_zone_budget(group.geometry, group.array->report_zones().size(),
+        tau::shora::lab::check_pool_zone_budget(group.geometry, group.array->report_zones().size(),
                                               conventional_only, read_only);
     }
     PoolSession(std::vector<NativeSession> members, bool ro, bool conventional_only)
         : sessions(std::move(members)), read_only(ro), block_only(conventional_only) {
-        std::vector<std::shared_ptr<taushora::NativeArray>> arrays;
+        std::vector<std::shared_ptr<tau::shora::NativeArray>> arrays;
         for (const auto& s : sessions) {
             check_group(s, block_only);
             arrays.push_back(s.array);
         }
-        pool = std::make_shared<taushora::NativePool>(std::move(arrays));
+        pool = std::make_shared<tau::shora::NativePool>(std::move(arrays));
         for (std::uint32_t i=0;i<pool->groups().size();++i) {
             ensure(pool->group_available(i), "pool export requires every committed group");
             ensure(read_only || pool->group_writable(i), "pool export requires every group writable");
@@ -455,8 +455,8 @@ struct PoolSession {
         try {
             for (std::uint32_t i=0;i<pool->groups().size();++i) {
                 if (auto job=pool->group_rebuild_status(i); job && !job->paused) pool->step_group_rebuild(i);
-                taushora::require(pool->group_writable(i) || pool->group_rebuild_status(i).has_value(),
-                                  taushora::Errc::read_only,"pool group needs recovery");
+                tau::shora::require(pool->group_writable(i) || pool->group_rebuild_status(i).has_value(),
+                                  tau::shora::Errc::read_only,"pool group needs recovery");
             }
             for (const auto& s : sessions)
                 if (auto job=s.array->maintenance_status(); job && !job->paused) s.array->step_maintenance();
@@ -482,7 +482,7 @@ struct PoolSession {
 };
 class PoolBackend final : public Backend {
     std::shared_ptr<PoolSession> session_;
-    std::shared_ptr<taushora::NativePool> pool_;
+    std::shared_ptr<tau::shora::NativePool> pool_;
     std::shared_ptr<void> lease_;
     std::string volume_;
     ublk_params parameters_{};
@@ -492,7 +492,7 @@ class PoolBackend final : public Backend {
 public:
     PoolBackend(std::string volume, std::shared_ptr<PoolSession> session, std::uint32_t first=0, std::uint32_t count=0)
         : session_(std::move(session)), pool_(session_->pool), volume_(std::move(volume)), read_only_(session_->read_only) {
-        using namespace taushora;
+        using namespace tau::shora;
         lease_=session_->zoned_leases[volume_].lock();
         if (!lease_) { lease_=pool_->acquire_volume(volume_); session_->zoned_leases[volume_]=lease_; }
         auto groups = pool_->groups();
@@ -539,7 +539,7 @@ public:
     void maintain() override { session_->maintain(); }
     void resume_maintenance() override { session_->resume(); }
     int process(int cfd, unsigned tag, const ublksrv_io_desc& io, std::uint64_t& append) override {
-        using namespace taushora;
+        using namespace tau::shora;
         std::lock_guard administration(session_->administration);
         if (!ready(io)) return deferred;
         if (session_->failed) return -EIO;
@@ -603,33 +603,33 @@ public:
 };
 
 class BlockBackend final : public Backend {
-    std::unique_ptr<taushora::BlockVolume> block_;
+    std::unique_ptr<tau::shora::BlockVolume> block_;
     bool read_only_;
     bool deferred_ = false, failed_ = false;
     std::uint64_t gc_steps_ = 0, gc_copies_ = 0, gc_reclaimed_ = 0, deferred_requests_ = 0;
     std::shared_ptr<PoolSession> pool_session_;
     std::optional<unsigned> read_depth_;
-    std::shared_ptr<taushora::lab::NativeWriteBuffer> realtime_buffer_;
+    std::shared_ptr<tau::shora::lab::NativeWriteBuffer> realtime_buffer_;
 public:
-    BlockBackend(const std::string& volume, std::shared_ptr<taushora::NativeArray> array, bool read_only = false,
+    BlockBackend(const std::string& volume, std::shared_ptr<tau::shora::NativeArray> array, bool read_only = false,
                  std::optional<unsigned> read_depth = {}) : read_only_(read_only), read_depth_(read_depth) {
-        block_ = std::make_unique<taushora::BlockVolume>(std::move(array), volume);
-        block_->set_map_cache_pages(taushora::PagedIndex::max_cache_pages);
+        block_ = std::make_unique<tau::shora::BlockVolume>(std::move(array), volume);
+        block_->set_map_cache_pages(tau::shora::PagedIndex::max_cache_pages);
         ensure(read_only_ || block_->writable(), "block export requires every member exclusively writable");
     }
     BlockBackend(const std::string& volume, std::shared_ptr<PoolSession> session, std::optional<unsigned> read_depth = {})
         : read_only_(session->read_only), pool_session_(std::move(session)), read_depth_(read_depth) {
-        block_ = std::make_unique<taushora::BlockVolume>(pool_session_->pool, volume);
-        block_->set_map_cache_pages(taushora::PagedIndex::max_cache_pages);
+        block_ = std::make_unique<tau::shora::BlockVolume>(pool_session_->pool, volume);
+        block_->set_map_cache_pages(tau::shora::PagedIndex::max_cache_pages);
         ensure(read_only_ || block_->writable(), "pool block export requires writable backing groups and catalog");
     }
 private:
     unsigned queue_depth() const override { return read_depth_.value_or(32); }
-    std::optional<taushora::lab::ReadWorkers> read_workers_;
+    std::optional<tau::shora::lab::ReadWorkers> read_workers_;
     std::uint64_t joined_writes_ = 0, parallel_reads_ = 0;
 public:
     std::vector<int> batch(int cfd, std::span<const unsigned> tags, const ublksrv_io_desc* desc) override {
-        using namespace taushora;
+        using namespace tau::shora;
         if (tags.size() < 2 || (realtime_buffer_ && (desc[tags.front()].op_flags & UBLK_IO_F_FUA))) return {};
         std::unique_lock<std::mutex> administration;
         if (pool_session_) administration = std::unique_lock(pool_session_->administration);
@@ -715,11 +715,11 @@ public:
         return true;
     }
     bool conflicts(const ublksrv_io_desc& earlier, const ublksrv_io_desc& later) const override {
-        return taushora::lab::block_conflicts(earlier, later);
+        return tau::shora::lab::block_conflicts(earlier, later);
     }
     int defer() { deferred_ = true; ++deferred_requests_; return Backend::deferred; }
-    void set_realtime_buffer(std::shared_ptr<taushora::lab::NativeWriteBuffer> buffer) { realtime_buffer_ = std::move(buffer); }
-    void set_cache(std::shared_ptr<taushora::RecordCache> cache) { block_->set_cache(std::move(cache)); }
+    void set_realtime_buffer(std::shared_ptr<tau::shora::lab::NativeWriteBuffer> buffer) { realtime_buffer_ = std::move(buffer); }
+    void set_cache(std::shared_ptr<tau::shora::RecordCache> cache) { block_->set_cache(std::move(cache)); }
     void maintain() override {
         if (pool_session_) { pool_session_->maintain(); return; }
         if (read_only_) return;
@@ -737,7 +737,7 @@ public:
         return p;
     }
     int process(int cfd, unsigned tag, const ublksrv_io_desc& io, std::uint64_t&) override {
-        using namespace taushora;
+        using namespace tau::shora;
         std::unique_lock<std::mutex> administration;
         if (pool_session_) administration=std::unique_lock(pool_session_->administration);
         if (!ready(io)) return Backend::deferred;
@@ -843,12 +843,12 @@ public:
                         pending.erase(pending.begin(), pending.begin() + results.size());
                         ensure(io_uring_submit(&queue.ring) >= 0, "batch completion submission failed");
                     }
-                    bool submitted = taushora::lab::drain_pending(pending, descriptors,
+                    bool submitted = tau::shora::lab::drain_pending(pending, descriptors,
                         [&] { return bool(stop_); },
                         [&](const auto& io) { return backend_->ready(io); },
                         [&](const auto& before, const auto& after) { return backend_->conflicts(before, after); },
                         [&](unsigned tag, const auto& io) {
-                            taushora::lab::Completion out; out.result = backend_->process(character_.fd, tag, io, out.append); return out;
+                            tau::shora::lab::Completion out; out.result = backend_->process(character_.fd, tag, io, out.append); return out;
                         },
                         [&](unsigned tag, const auto& io, const auto& out) {
                             if (out.result < 0) std::cerr << "I/O error: device=" << id_ << " op=" << (io.op_flags & 0xff)
@@ -906,11 +906,11 @@ public:
 int main(int argc, char** argv) {
     try {
         ensure(argc >= 3 && std::string(argv[1]) == "--disposable-vm",
-               "usage: taushora_ublk_lab --disposable-vm DEVICE_ID [--cache-file PATH] [--control SOCKET] [--range FIRST COUNT] [--read-depth 1..32] [--native-write-cache [--verify-on-read [--native-batch-mib 1..256]]] [--probe-grow | --delete-dead | --pool VOLUME GROUPS | --pool-read-only VOLUME GROUPS | --pool-block VOLUME GROUPS | --pool-block-read-only VOLUME GROUPS | --pool-xfs DATA METADATA GROUPS | --pool-xfs-read-only DATA METADATA GROUPS | --native VOLUME FILE... | --block VOLUME FILE... | --xfs DATA_VOLUME METADATA_VOLUME FILE... | --xfs-read-only DATA_VOLUME METADATA_VOLUME FILE...]");
+               "usage: shora_ublk_lab --disposable-vm DEVICE_ID [--cache-file PATH] [--control SOCKET] [--range FIRST COUNT] [--read-depth 1..32] [--native-write-cache [--verify-on-read [--native-batch-mib 1..256]]] [--probe-grow | --delete-dead | --pool VOLUME GROUPS | --pool-read-only VOLUME GROUPS | --pool-block VOLUME GROUPS | --pool-block-read-only VOLUME GROUPS | --pool-xfs DATA METADATA GROUPS | --pool-xfs-read-only DATA METADATA GROUPS | --native VOLUME FILE... | --block VOLUME FILE... | --xfs DATA_VOLUME METADATA_VOLUME FILE... | --xfs-read-only DATA_VOLUME METADATA_VOLUME FILE...]");
         std::string cache_path,control_path; std::optional<std::pair<std::uint32_t,std::uint32_t>> range;
         std::optional<unsigned> read_depth;
         bool buffered = false;
-        auto verification = taushora::StripeVerification::on_commit;
+        auto verification = tau::shora::StripeVerification::on_commit;
         std::optional<unsigned> batch_mib;
         while (argc>3) {
             std::string option=argv[3]; int consumed=0;
@@ -921,8 +921,8 @@ int main(int argc, char** argv) {
                 ensure(!buffered, "duplicate --native-write-cache");
                 buffered = true; consumed = 1;
             } else if (option=="--verify-on-read") {
-                ensure(verification == taushora::StripeVerification::on_commit, "duplicate --verify-on-read");
-                verification = taushora::StripeVerification::on_read; consumed = 1;
+                ensure(verification == tau::shora::StripeVerification::on_commit, "duplicate --verify-on-read");
+                verification = tau::shora::StripeVerification::on_read; consumed = 1;
             } else if (option=="--native-batch-mib") {
                 ensure(argc>=6 && !batch_mib, "--native-batch-mib requires one size in MiB");
                 batch_mib = control_small(argv[4]);
@@ -949,8 +949,8 @@ int main(int argc, char** argv) {
         bool block = argc >= 7 && std::string(argv[3]) == "--block";
         bool persistent = pool_mode || paired || block || (argc >= 7 && std::string(argv[3]) == "--native");
         ensure(control_path.empty() || pool_mode,"control socket requires a pool export");
-        ensure(verification == taushora::StripeVerification::on_commit || buffered, "--verify-on-read requires --native-write-cache");
-        ensure(!batch_mib || verification == taushora::StripeVerification::on_read, "--native-batch-mib requires --verify-on-read");
+        ensure(verification == tau::shora::StripeVerification::on_commit || buffered, "--verify-on-read requires --native-write-cache");
+        ensure(!batch_mib || verification == tau::shora::StripeVerification::on_read, "--native-batch-mib requires --verify-on-read");
         ensure(!buffered || (mode == "--xfs" || mode == "--native"), "--native-write-cache requires a writable native export");
         ensure(!read_depth || pool_block || block,"--read-depth requires a conventional block export");
         ensure(!range || (pool_mode && !pool_block),"range requires a zoned pool export");
@@ -1013,13 +1013,13 @@ int main(int argc, char** argv) {
                 }
             }
         } else backends.push_back(std::make_unique<VolatileBackend>());
-        std::shared_ptr<taushora::RecordCache> cache;
+        std::shared_ptr<tau::shora::RecordCache> cache;
         if (!cache_path.empty()) {
             try {
-                cache = taushora::RecordCache::open(taushora::FileDevice::open(cache_path, true));
+                cache = tau::shora::RecordCache::open(tau::shora::FileDevice::open(cache_path, true));
                 for (auto& backend : backends) if (auto* block_backend = dynamic_cast<BlockBackend*>(backend.get())) block_backend->set_cache(cache);
                 std::cout << "cache_mode=disposable-write-through cache_slots=" << cache->stats().slots << std::endl;
-            } catch (const taushora::Error& error) { std::cerr << "optional cache disabled: " << error.what() << std::endl; cache.reset(); }
+            } catch (const tau::shora::Error& error) { std::cerr << "optional cache disabled: " << error.what() << std::endl; cache.reset(); }
               catch (const std::bad_alloc&) { std::cerr << "optional cache disabled: allocation failed" << std::endl; cache.reset(); }
         }
         __u64 features = 0;
@@ -1035,9 +1035,9 @@ int main(int argc, char** argv) {
             }
             for (const auto& device : exports) device->announce();
             if (paired) std::cout << "paired native/block exports ready; pid=" << getpid() << std::endl;
-            std::unique_ptr<taushora::ControlServer> control_server;
+            std::unique_ptr<tau::shora::ControlServer> control_server;
             if (!control_path.empty()) {
-                control_server=std::make_unique<taushora::ControlServer>(control_path,[&](const auto& args) {
+                control_server=std::make_unique<tau::shora::ControlServer>(control_path,[&](const auto& args) {
                     return pool_control_command(args,*managed_pool,managed_pool,exports,ctrl,control.fd,features);
                 });
                 std::cout << "control_socket=" << control_path << std::endl;

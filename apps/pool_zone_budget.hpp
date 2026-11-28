@@ -1,7 +1,7 @@
 #pragma once
-#include "taushora/zoned_device.hpp"
+#include <tau/shora/device/zoned_device.hpp>
 
-namespace taushora::lab {
+namespace tau::shora::lab {
 inline void check_pool_zone_budget(const PhysicalGeometry& geometry, std::size_t logical_zones,
                                    bool block_only, bool read_only) {
     if (!geometry.max_open && !geometry.max_active) return;

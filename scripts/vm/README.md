@@ -41,7 +41,7 @@ Build with the optional xmake target:
 
 ```sh
 xmake f --ublk_lab=y
-xmake taushora_ublk_lab
+xmake shora_ublk_lab
 ```
 
 For a minimal guest without xmake, build and link the core sources as well:
@@ -80,12 +80,12 @@ kernel's zone count, not just capacity. Exit 2 records an unqualified growth
 path. On the tested enhanced kernel, the capacity updated but zone count did
 not; use the demonstrated dm-linear path for subsequent work.
 
-For persistent filesystem acceptance, build `taushora` and the frontend, then run
+For persistent filesystem acceptance, build `shora` and the frontend, then run
 inside the marked guest:
 
 ```sh
-sudo bash tests/integration/native-filesystem.sh /path/to/taushora /path/to/ublk-lab btrfs raid5
-sudo bash tests/integration/native-filesystem.sh /path/to/taushora /path/to/ublk-lab xfs mirror /path/to/mkfs.xfs /path/to/xfs_growfs
+sudo bash tests/integration/native-filesystem.sh /path/to/shora /path/to/ublk-lab btrfs raid5
+sudo bash tests/integration/native-filesystem.sh /path/to/shora /path/to/ublk-lab xfs mirror /path/to/mkfs.xfs /path/to/xfs_growfs
 ```
 
 Repeat with mirror, RAID5 and RAID6. Btrfs uses the qualified baseline kernel;
@@ -121,15 +121,15 @@ This validates foreground I/O during rebuilding, not a live enrollment RPC.
 For example, on the baseline kernel:
 
 ```sh
-sudo bash tests/integration/native-filesystem.sh /path/to/taushora /path/to/ublk-lab btrfs raid5 "" "" rebuild
-sudo bash tests/integration/block-filesystem.sh /path/to/taushora /path/to/ublk-lab ext4 raid5 rebuild
+sudo bash tests/integration/native-filesystem.sh /path/to/shora /path/to/ublk-lab btrfs raid5 "" "" rebuild
+sudo bash tests/integration/block-filesystem.sh /path/to/shora /path/to/ublk-lab ext4 raid5 rebuild
 ```
 
 To protect both devices of zoned XFS on the same array, use the enhanced generic
 kernel and run:
 
 ```sh
-sudo bash tests/integration/protected-xfs.sh /path/to/taushora /path/to/ublk-lab mirror /path/to/mkfs.xfs /path/to/xfs_growfs
+sudo bash tests/integration/protected-xfs.sh /path/to/shora /path/to/ublk-lab mirror /path/to/mkfs.xfs /path/to/xfs_growfs
 ```
 
 Repeat for `raid5` and `raid6`. This reserves IDs 28/29 and creates new regular-file
@@ -157,7 +157,7 @@ files. They can run unprivileged in the guest after building the core/CLI:
 ```sh
 ./core-tests 'native multi-group'
 ./core-tests 'full-zone append'
-python3 tests/integration/native-pool-file.py ./taushora
+python3 tests/integration/native-pool-file.py ./shora
 ```
 
 The file test creates its own temporary members, adds groups, grows volumes,
@@ -171,7 +171,7 @@ one zoned pool volume; separate member groups with `--group`. The raw kernel
 acceptance uses reserved export 30:
 
 ```sh
-sudo python3 tests/integration/native-pool-ublk.py ./taushora ./ublk-lab
+sudo python3 tests/integration/native-pool-ublk.py ./shora ./ublk-lab
 ```
 
 It checks deferred source writes, unrelated-zone progress, flush ordering,
@@ -185,7 +185,7 @@ closed, grows the actual volume from 1 to 2 GiB, re-exports with a new zone coun
 resizes the mounted filesystem and writes 1025 MiB with compression disabled:
 
 ```sh
-sudo bash tests/integration/native-pool-btrfs.sh ./taushora ./ublk-lab mirror
+sudo bash tests/integration/native-pool-btrfs.sh ./shora ./ublk-lab mirror
 ```
 
 Repeat with `raid5` and `raid6` and record results individually. This uses export
@@ -201,8 +201,8 @@ that exact core library:
 ```sh
 g++ -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude \
   -DTAUSHORA_TEST_REPORT_BUDGET -Wl,--wrap=ioctl \
-  tests/integration/linux-device.cpp path/to/libtaushora_core.a -pthread -o linux-device
-sudo python3 tests/integration/linux-zoned.py ./taushora ./linux-device --ublk ./ublk-lab
+  tests/integration/linux-device.cpp path/to/libtau_shora.a -pthread -o linux-device
+sudo python3 tests/integration/linux-zoned.py ./shora ./linux-device --ublk ./ublk-lab
 ```
 
 The script requires the disposable-QEMU marker and root. It loads null_blk with
@@ -222,9 +222,9 @@ independent member loss within every group's protection budget.
 
 ```sh
 ./core-tests 'pool block'
-python3 tests/integration/pool-block-file.py ./taushora
-sudo python3 tests/integration/pool-paired-ublk.py ./taushora ./ublk-lab
-sudo bash tests/integration/native-pool-xfs.sh ./taushora ./ublk-lab mirror \
+python3 tests/integration/pool-block-file.py ./shora
+sudo python3 tests/integration/pool-paired-ublk.py ./shora ./ublk-lab
+sudo bash tests/integration/native-pool-xfs.sh ./shora ./ublk-lab mirror \
   /path/to/mkfs.xfs /path/to/xfs_growfs
 ```
 
@@ -246,8 +246,8 @@ For ordinary ext4/XFS directly on a translated pool volume (no separate zoned
 realtime export), use the baseline-compatible harness on reserved ID 29:
 
 ```sh
-sudo bash tests/integration/pool-block-filesystem.sh ./taushora ./ublk-lab ext4 mirror
-sudo bash tests/integration/pool-block-filesystem.sh ./taushora ./ublk-lab xfs raid5
+sudo bash tests/integration/pool-block-filesystem.sh ./shora ./ublk-lab ext4 mirror
+sudo bash tests/integration/pool-block-filesystem.sh ./shora ./ublk-lab xfs raid5
 ```
 
 Run both filesystems on each layout. This checks overwrite/fsync, discard via

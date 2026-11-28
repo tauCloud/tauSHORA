@@ -1,14 +1,14 @@
-#include "taushora/discovery.hpp"
-#include "taushora/frontend.hpp"
-#include "taushora/file_device.hpp"
-#include "taushora/zoned_device.hpp"
-#include "taushora/native.hpp"
-#include "taushora/file_zoned.hpp"
-#include "taushora/linux_zoned.hpp"
-#include "taushora/block_volume.hpp"
-#include "taushora/native_pool.hpp"
-#include "taushora/paged_index.hpp"
-#include "taushora/control.hpp"
+#include <tau/shora/device/discovery.hpp>
+#include <tau/shora/frontend/dispatch.hpp>
+#include <tau/shora/device/file_device.hpp>
+#include <tau/shora/device/zoned_device.hpp>
+#include <tau/shora/raid/stripe_array.hpp>
+#include <tau/shora/device/file_zoned.hpp>
+#include <tau/shora/device/linux_zoned.hpp>
+#include <tau/shora/block/block_volume.hpp>
+#include <tau/shora/pool/pool.hpp>
+#include <tau/shora/meta/paged_index.hpp>
+#include <tau/shora/control/control.hpp>
 #include "../apps/ublk_pending.hpp"
 #include "../apps/native_write_buffer.hpp"
 #include "../apps/ublk_read_workers.hpp"
@@ -34,7 +34,7 @@
 #include <charconv>
 #include <condition_variable>
 
-using namespace taushora;
+using namespace tau::shora;
 namespace {
 std::size_t checks = 0;
 void check(bool b, const char* message) { ++checks; if (!b) throw std::runtime_error(message); }
@@ -1837,7 +1837,7 @@ void deferred_io_tests() {
             check(!result[tag].error && result[tag].bytes==Bytes(1,static_cast<std::uint8_t>(tag)),
                   "a 32-tag direct-read batch preserves every result slot");
     }
-    using namespace taushora::lab;
+    using namespace tau::shora::lab;
     ublksrv_io_desc io[5]{};
     io[0].op_flags=UBLK_IO_OP_WRITE; io[0].start_sector=8; io[0].nr_sectors=8;
     io[1].op_flags=UBLK_IO_OP_READ; io[1].start_sector=128; io[1].nr_sectors=8;

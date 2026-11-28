@@ -1,9 +1,9 @@
-#include "taushora/device.hpp"
+#include <tau/shora/device/device.hpp>
 #include <algorithm>
 #include <fstream>
 #include <iterator>
 
-namespace taushora {
+namespace tau::shora {
 std::optional<FaultPlan> Scheduler::next(const std::string& operation) {
     trace.push_back(operation); auto current = events++;
     if (plan && plan->event == current) return plan;

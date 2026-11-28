@@ -1,4 +1,4 @@
-#include "taushora/base.hpp"
+#include <tau/shora/base/base.hpp>
 #include <limits>
 #include <array>
 #if defined(__x86_64__)
@@ -6,7 +6,7 @@
 #include <cstring>
 #endif
 
-namespace taushora {
+namespace tau::shora {
 std::uint64_t checked_add(std::uint64_t a, std::uint64_t b) {
     require(b <= UINT64_MAX - a, Errc::bounds, "integer addition overflow"); return a + b;
 }

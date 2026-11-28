@@ -1,5 +1,5 @@
 // Invoked only by linux-zoned.py on newly created, memory-backed null_blk devices.
-#include "taushora/linux_zoned.hpp"
+#include <tau/shora/device/linux_zoned.hpp>
 #include <cstdarg>
 #include <filesystem>
 #include <fstream>
@@ -10,7 +10,7 @@
 #include <sys/stat.h>
 #include <sys/wait.h>
 #include <unistd.h>
-using namespace taushora;
+using namespace tau::shora;
 #ifdef TAUSHORA_TEST_REPORT_BUDGET
 // The adapter passes a pointer as the third argument of each ioctl.
 static unsigned batch_reports, single_reports;

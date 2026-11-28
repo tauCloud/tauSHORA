@@ -1,5 +1,5 @@
-#include "taushora/frontend.hpp"
-namespace taushora {
+#include <tau/shora/frontend/dispatch.hpp>
+namespace tau::shora {
 Response dispatch(Engine& engine, const Request& r) {
     auto s = engine.state(); auto it = s.volumes.find(r.volume);
     require(it != s.volumes.end(), Errc::invalid, "unknown frontend volume");

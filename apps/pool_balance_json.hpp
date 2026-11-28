@@ -1,7 +1,7 @@
 #pragma once
-#include "taushora/native_pool.hpp"
+#include <tau/shora/pool/pool.hpp>
 
-namespace taushora::lab {
+namespace tau::shora::lab {
 inline std::string balance_job_json(const std::optional<PoolBalance>& job,bool scope=false) {
     if (!job) return "null";
     auto out="{\"epoch\":"+std::to_string(job->epoch)+",\"completed\":"+std::to_string(job->completed)+

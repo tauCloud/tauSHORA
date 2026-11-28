@@ -1,5 +1,5 @@
-#include "taushora/linux_zoned.hpp"
-#include "taushora/store.hpp"
+#include <tau/shora/device/linux_zoned.hpp>
+#include <tau/shora/meta/checkpoint_store.hpp>
 #include <algorithm>
 #include <bit>
 #include <cerrno>
@@ -18,7 +18,7 @@
 #include <sys/sysmacros.h>
 #include <unistd.h>
 
-namespace taushora {
+namespace tau::shora {
 namespace {
 constexpr std::uint64_t page = 4096, labels_size = 2 * page, max_io = 2 * 1024 * 1024;
 constexpr std::size_t max_member_run = 64 * 1024 * 1024;

@@ -7,11 +7,11 @@ existing arrays, raw devices, network services or kernel frontends.
 ```sh
 xmake f -m release --toolchain=clang --cc=clang-18 --cxx=clang++-18 \
   --tests=n --fuzzers=y --sanitizers=n
-xmake -j2 taushora_fuzz_native_checkpoint
+xmake -j2 shora_fuzz_native_checkpoint
 mkdir -p /tmp/tau-fuzz/artifacts
-ASAN_OPTIONS=detect_leaks=0 build/linux/x86_64/release/taushora_fuzz_native_checkpoint \
+ASAN_OPTIONS=detect_leaks=0 build/linux/x86_64/release/shora_fuzz_native_checkpoint \
   --write-seeds=/tmp/tau-fuzz/corpus
-ASAN_OPTIONS=detect_leaks=0 build/linux/x86_64/release/taushora_fuzz_native_checkpoint \
+ASAN_OPTIONS=detect_leaks=0 build/linux/x86_64/release/shora_fuzz_native_checkpoint \
   /tmp/tau-fuzz/corpus -runs=100000 -max_total_time=300 -max_len=4096 \
   -seed=83271 -timeout=10 -rss_limit_mb=3072 \
   -artifact_prefix=/tmp/tau-fuzz/artifacts/ -print_final_stats=1
@@ -54,7 +54,7 @@ Preserve the corpus, failure artifact, exact binary/source hashes, compiler,
 flags, seed, sanitizer options and log. Replay a finding before changing code:
 
 ```sh
-ASAN_OPTIONS=detect_leaks=0 build/linux/x86_64/release/taushora_fuzz_native_checkpoint \
+ASAN_OPTIONS=detect_leaks=0 build/linux/x86_64/release/shora_fuzz_native_checkpoint \
   /tmp/tau-fuzz/artifacts/crash-HASH
 ```
 

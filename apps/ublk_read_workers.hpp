@@ -1,5 +1,5 @@
 #pragma once
-#include "taushora/base.hpp"
+#include <tau/shora/base/base.hpp>
 #include <condition_variable>
 #include <exception>
 #include <functional>
@@ -8,7 +8,7 @@
 #include <thread>
 #include <vector>
 
-namespace taushora::lab {
+namespace tau::shora::lab {
 // One queue owner submits a bounded batch and waits for every read, including
 // failures, before returning tags to Linux or allowing a following mutation.
 class ReadWorkers {

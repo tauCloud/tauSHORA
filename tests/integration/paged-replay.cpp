@@ -1,8 +1,8 @@
 // Focused maximum-size data/map handoff crash test; no external devices.
-#include "taushora/block_volume.hpp"
+#include <tau/shora/block/block_volume.hpp>
 #include <iostream>
 #include <set>
-using namespace taushora;
+using namespace tau::shora;
 namespace {
 unsigned checks=0;
 void check(bool ok,const char* message) { ++checks; require(ok,Errc::corrupt,message); }
