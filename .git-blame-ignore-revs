@@ -3,3 +3,5 @@
 dbb44b6ceba70ca0af88d0c910d73b23e9a23d0d
 # Format all C++ sources with clang-format 22.1.8
 081c86be5dbd3a7841e074ab69b4b16cce5f23f2
+# Format the test fragments too
+d7bfbe15d4f9bedc115c4af68a2251b09a9c0003
