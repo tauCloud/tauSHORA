@@ -1,0 +1,47 @@
+Linux taushora-lab 6.12.117+deb13-cloud-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.117-1 (2026-11-12) x86_64 GNU/Linux
+btrfs-progs v6.14
+See https://btrfs.readthedocs.io for more information.
+
+Resetting device zones /dev/mapper/tau-live-23348 (16 zones) ...
+NOTE: several default settings have changed in version 5.15, please make sure
+      this does not affect your deployments:
+      - DUP for metadata (-m dup)
+      - enabled no-holes (-O no-holes)
+      - enabled free-space-tree (-R free-space-tree)
+
+Label:              (null)
+UUID:               9aeae5ae-4594-44bd-bf3a-3e4f5bc65134
+Node size:          16384
+Sector size:        4096	(CPU page size: 4096)
+Filesystem size:    1.00GiB
+Block group profiles:
+  Data:             single           64.00MiB
+  Metadata:         DUP              64.00MiB
+  System:           DUP              64.00MiB
+SSD detected:       yes
+Zoned device:       yes
+  Zone size:        64.00MiB
+Features:           extref, skinny-metadata, no-holes, free-space-tree, zoned
+Checksum:           crc32c
+Number of devices:  1
+Devices:
+   ID        SIZE  ZONES  PATH                      
+    1     1.00GiB     16  /dev/mapper/tau-live-23348
+
+Resetting device zones /dev/ublkb30 (16 zones) ...
+Label: none  uuid: 9aeae5ae-4594-44bd-bf3a-3e4f5bc65134
+	Total devices 2 FS bytes used 1241088
+	devid    1 size 1073741824 used 469762048 path /dev/mapper/tau-live-23348
+	devid    2 size 1073741824 used 0 path /dev/ublkb30
+
+LIVE: btrfs-add mirror, same daemon pid=23359, mounted throughout enrollment/growth, 32 foreground fsync writes, two stable 16-zone volumes / Btrfs device add
+expanded payload: 1 MiB
+expanded payload: 129 MiB
+expanded payload: 257 MiB
+expanded payload: 385 MiB
+expanded payload: 513 MiB
+expanded payload: 641 MiB
+expanded payload: 769 MiB
+expanded payload: 897 MiB
+expanded payload: 1025 MiB
+PASS: btrfs-add live mirror; mounted group enrollment, two stable 16-zone volumes / Btrfs device add, concurrent fsync, 1025 MiB beyond old capacity, SIGKILL/reassembly and full payload hashes; paged HDD indexes

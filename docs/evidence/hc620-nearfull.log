@@ -1,0 +1,59 @@
+HC620 M5 near-full physical test, 2026-11-22 to 2026-11-23 UTC, Debian 13 Backports 7.3.4+deb13-amd64.
+Two mirror groups, four SAS HDDs, no external cache. Direct native pool and BlockVolume APIs.
+GCC 13 optimized static benchmark; source hc620-hardware-workload.cpp
+SHA256 ff533a918e83203b32813adc970ab02375f0291d1e64ee10bbbe4abcbda98492
+ELF SHA256 2e60528c2d93c1b002f7d33dd6b6c73b5b04e5f4daafad6f61c142d3cd025afa
+Geometry: four 256 MiB logical zones backed by mirror extents. The translator's maximum
+advertised volume on this geometry is 128 MiB. 31,104 of 32,768 logical blocks
+are populated (94.921875%). The volume and its reserve occupy a subset of each HDD.
+Preconditioning fills consecutive 128 KiB batches and overwrites the live address
+range cyclically until automatic GC reclaims a zone. Each timed window includes
+128 cyclic 128 KiB overwrites, 42 random 4 KiB reads, and a final flush.
+Single issuer at queue depth 1. At least three windows and one measured reclaim
+are required. Oracle generation is included in window time. Per-write latency
+includes retries and GC. Read validation and the final HDD-only reopen oracle
+are checked separately from request latency. The final PASS and HW_RC records
+identify a completed run.
+
+2026-11-22T17:52:41Z START hardware benchmark steady
+nearfull logical_blocks=32768 occupied_blocks=31104 physical_zone_bytes=268435456 volume_zones=4 cache=none qd=1
+prefill logical_blocks=32/31104
+prefill logical_blocks=4128/31104
+prefill logical_blocks=8224/31104
+prefill logical_blocks=12320/31104
+prefill logical_blocks=16416/31104
+prefill logical_blocks=20512/31104
+prefill logical_blocks=24608/31104
+prefill logical_blocks=28704/31104
+warmup rewrites_128k=128 reclaimed=0
+warmup rewrites_128k=256 reclaimed=0
+warmup rewrites_128k=384 reclaimed=0
+warmup rewrites_128k=512 reclaimed=0
+warmup rewrites_128k=640 reclaimed=0
+warmup rewrites_128k=768 reclaimed=0
+warmup rewrites_128k=896 reclaimed=0
+warmup rewrites_128k=1024 reclaimed=0
+warmup complete rewrites_128k=1077 reclaimed=1
+steady_window=1 writes_128k=128 reads_4k=42 seconds=1043.974463 write_MiB_s=0.015326 reclaimed=0
+steady_window=2 writes_128k=128 reads_4k=42 seconds=1042.807680 write_MiB_s=0.015343 reclaimed=0
+steady_window=3 writes_128k=128 reads_4k=42 seconds=1040.941348 write_MiB_s=0.015371 reclaimed=0
+steady_window=4 writes_128k=128 reads_4k=42 seconds=1035.715432 write_MiB_s=0.015448 reclaimed=0
+steady_window=5 writes_128k=128 reads_4k=42 seconds=1035.807678 write_MiB_s=0.015447 reclaimed=0
+steady_window=6 writes_128k=128 reads_4k=42 seconds=1040.540901 write_MiB_s=0.015377 reclaimed=0
+steady_window=7 writes_128k=128 reads_4k=42 seconds=1043.074352 write_MiB_s=0.015339 reclaimed=0
+steady_window=8 writes_128k=128 reads_4k=42 seconds=1049.907741 write_MiB_s=0.015239 reclaimed=1
+steady_result seconds=8332.771460 windows=8 write_MiB_s=0.015361 total_iops=0.163211 gc_reclaimed=1 gc_copies=0
+latency phase=nearfull op=read4k n=336 p50_ms=31.681521 p95_ms=57.650388 p99_ms=69.042749 max_ms=77.884627
+latency phase=nearfull op=rewrite128k n=1024 p50_ms=8126.521859 p95_ms=8161.207462 p99_ms=8176.486170 max_ms=13107.031581
+verified logical_blocks=32/32768
+verified logical_blocks=4128/32768
+verified logical_blocks=8224/32768
+verified logical_blocks=12320/32768
+verified logical_blocks=16416/32768
+verified logical_blocks=20512/32768
+verified logical_blocks=24608/32768
+verified logical_blocks=28704/32768
+PASS near-full full logical address space verified after HDD-only reopen, cached_map_pages=64 recovery_records=0
+2026-11-23T00:51:37Z END hardware benchmark steady
+2026-11-23T00:51:37Z PASS hardware maintenance and near-full performance phase
+HW_RC 0

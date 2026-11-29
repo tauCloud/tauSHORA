@@ -1,0 +1,5 @@
+RUN record cache
+RUN block cache
+RUN cache HDD faults
+  36630 physical block overwrite/discard/GC crash/member-loss scenarios
+PASS 93733 assertions

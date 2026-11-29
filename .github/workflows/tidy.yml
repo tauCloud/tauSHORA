@@ -1,0 +1,45 @@
+name: Static analysis
+# clang-tidy on every translation unit, with every optional target enabled on Linux. The tree is kept
+# at zero warnings; see .clang-tidy (and tests/.clang-tidy) for the checks and the reasons for the ones
+# that are off.
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: taushora-tidy-${{ github.ref }}
+  cancel-in-progress: true
+jobs:
+  clang-tidy:
+    name: clang-tidy (whole tree)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install the pinned clang-tidy
+        run: python -m pip install clang-tidy==22.1.8
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: '3.1.1'
+          actions-cache-folder: '.xmake-cache'
+          package-cache: true
+          package-cache-key: tidy
+      - name: Install optional target dependencies
+        run: sudo apt-get update && sudo apt-get install -y liburing-dev
+      - name: Configure every optional target and export compile commands
+        run: |
+          xmake f -c -m debug --tests=y --benchmarks=y --ublk_lab=y -y
+          xmake project -k compile_commands build/cdb
+      - name: Run clang-tidy on every translation unit
+        run: |
+          run-clang-tidy.py -p build/cdb -quiet -j 4 | tee tidy.txt
+          if grep -E "^[^ ]+:[0-9]+:[0-9]+: (warning|error):" tidy.txt; then
+            echo "::error::clang-tidy reported problems"
+            exit 1
+          fi

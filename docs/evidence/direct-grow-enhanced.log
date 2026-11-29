@@ -1,0 +1,5 @@
+  start: 0x000000000, len 0x020000, cap 0x020000, wptr 0x000008 reset:0 non-seq:0, zcond: 2(oi) [type: 2(SEQ_WRITE_REQUIRED)]
+capacity_sectors=4194304 nr_zones=16 expected_zones=32
+  start: 0x000000000, len 0x020000, cap 0x020000, wptr 0x000008 reset:0 non-seq:0, zcond: 2(oi) [type: 2(SEQ_WRITE_REQUIRED)]
+Existing payload preserved
+GROWTH_BLOCKED: direct ublk size update did not revalidate all zones

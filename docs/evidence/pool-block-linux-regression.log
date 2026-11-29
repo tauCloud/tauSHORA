@@ -1,0 +1,14 @@
+PASS Linux adapter 512-byte sectors: 58 assertions; direct I/O, metadata RMW, exclusive open, budgets, full/reset, fork, bootstrap recovery
+PASS Linux 512 mirror: process reopen, stripes/tails, translated overwrite, all 1-member loss combinations, absent-member replacement/pause/mutation/resume, stale member, reset/reuse; ublk=True
+PASS Linux 512 raid5: process reopen, stripes/tails, translated overwrite, all 1-member loss combinations, absent-member replacement/pause/mutation/resume, stale member, reset/reuse; ublk=True
+PASS Linux 512 raid6: process reopen, stripes/tails, translated overwrite, all 2-member loss combinations, absent-member replacement/pause/mutation/resume, stale member, reset/reuse; ublk=True
+PASS Linux pool 512 mirror: add group, stable growth, paused cross-group move, unrelated write, resume/readback, 4 independent maximum-loss combinations; ublk=True
+PASS Linux pool 512 raid5: add group, stable growth, paused cross-group move, unrelated write, resume/readback, 9 independent maximum-loss combinations; ublk=True
+PASS Linux pool 512 raid6: add group, stable growth, paused cross-group move, unrelated write, resume/readback, 36 independent maximum-loss combinations; ublk=True
+PASS Linux adapter 4096-byte sectors: 58 assertions; direct I/O, metadata RMW, exclusive open, budgets, full/reset, fork, bootstrap recovery
+PASS Linux 4096 mirror: process reopen, stripes/tails, translated overwrite, all 1-member loss combinations, absent-member replacement/pause/mutation/resume, stale member, reset/reuse; ublk=True
+PASS Linux 4096 raid5: process reopen, stripes/tails, translated overwrite, all 1-member loss combinations, absent-member replacement/pause/mutation/resume, stale member, reset/reuse; ublk=True
+PASS Linux 4096 raid6: process reopen, stripes/tails, translated overwrite, all 2-member loss combinations, absent-member replacement/pause/mutation/resume, stale member, reset/reuse; ublk=True
+PASS Linux pool 4096 mirror: add group, stable growth, paused cross-group move, unrelated write, resume/readback, 4 independent maximum-loss combinations; ublk=True
+PASS Linux pool 4096 raid5: add group, stable growth, paused cross-group move, unrelated write, resume/readback, 9 independent maximum-loss combinations; ublk=True
+PASS Linux pool 4096 raid6: add group, stable growth, paused cross-group move, unrelated write, resume/readback, 36 independent maximum-loss combinations; ublk=True

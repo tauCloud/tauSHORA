@@ -1,0 +1,111 @@
+Optimized core, GCC 13, C++20, -O2 -DNDEBUG -pthread, 23 focused test cases.
+
+checkpointed format (13.81s, rc 0)
+RUN checkpointed format
+  6965 interrupted checkpointed-format and member-loss scenarios
+PASS 12416 assertions
+
+checkpointed boundaries (1.01s, rc 0)
+RUN checkpointed boundaries
+PASS 94 assertions
+
+RUN checkpointed array faults
+  66720 integrated paged-block data/map/GC crash and member-loss scenarios
+PASS 228126 assertions
+checkpointed array faults (148.80s, rc 0)
+
+RUN checkpointed pool faults
+  32540 paged pool block write/discard/GC crash and independent-group-loss scenarios
+PASS 197619 assertions
+checkpointed pool faults (950.22s, rc 0)
+
+checkpointed block (0.82s, rc 0)
+RUN checkpointed block
+PASS 1459 assertions
+
+RUN native checksums concurrency
+PASS 14 assertions
+native checksums concurrency (0.34s, rc 0)
+
+RUN native checksums faults
+  16620 native paged-checksum append/reset/finish/remap crash-plus-loss scenarios
+PASS 40315 assertions
+native checksums faults (12.59s, rc 0)
+
+native checksums batches (4.59s, rc 0)
+RUN native checksums batches
+  1860 multi-batch checksum publication crash-plus-loss scenarios
+PASS 2458 assertions
+
+RUN paged block concurrency
+PASS 14 assertions
+paged block concurrency (0.33s, rc 0)
+
+batched metadata IO (0.00s, rc 0)
+RUN batched metadata IO
+PASS 6 assertions
+
+RUN parallel checkpoint fault
+PASS 12 assertions
+
+paged index (1.13s, rc 0)
+RUN paged index
+PASS 7930 assertions
+
+paged index faults (5.56s, rc 0)
+RUN paged index faults
+  5140 paged-index crash/member-loss recovery scenarios
+PASS 13785 assertions
+
+pool block open budget (0.29s, rc 0)
+RUN pool block open budget
+PASS 6 assertions
+
+store faults (0.48s, rc 0)
+RUN store faults
+  1950 crash/member-loss recovery scenarios
+PASS 5899 assertions
+
+file zoned (0.06s, rc 0)
+RUN file zoned
+PASS 21 assertions
+
+Linux guards (0.02s, rc 0)
+RUN Linux guards
+PASS 8 assertions
+
+store corruption (0.00s, rc 0)
+RUN store corruption
+PASS 7 assertions
+
+native placement (0.09s, rc 0)
+RUN native placement
+PASS 145 assertions
+
+native faults (9.38s, rc 0)
+RUN native faults
+  16570 native append/remap/reset/finish crash/member-loss scenarios
+PASS 58312 assertions
+
+RUN native replicated tails
+PASS 34 assertions
+
+RUN physical block faults
+  36630 physical block overwrite/discard/GC crash/member-loss scenarios
+PASS 90968 assertions
+physical block faults (121.93s, rc 0)
+
+pool block translation (3.72s, rc 0)
+RUN pool block translation
+PASS 1781 assertions
+
+Checkpointed paged-checksum file pool integrations
+PASS mirror: pool block overwrite/discard/GC, separate-process reopen, header/data migration, unrelated zoned data, 4 independent maximum-loss combinations
+PASS raid5: pool block overwrite/discard/GC, separate-process reopen, header/data migration, unrelated zoned data, 9 independent maximum-loss combinations
+PASS raid6: pool block overwrite/discard/GC, separate-process reopen, header/data migration, unrelated zoned data, 36 independent maximum-loss combinations
+
+Debian 13 VM, Linux zoned adapter and edited --pool-block frontend
+6.12.117+deb13-amd64
+paged_checksums=False
+paged_mapping=False
+PASS four-member RAID5 --pool-block: max_open=128 per member, max_active=0, 4Kn, direct 4K write/fsync and independent reopen

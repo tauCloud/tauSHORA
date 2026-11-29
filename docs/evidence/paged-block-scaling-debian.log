@@ -1,0 +1,2 @@
+RUN paged block scaling
+PASS 5 assertions

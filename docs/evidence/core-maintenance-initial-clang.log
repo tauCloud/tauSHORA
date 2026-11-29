@@ -1,0 +1,41 @@
+RUN base
+RUN device
+RUN file device
+RUN physical zones
+RUN raid
+RUN store faults
+  1950 crash/member-loss recovery scenarios
+RUN file zoned
+RUN store corruption
+RUN engine
+RUN block pressure
+RUN member maintenance
+RUN maintenance step restarts
+RUN maintenance faults
+  1505 interrupted replacement/resume scenarios
+RUN corrupt rebuild progress
+RUN native placement
+RUN native faults
+  16570 native append/remap/reset/finish crash/member-loss scenarios
+RUN native volumes
+RUN native replicated tails
+RUN native replacement
+RUN native replacement faults
+  1988 interrupted native enrollment/data/tail rebuild scenarios
+RUN native replacement interference
+RUN native replacement foreground
+  2065 foreground append/reset/finish faults during native rebuild
+RUN native replacement resources
+RUN native replacement scan budget
+RUN native replacement scan mutations
+RUN physical block
+RUN physical block faults
+  36630 physical block overwrite/discard/GC crash/member-loss scenarios
+RUN shared native volumes
+RUN native maintenance
+RUN native maintenance faults
+  23040 native scrub/rebalance lifecycle crash/member-loss scenarios
+RUN engine crashes
+RUN oracle histories
+RUN frontend
+PASS 309114 assertions

@@ -1,0 +1,2 @@
+RUN checkpointed boundaries
+PASS 94 assertions

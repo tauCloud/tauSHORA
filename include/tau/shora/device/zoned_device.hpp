@@ -1,0 +1,80 @@
+#pragma once
+#include <tau/shora/device/device.hpp>
+
+#include <map>
+
+namespace tau::shora
+{
+// Physical offsets and write pointers use bytes. A physical reset does not
+// promise zero-filled media, and a reported pointer does not prove data durability.
+struct physical_zone
+{
+    std::uint64_t wp = 0; // Relative to this zone's start.
+    zone_state state = zone_state::empty;
+};
+
+struct physical_geometry
+{
+    std::uint32_t block_size = 512;
+    std::uint64_t zone_blocks = 128;
+    std::uint64_t capacity_blocks = 120;
+    std::uint32_t max_open = 4;
+    std::uint32_t max_active = 8;
+    void validate() const;
+};
+
+class zoned_device : public storage_device
+{
+public:
+    // Contiguous member data for one zone. Verification precedes publication
+    // of the new array root, including when a barrier is shared with metadata.
+    virtual void write_run(std::uint64_t offset, std::span<const std::uint8_t> bytes, bool durable);
+    virtual void verify_run(std::uint64_t offset, std::span<const std::uint8_t> expected) const;
+    virtual const physical_geometry& geometry() const = 0;
+    virtual std::vector<physical_zone> report_zones() const = 0;
+    virtual physical_zone report_zone(std::uint32_t index) const;
+    // Physical zones requiring ownership/resource reconciliation, indexed by band.
+    virtual std::map<std::uint32_t, physical_zone> nonempty_zones() const;
+    virtual void manage_zone(std::uint32_t zone, zone_op operation) = 0;
+};
+
+struct zoned_media_image
+{
+    std::shared_ptr<media_image> data;
+    physical_geometry geometry;
+    std::vector<physical_zone> zones;
+    zoned_media_image(std::string identity, physical_geometry geometry, std::uint32_t count);
+    // Copies the durable image deeply; simulator tests fork media this way.
+    zoned_media_image(const zoned_media_image& other);
+    zoned_media_image(zoned_media_image&&) = default;
+    zoned_media_image& operator=(const zoned_media_image&) = delete;
+    zoned_media_image& operator=(zoned_media_image&&) = default;
+    ~zoned_media_image() = default;
+};
+
+// Separate durable device write pointers from cached data writes. Pointer
+// persistence is an independently faultable event before each data command.
+class memory_zoned_device final : public zoned_device
+{
+public:
+    memory_zoned_device(std::shared_ptr<zoned_media_image> media, std::shared_ptr<simulation_scheduler> scheduler);
+    const std::string& identity() const override;
+    std::uint64_t size() const override;
+    byte_buffer read(std::uint64_t offset, std::size_t length) const override;
+    void write(std::uint64_t offset, std::span<const std::uint8_t> bytes) override;
+    void flush() override;
+    const physical_geometry& geometry() const override;
+    std::vector<physical_zone> report_zones() const override;
+    void manage_zone(std::uint32_t index, zone_op operation) override;
+    void power_cut();
+    void persist_pending(std::size_t index, std::size_t prefix = SIZE_MAX);
+
+private:
+    std::shared_ptr<zoned_media_image> media_;
+    std::shared_ptr<simulation_scheduler> scheduler_;
+    memory_device data_;
+    void check_online() const;
+    void publish_pointer(std::uint32_t zone, physical_zone next, const char* operation);
+    void check_limits(std::uint32_t zone, physical_zone next) const;
+};
+} // namespace tau::shora

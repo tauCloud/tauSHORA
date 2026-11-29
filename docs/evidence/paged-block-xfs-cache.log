@@ -1,0 +1,55 @@
+{"member":"ca704db4-5a88-4913-8898-6b4ad62ed37e","zone_bytes":16777216}
+{"member":"05decf9f-d8d0-48d9-8c74-3dc17743c157","zone_bytes":16777216}
+{"member":"e946485d-1d00-464f-919e-855132546730","zone_bytes":16777216}
+{"member":"763e4814-b5ff-44b1-b602-e2ee5e464da0","zone_bytes":16777216}
+{"member":"75b6cdca-7300-43fb-b805-2bb4938e20d1","zone_bytes":16777216}
+{"member":"6b82a22b-ef48-4466-b17a-5c4bb519a3f9","zone_bytes":16777216}
+{"member":"c763e831-95d1-4544-bbbb-9e7512bb0110","zone_bytes":16777216}
+{"member":"fb290a19-265a-42ab-a059-75f8f17bf9a6","zone_bytes":16777216}
+{"id":"f1bf50e2-762a-4386-9fc4-e2d4b68fa358","name":"block-fs","sequence":1,"groups":[{"id":"a7c8d2be-a685-4f10-954f-a569452cdca3","layout":"raid6","members":4,"block_size":512,"zones":39,"zone_blocks":65536,"capacity_blocks":65536,"available":true,"writable":true}],"volumes":[],"move":null}
+{"mode":"disposable-write-through","slots":8}
+Linux taushora-lab 6.12.117+deb13-cloud-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.117-1 (2026-11-12) x86_64 GNU/Linux
+meta-data=/dev/ublkb29           isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=4096  attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=1    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=0   metadir=0
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=4096  sunit=1 blks, lazy-count=1
+realtime =none                   extsz=4096   blocks=0, rtextents=0
+         =                       rgcount=0    rgsize=0 extents
+/var/tmp/taushora-pool-block-fs.mQL1bC/mount: 512 MiB (536870912 bytes) trimmed
+/var/tmp/taushora-pool-block-fs.mQL1bC/mount/preserved: OK
+Phase 1 - find and verify superblock...
+Phase 2 - using internal log
+        - zero log...
+        - scan filesystem freespace and inode maps...
+        - found root inode chunk
+Phase 3 - for each AG...
+        - scan (but don't clear) agi unlinked lists...
+        - process known inodes and perform inode discovery...
+        - agno = 0
+        - agno = 1
+        - agno = 2
+        - agno = 3
+        - process newly discovered inodes...
+Phase 4 - check for duplicate blocks...
+        - setting up duplicate extent list...
+        - check for inodes claiming duplicate blocks...
+        - agno = 0
+        - agno = 1
+        - agno = 2
+        - agno = 3
+No modify flag set, skipping phase 5
+Phase 6 - check inode connectivity...
+        - traversing filesystem ...
+        - traversal finished ...
+        - moving disconnected inodes to lost+found ...
+Phase 7 - verify link counts...
+No modify flag set, skipping filesystem flush and exiting.
+{"collected":true}
+/var/tmp/taushora-pool-block-fs.mQL1bC/mount/preserved: OK
+PASS: pool conventional xfs on raid6; two-group translated storage, random overwrite/fsync, trim, daemon-death recovery, fsck and cross-group GC; cache mode=cache (cache mode removes the complete external cache before recovery)

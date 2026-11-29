@@ -1,0 +1,5 @@
+RUN double paged array faults
+  68490 integrated paged-block data/map/GC crash and member-loss scenarios
+RUN double paged pool faults
+  33380 paged pool block write/discard/GC crash and independent-group-loss scenarios
+PASS 333376 assertions

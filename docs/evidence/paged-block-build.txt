@@ -1,0 +1,81 @@
+2026-11-21 native-owned paged block mappings
+
+source-paged-block-core.sha256 pins 69 files used by the complete host core
+run. source-paged-block.sha256 adds the independent paged-replay.cpp program
+and adjusts only pool-block-filesystem.sh's paged XFS fixture from 40 to 39
+logical volume zones. All library sources and tests/main.cpp inputs match.
+The final fixture retains the same 131072 x 4096-byte exported block capacity.
+The two intermediate admission failures are archived; no on-disk format or
+capacity check was weakened to obtain a passing filesystem result.
+
+Host Clang 18, complete core:
+  clang++ -std=c++20 -O2 -g -Wall -Wextra -Werror -Iinclude -pthread
+    src/*/*.cpp tests/main.cpp -o final-tests
+  ./final-tests
+PASS 885321 assertions. This includes 50790 array data/map/GC fault/member-loss,
+24980 pool fault/independent-group-loss and 2415 index-reconstruction fault/loss
+scenarios. The independent 1200-assertion maximum replay test is not included
+in this total.
+
+An earlier focused test binary had the same library code but lacked the later
+paged pool fault and concurrency registrations. Its Clang and GCC 13 ASan/UBSan
+runs each pass 127678 assertions (rebuild, rebuild faults, scaling, ordinary
+paged blocks and data/map/GC faults). They do not include the pool fault matrix.
+GCC sanitizer flags: -std=c++20 -O1 -g -Wall -Wextra -Werror -Iinclude -pthread
+  -fsanitize=address,undefined -fno-omit-frame-pointer
+ASAN_OPTIONS=detect_leaks=0; LeakSanitizer is not part of this evidence.
+The final GCC sanitizer binary separately passes 'paged pool block faults';
+its result is archived in paged-block-pool-asan.log and is separate from the
+127678-assertion focused run above.
+
+Maximum replay test, optimized and ASan/UBSan:
+  clang++ -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude -pthread
+    src/*/*.cpp tests/integration/paged-replay.cpp -o replay
+  ./replay
+  g++ [sanitizer flags above] src/*/*.cpp
+    tests/integration/paged-replay.cpp -o replay-asan
+  ASAN_OPTIONS=detect_leaks=0 ./replay-asan
+Each passes 1200 assertions: crash before the first map page write after a
+32-record durable native append, all supported member-loss sets, read-only
+overlay recovery without writes, healthy publication and subsequent restart.
+Debian GCC 14 also passes the same independent test linked against build/core.a.
+
+Host final CLI (Clang, same optimized flags) passes:
+  TAUSHORA_PAGED_MAP=1 python3 tests/integration/block-file.py final-cli
+  TAUSHORA_PAGED_MAP=1 python3 tests/integration/pool-block-file.py final-cli
+All three layouts. The optional native-member-create metadata MiB argument
+was also exercised with two new 8 MiB CMR file members, native array/volume
+creation, block-create-paged and inspection (paged-block-cmr-cli.log).
+No raw devices were used.
+
+Debian GCC 14.2 baseline VM:
+All src/*/*.cpp were compiled separately with -std=c++20 -O2 -g
+-Wall -Wextra -Werror -Iinclude -pthread and archived into build/core.a.
+tests/main.cpp, apps/taushora.cpp and apps/ublk_lab.cpp were linked against it;
+ublk additionally links -luring. After that build, the CLI added the optional
+metadata reservation argument and was explicitly recompiled/relinked. The only
+library/header delta was a paged_index.hpp comment. Thus the archived final
+source matches all compiled library behavior; the CLI matches the final source.
+The core binary passes 'paged block scaling' (5) and 'paged block concurrency'
+(14). The full 885321-assertion core run is the host Clang run, not a Debian run.
+
+GCC 13 ThreadSanitizer binary, baseline VM:
+  g++ -std=c++20 -O1 -g -Wall -Wextra -Werror -Iinclude -pthread
+    -fsanitize=thread -fno-omit-frame-pointer src/*/*.cpp tests/main.cpp -o tsan
+  setarch x86_64 -R ./tsan 'paged block concurrency'
+PASS 14 assertions, no suppressions or race report. This checks concurrent
+foreground writes, disjoint reads and paged-map incremental GC in a RAID6 pool.
+
+Both guests verify the final source manifest. Identical Debian CLI/ublk binaries
+run under baseline 6.12.117+deb13-cloud-amd64 and enhanced 7.3.4+deb13-amd64.
+New tests use sudo env TAUSHORA_PAGED_MAP=1:
+  python3 tests/integration/incremental-gc-ublk.py build/taushora build/ublk
+Enhanced additionally runs block-cache-ublk.py and pool-paired-ublk.py with the
+same two binary arguments. Baseline filesystem runs:
+  bash tests/integration/block-filesystem.sh build/taushora build/ublk ext4 mirror rebuild
+  bash tests/integration/pool-block-filesystem.sh build/taushora build/ublk xfs raid6 cache
+All operate only on new disposable regular-file members through VM ublk.
+
+The source manifests, host hashes and guest hashes/environments are archived
+beside the result logs. These tests do not qualify real HM-SMR media, physical
+power loss, production latency, paged native checksum tables, or enhanced Btrfs.

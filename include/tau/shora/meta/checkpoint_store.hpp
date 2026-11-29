@@ -1,0 +1,173 @@
+#pragma once
+#include <tau/shora/device/device.hpp>
+#include <tau/shora/raid/layout.hpp>
+
+#include <map>
+
+namespace tau::shora
+{
+// Experimental bounded CMR image store, not an SMR data-placement backend.
+// Banks hold a replicated certificate and an erasure-coded preparation area.
+// Small joined roots can instead carry the entire payload inside each certificate.
+class checkpoint_store
+{
+public:
+    static constexpr std::size_t page_size = 4096;
+    static constexpr std::size_t bank_size = 256_KiB;
+    static constexpr std::size_t maintenance_page_size = 16_KiB;
+    static constexpr std::size_t maintenance_offset = 2 * bank_size;
+    static constexpr std::size_t media_size = maintenance_offset + 2 * maintenance_page_size;
+    static_assert(media_size == checkpoint_reservation_bytes);
+    static constexpr std::size_t max_payload = 192_KiB;
+    static checkpoint_store create(
+        std::vector<std::shared_ptr<storage_device>> devices,
+        raid_config config,
+        std::string pool
+    );
+    static checkpoint_store assemble(std::vector<std::shared_ptr<storage_device>> devices, bool allow_writes = true);
+    checkpoint_store() = default;
+    checkpoint_store(checkpoint_store&&) = default;
+    checkpoint_store& operator=(checkpoint_store&&) = default;
+    checkpoint_store(const checkpoint_store&) = delete;
+    checkpoint_store& operator=(const checkpoint_store&) = delete;
+    ~checkpoint_store() = default;
+    void commit(std::span<const std::uint8_t> payload);
+
+    const byte_buffer& payload() const
+    {
+        return payload_;
+    }
+
+    const std::string& incarnation() const
+    {
+        return incarnation_;
+    }
+
+    const std::string& pool() const
+    {
+        return pool_;
+    }
+
+    const raid_config& config() const
+    {
+        return config_;
+    }
+
+    std::uint64_t sequence() const
+    {
+        return sequence_;
+    }
+
+    bool writable() const;
+
+    bool healthy() const
+    {
+        return healthy_;
+    }
+
+    std::uint64_t membership_epoch() const
+    {
+        return epoch_;
+    }
+
+    const std::vector<std::string>& members() const
+    {
+        return members_;
+    }
+
+    struct maintenance_state
+    {
+        enum class phase_kind : std::uint8_t
+        {
+            invalidate,
+            copy,
+            publish
+        };
+        phase_kind phase = phase_kind::invalidate;
+        std::uint32_t member = 0;
+        std::uint64_t offset = 0;
+        std::uint64_t version = 1;
+        byte_buffer base_descriptor;
+        byte_buffer next_descriptor;
+        // Small, durable annotation appended atomically with roster enrollment.
+        // Native rebuilding uses it to distinguish enrollment from completion.
+        byte_buffer payload_suffix;
+    };
+
+    const std::optional<maintenance_state>& maintenance() const
+    {
+        return maintenance_;
+    }
+
+    // A new device identity replaces a slot only after verified publication.
+    void begin_replacement(
+        const std::map<std::uint32_t, std::shared_ptr<storage_device>>& replacements,
+        std::span<const std::uint8_t> payload_suffix = {}
+    );
+    void begin_repair();
+    bool step_maintenance(std::size_t max_bytes = 64_KiB);
+    bool maintenance_writable() const;
+    std::vector<std::string> proposed_members() const;
+
+    bool knows_device(const std::string& id) const
+    {
+        return static_cast<bool>(find_device(id));
+    }
+
+    // Reads durable records again, verifies checksums and parity. Does not repair.
+    void scrub() const;
+    // Reserved conventional area beyond checkpoint/maintenance banks. Native
+    // logs use it under the same writer lease and member durability policy.
+    std::uint64_t auxiliary_size() const;
+    byte_buffer read_auxiliary(std::uint32_t member, std::uint64_t offset, std::size_t length) const;
+    void write_auxiliary(std::uint64_t offset, std::span<const std::uint8_t> bytes);
+
+    struct auxiliary_page
+    {
+        std::uint64_t offset{};
+        std::span<const std::uint8_t> bytes;
+    };
+
+    void write_verified_pages(std::span<const auxiliary_page> pages);
+    void write_auxiliary_member(std::uint32_t member, std::uint64_t offset, std::span<const std::uint8_t> bytes);
+
+private:
+    friend class paged_index;
+    friend class stripe_array;
+
+    struct dependent_writes
+    {
+        std::function<void(std::size_t)> write;
+        std::function<void(std::size_t)> verify;
+    };
+
+    bool shares_flush_domain(std::size_t slot, const storage_device& data) const;
+    void commit(std::span<const std::uint8_t> payload, const dependent_writes* data);
+    void publish_with_pages(std::span<const auxiliary_page> pages, const std::function<void()>& publish);
+    std::vector<auxiliary_page> checkpoint_pages_;
+    std::vector<std::shared_ptr<storage_device>> devices_;
+    raid_config config_;
+    std::string pool_;
+    std::vector<std::string> members_;
+    byte_buffer payload_;
+    byte_buffer descriptor_;
+    std::string incarnation_;
+    std::uint64_t epoch_ = 0;
+    std::uint64_t sequence_ = 0;
+    bool healthy_ = false;
+    bool allow_writes_ = true;
+    bool poisoned_ = false;
+    std::optional<maintenance_state> maintenance_;
+    std::map<std::string, std::shared_ptr<void>> writer_leases_;
+    bool acquire_writers(const std::vector<std::string>& members);
+    bool own_writers(const std::vector<std::string>& members) const;
+    std::shared_ptr<storage_device> find_device(const std::string& id) const;
+    std::vector<std::shared_ptr<storage_device>> current_devices() const;
+    void persist_maintenance();
+    void begin_maintenance(
+        const std::map<std::uint32_t, std::shared_ptr<storage_device>>& replacements,
+        std::span<const std::uint8_t> payload_suffix = {}
+    );
+    byte_buffer maintenance_payload() const;
+};
+} // namespace tau::shora

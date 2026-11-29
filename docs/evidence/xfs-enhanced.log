@@ -1,0 +1,36 @@
+Linux taushora-lab 7.3.4+deb13-cloud-amd64 #1 SMP PREEMPT_DYNAMIC Debian 7.3.4-1~bpo13+1 (2026-11-15) x86_64 GNU/Linux
+mkfs.xfs version 6.15.0
+xfs_growfs version 6.15.0
+meta-data=/dev/loop0             isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=4096  attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=4096  sunit=1 blks, lazy-count=1
+realtime =/dev/mapper/taushora-xfs-rt extsz=4096   blocks=262144, rtextents=262144
+         =                       rgcount=16   rgsize=16384 extents
+         =                       zoned=1      start=0 reserved=0
+Discarding blocks...Done.
+Resetting zones...Done.
+/mnt/taushora-xfs/preserved: OK
+meta-data=/dev/loop0             isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=4096  attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=4096  sunit=1 blks, lazy-count=1
+realtime =/dev/mapper/taushora-xfs-rt extsz=4096   blocks=262144, rtextents=262144
+         =                       rgcount=16   rgsize=16384 extents
+         =                       zoned=1      start=0 reserved=0
+realtime blocks changed from 262144 to 524288
+/mnt/taushora-xfs/preserved: OK
+/mnt/taushora-xfs/preserved: OK
+PASS: XFS zoned realtime, conventional VM metadata, remount and online growth

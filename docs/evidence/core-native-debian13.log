@@ -1,0 +1,28 @@
+Debian 13 VM, GCC 14, C++20 -O1 -Wall -Wextra -Werror
+g++ (Debian 14.2.0-19) 14.2.0
+Copyright (C) 2024 Free Software Foundation, Inc.
+This is free software; see the source for copying conditions.  There is NO
+warranty; not even for MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.
+
+RUN base
+RUN device
+RUN file device
+RUN physical zones
+RUN raid
+RUN store faults
+  1950 crash/member-loss recovery scenarios
+RUN store corruption
+RUN engine
+RUN block pressure
+RUN member maintenance
+RUN maintenance faults
+  1505 interrupted replacement/resume scenarios
+RUN corrupt rebuild progress
+RUN native placement
+RUN native faults
+  15240 native append/remap/reset/finish crash/member-loss scenarios
+RUN native volumes
+RUN engine crashes
+RUN oracle histories
+RUN frontend
+PASS 107143 assertions

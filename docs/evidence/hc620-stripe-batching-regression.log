@@ -1,0 +1,120 @@
+Optimized GCC 13 C++20 (-O2) regression run on 2026-11-23.
+Source manifest SHA-256 (core/headers, app frontends and deterministic tests): 442608d176ad65e1dd504050f68ce27d84db5bb87b92b0db0693892a944d8382
+
+ea7e79c00b692bb4d28be50082630d7f6a8a526790a51be7950ec1bcaa700afe  cli
+755d306870cf1625a1d662f8bf76bc3ab0fae0dedd5793d374a3be196d846203  daemon
+8cfe4ffb8b6c77a34c510d77a28d84b4a48c9b5827aea817445d6dcecbc3249d  new-probe
+d923881d8a79ac98b178adbffc38e11c75899a8236d6cbc53446c249aa681f90  tests-final
+
+RUN checkpointed format
+  6965 interrupted checkpointed-format and member-loss scenarios
+PASS 12416 assertions
+RUN joined block checkpoints
+PASS 22 assertions
+RUN checkpointed boundaries
+PASS 94 assertions
+RUN checkpointed array faults
+  33760 integrated paged-block data/map/GC crash and member-loss scenarios
+PASS 114642 assertions
+RUN checkpointed pool faults
+  29780 paged pool block write/discard/GC crash and independent-group-loss scenarios
+PASS 180183 assertions
+RUN checkpointed concurrency
+PASS 14 assertions
+RUN checkpointed block
+PASS 1459 assertions
+RUN double paged array faults
+  33760 integrated paged-block data/map/GC crash and member-loss scenarios
+PASS 80882 assertions
+RUN double paged pool faults
+  29780 paged pool block write/discard/GC crash and independent-group-loss scenarios
+PASS 150103 assertions
+RUN native checksums concurrency
+PASS 14 assertions
+RUN native checksums rebuild faults
+  5260 native checksum and block-map reconstruction crash-plus-loss scenarios
+PASS 16634 assertions
+RUN RAID6 geometry history
+  width=4 sector=512 appends=700 two-member-loss reassemblies=48
+  width=4 sector=4096 appends=695 two-member-loss reassemblies=48
+  width=5 sector=512 appends=1253 two-member-loss reassemblies=80
+  width=5 sector=4096 appends=1307 two-member-loss reassemblies=80
+  width=6 sector=512 appends=2099 two-member-loss reassemblies=120
+  width=6 sector=4096 appends=2016 two-member-loss reassemblies=120
+  width=7 sector=512 appends=2950 two-member-loss reassemblies=168
+  width=7 sector=4096 appends=2936 two-member-loss reassemblies=168
+  width=8 sector=512 appends=4028 two-member-loss reassemblies=224
+  width=8 sector=4096 appends=3978 two-member-loss reassemblies=224
+PASS 45163 assertions
+RUN native checksums faults
+  15510 native paged-checksum append/reset/finish/remap crash-plus-loss scenarios
+PASS 37861 assertions
+RUN native checksums batches
+  1860 multi-batch checksum publication crash-plus-loss scenarios
+PASS 2458 assertions
+RUN paged pool block faults
+  23480 paged pool block write/discard/GC crash and independent-group-loss scenarios
+PASS 119533 assertions
+RUN paged block concurrency
+PASS 14 assertions
+RUN paged block
+PASS 1246 assertions
+RUN batched metadata IO
+PASS 6 assertions
+RUN parallel checkpoint fault
+PASS 12 assertions
+RUN paged index faults
+  5140 paged-index crash/member-loss recovery scenarios
+PASS 13785 assertions
+RUN base
+PASS 56 assertions
+RUN pool block open budget
+PASS 6 assertions
+RUN physical report hot paths
+PASS 12 assertions
+RUN raid
+PASS 170 assertions
+RUN store faults
+  1950 crash/member-loss recovery scenarios
+PASS 5899 assertions
+RUN store corruption
+PASS 7 assertions
+RUN native placement
+PASS 145 assertions
+RUN native faults
+  20380 native append/remap/reset/finish crash/member-loss scenarios
+PASS 71635 assertions
+RUN native replicated tails
+PASS 34 assertions
+RUN native replacement resources
+PASS 7 assertions
+RUN native replacement scan budget
+PASS 3189 assertions
+RUN block cache
+PASS 2738 assertions
+RUN physical block
+PASS 11892 assertions
+RUN physical block faults
+  29940 physical block overwrite/discard/GC crash/member-loss scenarios
+PASS 75377 assertions
+RUN pool block translation
+PASS 1781 assertions
+RUN native maintenance
+PASS 751 assertions
+
+PASS 36 targeted regression cases. Native faults include three contiguous stripes in one submission.
+
+Clang 18 ASan/UBSan (-O1). Leak checks disabled because the sandbox does not support LeakSanitizer thread enumeration.
+RUN joined block checkpoints
+PASS 22 assertions
+RUN checkpointed boundaries
+PASS 94 assertions
+RUN native checksums batches
+  1860 multi-batch checksum publication crash-plus-loss scenarios
+PASS 2458 assertions
+RUN batched metadata IO
+PASS 6 assertions
+RUN parallel checkpoint fault
+PASS 12 assertions
+RUN native placement
+PASS 145 assertions

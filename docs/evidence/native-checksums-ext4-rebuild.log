@@ -1,0 +1,29 @@
+{"member":"adc1012c-6588-4f7a-921e-006dcd6e2f8f","zone_bytes":33554432}
+{"member":"90b1e1e0-836f-42ae-a88f-e9c2a0861d29","zone_bytes":33554432}
+Linux taushora-lab 6.12.117+deb13-cloud-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.117-1 (2026-11-12) x86_64 GNU/Linux
+mke2fs 1.47.2 (1-Jan-2025)
+Creating filesystem with 16384 4k blocks and 16384 inodes
+
+Allocating group tables: 0/1   done                            
+Writing inode tables: 0/1   done                            
+Creating journal (1024 blocks): done
+Writing superblocks and filesystem accounting information: 0/1   done
+
+/var/tmp/taushora-block-fs.7pJ9FF/mount: 54.8 MiB (57470976 bytes) trimmed
+{"member":"8ad84bf4-4843-4f0e-9197-3e8d9210eb3f","zone_bytes":33554432}
+{"pool":"block-fs","sequence":243,"membership_epoch":1,"metadata_pending":false,"block_size":512,"volumes":[{"id":"filesystem","zones":12,"zone_blocks":65536,"capacity_blocks":65536}],"redundancy_restored":false,"rebuild":{"epoch":1,"zone":0,"member":0,"copied_bytes":0,"zones_done":0,"zones_total":12,"paused":true},"maintenance":null,"paged_checksums":true,"checksum_cached_pages":3,"checksum_allocator_bytes":40,"checksum_entries":64}
+/var/tmp/taushora-block-fs.7pJ9FF/mount/preserved: OK
+/var/tmp/taushora-block-fs.7pJ9FF/mount/preserved: OK
+/var/tmp/taushora-block-fs.7pJ9FF/mount/during-rebuild: OK
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+/dev/ublkb29: 14/16384 files (7.1% non-contiguous), 2369/16384 blocks
+{"collected":true}
+/var/tmp/taushora-block-fs.7pJ9FF/mount/preserved: OK
+/var/tmp/taushora-block-fs.7pJ9FF/mount/during-rebuild: OK
+PASS: conventional ext4 on persistent mirror; random overwrite/fsync, trim, daemon-death recovery, fsck and physical GC
+PASS: ext4 mirror foreground fsync during native physical member rebuild

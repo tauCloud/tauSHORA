@@ -1,0 +1,28 @@
+2026-11-21 disposable record cache snapshot
+Source manifest: docs/evidence/source-block-cache.sha256
+
+Host: Ubuntu Clang 18.1.3 / GCC 13.3.0, Linux WSL2 6.18.40.1.
+All src/**/*.cpp linked with tests/main.cpp (or apps/taushora.cpp).
+Clang core suite: -std=c++20 -O2 -g -Wall -Wextra -Werror -pthread -Iinclude
+Clang CLI: -std=c++20 -O2 -Wall -Wextra -Werror -pthread -Iinclude
+GCC ASan/UBSan: -std=c++20 -O1 -g -fsanitize=address,undefined
+  -fno-omit-frame-pointer -Wall -Wextra -Werror -pthread -Iinclude
+  ASAN_OPTIONS=detect_leaks=0 tests-asan cache
+GCC TSan: -std=c++20 -O1 -g -fsanitize=thread
+  -fno-omit-frame-pointer -Wall -Wextra -Werror -pthread -Iinclude
+  In baseline VM, guest libtsan2, per-process ASLR disabled:
+  setarch x86_64 -R cache-tests-tsan 'record cache'
+  setarch x86_64 -R cache-tests-tsan 'block cache'
+No TSan suppressions.
+
+Debian 13 baseline guest: all core objects GCC 14 -std=c++20 -O2 -g
+  -Wall -Wextra -Werror -Iinclude -pthread, archived as build/core.a.
+Linked tests/main.cpp, apps/taushora.cpp and apps/ublk_lab.cpp (-luring).
+The same Debian-built CLI and daemon binaries were copied to the enhanced guest;
+compare block-cache-{baseline,enhanced}-binaries.sha256. Both guests verify the
+complete source manifest. Each VM runs block-cache-ublk.py on reserved 30/31.
+Filesystem cache-loss tests use pool-block-filesystem.sh ... FS LAYOUT cache
+on baseline reserved 29. All media are newly created disposable guest files.
+
+Cache copies are not a durability authority. Process kill and file truncation
+are distinct from physical HDD/SSD power loss; no hardware qualification claim.

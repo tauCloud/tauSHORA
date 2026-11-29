@@ -1,0 +1,224 @@
+Linux taushora-lab 7.3.4+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 7.3.4-1~bpo13+1 (2026-11-15) x86_64 GNU/Linux
+Linux taushora-lab 7.3.4+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 7.3.4-1~bpo13+1 (2026-11-15) x86_64 GNU/Linux
+mkfs.btrfs, part of btrfs-progs v6.14
+-EXPERIMENTAL -INJECT -STATIC +LZO +ZSTD +UDEV +FSVERITY +ZONED CRYPTO=builtin
+  start: 0x000000000, len 0x020000, cap 0x020000, wptr 0x000008 reset:0 non-seq:0, zcond: 2(oi) [type: 2(SEQ_WRITE_REQUIRED)]
+btrfs-progs v6.14
+See https://btrfs.readthedocs.io for more information.
+
+Resetting device zones /dev/mapper/taushora-lab (16 zones) ...
+NOTE: several default settings have changed in version 5.15, please make sure
+      this does not affect your deployments:
+      - DUP for metadata (-m dup)
+      - enabled no-holes (-O no-holes)
+      - enabled free-space-tree (-R free-space-tree)
+
+Label:              (null)
+UUID:               ec8c25c9-85f0-4c4e-96e3-9ebe30ba870e
+Node size:          16384
+Sector size:        4096	(CPU page size: 4096)
+Filesystem size:    1.00GiB
+Block group profiles:
+  Data:             single           64.00MiB
+  Metadata:         DUP              64.00MiB
+  System:           DUP              64.00MiB
+SSD detected:       yes
+Zoned device:       yes
+  Zone size:        64.00MiB
+Features:           extref, skinny-metadata, no-holes, free-space-tree, zoned
+Checksum:           crc32c
+Number of devices:  1
+Devices:
+   ID        SIZE  ZONES  PATH                    
+    1     1.00GiB     16  /dev/mapper/taushora-lab
+
+umount: /mnt/taushora-lab: target is busy.
+Btrfs generic enhanced probe exit=124
+    PID    PPID STAT WCHAN                            COMMAND
+      1       0 Ss   do_epoll_wait                    systemd
+      2       0 S    kthreadd                         kthreadd
+      3       2 S    kthread_worker_fn                pool_workqueue_release
+      4       2 I<   rescuer_thread                   kworker/R-rcu_gp
+      5       2 I<   rescuer_thread                   kworker/R-sync_wq
+      6       2 I<   rescuer_thread                   kworker/R-kvfree_rcu_reclaim
+      7       2 I<   rescuer_thread                   kworker/R-slub_flushwq
+      8       2 I<   rescuer_thread                   kworker/R-netns
+     10       2 I<   worker_thread                    kworker/0:0H-kblockd
+     13       2 I<   rescuer_thread                   kworker/R-mm_percpu_wq
+     14       2 S    smpboot_thread_fn                ksoftirqd/0
+     15       2 I    rcu_gp_fqs_loop                  rcu_preempt
+     16       2 S    kthread_worker_fn                rcu_exp_par_gp_kthread_worker/0
+     17       2 S    kthread_worker_fn                rcu_exp_gp_kthread_worker
+     18       2 S    smpboot_thread_fn                migration/0
+     19       2 S    kprobe_optimizer_thread          kprobe-optimizer
+     20       2 S    smpboot_thread_fn                idle_inject/0
+     21       2 S    smpboot_thread_fn                cpuhp/0
+     22       2 S    smpboot_thread_fn                cpuhp/1
+     23       2 S    smpboot_thread_fn                idle_inject/1
+     24       2 S    smpboot_thread_fn                migration/1
+     25       2 S    smpboot_thread_fn                ksoftirqd/1
+     27       2 I<   worker_thread                    kworker/1:0H-kblockd
+     30       2 S    devtmpfs_work_loop               kdevtmpfs
+     31       2 I<   rescuer_thread                   kworker/R-inet_frag_wq
+     32       2 I    rcu_tasks_one_gp                 rcu_tasks_kthread
+     33       2 I    rcu_tasks_one_gp                 rcu_tasks_rude_kthread
+     34       2 S    kauditd_thread                   kauditd
+     35       2 S<   nbcon_kthread_func               pr/ttyS0
+     36       2 S    watchdog                         khungtaskd
+     37       2 S    oom_reaper                       oom_reaper
+     39       2 I<   rescuer_thread                   kworker/R-writeback
+     40       2 S    kcompactd                        kcompactd0
+     41       2 SN   ksm_scan_thread                  ksmd
+     42       2 SN   khugepaged                       khugepaged
+     43       2 I<   rescuer_thread                   kworker/R-bio_complete
+     44       2 I<   rescuer_thread                   kworker/R-kblockd
+     45       2 I<   rescuer_thread                   kworker/R-blkcg_punt_bio
+     46       2 I<   rescuer_thread                   kworker/R-kintegrityd
+     47       2 S    irq_thread                       irq/9-acpi
+     49       2 I<   rescuer_thread                   kworker/R-tpm_dev_wq
+     50       2 I<   rescuer_thread                   kworker/R-edac-poller
+     51       2 I<   rescuer_thread                   kworker/R-devfreq_wq
+     52       2 I<   rescuer_thread                   kworker/R-quota_events_unbound
+     53       2 S    kswapd                           kswapd0
+     54       2 I    kdamond_fn                       kdamond.0
+     56       2 I<   rescuer_thread                   kworker/R-kthrotld
+     57       2 I<   rescuer_thread                   kworker/R-acpi_thermal_pm
+     58       2 I<   rescuer_thread                   kworker/R-mld
+     60       2 I<   rescuer_thread                   kworker/R-ipv6_addrconf
+     61       2 I<   rescuer_thread                   kworker/R-kstrp
+    142       2 I<   rescuer_thread                   kworker/R-ata_sff
+    143       2 S    kthread_worker_fn                watchdogd
+    144       2 S    scsi_error_handler               scsi_eh_0
+    145       2 I<   rescuer_thread                   kworker/R-scsi_tmf_0
+    146       2 S    scsi_error_handler               scsi_eh_1
+    147       2 I<   rescuer_thread                   kworker/R-scsi_tmf_1
+    148       2 S    scsi_error_handler               scsi_eh_2
+    149       2 I<   rescuer_thread                   kworker/R-scsi_tmf_2
+    150       2 S    scsi_error_handler               scsi_eh_3
+    151       2 I<   rescuer_thread                   kworker/R-scsi_tmf_3
+    152       2 S    scsi_error_handler               scsi_eh_4
+    153       2 I<   rescuer_thread                   kworker/R-scsi_tmf_4
+    154       2 S    scsi_error_handler               scsi_eh_5
+    155       2 I<   rescuer_thread                   kworker/R-scsi_tmf_5
+    166       2 I<   worker_thread                    kworker/1:1H-kblockd
+    167       2 I<   worker_thread                    kworker/0:1H-kblockd
+    194       2 S    kjournald2                       jbd2/vda1-8
+    195       2 I<   rescuer_thread                   kworker/R-ext4-rsv-conversion
+    253       2 S    psi_rtpoll_worker                psimon
+    284       1 Ssl  do_epoll_wait                    systemd-timesyn
+    288       1 Ss   do_epoll_wait                    systemd-resolve
+    317       1 Ss   do_epoll_wait                    systemd-udevd
+    322       2 S    psi_rtpoll_worker                psimon
+    351       2 S    kthread_worker_fn                card0-crtc0
+    500       1 Ss   do_epoll_wait                    systemd-network
+    506       2 I<   rescuer_thread                   kworker/R-cfg80211
+    549       1 Ss   do_epoll_wait                    dbus-daemon
+    553       1 Ss   do_epoll_wait                    systemd-logind
+    564       1 Ss+  poll_schedule_timeout.constprop. agetty
+    566       1 Ss+  poll_schedule_timeout.constprop. agetty
+    574       1 Ss   poll_schedule_timeout.constprop. sshd
+    585       1 Ss   futex_do_wait                    unattended-upgr
+   4693       2 I<   rescuer_thread                   kworker/R-xfsalloc
+   4694       2 I<   rescuer_thread                   kworker/R-xfs_mru_cache
+   4763       1 Ss   do_epoll_wait                    systemd-journal
+   5305       2 D    folio_wait_bit_common            kworker/u8:2+flush-btrfs-1
+   5391       2 I    worker_thread                    kworker/u8:1-events_unbound
+   6068       2 I    worker_thread                    kworker/0:0-events
+   6143       2 I    worker_thread                    kworker/u8:3-flush-254:0
+   6184       2 I    worker_thread                    kworker/1:3-events
+   6711       2 I    worker_thread                    kworker/0:1-events
+   6866       2 I    worker_thread                    kworker/1:1-events_freezable_pwr_efficient
+   6984       2 I    worker_thread                    kworker/1:0-events
+   7023       1 Ss   do_epoll_wait                    systemd
+   7025    7023 S    do_sigtimedwait.isra.0           (sd-pam)
+   7039     574 Ss   poll_schedule_timeout.constprop. sshd-session
+   7048    7039 S    poll_schedule_timeout.constprop. sshd-session
+   7049    7048 Ss   do_wait                          bash
+   7050    7049 S    poll_schedule_timeout.constprop. sudo
+   7052    7050 S    do_wait                          bash
+   7056    7052 Sl   hrtimer_nanosleep                ublk
+   7060       2 I<   rescuer_thread                   kworker/R-ublkb20_zwplugs
+   7061       2 S<   disk_zone_wplugs_worker          ublkb20_zwplugs_worker
+   7066    7052 Sl   hrtimer_nanosleep                ublk
+   7070       2 I<   rescuer_thread                   kworker/R-ublkb21_zwplugs
+   7071       2 S<   disk_zone_wplugs_worker          ublkb21_zwplugs_worker
+   7100       2 I<   rescuer_thread                   kworker/R-kdmflush/252:0
+   7108       2 I<   rescuer_thread                   kworker/R-btrfs-worker
+   7109       2 I<   rescuer_thread                   kworker/R-btrfs-delalloc
+   7110       2 I<   rescuer_thread                   kworker/R-btrfs-flush_delalloc
+   7111       2 I<   rescuer_thread                   kworker/R-btrfs-cache
+   7112       2 I<   rescuer_thread                   kworker/R-btrfs-fixup
+   7113       2 I<   rescuer_thread                   kworker/R-btrfs-endio
+   7114       2 I<   rescuer_thread                   kworker/R-btrfs-endio-meta
+   7115       2 I<   rescuer_thread                   kworker/R-btrfs-rmw
+   7116       2 I<   rescuer_thread                   kworker/R-btrfs-endio-write
+   7117       2 I<   rescuer_thread                   kworker/R-btrfs-freespace-write
+   7118       2 I<   rescuer_thread                   kworker/R-btrfs-delayed-meta
+   7119       2 I<   rescuer_thread                   kworker/R-btrfs-qgroup-rescan
+   7120       2 S    cleaner_kthread                  btrfs-cleaner
+   7121       2 S    transaction_kthread              btrfs-transaction
+   7123       1 D    cow_file_range                   python3
+   7124       2 I    worker_thread                    kworker/0:2-events_freezable_pwr_efficient
+   7125       2 I    worker_thread                    kworker/u8:0-flush-254:0
+   7126       2 I    worker_thread                    kworker/0:3-events
+   7131    7052 R    -                                ps
+[13738.212206] Buffer I/O error on dev ublkb30, logical block 0, async page read
+[13738.213362] I/O error, dev ublkb30, sector 0 op 0x0:(READ) flags 0x800000 phys_seg 1 prio class 2
+[13738.214047] Buffer I/O error on dev ublkb30, logical block 0, async page read
+[13738.214849] I/O error, dev ublkb30, sector 0 op 0x0:(READ) flags 0x800000 phys_seg 1 prio class 2
+[13738.215576] Buffer I/O error on dev ublkb30, logical block 0, async page read
+[13738.217119] I/O error, dev ublkb30, sector 0 op 0x0:(READ) flags 0x800000 phys_seg 1 prio class 2
+[13738.217731] Buffer I/O error on dev ublkb30, logical block 0, async page read
+[13738.218494] I/O error, dev ublkb30, sector 0 op 0x0:(READ) flags 0x800000 phys_seg 1 prio class 2
+[13738.219153] Buffer I/O error on dev ublkb30, logical block 0, async page read
+[13738.220473] I/O error, dev ublkb30, sector 0 op 0x0:(READ) flags 0x800000 phys_seg 1 prio class 2
+[13738.221249] Buffer I/O error on dev ublkb30, logical block 0, async page read
+[13738.222117] I/O error, dev ublkb30, sector 0 op 0x0:(READ) flags 0x800000 phys_seg 1 prio class 2
+[13738.222857] Buffer I/O error on dev ublkb30, logical block 0, async page read
+[13738.223630] Dev ublkb30: unable to read RDB block 0
+[13738.224928] I/O error, dev ublkb30, sector 0 op 0x0:(READ) flags 0x800000 phys_seg 1 prio class 2
+[13738.225598] Buffer I/O error on dev ublkb30, logical block 0, async page read
+[13738.226506] I/O error, dev ublkb30, sector 24 op 0x0:(READ) flags 0x800000 phys_seg 1 prio class 2
+[13738.227181] Buffer I/O error on dev ublkb30, logical block 3, async page read
+[13743.684362] blk_print_req_error: 1 callbacks suppressed
+[13743.684395] I/O error, dev ublkb31, sector 0 op 0x0:(READ) flags 0x800000 phys_seg 1 prio class 2
+[13743.685961] buffer_io_error: 1 callbacks suppressed
+[13743.685971] Buffer I/O error on dev ublkb31, logical block 0, async page read
+[13743.687544] I/O error, dev ublkb31, sector 0 op 0x0:(READ) flags 0x800000 phys_seg 1 prio class 2
+[13743.688446] Buffer I/O error on dev ublkb31, logical block 0, async page read
+[13743.689695] I/O error, dev ublkb31, sector 0 op 0x0:(READ) flags 0x800000 phys_seg 1 prio class 2
+[13743.690359] Buffer I/O error on dev ublkb31, logical block 0, async page read
+[13743.691132] I/O error, dev ublkb31, sector 0 op 0x0:(READ) flags 0x800000 phys_seg 1 prio class 2
+[13743.691892] Buffer I/O error on dev ublkb31, logical block 0, async page read
+[13743.693927] I/O error, dev ublkb31, sector 0 op 0x0:(READ) flags 0x800000 phys_seg 1 prio class 2
+[13743.694587] Buffer I/O error on dev ublkb31, logical block 0, async page read
+[13743.695336] I/O error, dev ublkb31, sector 0 op 0x0:(READ) flags 0x800000 phys_seg 1 prio class 2
+[13743.696104] Buffer I/O error on dev ublkb31, logical block 0, async page read
+[13743.697770] I/O error, dev ublkb31, sector 0 op 0x0:(READ) flags 0x800000 phys_seg 1 prio class 2
+[13743.698518] Buffer I/O error on dev ublkb31, logical block 0, async page read
+[13743.699280] I/O error, dev ublkb31, sector 0 op 0x0:(READ) flags 0x800000 phys_seg 1 prio class 2
+[13743.700037] Buffer I/O error on dev ublkb31, logical block 0, async page read
+[13743.701341] Dev ublkb31: unable to read RDB block 0
+[13743.702315] I/O error, dev ublkb31, sector 0 op 0x0:(READ) flags 0x800000 phys_seg 1 prio class 2
+[13743.703093] Buffer I/O error on dev ublkb31, logical block 0, async page read
+[13743.704714] I/O error, dev ublkb31, sector 24 op 0x0:(READ) flags 0x800000 phys_seg 1 prio class 2
+[13743.705518] Buffer I/O error on dev ublkb31, logical block 3, async page read
+[13750.548020] blk_print_req_error: 1 callbacks suppressed
+[13750.548056] I/O error, dev ublkb30, sector 0 op 0x0:(READ) flags 0x80700 phys_seg 15 prio class 2
+[13750.549937] I/O error, dev ublkb30, sector 0 op 0x0:(READ) flags 0x800000 phys_seg 1 prio class 2
+[13750.550750] buffer_io_error: 1 callbacks suppressed
+[13750.550759] Buffer I/O error on dev ublkb30, logical block 0, async page read
+[13758.016021] I/O error, dev ublkb30, sector 0 op 0x0:(READ) flags 0x80700 phys_seg 15 prio class 2
+[13758.017168] I/O error, dev ublkb30, sector 0 op 0x0:(READ) flags 0x800000 phys_seg 1 prio class 2
+[13758.018031] Buffer I/O error on dev ublkb30, logical block 0, async page read
+[13767.083986] I/O error, dev ublkb30, sector 0 op 0x0:(READ) flags 0x80700 phys_seg 15 prio class 2
+[13767.085047] I/O error, dev ublkb30, sector 0 op 0x0:(READ) flags 0x800000 phys_seg 1 prio class 2
+[13767.085943] Buffer I/O error on dev ublkb30, logical block 0, async page read
+[14164.362799] I/O error, dev ublkb30, sector 8 op 0x0:(READ) flags 0x800000 phys_seg 1 prio class 2
+[14164.365758] Buffer I/O error on dev ublkb30, logical block 1, async page read
+[14164.366815] Dev ublkb30: unable to read RDB block 8
+[14164.369552] I/O error, dev ublkb30, sector 24 op 0x0:(READ) flags 0x800000 phys_seg 1 prio class 2
+[14164.370336] Buffer I/O error on dev ublkb30, logical block 3, async page read
+[14984.120229] INFO: task python3:7123 blocked in I/O wait for more than 120 seconds.
+[14984.121302]       Not tainted 7.3.4+deb13-amd64 #1 Debian 7.3.4-1~bpo13+1
+[14984.122119] "echo 0 > /proc/sys/kernel/hung_task_timeout_secs" disables this message.

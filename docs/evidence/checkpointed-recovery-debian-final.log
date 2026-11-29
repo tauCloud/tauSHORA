@@ -1,0 +1,15 @@
+LINKED core-tests
+LINKED taushora
+LINKED ublk
+RUN checkpointed large summary
+PASS 28 assertions
+RUN checkpointed boundaries
+PASS 94 assertions
+RUN checkpointed block
+PASS 1459 assertions
+RUN checkpointed rebuild
+PASS 395 assertions
+RUN native checksums geometry
+PASS 2297 assertions
+bc96685439ac87e4264b42d141c98965a788efe77cfc6151078be41f509d0d52  build/taushora
+6890072bf2636d13c980042ed83699ecf0ac74b78943e00469b5cfd3e269767d  build/ublk

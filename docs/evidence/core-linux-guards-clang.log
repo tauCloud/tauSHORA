@@ -1,0 +1,7 @@
+RUN Linux guards
+PASS 8 assertions
+RUN file zoned
+PASS 21 assertions
+RUN pool frontend
+RUN frontend
+PASS 83 assertions

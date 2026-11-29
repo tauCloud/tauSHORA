@@ -1,0 +1,40 @@
+name: core
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  simulator:
+    runs-on: ubuntu-24.04
+    # The joint persistence matrices exceed an hour under GCC sanitizers.
+    # Partition whole cases; every case still runs once per compiler.
+    timeout-minutes: 360
+    strategy:
+      matrix:
+        compiler: [gcc, clang]
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
+    steps:
+      - uses: actions/checkout@v4
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: '3.1.1'
+      - run: sudo apt-get update && sudo apt-get install -y gcc-14 g++-14 clang-18
+      - name: Configure GCC
+        if: matrix.compiler == 'gcc'
+        run: xmake f -m release --cc=gcc-14 --cxx=g++-14 --sanitizers=y
+      - name: Configure Clang
+        if: matrix.compiler == 'clang'
+        run: xmake f -m release --toolchain=clang --cc=clang-18 --cxx=clang++-18 --sanitizers=y
+      - run: xmake -j2
+      - run: xmake run shora_tests --shard ${{ matrix.shard }} 8
+      - name: Separate-process file integration
+        if: matrix.shard == 0
+        run: |
+          for test in native-file native-rebuild-file native-maintenance-file native-pool-file pool-balance-file block-file pool-block-file; do
+            python3 "tests/integration/$test.py" build/linux/x86_64/release/shora
+          done
+          xmake run shora inventory
+      - name: Compile optimized configuration
+        if: matrix.shard == 0
+        run: |
+          xmake f -m release --sanitizers=n -o build/release
+          xmake -j2

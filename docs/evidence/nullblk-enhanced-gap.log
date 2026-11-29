@@ -1,0 +1,30 @@
+btrfs-progs v6.14
+See https://btrfs.readthedocs.io for more information.
+
+Resetting device zones /dev/taushora-check (16 zones) ...
+NOTE: several default settings have changed in version 5.15, please make sure
+      this does not affect your deployments:
+      - DUP for metadata (-m dup)
+      - enabled no-holes (-O no-holes)
+      - enabled free-space-tree (-R free-space-tree)
+
+Label:              (null)
+UUID:               1ea6629c-e62f-4733-a18d-e20d8f619a55
+Node size:          16384
+Sector size:        4096	(CPU page size: 4096)
+Filesystem size:    1.00GiB
+Block group profiles:
+  Data:             single           64.00MiB
+  Metadata:         DUP              64.00MiB
+  System:           DUP              64.00MiB
+SSD detected:       yes
+Zoned device:       yes
+  Zone size:        64.00MiB
+Features:           extref, skinny-metadata, no-holes, free-space-tree, zoned
+Checksum:           crc32c
+Number of devices:  1
+Devices:
+   ID        SIZE  ZONES  PATH               
+    1     1.00GiB     16  /dev/taushora-check
+
+bash: line 7:  1205 Killed                  timeout -k 2 20 python3 -c 'import os; f=open("/mnt/taushora-null/test","wb"); f.write(b"x"*1048576); f.flush(); os.fsync(f.fileno()); print("null_blk fsync PASS")'

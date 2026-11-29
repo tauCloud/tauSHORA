@@ -1,0 +1,31 @@
+{"member":"a5d0adb9-5c68-4cd9-b060-a5a198264ed3","zone_bytes":16777216}
+{"member":"f1fc16fc-925c-457a-b017-e188d61e4cef","zone_bytes":16777216}
+{"member":"262b2f59-dd2c-4e86-b6a0-d5ac2b12ebc2","zone_bytes":16777216}
+{"member":"7148e0b5-edbd-4a2e-8705-19fd6393be4b","zone_bytes":16777216}
+{"member":"e08d5eba-80c8-418a-9466-49ac00abbba5","zone_bytes":16777216}
+{"member":"a4f45df5-45d3-4dfc-9b8c-66e4cbf6249b","zone_bytes":16777216}
+{"member":"2d23fbbd-a435-445e-a401-290b811fbdf3","zone_bytes":16777216}
+{"member":"c1539d56-1427-452e-9b85-c7decbbac30f","zone_bytes":16777216}
+{"id":"5f87bcc8-4337-498d-ac65-85143cab41e0","name":"block-fs","sequence":1,"groups":[{"id":"27f3e290-1da6-4f40-9ef6-04061adbe0ab","layout":"raid6","members":4,"block_size":512,"zones":12,"zone_blocks":65536,"capacity_blocks":65536,"available":true,"writable":true}],"volumes":[],"move":null}
+{"mode":"disposable-write-through","slots":8}
+Linux taushora-lab 6.12.117+deb13-cloud-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.117-1 (2026-11-12) x86_64 GNU/Linux
+mke2fs 1.47.2 (1-Jan-2025)
+Creating filesystem with 16384 4k blocks and 16384 inodes
+
+Allocating group tables: 0/1   done                            
+Writing inode tables: 0/1   done                            
+Creating journal (1024 blocks): done
+Writing superblocks and filesystem accounting information: 0/1   done
+
+/var/tmp/taushora-pool-block-fs.K7fiWH/mount: 54.8 MiB (57470976 bytes) trimmed
+/var/tmp/taushora-pool-block-fs.K7fiWH/mount/preserved: OK
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+/dev/ublkb29: 13/16384 files (7.7% non-contiguous), 2353/16384 blocks
+{"collected":true}
+/var/tmp/taushora-pool-block-fs.K7fiWH/mount/preserved: OK
+PASS: pool conventional ext4 on raid6; two-group translated storage, random overwrite/fsync, trim, daemon-death recovery, fsck and cross-group GC; cache mode=cache (cache mode removes the complete external cache before recovery)

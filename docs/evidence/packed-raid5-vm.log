@@ -1,0 +1,155 @@
+Four virtual 4Kn zoned members, Linux null_blk, ext4 RAID5
+{"member":"53fe36f7-1689-4796-b71d-cb4bfb3dfb63","zone_bytes":67108864}
+{"member":"4ad2b387-6cbc-4e17-a84c-64d6bc30c6d1","zone_bytes":67108864}
+{"member":"84f9d1ff-cbe7-4e27-bc2a-d513c4de7c28","zone_bytes":67108864}
+{"member":"a13e7d39-6582-4b06-8397-5b1142a257d3","zone_bytes":67108864}
+{"id":"c0a6f247-0da2-45d8-a9f3-a47ecbe25cad","name":"lab","sequence":1,"groups":[{"id":"5ebd9274-dbd8-4fc3-a5e9-924b5332e38e","layout":"raid5","members":4,"block_size":4096,"zones":44,"zone_blocks":65536,"capacity_blocks":49152,"available":true,"writable":true}],"volumes":[],"move":null,"directory_version":1,"balance":null}
+negotiated_features=2097151
+/dev/ublkb28 ready; persistent native file members; pid=100276
+block_batch joined_writes=3882 parallel_reads=26445
+block_gc steps=0 copies=0 reclaimed=0 deferrals=0
+mount/file: OK
+old seqwrite member read MiB, write MiB, flushes [451.68359375, 448.46875, 0.0]
+old seqwrite MiB/s 6.751528739929199 IOPS 6.75153
+old randread1 MiB/s 8.888846397399902 IOPS 2275.544891
+old randread32 MiB/s 18.63527011871338 IOPS 4764.235764
+old randwrite1 MiB/s 0.2580909729003906 IOPS 66.071429
+old randwrite32 MiB/s 2.1662063598632812 IOPS 548.444269
+{"member":"0093e23f-4376-4a28-8585-c815dc18b93c","zone_bytes":67108864}
+{"member":"28d63ab4-a161-465d-89df-8e3a4e05e0c0","zone_bytes":67108864}
+{"member":"19f6aaf4-d129-415c-8cd6-4f9aa28fd515","zone_bytes":67108864}
+{"member":"5aaef634-b7ff-4ecd-b12f-5684f8da8fb1","zone_bytes":67108864}
+{"id":"668eb4e8-3204-472d-b979-7ca1ebc46f10","name":"lab","sequence":1,"groups":[{"id":"3e81641a-24f8-4e9c-845e-438d2238579f","layout":"raid5","members":4,"block_size":4096,"zones":44,"zone_blocks":65536,"capacity_blocks":49152,"available":true,"writable":true}],"volumes":[],"move":null,"directory_version":1,"balance":null}
+negotiated_features=2097151
+/dev/ublkb28 ready; persistent native file members; pid=107155
+block_batch joined_writes=4333 parallel_reads=29731
+block_gc steps=0 copies=0 reclaimed=0 deferrals=0
+mount/file: OK
+new seqwrite member read MiB, write MiB, flushes [155.45703125, 155.078125, 0.0]
+new seqwrite MiB/s 24.309951782226562 IOPS 24.309952
+new randread1 MiB/s 9.608234405517578 IOPS 2459.708058
+new randread32 MiB/s 20.96760082244873 IOPS 5361.310951
+new randwrite1 MiB/s 0.2691020965576172 IOPS 68.890212
+new randwrite32 MiB/s 2.702664375305176 IOPS 685.759431
+PASS both 4Kn four-member RAID5 ext4 simulated comparisons with fresh assembly
+
+Four virtual 4Kn zoned members, Linux null_blk, zoned XFS RAID0
+{"member":"c009ecd5-0338-41bb-bfc7-3ee35b03d669","zone_bytes":67108864}
+{"member":"30a09ba7-4228-4d5d-b425-b30aa781318e","zone_bytes":67108864}
+{"member":"56b7dca0-abf1-4c7a-919c-a73b97dd230c","zone_bytes":67108864}
+{"member":"82f62252-9fea-4f5d-b51a-301dd4bee5ff","zone_bytes":67108864}
+meta-data=/dev/ublkb29           isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=4096  attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=4096  sunit=1 blks, lazy-count=1
+realtime =/dev/ublkb28           extsz=4096   blocks=2097152, rtextents=2097152
+         =                       rgcount=32   rgsize=65536 extents
+         =                       zoned=1      start=0 reserved=0
+Discarding blocks...Done.
+Resetting zones...Done.
+negotiated_features=2097151
+/dev/ublkb28 ready; persistent native file members; pid=111840
+/dev/ublkb29 ready; persistent native file members; pid=111840
+paired native/block exports ready; pid=111840
+native_write_cache runs=4 bytes=269721600 largest=166723584
+native_read batches=16 coalesced_tags=32
+block_batch joined_writes=76 parallel_reads=4
+block_gc steps=0 copies=0 reclaimed=0 deferrals=0
+PASS flushed and committed a single buffered run larger than 64 MiB
+mount/testfile: OK
+negotiated_features=2097151
+/dev/ublkb28 ready; persistent native file members; pid=112912
+/dev/ublkb29 ready; persistent native file members; pid=112912
+paired native/block exports ready; pid=112912
+native_read batches=27 coalesced_tags=54
+block_batch joined_writes=16 parallel_reads=0
+block_gc steps=0 copies=0 reclaimed=0 deferrals=0
+PASS 160 MiB Linux zoned null_blk native zoned XFS realtime write, end_fsync, both exports reopened, read-only mount and post-overwrite SHA-256
+seed 57.7825927734375 MiB/s 167772160
+read 7.813262939453125 MiB/s 167772160
+old seed 57.783 57.78
+old read 7.813 7.81
+old randread1 3.307 846.43
+old randread32 4.971 1266.39
+old randwrite1 4.465 1142.94
+old randwrite32 10.471 2674.57
+{"member":"61322317-0127-4368-8163-b94a5a85c521","zone_bytes":67108864}
+{"member":"91449032-e502-4add-a995-e470b5940a74","zone_bytes":67108864}
+{"member":"7399c087-e892-4c05-9b4a-bce71a798130","zone_bytes":67108864}
+{"member":"615f3b78-033b-4b07-b376-8d905230328c","zone_bytes":67108864}
+meta-data=/dev/ublkb29           isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=4096  attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=4096  sunit=1 blks, lazy-count=1
+realtime =/dev/ublkb28           extsz=4096   blocks=2097152, rtextents=2097152
+         =                       rgcount=32   rgsize=65536 extents
+         =                       zoned=1      start=0 reserved=0
+Discarding blocks...Done.
+Resetting zones...Done.
+negotiated_features=2097151
+/dev/ublkb28 ready; persistent native file members; pid=113168
+/dev/ublkb29 ready; persistent native file members; pid=113168
+paired native/block exports ready; pid=113168
+native_write_cache runs=4 bytes=295387136 largest=166723584
+native_read batches=11 coalesced_tags=22 parallel_random_tags=24922
+block_batch joined_writes=86 parallel_reads=10
+block_gc steps=0 copies=0 reclaimed=0 deferrals=0
+PASS flushed and committed a single buffered run larger than 64 MiB
+mount/testfile: OK
+negotiated_features=2097151
+/dev/ublkb28 ready; persistent native file members; pid=114264
+/dev/ublkb29 ready; persistent native file members; pid=114264
+paired native/block exports ready; pid=114264
+native_read batches=2 coalesced_tags=4 parallel_random_tags=30674
+block_batch joined_writes=16 parallel_reads=0
+block_gc steps=0 copies=0 reclaimed=0 deferrals=0
+PASS 160 MiB Linux zoned null_blk native zoned XFS realtime write, end_fsync, both exports reopened, read-only mount and post-overwrite SHA-256
+seed 56.95977210998535 MiB/s 167772160
+read 7.783236503601074 MiB/s 167772160
+new seed 56.96 56.96
+new read 7.783 7.78
+new randread1 3.531 903.82
+new randread32 6.406 1633.83
+new randwrite1 5.178 1325.4
+new randwrite32 12.882 3292.09
+
+Packed RAID5 ext4 fsync and abrupt daemon exit, file members
+{"member":"728aefdd-5ead-4015-9071-2522872ed40e","zone_bytes":8388608}
+{"member":"b8ee1030-692a-4e2b-8e45-f80becedd298","zone_bytes":8388608}
+{"member":"60d4c113-7815-4dc2-847c-b73191fa920f","zone_bytes":8388608}
+{"member":"060b3435-5930-4b37-824e-8bfcee3e4eb5","zone_bytes":8388608}
+{"id":"96ede372-4243-4388-8036-63f0ec4f137e","name":"lab","sequence":1,"groups":[{"id":"595852fc-267e-4744-a4ad-cfcf62df2fce","layout":"raid5","members":4,"block_size":512,"zones":8,"zone_blocks":65536,"capacity_blocks":49152,"available":true,"writable":true}],"volumes":[],"move":null,"directory_version":1,"balance":null}
+7.3.4+deb13-amd64
+960
+vm-stream: line 52: 114619 Killed                  "$daemon" --disposable-vm 26 --pool-block block "${members[@]}" > daemon.log 2>&1
+edf79632913536850f94abbfa7893a0c869f8e514ca75d3c1c7c92b94f1cecde  expected
+edf79632913536850f94abbfa7893a0c869f8e514ca75d3c1c7c92b94f1cecde  mount/payload
+PASS packed RAID5 ext4 direct writes, fsync, 4K dsync overwrite and abrupt daemon restart
+
+Controlled shared-flush-domain member operations
+RUN joined block checkpoints
+  1.875 MiB RAID5 aligned window, legacy/packed member flushes 16/4, durable writes 16/4, verified data bytes 5242880/2621440
+PASS 118 assertions
+
+Injected faults, single group
+RUN packed array faults
+  21920 integrated paged-block data/map/GC crash and member-loss scenarios
+PASS 75816 assertions
+
+Injected faults, two groups
+RUN packed pool faults
+  27080 paged pool block write/discard/GC crash and independent-group-loss scenarios
+PASS 166413 assertions
+

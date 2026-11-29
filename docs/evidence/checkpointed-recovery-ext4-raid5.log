@@ -1,0 +1,24 @@
+{"member":"7b9a47be-cca4-479f-94ce-0980ad68854e","zone_bytes":16777216}
+{"member":"763a91ed-a8df-4748-9995-9864639643ac","zone_bytes":16777216}
+{"member":"dd51d244-553c-4aab-b7df-739429834aca","zone_bytes":16777216}
+Linux taushora-lab 6.12.117+deb13-cloud-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.117-1 (2026-11-12) x86_64 GNU/Linux
+mke2fs 1.47.2 (1-Jan-2025)
+Creating filesystem with 16384 4k blocks and 16384 inodes
+
+Allocating group tables: 0/1   done                            
+Writing inode tables: 0/1   done                            
+Creating journal (1024 blocks): done
+Writing superblocks and filesystem accounting information: 0/1   done
+
+/var/tmp/taushora-block-fs.FB6VRN/mount: 54.8 MiB (57470976 bytes) trimmed
+/var/tmp/taushora-block-fs.FB6VRN/mount/preserved: OK
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+/dev/ublkb29: 13/16384 files (7.7% non-contiguous), 2353/16384 blocks
+{"collected":true}
+/var/tmp/taushora-block-fs.FB6VRN/mount/preserved: OK
+PASS: conventional ext4 on persistent raid5; random overwrite/fsync, trim, daemon-death recovery, fsck and physical GC

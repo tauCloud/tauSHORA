@@ -1,0 +1,39 @@
+{"member":"18cf20c0-2785-45f4-8279-70eab641a844","zone_bytes":33554432}
+{"member":"9cfab412-b59b-4d7c-ade0-f1744e4a3bf6","zone_bytes":33554432}
+{"member":"dfd28a0b-6f78-43ea-a264-4219aa667901","zone_bytes":33554432}
+Linux taushora-lab 7.3.4+deb13-cloud-amd64 #1 SMP PREEMPT_DYNAMIC Debian 7.3.4-1~bpo13+1 (2026-11-15) x86_64 GNU/Linux
+  start: 0x000000000, len 0x020000, cap 0x020000, wptr 0x000000 reset:0 non-seq:0, zcond: 1(em) [type: 2(SEQ_WRITE_REQUIRED)]
+  start: 0x000020000, len 0x020000, cap 0x020000, wptr 0x000000 reset:0 non-seq:0, zcond: 1(em) [type: 2(SEQ_WRITE_REQUIRED)]
+meta-data=/dev/loop0             isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=512   attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=512   sunit=0 blks, lazy-count=1
+realtime =/dev/mapper/taushora-native-validation extsz=4096   blocks=262144, rtextents=262144
+         =                       rgcount=16   rgsize=16384 extents
+         =                       zoned=1      start=0 reserved=0
+Discarding blocks...Done.
+Resetting zones...Done.
+/var/tmp/taushora-native-fs.lNaamz/mount/preserved: OK
+meta-data=/dev/loop0             isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=512   attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=512   sunit=0 blks, lazy-count=1
+realtime =/dev/mapper/taushora-native-validation extsz=4096   blocks=262144, rtextents=262144
+         =                       rgcount=16   rgsize=16384 extents
+         =                       zoned=1      start=0 reserved=0
+realtime blocks changed from 262144 to 524288
+/var/tmp/taushora-native-fs.lNaamz/mount/preserved: OK
+/var/tmp/taushora-native-fs.lNaamz/mount/preserved: OK
+PASS: xfs on persistent native raid5; killed-daemon reopen, remount, concurrent fsync and 1-to-2 GiB dm growth

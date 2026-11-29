@@ -1,0 +1,98 @@
+{"member":"26a996af-d6ff-46eb-8d07-6aa22ebe96f2","zone_bytes":67108864}
+{"member":"b371feff-6541-4500-a4e9-b659ef3ac1d5","zone_bytes":67108864}
+{"member":"e267bdc1-51c2-4f3f-bb81-92c91a60cbe7","zone_bytes":67108864}
+{"member":"786f7708-9418-4a07-8fbf-b8ed2a1d4279","zone_bytes":67108864}
+{"id":"ab4c599c-4b35-43f5-8868-aef918044ef5","name":"filesystem","sequence":1,"groups":[{"id":"4c30c875-ca62-4b37-9de8-fa08f2f1749d","layout":"mirror","members":2,"block_size":512,"zones":44,"zone_blocks":131072,"capacity_blocks":131072,"available":true,"writable":true}],"volumes":[],"move":null}
+Linux taushora-lab 7.3.4+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 7.3.4-1~bpo13+1 (2026-11-15) x86_64 GNU/Linux
+meta-data=/dev/ublkb29           isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=4096  attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=4096  sunit=1 blks, lazy-count=1
+realtime =/dev/ublkb28           extsz=4096   blocks=262144, rtextents=262144
+         =                       rgcount=16   rgsize=16384 extents
+         =                       zoned=1      start=0 reserved=0
+Discarding blocks...Done.
+Resetting zones...Done.
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/preserved: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-0: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-1: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-10: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-11: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-12: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-13: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-14: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-15: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-16: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-17: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-18: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-19: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-2: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-20: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-21: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-22: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-23: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-3: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-4: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-5: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-6: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-7: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-8: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-9: OK
+meta-data=/dev/ublkb29           isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=4096  attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=4096  sunit=1 blks, lazy-count=1
+realtime =/dev/ublkb28           extsz=4096   blocks=262144, rtextents=262144
+         =                       rgcount=16   rgsize=16384 extents
+         =                       zoned=1      start=0 reserved=0
+realtime blocks changed from 262144 to 524288
+expanded payload: 1 MiB
+expanded payload: 129 MiB
+expanded payload: 257 MiB
+expanded payload: 385 MiB
+expanded payload: 513 MiB
+expanded payload: 641 MiB
+expanded payload: 769 MiB
+expanded payload: 897 MiB
+expanded payload: 1025 MiB
+expanded payload sha256: 5c54721876308f1b5f051187832a41f44c9d548caad5b00adc5f99585259671c
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/preserved: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-0: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-1: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-10: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-11: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-12: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-13: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-14: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-15: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-16: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-17: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-18: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-19: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-2: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-20: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-21: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-22: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-23: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-3: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-4: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-5: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-6: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-7: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-8: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/metadata-9: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/concurrent: OK
+/var/tmp/taushora-pool-xfs.qMvKmw/mount/expanded: OK
+PASS: XFS pool mirror; protected paired metadata/realtime exports, stable actual 1-to-2 GiB growth onto a new group, online filesystem resize, 1025 MiB payload beyond original capacity, SIGKILL re-export and complete hashes, strict pool/block scrub

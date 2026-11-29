@@ -1,0 +1,8 @@
+RUN incremental GC
+  GC pressure sector=512 members=2 deferrals=50 restarts=0 cancels=0
+  GC pressure sector=4096 members=2 deferrals=137 restarts=41 cancels=11
+  GC pressure sector=512 members=3 deferrals=24 restarts=0 cancels=0
+  GC pressure sector=4096 members=3 deferrals=3 restarts=0 cancels=0
+  GC pressure sector=512 members=4 deferrals=24 restarts=0 cancels=0
+  GC pressure sector=4096 members=4 deferrals=3 restarts=0 cancels=0
+PASS 23574 assertions

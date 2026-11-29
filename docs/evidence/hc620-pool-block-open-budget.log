@@ -1,0 +1,16 @@
+RUN pool block open budget
+PASS 6 assertions
+RUN pool frontend
+PASS 100 assertions
+RUN native multi-group pool
+PASS 69 assertions
+RUN pool block translation
+PASS 1781 assertions
+RUN live pool leases
+PASS 40 assertions
+RUN native replacement resources
+PASS 7 assertions
+6.12.117+deb13-amd64
+paged_checksums=False
+paged_mapping=False
+PASS four-member RAID5 --pool-block: max_open=128 per member, max_active=0, 4Kn, direct 4K write/fsync and independent reopen

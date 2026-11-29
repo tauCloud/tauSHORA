@@ -1,0 +1,8 @@
+RUN paged block rebuild
+RUN paged block rebuild faults
+  2415 paged metadata reconstruction fault/member-loss scenarios
+RUN paged block scaling
+RUN paged block
+RUN paged block faults
+  50790 integrated paged-block data/map/GC crash and member-loss scenarios
+PASS 127678 assertions

@@ -1,0 +1,90 @@
+GCC 13 C++20 -O2. 24 focused simulator suites.
+
+RUN joined block checkpoints
+PASS 12 assertions
+
+RUN paged block
+PASS 1246 assertions
+
+RUN checkpointed concurrency
+PASS 14 assertions
+
+RUN checkpointed block
+PASS 1459 assertions
+
+RUN checkpointed boundaries
+PASS 94 assertions
+
+RUN native checksums batches
+  1860 multi-batch checksum publication crash-plus-loss scenarios
+PASS 2458 assertions
+
+RUN native checksums concurrency
+PASS 14 assertions
+
+RUN store faults
+  1950 crash/member-loss recovery scenarios
+PASS 5899 assertions
+
+RUN pool block open budget
+PASS 6 assertions
+
+RUN base
+PASS 56 assertions
+
+RUN raid
+PASS 170 assertions
+
+RUN native replicated tails
+PASS 34 assertions
+
+RUN block cache
+PASS 2738 assertions
+
+RUN paged index faults
+  5140 paged-index crash/member-loss recovery scenarios
+PASS 13785 assertions
+
+RUN parallel checkpoint fault
+PASS 12 assertions
+
+RUN batched metadata IO
+PASS 6 assertions
+
+RUN native checksums faults
+  16620 native paged-checksum append/reset/finish/remap crash-plus-loss scenarios
+PASS 40315 assertions
+
+RUN paged block concurrency
+PASS 14 assertions
+
+RUN physical block
+PASS 11892 assertions
+
+RUN pool block translation
+PASS 1781 assertions
+
+RUN checkpointed format
+  6965 interrupted checkpointed-format and member-loss scenarios
+PASS 12416 assertions
+
+RUN checkpointed array faults
+  43990 integrated paged-block data/map/GC crash and member-loss scenarios
+PASS 147114 assertions
+
+RUN paged pool block faults
+  23720 paged pool block write/discard/GC crash and independent-group-loss scenarios
+PASS 120517 assertions
+
+RUN checkpointed pool faults
+  30200 paged pool block write/discard/GC crash and independent-group-loss scenarios
+PASS 182325 assertions
+
+6.12.117+deb13-amd64
+paged_checksums=False
+paged_mapping=False
+PASS four-member RAID5 --pool-block: max_open=128 per member, max_active=0, 4Kn, direct 4K write/fsync and independent reopen
+
+PASS mirror: pool block overwrite/discard/GC, separate-process reopen, header/data migration, unrelated zoned data, 4 independent maximum-loss combinations
+PASS raid5: pool block overwrite/discard/GC, separate-process reopen, header/data migration, unrelated zoned data, 9 independent maximum-loss combinations
+PASS raid6: pool block overwrite/discard/GC, separate-process reopen, header/data migration, unrelated zoned data, 36 independent maximum-loss combinations

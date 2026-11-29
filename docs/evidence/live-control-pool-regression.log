@@ -1,0 +1,6 @@
+RUN native multi-group pool
+RUN native multi-group faults
+  26880 multi-group catalog/allocation/migration crash and independent-group-loss scenarios
+RUN native multi-group format
+  2845 resumable pool format fault scenarios
+PASS 94757 assertions

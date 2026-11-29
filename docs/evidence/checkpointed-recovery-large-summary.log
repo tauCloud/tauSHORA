@@ -1,0 +1,2 @@
+RUN checkpointed large summary
+PASS 28 assertions

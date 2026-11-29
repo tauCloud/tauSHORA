@@ -1,0 +1,193 @@
+{"member":"32a286ba-330b-41fd-8a47-16db0c442252","zone_bytes":16777216}
+{"member":"3c5369fd-8ec5-441f-9897-4a7de445367a","zone_bytes":16777216}
+{"member":"6552fb3a-7dde-467f-a204-f50eb21e183e","zone_bytes":16777216}
+Linux taushora-lab 7.3.4+deb13-cloud-amd64 #1 SMP PREEMPT_DYNAMIC Debian 7.3.4-1~bpo13+1 (2026-11-15) x86_64 GNU/Linux
+mke2fs 1.47.2 (1-Jan-2025)
+Creating filesystem with 16384 4k blocks and 16384 inodes
+
+Allocating group tables: 0/1   done                            
+Writing inode tables: 0/1   done                            
+Creating journal (1024 blocks): done
+Writing superblocks and filesystem accounting information: 0/1   done
+
+/var/tmp/taushora-block-fs.f3iVRo/mount: 54.8 MiB (57470976 bytes) trimmed
+/var/tmp/taushora-block-fs.f3iVRo/mount/preserved: OK
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+/dev/ublkb29: 13/16384 files (7.7% non-contiguous), 2353/16384 blocks
+{"collected":true}
+/var/tmp/taushora-block-fs.f3iVRo/mount/preserved: OK
+PASS: conventional ext4 on persistent raid5; random overwrite/fsync, trim, daemon-death recovery, fsck and physical GC
+{"member":"d6b15397-d243-4dd6-8ed3-608d2995f3c2","zone_bytes":16777216}
+{"member":"17d3719a-7cd7-41dc-bd93-a9a8147cfcbb","zone_bytes":16777216}
+{"member":"6af83a46-23bc-4ced-ac20-f29da2623775","zone_bytes":16777216}
+{"member":"b212db48-7d88-4dc0-bae2-55814b87782b","zone_bytes":16777216}
+Linux taushora-lab 7.3.4+deb13-cloud-amd64 #1 SMP PREEMPT_DYNAMIC Debian 7.3.4-1~bpo13+1 (2026-11-15) x86_64 GNU/Linux
+mke2fs 1.47.2 (1-Jan-2025)
+Creating filesystem with 16384 4k blocks and 16384 inodes
+
+Allocating group tables: 0/1   done                            
+Writing inode tables: 0/1   done                            
+Creating journal (1024 blocks): done
+Writing superblocks and filesystem accounting information: 0/1   done
+
+/var/tmp/taushora-block-fs.d9GIlR/mount: 54.8 MiB (57470976 bytes) trimmed
+/var/tmp/taushora-block-fs.d9GIlR/mount/preserved: OK
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+/dev/ublkb29: 13/16384 files (7.7% non-contiguous), 2353/16384 blocks
+{"collected":true}
+/var/tmp/taushora-block-fs.d9GIlR/mount/preserved: OK
+PASS: conventional ext4 on persistent raid6; random overwrite/fsync, trim, daemon-death recovery, fsck and physical GC
+{"member":"6cf2f2fb-d9a8-4e25-88c8-ba6546e1e8d0","zone_bytes":33554432}
+{"member":"4e3a8cd8-b51f-4a93-baa8-7369532d2781","zone_bytes":33554432}
+Linux taushora-lab 7.3.4+deb13-cloud-amd64 #1 SMP PREEMPT_DYNAMIC Debian 7.3.4-1~bpo13+1 (2026-11-15) x86_64 GNU/Linux
+meta-data=/dev/ublkb29           isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=4096  attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=1    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=0   metadir=0
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=4096  sunit=1 blks, lazy-count=1
+realtime =none                   extsz=4096   blocks=0, rtextents=0
+         =                       rgcount=0    rgsize=0 extents
+/var/tmp/taushora-block-fs.Rg4BoL/mount: 512 MiB (536870912 bytes) trimmed
+/var/tmp/taushora-block-fs.Rg4BoL/mount/preserved: OK
+Phase 1 - find and verify superblock...
+Phase 2 - using internal log
+        - zero log...
+        - scan filesystem freespace and inode maps...
+        - found root inode chunk
+Phase 3 - for each AG...
+        - scan (but don't clear) agi unlinked lists...
+        - process known inodes and perform inode discovery...
+        - agno = 0
+        - agno = 1
+        - agno = 2
+        - agno = 3
+        - process newly discovered inodes...
+Phase 4 - check for duplicate blocks...
+        - setting up duplicate extent list...
+        - check for inodes claiming duplicate blocks...
+        - agno = 0
+        - agno = 1
+        - agno = 2
+        - agno = 3
+No modify flag set, skipping phase 5
+Phase 6 - check inode connectivity...
+        - traversing filesystem ...
+        - traversal finished ...
+        - moving disconnected inodes to lost+found ...
+Phase 7 - verify link counts...
+No modify flag set, skipping filesystem flush and exiting.
+{"collected":true}
+/var/tmp/taushora-block-fs.Rg4BoL/mount/preserved: OK
+PASS: conventional xfs on persistent mirror; random overwrite/fsync, trim, daemon-death recovery, fsck and physical GC
+{"member":"0d99cbbb-c477-4a1d-9069-68ee157828c1","zone_bytes":16777216}
+{"member":"0de28588-fd94-4d0f-a11e-5002aa7c4861","zone_bytes":16777216}
+{"member":"6a93e7b9-9ea4-44e0-89a2-51834d8167d0","zone_bytes":16777216}
+Linux taushora-lab 7.3.4+deb13-cloud-amd64 #1 SMP PREEMPT_DYNAMIC Debian 7.3.4-1~bpo13+1 (2026-11-15) x86_64 GNU/Linux
+meta-data=/dev/ublkb29           isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=4096  attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=1    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=0   metadir=0
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=4096  sunit=1 blks, lazy-count=1
+realtime =none                   extsz=4096   blocks=0, rtextents=0
+         =                       rgcount=0    rgsize=0 extents
+/var/tmp/taushora-block-fs.6hxWBq/mount: 512 MiB (536870912 bytes) trimmed
+/var/tmp/taushora-block-fs.6hxWBq/mount/preserved: OK
+Phase 1 - find and verify superblock...
+Phase 2 - using internal log
+        - zero log...
+        - scan filesystem freespace and inode maps...
+        - found root inode chunk
+Phase 3 - for each AG...
+        - scan (but don't clear) agi unlinked lists...
+        - process known inodes and perform inode discovery...
+        - agno = 0
+        - agno = 1
+        - agno = 2
+        - agno = 3
+        - process newly discovered inodes...
+Phase 4 - check for duplicate blocks...
+        - setting up duplicate extent list...
+        - check for inodes claiming duplicate blocks...
+        - agno = 0
+        - agno = 1
+        - agno = 2
+        - agno = 3
+No modify flag set, skipping phase 5
+Phase 6 - check inode connectivity...
+        - traversing filesystem ...
+        - traversal finished ...
+        - moving disconnected inodes to lost+found ...
+Phase 7 - verify link counts...
+No modify flag set, skipping filesystem flush and exiting.
+{"collected":true}
+/var/tmp/taushora-block-fs.6hxWBq/mount/preserved: OK
+PASS: conventional xfs on persistent raid5; random overwrite/fsync, trim, daemon-death recovery, fsck and physical GC
+{"member":"c40c0c81-bc1a-40b7-8cf8-9a402c049c8a","zone_bytes":16777216}
+{"member":"f8766e59-dc17-40a9-972e-0b01a5081506","zone_bytes":16777216}
+{"member":"5f608123-c6d8-4880-b9a5-deea70d3c321","zone_bytes":16777216}
+{"member":"f3c8ac1d-d241-4437-a778-05d46c422ccd","zone_bytes":16777216}
+Linux taushora-lab 7.3.4+deb13-cloud-amd64 #1 SMP PREEMPT_DYNAMIC Debian 7.3.4-1~bpo13+1 (2026-11-15) x86_64 GNU/Linux
+meta-data=/dev/ublkb29           isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=4096  attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=1    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=0   metadir=0
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=4096  sunit=1 blks, lazy-count=1
+realtime =none                   extsz=4096   blocks=0, rtextents=0
+         =                       rgcount=0    rgsize=0 extents
+/var/tmp/taushora-block-fs.2SIstJ/mount: 512 MiB (536870912 bytes) trimmed
+/var/tmp/taushora-block-fs.2SIstJ/mount/preserved: OK
+Phase 1 - find and verify superblock...
+Phase 2 - using internal log
+        - zero log...
+        - scan filesystem freespace and inode maps...
+        - found root inode chunk
+Phase 3 - for each AG...
+        - scan (but don't clear) agi unlinked lists...
+        - process known inodes and perform inode discovery...
+        - agno = 0
+        - agno = 1
+        - agno = 2
+        - agno = 3
+        - process newly discovered inodes...
+Phase 4 - check for duplicate blocks...
+        - setting up duplicate extent list...
+        - check for inodes claiming duplicate blocks...
+        - agno = 0
+        - agno = 1
+        - agno = 2
+        - agno = 3
+No modify flag set, skipping phase 5
+Phase 6 - check inode connectivity...
+        - traversing filesystem ...
+        - traversal finished ...
+        - moving disconnected inodes to lost+found ...
+Phase 7 - verify link counts...
+No modify flag set, skipping filesystem flush and exiting.
+{"collected":true}
+/var/tmp/taushora-block-fs.2SIstJ/mount/preserved: OK
+PASS: conventional xfs on persistent raid6; random overwrite/fsync, trim, daemon-death recovery, fsck and physical GC

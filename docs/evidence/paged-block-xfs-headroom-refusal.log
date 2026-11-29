@@ -1,0 +1,11 @@
+{"member":"ea491cda-5359-4bca-8b04-b30210c347d0","zone_bytes":16777216}
+{"member":"05376fce-12f9-4cf9-b9e2-96b4cee88709","zone_bytes":16777216}
+{"member":"383b39b7-abff-4314-8528-31649adbc7b4","zone_bytes":16777216}
+{"member":"49a97424-3da5-4a5a-b34f-464ba2bd3c43","zone_bytes":16777216}
+{"member":"bd5fdb4c-e282-4acb-ab23-1182f57c46f4","zone_bytes":16777216}
+{"member":"9ba22793-3f81-4cba-b133-2553f81065f8","zone_bytes":16777216}
+{"member":"f0b2b018-2c19-40b2-aa74-10551f493358","zone_bytes":16777216}
+{"member":"a21f38e3-2830-41cf-a846-91a590843f15","zone_bytes":16777216}
+{"id":"715a9a35-ada6-4b4b-8bba-4c21c5ca0629","name":"block-fs","sequence":1,"groups":[{"id":"2dfb57e1-38c1-4797-9327-19d79becb132","layout":"raid6","members":4,"block_size":512,"zones":38,"zone_blocks":65536,"capacity_blocks":65536,"available":true,"writable":true}],"volumes":[],"move":null}
+taushora: translation capacity must retain GC headroom and fit the selected map
+cat: /var/tmp/taushora-pool-block-fs.DW72fB/daemon.log: No such file or directory

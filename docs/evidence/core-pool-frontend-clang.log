@@ -1,0 +1,3 @@
+RUN pool frontend
+RUN frontend
+PASS 83 assertions

@@ -1,0 +1,6 @@
+{"member":"c0d9bc77-a92a-4579-a2a1-3acc659383e3","zone_bytes":1048576}
+{"member":"5ddbb215-48f3-4999-be08-2a7ff9ca42f4","zone_bytes":1048576}
+{"member":"5637016d-b6db-47d2-bd4d-9383853fef7b","zone_bytes":1048576}
+be63f045f0674bcaf8881360c938b38a7901110f29435647d7155ae140ca5adb  payload
+PASS: guest restart, HDD-only native recovery and each single-member loss
+sha256=be63f045f0674bcaf8881360c938b38a7901110f29435647d7155ae140ca5adb

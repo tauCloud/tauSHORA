@@ -1,0 +1,2 @@
+RUN pool balance
+PASS 159 assertions

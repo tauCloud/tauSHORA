@@ -1,0 +1,61 @@
+Live pool control / range exports, 2026-11-21, work in progress.
+
+Final protocol and frontend source: source-live-control.sha256.
+Storage-test source: source-live-control-storage.sha256. NativePool and all other
+storage implementation files are identical to the final source. Later changes
+fix protocol message limits, front-end SQE128 copying, dead registration reuse
+and addressless flush handling; they do not affect these storage fault matrices.
+
+Host Clang 18, C++20 -O2 -g -Wall -Wextra -Werror -pthread -Iinclude:
+  compile src/**/*.cpp + tests/main.cpp
+  tests 'native multi-group': 94757 assertions, 26880 transaction/loss cases,
+    2845 resumable-format fault cases (before added live-fault registration).
+  tests 'live pool': 35757 assertions, including 10820 fault/loss scenarios.
+  tests 'control socket': 37 assertions with final long-message decoder checks.
+    This requires permission to bind a new AF_UNIX socket under a fresh /tmp
+    private directory; the host sandbox otherwise rejects bind.
+
+GCC 13, C++20 -O1 -g -Wall -Wextra -Werror -pthread -Iinclude
+  -fsanitize=address,undefined -fno-omit-frame-pointer:
+  ASAN_OPTIONS=detect_leaks=0 ./asan-final 'control socket': 37 assertions.
+  ASAN_OPTIONS=detect_leaks=0 ./asan-final 'live pool': 35757 assertions,
+    including 10820 fault/loss scenarios.
+The 40-assertion owning/stable lease subset also passed independently under both
+compilers. Leak detection is disabled, not claimed as tested.
+
+Baseline Debian 13 GCC 14.2.0, same C++20/O2/warning flags:
+  compile each src/**/*.cpp to an object, ar rcs build/core.a OBJECTS...
+  link apps/taushora.cpp + core.a -> build/taushora
+  link apps/ublk_lab.cpp + core.a -luring -> build/ublk
+The SQE128 command-copy helper is compiled with all warnings as errors; no
+stringop-overflow suppression is used. Its bounds are compile-time asserted.
+The protocol fix replaces the old control object in core.a before relinking.
+Both kernel profiles run byte-identical final CLI/ublk binaries; hashes are in
+live-control-baseline.log and live-control-enhanced.log.
+
+On each disposable QEMU VM:
+  sudo python3 tests/integration/live-control.py build/taushora build/ublk
+All three layouts pass on baseline 6.12.117 cloud and enhanced 7.3.4 generic.
+This uses new temporary regular-file members, never host raw disks, and verifies
+fsync on the tail export as well as deferred source write/flush ordering.
+
+Mounted filesystem runs (in progress, final logs recorded separately):
+  sudo python3 tests/integration/live-pool-filesystem.py build/taushora build/ublk btrfs LAYOUT
+  sudo python3 tests/integration/live-pool-filesystem.py build/taushora build/ublk xfs LAYOUT
+The strict mounted Btrfs dm-resize case failed ENOSPC after the 385 MiB
+marker; it is NOT QUALIFIED. See the matching Debian source audit.
+The btrfs-add variant tests a separate protected pool volume added through
+Btrfs; it does not close single-volume online growth.
+Btrfs uses the baseline kernel. Native zoned XFS uses the enhanced
+kernel and /home/lab/xfsprogs-6.15.0/{mkfs/mkfs.xfs,growfs/xfs_growfs}.
+The tests create owned dm-linear mappings, retain the mounted filesystem during
+enrollment/growth, write 1025 MiB beyond the initial 1 GiB capacity, and verify
+hashes after SIGKILL and fresh full-volume export. No strict-latency claim.
+
+Additional control concurrency: Clang and GCC 13 TSan pass 40 assertions,
+including 320 competing mutation attempts plus the protocol guard suite.
+TSan runs with setarch x86_64 -R in the baseline VM, without suppressions.
+The final test registry has 70 cases. --shard partition validation confirms
+all cases appear exactly once across 8 nonempty partitions, rejects malformed
+selectors and executes protocol/concurrency/lease singleton shards. Workflow
+YAML parses locally; no remote GitHub Actions run is claimed.

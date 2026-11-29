@@ -1,0 +1,12 @@
+  cache stats: hits=5 misses=8 writes=10 corrupt=1 errors=1 enabled=0
+PASS mirror native block: direct I/O cache hits, one-slot pressure, corruption fallback, attached cache short-read loss, durable writes/discard, absent-cache restart, SIGKILL, foreign-role refusal, HDD scrub
+  cache stats: hits=5 misses=8 writes=6 corrupt=1 errors=1 enabled=0
+PASS mirror paired pool: direct I/O cache hits, one-slot pressure, corruption fallback, attached cache short-read loss, durable writes/discard, absent-cache restart, SIGKILL, foreign-role refusal, HDD scrub
+  cache stats: hits=5 misses=4 writes=6 corrupt=1 errors=1 enabled=0
+PASS raid5 native block: direct I/O cache hits, one-slot pressure, corruption fallback, attached cache short-read loss, durable writes/discard, absent-cache restart, SIGKILL, foreign-role refusal, HDD scrub
+  cache stats: hits=5 misses=8 writes=6 corrupt=1 errors=1 enabled=0
+PASS raid5 paired pool: direct I/O cache hits, one-slot pressure, corruption fallback, attached cache short-read loss, durable writes/discard, absent-cache restart, SIGKILL, foreign-role refusal, HDD scrub
+  cache stats: hits=5 misses=4 writes=6 corrupt=1 errors=1 enabled=0
+PASS raid6 native block: direct I/O cache hits, one-slot pressure, corruption fallback, attached cache short-read loss, durable writes/discard, absent-cache restart, SIGKILL, foreign-role refusal, HDD scrub
+  cache stats: hits=5 misses=8 writes=6 corrupt=1 errors=1 enabled=0
+PASS raid6 paired pool: direct I/O cache hits, one-slot pressure, corruption fallback, attached cache short-read loss, durable writes/discard, absent-cache restart, SIGKILL, foreign-role refusal, HDD scrub

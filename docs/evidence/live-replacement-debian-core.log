@@ -1,0 +1,7 @@
+RUN live pool replacement enrollment faults
+  210 pool replacement enrollment persistence-fault scenarios
+RUN live pool replacement restarts
+  324 pool replacement durable-step restart scenarios
+RUN live pool replacement concurrency
+RUN live pool replacement
+PASS 5818 assertions

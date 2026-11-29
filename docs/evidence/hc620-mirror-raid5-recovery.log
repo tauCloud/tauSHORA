@@ -1,0 +1,57 @@
+root-owned results /var/tmp/taushora-hw2-root.wE48yVtO
+recovery.py: OK
+2026-11-22T16:25:53Z preflight hc620-acceptance 14 ['hdd1', 'hdd2', 'hdd3', 'hdd4']
+2026-11-22T16:26:05Z verified WWN and exclusive descriptor wwn-0xREDACTED-HDD1 8:16
+2026-11-22T16:26:07Z verified WWN and exclusive descriptor wwn-0xREDACTED-HDD2 8:32
+2026-11-22T16:26:08Z verified WWN and exclusive descriptor wwn-0xREDACTED-HDD3 8:48
+2026-11-22T16:26:10Z verified WWN and exclusive descriptor wwn-0xREDACTED-HDD4 8:64
+2026-11-22T16:26:10Z CMR scan hdd3 0 GiB
+2026-11-22T16:26:10Z CMR scan hdd4 0 GiB
+2026-11-22T16:26:10Z CMR scan hdd2 0 GiB
+2026-11-22T16:26:10Z CMR scan hdd1 0 GiB
+2026-11-22T16:29:49Z CMR scan hdd1 32 GiB
+2026-11-22T16:29:51Z CMR scan hdd4 32 GiB
+2026-11-22T16:29:52Z CMR scan hdd3 32 GiB
+2026-11-22T16:29:52Z CMR scan hdd2 32 GiB
+2026-11-22T16:33:30Z CMR scan hdd1 64 GiB
+2026-11-22T16:33:34Z CMR scan hdd4 64 GiB
+2026-11-22T16:33:35Z CMR scan hdd2 64 GiB
+2026-11-22T16:33:36Z CMR scan hdd3 64 GiB
+2026-11-22T16:37:12Z CMR scan hdd1 96 GiB
+2026-11-22T16:37:17Z CMR scan hdd4 96 GiB
+2026-11-22T16:37:19Z CMR scan hdd2 96 GiB
+2026-11-22T16:37:20Z CMR scan hdd3 96 GiB
+2026-11-22T16:40:53Z CMR scan hdd1 128 GiB
+2026-11-22T16:41:00Z CMR scan hdd4 128 GiB
+2026-11-22T16:41:03Z CMR scan hdd2 128 GiB
+2026-11-22T16:41:05Z CMR scan hdd3 128 GiB
+2026-11-22T16:41:15Z fixture cleared, member label retained hdd1 CMR bytes written 12582912 sequential zones reset 1
+2026-11-22T16:41:21Z fixture cleared, member label retained hdd4 CMR bytes written 12582912 sequential zones reset 1
+2026-11-22T16:41:24Z fixture cleared, member label retained hdd2 CMR bytes written 12582912 sequential zones reset 1
+2026-11-22T16:41:26Z fixture cleared, member label retained hdd3 CMR bytes written 12582912 sequential zones reset 1
+2026-11-22T16:42:33Z PASS recovery mirror surviving hdd2,hdd1 dd158abf873f33a22ed0134e1433298dfc7486aa2fa70bf1bf5f1bd2a617178d 3322c04f26cd9d266baaa5e536e357ae2628dd9ec56ce61966023cea0eea554b
+2026-11-22T16:42:38Z PASS recovery mirror surviving hdd1 dd158abf873f33a22ed0134e1433298dfc7486aa2fa70bf1bf5f1bd2a617178d 3322c04f26cd9d266baaa5e536e357ae2628dd9ec56ce61966023cea0eea554b
+2026-11-22T16:42:43Z PASS recovery mirror surviving hdd2 dd158abf873f33a22ed0134e1433298dfc7486aa2fa70bf1bf5f1bd2a617178d 3322c04f26cd9d266baaa5e536e357ae2628dd9ec56ce61966023cea0eea554b
+2026-11-22T16:42:59Z preflight hc620-hw2-mirror 14 ['hdd1', 'hdd2']
+2026-11-22T16:42:59Z PASS scrub mirror
+2026-11-22T16:43:00Z verified WWN and exclusive descriptor wwn-0xREDACTED-HDD1 8:16
+2026-11-22T16:43:02Z verified WWN and exclusive descriptor wwn-0xREDACTED-HDD2 8:32
+2026-11-22T16:43:02Z CMR scan hdd2 0 GiB
+2026-11-22T16:43:02Z CMR scan hdd1 0 GiB
+2026-11-22T16:46:41Z CMR scan hdd1 32 GiB
+2026-11-22T16:46:43Z CMR scan hdd2 32 GiB
+2026-11-22T16:50:22Z CMR scan hdd1 64 GiB
+2026-11-22T16:50:26Z CMR scan hdd2 64 GiB
+2026-11-22T16:54:04Z CMR scan hdd1 96 GiB
+2026-11-22T16:54:10Z CMR scan hdd2 96 GiB
+2026-11-22T16:57:45Z CMR scan hdd1 128 GiB
+2026-11-22T16:57:53Z CMR scan hdd2 128 GiB
+2026-11-22T16:58:06Z fixture cleared, member label retained hdd1 CMR bytes written 12582912 sequential zones reset 1
+2026-11-22T16:58:15Z fixture cleared, member label retained hdd2 CMR bytes written 12582912 sequential zones reset 1
+2026-11-22T16:59:57Z PASS recovery raid5 surviving hdd3,hdd2,hdd1 dd158abf873f33a22ed0134e1433298dfc7486aa2fa70bf1bf5f1bd2a617178d 3322c04f26cd9d266baaa5e536e357ae2628dd9ec56ce61966023cea0eea554b
+2026-11-22T17:00:07Z PASS recovery raid5 surviving hdd1,hdd2 dd158abf873f33a22ed0134e1433298dfc7486aa2fa70bf1bf5f1bd2a617178d 3322c04f26cd9d266baaa5e536e357ae2628dd9ec56ce61966023cea0eea554b
+2026-11-22T17:00:17Z PASS recovery raid5 surviving hdd1,hdd3 dd158abf873f33a22ed0134e1433298dfc7486aa2fa70bf1bf5f1bd2a617178d 3322c04f26cd9d266baaa5e536e357ae2628dd9ec56ce61966023cea0eea554b
+2026-11-22T17:00:28Z PASS recovery raid5 surviving hdd2,hdd3 dd158abf873f33a22ed0134e1433298dfc7486aa2fa70bf1bf5f1bd2a617178d 3322c04f26cd9d266baaa5e536e357ae2628dd9ec56ce61966023cea0eea554b
+2026-11-22T17:00:52Z preflight hc620-hw2-raid5 14 ['hdd1', 'hdd2', 'hdd3']
+2026-11-22T17:00:52Z PASS scrub raid5
+2026-11-22T17:00:52Z PASS hardware recovery phase

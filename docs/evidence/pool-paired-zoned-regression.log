@@ -1,0 +1,3 @@
+PASS: mirror pool ublk; deferred source write, unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL and independently degraded read-only export and pending-request shutdown
+PASS: raid5 pool ublk; deferred source write, unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL and independently degraded read-only export and pending-request shutdown
+PASS: raid6 pool ublk; deferred source write, unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL and independently degraded read-only export and pending-request shutdown

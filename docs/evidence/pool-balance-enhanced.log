@@ -1,0 +1,3 @@
+PASS mirror: paused move/SIGKILL/reassembly, queued source write, disjoint zoned and translated writes, fixed block extents, 4 completion-overlap reads, 4 independent maximum-loss combinations
+PASS raid5: paused move/SIGKILL/reassembly, queued source write, disjoint zoned and translated writes, fixed block extents, 4 completion-overlap reads, 9 independent maximum-loss combinations
+PASS raid6: paused move/SIGKILL/reassembly, queued source write, disjoint zoned and translated writes, fixed block extents, 4 completion-overlap reads, 36 independent maximum-loss combinations

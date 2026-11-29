@@ -1,0 +1,8 @@
+build/
+.xmake/
+*.snapshot
+__pycache__/
+# Personal working plan (Chinese), intentionally untracked
+docs/PLAN.md
+# Local-only material (baselines with device identities, scratch data), never committed
+local/

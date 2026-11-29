@@ -1,0 +1,5 @@
+59af97e475d27780104a968cd2718cad6962f33a3629a5a69c52cbbd73f308c1  original-host-tests
+RUN pool balance faults raid6 cancel
+  balance 4 members, cancel: 1208 persistence boundaries, 49 independent loss sets
+  shard 54/64: 94 workflows, 4606 balance workflow persistence-fault and independent member-loss scenarios
+PASS 27256 assertions

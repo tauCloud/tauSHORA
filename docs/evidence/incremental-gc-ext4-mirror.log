@@ -1,0 +1,27 @@
+{"member":"3036c914-0d1f-4636-9217-6194cfa45445","zone_bytes":33554432}
+{"member":"6648e39b-c585-4f83-a904-327006e0c361","zone_bytes":33554432}
+{"member":"d0918402-b2b4-42f1-9d5d-fc9643c54e9e","zone_bytes":33554432}
+{"member":"623226df-1a7c-4b65-a12d-d0a709a7fc93","zone_bytes":33554432}
+{"id":"7b583046-0ddc-487c-9ee5-8e5a45e5f816","name":"block-fs","sequence":1,"groups":[{"id":"915dcff0-5cfa-44fb-bace-124672dc6be1","layout":"mirror","members":2,"block_size":512,"zones":12,"zone_blocks":65536,"capacity_blocks":65536,"available":true,"writable":true}],"volumes":[],"move":null}
+{"mode":"disposable-write-through","slots":8}
+Linux taushora-lab 6.12.117+deb13-cloud-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.117-1 (2026-11-12) x86_64 GNU/Linux
+mke2fs 1.47.2 (1-Jan-2025)
+Creating filesystem with 16384 4k blocks and 16384 inodes
+
+Allocating group tables: 0/1   done                            
+Writing inode tables: 0/1   done                            
+Creating journal (1024 blocks): done
+Writing superblocks and filesystem accounting information: 0/1   done
+
+/var/tmp/taushora-pool-block-fs.ZOeOS2/mount: 54.8 MiB (57470976 bytes) trimmed
+/var/tmp/taushora-pool-block-fs.ZOeOS2/mount/preserved: OK
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+/dev/ublkb29: 13/16384 files (7.7% non-contiguous), 2353/16384 blocks
+{"collected":true}
+/var/tmp/taushora-pool-block-fs.ZOeOS2/mount/preserved: OK
+PASS: pool conventional ext4 on mirror; two-group translated storage, random overwrite/fsync, trim, daemon-death recovery, fsck and cross-group GC; cache mode=cache (cache mode removes the complete external cache before recovery)

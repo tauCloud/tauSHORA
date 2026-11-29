@@ -1,0 +1,55 @@
+{"member":"9f5507f1-340b-4db4-bd66-39820f0d2905","zone_bytes":67108864}
+{"member":"80968d78-c272-4808-8738-dae9f805f08b","zone_bytes":67108864}
+{"member":"a637274d-25cb-497f-80aa-1ac793d4156b","zone_bytes":67108864}
+{"member":"10729bf3-e99b-4737-81c3-5ed03c8f615e","zone_bytes":67108864}
+{"id":"f0f18969-0b41-4d38-bdb4-3c2e25658647","name":"filesystem","sequence":1,"groups":[{"id":"fad461c4-77f6-42ef-a9e1-0274229d6d94","layout":"mirror","members":2,"block_size":512,"zones":28,"zone_blocks":131072,"capacity_blocks":131072,"available":true,"writable":true}],"volumes":[],"move":null}
+Linux taushora-lab 6.12.117+deb13-cloud-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.117-1 (2026-11-12) x86_64 GNU/Linux
+btrfs-progs v6.14
+See https://btrfs.readthedocs.io for more information.
+
+Resetting device zones /dev/ublkb28 (16 zones) ...
+NOTE: several default settings have changed in version 5.15, please make sure
+      this does not affect your deployments:
+      - DUP for metadata (-m dup)
+      - enabled no-holes (-O no-holes)
+      - enabled free-space-tree (-R free-space-tree)
+
+Label:              (null)
+UUID:               6712cf83-d2a8-4c0e-8928-268d35497bbd
+Node size:          16384
+Sector size:        4096	(CPU page size: 4096)
+Filesystem size:    1.00GiB
+Block group profiles:
+  Data:             single           64.00MiB
+  Metadata:         DUP              64.00MiB
+  System:           DUP              64.00MiB
+SSD detected:       yes
+Zoned device:       yes
+  Zone size:        64.00MiB
+Features:           extref, skinny-metadata, no-holes, free-space-tree, zoned
+Checksum:           crc32c
+Number of devices:  1
+Devices:
+   ID        SIZE  ZONES  PATH        
+    1     1.00GiB     16  /dev/ublkb28
+
+/var/tmp/taushora-pool-fs.XNC9wV/mount/preserved: OK
+Resize device id 1 (/dev/ublkb28) from 1.00GiB to max
+Label: none  uuid: 6712cf83-d2a8-4c0e-8928-268d35497bbd
+	Total devices 1 FS bytes used 1196032
+	devid    1 size 2147483648 used 469762048 path /dev/ublkb28
+expanded payload: 1 MiB
+expanded payload: 129 MiB
+expanded payload: 257 MiB
+expanded payload: 385 MiB
+expanded payload: 513 MiB
+expanded payload: 641 MiB
+expanded payload: 769 MiB
+expanded payload: 897 MiB
+expanded payload: 1025 MiB
+expanded payload sha256: 5c54721876308f1b5f051187832a41f44c9d548caad5b00adc5f99585259671c
+/var/tmp/taushora-pool-fs.XNC9wV/mount/preserved: OK
+/var/tmp/taushora-pool-fs.XNC9wV/mount/concurrent: OK
+/var/tmp/taushora-pool-fs.XNC9wV/mount/expanded: OK
+/var/tmp/taushora-pool-fs.XNC9wV/mount/expected: OK
+PASS: Btrfs pool mirror; offline group enrollment, stable 1-to-2 GiB volume growth, online filesystem resize with fsync, 1025 MiB payload beyond original device capacity, SIGKILL re-export and complete payload hashes

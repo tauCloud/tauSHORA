@@ -1,0 +1,10 @@
+Host GCC 13 sanitizer binary on Debian 13 VM; ASAN_OPTIONS=detect_leaks=1
+Selected new adapter/native suites, not the full fault matrix
+RUN file device
+PASS 21 assertions
+RUN physical zones
+PASS 157 assertions
+RUN native placement
+PASS 145 assertions
+RUN native volumes
+PASS 196 assertions

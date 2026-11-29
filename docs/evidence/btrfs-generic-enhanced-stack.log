@@ -1,0 +1,114 @@
+[<0>] cow_file_range+0x5e4/0x6d0 [btrfs]
+[<0>] run_delalloc_cow+0x91/0xd0 [btrfs]
+[<0>] writepage_delalloc+0x31b/0x6a0 [btrfs]
+[<0>] extent_write_cache_pages+0x2af/0x880 [btrfs]
+[<0>] btrfs_writepages+0x75/0x120 [btrfs]
+[<0>] do_writepages+0xca/0x170
+[<0>] filemap_writeback+0xb8/0xe0
+[<0>] btrfs_fdatawrite_range+0x27/0x60 [btrfs]
+[<0>] start_ordered_ops.constprop.0+0x4d/0x80 [btrfs]
+[<0>] btrfs_sync_file+0xa2/0x590 [btrfs]
+[<0>] do_fsync+0x50/0xc0
+[<0>] __x64_sys_fsync+0x13/0x20
+[<0>] do_syscall_64+0xc4/0x560
+[<0>] entry_SYSCALL_64_after_hwframe+0x76/0x7e
+[15346.645846] R13: 0000000000a84590 R14: 0000000000a84590 R15: 00007f24b33bf088
+[15346.646201]  </TASK>
+[15467.448045] INFO: task kworker/u8:2:5305 blocked in I/O wait for more than 483 seconds.
+[15467.448722]       Not tainted 7.3.4+deb13-amd64 #1 Debian 7.3.4-1~bpo13+1
+[15467.449133] "echo 0 > /proc/sys/kernel/hung_task_timeout_secs" disables this message.
+[15467.449701] task:kworker/u8:2    state:D stack:0     pid:5305  tgid:5305  ppid:2      task_flags:0x4208060 flags:0x00080000
+[15467.450199] Workqueue: writeback wb_workfn (flush-btrfs-1)
+[15467.450634] Call Trace:
+[15467.451037]  <TASK>
+[15467.451514]  __schedule+0x52a/0x1080
+[15467.452045]  schedule+0x28/0xa0
+[15467.452483]  io_schedule+0x46/0x70
+[15467.452881]  folio_wait_bit_common+0x131/0x340
+[15467.453330]  ? __pfx_wake_page_function+0x10/0x10
+[15467.453729]  extent_write_cache_pages+0x67a/0x880 [btrfs]
+[15467.454306]  btrfs_writepages+0x75/0x120 [btrfs]
+[15467.454855]  do_writepages+0xca/0x170
+[15467.455239]  __writeback_single_inode+0x42/0x350
+[15467.455614]  writeback_sb_inodes+0x231/0x560
+[15467.456131]  __writeback_inodes_wb+0x4c/0xf0
+[15467.456559]  wb_writeback+0x1ac/0x310
+[15467.456962]  wb_workfn+0x392/0x470
+[15467.457366]  process_one_work+0x1cd/0x3c0
+[15467.459195]  worker_thread+0x1af/0x320
+[15467.459756]  ? __pfx_worker_thread+0x10/0x10
+[15467.460170]  kthread+0xe5/0x120
+[15467.460614]  ? __pfx_kthread+0x10/0x10
+[15467.461003]  ret_from_fork+0x2bc/0x350
+[15467.461384]  ? __pfx_kthread+0x10/0x10
+[15467.461743]  ret_from_fork_asm+0x1a/0x30
+[15467.462165]  </TASK>
+[15467.462556] INFO: task python3:7123 blocked in I/O wait for more than 604 seconds.
+[15467.463052]       Not tainted 7.3.4+deb13-amd64 #1 Debian 7.3.4-1~bpo13+1
+[15467.463504] "echo 0 > /proc/sys/kernel/hung_task_timeout_secs" disables this message.
+[15467.464071] task:python3         state:D stack:0     pid:7123  tgid:7123  ppid:1      task_flags:0x400100 flags:0x00080002
+[15467.464521] Call Trace:
+[15467.464900]  <TASK>
+[15467.465270]  ? __pfx_bit_wait_io+0x10/0x10
+[15467.465678]  __schedule+0x52a/0x1080
+[15467.466071]  ? __pfx_bit_wait_io+0x10/0x10
+[15467.466455]  schedule+0x28/0xa0
+[15467.466830]  io_schedule+0x46/0x70
+[15467.467204]  bit_wait_io+0x11/0x70
+[15467.467595]  __wait_on_bit+0x31/0x90
+[15467.468031]  out_of_line_wait_on_bit+0x93/0xb0
+[15467.468427]  ? __pfx_wake_bit_function+0x10/0x10
+[15467.468806]  cow_file_range+0x5e4/0x6d0 [btrfs]
+[15467.469337]  run_delalloc_cow+0x91/0xd0 [btrfs]
+[15467.469859]  writepage_delalloc+0x31b/0x6a0 [btrfs]
+[15467.470371]  extent_write_cache_pages+0x2af/0x880 [btrfs]
+[15467.470948]  btrfs_writepages+0x75/0x120 [btrfs]
+[15467.471498]  do_writepages+0xca/0x170
+[15467.471926]  filemap_writeback+0xb8/0xe0
+[15467.472321]  btrfs_fdatawrite_range+0x27/0x60 [btrfs]
+[15467.472816]  start_ordered_ops.constprop.0+0x4d/0x80 [btrfs]
+[15467.473297]  btrfs_sync_file+0xa2/0x590 [btrfs]
+[15467.473819]  do_fsync+0x50/0xc0
+[15467.474161]  __x64_sys_fsync+0x13/0x20
+[15467.474491]  do_syscall_64+0xc4/0x560
+[15467.474828]  ? irqentry_exit+0x48/0x740
+[15467.475157]  ? do_syscall_64+0x35/0x560
+[15467.475501]  entry_SYSCALL_64_after_hwframe+0x76/0x7e
+[15467.475900] RIP: 0033:0x7f24b361a3a7
+[15467.476283] RSP: 002b:00007ffe09ec5380 EFLAGS: 00000202 ORIG_RAX: 000000000000004a
+[15467.476632] RAX: ffffffffffffffda RBX: 00007f24b3586780 RCX: 00007f24b361a3a7
+[15467.476974] RDX: 0000000000000000 RSI: 0000000000000000 RDI: 0000000000000003
+[15467.477317] RBP: 0000000000000003 R08: 0000000000000000 R09: 0000000000000000
+[15467.477677] R10: 0000000000000000 R11: 0000000000000202 R12: 00007f24b33bf080
+[15467.478018] R13: 0000000000a84590 R14: 0000000000a84590 R15: 00007f24b33bf088
+[15467.478366]  </TASK>
+[15588.279992] INFO: task kworker/u8:2:5305 blocked in I/O wait for more than 604 seconds.
+[15588.280632]       Not tainted 7.3.4+deb13-amd64 #1 Debian 7.3.4-1~bpo13+1
+[15588.281042] "echo 0 > /proc/sys/kernel/hung_task_timeout_secs" disables this message.
+[15588.281526] task:kworker/u8:2    state:D stack:0     pid:5305  tgid:5305  ppid:2      task_flags:0x4208060 flags:0x00080000
+[15588.281971] Workqueue: writeback wb_workfn (flush-btrfs-1)
+[15588.282401] Call Trace:
+[15588.282796]  <TASK>
+[15588.283244]  __schedule+0x52a/0x1080
+[15588.283659]  schedule+0x28/0xa0
+[15588.284141]  io_schedule+0x46/0x70
+[15588.284560]  folio_wait_bit_common+0x131/0x340
+[15588.284981]  ? __pfx_wake_page_function+0x10/0x10
+[15588.285387]  extent_write_cache_pages+0x67a/0x880 [btrfs]
+[15588.285946]  btrfs_writepages+0x75/0x120 [btrfs]
+[15588.286474]  do_writepages+0xca/0x170
+[15588.286862]  __writeback_single_inode+0x42/0x350
+[15588.287229]  writeback_sb_inodes+0x231/0x560
+[15588.287608]  __writeback_inodes_wb+0x4c/0xf0
+[15588.288027]  wb_writeback+0x1ac/0x310
+[15588.288423]  wb_workfn+0x392/0x470
+[15588.288797]  process_one_work+0x1cd/0x3c0
+[15588.289156]  worker_thread+0x1af/0x320
+[15588.289516]  ? __pfx_worker_thread+0x10/0x10
+[15588.289876]  kthread+0xe5/0x120
+[15588.290247]  ? __pfx_kthread+0x10/0x10
+[15588.290629]  ret_from_fork+0x2bc/0x350
+[15588.290989]  ? __pfx_kthread+0x10/0x10
+[15588.291343]  ret_from_fork_asm+0x1a/0x30
+[15588.291804]  </TASK>
+[15588.292197] Future hung task reports are suppressed, see sysctl kernel.hung_task_warnings

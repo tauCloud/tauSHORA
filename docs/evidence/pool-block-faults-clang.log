@@ -1,0 +1,3 @@
+RUN pool block faults
+  14900 pool block write/discard/GC crash and independent-group-loss scenarios
+PASS 73975 assertions

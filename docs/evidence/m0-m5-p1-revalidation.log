@@ -1,0 +1,208 @@
+M0-M5 P1 verification, 2026-11-21 to 2026-11-22 (UTC)
+
+Outcome
+
+Remaining Release core cases 39/39 after retries, cumulative registry 96/96.
+
+Debian 13 stable passed 19/19 suites. Debian 13 Backports passed 18/19 with default writeback parameters across the initial runs and independent replays. Zoned XFS RAID6 passed its data-integrity checks with adjusted writeback parameters. The independent default-configuration run timed out.
+
+Core Release registry
+
+39/39 remaining cases passed after reruns, 96/96 cumulative.
+105 initial invocations, first-attempt failures {'FAILED rc=-11': 7, 'FAILED rc=1': 2}.
+8252186 assertions in accepted remaining runs; 40320 balance workflows, 1074680 independent recovery/loss combinations.
+
+00  PASS  pool balance faults mirror complete  (12/12, 501447 assertions)  7/12 FAILED rc=-11 -> retry-00-06.log
+01  PASS  pool balance faults mirror cancel  (12/12, 326143 assertions)
+02  PASS  pool balance faults raid5 complete  (12/12, 768564 assertions)  5/12 FAILED rc=-11 -> retry-02-04.log
+03  PASS  pool balance faults raid5 cancel  (12/12, 469338 assertions)  10/12 FAILED rc=-11 -> retry-03-09.log
+04  PASS  pool balance faults raid6 complete  (12/12, 2878503 assertions)
+05  PASS  pool balance faults raid6 cancel  (12/12, 1756255 assertions)  3/12 FAILED rc=-11 -> retry-05-02.log
+08  PASS  live pool replacement enrollment faults  (1/1, 2939 assertions)
+10  PASS  live pool replacement concurrency  (1/1, 85 assertions)
+15  PASS  checkpointed array faults  (1/1, 233724 assertions)  1/1 FAILED rc=-11 -> checkpointed-array-gdb.log
+16  PASS  checkpointed pool faults  (1/1, 201903 assertions)  1/1 FAILED rc=-11 -> retry-16-00.log
+21  PASS  control socket  (1/1, 37 assertions)  1/1 FAILED rc=1 -> socket-21.log
+22  PASS  control concurrency  (1/1, 4 assertions)  1/1 FAILED rc=1 -> socket-22.log
+24  PASS  live pool faults  (1/1, 35718 assertions)
+25  PASS  double paged array faults  (1/1, 165234 assertions)
+26  PASS  double paged pool faults  (1/1, 168143 assertions)
+28  PASS  native checksums rebuild faults  (1/1, 16634 assertions)
+36  PASS  paged pool block faults  (1/1, 127603 assertions)
+38  PASS  paged block rebuild  (1/1, 395 assertions)
+39  PASS  paged block rebuild faults  (1/1, 3702 assertions)
+40  PASS  paged block scaling  (1/1, 5 assertions)
+42  PASS  paged block faults  (1/1, 122334 assertions)
+51  PASS  file zoned  (1/1, 21 assertions)
+52  PASS  Linux guards  (1/1, 8 assertions)
+54  PASS  engine  (1/1, 60 assertions)
+55  PASS  block pressure  (1/1, 3 assertions)
+56  PASS  member maintenance  (1/1, 245 assertions)
+58  PASS  maintenance faults  (1/1, 29539 assertions)
+61  PASS  native faults  (1/1, 58312 assertions)
+65  PASS  native replacement faults  (1/1, 10626 assertions)
+67  PASS  native replacement foreground  (1/1, 9045 assertions)
+69  PASS  native replacement scan budget  (1/1, 2561 assertions)
+70  PASS  native replacement scan mutations  (1/1, 534 assertions)
+71  PASS  record cache  (1/1, 29 assertions)
+75  PASS  physical block  (1/1, 11892 assertions)
+76  PASS  physical block faults  (1/1, 90968 assertions)
+77  PASS  cache HDD faults  (1/1, 90968 assertions)
+83  PASS  pool block faults  (1/1, 73975 assertions)
+84  PASS  native multi-group faults  (1/1, 86478 assertions)  1/1 FAILED rc=-11 -> retry-84-00.log
+85  PASS  native multi-group format  (1/1, 8212 assertions)
+
+Original WSL2 faults and successful reruns
+
+PID 3168, operand RDX+8*RDI = 0x5a88de6a2098, reported 0x5e88de6a2098, delta 0x40000000000
+PID 3391, operand RDX+8*RDI = 0x5831f73a7098, reported 0x5c31f73a7098, delta 0x40000000000
+PID 3747, operand RDI+RDX-8 = 0x5d195f573330, reported 0x61195f573330, delta 0x40000000000
+PID 3959, operand RDX+2*R12 = 0x5bda12f74014, reported 0x5fda12f74014, delta 0x40000000000
+PID 4746, operand R13+RBX = 0x5dda36504479, reported 0x61da36504479, delta 0x40000000000
+PID 3172, operand RDI+RDX-8 = 0x57a1e187d820, reported 0x5ba1e187d820, delta 0x40000000000
+PID 5207, operand RDX+8*RDI = 0x583cc2fcd098, reported 0x5c3cc2fcd098, delta 0x40000000000
+
+The kernel-reported fault address is 4 TiB above the effective address in all seven captures. The underlying cause remains undetermined.
+
+Two sandboxed control socket tests failed to bind. The same executables passed the two cases with local Unix sockets enabled.
+
+Checkpointed array fault replay in the 6.12 Debian VM and under Clang ASan/UBSan (leak detection disabled) each passed 233724 assertions across 68490 crash and loss scenarios.
+
+Guest environment and binaries
+
+Debian 13 trixie, 6.12.117+deb13-amd64, package 6.12.117-1 from trixie/main and trixie-security/main.
+
+Debian 13 trixie, 7.3.4+deb13-amd64, package 7.3.4-1~bpo13+1 from trixie-backports/main.
+
+GCC 14.2.0 rebuilt the CLI, ublk frontend and Linux adapter helper. Both guests verified the same executables and source manifest.
+
+bb297a3ea85a75f039b44bc281aea7acbc08723085362867fbd5ae0c69117d84  build/taushora
+3b981392a5305b569c09e72d782d8c7ae5604967f9728702964a35a07347f06e  build/ublk_lab
+e1fdf9c8cd3839fb3d93aea389d12033f5fc5e789c2fce94aef7c1b6cd475ac8  build/linux-device
+882783f032c78fed39c45c03c0c4be3160646ac042d4f0a960b6c397747065f0  taushora_tests
+
+1ed433a1291016edef4c13e8afb85a6f692140e6cb4dc9b899b092f596676de3  source.sha256
+
+The first wide RAID6 test exceeded the 192 KiB CLI input limit at width 5. The corrected harness transfers the same payload in consecutive chunks and verifies the same degraded read. Corrected test script:
+
+b9209909564f28fc0612bb05898198b31409d4dad142f3570f45fe441e7b1930  tests/integration/native-pool-ublk.py
+
+baseline initial suite exit codes
+
+END p1-width rc=0 seconds=1
+END p1-replicas rc=0 seconds=0
+END p1-foreground rc=0 seconds=0
+END p1-growth rc=0 seconds=1
+END linux-adapter rc=0 seconds=206
+END native-pool rc=0 seconds=35
+END wide-raid6 rc=1 seconds=20
+END paired rc=0 seconds=36
+END live-control rc=0 seconds=36
+END balance rc=0 seconds=103
+END replacement rc=0 seconds=181
+END paired-replacement rc=0 seconds=204
+END cache rc=0 seconds=33
+END gc rc=0 seconds=763
+END ext4 rc=0 seconds=261
+END ordinary-xfs rc=0 seconds=458
+END btrfs-add-mirror rc=0 seconds=1993
+END btrfs-add-raid5 rc=0 seconds=2279
+END btrfs-add-raid6 rc=0 seconds=3229
+
+baseline wide RAID6 replay
+
+PASS: raid6 width=4 pool ublk; deferred source write, unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL and independently degraded read-only export and pending-request shutdown
+PASS: raid6 width=5 pool ublk; deferred source write, unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL and independently degraded read-only export and pending-request shutdown
+PASS: raid6 width=6 pool ublk; deferred source write, unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL and independently degraded read-only export and pending-request shutdown
+PASS: raid6 width=7 pool ublk; deferred source write, unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL and independently degraded read-only export and pending-request shutdown
+PASS: raid6 width=8 pool ublk; deferred source write, unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL and independently degraded read-only export and pending-request shutdown
+
+baseline live filesystem results
+
+PASS: btrfs-add live mirror; mounted group enrollment, two stable 16-zone volumes / Btrfs device add, concurrent fsync, 1025 MiB beyond old capacity, SIGKILL/reassembly and full payload hashes; paged HDD indexes
+
+PASS: btrfs-add live raid5; mounted group enrollment, two stable 16-zone volumes / Btrfs device add, concurrent fsync, 1025 MiB beyond old capacity, SIGKILL/reassembly and full payload hashes; paged HDD indexes
+
+PASS: btrfs-add live raid6; mounted group enrollment, two stable 16-zone volumes / Btrfs device add, concurrent fsync, 1025 MiB beyond old capacity, SIGKILL/reassembly and full payload hashes; paged HDD indexes
+
+6.12.117+deb13-amd64
+remaining test exports
+remaining test mounts
+remaining test mappings
+
+enhanced initial suite exit codes
+
+END p1-width rc=0 seconds=0
+END p1-replicas rc=0 seconds=1
+END p1-foreground rc=0 seconds=0
+END p1-growth rc=0 seconds=0
+END linux-adapter rc=0 seconds=200
+END native-pool rc=0 seconds=42
+END wide-raid6 rc=1 seconds=23
+END paired rc=0 seconds=39
+END live-control rc=0 seconds=36
+END balance rc=0 seconds=103
+END replacement rc=0 seconds=178
+END paired-replacement rc=0 seconds=206
+END cache rc=0 seconds=34
+END gc rc=0 seconds=770
+END ext4 rc=0 seconds=265
+END ordinary-xfs rc=0 seconds=460
+END xfs-mirror rc=0 seconds=2845
+END xfs-raid5 rc=0 seconds=3554
+END xfs-raid6 rc=0 seconds=3601
+
+enhanced wide RAID6 replay
+
+PASS: raid6 width=4 pool ublk; deferred source write, unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL and independently degraded read-only export and pending-request shutdown
+PASS: raid6 width=5 pool ublk; deferred source write, unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL and independently degraded read-only export and pending-request shutdown
+PASS: raid6 width=6 pool ublk; deferred source write, unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL and independently degraded read-only export and pending-request shutdown
+PASS: raid6 width=7 pool ublk; deferred source write, unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL and independently degraded read-only export and pending-request shutdown
+PASS: raid6 width=8 pool ublk; deferred source write, unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL and independently degraded read-only export and pending-request shutdown
+
+enhanced live filesystem results
+
+PASS: xfs live mirror; mounted group enrollment, 16+16 physical export zones / 32 dm zones, concurrent fsync, 1025 MiB beyond old capacity, SIGKILL/reassembly and full payload hashes; paged HDD indexes
+
+PASS: xfs live raid5; mounted group enrollment, 16+16 physical export zones / 32 dm zones, concurrent fsync, 1025 MiB beyond old capacity, SIGKILL/reassembly and full payload hashes; paged HDD indexes
+
+PASS: xfs live raid6; mounted group enrollment, 16+16 physical export zones / 32 dm zones, concurrent fsync, 1025 MiB beyond old capacity, SIGKILL/reassembly and full payload hashes; paged HDD indexes
+
+7.3.4+deb13-amd64
+remaining test exports
+remaining test mounts
+remaining test mappings
+
+Backports zoned XFS writeback conditions
+
+The mirror write stalled at 340 MiB with the upper and lower writers both in balance_dirty_pages. No ublk writes completed over repeated samples. The test resumed after setting strict_limit=1 and max_ratio=20 on the current test export and temporarily increasing vm.dirty_ratio from 20 to 40. The global setting returned to 20 after 120 seconds. The export settings disappeared on device removal.
+
+Automatic writeback interventions on the remaining Backports filesystems
+
+raid5 tuned=0
+2026-11-21T22:48:11Z raid6 stalled for five consecutive minutes, counters 353370112 86528 0
+vm.dirty_ratio = 40
+vm.dirty_ratio = 20
+raid6 current export strict_limit=1 max_ratio=20
+raid6 tuned=1
+
+Full per-case logs, guest results, kernel package provenance, initial failures and replays: /tmp/taushora-p1-complete.Q9IWZtUd
+
+Independent Backports default-configuration replay, mirror
+
+vm.dirty_ratio = 20
+vm.dirty_background_ratio = 10
+vm.dirty_bytes = 0
+vm.dirty_background_bytes = 0
+LIVE: xfs mirror, same daemon pid=18767, mounted throughout enrollment/growth, 32 foreground fsync writes, 16+16 physical export zones / 32 dm zones
+PASS: xfs live mirror; mounted group enrollment, 16+16 physical export zones / 32 dm zones, concurrent fsync, 1025 MiB beyond old capacity, SIGKILL/reassembly and full payload hashes; paged HDD indexes
+default replay clean
+
+Backports RAID6 independent default-configuration replay
+
+The workload reached 339 MiB (355467264 bytes). The file stopped growing at 00:12:28 UTC. Eleven one-minute samples between 00:36:31 and 00:46:32 recorded identical completed writes and sector counts for each of the three exports. The application writer and the ublk writer were waiting in balance_dirty_pages. The operator interrupted this additional verification at 00:47:25 after nearly 35 minutes without file growth. The run did not reach the payload/hash checks. After the interrupt the harness exceeded its 600-second unmount timeout. The mount drained. A separate cleanup verified zero references, removed the test mapping and sent SIGTERM to its exporter. The guest writeback parameters returned to their defaults. The original intervention-assisted run did complete its full-size payload and restart hash checks.
+
+/var/tmp/tau-live-fs-o00sgzlc/admin
+vm.dirty_ratio = 20
+vm.dirty_background_ratio = 10
+No test exports, mounts or mappings remain

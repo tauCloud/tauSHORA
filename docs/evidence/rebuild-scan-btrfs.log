@@ -1,0 +1,132 @@
+{"member":"1b77077e-aa7f-4c36-8567-25dd125c9d84","zone_bytes":67108864}
+{"member":"fa3a1c10-6337-498f-8d33-2a9944c08812","zone_bytes":67108864}
+Linux taushora-lab 6.12.117+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.117-1 (2026-11-12) x86_64 GNU/Linux
+  start: 0x000000000, len 0x020000, cap 0x020000, wptr 0x000000 reset:0 non-seq:0, zcond: 1(em) [type: 2(SEQ_WRITE_REQUIRED)]
+  start: 0x000020000, len 0x020000, cap 0x020000, wptr 0x000000 reset:0 non-seq:0, zcond: 1(em) [type: 2(SEQ_WRITE_REQUIRED)]
+btrfs-progs v6.14
+See https://btrfs.readthedocs.io for more information.
+
+Resetting device zones /dev/mapper/taushora-native-validation (16 zones) ...
+NOTE: several default settings have changed in version 5.15, please make sure
+      this does not affect your deployments:
+      - DUP for metadata (-m dup)
+      - enabled no-holes (-O no-holes)
+      - enabled free-space-tree (-R free-space-tree)
+
+Label:              (null)
+UUID:               177cf819-15f6-49eb-b235-df45c20ef653
+Node size:          16384
+Sector size:        4096	(CPU page size: 4096)
+Filesystem size:    1.00GiB
+Block group profiles:
+  Data:             single           64.00MiB
+  Metadata:         DUP              64.00MiB
+  System:           DUP              64.00MiB
+SSD detected:       yes
+Zoned device:       yes
+  Zone size:        64.00MiB
+Features:           extref, skinny-metadata, no-holes, free-space-tree, zoned
+Checksum:           crc32c
+Number of devices:  1
+Devices:
+   ID        SIZE  ZONES  PATH                                  
+    1     1.00GiB     16  /dev/mapper/taushora-native-validation
+
+{"member":"4add0bd3-5048-469c-b609-4943b70eb03c","zone_bytes":67108864}
+{"pool":"native-fs","sequence":106,"membership_epoch":1,"metadata_pending":false,"block_size":512,"volumes":[{"id":"filesystem","zones":32,"zone_blocks":131072,"capacity_blocks":131072}],"redundancy_restored":false,"rebuild":{"epoch":1,"zone":0,"member":0,"copied_bytes":0,"zones_done":0,"zones_total":32,"paused":true}}
+/var/tmp/taushora-native-fs.JvQl1B/mount/preserved: OK
+Resize device id 1 (/dev/mapper/taushora-native-validation) from 1.00GiB to max
+/var/tmp/taushora-native-fs.JvQl1B/mount/preserved: OK
+/var/tmp/taushora-native-fs.JvQl1B/mount/preserved: OK
+/var/tmp/taushora-native-fs.JvQl1B/mount/concurrent: OK
+PASS: btrfs on persistent native mirror; killed-daemon reopen, remount, concurrent fsync and 1-to-2 GiB dm growth
+PASS: native btrfs mirror foreground fsync and dm growth during physical member rebuild
+{"member":"0f8cf513-e969-43e0-9992-e11574c712b2","zone_bytes":33554432}
+{"member":"23b2a148-3e92-4a64-b724-b084d165af67","zone_bytes":33554432}
+{"member":"2efc6c20-009e-4330-a2ea-69424a4ab555","zone_bytes":33554432}
+Linux taushora-lab 6.12.117+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.117-1 (2026-11-12) x86_64 GNU/Linux
+  start: 0x000000000, len 0x020000, cap 0x020000, wptr 0x000000 reset:0 non-seq:0, zcond: 1(em) [type: 2(SEQ_WRITE_REQUIRED)]
+  start: 0x000020000, len 0x020000, cap 0x020000, wptr 0x000000 reset:0 non-seq:0, zcond: 1(em) [type: 2(SEQ_WRITE_REQUIRED)]
+btrfs-progs v6.14
+See https://btrfs.readthedocs.io for more information.
+
+Resetting device zones /dev/mapper/taushora-native-validation (16 zones) ...
+NOTE: several default settings have changed in version 5.15, please make sure
+      this does not affect your deployments:
+      - DUP for metadata (-m dup)
+      - enabled no-holes (-O no-holes)
+      - enabled free-space-tree (-R free-space-tree)
+
+Label:              (null)
+UUID:               42ad6074-dff8-4609-af8e-b5b3e459564c
+Node size:          16384
+Sector size:        4096	(CPU page size: 4096)
+Filesystem size:    1.00GiB
+Block group profiles:
+  Data:             single           64.00MiB
+  Metadata:         DUP              64.00MiB
+  System:           DUP              64.00MiB
+SSD detected:       yes
+Zoned device:       yes
+  Zone size:        64.00MiB
+Features:           extref, skinny-metadata, no-holes, free-space-tree, zoned
+Checksum:           crc32c
+Number of devices:  1
+Devices:
+   ID        SIZE  ZONES  PATH                                  
+    1     1.00GiB     16  /dev/mapper/taushora-native-validation
+
+{"member":"e849ce13-5961-4e42-82b1-4132a285126a","zone_bytes":33554432}
+{"pool":"native-fs","sequence":104,"membership_epoch":1,"metadata_pending":false,"block_size":512,"volumes":[{"id":"filesystem","zones":32,"zone_blocks":131072,"capacity_blocks":131072}],"redundancy_restored":false,"rebuild":{"epoch":1,"zone":0,"member":0,"copied_bytes":0,"zones_done":0,"zones_total":32,"paused":true}}
+/var/tmp/taushora-native-fs.zIn52z/mount/preserved: OK
+Resize device id 1 (/dev/mapper/taushora-native-validation) from 1.00GiB to max
+/var/tmp/taushora-native-fs.zIn52z/mount/preserved: OK
+/var/tmp/taushora-native-fs.zIn52z/mount/preserved: OK
+/var/tmp/taushora-native-fs.zIn52z/mount/concurrent: OK
+PASS: btrfs on persistent native raid5; killed-daemon reopen, remount, concurrent fsync and 1-to-2 GiB dm growth
+PASS: native btrfs raid5 foreground fsync and dm growth during physical member rebuild
+{"member":"28425f79-d71a-4dda-b04f-4d6091022075","zone_bytes":33554432}
+{"member":"e4cef056-8290-4370-b590-2e1af44b8232","zone_bytes":33554432}
+{"member":"5268cf67-2a0a-4704-b255-2f11f5a01b64","zone_bytes":33554432}
+{"member":"df4f441e-e013-4a7b-80c0-02b34f0b2f5f","zone_bytes":33554432}
+Linux taushora-lab 6.12.117+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.117-1 (2026-11-12) x86_64 GNU/Linux
+  start: 0x000000000, len 0x020000, cap 0x020000, wptr 0x000000 reset:0 non-seq:0, zcond: 1(em) [type: 2(SEQ_WRITE_REQUIRED)]
+  start: 0x000020000, len 0x020000, cap 0x020000, wptr 0x000000 reset:0 non-seq:0, zcond: 1(em) [type: 2(SEQ_WRITE_REQUIRED)]
+btrfs-progs v6.14
+See https://btrfs.readthedocs.io for more information.
+
+Resetting device zones /dev/mapper/taushora-native-validation (16 zones) ...
+NOTE: several default settings have changed in version 5.15, please make sure
+      this does not affect your deployments:
+      - DUP for metadata (-m dup)
+      - enabled no-holes (-O no-holes)
+      - enabled free-space-tree (-R free-space-tree)
+
+Label:              (null)
+UUID:               72143ca5-e3d5-4525-ba5d-1388ede3902e
+Node size:          16384
+Sector size:        4096	(CPU page size: 4096)
+Filesystem size:    1.00GiB
+Block group profiles:
+  Data:             single           64.00MiB
+  Metadata:         DUP              64.00MiB
+  System:           DUP              64.00MiB
+SSD detected:       yes
+Zoned device:       yes
+  Zone size:        64.00MiB
+Features:           extref, skinny-metadata, no-holes, free-space-tree, zoned
+Checksum:           crc32c
+Number of devices:  1
+Devices:
+   ID        SIZE  ZONES  PATH                                  
+    1     1.00GiB     16  /dev/mapper/taushora-native-validation
+
+{"member":"544d8bf6-44cd-4a81-8e7b-6cb04bdf0c28","zone_bytes":33554432}
+{"pool":"native-fs","sequence":104,"membership_epoch":1,"metadata_pending":false,"block_size":512,"volumes":[{"id":"filesystem","zones":32,"zone_blocks":131072,"capacity_blocks":131072}],"redundancy_restored":false,"rebuild":{"epoch":1,"zone":0,"member":0,"copied_bytes":0,"zones_done":0,"zones_total":32,"paused":true}}
+/var/tmp/taushora-native-fs.F9Wg1r/mount/preserved: OK
+Resize device id 1 (/dev/mapper/taushora-native-validation) from 1.00GiB to max
+/var/tmp/taushora-native-fs.F9Wg1r/mount/preserved: OK
+/var/tmp/taushora-native-fs.F9Wg1r/mount/preserved: OK
+/var/tmp/taushora-native-fs.F9Wg1r/mount/concurrent: OK
+PASS: btrfs on persistent native raid6; killed-daemon reopen, remount, concurrent fsync and 1-to-2 GiB dm growth
+PASS: native btrfs raid6 foreground fsync and dm growth during physical member rebuild

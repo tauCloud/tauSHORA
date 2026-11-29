@@ -1,0 +1,471 @@
+33ce17480408e392e1db80b4bee8b058473d64807f19241a286035663f4a6e29  cli
+5bbe754776d2f1a611943eb7559e3b97b20155ae675514d61ec663955db78304  daemon
+ccf17187eb28e8b54e7fc21c9405413d26344d2059632a7ac5c02e9cc821c4f1  new-probe
+bb92243a5a458c92d9eb31bd3add31be068c93fa53838e48eb451e9a5db15be7  old-probe
+2f1034ee60cf6bedfd7cd2ccf0ad97b2754acf5f49d2339688bd0b88ab5aeef8  workload.py
+62c0006c08b42f4672f4f4ceba7bad75a68bcfe2aa2261bd7365e3654603295a  compare.py
+9ad4ca4bc162125f156ad4211820ebf059d1418bee89875d9599319f384afc5a  layout.py
+71221c7488bd69cf811a385e566e55440c566887b76316cf673039fb1dbf3385  fio.tar.gz
+8b497572c60482e15d07ece2dcc8825308f091c8242d20c1dbb07e39970fac3b  xfs.tar.gz
+
+REDACTED-HDD1 sdb
+zoned host-managed
+write_cache write back
+fua 1
+rotational 1
+max_open_zones 128
+logical_block_size 4096
+physical_block_size 4096
+nr_requests 256
+scheduler none [mq-deadline] 
+REDACTED-HDD2 sdc
+zoned host-managed
+write_cache write back
+fua 1
+rotational 1
+max_open_zones 128
+logical_block_size 4096
+physical_block_size 4096
+nr_requests 256
+scheduler none [mq-deadline] 
+REDACTED-HDD3 sdd
+zoned host-managed
+write_cache write back
+fua 1
+rotational 1
+max_open_zones 128
+logical_block_size 4096
+physical_block_size 4096
+nr_requests 256
+scheduler none [mq-deadline] 
+REDACTED-HDD4 sde
+zoned host-managed
+write_cache write back
+fua 1
+rotational 1
+max_open_zones 128
+logical_block_size 4096
+physical_block_size 4096
+nr_requests 256
+scheduler none [mq-deadline] 
+
+results /var/tmp/tauext4-root.BmZZZhWw
+cli: OK
+daemon: OK
+old-probe: OK
+new-probe: OK
+layout.py: OK
+compare.py: OK
+workload.py: OK
+fio.tar.gz: OK
+xfs.tar.gz: OK
+{"event": "environment", "kernel": "7.3.4+deb13-amd64", "mkfs": "mkfs.xfs version 6.15.0", "pool": "92eef680-d417-49be-b4bd-7083dae9d5fc", "wwn": ["REDACTED-HDD1", "REDACTED-HDD2", "REDACTED-HDD3", "REDACTED-HDD4"]}
+{"event": "probe", "name": "new-probe"}
+blocks=1 sample=0 wall_ms=49.0342 checkpoints=1 write_bank=0/0/0 write_aux=12/163840/3.57299 write_data=0/0/0 read_bank=0/0/0 read_aux=12/163840/1.75627 read_data=0/0/0 fsync=4/0/85.2375 data_sync_ms=0 invalid_sync_ms=0 prepare_sync_ms=31.3564 cert_sync_ms=14.0388 reads_writes_ms=1.39361 zone_ioctl_ms=0 residual_ms=2.2453
+blocks=1 sample=1 wall_ms=31.1359 checkpoints=1 write_bank=0/0/0 write_aux=12/196608/3.40231 write_data=0/0/0 read_bank=0/0/0 read_aux=12/196608/1.96722 read_data=0/0/0 fsync=4/0/49.5428 data_sync_ms=0 invalid_sync_ms=0 prepare_sync_ms=15.2667 cert_sync_ms=12.4084 reads_writes_ms=1.32596 zone_ioctl_ms=0 residual_ms=2.13484
+blocks=1 sample=2 wall_ms=34.1422 checkpoints=1 write_bank=0/0/0 write_aux=12/229376/3.51795 write_data=0/0/0 read_bank=0/0/0 read_aux=12/229376/2.03116 read_data=0/0/0 fsync=4/0/51.0777 data_sync_ms=0 invalid_sync_ms=0 prepare_sync_ms=15.6922 cert_sync_ms=14.7243 reads_writes_ms=1.39777 zone_ioctl_ms=0 residual_ms=2.32794
+blocks=1 sample=3 wall_ms=31.2712 checkpoints=1 write_bank=0/0/0 write_aux=12/262144/3.46994 write_data=0/0/0 read_bank=0/0/0 read_aux=12/262144/2.09213 read_data=0/0/0 fsync=4/0/49.9769 data_sync_ms=0 invalid_sync_ms=0 prepare_sync_ms=15.3945 cert_sync_ms=12.1582 reads_writes_ms=1.37168 zone_ioctl_ms=0 residual_ms=2.3468
+blocks=1 sample=4 wall_ms=33.3579 checkpoints=1 write_bank=0/0/0 write_aux=12/294912/3.67754 write_data=0/0/0 read_bank=0/0/0 read_aux=12/294912/2.11445 read_data=0/0/0 fsync=4/0/49.8439 data_sync_ms=0 invalid_sync_ms=0 prepare_sync_ms=15.38 cert_sync_ms=13.9484 reads_writes_ms=1.3698 zone_ioctl_ms=0 residual_ms=2.65978
+blocks=1 sample=5 wall_ms=31.9725 checkpoints=1 write_bank=0/0/0 write_aux=12/327680/3.7465 write_data=0/0/0 read_bank=0/0/0 read_aux=12/327680/2.11702 read_data=0/0/0 fsync=4/0/42.7508 data_sync_ms=0 invalid_sync_ms=0 prepare_sync_ms=16.0014 cert_sync_ms=12.1014 reads_writes_ms=1.43135 zone_ioctl_ms=0 residual_ms=2.43842
+blocks=32 sample=0 wall_ms=100.74 checkpoints=1 write_bank=0/0/0 write_aux=16/655360/5.16836 write_data=4/262144/2.25188 read_bank=0/0/0 read_aux=18/663552/2.67485 read_data=4/262144/1.39908 fsync=4/0/215.8 data_sync_ms=61.6756 invalid_sync_ms=0 prepare_sync_ms=0 cert_sync_ms=13.3389 reads_writes_ms=3.17976 zone_ioctl_ms=16.2658 residual_ms=6.27997
+blocks=32 sample=1 wall_ms=78.7909 checkpoints=1 write_bank=0/0/0 write_aux=16/114688/4.74022 write_data=4/524288/5.48153 read_bank=0/0/0 read_aux=16/114688/1.71337 read_data=4/524288/1.6236 fsync=4/0/130.014 data_sync_ms=39.4015 invalid_sync_ms=0 prepare_sync_ms=0 cert_sync_ms=23.8231 reads_writes_ms=3.37141 zone_ioctl_ms=7.098 residual_ms=5.09685
+blocks=32 sample=2 wall_ms=89.3077 checkpoints=1 write_bank=0/0/0 write_aux=20/393216/5.62736 write_data=4/262144/2.09751 read_bank=0/0/0 read_aux=20/393216/2.15717 read_data=4/262144/1.24367 fsync=4/0/221.899 data_sync_ms=62.4883 invalid_sync_ms=0 prepare_sync_ms=0 cert_sync_ms=11.7011 reads_writes_ms=2.74374 zone_ioctl_ms=7.56214 residual_ms=4.81235
+blocks=32 sample=3 wall_ms=87.3292 checkpoints=1 write_bank=0/0/0 write_aux=24/655360/8.14607 write_data=4/262144/2.67372 read_bank=0/0/0 read_aux=24/655360/3.02773 read_data=4/262144/1.21748 fsync=4/0/221.455 data_sync_ms=58.6358 invalid_sync_ms=0 prepare_sync_ms=0 cert_sync_ms=11.283 reads_writes_ms=3.72422 zone_ioctl_ms=8.58325 residual_ms=5.10295
+blocks=32 sample=4 wall_ms=87.423 checkpoints=1 write_bank=0/0/0 write_aux=20/114688/5.58293 write_data=4/524288/5.58207 read_bank=0/0/0 read_aux=20/114688/1.97251 read_data=4/524288/1.68771 fsync=4/0/214.611 data_sync_ms=56.6891 invalid_sync_ms=0 prepare_sync_ms=0 cert_sync_ms=14.2725 reads_writes_ms=3.74979 zone_ioctl_ms=7.83805 residual_ms=4.87358
+blocks=32 sample=5 wall_ms=94.769 checkpoints=1 write_bank=0/0/0 write_aux=24/393216/7.45371 write_data=4/262144/3.11083 read_bank=0/0/0 read_aux=24/393216/2.65737 read_data=4/262144/1.36046 fsync=4/0/232.216 data_sync_ms=63.079 invalid_sync_ms=0 prepare_sync_ms=0 cert_sync_ms=15.2645 reads_writes_ms=3.53622 zone_ioctl_ms=8.14665 residual_ms=4.74264
+{"event": "mode", "name": "original-placement"}
+{"event": "start", "volume": "baseline"}
+{"event": "array", "group": {"available": true, "block_size": 4096, "capacity_blocks": 196608, "id": "4a70cffe-ba32-4e48-b2c9-3da7442384af", "layout": "raid5", "members": 4, "writable": false, "zone_blocks": 262144, "zones": 20}, "mode": "baseline", "pool": "92eef680-d417-49be-b4bd-7083dae9d5fc"}
+{"event": "hot_read_4k", "max_ms": 0.873996, "n": 256, "p50_ms": 0.223924, "p95_ms": 0.321268, "p99_ms": 0.583756}
+{"event": "hot_read_rate", "iops": 4179.636396776606}
+{"event": "fsync_4k", "max_ms": 181.916049, "n": 128, "p50_ms": 115.008299, "p95_ms": 173.418954, "p99_ms": 181.777878}
+{"event": "write_plus_fsync_4k", "max_ms": 181.941036, "n": 128, "p50_ms": 115.043757, "p95_ms": 173.444689, "p99_ms": 181.807816}
+{"event": "stream_window", "mib": 8, "seconds": 6.130484246008564, "window": 1}
+{"event": "stream_window", "mib": 8, "seconds": 6.369382708973717, "window": 2}
+{"event": "stream_window", "mib": 8, "seconds": 6.331833665957674, "window": 3}
+{"event": "stream_window", "mib": 8, "seconds": 6.216565625043586, "window": 4}
+{"event": "stream_window", "mib": 8, "seconds": 6.005363147996832, "window": 5}
+{"event": "stream_window", "mib": 8, "seconds": 6.027824404009152, "window": 6}
+{"event": "stream_window", "mib": 8, "seconds": 6.19711439096136, "window": 7}
+{"event": "stream_window", "mib": 8, "seconds": 6.03293033799855, "window": 8}
+{"event": "direct_write_128k", "max_ms": 182.874297, "n": 512, "p50_ms": 92.081167, "p95_ms": 106.737387, "p99_ms": 150.003231}
+{"event": "stream", "last32_mib_s": 1.318867973955122, "mib": 64, "mib_s": 1.2978420304915308, "seconds": 49.31262703501852}
+{"event": "stream_to_origin", "mib": 64, "mib_s": 1.2924568241884802, "seconds": 49.51809515198693}
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+/dev/ublkb28: 15/32768 files (6.7% non-contiguous), 22969/32768 blocks
+{"event": "verified", "file": "hot", "sha256": "0ecfc7601425928420f4d030e7887136fa90d5ae404adcd7c9db4bd98888cdbd"}
+{"event": "verified", "file": "sync", "sha256": "f9af504457a192ceb89d6c6aeaa57e5da3d5609b038f32155a5a6e1d0cb692a6"}
+{"event": "verified", "file": "stream", "sha256": "3ea77dd289906ef638572b6919c0681440d314b3b320016cad540792122e4358"}
+{"event": "pass", "mode": "baseline"}
+{"bs": "4k", "event": "fio", "iops": 6707.911511, "mib_s": 26.2021484375, "mode": "original-placement", "p50_us": 140.288, "p99_us": 226.304, "qd": 1, "rw": "randread"}
+{"bs": "4k", "event": "fio", "iops": 8452.580282, "mib_s": 33.0322265625, "mode": "original-placement", "p50_us": 3588.096, "p99_us": 7503.872, "qd": 32, "rw": "randread"}
+{"bs": "128k", "event": "fio", "iops": 14.911747, "mib_s": 2.0537109375, "mode": "original-placement", "p50_us": 876609.536, "p99_us": 2466250.752, "qd": 16, "rw": "write"}
+{"event": "dsync_stream", "mib": 16, "mib_s": 1.1321229924553753, "mode": "original-placement", "p50_ms": 93.340231, "p99_ms": 215.100675}
+{"event": "batch_counters", "lines": ["block_batch joined_writes=490 parallel_reads=4", "block_batch joined_writes=0 parallel_reads=0", "block_batch joined_writes=230 parallel_reads=57692"], "mode": "original-placement"}
+{"event": "mode", "name": "single-ext4"}
+{"event": "hot_read_4k", "max_ms": 0.181992, "n": 256, "p50_ms": 0.111618, "p95_ms": 0.146575, "p99_ms": 0.161189}
+{"event": "hot_read_rate", "iops": 7994.044436894514}
+{"event": "fsync_4k", "max_ms": 25.130094, "n": 128, "p50_ms": 24.998142, "p95_ms": 25.091109, "p99_ms": 25.110594}
+{"event": "write_plus_fsync_4k", "max_ms": 25.148238, "n": 128, "p50_ms": 25.02001, "p95_ms": 25.111359, "p99_ms": 25.130312}
+{"event": "stream_window", "mib": 8, "seconds": 0.08308863698039204, "window": 1}
+{"event": "stream_window", "mib": 8, "seconds": 0.08332988095935434, "window": 2}
+{"event": "stream_window", "mib": 8, "seconds": 0.0833010149654001, "window": 3}
+{"event": "stream_window", "mib": 8, "seconds": 0.08329142298316583, "window": 4}
+{"event": "stream_window", "mib": 8, "seconds": 0.08331886300584301, "window": 5}
+{"event": "stream_window", "mib": 8, "seconds": 0.08336247503757477, "window": 6}
+{"event": "stream_window", "mib": 8, "seconds": 0.0834054239676334, "window": 7}
+{"event": "stream_window", "mib": 8, "seconds": 0.08333991304971278, "window": 8}
+{"event": "direct_write_128k", "max_ms": 1.587478, "n": 512, "p50_ms": 0.286241, "p95_ms": 0.696981, "p99_ms": 1.505514}
+{"event": "stream", "last32_mib_s": 95.97312510814648, "mib": 64, "mib_s": 95.95517122904373, "seconds": 0.6669781230157241}
+{"event": "stream_to_origin", "mib": 64, "mib_s": 88.61909446017724}
+{"event": "verified", "file": "hot", "sha256": "0ecfc7601425928420f4d030e7887136fa90d5ae404adcd7c9db4bd98888cdbd"}
+{"event": "verified", "file": "sync", "sha256": "f9af504457a192ceb89d6c6aeaa57e5da3d5609b038f32155a5a6e1d0cb692a6"}
+{"event": "verified", "file": "stream", "sha256": "3ea77dd289906ef638572b6919c0681440d314b3b320016cad540792122e4358"}
+{"bs": "4k", "event": "fio", "iops": 9804.649419, "mib_s": 38.298828125, "mode": "single-ext4", "p50_us": 94.72, "p99_us": 146.432, "qd": 1, "rw": "randread"}
+{"bs": "4k", "event": "fio", "iops": 12886.63917, "mib_s": 50.353515625, "mode": "single-ext4", "p50_us": 2506.752, "p99_us": 2703.36, "qd": 32, "rw": "randread"}
+{"bs": "128k", "event": "fio", "iops": 1025.583706, "mib_s": 128.4306640625, "mode": "single-ext4", "p50_us": 2244.608, "p99_us": 126353.408, "qd": 16, "rw": "write"}
+{"event": "dsync_stream", "mib": 16, "mib_s": 13.283698142019988, "mode": "single-ext4", "p50_ms": 9.034549, "p99_ms": 11.058482}
+{"event": "mode", "name": "single-zoned-xfs"}
+meta-data=/dev/loop0             isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=4096  attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=4096  sunit=1 blks, lazy-count=1
+realtime =/dev/mapper/tau-layout-361494r extsz=4096   blocks=3145728, rtextents=3145728
+         =                       rgcount=48   rgsize=65536 extents
+         =                       zoned=1      start=0 reserved=0
+Discarding blocks...Done.
+Resetting zones...Done.
+{"event": "hot_read_4k", "max_ms": 0.1596, "n": 256, "p50_ms": 0.09676, "p95_ms": 0.129348, "p99_ms": 0.144961}
+{"event": "hot_read_rate", "iops": 9033.617797017501}
+{"event": "fsync_4k", "max_ms": 41.768617, "n": 128, "p50_ms": 41.654203, "p95_ms": 41.739685, "p99_ms": 41.754866}
+{"event": "write_plus_fsync_4k", "max_ms": 41.788439, "n": 128, "p50_ms": 41.681319, "p95_ms": 41.758647, "p99_ms": 41.775453}
+{"event": "stream_window", "mib": 8, "seconds": 0.091311139985919, "window": 1}
+{"event": "stream_window", "mib": 8, "seconds": 0.09166374703636393, "window": 2}
+{"event": "stream_window", "mib": 8, "seconds": 0.08319030003622174, "window": 3}
+{"event": "stream_window", "mib": 8, "seconds": 0.08330977999139577, "window": 4}
+{"event": "stream_window", "mib": 8, "seconds": 0.09161682496778667, "window": 5}
+{"event": "stream_window", "mib": 8, "seconds": 0.09165516501525417, "window": 6}
+{"event": "stream_window", "mib": 8, "seconds": 0.09154864103766158, "window": 7}
+{"event": "stream_window", "mib": 8, "seconds": 0.09159845695830882, "window": 8}
+{"event": "direct_write_128k", "max_ms": 30.904813, "n": 512, "p50_ms": 0.388056, "p95_ms": 0.888175, "p99_ms": 24.158863}
+{"event": "stream", "last32_mib_s": 87.33169490840767, "mib": 64, "mib_s": 89.32346653614029, "seconds": 0.7164970469893888}
+{"event": "stream_to_origin", "mib": 64, "mib_s": 73.33359564557566}
+{"event": "verified", "file": "hot", "sha256": "0ecfc7601425928420f4d030e7887136fa90d5ae404adcd7c9db4bd98888cdbd"}
+{"event": "verified", "file": "sync", "sha256": "f9af504457a192ceb89d6c6aeaa57e5da3d5609b038f32155a5a6e1d0cb692a6"}
+{"event": "verified", "file": "stream", "sha256": "3ea77dd289906ef638572b6919c0681440d314b3b320016cad540792122e4358"}
+{"bs": "4k", "event": "fio", "iops": 11789.026372, "mib_s": 46.05078125, "mode": "single-zoned-xfs", "p50_us": 79.36, "p99_us": 119.296, "qd": 1, "rw": "randread"}
+{"bs": "4k", "event": "fio", "iops": 10241.43964, "mib_s": 40.0205078125, "mode": "single-zoned-xfs", "p50_us": 3129.344, "p99_us": 3489.792, "qd": 32, "rw": "randread"}
+{"bs": "128k", "event": "fio", "iops": 1716.484608, "mib_s": 214.79296875, "mode": "single-zoned-xfs", "p50_us": 8454.144, "p99_us": 47972.352, "qd": 16, "rw": "write"}
+{"event": "dsync_stream", "mib": 16, "mib_s": 2.76699076756472, "mode": "single-zoned-xfs", "p50_ms": 41.669495, "p99_ms": 50.064232}
+device-mapper: remove ioctl on tau-layout-361494m  failed: Device or resource busy
+{"cmr_bytes": 1073741824, "cmr_start_bytes": 139586437120, "event": "layout_geometry", "logical_zones": 24, "physical_zones": 4096, "seq_start_bytes": 157840048128, "tail_slots": 1024}
+{"member":"20dfe545-33ba-4bcc-94b5-0be5a2674ef4","zone_bytes":268435456}
+{"member":"38c88ac4-3ae0-41cb-b448-d182a5dafecc","zone_bytes":268435456}
+{"member":"72844c9e-a197-477d-8d0f-37f5226bd616","zone_bytes":268435456}
+{"member":"73dfc80a-f93b-4e9b-9ed4-bfe22b519a3b","zone_bytes":268435456}
+{"id":"3e3a9f5c-55ca-4cbe-950a-eed4ff3d09f6","name":"hc620-ext4-wb","sequence":1,"groups":[{"id":"8132c04d-cdc5-4912-92c2-82e0524dbca9","layout":"raid5","members":4,"block_size":4096,"zones":20,"zone_blocks":262144,"capacity_blocks":196608,"available":true,"writable":true}],"volumes":[],"move":null,"directory_version":1,"balance":null}
+{"event": "mode", "name": "compact-nearby-placement"}
+{"event": "start", "volume": "baseline"}
+{"event": "array", "group": {"available": true, "block_size": 4096, "capacity_blocks": 196608, "id": "8132c04d-cdc5-4912-92c2-82e0524dbca9", "layout": "raid5", "members": 4, "writable": false, "zone_blocks": 262144, "zones": 20}, "mode": "baseline", "pool": "3e3a9f5c-55ca-4cbe-950a-eed4ff3d09f6"}
+{"event": "hot_read_4k", "max_ms": 0.911212, "n": 256, "p50_ms": 0.222768, "p95_ms": 0.313761, "p99_ms": 0.456384}
+{"event": "hot_read_rate", "iops": 4276.748673990733}
+{"event": "fsync_4k", "max_ms": 183.547611, "n": 128, "p50_ms": 113.411168, "p95_ms": 163.624053, "p99_ms": 171.84629}
+{"event": "write_plus_fsync_4k", "max_ms": 183.568789, "n": 128, "p50_ms": 113.447396, "p95_ms": 163.64729, "p99_ms": 171.883157}
+{"event": "stream_window", "mib": 8, "seconds": 6.359529423003551, "window": 1}
+{"event": "stream_window", "mib": 8, "seconds": 6.649905283993576, "window": 2}
+{"event": "stream_window", "mib": 8, "seconds": 6.279506505001336, "window": 3}
+{"event": "stream_window", "mib": 8, "seconds": 6.243895024002995, "window": 4}
+{"event": "stream_window", "mib": 8, "seconds": 6.324806283984799, "window": 5}
+{"event": "stream_window", "mib": 8, "seconds": 6.354762045957614, "window": 6}
+{"event": "stream_window", "mib": 8, "seconds": 6.491660557046998, "window": 7}
+{"event": "stream_window", "mib": 8, "seconds": 6.099932070006616, "window": 8}
+{"event": "direct_write_128k", "max_ms": 199.47571, "n": 512, "p50_ms": 98.309071, "p95_ms": 106.724082, "p99_ms": 166.763303}
+{"event": "stream", "last32_mib_s": 1.2662655290928047, "mib": 64, "mib_s": 1.2597135761724452, "seconds": 50.80519985698629}
+{"event": "stream_to_origin", "mib": 64, "mib_s": 1.2548607946821415, "seconds": 51.001673071004916}
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+/dev/ublkb28: 15/32768 files (6.7% non-contiguous), 22969/32768 blocks
+{"event": "verified", "file": "hot", "sha256": "0ecfc7601425928420f4d030e7887136fa90d5ae404adcd7c9db4bd98888cdbd"}
+{"event": "verified", "file": "sync", "sha256": "f9af504457a192ceb89d6c6aeaa57e5da3d5609b038f32155a5a6e1d0cb692a6"}
+{"event": "verified", "file": "stream", "sha256": "3ea77dd289906ef638572b6919c0681440d314b3b320016cad540792122e4358"}
+{"event": "pass", "mode": "baseline"}
+{"bs": "4k", "event": "fio", "iops": 6542.932133, "mib_s": 25.55859375, "mode": "compact-nearby-placement", "p50_us": 144.384, "p99_us": 230.4, "qd": 1, "rw": "randread"}
+{"bs": "4k", "event": "fio", "iops": 7614.144696, "mib_s": 29.7578125, "mode": "compact-nearby-placement", "p50_us": 3948.544, "p99_us": 8355.84, "qd": 32, "rw": "randread"}
+{"bs": "128k", "event": "fio", "iops": 16.069635, "mib_s": 2.2177734375, "mode": "compact-nearby-placement", "p50_us": 893386.752, "p99_us": 1619001.344, "qd": 16, "rw": "write"}
+{"event": "dsync_stream", "mib": 16, "mib_s": 1.2517295118316671, "mode": "compact-nearby-placement", "p50_ms": 98.301184, "p99_ms": 178.33868}
+{"event": "batch_counters", "lines": ["block_batch joined_writes=0 parallel_reads=0", "block_batch joined_writes=230 parallel_reads=57692", "block_batch joined_writes=472 parallel_reads=0", "block_batch joined_writes=0 parallel_reads=0", "block_batch joined_writes=230 parallel_reads=53029"], "mode": "compact-nearby-placement"}
+{"event": "mode", "name": "oversize-writeback"}
+{"event": "verified_cache_range", "length": 268435456, "offset": 1073741824, "serial": "REDACTED-OPTANE"}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 63214 0 204 0 2066 0 0 0 2066 0 2 0", "phase": "0-0"}
+{"epoch": 1, "event": "steady_window", "free": 63214, "inflight": 0, "mib": 8, "seconds": 0.008680143975652754, "total": 65280, "window": 1}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 61162 0 204 0 4118 0 0 0 4118 0 3 0", "phase": "0-1"}
+{"epoch": 1, "event": "steady_window", "free": 61162, "inflight": 0, "mib": 8, "seconds": 0.008653224969748408, "total": 65280, "window": 2}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 59110 0 204 0 6170 0 0 0 6170 0 4 0", "phase": "0-2"}
+{"epoch": 1, "event": "steady_window", "free": 59110, "inflight": 0, "mib": 8, "seconds": 0.008336627972312272, "total": 65280, "window": 3}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 57058 0 204 0 8222 0 0 0 8222 0 5 0", "phase": "0-3"}
+{"epoch": 1, "event": "steady_window", "free": 57058, "inflight": 0, "mib": 8, "seconds": 0.008248750993516296, "total": 65280, "window": 4}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 55006 0 204 0 10274 0 0 0 10274 0 6 0", "phase": "0-4"}
+{"epoch": 1, "event": "steady_window", "free": 55006, "inflight": 0, "mib": 8, "seconds": 0.008257886045612395, "total": 65280, "window": 5}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 52954 0 204 0 12326 0 0 0 12326 0 7 0", "phase": "0-5"}
+{"epoch": 1, "event": "steady_window", "free": 52954, "inflight": 0, "mib": 8, "seconds": 0.008276989043224603, "total": 65280, "window": 6}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 50902 0 204 0 14378 0 0 0 14378 0 8 0", "phase": "0-6"}
+{"epoch": 1, "event": "steady_window", "free": 50902, "inflight": 0, "mib": 8, "seconds": 0.008289563993457705, "total": 65280, "window": 7}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 48848 0 204 0 16432 0 0 0 16432 0 9 0", "phase": "0-7"}
+{"epoch": 1, "event": "steady_window", "free": 48848, "inflight": 0, "mib": 8, "seconds": 0.008628964016679674, "total": 65280, "window": 8}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 46794 0 204 0 18486 0 0 0 18486 0 10 0", "phase": "0-8"}
+{"epoch": 1, "event": "steady_window", "free": 46794, "inflight": 0, "mib": 8, "seconds": 0.0082228280371055, "total": 65280, "window": 9}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 44742 0 204 0 20538 0 0 0 20538 0 11 0", "phase": "0-9"}
+{"epoch": 1, "event": "steady_window", "free": 44742, "inflight": 0, "mib": 8, "seconds": 0.008187879982870072, "total": 65280, "window": 10}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 42690 0 204 0 22590 0 0 0 22590 0 12 0", "phase": "0-10"}
+{"epoch": 1, "event": "steady_window", "free": 42690, "inflight": 0, "mib": 8, "seconds": 0.00814911600900814, "total": 65280, "window": 11}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 40638 0 204 0 24642 0 0 0 24642 0 13 0", "phase": "0-11"}
+{"epoch": 1, "event": "steady_window", "free": 40638, "inflight": 0, "mib": 8, "seconds": 0.008519873023033142, "total": 65280, "window": 12}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 38586 0 204 0 26694 0 0 0 26694 0 14 0", "phase": "0-12"}
+{"epoch": 1, "event": "steady_window", "free": 38586, "inflight": 0, "mib": 8, "seconds": 0.00830641301581636, "total": 65280, "window": 13}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 36534 0 204 0 28746 0 0 0 28746 0 15 0", "phase": "0-13"}
+{"epoch": 1, "event": "steady_window", "free": 36534, "inflight": 0, "mib": 8, "seconds": 0.008037852006964386, "total": 65280, "window": 14}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 34482 0 204 0 30798 0 0 0 30798 0 16 0", "phase": "0-14"}
+{"epoch": 1, "event": "steady_window", "free": 34482, "inflight": 0, "mib": 8, "seconds": 0.008635553997009993, "total": 65280, "window": 15}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 32430 0 204 0 32850 0 0 0 32850 0 17 0", "phase": "0-15"}
+{"epoch": 1, "event": "steady_window", "free": 32430, "inflight": 0, "mib": 8, "seconds": 0.008391970011871308, "total": 65280, "window": 16}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 30378 0 204 0 34902 0 0 0 34902 0 18 0", "phase": "0-16"}
+{"epoch": 1, "event": "steady_window", "free": 30378, "inflight": 0, "mib": 8, "seconds": 0.008571121958084404, "total": 65280, "window": 17}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 28326 0 204 0 36954 0 0 0 36954 0 19 0", "phase": "0-17"}
+{"epoch": 1, "event": "steady_window", "free": 28326, "inflight": 0, "mib": 8, "seconds": 0.008450706023722887, "total": 65280, "window": 18}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 26274 0 204 0 39006 0 0 0 39006 0 20 0", "phase": "0-18"}
+{"epoch": 1, "event": "steady_window", "free": 26274, "inflight": 0, "mib": 8, "seconds": 0.008234077948145568, "total": 65280, "window": 19}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 24222 0 204 0 41058 0 0 0 41058 0 21 0", "phase": "0-19"}
+{"epoch": 1, "event": "steady_window", "free": 24222, "inflight": 0, "mib": 8, "seconds": 0.008688686008099467, "total": 65280, "window": 20}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 22170 0 204 0 43110 0 0 0 43110 0 22 0", "phase": "0-20"}
+{"epoch": 1, "event": "steady_window", "free": 22170, "inflight": 0, "mib": 8, "seconds": 0.008219773008022457, "total": 65280, "window": 21}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 20118 0 204 0 45162 0 0 0 45162 0 23 0", "phase": "0-21"}
+{"epoch": 1, "event": "steady_window", "free": 20118, "inflight": 0, "mib": 8, "seconds": 0.00833107903599739, "total": 65280, "window": 22}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 18064 0 204 0 47216 0 0 0 47216 0 24 0", "phase": "0-22"}
+{"epoch": 1, "event": "steady_window", "free": 18064, "inflight": 0, "mib": 8, "seconds": 0.008373454969841987, "total": 65280, "window": 23}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 16010 0 204 0 49270 0 0 0 49270 0 25 0", "phase": "0-23"}
+{"epoch": 1, "event": "steady_window", "free": 16010, "inflight": 0, "mib": 8, "seconds": 0.008534191991202533, "total": 65280, "window": 24}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 13958 0 204 0 51322 0 0 0 51322 0 26 0", "phase": "0-24"}
+{"epoch": 1, "event": "steady_window", "free": 13958, "inflight": 0, "mib": 8, "seconds": 0.008381017949432135, "total": 65280, "window": 25}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 11906 0 204 0 53374 0 0 0 53374 0 27 0", "phase": "0-25"}
+{"epoch": 1, "event": "steady_window", "free": 11906, "inflight": 0, "mib": 8, "seconds": 0.008658315986394882, "total": 65280, "window": 26}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 9854 0 204 0 55426 0 0 0 55426 0 28 0", "phase": "0-26"}
+{"epoch": 1, "event": "steady_window", "free": 9854, "inflight": 0, "mib": 8, "seconds": 0.008725708001293242, "total": 65280, "window": 27}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 7802 0 204 0 57478 0 0 0 57478 0 29 0", "phase": "0-27"}
+{"epoch": 1, "event": "steady_window", "free": 7802, "inflight": 0, "mib": 8, "seconds": 0.008393110008910298, "total": 65280, "window": 28}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 5750 0 204 0 59530 0 0 0 59530 0 30 0", "phase": "0-28"}
+{"epoch": 1, "event": "steady_window", "free": 5750, "inflight": 0, "mib": 8, "seconds": 0.008611801022198051, "total": 65280, "window": 29}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 3698 0 204 0 61582 0 0 0 61582 0 31 0", "phase": "0-29"}
+{"epoch": 1, "event": "steady_window", "free": 3698, "inflight": 0, "mib": 8, "seconds": 0.008602968999184668, "total": 65280, "window": 30}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 1646 0 204 0 63634 0 0 0 63634 0 32 0", "phase": "0-30"}
+{"epoch": 1, "event": "steady_window", "free": 1646, "inflight": 0, "mib": 8, "seconds": 0.00832430797163397, "total": 65280, "window": 31}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 65686 0 0 406 65280 0 33 0", "phase": "0-31"}
+{"epoch": 1, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 1.319797431002371, "total": 65280, "window": 32}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 67742 0 0 2462 65280 0 35 0", "phase": "0-32"}
+{"epoch": 1, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 6.092172400036361, "total": 65280, "window": 33}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 69798 0 0 4518 65280 0 37 0", "phase": "0-33"}
+{"epoch": 1, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 6.1018473879667, "total": 65280, "window": 34}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 71854 0 0 6574 65280 0 39 0", "phase": "0-34"}
+{"epoch": 1, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 6.175442821986508, "total": 65280, "window": 35}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 73910 0 0 8630 65280 0 41 0", "phase": "0-35"}
+{"epoch": 1, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 6.172050676017534, "total": 65280, "window": 36}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 75975 0 1 10694 65280 0 43 0", "phase": "0-36"}
+{"epoch": 1, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 6.256540535017848, "total": 65280, "window": 37}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 78033 0 1 12752 65280 0 45 0", "phase": "0-37"}
+{"epoch": 1, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 6.263722568983212, "total": 65280, "window": 38}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 80089 0 1 14808 65280 0 47 0", "phase": "0-38"}
+{"epoch": 1, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 6.348929476982448, "total": 65280, "window": 39}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 82147 0 1 16866 65280 0 49 0", "phase": "0-39"}
+{"epoch": 1, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 6.2743566039716825, "total": 65280, "window": 40}
+{"epoch": 1, "event": "steady_pass", "mib": 320, "seconds": 51.35797440301394}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 84198 0 65 16869 65280 0 50 0", "phase": "1-0"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.1299678009818308, "total": 65280, "window": 1}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 86249 0 129 16872 65280 0 51 0", "phase": "1-1"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.0857050430495292, "total": 65280, "window": 2}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 88300 0 193 16875 65280 0 52 0", "phase": "1-2"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.08007432200247422, "total": 65280, "window": 3}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 90351 0 257 16878 65280 0 53 0", "phase": "1-3"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.08460219000698999, "total": 65280, "window": 4}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 92402 0 321 16881 65280 0 54 0", "phase": "1-4"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.08086321101291105, "total": 65280, "window": 5}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 94453 0 385 16884 65280 0 55 0", "phase": "1-5"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.08068611699854955, "total": 65280, "window": 6}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 96504 0 449 16887 65280 0 56 0", "phase": "1-6"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.14434835501015186, "total": 65280, "window": 7}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 98555 0 513 16890 65280 0 57 0", "phase": "1-7"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.20573845400940627, "total": 65280, "window": 8}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 100606 0 577 16893 65280 0 58 0", "phase": "1-8"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.13040254701627418, "total": 65280, "window": 9}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 102657 0 641 16896 65280 0 59 0", "phase": "1-9"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.08067008800571784, "total": 65280, "window": 10}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 104708 0 705 16899 65280 0 60 0", "phase": "1-10"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.0809302749694325, "total": 65280, "window": 11}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 106759 0 769 16902 65280 0 61 0", "phase": "1-11"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.08463784196646884, "total": 65280, "window": 12}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 108810 0 833 16905 65280 0 62 0", "phase": "1-12"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.08892359997844324, "total": 65280, "window": 13}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 110861 0 897 16908 65280 0 63 0", "phase": "1-13"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.08085788798052818, "total": 65280, "window": 14}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 112912 0 961 16911 65280 0 64 0", "phase": "1-14"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.08097915496909991, "total": 65280, "window": 15}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 114963 0 1025 16914 65280 0 65 0", "phase": "1-15"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.08099912002217025, "total": 65280, "window": 16}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 117014 0 1089 16917 65280 0 66 0", "phase": "1-16"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.13080040004570037, "total": 65280, "window": 17}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 119065 0 1153 16920 65280 0 67 0", "phase": "1-17"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.08091667096596211, "total": 65280, "window": 18}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 121116 0 1217 16923 65280 0 68 0", "phase": "1-18"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.08916328701889142, "total": 65280, "window": 19}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 123167 0 1281 16926 65280 0 69 0", "phase": "1-19"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.08099495898932219, "total": 65280, "window": 20}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 125218 0 1345 16929 65280 0 70 0", "phase": "1-20"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.08069560799049214, "total": 65280, "window": 21}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 127269 0 1409 16932 65280 0 71 0", "phase": "1-21"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.08082417998230085, "total": 65280, "window": 22}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 129320 0 1473 16935 65280 0 72 0", "phase": "1-22"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.08087852003518492, "total": 65280, "window": 23}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 131371 0 1537 16938 65280 0 73 0", "phase": "1-23"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.08081054798094556, "total": 65280, "window": 24}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 133422 0 1601 16941 65280 0 74 0", "phase": "1-24"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.1307913069613278, "total": 65280, "window": 25}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 135473 0 1665 16944 65280 0 75 0", "phase": "1-25"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.08599126397166401, "total": 65280, "window": 26}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 137524 0 1729 16947 65280 0 76 0", "phase": "1-26"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.08017293800367042, "total": 65280, "window": 27}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 139575 0 1793 16950 65280 0 77 0", "phase": "1-27"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.08489913697121665, "total": 65280, "window": 28}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 141626 0 1857 16953 65280 0 78 0", "phase": "1-28"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.08062043000245467, "total": 65280, "window": 29}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 143677 0 1921 16956 65280 0 79 0", "phase": "1-29"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.08073220500955358, "total": 65280, "window": 30}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 145728 0 1985 16959 65280 0 80 0", "phase": "1-30"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.08066101401345804, "total": 65280, "window": 31}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 147779 0 2037 17364 65280 0 81 0", "phase": "1-31"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 1.3781797919655219, "total": 65280, "window": 32}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 149833 0 2037 19418 65280 0 83 0", "phase": "1-32"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 6.564766606956255, "total": 65280, "window": 33}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 151889 0 2037 21474 65280 0 85 0", "phase": "1-33"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 6.7169474010006525, "total": 65280, "window": 34}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 153943 0 2037 23528 65280 0 87 0", "phase": "1-34"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 6.69962160801515, "total": 65280, "window": 35}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 155997 0 2037 25582 65280 0 89 0", "phase": "1-35"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 6.707832962041721, "total": 65280, "window": 36}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 158051 0 2037 27636 65280 0 91 0", "phase": "1-36"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 6.483297398954164, "total": 65280, "window": 37}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 160105 0 2037 29690 65280 0 93 0", "phase": "1-37"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 6.396981085999869, "total": 65280, "window": 38}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 162159 0 2037 31744 65280 0 95 0", "phase": "1-38"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 6.597005657036789, "total": 65280, "window": 39}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 164213 0 2037 33798 65280 0 97 0", "phase": "1-39"}
+{"epoch": 2, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 6.6020810709451325, "total": 65280, "window": 40}
+{"epoch": 2, "event": "steady_pass", "mib": 320, "seconds": 57.183182551001664}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 166264 0 2101 33801 65280 0 98 0", "phase": "2-0"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.10695318295620382, "total": 65280, "window": 1}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 168315 0 2165 33804 65280 0 99 0", "phase": "2-1"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.10561931098345667, "total": 65280, "window": 2}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 170366 0 2229 33807 65280 0 100 0", "phase": "2-2"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.10580545599805191, "total": 65280, "window": 3}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 172417 0 2293 33810 65280 0 101 0", "phase": "2-3"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.10602515400387347, "total": 65280, "window": 4}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 174468 0 2357 33813 65280 0 102 0", "phase": "2-4"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.16106995602604002, "total": 65280, "window": 5}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 176519 0 2421 33816 65280 0 103 0", "phase": "2-5"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.10910139000043273, "total": 65280, "window": 6}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 178570 0 2485 33819 65280 0 104 0", "phase": "2-6"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.09998783504124731, "total": 65280, "window": 7}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 180621 0 2549 33822 65280 0 105 0", "phase": "2-7"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.11161066801287234, "total": 65280, "window": 8}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 182672 0 2613 33825 65280 0 106 0", "phase": "2-8"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.10594583203783259, "total": 65280, "window": 9}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 184723 0 2677 33828 65280 0 107 0", "phase": "2-9"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.10586154100019485, "total": 65280, "window": 10}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 186774 0 2741 33831 65280 0 108 0", "phase": "2-10"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.10851517098490149, "total": 65280, "window": 11}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 188825 0 2805 33834 65280 0 109 0", "phase": "2-11"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.11138775601284578, "total": 65280, "window": 12}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 190876 0 2869 33837 65280 0 110 0", "phase": "2-12"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.16116313397651538, "total": 65280, "window": 13}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 192927 0 2933 33840 65280 0 111 0", "phase": "2-13"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.11752065597102046, "total": 65280, "window": 14}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 194978 0 2997 33843 65280 0 112 0", "phase": "2-14"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.10018751199822873, "total": 65280, "window": 15}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 197029 0 3061 33846 65280 0 113 0", "phase": "2-15"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.10327655100263655, "total": 65280, "window": 16}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 199080 0 3125 33849 65280 0 114 0", "phase": "2-16"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.10592715500388294, "total": 65280, "window": 17}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 201131 0 3189 33852 65280 0 115 0", "phase": "2-17"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.10589430696563795, "total": 65280, "window": 18}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 203182 0 3253 33855 65280 0 116 0", "phase": "2-18"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.10526287200627849, "total": 65280, "window": 19}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 205233 0 3317 33858 65280 0 117 0", "phase": "2-19"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.10548694798490033, "total": 65280, "window": 20}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 207284 0 3381 33861 65280 0 118 0", "phase": "2-20"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.1609955329913646, "total": 65280, "window": 21}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 209335 0 3445 33864 65280 0 119 0", "phase": "2-21"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.10071378794964403, "total": 65280, "window": 22}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 211386 0 3509 33867 65280 0 120 0", "phase": "2-22"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.10056650103069842, "total": 65280, "window": 23}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 213437 0 3573 33870 65280 0 121 0", "phase": "2-23"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.10382130899233744, "total": 65280, "window": 24}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 215488 0 3637 33873 65280 0 122 0", "phase": "2-24"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.10626864299410954, "total": 65280, "window": 25}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 217539 0 3701 33876 65280 0 123 0", "phase": "2-25"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.10638225905131549, "total": 65280, "window": 26}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 219590 0 3765 33879 65280 0 124 0", "phase": "2-26"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.10606852394994348, "total": 65280, "window": 27}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 221641 0 3829 33882 65280 0 125 0", "phase": "2-27"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.10602398699847981, "total": 65280, "window": 28}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 223692 0 3893 33885 65280 0 126 0", "phase": "2-28"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.16156044998206198, "total": 65280, "window": 29}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 225743 0 3957 33888 65280 0 127 0", "phase": "2-29"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.10066580603597686, "total": 65280, "window": 30}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 227794 0 4021 33891 65280 0 128 0", "phase": "2-30"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 0.10072323703207076, "total": 65280, "window": 31}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 229845 0 4073 34296 65280 0 129 0", "phase": "2-31"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 1.3324468769715168, "total": 65280, "window": 32}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 231899 0 4073 36350 65280 0 131 0", "phase": "2-32"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 7.589036795019638, "total": 65280, "window": 33}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 233953 0 4073 38404 65280 0 133 0", "phase": "2-33"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 6.93636668700492, "total": 65280, "window": 34}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 236007 0 4073 40458 65280 0 135 0", "phase": "2-34"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 7.166388593032025, "total": 65280, "window": 35}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 238061 0 4073 42512 65280 0 137 0", "phase": "2-35"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 7.2585265769739635, "total": 65280, "window": 36}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 240115 0 4073 44566 65280 0 139 0", "phase": "2-36"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 7.242688931000885, "total": 65280, "window": 37}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 242169 0 4073 46620 65280 0 141 0", "phase": "2-37"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 7.747049153025728, "total": 65280, "window": 38}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 244223 0 4073 48674 65280 0 143 0", "phase": "2-38"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 7.376513894996606, "total": 65280, "window": 39}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 0 0 204 0 246277 0 4073 50728 65280 0 145 0", "phase": "2-39"}
+{"epoch": 3, "event": "steady_window", "free": 0, "inflight": 0, "mib": 8, "seconds": 7.5386547920061275, "total": 65280, "window": 40}
+{"epoch": 3, "event": "steady_pass", "mib": 320, "seconds": 63.78584505303297}
+{"event": "writecache_status", "line": "0 786432 writecache 0 65280 65280 0 204 0 246282 0 4077 50729 65280 0 152 0", "phase": "suspended_clean"}
+{"drain_seconds": 103.20593904901762, "event": "steady_drain", "mib": 960, "total_seconds": 275.60659298603423}
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+/dev/ublkb28: 13/98304 files (0.0% non-contiguous), 92302/98304 blocks
+{"event": "restored_cache_range", "length": 268435456, "offset": 1073741824}
+{"event": "steady_verified", "sha256": "6ba606a37964e32aa0b91282ce315ff311ede76778943d782518552cac310526", "size": 335544320}
+PASS original RAID5 and 960 MiB writeback with HDD-only recovery
+HW_RC 0
+
+Post-run read-only inventory: ublk 28 absent, tau-layout / tau-near / tau-wb mappings absent, four enrolled HC620s and P4801X present with zero holders. SSH multiplex master closed.

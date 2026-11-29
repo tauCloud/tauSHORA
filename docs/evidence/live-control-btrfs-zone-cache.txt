@@ -1,0 +1,34 @@
+Btrfs live single-device zoned resize investigation, 2026-11-21.
+
+Observed baseline: 6.12.117+deb13-cloud-amd64. A mounted 1 GiB Btrfs filesystem
+accepted a dm-linear reload and resize to 2 GiB. Both fresh underlying exports
+reported 16 zones; the dm device reported 32 zones and 4194304 sectors. The
+subsequent data workload failed with ENOSPC after the 385 MiB progress marker.
+The daemon logged no I/O failure; the guest root filesystem retained >8 GiB free.
+See live-control-btrfs-dm-enospc.log. This is NOT a successful growth acceptance.
+
+Inspected the exact Debian linux-source-6.12 version 6.12.117-1 package, downloaded
+inside the VM using apt-get download and extracted without installing a kernel.
+Package and extracted file SHA256 values:
+9141325315c7f1eca682113d185a8c77c82814aa6e32f7e127e61d6106403835  linux-source-6.12_6.12.117-1_all.deb
+ad95b1470431f049366aa7a7c3a1aeb63eaa04763b08f0657e5d12984e910071  linux-source-6.12/fs/btrfs/ioctl.c
+a2398583a228c75f8742e2043a4428d21cd65a3915925274ec24e9beb459383d  linux-source-6.12/fs/btrfs/volumes.c
+21237c8f526e5b9be40031da1eda67d9ab80aee120a0a56c3478965c4089a0fa  linux-source-6.12/fs/btrfs/zoned.c
+
+Code findings: btrfs_grow_device in fs/btrfs/volumes.c updates device capacity and
+free-space accounting without refreshing device->zone_info. In fs/btrfs/zoned.c,
+btrfs_find_allocatable_zones excludes candidates whose end exceeds the cached
+nr_zones. The cache is initially populated from block-device geometry. These
+findings explain why reported growth can leave the appended zones unavailable;
+we did not instrument or read the live kernel object's cached value.
+
+Upstream v6.12 has the same relevant structure:
+https://github.com/torvalds/linux/blob/v6.12/fs/btrfs/volumes.c#L2759
+https://github.com/torvalds/linux/blob/v6.12/fs/btrfs/zoned.c#L977
+
+The original M0 resize smoke test wrote only a small payload and did not prove
+allocation beyond the original device. Its capacity result must not be treated
+as full single-device zoned online-growth qualification. Existing offline
+re-export/mount/resize acceptance is separate. An online Btrfs device-add test
+uses a newly created protected pool volume; it is a different filesystem layout
+and requires restoring both stable volume exports on reassembly.

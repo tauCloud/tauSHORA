@@ -1,0 +1,4 @@
+RUN file zoned
+PASS 21 assertions
+RUN native replicated tails
+PASS 25 assertions

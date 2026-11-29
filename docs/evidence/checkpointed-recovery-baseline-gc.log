@@ -1,0 +1,15 @@
+paged_mapping=True
+checkpointed_recovery=True
+paged_checksums=True
+  mirror native: steps=330 copies=322 reclaimed=8 deferrals=330 concurrent_reads=380
+PASS mirror native block: saturated GC, disjoint direct reads, flush, full HDD-only restart oracle, owned-write shutdown and strict scrub
+  mirror pool: steps=330 copies=322 reclaimed=8 deferrals=330 concurrent_reads=435
+PASS mirror paired pool: saturated GC, disjoint direct reads, flush, full HDD-only restart oracle, owned-write shutdown and strict scrub
+  raid5 native: steps=335 copies=331 reclaimed=3 deferrals=335 concurrent_reads=416
+PASS raid5 native block: saturated GC, disjoint direct reads, flush, full HDD-only restart oracle, owned-write shutdown and strict scrub
+  raid5 pool: steps=335 copies=331 reclaimed=3 deferrals=335 concurrent_reads=407
+PASS raid5 paired pool: saturated GC, disjoint direct reads, flush, full HDD-only restart oracle, owned-write shutdown and strict scrub
+  raid6 native: steps=335 copies=331 reclaimed=3 deferrals=335 concurrent_reads=404
+PASS raid6 native block: saturated GC, disjoint direct reads, flush, full HDD-only restart oracle, owned-write shutdown and strict scrub
+  raid6 pool: steps=335 copies=331 reclaimed=3 deferrals=335 concurrent_reads=392
+PASS raid6 paired pool: saturated GC, disjoint direct reads, flush, full HDD-only restart oracle, owned-write shutdown and strict scrub

@@ -1,0 +1,12 @@
+Native multi-group pool build record
+Source: docs/evidence/source-pool.sha256
+Host Clang core/CLI: -std=c++20 -O2 -g -Wall -Wextra -Werror -Iinclude -pthread
+Host GCC core: -std=c++20 -O1 -g -fsanitize=address,undefined -fno-omit-frame-pointer -Wall -Wextra -Werror -Iinclude -pthread
+ASAN_OPTIONS=detect_leaks=0; host leak checks excluded
+Guest GCC: -std=c++20 -O2 -g -Wall -Wextra -Werror -Iinclude -pthread; ublk adds -luring
+Every core source was rebuilt. Host executables compile all src/**/*.cpp; guest links a fresh static library.
+Ubuntu clang version 18.1.3 (1ubuntu1)
+g++-13 (Ubuntu 13.3.0-6ubuntu2~24.04.1) 13.3.0
+3764667cd2c9a2f04e85467b7e166231da925a2ff872bf19fe26047a88549969  /tmp/taushora-pool-verified-tests
+09f5b539206e690a5d90f96d77b971530ce22aa37065e33b3041cf9b0b91a6b8  /tmp/taushora-pool-verified-cli
+9280811dc11ebfcbbb252e1bdc61023d2f7f42f70d152e05cbac591835b42c56  /tmp/taushora-pool-final-asan

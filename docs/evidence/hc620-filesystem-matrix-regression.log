@@ -1,0 +1,387 @@
+All 101 registered core groups passed. The control socket and concurrency groups used local Unix sockets.
+The joined-block and RAID groups additionally ran on the final regression fixtures.
+GCC 13, -O2, -DNDEBUG, C++20, -Wall -Wextra -Werror. Clang ASan/UBSan for focused cases.
+e7186df543adb4e4d53182900897115dbae2da61d0d506218453c8063673e162  cli
+3c0e8282fe74704f7bd73c869e96b589a25f979e51c172c613588584d79a9506  daemon
+f41c5629653a02a9a68a342eb2430550a3e6317b95eeffca3c8e9cf760fc1bef  tests
+
+RUN pool balance faults mirror complete
+  balance 2 members, complete: 1080 persistence boundaries, 9 independent loss sets
+  shard 0/1: 5405 workflows, 48645 balance workflow persistence-fault and independent member-loss scenarios
+PASS 354576 assertions
+
+RUN pool balance faults mirror cancel
+  balance 2 members, cancel: 710 persistence boundaries, 9 independent loss sets
+  shard 0/1: 3555 workflows, 31995 balance workflow persistence-fault and independent member-loss scenarios
+PASS 230246 assertions
+
+RUN pool balance faults raid5 complete
+  balance 3 members, complete: 1125 persistence boundaries, 16 independent loss sets
+  shard 0/1: 5630 workflows, 90080 balance workflow persistence-fault and independent member-loss scenarios
+PASS 597256 assertions
+
+RUN pool balance faults raid5 cancel
+  balance 3 members, cancel: 690 persistence boundaries, 16 independent loss sets
+  shard 0/1: 3455 workflows, 55280 balance workflow persistence-fault and independent member-loss scenarios
+PASS 358081 assertions
+
+RUN pool balance faults raid6 complete
+  balance 4 members, complete: 1500 persistence boundaries, 49 independent loss sets
+  shard 0/1: 7505 workflows, 367745 balance workflow persistence-fault and independent member-loss scenarios
+PASS 2232976 assertions
+
+RUN pool balance faults raid6 cancel
+  balance 4 members, cancel: 920 persistence boundaries, 49 independent loss sets
+  shard 0/1: 4605 workflows, 225645 balance workflow persistence-fault and independent member-loss scenarios
+PASS 1337316 assertions
+
+RUN pool balance format
+PASS 11 assertions
+
+RUN pool balance
+PASS 159 assertions
+
+RUN live pool replacement enrollment faults
+  210 pool replacement enrollment persistence-fault scenarios
+PASS 2939 assertions
+
+RUN live pool replacement restarts
+  324 pool replacement durable-step restart scenarios
+PASS 1404 assertions
+
+RUN live pool replacement concurrency
+PASS 85 assertions
+
+RUN live pool replacement
+PASS 1393 assertions
+
+RUN checkpointed large summary
+PASS 28 assertions
+
+RUN checkpointed format
+  6965 interrupted checkpointed-format and member-loss scenarios
+PASS 12416 assertions
+
+RUN joined block checkpoints
+PASS 93 assertions
+
+RUN checkpointed boundaries
+PASS 94 assertions
+
+RUN checkpointed array faults
+  27330 integrated paged-block data/map/GC crash and member-loss scenarios
+PASS 94320 assertions
+
+RUN checkpointed pool faults
+  29100 paged pool block write/discard/GC crash and independent-group-loss scenarios
+PASS 176715 assertions
+
+RUN checkpointed scaling
+PASS 6 assertions
+
+RUN checkpointed rebuild
+PASS 395 assertions
+
+RUN checkpointed concurrency
+PASS 14 assertions
+
+RUN checkpointed block
+PASS 1459 assertions
+
+RUN live pool leases
+PASS 40 assertions
+
+RUN live pool faults
+  8200 multi-group catalog/allocation/migration crash and independent-group-loss scenarios
+PASS 28906 assertions
+
+RUN double paged array faults
+  27330 integrated paged-block data/map/GC crash and member-loss scenarios
+PASS 66990 assertions
+
+RUN double paged pool faults
+  29100 paged pool block write/discard/GC crash and independent-group-loss scenarios
+PASS 147315 assertions
+
+RUN native checksums concurrency
+PASS 14 assertions
+
+RUN native checksums rebuild faults
+  5260 native checksum and block-map reconstruction crash-plus-loss scenarios
+PASS 16634 assertions
+
+RUN native checksums geometry
+PASS 2333 assertions
+
+RUN RAID6 geometry history
+  width=4 sector=512 appends=700 two-member-loss reassemblies=48
+  width=4 sector=4096 appends=695 two-member-loss reassemblies=48
+  width=5 sector=512 appends=1253 two-member-loss reassemblies=80
+  width=5 sector=4096 appends=1307 two-member-loss reassemblies=80
+  width=6 sector=512 appends=2099 two-member-loss reassemblies=120
+  width=6 sector=4096 appends=2016 two-member-loss reassemblies=120
+  width=7 sector=512 appends=2950 two-member-loss reassemblies=168
+  width=7 sector=4096 appends=2936 two-member-loss reassemblies=168
+  width=8 sector=512 appends=4028 two-member-loss reassemblies=224
+  width=8 sector=4096 appends=3978 two-member-loss reassemblies=224
+PASS 45163 assertions
+
+RUN native checksums faults
+  15510 native paged-checksum append/reset/finish/remap crash-plus-loss scenarios
+PASS 37861 assertions
+
+RUN native checksums batches
+  1860 multi-batch checksum publication crash-plus-loss scenarios
+PASS 2458 assertions
+
+RUN native checksums scaling
+PASS 6 assertions
+
+RUN native checksums rebuild
+PASS 398 assertions
+
+RUN native checksums pool
+PASS 1753 assertions
+
+RUN paged pool block faults
+  22940 paged pool block write/discard/GC crash and independent-group-loss scenarios
+PASS 117319 assertions
+
+RUN paged block concurrency
+PASS 14 assertions
+
+RUN paged block rebuild
+PASS 395 assertions
+
+RUN paged block rebuild faults
+  2415 paged metadata reconstruction fault/member-loss scenarios
+PASS 3702 assertions
+
+RUN paged block scaling
+PASS 5 assertions
+
+RUN paged block
+PASS 1246 assertions
+
+RUN paged block faults
+  24910 integrated paged-block data/map/GC crash and member-loss scenarios
+PASS 61682 assertions
+
+RUN batched metadata IO
+PASS 30 assertions
+
+RUN parallel checkpoint fault
+PASS 12 assertions
+
+RUN paged index
+PASS 7930 assertions
+
+RUN paged index faults
+  5140 paged-index crash/member-loss recovery scenarios
+PASS 13785 assertions
+
+RUN base
+PASS 1208 assertions
+
+RUN device
+PASS 7 assertions
+
+RUN file device
+PASS 21 assertions
+
+RUN physical zones
+PASS 157 assertions
+
+RUN pool block open budget
+PASS 6 assertions
+
+RUN physical report hot paths
+PASS 12 assertions
+
+RUN raid
+PASS 209 assertions
+
+RUN store faults
+  1950 crash/member-loss recovery scenarios
+PASS 5899 assertions
+
+RUN file zoned
+PASS 21 assertions
+
+RUN Linux guards
+PASS 8 assertions
+
+RUN store corruption
+PASS 7 assertions
+
+RUN engine
+PASS 60 assertions
+
+RUN block pressure
+PASS 3 assertions
+
+RUN member maintenance
+PASS 245 assertions
+
+RUN maintenance step restarts
+PASS 218 assertions
+
+RUN maintenance faults
+  1505 interrupted replacement/resume scenarios
+PASS 29539 assertions
+
+RUN corrupt rebuild progress
+PASS 24 assertions
+
+RUN native placement
+PASS 145 assertions
+
+RUN native faults
+  20380 native append/remap/reset/finish crash/member-loss scenarios
+PASS 71635 assertions
+
+RUN native volumes
+PASS 196 assertions
+
+RUN native replicated tails
+PASS 34 assertions
+
+RUN native replacement
+PASS 151 assertions
+
+RUN native replacement faults
+  1988 interrupted native enrollment/data/tail rebuild scenarios
+PASS 10626 assertions
+
+RUN native replacement interference
+PASS 7 assertions
+
+RUN native replacement foreground
+  2035 foreground append/reset/finish faults during native rebuild
+PASS 8949 assertions
+
+RUN native replacement resources
+PASS 7 assertions
+
+RUN native replacement scan budget
+PASS 3189 assertions
+
+RUN native replacement scan mutations
+PASS 534 assertions
+
+RUN record cache
+PASS 29 assertions
+
+RUN block cache
+PASS 2738 assertions
+
+RUN deferred IO
+PASS 44 assertions
+
+RUN incremental GC
+  GC pressure sector=512 members=2 deferrals=50 restarts=0 cancels=0
+  GC pressure sector=4096 members=2 deferrals=137 restarts=41 cancels=11
+  GC pressure sector=512 members=3 deferrals=24 restarts=0 cancels=0
+  GC pressure sector=4096 members=3 deferrals=3 restarts=0 cancels=0
+  GC pressure sector=512 members=4 deferrals=24 restarts=0 cancels=0
+  GC pressure sector=4096 members=4 deferrals=3 restarts=0 cancels=0
+PASS 23574 assertions
+
+RUN physical block
+PASS 11892 assertions
+
+RUN physical block faults
+  29940 physical block overwrite/discard/GC crash/member-loss scenarios
+PASS 75377 assertions
+
+RUN cache HDD faults
+  29940 physical block overwrite/discard/GC crash/member-loss scenarios
+PASS 75377 assertions
+
+RUN shared native volumes
+PASS 115 assertions
+
+RUN native multi-group pool
+PASS 69 assertions
+
+RUN full-zone append bounds
+PASS 31 assertions
+
+RUN pool frontend
+PASS 100 assertions
+
+RUN pool block translation
+PASS 1781 assertions
+
+RUN pool block faults
+  14840 pool block write/discard/GC crash and independent-group-loss scenarios
+PASS 73729 assertions
+
+RUN native multi-group faults
+  19110 multi-group catalog/allocation/migration crash and independent-group-loss scenarios
+PASS 66276 assertions
+
+RUN native multi-group format
+  2290 resumable pool format fault scenarios
+PASS 7546 assertions
+
+RUN native maintenance
+PASS 751 assertions
+
+RUN native maintenance faults
+  23040 native scrub/rebalance lifecycle crash/member-loss scenarios
+PASS 72126 assertions
+
+RUN native maintenance preemption
+  2310 native maintenance-to-replacement enrollment fault scenarios
+PASS 9714 assertions
+
+RUN engine crashes
+PASS 799 assertions
+
+RUN oracle histories
+PASS 14401 assertions
+
+RUN frontend
+PASS 8 assertions
+
+RUN paged checksum width
+PASS 21 assertions
+
+RUN maintenance index replicas
+PASS 11 assertions
+
+RUN maintenance index foreground write
+PASS 6 assertions
+
+RUN offline translated growth
+PASS 21 assertions
+
+RUN control socket
+RUN control concurrency
+PASS 40 assertions
+
+RUN joined block checkpoints
+PASS 93 assertions
+
+RUN raid
+PASS 209 assertions
+
+RUN joined block checkpoints
+PASS 93 assertions
+RUN base
+PASS 1208 assertions
+RUN batched metadata IO
+PASS 30 assertions
+RUN paged index faults
+  5140 paged-index crash/member-loss recovery scenarios
+PASS 13785 assertions
+RUN native checksums faults
+  15510 native paged-checksum append/reset/finish/remap crash-plus-loss scenarios
+PASS 37861 assertions
+RUN checkpointed boundaries
+PASS 94 assertions
+RUN checkpointed concurrency
+PASS 14 assertions
+RUN raid
+PASS 209 assertions

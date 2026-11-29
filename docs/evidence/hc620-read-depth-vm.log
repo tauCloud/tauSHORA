@@ -1,0 +1,8 @@
+{"member":"01d99fd8-0e9e-4e61-9102-26fb67aafd0c","zone_bytes":4194304}
+{"member":"54597df9-b856-4c20-9edd-08dfbae8ce68","zone_bytes":4194304}
+{"member":"7c26a586-3fd6-4e0a-ad72-0f07537a2542","zone_bytes":4194304}
+{"member":"ae833b65-65ae-404b-8803-286b234a5e78","zone_bytes":4194304}
+{"id":"19599c15-ca74-4f79-b774-7c524ca934f1","name":"test","sequence":1,"groups":[{"id":"5ea9196b-99d6-44b6-b040-e135e623ee91","layout":"raid5","members":4,"block_size":512,"zones":20,"zone_blocks":32768,"capacity_blocks":24576,"available":true,"writable":true}],"volumes":[],"move":null,"directory_version":1,"balance":null}
+mount/testfile: OK
+block_batch joined_writes=35 parallel_reads=1683
+PASS queue depth 32 with fio QD32 and byte verification

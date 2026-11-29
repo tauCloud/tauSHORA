@@ -1,0 +1,90 @@
+RUN native checksums concurrency
+RUN native checksums rebuild faults
+  5260 native checksum and block-map reconstruction crash-plus-loss scenarios
+RUN native checksums geometry
+RUN native checksums faults
+  16930 native paged-checksum append/reset/finish/remap crash-plus-loss scenarios
+RUN native checksums batches
+  1860 multi-batch checksum publication crash-plus-loss scenarios
+RUN native checksums scaling
+RUN native checksums rebuild
+RUN native checksums pool
+RUN paged pool block faults
+  24980 paged pool block write/discard/GC crash and independent-group-loss scenarios
+RUN paged block concurrency
+RUN paged block rebuild
+RUN paged block rebuild faults
+  2415 paged metadata reconstruction fault/member-loss scenarios
+RUN paged block scaling
+RUN paged block
+RUN paged block faults
+  50790 integrated paged-block data/map/GC crash and member-loss scenarios
+RUN paged index
+RUN paged index faults
+  5760 paged-index crash/member-loss recovery scenarios
+RUN base
+RUN device
+RUN file device
+RUN physical zones
+RUN raid
+RUN store faults
+  1950 crash/member-loss recovery scenarios
+RUN file zoned
+RUN Linux guards
+RUN store corruption
+RUN engine
+RUN block pressure
+RUN member maintenance
+RUN maintenance step restarts
+RUN maintenance faults
+  1505 interrupted replacement/resume scenarios
+RUN corrupt rebuild progress
+RUN native placement
+RUN native faults
+  16570 native append/remap/reset/finish crash/member-loss scenarios
+RUN native volumes
+RUN native replicated tails
+RUN native replacement
+RUN native replacement faults
+  1988 interrupted native enrollment/data/tail rebuild scenarios
+RUN native replacement interference
+RUN native replacement foreground
+  2065 foreground append/reset/finish faults during native rebuild
+RUN native replacement resources
+RUN native replacement scan budget
+RUN native replacement scan mutations
+RUN record cache
+RUN block cache
+RUN deferred IO
+RUN incremental GC
+  GC pressure sector=512 members=2 deferrals=50 restarts=0 cancels=0
+  GC pressure sector=4096 members=2 deferrals=137 restarts=41 cancels=11
+  GC pressure sector=512 members=3 deferrals=24 restarts=0 cancels=0
+  GC pressure sector=4096 members=3 deferrals=3 restarts=0 cancels=0
+  GC pressure sector=512 members=4 deferrals=24 restarts=0 cancels=0
+  GC pressure sector=4096 members=4 deferrals=3 restarts=0 cancels=0
+RUN physical block
+RUN physical block faults
+  36630 physical block overwrite/discard/GC crash/member-loss scenarios
+RUN cache HDD faults
+  36630 physical block overwrite/discard/GC crash/member-loss scenarios
+RUN shared native volumes
+RUN native multi-group pool
+RUN full-zone append bounds
+RUN pool frontend
+RUN pool block translation
+RUN pool block faults
+  14900 pool block write/discard/GC crash and independent-group-loss scenarios
+RUN native multi-group faults
+  26880 multi-group catalog/allocation/migration crash and independent-group-loss scenarios
+RUN native multi-group format
+  2845 resumable pool format fault scenarios
+RUN native maintenance
+RUN native maintenance faults
+  23040 native scrub/rebalance lifecycle crash/member-loss scenarios
+RUN native maintenance preemption
+  2310 native maintenance-to-replacement enrollment fault scenarios
+RUN engine crashes
+RUN oracle histories
+RUN frontend
+PASS 949862 assertions

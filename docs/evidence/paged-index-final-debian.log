@@ -1,0 +1,4 @@
+RUN paged index
+RUN paged index faults
+  5760 paged-index crash/member-loss recovery scenarios
+PASS 23233 assertions

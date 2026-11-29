@@ -1,0 +1,31 @@
+Read-only lab inventory, 2026-11-22 UTC
+
+Guest kernel: 7.3.4+deb13-amd64, x86_64. The root filesystem is ext4 on a
+separate 64 GiB QEMU system disk. The disk geometry below was read through
+the guest's actual block-device paths using lsblk, sysfs and blkzone report.
+A second, independent read-only pass enumerated every zone on all four HDDs.
+
+Count  Model             Transport   Firmware  Zone model     Sector sizes
+4      HSH721414AL42M0   SAS         A10B      host-managed   4096 / 4096
+1      INTEL SSDPEL1K375GA NVMe      unknown   none           512 / 512
+
+All four HDDs report 52,156 zones, chunk_sectors=524288 (256 MiB),
+max_open_zones=128, max_active_zones=0. The first zone begins at LBA 0,
+is conventional, and has length and capacity of 524288 sectors of 512 bytes.
+Each HDD reports an existing Btrfs signature and no visible mountpoint.
+The NVMe namespace reports 349.3 GiB and no visible filesystem or mountpoint.
+The full Linux report covers exactly 27,344,764,928 sectors on each disk.
+Ordinal zones 0..523 form a contiguous 131 GiB conventional prefix. The
+remaining 51,632 zones are sequential-write-required. All zone lengths and
+capacities equal 524288 sectors. No conventional zones follow the prefix.
+
+Member         Conventional   Sequential full   Closed   Empty
+hdd1           524            34485             17069    78
+hdd2           524            33614             17940    78
+hdd3           524            32433             19196     3
+hdd4           524            31871             19681    80
+
+SHA256 of full four-disk scan including the pre-test signature and zone states:
+4d70595063f8794711dcc84760d7ac094773b8836a65177726784f8a454f6e58
+No zone reset, write, format, mount, or power operation was issued by either
+inventory pass. These conditions describe the drives before any initialization.

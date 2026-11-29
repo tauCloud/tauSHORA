@@ -1,0 +1,103 @@
+Debian 13.7, Linux 7.3.4+deb13-amd64. Four HSH721414AL42M0 4Kn physical members, RAID5.
+Members hdd1 / hdd2 / hdd3 / hdd4. Each has 128 open zones and unlimited active zones.
+Volume A then B, same group (16 logical zones), independent four-extent checkpointed 128 MiB exports.
+Same ext4 creation, seed, preallocation by writing, unmount/remount, deterministic content, QD1.
+Each seeds the underlying HDD without the optional record cache. The writeback run places Linux dm-writecache
+in SSD mode above the same --pool-block code. P4801X REDACTED-OPTANE, offset 1 GiB, 16 MiB slice.
+Block size 4096, high/low watermarks 50/45 percent, writeback_jobs 16.
+Direct random 4 KiB reads, 1 MiB clean hot set, same 256 sampled offsets after 256 warmup reads.
+128 buffered 4 KiB overwrites, each followed by fsync. Direct 128 KiB streaming overwrites across
+64 MiB of pre-existing data, eight sequential 8 MiB windows, one fsync at each end.
+stream_to_origin includes all windows, unmount, final origin flush and cache drain in the writeback run.
+Verification reopens the HDD pool separately, checks ext4 with e2fsck and compares all three files.
+
+c49e907911483b0cde9b33672bc68f9b44a20f500958e0f48ceaac25937faa87  daemon
+a715fcc6535a0261ef7bf66a27fede4bbba08cb599f4227437d14d4538c78414  cli
+1ed7be9c347093d4aaf78f2698ccf88d18a8605716437d097e41ee240c6f5248  workload.py
+
+results /var/tmp/tauext4-root.znG8CGgW
+cli: OK
+daemon: OK
+compare.py: OK
+workload.py: OK
+{"event": "start", "volume": "baseline"}
+{"event": "array", "group": {"available": true, "block_size": 4096, "capacity_blocks": 196608, "id": "1014e759-92e6-4735-9225-3b10239e668b", "layout": "raid5", "members": 4, "writable": false, "zone_blocks": 262144, "zones": 12}, "mode": "baseline", "pool": "99862db7-3a53-4223-9703-aaa2a637b2d7"}
+{"event": "hot_read_4k", "max_ms": 300.178682, "n": 256, "p50_ms": 14.9693, "p95_ms": 16.477744, "p99_ms": 289.14301}
+{"event": "hot_read_rate", "iops": 54.35789426434862}
+{"event": "fsync_4k", "max_ms": 1290.045929, "n": 128, "p50_ms": 850.01247, "p95_ms": 1268.105953, "p99_ms": 1284.61808}
+{"event": "write_plus_fsync_4k", "max_ms": 1290.078261, "n": 128, "p50_ms": 850.050876, "p95_ms": 1268.137482, "p99_ms": 1284.646532}
+{"event": "stream_window", "mib": 8, "seconds": 50.0242749430181, "window": 1}
+{"event": "stream_window", "mib": 8, "seconds": 50.10871461700299, "window": 2}
+{"event": "stream_window", "mib": 8, "seconds": 50.37377288300195, "window": 3}
+{"event": "stream_window", "mib": 8, "seconds": 49.70853594399523, "window": 4}
+{"event": "stream_window", "mib": 8, "seconds": 50.17511071698391, "window": 5}
+{"event": "stream_window", "mib": 8, "seconds": 49.56799108799896, "window": 6}
+{"event": "stream_window", "mib": 8, "seconds": 48.69210701799602, "window": 7}
+{"event": "stream_window", "mib": 8, "seconds": 47.323597992013674, "window": 8}
+{"event": "direct_write_128k", "max_ms": 1583.269308, "n": 512, "p50_ms": 693.045227, "p95_ms": 1248.603974, "p99_ms": 1315.432358}
+{"event": "stream", "last32_mib_s": 0.16346646427122183, "mib": 64, "mib_s": 0.16162561319631844, "seconds": 395.97684262000257}
+{"event": "stream_to_origin", "mib": 64, "mib_s": 0.16105188718025357, "seconds": 397.38745767300134}
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+/dev/ublkb28: 15/32768 files (6.7% non-contiguous), 22969/32768 blocks
+{"event": "verified", "file": "hot", "sha256": "0ecfc7601425928420f4d030e7887136fa90d5ae404adcd7c9db4bd98888cdbd"}
+{"event": "verified", "file": "sync", "sha256": "f9af504457a192ceb89d6c6aeaa57e5da3d5609b038f32155a5a6e1d0cb692a6"}
+{"event": "verified", "file": "stream", "sha256": "3ea77dd289906ef638572b6919c0681440d314b3b320016cad540792122e4358"}
+{"event": "pass", "mode": "baseline"}
+Initial SSD preflight stopped before writing because the authorized range contained nonzero bytes.
+Resumed with authorization to overwrite the same range without backup.
+results /var/tmp/tauext4-root.IUZW1Nvw
+cli: OK
+daemon: OK
+resume.py: OK
+both.py: OK
+optimized-cli: OK
+optimized-daemon: OK
+old-probe: OK
+new-probe: OK
+opt.py: OK
+compare.py: OK
+workload.py: OK
+{"event": "start", "volume": "writeback"}
+{"event": "array", "group": {"available": true, "block_size": 4096, "capacity_blocks": 196608, "id": "1014e759-92e6-4735-9225-3b10239e668b", "layout": "raid5", "members": 4, "writable": false, "zone_blocks": 262144, "zones": 12}, "mode": "writeback", "pool": "99862db7-3a53-4223-9703-aaa2a637b2d7"}
+{"event": "verified_seed", "volume": "writeback"}
+{"event": "verified_cache_range", "length": 16777216, "offset": 1073741824, "serial": "REDACTED-OPTANE"}
+{"event": "writecache_status", "line": "0 262144 writecache 0 4080 4080 0 163 0 0 0 0 0 0 0 0 0", "phase": "empty"}
+{"event": "hot_read_4k", "max_ms": 16.121966, "n": 256, "p50_ms": 15.001198, "p95_ms": 15.471852, "p99_ms": 16.040137}
+{"event": "hot_read_rate", "iops": 66.35849911014445}
+{"event": "writecache_status", "line": "0 262144 writecache 0 4080 4075 0 713 0 5 0 0 0 5 0 1 0", "phase": "after_hot_read"}
+{"event": "fsync_4k", "max_ms": 0.46074, "n": 128, "p50_ms": 0.121302, "p95_ms": 0.196195, "p99_ms": 0.374699}
+{"event": "write_plus_fsync_4k", "max_ms": 0.482567, "n": 128, "p50_ms": 0.1301, "p95_ms": 0.203317, "p99_ms": 0.3936}
+{"event": "writecache_status", "line": "0 262144 writecache 0 4080 3929 0 713 0 151 0 0 0 151 0 129 0", "phase": "after_fsync"}
+{"event": "stream_window", "mib": 8, "seconds": 0.008556184999179095, "window": 1}
+{"event": "stream_window", "mib": 8, "seconds": 4.2769454259832855, "window": 2}
+{"event": "stream_window", "mib": 8, "seconds": 49.80039850299363, "window": 3}
+{"event": "stream_window", "mib": 8, "seconds": 51.38342459098203, "window": 4}
+{"event": "stream_window", "mib": 8, "seconds": 51.65843746601604, "window": 5}
+{"event": "stream_window", "mib": 8, "seconds": 51.42350702499971, "window": 6}
+{"event": "stream_window", "mib": 8, "seconds": 51.718676176999, "window": 7}
+{"event": "stream_window", "mib": 8, "seconds": 54.273474454996176, "window": 8}
+{"event": "direct_write_128k", "max_ms": 1458.199561, "n": 512, "p50_ms": 701.247712, "p95_ms": 1059.650052, "p99_ms": 1117.98231}
+{"event": "stream", "last32_mib_s": 0.15305578618514393, "mib": 64, "mib_s": 0.2034681370962176, "seconds": 314.5455643000023}
+{"event": "writecache_status", "line": "0 262144 writecache 0 4080 0 0 713 0 16704 0 1 12623 4080 0 185 0", "phase": "after_stream"}
+{"event": "writecache_status", "line": "0 262144 writecache 0 4080 0 0 713 0 16709 0 5 12624 4080 0 192 0", "phase": "unmounted"}
+{"event": "writecache_status", "line": "0 262144 writecache 0 4080 4080 0 713 0 16709 0 5 12624 4080 0 192 0", "phase": "suspended_clean"}
+{"event": "drain", "seconds": 109.12055229599355}
+{"event": "stream_to_origin", "mib": 64, "mib_s": 0.15093875062179596, "seconds": 424.01304990501376}
+e2fsck 1.47.2 (1-Jan-2025)
+Pass 1: Checking inodes, blocks, and sizes
+Pass 2: Checking directory structure
+Pass 3: Checking directory connectivity
+Pass 4: Checking reference counts
+Pass 5: Checking group summary information
+/dev/ublkb28: 15/32768 files (6.7% non-contiguous), 22969/32768 blocks
+{"event": "verified", "file": "hot", "sha256": "0ecfc7601425928420f4d030e7887136fa90d5ae404adcd7c9db4bd98888cdbd"}
+{"event": "verified", "file": "sync", "sha256": "f9af504457a192ceb89d6c6aeaa57e5da3d5609b038f32155a5a6e1d0cb692a6"}
+{"event": "verified", "file": "stream", "sha256": "3ea77dd289906ef638572b6919c0681440d314b3b320016cad540792122e4358"}
+{"event": "cleared_cache_range", "length": 16777216, "offset": 1073741824}
+{"event": "pass", "mode": "writeback"}
+PASS resumed ext4 writeback, HDD-only checksum and SSD slice cleared

@@ -1,0 +1,14 @@
+paged_checksums=True
+paged_mapping=True
+FAIL after 20 assertions: Linux device already in use
+Traceback (most recent call last):
+  File "/home/lab/native-checksums/tests/integration/linux-zoned.py", line 237, in <module>
+    main()
+    ~~~~^^
+  File "/home/lab/native-checksums/tests/integration/linux-zoned.py", line 137, in main
+    subprocess.run([str(adapter), str(config)], check=True)
+    ~~~~~~~~~~~~~~^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
+  File "/usr/lib/python3.13/subprocess.py", line 577, in run
+    raise CalledProcessError(retcode, process.args,
+                             output=stdout, stderr=stderr)
+subprocess.CalledProcessError: Command '['/home/lab/native-checksums/build/linux-device', '/sys/kernel/config/nullb/taushora-linux-19881-0']' returned non-zero exit status 1.

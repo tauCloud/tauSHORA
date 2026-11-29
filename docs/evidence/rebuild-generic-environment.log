@@ -1,0 +1,50 @@
+Linux taushora-lab 6.12.117+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.117-1 (2026-11-12) x86_64 GNU/Linux
+btrfs-progs	6.14-1
+g++	4:14.2.0-1
+liburing-dev:amd64	2.9-1
+linux-image-6.12.117+deb13-amd64	6.12.117-1
+CONFIG_BLK_DEV_ZONED=y
+CONFIG_BLK_DEV_NULL_BLK=m
+CONFIG_BLK_DEV_UBLK=m
+CONFIG_XFS_FS=m
+CONFIG_XFS_RT=y
+CONFIG_BTRFS_FS=m
+apps/taushora.cpp: OK
+apps/ublk_lab.cpp: OK
+include/taushora/base.hpp: OK
+include/taushora/block_volume.hpp: OK
+include/taushora/device.hpp: OK
+include/taushora/discovery.hpp: OK
+include/taushora/engine.hpp: OK
+include/taushora/file_device.hpp: OK
+include/taushora/file_zoned.hpp: OK
+include/taushora/frontend.hpp: OK
+include/taushora/native.hpp: OK
+include/taushora/raid.hpp: OK
+include/taushora/store.hpp: OK
+include/taushora/zoned_device.hpp: OK
+src/base/base.cpp: OK
+src/device/discovery.cpp: OK
+src/device/file.cpp: OK
+src/device/file_zoned.cpp: OK
+src/device/memory.cpp: OK
+src/device/zone.cpp: OK
+src/device/zoned_memory.cpp: OK
+src/frontend/dispatch.cpp: OK
+src/metadata/store.cpp: OK
+src/pool/block_volume.cpp: OK
+src/pool/engine.cpp: OK
+src/raid/codec.cpp: OK
+src/raid/native.cpp: OK
+tests/integration/block-file.py: OK
+tests/integration/block-filesystem.sh: OK
+tests/integration/btrfs-growth.sh: OK
+tests/integration/direct-growth.sh: OK
+tests/integration/file-array.py: OK
+tests/integration/native-file.py: OK
+tests/integration/native-filesystem.sh: OK
+tests/integration/native-guest-restart.py: OK
+tests/integration/native-rebuild-file.py: OK
+tests/integration/xfs-zoned.sh: OK
+tests/main.cpp: OK
+xmake.lua: OK

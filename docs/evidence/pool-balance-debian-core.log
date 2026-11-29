@@ -1,0 +1,4 @@
+RUN pool balance
+PASS 159 assertions
+RUN pool balance format
+PASS 11 assertions

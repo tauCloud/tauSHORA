@@ -1,0 +1,49 @@
+Linux taushora-lab 7.3.4+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 7.3.4-1~bpo13+1 (2026-11-15) x86_64 GNU/Linux
+g++ (Debian 14.2.0-19) 14.2.0
+2.9
+mkfs.xfs version 6.15.0
+apps/taushora.cpp: OK
+apps/ublk_lab.cpp: OK
+include/taushora/base.hpp: OK
+include/taushora/block_volume.hpp: OK
+include/taushora/device.hpp: OK
+include/taushora/discovery.hpp: OK
+include/taushora/engine.hpp: OK
+include/taushora/file_device.hpp: OK
+include/taushora/file_zoned.hpp: OK
+include/taushora/frontend.hpp: OK
+include/taushora/native.hpp: OK
+include/taushora/raid.hpp: OK
+include/taushora/store.hpp: OK
+include/taushora/zoned_device.hpp: OK
+src/base/base.cpp: OK
+src/device/discovery.cpp: OK
+src/device/file.cpp: OK
+src/device/file_zoned.cpp: OK
+src/device/memory.cpp: OK
+src/device/zone.cpp: OK
+src/device/zoned_memory.cpp: OK
+src/frontend/dispatch.cpp: OK
+src/metadata/store.cpp: OK
+src/pool/block_volume.cpp: OK
+src/pool/engine.cpp: OK
+src/raid/codec.cpp: OK
+src/raid/maintenance.cpp: OK
+src/raid/native.cpp: OK
+tests/integration/block-file.py: OK
+tests/integration/block-filesystem.sh: OK
+tests/integration/btrfs-growth.sh: OK
+tests/integration/direct-growth.sh: OK
+tests/integration/file-array.py: OK
+tests/integration/native-file.py: OK
+tests/integration/native-filesystem.sh: OK
+tests/integration/native-guest-restart.py: OK
+tests/integration/native-maintenance-file.py: OK
+tests/integration/native-rebuild-file.py: OK
+tests/integration/protected-xfs.sh: OK
+tests/integration/xfs-zoned.sh: OK
+tests/main.cpp: OK
+xmake.lua: OK
+85441758a9a84b8eb305b2e898282a85e3719384c06b7181a7e8652911082230  build/taushora
+58058e6c277a01d020dded3e5aa05c0e1a4f24ce6f12bd498891810309ea6937  build/ublk
+8d23aab888c088f798d8b20f152a64e7ce8ace235aed3498b57f82c89f827190  build/core-tests
