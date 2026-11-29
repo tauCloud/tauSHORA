@@ -190,7 +190,7 @@ void pool_block_tests()
     }
 }
 
-void pool_block_faults(bool paged, bool checkpointed, bool packed)
+void pool_block_faults(bool packed)
 {
     std::size_t scenarios = 0;
     for (auto config : layouts)
@@ -202,7 +202,7 @@ void pool_block_faults(bool paged, bool checkpointed, bool packed)
             p->create_volume("metadata", 5);
             p->create_volume("other", 1);
             p->append("other", 0, byte_buffer(512, 99));
-            block_volume b(p, "metadata", 12, paged, checkpointed, packed);
+            block_volume b(p, "metadata", 12, packed);
             b.write(0, byte_buffer(12 * 4096, 31));
             b.write(0, byte_buffer(4096, 37));
             b.discard(1, 1);
@@ -279,7 +279,6 @@ void pool_block_faults(bool paged, bool checkpointed, bool packed)
                         cut.restart(missing);
                         std::shared_ptr<storage_pool> p = cut.pool(2, false, false);
                         block_volume b(p, "metadata");
-                        if (checkpointed)
                         {
                             check(
                                 b.recovery_stats().checkpointed && b.recovery_stats().records_read <= 32,
@@ -321,8 +320,7 @@ void pool_block_faults(bool paged, bool checkpointed, bool packed)
             }
         }
     }
-    std::cout << "  " << scenarios << (paged ? " paged" : "")
-              << " pool block write/discard/GC crash and independent-group-loss scenarios\n";
+    std::cout << "  " << scenarios << " pool block write/discard/GC crash and independent-group-loss scenarios\n";
 }
 
 void physical_block_tests()

@@ -122,7 +122,7 @@ void add_device_commands(std::vector<command>& commands)
                 array->create_volume("native", 2);
                 array->create_volume("block", 4);
                 array->append_volume("native", 0, zoned_payload);
-                block_volume block(array, "block", 8, true, true);
+                block_volume block(array, "block", 8);
                 block.write(3, block_payload);
                 block.flush();
             }

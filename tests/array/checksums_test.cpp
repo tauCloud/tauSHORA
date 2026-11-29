@@ -57,7 +57,7 @@ void maintenance_index_replicas()
             }
             else
             {
-                block_volume block(array, "v", 4, true);
+                block_volume block(array, "v", 4);
                 block.write(0, byte_buffer(4096, 33));
             }
             array->begin_maintenance(stripe_maintenance_kind::scrub);
@@ -512,7 +512,7 @@ void native_checksum_rebuild()
         {
             auto a = std::make_shared<stripe_array>(source.metadata.create(), source.devices, 5, 1024);
             a->create_volume("block", 5);
-            block_volume b(a, "block", 4, true);
+            block_volume b(a, "block", 4);
             b.write(0, byte_buffer(4 * 4096, 101));
         }
         native_replacement_rig rig(source);
@@ -576,7 +576,7 @@ void native_checksum_pool()
             std::shared_ptr<storage_pool> p = storage_pool::create(rig.create(0), "double-paged");
             p->add_group(rig.create(1));
             p->create_volume("v", 4);
-            block_volume b(p, "v", 12, true);
+            block_volume b(p, "v", 12);
             for (unsigned round = 0; round < 45; ++round)
             {
                 auto lba = round % 12;
@@ -628,7 +628,7 @@ void native_checksum_rebuild_faults()
         {
             auto a = std::make_shared<stripe_array>(source.metadata.create(), source.devices, 5, 4096);
             a->create_volume("v", 5);
-            block_volume b(a, "v", 128, true);
+            block_volume b(a, "v", 128);
             b.write(0, byte_buffer(4096, 107));
             b.write(127, byte_buffer(4096, 109));
         }

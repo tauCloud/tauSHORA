@@ -24,7 +24,7 @@ done
 "$cli" native-array-create "$layout" scratch 12 "${members[@]}"
 "$cli" native-volume-create data 6 "${members[@]}"
 "$cli" native-volume-create meta 5 "${members[@]}"
-"$cli" block-create-checkpointed meta 2048 "${members[@]}"
+"$cli" block-create meta 2048 "${members[@]}"
 p=
 finish() {
     local rc=$?

@@ -14,7 +14,6 @@ case "$filesystem" in ext4) blocks=16384; logical_zones=12;; xfs) blocks=131072;
 # The legacy native checksum checkpoint and the new paged-map root share a
 # bounded checkpoint. Keep headroom for the root while retaining >2x the
 # exported 512 MiB capacity for GC; the advertised block volume is unchanged.
-if test "$filesystem" = xfs && test "${TAUSHORA_PAGED_MAP:-0}" = 1 && test "${TAUSHORA_PAGED_CHECKSUMS:-0}" != 1; then logical_zones=39; fi
 case "$layout" in mirror) width=2; zone_mib=32;; raid5) width=3; zone_mib=16;; raid6) width=4; zone_mib=16;; *) exit 1;; esac
 native_create=native-array-create
 modprobe ublk_drv
@@ -47,8 +46,6 @@ done
 args=("${first[@]}" --group "${second[@]}")
 "$cli" pool-volume-create filesystem "$logical_zones" "${args[@]}"
 map_command=pool-block-create
-if test "${TAUSHORA_PAGED_MAP:-0}" = 1; then map_command=pool-block-create-paged; fi
-if test "${TAUSHORA_CHECKPOINTED_RECOVERY:-0}" = 1; then map_command=pool-block-create-checkpointed; fi
 "$cli" "$map_command" filesystem "$blocks" "${args[@]}"
 if test "$cache_mode" = cache; then
     "$cli" cache-file-create "$scratch/cache" 8

@@ -90,7 +90,7 @@ int main()
                     1024
                 );
                 array->create_volume("v", 5);
-                block_volume block(array, "v", 64, true);
+                block_volume block(array, "v", 64);
                 block.write(0, byte_buffer(32 * 4096, 31));
                 block.write(32, byte_buffer(32 * 4096, 31));
             }

@@ -11,8 +11,6 @@ import sys
 import tempfile
 import time
 
-print("paged_mapping=" + str(os.environ.get("TAUSHORA_PAGED_MAP") == "1" or os.environ.get("TAUSHORA_CHECKPOINTED_RECOVERY") == "1"), flush=True)
-print("checkpointed_recovery=" + str(os.environ.get("TAUSHORA_CHECKPOINTED_RECOVERY") == "1"), flush=True)
 assert os.geteuid() == 0
 assert Path('/etc/taushora-disposable-vm').is_file()
 assert Path('/sys/class/dmi/id/sys_vendor').read_text().strip() == 'QEMU'
@@ -25,10 +23,6 @@ subprocess.run(['modprobe', 'ublk_drv'], check=True)
 
 
 def run(*args):
-    if os.environ.get("TAUSHORA_CHECKPOINTED_RECOVERY") == "1" and args[0] in ("block-create", "pool-block-create"):
-        args = (args[0] + "-checkpointed", *args[1:])
-    elif os.environ.get("TAUSHORA_PAGED_MAP") == "1" and args[0] in ("block-create", "pool-block-create"):
-        args = (args[0] + "-paged", *args[1:])
     result = subprocess.run([cli, *map(str, args)], capture_output=True, check=True)
     return result.stdout
 

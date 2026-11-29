@@ -126,7 +126,6 @@ bool storage_pool::begin_balance(std::uint64_t sequence, const volume_leases& le
         return false;
     }
     auto next = state_;
-    next.version = 2;
     next.balance = pool_balance{checked_add(state_.sequence, 1), 0, paused, std::move(scope)};
     commit(std::move(next));
     return true;

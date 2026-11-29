@@ -15,10 +15,6 @@ def main():
     binary = parser.parse_args().binary.resolve(strict=True)
 
     def run(*args):
-        if os.environ.get("TAUSHORA_CHECKPOINTED_RECOVERY") == "1" and args[0] in ("block-create", "pool-block-create"):
-            args = (args[0] + "-checkpointed", *args[1:])
-        elif os.environ.get("TAUSHORA_PAGED_MAP") == "1" and args[0] in ("block-create", "pool-block-create"):
-            args = (args[0] + "-paged", *args[1:])
         result = subprocess.run([str(binary), *map(str, args)], capture_output=True)
         if result.returncode:
             raise RuntimeError(f"{args[0]} failed: {result.stderr.decode(errors='replace')}")
@@ -35,8 +31,8 @@ def main():
             run("block-create", "block", 64, *members)
             info = json.loads(run("block-inspect", "block", *members))
             assert info["block_size"] == 4096 and info["blocks"] == 64
-            assert info.get("paged_mapping", False) == (os.environ.get("TAUSHORA_PAGED_MAP") == "1" or os.environ.get("TAUSHORA_CHECKPOINTED_RECOVERY") == "1")
-            assert info["checkpointed_recovery"] == (os.environ.get("TAUSHORA_CHECKPOINTED_RECOVERY") == "1")
+            assert info.get("paged_mapping") is True
+            assert info["checkpointed_recovery"] is True
             if info["checkpointed_recovery"]:
                 assert info["recovery_records_read"] == 0
             oracle = [bytes(32 * 4096), bytes(32 * 4096)]

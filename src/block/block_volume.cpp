@@ -26,7 +26,8 @@ block_header decode_header(std::span<const std::uint8_t> sector, const std::stri
     decoder d{payload};
     require(d.string() == translated_volume_magic, errc::unsupported, "unknown translation format");
     auto version = d.u32();
-    require(version >= 1 && version <= 4, errc::unsupported, "unknown translation version");
+    // Versions 1 (RAM map) and 2 (paged map without checkpointed recovery) are no longer supported.
+    require(version == 3 || version == 4, errc::unsupported, "unknown translation version");
     require(
         d.string() == volume && d.u32() == block_volume::block_size,
         errc::corrupt,
@@ -92,7 +93,7 @@ byte_buffer block_volume::header(std::uint64_t blocks) const
 {
     encoder e;
     e.string(std::string(translated_volume_magic));
-    e.u32(packed_ ? 4 : checkpointed_ ? 3 : paged_ ? 2 : 1);
+    e.u32(packed_ ? 4 : 3);
     e.string(id_);
     e.u32(block_size);
     e.u64(blocks);
@@ -107,19 +108,10 @@ byte_buffer block_volume::header(std::uint64_t blocks) const
     return bytes;
 }
 
-block_volume::block_volume(
-    std::shared_ptr<stripe_array> array,
-    std::string id,
-    std::uint64_t blocks,
-    bool paged,
-    bool checkpointed,
-    bool packed
-)
+block_volume::block_volume(std::shared_ptr<stripe_array> array, std::string id, std::uint64_t blocks, bool packed)
     : array_(std::move(array))
     , id_(std::move(id))
     , packed_(packed)
-    , paged_(paged)
-    , checkpointed_(checkpointed)
 {
     initialize(blocks);
 }
@@ -131,19 +123,10 @@ block_volume::block_volume(std::shared_ptr<stripe_array> array, std::string id)
     initialize(std::nullopt);
 }
 
-block_volume::block_volume(
-    std::shared_ptr<storage_pool> pool,
-    std::string id,
-    std::uint64_t blocks,
-    bool paged,
-    bool checkpointed,
-    bool packed
-)
+block_volume::block_volume(std::shared_ptr<storage_pool> pool, std::string id, std::uint64_t blocks, bool packed)
     : pool_(std::move(pool))
     , id_(std::move(id))
     , packed_(packed)
-    , paged_(paged)
-    , checkpointed_(checkpointed)
 {
     initialize(blocks);
 }
@@ -192,9 +175,7 @@ void block_volume::initialize(std::optional<std::uint64_t> count)
 {
     auto transaction = pool_ ? pool_->lock_block_transaction() : std::unique_lock<std::mutex>{};
     require(bool(array_) != bool(pool_), errc::invalid, "block volume needs one owned native array or pool");
-    require(!checkpointed_ || paged_, errc::invalid, "checkpointed recovery requires a paged map");
     lease_ = pool_ ? pool_->acquire_volume(id_, true) : array_->acquire_volume(id_);
-    require(!packed_ || checkpointed_, errc::invalid, "packed payloads require checkpointed headers");
     if (!count)
     {
         recover();
@@ -204,7 +185,7 @@ void block_volume::initialize(std::optional<std::uint64_t> count)
     require(native_writable(), errc::read_only, "translation creation needs writable native members");
     auto blocks = *count;
     require(
-        blocks && (paged_ || blocks <= max_blocks) && blocks <= checked_mul(zones_.size() - 2, slots_) / 2,
+        blocks && blocks <= checked_mul(zones_.size() - 2, slots_) / 2,
         errc::no_space,
         "translation capacity must retain GC headroom and fit the selected map"
     );
@@ -217,20 +198,10 @@ void block_volume::initialize(std::optional<std::uint64_t> count)
         );
     }
     blocks_ = blocks;
-    if (paged_)
-    {
-        create_map(blocks);
-    }
-    else
-    {
-        map_.resize(static_cast<std::size_t>(blocks));
-    }
+    create_map(blocks);
     // Reserve the full, fixed-size summary in the protected native checkpoint
     // before any block-volume data exists. Later appends cannot enlarge it.
-    if (checkpointed_)
-    {
-        map_apply({}, 0);
-    }
+    map_apply({}, 0);
     native_append(0, header(blocks));
     native_manage(0, zone_op::finish);
 }
@@ -240,11 +211,9 @@ void block_volume::recover()
     const auto header = decode_header(native_read(0, 1), id_);
     packed_ = header.version == 4;
     geometry();
-    paged_ = header.version >= 2;
-    checkpointed_ = header.version >= 3;
     auto count = header.blocks;
     require(
-        (paged_ || count <= max_blocks) && count <= checked_mul(zones_.size() - 2, slots_) / 2,
+        count <= checked_mul(zones_.size() - 2, slots_) / 2,
         errc::corrupt,
         "translation capacity exceeds reserved space"
     );
@@ -254,123 +223,12 @@ void block_volume::recover()
         "translation geometry mismatch"
     );
     blocks_ = count;
-    std::uint64_t mapped_sequence = 0;
-    if (paged_)
-    {
-        require(
-            (pool_ ? pool_->index_limit(id_) : array_->index_limit("block/" + id_)) == blocks_,
-            errc::corrupt,
-            "block index capacity mismatch"
-        );
-        if (checkpointed_)
-        {
-            recover_checkpointed(map_context());
-            return;
-        }
-        auto context = map_context();
-        if (!context.empty())
-        {
-            decoder c{context};
-            mapped_sequence = c.u64();
-            c.end();
-        }
-    }
-    else
-    {
-        map_.resize(static_cast<std::size_t>(count));
-    }
-    for (std::uint32_t zone = 1; zone < zones_.size(); ++zone)
-    {
-        const auto& z = zones_[zone];
-        auto written = z.wp - z.start;
-        require(
-            z.state == zone_state::full || written % record_sectors_ == 0,
-            errc::corrupt,
-            "incomplete translation record"
-        );
-        used_[zone] = z.state == zone_state::full ? slots_ : static_cast<std::uint32_t>(written / record_sectors_);
-        require(used_[zone] <= slots_, errc::corrupt, "translation segment overflow");
-        for (std::uint32_t slot = 0; slot < used_[zone];)
-        {
-            auto batch = std::min(io_blocks, used_[zone] - slot);
-            auto bytes = native_read(z.start + std::uint64_t(slot) * record_sectors_, batch * record_sectors_);
-            for (std::uint32_t i = 0; i < batch; ++i)
-            {
-                auto r = decode_record(
-                    std::span(bytes)
-                        .subspan(static_cast<std::size_t>(i) * record_sectors_ * sector_, record_sectors_ * sector_)
-                );
-                ++recovered_records_;
-                sequence_ = std::max(sequence_, r.sequence);
-                auto entry = map_entry(r.lba);
-                block_map_entry next{r.sequence, zone, slot + i, r.discarded, crc32c(r.data)};
-                if (paged_ && entry.sequence == r.sequence)
-                {
-                    require(
-                        entry.zone == zone && entry.slot == slot + i && entry.discarded == r.discarded
-                            && entry.checksum == next.checksum,
-                        errc::corrupt,
-                        "block index disagrees with native record"
-                    );
-                }
-                else
-                {
-                    require(entry.sequence != r.sequence, errc::corrupt, "duplicate translation version");
-                    if (r.sequence > entry.sequence)
-                    {
-                        if (paged_)
-                        {
-                            require(
-                                r.sequence > mapped_sequence,
-                                errc::corrupt,
-                                "committed block index omitted a record"
-                            );
-                            recovery_overlay_[r.lba] = next;
-                            require(
-                                recovery_overlay_.size() <= io_blocks,
-                                errc::corrupt,
-                                "block replay suffix exceeds one append"
-                            );
-                        }
-                        else
-                        {
-                            map_[static_cast<std::size_t>(r.lba)] = next;
-                        }
-                    }
-                }
-            }
-            slot += batch;
-        }
-    }
-    require(sequence_ >= mapped_sequence, errc::corrupt, "block index sequence leads surviving log");
-    for (std::uint64_t lba = 0; lba < blocks_; ++lba)
-    {
-        auto e = map_entry(lba);
-        if (!e.sequence)
-        {
-            continue;
-        }
-        require(
-            e.sequence <= sequence_ && e.zone > 0 && e.zone < used_.size() && e.slot < used_[e.zone],
-            errc::corrupt,
-            "block index points outside committed log"
-        );
-        if (paged_ && !recovery_overlay_.contains(lba))
-        {
-            require(e.sequence <= mapped_sequence, errc::corrupt, "block entry exceeds index watermark");
-        }
-        ++live_[e.zone];
-    }
-    if (paged_ && !recovery_overlay_.empty() && native_writable() && map_writable())
-    {
-        std::vector<paged_index::index_change> changes;
-        for (const auto& [lba, e] : recovery_overlay_)
-        {
-            changes.push_back({lba, map_value(e)});
-        }
-        map_apply(changes, sequence_);
-        recovery_overlay_.clear();
-    }
+    require(
+        (pool_ ? pool_->index_limit(id_) : array_->index_limit("block/" + id_)) == blocks_,
+        errc::corrupt,
+        "block index capacity mismatch"
+    );
+    recover_checkpointed(map_context());
 }
 
 byte_buffer block_volume::encode_record(const version_record& r) const
@@ -858,10 +716,7 @@ void block_volume::append_records(
         auto value = payload.subspan(std::size_t(i) * block_size, block_size);
         previous.push_back(map_entry(key(i)));
         updated.push_back({sequence_ + i + 1, zone, used_[zone] + i, discarded, crc32c(value)});
-        if (paged_)
-        {
-            changes.push_back({key(i), map_value(updated.back())});
-        }
+        changes.push_back({key(i), map_value(updated.back())});
     }
     auto next_live = live_, next_used = used_;
     next_used[zone] += count;
@@ -877,26 +732,15 @@ void block_volume::append_records(
     }
     // Mapping and segment counts share one protected root publication. A GC
     // source cannot be reclaimed before both become durable.
-    if (paged_)
+    auto context = map_checkpoint(sequence_ + count, next_used, next_live);
+    if (pool_)
     {
-        auto context = map_checkpoint(sequence_ + count, next_used, next_live);
-        if (pool_)
-        {
-            pool_->write_indexed(id_, address, bytes, changes, std::move(context), lease_);
-        }
-        else
-        {
-            stripe_array::index_update update{"block/" + id_, changes, std::move(context)};
-            array_->write_volume(id_, address, bytes, lease_, &update);
-        }
+        pool_->write_indexed(id_, address, bytes, changes, std::move(context), lease_);
     }
     else
     {
-        require(native_append(zone, bytes) == address, errc::corrupt, "unexpected translation append pointer");
-        for (std::uint32_t i = 0; i < count; ++i)
-        {
-            map_[static_cast<std::size_t>(key(i))] = updated[i];
-        }
+        stripe_array::index_update update{"block/" + id_, changes, std::move(context)};
+        array_->write_volume(id_, address, bytes, lease_, &update);
     }
     live_ = std::move(next_live);
     used_ = std::move(next_used);
@@ -1167,7 +1011,7 @@ bool block_volume::try_join_write(
         return false;
     }
     const auto count = static_cast<std::uint32_t>(bytes.size() / block_size);
-    if (!checkpointed_ || (pool_ && pool_->groups().size() != 1))
+    if (pool_ && pool_->groups().size() != 1)
     {
         return false;
     }

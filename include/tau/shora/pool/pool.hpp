@@ -157,7 +157,7 @@ private:
 
     struct state_data
     {
-        std::uint32_t version = 1;
+        std::uint32_t version = 2;
         std::string id, name;
         std::uint64_t sequence = 0;
         std::vector<pool_group> groups;

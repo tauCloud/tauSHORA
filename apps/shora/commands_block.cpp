@@ -6,26 +6,17 @@ namespace tau::shora::cli
 void add_block_commands(std::vector<command>& commands)
 {
     commands.push_back({
-        {"pool-block-create", "pool-block-create-paged", "pool-block-create-checkpointed", "pool-block-create-packed"},
+        {"pool-block-create", "pool-block-create-packed"},
         [](const invocation& in)
         {
             [[maybe_unused]] const auto& [command, argc, argv] = in;
-            return (command == "pool-block-create" || command == "pool-block-create-paged"
-                    || command == "pool-block-create-checkpointed" || command == "pool-block-create-packed")
-                   && argc >= 5;
+            return (command == "pool-block-create" || command == "pool-block-create-packed") && argc >= 5;
         },
         [](const invocation& in)
         {
             [[maybe_unused]] const auto& [command, argc, argv] = in;
             auto pool = std::make_shared<storage_pool>(pool_arrays(4, argc, argv, true));
-            block_volume block(
-                pool,
-                argv[2],
-                number(argv[3]),
-                command != "pool-block-create",
-                command == "pool-block-create-checkpointed" || command == "pool-block-create-packed",
-                command == "pool-block-create-packed"
-            );
+            block_volume block(pool, argv[2], number(argv[3]), command == "pool-block-create-packed");
         },
     });
     commands.push_back({
@@ -88,13 +79,11 @@ void add_block_commands(std::vector<command>& commands)
         },
     });
     commands.push_back({
-        {"block-create", "block-create-paged", "block-create-checkpointed", "block-create-packed"},
+        {"block-create", "block-create-packed"},
         [](const invocation& in)
         {
             [[maybe_unused]] const auto& [command, argc, argv] = in;
-            return (command == "block-create" || command == "block-create-paged"
-                    || command == "block-create-checkpointed" || command == "block-create-packed")
-                   && argc >= 5;
+            return (command == "block-create" || command == "block-create-packed") && argc >= 5;
         },
         [](const invocation& in)
         {
@@ -104,8 +93,6 @@ void add_block_commands(std::vector<command>& commands)
                 std::make_unique<stripe_array>(checkpoint_store::assemble(members.metadata), members.data),
                 argv[2],
                 number(argv[3]),
-                command != "block-create",
-                command == "block-create-checkpointed" || command == "block-create-packed",
                 command == "block-create-packed"
             );
         },

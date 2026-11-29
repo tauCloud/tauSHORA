@@ -40,7 +40,7 @@ for layout, width, parity in [('mirror', 2, 1), ('raid5', 3, 1), ('raid6', 4, 2)
         for z in range(5):
             payload.write_bytes(bytes([41+z])*4096)
             call('pool-write', 'v', z*length, payload, *groups[0])
-        assert json.loads(call('pool-balance-start', 'paused', *groups[0]))['directory_version'] == 1
+        assert json.loads(call('pool-balance-start', 'paused', *groups[0]))['directory_version'] == 2
         call('pool-add-group', *groups[0], '--new', *groups[1])
         args = joined(groups)
         assert json.loads(call('pool-balance-plan', *args))['plan']['target']

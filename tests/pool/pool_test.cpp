@@ -30,7 +30,7 @@ void pool_block_open_budget()
     pool->create_volume("fs", 4);
     byte_buffer data(128 * 1024, 57);
     {
-        block_volume volume(pool, "fs", 64, true, true);
+        block_volume volume(pool, "fs", 64);
         unsigned reclaimed = 0;
         for (unsigned i = 0; i < 32; ++i)
         {

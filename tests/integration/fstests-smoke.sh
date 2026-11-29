@@ -54,10 +54,10 @@ done
 if [ "$fs" = xfs ]; then
     "$cli" native-volume-create data 16 "${members[@]}"
     "$cli" native-volume-create metadata 22 "${members[@]}"
-    "$cli" block-create-checkpointed metadata 131072 "${members[@]}"
+    "$cli" block-create metadata 131072 "${members[@]}"
 else
     "$cli" native-volume-create data "$zones" "${members[@]}"
-    if [ "$fs" = ext4 ]; then "$cli" block-create-checkpointed data 16384 "${members[@]}"; fi
+    if [ "$fs" = ext4 ]; then "$cli" block-create data 16384 "${members[@]}"; fi
 fi
 
 "$daemon" --disposable-vm 28 "${mode[@]}" "${members[@]}" > "$scratch/daemon.log" 2>&1 &

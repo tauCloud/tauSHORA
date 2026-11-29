@@ -486,7 +486,9 @@ struct pool_rig
             for (std::uint32_t i = 0; i < configs[g].members; ++i)
             {
                 auto id = "group-" + std::to_string(g) + "-member-" + std::to_string(i);
-                group.metadata.push_back(std::make_shared<media_image>(id, checkpoint_store::media_size + 1024 * 1024));
+                group.metadata.push_back(
+                    std::make_shared<media_image>(id, checkpoint_store::media_size + 4 * 1024 * 1024)
+                );
                 group.data.push_back(
                     std::make_shared<zoned_media_image>(id, physical_geometry{sector, 256, capacity, 0, 0}, 12)
                 );

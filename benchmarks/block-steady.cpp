@@ -136,7 +136,7 @@ int main(int argc, char** argv)
             4096
         );
         array->create_volume("block", 5);
-        auto block = std::make_unique<block_volume>(array, "block", blocks, true, true);
+        auto block = std::make_unique<block_volume>(array, "block", blocks);
         std::shared_ptr<record_cache> cache;
         if (slots)
         {

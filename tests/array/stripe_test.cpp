@@ -107,7 +107,7 @@ void physical_report_hot_paths()
     std::shared_ptr<storage_pool> pool = storage_pool::create(rig.create(0), "report-budget");
     pool->create_volume("move", 1);
     pool->create_volume("steady", 4);
-    block_volume volume(pool, "steady", 64, true, true);
+    block_volume volume(pool, "steady", 64);
     pool->add_group(rig.create(1));
     *counts = {};
     byte_buffer batch(128 * 1024, 83);

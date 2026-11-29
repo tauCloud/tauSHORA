@@ -38,24 +38,9 @@ public:
     // into a single 1 MiB native transaction even on this largest geometry.
     static constexpr unsigned max_joined_blocks = 128;
     static constexpr unsigned max_scattered_blocks = 32;
-    static constexpr std::uint64_t max_blocks = 1024 * 1024;
-    block_volume(
-        std::shared_ptr<stripe_array> array,
-        std::string id,
-        std::uint64_t blocks,
-        bool paged = false,
-        bool checkpointed = false,
-        bool packed = false
-    );
+    block_volume(std::shared_ptr<stripe_array> array, std::string id, std::uint64_t blocks, bool packed = false);
     block_volume(std::shared_ptr<stripe_array> array, std::string id);
-    block_volume(
-        std::shared_ptr<storage_pool> pool,
-        std::string id,
-        std::uint64_t blocks,
-        bool paged = false,
-        bool checkpointed = false,
-        bool packed = false
-    );
+    block_volume(std::shared_ptr<storage_pool> pool, std::string id, std::uint64_t blocks, bool packed = false);
     block_volume(std::shared_ptr<storage_pool> pool, std::string id);
 
     std::uint64_t blocks() const
@@ -146,12 +131,9 @@ private:
 
     std::optional<gc_progress> gc_;
     std::uint64_t reclaimed_ = 0;
-    std::vector<block_map_entry> map_;
     std::uint64_t blocks_ = 0;
     bool packed_ = false;
     unsigned io_limit_ = 32, join_limit_ = max_joined_blocks;
-    bool paged_ = false;
-    bool checkpointed_ = false;
     std::uint64_t recovered_records_ = 0;
     // At most one native append can precede a failed map publication. Reads
     // after degraded recovery retain that bounded suffix without HDD writes.

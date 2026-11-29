@@ -7,7 +7,6 @@ void offline_translated_growth()
 {
     for (bool pooled : {false, true})
     {
-        for (unsigned version : {1U, 2U, 3U})
         {
             pool_rig rig({layouts.front()});
             const byte_buffer payload(4096, 73);
@@ -15,14 +14,14 @@ void offline_translated_growth()
             {
                 std::shared_ptr<storage_pool> pool = storage_pool::create(rig.create(0), "pool");
                 pool->create_volume("v", 4);
-                block_volume block(pool, "v", 4, version >= 2, version == 3);
+                block_volume block(pool, "v", 4);
                 block.write(1, payload);
             }
             else
             {
                 auto array = rig.create(0);
                 array->create_volume("v", 4);
-                block_volume block(array, "v", 4, version >= 2, version == 3);
+                block_volume block(array, "v", 4);
                 block.write(1, payload);
             }
             rig.restart();
@@ -79,7 +78,7 @@ void offline_translated_growth()
     );
 }
 
-void paged_block_tests(bool checkpointed)
+void paged_block_tests()
 {
     for (auto config : layouts)
     {
@@ -87,7 +86,7 @@ void paged_block_tests(bool checkpointed)
         {
             native_rig rig(config, sector, 6);
             std::vector<byte_buffer> oracle(4, byte_buffer(4096));
-            auto block = std::make_unique<block_volume>(block_array(rig, true), "block", 4, true, checkpointed);
+            auto block = std::make_unique<block_volume>(block_array(rig, true), "block", 4);
             check(
                 block->map_stats().has_value() && block->map_stats()->entries == 0,
                 "physical block uses HDD paged mapping"
@@ -111,7 +110,6 @@ void paged_block_tests(bool checkpointed)
                     rig.restart();
                     block = std::make_unique<block_volume>(block_array(rig), "block");
                 }
-                if (checkpointed)
                 {
                     check(
                         block->recovery_stats().checkpointed && block->recovery_stats().records_read == 0,
@@ -157,7 +155,7 @@ void paged_block_tests(bool checkpointed)
             pool->add_group(rig.create(1));
             pool->create_volume("block", 4);
             auto shared = std::shared_ptr<storage_pool>(std::move(pool));
-            block_volume block(shared, "block", 12, true, checkpointed);
+            block_volume block(shared, "block", 12);
             for (unsigned round = 0; round < 60; ++round)
             {
                 auto lba = round % 12;
@@ -176,7 +174,6 @@ void paged_block_tests(bool checkpointed)
         {
             std::shared_ptr<storage_pool> pool = rig.pool();
             block_volume block(pool, "block");
-            if (checkpointed)
             {
                 check(block.recovery_stats().records_read == 0, "clean pool recovery skips historical data");
             }
@@ -189,14 +186,14 @@ void paged_block_tests(bool checkpointed)
     }
 }
 
-void paged_block_faults(bool checkpointed, bool packed)
+void paged_block_faults(bool packed)
 {
     std::size_t scenarios = 0;
     for (auto config : layouts)
     {
         native_rig base(config, 512, 6);
         {
-            block_volume block(block_array(base, true), "block", 4, true, checkpointed, packed);
+            block_volume block(block_array(base, true), "block", 4, packed);
             block.write(0, byte_buffer(4 * 4096, 31));
             block.write(0, byte_buffer(4096, 37));
             block.discard(1, 1);
@@ -272,7 +269,6 @@ void paged_block_faults(bool checkpointed, bool packed)
                         );
                         block_volume block(array, "block");
                         auto value = block.read(2, 1);
-                        if (checkpointed)
                         {
                             check(
                                 block.recovery_stats().checkpointed && block.recovery_stats().records_read == 0,
@@ -319,12 +315,14 @@ void paged_block_faults(bool checkpointed, bool packed)
     std::cout << "  " << scenarios << " integrated paged-block data/map/GC crash and member-loss scenarios\n";
 }
 
-void paged_block_scaling(bool checkpointed)
+void paged_block_scaling()
 {
+    // The removed RAM-map format addressed at most this many blocks.
+    constexpr std::uint64_t former_ram_map_limit = 1024 * 1024;
     temp_directory dir;
     std::vector<std::string> paths;
     physical_geometry geometry{512, 4194304, 2098176, 0, 0};
-    const std::uint64_t count = block_volume::max_blocks + 1;
+    const std::uint64_t count = former_ram_map_limit + 1;
     {
         std::vector<std::shared_ptr<storage_device>> metadata;
         std::vector<std::shared_ptr<zoned_device>> data;
@@ -343,11 +341,11 @@ void paged_block_scaling(bool checkpointed)
             0
         );
         array->create_volume("block", 11);
-        block_volume block(array, "block", count, true, checkpointed);
+        block_volume block(array, "block", count);
         block.write(count - 1, byte_buffer(4096, 83));
         block.write(0, byte_buffer(4096, 89));
         check(
-            block.blocks() > block_volume::max_blocks && block.map_stats()->cached_pages <= 64,
+            block.blocks() > former_ram_map_limit && block.map_stats()->cached_pages <= 64,
             "paged volume exceeds legacy RAM-map address limit"
         );
         check(block.map_stats()->allocator_bytes < 4096, "large real block mapping uses a small arena bitmap");
@@ -356,7 +354,6 @@ void paged_block_scaling(bool checkpointed)
         auto members = open_zoned_members(paths, false);
         auto array = std::make_shared<stripe_array>(checkpoint_store::assemble(members.metadata, false), members.data);
         block_volume block(array, "block");
-        if (checkpointed)
         {
             check(
                 block.recovery_stats().checkpointed && block.recovery_stats().records_read == 0,
@@ -374,13 +371,13 @@ void paged_block_scaling(bool checkpointed)
     }
 }
 
-void paged_block_rebuild(bool checkpointed)
+void paged_block_rebuild()
 {
     for (auto config : layouts)
     {
         native_rig source(config, 512, 6);
         {
-            block_volume block(block_array(source, true), "block", 4, true, checkpointed);
+            block_volume block(block_array(source, true), "block", 4);
             block.write(0, byte_buffer(4 * 4096, 71));
         }
         native_replacement_rig rig(source);
@@ -436,13 +433,13 @@ void paged_block_rebuild(bool checkpointed)
     }
 }
 
-void paged_block_concurrency(bool checkpointed)
+void paged_block_concurrency()
 {
     pool_rig rig({layouts[2], layouts[2]});
     std::shared_ptr<storage_pool> pool = storage_pool::create(rig.create(0), "paged-concurrent");
     pool->add_group(rig.create(1));
     pool->create_volume("block", 5);
-    block_volume block(pool, "block", 16, true, checkpointed);
+    block_volume block(pool, "block", 16);
     block.write(15, byte_buffer(4096, 97));
     std::atomic<bool> stop = false;
     std::exception_ptr writer_error, gc_error, reader_error;

@@ -113,7 +113,7 @@ for layout, width, parity in [('mirror', 2, 1), ('raid5', 3, 1), ('raid6', 4, 2)
             call('pool-create', 'replacement', *groups[0])
             call('pool-add-group', *groups[0], '--new', *groups[1])
             call('pool-volume-create', 'block', 5, *joined(groups))
-            call('pool-block-create-checkpointed', 'block', 128, *joined(groups))
+            call('pool-block-create', 'block', 128, *joined(groups))
             if paired:
                 call('pool-volume-create', 'data', 2, *joined(groups))
             start()

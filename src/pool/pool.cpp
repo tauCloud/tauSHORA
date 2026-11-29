@@ -158,7 +158,7 @@ byte_buffer storage_pool::encode(const state_data& s)
         e.u8(static_cast<std::uint8_t>(m.state));
         e.u8(m.paused);
     }
-    if (s.version >= 2)
+    // Persistent balance campaign.
     {
         e.u8(s.balance.has_value());
         if (s.balance)
@@ -194,7 +194,8 @@ storage_pool::state_data storage_pool::decode(std::span<const std::uint8_t> byte
     require(d.string() == "tauSHORA-native-pool", errc::unsupported, "unknown pool directory format");
     state_data s;
     s.version = d.u32();
-    require(s.version == 1 || s.version == 2, errc::unsupported, "unknown pool directory version");
+    // Version 1 lacked the persistent balance state; it is no longer supported.
+    require(s.version == 2, errc::unsupported, "unknown pool directory version");
     s.id = d.string();
     s.name = d.string();
     s.sequence = d.u64();
@@ -243,7 +244,7 @@ storage_pool::state_data storage_pool::decode(std::span<const std::uint8_t> byte
         m.paused = paused;
         s.move = m;
     }
-    if (s.version >= 2)
+    // Persistent balance campaign.
     {
         auto active = d.u8();
         require(active <= 1, errc::corrupt, "invalid pool balance flag");
@@ -281,11 +282,7 @@ storage_pool::state_data storage_pool::decode(std::span<const std::uint8_t> byte
 
 void storage_pool::validate(const state_data& s)
 {
-    require(
-        (s.version == 1 || s.version == 2) && (s.version >= 2 || !s.balance),
-        errc::corrupt,
-        "invalid pool directory version/state"
-    );
+    require(s.version == 2, errc::corrupt, "invalid pool directory version/state");
     require(
         !s.id.empty() && s.id.size() <= 40 && !s.name.empty() && s.name.size() <= 128 && s.sequence && !s.groups.empty()
             && s.groups.size() <= 16 && s.volumes.size() <= 64,

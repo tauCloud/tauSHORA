@@ -138,7 +138,7 @@ with tempfile.TemporaryDirectory(prefix='tau-live-fs-', dir='/var/tmp') as tmp:
         call('pool-create', 'filesystem', *groups[0])
         if fs == 'xfs':
             call('pool-volume-create', 'metadata', 22, *groups[0])
-            call('pool-block-create-paged', 'metadata', 131072, *groups[0])
+            call('pool-block-create', 'metadata', 131072, *groups[0])
         call('pool-volume-create', 'data', 16, *groups[0])
         start([groups[0]]); initial_pid = process.pid
         before = status()

@@ -36,10 +36,6 @@ block_volume::block_map_entry block_volume::map_decode(const paged_index::index_
 
 block_volume::block_map_entry block_volume::map_entry(std::uint64_t lba) const
 {
-    if (!paged_)
-    {
-        return map_.at(static_cast<std::size_t>(lba));
-    }
     if (auto it = recovery_overlay_.find(lba); it != recovery_overlay_.end())
     {
         return it->second;
@@ -56,7 +52,7 @@ block_volume::block_map_entry block_volume::map_entry(std::uint64_t lba) const
 
 bool block_volume::map_writable() const
 {
-    return !paged_ || (pool_ ? pool_->index_writable(id_) : array_->index_writable("block/" + id_));
+    return pool_ ? pool_->index_writable(id_) : array_->index_writable("block/" + id_);
 }
 
 byte_buffer block_volume::map_context() const
@@ -70,13 +66,7 @@ byte_buffer block_volume::map_checkpoint(
     const std::vector<std::uint32_t>& live
 ) const
 {
-    if (checkpointed_)
-    {
-        return recovery_checkpoint(sequence, used, live);
-    }
-    encoder legacy;
-    legacy.u64(sequence);
-    return std::move(legacy.bytes);
+    return recovery_checkpoint(sequence, used, live);
 }
 
 void block_volume::map_apply(
@@ -104,7 +94,7 @@ void block_volume::create_map(std::uint64_t blocks)
         auto limit = pool_ ? pool_->index_limit(id_) : array_->index_limit("block/" + id_);
         auto stats = pool_ ? pool_->index_stats(id_) : array_->index_stats("block/" + id_);
         auto context = map_context();
-        bool format_context = context.empty() || (checkpointed_ && context == recovery_checkpoint(0, used_, live_));
+        bool format_context = context.empty() || context == recovery_checkpoint(0, used_, live_);
         require(
             limit == blocks && !stats.entries && format_context && map_writable(),
             errc::invalid,
@@ -137,10 +127,6 @@ void block_volume::create_map(std::uint64_t blocks)
 void block_volume::set_map_cache_pages(std::size_t pages)
 {
     std::lock_guard lock(mutex_);
-    if (!paged_)
-    {
-        return;
-    }
     if (pool_)
     {
         pool_->set_index_cache_pages(id_, pages);
@@ -154,10 +140,6 @@ void block_volume::set_map_cache_pages(std::size_t pages)
 std::optional<paged_index::statistics> block_volume::map_stats() const
 {
     std::lock_guard lock(mutex_);
-    if (!paged_)
-    {
-        return {};
-    }
     return pool_ ? pool_->index_stats(id_) : array_->index_stats("block/" + id_);
 }
 } // namespace tau::shora

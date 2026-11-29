@@ -18,9 +18,9 @@ void pool_balance_tests()
                 pool->manage("v", z, zone_op::close);
             }
         }
-        check(pool->directory_version() == 1 && !pool->balance_plan(), "one-group balance is a v1 no-op");
+        check(pool->directory_version() == 2 && !pool->balance_plan(), "one-group balance is a no-op");
         check(
-            !pool->begin_balance(pool->sequence()) && pool->directory_version() == 1,
+            !pool->begin_balance(pool->sequence()) && pool->directory_version() == 2,
             "balanced start does not upgrade format"
         );
         pool->add_group(rig.create(1));
@@ -137,7 +137,7 @@ void pool_balance_tests()
     std::shared_ptr<storage_pool> pool = storage_pool::create(rig.create(0), "pinned-balance");
     pool->create_volume("metadata", 4);
     pool->create_volume("data", 1);
-    auto block = std::make_unique<block_volume>(pool, "metadata", 8, true, true);
+    auto block = std::make_unique<block_volume>(pool, "metadata", 8);
     block->write(0, byte_buffer(4096, 61));
     pool->append("data", 0, byte_buffer(512, 67));
     pool->add_group(rig.create(1));

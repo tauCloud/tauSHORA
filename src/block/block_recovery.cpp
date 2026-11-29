@@ -186,6 +186,6 @@ void block_volume::recover_checkpointed(std::span<const std::uint8_t> context)
 block_recovery_stats block_volume::recovery_stats() const
 {
     std::lock_guard lock(mutex_);
-    return {checkpointed_, recovered_records_};
+    return {true, recovered_records_};
 }
 } // namespace tau::shora

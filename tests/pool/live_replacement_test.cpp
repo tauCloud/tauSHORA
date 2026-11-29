@@ -21,7 +21,7 @@ void live_pool_replacement_tests()
                 pool->begin_move("other", 0, pool->groups()[1 - target].id);
                 finish_pool_move(*pool);
             }
-            auto block = std::make_unique<block_volume>(pool, "block", 8, true, true);
+            auto block = std::make_unique<block_volume>(pool, "block", 8);
             block->write(0, byte_buffer(8 * 4096, 31));
             pool->append("other", 0, byte_buffer(512, 37));
             auto original = pool->group_members(target);
@@ -153,7 +153,7 @@ void live_pool_replacement_concurrency()
             std::shared_ptr<storage_pool> pool = storage_pool::create(rig.create(0), "concurrent-replacement");
             pool->add_group(rig.create(1));
             pool->create_volume("block", 5);
-            block_volume block(pool, "block", 16, true, true);
+            block_volume block(pool, "block", 16);
             block.write(15, byte_buffer(4096, 97));
             auto id = "concurrent-target";
             auto md = std::make_shared<media_image>(id, rig.groups[target].metadata[0]->bytes.size());
@@ -345,7 +345,7 @@ void live_pool_replacement_restarts()
             std::shared_ptr<storage_pool> pool = storage_pool::create(rig.create(0), "restart-replacement");
             pool->add_group(rig.create(1));
             pool->create_volume("block", 5);
-            block_volume block(pool, "block", 8, true, true);
+            block_volume block(pool, "block", 8);
             block.write(0, byte_buffer(8 * 4096, 61));
             block.discard(1, 1);
             std::map<std::uint32_t, stripe_replacement> candidates;
@@ -436,7 +436,7 @@ void live_pool_replacement_enrollment_faults()
                 std::shared_ptr<storage_pool> pool = storage_pool::create(base.create(0), "enrollment-faults");
                 pool->add_group(base.create(1));
                 pool->create_volume("block", 5);
-                block_volume block(pool, "block", 8, true, true);
+                block_volume block(pool, "block", 8);
                 block.write(0, byte_buffer(8 * 4096, 67));
                 block.discard(1, 1);
             }

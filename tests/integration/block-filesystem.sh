@@ -42,8 +42,6 @@ done
 "$cli" "$native_create" "$layout" block-fs "$logical_zones" "${members[@]}"
 "$cli" native-volume-create filesystem "$logical_zones" "${members[@]}"
 map_command=block-create
-if test "${TAUSHORA_PAGED_MAP:-0}" = 1; then map_command=block-create-paged; fi
-if test "${TAUSHORA_CHECKPOINTED_RECOVERY:-0}" = 1; then map_command=block-create-checkpointed; fi
 "$cli" "$map_command" filesystem "$blocks" "${members[@]}"
 start_backend() {
     "$daemon" --disposable-vm 29 --block filesystem "${members[@]}" >> "$scratch/daemon.log" 2>&1 &

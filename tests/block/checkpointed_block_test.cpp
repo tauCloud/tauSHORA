@@ -488,7 +488,7 @@ void joined_block_checkpoints()
         {
             auto array = std::make_shared<stripe_array>(large.metadata.create(), large.devices, 5, 65536);
             array->create_volume("block", 5);
-            block_volume block(array, "block", 256, true, true);
+            block_volume block(array, "block", 256);
             block.write(0, byte_buffer(32 * 4096)); // Admit the segment before timing the joined publication.
             auto seq = array->checkpoint_sequence();
             check(
@@ -531,7 +531,7 @@ void joined_block_checkpoints()
         {
             auto array = std::make_shared<stripe_array>(packed.metadata.create(), packed.devices, 5, 65536, true);
             array->create_volume("block", 5);
-            block_volume block(array, "block", 1536, true, true, true);
+            block_volume block(array, "block", 1536, true);
             check(block.io_limit_blocks() == 240, "packed 4Kn RAID5 admits five complete data stripes");
             block.write(0, data);
             const auto seq = array->checkpoint_sequence();
@@ -611,7 +611,7 @@ void joined_block_checkpoints()
             }
             auto array = std::make_shared<stripe_array>(trial.metadata.create(), trial.devices, 5, 65536, true);
             array->create_volume("block", 5);
-            block_volume block(array, "block", 600, true, true, packed);
+            block_volume block(array, "block", 600, packed);
             // Admit the destination and align the append cursor for both layouts.
             for (unsigned at = 0; at < 48; at += 16)
             {
@@ -660,7 +660,7 @@ void joined_block_checkpoints()
     {
         auto array = std::make_shared<stripe_array>(rig.metadata.create(), rig.devices, 5, 65536);
         array->create_volume("block", 5);
-        block_volume block(array, "block", 64, true, true);
+        block_volume block(array, "block", 64);
         block.write(0, byte_buffer(32 * 4096, 31)); // Allocate the band's first stripe.
         io->read = 0;
         check(
@@ -877,7 +877,7 @@ void checkpointed_recovery_boundaries()
         }
         base.restart();
         {
-            block_volume block(block_array(base, true), "block", 64, true, true);
+            block_volume block(block_array(base, true), "block", 64);
             block.write(0, byte_buffer(32 * 4096, 31));
         }
         auto append_suffix = [](native_rig& rig, unsigned mode)
@@ -1040,7 +1040,7 @@ void checkpointed_format_faults()
         }
         native_rig control(base);
         {
-            block_volume block(block_array(control), "block", 4, true, true);
+            block_volume block(block_array(control), "block", 4);
         }
         auto events = control.metadata.scheduler->events;
         for (auto fault :
@@ -1059,7 +1059,7 @@ void checkpointed_format_faults()
                     cut.metadata.scheduler->plan = fault_plan{point, fault, 511};
                     try
                     {
-                        block_volume block(std::move(array), "block", 4, true, true);
+                        block_volume block(std::move(array), "block", 4);
                         ack = true;
                     }
                     catch (const power_cut_event&)
@@ -1084,7 +1084,7 @@ void checkpointed_format_faults()
                     if (header.wp == header.start)
                     {
                         check(!ack, "acknowledged format retains its header");
-                        block = std::make_unique<block_volume>(array, "block", 4, true, true);
+                        block = std::make_unique<block_volume>(array, "block", 4);
                     }
                     else
                     {
@@ -1133,7 +1133,7 @@ void checkpointed_large_summary()
         {
             auto array = std::make_shared<stripe_array>(rig.metadata.create(), rig.devices, 600, 1024);
             array->create_volume("block", 600);
-            block_volume block(array, "block", 8, true, true);
+            block_volume block(array, "block", 8);
             block.write(0, byte_buffer(8 * 4096, 67));
             block.discard(3, 1);
             block.scrub();

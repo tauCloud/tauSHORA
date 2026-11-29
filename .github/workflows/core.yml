@@ -32,9 +32,6 @@ jobs:
           for test in native-file native-rebuild-file native-maintenance-file native-pool-file pool-balance-file block-file pool-block-file; do
             python3 "tests/integration/$test.py" build/linux/x86_64/release/shora
           done
-          for test in block-file pool-block-file; do
-            TAUSHORA_CHECKPOINTED_RECOVERY=1 TAUSHORA_PAGED_CHECKSUMS=1 python3 "tests/integration/$test.py" build/linux/x86_64/release/shora
-          done
           xmake run shora inventory
       - name: Compile optimized configuration
         if: matrix.shard == 0

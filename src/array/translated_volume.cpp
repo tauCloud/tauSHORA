@@ -13,7 +13,7 @@ bool has_translated_header(std::span<const std::uint8_t> sector, const std::stri
             return false;
         }
         const auto version = d.u32();
-        return version >= 1 && version <= 4 && d.string() == volume;
+        return (version == 3 || version == 4) && d.string() == volume;
     }
     catch (const error&)
     {
