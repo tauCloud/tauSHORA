@@ -15,8 +15,6 @@ def main():
     binary = parser.parse_args().binary.resolve(strict=True)
 
     def run(*args):
-        if os.environ.get("TAUSHORA_PAGED_CHECKSUMS") == "1" and args[0] == "native-array-create":
-            args = ("native-array-create-paged", *args[1:])
         if os.environ.get("TAUSHORA_CHECKPOINTED_RECOVERY") == "1" and args[0] in ("block-create", "pool-block-create"):
             args = (args[0] + "-checkpointed", *args[1:])
         elif os.environ.get("TAUSHORA_PAGED_MAP") == "1" and args[0] in ("block-create", "pool-block-create"):

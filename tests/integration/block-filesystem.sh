@@ -13,7 +13,6 @@ test -z "$rebuild" || test "$rebuild" = rebuild
 case "$filesystem" in ext4) blocks=16384; logical_zones=12;; xfs) blocks=131072; logical_zones=40;; *) exit 1;; esac
 case "$layout" in mirror) width=2; zone_mib=32;; raid5) width=3; zone_mib=16;; raid6) width=4; zone_mib=16;; *) exit 1;; esac
 native_create=native-array-create
-if test "${TAUSHORA_PAGED_CHECKSUMS:-0}" = 1; then native_create=native-array-create-paged; fi
 modprobe ublk_drv
 device=/dev/ublkb29
 test ! -e "$device"

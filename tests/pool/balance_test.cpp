@@ -8,7 +8,7 @@ void pool_balance_tests()
     for (auto config : layouts)
     {
         pool_rig rig({config, config});
-        std::shared_ptr<storage_pool> pool = storage_pool::create(rig.create(0, true), "balance");
+        std::shared_ptr<storage_pool> pool = storage_pool::create(rig.create(0), "balance");
         pool->create_volume("v", 5);
         for (unsigned z = 0; z < 5; ++z)
         {
@@ -23,7 +23,7 @@ void pool_balance_tests()
             !pool->begin_balance(pool->sequence()) && pool->directory_version() == 1,
             "balanced start does not upgrade format"
         );
-        pool->add_group(rig.create(1, true));
+        pool->add_group(rig.create(1));
         auto original = pool->volumes().at("v");
         auto plan = pool->balance_plan();
         check(
@@ -134,14 +134,14 @@ void pool_balance_tests()
     // ordinary data while metadata writes continue, then accept an offline run
     // after the translated view closes.
     pool_rig rig({layouts[2], layouts[2], layouts[0]});
-    std::shared_ptr<storage_pool> pool = storage_pool::create(rig.create(0, true), "pinned-balance");
+    std::shared_ptr<storage_pool> pool = storage_pool::create(rig.create(0), "pinned-balance");
     pool->create_volume("metadata", 4);
     pool->create_volume("data", 1);
     auto block = std::make_unique<block_volume>(pool, "metadata", 8, true, true);
     block->write(0, byte_buffer(4096, 61));
     pool->append("data", 0, byte_buffer(512, 67));
-    pool->add_group(rig.create(1, true));
-    pool->add_group(rig.create(2, true));
+    pool->add_group(rig.create(1));
+    pool->add_group(rig.create(2));
     auto original = pool->volumes().at("metadata").extents;
     check(pool->begin_balance(pool->sequence()), "balance can exclude stable translated metadata");
     check(pool->balance_status()->volumes == std::vector<std::string>{"data"}, "durable scope omits stable views");
@@ -206,13 +206,13 @@ void pool_balance_faults(unsigned layout, bool cancel)
         auto config = layouts.at(layout);
         pool_rig base({config, config});
         {
-            auto pool = storage_pool::create(base.create(0, true), "balance-faults");
+            auto pool = storage_pool::create(base.create(0), "balance-faults");
             pool->create_volume("v", 4);
             for (unsigned z = 0; z < 4; ++z)
             {
                 pool->append("v", z, byte_buffer(512, static_cast<std::uint8_t>(41 + z)));
             }
-            pool->add_group(base.create(1, true));
+            pool->add_group(base.create(1));
         }
         std::vector<std::set<std::string>> losses;
         std::vector<std::vector<std::set<std::string>>> choices(2);
@@ -400,9 +400,9 @@ void pool_balance_format_tests()
 {
     pool_rig base({layouts[0], layouts[0]});
     {
-        auto pool = storage_pool::create(base.create(0, true), "balance-format");
+        auto pool = storage_pool::create(base.create(0), "balance-format");
         pool->create_volume("v", 4);
-        pool->add_group(base.create(1, true));
+        pool->add_group(base.create(1));
         pool->begin_balance(pool->sequence(), {}, true);
     }
     for (unsigned mode = 0; mode < 6; ++mode)
@@ -473,10 +473,10 @@ void pool_balance_format_tests()
     }
     // The full 64-volume scope occupies eight bytes, including its highest bit.
     pool_rig rig(std::vector<raid_config>(16, layouts[0]));
-    std::shared_ptr<storage_pool> pool = storage_pool::create(rig.create(0, true), "full-balance-scope");
+    std::shared_ptr<storage_pool> pool = storage_pool::create(rig.create(0), "full-balance-scope");
     for (unsigned g = 1; g < 16; ++g)
     {
-        pool->add_group(rig.create(g, true));
+        pool->add_group(rig.create(g));
     }
     for (unsigned i = 0; i < 64; ++i)
     {

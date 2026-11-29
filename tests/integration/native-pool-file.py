@@ -12,8 +12,6 @@ cli = str(Path(sys.argv[1]).resolve())
 
 
 def run(*args, ok=True):
-    if os.environ.get("TAUSHORA_PAGED_CHECKSUMS") == "1" and args[0] == "native-array-create":
-        args = ("native-array-create-paged", *args[1:])
     result = subprocess.run([cli, *map(str, args)], capture_output=True)
     if ok and result.returncode:
         raise RuntimeError(result.stderr.decode())

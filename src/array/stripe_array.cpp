@@ -52,7 +52,7 @@ std::size_t stripe_array::indexed_write_limit(std::uint64_t stripe)
 std::size_t stripe_array::stripe_io_limit() const
 {
     // One physical operation per member and one checksum-tree transaction.
-    if (store_.config().layout != raid_layout::stripe || !paged_checksums_)
+    if (store_.config().layout != raid_layout::stripe)
     {
         return max_io;
     }
@@ -64,7 +64,7 @@ std::size_t stripe_array::stripe_io_limit() const
 
 std::size_t stripe_array::stripe_write_limit(stripe_verification verification) const
 {
-    if (store_.config().layout != raid_layout::stripe || !paged_checksums_)
+    if (store_.config().layout != raid_layout::stripe)
     {
         return max_io;
     }
@@ -181,12 +181,10 @@ stripe_array::stripe_array(
     std::vector<std::shared_ptr<zoned_device>> devices,
     std::uint32_t logical_zones,
     std::uint32_t stripe_unit,
-    bool paged_checksums,
     bool rotate
 )
     : store_(std::move(store))
     , unit_(stripe_unit)
-    , paged_checksums_(paged_checksums)
 {
     require(
         store_.sequence() == 0 && !devices.empty() && devices.front(),
@@ -200,12 +198,12 @@ stripe_array::stripe_array(
     require(logical_zones && logical_zones <= 1024, errc::bounds, "invalid native logical zone count");
     physical_zones_ = static_cast<std::uint32_t>(count);
     require(
-        !rotate || (paged_checksums_ && store_.config().layout == raid_layout::raid5),
+        !rotate || store_.config().layout == raid_layout::raid5,
         errc::invalid,
-        "rotating placement requires paged RAID5"
+        "rotating placement requires RAID5"
     );
     rotate_ = rotate;
-    compact_tails_ = paged_checksums_ && count > 1024;
+    compact_tails_ = count > 1024;
     zones_.resize(logical_zones);
     for (std::uint32_t i = 0; i < zones_.size(); ++i)
     {
@@ -214,19 +212,6 @@ stripe_array::stripe_array(
     if (!unit_)
     {
         unit_ = 64 * 1024;
-        while (!paged_checksums_ && stripe_bytes() <= 256 * 1024
-               && checked_mul(
-                      checked_mul(
-                          checked_mul(geometry_.capacity_blocks, geometry_.block_size) / unit_,
-                          store_.config().members * 4
-                      ),
-                      logical_zones
-                  ) + logical_zones * 200ULL
-                          + 256
-                      > checkpoint_store::max_payload)
-        {
-            unit_ *= 2;
-        }
     }
     validate(zones_);
     attach(std::move(devices));
@@ -243,14 +228,7 @@ stripe_array::stripe_array(
             );
         }
     }
-    if (paged_checksums_)
-    {
-        create_checksum_index();
-    }
-    else
-    {
-        publish(zones_);
-    }
+    create_checksum_index();
 }
 
 stripe_array::stripe_array(checkpoint_store store, std::vector<std::shared_ptr<zoned_device>> devices)

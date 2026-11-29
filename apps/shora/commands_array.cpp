@@ -6,13 +6,11 @@ namespace tau::shora::cli
 void add_array_commands(std::vector<command>& commands)
 {
     commands.push_back({
-        {"native-array-create", "native-array-create-paged", "native-array-create-rotating"},
+        {"native-array-create", "native-array-create-rotating"},
         [](const invocation& in)
         {
             [[maybe_unused]] const auto& [command, argc, argv] = in;
-            return (command == "native-array-create" || command == "native-array-create-paged"
-                    || command == "native-array-create-rotating")
-                   && argc >= 6;
+            return (command == "native-array-create" || command == "native-array-create-rotating") && argc >= 6;
         },
         [](const invocation& in)
         {
@@ -21,11 +19,7 @@ void add_array_commands(std::vector<command>& commands)
             int first_member = 5;
             if (std::string_view(argv[5]) == "--stripe-unit-kib")
             {
-                require(
-                    argc >= 8 && command != "native-array-create",
-                    errc::invalid,
-                    "--stripe-unit-kib requires a paged array, size and members"
-                );
+                require(argc >= 8, errc::invalid, "--stripe-unit-kib requires a size and members");
                 const auto kib = small_number(argv[6]);
                 require(
                     kib >= 4 && kib <= 512 && std::has_single_bit(kib),
@@ -43,7 +37,6 @@ void add_array_commands(std::vector<command>& commands)
                 members.data,
                 small_number(argv[4]),
                 unit,
-                command != "native-array-create",
                 command == "native-array-create-rotating"
             );
         },

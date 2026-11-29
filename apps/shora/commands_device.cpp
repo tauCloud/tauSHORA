@@ -117,8 +117,7 @@ void add_device_commands(std::vector<command>& commands)
                     checkpoint_store::create(meta, config, "demo-pool"),
                     disks,
                     zones - 1,
-                    2 * sector,
-                    true
+                    2 * sector
                 );
                 array->create_volume("native", 2);
                 array->create_volume("block", 4);

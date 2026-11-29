@@ -5,68 +5,40 @@ namespace tau::shora::test
 {
 void paged_checksum_width()
 {
+    // Rosters wider than one index entry spread each stripe over several keys.
     for (auto layout : {raid_layout::raid5, raid_layout::raid6})
     {
         for (unsigned width : {9U, 10U})
         {
             native_rig rig({layout, width});
-            rejects([&] { stripe_array unsupported(rig.metadata.create(), rig.devices, 2, 512, true); });
-            check(rig.metadata.scheduler->events == 0, "wide paged format rejected before any writes");
-
-            // The same roster is still supported by the inline checksum format.
-            const byte_buffer stripe(512 * rig.metadata.config.data_members(), 91);
+            const auto data_members = rig.metadata.config.data_members();
+            byte_buffer stripes(2 * 512 * data_members);
+            for (std::size_t i = 0; i < stripes.size(); ++i)
             {
-                stripe_array legacy(rig.metadata.create(), rig.devices, 2, 512);
-                legacy.append(0, stripe);
+                stripes[i] = static_cast<std::uint8_t>(i * 7 + width);
             }
-            rig.restart();
             {
-                stripe_array legacy(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
+                stripe_array array(rig.metadata.create(), rig.devices, 2, 512);
+                array.append(0, stripes);
                 check(
-                    legacy.read(0, rig.metadata.config.data_members()) == stripe,
-                    "wide inline checksums survive reopening"
+                    array.checksum_stats()->entries == 2ULL * ((width + 7) / 8),
+                    "each stripe uses one checksum key per eight members"
                 );
-                legacy.manage(0, zone_op::reset);
-            }
-            // Older writers could publish an empty v5 array at this width. With
-            // zero sealed stripes the v3 zone descriptors have the same encoding.
-            // Attach a real empty index root using the original checkpoint_store incarnation.
-            {
-                auto store = checkpoint_store::assemble(rig.metadata.devices);
-                encoder checkpoint{store.payload()};
-                decoder header{checkpoint.bytes};
-                check(header.string() == "tauSHORA-native", "expected native checkpoint");
-                checkpoint.bytes.at(header.pos) = 5;
-                const paged_index::page_arena arena{128 * 1024, 3 * 28, 132, 64};
-                paged_index tree(
-                    store,
-                    arena,
-                    [&](const byte_buffer& root)
-                    {
-                        checkpoint.u32(1);
-                        checkpoint.string("native/checksums");
-                        checkpoint.string("");
-                        checkpoint.u64(arena.offset);
-                        checkpoint.u32(arena.pages);
-                        checkpoint.blob(root);
-                        store.commit(checkpoint.bytes);
-                    }
-                );
+                array.scrub();
             }
             rig.restart();
-            bool unsupported = false;
-            try
             {
-                stripe_array legacy_v5(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
+                stripe_array array(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
+                check(array.read(0, 2 * data_members) == stripes, "wide paged checksums survive reopening");
             }
-            catch (const error& e)
+            std::set<std::uint32_t> missing;
+            for (std::uint32_t i = 0; i < rig.metadata.config.parity(); ++i)
             {
-                unsupported = e.code == errc::unsupported;
+                missing.insert(i);
             }
-            check(
-                unsupported && rig.metadata.scheduler->events == 0,
-                "reject existing wide v5 checkpoint without writing"
-            );
+            rig.restart(missing);
+            stripe_array degraded(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
+            check(degraded.read(0, 2 * data_members) == stripes, "wide array reconstructs without parity members");
         }
     }
 }
@@ -77,7 +49,7 @@ void maintenance_index_replicas()
     {
         pool_rig rig({layouts.front()});
         {
-            auto array = rig.create(0, checksum_index);
+            auto array = rig.create(0);
             array->create_volume("v", 4);
             if (checksum_index)
             {
@@ -140,7 +112,7 @@ void maintenance_index_replicas()
 void maintenance_index_foreground_write()
 {
     pool_rig rig({layouts.front()});
-    auto array = rig.create(0, true);
+    auto array = rig.create(0);
     array->append(0, byte_buffer(4096, 33));
     array->append(3, byte_buffer(4096, 55)); // A second leaf in the checksum tree.
     array->begin_maintenance(stripe_maintenance_kind::scrub);
@@ -188,7 +160,7 @@ void native_checksum_geometry()
             const auto stripe = 2 * sector * config.data_members();
             byte_buffer expected(2 * stripe + sector, 37);
             {
-                stripe_array a(rig.metadata.create(), rig.devices, 4, 2 * sector, true);
+                stripe_array a(rig.metadata.create(), rig.devices, 4, 2 * sector);
                 a.create_volume("v", 2);
                 a.create_volume("other", 1);
                 a.append_volume("v", 0, expected);
@@ -255,7 +227,7 @@ void native_checksum_faults()
     {
         native_rig base(config, 512, 6);
         {
-            stripe_array a(base.metadata.create(), base.devices, 5, 1024, true);
+            stripe_array a(base.metadata.create(), base.devices, 5, 1024);
             a.append(0, byte_buffer(1536, 17));
             a.append(1, byte_buffer(512, 91));
         }
@@ -388,7 +360,7 @@ void native_checksum_batches()
         }
         base.restart();
         {
-            stripe_array a(base.metadata.create(), base.devices, 2, 512, true);
+            stripe_array a(base.metadata.create(), base.devices, 2, 512);
         }
         auto bytes = 129 * 512 * config.data_members();
         native_rig control(base);
@@ -491,7 +463,7 @@ void native_checksum_scaling()
             data.push_back(member);
         }
         stripe_array
-            a(checkpoint_store::create(metadata, {raid_layout::mirror, 2}, "paged-native-large"), data, 1, 512, true);
+            a(checkpoint_store::create(metadata, {raid_layout::mirror, 2}, "paged-native-large"), data, 1, 512);
         for (unsigned at = 0; at < 25000;)
         {
             auto count = std::min(2048U, 25000 - at);
@@ -538,7 +510,7 @@ void native_checksum_rebuild()
     {
         native_rig source(config, 512, 6);
         {
-            auto a = std::make_shared<stripe_array>(source.metadata.create(), source.devices, 5, 1024, true);
+            auto a = std::make_shared<stripe_array>(source.metadata.create(), source.devices, 5, 1024);
             a->create_volume("block", 5);
             block_volume b(a, "block", 4, true);
             b.write(0, byte_buffer(4 * 4096, 101));
@@ -601,8 +573,8 @@ void native_checksum_pool()
         pool_rig rig({config, config}, 256);
         std::vector<byte_buffer> oracle(12, byte_buffer(4096));
         {
-            std::shared_ptr<storage_pool> p = storage_pool::create(rig.create(0, true), "double-paged");
-            p->add_group(rig.create(1, true));
+            std::shared_ptr<storage_pool> p = storage_pool::create(rig.create(0), "double-paged");
+            p->add_group(rig.create(1));
             p->create_volume("v", 4);
             block_volume b(p, "v", 12, true);
             for (unsigned round = 0; round < 45; ++round)
@@ -654,7 +626,7 @@ void native_checksum_rebuild_faults()
         }
         source.restart();
         {
-            auto a = std::make_shared<stripe_array>(source.metadata.create(), source.devices, 5, 4096, true);
+            auto a = std::make_shared<stripe_array>(source.metadata.create(), source.devices, 5, 4096);
             a->create_volume("v", 5);
             block_volume b(a, "v", 128, true);
             b.write(0, byte_buffer(4096, 107));

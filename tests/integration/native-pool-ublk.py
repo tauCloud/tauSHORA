@@ -84,7 +84,7 @@ for layout, width, tolerance in profiles:
             for g, members in enumerate(groups):
                 for member in members:
                     run('native-member-create', member, 1, 12)
-                run('native-array-create-paged' if wide else 'native-array-create', layout, f'g{g}', 10, *members)
+                run('native-array-create', layout, f'g{g}', 10, *members)
             run('pool-create', 'lab', *groups[0])
             run('pool-add-group', *groups[0], '--new', *groups[1])
             args = joined(groups)

@@ -18,7 +18,7 @@ void native_stripe_stream_tests()
         expected[i] = (i / 512 * 43 + i % 251) % 256;
     }
     {
-        stripe_array array(rig.metadata.create(), rig.devices, 2, 1024, true);
+        stripe_array array(rig.metadata.create(), rig.devices, 2, 1024);
         while (!array.prepare_index_step())
         {
         }
@@ -104,11 +104,11 @@ void physical_report_hot_paths()
             device = std::make_shared<counted_zoned_device>(device, counts);
         }
     }
-    std::shared_ptr<storage_pool> pool = storage_pool::create(rig.create(0, true), "report-budget");
+    std::shared_ptr<storage_pool> pool = storage_pool::create(rig.create(0), "report-budget");
     pool->create_volume("move", 1);
     pool->create_volume("steady", 4);
     block_volume volume(pool, "steady", 64, true, true);
-    pool->add_group(rig.create(1, true));
+    pool->add_group(rig.create(1));
     *counts = {};
     byte_buffer batch(128 * 1024, 83);
     unsigned reclaimed = 0;

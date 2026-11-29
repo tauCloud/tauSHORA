@@ -50,7 +50,7 @@ for ((i=0; i<width; i++)); do
     members+=("$scratch/member-$i")
     "$cli" native-member-create "${members[-1]}" "$zone_mib" "$((zones + 2))"
 done
-"$cli" native-array-create-paged "$layout" fsqa "$zones" "${members[@]}"
+"$cli" native-array-create "$layout" fsqa "$zones" "${members[@]}"
 if [ "$fs" = xfs ]; then
     "$cli" native-volume-create data 16 "${members[@]}"
     "$cli" native-volume-create metadata 22 "${members[@]}"

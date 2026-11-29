@@ -21,7 +21,7 @@ for i in 0 1 2 3; do
     members+=("$td/members/disk$i")
     "$cli" native-member-create "${members[-1]}" 4 16 64
 done
-"$cli" native-array-create-paged "$layout" scratch 12 "${members[@]}"
+"$cli" native-array-create "$layout" scratch 12 "${members[@]}"
 "$cli" native-volume-create data 6 "${members[@]}"
 "$cli" native-volume-create meta 5 "${members[@]}"
 "$cli" block-create-checkpointed meta 2048 "${members[@]}"

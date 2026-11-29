@@ -62,7 +62,6 @@ public:
         std::vector<std::shared_ptr<zoned_device>> devices,
         std::uint32_t logical_zones,
         std::uint32_t stripe_unit = 4096,
-        bool paged_checksums = false,
         bool rotate = false
     );
     stripe_array(checkpoint_store store, std::vector<std::shared_ptr<zoned_device>> devices);
@@ -196,7 +195,6 @@ private:
         std::uint64_t generation = 0;
         zone_state state = zone_state::empty;
         std::uint32_t band = no_band;
-        std::vector<std::vector<std::uint32_t>> checksums;
         byte_buffer tail;
         std::uint64_t tail_version = 0;
     };
@@ -256,12 +254,14 @@ private:
     };
 
     std::map<std::string, index_state> indexes_;
-    bool paged_checksums_ = false, compact_tails_ = false, rotate_ = false;
+    bool compact_tails_ = false, rotate_ = false;
     std::uint32_t physical_slot(std::size_t stripe, std::uint32_t logical) const;
     std::vector<byte_buffer> physical_shards(std::size_t stripe, std::span<const std::uint8_t> bytes) const;
     static constexpr const char* checksum_index = "native/checksums";
     std::size_t stripe_count(const zone_mapping& zone) const;
     std::uint64_t checksum_limit() const;
+    std::uint32_t checksum_slots() const;
+    std::uint64_t checksum_key(std::uint32_t zone, std::size_t stripe, std::uint32_t slot) const;
     bool checksum_ready() const;
     void create_checksum_index();
     std::vector<std::uint32_t> stripe_checksums(const zone_mapping& zone, std::size_t stripe) const;

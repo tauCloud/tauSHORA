@@ -32,12 +32,7 @@ void pool_block_open_budget();
 void physical_report_hot_paths();
 void native_pool_tests();
 void pool_block_tests();
-void pool_block_faults(
-    bool paged = false,
-    bool paged_checksums = false,
-    bool checkpointed = false,
-    bool packed = false
-);
+void pool_block_faults(bool paged = false, bool checkpointed = false, bool packed = false);
 void pool_frontend_tests();
 void full_zone_append_bounds();
 void native_pool_faults(bool live = false);
@@ -60,11 +55,10 @@ void paged_index_tests();
 void paged_index_faults();
 void offline_translated_growth();
 void paged_block_tests(bool checkpointed = false);
-void paged_block_faults(bool paged_checksums = false, bool checkpointed = false, bool packed = false);
+void paged_block_faults(bool checkpointed = false, bool packed = false);
 void paged_block_scaling(bool checkpointed = false);
 void paged_block_rebuild(bool checkpointed = false);
-void paged_block_rebuild_faults();
-void paged_block_concurrency(bool paged_checksums = false, bool checkpointed = false);
+void paged_block_concurrency(bool checkpointed = false);
 void native_stripe_verify_on_read();
 void fragment_and_writeback_tests();
 void native_stripe_pipeline();

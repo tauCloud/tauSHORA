@@ -296,8 +296,7 @@ void stripe_array::write_locked(
 {
     require(can_write() && checksum_ready(), errc::read_only, "native array is read-only");
     require(
-        verification == stripe_verification::on_commit
-            || (paged_checksums_ && !update && store_.config().layout == raid_layout::stripe),
+        verification == stripe_verification::on_commit || (!update && store_.config().layout == raid_layout::stripe),
         errc::invalid,
         "verify-on-read requires a native paged RAID0 data write"
     );
@@ -340,7 +339,7 @@ void stripe_array::write_locked(
     auto full = buffered.size() / stripe_size;
     std::vector<byte_buffer> encoded(devices_.size());
     std::vector<std::vector<std::uint32_t>> new_sums;
-    if (paged_checksums_ && store_.config().layout == raid_layout::stripe)
+    if (store_.config().layout == raid_layout::stripe)
     {
         new_sums.assign(full, std::vector<std::uint32_t>(devices_.size()));
         auto gather = [&](zoned_device&, std::size_t member)
@@ -381,15 +380,8 @@ void stripe_array::write_locked(
             {
                 sums.push_back(crc32c(shard));
             }
-            if (paged_checksums_)
-            {
-                new_sums.push_back(std::move(sums));
-                ++changed.sealed;
-            }
-            else
-            {
-                changed.checksums.push_back(std::move(sums));
-            }
+            new_sums.push_back(std::move(sums));
+            ++changed.sealed;
             for (std::size_t member = 0; member < shards.size(); ++member)
             {
                 encoded[member].insert(encoded[member].end(), shards[member].begin(), shards[member].end());
@@ -404,14 +396,7 @@ void stripe_array::write_locked(
     // Check capacity before touching devices; a new band is assigned below.
     (void)encode(next);
     auto admission = next;
-    if (paged_checksums_)
-    {
-        admission[index].sealed = old_stripes;
-    }
-    else
-    {
-        admission[index].checksums.resize(old_stripes);
-    }
+    admission[index].sealed = old_stripes;
     admission[index].tail.clear();
     validate(admission);
     // A protected partial tail belongs to the same generation as the new
@@ -419,7 +404,7 @@ void stripe_array::write_locked(
     // the root, even if this request does not complete a full stripe.
     const auto checksum_budget =
         store_.config().layout == raid_layout::stripe ? paged_index::max_contiguous_changes : paged_index::max_changes;
-    const bool native_run = !update && paged_checksums_ && new_sums.size() <= checksum_budget;
+    const bool native_run = !update && new_sums.size() <= checksum_budget;
     try
     {
         std::optional<checkpoint_store::dependent_writes> data;

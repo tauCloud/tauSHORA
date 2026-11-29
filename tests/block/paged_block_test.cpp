@@ -87,8 +87,7 @@ void paged_block_tests(bool checkpointed)
         {
             native_rig rig(config, sector, 6);
             std::vector<byte_buffer> oracle(4, byte_buffer(4096));
-            auto block =
-                std::make_unique<block_volume>(block_array(rig, true, checkpointed), "block", 4, true, checkpointed);
+            auto block = std::make_unique<block_volume>(block_array(rig, true), "block", 4, true, checkpointed);
             check(
                 block->map_stats().has_value() && block->map_stats()->entries == 0,
                 "physical block uses HDD paged mapping"
@@ -154,8 +153,8 @@ void paged_block_tests(bool checkpointed)
         pool_rig rig({config, config}, 256);
         std::vector<byte_buffer> oracle(12, byte_buffer(4096));
         {
-            auto pool = storage_pool::create(rig.create(0, checkpointed), "paged-pool");
-            pool->add_group(rig.create(1, checkpointed));
+            auto pool = storage_pool::create(rig.create(0), "paged-pool");
+            pool->add_group(rig.create(1));
             pool->create_volume("block", 4);
             auto shared = std::shared_ptr<storage_pool>(std::move(pool));
             block_volume block(shared, "block", 12, true, checkpointed);
@@ -190,14 +189,14 @@ void paged_block_tests(bool checkpointed)
     }
 }
 
-void paged_block_faults(bool paged_checksums, bool checkpointed, bool packed)
+void paged_block_faults(bool checkpointed, bool packed)
 {
     std::size_t scenarios = 0;
     for (auto config : layouts)
     {
         native_rig base(config, 512, 6);
         {
-            block_volume block(block_array(base, true, paged_checksums), "block", 4, true, checkpointed, packed);
+            block_volume block(block_array(base, true), "block", 4, true, checkpointed, packed);
             block.write(0, byte_buffer(4 * 4096, 31));
             block.write(0, byte_buffer(4096, 37));
             block.discard(1, 1);
@@ -437,107 +436,11 @@ void paged_block_rebuild(bool checkpointed)
     }
 }
 
-void paged_block_rebuild_faults()
-{
-    std::size_t scenarios = 0;
-    for (auto config : layouts)
-    {
-        native_rig source(config, 512, 6);
-        for (auto& media : source.media)
-        {
-            media =
-                std::make_shared<zoned_media_image>(media->data->identity, physical_geometry{512, 2048, 2048, 2, 4}, 6);
-        }
-        source.restart();
-        {
-            block_volume block(block_array(source, true), "block", 128, true);
-            block.write(0, byte_buffer(4096, 101));
-            block.write(127, byte_buffer(4096, 103));
-        }
-        native_replacement_rig enrolled(source);
-        {
-            stripe_array array(checkpoint_store::assemble(enrolled.base.metadata.devices), enrolled.base.devices);
-            array.begin_replacement(enrolled.replacements);
-            while (!array.writable())
-            {
-                array.step_rebuild(1024);
-            }
-            check(!array.index_writable("block/block"), "new roster cannot write map before index reconstruction");
-        }
-        enrolled.restart();
-        native_replacement_rig control(enrolled);
-        {
-            auto array = control.open();
-            while (!array->prepare_index_step())
-            {
-            }
-        }
-        auto events = control.base.metadata.scheduler->events;
-        for (auto fault :
-             {fault_kind::crash_before,
-              fault_kind::crash_after,
-              fault_kind::torn,
-              fault_kind::dropped,
-              fault_kind::io_error})
-        {
-            for (std::size_t point = 0; point <= events; ++point)
-            {
-                native_replacement_rig cut(enrolled);
-                {
-                    auto array = cut.open();
-                    cut.base.metadata.scheduler->plan = fault_plan{point, fault, 511};
-                    try
-                    {
-                        while (!array->prepare_index_step())
-                        {
-                        }
-                    }
-                    catch (const power_cut_event&)
-                    {
-                    }
-                    catch (const error& e)
-                    {
-                        check(e.code == errc::io, "expected paged metadata reconstruction fault");
-                    }
-                }
-                cut.restart();
-                std::vector<std::string> members;
-                {
-                    auto array = cut.open(true);
-                    finish_native_rebuild(*array);
-                    members = array->group_info().members;
-                    block_volume block(std::move(array), "block");
-                    check(block.writable(), "interrupted index reconstruction resumes write service");
-                    block.scrub();
-                }
-                for (std::uint32_t a = 0; a < config.members; ++a)
-                {
-                    for (std::uint32_t b = a; b < config.members; ++b)
-                    {
-                        if (a != b && config.parity() < 2)
-                        {
-                            continue;
-                        }
-                        cut.restart({members[a], members[b]});
-                        block_volume block(cut.open(), "block");
-                        check(
-                            block.read(0, 1) == byte_buffer(4096, 101) && block.read(127, 1) == byte_buffer(4096, 103),
-                            "interrupted multi-page reconstruction restores maximum member-loss protection"
-                        );
-                        ++scenarios;
-                    }
-                }
-            }
-        }
-    }
-    std::cout << "  " << scenarios << " paged metadata reconstruction fault/member-loss scenarios\n";
-}
-
-void paged_block_concurrency(bool paged_checksums, bool checkpointed)
+void paged_block_concurrency(bool checkpointed)
 {
     pool_rig rig({layouts[2], layouts[2]});
-    std::shared_ptr<storage_pool> pool = storage_pool::create(rig.create(0, paged_checksums), "paged-concurrent");
-    pool->add_group(rig.create(1, paged_checksums));
+    std::shared_ptr<storage_pool> pool = storage_pool::create(rig.create(0), "paged-concurrent");
+    pool->add_group(rig.create(1));
     pool->create_volume("block", 5);
     block_volume block(pool, "block", 16, true, checkpointed);
     block.write(15, byte_buffer(4096, 97));

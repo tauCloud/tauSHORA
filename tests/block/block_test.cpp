@@ -190,15 +190,15 @@ void pool_block_tests()
     }
 }
 
-void pool_block_faults(bool paged, bool paged_checksums, bool checkpointed, bool packed)
+void pool_block_faults(bool paged, bool checkpointed, bool packed)
 {
     std::size_t scenarios = 0;
     for (auto config : layouts)
     {
         pool_rig base({config, config}, 160);
         {
-            std::shared_ptr<storage_pool> p = storage_pool::create(base.create(0, paged_checksums), "block-faults");
-            p->add_group(base.create(1, paged_checksums));
+            std::shared_ptr<storage_pool> p = storage_pool::create(base.create(0), "block-faults");
+            p->add_group(base.create(1));
             p->create_volume("metadata", 5);
             p->create_volume("other", 1);
             p->append("other", 0, byte_buffer(512, 99));

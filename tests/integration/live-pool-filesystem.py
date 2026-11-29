@@ -134,7 +134,7 @@ with tempfile.TemporaryDirectory(prefix='tau-live-fs-', dir='/var/tmp') as tmp:
         for g, members in enumerate(groups):
             for member in members:
                 call('native-member-create', member, zone_mib, 50 if fs == 'xfs' else 34)
-            call('native-array-create-paged', layout, f'group{g}', 48 if fs == 'xfs' else 32, *members)
+            call('native-array-create', layout, f'group{g}', 48 if fs == 'xfs' else 32, *members)
         call('pool-create', 'filesystem', *groups[0])
         if fs == 'xfs':
             call('pool-volume-create', 'metadata', 22, *groups[0])

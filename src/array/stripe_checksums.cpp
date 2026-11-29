@@ -6,21 +6,39 @@ namespace tau::shora
 {
 std::size_t stripe_array::stripe_count(const zone_mapping& zone) const
 {
-    return paged_checksums_ ? zone.sealed : zone.checksums.size();
+    return zone.sealed;
+}
+
+namespace
+{
+// Member checksums held by one index entry.
+constexpr std::uint32_t checksums_per_entry = std::tuple_size_v<paged_index::index_payload> / sizeof(std::uint32_t);
+} // namespace
+
+// Each stripe uses ceil(members / 8) consecutive keys, so arrays of up to eight
+// members keep one key per stripe and wider rosters remain supported.
+std::uint32_t stripe_array::checksum_slots() const
+{
+    return (store_.config().members + checksums_per_entry - 1) / checksums_per_entry;
+}
+
+std::uint64_t stripe_array::checksum_key(std::uint32_t zone, std::size_t stripe, std::uint32_t slot) const
+{
+    auto per_zone = checked_mul(geometry_.capacity_blocks, geometry_.block_size) / unit_;
+    return checked_add(checked_mul(checked_add(checked_mul(zone, per_zone), stripe), checksum_slots()), slot);
 }
 
 std::uint64_t stripe_array::checksum_limit() const
 {
     auto stripes = checked_mul(geometry_.capacity_blocks, geometry_.block_size) / unit_;
     // Reserve the complete growable logical domain now; reset reuses its keys.
-    return checked_mul(std::min(physical_zones_ - 1, 1024U), stripes);
+    return checked_mul(checked_mul(std::min(physical_zones_ - 1, 1024U), stripes), checksum_slots());
 }
 
 bool stripe_array::checksum_ready() const
 {
-    return !paged_checksums_
-           || (indexes_.contains(checksum_index) && indexes_.at(checksum_index).tree
-               && indexes_.at(checksum_index).tree->writable());
+    return indexes_.contains(checksum_index) && indexes_.at(checksum_index).tree
+           && indexes_.at(checksum_index).tree->writable();
 }
 
 void stripe_array::create_checksum_index()
@@ -52,22 +70,21 @@ void stripe_array::create_checksum_index()
 std::vector<std::uint32_t> stripe_array::stripe_checksums(const zone_mapping& zone, std::size_t stripe) const
 {
     require(stripe < stripe_count(zone), errc::bounds, "native checksum stripe out of bounds");
-    if (!paged_checksums_)
-    {
-        return zone.checksums[stripe];
-    }
-    auto per_zone = checked_mul(geometry_.capacity_blocks, geometry_.block_size) / unit_;
-    auto value = index(checksum_index).tree->get(checked_add(checked_mul(zone.logical, per_zone), stripe));
-    require(value.has_value(), errc::corrupt, "sealed native stripe lacks protected checksums");
-    decoder d{*value};
     std::vector<std::uint32_t> sums;
-    for (unsigned i = 0; i < store_.config().members; ++i)
+    const auto members = store_.config().members;
+    for (std::uint32_t slot = 0; slot < checksum_slots(); ++slot)
     {
-        sums.push_back(d.u32());
-    }
-    while (d.pos < d.bytes.size())
-    {
-        require(d.u8() == 0, errc::corrupt, "nonzero native checksum padding");
+        auto value = index(checksum_index).tree->get(checksum_key(zone.logical, stripe, slot));
+        require(value.has_value(), errc::corrupt, "sealed native stripe lacks protected checksums");
+        decoder d{*value};
+        for (std::uint32_t i = 0; i < checksums_per_entry && sums.size() < members; ++i)
+        {
+            sums.push_back(d.u32());
+        }
+        while (d.pos < d.bytes.size())
+        {
+            require(d.u8() == 0, errc::corrupt, "nonzero native checksum padding");
+        }
     }
     return sums;
 }
@@ -79,7 +96,7 @@ void stripe_array::persist_checksums(
     const std::function<void()>& finish
 )
 {
-    if (!paged_checksums_ || sums.empty())
+    if (sums.empty())
     {
         if (finish)
         {
@@ -103,23 +120,28 @@ void stripe_array::persist_checksums(
     for (std::size_t at = 0; at < sums.size();)
     {
         std::vector<paged_index::index_change> batch;
+        const auto slots = checksum_slots();
         auto limit = finish && store_.config().layout == raid_layout::stripe
-                             && sums.size() <= paged_index::max_contiguous_changes
+                             && sums.size() * slots <= paged_index::max_contiguous_changes
                          ? paged_index::max_contiguous_changes
                          : paged_index::max_changes;
-        auto end = std::min(sums.size(), at + limit);
+        auto end = std::min(sums.size(), at + std::max<std::size_t>(1, limit / slots));
         for (; at < end; ++at)
         {
             require(sums[at].size() == store_.config().members, errc::invalid, "native checksum width mismatch");
-            encoder e;
-            for (auto sum : sums[at])
+            for (std::uint32_t slot = 0; slot < slots; ++slot)
             {
-                e.u32(sum);
+                encoder e;
+                const std::size_t from = std::size_t(slot) * checksums_per_entry;
+                const auto to = std::min(sums[at].size(), from + checksums_per_entry);
+                for (auto i = from; i < to; ++i)
+                {
+                    e.u32(sums[at][i]);
+                }
+                paged_index::index_payload value{};
+                std::copy(e.bytes.begin(), e.bytes.end(), value.begin());
+                batch.push_back({checksum_key(zone, first + at, slot), value});
             }
-            paged_index::index_payload value{};
-            require(e.bytes.size() <= value.size(), errc::bounds, "stripe checksums exceed the index value");
-            std::copy(e.bytes.begin(), e.bytes.end(), value.begin());
-            batch.push_back({checked_add(checked_mul(zone, per_zone), first + at), value});
         }
         auto& tree = *index(checksum_index).tree;
         if (finish && at == sums.size())
@@ -136,10 +158,6 @@ void stripe_array::persist_checksums(
 std::optional<paged_index::statistics> stripe_array::checksum_stats() const
 {
     std::lock_guard lock(mutex_);
-    if (!paged_checksums_)
-    {
-        return {};
-    }
     return index(checksum_index).tree->stats();
 }
 } // namespace tau::shora

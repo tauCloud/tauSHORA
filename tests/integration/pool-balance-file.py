@@ -30,7 +30,7 @@ for layout, width, parity in [('mirror', 2, 1), ('raid5', 3, 1), ('raid6', 4, 2)
         for g, members in enumerate(groups):
             for member in members:
                 call('native-member-create', member, 1, 12)
-            call('native-array-create-paged', layout, f'g{g}', 10, *members)
+            call('native-array-create', layout, f'g{g}', 10, *members)
         call('pool-create', 'balance', *groups[0])
         call('pool-volume-create', 'v', 5, *groups[0])
         initial = json.loads(call('pool-inspect', *groups[0]))

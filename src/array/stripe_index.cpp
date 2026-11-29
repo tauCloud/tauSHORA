@@ -138,10 +138,7 @@ void stripe_array::set_index_cache_pages(const std::string& id, std::size_t page
     // A mounted export already holds a decoded map cache. Keep freshly
     // certified pages there too, avoiding a metadata seek on the next lookup.
     tree.cache_publications_ = true;
-    if (paged_checksums_)
-    {
-        index(checksum_index).tree->cache_publications_ = true;
-    }
+    index(checksum_index).tree->cache_publications_ = true;
 }
 
 paged_index::statistics stripe_array::index_stats(const std::string& id) const

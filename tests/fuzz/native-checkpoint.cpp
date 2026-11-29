@@ -54,7 +54,7 @@ struct fixture
         }
         connect();
         {
-            stripe_array array(checkpoint_store::create(md, config, "fuzz-native"), zd, 3, 4096, format == 2);
+            stripe_array array(checkpoint_store::create(md, config, "fuzz-native"), zd, 3, 4096);
             array.create_volume("v", 2);
             array.append_volume("v", 0, byte_buffer(3 * 4096 + 512, 37));
             array.manage_volume("v", 0, zone_op::close);
@@ -127,7 +127,7 @@ const std::vector<fixture>& fixtures()
               raid_config{raid_layout::raid5, 3},
               raid_config{raid_layout::raid6, 4}})
         {
-            for (unsigned format = 0; format < 3; ++format)
+            for (unsigned format = 0; format < 2; ++format)
             {
                 for (unsigned job = 0; job < 3; ++job)
                 {

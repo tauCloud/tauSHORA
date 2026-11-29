@@ -10,8 +10,8 @@ void live_pool_replacement_tests()
         for (std::uint32_t target : {0U, 1U})
         {
             pool_rig rig({config, config});
-            std::shared_ptr<storage_pool> pool = storage_pool::create(rig.create(0, true), "replacement-pool");
-            pool->add_group(rig.create(1, true));
+            std::shared_ptr<storage_pool> pool = storage_pool::create(rig.create(0), "replacement-pool");
+            pool->add_group(rig.create(1));
             pool->create_volume("block", 5);
             pool->create_volume("other", 1, pool->groups()[1 - target].id);
             // A policy group selects geometry/protection, not placement. Move the
@@ -150,8 +150,8 @@ void live_pool_replacement_concurrency()
         for (std::uint32_t target : {0U, 1U})
         {
             pool_rig rig({config, config});
-            std::shared_ptr<storage_pool> pool = storage_pool::create(rig.create(0, true), "concurrent-replacement");
-            pool->add_group(rig.create(1, true));
+            std::shared_ptr<storage_pool> pool = storage_pool::create(rig.create(0), "concurrent-replacement");
+            pool->add_group(rig.create(1));
             pool->create_volume("block", 5);
             block_volume block(pool, "block", 16, true, true);
             block.write(15, byte_buffer(4096, 97));
@@ -342,8 +342,8 @@ void live_pool_replacement_restarts()
         for (std::uint32_t target : {0U, 1U})
         {
             pool_rig rig({config, config});
-            std::shared_ptr<storage_pool> pool = storage_pool::create(rig.create(0, true), "restart-replacement");
-            pool->add_group(rig.create(1, true));
+            std::shared_ptr<storage_pool> pool = storage_pool::create(rig.create(0), "restart-replacement");
+            pool->add_group(rig.create(1));
             pool->create_volume("block", 5);
             block_volume block(pool, "block", 8, true, true);
             block.write(0, byte_buffer(8 * 4096, 61));
@@ -433,8 +433,8 @@ void live_pool_replacement_enrollment_faults()
         {
             pool_rig base({config, config});
             {
-                std::shared_ptr<storage_pool> pool = storage_pool::create(base.create(0, true), "enrollment-faults");
-                pool->add_group(base.create(1, true));
+                std::shared_ptr<storage_pool> pool = storage_pool::create(base.create(0), "enrollment-faults");
+                pool->add_group(base.create(1));
                 pool->create_volume("block", 5);
                 block_volume block(pool, "block", 8, true, true);
                 block.write(0, byte_buffer(8 * 4096, 67));

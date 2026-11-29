@@ -23,7 +23,7 @@ void native_stripe_verify_on_read()
         }
         byte_buffer first(stripe, 17), second(stripe, 91);
         {
-            stripe_array array(rig.metadata.create(), rig.devices, 2, 1024, true);
+            stripe_array array(rig.metadata.create(), rig.devices, 2, 1024);
             array.create_volume("data", 1);
             auto lease = array.acquire_volume("data");
             lab::native_write_buffer cache(array, "data", lease, stripe_verification::on_read);
@@ -101,7 +101,7 @@ void fragment_and_writeback_tests()
             counts.push_back(io);
         }
         {
-            stripe_array array(rig.metadata.create(), rig.devices, 2, 2048, true);
+            stripe_array array(rig.metadata.create(), rig.devices, 2, 2048);
             array.create_volume("data", 1);
             auto lease = array.acquire_volume("data");
             lab::native_write_buffer buffer(array, "data", lease);
@@ -194,7 +194,7 @@ void native_stripe_pipeline()
     }
     byte_buffer first(65536, 7), large(1U << 20, 17), next(65536, 29);
     {
-        stripe_array array(rig.metadata.create(), rig.devices, 2, 16384, true);
+        stripe_array array(rig.metadata.create(), rig.devices, 2, 16384);
         array.create_volume("data", 2);
         auto lease = array.acquire_volume("data");
         lab::native_write_buffer cache(array, "data", lease, stripe_verification::on_read, 1U << 20);
@@ -268,7 +268,7 @@ void native_stripe_large_run()
         run[i] = (i / 512 * 31 + i % 233) % 256;
     }
     {
-        stripe_array array(rig.metadata.create(), rig.devices, 2, unit, true);
+        stripe_array array(rig.metadata.create(), rig.devices, 2, unit);
         array.create_volume("data", 1);
         auto lease = array.acquire_volume("data");
         lab::native_write_buffer cache(array, "data", lease);
@@ -350,7 +350,7 @@ void joined_block_checkpoints()
                 member = std::make_shared<counted_zoned_device>(member, io);
                 counts.push_back(io);
             }
-            stripe_array array(rig.metadata.create(), rig.devices, 3, 512, true, true);
+            stripe_array array(rig.metadata.create(), rig.devices, 3, 512, true);
             array.create_volume("data", 1);
             array.write_volume("data", 0, data);
             for (auto& io : counts)
@@ -416,7 +416,7 @@ void joined_block_checkpoints()
         }
         many.restart();
         {
-            stripe_array array(many.metadata.create(), many.devices, 5, 512, true);
+            stripe_array array(many.metadata.create(), many.devices, 5, 512);
             array.grow_pool(1);
             array.write(array.report_zones().at(5).start, byte_buffer(512, 67));
             array.write(0, byte_buffer(3 * 512, 71));
@@ -486,7 +486,7 @@ void joined_block_checkpoints()
             batch[i] = i / 4096;
         }
         {
-            auto array = std::make_shared<stripe_array>(large.metadata.create(), large.devices, 5, 65536, true);
+            auto array = std::make_shared<stripe_array>(large.metadata.create(), large.devices, 5, 65536);
             array->create_volume("block", 5);
             block_volume block(array, "block", 256, true, true);
             block.write(0, byte_buffer(32 * 4096)); // Admit the segment before timing the joined publication.
@@ -529,7 +529,7 @@ void joined_block_checkpoints()
             data[i] = i / 4096;
         }
         {
-            auto array = std::make_shared<stripe_array>(packed.metadata.create(), packed.devices, 5, 65536, true, true);
+            auto array = std::make_shared<stripe_array>(packed.metadata.create(), packed.devices, 5, 65536, true);
             array->create_volume("block", 5);
             block_volume block(array, "block", 1536, true, true, true);
             check(block.io_limit_blocks() == 240, "packed 4Kn RAID5 admits five complete data stripes");
@@ -609,7 +609,7 @@ void joined_block_checkpoints()
                 trial.metadata.devices[i] = meta.back();
                 trial.devices[i] = std::make_shared<counted_zoned_device>(disk, io);
             }
-            auto array = std::make_shared<stripe_array>(trial.metadata.create(), trial.devices, 5, 65536, true, true);
+            auto array = std::make_shared<stripe_array>(trial.metadata.create(), trial.devices, 5, 65536, true);
             array->create_volume("block", 5);
             block_volume block(array, "block", 600, true, true, packed);
             // Admit the destination and align the append cursor for both layouts.
@@ -658,7 +658,7 @@ void joined_block_checkpoints()
         dev = std::make_shared<counted_zoned_device>(dev, io);
     }
     {
-        auto array = std::make_shared<stripe_array>(rig.metadata.create(), rig.devices, 5, 65536, true);
+        auto array = std::make_shared<stripe_array>(rig.metadata.create(), rig.devices, 5, 65536);
         array->create_volume("block", 5);
         block_volume block(array, "block", 64, true, true);
         block.write(0, byte_buffer(32 * 4096, 31)); // Allocate the band's first stripe.
@@ -877,7 +877,7 @@ void checkpointed_recovery_boundaries()
         }
         base.restart();
         {
-            block_volume block(block_array(base, true, true), "block", 64, true, true);
+            block_volume block(block_array(base, true), "block", 64, true, true);
             block.write(0, byte_buffer(32 * 4096, 31));
         }
         auto append_suffix = [](native_rig& rig, unsigned mode)
@@ -1036,7 +1036,7 @@ void checkpointed_format_faults()
     {
         native_rig base(config, 512, 6);
         {
-            auto array = block_array(base, true, true);
+            auto array = block_array(base, true);
         }
         native_rig control(base);
         {
@@ -1131,7 +1131,7 @@ void checkpointed_large_summary()
         }
         rig.restart();
         {
-            auto array = std::make_shared<stripe_array>(rig.metadata.create(), rig.devices, 600, 1024, true);
+            auto array = std::make_shared<stripe_array>(rig.metadata.create(), rig.devices, 600, 1024);
             array->create_volume("block", 600);
             block_volume block(array, "block", 8, true, true);
             block.write(0, byte_buffer(8 * 4096, 67));

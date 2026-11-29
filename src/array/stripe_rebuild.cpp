@@ -110,9 +110,6 @@ void stripe_array::begin_replacement(const std::map<std::uint32_t, stripe_replac
         errc::invalid,
         "invalid native replacement count"
     );
-    auto maximum_stripes = checked_mul(geometry_.capacity_blocks, geometry_.block_size) / unit_;
-    auto full_map =
-        paged_checksums_ ? 0 : checked_mul(checked_mul(maximum_stripes, store_.config().members * 4), zones_.size());
     std::uint64_t index_reserve = 0;
     for (const auto& [id, item] : indexes_)
     {
@@ -122,8 +119,7 @@ void stripe_array::begin_replacement(const std::map<std::uint32_t, stripe_replac
         );
     }
     require(
-        checked_add(index_reserve, checked_add(full_map, checked_add(checked_mul(zones_.size(), 200), 4352)))
-            <= checkpoint_store::max_payload,
+        checked_add(index_reserve, checked_add(checked_mul(zones_.size(), 200), 4352)) <= checkpoint_store::max_payload,
         errc::no_space,
         "native geometry lacks rebuilding metadata reserve"
     );

@@ -133,8 +133,7 @@ int main(int argc, char** argv)
             checkpoint_store::create(members.metadata, config, "steady-file"),
             members.data,
             5,
-            4096,
-            true
+            4096
         );
         array->create_volume("block", 5);
         auto block = std::make_unique<block_volume>(array, "block", blocks, true, true);

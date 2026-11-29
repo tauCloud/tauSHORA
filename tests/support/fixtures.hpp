@@ -158,7 +158,7 @@ struct native_rig
     std::vector<std::shared_ptr<zoned_device>> devices;
 
     explicit native_rig(raid_config config, std::uint32_t sector = 512, std::uint32_t zones = 4)
-        : metadata(config, checkpoint_store::media_size + 1024 * 1024)
+        : metadata(config, checkpoint_store::media_size + 4 * 1024 * 1024)
     {
         for (std::uint32_t i = 0; i < config.members; ++i)
         {
@@ -214,7 +214,7 @@ struct native_replacement_rig
             auto id = "replacement-" + std::to_string(slot);
             replacement_metadata.emplace(
                 slot,
-                std::make_shared<media_image>(id, checkpoint_store::media_size + 1024 * 1024)
+                std::make_shared<media_image>(id, checkpoint_store::media_size + 4 * 1024 * 1024)
             );
             replacement_data.emplace(
                 slot,
@@ -429,19 +429,14 @@ inline std::unique_ptr<stripe_array> counted_rebuild(
     return rig.open();
 }
 
-inline std::unique_ptr<stripe_array> block_array(native_rig& rig, bool create = false, bool paged_checksums = false)
+inline std::unique_ptr<stripe_array> block_array(native_rig& rig, bool create = false)
 {
     if (!create)
     {
         return std::make_unique<stripe_array>(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
     }
-    auto array = std::make_unique<stripe_array>(
-        rig.metadata.create(),
-        rig.devices,
-        5,
-        2 * rig.media[0]->geometry.block_size,
-        paged_checksums
-    );
+    auto array =
+        std::make_unique<stripe_array>(rig.metadata.create(), rig.devices, 5, 2 * rig.media[0]->geometry.block_size);
     array->create_volume("block", 5);
     return array;
 }
@@ -538,15 +533,14 @@ struct pool_rig
         }
     }
 
-    std::shared_ptr<stripe_array> create(std::size_t g, bool paged_checksums = false)
+    std::shared_ptr<stripe_array> create(std::size_t g)
     {
         auto& a = groups.at(g);
         return std::make_shared<stripe_array>(
             checkpoint_store::create(a.md, a.config, "pool-group-" + std::to_string(g)),
             a.zd,
             10,
-            4096,
-            paged_checksums
+            4096
         );
     }
 

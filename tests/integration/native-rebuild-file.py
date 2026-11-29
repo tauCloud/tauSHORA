@@ -15,8 +15,6 @@ def main():
     binary = parser.parse_args().binary.resolve(strict=True)
 
     def run(*args):
-        if os.environ.get("TAUSHORA_PAGED_CHECKSUMS") == "1" and args[0] == "native-array-create":
-            args = ("native-array-create-paged", *args[1:])
         result = subprocess.run([str(binary), *map(str, args)], capture_output=True)
         if result.returncode:
             raise RuntimeError(f"{args[0]} failed: {result.stderr.decode(errors='replace')}")

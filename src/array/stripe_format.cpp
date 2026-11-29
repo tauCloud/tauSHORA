@@ -13,7 +13,7 @@ byte_buffer stripe_array::encode(const std::vector<zone_mapping>& zones) const
 {
     encoder e;
     e.string("tauSHORA-native");
-    e.u32(rotate_ ? 7 : compact_tails_ ? 6 : paged_checksums_ ? 5 : indexes_.empty() ? 3 : 4);
+    e.u32(rotate_ ? 7 : compact_tails_ ? 6 : 5);
     e.u32(geometry_.block_size);
     e.u64(geometry_.zone_blocks);
     e.u64(geometry_.capacity_blocks);
@@ -28,16 +28,6 @@ byte_buffer stripe_array::encode(const std::vector<zone_mapping>& zones) const
         e.u8(static_cast<std::uint8_t>(z.state));
         e.u32(z.band);
         e.u32(static_cast<std::uint32_t>(stripe_count(z)));
-        if (!paged_checksums_)
-        {
-            for (const auto& sums : z.checksums)
-            {
-                for (auto sum : sums)
-                {
-                    e.u32(sum);
-                }
-            }
-        }
         e.u64(z.tail_version);
         e.u32(static_cast<std::uint32_t>(z.tail.size()));
         e.u32(crc32c(z.tail));
@@ -90,8 +80,8 @@ void stripe_array::decode()
     decoder d{store_.payload()};
     require(d.string() == "tauSHORA-native", errc::unsupported, "not a native array checkpoint");
     auto version = d.u32();
-    require(version >= 3 && version <= 7, errc::unsupported, "unsupported native checkpoint version");
-    paged_checksums_ = version >= 5;
+    // Versions 3 and 4 kept stripe checksums inline in the checkpoint; they are no longer supported.
+    require(version >= 5 && version <= 7, errc::unsupported, "unsupported native checkpoint version");
     rotate_ = version == 7;
     require(
         !rotate_ || store_.config().layout == raid_layout::raid5,
@@ -120,21 +110,11 @@ void stripe_array::decode()
         z.band = d.u32();
         auto stripes = d.u32();
         require(
-            stripes <= checked_mul(geometry_.capacity_blocks, geometry_.block_size) / unit_
-                && (paged_checksums_ || stripes <= checkpoint_store::max_payload / 4 / store_.config().members),
+            stripes <= checked_mul(geometry_.capacity_blocks, geometry_.block_size) / unit_,
             errc::corrupt,
             "native stripe map too large"
         );
         z.sealed = stripes;
-        for (std::uint32_t i = 0; !paged_checksums_ && i < stripes; ++i)
-        {
-            std::vector<std::uint32_t> sums;
-            for (std::uint32_t m = 0; m < store_.config().members; ++m)
-            {
-                sums.push_back(d.u32());
-            }
-            z.checksums.push_back(std::move(sums));
-        }
         z.tail_version = d.u64();
         auto length = d.u32(), checksum = d.u32();
         require(length <= 512 * 1024, errc::corrupt, "native tail exceeds record limit");
@@ -190,7 +170,7 @@ void stripe_array::decode()
         }
     }
     d.end();
-    require(!paged_checksums_ || indexes_.contains(checksum_index), errc::corrupt, "native checksum index is missing");
+    require(indexes_.contains(checksum_index), errc::corrupt, "native checksum index is missing");
     if (!rebuild_ && store_.maintenance() && !store_.maintenance()->payload_suffix.empty())
     {
         decoder annotation{store_.maintenance()->payload_suffix};
@@ -216,7 +196,7 @@ void stripe_array::decode()
         item.tree = std::make_unique<paged_index>(store_, item.offset, item.root, index_publisher(id));
         item.tree->cache_publications_ = id == checksum_index && store_.config().layout == raid_layout::stripe;
         require(item.tree->stats().total_pages == item.pages, errc::corrupt, "native index arena size mismatch");
-        if (paged_checksums_ && id == checksum_index)
+        if (id == checksum_index)
         {
             require(
                 item.owner.empty() && item.tree->key_limit() == checksum_limit(),
@@ -231,11 +211,6 @@ void stripe_array::decode()
 void stripe_array::validate(const std::vector<zone_mapping>& zones) const
 {
     geometry_.validate();
-    require(
-        !paged_checksums_ || store_.config().members <= paged_index::index_payload{}.size() / sizeof(std::uint32_t),
-        errc::unsupported,
-        "member checksums do not fit the native paged format"
-    );
     require(
         unit_ && unit_ % geometry_.block_size == 0 && stripe_bytes() <= 512 * 1024
             && unit_ <= checked_mul(geometry_.capacity_blocks, geometry_.block_size),
@@ -258,8 +233,6 @@ void stripe_array::validate(const std::vector<zone_mapping>& zones) const
         "insufficient reserved HDD partial-stripe log space"
     );
     auto maximum_stripes = checked_mul(geometry_.capacity_blocks, geometry_.block_size) / unit_;
-    auto full_map =
-        paged_checksums_ ? 0 : checked_mul(checked_mul(maximum_stripes, store_.config().members * 4), zones.size());
     std::uint64_t index_reserve = 0;
     for (const auto& [id, item] : indexes_)
     {
@@ -269,8 +242,7 @@ void stripe_array::validate(const std::vector<zone_mapping>& zones) const
         );
     }
     require(
-        checked_add(index_reserve, checked_add(full_map, checked_add(checked_mul(zones.size(), 200), 256)))
-            <= checkpoint_store::max_payload,
+        checked_add(index_reserve, checked_add(checked_mul(zones.size(), 200), 256)) <= checkpoint_store::max_payload,
         errc::no_space,
         "mapping checkpoint cannot cover advertised native capacity"
     );
@@ -279,7 +251,7 @@ void stripe_array::validate(const std::vector<zone_mapping>& zones) const
     auto tails_end = tail_region_size();
     for (const auto& [id, item] : indexes_)
     {
-        bool system_index = paged_checksums_ && id == checksum_index && item.owner.empty();
+        bool system_index = id == checksum_index && item.owner.empty();
         require(
             !id.empty() && id.size() <= 256 && (system_index || volumes_.contains(item.owner))
                 && item.offset >= tails_end && item.offset % paged_index::page_size == 0 && item.pages
@@ -302,8 +274,7 @@ void stripe_array::validate(const std::vector<zone_mapping>& zones) const
     for (const auto& z : zones)
     {
         require(
-            z.logical == static_cast<std::size_t>(&z - zones.data()) && stripe_count(z) <= maximum_stripes
-                && (!paged_checksums_ || z.checksums.empty()),
+            z.logical == static_cast<std::size_t>(&z - zones.data()) && stripe_count(z) <= maximum_stripes,
             errc::corrupt,
             "invalid native checksum namespace/count"
         );
@@ -334,10 +305,6 @@ void stripe_array::validate(const std::vector<zone_mapping>& zones) const
             errc::corrupt,
             "capacity-filled native zone is not full"
         );
-        for (const auto& sums : z.checksums)
-        {
-            require(sums.size() == store_.config().members, errc::corrupt, "native checksum width mismatch");
-        }
         open += z.state == zone_state::implicit_open || z.state == zone_state::explicit_open;
         active += z.state != zone_state::empty && z.state != zone_state::full;
     }

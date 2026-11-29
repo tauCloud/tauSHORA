@@ -27,7 +27,6 @@ def main():
         parser.error("--pool-block-budget-only requires --ublk")
     binary, adapter = args.binary.resolve(strict=True), args.adapter_test.resolve(strict=True)
     daemon = args.ublk.resolve(strict=True) if args.ublk else None
-    print("paged_checksums=" + str(os.environ.get("TAUSHORA_PAGED_CHECKSUMS") == "1"), flush=True)
     print("paged_mapping=" + str(os.environ.get("TAUSHORA_PAGED_MAP") == "1"), flush=True)
     product = Path("/sys/class/dmi/id/product_name").read_text()
     if os.geteuid() != 0 or not Path("/etc/taushora-disposable-vm").exists() or not any(s in product for s in ("QEMU", "KVM", "Standard PC")):
@@ -39,8 +38,6 @@ def main():
     sequence = itertools.count()
 
     def run(*cmd):
-        if os.environ.get("TAUSHORA_PAGED_CHECKSUMS") == "1" and cmd[0] == "native-array-create":
-            cmd = ("native-array-create-paged", *cmd[1:])
         if os.environ.get("TAUSHORA_PAGED_MAP") == "1" and cmd[0] in ("block-create", "pool-block-create"):
             cmd = (cmd[0] + "-paged", *cmd[1:])
         result = subprocess.run([str(binary), *map(str, cmd)], capture_output=True)
@@ -163,7 +160,7 @@ def main():
                 assert int((queue / "max_open_zones").read_text()) == 128
                 assert int((queue / "max_active_zones").read_text()) == 0
                 run("linux-member-create", "--confirm-empty", device)
-            run("native-array-create-paged", "raid5", "finite-raid5", 12, *members)
+            run("native-array-create", "raid5", "finite-raid5", 12, *members)
             run("pool-create", "finite-pool", *members)
             run("pool-volume-create", "block", 4, *members)
             run("pool-block-create-checkpointed", "block", 64, *members)

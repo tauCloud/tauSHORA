@@ -15,8 +15,6 @@ def main():
     binary = parser.parse_args().binary.resolve(strict=True)
 
     def run(*args):
-        if os.environ.get("TAUSHORA_PAGED_CHECKSUMS") == "1" and args[0] == "native-array-create":
-            args = ("native-array-create-paged", *args[1:])
         result = subprocess.run([str(binary), *map(str, args)], stdout=subprocess.PIPE, stderr=subprocess.PIPE)
         if result.returncode:
             raise RuntimeError(f"{args[0]} failed: {result.stderr.decode(errors='replace')}")
@@ -42,7 +40,7 @@ def main():
             run("native-grow-pool", 1, *members)
             run("native-grow-volume", "a", 2, *members)
             state = json.loads(run("native-inspect", *members))
-            assert state.get("paged_checksums", False) == (os.environ.get("TAUSHORA_PAGED_CHECKSUMS") == "1")
+            assert state.get("paged_checksums") is True
             volumes = {v["id"]: v for v in state["volumes"]}
             assert volumes["a"]["zones"] == 4 and volumes["b"]["zones"] == 1
             final_zone = volumes["a"]["zone_blocks"] * 3

@@ -115,7 +115,7 @@ for layout, width, parity in [('mirror', 2, 1), ('raid5', 3, 1), ('raid6', 4, 2)
             for g, members in enumerate(groups):
                 for member in members:
                     call('native-member-create', member, 1, 14)
-                call('native-array-create-paged', layout, f'g{g}', 12, *members)
+                call('native-array-create', layout, f'g{g}', 12, *members)
             call('pool-create', 'live-balance', *groups[0])
             call('pool-volume-create', 'block', 4, *groups[0])
             call('pool-block-create-checkpointed', 'block', 128, *groups[0])

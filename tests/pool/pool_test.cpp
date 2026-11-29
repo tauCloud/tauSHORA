@@ -24,7 +24,7 @@ void pool_block_open_budget()
     {
         media->geometry.max_open = 128;
     }
-    auto group = rig.create(0, true);
+    auto group = rig.create(0);
     lab::check_pool_zone_budget(rig.groups.front().zd.front()->geometry(), group->report_zones().size(), true, false);
     std::shared_ptr<storage_pool> pool = storage_pool::create(group, "finite-raid5");
     pool->create_volume("fs", 4);
@@ -341,8 +341,8 @@ void native_pool_faults(bool live)
             byte_buffer expected(9 * 512, 113);
             std::string uuid;
             {
-                auto a = base.create(0, live), b = base.create(1, live);
-                (void)base.create(2, live);
+                auto a = base.create(0), b = base.create(1);
+                (void)base.create(2);
                 auto p = storage_pool::create(a, "pool-faults");
                 p->add_group(b);
                 p->create_volume("v", 4);

@@ -178,8 +178,8 @@ void live_pool_lease_tests()
     for (auto config : layouts)
     {
         pool_rig rig({config, config});
-        auto pool = storage_pool::create(rig.create(0, true), "live-leases");
-        pool->add_group(rig.create(1, true));
+        auto pool = storage_pool::create(rig.create(0), "live-leases");
+        pool->add_group(rig.create(1));
         pool->create_volume("v", 2);
         pool->create_volume("other", 1);
         auto original = pool->volumes().at("v");

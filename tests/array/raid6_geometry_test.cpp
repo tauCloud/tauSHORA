@@ -19,8 +19,7 @@ void raid6_geometry_history()
                 disk->bytes.resize(checkpoint_store::media_size + 4 * 1024 * 1024);
             }
             rig.restart();
-            auto array =
-                std::make_unique<stripe_array>(rig.metadata.create(), rig.devices, zone_count, 2 * sector, true);
+            auto array = std::make_unique<stripe_array>(rig.metadata.create(), rig.devices, zone_count, 2 * sector);
             array->create_volume("work", zone_count);
             const unsigned data_members = width - 2;
             const unsigned capacity = 28 * data_members;
