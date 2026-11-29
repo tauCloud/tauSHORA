@@ -930,7 +930,7 @@ byte_buffer storage_pool::read(const std::string& name, std::uint64_t lba, std::
     const auto& g = state_.groups[v.extents[0].group];
     auto limit = checked_mul(v.extents.size(), g.zone_blocks);
     require(
-        lba <= limit && blocks <= limit - lba && checked_mul(blocks, g.block_size) <= 1024 * 1024,
+        lba <= limit && blocks <= limit - lba && checked_mul(blocks, g.block_size) <= 1_MiB,
         errc::bounds,
         "pool read exceeds volume or I/O limit"
     );
@@ -978,7 +978,7 @@ void storage_pool::write_locked(
     auto index = lba / g.zone_blocks;
     const auto limit = update && index < v.extents.size() && v.extents[index].group == 0
                            ? stripe_array::indexed_write_limit(attached(0).array->stripe_bytes())
-                           : 1024 * 1024;
+                           : 1_MiB;
     require(
         index < v.extents.size() && !bytes.empty() && bytes.size() % g.block_size == 0 && bytes.size() <= limit
             && bytes.size() / g.block_size <= g.capacity_blocks - std::min(g.capacity_blocks, lba % g.zone_blocks),
@@ -1164,7 +1164,7 @@ bool storage_pool::step_move_locked(std::size_t max_bytes)
     }
     const auto& x = volume(m.volume).extents[m.zone];
     const auto& g = state_.groups[x.group];
-    require(max_bytes >= g.block_size && max_bytes <= 1024 * 1024, errc::bounds, "invalid pool copy budget");
+    require(max_bytes >= g.block_size && max_bytes <= 1_MiB, errc::bounds, "invalid pool copy budget");
     const auto& src = attached(x.group);
     auto& dst = attached(m.destination.group);
     auto r = report(x);

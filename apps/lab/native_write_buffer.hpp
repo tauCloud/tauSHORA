@@ -136,7 +136,7 @@ public:
             errc::invalid,
             "verify-on-read requires a paged checksum index"
         );
-        require(limit_ >= 1024 * 1024, errc::invalid, "native batch must accept a full frontend request");
+        require(limit_ >= 1_MiB, errc::invalid, "native batch must accept a full frontend request");
         pending_.reserve(limit_);
     }
 

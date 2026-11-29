@@ -110,7 +110,7 @@ void physical_report_hot_paths()
     block_volume volume(pool, "steady", 64);
     pool->add_group(rig.create(1));
     *counts = {};
-    byte_buffer batch(128 * 1024, 83);
+    byte_buffer batch(128_KiB, 83);
     unsigned reclaimed = 0;
     for (unsigned i = 0; i < 10; ++i)
     {
@@ -497,7 +497,7 @@ void native_tail_tests()
 {
     for (auto config : layouts)
     {
-        test_rig metadata(config, checkpoint_store::media_size + 4 * 1024 * 1024);
+        test_rig metadata(config, checkpoint_store::media_size + 4_MiB);
         std::vector<std::shared_ptr<zoned_media_image>> media;
         std::vector<std::shared_ptr<zoned_device>> devices;
         auto connect = [&]
@@ -519,10 +519,10 @@ void native_tail_tests()
             );
         }
         connect();
-        const auto record_size = ((64 * 1024 * config.data_members() + 512 + 4095) / 4096) * 4096;
+        const auto record_size = ((64_KiB * config.data_members() + 512 + 4095) / 4096) * 4096;
         const auto end_of_slot = checkpoint_store::media_size + 2 * record_size - 1;
         {
-            stripe_array a(metadata.create(), devices, 5, 64 * 1024);
+            stripe_array a(metadata.create(), devices, 5, 64_KiB);
             // An older, longer frame may leave a suffix in the destination slot.
             for (const auto& m : metadata.media)
             {
@@ -530,7 +530,7 @@ void native_tail_tests()
             }
             for (std::uint32_t i = 0; i < 5; ++i)
             {
-                a.append(i, byte_buffer(48 * 1024, static_cast<std::uint8_t>(131 + i)));
+                a.append(i, byte_buffer(48_KiB, static_cast<std::uint8_t>(131 + i)));
             }
             for (const auto& m : metadata.media)
             {
@@ -552,7 +552,7 @@ void native_tail_tests()
             for (std::uint32_t i = 0; i < 5; ++i)
             {
                 check(
-                    a.read(zones[i].start, 96) == byte_buffer(48 * 1024, static_cast<std::uint8_t>(131 + i)),
+                    a.read(zones[i].start, 96) == byte_buffer(48_KiB, static_cast<std::uint8_t>(131 + i)),
                     "replicated tail recovery preserves each zone"
                 );
             }

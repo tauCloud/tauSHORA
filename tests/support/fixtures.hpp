@@ -158,7 +158,7 @@ struct native_rig
     std::vector<std::shared_ptr<zoned_device>> devices;
 
     explicit native_rig(raid_config config, std::uint32_t sector = 512, std::uint32_t zones = 4)
-        : metadata(config, checkpoint_store::media_size + 4 * 1024 * 1024)
+        : metadata(config, checkpoint_store::media_size + 4_MiB)
     {
         for (std::uint32_t i = 0; i < config.members; ++i)
         {
@@ -212,10 +212,7 @@ struct native_replacement_rig
         for (std::uint32_t slot = 0; slot < base.metadata.config.parity(); ++slot)
         {
             auto id = "replacement-" + std::to_string(slot);
-            replacement_metadata.emplace(
-                slot,
-                std::make_shared<media_image>(id, checkpoint_store::media_size + 4 * 1024 * 1024)
-            );
+            replacement_metadata.emplace(slot, std::make_shared<media_image>(id, checkpoint_store::media_size + 4_MiB));
             replacement_data.emplace(
                 slot,
                 std::make_shared<zoned_media_image>(
@@ -486,9 +483,7 @@ struct pool_rig
             for (std::uint32_t i = 0; i < configs[g].members; ++i)
             {
                 auto id = "group-" + std::to_string(g) + "-member-" + std::to_string(i);
-                group.metadata.push_back(
-                    std::make_shared<media_image>(id, checkpoint_store::media_size + 4 * 1024 * 1024)
-                );
+                group.metadata.push_back(std::make_shared<media_image>(id, checkpoint_store::media_size + 4_MiB));
                 group.data.push_back(
                     std::make_shared<zoned_media_image>(id, physical_geometry{sector, 256, capacity, 0, 0}, 12)
                 );

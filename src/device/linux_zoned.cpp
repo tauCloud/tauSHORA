@@ -23,8 +23,8 @@ namespace tau::shora
 {
 namespace
 {
-constexpr std::uint64_t page = 4096, labels_size = 2 * page, max_io = 2 * 1024 * 1024;
-constexpr std::size_t max_member_run = 64 * 1024 * 1024;
+constexpr std::uint64_t page = 4096, labels_size = 2 * page, max_io = 2_MiB;
+constexpr std::size_t max_member_run = 64_MiB;
 constexpr std::uint32_t max_zones = 65536;
 
 std::string failure(const char* operation)

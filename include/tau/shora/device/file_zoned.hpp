@@ -13,7 +13,7 @@ public:
         const std::string& path,
         physical_geometry geometry,
         std::uint32_t zones,
-        std::uint64_t metadata_bytes = 64ULL * 1024 * 1024
+        std::uint64_t metadata_bytes = 64_MiB
     );
     static std::shared_ptr<file_zoned_device> open(const std::string& path, bool writable = false);
 

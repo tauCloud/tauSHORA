@@ -100,11 +100,7 @@ bool stripe_array::step_maintenance(std::size_t max_bytes)
     std::lock_guard lock(mutex_);
     require(maintenance_.has_value(), errc::invalid, "no native maintenance job");
     require(can_write(), errc::read_only, "native maintenance needs writable members");
-    require(
-        max_bytes >= unit_ && max_bytes <= 16 * 1024 * 1024,
-        errc::bounds,
-        "invalid native maintenance byte budget"
-    );
+    require(max_bytes >= unit_ && max_bytes <= 16_MiB, errc::bounds, "invalid native maintenance byte budget");
     if (maintenance_->paused)
     {
         return false;

@@ -136,7 +136,7 @@ bool storage_pool::step_balance(std::size_t max_bytes, const volume_leases& leas
     std::lock_guard lock(mutex_);
     balance_writable();
     require(state_.balance.has_value(), errc::invalid, "no pool balance campaign");
-    require(max_bytes >= 4096 && max_bytes <= 1024 * 1024, errc::bounds, "invalid balance copy budget");
+    require(max_bytes >= 4096 && max_bytes <= 1_MiB, errc::bounds, "invalid balance copy budget");
     if (state_.balance->paused)
     {
         return false;

@@ -120,12 +120,9 @@ int main(int argc, char** argv)
         rejects([&] { linux_zoned_device::create_empty(path); });
         check(raw_read(path, 0, 4096) == byte_buffer(4096, 17), "format refusal preserves bytes");
         raw_write(path, 0, byte_buffer(4096));
-        raw_write(path, 8 * 1024 * 1024, byte_buffer(4096, 19));
+        raw_write(path, 8_MiB, byte_buffer(4096, 19));
         rejects([&] { linux_zoned_device::create_empty(path); });
-        check(
-            raw_read(path, 8 * 1024 * 1024, 4096) == byte_buffer(4096, 19),
-            "format refusal preserves sequential data"
-        );
+        check(raw_read(path, 8_MiB, 4096) == byte_buffer(4096, 19), "format refusal preserves sequential data");
         int initial = ::open(path.c_str(), O_RDWR | O_EXCL | O_CLOEXEC);
         check(initial >= 0, "scratch reset open");
         blk_zone_range range{8 * 2048, 8 * 2048};

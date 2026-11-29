@@ -88,10 +88,10 @@ public:
     void set_cache(std::shared_ptr<record_cache> cache);
     bool writable() const;
     std::optional<stripe_rebuild> rebuild_status() const;
-    bool step_rebuild(std::size_t max_bytes = 1024 * 1024);
+    bool step_rebuild(std::size_t max_bytes = 1_MiB);
     void pause_rebuild(bool paused);
     std::optional<stripe_maintenance> maintenance_status() const;
-    bool step_maintenance(std::size_t max_bytes = 1024 * 1024);
+    bool step_maintenance(std::size_t max_bytes = 1_MiB);
     void pause_maintenance(bool paused);
     // Copies current records durably before resetting one victim zone.
     bool gc();

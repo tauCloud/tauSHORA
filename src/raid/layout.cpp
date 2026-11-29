@@ -162,7 +162,7 @@ byte_buffer decode_shards(
 {
     c.validate();
     require(shards.size() == c.members, errc::invalid, "wrong shard count");
-    require(length <= 1024 * 1024, errc::corrupt, "snapshot too large");
+    require(length <= 1_MiB, errc::corrupt, "snapshot too large");
     auto k = c.data_members();
     auto n = (length + k - 1) / k;
     std::vector<std::uint32_t> available;

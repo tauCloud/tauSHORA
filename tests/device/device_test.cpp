@@ -322,7 +322,7 @@ void file_zoned_tests()
     physical_geometry g{512, 32, 28, 2, 4};
     std::string identity;
     {
-        auto file = file_zoned_device::create(path, g, 4, 1024 * 1024);
+        auto file = file_zoned_device::create(path, g, 4, 1_MiB);
         identity = file->identity();
         file->write(0, byte_buffer(1024, 121));
         file->flush();
@@ -392,7 +392,7 @@ void file_zoned_tests()
         auto file = file_zoned_device::open(path);
         check(file->identity() == identity, "independent zoned label fallback");
     }
-    auto pointer_offset = file_device::data_offset + 8192 + 1024 * 1024;
+    auto pointer_offset = file_device::data_offset + 8192 + 1_MiB;
     corrupt(pointer_offset + 4096); // Version 5; older version 4 describes reset.
     {
         auto file = file_zoned_device::open(path);

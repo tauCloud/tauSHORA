@@ -6,7 +6,7 @@ namespace tau::shora
 {
 namespace
 {
-constexpr std::size_t member_transfer = 2 * 1024 * 1024;
+constexpr std::size_t member_transfer = 2_MiB;
 
 template <class F>
 void for_member_chunks(std::uint64_t address, std::span<const std::uint8_t> bytes, F action)
@@ -95,7 +95,7 @@ zoned_media_image::zoned_media_image(std::string id, physical_geometry g, std::u
     g.validate();
     require(count > 0, errc::invalid, "physical device has no zones");
     auto bytes = checked_mul(checked_mul(g.zone_blocks, g.block_size), count);
-    require(bytes <= 256ULL * 1024 * 1024, errc::bounds, "memory zoned device exceeds simulator limit");
+    require(bytes <= 256_MiB, errc::bounds, "memory zoned device exceeds simulator limit");
     data = std::make_shared<media_image>(std::move(id), static_cast<std::size_t>(bytes));
     zones.resize(count);
 }

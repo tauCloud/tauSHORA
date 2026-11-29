@@ -122,7 +122,7 @@ public:
         p.basic.io_opt_shift = 16;
         auto length = checked_mul(zones.front().length, factor);
         ensure(length <= UINT32_MAX, "native zone exceeds ublk chunk field");
-        p.basic.max_sectors = 1024 * 1024 / 512;
+        p.basic.max_sectors = 1_MiB / 512;
         p.basic.chunk_sectors = static_cast<__u32>(length);
         p.basic.dev_sectors = checked_mul(zones.size(), length);
         p.zoned.max_zone_append_sectors = p.basic.max_sectors;

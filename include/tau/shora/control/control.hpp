@@ -12,7 +12,7 @@ class control_server
 {
 public:
     using command_handler = std::function<std::string(const std::vector<std::string>&)>;
-    static constexpr std::size_t max_packet = 64 * 1024, max_arguments = 64;
+    static constexpr std::size_t max_packet = 64_KiB, max_arguments = 64;
     control_server(const std::string& path, command_handler handler);
     ~control_server();
     control_server(const control_server&) = delete;

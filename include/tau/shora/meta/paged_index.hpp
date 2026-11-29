@@ -30,7 +30,7 @@ public:
 
     static constexpr std::uint32_t page_size = 4096, max_pages = 1U << 24;
     static constexpr std::size_t max_changes = 64;
-    static constexpr std::size_t max_context = 32 * 1024;
+    static constexpr std::size_t max_context = 32_KiB;
     paged_index(checkpoint_store store, std::uint64_t key_limit, std::uint32_t pages, std::size_t cache_pages = 64);
     explicit paged_index(checkpoint_store store, std::size_t cache_pages = 64);
     using root_publisher = std::function<void(const byte_buffer&)>;

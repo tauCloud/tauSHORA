@@ -143,7 +143,7 @@ std::shared_ptr<media_image> load_media(const std::string& path)
     std::ifstream in(path, std::ios::binary | std::ios::ate);
     require(bool(in), errc::io, "cannot open media image");
     auto length = in.tellg();
-    require(length >= 0 && length <= 1024 * 1024, errc::corrupt, "media image too large");
+    require(length >= 0 && static_cast<std::size_t>(length) <= 1_MiB, errc::corrupt, "media image too large");
     in.seekg(0);
     byte_buffer raw(static_cast<std::size_t>(length));
     in.read(reinterpret_cast<char*>(raw.data()), length);

@@ -127,7 +127,7 @@ void native_maintenance_tests()
     {
         native_rig rig(config);
         auto a = std::make_unique<stripe_array>(rig.metadata.create(), rig.devices, 3, 1024);
-        byte_buffer expected(3 * 1024 * config.data_members(), 211);
+        byte_buffer expected(3_KiB * config.data_members(), 211);
         a->append(0, expected);
         a->begin_maintenance(stripe_maintenance_kind::rebalance);
         a->step_maintenance(1024);
@@ -170,7 +170,7 @@ void native_maintenance_preemption()
         for (auto kind : {stripe_maintenance_kind::scrub, stripe_maintenance_kind::rebalance})
         {
             native_rig source(config);
-            byte_buffer expected(3 * 1024 * config.data_members() + 512, 229);
+            byte_buffer expected(3_KiB * config.data_members() + 512, 229);
             {
                 stripe_array a(source.metadata.create(), source.devices, 2, 1024);
                 a.append(0, expected);
@@ -350,7 +350,7 @@ void native_maintenance_faults()
             for (unsigned operation = 0; operation < 4; ++operation)
             {
                 native_rig base(config);
-                byte_buffer expected(2 * 1024 * config.data_members() + 512, 223);
+                byte_buffer expected(2_KiB * config.data_members() + 512, 223);
                 {
                     stripe_array a(base.metadata.create(), base.devices, 2, 1024);
                     a.append(0, expected);

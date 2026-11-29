@@ -171,10 +171,9 @@ void add_device_commands(std::vector<command>& commands)
                 "zone MiB must be a power of two up to 256"
             );
             physical_geometry g{512, mib * 2048, mib * 2048, 0, 0};
-            auto metadata_bytes = argc == 6 ? checked_mul(number(argv[5]), 1024 * 1024) : 64ULL * 1024 * 1024;
+            auto metadata_bytes = argc == 6 ? checked_mul(number(argv[5]), 1_MiB) : 64_MiB;
             auto d = file_zoned_device::create(argv[2], g, small_number(argv[4]), metadata_bytes);
-            std::cout << "{\"member\":" << json_quote(d->identity()) << ",\"zone_bytes\":" << mib * 1024 * 1024
-                      << "}\n";
+            std::cout << "{\"member\":" << json_quote(d->identity()) << ",\"zone_bytes\":" << mib * 1024_KiB << "}\n";
         },
     });
 }

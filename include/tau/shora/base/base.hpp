@@ -1,4 +1,5 @@
 #pragma once
+#include <cstddef>
 #include <cstdint>
 #include <span>
 #include <stdexcept>
@@ -8,6 +9,23 @@
 namespace tau::shora
 {
 using byte_buffer = std::vector<std::uint8_t>;
+
+// Byte-size literals such as 64_KiB and 1_MiB. They are std::size_t, so size
+// arithmetic never runs in int first.
+consteval std::size_t operator""_KiB(unsigned long long n)
+{
+    return static_cast<std::size_t>(n) * 1024U;
+}
+
+consteval std::size_t operator""_MiB(unsigned long long n)
+{
+    return static_cast<std::size_t>(n) * 1024U * 1024U;
+}
+
+consteval std::size_t operator""_GiB(unsigned long long n)
+{
+    return static_cast<std::size_t>(n) * 1024U * 1024U * 1024U;
+}
 enum class errc
 {
     invalid,
@@ -62,7 +80,7 @@ struct decoder
     std::uint8_t u8();
     std::uint32_t u32();
     std::uint64_t u64();
-    byte_buffer blob(std::size_t maximum = 1024 * 1024);
+    byte_buffer blob(std::size_t maximum = 1_MiB);
     std::string string();
     void end() const;
 };

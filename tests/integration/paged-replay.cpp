@@ -30,7 +30,7 @@ struct test_rig
         for (unsigned i = 0; i < c.members; ++i)
         {
             auto id = "disk-" + std::to_string(i);
-            metadata.push_back(std::make_shared<media_image>(id, checkpoint_store::media_size + 1024 * 1024));
+            metadata.push_back(std::make_shared<media_image>(id, checkpoint_store::media_size + 1_MiB));
             data.push_back(std::make_shared<zoned_media_image>(id, physical_geometry{512, 2048, 2048, 0, 0}, 6));
         }
         restart();

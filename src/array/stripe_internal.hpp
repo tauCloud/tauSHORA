@@ -11,8 +11,8 @@
 namespace tau::shora
 {
 // Largest single member transfer and per-member copy budget.
-inline constexpr std::size_t max_io = 1024 * 1024;
-inline constexpr std::size_t member_transfer = 2 * 1024 * 1024;
+inline constexpr std::size_t max_io = 1_MiB;
+inline constexpr std::size_t member_transfer = 2_MiB;
 
 inline bool same_geometry(const physical_geometry& a, const physical_geometry& b)
 {

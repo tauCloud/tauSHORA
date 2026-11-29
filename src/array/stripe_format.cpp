@@ -117,7 +117,7 @@ void stripe_array::decode()
         z.sealed = stripes;
         z.tail_version = d.u64();
         auto length = d.u32(), checksum = d.u32();
-        require(length <= 512 * 1024, errc::corrupt, "native tail exceeds record limit");
+        require(length <= 512_KiB, errc::corrupt, "native tail exceeds record limit");
         tails.emplace_back(length, checksum);
     }
     auto volumes = d.u32();
@@ -212,7 +212,7 @@ void stripe_array::validate(const std::vector<zone_mapping>& zones) const
 {
     geometry_.validate();
     require(
-        unit_ && unit_ % geometry_.block_size == 0 && stripe_bytes() <= 512 * 1024
+        unit_ && unit_ % geometry_.block_size == 0 && stripe_bytes() <= 512_KiB
             && unit_ <= checked_mul(geometry_.capacity_blocks, geometry_.block_size),
         errc::invalid,
         "invalid native stripe unit"

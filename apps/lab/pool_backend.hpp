@@ -93,13 +93,13 @@ struct pool_session
                 {
                     // Selecting the next zone creates a new foreground fence.
                     std::lock_guard lock(administration);
-                    if (pool->step_balance(1024 * 1024, owning_leases()))
+                    if (pool->step_balance(1_MiB, owning_leases()))
                     {
                         std::cout << "pool balance completed" << std::endl;
                     }
                 }
             }
-            else if (auto job = pool->move_status(); job && !job->paused && pool->step_move(1024 * 1024))
+            else if (auto job = pool->move_status(); job && !job->paused && pool->step_move(1_MiB))
             {
                 std::cout << "pool migration completed" << std::endl;
             }

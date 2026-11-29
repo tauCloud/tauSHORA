@@ -146,7 +146,7 @@ void paged_index::format(bool whole)
     {
         for (auto at = begin; at < end;)
         {
-            auto count = static_cast<std::size_t>(std::min<std::uint64_t>(1024 * 1024, end - at));
+            auto count = static_cast<std::size_t>(std::min<std::uint64_t>(1_MiB, end - at));
             auto data = store_.read_auxiliary(member, at, count);
             require(
                 data.size() == count && std::all_of(data.begin(), data.end(), [](auto b) { return !b; }),

@@ -330,7 +330,7 @@ void paged_block_scaling()
         {
             auto path = (dir.path / ("member-" + std::to_string(i))).string();
             paths.push_back(path);
-            auto member = file_zoned_device::create(path, geometry, 12, 96ULL * 1024 * 1024);
+            auto member = file_zoned_device::create(path, geometry, 12, 96_MiB);
             metadata.push_back(member->metadata());
             data.push_back(member);
         }

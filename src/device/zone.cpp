@@ -7,7 +7,7 @@ void device_geometry::validate() const
     require(block_size == 512 || block_size == 4096, errc::invalid, "unsupported block size");
     require(zone_blocks && capacity_blocks && capacity_blocks <= zone_blocks, errc::invalid, "invalid zone capacity");
     require((zone_blocks & (zone_blocks - 1)) == 0, errc::invalid, "zone length must be a power of two");
-    require(checked_mul(capacity_blocks, block_size) <= 1024 * 1024, errc::resource, "experimental zone size limit");
+    require(checked_mul(capacity_blocks, block_size) <= 1_MiB, errc::resource, "experimental zone size limit");
     require(max_open && max_active >= max_open, errc::invalid, "invalid zone resource limits");
 }
 

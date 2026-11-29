@@ -89,7 +89,7 @@ byte_buffer stripe_array::recover_tail(
                 errc::corrupt,
                 "partial-stripe record identity mismatch"
             );
-            auto bytes = d.blob(512 * 1024);
+            auto bytes = d.blob(512_KiB);
             d.end();
             require(
                 bytes.size() == length && crc32c(bytes) == checksum,

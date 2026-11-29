@@ -76,7 +76,7 @@ void block_volume::geometry()
             const auto limit = std::min<std::uint64_t>(slots_, bytes / block_size);
             return std::max<std::uint64_t>(io_blocks, quantum <= limit ? limit / quantum * quantum : limit);
         };
-        io_limit_ = aligned(1024 * 1024);
+        io_limit_ = aligned(1_MiB);
         join_limit_ = aligned(stripe_array::indexed_write_limit(stripe));
     }
     for (const auto& z : zones_)

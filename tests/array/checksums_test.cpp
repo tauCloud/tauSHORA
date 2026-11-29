@@ -154,7 +154,7 @@ void native_checksum_geometry()
             native_rig rig(config, sector, 6);
             for (auto& media : rig.metadata.media)
             {
-                media->bytes.resize(checkpoint_store::media_size + 4 * 1024 * 1024);
+                media->bytes.resize(checkpoint_store::media_size + 4_MiB);
             }
             rig.restart();
             const auto stripe = 2 * sector * config.data_members();
@@ -458,7 +458,7 @@ void native_checksum_scaling()
         {
             auto path = (dir.path / ("member-" + std::to_string(i))).string();
             paths.push_back(path);
-            auto member = file_zoned_device::create(path, geometry, 3, 16ULL * 1024 * 1024);
+            auto member = file_zoned_device::create(path, geometry, 3, 16_MiB);
             metadata.push_back(member->metadata());
             data.push_back(member);
         }

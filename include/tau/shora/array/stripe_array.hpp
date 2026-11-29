@@ -74,7 +74,7 @@ public:
     void scrub() const;
     void repair_zone(std::uint32_t zone);
     void begin_maintenance(stripe_maintenance_kind kind);
-    bool step_maintenance(std::size_t max_bytes = 1024 * 1024);
+    bool step_maintenance(std::size_t max_bytes = 1_MiB);
     void pause_maintenance(bool paused);
     void cancel_maintenance();
     std::optional<stripe_maintenance> maintenance_status() const;
@@ -146,7 +146,7 @@ public:
     void begin_replacement(const std::map<std::uint32_t, stripe_replacement>& replacements);
     // One stripe-work quantum, including incremental verification. Zoned data
     // I/O <= (members + 2) * max_bytes; tails/checkpoints have separate bounds.
-    bool step_rebuild(std::size_t max_bytes = 1024 * 1024);
+    bool step_rebuild(std::size_t max_bytes = 1_MiB);
     void pause_rebuild(bool paused);
     std::optional<stripe_rebuild> rebuild_status() const;
     bool redundancy_restored() const;

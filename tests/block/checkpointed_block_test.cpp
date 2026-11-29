@@ -184,7 +184,7 @@ void native_stripe_pipeline()
     }
     for (auto& member : rig.metadata.media)
     {
-        member = std::make_shared<media_image>(member->identity, checkpoint_store::media_size + 4 * 1024 * 1024);
+        member = std::make_shared<media_image>(member->identity, checkpoint_store::media_size + 4_MiB);
     }
     rig.restart();
     auto counts = std::make_shared<native_io_counts>();
@@ -277,7 +277,7 @@ void native_stripe_large_run()
         ops->largest = ops->read = ops->written = 0;
         for (std::size_t at = 0; at < run.size();)
         {
-            const auto n = std::min<std::size_t>(1024 * 1024, run.size() - at);
+            const auto n = std::min<std::size_t>(1_MiB, run.size() - at);
             cache.write((stripe + at) / 512, std::span(run).subspan(at, n), false, false);
             at += n;
         }
@@ -287,7 +287,7 @@ void native_stripe_large_run()
             "140 sequential stripe checksums and the partial tail share one certificate"
         );
         check(
-            ops->largest == 2 * 1024 * 1024 && ops->written == 140 * stripe && ops->read == ops->written,
+            ops->largest == 2_MiB && ops->written == 140 * stripe && ops->read == ops->written,
             "large member runs are split at the adapter limit and verified completely"
         );
         const auto stats = cache.stats();
@@ -412,7 +412,7 @@ void joined_block_checkpoints()
         }
         for (auto& member : many.metadata.media)
         {
-            member = std::make_shared<media_image>(member->identity, checkpoint_store::media_size + 10 * 1024 * 1024);
+            member = std::make_shared<media_image>(member->identity, checkpoint_store::media_size + 10_MiB);
         }
         many.restart();
         {
@@ -437,7 +437,7 @@ void joined_block_checkpoints()
             dev = std::make_shared<counted_zoned_device>(dev, io);
         }
         stripe_array array(rig.metadata.create(), rig.devices, 3, 1024);
-        byte_buffer data(4 * 3 * 1024);
+        byte_buffer data(4 * 3_KiB);
         for (std::size_t i = 0; i < data.size(); ++i)
         {
             data[i] = (i / 512) * 9;
@@ -475,7 +475,7 @@ void joined_block_checkpoints()
     }
     for (auto& m : rig.metadata.media)
     {
-        m = std::make_shared<media_image>(m->identity, checkpoint_store::media_size + 8 * 1024 * 1024);
+        m = std::make_shared<media_image>(m->identity, checkpoint_store::media_size + 8_MiB);
     }
     rig.restart();
     {
@@ -873,7 +873,7 @@ void checkpointed_recovery_boundaries()
         }
         for (auto& media : base.metadata.media)
         {
-            media = std::make_shared<media_image>(media->identity, checkpoint_store::media_size + 4 * 1024 * 1024);
+            media = std::make_shared<media_image>(media->identity, checkpoint_store::media_size + 4_MiB);
         }
         base.restart();
         {
@@ -1127,7 +1127,7 @@ void checkpointed_large_summary()
         native_rig rig(config, 512, 601);
         for (auto& media : rig.metadata.media)
         {
-            media = std::make_shared<media_image>(media->identity, checkpoint_store::media_size + 16 * 1024 * 1024);
+            media = std::make_shared<media_image>(media->identity, checkpoint_store::media_size + 16_MiB);
         }
         rig.restart();
         {
@@ -1175,7 +1175,7 @@ void checkpointed_large_summary()
         for (auto& [slot, media] : replacement.replacement_metadata)
         {
             (void)slot;
-            media = std::make_shared<media_image>(media->identity, checkpoint_store::media_size + 16 * 1024 * 1024);
+            media = std::make_shared<media_image>(media->identity, checkpoint_store::media_size + 16_MiB);
         }
         replacement.restart();
         {

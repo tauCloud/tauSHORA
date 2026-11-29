@@ -51,7 +51,7 @@ frontend_response dispatch(stripe_array& array, const frontend_request& r, const
             break;
         }
         case opcode::write_zeroes:
-            require(checked_mul(r.sectors, 512) <= 1024 * 1024, errc::bounds, "native zero write too large");
+            require(checked_mul(r.sectors, 512) <= 1_MiB, errc::bounds, "native zero write too large");
             array
                 .write_volume(r.volume, lba, byte_buffer(static_cast<std::size_t>(checked_mul(r.sectors, 512))), lease);
             break;
@@ -123,7 +123,7 @@ frontend_response dispatch(storage_pool& pool, const frontend_request& r, const 
             break;
         }
         case opcode::write_zeroes:
-            require(checked_mul(r.sectors, 512) <= 1024 * 1024, errc::bounds, "pool zero write too large");
+            require(checked_mul(r.sectors, 512) <= 1_MiB, errc::bounds, "pool zero write too large");
             pool.write(r.volume, lba, byte_buffer(static_cast<std::size_t>(checked_mul(r.sectors, 512))), lease);
             break;
         case opcode::report:

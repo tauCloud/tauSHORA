@@ -66,7 +66,7 @@ public:
     std::optional<pool_balance_plan> balance_plan() const;
     using volume_leases = std::map<std::string, std::shared_ptr<void>>;
     bool begin_balance(std::uint64_t sequence, const volume_leases& leases = {}, bool paused = false);
-    bool step_balance(std::size_t max_bytes = 1024 * 1024, const volume_leases& leases = {});
+    bool step_balance(std::size_t max_bytes = 1_MiB, const volume_leases& leases = {});
     void pause_balance(std::uint64_t epoch, bool paused);
     void cancel_balance(std::uint64_t epoch);
     std::uint64_t sequence() const;
@@ -80,7 +80,7 @@ public:
         const std::map<std::uint32_t, std::string>& expected_members,
         const std::map<std::uint32_t, stripe_replacement>& replacements
     );
-    bool step_group_rebuild(std::uint32_t group, std::size_t max_bytes = 128 * 1024);
+    bool step_group_rebuild(std::uint32_t group, std::size_t max_bytes = 128_KiB);
     void pause_group_rebuild(std::uint32_t group, std::uint64_t epoch, bool paused);
     bool zone_writable(const std::string& name, std::uint32_t zone) const;
     // Protect a translated append plus its mapping publication from a roster
@@ -146,7 +146,7 @@ public:
         const std::shared_ptr<void>& lease = {},
         bool paused = false
     );
-    bool step_move(std::size_t max_bytes = 128 * 1024);
+    bool step_move(std::size_t max_bytes = 128_KiB);
     void pause_move(bool paused);
     void cancel_move();
 

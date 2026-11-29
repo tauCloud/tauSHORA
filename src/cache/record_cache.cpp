@@ -58,7 +58,7 @@ std::shared_ptr<record_cache> record_cache::create_empty(std::shared_ptr<storage
     require(c->device_->size() == media_size(slots), errc::bounds, "cache device size mismatch");
     for (std::uint64_t at = 0; at < c->device_->size();)
     {
-        auto length = static_cast<std::size_t>(std::min<std::uint64_t>(1024 * 1024, c->device_->size() - at));
+        auto length = static_cast<std::size_t>(std::min<std::uint64_t>(1_MiB, c->device_->size() - at));
         auto bytes = c->device_->read(at, length);
         require(
             bytes.size() == length && std::all_of(bytes.begin(), bytes.end(), [](auto v) { return v == 0; }),

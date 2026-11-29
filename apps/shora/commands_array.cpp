@@ -30,7 +30,7 @@ void add_array_commands(std::vector<command>& commands)
                 first_member = 7;
             }
             auto config = layout_config(argv[2], static_cast<std::uint32_t>(argc - first_member));
-            require(!unit || unit * config.data_members() <= 512 * 1024, errc::bounds, "full stripe exceeds 512 KiB");
+            require(!unit || unit * config.data_members() <= 512_KiB, errc::bounds, "full stripe exceeds 512 KiB");
             auto members = native_files(first_member, argc, argv, true);
             stripe_array array(
                 checkpoint_store::create(members.metadata, config, argv[3]),

@@ -519,8 +519,7 @@ void checkpoint_store::commit(std::span<const std::uint8_t> payload, const depen
     {
         const auto start = i++;
         auto end = checked_add(pages[start].offset, pages[start].bytes.size());
-        while (i < pages.size() && pages[i].offset == end
-               && end - pages[start].offset + pages[i].bytes.size() <= 1024 * 1024)
+        while (i < pages.size() && pages[i].offset == end && end - pages[start].offset + pages[i].bytes.size() <= 1_MiB)
         {
             end += pages[i].bytes.size();
             ++i;

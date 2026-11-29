@@ -13,12 +13,12 @@ class checkpoint_store
 {
 public:
     static constexpr std::size_t page_size = 4096;
-    static constexpr std::size_t bank_size = 256 * 1024;
-    static constexpr std::size_t maintenance_page_size = 16 * 1024;
+    static constexpr std::size_t bank_size = 256_KiB;
+    static constexpr std::size_t maintenance_page_size = 16_KiB;
     static constexpr std::size_t maintenance_offset = 2 * bank_size;
     static constexpr std::size_t media_size = maintenance_offset + 2 * maintenance_page_size;
     static_assert(media_size == checkpoint_reservation_bytes);
-    static constexpr std::size_t max_payload = 192 * 1024;
+    static constexpr std::size_t max_payload = 192_KiB;
     static checkpoint_store create(
         std::vector<std::shared_ptr<storage_device>> devices,
         raid_config config,
@@ -104,7 +104,7 @@ public:
         std::span<const std::uint8_t> payload_suffix = {}
     );
     void begin_repair();
-    bool step_maintenance(std::size_t max_bytes = 64 * 1024);
+    bool step_maintenance(std::size_t max_bytes = 64_KiB);
     bool maintenance_writable() const;
     std::vector<std::string> proposed_members() const;
 

@@ -125,7 +125,7 @@ int main(int argc, char** argv)
         {
             auto path = (root / ("member-" + std::to_string(i))).string();
             paths.push_back(path);
-            auto device = file_zoned_device::create(path, {512, 2048, 2048, 0, 0}, 6, 64ULL * 1024 * 1024);
+            auto device = file_zoned_device::create(path, {512, 2048, 2048, 0, 0}, 6, 64_MiB);
             members.metadata.push_back(device->metadata());
             members.data.push_back(std::move(device));
         }

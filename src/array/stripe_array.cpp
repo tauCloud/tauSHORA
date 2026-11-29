@@ -58,7 +58,7 @@ std::size_t stripe_array::stripe_io_limit() const
     }
     return std::max<std::size_t>(
         max_io,
-        std::min<std::uint64_t>(2ULL * 1024 * 1024 * devices_.size(), stripe_bytes() * paged_index::max_changes)
+        std::min<std::uint64_t>(2_MiB * devices_.size(), stripe_bytes() * paged_index::max_changes)
     );
 }
 
@@ -72,7 +72,7 @@ std::size_t stripe_array::stripe_write_limit(stripe_verification verification) c
     const auto members = verification == stripe_verification::on_read ? std::min<std::size_t>(devices_.size(), 4) : 1;
     return std::max<std::size_t>(
         max_io,
-        std::min<std::uint64_t>(members * 64ULL * 1024 * 1024, stripe_bytes() * paged_index::max_contiguous_changes)
+        std::min<std::uint64_t>(members * 64_MiB, stripe_bytes() * paged_index::max_contiguous_changes)
     );
 }
 
@@ -211,7 +211,7 @@ stripe_array::stripe_array(
     }
     if (!unit_)
     {
-        unit_ = 64 * 1024;
+        unit_ = 64_KiB;
     }
     validate(zones_);
     attach(std::move(devices));

@@ -42,7 +42,7 @@ struct fixture
 
     void member(const std::string& id)
     {
-        metadata.push_back(std::make_shared<media_image>(id, checkpoint_store::media_size + 1024 * 1024));
+        metadata.push_back(std::make_shared<media_image>(id, checkpoint_store::media_size + 1_MiB));
         data.push_back(std::make_shared<zoned_media_image>(id, physical_geometry{512, 128, 120, 0, 0}, 4));
     }
 

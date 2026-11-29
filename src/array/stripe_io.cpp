@@ -353,7 +353,7 @@ void stripe_array::write_locked(
                 run.insert(run.end(), shard.begin(), shard.end());
             }
         };
-        if (buffered.size() >= 8 * 1024 * 1024)
+        if (buffered.size() >= 8_MiB)
         {
             member_phase(devices_, gather);
         }

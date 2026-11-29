@@ -17,7 +17,7 @@ void pool_block_open_budget()
     pool_rig rig({{raid_layout::raid5, 4}}, 240, 4096);
     for (auto& media : rig.groups.front().metadata)
     {
-        media->bytes.resize(checkpoint_store::media_size + 4 * 1024 * 1024);
+        media->bytes.resize(checkpoint_store::media_size + 4_MiB);
     }
     rig.restart();
     for (auto& media : rig.groups.front().data)
@@ -28,7 +28,7 @@ void pool_block_open_budget()
     lab::check_pool_zone_budget(rig.groups.front().zd.front()->geometry(), group->report_zones().size(), true, false);
     std::shared_ptr<storage_pool> pool = storage_pool::create(group, "finite-raid5");
     pool->create_volume("fs", 4);
-    byte_buffer data(128 * 1024, 57);
+    byte_buffer data(128_KiB, 57);
     {
         block_volume volume(pool, "fs", 64);
         unsigned reclaimed = 0;

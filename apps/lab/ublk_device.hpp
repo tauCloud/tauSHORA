@@ -41,7 +41,7 @@
 
 namespace tau::shora::lab
 {
-inline constexpr unsigned default_depth = 16, buffer_size = 128 * 1024;
+inline constexpr unsigned default_depth = 16, buffer_size = 128_KiB;
 inline constexpr std::uint64_t zone_sectors = 64 * 1024 * 2;
 inline constexpr std::uint64_t total_sectors = 1024 * 1024 * 2;
 inline constexpr std::uint64_t native_server_marker = 0x74617553484f5241ULL;

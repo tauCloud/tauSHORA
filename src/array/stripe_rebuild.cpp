@@ -245,7 +245,7 @@ bool stripe_array::step_rebuild(std::size_t max_bytes)
 {
     std::lock_guard lock(mutex_);
     require(!poisoned_ && rebuild_, errc::invalid, "no native member rebuild to resume");
-    require(max_bytes >= unit_ && max_bytes <= 16 * 1024 * 1024, errc::bounds, "invalid native rebuild byte budget");
+    require(max_bytes >= unit_ && max_bytes <= 16_MiB, errc::bounds, "invalid native rebuild byte budget");
     auto proposed = store_.proposed_members();
     require(
         std::all_of(proposed.begin(), proposed.end(), [&](const auto& id) { return leases_.contains(id); }),
