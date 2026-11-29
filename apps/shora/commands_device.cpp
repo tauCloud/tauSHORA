@@ -75,41 +75,69 @@ void add_device_commands(std::vector<command>& commands)
         [](const invocation& in)
         {
             [[maybe_unused]] const auto& [command, argc, argv] = in;
+            // Write a zoned and a translated volume on an in-memory native array, drop as
+            // many members as the layout tolerates, then reassemble from the rest.
             std::string layout = argv[2];
             auto config = layout_config(layout);
+            constexpr std::uint32_t sector = 4096, zones = 8;
             auto scheduler = std::make_shared<simulation_scheduler>();
-            std::vector<std::shared_ptr<media_image>> media;
-            std::vector<std::shared_ptr<storage_device>> devices;
+            std::vector<std::shared_ptr<media_image>> metadata;
+            std::vector<std::shared_ptr<zoned_media_image>> data;
             for (std::uint32_t i = 0; i < config.members; ++i)
             {
-                media.push_back(
-                    std::make_shared<media_image>("demo-member-" + std::to_string(i), checkpoint_store::media_size)
+                metadata.push_back(
+                    std::make_shared<media_image>(
+                        "demo-disk-" + std::to_string(i),
+                        checkpoint_store::media_size + (1U << 20)
+                    )
                 );
-                devices.push_back(std::make_shared<memory_device>(media.back(), scheduler));
+                data.push_back(
+                    std::make_shared<zoned_media_image>(
+                        "demo-disk-" + std::to_string(i),
+                        physical_geometry{sector, 32, 28, 2, 4},
+                        zones
+                    )
+                );
             }
+            auto connect = [&](std::uint32_t first, std::shared_ptr<simulation_scheduler> clock)
             {
-                legacy_engine engine(checkpoint_store::create(devices, config, "demo-pool"), device_geometry{}, 8);
-                engine.create_volume("native", volume_mode::zoned, 2);
-                engine.create_volume("block", volume_mode::conventional, 2);
-                engine.append("native", 0, byte_buffer(512, 0x5a));
-                engine.write("block", 3, byte_buffer(512, 0xa5));
-                engine.destage("block", 1);
-                engine.flush();
-            }
-            devices.clear();
-            for (std::uint32_t i = config.parity(); i < config.members; ++i)
+                std::vector<std::shared_ptr<storage_device>> meta;
+                std::vector<std::shared_ptr<zoned_device>> disks;
+                for (std::uint32_t i = first; i < config.members; ++i)
+                {
+                    meta.push_back(std::make_shared<memory_device>(metadata[i], clock));
+                    disks.push_back(std::make_shared<memory_zoned_device>(data[i], clock));
+                }
+                return std::pair{meta, disks};
+            };
+            const byte_buffer zoned_payload(sector, 0x5a), block_payload(4096, 0xa5);
             {
-                devices.push_back(std::make_shared<memory_device>(media[i], std::make_shared<simulation_scheduler>()));
+                auto [meta, disks] = connect(0, scheduler);
+                auto array = std::make_shared<stripe_array>(
+                    checkpoint_store::create(meta, config, "demo-pool"),
+                    disks,
+                    zones - 1,
+                    2 * sector,
+                    true
+                );
+                array->create_volume("native", 2);
+                array->create_volume("block", 4);
+                array->append_volume("native", 0, zoned_payload);
+                block_volume block(array, "block", 8, true, true);
+                block.write(3, block_payload);
+                block.flush();
             }
-            legacy_engine recovered(checkpoint_store::assemble(devices));
+            auto [meta, disks] = connect(config.parity(), std::make_shared<simulation_scheduler>());
+            auto recovered = std::make_shared<stripe_array>(checkpoint_store::assemble(meta), disks);
+            block_volume block(recovered, "block");
             require(
-                recovered.read("native", 0, 1) == byte_buffer(512, 0x5a)
-                    && recovered.read("block", 3, 1) == byte_buffer(512, 0xa5),
+                recovered->read_volume("native", 0, 1) == zoned_payload && block.read(3, 1) == block_payload,
                 errc::corrupt,
                 "demo recovery failed"
             );
-            std::cout << "{\"backend\":\"experimental-memory-CMR\",\"layout\":" << json_quote(layout)
-                      << ",\"lost_members\":" << config.parity() << ",\"recovered\":true,\"writable\":false}\n";
+            std::cout << "{\"backend\":\"experimental-memory-native\",\"layout\":" << json_quote(layout)
+                      << ",\"lost_members\":" << config.parity()
+                      << ",\"recovered\":true,\"writable\":" << (recovered->writable() ? "true" : "false") << "}\n";
         },
     });
     commands.push_back({

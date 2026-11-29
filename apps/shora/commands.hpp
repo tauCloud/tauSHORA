@@ -6,7 +6,6 @@
 #include <tau/shora/device/file_device.hpp>
 #include <tau/shora/device/file_zoned.hpp>
 #include <tau/shora/device/linux_zoned.hpp>
-#include <tau/shora/legacy/engine.hpp>
 #include <tau/shora/pool/pool.hpp>
 #include "../common/pool_balance_json.hpp"
 
@@ -39,7 +38,6 @@ struct command
 };
 
 void add_device_commands(std::vector<command>& commands);
-void add_legacy_commands(std::vector<command>& commands);
 void add_array_commands(std::vector<command>& commands);
 void add_pool_commands(std::vector<command>& commands);
 void add_block_commands(std::vector<command>& commands);
@@ -95,16 +93,6 @@ inline raid_config layout_config(const std::string& layout, std::uint32_t count 
     }
     config.validate();
     return config;
-}
-
-inline std::vector<std::shared_ptr<storage_device>> files(int begin, int argc, char** argv, bool writable)
-{
-    std::vector<std::shared_ptr<storage_device>> devices;
-    for (int i = begin; i < argc; ++i)
-    {
-        devices.push_back(file_device::open(argv[i], writable));
-    }
-    return devices;
 }
 
 inline zoned_file_set native_files(int begin, int argc, char** argv, bool writable)
@@ -226,40 +214,6 @@ inline void inspect_block(const block_volume& block)
         std::cout << ",\"paged_mapping\":true,\"mapping_cached_pages\":" << stats->cached_pages
                   << ",\"mapping_used_pages\":" << stats->used_pages
                   << ",\"mapping_allocator_bytes\":" << stats->allocator_bytes;
-    }
-    std::cout << "}\n";
-}
-
-inline void inspect(const checkpoint_store& store)
-{
-    std::cout << "{\"pool\":" << json_quote(store.pool()) << ",\"sequence\":" << store.sequence()
-              << ",\"membership_epoch\":" << store.membership_epoch()
-              << ",\"healthy\":" << (store.healthy() ? "true" : "false")
-              << ",\"writable\":" << (store.writable() ? "true" : "false")
-              << ",\"payload_bytes\":" << store.payload().size() << ",\"members\":[";
-    bool first = true;
-    for (const auto& id : store.members())
-    {
-        if (!first)
-        {
-            std::cout << ',';
-        }
-        first = false;
-        std::cout << json_quote(id);
-    }
-    std::cout << "],\"maintenance\":";
-    if (store.maintenance())
-    {
-        const auto& job = *store.maintenance();
-        const char* phase = job.phase == checkpoint_store::maintenance_state::phase_kind::invalidate ? "invalidate"
-                            : job.phase == checkpoint_store::maintenance_state::phase_kind::copy     ? "copy"
-                                                                                                     : "publish";
-        std::cout << "{\"phase\":" << json_quote(phase) << ",\"member\":" << job.member << ",\"offset\":" << job.offset
-                  << ",\"version\":" << job.version << '}';
-    }
-    else
-    {
-        std::cout << "null";
     }
     std::cout << "}\n";
 }

@@ -29,7 +29,7 @@ jobs:
       - name: Separate-process file integration
         if: matrix.shard == 0
         run: |
-          for test in file-array native-file native-rebuild-file native-maintenance-file native-pool-file pool-balance-file block-file pool-block-file; do
+          for test in native-file native-rebuild-file native-maintenance-file native-pool-file pool-balance-file block-file pool-block-file; do
             python3 "tests/integration/$test.py" build/linux/x86_64/release/shora
           done
           for test in block-file pool-block-file; do

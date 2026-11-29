@@ -1,6 +1,5 @@
 #pragma once
 #include <tau/shora/array/stripe_array.hpp>
-#include <tau/shora/legacy/engine.hpp>
 #include <tau/shora/pool/pool.hpp>
 
 namespace tau::shora
@@ -43,7 +42,6 @@ struct frontend_response
 };
 
 // Transport-independent block contract used by the optional VM ublk frontend.
-frontend_response dispatch(legacy_engine& engine, const frontend_request& request);
 frontend_response dispatch(
     stripe_array& array,
     const frontend_request& request,

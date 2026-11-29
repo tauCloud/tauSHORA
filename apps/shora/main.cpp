@@ -24,17 +24,6 @@ void print_help()
                  "  pool-balance-step|pool-balance-resume|pool-balance-pause|pool-balance-cancel GROUPS\n"
                  "  report-device PATH        Read-only Linux zone report (JSON)\n"
                  "  demo mirror|raid5|raid6    In-memory durable recovery demo\n"
-                 "  inspect IMAGE...          Read-only simulator image inspection\n"
-                 "  file-create PATH          Create a new persistent laboratory member file\n"
-                 "  file-array-create LAYOUT POOL FILE...  Initialize empty member files\n"
-                 "  file-inspect FILE...      Read-only persistent array inspection\n"
-                 "  file-volume-create ID zoned|conventional ZONES FILE...\n"
-                 "  file-write ID LBA INPUT FILE...  Durably write INPUT bytes\n"
-                 "  file-read ID LBA BLOCKS FILE...  Read blocks to binary stdout\n"
-                 "  file-replace SLOT NEWFILE FILE...  Persist a replacement intent\n"
-                 "  file-repair FILE...       Persist a same-roster repair intent\n"
-                 "  file-step FILE...         Execute one bounded maintenance step\n"
-                 "  file-resume FILE...       Finish a persisted maintenance job\n"
                  "  native-member-create PATH ZONE_MIB ZONES [METADATA_MIB]  Create a persistent zoned emulator\n"
                  "  linux-member-create --confirm-empty PATH  Label an empty whole Linux host-managed disk\n"
                  "  native-array-create LAYOUT POOL ZONES FILE...  Initialize native placement\n"
@@ -88,7 +77,6 @@ std::vector<tau::shora::cli::command> all_commands()
 {
     std::vector<tau::shora::cli::command> commands;
     tau::shora::cli::add_device_commands(commands);
-    tau::shora::cli::add_legacy_commands(commands);
     tau::shora::cli::add_array_commands(commands);
     tau::shora::cli::add_pool_commands(commands);
     tau::shora::cli::add_block_commands(commands);
