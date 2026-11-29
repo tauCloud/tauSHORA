@@ -6,13 +6,13 @@ namespace tau::shora
 {
 std::uint32_t storage_pool::directory_version() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return state_.version;
 }
 
 std::optional<pool_balance> storage_pool::balance_status() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return state_.balance;
 }
 
@@ -45,7 +45,8 @@ std::optional<pool_balance_plan> storage_pool::balance_plan_locked(const std::ve
         }
     }
     std::optional<pool_balance_plan> best;
-    std::int64_t best_gain = 0, best_denominator = 1;
+    std::int64_t best_gain = 0;
+    std::int64_t best_denominator = 1;
     std::uint64_t best_bytes = 0;
     // A move must strictly reduce sum(assigned_zones^2 / group_data_zones).
     // Comparing rational gains avoids floating-point ties and oscillation.
@@ -65,9 +66,9 @@ std::optional<pool_balance_plan> storage_pool::balance_plan_locked(const std::ve
                     continue;
                 }
                 (void)attached(target);
-                auto gain = (2 * std::int64_t(counts[source]) - 1) * to.zones
-                            - (2 * std::int64_t(counts[target]) + 1) * from.zones;
-                auto denominator = std::int64_t(from.zones) * to.zones;
+                auto gain = (2 * static_cast<std::int64_t>(counts[source]) - 1) * to.zones
+                            - (2 * static_cast<std::int64_t>(counts[target]) + 1) * from.zones;
+                auto denominator = static_cast<std::int64_t>(from.zones) * to.zones;
                 if (gain <= 0 || (best && gain * best_denominator < best_gain * denominator))
                 {
                     continue;
@@ -91,7 +92,7 @@ std::optional<pool_balance_plan> storage_pool::balance_plan_locked(const std::ve
 
 std::optional<pool_balance_plan> storage_pool::balance_plan() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return balance_plan_locked(state_.balance ? state_.balance->volumes : movable_volumes());
 }
 
@@ -111,7 +112,7 @@ void storage_pool::balance_writable() const
 
 bool storage_pool::begin_balance(std::uint64_t sequence, const volume_leases& leases, bool paused)
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     balance_writable();
     require(sequence == state_.sequence, errc::resource, "pool catalog sequence changed");
     require(!state_.balance && !state_.move, errc::resource, "pool already has balance or migration work");
@@ -133,11 +134,11 @@ bool storage_pool::begin_balance(std::uint64_t sequence, const volume_leases& le
 
 bool storage_pool::step_balance(std::size_t max_bytes, const volume_leases& leases)
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     balance_writable();
-    require(state_.balance.has_value(), errc::invalid, "no pool balance campaign");
+    const auto& campaign = require_value(state_.balance, errc::invalid, "no pool balance campaign");
     require(max_bytes >= 4096 && max_bytes <= 1_MiB, errc::bounds, "invalid balance copy budget");
-    if (state_.balance->paused)
+    if (campaign.paused)
     {
         return false;
     }
@@ -146,7 +147,7 @@ bool storage_pool::step_balance(std::size_t max_bytes, const volume_leases& leas
         (void)step_move_locked(max_bytes);
         return false;
     }
-    auto plan = balance_plan_locked(state_.balance->volumes);
+    auto plan = balance_plan_locked(campaign.volumes);
     if (!plan)
     {
         auto next = state_;
@@ -167,15 +168,16 @@ bool storage_pool::step_balance(std::size_t max_bytes, const volume_leases& leas
 
 void storage_pool::pause_balance(std::uint64_t epoch, bool paused)
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     can_modify();
-    require(state_.balance && state_.balance->epoch == epoch, errc::resource, "balance epoch changed or completed");
-    if (state_.balance->paused == paused)
+    const auto& campaign = require_value(state_.balance, errc::resource, "balance epoch changed or completed");
+    require(campaign.epoch == epoch, errc::resource, "balance epoch changed or completed");
+    if (campaign.paused == paused)
     {
         return;
     }
     auto next = state_;
-    next.balance->paused = paused;
+    require_value(next.balance, errc::resource, "balance epoch changed or completed").paused = paused;
     if (next.move)
     {
         next.move->paused = paused;
@@ -185,7 +187,7 @@ void storage_pool::pause_balance(std::uint64_t epoch, bool paused)
 
 void storage_pool::cancel_balance(std::uint64_t epoch)
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     can_modify();
     require(state_.balance && state_.balance->epoch == epoch, errc::resource, "balance epoch changed or completed");
     auto next = state_;

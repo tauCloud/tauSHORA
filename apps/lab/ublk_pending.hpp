@@ -56,7 +56,9 @@ inline std::vector<std::size_t> plan_block_writes(
     const auto flags = descriptors[tags.front()].op_flags;
     std::vector<std::size_t> order;
     std::size_t best = 0;
-    std::uint64_t total = 0, first = UINT64_MAX, end = 0;
+    std::uint64_t total = 0;
+    std::uint64_t first = UINT64_MAX;
+    std::uint64_t end = 0;
     for (std::size_t i = 0; i < tags.size(); ++i)
     {
         const auto& io = descriptors[tags[i]];
@@ -64,7 +66,7 @@ inline std::vector<std::size_t> plan_block_writes(
         if ((io.op_flags & 0xff) != UBLK_IO_OP_WRITE || (paired_cache && (io.op_flags & UBLK_IO_F_FUA))
             || ((io.op_flags ^ flags) & ~UBLK_IO_F_FUA) || !io.nr_sectors || io.start_sector % 8 || io.nr_sectors % 8
             || io.nr_sectors / 8 > request_blocks || io.start_sector > UINT64_MAX - io.nr_sectors
-            || total + io.nr_sectors > std::uint64_t(join_blocks) * 8)
+            || total + io.nr_sectors > static_cast<std::uint64_t>(join_blocks) * 8)
         {
             break;
         }
@@ -82,7 +84,7 @@ inline std::vector<std::size_t> plan_block_writes(
         first = std::min<std::uint64_t>(first, io.start_sector);
         end = std::max<std::uint64_t>(end, io.start_sector + io.nr_sectors);
         total += io.nr_sectors;
-        if (end - first == total || total <= std::uint64_t(scatter_blocks) * 8)
+        if (end - first == total || total <= static_cast<std::uint64_t>(scatter_blocks) * 8)
         {
             best = order.size();
         }

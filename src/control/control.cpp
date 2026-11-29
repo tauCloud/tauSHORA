@@ -5,6 +5,7 @@
 #include <chrono>
 #include <cstring>
 #include <filesystem>
+#include <utility>
 
 #include <poll.h>
 #include <sys/socket.h>
@@ -35,6 +36,9 @@ struct socket_handle
         }
     }
 
+    socket_handle(const socket_handle&) = delete;
+    socket_handle& operator=(const socket_handle&) = delete;
+
     socket_handle(socket_handle&& other) noexcept
         : fd(other.fd)
     {
@@ -54,8 +58,6 @@ struct socket_handle
         }
         return *this;
     }
-
-    socket_handle(const socket_handle&) = delete;
 };
 
 sockaddr_un address(const std::string& path)
@@ -195,7 +197,7 @@ control_server::control_server(const std::string& path, command_handler handler)
     : state_(std::make_unique<state_data>())
 {
     auto addr = address(path);
-    require(bool(handler), errc::invalid, "control handler is missing");
+    require(static_cast<bool>(handler), errc::invalid, "control handler is missing");
     auto parent = std::filesystem::path(path).parent_path();
     struct stat info{};
     require(
@@ -265,7 +267,7 @@ void control_server::poll()
             byte_buffer reply;
             try
             {
-                require(count <= static_cast<ssize_t>(buffer.size()), errc::bounds, "control request is too large");
+                require(std::cmp_less_equal(count, buffer.size()), errc::bounds, "control request is too large");
                 auto args = request_arguments(std::span(buffer).first(static_cast<std::size_t>(count)));
                 reply = response(0, state_->handler(args));
             }
@@ -300,12 +302,12 @@ std::string control_request(const std::string& path, const std::vector<std::stri
     require(same_peer(peer.fd), errc::read_only, "control server belongs to another user");
     ready(peer.fd, POLLOUT, deadline);
     auto sent = send(peer.fd, bytes.data(), bytes.size(), MSG_NOSIGNAL);
-    require(sent == static_cast<ssize_t>(bytes.size()), errc::io, "control request was not sent completely");
+    require(std::cmp_equal(sent, bytes.size()), errc::io, "control request was not sent completely");
     ready(peer.fd, POLLIN, deadline);
     std::array<std::uint8_t, control_server::max_packet> buffer{};
     auto count = recv(peer.fd, buffer.data(), buffer.size(), MSG_TRUNC);
     require(
-        count > 0 && count <= static_cast<ssize_t>(buffer.size()),
+        count > 0 && std::cmp_less_equal(count, buffer.size()),
         errc::io,
         "invalid control reply; mutation outcome may be unknown"
     );

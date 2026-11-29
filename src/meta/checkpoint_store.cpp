@@ -3,7 +3,9 @@
 #include <tau/shora/meta/checkpoint_store.hpp>
 
 #include <algorithm>
+#include <ranges>
 #include <set>
+#include <utility>
 
 namespace tau::shora
 {
@@ -219,7 +221,8 @@ std::optional<byte_buffer> read_shard(
 
 void validate_job(const checkpoint_store::maintenance_state& j)
 {
-    auto a = decode_descriptor(j.base_descriptor), b = decode_descriptor(j.next_descriptor);
+    auto a = decode_descriptor(j.base_descriptor);
+    auto b = decode_descriptor(j.next_descriptor);
     require(
         a.sequence < UINT64_MAX && b.sequence == a.sequence + 1 && a.pool == b.pool && a.incarnation == b.incarnation
             && a.config.layout == b.config.layout && a.config.members == b.config.members
@@ -349,6 +352,7 @@ std::shared_ptr<storage_device> checkpoint_store::find_device(const std::string&
 std::vector<std::shared_ptr<storage_device>> checkpoint_store::current_devices() const
 {
     std::vector<std::shared_ptr<storage_device>> result;
+    result.reserve(members_.size());
     for (const auto& id : members_)
     {
         result.push_back(find_device(id));
@@ -490,7 +494,8 @@ void checkpoint_store::commit(std::span<const std::uint8_t> payload, const depen
         d.shard_checksums.push_back(crc32c(shard));
     }
     d.inline_payload.reset();
-    auto descriptor = encode_descriptor(d), cert = certificate(descriptor);
+    auto descriptor = encode_descriptor(d);
+    auto cert = certificate(descriptor);
     // A whole protected root that fits in the certificate sector needs no
     // separate prepared shard. Torn copies fail the outer frame checksum.
     if (!checkpoint_pages_.empty() && cert.size() + sizeof(std::uint32_t) + payload.size() <= page_size)
@@ -567,9 +572,8 @@ void checkpoint_store::commit(std::span<const std::uint8_t> payload, const depen
                 {
                     data->verify(slot);
                 }
-                for (auto it = runs.rbegin(); it != runs.rend(); ++it)
+                for (auto& page : std::views::reverse(runs))
                 {
-                    const auto& page = *it;
                     require(
                         std::ranges::equal(dev.read(media_size + page.offset, page.bytes.size()), page.bytes),
                         errc::io,
@@ -660,10 +664,12 @@ checkpoint_store checkpoint_store::assemble(std::vector<std::shared_ptr<storage_
             );
         }
     }
-    std::optional<maintenance_state> forward, finishing;
+    std::optional<maintenance_state> forward;
+    std::optional<maintenance_state> finishing;
     for (const auto& j : jobs)
     {
-        auto base = decode_descriptor(j.base_descriptor), next = decode_descriptor(j.next_descriptor);
+        auto base = decode_descriptor(j.base_descriptor);
+        auto next = decode_descriptor(j.next_descriptor);
         require(
             base.pool == current.pool && base.incarnation == current.incarnation,
             errc::corrupt,
@@ -747,7 +753,7 @@ checkpoint_store checkpoint_store::assemble(std::vector<std::shared_ptr<storage_
             [&](const auto& id) { return by_id.contains(id); }
         );
         require(
-            present >= current.config.data_members(),
+            std::cmp_greater_equal(present, current.config.data_members()),
             errc::unavailable,
             "checkpoint assembly exceeds RAID failure budget"
         );
@@ -826,7 +832,7 @@ byte_buffer checkpoint_store::read_auxiliary(std::uint32_t member, std::uint64_t
 {
     require(member < members_.size(), errc::bounds, "auxiliary member out of bounds");
     auto dev = find_device(members_[member]);
-    require(bool(dev), errc::unavailable, "auxiliary member missing");
+    require(static_cast<bool>(dev), errc::unavailable, "auxiliary member missing");
     require(
         offset <= dev->size() - media_size && length <= dev->size() - media_size - offset,
         errc::bounds,
@@ -941,9 +947,8 @@ bool checkpoint_store::maintenance_writable() const
 
 byte_buffer checkpoint_store::maintenance_payload() const
 {
-    require(bool(maintenance_), errc::invalid, "no maintenance payload");
+    const auto& job = require_value(maintenance_, errc::invalid, "no maintenance payload");
     auto result = payload_;
-    const auto& job = *maintenance_;
     auto next = decode_descriptor(job.next_descriptor);
     if (descriptor_ == job.base_descriptor)
     {
@@ -977,9 +982,10 @@ byte_buffer checkpoint_store::maintenance_payload() const
 
 void checkpoint_store::persist_maintenance()
 {
-    auto next = decode_descriptor(maintenance_->next_descriptor);
-    auto record = encode_job(*maintenance_);
-    auto offset = maintenance_offset + (maintenance_->version % 2) * maintenance_page_size;
+    const auto& job = require_value(maintenance_, errc::invalid, "no maintenance job to persist");
+    auto next = decode_descriptor(job.next_descriptor);
+    auto record = encode_job(job);
+    auto offset = maintenance_offset + (job.version % 2) * maintenance_page_size;
     // An interrupted first intent must never leave a nonempty, unclaimed
     // replacement. Establish its identity on a retained member before touching
     // the new device; recovery can then recognize and resume that destination.
@@ -1095,14 +1101,14 @@ void checkpoint_store::begin_maintenance(
 
 bool checkpoint_store::step_maintenance(std::size_t max_bytes)
 {
-    require(!poisoned_ && maintenance_, errc::invalid, "no resumable maintenance job");
+    require(!poisoned_, errc::invalid, "no resumable maintenance job");
+    auto& job = require_value(maintenance_, errc::invalid, "no resumable maintenance job");
     require(max_bytes > 0 && max_bytes <= bank_size, errc::bounds, "invalid rebuild step size");
-    auto next = decode_descriptor(maintenance_->next_descriptor);
+    auto next = decode_descriptor(job.next_descriptor);
     require(own_writers(next.members), errc::read_only, "maintenance needs every proposed member exclusively writable");
     auto next_payload = maintenance_payload();
     auto shards = encode_shards(config_, next_payload);
     auto offset = (next.sequence % 2) * bank_size;
-    auto& job = *maintenance_;
     try
     {
         // Progress cannot substitute for verified bytes. A stale/corrupt cursor

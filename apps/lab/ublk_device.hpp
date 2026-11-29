@@ -42,8 +42,8 @@
 namespace tau::shora::lab
 {
 inline constexpr unsigned default_depth = 16, buffer_size = 128_KiB;
-inline constexpr std::uint64_t zone_sectors = 64 * 1024 * 2;
-inline constexpr std::uint64_t total_sectors = 1024 * 1024 * 2;
+inline constexpr std::uint64_t zone_sectors = 64ULL * 1024 * 2;
+inline constexpr std::uint64_t total_sectors = 1024ULL * 1024 * 2;
 inline constexpr std::uint64_t native_server_marker = 0x74617553484f5241ULL;
 static_assert(std::atomic<std::sig_atomic_t>::is_always_lock_free);
 inline std::atomic<std::sig_atomic_t> stopped{0};
@@ -92,11 +92,20 @@ struct io_ring
     }
 
     io_ring(const io_ring&) = delete;
+    io_ring& operator=(const io_ring&) = delete;
 };
 
 struct file_descriptor
 {
     int fd = -1;
+
+    explicit file_descriptor(int value = -1)
+        : fd(value)
+    {
+    }
+
+    file_descriptor(const file_descriptor&) = delete;
+    file_descriptor& operator=(const file_descriptor&) = delete;
 
     ~file_descriptor()
     {

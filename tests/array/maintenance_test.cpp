@@ -11,7 +11,8 @@ void native_maintenance_tests()
         {
             for (auto kind : {stripe_maintenance_kind::scrub, stripe_maintenance_kind::rebalance})
             {
-                const auto unit = 2 * sector, stripe = unit * config.data_members();
+                const auto unit = 2 * sector;
+                const auto stripe = unit * config.data_members();
                 native_rig rig(config, sector);
                 auto counts = std::make_shared<native_io_counts>();
                 for (auto& d : rig.devices)
@@ -63,13 +64,14 @@ void native_maintenance_tests()
                     d = std::make_shared<counted_zoned_device>(d, counts);
                 }
                 a = std::make_unique<stripe_array>(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
-                std::size_t steps = 0, reads = 0;
+                std::size_t steps = 0;
+                std::size_t reads = 0;
                 while (a->maintenance_status())
                 {
                     *counts = {};
                     a->step_maintenance(unit);
                     check(
-                        counts->read + counts->written <= 3 * config.members * unit,
+                        counts->read + counts->written <= static_cast<std::size_t>(3 * config.members) * unit,
                         "native maintenance stripe I/O obeys its quantum"
                     );
                     check(
@@ -135,7 +137,7 @@ void native_maintenance_tests()
         a->step_maintenance(1024);
         // The source occupies band 0; first scratch is band 1. Corruption after
         // copy/readback must be detected by the separate promotion verification.
-        rig.media[0]->data->bytes[32 * 512] ^= 1;
+        rig.media[0]->data->bytes[std::size_t{32} * 512] ^= 1;
         rejects([&] { a->step_maintenance(1024); });
         a.reset();
         a = reopen_maintenance(rig);
@@ -321,7 +323,7 @@ void native_maintenance_preemption()
         auto stripe = 1024 * config.data_members();
         for (std::uint32_t z = 0; z < 3; ++z)
         {
-            a.append(z, byte_buffer(2 * stripe, static_cast<std::uint8_t>(241 + z)));
+            a.append(z, byte_buffer(std::size_t{2} * stripe, static_cast<std::uint8_t>(241 + z)));
             a.manage(z, zone_op::close);
         }
         a.begin_maintenance(stripe_maintenance_kind::rebalance);

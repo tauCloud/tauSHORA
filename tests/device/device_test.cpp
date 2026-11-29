@@ -1,6 +1,8 @@
 #include "../support/cases.hpp"
 #include "../support/fixtures.hpp"
 
+#include <ranges>
+
 namespace tau::shora::test
 {
 void device_tests()
@@ -49,12 +51,12 @@ void physical_zone_tests()
         device.flush();
         rejects([&] { device.manage_zone(1, zone_op::open); });
         device.manage_zone(0, zone_op::close);
-        device.write(8 * sector, byte_buffer(sector, 23));
+        device.write(std::uint64_t{8} * sector, byte_buffer(sector, 23));
         device.manage_zone(1, zone_op::close);
         rejects([&] { device.manage_zone(2, zone_op::open); });
         device.manage_zone(0, zone_op::finish);
-        check(device.report_zones()[0].wp == 6 * sector, "physical finish reaches capacity");
-        rejects([&] { device.write(6 * sector, byte_buffer(sector)); });
+        check(device.report_zones()[0].wp == std::uint64_t{6} * sector, "physical finish reaches capacity");
+        rejects([&] { device.write(std::uint64_t{6} * sector, byte_buffer(sector)); });
         device.manage_zone(2, zone_op::open);
         device.manage_zone(2, zone_op::close);
         device.manage_zone(0, zone_op::reset);
@@ -69,7 +71,7 @@ void physical_zone_tests()
             "new generation cannot rely on raw-device zeroing"
         );
         rejects([&] { device.write(sector + 1, byte_buffer(sector)); });
-        rejects([&] { device.write(sector, byte_buffer(6 * sector)); });
+        rejects([&] { device.write(sector, byte_buffer(std::size_t{6} * sector)); });
         rejects([&] { device.manage_zone(3, zone_op::reset); });
 
         bool observed_pointer_ahead = false;
@@ -90,7 +92,7 @@ void physical_zone_tests()
                     schedule->plan = fault_plan{event, fault, sector};
                     try
                     {
-                        cut.write(0, byte_buffer(2 * sector, 31));
+                        cut.write(0, byte_buffer(std::size_t{2} * sector, 31));
                         cut.flush();
                         ack = true;
                     }
@@ -104,16 +106,19 @@ void physical_zone_tests()
                 }
                 memory_zoned_device restarted(image, std::make_shared<simulation_scheduler>());
                 auto wp = restarted.report_zones()[0].wp;
-                auto bytes = restarted.read(0, 2 * sector);
-                check(wp <= 2 * sector && wp % sector == 0, "physical crash pointer remains sector-aligned");
+                auto bytes = restarted.read(0, std::size_t{2} * sector);
+                check(
+                    wp <= std::uint64_t{2} * sector && wp % sector == 0,
+                    "physical crash pointer remains sector-aligned"
+                );
                 if (ack)
                 {
                     check(
-                        wp == 2 * sector && bytes == byte_buffer(2 * sector, 31),
+                        wp == std::uint64_t{2} * sector && bytes == byte_buffer(std::size_t{2} * sector, 31),
                         "acknowledged physical flush persists data"
                     );
                 }
-                observed_pointer_ahead |= wp && bytes != byte_buffer(2 * sector, 31);
+                observed_pointer_ahead |= wp && bytes != byte_buffer(std::size_t{2} * sector, 31);
             }
         }
         check(observed_pointer_ahead, "fault suite exercises write-pointer/data divergence");
@@ -124,7 +129,7 @@ void physical_zone_tests()
         reorder.persist_pending(1);
         reorder.power_cut();
         check(
-            reorder.report_zones()[0].wp == 2 * sector && reorder.read(0, sector) == byte_buffer(sector)
+            reorder.report_zones()[0].wp == std::uint64_t{2} * sector && reorder.read(0, sector) == byte_buffer(sector)
                 && reorder.read(sector, sector) == byte_buffer(sector, 43),
             "physical cached writes can persist out of order"
         );
@@ -156,7 +161,10 @@ void physical_zone_tests()
                 }
                 memory_zoned_device restarted(image, std::make_shared<simulation_scheduler>());
                 auto wp = restarted.report_zones()[0].wp;
-                check(wp == 0 || wp == 2 * sector, "interrupted physical reset retains old or new pointer");
+                check(
+                    wp == 0 || wp == std::uint64_t{2} * sector,
+                    "interrupted physical reset retains old or new pointer"
+                );
                 if (ack)
                 {
                     check(wp == 0, "acknowledged physical reset survives reopen");
@@ -210,7 +218,8 @@ void file_device_tests()
         check(child >= 0, "fork");
         if (child == 0)
         {
-            bool inherited_blocked = false, second_open_blocked = false;
+            bool inherited_blocked = false;
+            bool second_open_blocked = false;
             try
             {
                 file->write(0, byte_buffer(1));
@@ -267,6 +276,7 @@ void file_device_tests()
     std::vector<std::string> paths{(dir.path / "a").string(), (dir.path / "b").string()};
     {
         std::vector<std::shared_ptr<storage_device>> files;
+        files.reserve(paths.size());
         for (auto& p : paths)
         {
             files.push_back(file_device::create(p, checkpoint_store::media_size));
@@ -285,6 +295,7 @@ void file_device_tests()
         try
         {
             std::vector<std::shared_ptr<storage_device>> files;
+            files.reserve(paths.size());
             for (auto& p : paths)
             {
                 files.push_back(file_device::open(p, true));
@@ -304,9 +315,9 @@ void file_device_tests()
         "child durable commit"
     );
     std::vector<std::shared_ptr<storage_device>> files;
-    for (auto it = paths.rbegin(); it != paths.rend(); ++it)
+    for (auto& path : std::views::reverse(paths))
     {
-        files.push_back(file_device::open(*it));
+        files.push_back(file_device::open(path));
     }
     auto recovered = checkpoint_store::assemble(files, false);
     check(

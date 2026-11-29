@@ -1,0 +1,4 @@
+# Test code inherits the project checks. Cases read optional results right after check()
+# assertions on them; the optional-access dataflow analysis cannot see those guards.
+InheritParentConfig: true
+Checks: '-bugprone-unchecked-optional-access'

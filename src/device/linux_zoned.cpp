@@ -8,6 +8,7 @@
 #include <cstring>
 #include <filesystem>
 #include <fstream>
+#include <utility>
 
 #include <fcntl.h>
 #include <linux/blkzoned.h>
@@ -35,6 +36,14 @@ std::string failure(const char* operation)
 struct owned_fd
 {
     int fd = -1;
+
+    explicit owned_fd(int value = -1)
+        : fd(value)
+    {
+    }
+
+    owned_fd(const owned_fd&) = delete;
+    owned_fd& operator=(const owned_fd&) = delete;
 
     ~owned_fd()
     {
@@ -67,6 +76,7 @@ struct aligned_buffer
     }
 
     aligned_buffer(const aligned_buffer&) = delete;
+    aligned_buffer& operator=(const aligned_buffer&) = delete;
 };
 
 std::string text(const std::filesystem::path& path)
@@ -106,7 +116,7 @@ void direct_read(int fd, std::uint64_t offset, void* buffer, std::size_t length)
     {
         n = ::pread(fd, buffer, length, static_cast<off_t>(offset));
     } while (n < 0 && errno == EINTR);
-    require(n == static_cast<ssize_t>(length), errc::io, n < 0 ? failure("direct pread") : "short direct read");
+    require(std::cmp_equal(n, length), errc::io, n < 0 ? failure("direct pread") : "short direct read");
 }
 
 byte_buffer read_bytes(int fd, std::uint64_t offset, std::size_t count, std::uint32_t sector)
@@ -115,7 +125,8 @@ byte_buffer read_bytes(int fd, std::uint64_t offset, std::size_t count, std::uin
     {
         return {};
     }
-    auto begin = offset / sector * sector, end = checked_add(offset, count);
+    auto begin = offset / sector * sector;
+    auto end = checked_add(offset, count);
     end = checked_add(end, sector - 1) / sector * sector;
     auto length = static_cast<std::size_t>(end - begin);
     aligned_buffer buffer(length);
@@ -138,7 +149,8 @@ void write_bytes(
     {
         return;
     }
-    auto begin = offset / sector * sector, end = checked_add(offset, bytes.size());
+    auto begin = offset / sector * sector;
+    auto end = checked_add(offset, bytes.size());
     end = checked_add(end, sector - 1) / sector * sector;
     auto length = static_cast<std::size_t>(end - begin);
     aligned_buffer buffer(length);
@@ -154,7 +166,7 @@ void write_bytes(
     {
         iovec vec{buffer.pointer, length};
         const auto n = ::pwritev2(fd, &vec, 1, static_cast<off_t>(begin), RWF_DSYNC);
-        if (n == static_cast<ssize_t>(length))
+        if (std::cmp_equal(n, length))
         {
             return;
         }
@@ -165,7 +177,7 @@ void write_bytes(
         );
     }
     auto n = ::pwrite(fd, buffer.pointer, length, static_cast<off_t>(begin));
-    require(n == static_cast<ssize_t>(length), errc::io, n < 0 ? failure("direct pwrite") : "short direct write");
+    require(std::cmp_equal(n, length), errc::io, n < 0 ? failure("direct pwrite") : "short direct write");
     if (durable)
     {
         persist(fd);
@@ -214,7 +226,8 @@ struct linux_layout
 linux_layout discover(int fd, dev_t device)
 {
     linux_layout result;
-    int logical = 0, physical = 0;
+    int logical = 0;
+    int physical = 0;
     require(
         ioctl(fd, BLKGETSIZE64, &result.device_bytes) == 0 && ioctl(fd, BLKSSZGET, &logical) == 0
             && ioctl(fd, BLKPBSZGET, &physical) == 0,
@@ -504,7 +517,8 @@ struct linux_zoned_device::state_data
         ensure_inventory();
         auto fits = [&]
         {
-            std::uint32_t open = is_open(next.state), active = is_active(next.state);
+            std::uint32_t open = is_open(next.state);
+            std::uint32_t active = is_active(next.state);
             for (const auto& [band, z] : nonempty)
             {
                 if (band != index)
@@ -556,7 +570,7 @@ public:
 
     void write_durable(std::uint64_t offset, std::span<const std::uint8_t> bytes) override
     {
-        std::lock_guard lock(state_->mutex);
+        std::scoped_lock lock(state_->mutex);
         require(state_->can_write(), errc::read_only, "Linux metadata is read-only or needs recovery");
         bounds(offset, bytes.size(), size());
         try
@@ -572,20 +586,20 @@ public:
 
     bool write_enabled() const override
     {
-        std::lock_guard lock(state_->mutex);
+        std::scoped_lock lock(state_->mutex);
         return state_->can_write();
     }
 
     byte_buffer read(std::uint64_t offset, std::size_t count) const override
     {
-        std::lock_guard lock(state_->mutex);
+        std::scoped_lock lock(state_->mutex);
         bounds(offset, count, size());
         return read_bytes(state_->fd, labels_size + offset, count, state_->layout.geometry.block_size);
     }
 
     void write(std::uint64_t offset, std::span<const std::uint8_t> bytes) override
     {
-        std::lock_guard lock(state_->mutex);
+        std::scoped_lock lock(state_->mutex);
         require(state_->can_write(), errc::read_only, "Linux metadata is read-only or needs recovery");
         bounds(offset, bytes.size(), size());
         try
@@ -601,7 +615,7 @@ public:
 
     void flush() override
     {
-        std::lock_guard lock(state_->mutex);
+        std::scoped_lock lock(state_->mutex);
         require(state_->can_write(), errc::read_only, "Linux metadata is read-only or needs recovery");
         try
         {
@@ -656,7 +670,7 @@ std::shared_ptr<linux_zoned_device> linux_zoned_device::create_empty(const std::
     }
     state->id = random_uuid();
     auto bytes = label(state->layout, state->id);
-    for (std::uint64_t at : {std::uint64_t(0), page})
+    for (std::uint64_t at : {std::uint64_t{0}, page})
     {
         write_bytes(state->fd, at, bytes, state->layout.geometry.block_size);
         persist(state->fd);
@@ -673,16 +687,10 @@ std::shared_ptr<linux_zoned_device> linux_zoned_device::open(const std::string& 
 {
     auto state = state_data::attach(path, writable);
     std::optional<byte_buffer> selected;
-    for (std::uint64_t at : {std::uint64_t(0), page})
+    for (std::uint64_t at : {std::uint64_t{0}, page})
     {
-        std::optional<byte_buffer> payload;
-        try
-        {
-            payload = unframe(read_bytes(state->fd, at, page, state->layout.geometry.block_size));
-        }
-        catch (const error&)
-        {
-        }
+        auto payload =
+            try_or_none([&] { return unframe(read_bytes(state->fd, at, page, state->layout.geometry.block_size)); });
         if (!payload)
         {
             continue;
@@ -690,13 +698,13 @@ std::shared_ptr<linux_zoned_device> linux_zoned_device::open(const std::string& 
         require(!selected || *selected == *payload, errc::corrupt, "conflicting Linux member bootstraps");
         selected = std::move(payload);
     }
-    require(selected.has_value(), errc::corrupt, "no valid Linux member bootstrap");
-    decoder d{*selected};
+    const auto& bootstrap = require_value(selected, errc::corrupt, "no valid Linux member bootstrap");
+    decoder d{bootstrap};
     require(d.string() == "tauSHORA-linux-zoned" && d.u32() == 1, errc::unsupported, "unknown Linux member format");
     state->id = d.string();
     require(state->id.size() == 36, errc::corrupt, "invalid Linux member identity");
     require(
-        unframe(label(state->layout, state->id)) == *selected,
+        unframe(label(state->layout, state->id)) == bootstrap,
         errc::corrupt,
         "Linux member hardware identity or geometry mismatch"
     );
@@ -720,7 +728,7 @@ const physical_geometry& linux_zoned_device::geometry() const
 
 bool linux_zoned_device::write_enabled() const
 {
-    std::lock_guard lock(state_->mutex);
+    std::scoped_lock lock(state_->mutex);
     return state_->can_write();
 }
 
@@ -733,19 +741,19 @@ byte_buffer linux_zoned_device::read(std::uint64_t offset, std::size_t count) co
 
 std::vector<physical_zone> linux_zoned_device::report_zones() const
 {
-    std::lock_guard lock(state_->mutex);
+    std::scoped_lock lock(state_->mutex);
     return state_->refresh();
 }
 
 physical_zone linux_zoned_device::report_zone(std::uint32_t index) const
 {
-    std::lock_guard lock(state_->mutex);
+    std::scoped_lock lock(state_->mutex);
     return state_->observe(index);
 }
 
 std::map<std::uint32_t, physical_zone> linux_zoned_device::nonempty_zones() const
 {
-    std::lock_guard lock(state_->mutex);
+    std::scoped_lock lock(state_->mutex);
     state_->ensure_inventory();
     return state_->nonempty;
 }
@@ -789,10 +797,10 @@ void linux_zoned_device::write_durable(std::uint64_t offset, std::span<const std
 
 void linux_zoned_device::write_run(std::uint64_t offset, std::span<const std::uint8_t> bytes, bool durable)
 {
-    std::lock_guard lock(state_->mutex);
+    std::scoped_lock lock(state_->mutex);
     require(state_->can_write(), errc::read_only, "Linux data device is read-only or needs recovery");
     bounds(offset, bytes.size(), size(), max_member_run);
-    auto& g = geometry();
+    const auto& g = geometry();
     require(
         !bytes.empty() && offset % g.block_size == 0 && bytes.size() % g.block_size == 0,
         errc::invalid,
@@ -801,7 +809,8 @@ void linux_zoned_device::write_run(std::uint64_t offset, std::span<const std::ui
     auto index = static_cast<std::uint32_t>(offset / state_->zone_bytes());
     auto before = state_->observe(index);
     auto next = before;
-    auto relative = offset % state_->zone_bytes(), capacity = g.capacity_blocks * g.block_size;
+    auto relative = offset % state_->zone_bytes();
+    auto capacity = g.capacity_blocks * g.block_size;
     require(
         before.state != zone_state::full && relative == before.wp,
         errc::invalid,
@@ -838,7 +847,7 @@ void linux_zoned_device::write_run(std::uint64_t offset, std::span<const std::ui
 
 void linux_zoned_device::flush()
 {
-    std::lock_guard lock(state_->mutex);
+    std::scoped_lock lock(state_->mutex);
     require(state_->can_write(), errc::read_only, "Linux device is read-only or needs recovery");
     try
     {
@@ -853,9 +862,10 @@ void linux_zoned_device::flush()
 
 void linux_zoned_device::manage_zone(std::uint32_t index, zone_op operation)
 {
-    std::lock_guard lock(state_->mutex);
+    std::scoped_lock lock(state_->mutex);
     require(state_->can_write(), errc::read_only, "Linux device is read-only or needs recovery");
-    auto before = state_->observe(index), next = before;
+    auto before = state_->observe(index);
+    auto next = before;
     unsigned long command = 0;
     switch (operation)
     {

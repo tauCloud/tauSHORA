@@ -7,7 +7,8 @@ frontend_response dispatch(stripe_array& array, const frontend_request& r, const
     auto report = array.report_volume(r.volume);
     auto factor = array.block_size() / 512;
     require(r.sector % factor == 0 && r.sectors % factor == 0, errc::invalid, "unaligned native Linux sector request");
-    auto lba = r.sector / factor, length = report.front().length;
+    auto lba = r.sector / factor;
+    auto length = report.front().length;
     auto blocks = r.sectors / factor;
     auto zone = lba / length;
     frontend_response out;
@@ -83,7 +84,8 @@ frontend_response dispatch(storage_pool& pool, const frontend_request& r, const 
     auto factor = pool.groups().at(found->second.extents.front().group).block_size / 512;
     auto report = pool.report_volume(r.volume);
     require(r.sector % factor == 0 && r.sectors % factor == 0, errc::invalid, "unaligned pool Linux sector request");
-    auto lba = r.sector / factor, length = report.front().length;
+    auto lba = r.sector / factor;
+    auto length = report.front().length;
     auto blocks = r.sectors / factor;
     auto zone = lba / length;
     frontend_response out;

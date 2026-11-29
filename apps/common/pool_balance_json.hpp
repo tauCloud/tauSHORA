@@ -42,7 +42,7 @@ inline std::string balance_plan_json(const storage_pool& pool)
     auto plan = pool.balance_plan();
     auto groups = pool.groups();
     auto out = "{\"sequence\":" + std::to_string(plan ? plan->sequence : pool.sequence())
-               + ",\"policy\":\"assigned-zone-capacity\",\"plan\":";
+               + R"(,"policy":"assigned-zone-capacity","plan":)";
     if (!plan)
     {
         return out + "null}";

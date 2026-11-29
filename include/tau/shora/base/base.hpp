@@ -1,9 +1,12 @@
 #pragma once
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
+#include <utility>
 #include <vector>
 
 namespace tau::shora
@@ -59,9 +62,56 @@ inline void require(bool condition, errc c, const std::string& message)
     }
 }
 
+// Returns the contained value, or throws error(code, message) when there is none.
+template <class T>
+T& require_value(std::optional<T>& value, errc code, const char* message)
+{
+    if (!value)
+    {
+        throw error(code, message);
+    }
+    return *value;
+}
+
+template <class T>
+const T& require_value(const std::optional<T>& value, errc code, const char* message)
+{
+    if (!value)
+    {
+        throw error(code, message);
+    }
+    return *value;
+}
+
+// A temporary optional yields its value by move, so the result cannot dangle.
+template <class T>
+T require_value(std::optional<T>&& value, errc code, const char* message)
+{
+    if (!value)
+    {
+        throw error(code, message);
+    }
+    return *std::move(value);
+}
+
+// Runs `f` and returns its result, or no value when it throws tau::shora::error.
+// Replica scans use it: an unreadable or invalid copy is simply not a candidate.
+template <class F>
+auto try_or_none(F&& f) -> std::optional<std::invoke_result_t<F>>
+{
+    try
+    {
+        return std::forward<F>(f)();
+    }
+    catch (const error&)
+    {
+        return std::nullopt;
+    }
+}
+
 std::uint64_t checked_add(std::uint64_t a, std::uint64_t b);
 std::uint64_t checked_mul(std::uint64_t a, std::uint64_t b);
-std::uint32_t crc32c(std::span<const std::uint8_t> bytes);
+std::uint32_t crc32c(std::span<const std::uint8_t> data);
 
 struct encoder
 {
@@ -87,5 +137,5 @@ struct decoder
 
 byte_buffer frame(std::span<const std::uint8_t> payload);
 byte_buffer unframe(std::span<const std::uint8_t> record);
-std::string json_quote(const std::string& text);
+std::string json_quote(const std::string& s);
 } // namespace tau::shora

@@ -142,13 +142,13 @@ public:
 
     statistics stats()
     {
-        std::lock_guard lock(mutex_);
+        std::scoped_lock lock(mutex_);
         return stats_;
     }
 
     void flush()
     {
-        std::lock_guard lock(mutex_);
+        std::scoped_lock lock(mutex_);
         commit();
         array_.flush();
     }
@@ -170,7 +170,7 @@ public:
     template <class Fill>
     std::uint64_t write_from(std::uint64_t lba, std::size_t size, bool append, bool fua, Fill fill)
     {
-        std::lock_guard lock(mutex_);
+        std::scoped_lock lock(mutex_);
         require(!failed_, errc::io, "write cache needs recovery");
         auto bs = array_.block_size();
         require(size != 0 && size % bs == 0 && size <= limit_, errc::invalid, "invalid buffered write size");

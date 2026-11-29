@@ -22,7 +22,7 @@ void live_pool_replacement_tests()
                 finish_pool_move(*pool);
             }
             auto block = std::make_unique<block_volume>(pool, "block", 8);
-            block->write(0, byte_buffer(8 * 4096, 31));
+            block->write(0, byte_buffer(std::size_t{8} * 4096, 31));
             pool->append("other", 0, byte_buffer(512, 37));
             auto original = pool->group_members(target);
             std::map<std::uint32_t, stripe_replacement> candidates;
@@ -61,8 +61,11 @@ void live_pool_replacement_tests()
             pool->begin_group_replacement(sequence, target, expected, candidates);
             check(pool->group_rebuild_status(target).has_value(), "live group enrollment persists a job");
             rejects([&] { pool->begin_group_replacement(sequence, target, expected, candidates); });
-            bool wrote = false, paused = false, progress_outside = false;
-            unsigned steps = 0, writes = 0;
+            bool wrote = false;
+            bool paused = false;
+            bool progress_outside = false;
+            unsigned steps = 0;
+            unsigned writes = 0;
             while (auto job = pool->group_rebuild_status(target))
             {
                 check(
@@ -155,16 +158,22 @@ void live_pool_replacement_concurrency()
             pool->create_volume("block", 5);
             block_volume block(pool, "block", 16);
             block.write(15, byte_buffer(4096, 97));
-            auto id = "concurrent-target";
+            const auto* id = "concurrent-target";
             auto md = std::make_shared<media_image>(id, rig.groups[target].metadata[0]->bytes.size());
             auto data = std::make_shared<zoned_media_image>(id, rig.groups[target].data[0]->geometry, 12);
             stripe_replacement candidate{
                 std::make_shared<memory_device>(md, rig.scheduler),
                 std::make_shared<memory_zoned_device>(data, rig.scheduler)
             };
-            std::atomic<bool> start = false, finished = false, aborted = false, enrolled = false;
+            std::atomic<bool> start = false;
+            std::atomic<bool> finished = false;
+            std::atomic<bool> aborted = false;
+            std::atomic<bool> enrolled = false;
             std::atomic<unsigned> writes = 0;
-            std::exception_ptr writer_error, reader_error, gc_error, rebuild_error;
+            std::exception_ptr writer_error;
+            std::exception_ptr reader_error;
+            std::exception_ptr gc_error;
+            std::exception_ptr rebuild_error;
             std::thread writer(
                 [&]
                 {
@@ -313,7 +322,7 @@ void live_pool_replacement_concurrency()
             writer.join();
             reader.join();
             gc.join();
-            for (auto error : {writer_error, reader_error, gc_error, rebuild_error})
+            for (const auto& error : {writer_error, reader_error, gc_error, rebuild_error})
             {
                 if (error)
                 {
@@ -346,7 +355,7 @@ void live_pool_replacement_restarts()
             pool->add_group(rig.create(1));
             pool->create_volume("block", 5);
             block_volume block(pool, "block", 8);
-            block.write(0, byte_buffer(8 * 4096, 61));
+            block.write(0, byte_buffer(std::size_t{8} * 4096, 61));
             block.discard(1, 1);
             std::map<std::uint32_t, stripe_replacement> candidates;
             std::map<std::uint32_t, std::string> expected;
@@ -437,7 +446,7 @@ void live_pool_replacement_enrollment_faults()
                 pool->add_group(base.create(1));
                 pool->create_volume("block", 5);
                 block_volume block(pool, "block", 8);
-                block.write(0, byte_buffer(8 * 4096, 67));
+                block.write(0, byte_buffer(std::size_t{8} * 4096, 67));
                 block.discard(1, 1);
             }
             auto enroll = [&](pool_rig& rig, const std::optional<fault_plan>& plan)

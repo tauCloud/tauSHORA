@@ -1,7 +1,7 @@
 name: Static analysis
-# clang-tidy on the lines a change touches, with every optional target enabled on Linux. Existing code is
-# held to the same rules once someone edits it; see .clang-tidy for the checks and the reasons for
-# the ones that are off.
+# clang-tidy on every translation unit, with every optional target enabled on Linux. The tree is kept
+# at zero warnings; see .clang-tidy (and tests/.clang-tidy) for the checks and the reasons for the ones
+# that are off.
 on:
   push:
     branches: [main]
@@ -14,13 +14,11 @@ concurrency:
   cancel-in-progress: true
 jobs:
   clang-tidy:
-    name: clang-tidy (changed lines)
+    name: clang-tidy (whole tree)
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
       - uses: actions/checkout@v4
-        with:
-          fetch-depth: 0
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
@@ -38,21 +36,10 @@ jobs:
         run: |
           xmake f -c -m debug --tests=y --benchmarks=y --ublk_lab=y -y
           xmake project -k compile_commands build/cdb
-      - name: Find the base revision
-        id: base
+      - name: Run clang-tidy on every translation unit
         run: |
-          if [ "${{ github.event_name }}" = pull_request ]; then
-            echo "sha=${{ github.event.pull_request.base.sha }}" >> "$GITHUB_OUTPUT"
-          elif [ -n "${{ github.event.before }}" ] && [ "${{ github.event.before }}" != 0000000000000000000000000000000000000000 ]; then
-            echo "sha=${{ github.event.before }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "sha=$(git rev-parse HEAD~1)" >> "$GITHUB_OUTPUT"
-          fi
-      - name: Run clang-tidy on the changed lines
-        run: |
-          git diff -U0 "${{ steps.base.outputs.sha }}" HEAD -- include src apps \
-            | clang-tidy-diff.py -p1 -path build/cdb -iregex '.*\.(cpp|hpp)' -quiet -j 4 | tee tidy.txt
-          if grep -E "^(include|src|apps|/).*: (warning|error):" tidy.txt; then
-            echo "::error::clang-tidy reported problems on changed lines"
+          run-clang-tidy.py -p build/cdb -quiet -j 4 | tee tidy.txt
+          if grep -E "^[^ ]+:[0-9]+:[0-9]+: (warning|error):" tidy.txt; then
+            echo "::error::clang-tidy reported problems"
             exit 1
           fi

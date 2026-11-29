@@ -376,6 +376,7 @@ void stripe_array::write_locked(
         {
             auto shards = physical_shards(old_stripes + i, buffered.subspan(i * stripe_size, stripe_size));
             std::vector<std::uint32_t> sums;
+            sums.reserve(shards.size());
             for (const auto& shard : shards)
             {
                 sums.push_back(crc32c(shard));
@@ -504,13 +505,13 @@ void stripe_array::write_locked(
 
 void stripe_array::write(std::uint64_t lba, std::span<const std::uint8_t> bytes)
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     write_locked(lba, bytes);
 }
 
 std::uint64_t stripe_array::append(std::uint32_t zone, std::span<const std::uint8_t> bytes)
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     require(zone < zones_.size(), errc::bounds, "native append zone out of bounds");
     require(zones_[zone].state != zone_state::full, errc::invalid, "cannot append to a full native zone");
     auto lba = checked_add(checked_mul(zone, zone_blocks()), write_pointer(zones_[zone]));
@@ -520,7 +521,7 @@ std::uint64_t stripe_array::append(std::uint32_t zone, std::span<const std::uint
 
 byte_buffer stripe_array::read(std::uint64_t lba, std::uint32_t blocks) const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return read_locked(lba, blocks);
 }
 
@@ -534,7 +535,8 @@ byte_buffer stripe_array::read_locked(std::uint64_t lba, std::uint32_t blocks) c
     );
     byte_buffer out(static_cast<std::size_t>(checked_mul(blocks, geometry_.block_size)));
     std::size_t copied = 0;
-    auto cursor = checked_mul(lba, geometry_.block_size), zone_bytes = checked_mul(zone_blocks(), geometry_.block_size);
+    auto cursor = checked_mul(lba, geometry_.block_size);
+    auto zone_bytes = checked_mul(zone_blocks(), geometry_.block_size);
     while (copied < out.size())
     {
         const auto& zone = zones_[cursor / zone_bytes];
@@ -543,7 +545,8 @@ byte_buffer stripe_array::read_locked(std::uint64_t lba, std::uint32_t blocks) c
         if (offset < valid_bytes(zone))
         {
             count = std::min(count, valid_bytes(zone) - offset);
-            auto stripe = offset / stripe_bytes(), in_stripe = offset % stripe_bytes();
+            auto stripe = offset / stripe_bytes();
+            auto in_stripe = offset % stripe_bytes();
             if (stripe < stripe_count(zone))
             {
                 const auto stripe_size = stripe_bytes();
@@ -563,7 +566,7 @@ byte_buffer stripe_array::read_locked(std::uint64_t lba, std::uint32_t blocks) c
                     const auto band = checked_mul(zone.band, checked_mul(geometry_.zone_blocks, geometry_.block_size));
                     for (const auto& dev : devices_)
                     {
-                        require(bool(dev), errc::unavailable, "RAID0 read requires every member");
+                        require(static_cast<bool>(dev), errc::unavailable, "RAID0 read requires every member");
                     }
                     member_phase(
                         devices_,
@@ -591,9 +594,9 @@ byte_buffer stripe_array::read_locked(std::uint64_t lba, std::uint32_t blocks) c
                                 const auto begin = std::max(offset, logical);
                                 const auto length = std::min(end, logical + unit_) - begin;
                                 std::copy_n(
-                                    shard.begin() + (begin - logical),
+                                    shard.begin() + static_cast<std::ptrdiff_t>(begin - logical),
                                     length,
-                                    out.begin() + copied + (begin - offset)
+                                    out.begin() + static_cast<std::ptrdiff_t>(copied + (begin - offset))
                                 );
                             }
                         }
@@ -623,7 +626,7 @@ byte_buffer stripe_array::read_locked(std::uint64_t lba, std::uint32_t blocks) c
 
 void stripe_array::manage(std::uint32_t index, zone_op operation)
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     manage_locked(index, operation);
 }
 
@@ -677,7 +680,7 @@ void stripe_array::manage_locked(std::uint32_t index, zone_op operation, const s
 
 std::vector<stripe_zone_report> stripe_array::report_zones() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     std::vector<stripe_zone_report> report;
     for (std::size_t i = 0; i < zones_.size(); ++i)
     {
@@ -692,14 +695,14 @@ std::vector<stripe_zone_report> stripe_array::report_zones() const
 
 void stripe_array::flush() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     require(!poisoned_, errc::io, "native array needs recovery after failed mutation");
     // Every successful mutation already waited for all data and metadata barriers.
 }
 
 void stripe_array::scrub() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     require(!rebuild_, errc::resource, "native member rebuild is incomplete");
     store_.scrub();
     for (const auto& [id, item] : indexes_)
@@ -731,7 +734,7 @@ void stripe_array::scrub() const
 
 void stripe_array::repair_zone(std::uint32_t index)
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     require(can_write(), errc::read_only, "native repair needs all members writable");
     require(index < zones_.size(), errc::bounds, "native repair zone out of bounds");
     try

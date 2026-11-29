@@ -174,7 +174,11 @@ bool block_volume::native_writable() const
 void block_volume::initialize(std::optional<std::uint64_t> count)
 {
     auto transaction = pool_ ? pool_->lock_block_transaction() : std::unique_lock<std::mutex>{};
-    require(bool(array_) != bool(pool_), errc::invalid, "block volume needs one owned native array or pool");
+    require(
+        static_cast<bool>(array_) != static_cast<bool>(pool_),
+        errc::invalid,
+        "block volume needs one owned native array or pool"
+    );
     lease_ = pool_ ? pool_->acquire_volume(id_, true) : array_->acquire_volume(id_);
     if (!count)
     {
@@ -274,7 +278,10 @@ block_volume::version_record block_volume::decode_mapped(
 
 block_volume::version_record block_volume::read_record(std::uint64_t lba, const block_map_entry& entry) const
 {
-    auto bytes = native_read(zones_[entry.zone].start + std::uint64_t(entry.slot) * record_sectors_, record_sectors_);
+    auto bytes = native_read(
+        zones_[entry.zone].start + static_cast<std::uint64_t>(entry.slot) * record_sectors_,
+        record_sectors_
+    );
     return decode_mapped(bytes, lba, entry);
 }
 
@@ -283,7 +290,11 @@ block_volume::version_record block_volume::decode_record(
     std::optional<std::uint32_t> expected
 ) const
 {
-    require(bytes.size() == record_sectors_ * sector_, errc::corrupt, "translation record size mismatch");
+    require(
+        bytes.size() == static_cast<std::size_t>(record_sectors_) * sector_,
+        errc::corrupt,
+        "translation record size mismatch"
+    );
     auto payload = unframe(bytes.first(sector_));
     decoder d{payload};
     require(d.string() == "tauSHORA-block-record" && d.u32() == 1, errc::corrupt, "unknown translation record");
@@ -333,28 +344,28 @@ void block_volume::can_modify() const
 
 bool block_volume::writable() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return !poisoned_ && native_writable() && map_writable() && recovery_overlay_.empty();
 }
 
 std::optional<stripe_rebuild> block_volume::rebuild_status() const
 {
-    std::lock_guard lock(mutex_);
-    require(bool(array_), errc::unsupported, "manage pool member jobs through their groups");
+    std::scoped_lock lock(mutex_);
+    require(static_cast<bool>(array_), errc::unsupported, "manage pool member jobs through their groups");
     return array_->rebuild_status();
 }
 
 std::optional<stripe_maintenance> block_volume::maintenance_status() const
 {
-    std::lock_guard lock(mutex_);
-    require(bool(array_), errc::unsupported, "manage pool member jobs through their groups");
+    std::scoped_lock lock(mutex_);
+    require(static_cast<bool>(array_), errc::unsupported, "manage pool member jobs through their groups");
     return array_->maintenance_status();
 }
 
 bool block_volume::step_maintenance(std::size_t max_bytes)
 {
-    std::lock_guard lock(mutex_);
-    require(bool(array_), errc::unsupported, "manage pool member jobs through their groups");
+    std::scoped_lock lock(mutex_);
+    require(static_cast<bool>(array_), errc::unsupported, "manage pool member jobs through their groups");
     require(!poisoned_, errc::read_only, "block volume needs reassembly");
     try
     {
@@ -369,8 +380,8 @@ bool block_volume::step_maintenance(std::size_t max_bytes)
 
 void block_volume::pause_maintenance(bool paused)
 {
-    std::lock_guard lock(mutex_);
-    require(bool(array_), errc::unsupported, "manage pool member jobs through their groups");
+    std::scoped_lock lock(mutex_);
+    require(static_cast<bool>(array_), errc::unsupported, "manage pool member jobs through their groups");
     can_modify();
     try
     {
@@ -385,8 +396,8 @@ void block_volume::pause_maintenance(bool paused)
 
 bool block_volume::step_rebuild(std::size_t max_bytes)
 {
-    std::lock_guard lock(mutex_);
-    require(bool(array_), errc::unsupported, "manage pool member jobs through their groups");
+    std::scoped_lock lock(mutex_);
+    require(static_cast<bool>(array_), errc::unsupported, "manage pool member jobs through their groups");
     require(!poisoned_, errc::read_only, "block volume needs reassembly");
     try
     {
@@ -401,8 +412,8 @@ bool block_volume::step_rebuild(std::size_t max_bytes)
 
 void block_volume::pause_rebuild(bool paused)
 {
-    std::lock_guard lock(mutex_);
-    require(bool(array_), errc::unsupported, "manage pool member jobs through their groups");
+    std::scoped_lock lock(mutex_);
+    require(static_cast<bool>(array_), errc::unsupported, "manage pool member jobs through their groups");
     can_modify();
     try
     {
@@ -417,7 +428,7 @@ void block_volume::pause_rebuild(bool paused)
 
 std::function<byte_buffer()> block_volume::prepare_read(std::uint64_t lba) const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     bounds(lba, 1);
     const auto entry = map_entry(lba);
     if (!cache_ && entry.sequence && !entry.discarded)
@@ -428,7 +439,7 @@ std::function<byte_buffer()> block_volume::prepare_read(std::uint64_t lba) const
             errc::corrupt,
             "block entry exceeds committed log"
         );
-        const auto pos = zones_[entry.zone].start + std::uint64_t(entry.slot) * record_sectors_;
+        const auto pos = zones_[entry.zone].start + static_cast<std::uint64_t>(entry.slot) * record_sectors_;
         auto fetch =
             pool_ ? pool_->record_read(id_, pos, record_sectors_) : array_->record_read(id_, pos, record_sectors_);
         if (fetch)
@@ -459,7 +470,7 @@ std::function<byte_buffer()> block_volume::prepare_read(std::uint64_t lba) const
 
 byte_buffer block_volume::read(std::uint64_t lba, std::uint32_t count) const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     bounds(lba, count);
     byte_buffer out(static_cast<std::size_t>(count) * block_size);
     std::vector<block_map_entry> entries(count);
@@ -484,7 +495,7 @@ byte_buffer block_volume::read(std::uint64_t lba, std::uint32_t count) const
         }
         if (auto hit = cached(lba + i, e))
         {
-            std::copy(hit->begin(), hit->end(), out.begin() + std::size_t(i) * block_size);
+            std::copy(hit->begin(), hit->end(), out.begin() + static_cast<std::size_t>(i) * block_size);
             ++i;
             continue;
         }
@@ -494,7 +505,7 @@ byte_buffer block_volume::read(std::uint64_t lba, std::uint32_t count) const
         {
             ++end;
         }
-        const auto address = zones_[e.zone].start + std::uint64_t(e.slot) * record_sectors_;
+        const auto address = zones_[e.zone].start + static_cast<std::uint64_t>(e.slot) * record_sectors_;
         const auto sectors = (end - i) * record_sectors_;
         // A fragmented range may contain just one record per physical shard.
         // Its certified map already contains independent payload checksums.
@@ -506,15 +517,16 @@ byte_buffer block_volume::read(std::uint64_t lba, std::uint32_t count) const
                 try
                 {
                     auto bytes = fetch();
-                    bool valid = bytes.size() == std::size_t(end - i) * block_size;
+                    bool valid = bytes.size() == static_cast<std::size_t>(end - i) * block_size;
                     for (auto j = i; valid && j < end; ++j)
                     {
-                        valid = crc32c(std::span(bytes).subspan(std::size_t(j - i) * block_size, block_size))
-                                == entries[j].checksum;
+                        valid =
+                            crc32c(std::span(bytes).subspan(static_cast<std::size_t>(j - i) * block_size, block_size))
+                            == entries[j].checksum;
                     }
                     if (valid)
                     {
-                        std::copy(bytes.begin(), bytes.end(), out.begin() + std::size_t(i) * block_size);
+                        std::copy(bytes.begin(), bytes.end(), out.begin() + static_cast<std::size_t>(i) * block_size);
                         i = end;
                         continue;
                     }
@@ -540,7 +552,7 @@ byte_buffer block_volume::read(std::uint64_t lba, std::uint32_t count) const
                 "translation map no longer matches record"
             );
             cache_copy(lba + i, entry, r.data);
-            std::copy(r.data.begin(), r.data.end(), out.begin() + std::size_t(i) * block_size);
+            std::copy(r.data.begin(), r.data.end(), out.begin() + static_cast<std::size_t>(i) * block_size);
             remaining = remaining.subspan(record_bytes);
         }
     }
@@ -549,7 +561,7 @@ byte_buffer block_volume::read(std::uint64_t lba, std::uint32_t count) const
 
 void block_volume::set_cache(std::shared_ptr<record_cache> cache)
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     if (!cache)
     {
         cache_.reset();
@@ -612,7 +624,7 @@ bool block_volume::settle_one()
 
 bool block_volume::finish_zone(std::uint32_t zone)
 {
-    if (used_[zone] != slots_ || std::uint64_t(slots_) * record_sectors_ == zones_[zone].capacity)
+    if (used_[zone] != slots_ || static_cast<std::uint64_t>(slots_) * record_sectors_ == zones_[zone].capacity)
     {
         return false;
     }
@@ -622,7 +634,8 @@ bool block_volume::finish_zone(std::uint32_t zone)
 
 std::uint64_t block_volume::foreground_space() const
 {
-    std::uint64_t free = 0, empty = 0;
+    std::uint64_t free = 0;
+    std::uint64_t empty = 0;
     for (std::uint32_t zone = 1; zone < used_.size(); ++zone)
     {
         if (gc_ && zone == gc_->victim)
@@ -654,7 +667,8 @@ std::uint64_t block_volume::foreground_space() const
 
 std::uint32_t block_volume::destination(std::uint32_t exclude, bool reserve) const
 {
-    std::uint32_t empty = 0, candidate = no_zone;
+    std::uint32_t empty = 0;
+    std::uint32_t candidate = no_zone;
     for (std::uint32_t zone = 1; zone < used_.size(); ++zone)
     {
         if (zone == exclude || used_[zone] == slots_)
@@ -687,38 +701,40 @@ void block_volume::append_records(
     auto payload = data;
     if (discarded)
     {
-        storage.resize(std::size_t(count) * block_size);
+        storage.resize(static_cast<std::size_t>(count) * block_size);
         payload = storage;
     }
     else
     {
-        payload = payload.first(std::size_t(count) * block_size);
+        payload = payload.first(static_cast<std::size_t>(count) * block_size);
     }
     byte_buffer legacy;
     auto bytes = payload;
     if (!packed_)
     {
-        legacy.reserve(std::size_t(count) * record_sectors_ * sector_);
+        legacy.reserve(static_cast<std::size_t>(count) * record_sectors_ * sector_);
         for (std::uint32_t i = 0; i < count; ++i)
         {
-            const auto value = payload.subspan(std::size_t(i) * block_size, block_size);
+            const auto value = payload.subspan(static_cast<std::size_t>(i) * block_size, block_size);
             auto record =
                 encode_record({sequence_ + i + 1, key(i), discarded, byte_buffer(value.begin(), value.end())});
             legacy.insert(legacy.end(), record.begin(), record.end());
         }
         bytes = legacy;
     }
-    const auto address = zones_[zone].start + std::uint64_t(used_[zone]) * record_sectors_;
-    std::vector<block_map_entry> previous, updated;
+    const auto address = zones_[zone].start + static_cast<std::uint64_t>(used_[zone]) * record_sectors_;
+    std::vector<block_map_entry> previous;
+    std::vector<block_map_entry> updated;
     std::vector<paged_index::index_change> changes;
     for (std::uint32_t i = 0; i < count; ++i)
     {
-        auto value = payload.subspan(std::size_t(i) * block_size, block_size);
+        auto value = payload.subspan(static_cast<std::size_t>(i) * block_size, block_size);
         previous.push_back(map_entry(key(i)));
         updated.push_back({sequence_ + i + 1, zone, used_[zone] + i, discarded, crc32c(value)});
         changes.push_back({key(i), map_value(updated.back())});
     }
-    auto next_live = live_, next_used = used_;
+    auto next_live = live_;
+    auto next_used = used_;
     next_used[zone] += count;
     for (std::uint32_t i = 0; i < count; ++i)
     {
@@ -745,7 +761,7 @@ void block_volume::append_records(
     live_ = std::move(next_live);
     used_ = std::move(next_used);
     sequence_ += count;
-    if (std::uint64_t(used_[zone]) * record_sectors_ == zones_[zone].capacity)
+    if (static_cast<std::uint64_t>(used_[zone]) * record_sectors_ == zones_[zone].capacity)
     {
         zones_[zone].state = zone_state::full;
     }
@@ -794,13 +810,14 @@ block_gc_step block_volume::step_gc_locked(std::uint32_t max_scan, std::uint32_t
     {
         return result;
     }
+    auto& progress = *gc_;
     result.active = true;
     if (settle_one())
     {
         result.finished = 1;
         return result;
     }
-    auto victim = gc_->victim;
+    auto victim = progress.victim;
     // Reclamation is a separate quantum. Foreground allocation never writes
     // into this victim, so a scanned prefix cannot acquire new live records.
     if (!live_[victim])
@@ -813,9 +830,9 @@ block_gc_step block_volume::step_gc_locked(std::uint32_t max_scan, std::uint32_t
         result.reclaimed = true;
         return result;
     }
-    while (gc_->cursor < blocks_ && result.scanned < max_scan && result.copied < max_copy)
+    while (progress.cursor < blocks_ && result.scanned < max_scan && result.copied < max_copy)
     {
-        auto lba = gc_->cursor;
+        auto lba = progress.cursor;
         auto entry = map_entry(lba);
         ++result.scanned;
         if (entry.sequence && entry.zone == victim)
@@ -833,22 +850,22 @@ block_gc_step block_volume::step_gc_locked(std::uint32_t max_scan, std::uint32_t
             result.finished += finish_zone(zone);
             ++result.copied;
         }
-        ++gc_->cursor;
+        ++progress.cursor;
     }
-    require(gc_->cursor < blocks_ || !live_[victim], errc::corrupt, "GC scan disagrees with live-record count");
+    require(progress.cursor < blocks_ || !live_[victim], errc::corrupt, "GC scan disagrees with live-record count");
     return result;
 }
 
 bool block_volume::start_gc()
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     can_modify();
     return start_gc_locked();
 }
 
 std::optional<block_gc_status> block_volume::gc_status() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     if (!gc_)
     {
         return {};
@@ -858,7 +875,7 @@ std::optional<block_gc_status> block_volume::gc_status() const
 
 void block_volume::cancel_gc()
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     can_modify();
     gc_.reset();
 }
@@ -866,7 +883,7 @@ void block_volume::cancel_gc()
 block_gc_step block_volume::step_gc(std::uint32_t max_scan, std::uint32_t max_copy)
 {
     auto transaction = pool_ ? pool_->lock_block_transaction() : std::unique_lock<std::mutex>{};
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     can_modify();
     require(max_scan && max_scan <= 4096 && max_copy && max_copy <= io_blocks, errc::bounds, "invalid GC step budget");
     try
@@ -885,7 +902,7 @@ bool block_volume::gc()
     std::uint64_t before;
     {
         auto transaction = pool_ ? pool_->lock_block_transaction() : std::unique_lock<std::mutex>{};
-        std::lock_guard lock(mutex_);
+        std::scoped_lock lock(mutex_);
         can_modify();
         before = reclaimed_;
         if (!start_gc_locked())
@@ -897,7 +914,7 @@ bool block_volume::gc()
     for (;;)
     {
         auto transaction = pool_ ? pool_->lock_block_transaction() : std::unique_lock<std::mutex>{};
-        std::lock_guard lock(mutex_);
+        std::scoped_lock lock(mutex_);
         can_modify();
         if (reclaimed_ != before)
         {
@@ -1005,8 +1022,9 @@ bool block_volume::try_join_write(
 )
 {
     auto transaction = pool_ ? pool_->lock_block_transaction() : std::unique_lock<std::mutex>{};
-    std::lock_guard lock(mutex_);
-    if (bytes.empty() || bytes.size() % block_size || bytes.size() > join_limit_blocks() * block_size)
+    std::scoped_lock lock(mutex_);
+    if (bytes.empty() || bytes.size() % block_size
+        || bytes.size() > static_cast<std::size_t>(join_limit_blocks()) * block_size)
     {
         return false;
     }
@@ -1073,9 +1091,10 @@ bool block_volume::try_join_write(
 bool block_volume::try_write(std::uint64_t lba, std::span<const std::uint8_t> bytes)
 {
     auto transaction = pool_ ? pool_->lock_block_transaction() : std::unique_lock<std::mutex>{};
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     require(
-        !bytes.empty() && bytes.size() % block_size == 0 && bytes.size() <= io_limit_ * block_size,
+        !bytes.empty() && bytes.size() % block_size == 0
+            && bytes.size() <= static_cast<std::size_t>(io_limit_) * block_size,
         errc::invalid,
         "unaligned or oversized block write"
     );
@@ -1085,7 +1104,7 @@ bool block_volume::try_write(std::uint64_t lba, std::span<const std::uint8_t> by
 bool block_volume::try_discard(std::uint64_t lba, std::uint32_t count)
 {
     auto transaction = pool_ ? pool_->lock_block_transaction() : std::unique_lock<std::mutex>{};
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return try_mutate(lba, {}, count, true);
 }
 
@@ -1107,7 +1126,7 @@ void block_volume::discard(std::uint64_t lba, std::uint32_t count)
 
 void block_volume::flush() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     require(!poisoned_, errc::io, "translation needs recovery");
     if (pool_)
     {
@@ -1121,7 +1140,7 @@ void block_volume::flush() const
 
 void block_volume::scrub() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     if (pool_)
     {
         pool_->scrub();

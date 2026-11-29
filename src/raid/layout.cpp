@@ -168,9 +168,9 @@ byte_buffer decode_shards(
     std::vector<std::uint32_t> available;
     for (std::uint32_t i = 0; i < c.members; ++i)
     {
-        if (shards[i])
+        if (const auto& shard = shards[i])
         {
-            require(shards[i]->size() == n, errc::corrupt, "wrong shard length");
+            require(shard->size() == n, errc::corrupt, "wrong shard length");
             available.push_back(i);
         }
     }
@@ -182,15 +182,15 @@ byte_buffer decode_shards(
         {
             const auto& a = shards[i];
             const auto& b = shards[i + k];
-            require(a || b, errc::unavailable, "both copies of a RAID10 stripe are missing");
             require(!a || !b || *a == *b, errc::corrupt, "RAID10 copies disagree");
-            const auto& bytes = a ? *a : *b;
+            const auto& bytes =
+                a ? *a : require_value(b, errc::unavailable, "both copies of a RAID10 stripe are missing");
             result.insert(result.end(), bytes.begin(), bytes.end());
         }
         result.resize(length);
         return result;
     }
-    std::vector<byte_buffer> matrix(k, byte_buffer(k * 2));
+    std::vector<byte_buffer> matrix(k, byte_buffer(static_cast<std::size_t>(k) * 2));
     for (std::uint32_t i = 0; i < k; ++i)
     {
         auto r = c.layout == raid_layout::mirror ? byte_buffer{1} : row(available[i], k);
@@ -228,14 +228,22 @@ byte_buffer decode_shards(
     {
         for (std::uint32_t j = 0; j < k; ++j)
         {
-            add_scaled(std::span(payload).subspan(i * n, n), *shards[available[j]], matrix[i][k + j]);
+            add_scaled(
+                std::span(payload).subspan(i * n, n),
+                require_value(shards[available[j]], errc::corrupt, "missing available RAID shard"),
+                matrix[i][k + j]
+            );
         }
     }
     payload.resize(length);
     auto expected = encode_shards(c, payload);
     for (auto i : available)
     {
-        require(expected[i] == *shards[i], errc::corrupt, "inconsistent RAID shards");
+        require(
+            expected[i] == require_value(shards[i], errc::corrupt, "missing available RAID shard"),
+            errc::corrupt,
+            "inconsistent RAID shards"
+        );
     }
     return payload;
 }

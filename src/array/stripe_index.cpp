@@ -45,7 +45,7 @@ void stripe_array::create_index(
     const std::shared_ptr<void>& lease
 )
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     require(can_write(), errc::read_only, "native index creation needs writable members");
     require(
         volumes_.contains(owner) && !id.empty() && id.size() <= 256 && !indexes_.contains(id) && indexes_.size() < 64,
@@ -82,7 +82,7 @@ void stripe_array::create_index(
 
 bool stripe_array::prepare_index_step()
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     require(can_write(), errc::read_only, "index recovery needs enrolled writable members");
     for (const auto& [id, item] : indexes_)
     {
@@ -107,32 +107,32 @@ bool stripe_array::prepare_index_step()
 
 bool stripe_array::has_index(const std::string& id) const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return indexes_.contains(id);
 }
 
 bool stripe_array::index_writable(const std::string& id) const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return can_write() && index(id).tree->writable();
 }
 
 std::optional<paged_index::index_payload> stripe_array::index_get(const std::string& id, std::uint64_t key) const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     require(!poisoned_, errc::unavailable, "native array needs reassembly");
     return index(id).tree->get(key);
 }
 
 byte_buffer stripe_array::index_context(const std::string& id) const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return index(id).tree->context();
 }
 
 void stripe_array::set_index_cache_pages(const std::string& id, std::size_t pages)
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     auto& tree = *index(id).tree;
     tree.set_cache_pages(pages);
     // A mounted export already holds a decoded map cache. Keep freshly
@@ -143,13 +143,13 @@ void stripe_array::set_index_cache_pages(const std::string& id, std::size_t page
 
 paged_index::statistics stripe_array::index_stats(const std::string& id) const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return index(id).tree->stats();
 }
 
 std::uint64_t stripe_array::index_limit(const std::string& id) const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return index(id).tree->key_limit();
 }
 
@@ -161,7 +161,7 @@ void stripe_array::index_apply(
     const std::shared_ptr<void>& lease
 )
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     require(can_write(), errc::read_only, "native index mutation needs writable members");
     const auto& item = index(id);
     require(item.owner == owner, errc::invalid, "native index belongs to another volume");

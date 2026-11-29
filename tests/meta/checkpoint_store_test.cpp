@@ -63,7 +63,7 @@ void store_faults()
                 {
                     cut.restart(missing);
                     auto recovered = checkpoint_store::assemble(cut.devices);
-                    auto data = recovered.payload();
+                    const auto& data = recovered.payload();
                     check(
                         data == byte_buffer(1100, 3) || (!ack && data == byte_buffer(900, 2)),
                         "crash must recover atomic acknowledged prefix"

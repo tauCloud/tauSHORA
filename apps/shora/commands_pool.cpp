@@ -181,7 +181,7 @@ void add_pool_commands(std::vector<command>& commands)
             storage_pool pool(pool_arrays(5, argc, argv, false));
             auto bytes = pool.read(argv[2], number(argv[3]), small_number(argv[4]));
             std::cout.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
-            require(bool(std::cout), errc::io, "pool output write failed");
+            require(static_cast<bool>(std::cout), errc::io, "pool output write failed");
         },
     });
     commands.push_back({

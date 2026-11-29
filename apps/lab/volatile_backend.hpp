@@ -2,6 +2,8 @@
 // Volatile in-memory zoned backend for frontend experiments.
 #include "export_backend.hpp"
 
+#include <utility>
+
 namespace tau::shora::lab
 {
 class volatile_backend final : public export_backend
@@ -33,9 +35,9 @@ public:
         }
     }
 
-    ~volatile_backend()
+    ~volatile_backend() override
     {
-        std::cout << "zone_append_requests=" << append_requests_ << std::endl;
+        std::cout << "zone_append_requests=" << append_requests_ << '\n';
     }
 
     ublk_params parameters() const override
@@ -57,7 +59,7 @@ public:
 
     void grow() override
     {
-        std::lock_guard lock(mutex_);
+        std::scoped_lock lock(mutex_);
         ensure(capacity_ == total_sectors, "lab grows only once");
         ensure(ftruncate(data_.fd, total_sectors * 2 * 512) == 0, "backing growth failed");
         for (auto start = capacity_; start < total_sectors * 2; start += zone_sectors)
@@ -76,7 +78,7 @@ public:
 
     int process(int cfd, unsigned tag, const ublksrv_io_desc& io, std::uint64_t& append) override
     {
-        std::lock_guard lock(mutex_);
+        std::scoped_lock lock(mutex_);
         unsigned op = io.op_flags & 0xff;
         auto start = io.start_sector;
         auto count = io.nr_sectors;
@@ -84,7 +86,7 @@ public:
         {
             ++append_requests_;
         }
-        auto position = static_cast<off_t>(UBLKSRV_IO_BUF_OFFSET + (std::uint64_t(tag) << UBLK_TAG_OFF));
+        auto position = static_cast<off_t>(UBLKSRV_IO_BUF_OFFSET + (static_cast<std::uint64_t>(tag) << UBLK_TAG_OFF));
         if (op == UBLK_IO_OP_FLUSH)
         {
             return fsync(data_.fd) == 0 ? 0 : -errno;
@@ -99,11 +101,11 @@ public:
             auto n = std::min<std::size_t>(io.nr_zones, zones_.size() - index);
             auto bytes = n * sizeof(blk_zone);
             auto done = pwrite(cfd, zones_.data() + index, bytes, position);
-            return done == static_cast<ssize_t>(bytes) ? static_cast<int>(bytes) : -EIO;
+            return std::cmp_equal(done, bytes) ? static_cast<int>(bytes) : -EIO;
         }
         if (op == UBLK_IO_OP_ZONE_RESET_ALL)
         {
-            if (fallocate(data_.fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, capacity_ * 512))
+            if (fallocate(data_.fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, 0, static_cast<off_t>(capacity_ * 512)))
             {
                 return -errno;
             }
@@ -128,7 +130,12 @@ public:
             }
             if (op == UBLK_IO_OP_ZONE_RESET)
             {
-                if (fallocate(data_.fd, FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE, z.start * 512, z.len * 512))
+                if (fallocate(
+                        data_.fd,
+                        FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE,
+                        static_cast<off_t>(z.start * 512),
+                        static_cast<off_t>(z.len * 512)
+                    ))
                 {
                     return -errno;
                 }
@@ -158,16 +165,16 @@ public:
         {
             return -EINVAL;
         }
-        std::vector<std::uint8_t> buffer(count * 512);
+        std::vector<std::uint8_t> buffer(static_cast<std::size_t>(count) * 512);
         if (op == UBLK_IO_OP_READ)
         {
-            auto n = pread(data_.fd, buffer.data(), buffer.size(), start * 512);
-            if (n != static_cast<ssize_t>(buffer.size()))
+            auto n = pread(data_.fd, buffer.data(), buffer.size(), static_cast<off_t>(start * 512));
+            if (std::cmp_not_equal(n, buffer.size()))
             {
                 return -EIO;
             }
             n = pwrite(cfd, buffer.data(), buffer.size(), position);
-            return n == static_cast<ssize_t>(buffer.size()) ? static_cast<int>(n) : -EIO;
+            return std::cmp_equal(n, buffer.size()) ? static_cast<int>(n) : -EIO;
         }
         if (op != UBLK_IO_OP_WRITE && op != UBLK_IO_OP_ZONE_APPEND)
         {
@@ -184,16 +191,16 @@ public:
         if (start != z.wp || count > z.start + z.capacity - z.wp || z.cond == BLK_ZONE_COND_FULL)
         {
             std::cerr << "write rejected: sector=" << start << " count=" << count << " wp=" << z.wp
-                      << " condition=" << unsigned(z.cond) << '\n';
+                      << " condition=" << static_cast<unsigned>(z.cond) << '\n';
             return -EIO;
         }
         auto n = pread(cfd, buffer.data(), buffer.size(), position);
-        if (n != static_cast<ssize_t>(buffer.size()))
+        if (std::cmp_not_equal(n, buffer.size()))
         {
             return -EIO;
         }
-        n = pwrite(data_.fd, buffer.data(), buffer.size(), start * 512);
-        if (n != static_cast<ssize_t>(buffer.size()))
+        n = pwrite(data_.fd, buffer.data(), buffer.size(), static_cast<off_t>(start * 512));
+        if (std::cmp_not_equal(n, buffer.size()))
         {
             return -EIO;
         }

@@ -58,7 +58,7 @@ public:
     // in real adapters; the lease prevents accidental same-process writers.
     std::shared_ptr<void> try_acquire_writer()
     {
-        std::lock_guard lock(writer_mutex_);
+        std::scoped_lock lock(writer_mutex_);
         if (!write_enabled() || !writer_.expired())
         {
             return {};

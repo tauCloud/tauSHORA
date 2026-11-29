@@ -53,7 +53,7 @@ struct stripe_array::fragment_cache
     )
     {
         auto& slot = slots[(address / unit + 997ULL * member) % slots.size()];
-        std::lock_guard lock(slot.mutex);
+        std::scoped_lock lock(slot.mutex);
         if (slot.device != device || slot.address != address || slot.zone != zone || slot.generation != generation
             || slot.checksum != checksum)
         {
@@ -66,7 +66,7 @@ struct stripe_array::fragment_cache
             slot.generation = generation;
             slot.checksum = checksum;
         }
-        return byte_buffer(slot.shard.begin() + offset, slot.shard.begin() + offset + length);
+        return {slot.shard.begin() + offset, slot.shard.begin() + offset + length};
     }
 };
 } // namespace tau::shora

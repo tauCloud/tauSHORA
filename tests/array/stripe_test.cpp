@@ -114,7 +114,7 @@ void physical_report_hot_paths()
     unsigned reclaimed = 0;
     for (unsigned i = 0; i < 10; ++i)
     {
-        while (!volume.try_write((i % 2) * 32, batch))
+        while (!volume.try_write((static_cast<std::uint64_t>(i % 2)) * 32, batch))
         {
             reclaimed += volume.step_gc().reclaimed;
         }
@@ -179,7 +179,7 @@ void native_tests()
                     array.read(0, 2) ==
                         [&]
                         {
-                            byte_buffer b(2 * sector);
+                            byte_buffer b(std::size_t{2} * sector);
                             std::fill_n(b.begin(), sector, 73);
                             return b;
                         }(),
@@ -240,7 +240,9 @@ void native_faults()
         {
             native_rig base(config);
             auto stripe = 1024 * config.data_members();
-            byte_buffer old(stripe + 512, 81), suffix(operation == 4 ? 3 * stripe : stripe, 83), updated = old;
+            byte_buffer old(stripe + 512, 81);
+            byte_buffer suffix(operation == 4 ? 3 * stripe : stripe, 83);
+            byte_buffer updated = old;
             updated.insert(updated.end(), suffix.begin(), suffix.end());
             {
                 stripe_array array(base.metadata.create(), base.devices, 2, 1024);

@@ -178,11 +178,12 @@ inline std::string pool_control_command(
         auto all = pool->volumes();
         auto found = all.find(args[1]);
         require(found != all.end(), errc::invalid, "unknown volume");
-        auto first = control_small(args[2]), count = control_small(args[3]);
+        auto first = control_small(args[2]);
+        auto count = control_small(args[3]);
         const auto& extents = found->second.extents;
         require(count && count <= 64 && first < extents.size(), errc::bounds, "invalid extent page");
         std::string out = "{\"sequence\":" + std::to_string(pool->sequence()) + ",\"extents\":[";
-        for (std::size_t i = first; i < std::min(extents.size(), std::size_t(first) + count); ++i)
+        for (std::size_t i = first; i < std::min(extents.size(), static_cast<std::size_t>(first) + count); ++i)
         {
             if (i != first)
             {
@@ -213,14 +214,14 @@ inline std::string pool_control_command(
             errc::invalid,
             "balance-start requires SEQUENCE paused|running"
         );
-        std::lock_guard lock(session.administration);
+        std::scoped_lock lock(session.administration);
         pool->begin_balance(control_number(args[1]), session.owning_leases(), args[2] == "paused");
         return lab::balance_status_json(*pool);
     }
-    else if (args[0] == "balance-pause" || args[0] == "balance-resume" || args[0] == "balance-cancel")
+    if (args[0] == "balance-pause" || args[0] == "balance-resume" || args[0] == "balance-cancel")
     {
         require(args.size() == 3, errc::invalid, "balance control requires SEQUENCE EPOCH");
-        std::lock_guard lock(session.administration);
+        std::scoped_lock lock(session.administration);
         if (args[0] == "balance-cancel")
         {
             pool->cancel_balance(control_number(args[2]));
@@ -231,7 +232,7 @@ inline std::string pool_control_command(
         }
         return lab::balance_status_json(*pool);
     }
-    else if (args[0] == "member-replace")
+    if (args[0] == "member-replace")
     {
         require(
             args.size() >= 6 && (args.size() - 3) % 3 == 0 && (args.size() - 3) / 3 <= 2,
@@ -248,19 +249,19 @@ inline std::string pool_control_command(
             auto members = open_zoned_members(std::vector<std::string>{args[at + 2]}, true);
             candidates.emplace(slot, stripe_replacement{members.metadata.front(), members.data.front()});
         }
-        std::lock_guard administration(session.administration);
+        std::scoped_lock administration(session.administration);
         pool->begin_group_replacement(control_number(args[1]), group, expected, candidates);
         return pool_group_status(*pool, group);
     }
-    else if (args[0] == "member-pause" || args[0] == "member-resume")
+    if (args[0] == "member-pause" || args[0] == "member-resume")
     {
         require(args.size() == 4, errc::invalid, "member pause/resume requires SEQUENCE GROUP EPOCH");
         auto group = control_group(*pool, args[2]);
-        std::lock_guard administration(session.administration);
+        std::scoped_lock administration(session.administration);
         pool->pause_group_rebuild(group, control_number(args[3]), args[0] == "member-pause");
         return pool_group_status(*pool, group);
     }
-    else if (args[0] == "group-add")
+    if (args[0] == "group-add")
     {
         require(args.size() >= 4, errc::invalid, "group-add requires SEQUENCE MEMBER...");
         std::vector<std::string> paths(args.begin() + 2, args.end());
@@ -300,7 +301,7 @@ inline std::string pool_control_command(
         {
             lease = it->second.lock();
         }
-        std::lock_guard administration(session.administration);
+        std::scoped_lock administration(session.administration);
         pool->begin_move(args[2], control_small(args[3]), args[4], lease, args[5] == "paused");
     }
     else if (args[0] == "move-pause" || args[0] == "move-resume" || args[0] == "move-cancel")
@@ -356,8 +357,8 @@ inline std::string pool_control_command(
             if (auto* view = dynamic_cast<pool_backend*>(&device->backend()); view && view->volume() == args[2])
             {
                 require(
-                    std::uint64_t(first) + count <= view->first_zone()
-                        || std::uint64_t(view->first_zone()) + view->zone_count() <= first,
+                    static_cast<std::uint64_t>(first) + count <= view->first_zone()
+                        || static_cast<std::uint64_t>(view->first_zone()) + view->zone_count() <= first,
                     errc::resource,
                     "zoned export ranges must not overlap"
                 );
@@ -367,7 +368,11 @@ inline std::string pool_control_command(
         exports.reserve(exports.size() + 1);
         if (grow)
         {
-            require(bool(lease), errc::invalid, "grow-export requires an existing zoned view of the volume");
+            require(
+                static_cast<bool>(lease),
+                errc::invalid,
+                "grow-export requires an existing zoned view of the volume"
+            );
             pool->grow_volume(args[2], count, lease);
         }
         // Durable growth precedes registration. Failure here retains the new

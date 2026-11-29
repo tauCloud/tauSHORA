@@ -30,7 +30,11 @@ void add_array_commands(std::vector<command>& commands)
                 first_member = 7;
             }
             auto config = layout_config(argv[2], static_cast<std::uint32_t>(argc - first_member));
-            require(!unit || unit * config.data_members() <= 512_KiB, errc::bounds, "full stripe exceeds 512 KiB");
+            require(
+                !unit || static_cast<std::size_t>(unit) * config.data_members() <= 512_KiB,
+                errc::bounds,
+                "full stripe exceeds 512 KiB"
+            );
             auto members = native_files(first_member, argc, argv, true);
             stripe_array array(
                 checkpoint_store::create(members.metadata, config, argv[3]),
@@ -102,7 +106,7 @@ void add_array_commands(std::vector<command>& commands)
             }
             if (auto stats = array.checksum_stats())
             {
-                std::cout << ",\"paged_checksums\":true,\"checksum_cached_pages\":" << stats->cached_pages
+                std::cout << R"(,"paged_checksums":true,"checksum_cached_pages":)" << stats->cached_pages
                           << ",\"checksum_allocator_bytes\":" << stats->allocator_bytes
                           << ",\"checksum_entries\":" << stats->entries;
             }
@@ -345,7 +349,7 @@ void add_array_commands(std::vector<command>& commands)
                 reinterpret_cast<const char*>(payload.data()),
                 static_cast<std::streamsize>(payload.size())
             );
-            require(bool(std::cout), errc::io, "native output write failed");
+            require(static_cast<bool>(std::cout), errc::io, "native output write failed");
         },
     });
     commands.push_back({

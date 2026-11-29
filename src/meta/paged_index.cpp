@@ -97,7 +97,7 @@ paged_index::paged_index(checkpoint_store& store, page_arena arena, root_publish
     , pages_(arena.pages)
     , cache_limit_(arena.cache_pages)
 {
-    require(bool(publisher_), errc::invalid, "embedded index needs a root publisher");
+    require(static_cast<bool>(publisher_), errc::invalid, "embedded index needs a root publisher");
     format(false);
 }
 
@@ -113,7 +113,7 @@ paged_index::paged_index(
     , offset_(offset)
     , cache_limit_(cache_pages)
 {
-    require(bool(publisher_), errc::invalid, "embedded index needs a root publisher");
+    require(static_cast<bool>(publisher_), errc::invalid, "embedded index needs a root publisher");
     recover(root);
 }
 
@@ -140,8 +140,8 @@ void paged_index::format(bool whole)
     geometry();
     // Independent Stores reject unrelated bytes anywhere; embedded callers own
     // a specified disjoint arena and must preserve other native auxiliary data.
-    auto begin = whole ? 0 : offset_,
-         end = whole ? store_.auxiliary_size() : offset_ + std::uint64_t(pages_) * page_size;
+    auto begin = whole ? 0 : offset_;
+    auto end = whole ? store_.auxiliary_size() : offset_ + static_cast<std::uint64_t>(pages_) * page_size;
     for (std::uint32_t member = 0; member < store_.config().members; ++member)
     {
         for (auto at = begin; at < end;)
@@ -181,7 +181,7 @@ void paged_index::recover(std::span<const std::uint8_t> bytes)
     root_ = get_ref(d);
     d.end();
     require(
-        level == height_ && entries_ <= key_limit_ && bool(entries_) == root_.present(),
+        level == height_ && entries_ <= key_limit_ && static_cast<bool>(entries_) == root_.present(),
         errc::corrupt,
         "invalid index root summary"
     );
@@ -196,7 +196,7 @@ void paged_index::recover(std::span<const std::uint8_t> bytes)
 
 byte_buffer paged_index::context() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return context_;
 }
 
@@ -250,7 +250,7 @@ paged_index::index_node paged_index::decode(
     n.level = d.u8();
     n.prefix = d.u64();
     n.mask = d.u64();
-    auto shift = 6U * (unsigned(level) + 1U);
+    auto shift = 6U * (static_cast<unsigned>(level) + 1U);
     require(
         level <= 10 && n.level == level && n.prefix == prefix && n.mask
             && (shift >= 64 ? !prefix : prefix <= (UINT64_MAX >> shift)),
@@ -295,7 +295,7 @@ paged_index::index_node paged_index::decode(
 
 void paged_index::set_cache_pages(std::size_t pages)
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     require(pages && pages <= max_cache_pages, errc::bounds, "invalid index cache limit");
     cache_limit_ = pages;
     while (cache_.size() > cache_limit_)
@@ -353,11 +353,12 @@ paged_index::index_node paged_index::load(
         try
         {
             ++reads_;
-            auto bytes = store_.read_auxiliary(member, offset_ + std::uint64_t(r.slot) * page_size, page_size);
+            auto bytes =
+                store_.read_auxiliary(member, offset_ + static_cast<std::uint64_t>(r.slot) * page_size, page_size);
             auto candidate = decode(bytes, r, level, prefix);
             if (!node)
             {
-                node = std::move(candidate);
+                node = candidate;
             }
             if (!strict)
             {
@@ -372,12 +373,12 @@ paged_index::index_node paged_index::load(
             }
         }
     }
-    require(node.has_value(), errc::unavailable, "no valid HDD copy of index page");
+    const auto& loaded = require_value(node, errc::unavailable, "no valid HDD copy of index page");
     if (!strict)
     {
-        remember(r, *node);
+        remember(r, loaded);
     }
-    return *node;
+    return loaded;
 }
 
 bool paged_index::marked(std::uint32_t slot) const
@@ -508,14 +509,14 @@ paged_index::page_ref paged_index::edit(
     page_ref next{allocate(tx), checked_add(store_.sequence(), 1), 0};
     auto bytes = encode(n, next);
     next.checksum = crc32c(bytes);
-    auto cache_node = cache_publications_ ? std::make_unique<index_node>(std::move(n)) : nullptr;
+    auto cache_node = cache_publications_ ? std::make_unique<index_node>(n) : nullptr;
     tx.pages.push_back({next, std::move(bytes), std::move(cache_node)});
     return next;
 }
 
 std::optional<paged_index::index_payload> paged_index::get(std::uint64_t key) const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     require(!poisoned_, errc::unavailable, "index needs reassembly after interrupted publication");
     require(key < key_limit_, errc::bounds, "index key out of range");
     auto ref = root_;
@@ -550,7 +551,7 @@ void paged_index::apply_joined(
     std::optional<checkpoint_store::auxiliary_page> tail
 )
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     require(
         !poisoned_ && store_.writable() && membership_epoch_ == store_.membership_epoch(),
         errc::read_only,
@@ -617,7 +618,7 @@ void paged_index::apply_joined(
         }
         for (const auto& page : tx.pages)
         {
-            pages.push_back({offset_ + std::uint64_t(page.ref.slot) * page_size, page.bytes});
+            pages.push_back({offset_ + static_cast<std::uint64_t>(page.ref.slot) * page_size, page.bytes});
         }
         auto commit = [&] { publish(checkpoint(next, tx.entries, next_context), publisher); };
         if (publisher)
@@ -711,7 +712,7 @@ std::uint64_t paged_index::walk(bool strict, std::vector<std::uint64_t>& seen) c
 
 bool paged_index::scrub_pages(scrub_cursor& cursor, std::size_t max_pages_per_step) const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     require(max_pages_per_step > 0, errc::invalid, "empty index scrub budget");
     require(
         !poisoned_ && membership_epoch_ == store_.membership_epoch(),
@@ -748,7 +749,7 @@ bool paged_index::scrub_pages(scrub_cursor& cursor, std::size_t max_pages_per_st
 
 void paged_index::scrub() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     require(!poisoned_, errc::unavailable, "index needs reassembly after interrupted publication");
     require(
         membership_epoch_ == store_.membership_epoch(),
@@ -762,13 +763,13 @@ void paged_index::scrub() const
 
 bool paged_index::membership_ready() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return membership_epoch_ == store_.membership_epoch();
 }
 
 bool paged_index::repair_membership_step()
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     require(!poisoned_ && store_.writable(), errc::read_only, "index reconstruction needs healthy enrolled members");
     if (membership_epoch_ == store_.membership_epoch())
     {
@@ -788,38 +789,31 @@ bool paged_index::repair_membership_step()
         if (!repair_->empty())
         {
             auto work = repair_->back();
-            std::optional<byte_buffer> bytes;
-            std::optional<index_node> node;
-            auto at = offset_ + std::uint64_t(work.ref.slot) * page_size;
-            for (std::uint32_t m = 0; m < store_.config().members && !bytes; ++m)
+            std::optional<std::pair<index_node, byte_buffer>> source;
+            auto at = offset_ + static_cast<std::uint64_t>(work.ref.slot) * page_size;
+            for (std::uint32_t m = 0; m < store_.config().members && !source; ++m)
             {
-                try
-                {
-                    auto candidate = store_.read_auxiliary(m, at, page_size);
-                    node = decode(candidate, work.ref, work.level, work.prefix);
-                    bytes = std::move(candidate);
-                }
-                catch (const error&)
-                {
-                }
+                source = try_or_none(
+                    [&]
+                    {
+                        auto raw = store_.read_auxiliary(m, at, page_size);
+                        auto decoded = decode(raw, work.ref, work.level, work.prefix);
+                        return std::pair{decoded, std::move(raw)};
+                    }
+                );
             }
-            require(bytes.has_value(), errc::unavailable, "no surviving source for index reconstruction");
+            const auto& [node, bytes] =
+                require_value(source, errc::unavailable, "no surviving source for index reconstruction");
             for (std::uint32_t m = 0; m < store_.config().members; ++m)
             {
-                bool valid = false;
-                try
-                {
-                    valid = store_.read_auxiliary(m, at, page_size) == *bytes;
-                }
-                catch (const error&)
-                {
-                }
+                const bool valid =
+                    try_or_none([&] { return store_.read_auxiliary(m, at, page_size) == bytes; }).value_or(false);
                 if (!valid)
                 {
-                    store_.write_auxiliary_member(m, at, *bytes);
+                    store_.write_auxiliary_member(m, at, bytes);
                 }
                 require(
-                    store_.read_auxiliary(m, at, page_size) == *bytes,
+                    store_.read_auxiliary(m, at, page_size) == bytes,
                     errc::io,
                     "rebuilt index page failed verification"
                 );
@@ -829,10 +823,10 @@ bool paged_index::repair_membership_step()
             {
                 for (unsigned i = 0; i < 64; ++i)
                 {
-                    if ((node->mask >> i) & 1)
+                    if ((node.mask >> i) & 1)
                     {
                         repair_->push_back(
-                            {node->children[i], static_cast<std::uint8_t>(work.level - 1), (work.prefix << 6) | i}
+                            {node.children[i], static_cast<std::uint8_t>(work.level - 1), (work.prefix << 6) | i}
                         );
                     }
                 }
@@ -863,13 +857,13 @@ bool paged_index::repair_membership_step()
 
 bool paged_index::writable() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return !poisoned_ && store_.writable() && membership_epoch_ == store_.membership_epoch();
 }
 
 paged_index::statistics paged_index::stats() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return {
         entries_,
         reads_,

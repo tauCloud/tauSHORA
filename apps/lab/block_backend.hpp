@@ -2,6 +2,8 @@
 // Conventional export of a translated block volume.
 #include "pool_backend.hpp"
 
+#include <utility>
+
 namespace tau::shora::lab
 {
 class block_export_backend final : public export_backend
@@ -43,12 +45,12 @@ public:
         ensure(read_only_ || block_->writable(), "pool block export requires writable backing groups and catalog");
     }
 
-private:
     unsigned queue_depth() const override
     {
         return read_depth_.value_or(32);
     }
 
+private:
     std::optional<tau::shora::lab::read_workers> read_workers_;
     std::uint64_t joined_writes_ = 0, parallel_reads_ = 0;
 
@@ -75,7 +77,8 @@ public:
         {
             return {};
         }
-        std::size_t n = 0, sectors = 0;
+        std::size_t n = 0;
+        std::size_t sectors = 0;
         std::vector<std::size_t> write_order;
         if (op == UBLK_IO_OP_WRITE)
         {
@@ -85,7 +88,7 @@ public:
                 block_->io_limit_blocks(),
                 block_->join_limit_blocks(),
                 block_volume::max_scattered_blocks,
-                bool(realtime_buffer_)
+                static_cast<bool>(realtime_buffer_)
             );
             n = write_order.size();
             for (auto index : write_order)
@@ -110,7 +113,7 @@ public:
             return {};
         }
         auto position = [&](std::size_t i)
-        { return static_cast<off_t>(UBLKSRV_IO_BUF_OFFSET + (std::uint64_t(tags[i]) << UBLK_TAG_OFF)); };
+        { return static_cast<off_t>(UBLKSRV_IO_BUF_OFFSET + (static_cast<std::uint64_t>(tags[i]) << UBLK_TAG_OFF)); };
         std::vector<int> result(n);
         try
         {
@@ -156,7 +159,7 @@ public:
                     {
                         copied = pread(cfd, bytes.data() + at, length, position(i));
                     } while (copied < 0 && errno == EINTR);
-                    if (copied != length)
+                    if (std::cmp_not_equal(copied, length))
                     {
                         return {};
                     }
@@ -168,7 +171,7 @@ public:
                         }
                     }
                     at += length;
-                    result[i] = length;
+                    result[i] = static_cast<int>(length); // At most one 1 MiB request.
                 }
                 if (!block_->try_join_write(start / 8, bytes, addresses))
                 {
@@ -186,10 +189,9 @@ public:
 
     ~block_export_backend() override
     {
-        std::cout << "block_batch joined_writes=" << joined_writes_ << " parallel_reads=" << parallel_reads_
-                  << std::endl;
+        std::cout << "block_batch joined_writes=" << joined_writes_ << " parallel_reads=" << parallel_reads_ << '\n';
         std::cout << "block_gc steps=" << gc_steps_ << " copies=" << gc_copies_ << " reclaimed=" << gc_reclaimed_
-                  << " deferrals=" << deferred_requests_ << std::endl;
+                  << " deferrals=" << deferred_requests_ << '\n';
     }
 
     bool ready(const ublksrv_io_desc& io) override
@@ -224,7 +226,7 @@ public:
         }
         catch (const std::exception& error)
         {
-            std::cerr << "block GC stopped; reassembly required: " << error.what() << std::endl;
+            std::cerr << "block GC stopped; reassembly required: " << error.what() << '\n';
             failed_ = true;
             if (pool_session_)
             {
@@ -269,11 +271,11 @@ public:
         }
         if (auto job = block_->rebuild_status(); job && !job->paused && block_->step_rebuild())
         {
-            std::cout << "native member rebuild completed" << std::endl;
+            std::cout << "native member rebuild completed" << '\n';
         }
         if (auto job = block_->maintenance_status(); job && !job->paused && block_->step_maintenance())
         {
-            std::cout << "native maintenance completed" << std::endl;
+            std::cout << "native maintenance completed" << '\n';
         }
     }
 
@@ -351,7 +353,8 @@ public:
             );
             auto lba = io.start_sector / 8;
             auto count = io.nr_sectors / 8;
-            auto position = static_cast<off_t>(UBLKSRV_IO_BUF_OFFSET + (std::uint64_t(tag) << UBLK_TAG_OFF));
+            auto position =
+                static_cast<off_t>(UBLKSRV_IO_BUF_OFFSET + (static_cast<std::uint64_t>(tag) << UBLK_TAG_OFF));
             if (op == UBLK_IO_OP_READ)
             {
                 auto bytes = count == 1 ? block_->prepare_read(lba)() : block_->read(lba, count);
@@ -366,13 +369,13 @@ public:
             }
             else if (op == UBLK_IO_OP_WRITE)
             {
-                byte_buffer bytes(io.nr_sectors * 512);
+                byte_buffer bytes(static_cast<std::size_t>(io.nr_sectors) * 512);
                 ssize_t n;
                 do
                 {
                     n = pread(cfd, bytes.data(), bytes.size(), position);
                 } while (n < 0 && errno == EINTR);
-                if (n != static_cast<ssize_t>(bytes.size()))
+                if (std::cmp_not_equal(n, bytes.size()))
                 {
                     return -EIO;
                 }

@@ -44,7 +44,8 @@ bool stripe_array::checksum_ready() const
 void stripe_array::create_checksum_index()
 {
     auto limit = checksum_limit();
-    std::uint64_t nodes = (limit + 63) / 64, total = nodes;
+    std::uint64_t nodes = (limit + 63) / 64;
+    std::uint64_t total = nodes;
     unsigned levels = 1;
     while (nodes > 1)
     {
@@ -74,9 +75,12 @@ std::vector<std::uint32_t> stripe_array::stripe_checksums(const zone_mapping& zo
     const auto members = store_.config().members;
     for (std::uint32_t slot = 0; slot < checksum_slots(); ++slot)
     {
-        auto value = index(checksum_index).tree->get(checksum_key(zone.logical, stripe, slot));
-        require(value.has_value(), errc::corrupt, "sealed native stripe lacks protected checksums");
-        decoder d{*value};
+        const auto value = require_value(
+            index(checksum_index).tree->get(checksum_key(zone.logical, stripe, slot)),
+            errc::corrupt,
+            "sealed native stripe lacks protected checksums"
+        );
+        decoder d{value};
         for (std::uint32_t i = 0; i < checksums_per_entry && sums.size() < members; ++i)
         {
             sums.push_back(d.u32());
@@ -132,7 +136,7 @@ void stripe_array::persist_checksums(
             for (std::uint32_t slot = 0; slot < slots; ++slot)
             {
                 encoder e;
-                const std::size_t from = std::size_t(slot) * checksums_per_entry;
+                const std::size_t from = static_cast<std::size_t>(slot) * checksums_per_entry;
                 const auto to = std::min(sums[at].size(), from + checksums_per_entry);
                 for (auto i = from; i < to; ++i)
                 {
@@ -157,7 +161,7 @@ void stripe_array::persist_checksums(
 
 std::optional<paged_index::statistics> stripe_array::checksum_stats() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return index(checksum_index).tree->stats();
 }
 } // namespace tau::shora

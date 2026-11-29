@@ -16,6 +16,7 @@
 #include <functional>
 #include <iostream>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace tau::shora::cli
@@ -211,7 +212,7 @@ inline void inspect_block(const block_volume& block)
               << ",\"recovery_records_read\":" << recovery.records_read;
     if (auto stats = block.map_stats())
     {
-        std::cout << ",\"paged_mapping\":true,\"mapping_cached_pages\":" << stats->cached_pages
+        std::cout << R"(,"paged_mapping":true,"mapping_cached_pages":)" << stats->cached_pages
                   << ",\"mapping_used_pages\":" << stats->used_pages
                   << ",\"mapping_allocator_bytes\":" << stats->allocator_bytes;
     }
@@ -221,17 +222,17 @@ inline void inspect_block(const block_volume& block)
 inline byte_buffer input_file(const std::string& path)
 {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
-    require(bool(input), errc::io, "cannot open input payload");
-    auto size = input.tellg();
+    require(static_cast<bool>(input), errc::io, "cannot open input payload");
+    const std::streamoff size = input.tellg();
     require(
-        size > 0 && size <= static_cast<std::streamoff>(checkpoint_store::max_payload),
+        size > 0 && std::cmp_less_equal(size, checkpoint_store::max_payload),
         errc::bounds,
         "invalid payload length"
     );
     input.seekg(0);
     byte_buffer payload(static_cast<std::size_t>(size));
     input.read(reinterpret_cast<char*>(payload.data()), size);
-    require(bool(input), errc::io, "short input payload");
+    require(static_cast<bool>(input), errc::io, "short input payload");
     return payload;
 }
 } // namespace tau::shora::cli

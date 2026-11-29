@@ -36,6 +36,7 @@ public:
     }
 
     ublk_export(const ublk_export&) = delete;
+    ublk_export& operator=(const ublk_export&) = delete;
 
     ~ublk_export()
     {
@@ -83,7 +84,7 @@ public:
             if (admin(control_ring_, control_fd_, UBLK_U_CMD_GET_DEV_INFO, id_, &prior, sizeof(prior)) == 0
                 && confirmed_dead(prior) && prior.ublksrv_flags == native_server_marker)
             {
-                std::cout << "removing stopped native ublk registration " << id_ << std::endl;
+                std::cout << "removing stopped native ublk registration " << id_ << '\n';
                 ensure(
                     admin(control_ring_, control_fd_, UBLK_U_CMD_DEL_DEV, id_) == 0,
                     "remove stopped native device failed"
@@ -122,7 +123,7 @@ public:
                     io_ring queue;
                     mapping = mmap(nullptr, 4096, PROT_READ, MAP_SHARED, character_.fd, UBLKSRV_CMD_BUF_OFFSET);
                     ensure(mapping != MAP_FAILED, "descriptor mmap failed");
-                    auto* descriptors = static_cast<const ublksrv_io_desc*>(mapping);
+                    const auto* descriptors = static_cast<const ublksrv_io_desc*>(mapping);
                     for (unsigned tag = 0; tag < depth; ++tag)
                     {
                         submit(queue, character_.fd, tag, false);
@@ -153,7 +154,7 @@ public:
                         bool submitted = tau::shora::lab::drain_pending(
                             pending,
                             descriptors,
-                            [&] { return bool(stop_); },
+                            [&] { return static_cast<bool>(stop_); },
                             [&](const auto& io) { return backend_->ready(io); },
                             [&](const auto& before, const auto& after) { return backend_->conflicts(before, after); },
                             [&](unsigned tag, const auto& io)
@@ -247,7 +248,7 @@ public:
     {
         std::cout << "/dev/ublkb" << id_
                   << (persistent_ ? " ready; persistent native file members" : " ready; VOLATILE M0 LAB ONLY")
-                  << "; pid=" << getpid() << std::endl;
+                  << "; pid=" << getpid() << '\n';
     }
 
     void stop() noexcept

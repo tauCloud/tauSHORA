@@ -55,7 +55,7 @@ class storage_pool
 {
 public:
     static std::unique_ptr<storage_pool> create(std::shared_ptr<stripe_array> anchor, const std::string& name);
-    explicit storage_pool(std::vector<std::shared_ptr<stripe_array>> groups);
+    explicit storage_pool(std::vector<std::shared_ptr<stripe_array>> arrays);
     std::string id() const;
     std::string name() const;
     std::vector<pool_group> groups() const;
@@ -93,20 +93,20 @@ public:
     // Stable views (translation) also require no in-flight move of this volume.
     std::shared_ptr<void> acquire_volume(const std::string& name, bool stable = false);
     void add_group(std::shared_ptr<stripe_array> group);
-    void create_volume(const std::string& name, std::uint32_t zones, const std::string& policy_group = "");
-    void grow_volume(const std::string& name, std::uint32_t zones, const std::shared_ptr<void>& lease = {});
+    void create_volume(const std::string& name, std::uint32_t count, const std::string& policy_id = "");
+    void grow_volume(const std::string& name, std::uint32_t count, const std::shared_ptr<void>& lease = {});
     std::vector<stripe_zone_report> report_volume(const std::string& name) const;
     byte_buffer read(const std::string& name, std::uint64_t lba, std::uint32_t blocks) const;
     void write(
         const std::string& name,
         std::uint64_t lba,
-        std::span<const std::uint8_t> data,
+        std::span<const std::uint8_t> bytes,
         const std::shared_ptr<void>& lease = {}
     );
     void write_indexed(
         const std::string& name,
         std::uint64_t lba,
-        std::span<const std::uint8_t> data,
+        std::span<const std::uint8_t> bytes,
         std::span<const paged_index::index_change> changes,
         byte_buffer context,
         const std::shared_ptr<void>& lease
@@ -114,7 +114,7 @@ public:
     std::uint64_t append(
         const std::string& name,
         std::uint32_t zone,
-        std::span<const std::uint8_t> data,
+        std::span<const std::uint8_t> bytes,
         const std::shared_ptr<void>& lease = {}
     );
     void manage(const std::string& name, std::uint32_t zone, zone_op op, const std::shared_ptr<void>& lease = {});
@@ -152,7 +152,7 @@ public:
 
 private:
     friend class block_volume;
-    std::function<byte_buffer()> record_read(const std::string& volume, std::uint64_t lba, std::uint32_t sectors) const;
+    std::function<byte_buffer()> record_read(const std::string& name, std::uint64_t lba, std::uint32_t sectors) const;
     storage_pool() = default;
 
     struct state_data
@@ -192,27 +192,27 @@ private:
     static pool_group describe(
         const std::shared_ptr<stripe_array>& array,
         const std::string& id,
-        const std::string& volume
+        const std::string& data
     );
     static byte_buffer encode(const state_data& state);
-    static state_data decode(std::span<const std::uint8_t> data);
+    static state_data decode(std::span<const std::uint8_t> bytes);
     static void validate(const state_data& state);
     std::string index_name(const std::string& name) const;
     void commit(state_data next);
     void can_modify() const;
     const pool_volume& volume(const std::string& name) const;
-    attached_group& attached(std::uint32_t group);
-    const attached_group& attached(std::uint32_t group) const;
-    stripe_zone_report report(const pool_extent& extent) const;
+    attached_group& attached(std::uint32_t n);
+    const attached_group& attached(std::uint32_t n) const;
+    stripe_zone_report report(const pool_extent& x) const;
     std::vector<pool_extent> allocate(const pool_group& policy, std::uint32_t count);
     std::set<std::pair<std::uint32_t, std::uint32_t>> used() const;
-    void prepare(pool_extent& extent);
+    void prepare(pool_extent& x);
     void mutable_zone(const std::string& name, std::uint32_t zone) const;
     void authorize_volume(const std::string& name, const std::shared_ptr<void>& lease) const;
     void write_locked(
         const std::string& name,
         std::uint64_t lba,
-        std::span<const std::uint8_t> data,
+        std::span<const std::uint8_t> bytes,
         const stripe_array::index_update* update = nullptr
     );
     void begin_move_locked(

@@ -2,6 +2,8 @@
 // Native zoned array export over file or Linux members.
 #include "export_backend.hpp"
 
+#include <utility>
+
 namespace tau::shora::lab
 {
 struct native_session
@@ -17,7 +19,7 @@ inline native_session open_native(const std::vector<std::string>& paths, bool re
     auto store = checkpoint_store::assemble(members.metadata, !read_only);
     if (!read_only && (!store.healthy() || store.maintenance()))
     {
-        std::cout << "recovering incomplete metadata publication" << std::endl;
+        std::cout << "recovering incomplete metadata publication" << '\n';
         if (!store.maintenance())
         {
             store.begin_repair();
@@ -79,10 +81,9 @@ public:
         {
             result = pwrite(fd, data, length, position);
         } while (result < 0 && errno == EINTR);
-        return result == static_cast<ssize_t>(length) ? static_cast<int>(result) : -EIO;
+        return std::cmp_equal(result, length) ? static_cast<int>(result) : -EIO;
     }
 
-public:
     native_backend(
         std::string volume,
         const native_session& session,
@@ -106,7 +107,7 @@ public:
                 volume_,
                 lease_,
                 verification,
-                std::size_t(batch_mib) << 20
+                static_cast<std::size_t>(batch_mib) << 20
             );
         }
         auto zones = array_->report_volume(volume_);
@@ -165,7 +166,8 @@ public:
             else
             {
                 const auto& bytes = completed[i].bytes;
-                auto pos = static_cast<off_t>(UBLKSRV_IO_BUF_OFFSET + (std::uint64_t(tags[i]) << UBLK_TAG_OFF));
+                auto pos =
+                    static_cast<off_t>(UBLKSRV_IO_BUF_OFFSET + (static_cast<std::uint64_t>(tags[i]) << UBLK_TAG_OFF));
                 result[i] = copy_to_request(fd, bytes.data(), bytes.size(), pos);
             }
         }
@@ -182,7 +184,8 @@ public:
             return {};
         }
         const auto limit = array_->stripe_io_limit() / 512;
-        std::size_t count = 0, sectors = 0;
+        std::size_t count = 0;
+        std::size_t sectors = 0;
         for (auto tag : tags)
         {
             const auto& io = desc[tag];
@@ -252,7 +255,8 @@ public:
             {
                 const auto tag = tags[i];
                 const auto length = desc[tag].nr_sectors * 512U;
-                auto pos = static_cast<off_t>(UBLKSRV_IO_BUF_OFFSET + (std::uint64_t(tag) << UBLK_TAG_OFF));
+                auto pos =
+                    static_cast<off_t>(UBLKSRV_IO_BUF_OFFSET + (static_cast<std::uint64_t>(tag) << UBLK_TAG_OFF));
                 results[i] = copy_to_request(fd, bytes.data() + offset, length, pos);
                 offset += length;
             }
@@ -274,10 +278,10 @@ public:
         {
             auto stats = write_buffer_->stats();
             std::cout << "native_write_cache runs=" << stats.runs << " bytes=" << stats.bytes
-                      << " largest=" << stats.largest << std::endl;
+                      << " largest=" << stats.largest << '\n';
         }
         std::cout << "native_read batches=" << read_batches_ << " coalesced_tags=" << read_tags_
-                  << " parallel_random_tags=" << random_tags_ << std::endl;
+                  << " parallel_random_tags=" << random_tags_ << '\n';
     }
 
     auto write_buffer() const
@@ -301,11 +305,11 @@ public:
         }
         if (auto job = array_->rebuild_status(); job && !job->paused && array_->step_rebuild())
         {
-            std::cout << "native member rebuild completed" << std::endl;
+            std::cout << "native member rebuild completed" << '\n';
         }
         if (auto job = array_->maintenance_status(); job && !job->paused && array_->step_maintenance())
         {
-            std::cout << "native maintenance completed" << std::endl;
+            std::cout << "native maintenance completed" << '\n';
         }
     }
 
@@ -333,7 +337,8 @@ public:
         try
         {
             auto op = io.op_flags & 0xff;
-            auto position = static_cast<off_t>(UBLKSRV_IO_BUF_OFFSET + (std::uint64_t(tag) << UBLK_TAG_OFF));
+            auto position =
+                static_cast<off_t>(UBLKSRV_IO_BUF_OFFSET + (static_cast<std::uint64_t>(tag) << UBLK_TAG_OFF));
             const bool write = op == UBLK_IO_OP_WRITE || op == UBLK_IO_OP_ZONE_APPEND;
             if (write_buffer_ && !write)
             {
@@ -440,7 +445,7 @@ public:
                 {
                     copied = pread(cfd, data.data(), data.size(), position);
                 } while (copied < 0 && errno == EINTR);
-                require(copied == static_cast<ssize_t>(data.size()), errc::io, "incomplete ublk write payload");
+                require(std::cmp_equal(copied, data.size()), errc::io, "incomplete ublk write payload");
             };
             if (write_buffer_)
             {

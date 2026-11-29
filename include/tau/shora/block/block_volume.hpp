@@ -159,10 +159,10 @@ private:
     std::uint64_t sequence_ = 0;
     bool poisoned_ = false;
     mutable std::mutex mutex_;
-    void initialize(std::optional<std::uint64_t> blocks);
+    void initialize(std::optional<std::uint64_t> count);
     std::vector<stripe_zone_report> native_report() const;
     byte_buffer native_read(std::uint64_t lba, std::uint32_t blocks) const;
-    std::uint64_t native_append(std::uint32_t zone, std::span<const std::uint8_t> data);
+    std::uint64_t native_append(std::uint32_t zone, std::span<const std::uint8_t> bytes);
     void native_manage(std::uint32_t zone, zone_op op);
     bool native_writable() const;
     void geometry();
@@ -191,12 +191,12 @@ private:
     void append_records(
         std::uint32_t zone,
         std::uint64_t lba,
-        std::span<const std::uint8_t> bytes,
+        std::span<const std::uint8_t> data,
         std::uint32_t count,
         bool discarded,
         std::span<const std::uint64_t> addresses = {}
     );
-    bool try_mutate(std::uint64_t lba, std::span<const std::uint8_t> bytes, std::uint32_t count, bool discarded);
+    bool try_mutate(std::uint64_t lba, std::span<const std::uint8_t> data, std::uint32_t count, bool discarded);
     bool start_gc_locked();
     block_gc_step step_gc_locked(std::uint32_t max_scan, std::uint32_t max_copy);
 };

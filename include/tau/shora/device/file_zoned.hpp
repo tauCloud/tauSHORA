@@ -12,7 +12,7 @@ public:
     static std::shared_ptr<file_zoned_device> create(
         const std::string& path,
         physical_geometry geometry,
-        std::uint32_t zones,
+        std::uint32_t count,
         std::uint64_t metadata_bytes = 64_MiB
     );
     static std::shared_ptr<file_zoned_device> open(const std::string& path, bool writable = false);
@@ -43,7 +43,7 @@ public:
     void write(std::uint64_t offset, std::span<const std::uint8_t> bytes) override;
     void flush() override;
     std::vector<physical_zone> report_zones() const override;
-    void manage_zone(std::uint32_t zone, zone_op operation) override;
+    void manage_zone(std::uint32_t index, zone_op operation) override;
 
 private:
     file_zoned_device(
@@ -59,9 +59,9 @@ private:
     std::vector<std::uint64_t> versions_;
     std::uint64_t records_offset_, data_offset_;
     bool poisoned_ = false;
-    void check_limits(std::uint32_t zone, physical_zone next) const;
-    void publish(std::uint32_t zone, physical_zone next);
-    byte_buffer pointer_record(std::uint32_t zone, physical_zone next, std::uint64_t version) const;
+    void check_limits(std::uint32_t index, physical_zone next) const;
+    void publish(std::uint32_t index, physical_zone next);
+    byte_buffer pointer_record(std::uint32_t index, physical_zone next, std::uint64_t version) const;
     void load_pointers();
 };
 

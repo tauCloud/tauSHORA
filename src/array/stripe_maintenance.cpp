@@ -7,7 +7,7 @@ namespace tau::shora
 {
 byte_buffer stripe_array::encode_maintenance() const
 {
-    const auto& job = *maintenance_;
+    const auto& job = require_value(maintenance_, errc::invalid, "no native maintenance job");
     encoder e;
     e.string("tauSHORA-native-maintenance");
     e.u32(1);
@@ -37,13 +37,13 @@ void stripe_array::decode_maintenance(decoder& d)
 
 std::optional<stripe_maintenance> stripe_array::maintenance_status() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return maintenance_;
 }
 
 void stripe_array::begin_maintenance(stripe_maintenance_kind kind)
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     require(kind <= stripe_maintenance_kind::rebalance, errc::invalid, "unknown native maintenance kind");
     require(can_write(), errc::read_only, "native maintenance needs writable members");
     require(!rebuild_ && !maintenance_ && !store_.maintenance(), errc::resource, "another native job is active");
@@ -62,9 +62,9 @@ void stripe_array::begin_maintenance(stripe_maintenance_kind kind)
 
 void stripe_array::pause_maintenance(bool paused)
 {
-    std::lock_guard lock(mutex_);
-    require(maintenance_ && can_write(), errc::read_only, "pause requires a writable native maintenance job");
-    maintenance_->paused = paused;
+    std::scoped_lock lock(mutex_);
+    require(can_write(), errc::read_only, "pause requires a writable native maintenance job");
+    require_value(maintenance_, errc::read_only, "pause requires a writable native maintenance job").paused = paused;
     try
     {
         publish(zones_);
@@ -78,7 +78,7 @@ void stripe_array::pause_maintenance(bool paused)
 
 void stripe_array::cancel_maintenance()
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     require(maintenance_ && can_write(), errc::read_only, "cancel requires a writable native maintenance job");
     maintenance_.reset();
     maintenance_scan_.reset();
@@ -97,17 +97,17 @@ void stripe_array::cancel_maintenance()
 
 bool stripe_array::step_maintenance(std::size_t max_bytes)
 {
-    std::lock_guard lock(mutex_);
-    require(maintenance_.has_value(), errc::invalid, "no native maintenance job");
+    std::scoped_lock lock(mutex_);
+    auto& job = require_value(maintenance_, errc::invalid, "no native maintenance job");
     require(can_write(), errc::read_only, "native maintenance needs writable members");
     require(max_bytes >= unit_ && max_bytes <= 16_MiB, errc::bounds, "invalid native maintenance byte budget");
-    if (maintenance_->paused)
+    if (job.paused)
     {
         return false;
     }
     try
     {
-        auto index = maintenance_->zone;
+        auto index = job.zone;
         const auto& source = zones_[index];
         if (maintenance_scan_
             && (maintenance_scan_->zone != index || maintenance_scan_->band != source.band
@@ -123,7 +123,7 @@ bool stripe_array::step_maintenance(std::size_t max_bytes)
         if (!maintenance_scan_)
         {
             maintenance_scan_ = maintenance_scan{index, source.band, no_band, source.generation, stripe_count(source)};
-            if (maintenance_->kind == stripe_maintenance_kind::rebalance && stripe_count(source) != 0)
+            if (job.kind == stripe_maintenance_kind::rebalance && stripe_count(source) != 0)
             {
                 std::set<std::uint32_t> owned;
                 for (const auto& z : zones_)
@@ -184,7 +184,7 @@ bool stripe_array::step_maintenance(std::size_t max_bytes)
                 recover_tail(index, source, static_cast<std::uint32_t>(source.tail.size()), crc32c(source.tail), true);
         }
         const bool finished = index + 1 == zones_.size();
-        if (finished && maintenance_->kind == stripe_maintenance_kind::scrub)
+        if (finished && job.kind == stripe_maintenance_kind::scrub)
         {
             auto tree = indexes_.upper_bound(scan.last_scrubbed_index);
             if (tree != indexes_.end())
@@ -205,11 +205,11 @@ bool stripe_array::step_maintenance(std::size_t max_bytes)
         if (finished)
         {
             store_.scrub();
-            maintenance_.reset();
+            maintenance_.reset(); // Ends the lifetime of job.
         }
         else
         {
-            ++maintenance_->zone;
+            ++job.zone;
         }
         maintenance_scan_.reset();
         publish(std::move(next));

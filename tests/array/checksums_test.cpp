@@ -12,7 +12,7 @@ void paged_checksum_width()
         {
             native_rig rig({layout, width});
             const auto data_members = rig.metadata.config.data_members();
-            byte_buffer stripes(2 * 512 * data_members);
+            byte_buffer stripes(std::size_t{1024} * data_members);
             for (std::size_t i = 0; i < stripes.size(); ++i)
             {
                 stripes[i] = static_cast<std::uint8_t>(i * 7 + width);
@@ -174,7 +174,7 @@ void native_checksum_geometry()
                 {
                     a.begin_maintenance(kind);
                     unsigned steps = 0;
-                    while (!a.step_maintenance(2 * sector))
+                    while (!a.step_maintenance(std::size_t{2} * sector))
                     {
                         check(++steps < 100, "paged native maintenance completes");
                     }
@@ -198,7 +198,7 @@ void native_checksum_geometry()
                 auto zones = a.report_volume("v");
                 check(
                     a.read_volume("v", 0, 1) == byte_buffer(sector, 47)
-                        && a.read_volume("v", 1, 3) == byte_buffer(3 * sector),
+                        && a.read_volume("v", 1, 3) == byte_buffer(std::size_t{3} * sector),
                     "reset count hides stale checksum keys and data"
                 );
                 check(
@@ -231,7 +231,7 @@ void native_checksum_faults()
             a.append(0, byte_buffer(1536, 17));
             a.append(1, byte_buffer(512, 91));
         }
-        byte_buffer before(11 * 512);
+        byte_buffer before(std::size_t{11} * 512);
         std::fill_n(before.begin(), 1536, 17);
         for (unsigned operation = 0; operation < 4; ++operation)
         {
@@ -369,7 +369,7 @@ void native_checksum_batches()
             a.append(0, byte_buffer(bytes, 71));
         }
         // Data offsets remain below the conventional arena in this fixture.
-        const auto arena = checkpoint_store::media_size + 4 * 2 * 4096;
+        const auto arena = checkpoint_store::media_size + std::size_t{8} * 4096;
         std::vector<std::size_t> points;
         for (std::size_t i = 0; i < control.metadata.scheduler->trace.size(); ++i)
         {
@@ -380,7 +380,7 @@ void native_checksum_batches()
                 points.push_back(i);
             }
         }
-        check(points.size() >= 3 * config.members, "append crosses three protected checksum batches");
+        check(points.size() >= std::size_t{3} * config.members, "append crosses three protected checksum batches");
         for (auto point : points)
         {
             for (auto fault :
@@ -467,11 +467,11 @@ void native_checksum_scaling()
         for (unsigned at = 0; at < 25000;)
         {
             auto count = std::min(2048U, 25000 - at);
-            a.append(0, byte_buffer(count * 512, 83));
+            a.append(0, byte_buffer(static_cast<std::size_t>(count) * 512, 83));
             at += count;
         }
         check(
-            a.checksum_stats()->entries == 25000 && 25000 * 8 > checkpoint_store::max_payload,
+            a.checksum_stats()->entries == 25000 && std::size_t{25000} * 8 > checkpoint_store::max_payload,
             "real checksum contents exceed the entire legacy checkpoint"
         );
         check(
@@ -513,7 +513,7 @@ void native_checksum_rebuild()
             auto a = std::make_shared<stripe_array>(source.metadata.create(), source.devices, 5, 1024);
             a->create_volume("block", 5);
             block_volume b(a, "block", 4);
-            b.write(0, byte_buffer(4 * 4096, 101));
+            b.write(0, byte_buffer(std::size_t{4} * 4096, 101));
         }
         native_replacement_rig rig(source);
         auto a =

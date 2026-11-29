@@ -104,7 +104,8 @@ void block_volume::create_map(std::uint64_t blocks)
     }
     // Provision every possible leaf plus a full 32-key COW path budget, so a
     // native append cannot run out of map space after its data is durable.
-    std::uint64_t nodes = (blocks + 63) / 64, total = nodes;
+    std::uint64_t nodes = (blocks + 63) / 64;
+    std::uint64_t total = nodes;
     unsigned levels = 1;
     while (nodes > 1)
     {
@@ -126,7 +127,7 @@ void block_volume::create_map(std::uint64_t blocks)
 
 void block_volume::set_map_cache_pages(std::size_t pages)
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     if (pool_)
     {
         pool_->set_index_cache_pages(id_, pages);
@@ -139,7 +140,7 @@ void block_volume::set_map_cache_pages(std::size_t pages)
 
 std::optional<paged_index::statistics> block_volume::map_stats() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return pool_ ? pool_->index_stats(id_) : array_->index_stats("block/" + id_);
 }
 } // namespace tau::shora

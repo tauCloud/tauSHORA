@@ -30,6 +30,7 @@ public:
     checkpoint_store& operator=(checkpoint_store&&) = default;
     checkpoint_store(const checkpoint_store&) = delete;
     checkpoint_store& operator=(const checkpoint_store&) = delete;
+    ~checkpoint_store() = default;
     void commit(std::span<const std::uint8_t> payload);
 
     const byte_buffer& payload() const
@@ -110,7 +111,7 @@ public:
 
     bool knows_device(const std::string& id) const
     {
-        return bool(find_device(id));
+        return static_cast<bool>(find_device(id));
     }
 
     // Reads durable records again, verifies checksums and parity. Does not repair.
@@ -123,7 +124,7 @@ public:
 
     struct auxiliary_page
     {
-        std::uint64_t offset;
+        std::uint64_t offset{};
         std::span<const std::uint8_t> bytes;
     };
 

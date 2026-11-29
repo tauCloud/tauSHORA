@@ -62,7 +62,7 @@ void add_device_commands(std::vector<command>& commands)
             auto slots = number(argv[3]);
             auto size = record_cache::media_size(slots);
             auto cache = record_cache::create_empty(file_device::create(argv[2], size), slots);
-            std::cout << "{\"mode\":\"disposable-write-through\",\"slots\":" << cache->stats().slots << "}\n";
+            std::cout << R"({"mode":"disposable-write-through","slots":)" << cache->stats().slots << "}\n";
         },
     });
     commands.push_back({
@@ -79,7 +79,8 @@ void add_device_commands(std::vector<command>& commands)
             // many members as the layout tolerates, then reassemble from the rest.
             std::string layout = argv[2];
             auto config = layout_config(layout);
-            constexpr std::uint32_t sector = 4096, zones = 8;
+            constexpr std::uint32_t sector = 4096;
+            constexpr std::uint32_t zones = 8;
             auto scheduler = std::make_shared<simulation_scheduler>();
             std::vector<std::shared_ptr<media_image>> metadata;
             std::vector<std::shared_ptr<zoned_media_image>> data;
@@ -110,7 +111,8 @@ void add_device_commands(std::vector<command>& commands)
                 }
                 return std::pair{meta, disks};
             };
-            const byte_buffer zoned_payload(sector, 0x5a), block_payload(4096, 0xa5);
+            const byte_buffer zoned_payload(sector, 0x5a);
+            const byte_buffer block_payload(4096, 0xa5);
             {
                 auto [meta, disks] = connect(0, scheduler);
                 auto array = std::make_shared<stripe_array>(
@@ -134,9 +136,9 @@ void add_device_commands(std::vector<command>& commands)
                 errc::corrupt,
                 "demo recovery failed"
             );
-            std::cout << "{\"backend\":\"experimental-memory-native\",\"layout\":" << json_quote(layout)
-                      << ",\"lost_members\":" << config.parity()
-                      << ",\"recovered\":true,\"writable\":" << (recovered->writable() ? "true" : "false") << "}\n";
+            std::cout << R"({"backend":"experimental-memory-native","layout":)" << json_quote(layout)
+                      << ",\"lost_members\":" << config.parity() << R"(,"recovered":true,"writable":)"
+                      << (recovered->writable() ? "true" : "false") << "}\n";
         },
     });
     commands.push_back({

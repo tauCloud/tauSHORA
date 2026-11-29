@@ -1,6 +1,8 @@
 #include "../support/cases.hpp"
 #include "../support/fixtures.hpp"
 
+#include <utility>
+
 namespace tau::shora::test
 {
 // Included after the storage fixtures in main.cpp.
@@ -13,6 +15,14 @@ void control_socket_tests()
     struct directory_cleanup
     {
         std::string path;
+
+        explicit directory_cleanup(std::string directory)
+            : path(std::move(directory))
+        {
+        }
+
+        directory_cleanup(const directory_cleanup&) = delete;
+        directory_cleanup& operator=(const directory_cleanup&) = delete;
 
         ~directory_cleanup()
         {
@@ -60,7 +70,7 @@ void control_socket_tests()
         check(stat(path.c_str(), &info) == 0 && (info.st_mode & 0777) == 0600, "control socket permissions");
         rejects([&] { control_server duplicate(path, identity); });
         std::jthread service(
-            [&](std::stop_token stop)
+            [&](const std::stop_token& stop)
             {
                 try
                 {
@@ -114,7 +124,7 @@ void control_socket_tests()
         rejects([&] { control_request(path, {std::string(4097, 'a')}); });
         rejects([&] { control_request(path, {std::string("a\0b", 3)}); });
         rejects([&] { control_request(path, {"x"}, 0); });
-        for (std::size_t bytes : {std::size_t(7), control_server::max_packet + 1})
+        for (std::size_t bytes : {std::size_t{7}, control_server::max_packet + 1})
         {
             int peer = socket(AF_UNIX, SOCK_SEQPACKET | SOCK_CLOEXEC, 0);
             check(peer >= 0, "raw control socket");
@@ -126,7 +136,7 @@ void control_socket_tests()
             setsockopt(peer, SOL_SOCKET, SO_RCVTIMEO, &timeout, sizeof(timeout));
             byte_buffer malformed(bytes, 0x31);
             auto sent = send(peer, malformed.data(), malformed.size(), MSG_NOSIGNAL);
-            check(sent == static_cast<ssize_t>(malformed.size()), "malformed packet sent");
+            check(std::cmp_equal(sent, malformed.size()), "malformed packet sent");
             std::array<std::uint8_t, control_server::max_packet> buffer{};
             auto got = recv(peer, buffer.data(), buffer.size(), 0);
             close(peer);
@@ -183,7 +193,8 @@ void live_pool_lease_tests()
         pool->create_volume("v", 2);
         pool->create_volume("other", 1);
         auto original = pool->volumes().at("v");
-        auto lease = pool->acquire_volume("v"), other = pool->acquire_volume("other");
+        auto lease = pool->acquire_volume("v");
+        auto other = pool->acquire_volume("other");
         rejects([&] { pool->grow_volume("v", 1); });
         rejects([&] { pool->grow_volume("v", 1, other); });
         pool->write("v", 0, byte_buffer(512, 41), lease);
@@ -231,6 +242,14 @@ void control_concurrency_tests()
     {
         std::string path;
 
+        explicit directory_cleanup(std::string directory)
+            : path(std::move(directory))
+        {
+        }
+
+        directory_cleanup(const directory_cleanup&) = delete;
+        directory_cleanup& operator=(const directory_cleanup&) = delete;
+
         ~directory_cleanup()
         {
             std::filesystem::remove_all(path);
@@ -241,7 +260,9 @@ void control_concurrency_tests()
     std::uint64_t sequence = 0;
     std::thread::id owner;
     std::exception_ptr service_error;
-    std::atomic<unsigned> acknowledged{0}, stale{0}, bad{0};
+    std::atomic<unsigned> acknowledged{0};
+    std::atomic<unsigned> stale{0};
+    std::atomic<unsigned> bad{0};
     control_server server(
         path,
         [&](const auto& args)
@@ -256,7 +277,7 @@ void control_concurrency_tests()
         }
     );
     std::jthread service(
-        [&](std::stop_token stop)
+        [&](const std::stop_token& stop)
         {
             owner = std::this_thread::get_id();
             try
@@ -275,6 +296,7 @@ void control_concurrency_tests()
     );
     {
         std::vector<std::jthread> clients;
+        clients.reserve(8);
         for (unsigned i = 0; i < 8; ++i)
         {
             clients.emplace_back(

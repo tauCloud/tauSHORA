@@ -11,7 +11,7 @@ namespace tau::shora
 {
 void stripe_array::enable_fragment_cache()
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     if (!fragment_cache_ && unit_ > geometry_.block_size)
     {
         fragment_cache_ = std::make_shared<fragment_cache>(unit_);
@@ -109,13 +109,13 @@ bool stripe_array::can_write() const
 
 bool stripe_array::writable() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return can_write() && checksum_ready();
 }
 
 stripe_group_info stripe_array::group_info() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     auto members = store_.members();
     for (const auto& id : store_.proposed_members())
     {

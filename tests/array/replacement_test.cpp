@@ -11,7 +11,8 @@ void native_replacement_tests()
         {
             native_rig source(config);
             auto stripe = config.data_members() * 1024;
-            byte_buffer first(stripe * 3 + 512, 121), second(stripe + 512, 123);
+            byte_buffer first(stripe * 3 + 512, 121);
+            byte_buffer second(stripe + 512, 123);
             {
                 stripe_array a(source.metadata.create(), source.devices, 2, 1024);
                 a.append(0, first);
@@ -72,6 +73,7 @@ void native_replacement_tests()
                 check(a->redundancy_restored(), "native rebuild restores complete redundancy");
             }
             std::vector<std::string> current;
+            current.reserve(config.members);
             for (std::uint32_t slot = 0; slot < config.members; ++slot)
             {
                 current.push_back(
@@ -316,7 +318,7 @@ void native_replacement_interference()
             }
             a.step_rebuild(1024); // Destination has a durable partial prefix.
             a.manage(0, zone_op::reset);
-            a.append(1, byte_buffer(stripe * 2, 163)); // May reuse the former physical band.
+            a.append(1, byte_buffer(static_cast<std::size_t>(stripe) * 2, 163)); // May reuse the former physical band.
             a.append(0, byte_buffer(512, 167));
         }
         rig.restart();
@@ -341,7 +343,8 @@ void native_replacement_interference()
                             std::fill_n(b.begin(), 512, 167);
                             return b;
                         }()
-                    && a->read(zones[1].start, stripe * 2 / 512) == byte_buffer(stripe * 2, 163),
+                    && a->read(zones[1].start, stripe * 2 / 512)
+                           == byte_buffer(static_cast<std::size_t>(stripe) * 2, 163),
                 "rebuild revalidates generation/band ownership after foreground reset and reuse"
             );
             a->scrub();
@@ -364,7 +367,7 @@ void native_replacement_interference()
             auto a = damaged.open();
             finish_native_rebuild(*a);
             check(
-                a->read(0, stripe * 3 / 512) == byte_buffer(stripe * 3, 161),
+                a->read(0, stripe * 3 / 512) == byte_buffer(static_cast<std::size_t>(stripe) * 3, 161),
                 "corrupt replacement prefix is reset and rebuilt"
             );
             a->scrub();
@@ -379,7 +382,8 @@ void native_replacement_foreground_faults()
     {
         native_rig source(config);
         auto stripe = config.data_members() * 1024;
-        byte_buffer initial(stripe * 3 + 512, 173), appended(stripe + 512, 179);
+        byte_buffer initial(stripe * 3 + 512, 173);
+        byte_buffer appended(stripe + 512, 179);
         {
             stripe_array a(source.metadata.create(), source.devices, 2, 1024);
             a.append(0, initial);
@@ -446,7 +450,8 @@ void native_replacement_foreground_faults()
                     {
                         auto a = cut.open(true);
                         auto zones = a->report_zones();
-                        auto old_value = initial, new_value = op == 1 ? byte_buffer{} : initial;
+                        auto old_value = initial;
+                        auto new_value = op == 1 ? byte_buffer{} : initial;
                         if (!op)
                         {
                             new_value.insert(new_value.end(), appended.begin(), appended.end());
@@ -527,7 +532,7 @@ void native_replacement_resources()
                 // Model the open destination left by an interrupted foreground write
                 // or spare-band remap. There is only one physical open-zone slot.
                 auto target = rig.replacements.at(0).data;
-                target->write(std::uint64_t(owned ? 1 : 3) * 32 * 512, byte_buffer(1024, 197));
+                target->write(static_cast<std::uint64_t>(owned ? 1 : 3) * 32 * 512, byte_buffer(1024, 197));
                 target->flush();
             }
             rig.restart();
@@ -552,7 +557,8 @@ void native_replacement_scan_budget()
         {
             for (bool corrupt : {false, true})
             {
-                const auto unit = sector * 2, stripe = unit * config.data_members();
+                const auto unit = sector * 2;
+                const auto stripe = unit * config.data_members();
                 native_rig source(config, sector);
                 byte_buffer expected(stripe * 13 + sector);
                 for (std::size_t i = 0; i < expected.size(); ++i)
@@ -579,7 +585,7 @@ void native_replacement_scan_budget()
                 {
                     byte_buffer prefix(
                         rig.base.media[slot]->data->bytes.begin(),
-                        rig.base.media[slot]->data->bytes.begin() + 10 * unit
+                        rig.base.media[slot]->data->bytes.begin() + static_cast<std::ptrdiff_t>(10) * unit
                     );
                     if (corrupt && slot == 0)
                     {
@@ -591,7 +597,8 @@ void native_replacement_scan_budget()
                 }
                 auto counts = std::make_shared<native_io_counts>();
                 auto a = counted_rebuild(rig, counts);
-                std::size_t scan_steps = 0, steps = 0;
+                std::size_t scan_steps = 0;
+                std::size_t steps = 0;
                 byte_buffer other;
                 while (a->rebuild_status())
                 {
@@ -600,7 +607,7 @@ void native_replacement_scan_budget()
                     a->step_rebuild(unit);
                     ++steps;
                     check(
-                        counts->read + counts->written <= (config.members + 2) * unit,
+                        counts->read + counts->written <= (static_cast<std::size_t>(config.members + 2)) * unit,
                         "rebuild data reads plus writes are bounded independently of zone length"
                     );
                     check(counts->largest <= unit, "rebuild data request obeys one-unit test quantum");
@@ -668,7 +675,8 @@ void native_replacement_scan_mutations()
         {
             auto stripe = config.data_members() * 1024;
             native_rig source(config);
-            byte_buffer expected(stripe * 10, 217), other;
+            byte_buffer expected(static_cast<std::size_t>(stripe) * 10, 217);
+            byte_buffer other;
             {
                 stripe_array a(source.metadata.create(), source.devices, 2, 1024);
                 a.append(0, expected);
@@ -691,7 +699,7 @@ void native_replacement_scan_mutations()
                 *counts = {};
                 auto sequence = a->checkpoint_sequence();
                 a->step_rebuild(1024);
-                if (!mutated && counts->written == 0 && counts->read == config.members * 1024
+                if (!mutated && counts->written == 0 && counts->read == static_cast<std::size_t>(config.members) * 1024
                     && sequence == a->checkpoint_sequence())
                 {
                     // The strict all-member verification has begun but not finished.
@@ -709,7 +717,7 @@ void native_replacement_scan_mutations()
                     else if (operation == 2)
                     {
                         a->manage(0, zone_op::reset);
-                        other = byte_buffer(stripe * 2, 227);
+                        other = byte_buffer(static_cast<std::size_t>(stripe) * 2, 227);
                         a->append(1, other);
                         expected = byte_buffer(stripe + 512, 229);
                         a->append(0, expected);

@@ -43,8 +43,13 @@ struct zoned_media_image
     std::shared_ptr<media_image> data;
     physical_geometry geometry;
     std::vector<physical_zone> zones;
-    zoned_media_image(std::string identity, physical_geometry geometry, std::uint32_t zones);
+    zoned_media_image(std::string identity, physical_geometry geometry, std::uint32_t count);
+    // Copies the durable image deeply; simulator tests fork media this way.
     zoned_media_image(const zoned_media_image& other);
+    zoned_media_image(zoned_media_image&&) = default;
+    zoned_media_image& operator=(const zoned_media_image&) = delete;
+    zoned_media_image& operator=(zoned_media_image&&) = default;
+    ~zoned_media_image() = default;
 };
 
 // Separate durable device write pointers from cached data writes. Pointer
@@ -56,11 +61,11 @@ public:
     const std::string& identity() const override;
     std::uint64_t size() const override;
     byte_buffer read(std::uint64_t offset, std::size_t length) const override;
-    void write(std::uint64_t offset, std::span<const std::uint8_t> data) override;
+    void write(std::uint64_t offset, std::span<const std::uint8_t> bytes) override;
     void flush() override;
     const physical_geometry& geometry() const override;
     std::vector<physical_zone> report_zones() const override;
-    void manage_zone(std::uint32_t zone, zone_op operation) override;
+    void manage_zone(std::uint32_t index, zone_op operation) override;
     void power_cut();
     void persist_pending(std::size_t index, std::size_t prefix = SIZE_MAX);
 

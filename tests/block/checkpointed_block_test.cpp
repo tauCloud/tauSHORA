@@ -21,7 +21,8 @@ void native_stripe_verify_on_read()
                 rig.metadata.devices[i] = std::make_shared<shared_flush_metadata>(rig.metadata.devices[i], disk);
             }
         }
-        byte_buffer first(stripe, 17), second(stripe, 91);
+        byte_buffer first(stripe, 17);
+        byte_buffer second(stripe, 91);
         {
             stripe_array array(rig.metadata.create(), rig.devices, 2, 1024);
             array.create_volume("data", 1);
@@ -149,10 +150,10 @@ void fragment_and_writeback_tests()
     }
     ublksrv_io_desc desc[5]{};
     const std::vector<unsigned> tags{0, 1, 2, 3, 4};
-    for (unsigned i = 0; i < 5; ++i)
+    for (auto& i : desc)
     {
-        desc[i].op_flags = UBLK_IO_OP_WRITE;
-        desc[i].nr_sectors = 256;
+        i.op_flags = UBLK_IO_OP_WRITE;
+        i.nr_sectors = 256;
     }
     desc[0].start_sector = 512;
     desc[1].start_sector = 0;
@@ -192,14 +193,17 @@ void native_stripe_pipeline()
     {
         disk = std::make_shared<counted_zoned_device>(disk, counts);
     }
-    byte_buffer first(65536, 7), large(1U << 20, 17), next(65536, 29);
+    byte_buffer first(65536, 7);
+    byte_buffer large(1U << 20, 17);
+    byte_buffer next(65536, 29);
     {
         stripe_array array(rig.metadata.create(), rig.devices, 2, 16384);
         array.create_volume("data", 2);
         auto lease = array.acquire_volume("data");
         lab::native_write_buffer cache(array, "data", lease, stripe_verification::on_read, 1U << 20);
         cache.write(0, first, false, true);
-        std::promise<void> entered, release;
+        std::promise<void> entered;
+        std::promise<void> release;
         auto started = entered.get_future();
         auto gate = release.get_future();
         bool once = true;
@@ -211,7 +215,8 @@ void native_stripe_pipeline()
                 require(gate.wait_for(8s) == std::future_status::ready, errc::io, "pipeline test gate expired");
             }
         };
-        const auto at = first.size() / 512, second = at + large.size() / 512;
+        const auto at = first.size() / 512;
+        const auto second = at + large.size() / 512;
         cache.write(at, large, false, false);
         check(started.wait_for(2s) == std::future_status::ready, "full ordinary batch starts a background write");
         auto append = std::async(std::launch::async, [&] { return cache.write(0, next, true, false); });
@@ -261,7 +266,8 @@ void native_stripe_large_run()
         rig.devices[i] = std::make_shared<counted_zoned_device>(disk, ops);
         rig.metadata.devices[i] = std::make_shared<shared_flush_metadata>(rig.metadata.devices[i], disk);
     }
-    constexpr std::size_t unit = 16384, stripe = 4 * unit;
+    constexpr std::size_t unit = 16384;
+    constexpr std::size_t stripe = 4 * unit;
     byte_buffer run(140 * stripe + 512);
     for (std::size_t i = 0; i < run.size(); ++i)
     {
@@ -336,7 +342,7 @@ void joined_block_checkpoints()
 {
     {
         native_rig rig({raid_layout::raid5, 4}, 512, 6);
-        byte_buffer data(4 * 3 * 512);
+        byte_buffer data(std::size_t{12} * 512);
         for (std::size_t i = 0; i < data.size(); ++i)
         {
             data[i] = static_cast<std::uint8_t>(i / 512 + 31 * i);
@@ -361,21 +367,27 @@ void joined_block_checkpoints()
             {
                 check(
                     array.read_volume("data", lba, 1)
-                        == byte_buffer(data.begin() + lba * 512, data.begin() + (lba + 1) * 512),
+                        == byte_buffer(
+                            data.begin() + static_cast<std::ptrdiff_t>(lba) * 512,
+                            data.begin() + (static_cast<std::ptrdiff_t>(lba + 1)) * 512
+                        ),
                     "volume subrange read selects its rotated data shard"
                 );
             }
             for (const auto& io : counts)
             {
-                check(io->read == 3 * 512, "all four physical members serve healthy reads");
+                check(io->read == std::size_t{3} * 512, "all four physical members serve healthy reads");
             }
             auto& zones = rig.media.front()->zones;
             auto band = std::find_if(zones.begin(), zones.end(), [](const auto& z) { return z.wp != 0; });
             check(band != zones.end(), "rotated write allocated a physical band");
             for (unsigned stripe = 0; stripe < 4; ++stripe)
             {
-                auto shards = encode_shards(rig.metadata.config, std::span(data).subspan(stripe * 1536, 1536));
-                auto offset = (band - zones.begin()) * 32 * 512 + stripe * 512;
+                auto shards = encode_shards(
+                    rig.metadata.config,
+                    std::span(data).subspan(static_cast<std::size_t>(stripe) * 1536, 1536)
+                );
+                auto offset = (band - zones.begin()) * 32 * 512 + static_cast<std::ptrdiff_t>(stripe) * 512;
                 for (unsigned logical = 0; logical < 4; ++logical)
                 {
                     const auto& disk = rig.media[(logical + stripe) % 4]->data->bytes;
@@ -419,13 +431,13 @@ void joined_block_checkpoints()
             stripe_array array(many.metadata.create(), many.devices, 5, 512);
             array.grow_pool(1);
             array.write(array.report_zones().at(5).start, byte_buffer(512, 67));
-            array.write(0, byte_buffer(3 * 512, 71));
+            array.write(0, byte_buffer(std::size_t{3} * 512, 71));
         }
         many.restart({2});
         auto array = block_array(many);
         check(
             array->read(array->report_zones().at(5).start, 1) == byte_buffer(512, 67)
-                && array->read(0, 3) == byte_buffer(3 * 512, 71),
+                && array->read(0, 3) == byte_buffer(std::size_t{3} * 512, 71),
             "compact tail reservation supports growth, sealed data and degraded reopen in 10 MiB of CMR"
         );
     }
@@ -444,7 +456,7 @@ void joined_block_checkpoints()
         }
         array.write(0, data);
         check(
-            io->largest == 4096 && io->written == 4 * 4096,
+            io->largest == 4096 && io->written == std::size_t{4} * 4096,
             "four full stripes append as one contiguous write per member"
         );
         io->read = 0;
@@ -480,7 +492,7 @@ void joined_block_checkpoints()
     rig.restart();
     {
         native_rig large(rig);
-        byte_buffer batch(block_volume::max_joined_blocks * 4096);
+        byte_buffer batch(static_cast<std::size_t>(block_volume::max_joined_blocks) * 4096);
         for (std::size_t i = 0; i < batch.size(); ++i)
         {
             batch[i] = i / 4096;
@@ -489,7 +501,10 @@ void joined_block_checkpoints()
             auto array = std::make_shared<stripe_array>(large.metadata.create(), large.devices, 5, 65536);
             array->create_volume("block", 5);
             block_volume block(array, "block", 256);
-            block.write(0, byte_buffer(32 * 4096)); // Admit the segment before timing the joined publication.
+            block.write(
+                0,
+                byte_buffer(std::size_t{32} * 4096)
+            ); // Admit the segment before timing the joined publication.
             auto seq = array->checkpoint_sequence();
             check(
                 block.try_join_write(63, batch) && array->checkpoint_sequence() == seq + 1,
@@ -505,7 +520,11 @@ void joined_block_checkpoints()
         for (unsigned i = 0; i < block_volume::max_joined_blocks; i += 32)
         {
             check(
-                recovered.read(63 + i, 32) == byte_buffer(batch.begin() + i * 4096, batch.begin() + (i + 32) * 4096),
+                recovered.read(63 + i, 32)
+                    == byte_buffer(
+                        batch.begin() + static_cast<std::ptrdiff_t>(i) * 4096,
+                        batch.begin() + (static_cast<std::ptrdiff_t>(i + 32)) * 4096
+                    ),
                 "joined data and map recover across leaf boundaries with one RAID5 member missing"
             );
         }
@@ -523,7 +542,7 @@ void joined_block_checkpoints()
         {
             member = std::make_shared<counted_zoned_device>(member, counters);
         }
-        byte_buffer data(240 * 4096);
+        byte_buffer data(std::size_t{240} * 4096);
         for (std::size_t i = 0; i < data.size(); ++i)
         {
             data[i] = i / 4096;
@@ -556,7 +575,7 @@ void joined_block_checkpoints()
                 std::any_of(zones.begin() + 1, zones.end(), [](auto z) { return z.wp - z.start == 480; }),
                 "480 packed 4KiB records consume exactly 480 sectors"
             );
-            byte_buffer run(1008 * 4096, 72);
+            byte_buffer run(std::size_t{1008} * 4096, 72);
             auto before = array->checkpoint_sequence();
             check(
                 block.join_limit_blocks() == 1008 && block.try_join_write(480, run)
@@ -615,7 +634,7 @@ void joined_block_checkpoints()
             // Admit the destination and align the append cursor for both layouts.
             for (unsigned at = 0; at < 48; at += 16)
             {
-                block.write(at, byte_buffer(16 * 4096, 83));
+                block.write(at, byte_buffer(std::size_t{16} * 4096, 83));
             }
             for (auto& dev : meta)
             {
@@ -626,7 +645,7 @@ void joined_block_checkpoints()
             {
                 const auto count = std::min(480 - written, block.join_limit_blocks());
                 check(
-                    block.try_join_write(48 + written, byte_buffer(count * 4096, 77)),
+                    block.try_join_write(48 + written, byte_buffer(static_cast<std::size_t>(count) * 4096, 77)),
                     "queued writes fit the admitted segment"
                 );
                 written += count;
@@ -643,7 +662,8 @@ void joined_block_checkpoints()
             check(block.read(527, 1) == byte_buffer(4096, 77), "member-work comparison includes acknowledged data");
             return result;
         };
-        auto before = measure(false), after = measure(true);
+        auto before = measure(false);
+        auto after = measure(true);
         check(
             after.read * 2 == before.read && after.certificates < before.certificates && after.flushes < before.flushes,
             "packing halves strict data readback and reduces barriers and durable certificate writes"
@@ -661,10 +681,10 @@ void joined_block_checkpoints()
         auto array = std::make_shared<stripe_array>(rig.metadata.create(), rig.devices, 5, 65536);
         array->create_volume("block", 5);
         block_volume block(array, "block", 64);
-        block.write(0, byte_buffer(32 * 4096, 31)); // Allocate the band's first stripe.
+        block.write(0, byte_buffer(std::size_t{32} * 4096, 31)); // Allocate the band's first stripe.
         io->read = 0;
         check(
-            block.read(0, 32) == byte_buffer(32 * 4096, 31) && io->read == 3 * 65536,
+            block.read(0, 32) == byte_buffer(std::size_t{32} * 4096, 31) && io->read == std::size_t{3} * 65536,
             "a contiguous 128 KiB read verifies the sealed stripe once and reads the remainder from its tail"
         );
         io->read = 0;
@@ -699,7 +719,7 @@ void joined_block_checkpoints()
             );
         }
         before = array->checkpoint_sequence();
-        block.write(1, byte_buffer(32 * 4096, 41));
+        block.write(1, byte_buffer(std::size_t{32} * 4096, 41));
         block.flush();
         check(
             array->checkpoint_sequence() == before + 1,
@@ -710,14 +730,14 @@ void joined_block_checkpoints()
         native_rig separate(rig);
         std::shared_ptr<stripe_array> array = block_array(separate);
         block_volume block(array, "block");
-        byte_buffer combined(64 * 4096, 23);
+        byte_buffer combined(std::size_t{64} * 4096, 23);
         check(block.try_join_write(0, combined), "adjacent requests fit in one protected segment");
         auto seq = array->checkpoint_sequence();
         check(
             block.try_join_write(0, combined) && array->checkpoint_sequence() == seq + 1,
             "two 128 KiB requests share one durable checkpoint"
         );
-        check(block.read(32, 32) == byte_buffer(32 * 4096, 23), "second half of joined write is readable");
+        check(block.read(32, 32) == byte_buffer(std::size_t{32} * 4096, 23), "second half of joined write is readable");
         check(!block.try_join_write(1, combined), "joined range cannot cross the logical device boundary");
     }
     {
@@ -726,7 +746,7 @@ void joined_block_checkpoints()
         byte_buffer bytes(keys.size() * 4096);
         for (unsigned i = 0; i < keys.size(); ++i)
         {
-            std::fill_n(bytes.begin() + i * 4096, 4096, static_cast<std::uint8_t>(91 + i));
+            std::fill_n(bytes.begin() + static_cast<std::ptrdiff_t>(i) * 4096, 4096, static_cast<std::uint8_t>(91 + i));
         }
         {
             std::shared_ptr<stripe_array> array = block_array(separate);
@@ -747,7 +767,8 @@ void joined_block_checkpoints()
             }
             std::swap(scattered[62], scattered[63]);
             check(
-                !block.try_join_write(0, byte_buffer(64 * 4096, 23), scattered) && array->checkpoint_sequence() == seq,
+                !block.try_join_write(0, byte_buffer(std::size_t{64} * 4096, 23), scattered)
+                    && array->checkpoint_sequence() == seq,
                 "a large noncontiguous batch falls back before using the legacy map path reserve"
             );
             check(
@@ -779,31 +800,32 @@ void joined_block_checkpoints()
         {
             auto array = block_array(shared);
             block_volume block(std::move(array), "block");
-            block.write(0, byte_buffer(32 * 4096, 81));
+            block.write(0, byte_buffer(std::size_t{32} * 4096, 81));
             auto commands = ops->commands;
-            block.write(0, byte_buffer(32 * 4096, 82));
+            block.write(0, byte_buffer(std::size_t{32} * 4096, 82));
             block.flush();
             check(
                 ops->data_flushes == 0 && ops->written && ops->commands == commands,
                 "same-band appends share the CMR barrier and retain one open band"
             );
             ops->bad_shard = true;
-            rejects([&] { block.write(0, byte_buffer(32 * 4096, 83)); });
+            rejects([&] { block.write(0, byte_buffer(std::size_t{32} * 4096, 83)); });
         }
         shared.restart({1});
         block_volume block(block_array(shared), "block");
         check(
-            block.read(0, 32) == byte_buffer(32 * 4096, 82),
+            block.read(0, 32) == byte_buffer(std::size_t{32} * 4096, 82),
             "failed shared-barrier readback leaves the last fsync recoverable after one member loss"
         );
     }
     {
-        native_rig previous(rig), published(previous);
+        native_rig previous(rig);
+        native_rig published(previous);
         std::uint64_t seq;
         {
             std::shared_ptr<stripe_array> array = block_array(published);
             block_volume block(array, "block");
-            block.write(0, byte_buffer(32 * 4096, 95));
+            block.write(0, byte_buffer(std::size_t{32} * 4096, 95));
             seq = array->checkpoint_sequence();
         }
         const auto bank = (seq % 2) * checkpoint_store::bank_size;
@@ -813,11 +835,9 @@ void joined_block_checkpoints()
             for (std::size_t i = intact; i < cut.metadata.media.size(); ++i)
             {
                 // Leave a prefix of the new certificate over the old bank.
-                std::copy_n(
-                    previous.metadata.media[i]->bytes.begin() + bank + 31,
-                    checkpoint_store::page_size - 31,
-                    cut.metadata.media[i]->bytes.begin() + bank + 31
-                );
+                const auto from = std::span(previous.metadata.media[i]->bytes).subspan(bank + 31);
+                const auto to = std::span(cut.metadata.media[i]->bytes).subspan(bank + 31);
+                std::copy_n(from.begin(), checkpoint_store::page_size - 31, to.begin());
             }
             cut.restart();
             std::shared_ptr<stripe_array> array = block_array(cut);
@@ -838,7 +858,7 @@ void joined_block_checkpoints()
         block_volume block(block_array(rig), "block");
         check(
             !block.recovery_stats().records_read && block.read(0, 1) == byte_buffer(4096, 37)
-                && block.read(1, 32) == byte_buffer(32 * 4096, 41),
+                && block.read(1, 32) == byte_buffer(std::size_t{32} * 4096, 41),
             "joined roots recover acknowledged data with one member missing"
         );
     }
@@ -878,7 +898,7 @@ void checkpointed_recovery_boundaries()
         base.restart();
         {
             block_volume block(block_array(base, true), "block", 64);
-            block.write(0, byte_buffer(32 * 4096, 31));
+            block.write(0, byte_buffer(std::size_t{32} * 4096, 31));
         }
         auto append_suffix = [](native_rig& rig, unsigned mode)
         {
@@ -935,7 +955,7 @@ void checkpointed_recovery_boundaries()
             block_volume block(array, "block");
             check(block.recovery_stats().records_read == 32, "read-only maximum suffix is bounded to 32 records");
             check(
-                block.read(0, 32) == byte_buffer(32 * 4096, 47),
+                block.read(0, 32) == byte_buffer(std::size_t{32} * 4096, 47),
                 "read-only suffix overlay survives maximum member loss"
             );
             check(!block.writable(), "unpublished suffix remains read-only without a writable root");
@@ -958,7 +978,7 @@ void checkpointed_recovery_boundaries()
         {
             block_volume block(block_array(suffix), "block");
             check(
-                block.recovery_stats().records_read == 0 && block.read(0, 32) == byte_buffer(32 * 4096, 47)
+                block.recovery_stats().records_read == 0 && block.read(0, 32) == byte_buffer(std::size_t{32} * 4096, 47)
                     && block.read(32, 1) == byte_buffer(4096, 59),
                 "replayed root survives another zero-scan restart"
             );
@@ -1091,10 +1111,10 @@ void checkpointed_format_faults()
                         block = std::make_unique<block_volume>(array, "block");
                     }
                     check(
-                        block->recovery_stats().checkpointed && block->read(0, 4) == byte_buffer(4 * 4096),
+                        block->recovery_stats().checkpointed && block->read(0, 4) == byte_buffer(std::size_t{4} * 4096),
                         "format is retryable or recoverable with empty contents"
                     );
-                    block->write(0, byte_buffer(4 * 4096, 73));
+                    block->write(0, byte_buffer(std::size_t{4} * 4096, 73));
                     block->scrub();
                 }
                 for (std::uint32_t a = 0; a < config.members; ++a)
@@ -1108,7 +1128,8 @@ void checkpointed_format_faults()
                         cut.restart({a, b});
                         block_volume block(block_array(cut), "block");
                         check(
-                            block.recovery_stats().records_read == 0 && block.read(0, 4) == byte_buffer(4 * 4096, 73),
+                            block.recovery_stats().records_read == 0
+                                && block.read(0, 4) == byte_buffer(std::size_t{4} * 4096, 73),
                             "resumed format protects acknowledged data against maximum loss"
                         );
                         ++scenarios;
@@ -1134,7 +1155,7 @@ void checkpointed_large_summary()
             auto array = std::make_shared<stripe_array>(rig.metadata.create(), rig.devices, 600, 1024);
             array->create_volume("block", 600);
             block_volume block(array, "block", 8);
-            block.write(0, byte_buffer(8 * 4096, 67));
+            block.write(0, byte_buffer(std::size_t{8} * 4096, 67));
             block.discard(3, 1);
             block.scrub();
             check(

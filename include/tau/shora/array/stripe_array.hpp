@@ -69,20 +69,20 @@ public:
     byte_buffer read(std::uint64_t lba, std::uint32_t blocks) const;
     void write(std::uint64_t lba, std::span<const std::uint8_t> bytes);
     std::uint64_t append(std::uint32_t zone, std::span<const std::uint8_t> bytes);
-    void manage(std::uint32_t zone, zone_op operation);
+    void manage(std::uint32_t index, zone_op operation);
     void flush() const;
     void scrub() const;
-    void repair_zone(std::uint32_t zone);
+    void repair_zone(std::uint32_t index);
     void begin_maintenance(stripe_maintenance_kind kind);
     bool step_maintenance(std::size_t max_bytes = 1_MiB);
     void pause_maintenance(bool paused);
     void cancel_maintenance();
     std::optional<stripe_maintenance> maintenance_status() const;
-    void create_volume(const std::string& id, std::uint32_t zones);
+    void create_volume(const std::string& id, std::uint32_t count);
     // Atomically claim an otherwise empty group (used by pool bootstrap).
     void initialize_volumes(const std::map<std::string, std::uint32_t>& volumes);
-    void grow_pool(std::uint32_t zones);
-    void grow_volume(const std::string& id, std::uint32_t zones);
+    void grow_pool(std::uint32_t count);
+    void grow_volume(const std::string& id, std::uint32_t count);
     stripe_zone_report report_volume_zone(const std::string& id, std::uint64_t zone) const;
     std::vector<stripe_zone_report> report_volume(const std::string& id) const;
     std::vector<std::string> volume_ids() const;
@@ -108,13 +108,13 @@ public:
     );
     std::uint64_t append_volume(
         const std::string& id,
-        std::uint32_t zone,
+        std::uint32_t index,
         std::span<const std::uint8_t> bytes,
         const std::shared_ptr<void>& lease = {}
     );
     void manage_volume(
         const std::string& id,
-        std::uint32_t zone,
+        std::uint32_t index,
         zone_op operation,
         const std::shared_ptr<void>& lease = {}
     );
@@ -161,7 +161,7 @@ public:
     // Prepared reads are valid while the owning export holds its volume lease
     // and excludes mutations until the batch completes.
     std::function<byte_buffer()> prepare_stripe_read(
-        const std::string& volume,
+        const std::string& id,
         std::uint64_t lba,
         std::uint32_t sectors
     ) const;
@@ -181,7 +181,7 @@ private:
     friend class storage_pool;
     friend class block_volume;
     std::function<byte_buffer()> record_read(
-        const std::string& volume,
+        const std::string& id,
         std::uint64_t lba,
         std::uint32_t sectors,
         bool verify_shard = false
@@ -305,7 +305,7 @@ private:
         stripe_verification verification = stripe_verification::on_commit
     );
     bool reclaim(bool one_operation = false, std::uint32_t keep_open = no_band);
-    void ensure_band(std::uint32_t zone, bool force = false);
+    void ensure_band(std::uint32_t index, bool force = false);
     void authorize_zone(std::uint32_t zone, const std::shared_ptr<void>& lease) const;
     void write_locked(
         std::uint64_t lba,
@@ -316,7 +316,7 @@ private:
     );
     byte_buffer read_locked(std::uint64_t lba, std::uint32_t blocks) const;
     stripe_zone_report volume_zone_report(const std::vector<std::uint32_t>& extents, std::size_t zone) const;
-    void manage_locked(std::uint32_t zone, zone_op operation, const std::shared_ptr<void>& lease = {});
+    void manage_locked(std::uint32_t index, zone_op operation, const std::shared_ptr<void>& lease = {});
     const std::vector<std::uint32_t>& volume(const std::string& id) const;
     std::vector<std::uint32_t> allocate(std::uint32_t count) const;
     void publish_volumes(std::map<std::string, std::vector<std::uint32_t>> volumes);
@@ -324,10 +324,10 @@ private:
     std::uint64_t tail_region_size() const;
     byte_buffer encode_tail(std::uint32_t index, const zone_mapping& z) const;
     std::uint64_t tail_offset(std::uint32_t index, const zone_mapping& z) const;
-    void persist_tail(std::uint32_t zone, const zone_mapping& mapping);
+    void persist_tail(std::uint32_t index, const zone_mapping& z);
     byte_buffer recover_tail(
-        std::uint32_t zone,
-        const zone_mapping& mapping,
+        std::uint32_t index,
+        const zone_mapping& z,
         std::uint32_t length,
         std::uint32_t checksum,
         bool require_all = false
@@ -336,7 +336,7 @@ private:
     stripe_rebuild decode_rebuild(decoder& decoder) const;
     byte_buffer encode_maintenance() const;
     void decode_maintenance(decoder& decoder);
-    void repair_tail_member(std::uint32_t zone, std::uint32_t member);
+    void repair_tail_member(std::uint32_t index, std::uint32_t member);
     bool pending_target(std::uint32_t zone, std::uint32_t member) const;
 };
 } // namespace tau::shora

@@ -25,10 +25,12 @@ pool_binding binding(const stripe_array& array)
     for (const auto& id : array.volume_ids())
     {
         require(id.starts_with("tau-pool/"), errc::invalid, "group has an unrelated native volume");
-        auto first = id.find('/', 9), second = first == std::string::npos ? first : id.find('/', first + 1);
+        auto first = id.find('/', 9);
+        auto second = first == std::string::npos ? first : id.find('/', first + 1);
         require(first != std::string::npos && second != std::string::npos, errc::corrupt, "invalid pool binding");
-        auto pool = id.substr(9, first - 9), group = id.substr(first + 1, second - first - 1),
-             role = id.substr(second + 1);
+        auto pool = id.substr(9, first - 9);
+        auto group = id.substr(first + 1, second - first - 1);
+        auto role = id.substr(second + 1);
         require(
             !pool.empty() && !group.empty() && pool.size() <= 40 && group.size() <= 40
                 && (b.pool.empty() || (b.pool == pool && b.group == group)),
@@ -56,7 +58,7 @@ void disjoint(const std::vector<std::shared_ptr<stripe_array>>& arrays)
     std::set<std::string> members;
     for (const auto& array : arrays)
     {
-        require(bool(array), errc::invalid, "null pool group");
+        require(static_cast<bool>(array), errc::invalid, "null pool group");
         for (const auto& id : array->group_info().members)
         {
             require(members.insert(id).second, errc::invalid, "pool groups share a member identity");
@@ -174,7 +176,7 @@ byte_buffer storage_pool::encode(const state_data& s)
                 (void)v;
                 if (std::binary_search(b.volumes.begin(), b.volumes.end(), name))
                 {
-                    mask |= std::uint64_t(1) << index;
+                    mask |= std::uint64_t{1} << index;
                 }
                 ++index;
             }
@@ -182,8 +184,12 @@ byte_buffer storage_pool::encode(const state_data& s)
         }
     }
     auto bytes = frame(e.bytes);
-    require(bytes.size() <= bank_blocks * translated_block_size, errc::no_space, "bounded pool directory is full");
-    bytes.resize(bank_blocks * translated_block_size);
+    require(
+        bytes.size() <= static_cast<std::size_t>(bank_blocks) * translated_block_size,
+        errc::no_space,
+        "bounded pool directory is full"
+    );
+    bytes.resize(static_cast<std::size_t>(bank_blocks) * translated_block_size);
     return bytes;
 }
 
@@ -266,7 +272,7 @@ storage_pool::state_data storage_pool::decode(std::span<const std::uint8_t> byte
             for (const auto& [name, v] : s.volumes)
             {
                 (void)v;
-                if (mask & (std::uint64_t(1) << index))
+                if (mask & (std::uint64_t{1} << index))
                 {
                     b.volumes.push_back(name);
                 }
@@ -359,7 +365,7 @@ void storage_pool::validate(const state_data& s)
         // Potential is at most 1024; each strict rational decrease is at least
         // 1/(1024*1024), so even the loosest possible campaign has this bound.
         require(
-            b.epoch && b.epoch <= s.sequence && b.completed <= (std::uint64_t(1) << 30) && !b.volumes.empty()
+            b.epoch && b.epoch <= s.sequence && b.completed <= (std::uint64_t{1} << 30) && !b.volumes.empty()
                 && b.volumes.size() <= 64 && std::is_sorted(b.volumes.begin(), b.volumes.end())
                 && std::adjacent_find(b.volumes.begin(), b.volumes.end()) == b.volumes.end(),
             errc::corrupt,
@@ -540,49 +546,49 @@ void storage_pool::commit(state_data next)
 
 std::string storage_pool::id() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return state_.id;
 }
 
 std::string storage_pool::name() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return state_.name;
 }
 
 std::vector<pool_group> storage_pool::groups() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return state_.groups;
 }
 
 std::map<std::string, pool_volume> storage_pool::volumes() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return state_.volumes;
 }
 
 std::optional<pool_move> storage_pool::move_status() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return state_.move;
 }
 
 std::uint64_t storage_pool::sequence() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return state_.sequence;
 }
 
 bool storage_pool::group_available(std::uint32_t group) const
 {
-    std::lock_guard lock(mutex_);
-    return group < attached_.size() && bool(attached_[group].array);
+    std::scoped_lock lock(mutex_);
+    return group < attached_.size() && static_cast<bool>(attached_[group].array);
 }
 
 bool storage_pool::group_writable(std::uint32_t group) const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return !poisoned_ && group < attached_.size() && attached_[group].array && attached_[group].array->writable();
 }
 
@@ -640,9 +646,9 @@ void storage_pool::prepare(pool_extent& x)
 
 void storage_pool::add_group(std::shared_ptr<stripe_array> group)
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     can_modify();
-    require(bool(group), errc::invalid, "null pool group");
+    require(static_cast<bool>(group), errc::invalid, "null pool group");
     std::vector<std::shared_ptr<stripe_array>> arrays{group};
     for (const auto& a : attached_)
     {
@@ -745,7 +751,7 @@ std::vector<pool_extent> storage_pool::allocate(const pool_group& policy, std::u
 
 void storage_pool::create_volume(const std::string& name, std::uint32_t count, const std::string& policy_id)
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     can_modify();
     require(!state_.balance, errc::resource, "finish or cancel balance before allocating volumes");
     require(
@@ -782,37 +788,34 @@ void storage_pool::create_volume(const std::string& name, std::uint32_t count, c
 
 std::uint32_t storage_pool::block_size(const std::string& name) const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return state_.groups[volume(name).extents.front().group].block_size;
 }
 
 std::uint64_t storage_pool::anchor_stripe_bytes() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return attached(0).array->stripe_bytes();
 }
 
 bool storage_pool::volume_writable(const std::string& name) const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     const auto& v = volume(name);
     if (poisoned_ || !catalog_->writable())
     {
         return false;
     }
-    for (const auto& x : v.extents)
-    {
-        if (!attached_[x.group].array || !attached_[x.group].array->writable())
-        {
-            return false;
-        }
-    }
-    return true;
+    return std::all_of(
+        v.extents.begin(),
+        v.extents.end(),
+        [&](const pool_extent& x) { return attached_[x.group].array && attached_[x.group].array->writable(); }
+    );
 }
 
 std::shared_ptr<void> storage_pool::acquire_volume(const std::string& name, bool stable)
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     (void)volume(name);
     require(
         !stable || !state_.balance
@@ -854,7 +857,7 @@ void storage_pool::authorize_volume(const std::string& name, const std::shared_p
 
 void storage_pool::grow_volume(const std::string& name, std::uint32_t count, const std::shared_ptr<void>& lease)
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     can_modify();
     const auto& v = volume(name);
     require(!state_.balance, errc::resource, "finish or cancel balance before growing volumes");
@@ -896,7 +899,7 @@ void storage_pool::grow_volume(const std::string& name, std::uint32_t count, con
 
 std::vector<stripe_zone_report> storage_pool::report_volume(const std::string& name) const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     std::vector<stripe_zone_report> result;
     for (const auto& x : volume(name).extents)
     {
@@ -915,7 +918,7 @@ std::function<byte_buffer()> storage_pool::record_read(
     std::uint32_t sectors
 ) const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     const auto& v = volume(name);
     const auto length = state_.groups[v.extents.front().group].zone_blocks;
     const auto& extent = v.extents.at(lba / length);
@@ -925,7 +928,7 @@ std::function<byte_buffer()> storage_pool::record_read(
 
 byte_buffer storage_pool::read(const std::string& name, std::uint64_t lba, std::uint32_t blocks) const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     const auto& v = volume(name);
     const auto& g = state_.groups[v.extents[0].group];
     auto limit = checked_mul(v.extents.size(), g.zone_blocks);
@@ -941,7 +944,7 @@ byte_buffer storage_pool::read(const std::string& name, std::uint64_t lba, std::
         return a.array->read_volume(a.volume, x.zone * g.zone_blocks + lba % g.zone_blocks, blocks);
     }
     byte_buffer result;
-    result.reserve(std::size_t(blocks) * g.block_size);
+    result.reserve(static_cast<std::size_t>(blocks) * g.block_size);
     while (blocks)
     {
         const auto& x = v.extents[lba / g.zone_blocks];
@@ -1011,7 +1014,7 @@ void storage_pool::write(
     const std::shared_ptr<void>& lease
 )
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     authorize_volume(name, lease);
     write_locked(name, lba, bytes);
 }
@@ -1025,7 +1028,7 @@ void storage_pool::write_indexed(
     const std::shared_ptr<void>& lease
 )
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     authorize_volume(name, lease);
     stripe_array::index_update update{index_name(name), changes, std::move(context)};
     write_locked(name, lba, bytes, &update);
@@ -1038,7 +1041,7 @@ std::uint64_t storage_pool::append(
     const std::shared_ptr<void>& lease
 )
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     authorize_volume(name, lease);
     const auto& v = volume(name);
     require(zone < v.extents.size(), errc::bounds, "pool append zone out of bounds");
@@ -1051,7 +1054,7 @@ std::uint64_t storage_pool::append(
 
 void storage_pool::manage(const std::string& name, std::uint32_t zone, zone_op op, const std::shared_ptr<void>& lease)
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     authorize_volume(name, lease);
     const auto& v = volume(name);
     require(zone < v.extents.size(), errc::bounds, "pool zone out of bounds");
@@ -1067,7 +1070,7 @@ void storage_pool::manage(const std::string& name, std::uint32_t zone, zone_op o
 
 void storage_pool::flush() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     require(!poisoned_, errc::io, "pool needs recovery");
     for (const auto& a : attached_)
     {
@@ -1080,7 +1083,7 @@ void storage_pool::flush() const
 
 void storage_pool::scrub() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     for (std::uint32_t i = 0; i < attached_.size(); ++i)
     {
         attached(i).array->scrub();
@@ -1096,7 +1099,7 @@ void storage_pool::begin_move(
     bool paused
 )
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     require(!state_.balance, errc::resource, "balance owns pool migration");
     begin_move_locked(name, zone, target, lease, paused);
 }
@@ -1148,7 +1151,7 @@ void storage_pool::begin_move_locked(
 
 bool storage_pool::step_move(std::size_t max_bytes)
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     require(!state_.balance, errc::resource, "balance owns pool migration");
     return step_move_locked(max_bytes);
 }
@@ -1156,8 +1159,7 @@ bool storage_pool::step_move(std::size_t max_bytes)
 bool storage_pool::step_move_locked(std::size_t max_bytes)
 {
     can_modify();
-    require(state_.move.has_value(), errc::invalid, "no pool migration");
-    auto m = *state_.move;
+    auto m = require_value(state_.move, errc::invalid, "no pool migration");
     if (m.paused)
     {
         return false;
@@ -1242,17 +1244,16 @@ bool storage_pool::step_move_locked(std::size_t max_bytes)
 
 void storage_pool::pause_move(bool paused)
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     require(!state_.balance, errc::resource, "balance owns pool migration");
-    require(state_.move.has_value(), errc::invalid, "no pool migration");
     auto next = state_;
-    next.move->paused = paused;
+    require_value(next.move, errc::invalid, "no pool migration").paused = paused;
     commit(std::move(next));
 }
 
 void storage_pool::cancel_move()
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     require(!state_.balance, errc::resource, "balance owns pool migration");
     require(state_.move.has_value(), errc::invalid, "no pool migration");
     auto next = state_;

@@ -78,8 +78,15 @@ CheckOptions:
   - { key: readability-identifier-naming.MacroDefinitionCase,        value: UPPER_CASE }
   - { key: readability-identifier-naming.MacroDefinitionPrefix,      value: TAU_SHORA_ }
   - { key: readability-braces-around-statements.ShortStatementLines, value: 0 }
-  - { key: performance-unnecessary-value-param.AllowedTypes,         value: 'std::shared_ptr;std::function' }
+  - { key: performance-unnecessary-value-param.AllowedTypes,         value: 'std::shared_ptr;std::function;std::stop_token' }
   - { key: cppcoreguidelines-special-member-functions.AllowSoleDefaultDtor, value: true }
   - { key: cppcoreguidelines-special-member-functions.AllowMissingMoveFunctionsWhenCopyIsDeleted, value: true }
   - { key: cppcoreguidelines-special-member-functions.AllowImplicitlyDeletedCopyOrMove, value: true }
   - { key: misc-const-correctness.AnalyzeValues,                     value: false }
+  # A simulated power cut ends the operation under test; the test then inspects recovery. An optional
+  # cache insert that cannot allocate is skipped, because the write is already durable on HDD.
+  # Copying a simulator rig forks its durable media: the copy is an independent experiment, not a cost.
+  - { key: performance-unnecessary-copy-initialization.AllowedTypes, value: 'test_rig;native_rig;native_replacement_rig;pool_rig;cache_rig' }
+  # Container sizes and indexes are size_t; adding them to iterators converts to difference_type everywhere.
+  - { key: bugprone-narrowing-conversions.IgnoreConversionFromTypes, value: 'size_t;std::size_t;size_type' }
+  - { key: bugprone-empty-catch.AllowEmptyCatchForExceptions,       value: 'tau::shora::power_cut_event;std::bad_alloc' }

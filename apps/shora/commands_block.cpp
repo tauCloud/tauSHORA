@@ -47,7 +47,7 @@ void add_block_commands(std::vector<command>& commands)
                     reinterpret_cast<const char*>(bytes.data()),
                     static_cast<std::streamsize>(bytes.size())
                 );
-                require(bool(std::cout), errc::io, "pool block output write failed");
+                require(static_cast<bool>(std::cout), errc::io, "pool block output write failed");
             }
         },
     });
@@ -128,7 +128,7 @@ void add_block_commands(std::vector<command>& commands)
                     reinterpret_cast<const char*>(payload.data()),
                     static_cast<std::streamsize>(payload.size())
                 );
-                require(bool(std::cout), errc::io, "block output write failed");
+                require(static_cast<bool>(std::cout), errc::io, "block output write failed");
             }
         },
     });

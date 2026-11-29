@@ -4,6 +4,7 @@
 #include <cerrno>
 #include <cstring>
 #include <filesystem>
+#include <utility>
 
 #include <fcntl.h>
 #include <sys/file.h>
@@ -20,6 +21,14 @@ constexpr std::uint64_t max_size = 1ULL << 40;
 struct owned_fd
 {
     int fd = -1;
+
+    explicit owned_fd(int value = -1)
+        : fd(value)
+    {
+    }
+
+    owned_fd(const owned_fd&) = delete;
+    owned_fd& operator=(const owned_fd&) = delete;
 
     ~owned_fd()
     {
@@ -192,13 +201,14 @@ std::shared_ptr<file_device> file_device::open(const std::string& path, bool wri
     owned_fd file{::open(path.c_str(), (writable ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)};
     require(file.fd >= 0, errc::io, io_error("open device file"));
     lock_file(file.fd, writable);
-    auto first = read_header(file.fd, 0), second = read_header(file.fd, header_size);
-    require(first || second, errc::corrupt, "both device bootstrap copies are invalid");
+    auto first = read_header(file.fd, 0);
+    auto second = read_header(file.fd, header_size);
     require(!first || !second || first == second, errc::corrupt, "conflicting device bootstrap copies");
-    auto [id, bytes] = first ? *first : *second;
+    auto [id, bytes] =
+        first ? *first : require_value(second, errc::corrupt, "both device bootstrap copies are invalid");
     struct stat st{};
     require(
-        ::fstat(file.fd, &st) == 0 && st.st_size == static_cast<off_t>(bytes + data_offset),
+        ::fstat(file.fd, &st) == 0 && std::cmp_equal(st.st_size, bytes + data_offset),
         errc::corrupt,
         "device file length differs from bootstrap"
     );

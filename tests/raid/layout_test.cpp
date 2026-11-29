@@ -5,7 +5,7 @@ namespace tau::shora::test
 {
 void raid_tests()
 {
-    std::mt19937 rng(1537);
+    std::mt19937 rng(1537); // NOLINT(bugprone-random-generator-seed): fixed seeds reproduce failures
     for (raid_config config : {raid_config{raid_layout::stripe, 1}, {raid_layout::stripe, 4}, {raid_layout::raid10, 4}})
     {
         byte_buffer bytes(1027);
@@ -85,9 +85,10 @@ void raid_tests()
                         continue;
                     }
                     std::vector<std::optional<byte_buffer>> shards;
+                    shards.reserve(encoded.size());
                     for (auto& shard : encoded)
                     {
-                        shards.push_back(shard);
+                        shards.emplace_back(shard);
                     }
                     shards[a].reset();
                     shards[b].reset();
@@ -95,9 +96,10 @@ void raid_tests()
                 }
             }
             std::vector<std::optional<byte_buffer>> bad;
+            bad.reserve(encoded.size());
             for (auto& shard : encoded)
             {
-                bad.push_back(shard);
+                bad.emplace_back(shard);
             }
             (*bad[0])[0] ^= 1;
             rejects([&] { decode_shards(config, bad, payload.size()); });

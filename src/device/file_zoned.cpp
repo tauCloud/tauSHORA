@@ -149,16 +149,9 @@ std::shared_ptr<file_zoned_device> file_zoned_device::open(const std::string& pa
 {
     auto file = file_device::open(path, writable);
     std::optional<byte_buffer> selected;
-    for (std::uint64_t offset : {std::uint64_t(0), page})
+    for (std::uint64_t offset : {std::uint64_t{0}, page})
     {
-        std::optional<byte_buffer> raw;
-        try
-        {
-            raw = unframe(file->read(offset, page));
-        }
-        catch (const error&)
-        {
-        }
+        auto raw = try_or_none([&] { return unframe(file->read(offset, page)); });
         if (!raw)
         {
             continue;
@@ -168,8 +161,7 @@ std::shared_ptr<file_zoned_device> file_zoned_device::open(const std::string& pa
         require(!selected || *selected == *raw, errc::corrupt, "conflicting zoned file labels");
         selected = std::move(raw);
     }
-    require(selected.has_value(), errc::corrupt, "both zoned file labels invalid");
-    decoder d{*selected};
+    decoder d{require_value(selected, errc::corrupt, "both zoned file labels invalid")};
     (void)d.string();
     (void)d.u32();
     require(d.string() == file->identity(), errc::corrupt, "zoned file identity mismatch");
@@ -219,38 +211,38 @@ void file_zoned_device::load_pointers()
     {
         for (std::uint64_t slot = 0; slot < 2; ++slot)
         {
-            try
-            {
-                auto raw = unframe(file_->read(records_offset_ + (2ULL * index + slot) * page, page));
-                decoder d{raw};
-                require(
-                    d.string() == "tauSHORA-zone-pointer" && d.string() == identity() && d.u32() == index,
-                    errc::corrupt,
-                    "misdirected zone pointer"
-                );
-                auto version = d.u64();
-                physical_zone next;
-                next.wp = d.u64();
-                next.state = static_cast<zone_state>(d.u8());
-                d.end();
-                require(
-                    version && version % 2 == slot && next.state <= zone_state::full
-                        && next.wp % geometry_.block_size == 0
-                        && next.wp <= checked_mul(geometry_.capacity_blocks, geometry_.block_size)
-                        && (next.state != zone_state::empty || next.wp == 0)
-                        && (next.state != zone_state::full
-                            || next.wp == checked_mul(geometry_.capacity_blocks, geometry_.block_size)),
-                    errc::corrupt,
-                    "invalid persistent zone pointer"
-                );
-                if (version > versions_[index])
+            auto record = try_or_none(
+                [&]
                 {
-                    versions_[index] = version;
-                    zones_[index] = next;
+                    auto raw = unframe(file_->read(records_offset_ + (2ULL * index + slot) * page, page));
+                    decoder d{raw};
+                    require(
+                        d.string() == "tauSHORA-zone-pointer" && d.string() == identity() && d.u32() == index,
+                        errc::corrupt,
+                        "misdirected zone pointer"
+                    );
+                    auto version = d.u64();
+                    physical_zone next;
+                    next.wp = d.u64();
+                    next.state = static_cast<zone_state>(d.u8());
+                    d.end();
+                    require(
+                        version && version % 2 == slot && next.state <= zone_state::full
+                            && next.wp % geometry_.block_size == 0
+                            && next.wp <= checked_mul(geometry_.capacity_blocks, geometry_.block_size)
+                            && (next.state != zone_state::empty || next.wp == 0)
+                            && (next.state != zone_state::full
+                                || next.wp == checked_mul(geometry_.capacity_blocks, geometry_.block_size)),
+                        errc::corrupt,
+                        "invalid persistent zone pointer"
+                    );
+                    return std::pair{version, next};
                 }
-            }
-            catch (const error&)
+            );
+            if (record && record->first > versions_[index])
             {
+                versions_[index] = record->first;
+                zones_[index] = record->second;
             }
         }
         require(versions_[index], errc::corrupt, "both zone pointer copies invalid");
@@ -269,7 +261,8 @@ void file_zoned_device::publish(std::uint32_t index, physical_zone next)
 
 void file_zoned_device::check_limits(std::uint32_t index, physical_zone next) const
 {
-    std::uint32_t open = 0, active = 0;
+    std::uint32_t open = 0;
+    std::uint32_t active = 0;
     for (std::uint32_t i = 0; i < zones_.size(); ++i)
     {
         auto state = i == index ? next.state : zones_[i].state;
@@ -308,7 +301,8 @@ void file_zoned_device::write(std::uint64_t offset, std::span<const std::uint8_t
     require(offset < size() && bytes.size() <= size() - offset, errc::bounds, "persistent zoned write out of bounds");
     auto zone_bytes = checked_mul(geometry_.zone_blocks, geometry_.block_size);
     auto index = static_cast<std::uint32_t>(offset / zone_bytes);
-    auto relative = offset % zone_bytes, capacity = checked_mul(geometry_.capacity_blocks, geometry_.block_size);
+    auto relative = offset % zone_bytes;
+    auto capacity = checked_mul(geometry_.capacity_blocks, geometry_.block_size);
     auto next = zones_[index];
     require(
         next.state != zone_state::full && relative == next.wp,

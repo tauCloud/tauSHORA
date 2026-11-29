@@ -16,7 +16,7 @@ public:
 
     struct index_change
     {
-        std::uint64_t key;
+        std::uint64_t key{};
         std::optional<index_payload> value;
     };
 
@@ -37,8 +37,8 @@ public:
 
     struct page_arena
     {
-        std::uint64_t offset, key_limit;
-        std::uint32_t pages;
+        std::uint64_t offset{}, key_limit{};
+        std::uint32_t pages{};
         std::size_t cache_pages = 64;
     };
 
@@ -61,7 +61,7 @@ public:
 
     std::optional<index_payload> get(std::uint64_t key) const;
     // Atomic batch. No-space/invalid input is rejected before member writes.
-    void apply(std::span<const index_change> changes, std::optional<byte_buffer> context = {});
+    void apply(std::span<const index_change> input, std::optional<byte_buffer> context = {});
     void scrub() const;
     // After checkpoint_store roster enrollment, verify/copy one reachable page per call.
     // The new membership epoch is published only after every page is complete.
@@ -136,8 +136,8 @@ private:
     struct page_visit
     {
         page_ref ref;
-        std::uint8_t level;
-        std::uint64_t prefix;
+        std::uint8_t level{};
+        std::uint64_t prefix{};
     };
 
     std::optional<std::vector<page_visit>> repair_;
@@ -150,7 +150,7 @@ private:
     static constexpr std::size_t max_contiguous_changes = 1024;
     // The enclosing native write can publish several embedded roots in one checkpoint_store commit.
     void apply_joined(
-        std::span<const index_change> changes,
+        std::span<const index_change> input,
         std::optional<byte_buffer> context,
         const root_publisher& publisher,
         std::optional<checkpoint_store::auxiliary_page> tail = {}

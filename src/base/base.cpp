@@ -113,7 +113,7 @@ std::uint32_t decoder::u32()
     std::uint32_t v = 0;
     for (int i = 0; i < 4; ++i)
     {
-        v |= std::uint32_t(u8()) << (8 * i);
+        v |= static_cast<std::uint32_t>(u8()) << (8 * i);
     }
     return v;
 }
@@ -123,7 +123,7 @@ std::uint64_t decoder::u64()
     std::uint64_t v = 0;
     for (int i = 0; i < 8; ++i)
     {
-        v |= std::uint64_t(u8()) << (8 * i);
+        v |= static_cast<std::uint64_t>(u8()) << (8 * i);
     }
     return v;
 }

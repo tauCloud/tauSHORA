@@ -1,6 +1,8 @@
 #include "../support/cases.hpp"
 #include "../support/fixtures.hpp"
 
+#include <utility>
+
 namespace tau::shora::test
 {
 void pool_balance_tests()
@@ -35,7 +37,8 @@ void pool_balance_tests()
         rejects([&] { pool->begin_balance(pool->sequence()); });
         rejects([&] { pool->begin_balance(pool->sequence() + 1, leases); });
         check(pool->begin_balance(pool->sequence(), leases, true), "imbalanced pool starts persistent campaign");
-        auto epoch = pool->balance_status()->epoch, sequence = pool->sequence();
+        auto epoch = pool->balance_status()->epoch;
+        auto sequence = pool->sequence();
         check(
             pool->directory_version() == 2 && !pool->move_status(),
             "paused campaign upgrades directory without freezing a zone"
@@ -61,7 +64,8 @@ void pool_balance_tests()
         leases = {{"v", lease}};
         pool->pause_balance(epoch, false);
         auto potential = pool_balance_potential(*pool);
-        unsigned steps = 0, moves = 0;
+        unsigned steps = 0;
+        unsigned moves = 0;
         bool paused_move = false;
         while (pool->balance_status())
         {
@@ -199,9 +203,12 @@ void pool_balance_faults(unsigned layout, bool cancel)
         require(error == std::errc{} && end == text.data() + text.size(), errc::invalid, "invalid balance fault shard");
         return result;
     };
-    auto shard = setting("TAUSHORA_BALANCE_SHARD", 0), shards = setting("TAUSHORA_BALANCE_SHARDS", 1);
+    auto shard = setting("TAUSHORA_BALANCE_SHARD", 0);
+    auto shards = setting("TAUSHORA_BALANCE_SHARDS", 1);
     require(shards && shards <= 64 && shard < shards, errc::bounds, "invalid balance fault shard bounds");
-    std::size_t scenarios = 0, ordinal = 0, workflows = 0;
+    std::size_t scenarios = 0;
+    std::size_t ordinal = 0;
+    std::size_t workflows = 0;
     {
         auto config = layouts.at(layout);
         pool_rig base({config, config});
@@ -218,7 +225,7 @@ void pool_balance_faults(unsigned layout, bool cancel)
         std::vector<std::vector<std::set<std::string>>> choices(2);
         for (unsigned g = 0; g < 2; ++g)
         {
-            choices[g].push_back({});
+            choices[g].emplace_back();
             for (unsigned a = 0; a < config.members; ++a)
             {
                 if (config.parity() == 1)
@@ -259,10 +266,7 @@ void pool_balance_faults(unsigned layout, bool cancel)
             {
                 auto extents = pool.volumes().at("v").extents;
                 auto moved = std::count_if(extents.begin(), extents.end(), [](const auto& x) { return x.group == 1; });
-                check(
-                    job->completed == static_cast<std::uint64_t>(moved),
-                    "progress count commits atomically with moved extents"
-                );
+                check(std::cmp_equal(job->completed, moved), "progress count commits atomically with moved extents");
                 check(
                     pool.directory_version() == 2 && job->volumes == std::vector<std::string>{"v"},
                     "v2 scope survives partial catalog publication"
@@ -303,8 +307,7 @@ void pool_balance_faults(unsigned layout, bool cancel)
             }
             auto events = control.scheduler->events;
             std::cout << "  balance " << config.members << " members, " << (cancel ? "cancel" : "complete") << ": "
-                      << events << " persistence boundaries, " << losses.size() << " independent loss sets"
-                      << std::endl;
+                      << events << " persistence boundaries, " << losses.size() << " independent loss sets" << '\n';
             for (auto fault :
                  {fault_kind::crash_before,
                   fault_kind::crash_after,
@@ -385,7 +388,7 @@ void pool_balance_faults(unsigned layout, bool cancel)
                     catch (...)
                     {
                         std::cerr << "balance fault layout=" << layout << " cancel=" << cancel
-                                  << " fault=" << static_cast<unsigned>(fault) << " point=" << point << std::endl;
+                                  << " fault=" << static_cast<unsigned>(fault) << " point=" << point << '\n';
                         throw;
                     }
                 }
@@ -455,7 +458,7 @@ void pool_balance_format_tests()
                 payload[4 + std::string("tauSHORA-native-pool").size()] = 3;
             }
             bytes = frame(payload);
-            bytes.resize(8 * 4096);
+            bytes.resize(std::size_t{8} * 4096);
             catalog.write(1 + bank * 8, bytes);
             encoder root;
             root.string(magic);
@@ -492,6 +495,7 @@ void pool_balance_format_tests()
     pool.reset();
     rig.restart();
     std::vector<std::shared_ptr<stripe_array>> arrays;
+    arrays.reserve(15);
     for (unsigned g = 0; g < 15; ++g)
     {
         arrays.push_back(rig.open(g));

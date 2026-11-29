@@ -1,11 +1,13 @@
 #include "../support/cases.hpp"
 #include "../support/fixtures.hpp"
 
+#include <ranges>
+
 namespace tau::shora::test
 {
 void batched_metadata_io()
 {
-    test_rig rig({raid_layout::raid5, 4}, checkpoint_store::media_size + 64 * paged_index::page_size);
+    test_rig rig({raid_layout::raid5, 4}, checkpoint_store::media_size + std::size_t{64} * paged_index::page_size);
     {
         paged_index index(rig.create(), 4096, 64, 1);
         rig.scheduler->trace.clear();
@@ -47,12 +49,12 @@ void batched_metadata_io()
 
 void cold_metadata_replica_distribution()
 {
-    test_rig rig({raid_layout::raid5, 4}, checkpoint_store::media_size + 128 * paged_index::page_size);
+    test_rig rig({raid_layout::raid5, 4}, checkpoint_store::media_size + std::size_t{128} * paged_index::page_size);
     {
         paged_index index(rig.create(), 4096, 128, 1);
         for (unsigned page = 0; page < 16; ++page)
         {
-            index_apply(index, {{page * 64, index_value(page)}});
+            index_apply(index, {{static_cast<std::uint64_t>(page) * 64, index_value(page)}});
         }
     }
     rig.devices.clear();
@@ -70,7 +72,7 @@ void cold_metadata_replica_distribution()
     for (unsigned page = 0; page < 16; ++page)
     {
         check(
-            index.get(page * 64) == index_value(page),
+            index.get(static_cast<std::uint64_t>(page) * 64) == index_value(page),
             "cold metadata replica retains its path and generation checks"
         );
     }
@@ -132,7 +134,7 @@ void paged_index_tests()
 {
     for (auto config : layouts)
     {
-        test_rig rig(config, checkpoint_store::media_size + 256 * paged_index::page_size);
+        test_rig rig(config, checkpoint_store::media_size + std::size_t{256} * paged_index::page_size);
         std::map<std::uint64_t, paged_index::index_payload> oracle;
         {
             paged_index index(rig.create(), UINT64_MAX, 256, 1);
@@ -218,7 +220,7 @@ void paged_index_tests()
     // remain protected across root-only publication and HDD-only assembly.
     for (auto config : layouts)
     {
-        test_rig rig(config, checkpoint_store::media_size + 64 * paged_index::page_size);
+        test_rig rig(config, checkpoint_store::media_size + std::size_t{64} * paged_index::page_size);
         byte_buffer context(paged_index::max_context, 113);
         {
             paged_index index(rig.create(), 128, 64, 1);
@@ -236,16 +238,16 @@ void paged_index_tests()
     }
     // Deterministic logical oracle includes sparse paths, mixed atomic batches,
     // deletion of absent keys, and frequent cache-free recovery.
-    test_rig random({raid_layout::raid5, 3}, checkpoint_store::media_size + 128 * paged_index::page_size);
+    test_rig random({raid_layout::raid5, 3}, checkpoint_store::media_size + std::size_t{128} * paged_index::page_size);
     auto index = std::make_unique<paged_index>(random.create(), 4096, 128, 2);
     std::map<std::uint64_t, paged_index::index_payload> oracle;
-    std::mt19937 rng(1516);
+    std::mt19937 rng(1516); // NOLINT(bugprone-random-generator-seed): fixed seeds reproduce failures
     for (unsigned round = 0; round < 120; ++round)
     {
         std::map<std::uint64_t, std::optional<paged_index::index_payload>> selected;
         for (unsigned i = 0; i < 8; ++i)
         {
-            auto key = std::uint64_t(rng() % 4096);
+            auto key = static_cast<std::uint64_t>(rng() % 4096);
             selected[key] = (rng() % 3) ? std::optional(index_value(rng())) : std::nullopt;
         }
         std::vector<paged_index::index_change> changes;
@@ -270,7 +272,7 @@ void paged_index_tests()
         }
         for (unsigned i = 0; i < 64; ++i)
         {
-            auto key = std::uint64_t(rng() % 4096);
+            auto key = static_cast<std::uint64_t>(rng() % 4096);
             auto it = oracle.find(key);
             check(
                 index->get(key) == (it == oracle.end() ? std::nullopt : std::optional(it->second)),
@@ -287,6 +289,7 @@ void paged_index_tests()
     index_apply(*index, {{4095, index_value(99)}});
     std::atomic<bool> failed = false;
     std::vector<std::thread> threads;
+    threads.reserve(2);
     for (unsigned i = 0; i < 2; ++i)
     {
         threads.emplace_back(
@@ -321,7 +324,7 @@ void paged_index_tests()
     index->scrub();
     // Reserve exhaustion is detected before any media mutation, even after
     // several prospective pages have been allocated in the planning pass.
-    test_rig tiny({raid_layout::mirror, 2}, checkpoint_store::media_size + 8 * paged_index::page_size);
+    test_rig tiny({raid_layout::mirror, 2}, checkpoint_store::media_size + std::size_t{8} * paged_index::page_size);
     {
         paged_index index(tiny.create(), 4096, 8, 1);
         index_apply(index, {{0, index_value(1)}, {64, index_value(2)}});
@@ -348,7 +351,7 @@ void paged_index_tests()
         check(index.get(0) == index_value(9), "writer continues after rejected reservation");
     }
     // Corruption on one member is a read fallback, never scrub success.
-    test_rig corrupt({raid_layout::raid6, 4}, checkpoint_store::media_size + 32 * paged_index::page_size);
+    test_rig corrupt({raid_layout::raid6, 4}, checkpoint_store::media_size + std::size_t{32} * paged_index::page_size);
     {
         paged_index index(corrupt.create(), 4096, 32, 1);
         index_apply(index, {{0, index_value(7)}, {64, index_value(8)}});
@@ -375,7 +378,10 @@ void paged_index_tests()
     rejects([&] { paged_index index(checkpoint_store::assemble(corrupt.devices), 1); });
     // Generic checkpoint_store replacement publishes only checkpoint banks. It cannot
     // certify auxiliary index pages as rebuilt or authorize further writes.
-    test_rig replacement({raid_layout::mirror, 2}, checkpoint_store::media_size + 32 * paged_index::page_size);
+    test_rig replacement(
+        {raid_layout::mirror, 2},
+        checkpoint_store::media_size + std::size_t{32} * paged_index::page_size
+    );
     {
         paged_index index(replacement.create(), 4096, 32, 1);
         index_apply(index, {{64, index_value(7)}});
@@ -400,16 +406,17 @@ void paged_index_tests()
         rejects([&] { index.scrub(); });
         check(events == replacement.scheduler->events, "replacement fence issues no writes");
     }
-    test_rig dirty({raid_layout::mirror, 2}, checkpoint_store::media_size + 8 * paged_index::page_size);
+    test_rig dirty({raid_layout::mirror, 2}, checkpoint_store::media_size + std::size_t{8} * paged_index::page_size);
     dirty.media[0]->bytes.back() = 1;
     rejects([&] { paged_index index(dirty.create(), 64, 2, 1); });
     check(!dirty.scheduler->events, "format never adopts dirty auxiliary bytes outside arena");
-    test_rig small({raid_layout::mirror, 2}, checkpoint_store::media_size + 8 * paged_index::page_size);
+    test_rig small({raid_layout::mirror, 2}, checkpoint_store::media_size + std::size_t{8} * paged_index::page_size);
     rejects([&] { paged_index index(small.create(), UINT64_MAX, 8, 1); });
     check(!small.scheduler->events, "invalid geometry rejected without writes");
     // Real file_device ownership and independent-process recovery.
     temp_directory dir;
     std::vector<std::string> paths;
+    paths.reserve(2);
     for (unsigned i = 0; i < 2; ++i)
     {
         paths.push_back((dir.path / ("member-" + std::to_string(i))).string());
@@ -421,9 +428,12 @@ void paged_index_tests()
         try
         {
             std::vector<std::shared_ptr<storage_device>> files;
+            files.reserve(paths.size());
             for (const auto& path : paths)
             {
-                files.push_back(file_device::create(path, checkpoint_store::media_size + 32 * paged_index::page_size));
+                files.push_back(
+                    file_device::create(path, checkpoint_store::media_size + std::size_t{32} * paged_index::page_size)
+                );
             }
             paged_index
                 index(checkpoint_store::create(files, {raid_layout::mirror, 2}, "paged-process"), UINT64_MAX, 32, 1);
@@ -441,9 +451,9 @@ void paged_index_tests()
         "child publishes index without destructor"
     );
     std::vector<std::shared_ptr<storage_device>> files;
-    for (auto it = paths.rbegin(); it != paths.rend(); ++it)
+    for (auto& path : std::views::reverse(paths))
     {
-        files.push_back(file_device::open(*it));
+        files.push_back(file_device::open(path));
     }
     paged_index reopened(checkpoint_store::assemble(files, false), 1);
     check(
@@ -458,7 +468,7 @@ void paged_index_faults()
     std::size_t scenarios = 0;
     for (auto config : layouts)
     {
-        test_rig base(config, checkpoint_store::media_size + 16 * paged_index::page_size);
+        test_rig base(config, checkpoint_store::media_size + std::size_t{16} * paged_index::page_size);
         {
             paged_index index(base.create(), 4096, 16, 1);
             index_apply(index, {{0, index_value(1)}, {64, index_value(2)}, {128, index_value(3)}});
@@ -524,7 +534,8 @@ void paged_index_faults()
                     {
                         cut.restart(missing);
                         paged_index index(checkpoint_store::assemble(cut.devices), 1);
-                        bool old = true, next = true;
+                        bool old = true;
+                        bool next = true;
                         for (auto key : {0ULL, 64ULL, 128ULL, 192ULL})
                         {
                             std::optional<paged_index::index_payload> before;

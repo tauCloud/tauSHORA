@@ -34,7 +34,7 @@ void pool_block_open_budget()
         unsigned reclaimed = 0;
         for (unsigned i = 0; i < 32; ++i)
         {
-            while (!volume.try_write((i % 2) * 32, data))
+            while (!volume.try_write((static_cast<std::uint64_t>(i % 2)) * 32, data))
             {
                 reclaimed += volume.step_gc().reclaimed;
             }
@@ -55,11 +55,13 @@ void native_pool_tests()
     for (auto config : layouts)
     {
         pool_rig rig({config, config, config});
-        auto anchor = rig.create(0), second = rig.create(1), third = rig.create(2);
+        auto anchor = rig.create(0);
+        auto second = rig.create(1);
+        auto third = rig.create(2);
         auto pool = storage_pool::create(anchor, "multi-group");
         pool->create_volume("a", 2);
         auto original = pool->volumes().at("a");
-        byte_buffer expected(9 * 512, 83);
+        byte_buffer expected(std::size_t{9} * 512, 83);
         pool->append("a", 0, expected);
         pool->append("a", 1, byte_buffer(512, 89));
         pool->add_group(second);
@@ -104,10 +106,10 @@ void native_pool_tests()
         pool->manage("a", 0, zone_op::reset);
         check(
             pool->report_volume("a")[0].generation == before.generation + 1
-                && pool->read("a", 0, 9) == byte_buffer(9 * 512),
+                && pool->read("a", 0, 9) == byte_buffer(std::size_t{9} * 512),
             "reset after movement increments logical generation and hides old bytes"
         );
-        expected.assign(11 * 512, 103);
+        expected.assign(std::size_t{11} * 512, 103);
         pool->append("a", 0, expected);
         pool->manage("a", 0, zone_op::finish);
         pool->begin_move("a", 0, pool->groups()[0].id);
@@ -218,8 +220,11 @@ void pool_frontend_tests()
                 "pool frontend returns append positions"
             );
             r = {opcode::read, "v", 0, 2 * factor, {}};
-            check(dispatch(*pool, r).data == byte_buffer(2 * sector, 31), "pool frontend reads appended data");
-            r = {opcode::write_zeroes, "v", 2 * factor, factor, {}};
+            check(
+                dispatch(*pool, r).data == byte_buffer(std::size_t{2} * sector, 31),
+                "pool frontend reads appended data"
+            );
+            r = {opcode::write_zeroes, "v", std::uint64_t{2} * factor, factor, {}};
             dispatch(*pool, r);
             r = {opcode::write, "v", zones[1].start_sector, factor, byte_buffer(sector, 37)};
             dispatch(*pool, r);
@@ -232,7 +237,7 @@ void pool_frontend_tests()
             );
             r = {opcode::append, "v", factor, factor, byte_buffer(sector)};
             rejects([&] { dispatch(*pool, r); });
-            r = {opcode::write, "v", 3 * factor, factor, byte_buffer(sector - 1)};
+            r = {opcode::write, "v", std::uint64_t{3} * factor, factor, byte_buffer(sector - 1)};
             rejects([&] { dispatch(*pool, r); });
             r = {opcode::read, "missing", 0, factor, {}};
             rejects([&] { dispatch(*pool, r); });
@@ -247,7 +252,7 @@ void pool_frontend_tests()
             rejects([&] { dispatch(*pool, r); });
             r.sectors = static_cast<std::uint32_t>(zones[0].length_sectors);
             dispatch(*pool, r);
-            check(pool->read("v", 0, 3) == byte_buffer(3 * sector), "pool frontend reset hides old data");
+            check(pool->read("v", 0, 3) == byte_buffer(std::size_t{3} * sector), "pool frontend reset hides old data");
             r.op = opcode::open;
             dispatch(*pool, r);
             r.op = opcode::close;
@@ -271,7 +276,7 @@ void pool_frontend_tests()
             check(dispatch(*pool, r, lease).append_sector == 0, "pool frontend conveys owning append capability");
             r = {opcode::write, "v", factor, factor, byte_buffer(sector, 47)};
             dispatch(*pool, r, lease);
-            r = {opcode::write_zeroes, "v", 2 * factor, factor, {}};
+            r = {opcode::write_zeroes, "v", std::uint64_t{2} * factor, factor, {}};
             dispatch(*pool, r, lease);
             check(
                 pool->read("v", 1, 1) == byte_buffer(sector, 47) && pool->read("v", 2, 1) == byte_buffer(sector),
@@ -338,10 +343,11 @@ void native_pool_faults(bool live)
                 continue;
             }
             pool_rig base({config, config, config});
-            byte_buffer expected(9 * 512, 113);
+            byte_buffer expected(std::size_t{9} * 512, 113);
             std::string uuid;
             {
-                auto a = base.create(0), b = base.create(1);
+                auto a = base.create(0);
+                auto b = base.create(1);
                 (void)base.create(2);
                 auto p = storage_pool::create(a, "pool-faults");
                 p->add_group(b);
@@ -609,7 +615,8 @@ void shared_native_volume_tests()
         rejects([&] { dispatch(*array, request); });
         check(dispatch(*array, request, lease).append_sector == 0, "native dispatch conveys the volume capability");
         array->manage_volume("data", 0, zone_op::reset, lease);
-        std::exception_ptr block_error, native_error;
+        std::exception_ptr block_error;
+        std::exception_ptr native_error;
         std::thread block_writer(
             [&]
             {

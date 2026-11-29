@@ -47,9 +47,9 @@ std::uint64_t record_cache::media_size(std::uint64_t slots)
 record_cache::record_cache(std::shared_ptr<storage_device> device)
     : device_(std::move(device))
 {
-    require(bool(device_), errc::invalid, "cache needs a device");
+    require(static_cast<bool>(device_), errc::invalid, "cache needs a device");
     lease_ = device_->try_acquire_writer();
-    require(bool(lease_), errc::read_only, "cache needs exclusive writer ownership");
+    require(static_cast<bool>(lease_), errc::read_only, "cache needs exclusive writer ownership");
 }
 
 std::shared_ptr<record_cache> record_cache::create_empty(std::shared_ptr<storage_device> device, std::uint64_t slots)
@@ -107,8 +107,7 @@ std::shared_ptr<record_cache> record_cache::open(std::shared_ptr<storage_device>
         require(!slots || slots == candidate, errc::corrupt, "conflicting cache labels");
         slots = candidate;
     }
-    require(bool(slots), errc::corrupt, "no valid disposable cache label");
-    c->stats_.slots = *slots;
+    c->stats_.slots = require_value(slots, errc::corrupt, "no valid disposable cache label");
     return c;
 }
 
@@ -125,7 +124,7 @@ std::uint64_t record_cache::offset(std::span<const std::uint8_t> key) const
 
 std::optional<byte_buffer> record_cache::get(const cache_key& key)
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     ++stats_.misses;
     if (!stats_.enabled)
     {
@@ -180,7 +179,7 @@ std::optional<byte_buffer> record_cache::get(const cache_key& key)
 
 void record_cache::put(const cache_key& key, std::span<const std::uint8_t> data)
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     if (!stats_.enabled)
     {
         return;
@@ -212,7 +211,7 @@ void record_cache::put(const cache_key& key, std::span<const std::uint8_t> data)
 
 record_cache::statistics record_cache::stats() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return stats_;
 }
 } // namespace tau::shora

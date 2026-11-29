@@ -132,7 +132,8 @@ int main(int argc, char** argv)
             {"maintenance index foreground write", maintenance_index_foreground_write},
             {"offline translated growth", offline_translated_growth}
         };
-        unsigned shard = 0, shards = 1;
+        unsigned shard = 0;
+        unsigned shards = 1;
         bool list = argc == 2 && std::string_view(argv[1]) == "--list";
         bool partitioned = argc >= 2 && std::string_view(argv[1]) == "--shard";
         if (partitioned)
@@ -178,7 +179,7 @@ int main(int argc, char** argv)
                 std::cout << name << '\n';
                 continue;
             }
-            std::cout << "RUN " << name << std::endl;
+            std::cout << "RUN " << name << '\n';
             run();
         }
         if (list)

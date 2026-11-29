@@ -40,7 +40,15 @@ std::string nullable(const std::string& s)
 
 struct file_descriptor
 {
-    int value;
+    int value = -1;
+
+    explicit file_descriptor(int value = -1)
+        : value(value)
+    {
+    }
+
+    file_descriptor(const file_descriptor&) = delete;
+    file_descriptor& operator=(const file_descriptor&) = delete;
 
     ~file_descriptor()
     {
@@ -57,9 +65,9 @@ std::string inventory_json(const std::string& sysfs)
     struct utsname u{};
     require(uname(&u) == 0, errc::io, "uname failed");
     std::ostringstream out;
-    out << "{\"schema\":1,\"read_only\":true,\"kernel\":" << json_quote(u.release)
+    out << R"({"schema":1,"read_only":true,"kernel":)" << json_quote(u.release)
         << ",\"ublk_control_present\":" << (std::filesystem::exists("/dev/ublk-control") ? "true" : "false")
-        << ",\"ublk_features_negotiated\":false,\"devices\":[";
+        << R"(,"ublk_features_negotiated":false,"devices":[)";
     std::vector<std::filesystem::path> paths;
     for (const auto& entry : std::filesystem::directory_iterator(sysfs))
     {
@@ -108,7 +116,8 @@ std::string report_device_json(const std::string& path)
     struct stat st{};
     require(fstat(fd.value, &st) == 0 && S_ISBLK(st.st_mode), errc::invalid, "zone report requires a block device");
     std::uint64_t size = 0;
-    int logical = 0, physical = 0;
+    int logical = 0;
+    int physical = 0;
     require(
         ioctl(fd.value, BLKGETSIZE64, &size) == 0 && ioctl(fd.value, BLKSSZGET, &logical) == 0
             && ioctl(fd.value, BLKPBSZGET, &physical) == 0,
@@ -154,8 +163,8 @@ std::string report_device_json(const std::string& path)
             {
                 out << "null";
             }
-            out << ",\"wp_512_sectors\":" << z.wp << ",\"type\":" << unsigned(z.type)
-                << ",\"condition\":" << unsigned(z.cond) << '}';
+            out << ",\"wp_512_sectors\":" << z.wp << ",\"type\":" << static_cast<unsigned>(z.type)
+                << ",\"condition\":" << static_cast<unsigned>(z.cond) << '}';
             sector += z.len;
         }
     }

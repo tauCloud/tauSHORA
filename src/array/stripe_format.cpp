@@ -6,6 +6,7 @@
 #include <algorithm>
 #include <bit>
 #include <set>
+#include <utility>
 
 namespace tau::shora
 {
@@ -116,7 +117,8 @@ void stripe_array::decode()
         );
         z.sealed = stripes;
         z.tail_version = d.u64();
-        auto length = d.u32(), checksum = d.u32();
+        auto length = d.u32();
+        auto checksum = d.u32();
         require(length <= 512_KiB, errc::corrupt, "native tail exceeds record limit");
         tails.emplace_back(length, checksum);
     }
@@ -128,6 +130,7 @@ void stripe_array::decode()
         auto extents = d.u32();
         require(extents && extents <= count && !volumes_.contains(id), errc::corrupt, "invalid native volume extents");
         std::vector<std::uint32_t> indices;
+        indices.reserve(extents);
         for (std::uint32_t j = 0; j < extents; ++j)
         {
             indices.push_back(d.u32());
@@ -270,11 +273,12 @@ void stripe_array::validate(const std::vector<zone_mapping>& zones) const
         require(arenas[i - 1].second <= arenas[i].first, errc::corrupt, "overlapping native index arenas");
     }
     std::set<std::uint32_t> bands;
-    std::uint32_t open = 0, active = 0;
+    std::uint32_t open = 0;
+    std::uint32_t active = 0;
     for (const auto& z : zones)
     {
         require(
-            z.logical == static_cast<std::size_t>(&z - zones.data()) && stripe_count(z) <= maximum_stripes,
+            std::cmp_equal(z.logical, &z - zones.data()) && stripe_count(z) <= maximum_stripes,
             errc::corrupt,
             "invalid native checksum namespace/count"
         );

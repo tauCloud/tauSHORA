@@ -42,17 +42,16 @@ void memory_device::check(std::uint64_t offset, std::size_t length) const
 byte_buffer memory_device::read(std::uint64_t offset, std::size_t length) const
 {
     check(offset, length);
-    byte_buffer out(media_->bytes.begin() + offset, media_->bytes.begin() + offset + length);
+    const auto durable = std::span(media_->bytes).subspan(offset, length);
+    byte_buffer out(durable.begin(), durable.end());
     for (const auto& p : pending_)
     {
-        auto begin = std::max(offset, p.offset), end = std::min(offset + length, p.offset + p.bytes.size());
+        auto begin = std::max(offset, p.offset);
+        auto end = std::min(offset + length, p.offset + p.bytes.size());
         if (begin < end)
         {
-            std::copy(
-                p.bytes.begin() + (begin - p.offset),
-                p.bytes.begin() + (end - p.offset),
-                out.begin() + (begin - offset)
-            );
+            const auto pending = std::span(p.bytes).subspan(begin - p.offset, end - begin);
+            std::copy(pending.begin(), pending.end(), out.begin() + static_cast<std::ptrdiff_t>(begin - offset));
         }
     }
     return out;
@@ -87,7 +86,7 @@ void memory_device::persist_pending(std::size_t index, std::size_t prefix)
     require(index < pending_.size(), errc::bounds, "pending index out of bounds");
     const auto& p = pending_[index];
     auto n = std::min(prefix, p.bytes.size());
-    std::copy_n(p.bytes.begin(), n, media_->bytes.begin() + p.offset);
+    std::copy_n(p.bytes.begin(), n, std::span(media_->bytes).subspan(p.offset).begin());
     pending_.erase(pending_.begin() + index);
 }
 
@@ -135,19 +134,19 @@ void save_media(const media_image& media, const std::string& path)
     std::ofstream out(path, std::ios::binary | std::ios::trunc);
     out.write(reinterpret_cast<const char*>(b.data()), static_cast<std::streamsize>(b.size()));
     out.close();
-    require(bool(out), errc::io, "cannot save media image");
+    require(static_cast<bool>(out), errc::io, "cannot save media image");
 }
 
 std::shared_ptr<media_image> load_media(const std::string& path)
 {
     std::ifstream in(path, std::ios::binary | std::ios::ate);
-    require(bool(in), errc::io, "cannot open media image");
+    require(static_cast<bool>(in), errc::io, "cannot open media image");
     auto length = in.tellg();
     require(length >= 0 && static_cast<std::size_t>(length) <= 1_MiB, errc::corrupt, "media image too large");
     in.seekg(0);
     byte_buffer raw(static_cast<std::size_t>(length));
     in.read(reinterpret_cast<char*>(raw.data()), length);
-    require(bool(in), errc::io, "short media image");
+    require(static_cast<bool>(in), errc::io, "short media image");
     auto payload = unframe(raw);
     decoder d{payload};
     auto id = d.string();

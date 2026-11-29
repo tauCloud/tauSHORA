@@ -62,7 +62,8 @@ void zone_manage(zone_descriptor& z, const device_geometry& g, zone_op op)
 
 void check_zone_limits(std::span<const zone_descriptor> zones, const device_geometry& g)
 {
-    std::size_t open = 0, active = 0;
+    std::size_t open = 0;
+    std::size_t active = 0;
     for (const auto& z : zones)
     {
         open += z.state == zone_state::implicit_open || z.state == zone_state::explicit_open;

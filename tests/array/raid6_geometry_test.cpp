@@ -40,7 +40,7 @@ void raid6_geometry_history()
             std::vector<expected_state> oracle(zone_count);
             for (auto& zone : oracle)
             {
-                zone.data.resize(length * sector);
+                zone.data.resize(static_cast<std::size_t>(length) * sector);
             }
             std::mt19937 random(68133 + width * 4096 + sector);
             unsigned writes = 0;
@@ -50,14 +50,18 @@ void raid6_geometry_history()
                 while (zone.written < end)
                 {
                     unsigned count = std::min<unsigned>(end - zone.written, 1 + random() % (3 * data_members + 1));
-                    byte_buffer payload(count * sector);
+                    byte_buffer payload(static_cast<std::size_t>(count) * sector);
                     for (auto& byte : payload)
                     {
                         byte = static_cast<std::uint8_t>(random());
                     }
                     const auto lba = array->append_volume("work", z, payload);
                     check(lba == z * length + zone.written, "wide RAID6 append at expected address");
-                    std::copy(payload.begin(), payload.end(), zone.data.begin() + zone.written * sector);
+                    std::copy(
+                        payload.begin(),
+                        payload.end(),
+                        zone.data.begin() + static_cast<std::ptrdiff_t>(zone.written) * sector
+                    );
                     zone.written += count;
                     zone.state = zone.written == capacity ? zone_state::full : zone_state::implicit_open;
                     ++writes;
@@ -73,13 +77,13 @@ void raid6_geometry_history()
                     const auto& report = reports[z];
                     unsigned wp = expected.state == zone_state::full ? capacity : expected.written;
                     check(
-                        report.start == z * length && report.length == length && report.capacity == capacity
-                            && report.wp == report.start + wp && report.generation == expected.generation
-                            && report.state == expected.state,
+                        report.start == static_cast<std::uint64_t>(z) * length && report.length == length
+                            && report.capacity == capacity && report.wp == report.start + wp
+                            && report.generation == expected.generation && report.state == expected.state,
                         "wide RAID6 zone report matches independent history"
                     );
                     check(
-                        array->read_volume("work", z * length, length) == expected.data,
+                        array->read_volume("work", static_cast<std::uint64_t>(z) * length, length) == expected.data,
                         "wide RAID6 preserves payload, unwritten sectors and capacity padding"
                     );
                 }
@@ -123,7 +127,7 @@ void raid6_geometry_history()
                 {
                     array->begin_maintenance(stripe_maintenance_kind::rebalance);
                     unsigned steps = 0;
-                    while (!array->step_maintenance(2 * sector))
+                    while (!array->step_maintenance(std::size_t{2} * sector))
                     {
                         check(++steps < 500, "wide RAID6 relocation terminates");
                     }
@@ -132,7 +136,7 @@ void raid6_geometry_history()
                 }
             }
             std::cout << "  width=" << width << " sector=" << sector << " appends=" << writes
-                      << " two-member-loss reassemblies=" << 8 * pairs.size() << std::endl;
+                      << " two-member-loss reassemblies=" << 8 * pairs.size() << '\n';
         }
     }
 }

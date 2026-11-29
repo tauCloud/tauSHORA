@@ -194,7 +194,7 @@ void paged_block_faults(bool packed)
         native_rig base(config, 512, 6);
         {
             block_volume block(block_array(base, true), "block", 4, packed);
-            block.write(0, byte_buffer(4 * 4096, 31));
+            block.write(0, byte_buffer(std::size_t{4} * 4096, 31));
             block.write(0, byte_buffer(4096, 37));
             block.discard(1, 1);
         }
@@ -318,7 +318,7 @@ void paged_block_faults(bool packed)
 void paged_block_scaling()
 {
     // The removed RAM-map format addressed at most this many blocks.
-    constexpr std::uint64_t former_ram_map_limit = 1024 * 1024;
+    constexpr std::uint64_t former_ram_map_limit = std::uint64_t{1024} * 1024;
     temp_directory dir;
     std::vector<std::string> paths;
     physical_geometry geometry{512, 4194304, 2098176, 0, 0};
@@ -378,7 +378,7 @@ void paged_block_rebuild()
         native_rig source(config, 512, 6);
         {
             block_volume block(block_array(source, true), "block", 4);
-            block.write(0, byte_buffer(4 * 4096, 71));
+            block.write(0, byte_buffer(std::size_t{4} * 4096, 71));
         }
         native_replacement_rig rig(source);
         std::shared_ptr<stripe_array> array =
@@ -442,7 +442,9 @@ void paged_block_concurrency()
     block_volume block(pool, "block", 16);
     block.write(15, byte_buffer(4096, 97));
     std::atomic<bool> stop = false;
-    std::exception_ptr writer_error, gc_error, reader_error;
+    std::exception_ptr writer_error;
+    std::exception_ptr gc_error;
+    std::exception_ptr reader_error;
     std::thread writer(
         [&]
         {

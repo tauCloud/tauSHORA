@@ -8,7 +8,7 @@ void base_tests()
     byte_buffer vector{'1', '2', '3', '4', '5', '6', '7', '8', '9'};
     check(crc32c(vector) == 0xe3069283, "CRC32C known vector");
     byte_buffer unaligned(160);
-    std::mt19937 crc_input(77);
+    std::mt19937 crc_input(77); // NOLINT(bugprone-random-generator-seed): fixed seeds reproduce failures
     for (auto& byte : unaligned)
     {
         byte = static_cast<std::uint8_t>(crc_input());
@@ -41,6 +41,6 @@ void base_tests()
     }
     rejects([] { checked_add(UINT64_MAX, 1); });
     rejects([] { checked_mul(UINT64_MAX, 2); });
-    check(json_quote("\"\\\n") == "\"\\\"\\\\\\u000a\"", "JSON escaping");
+    check(json_quote("\"\\\n") == R"("\"\\\u000a")", "JSON escaping");
 }
 } // namespace tau::shora::test

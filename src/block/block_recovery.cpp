@@ -96,7 +96,7 @@ void block_volume::recover_checkpointed(std::span<const std::uint8_t> context)
             errc::corrupt,
             "incomplete checkpointed block record"
         );
-        auto count = report.state == zone_state::full ? std::uint64_t(slots_) : written / record_sectors_;
+        auto count = report.state == zone_state::full ? static_cast<std::uint64_t>(slots_) : written / record_sectors_;
         require(count <= slots_, errc::corrupt, "checkpointed segment exceeds geometry");
         actual[zone] = static_cast<std::uint32_t>(count);
         if (report.generation != generations[zone])
@@ -140,12 +140,20 @@ void block_volume::recover_checkpointed(std::span<const std::uint8_t> context)
     }
     if (replay_zone)
     {
-        auto zone = *replay_zone, first = used_[zone], count = actual[zone] - first;
-        auto bytes = native_read(zones_[zone].start + std::uint64_t(first) * record_sectors_, count * record_sectors_);
+        auto zone = *replay_zone;
+        auto first = used_[zone];
+        auto count = actual[zone] - first;
+        auto bytes = native_read(
+            zones_[zone].start + static_cast<std::uint64_t>(first) * record_sectors_,
+            count * record_sectors_
+        );
         for (std::uint32_t i = 0; i < count; ++i)
         {
             auto record = decode_record(
-                std::span(bytes).subspan(std::size_t(i) * record_sectors_ * sector_, record_sectors_ * sector_)
+                std::span(bytes).subspan(
+                    static_cast<std::size_t>(i) * record_sectors_ * sector_,
+                    static_cast<std::size_t>(record_sectors_) * sector_
+                )
             );
             ++recovered_records_;
             require(
@@ -174,6 +182,7 @@ void block_volume::recover_checkpointed(std::span<const std::uint8_t> context)
     if (dirty && native_writable() && map_writable())
     {
         std::vector<paged_index::index_change> changes;
+        changes.reserve(recovery_overlay_.size());
         for (const auto& [lba, entry] : recovery_overlay_)
         {
             changes.push_back({lba, map_value(entry)});
@@ -185,7 +194,7 @@ void block_volume::recover_checkpointed(std::span<const std::uint8_t> context)
 
 block_recovery_stats block_volume::recovery_stats() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return {true, recovered_records_};
 }
 } // namespace tau::shora

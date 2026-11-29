@@ -1,12 +1,15 @@
 #include "../support/cases.hpp"
 #include "../support/fixtures.hpp"
 
+#include <utility>
+
 namespace tau::shora::test
 {
 void record_cache_tests()
 {
     cache_rig rig;
-    byte_buffer a(4096, 71), b(4096, 83);
+    byte_buffer a(4096, 71);
+    byte_buffer b(4096, 83);
     record_cache::cache_key key{"owner", "attachment", 3, 7, crc32c(a)};
     check(!rig.cache->get(key), "empty cache is a miss");
     rig.cache->put(key, a);
@@ -67,7 +70,8 @@ void record_cache_tests()
             cut.cache->put(next, b);
             cut.device->persist_pending(index, prefix);
             cut.device->power_cut();
-            auto old = cut.cache->get(key), now = cut.cache->get(next);
+            auto old = cut.cache->get(key);
+            auto now = cut.cache->get(next);
             check(!old || old == a, "reordered overwrite cannot corrupt prior cache hit");
             check(!now || now == b, "reordered overwrite cannot corrupt new cache hit");
         }
@@ -82,13 +86,14 @@ void record_cache_tests()
     write_error.cache->put(key, a);
     check(!write_error.cache->stats().enabled, "cache write error disables optional cache");
     cache_rig shared(2);
-    std::exception_ptr first, second;
+    std::exception_ptr first;
+    std::exception_ptr second;
     auto concurrent = [&](std::string owner, std::exception_ptr& error)
     {
         try
         {
             auto own = key;
-            own.owner = owner;
+            own.owner = std::move(owner);
             for (unsigned i = 0; i < 200; ++i)
             {
                 ++own.version;
@@ -102,7 +107,8 @@ void record_cache_tests()
             error = std::current_exception();
         }
     };
-    std::thread t1(concurrent, "a", std::ref(first)), t2(concurrent, "b", std::ref(second));
+    std::thread t1(concurrent, "a", std::ref(first));
+    std::thread t2(concurrent, "b", std::ref(second));
     t1.join();
     t2.join();
     check(!first && !second, "shared cache serializes replacement across concurrent owners");
@@ -118,7 +124,7 @@ void block_cache_tests()
             cache_rig cache;
             auto block = std::make_unique<block_volume>(block_array(rig, true), "block", 4);
             block->set_cache(cache.cache);
-            block->write(0, byte_buffer(4 * 4096, 17));
+            block->write(0, byte_buffer(std::size_t{4} * 4096, 17));
             check(block->read(0, 1) == byte_buffer(4096, 17), "prime cache after multi-record HDD seal");
             auto hits = cache.cache->stats().hits;
             // If either native data or CMR is consulted, these reads must fail.
@@ -256,7 +262,8 @@ void block_cache_tests()
         pool->add_group(rig.create(1));
         pool->create_volume("a", 4);
         pool->create_volume("b", 4, pool->groups()[1].id);
-        auto a = std::make_unique<block_volume>(pool, "a", 4), b = std::make_unique<block_volume>(pool, "b", 4);
+        auto a = std::make_unique<block_volume>(pool, "a", 4);
+        auto b = std::make_unique<block_volume>(pool, "b", 4);
         a->set_cache(cache.cache);
         b->set_cache(cache.cache);
         for (unsigned i = 0; i < 50; ++i)
@@ -282,7 +289,8 @@ void block_cache_tests()
         pool.reset();
         rig.restart();
         pool = rig.pool();
-        block_volume ra(pool, "a"), rb(pool, "b");
+        block_volume ra(pool, "a");
+        block_volume rb(pool, "b");
         check(
             ra.read(0, 1) == byte_buffer(4096) && rb.read(0, 1) == byte_buffer(4096, 150)
                 && rb.read(1, 1) == byte_buffer(4096, 251),
@@ -301,9 +309,10 @@ void deferred_io_tests()
         {
             std::atomic<unsigned> completed = 0;
             std::vector<lab::read_workers::read_function> reads;
+            reads.reserve(8);
             for (unsigned tag = 0; tag < 8; ++tag)
             {
-                reads.push_back(
+                reads.emplace_back(
                     [&, tag]
                     {
                         ++completed;
@@ -333,9 +342,10 @@ void deferred_io_tests()
         constexpr unsigned depth = 32;
         lab::read_workers workers(depth);
         std::vector<lab::read_workers::read_function> reads;
+        reads.reserve(depth);
         for (unsigned tag = 0; tag < depth; ++tag)
         {
-            reads.push_back([tag] { return byte_buffer(1, static_cast<std::uint8_t>(tag)); });
+            reads.emplace_back([tag] { return byte_buffer(1, static_cast<std::uint8_t>(tag)); });
         }
         auto result = workers.run(reads);
         for (unsigned tag = 0; tag < depth; ++tag)
@@ -361,8 +371,10 @@ void deferred_io_tests()
     io[4].op_flags = UBLK_IO_OP_WRITE;
     io[4].start_sector = 256;
     io[4].nr_sectors = 8;
-    std::vector<unsigned> pending{0, 1, 2, 3, 4}, completed;
-    bool stopped = false, release = false;
+    std::vector<unsigned> pending{0, 1, 2, 3, 4};
+    std::vector<unsigned> completed;
+    bool stopped = false;
+    bool release = false;
     byte_buffer value(4096, 17);
     auto stop = [&] { return stopped; };
     auto ready = [](const auto&) { return true; };
@@ -472,7 +484,7 @@ void incremental_gc_tests()
                 "GC quantum respects scan/copy/finish budgets"
             );
             check(
-                counts->read + counts->written <= std::size_t(config.members) * 4 * 4096,
+                counts->read + counts->written <= static_cast<std::size_t>(config.members) * 4 * 4096,
                 "healthy GC native data traffic fits one-record stripe bound"
             );
             check(
@@ -518,7 +530,9 @@ void incremental_gc_tests()
                 static_cast<std::uint32_t>(3 * (a->report_volume("block")[0].capacity / (1 + 4096 / sector)) / 2);
             auto b = std::make_unique<block_volume>(std::move(a), "block", count);
             std::vector<byte_buffer> oracle(count, byte_buffer(4096));
-            std::size_t deferred = 0, restarts = 0, cancels = 0;
+            std::size_t deferred = 0;
+            std::size_t restarts = 0;
+            std::size_t cancels = 0;
             for (unsigned operation = 0; operation < 160; ++operation)
             {
                 auto lba = (operation * 5 + operation / 7) % count;
@@ -606,7 +620,8 @@ void incremental_gc_tests()
     pool->create_volume("block", 5);
     block_volume b(pool, "block", 12);
     std::atomic<bool> stop = false;
-    std::exception_ptr writer_error, gc_error;
+    std::exception_ptr writer_error;
+    std::exception_ptr gc_error;
     std::thread writer(
         [&]
         {

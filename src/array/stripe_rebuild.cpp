@@ -68,13 +68,13 @@ stripe_rebuild stripe_array::decode_rebuild(decoder& d) const
 
 std::optional<stripe_rebuild> stripe_array::rebuild_status() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return rebuild_;
 }
 
 bool stripe_array::redundancy_restored() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return !rebuild_ && store_.healthy()
            && std::all_of(
                indexes_.begin(),
@@ -85,21 +85,21 @@ bool stripe_array::redundancy_restored() const
 
 std::uint64_t stripe_array::checkpoint_sequence() const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return store_.sequence();
 }
 
 void stripe_array::pause_rebuild(bool paused)
 {
-    std::lock_guard lock(mutex_);
-    require(rebuild_ && can_write(), errc::read_only, "pause requires enrolled writable rebuild membership");
-    rebuild_->paused = paused;
+    std::scoped_lock lock(mutex_);
+    require(can_write(), errc::read_only, "pause requires enrolled writable rebuild membership");
+    require_value(rebuild_, errc::read_only, "pause requires enrolled writable rebuild membership").paused = paused;
     publish(zones_);
 }
 
 void stripe_array::begin_replacement(const std::map<std::uint32_t, stripe_replacement>& replacements)
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     require(
         !poisoned_ && !rebuild_ && !store_.maintenance(),
         errc::resource,
@@ -176,7 +176,7 @@ void stripe_array::begin_replacement(const std::map<std::uint32_t, stripe_replac
             );
         }
         auto lease = d->try_acquire_writer();
-        require(bool(lease), errc::resource, "replacement physical adapter is busy or read-only");
+        require(static_cast<bool>(lease), errc::resource, "replacement physical adapter is busy or read-only");
         require(
             next_leases.emplace(d->identity(), std::move(lease)).second,
             errc::invalid,
@@ -223,16 +223,13 @@ void stripe_array::repair_tail_member(std::uint32_t index, std::uint32_t member)
     auto bytes = frame(e.bytes);
     bytes.resize(static_cast<std::size_t>(tail_record_size()));
     auto offset = checked_mul(checked_add(checked_mul(index, 2), z.tail_version % 2), tail_record_size());
-    try
+    // Repair only an invalid destination replica.
+    if (try_or_none(
+            [&] { return unframe(store_.read_auxiliary(member, offset, bytes.size())) == e.bytes; }
+        ).value_or(false))
     {
-        if (unframe(store_.read_auxiliary(member, offset, bytes.size())) == e.bytes)
-        {
-            return;
-        }
+        return;
     }
-    catch (const error&)
-    {
-    } // Repair only an invalid destination replica.
     store_.write_auxiliary_member(member, offset, bytes);
     require(
         store_.read_auxiliary(member, offset, bytes.size()) == bytes,
@@ -243,8 +240,9 @@ void stripe_array::repair_tail_member(std::uint32_t index, std::uint32_t member)
 
 bool stripe_array::step_rebuild(std::size_t max_bytes)
 {
-    std::lock_guard lock(mutex_);
-    require(!poisoned_ && rebuild_, errc::invalid, "no native member rebuild to resume");
+    std::scoped_lock lock(mutex_);
+    require(!poisoned_, errc::invalid, "no native member rebuild to resume");
+    auto& job = require_value(rebuild_, errc::invalid, "no native member rebuild to resume");
     require(max_bytes >= unit_ && max_bytes <= 16_MiB, errc::bounds, "invalid native rebuild byte budget");
     auto proposed = store_.proposed_members();
     require(
@@ -252,7 +250,7 @@ bool stripe_array::step_rebuild(std::size_t max_bytes)
         errc::read_only,
         "native rebuild needs all proposed physical writers"
     );
-    if (rebuild_->paused)
+    if (job.paused)
     {
         return false;
     }
@@ -285,7 +283,6 @@ bool stripe_array::step_rebuild(std::size_t max_bytes)
         {
             return false;
         }
-        auto& job = *rebuild_;
         auto index = static_cast<std::uint32_t>(std::find(job.done.begin(), job.done.end(), 0) - job.done.begin());
         require(index < zones_.size(), errc::corrupt, "unfinished native rebuild has no pending zone");
         const auto& z = zones_[index];
@@ -414,7 +411,7 @@ bool stripe_array::step_rebuild(std::size_t max_bytes)
         bool finished = std::find(job.done.begin(), job.done.end(), 0) == job.done.end();
         if (finished)
         {
-            rebuild_.reset();
+            rebuild_.reset(); // Ends the lifetime of job.
         }
         publish(zones_);
         rebuild_scan_.reset();

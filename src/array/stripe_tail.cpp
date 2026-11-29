@@ -111,8 +111,7 @@ byte_buffer stripe_array::recover_tail(
             recovered = std::move(candidate);
         }
     }
-    require(recovered.has_value(), errc::unavailable, "no valid referenced partial-stripe replica");
-    return std::move(*recovered);
+    return std::move(require_value(recovered, errc::unavailable, "no valid referenced partial-stripe replica"));
 }
 
 bool stripe_array::pending_target(std::uint32_t zone, std::uint32_t member) const

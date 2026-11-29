@@ -2,6 +2,8 @@
 // Zoned export of a multi-group pool volume.
 #include "native_backend.hpp"
 
+#include <utility>
+
 namespace tau::shora::lab
 {
 struct pool_session
@@ -92,16 +94,16 @@ struct pool_session
                 if (!balance->paused)
                 {
                     // Selecting the next zone creates a new foreground fence.
-                    std::lock_guard lock(administration);
+                    std::scoped_lock lock(administration);
                     if (pool->step_balance(1_MiB, owning_leases()))
                     {
-                        std::cout << "pool balance completed" << std::endl;
+                        std::cout << "pool balance completed" << '\n';
                     }
                 }
             }
             else if (auto job = pool->move_status(); job && !job->paused && pool->step_move(1_MiB))
             {
-                std::cout << "pool migration completed" << std::endl;
+                std::cout << "pool migration completed" << '\n';
             }
         }
         catch (...)
@@ -285,7 +287,7 @@ public:
     int process(int cfd, unsigned tag, const ublksrv_io_desc& io, std::uint64_t& append) override
     {
         using namespace tau::shora;
-        std::lock_guard administration(session_->administration);
+        std::scoped_lock administration(session_->administration);
         if (!ready(io))
         {
             return deferred;
@@ -303,7 +305,8 @@ public:
         try
         {
             auto op = io.op_flags & 0xff;
-            auto position = static_cast<off_t>(UBLKSRV_IO_BUF_OFFSET + (std::uint64_t(tag) << UBLK_TAG_OFF));
+            auto position =
+                static_cast<off_t>(UBLKSRV_IO_BUF_OFFSET + (static_cast<std::uint64_t>(tag) << UBLK_TAG_OFF));
             frontend_request request;
             request.volume = volume_;
             request.sectors = io.nr_sectors;
@@ -412,13 +415,13 @@ public:
                 return -EOPNOTSUPP;
             }
             request.op = op == UBLK_IO_OP_WRITE ? opcode::write : opcode::append;
-            request.data.resize(io.nr_sectors * 512);
+            request.data.resize(static_cast<std::size_t>(io.nr_sectors) * 512);
             ssize_t copied;
             do
             {
                 copied = pread(cfd, request.data.data(), request.data.size(), position);
             } while (copied < 0 && errno == EINTR);
-            if (copied != static_cast<ssize_t>(request.data.size()))
+            if (std::cmp_not_equal(copied, request.data.size()))
             {
                 return -EIO;
             }

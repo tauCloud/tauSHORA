@@ -37,7 +37,7 @@ public:
     }
 
     bool write_enabled() const override;
-    byte_buffer read(std::uint64_t offset, std::size_t length) const override;
+    byte_buffer read(std::uint64_t offset, std::size_t count) const override;
     void write(std::uint64_t offset, std::span<const std::uint8_t> bytes) override;
     void write_durable(std::uint64_t offset, std::span<const std::uint8_t> bytes) override;
     void write_run(std::uint64_t offset, std::span<const std::uint8_t> bytes, bool durable) override;
@@ -46,7 +46,7 @@ public:
     std::vector<physical_zone> report_zones() const override;
     physical_zone report_zone(std::uint32_t index) const override;
     std::map<std::uint32_t, physical_zone> nonempty_zones() const override;
-    void manage_zone(std::uint32_t zone, zone_op operation) override;
+    void manage_zone(std::uint32_t index, zone_op operation) override;
 
 private:
     struct state_data;

@@ -17,7 +17,8 @@ int main(int argc, char** argv)
             "--pool-xfs-read-only DATA METADATA GROUPS | --native VOLUME FILE... | --block VOLUME FILE... | --xfs "
             "DATA_VOLUME METADATA_VOLUME FILE... | --xfs-read-only DATA_VOLUME METADATA_VOLUME FILE...]"
         );
-        std::string cache_path, control_path;
+        std::string cache_path;
+        std::string control_path;
         std::optional<std::pair<std::uint32_t, std::uint32_t>> range;
         std::optional<unsigned> read_depth;
         bool buffered = false;
@@ -108,7 +109,8 @@ int main(int argc, char** argv)
         bool probe_grow = argc == 4 && !delete_dead;
         ensure(persistent || argc == 3 || probe_grow || delete_dead, "invalid backend arguments");
         ensure(!probe_grow || std::string(argv[3]) == "--probe-grow", "unknown lab option");
-        std::ifstream marker("/etc/taushora-disposable-vm"), vendor("/sys/class/dmi/id/sys_vendor");
+        std::ifstream marker("/etc/taushora-disposable-vm");
+        std::ifstream vendor("/sys/class/dmi/id/sys_vendor");
         std::string name;
         std::getline(vendor, name);
         ensure(geteuid() == 0 && marker.good() && name == "QEMU", "requires the designated disposable QEMU VM");
@@ -251,16 +253,16 @@ int main(int argc, char** argv)
                         block_backend->set_cache(cache);
                     }
                 }
-                std::cout << "cache_mode=disposable-write-through cache_slots=" << cache->stats().slots << std::endl;
+                std::cout << "cache_mode=disposable-write-through cache_slots=" << cache->stats().slots << '\n';
             }
             catch (const tau::shora::error& error)
             {
-                std::cerr << "optional cache disabled: " << error.what() << std::endl;
+                std::cerr << "optional cache disabled: " << error.what() << '\n';
                 cache.reset();
             }
             catch (const std::bad_alloc&)
             {
-                std::cerr << "optional cache disabled: allocation failed" << std::endl;
+                std::cerr << "optional cache disabled: allocation failed" << '\n';
                 cache.reset();
             }
         }
@@ -269,7 +271,7 @@ int main(int argc, char** argv)
             admin(ctrl, control.fd, UBLK_U_CMD_GET_FEATURES, UINT32_MAX, &features, sizeof(features)) == 0,
             "feature negotiation failed"
         );
-        std::cout << "negotiated_features=" << features << std::endl;
+        std::cout << "negotiated_features=" << features << '\n';
         std::signal(SIGTERM, signal_stop);
         std::signal(SIGINT, signal_stop);
         std::signal(SIGUSR1, signal_grow);
@@ -297,7 +299,7 @@ int main(int argc, char** argv)
             }
             if (paired)
             {
-                std::cout << "paired native/block exports ready; pid=" << getpid() << std::endl;
+                std::cout << "paired native/block exports ready; pid=" << getpid() << '\n';
             }
             std::unique_ptr<tau::shora::control_server> control_server;
             if (!control_path.empty())
@@ -317,7 +319,7 @@ int main(int argc, char** argv)
                         );
                     }
                 );
-                std::cout << "control_socket=" << control_path << std::endl;
+                std::cout << "control_socket=" << control_path << '\n';
             }
             auto& maintenance = exports.front()->backend();
             bool maintenance_failed = false;
@@ -343,7 +345,7 @@ int main(int argc, char** argv)
                     }
                     catch (const std::exception& error)
                     {
-                        std::cerr << "cannot resume rebuild: " << error.what() << std::endl;
+                        std::cerr << "cannot resume rebuild: " << error.what() << '\n';
                         maintenance_failed = true;
                     }
                 }
@@ -355,8 +357,7 @@ int main(int argc, char** argv)
                     }
                     catch (const std::exception& error)
                     {
-                        std::cerr << "background maintenance stopped; reassembly required: " << error.what()
-                                  << std::endl;
+                        std::cerr << "background maintenance stopped; reassembly required: " << error.what() << '\n';
                         maintenance_failed = true;
                     }
                 }
@@ -374,12 +375,12 @@ int main(int argc, char** argv)
                             0,
                             total_sectors * 2
                         );
-                        std::cout << "direct_grow_result=" << result << std::endl;
+                        std::cout << "direct_grow_result=" << result << '\n';
                         probe_grow = false;
                     }
                     else
                     {
-                        std::cout << "direct growth not enabled or already attempted" << std::endl;
+                        std::cout << "direct growth not enabled or already attempted" << '\n';
                     }
                 }
                 usleep(100000);
@@ -413,7 +414,7 @@ int main(int argc, char** argv)
         {
             auto s = cache->stats();
             std::cout << "cache_stats hits=" << s.hits << " misses=" << s.misses << " writes=" << s.writes
-                      << " corrupt=" << s.corrupt << " errors=" << s.errors << " enabled=" << s.enabled << std::endl;
+                      << " corrupt=" << s.corrupt << " errors=" << s.errors << " enabled=" << s.enabled << '\n';
         }
         return 0;
     }

@@ -30,7 +30,8 @@ void pool_block_tests()
             rejects([&] { pool->append("metadata", 0, byte_buffer(sector), data_lease); });
             rejects([&] { pool->grow_volume("data", 1); });
             std::vector<byte_buffer> oracle(12, byte_buffer(4096));
-            std::exception_ptr first_error, second_error;
+            std::exception_ptr first_error;
+            std::exception_ptr second_error;
             std::thread writer(
                 [&]
                 {
@@ -203,7 +204,7 @@ void pool_block_faults(bool packed)
             p->create_volume("other", 1);
             p->append("other", 0, byte_buffer(512, 99));
             block_volume b(p, "metadata", 12, packed);
-            b.write(0, byte_buffer(12 * 4096, 31));
+            b.write(0, byte_buffer(std::size_t{12} * 4096, 31));
             b.write(0, byte_buffer(4096, 37));
             b.discard(1, 1);
         }
@@ -290,7 +291,8 @@ void pool_block_faults(bool packed)
                                 && b.read(3, 1) == byte_buffer(4096, 31),
                             "pool GC crash preserves versions and tombstones"
                         );
-                        auto value = b.read(2, 1), newer = byte_buffer(4096, operation == 2 ? 0 : 41);
+                        auto value = b.read(2, 1);
+                        auto newer = byte_buffer(4096, operation == 2 ? 0 : 41);
                         check(
                             value == byte_buffer(4096, 31) || (operation && value == newer),
                             "pool block crash yields old or new block"
@@ -347,7 +349,7 @@ void physical_block_tests()
                 oracle[i] = byte_buffer(4096, 101);
                 block->write(i, oracle[i]);
             }
-            std::mt19937 rng(9182);
+            std::mt19937 rng(9182); // NOLINT(bugprone-random-generator-seed): fixed seeds reproduce failures
             for (unsigned step = 0; step < 90; ++step)
             {
                 auto lba = rng() % count;
@@ -402,7 +404,7 @@ void physical_block_faults(bool with_cache)
         native_rig base(config, 512, 6);
         {
             block_volume b(block_array(base, true), "block", 4);
-            b.write(0, byte_buffer(4 * 4096, 31));
+            b.write(0, byte_buffer(std::size_t{4} * 4096, 31));
             b.write(0, byte_buffer(4096, 37));
             b.discard(1, 1);
         }

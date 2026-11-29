@@ -9,19 +9,19 @@ std::unique_lock<std::mutex> storage_pool::lock_block_transaction() const
 
 stripe_group_info storage_pool::group_members(std::uint32_t group) const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return attached(group).array->group_info();
 }
 
 std::optional<stripe_rebuild> storage_pool::group_rebuild_status(std::uint32_t group) const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     return attached(group).array->rebuild_status();
 }
 
 bool storage_pool::zone_writable(const std::string& name, std::uint32_t zone) const
 {
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     const auto& v = volume(name);
     require(zone < v.extents.size(), errc::bounds, "pool zone exceeds volume");
     const auto& a = attached_[v.extents[zone].group].array;
@@ -37,7 +37,7 @@ void storage_pool::begin_group_replacement(
 )
 {
     auto transaction = lock_block_transaction();
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     can_modify();
     require(sequence == state_.sequence, errc::resource, "pool catalog sequence changed");
     require(!state_.move, errc::resource, "finish or cancel migration before member replacement");
@@ -88,7 +88,7 @@ void storage_pool::begin_group_replacement(
 bool storage_pool::step_group_rebuild(std::uint32_t group, std::size_t max_bytes)
 {
     auto transaction = lock_block_transaction();
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     require(!poisoned_, errc::read_only, "pool needs recovery");
     return attached(group).array->step_rebuild(max_bytes);
 }
@@ -96,12 +96,12 @@ bool storage_pool::step_group_rebuild(std::uint32_t group, std::size_t max_bytes
 void storage_pool::pause_group_rebuild(std::uint32_t group, std::uint64_t epoch, bool paused)
 {
     auto transaction = lock_block_transaction();
-    std::lock_guard lock(mutex_);
+    std::scoped_lock lock(mutex_);
     require(!poisoned_, errc::read_only, "pool needs recovery");
     auto& array = attached(group).array;
-    auto job = array->rebuild_status();
-    require(job && job->epoch == epoch, errc::resource, "replacement epoch changed or completed");
-    if (job->paused != paused)
+    const auto job = require_value(array->rebuild_status(), errc::resource, "replacement epoch changed or completed");
+    require(job.epoch == epoch, errc::resource, "replacement epoch changed or completed");
+    if (job.paused != paused)
     {
         array->pause_rebuild(paused);
     }

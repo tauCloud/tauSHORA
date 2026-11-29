@@ -153,7 +153,8 @@ std::vector<physical_zone> memory_zoned_device::report_zones() const
 
 void memory_zoned_device::check_limits(std::uint32_t zone, physical_zone next) const
 {
-    std::size_t opened = 0, active = 0;
+    std::size_t opened = 0;
+    std::size_t active = 0;
     for (std::size_t i = 0; i < media_->zones.size(); ++i)
     {
         auto state = i == zone ? next.state : media_->zones[i].state;

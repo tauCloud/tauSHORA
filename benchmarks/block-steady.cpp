@@ -56,8 +56,9 @@ byte_buffer payload(std::uint64_t lba, std::uint64_t version)
 std::uint64_t rss_kib()
 {
     std::ifstream input("/proc/self/statm");
-    std::uint64_t size = 0, resident = 0;
-    require(bool(input >> size >> resident), errc::io, "cannot read resident memory");
+    std::uint64_t size = 0;
+    std::uint64_t resident = 0;
+    require(static_cast<bool>(input >> size >> resident), errc::io, "cannot read resident memory");
     return resident * static_cast<std::uint64_t>(sysconf(_SC_PAGESIZE)) / 1024;
 }
 
@@ -112,7 +113,9 @@ int main(int argc, char** argv)
         {
             throw error(errc::invalid, "unknown benchmark layout");
         }
-        auto slots = number(argv[3]), minimum = number(argv[4]), operations = number(argv[5]);
+        auto slots = number(argv[3]);
+        auto minimum = number(argv[4]);
+        auto operations = number(argv[5]);
         require(
             slots <= 1024 && minimum >= 100 && minimum <= 20000 && operations >= 100 && operations <= 100000,
             errc::bounds,
@@ -147,8 +150,10 @@ int main(int argc, char** argv)
             block->set_cache(cache);
         }
         std::vector<std::uint64_t> oracle(blocks);
-        std::uint64_t version = 0, state = 0x7428d1c093a6b5efULL;
-        work_counters warm, measured;
+        std::uint64_t version = 0;
+        std::uint64_t state = 0x7428d1c093a6b5efULL;
+        work_counters warm;
+        work_counters measured;
         auto write = [&](std::uint64_t lba, work_counters& work)
         {
             auto value = ++version;
@@ -197,14 +202,18 @@ int main(int argc, char** argv)
             operation(warmup++, warm);
         }
         block->flush();
-        std::vector<double> writes(operations - (operations + 3) / 4), reads((operations + 3) / 4);
+        std::vector<double> writes(operations - (operations + 3) / 4);
+        std::vector<double> reads((operations + 3) / 4);
         std::vector<measurement_window> windows;
         windows.reserve((operations + 499) / 500);
-        std::size_t write_at = 0, read_at = 0;
-        auto rss_start = rss_kib(), rss_max = rss_start;
+        std::size_t write_at = 0;
+        std::size_t read_at = 0;
+        auto rss_start = rss_kib();
+        auto rss_max = rss_start;
         auto start = monotonic_clock::now();
         auto window_start = start;
-        std::uint64_t window_at = 0, window_reclaimed = 0;
+        std::uint64_t window_at = 0;
+        std::uint64_t window_reclaimed = 0;
         for (std::uint64_t i = 0; i < operations; ++i)
         {
             auto begin = monotonic_clock::now();
@@ -239,7 +248,8 @@ int main(int argc, char** argv)
         auto seconds = std::chrono::duration<double>(monotonic_clock::now() - start).count();
         rss_max = std::max(rss_max, rss_kib());
         require(measured.reclaimed > 0, errc::resource, "measurement did not include reclamation");
-        auto map = block->map_stats().value(), checksums = array->checksum_stats().value();
+        auto map = require_value(block->map_stats(), errc::invalid, "translation has no paged map");
+        auto checksums = require_value(array->checksum_stats(), errc::invalid, "array has no checksum table");
         require(
             map.cached_pages <= 64 && checksums.cached_pages <= 64,
             errc::resource,
@@ -272,13 +282,13 @@ int main(int argc, char** argv)
         }
         rusage usage{};
         require(getrusage(RUSAGE_SELF, &usage) == 0, errc::io, "cannot read process usage");
-        std::cout << "{\"backend\":\"regular-file\",\"layout\":\"" << layout << "\",\"members\":" << config.members
-                  << ",\"block_format\":3,\"native_paged_checksums\":true,\"logical_blocks\":" << blocks
+        std::cout << R"({"backend":"regular-file","layout":")" << layout << R"(","members":)" << config.members
+                  << R"(,"block_format":3,"native_paged_checksums":true,"logical_blocks":)" << blocks
                   << ",\"logical_occupancy\":1.0,\"physical_zone_bytes\":1048576,\"physical_zones_per_member\":6,"
                      "\"metadata_bytes_per_member\":67108864,\"stripe_unit_bytes\":4096,\"cache_slots\":"
                   << slots << ",\"warmup_operations\":" << warmup << ",\"warmup_reclaimed\":" << warm.reclaimed
                   << ",\"operations\":" << operations << ",\"seconds\":" << seconds
-                  << ",\"iops\":" << operations / seconds << ",\"writes\":" << measured.writes
+                  << ",\"iops\":" << static_cast<double>(operations) / seconds << ",\"writes\":" << measured.writes
                   << ",\"reads\":" << measured.reads << ",\"gc_deferrals\":" << measured.deferrals
                   << ",\"gc_copies\":" << measured.copies << ",\"gc_reclaimed\":" << measured.reclaimed
                   << ",\"gc_scanned\":" << measured.scanned << ",\"write_p50_us\":" << percentile(writes, .50)
@@ -290,7 +300,7 @@ int main(int argc, char** argv)
                   << ",\"checksum_cached_pages\":" << checksums.cached_pages
                   << ",\"cache_hits\":" << (slots ? cache_stats.hits : 0)
                   << ",\"cache_writes\":" << (slots ? cache_stats.writes : 0)
-                  << ",\"hdd_only_restart_verified\":true,\"windows\":[";
+                  << R"(,"hdd_only_restart_verified":true,"windows":[)";
         for (std::size_t i = 0; i < windows.size(); ++i)
         {
             if (i)
