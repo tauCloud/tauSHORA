@@ -421,6 +421,25 @@ Bounds:
 - If a transaction would not fit the free space of every ring it is destined for, the capture becomes
   a checkpoint (4.5). A 4 MiB test ring therefore never overflows; it just checkpoints more often.
 
+Commit runtime (S1-5, `meta/journal`):
+
+- `journal_transaction` packs entries in order into groups of at most `group_max_bytes`; an entry
+  never spans groups, and its payload is bounded by a limit the caller sets.
+- `journal::commit(store, txn, barrier)` checks first that every copy fits its ring (`errc::no_space`,
+  nothing written, the caller checkpoints), and that the store holds this epoch's checkpoint: store
+  sequence equal to the epoch, the same membership epoch and roster size, and the region inside the
+  auxiliary area (`errc::invalid`, nothing written). So a `restart_epoch` whose checkpoint failed, or
+  a checkpoint or maintenance publication that `restart_epoch` did not follow, can never put groups
+  where recovery would not look for them (J4). It then encodes every copy, runs the barrier callback once,
+  and writes each member's copies with **one** FUA write: the copies of one transaction are adjacent
+  in each ring. A one-group commit is therefore exactly `replicas` FUA writes plus the barrier's
+  flushes; the journal issues no flush of its own. Any failure of the barrier or of a write poisons
+  the journal (`errc::io` from then on) and the store (`checkpoint_store::poison`).
+- The member I/O goes through `checkpoint_store::write_auxiliary_fua` and `flush_members`, which need
+  `writable()` and run on the members in parallel.
+- `restart_epoch` takes the descriptor a checkpoint published (`next_epoch`): same incarnation,
+  region and placement, a larger epoch, LSNs that do not go back.
+
 ### 4.5 Checkpoint and truncation
 
 `checkpoint_due()` is true when any of these holds:
@@ -535,6 +554,25 @@ A checkpoint supersedes the whole log; groups are never truncated individually. 
      a proven loss into the `errc::corrupt` refusal, so the force flag can still read the state before
      the gap.
    - `merge` does not decode entries; apply does, with `entry_reader` or `validate_payload`.
+
+   Runtime details (S1-5, `journal_reader`):
+   - Every read goes through chunks of 1 MiB (the whole region when it is smaller). The scans, the
+     merge's re-reads and apply's payload reads each go forward through every slot's ring. Per slot,
+     the first `cache_bytes / (members × chunk)` chunks are retained once read (`cache_bytes` defaults
+     to 64 MiB per array); beyond them each slot keeps one streaming chunk. So a log within the budget
+     is read from the device exactly once, and beyond it the merge and apply each re-read only the
+     part past the retained chunks.
+   - A chunk that cannot be read whole is marked bad, and each request inside it is read on its own,
+     so a latent sector error affects only the copies it touches. A missing member
+     (`errc::unavailable`) is not read again.
+   - Memory: the retained chunks plus one streaming chunk per slot; one scan buffer of
+     `region_bytes / 4 KiB` records, after which each slot keeps only its own records (the 4.6 step 2
+     bound); merged groups for exactly the run of LSNs from `next_lsn` that have an undamaged copy;
+     two `group_max_bytes` scratches.
+   - `next_free_lsn` is one past the highest LSN of any accepted record, of the merged log, of the
+     durable evidence (`durable_through`) and of any header the reader saw that passed
+     `decode_header` and `check_header`, rejected resync candidates included. The recovery checkpoint
+     starts the next epoch there, so no LSN is reused, not even one of a dropped transaction.
 4. **Apply** (`journal_replay::apply`, shared core, `result<void>`), in LSN order. Each entry is
    validated against the replay state: generation, `sealed_before`, band ownership, tail offset and
    resulting CRC, index slot and context CRC. Application goes through a `replay_sink`, a table of
@@ -565,7 +603,10 @@ A checkpoint supersedes the whole log; groups are never truncated individually. 
    checkpoint replays the same epoch again, because the rings are untouched (J4). **Read-only
    assembly** keeps the replayed state in RAM and writes nothing.
 
-Recovery I/O is bounded by `region_bytes` per member, at most 1 GiB.
+Recovery I/O per member is the used log plus one resync window when the log fits the retained chunks,
+and at most `used + window + 2 × (used − retained)` otherwise. With the default budget the bound of
+`region_bytes` per member holds for rings up to `64 MiB / members`; a full 1 GiB ring that is half
+used reads up to about 1.5 GiB (13, open question).
 
 ### 4.7 Interactions
 
@@ -1185,6 +1226,9 @@ Still open:
 - The default `logical_max_active` when a device reports unlimited (128 is proposed). It is also the
   value advertised to XFS and Btrfs.
 - Whether the background remap (S1-13) should share rebuild's I/O budget or have its own.
+- Recovery of a large ring reads the part beyond the retained chunks up to three times (scan, merge,
+  apply; 4.6). Letting `journal_format::merge` hand each verified group to apply while its payload is
+  in scratch would make it two; a larger default chunk budget would make it one at the cost of memory.
 
 ## 14. Review round 1: resolutions
 

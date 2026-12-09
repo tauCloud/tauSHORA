@@ -100,4 +100,6 @@ void native_model_smoke();
 void journal_format_tests();
 void journal_scan_faults();
 void journal_merge_tests();
+void journal_runtime_tests();
+void journal_runtime_faults(unsigned layout);
 } // namespace tau::shora::test

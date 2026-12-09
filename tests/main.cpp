@@ -142,7 +142,15 @@ int main(int argc, char** argv)
             {"native timing-model smoke", native_model_smoke},
             {"journal codec", journal_format_tests},
             {"journal scan faults", journal_scan_faults},
-            {"journal merge", journal_merge_tests}
+            {"journal merge", journal_merge_tests},
+            {"journal runtime", journal_runtime_tests},
+            {"journal faults RAID0x3", [] { journal_runtime_faults(0); }},
+            {"journal faults mirror", [] { journal_runtime_faults(1); }},
+            {"journal faults RAID5x3", [] { journal_runtime_faults(2); }},
+            {"journal faults RAID5x4", [] { journal_runtime_faults(3); }},
+            {"journal faults RAID6x4", [] { journal_runtime_faults(4); }},
+            {"journal faults RAID6x5", [] { journal_runtime_faults(5); }},
+            {"journal faults RAID10x4", [] { journal_runtime_faults(6); }}
         };
         unsigned shard = 0;
         unsigned shards = 1;

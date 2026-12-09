@@ -935,6 +935,66 @@ void checkpoint_store::write_auxiliary_member(
     }
 }
 
+std::vector<std::shared_ptr<storage_device>> checkpoint_store::distinct_members(
+    std::span<const std::uint32_t> members
+) const
+{
+    require(writable(), errc::read_only, "journal I/O needs every member writable");
+    std::vector<std::shared_ptr<storage_device>> devices;
+    std::set<std::uint32_t> seen;
+    for (auto member : members)
+    {
+        require(member < members_.size() && seen.insert(member).second, errc::invalid, "invalid journal member list");
+        devices.push_back(find_device(members_[member]));
+    }
+    return devices;
+}
+
+void checkpoint_store::write_auxiliary_fua(std::span<const member_write> writes)
+{
+    std::vector<std::uint32_t> members;
+    for (const auto& w : writes)
+    {
+        members.push_back(w.member);
+    }
+    const auto devices = distinct_members(members);
+    for (std::size_t i = 0; i < writes.size(); ++i)
+    {
+        const auto size = devices[i]->size() - media_size;
+        require(
+            writes[i].offset <= size && writes[i].bytes.size() <= size - writes[i].offset,
+            errc::bounds,
+            "auxiliary FUA write out of bounds"
+        );
+    }
+    try
+    {
+        member_phase(
+            devices,
+            [&](storage_device& dev, std::size_t i) { dev.write_fua(media_size + writes[i].offset, writes[i].bytes); }
+        );
+    }
+    catch (...)
+    {
+        poisoned_ = true;
+        throw;
+    }
+}
+
+void checkpoint_store::flush_members(std::span<const std::uint32_t> members)
+{
+    const auto devices = distinct_members(members);
+    try
+    {
+        member_phase(devices, [](storage_device& dev, std::size_t) { dev.flush(); });
+    }
+    catch (...)
+    {
+        poisoned_ = true;
+        throw;
+    }
+}
+
 std::vector<std::string> checkpoint_store::proposed_members() const
 {
     return maintenance_ ? decode_descriptor(maintenance_->next_descriptor).members : members_;

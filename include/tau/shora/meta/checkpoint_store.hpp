@@ -131,6 +131,28 @@ public:
     void write_verified_pages(std::span<const auxiliary_page> pages);
     void write_auxiliary_member(std::uint32_t member, std::uint64_t offset, std::span<const std::uint8_t> bytes);
 
+    // Per-member helpers for the metadata journal (RFC 0023 S1-5). Both need writable(), name each
+    // member at most once, run on the members in parallel when they allow it, and poison the store
+    // when a member fails.
+    struct member_write
+    {
+        std::uint32_t member{};
+        std::uint64_t offset{}; // auxiliary-relative
+        std::span<const std::uint8_t> bytes;
+    };
+
+    // One FUA write per entry: each is durable when the call returns. Nothing is flushed.
+    void write_auxiliary_fua(std::span<const member_write> writes);
+    // Flushes the volatile cache of each listed member (a barrier).
+    void flush_members(std::span<const std::uint32_t> members);
+
+    // Stops all further writes, as a failed write does: a journal commit whose barrier failed may have
+    // left members in an unknown state.
+    void poison()
+    {
+        poisoned_ = true;
+    }
+
 private:
     friend class paged_index;
     friend class stripe_array;
@@ -169,5 +191,6 @@ private:
         std::span<const std::uint8_t> payload_suffix = {}
     );
     byte_buffer maintenance_payload() const;
+    std::vector<std::shared_ptr<storage_device>> distinct_members(std::span<const std::uint32_t> members) const;
 };
 } // namespace tau::shora
