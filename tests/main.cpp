@@ -137,7 +137,9 @@ int main(int argc, char** argv)
             {"pointer models", pointer_model_tests},
             {"file zoned flushes", file_zoned_flush_tests},
             {"native power-cut policies", native_power_cut_policies},
-            {"file zoned retire", file_zoned_retire_tests}
+            {"file zoned retire", file_zoned_retire_tests},
+            {"timed device model", timed_device_tests},
+            {"native timing-model smoke", native_model_smoke}
         };
         unsigned shard = 0;
         unsigned shards = 1;

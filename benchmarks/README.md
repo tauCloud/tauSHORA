@@ -62,3 +62,154 @@ result. Report the filesystem, kernel, compiler, concurrent host activity and
 run length with any numbers. Four warmup reclaims demonstrate repeated reuse;
 they do not establish statistical stationarity. Inspect the windows and repeat
 runs before attributing differences to caching or changing performance targets.
+
+# Native timing model (RFC 0023 S1-3)
+
+`native-model` runs native and translated workloads on in-memory simulated
+members wrapped in `timed_device` / `timed_zoned_device`
+(`include/tau/shora/device/timed_device.hpp`). It reports two kinds of numbers,
+and neither is a hardware measurement:
+
+- **Exact counters** (`"exact"` in the JSONL): command counts of the engine's
+  member I/O during the measured phase: member flushes, FUA writes, CMR
+  (metadata) and SMR (data) write commands and bytes, reads issued during writes,
+  zone commands, zone reports and checkpoints (`checkpoint_sequence` delta).
+  They do not depend on the timing parameters. **Only these support before/after
+  claims** between increments. `journal_groups` and `groups_per_flush` are `null`
+  until the engine has a journal to count.
+- **Timing model** (`"model"`): virtual time from a deterministic clock per member
+  (RFC 0023 10.4): 240 MiB/s transfer, 8 ms for a CMR↔SMR switch or any
+  non-sequential access, 4.2 ms rotation for a FUA write or a flush with dirty
+  data, and 0.1 ms per drive command. It ignores drive caches, firmware and the
+  HBA, is calibrated only against the single-disk 231 MiB/s, and is used for
+  trends and relative comparisons, never for S1 acceptance. Seeks are split into
+  `readback_seeks` (a read of one of the disk's last 64 writes) and `other_seeks`.
+
+Members overlap as `member_phase` runs them on independent Linux members:
+commands issued in increasing member order start together; a command for a
+lower member index than the previous one waits for every issued command, and
+the driver waits for everything at the end of each request. Timed devices report
+no independent member I/O, so the engine issues all commands from one thread and
+the output is bit-for-bit reproducible. Both views of a member share one flush
+domain, as with `linux_zoned_device`, so the engine takes the same shared-flush
+commit path it takes on HC620 members. Host CPU time is not modelled. A command
+is counted and charged only after the forwarded simulator call succeeds.
+
+The SMR view follows the Linux adapter's command pattern rather than the
+simulator's: a `write_run` is one write command of any size (the adapter accepts
+up to 64 MiB) plus one flush when durable, and a `verify_run` is one read. The
+adapter sends durable runs with `RWF_DSYNC`, which a FUA-capable drive may serve
+as a FUA write; the model charges a write and a flush instead.
+
+Zone reports are reported twice:
+
+- `engine_zone_report_calls`: every `report_zones`, `report_zone` and
+  `nonempty_zones` call the engine makes;
+- `drive_zone_reports`: the `BLKREPORTZONE` commands the Linux adapter would send
+  for them: one per `report_zones` and `report_zone`, none per `nonempty_zones`
+  (answered from its cached inventory), one hidden report per `write_run` and two
+  per `manage_zone` (before and after). Only these cost model time.
+
+## Known biases
+
+- **Optimistic for today's engine.** Every member loop is modelled as parallel,
+  including serial loops outside `member_phase` (`read_stripe`, the
+  `ensure_band` report loop, `reclaim`, the zone close loop and the
+  `checkpoint_store` repair and scrub loops). On hardware these run one member
+  after another, mostly costing 0.1 ms commands per member, plus seeks for
+  `read_stripe`. Moving them into `member_phase` or the `io/` queues later will
+  therefore show no gain in this model.
+- **Pessimistic for read-after-write.** Every readback pays a full 8 ms seek
+  because the model has no drive cache, although a drive usually serves a
+  just-written range from its cache. Readback seeks are 24–39% of member busy
+  time in the baseline below. Switching to `on_read` verification (S1-8a) will
+  be credited with savings that hardware may not deliver; check
+  `readback_seeks` and the exact read counters instead of virtual latency.
+
+## Running
+
+The runner executes every profile twice and fails if the two outputs differ;
+`--smoke` uses tiny request counts. It adds the source commit and the binary and
+source hashes to the environment line.
+
+```sh
+export XMAKE_CONFIGDIR=$PWD/local/codex/xmake
+xmake f -c -m release --toolchain=clang --cc=clang-18 --cxx=clang++-18 --tests=y --benchmarks=y -o build/codex -y
+xmake -j16 shora_native_model
+python3 benchmarks/native-model.py build/codex/linux/x86_64/release/shora_native_model > native-model.jsonl
+# one profile: LAYOUT MEMBERS WORKLOAD REQUESTS FLUSH_EVERY
+build/codex/linux/x86_64/release/shora_native_model raid5 4 translated 2048 0
+```
+
+Geometry: four members with 4 KiB sectors, six 16 MiB physical zones each
+(capacity = zone size, 128 open/active zones), 32 MiB of CMR metadata, five
+logical zones and a 64 KiB stripe unit. `verification` is the policy the
+workload passes, or `null` where it uses the engine's default (`on_commit`
+today). Every profile starts from a fresh array; volume creation and the
+translated volume's initial fill are outside the measurement.
+`queue_depth_requested` is the RFC's workload depth; `queue_depth_effective` is
+the largest number of requests the driver had in flight, which today's
+synchronous API keeps at 1.
+
+| Workload | Requests | Definition |
+|---|---:|---|
+| sequential 1 MiB | 64 | `write_volume` of 1 MiB with `on_commit` at the write pointer through a 4-zone volume, one FLUSH at the end. RFC 0023 asks for QD16; it runs at QD1. |
+| append 4 KiB, FLUSH every N | 1024 | `append_volume` of 4 KiB to one zone, `flush()` after every N appends (N = 1 and 32). |
+| 4 streams, 128 KiB | 256 | `append_volume` of 128 KiB round-robin over 4 zones (requested QD4), one FLUSH at the end. |
+| translated 4 KiB overwrite | 2048 | `block_volume::write` of one 4 KiB block at a seeded uniform LBA over 4,096 populated blocks (format default, 4-zone native volume), one FLUSH at the end. |
+
+## Baseline: engine at commit cfe7d0a (before the journal)
+
+Raw rows: [`results/native-model-cfe7d0a.jsonl`](results/native-model-cfe7d0a.jsonl).
+The engine sources are those of commit cfe7d0a; the run used the uncommitted
+S1-3 benchmark and timed devices (`source_dirty` in the environment line).
+Recorded on 2026-12-09 with the commands above: Intel Core Ultra 7 270K Plus
+(24 threads), 93 GiB RAM, WSL2 kernel 6.18.40.1-microsoft-standard-WSL2,
+Ubuntu 24.04.4, clang 18.1.3, xmake 3.1.1, release build. The GCC 13.3.0 build
+produced identical rows.
+
+Requests and FLUSHes are counted separately; "per request" divides by the data
+requests only, and virtual MiB/s and IOPS cover the whole measured phase,
+FLUSHes included. MiB/s, IOPS, latencies, seeks and the readback share are
+**virtual timing-model output**; every other column is an **exact count**. The
+runner's `host_wall_seconds` (about 7 s for all 20 profiles) is the only real
+measurement and times the in-memory simulation, not storage.
+
+| Layout | Workload | Requests | Virtual MiB/s | Virtual IOPS | Virtual p50 / p99 ms | Member flushes / req | Checkpoints / req | CMR bytes / data byte | SMR bytes / data byte | Reads / req | Read bytes / data byte | Engine zone report calls / req | Drive zone reports / req | Readback seeks / req | Other seeks / req | Readback seek share of busy time |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| raid0×4 | sequential 1 MiB | 64 | 19.26 | 19.3 | 51.5 / 51.5 | 8.19 | 1.016 | 0.05 | 1.000 | 8.00 | 1.03 | 8.12 | 8.06 | 8.00 | 12.12 | 31% |
+| raid0×4 | append 4 KiB, FLUSH every 1 | 1024 | 0.11 | 29.2 | 34.0 / 49.9 | 8.01 | 1.001 | 134.07 | 1.000 | 4.06 | 131.06 | 0.13 | 0.13 | 4.06 | 8.07 | 24% |
+| raid0×4 | append 4 KiB, FLUSH every 32 | 1024 | 0.11 | 29.2 | 34.0 / 49.9 | 8.01 | 1.001 | 134.07 | 1.000 | 4.06 | 131.06 | 0.13 | 0.13 | 4.06 | 8.07 | 24% |
+| raid0×4 | 4 streams, 128 KiB | 256 | 2.51 | 20.1 | 34.0 / 79.4 | 8.19 | 1.016 | 2.32 | 1.000 | 7.78 | 3.19 | 4.06 | 8.03 | 7.78 | 11.91 | 31% |
+| raid0×4 | translated 4 KiB overwrite | 2048 | 0.05 | 13.2 | 74.8 / 90.5 | 8.00 | 1.000 | 140.12 | 2.000 | 13.71 | 140.12 | 0.25 | 0.25 | 12.94 | 16.49 | 37% |
+| raid10×4 | sequential 1 MiB | 64 | 15.57 | 15.6 | 61.7 / 83.0 | 8.38 | 1.031 | 0.05 | 2.000 | 9.86 | 2.04 | 8.25 | 8.12 | 9.86 | 12.25 | 34% |
+| raid10×4 | append 4 KiB, FLUSH every 1 | 1024 | 0.11 | 29.0 | 33.5 / 66.1 | 8.01 | 1.001 | 70.14 | 2.000 | 4.19 | 68.19 | 0.25 | 0.25 | 4.12 | 8.19 | 24% |
+| raid10×4 | append 4 KiB, FLUSH every 32 | 1024 | 0.11 | 29.0 | 33.5 / 66.1 | 8.01 | 1.001 | 70.14 | 2.000 | 4.19 | 68.19 | 0.25 | 0.25 | 4.12 | 8.19 | 24% |
+| raid10×4 | 4 streams, 128 KiB | 256 | 1.57 | 12.6 | 82.6 / 82.6 | 8.19 | 1.016 | 0.38 | 2.000 | 13.56 | 2.31 | 8.06 | 16.03 | 13.56 | 15.50 | 39% |
+| raid10×4 | translated 4 KiB overwrite | 2048 | 0.05 | 13.1 | 74.2 / 106.7 | 8.01 | 1.000 | 76.26 | 4.000 | 13.96 | 78.37 | 0.50 | 0.50 | 13.15 | 16.65 | 38% |
+| raid5×4 | sequential 1 MiB | 64 | 13.28 | 13.3 | 76.9 / 98.2 | 8.38 | 1.031 | 0.31 | 1.332 | 12.58 | 1.63 | 8.19 | 8.12 | 12.58 | 14.94 | 37% |
+| raid5×4 | append 4 KiB, FLUSH every 1 | 1024 | 0.11 | 29.1 | 33.7 / 66.1 | 8.01 | 1.001 | 101.16 | 1.312 | 4.12 | 98.50 | 0.17 | 0.17 | 4.08 | 8.13 | 24% |
+| raid5×4 | append 4 KiB, FLUSH every 32 | 1024 | 0.11 | 29.1 | 33.7 / 66.1 | 8.01 | 1.001 | 101.16 | 1.312 | 4.12 | 98.50 | 0.17 | 0.17 | 4.08 | 8.13 | 24% |
+| raid5×4 | 4 streams, 128 KiB | 256 | 1.78 | 14.3 | 82.6 / 99.4 | 8.19 | 1.016 | 2.41 | 1.312 | 11.57 | 3.63 | 5.31 | 10.53 | 11.57 | 14.34 | 37% |
+| raid5×4 | translated 4 KiB overwrite | 2048 | 0.05 | 13.2 | 74.5 / 98.6 | 8.00 | 1.000 | 108.36 | 2.688 | 13.84 | 109.13 | 0.34 | 0.34 | 12.98 | 16.62 | 37% |
+| raid6×4 | sequential 1 MiB | 64 | 15.57 | 15.6 | 61.7 / 83.0 | 8.38 | 1.031 | 0.05 | 2.000 | 9.86 | 2.04 | 8.25 | 8.12 | 9.86 | 12.25 | 34% |
+| raid6×4 | append 4 KiB, FLUSH every 1 | 1024 | 0.11 | 29.0 | 33.5 / 66.1 | 8.01 | 1.001 | 70.14 | 2.000 | 4.19 | 68.19 | 0.25 | 0.25 | 4.12 | 8.19 | 24% |
+| raid6×4 | append 4 KiB, FLUSH every 32 | 1024 | 0.11 | 29.0 | 33.5 / 66.1 | 8.01 | 1.001 | 70.14 | 2.000 | 4.19 | 68.19 | 0.25 | 0.25 | 4.12 | 8.19 | 24% |
+| raid6×4 | 4 streams, 128 KiB | 256 | 1.57 | 12.6 | 82.6 / 82.6 | 8.19 | 1.016 | 0.38 | 2.000 | 13.56 | 2.31 | 8.06 | 16.03 | 13.56 | 15.50 | 39% |
+| raid6×4 | translated 4 KiB overwrite | 2048 | 0.05 | 13.1 | 74.2 / 106.7 | 8.01 | 1.000 | 76.26 | 4.000 | 13.96 | 78.37 | 0.50 | 0.50 | 13.15 | 16.65 | 38% |
+
+No row issued a FUA write. Reading the baseline:
+
+- Every request publishes about one protected checkpoint, costing 8 member
+  flushes on four members (two per member: the shared data-and-page flush and
+  the certificate's durable write). FLUSH itself issues no I/O, so a FLUSH every
+  request and a FLUSH every 32 requests give identical numbers.
+- Sub-stripe requests rewrite the zone's replicated partial tail in the CMR area
+  on every request: a 4 KiB append writes 70–134 CMR bytes per data byte, and a
+  translated 4 KiB overwrite 76–140.
+- `on_commit` verification and checkpoint page verification read back about as
+  many bytes as they write. Full-stripe requests make about two zone report
+  calls per member per request; about half are `nonempty_zones`, which cost a
+  Linux member no drive I/O, while each `write_run` adds a hidden report.
+- RAID10×4 and RAID6×4 have the same shard geometry (two data and two redundant
+  64 KiB shards per stripe) and therefore identical counts.

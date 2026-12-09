@@ -95,4 +95,6 @@ void pointer_model_tests();
 void file_zoned_flush_tests();
 void file_zoned_retire_tests();
 void native_power_cut_policies();
+void timed_device_tests();
+void native_model_smoke();
 } // namespace tau::shora::test
