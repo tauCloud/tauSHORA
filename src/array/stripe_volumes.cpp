@@ -154,7 +154,19 @@ void stripe_array::grow_pool(std::uint32_t count)
     {
         next[i].logical = i;
     }
-    publish(std::move(next));
+    // Growth may take reserved spares; at least one always remains.
+    const auto spares = journal_.reserved_spares;
+    journal_.reserved_spares =
+        std::min<std::uint32_t>(spares, physical_zones_ - static_cast<std::uint32_t>(next.size()));
+    try
+    {
+        publish(std::move(next));
+    }
+    catch (...)
+    {
+        journal_.reserved_spares = spares;
+        throw;
+    }
 }
 
 void stripe_array::grow_volume(const std::string& id, std::uint32_t count)

@@ -22,11 +22,21 @@
 #include <sys/un.h>
 #include <sys/wait.h>
 #include <unistd.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 int main(int argc, char** argv)
 {
     using namespace tau::shora;
     using namespace tau::shora::test;
+#ifdef __GLIBC__
+    // Fault loops copy 12 MiB metadata rigs at every cut point. Above the mmap threshold glibc maps
+    // each copy fresh and unmaps it on free, so the suite spent most of its time in kernel page
+    // faults. Keep such blocks on the heap and stop trimming it back after every free.
+    mallopt(M_MMAP_THRESHOLD, 32 << 20);
+    mallopt(M_TRIM_THRESHOLD, 1 << 30);
+#endif
     try
     {
         const std::vector<std::pair<const char*, std::function<void()>>> cases{
@@ -153,7 +163,8 @@ int main(int argc, char** argv)
             {"journal faults RAID10x4", [] { journal_runtime_faults(6); }},
             {"paged index deferred", paged_index_deferred_tests},
             {"paged index deferred oracle", paged_index_deferred_oracle},
-            {"paged index immediate golden", paged_index_immediate_golden}
+            {"paged index immediate golden", paged_index_immediate_golden},
+            {"native format v8", native_format_tests}
         };
         unsigned shard = 0;
         unsigned shards = 1;

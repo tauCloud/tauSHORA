@@ -41,10 +41,11 @@ bool stripe_array::checksum_ready() const
            && indexes_.at(checksum_index).tree->writable();
 }
 
-void stripe_array::create_checksum_index()
+// Every node of a full checksum tree plus a copy-on-write path reserve per level. Deferred
+// publication reserves journal_.dirty_page_limit more pages (RFC 0023 3.2).
+std::uint64_t stripe_array::checksum_tree_pages(unsigned* levels_out) const
 {
-    auto limit = checksum_limit();
-    std::uint64_t nodes = (limit + 63) / 64;
+    std::uint64_t nodes = (checksum_limit() + 63) / 64;
     std::uint64_t total = nodes;
     unsigned levels = 1;
     while (nodes > 1)
@@ -53,7 +54,17 @@ void stripe_array::create_checksum_index()
         total = checked_add(total, nodes);
         ++levels;
     }
-    total = checked_add(total, 65ULL * levels);
+    if (levels_out)
+    {
+        *levels_out = levels;
+    }
+    return checked_add(total, 65ULL * levels);
+}
+
+void stripe_array::create_checksum_index()
+{
+    auto limit = checksum_limit();
+    auto total = checked_add(checksum_tree_pages(), journal_.dirty_page_limit);
     require(total <= paged_index::max_pages, errc::no_space, "native checksum arena exceeds index limit");
     index_state item;
     item.offset = tail_region_size();

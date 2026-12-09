@@ -105,4 +105,5 @@ void journal_runtime_faults(unsigned layout);
 void paged_index_deferred_tests();
 void paged_index_deferred_oracle();
 void paged_index_immediate_golden();
+void native_format_tests();
 } // namespace tau::shora::test

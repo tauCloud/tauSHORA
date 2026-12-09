@@ -1,6 +1,7 @@
 #pragma once
 #include <tau/shora/device/zoned_device.hpp>
 #include <tau/shora/meta/checkpoint_store.hpp>
+#include <tau/shora/meta/journal.hpp>
 #include <tau/shora/meta/paged_index.hpp>
 
 namespace tau::shora
@@ -53,7 +54,39 @@ struct stripe_maintenance
     bool paused = false;
 };
 
-// Physical full stripes plus replicated HDD partial tails. RFCs 0003/0004.
+// Array limits (RFC 0023 7.3). Creation records the journal entries in the native checkpoint; an
+// assembly takes the rest from the options it is opened with.
+struct array_options
+{
+    // Per-member journal region, a multiple of 1 MiB. 0 picks clamp(free auxiliary / 4, 4 MiB, 1 GiB),
+    // the free auxiliary space being what follows the checksum arena (3.2).
+    std::uint64_t journal_bytes = 0;
+    // Largest journal group: a multiple of 4 KiB in [4 KiB, journal_bytes / 4].
+    std::uint32_t group_max_bytes = 1_MiB;
+    // Index overlay limit in pages. Creation lowers it to the size of the checksum tree and reserves
+    // that many extra pages in the checksum arena for deferred publication (4.7.2).
+    std::uint32_t dirty_page_limit = paged_index::default_dirty_page_limit;
+    // Ring chunks journal recovery retains for the merge and apply (4.6 step 3).
+    std::size_t journal_cache_bytes = journal_recovery_cache_bytes;
+};
+
+// The journal descriptor of the durable native checkpoint (RFC 0023 3.3), as v8 stores it.
+struct stripe_journal_layout
+{
+    std::uint64_t region_offset = 0; // auxiliary-relative, 1 MiB aligned
+    std::uint64_t region_bytes = 0;  // per member, a multiple of 1 MiB
+    std::uint8_t replicas = 0;       // parity() + 1; 2 for RAID10 mirror pairs
+    std::uint64_t epoch = 0;         // store sequence of the checkpoint that started the epoch
+    std::uint64_t next_lsn = 1;      // first LSN of the epoch
+    std::uint64_t membership = 0;    // membership epoch the epoch's rings are written under
+    std::uint32_t group_max_bytes = 0;
+    std::uint32_t dirty_page_limit = 0;
+    std::uint32_t logical_max_open = 0;   // advertised and, from S1-7b, enforced at admission
+    std::uint32_t logical_max_active = 0; // likewise; never 0
+    std::uint32_t reserved_spares = 0;    // spare bands withheld from foreground allocation (S1-7b)
+};
+
+// Physical full stripes plus replicated HDD partial tails. RFCs 0003/0004; native format v8 (RFC 0023 3).
 class stripe_array
 {
 public:
@@ -62,9 +95,15 @@ public:
         std::vector<std::shared_ptr<zoned_device>> devices,
         std::uint32_t logical_zones,
         std::uint32_t stripe_unit = 4096,
-        bool rotate = false
+        bool rotate = false,
+        const array_options& options = {}
     );
-    stripe_array(checkpoint_store store, std::vector<std::shared_ptr<zoned_device>> devices);
+    // Assembles a v8 array. Native checkpoints v5-v7 are errc::unsupported: recreate the array (D3).
+    stripe_array(
+        checkpoint_store store,
+        std::vector<std::shared_ptr<zoned_device>> devices,
+        const array_options& options = {}
+    );
     std::vector<stripe_zone_report> report_zones() const;
     byte_buffer read(std::uint64_t lba, std::uint32_t blocks) const;
     void write(std::uint64_t lba, std::span<const std::uint8_t> bytes);
@@ -150,7 +189,12 @@ public:
     void pause_rebuild(bool paused);
     std::optional<stripe_rebuild> rebuild_status() const;
     bool redundancy_restored() const;
+    // The number of durable commits: checkpoints, maintenance, replacement and rebuild publications
+    // and (from S1-7c) journal transactions. A request may commit more than once (a bulk checksum
+    // write commits per batch). Only differences within one object are meaningful. Until S1-7c every
+    // commit is a checkpoint, so it equals the store sequence.
     std::uint64_t checkpoint_sequence() const;
+    stripe_journal_layout journal_layout() const;
 
     std::uint32_t block_size() const
     {
@@ -255,6 +299,14 @@ private:
 
     std::map<std::string, index_state> indexes_;
     bool compact_tails_ = false, rotate_ = false;
+    array_options options_;
+    stripe_journal_layout journal_;
+    std::uint64_t journal_commits_ = 0; // journal transactions this object committed (S1-7c)
+    void create_journal_layout();
+    void validate_journal(const std::vector<zone_mapping>& zones) const;
+    // Pages of a full checksum tree plus its copy-on-write reserve; `levels` receives its height.
+    std::uint64_t checksum_tree_pages(unsigned* levels = nullptr) const;
+    std::uint64_t metadata_end() const;
     std::uint32_t physical_slot(std::size_t stripe, std::uint32_t logical) const;
     std::vector<byte_buffer> physical_shards(std::size_t stripe, std::span<const std::uint8_t> bytes) const;
     static constexpr const char* checksum_index = "native/checksums";

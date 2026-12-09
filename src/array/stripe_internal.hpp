@@ -14,6 +14,18 @@ namespace tau::shora
 inline constexpr std::size_t max_io = 1_MiB;
 inline constexpr std::size_t member_transfer = 2_MiB;
 
+// Native checkpoint format (RFC 0023 3.1, 3.3). Feature bits replace what v6 and v7 meant by their
+// version numbers.
+inline constexpr std::uint32_t native_format_version = 8;
+inline constexpr std::uint32_t feature_compact_tails = 1U << 0;
+inline constexpr std::uint32_t feature_rotate = 1U << 1;
+// Journal region bounds (3.2): 1 MiB aligned, default clamp(free / 4, 4 MiB, 1 GiB).
+inline constexpr std::uint64_t journal_alignment = 1_MiB;
+inline constexpr std::uint64_t journal_min_bytes = 4_MiB;
+inline constexpr std::uint64_t journal_max_bytes = 1_GiB;
+// Logical open/active cap when the device reports no limit (3.3).
+inline constexpr std::uint32_t unlimited_logical_cap = 128;
+
 inline bool same_geometry(const physical_geometry& a, const physical_geometry& b)
 {
     return a.block_size == b.block_size && a.zone_blocks == b.zone_blocks && a.capacity_blocks == b.capacity_blocks

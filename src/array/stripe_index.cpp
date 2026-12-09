@@ -53,12 +53,8 @@ void stripe_array::create_index(
         "invalid/duplicate native index owner/name"
     );
     authorize_zone(volumes_.at(owner).front(), lease);
-    std::uint64_t offset = tail_region_size();
-    for (const auto& [name, item] : indexes_)
-    {
-        (void)name;
-        offset = std::max(offset, checked_add(item.offset, checked_mul(item.pages, paged_index::page_size)));
-    }
+    // After the last arena and the journal region (3.2).
+    const auto offset = metadata_end();
     index_state item;
     item.owner = owner;
     item.offset = offset;

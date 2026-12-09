@@ -14,7 +14,8 @@ byte_buffer stripe_array::encode(const std::vector<zone_mapping>& zones) const
 {
     encoder e;
     e.string("tauSHORA-native");
-    e.u32(rotate_ ? 7 : compact_tails_ ? 6 : 5);
+    e.u32(native_format_version);
+    e.u32((compact_tails_ ? feature_compact_tails : 0U) | (rotate_ ? feature_rotate : 0U));
     e.u32(geometry_.block_size);
     e.u64(geometry_.zone_blocks);
     e.u64(geometry_.capacity_blocks);
@@ -43,18 +44,30 @@ byte_buffer stripe_array::encode(const std::vector<zone_mapping>& zones) const
             e.u32(extent);
         }
     }
-    if (!indexes_.empty())
+    e.u32(static_cast<std::uint32_t>(indexes_.size()));
+    for (const auto& [id, item] : indexes_)
     {
-        e.u32(static_cast<std::uint32_t>(indexes_.size()));
-        for (const auto& [id, item] : indexes_)
-        {
-            e.string(id);
-            e.string(item.owner);
-            e.u64(item.offset);
-            e.u32(item.pages);
-            e.blob(item.root);
-        }
+        e.string(id);
+        e.string(item.owner);
+        e.u64(item.offset);
+        e.u32(item.pages);
+        e.blob(item.root);
     }
+    // Every checkpoint starts a journal epoch (4.1): its id is the store sequence this payload commits
+    // at, and its rings are written under the current membership.
+    e.string("tauSHORA-journal");
+    e.u32(1);
+    e.u64(journal_.region_offset);
+    e.u64(journal_.region_bytes);
+    e.u8(journal_.replicas);
+    e.u64(checked_add(store_.sequence(), 1));
+    e.u64(journal_.next_lsn);
+    e.u64(store_.membership_epoch());
+    e.u32(journal_.group_max_bytes);
+    e.u32(journal_.dirty_page_limit);
+    e.u32(journal_.logical_max_open);
+    e.u32(journal_.logical_max_active);
+    e.u32(journal_.reserved_spares);
     if (rebuild_)
     {
         auto suffix = encode_rebuild(*rebuild_);
@@ -81,9 +94,21 @@ void stripe_array::decode()
     decoder d{store_.payload()};
     require(d.string() == "tauSHORA-native", errc::unsupported, "not a native array checkpoint");
     auto version = d.u32();
-    // Versions 3 and 4 kept stripe checksums inline in the checkpoint; they are no longer supported.
-    require(version >= 5 && version <= 7, errc::unsupported, "unsupported native checkpoint version");
-    rotate_ = version == 7;
+    // v5-v7 have no journal; there is no upgrade path (RFC 0023 3.1).
+    require(
+        version < 5 || version > 7,
+        errc::unsupported,
+        "native checkpoint v5-v7 is no longer supported: recreate the array (D3)"
+    );
+    require(version == native_format_version, errc::unsupported, "unsupported native checkpoint version");
+    auto features = d.u32();
+    require(
+        (features & ~(feature_compact_tails | feature_rotate)) == 0,
+        errc::unsupported,
+        "unsupported native feature bits"
+    );
+    rotate_ = (features & feature_rotate) != 0;
+    compact_tails_ = (features & feature_compact_tails) != 0;
     require(
         !rotate_ || store_.config().layout == raid_layout::raid5,
         errc::corrupt,
@@ -96,7 +121,6 @@ void stripe_array::decode()
     geometry_.max_active = d.u32();
     physical_zones_ = d.u32();
     unit_ = d.u32();
-    compact_tails_ = version == 6 || (rotate_ && physical_zones_ > 1024);
     geometry_.validate();
     require(unit_, errc::corrupt, "zero native stripe unit");
     auto count = d.u32();
@@ -137,21 +161,38 @@ void stripe_array::decode()
         }
         volumes_.emplace(std::move(id), std::move(indices));
     }
-    if (version >= 4)
+    auto indices = d.u32();
+    require(indices && indices <= 64, errc::corrupt, "invalid native index count");
+    for (std::uint32_t i = 0; i < indices; ++i)
     {
-        auto indices = d.u32();
-        require(indices && indices <= 64, errc::corrupt, "invalid native index count");
-        for (std::uint32_t i = 0; i < indices; ++i)
-        {
-            auto id = d.string();
-            index_state item;
-            item.owner = d.string();
-            item.offset = d.u64();
-            item.pages = d.u32();
-            item.root = d.blob();
-            require(indexes_.emplace(id, std::move(item)).second, errc::corrupt, "duplicate native index");
-        }
+        auto id = d.string();
+        index_state item;
+        item.owner = d.string();
+        item.offset = d.u64();
+        item.pages = d.u32();
+        item.root = d.blob();
+        require(indexes_.emplace(id, std::move(item)).second, errc::corrupt, "duplicate native index");
     }
+    require(d.string() == "tauSHORA-journal", errc::corrupt, "native checkpoint lacks its journal descriptor");
+    require(d.u32() == 1, errc::unsupported, "unsupported native journal descriptor version");
+    journal_.region_offset = d.u64();
+    journal_.region_bytes = d.u64();
+    journal_.replicas = d.u8();
+    journal_.epoch = d.u64();
+    journal_.next_lsn = d.u64();
+    journal_.membership = d.u64();
+    journal_.group_max_bytes = d.u32();
+    journal_.dirty_page_limit = d.u32();
+    journal_.logical_max_open = d.u32();
+    journal_.logical_max_active = d.u32();
+    journal_.reserved_spares = d.u32();
+    // The checkpoint that started the epoch committed at its id. A maintenance publication carries the
+    // previous payload forward to a later sequence and membership (4.7.1, J5b).
+    require(
+        journal_.epoch && journal_.epoch <= store_.sequence() && journal_.membership <= store_.membership_epoch(),
+        errc::corrupt,
+        "native journal epoch is ahead of its checkpoint"
+    );
     if (d.pos != d.bytes.size())
     {
         auto peek = d;
@@ -267,6 +308,12 @@ void stripe_array::validate(const std::vector<zone_mapping>& zones) const
         require(end <= store_.auxiliary_size(), errc::no_space, "native index exceeds conventional metadata capacity");
         arenas.emplace_back(item.offset, end);
     }
+    if (indexes_.contains(checksum_index))
+    {
+        // Creation validates the geometry before it places the journal behind the checksum arena.
+        validate_journal(zones);
+        arenas.emplace_back(journal_.region_offset, journal_.region_offset + journal_.region_bytes);
+    }
     std::sort(arenas.begin(), arenas.end());
     for (std::size_t i = 1; i < arenas.size(); ++i)
     {
@@ -372,6 +419,126 @@ void stripe_array::validate(const std::vector<zone_mapping>& zones) const
     }
 }
 
+// The v8 creation layout (3.2, 3.3): the checksum arena gets a deferred reserve of dirty_page_limit
+// pages, and the journal region follows it at the next 1 MiB boundary.
+void stripe_array::create_journal_layout()
+{
+    require(
+        options_.dirty_page_limit && options_.group_max_bytes && options_.journal_bytes % journal_alignment == 0,
+        errc::invalid,
+        "invalid native journal options"
+    );
+    unsigned levels = 0;
+    const auto tree = checksum_tree_pages(&levels);
+    journal_.dirty_page_limit = static_cast<std::uint32_t>(std::min<std::uint64_t>(options_.dirty_page_limit, tree));
+    // paged_index::set_publication needs room for two root paths.
+    require(
+        journal_.dirty_page_limit >= 2 * (levels + 1),
+        errc::invalid,
+        "native dirty page limit cannot hold two checksum root paths"
+    );
+    const auto arena_end = checked_add(
+        tail_region_size(),
+        checked_mul(checked_add(tree, journal_.dirty_page_limit), paged_index::page_size)
+    );
+    const auto auxiliary = store_.auxiliary_size();
+    require(arena_end <= auxiliary, errc::no_space, "insufficient conventional metadata for the checksum arena");
+    journal_.region_offset = checked_add(arena_end, journal_alignment - 1) / journal_alignment * journal_alignment;
+    auto bytes = options_.journal_bytes;
+    if (!bytes)
+    {
+        const auto quarter = (auxiliary - arena_end) / 4 / journal_alignment * journal_alignment;
+        bytes = std::clamp(quarter, journal_min_bytes, journal_max_bytes);
+    }
+    require(
+        journal_.region_offset <= auxiliary && bytes <= auxiliary - journal_.region_offset,
+        errc::no_space,
+        "insufficient conventional metadata for the native journal"
+    );
+    journal_.region_bytes = bytes;
+    journal_.replicas = static_cast<std::uint8_t>(journal_replicas(store_.config()).replicas);
+    journal_.next_lsn = 1;
+    journal_.group_max_bytes = options_.group_max_bytes;
+    // Scaled defaults (3.3): h(x) = min(3, x / 4) keeps headroom for remap, maintenance and rebuild.
+    auto headroom = [](std::uint32_t x) { return std::min(3U, x / 4); };
+    const auto open = geometry_.max_open;
+    const auto active = geometry_.max_active;
+    journal_.logical_max_open = open ? open - headroom(open) : unlimited_logical_cap;
+    journal_.logical_max_active = active ? active - std::max(1U, headroom(active)) : unlimited_logical_cap;
+    journal_.reserved_spares = std::min<std::uint32_t>(2, physical_zones_ - static_cast<std::uint32_t>(zones_.size()));
+    journal_format::journal_descriptor descriptor{
+        .region_bytes = bytes,
+        .group_max_bytes = journal_.group_max_bytes,
+        .replicas = journal_replicas(store_.config()),
+    };
+    require(journal_format::validate(descriptor).has_value(), errc::invalid, "invalid native journal group size");
+    // validate() checks the rest once the checksum arena exists.
+}
+
+void stripe_array::validate_journal(const std::vector<zone_mapping>& zones) const
+{
+    const auto replicas = journal_replicas(store_.config());
+    journal_format::journal_descriptor descriptor{
+        .epoch = journal_.epoch,
+        .next_lsn = journal_.next_lsn,
+        .membership = journal_.membership,
+        .region_bytes = journal_.region_bytes,
+        .group_max_bytes = journal_.group_max_bytes,
+        .replicas = replicas,
+    };
+    require(
+        journal_.replicas == replicas.replicas && journal_format::validate(descriptor).has_value()
+            && journal_.region_offset % journal_alignment == 0 && journal_.region_bytes % journal_alignment == 0
+            && journal_.region_offset >= tail_region_size(),
+        errc::corrupt,
+        "invalid native journal descriptor"
+    );
+    require(
+        journal_.region_bytes <= store_.auxiliary_size()
+            && journal_.region_offset <= store_.auxiliary_size() - journal_.region_bytes,
+        errc::no_space,
+        "native journal exceeds conventional metadata capacity"
+    );
+    // The device caps bound the logical ones; today's active < max_active rule stays (3.3).
+    require(
+        journal_.logical_max_open && journal_.logical_max_active
+            && (geometry_.max_open ? journal_.logical_max_open <= geometry_.max_open
+                                   : journal_.logical_max_open <= unlimited_logical_cap)
+            && (geometry_.max_active ? journal_.logical_max_active < geometry_.max_active
+                                     : journal_.logical_max_active <= unlimited_logical_cap)
+            && journal_.reserved_spares >= 1 && journal_.reserved_spares <= 2
+            && journal_.reserved_spares <= physical_zones_ - zones.size(),
+        errc::corrupt,
+        "invalid native logical zone limits"
+    );
+    const auto& checksums = indexes_.at(checksum_index);
+    unsigned levels = 0;
+    const auto tree = checksum_tree_pages(&levels);
+    require(
+        journal_.dirty_page_limit >= 2 * (levels + 1) && journal_.dirty_page_limit <= tree
+            && checksums.pages == tree + journal_.dirty_page_limit,
+        errc::corrupt,
+        "native checksum arena lacks its deferred reserve"
+    );
+}
+
+std::uint64_t stripe_array::metadata_end() const
+{
+    auto end = std::max(tail_region_size(), journal_.region_offset + journal_.region_bytes);
+    for (const auto& [name, item] : indexes_)
+    {
+        (void)name;
+        end = std::max(end, checked_add(item.offset, checked_mul(item.pages, paged_index::page_size)));
+    }
+    return end;
+}
+
+stripe_journal_layout stripe_array::journal_layout() const
+{
+    std::scoped_lock lock(mutex_);
+    return journal_;
+}
+
 void stripe_array::publish(std::vector<zone_mapping> zones, const checkpoint_store::dependent_writes* data)
 {
     require(can_write(), errc::read_only, "native array is read-only");
@@ -387,5 +554,7 @@ void stripe_array::publish(std::vector<zone_mapping> zones, const checkpoint_sto
         throw;
     }
     zones_ = std::move(zones);
+    journal_.epoch = store_.sequence();
+    journal_.membership = store_.membership_epoch();
 }
 } // namespace tau::shora

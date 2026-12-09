@@ -17,7 +17,7 @@ void pool_block_open_budget()
     pool_rig rig({{raid_layout::raid5, 4}}, 240, 4096);
     for (auto& media : rig.groups.front().metadata)
     {
-        media->bytes.resize(checkpoint_store::media_size + 4_MiB);
+        media->bytes.resize(checkpoint_store::media_size + 12_MiB);
     }
     rig.restart();
     for (auto& media : rig.groups.front().data)

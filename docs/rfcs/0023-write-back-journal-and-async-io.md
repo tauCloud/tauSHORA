@@ -174,7 +174,7 @@ auxiliary area contains, in order:
 
 ```text
 aux 0               tail region: 2 slots x min(physical_zones, 1024) x tail_record_size (RFC 0004)
-tail_region_size()  checksum index arena: nodes + 65 * levels + deferred_reserve (4096 pages)
+tail_region_size()  checksum index arena: nodes + 65 * levels + deferred_reserve
 ...                 journal region: region_bytes per member, 1 MiB aligned
 ...                 later embedded index arenas; create_index() allocates after
                     max(end of last arena, end of journal region)
@@ -183,6 +183,12 @@ tail_region_size()  checksum index arena: nodes + 65 * levels + deferred_reserve
 The default journal size is `clamp(aux_free / 4, 4 MiB, 1 GiB)`, set at creation by
 `array_options::journal_bytes`. Test rigs (`native_rig`, the `native_tail_tests` rig) grow their
 metadata reservation from 4 MiB to 12 MiB in S1-7a.
+
+The deferred reserve is `dirty_page_limit` pages, and creation lowers that limit to
+`min(array_options::dirty_page_limit, nodes + 65 * levels)` (S1-7a). The overlay can never hold more
+distinct nodes than the tree has, so a larger reserve would only waste space, and a flat 4096 pages
+(16 MiB) would not fit the 12 MiB test rigs. Trees of 4096 pages or more (full disks) keep 4096. The limit must also hold two
+root paths, `2 * (levels + 1)` (`paged_index::set_publication`); creation and decoding enforce it.
 
 The replacement check in `stripe_array::begin_replacement` (`metadata_end`, stripe_rebuild.cpp
 152–163) becomes the end of the furthest region, journal included.
@@ -959,7 +965,7 @@ trusted after a successful report and invalidated on any error.
 | `read_inflight_bytes` | 64 MiB | outstanding read buffers |
 | `commit_soft_bytes` / `commit_hard_bytes` | 256 KiB / 4 MiB | pending journal state |
 | `group_max_bytes` | 1 MiB | one group |
-| `dirty_page_limit` | 4096 pages | index overlay |
+| `dirty_page_limit` | 4096 pages, lowered at creation to the checksum tree size (3.2) | index overlay; ≥ `2 * (levels + 1)` |
 | `stripe_cache_bytes` | 64 MiB | verified stripe cache |
 | `readahead_streams` / `readahead_window` | 16 / 8 MiB | prefetch |
 | commit / checkpoint timers | 5 s when dirty / 30 s | threaded mode only |

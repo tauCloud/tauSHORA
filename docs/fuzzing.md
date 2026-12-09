@@ -17,12 +17,15 @@ ASAN_OPTIONS=detect_leaks=0 build/linux/x86_64/release/shora_fuzz_native_checkpo
   -artifact_prefix=/tmp/tau-fuzz/artifacts/ -print_final_stats=1
 ```
 
-Seed generation requires a new destination directory. The 27 fixtures cover
-mirror/RAID5/RAID6, native checkpoint versions 3/4/5, and idle, paused relocation
+Seed generation requires a new destination directory. The 18 fixtures cover
+mirror/RAID5/RAID6, native checkpoint format v8 with and without a user index
+(rotating placement on the RAID5 ones with an index), and idle, paused relocation
 and paused enrolled-member-rebuild states. They contain sealed data, replicated
-tails, named volumes and, for versions 4/5, user index roots. Version 5 also has
-native checksum roots. Fixture construction first reassembles every valid image
-through public APIs. Seed generation prints each checkpoint length and CRC32C
+tails, named volumes, native checksum roots, the journal descriptor and, for half
+of them, user index roots. The fixtures use a 1 MiB journal region to stay small.
+v5–v7 payloads are refused with `unsupported` (RFC 0023 S1-7a), so corpora
+generated before v8 exercise only that refusal and should be regenerated.
+Fixture construction first reassembles every valid image through public APIs. Seed generation prints each checkpoint length and CRC32C
 so independent processes can verify fixture reproducibility.
 
 The first input byte selects a fixture. The remaining bytes describe one of

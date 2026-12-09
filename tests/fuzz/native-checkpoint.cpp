@@ -8,6 +8,9 @@
 #include <iostream>
 
 #include <sys/random.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 using namespace tau::shora;
 
@@ -42,7 +45,8 @@ struct fixture
 
     void member(const std::string& id)
     {
-        metadata.push_back(std::make_shared<media_image>(id, checkpoint_store::media_size + 1_MiB));
+        // Tails, the checksum arena, a 1 MiB journal region (format v8) and the user arena.
+        metadata.push_back(std::make_shared<media_image>(id, checkpoint_store::media_size + 3_MiB));
         data.push_back(std::make_shared<zoned_media_image>(id, physical_geometry{512, 128, 120, 0, 0}, 4));
     }
 
@@ -54,7 +58,13 @@ struct fixture
         }
         connect();
         {
-            stripe_array array(checkpoint_store::create(md, config, "fuzz-native"), zd, 3, 4096);
+            // A small explicit journal keeps the fixtures cheap to clone. Format 1 on RAID5 also sets
+            // the rotate feature bit.
+            array_options options;
+            options.journal_bytes = 1_MiB;
+            options.group_max_bytes = 256_KiB;
+            const bool rotate = format && config.layout == raid_layout::raid5;
+            stripe_array array(checkpoint_store::create(md, config, "fuzz-native"), zd, 3, 4096, rotate, options);
             array.create_volume("v", 2);
             array.append_volume("v", 0, byte_buffer(3 * 4096 + 512, 37));
             array.manage_volume("v", 0, zone_op::close);
@@ -121,7 +131,7 @@ const std::vector<fixture>& fixtures()
     static const auto values = []
     {
         std::vector<fixture> result;
-        result.reserve(27);
+        result.reserve(18);
         for (auto config :
              {raid_config{raid_layout::mirror, 2},
               raid_config{raid_layout::raid5, 3},
@@ -216,6 +226,12 @@ extern "C" ssize_t __wrap_getrandom(void* buffer, std::size_t size, unsigned fla
 
 extern "C" int LLVMFuzzerInitialize(int* argc, char*** argv)
 {
+#ifdef __GLIBC__
+    // Every input clones a fixture's metadata and data images. Keep those blocks on the heap rather
+    // than mapping and unmapping them per run, which costs kernel page faults.
+    mallopt(M_MMAP_THRESHOLD, 32 << 20);
+    mallopt(M_TRIM_THRESHOLD, 1 << 30);
+#endif
     fixture_entropy = true;
     entropy_state = 0;
     const auto& seeds = fixtures();
@@ -240,8 +256,7 @@ extern "C" int LLVMFuzzerInitialize(int* argc, char*** argv)
             std::cout << "fixture " << n << " checkpoint_bytes=" << seeds[n].checkpoint.size()
                       << " crc32c=" << crc32c(seeds[n].checkpoint) << '\n';
         }
-        std::cout << "Wrote " << seeds.size()
-                  << " native v3/v4/v5, mirror/RAID5/RAID6, idle/maintenance/rebuild seeds\n";
+        std::cout << "Wrote " << seeds.size() << " native v8, mirror/RAID5/RAID6, idle/maintenance/rebuild seeds\n";
         std::exit(0);
     }
     return 0;

@@ -89,7 +89,7 @@ void add_device_commands(std::vector<command>& commands)
                 metadata.push_back(
                     std::make_shared<media_image>(
                         "demo-disk-" + std::to_string(i),
-                        checkpoint_store::media_size + (1U << 20)
+                        checkpoint_store::media_size + 12_MiB
                     )
                 );
                 data.push_back(

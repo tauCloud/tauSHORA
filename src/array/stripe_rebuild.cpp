@@ -86,7 +86,7 @@ bool stripe_array::redundancy_restored() const
 std::uint64_t stripe_array::checkpoint_sequence() const
 {
     std::scoped_lock lock(mutex_);
-    return store_.sequence();
+    return checked_add(store_.sequence(), journal_commits_);
 }
 
 void stripe_array::pause_rebuild(bool paused)
@@ -149,15 +149,9 @@ void stripe_array::begin_replacement(const std::map<std::uint32_t, stripe_replac
             errc::invalid,
             "invalid native replacement identity/geometry"
         );
-        auto metadata_end = tail_region_size();
-        for (const auto& [name, item] : indexes_)
-        {
-            (void)name;
-            metadata_end =
-                std::max(metadata_end, checked_add(item.offset, checked_mul(item.pages, paged_index::page_size)));
-        }
+        // Tails, index arenas and the journal region (3.2).
         require(
-            m->size() >= checked_add(checkpoint_store::media_size, metadata_end),
+            m->size() >= checked_add(checkpoint_store::media_size, metadata_end()),
             errc::no_space,
             "replacement has insufficient conventional log reservation"
         );

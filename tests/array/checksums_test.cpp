@@ -154,7 +154,7 @@ void native_checksum_geometry()
             native_rig rig(config, sector, 6);
             for (auto& media : rig.metadata.media)
             {
-                media->bytes.resize(checkpoint_store::media_size + 4_MiB);
+                media->bytes.resize(checkpoint_store::media_size + 12_MiB);
             }
             rig.restart();
             const auto stripe = 2 * sector * config.data_members();

@@ -16,7 +16,7 @@ void raid6_geometry_history()
             native_rig rig(config, sector, zone_count + 2);
             for (auto& disk : rig.metadata.media)
             {
-                disk->bytes.resize(checkpoint_store::media_size + 4_MiB);
+                disk->bytes.resize(checkpoint_store::media_size + 12_MiB);
             }
             rig.restart();
             auto array = std::make_unique<stripe_array>(rig.metadata.create(), rig.devices, zone_count, 2 * sector);

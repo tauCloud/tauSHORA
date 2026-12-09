@@ -330,15 +330,21 @@ void paged_block_scaling()
         {
             auto path = (dir.path / ("member-" + std::to_string(i))).string();
             paths.push_back(path);
-            auto member = file_zoned_device::create(path, geometry, 12, 96_MiB);
+            auto member = file_zoned_device::create(path, geometry, 12, 128_MiB);
             metadata.push_back(member->metadata());
             data.push_back(member);
         }
+        // The map needs most of the metadata: the default journal would take a quarter of it, and the
+        // checksum arena now carries its deferred reserve (format v8).
+        array_options options;
+        options.journal_bytes = 4_MiB;
         auto array = std::make_shared<stripe_array>(
             checkpoint_store::create(metadata, {raid_layout::mirror, 2}, "large-paged-block"),
             data,
             11,
-            0
+            0,
+            false,
+            options
         );
         array->create_volume("block", 11);
         block_volume block(array, "block", count);

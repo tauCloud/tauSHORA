@@ -181,10 +181,12 @@ stripe_array::stripe_array(
     std::vector<std::shared_ptr<zoned_device>> devices,
     std::uint32_t logical_zones,
     std::uint32_t stripe_unit,
-    bool rotate
+    bool rotate,
+    const array_options& options
 )
     : store_(std::move(store))
     , unit_(stripe_unit)
+    , options_(options)
 {
     require(
         store_.sequence() == 0 && !devices.empty() && devices.front(),
@@ -214,6 +216,7 @@ stripe_array::stripe_array(
         unit_ = 64_KiB;
     }
     validate(zones_);
+    create_journal_layout();
     attach(std::move(devices));
     require(can_write(), errc::read_only, "native creation needs every physical member exclusively writable");
     // A new metadata pool must not silently adopt unrelated physical data.
@@ -231,8 +234,13 @@ stripe_array::stripe_array(
     create_checksum_index();
 }
 
-stripe_array::stripe_array(checkpoint_store store, std::vector<std::shared_ptr<zoned_device>> devices)
+stripe_array::stripe_array(
+    checkpoint_store store,
+    std::vector<std::shared_ptr<zoned_device>> devices,
+    const array_options& options
+)
     : store_(std::move(store))
+    , options_(options)
 {
     decode();
     attach(std::move(devices));

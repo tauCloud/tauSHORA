@@ -185,7 +185,7 @@ void native_stripe_pipeline()
     }
     for (auto& member : rig.metadata.media)
     {
-        member = std::make_shared<media_image>(member->identity, checkpoint_store::media_size + 4_MiB);
+        member = std::make_shared<media_image>(member->identity, checkpoint_store::media_size + 12_MiB);
     }
     rig.restart();
     auto counts = std::make_shared<native_io_counts>();
@@ -424,7 +424,7 @@ void joined_block_checkpoints()
         }
         for (auto& member : many.metadata.media)
         {
-            member = std::make_shared<media_image>(member->identity, checkpoint_store::media_size + 10_MiB);
+            member = std::make_shared<media_image>(member->identity, checkpoint_store::media_size + 18_MiB);
         }
         many.restart();
         {
@@ -487,7 +487,7 @@ void joined_block_checkpoints()
     }
     for (auto& m : rig.metadata.media)
     {
-        m = std::make_shared<media_image>(m->identity, checkpoint_store::media_size + 8_MiB);
+        m = std::make_shared<media_image>(m->identity, checkpoint_store::media_size + 16_MiB);
     }
     rig.restart();
     {
@@ -893,7 +893,7 @@ void checkpointed_recovery_boundaries()
         }
         for (auto& media : base.metadata.media)
         {
-            media = std::make_shared<media_image>(media->identity, checkpoint_store::media_size + 4_MiB);
+            media = std::make_shared<media_image>(media->identity, checkpoint_store::media_size + 12_MiB);
         }
         base.restart();
         {

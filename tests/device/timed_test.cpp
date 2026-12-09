@@ -79,7 +79,7 @@ bool same_counters(const member_io_counters& a, const member_io_counters& b)
 // Sub-stripe and multi-stripe appends on a RAID5 array over timed members.
 smoke_result native_smoke_run()
 {
-    timed_disks disks(3, checkpoint_store::media_size + 4_MiB, 4);
+    timed_disks disks(3, checkpoint_store::media_size + 12_MiB, 4);
     stripe_array
         array(checkpoint_store::create(disks.metadata(), {raid_layout::raid5, 3}, "model"), disks.data(), 2, 1024);
     array.create_volume("data", 2);

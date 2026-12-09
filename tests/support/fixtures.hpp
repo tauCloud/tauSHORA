@@ -200,7 +200,7 @@ struct native_rig
         std::uint32_t zones = 4,
         pointer_model model = pointer_model::durable_at_submit
     )
-        : metadata(config, checkpoint_store::media_size + 4_MiB)
+        : metadata(config, checkpoint_store::media_size + 12_MiB)
         , pointers(model)
     {
         for (std::uint32_t i = 0; i < config.members; ++i)
@@ -276,7 +276,10 @@ struct native_replacement_rig
         for (std::uint32_t slot = 0; slot < base.metadata.config.parity(); ++slot)
         {
             auto id = "replacement-" + std::to_string(slot);
-            replacement_metadata.emplace(slot, std::make_shared<media_image>(id, checkpoint_store::media_size + 4_MiB));
+            replacement_metadata.emplace(
+                slot,
+                std::make_shared<media_image>(id, checkpoint_store::media_size + 12_MiB)
+            );
             replacement_data.emplace(
                 slot,
                 std::make_shared<zoned_media_image>(
@@ -547,7 +550,7 @@ struct pool_rig
             for (std::uint32_t i = 0; i < configs[g].members; ++i)
             {
                 auto id = "group-" + std::to_string(g) + "-member-" + std::to_string(i);
-                group.metadata.push_back(std::make_shared<media_image>(id, checkpoint_store::media_size + 4_MiB));
+                group.metadata.push_back(std::make_shared<media_image>(id, checkpoint_store::media_size + 12_MiB));
                 group.data.push_back(
                     std::make_shared<zoned_media_image>(id, physical_geometry{sector, 256, capacity, 0, 0}, 12)
                 );

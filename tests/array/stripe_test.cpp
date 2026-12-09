@@ -499,7 +499,7 @@ void native_tail_tests()
 {
     for (auto config : layouts)
     {
-        test_rig metadata(config, checkpoint_store::media_size + 4_MiB);
+        test_rig metadata(config, checkpoint_store::media_size + 12_MiB);
         std::vector<std::shared_ptr<zoned_media_image>> media;
         std::vector<std::shared_ptr<zoned_device>> devices;
         auto connect = [&]
