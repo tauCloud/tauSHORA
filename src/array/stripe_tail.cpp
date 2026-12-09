@@ -22,9 +22,14 @@ std::uint64_t stripe_array::tail_record_size() const
     return ((stripe_bytes() + 512 + 4095) / 4096) * 4096;
 }
 
-byte_buffer stripe_array::encode_tail(std::uint32_t index, const zone_mapping& z) const
+byte_buffer stripe_array::encode_tail(
+    std::uint32_t index,
+    std::uint64_t generation,
+    std::uint64_t version,
+    std::span<const std::uint8_t> tail
+) const
 {
-    if (z.tail.empty())
+    if (tail.empty())
     {
         return {};
     }
@@ -32,9 +37,9 @@ byte_buffer stripe_array::encode_tail(std::uint32_t index, const zone_mapping& z
     e.string("tauSHORA-tail");
     e.u32(1);
     e.u32(index);
-    e.u64(z.generation);
-    e.u64(z.tail_version);
-    e.blob(z.tail);
+    e.u64(generation);
+    e.u64(version);
+    e.blob(tail);
     auto record = frame(e.bytes);
     require(record.size() <= tail_record_size(), errc::bounds, "partial-stripe record exceeds slot");
     record.resize(
@@ -43,17 +48,17 @@ byte_buffer stripe_array::encode_tail(std::uint32_t index, const zone_mapping& z
     return record;
 }
 
-std::uint64_t stripe_array::tail_offset(std::uint32_t index, const zone_mapping& z) const
+std::uint64_t stripe_array::tail_offset(std::uint32_t index, std::uint64_t version) const
 {
-    return checked_mul(checked_add(checked_mul(index, 2), z.tail_version % 2), tail_record_size());
+    return checked_mul(checked_add(checked_mul(index, 2), version % 2), tail_record_size());
 }
 
 void stripe_array::persist_tail(std::uint32_t index, const zone_mapping& z)
 {
-    auto record = encode_tail(index, z);
+    auto record = encode_tail(index, z.generation, z.tail_version, z.tail);
     if (!record.empty())
     {
-        store_.write_auxiliary(tail_offset(index, z), record);
+        store_.write_auxiliary(tail_offset(index, z.tail_version), record);
     }
 }
 

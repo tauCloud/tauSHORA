@@ -59,7 +59,7 @@ stripe_rebuild stripe_array::decode_rebuild(decoder& d) const
     require(paused <= 1, errc::corrupt, "invalid native rebuild pause state");
     job.paused = paused;
     require(
-        job.zone < zones_.size() && job.member < store_.config().members,
+        job.zone < zone_count_ && job.member < store_.config().members,
         errc::corrupt,
         "invalid native rebuild progress hint"
     );
@@ -94,7 +94,7 @@ void stripe_array::pause_rebuild(bool paused)
     std::scoped_lock lock(mutex_);
     require(can_write(), errc::read_only, "pause requires enrolled writable rebuild membership");
     require_value(rebuild_, errc::read_only, "pause requires enrolled writable rebuild membership").paused = paused;
-    publish(zones_);
+    publish();
 }
 
 void stripe_array::begin_replacement(const std::map<std::uint32_t, stripe_replacement>& replacements)
@@ -119,23 +119,18 @@ void stripe_array::begin_replacement(const std::map<std::uint32_t, stripe_replac
         );
     }
     require(
-        checked_add(index_reserve, checked_add(checked_mul(zones_.size(), 200), 4352)) <= checkpoint_store::max_payload,
+        checked_add(index_reserve, checked_add(checked_mul(zone_count_, 200), 4352)) <= checkpoint_store::max_payload,
         errc::no_space,
         "native geometry lacks rebuilding metadata reserve"
     );
-    std::uint32_t active = 0;
-    for (const auto& z : zones_)
-    {
-        active += z.state != zone_state::empty && z.state != zone_state::full;
-    }
     require(
-        !geometry_.max_active || active + 1 < geometry_.max_active,
+        !geometry_.max_active || active_zones_ + 1 < geometry_.max_active,
         errc::resource,
         "finish active zones to reserve rebuilding resources"
     );
     stripe_rebuild job;
     job.epoch = checked_add(store_.membership_epoch(), 1);
-    job.done.resize(zones_.size());
+    job.done.resize(zone_count_);
     auto next_leases = leases_;
     auto next_devices = all_devices_;
     std::map<std::uint32_t, std::shared_ptr<storage_device>> metadata;
@@ -184,11 +179,11 @@ void stripe_array::begin_replacement(const std::map<std::uint32_t, stripe_replac
     {
         store_.begin_replacement(metadata, encode_rebuild(job));
         maintenance_.reset();
-        maintenance_scan_.reset();
+        drop_scratch();
         leases_ = std::move(next_leases);
         rebuild_ = std::move(job);
         attach(std::move(next_devices));
-        validate(zones_);
+        validate();
     }
     catch (...)
     {
@@ -202,7 +197,7 @@ void stripe_array::begin_replacement(const std::map<std::uint32_t, stripe_replac
 
 void stripe_array::repair_tail_member(std::uint32_t index, std::uint32_t member)
 {
-    const auto& z = zones_[index];
+    const auto& z = mapping(index);
     if (z.tail.empty())
     {
         return;
@@ -278,8 +273,8 @@ bool stripe_array::step_rebuild(std::size_t max_bytes)
             return false;
         }
         auto index = static_cast<std::uint32_t>(std::find(job.done.begin(), job.done.end(), 0) - job.done.begin());
-        require(index < zones_.size(), errc::corrupt, "unfinished native rebuild has no pending zone");
-        const auto& z = zones_[index];
+        require(index < zone_count_, errc::corrupt, "unfinished native rebuild has no pending zone");
+        const auto& z = mapping(index);
         auto count = stripe_count(z);
         if (!rebuild_scan_ || rebuild_scan_->zone != index || rebuild_scan_->generation != z.generation
             || rebuild_scan_->band != z.band || rebuild_scan_->stripes != count)
@@ -331,6 +326,14 @@ bool stripe_array::step_rebuild(std::size_t max_bytes)
                 }
                 if (scan.cursor == count)
                 {
+                    // The one B1 exception (4.8): the zone's own band, reset on a rebuild target whose
+                    // shards of this zone are pending, so no state reads them.
+                    require(
+                        bands_.live_owner(z.band) == index && bands_.durable_owner(z.band) == index && !job.done[index]
+                            && pending_target(index, member),
+                        errc::corrupt,
+                        "rebuild target reset outside its pending zone"
+                    );
                     target->manage_zone(z.band, zone_op::reset);
                     scan.prefix = scan.cursor = 0;
                     scan.phase = rebuild_scan::phase_kind::copy;
@@ -353,6 +356,7 @@ bool stripe_array::step_rebuild(std::size_t max_bytes)
                 return false;
             }
             auto chunk = std::min(count - scan.prefix, quantum);
+            const band_pin pin(bands_, z.band);
             byte_buffer bytes;
             for (std::size_t stripe = scan.prefix; stripe < scan.prefix + chunk; ++stripe)
             {
@@ -371,7 +375,7 @@ bool stripe_array::step_rebuild(std::size_t max_bytes)
             job.zone = index;
             job.member = member;
             job.copied_bytes = checked_mul(scan.prefix, unit_);
-            publish(zones_);
+            publish();
             return false;
         }
         // Final stripe verification also yields between quanta. A foreground
@@ -407,7 +411,7 @@ bool stripe_array::step_rebuild(std::size_t max_bytes)
         {
             rebuild_.reset(); // Ends the lifetime of job.
         }
-        publish(zones_);
+        publish();
         rebuild_scan_.reset();
         return finished;
     }

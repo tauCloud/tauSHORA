@@ -41,6 +41,9 @@ def main():
             run("native-grow-volume", "a", 2, *members)
             state = json.loads(run("native-inspect", *members))
             assert state.get("paged_checksums") is True
+            # File members report 0/0 limits, so v8 enforces the unlimited-device caps (RFC 0023 3.3).
+            assert state["logical_max_open"] == 128 and state["logical_max_active"] == 128
+            assert 1 <= state["reserved_spares"] <= 2
             volumes = {v["id"]: v for v in state["volumes"]}
             assert volumes["a"]["zones"] == 4 and volumes["b"]["zones"] == 1
             final_zone = volumes["a"]["zone_blocks"] * 3

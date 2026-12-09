@@ -1,4 +1,5 @@
 #pragma once
+#include <tau/shora/array/band_allocator.hpp>
 #include <tau/shora/device/zoned_device.hpp>
 #include <tau/shora/meta/checkpoint_store.hpp>
 #include <tau/shora/meta/journal.hpp>
@@ -86,6 +87,12 @@ struct stripe_journal_layout
     std::uint32_t reserved_spares = 0;    // spare bands withheld from foreground allocation (S1-7b)
 };
 
+// Logical zone limits a native array enforces at admission (RFC 0023 3.3).
+struct stripe_zone_limits
+{
+    std::uint32_t max_open = 0, max_active = 0, reserved_spares = 0;
+};
+
 // Physical full stripes plus replicated HDD partial tails. RFCs 0003/0004; native format v8 (RFC 0023 3).
 class stripe_array
 {
@@ -103,6 +110,19 @@ public:
         checkpoint_store store,
         std::vector<std::shared_ptr<zoned_device>> devices,
         const array_options& options = {}
+    );
+    stripe_array(const stripe_array&) = delete;
+    stripe_array& operator=(const stripe_array&) = delete;
+    stripe_array(stripe_array&&) = delete;
+    stripe_array& operator=(stripe_array&&) = delete;
+    ~stripe_array();
+    // The creation defaults of 3.3, scaled down for small geometries: with h(x) = min(3, x / 4), a
+    // device limit x gives x - h(x) open and x - max(1, h(x)) active zones, an unlimited device 128 of
+    // each, and min(2, physical - logical) reserved spares.
+    static stripe_zone_limits default_zone_limits(
+        const physical_geometry& geometry,
+        std::uint32_t physical_zones,
+        std::uint32_t logical_zones
     );
     std::vector<stripe_zone_report> report_zones() const;
     byte_buffer read(std::uint64_t lba, std::uint32_t blocks) const;
@@ -195,6 +215,9 @@ public:
     // commit is a checkpoint, so it equals the store sequence.
     std::uint64_t checkpoint_sequence() const;
     stripe_journal_layout journal_layout() const;
+    // How often this object allocated or copied its whole zone table: once at creation or assembly,
+    // and once per growth. Requests and jobs mutate the table in place (S1-7b).
+    std::uint64_t zone_table_copies() const;
 
     std::uint32_t block_size() const
     {
@@ -231,6 +254,7 @@ private:
         bool verify_shard = false
     ) const;
     static constexpr std::uint32_t no_band = UINT32_MAX;
+    static_assert(no_band == band_allocator::no_owner, "a missing band pins and owns nothing");
 
     struct zone_mapping
     {
@@ -285,7 +309,27 @@ private:
     std::optional<maintenance_scan> maintenance_scan_;
     physical_geometry geometry_;
     std::uint32_t physical_zones_ = 0, unit_ = 0;
-    std::vector<zone_mapping> zones_;
+    // Defined in stripe_internal.hpp (RFC 0023 5.1).
+    struct zone_runtime;
+    std::unique_ptr<zone_runtime[]> zones_;
+    std::uint32_t zone_count_ = 0;
+    std::uint32_t open_zones_ = 0, active_zones_ = 0; // logical counts that admission checks
+    std::vector<std::uint32_t> dirty_zones_;          // zones changed since the last durable checkpoint
+    std::uint64_t zone_table_copies_ = 0;
+    band_allocator bands_;
+    zone_mapping& mapping(std::uint32_t index);
+    const zone_mapping& mapping(std::uint32_t index) const;
+    // A tail-less copy of `zone` addressed at `band`, for reading or verifying a relocated copy.
+    static zone_mapping band_view(const zone_mapping& zone, std::uint32_t band);
+    void resize_zones(std::uint32_t count);
+    void count_zones();
+    void mark_dirty(std::uint32_t index);
+    void set_state(std::uint32_t index, zone_state state);
+    // Admission (5.2): the logical open and active caps for `index` entering `state`.
+    void check_limits(std::uint32_t index, zone_state state) const;
+    // Installs `band` as the zone's band; the old band stays durably owned until the next checkpoint.
+    void install_band(std::uint32_t index, std::uint32_t band, std::uint32_t from = band_allocator::no_owner);
+    void drop_scratch();
     std::map<std::string, std::vector<std::uint32_t>> volumes_;
 
     struct index_state
@@ -303,7 +347,7 @@ private:
     stripe_journal_layout journal_;
     std::uint64_t journal_commits_ = 0; // journal transactions this object committed (S1-7c)
     void create_journal_layout();
-    void validate_journal(const std::vector<zone_mapping>& zones) const;
+    void validate_journal() const;
     // Pages of a full checksum tree plus its copy-on-write reserve; `levels` receives its height.
     std::uint64_t checksum_tree_pages(unsigned* levels = nullptr) const;
     std::uint64_t metadata_end() const;
@@ -333,11 +377,15 @@ private:
     std::uint64_t valid_bytes(const zone_mapping& zone) const;
     std::uint64_t write_pointer(const zone_mapping& zone) const;
     bool can_write() const;
+    // Poison => EIO (RFC 0023 2.7, brought forward from S1-8a): a failed mutation may have changed
+    // the in-place table without committing it, so nothing reads or reports it any more.
+    void require_live() const;
     void attach(std::vector<std::shared_ptr<zoned_device>> devices);
-    byte_buffer encode(const std::vector<zone_mapping>& zones) const;
+    byte_buffer encode() const;
     void decode();
-    void validate(const std::vector<zone_mapping>& zones) const;
-    void publish(std::vector<zone_mapping> zones, const checkpoint_store::dependent_writes* data = nullptr);
+    void validate() const;
+    // Commits the in-place state as a checkpoint; the live band owners become durable.
+    void publish(const checkpoint_store::dependent_writes* data = nullptr);
     void read_stripe_range(
         const zone_mapping& zone,
         std::size_t stripe,
@@ -374,8 +422,13 @@ private:
     void publish_volumes(std::map<std::string, std::vector<std::uint32_t>> volumes);
     std::uint64_t tail_record_size() const;
     std::uint64_t tail_region_size() const;
-    byte_buffer encode_tail(std::uint32_t index, const zone_mapping& z) const;
-    std::uint64_t tail_offset(std::uint32_t index, const zone_mapping& z) const;
+    byte_buffer encode_tail(
+        std::uint32_t index,
+        std::uint64_t generation,
+        std::uint64_t version,
+        std::span<const std::uint8_t> tail
+    ) const;
+    std::uint64_t tail_offset(std::uint32_t index, std::uint64_t version) const;
     void persist_tail(std::uint32_t index, const zone_mapping& z);
     byte_buffer recover_tail(
         std::uint32_t index,

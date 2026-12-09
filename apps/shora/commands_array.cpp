@@ -64,7 +64,12 @@ void add_array_commands(std::vector<command>& commands)
             stripe_array array(std::move(store), members.data);
             std::cout << "{\"pool\":" << json_quote(pool) << ",\"sequence\":" << sequence
                       << ",\"membership_epoch\":" << epoch << ",\"metadata_pending\":" << (pending ? "true" : "false")
-                      << ",\"block_size\":" << array.block_size() << ",\"volumes\":[";
+                      << ",\"block_size\":" << array.block_size();
+            // The logical caps v8 enforces at admission (RFC 0023 3.3).
+            const auto layout = array.journal_layout();
+            std::cout << ",\"logical_max_open\":" << layout.logical_max_open
+                      << ",\"logical_max_active\":" << layout.logical_max_active
+                      << ",\"reserved_spares\":" << layout.reserved_spares << ",\"volumes\":[";
             bool first = true;
             for (const auto& id : array.volume_ids())
             {

@@ -10,7 +10,7 @@
 
 namespace tau::shora
 {
-byte_buffer stripe_array::encode(const std::vector<zone_mapping>& zones) const
+byte_buffer stripe_array::encode() const
 {
     encoder e;
     e.string("tauSHORA-native");
@@ -23,9 +23,10 @@ byte_buffer stripe_array::encode(const std::vector<zone_mapping>& zones) const
     e.u32(geometry_.max_active);
     e.u32(physical_zones_);
     e.u32(unit_);
-    e.u32(static_cast<std::uint32_t>(zones.size()));
-    for (const auto& z : zones)
+    e.u32(zone_count_);
+    for (std::uint32_t i = 0; i < zone_count_; ++i)
     {
+        const auto& z = zones_[i].current;
         e.u64(z.generation);
         e.u8(static_cast<std::uint8_t>(z.state));
         e.u32(z.band);
@@ -84,7 +85,6 @@ byte_buffer stripe_array::encode(const std::vector<zone_mapping>& zones) const
 
 void stripe_array::decode()
 {
-    zones_.clear();
     volumes_.clear();
     indexes_.clear();
     rebuild_.reset();
@@ -125,11 +125,14 @@ void stripe_array::decode()
     require(unit_, errc::corrupt, "zero native stripe unit");
     auto count = d.u32();
     require(count && count <= 1024, errc::corrupt, "invalid native logical zone count");
-    zones_.resize(count);
+    // Assembly builds a fresh table; requests then mutate it in place.
+    zone_count_ = 0;
+    resize_zones(count);
+    dirty_zones_.clear();
     std::vector<std::pair<std::uint32_t, std::uint32_t>> tails;
-    for (auto& z : zones_)
+    for (std::uint32_t i = 0; i < count; ++i)
     {
-        z.logical = static_cast<std::uint32_t>(&z - zones_.data());
+        auto& z = zones_[i].current;
         z.generation = d.u64();
         z.state = static_cast<zone_state>(d.u8());
         z.band = d.u32();
@@ -222,13 +225,13 @@ void stripe_array::decode()
         annotation.end();
         maintenance_.reset();
     }
-    validate(zones_);
-    for (std::uint32_t i = 0; i < zones_.size(); ++i)
+    validate();
+    for (std::uint32_t i = 0; i < count; ++i)
     {
         auto [length, checksum] = tails[i];
         if (length)
         {
-            zones_[i].tail = recover_tail(i, zones_[i], length, checksum);
+            zones_[i].current.tail = recover_tail(i, zones_[i].current, length, checksum);
         }
         else
         {
@@ -249,10 +252,21 @@ void stripe_array::decode()
             );
         }
     }
-    validate(zones_);
+    validate();
+    // Both views of every band are the decoded table (B1); the logical caps count from it.
+    bands_.reset(physical_zones_, journal_.reserved_spares);
+    for (std::uint32_t i = 0; i < count; ++i)
+    {
+        zones_[i].commit();
+        if (zones_[i].current.band != no_band)
+        {
+            value_or_throw(bands_.adopt(zones_[i].current.band, i));
+        }
+    }
+    count_zones();
 }
 
-void stripe_array::validate(const std::vector<zone_mapping>& zones) const
+void stripe_array::validate() const
 {
     geometry_.validate();
     require(
@@ -262,7 +276,7 @@ void stripe_array::validate(const std::vector<zone_mapping>& zones) const
         "invalid native stripe unit"
     );
     require(
-        physical_zones_ > zones.size() && physical_zones_ <= 65536 && !zones.empty() && zones.size() <= 1024,
+        physical_zones_ > zone_count_ && physical_zones_ <= 65536 && zone_count_ && zone_count_ <= 1024,
         errc::invalid,
         "native array needs bounded zone count and a spare band"
     );
@@ -286,7 +300,7 @@ void stripe_array::validate(const std::vector<zone_mapping>& zones) const
         );
     }
     require(
-        checked_add(index_reserve, checked_add(checked_mul(zones.size(), 200), 256)) <= checkpoint_store::max_payload,
+        checked_add(index_reserve, checked_add(checked_mul(zone_count_, 200), 256)) <= checkpoint_store::max_payload,
         errc::no_space,
         "mapping checkpoint cannot cover advertised native capacity"
     );
@@ -311,7 +325,7 @@ void stripe_array::validate(const std::vector<zone_mapping>& zones) const
     if (indexes_.contains(checksum_index))
     {
         // Creation validates the geometry before it places the journal behind the checksum arena.
-        validate_journal(zones);
+        validate_journal();
         arenas.emplace_back(journal_.region_offset, journal_.region_offset + journal_.region_bytes);
     }
     std::sort(arenas.begin(), arenas.end());
@@ -322,10 +336,11 @@ void stripe_array::validate(const std::vector<zone_mapping>& zones) const
     std::set<std::uint32_t> bands;
     std::uint32_t open = 0;
     std::uint32_t active = 0;
-    for (const auto& z : zones)
+    for (std::uint32_t i = 0; i < zone_count_; ++i)
     {
+        const auto& z = zones_[i].current;
         require(
-            std::cmp_equal(z.logical, &z - zones.data()) && stripe_count(z) <= maximum_stripes,
+            z.logical == i && stripe_count(z) <= maximum_stripes,
             errc::corrupt,
             "invalid native checksum namespace/count"
         );
@@ -373,7 +388,7 @@ void stripe_array::validate(const std::vector<zone_mapping>& zones) const
             proposed == store_.members() ? store_.membership_epoch() : checked_add(store_.membership_epoch(), 1);
         require(job.epoch == expected_epoch, errc::corrupt, "native rebuild membership epoch mismatch");
         require(
-            !job.targets.empty() && job.targets.size() <= store_.config().parity() && job.done.size() == zones.size(),
+            !job.targets.empty() && job.targets.size() <= store_.config().parity() && job.done.size() == zone_count_,
             errc::corrupt,
             "invalid native rebuild roster/map"
         );
@@ -399,7 +414,7 @@ void stripe_array::validate(const std::vector<zone_mapping>& zones) const
     {
         require(
             !rebuild_ && !store_.maintenance() && maintenance_->epoch == store_.membership_epoch()
-                && maintenance_->zone < zones.size() && maintenance_->kind <= stripe_maintenance_kind::rebalance,
+                && maintenance_->zone < zone_count_ && maintenance_->kind <= stripe_maintenance_kind::rebalance,
             errc::corrupt,
             "invalid native maintenance progress or membership"
         );
@@ -411,7 +426,7 @@ void stripe_array::validate(const std::vector<zone_mapping>& zones) const
         for (auto extent : extents)
         {
             require(
-                extent < zones.size() && allocated.insert(extent).second,
+                extent < zone_count_ && allocated.insert(extent).second,
                 errc::corrupt,
                 "native volume ownership conflict"
             );
@@ -460,12 +475,10 @@ void stripe_array::create_journal_layout()
     journal_.next_lsn = 1;
     journal_.group_max_bytes = options_.group_max_bytes;
     // Scaled defaults (3.3): h(x) = min(3, x / 4) keeps headroom for remap, maintenance and rebuild.
-    auto headroom = [](std::uint32_t x) { return std::min(3U, x / 4); };
-    const auto open = geometry_.max_open;
-    const auto active = geometry_.max_active;
-    journal_.logical_max_open = open ? open - headroom(open) : unlimited_logical_cap;
-    journal_.logical_max_active = active ? active - std::max(1U, headroom(active)) : unlimited_logical_cap;
-    journal_.reserved_spares = std::min<std::uint32_t>(2, physical_zones_ - static_cast<std::uint32_t>(zones_.size()));
+    const auto limits = default_zone_limits(geometry_, physical_zones_, zone_count_);
+    journal_.logical_max_open = limits.max_open;
+    journal_.logical_max_active = limits.max_active;
+    journal_.reserved_spares = limits.reserved_spares;
     journal_format::journal_descriptor descriptor{
         .region_bytes = bytes,
         .group_max_bytes = journal_.group_max_bytes,
@@ -475,7 +488,7 @@ void stripe_array::create_journal_layout()
     // validate() checks the rest once the checksum arena exists.
 }
 
-void stripe_array::validate_journal(const std::vector<zone_mapping>& zones) const
+void stripe_array::validate_journal() const
 {
     const auto replicas = journal_replicas(store_.config());
     journal_format::journal_descriptor descriptor{
@@ -507,7 +520,7 @@ void stripe_array::validate_journal(const std::vector<zone_mapping>& zones) cons
             && (geometry_.max_active ? journal_.logical_max_active < geometry_.max_active
                                      : journal_.logical_max_active <= unlimited_logical_cap)
             && journal_.reserved_spares >= 1 && journal_.reserved_spares <= 2
-            && journal_.reserved_spares <= physical_zones_ - zones.size(),
+            && journal_.reserved_spares <= physical_zones_ - zone_count_,
         errc::corrupt,
         "invalid native logical zone limits"
     );
@@ -539,11 +552,11 @@ stripe_journal_layout stripe_array::journal_layout() const
     return journal_;
 }
 
-void stripe_array::publish(std::vector<zone_mapping> zones, const checkpoint_store::dependent_writes* data)
+void stripe_array::publish(const checkpoint_store::dependent_writes* data)
 {
     require(can_write(), errc::read_only, "native array is read-only");
-    validate(zones);
-    auto payload = encode(zones);
+    validate();
+    auto payload = encode();
     try
     {
         store_.commit(payload, data);
@@ -553,7 +566,13 @@ void stripe_array::publish(std::vector<zone_mapping> zones, const checkpoint_sto
         poisoned_ = true;
         throw;
     }
-    zones_ = std::move(zones);
+    // The committed state is durable: so are its band owners and zone snapshots (4.4).
+    bands_.durable();
+    for (auto index : dirty_zones_)
+    {
+        zones_[index].commit();
+    }
+    dirty_zones_.clear();
     journal_.epoch = store_.sequence();
     journal_.membership = store_.membership_epoch();
 }

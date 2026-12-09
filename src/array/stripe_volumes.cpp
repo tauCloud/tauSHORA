@@ -62,7 +62,7 @@ std::vector<std::string> stripe_array::volume_ids() const
 
 std::vector<std::uint32_t> stripe_array::allocate(std::uint32_t count) const
 {
-    require(count && count <= zones_.size(), errc::invalid, "invalid native volume zone count");
+    require(count && count <= zone_count_, errc::invalid, "invalid native volume zone count");
     std::set<std::uint32_t> owned;
     for (const auto& [id, extents] : volumes_)
     {
@@ -70,9 +70,9 @@ std::vector<std::uint32_t> stripe_array::allocate(std::uint32_t count) const
         owned.insert(extents.begin(), extents.end());
     }
     std::vector<std::uint32_t> chosen;
-    for (std::uint32_t i = 0; i < zones_.size() && chosen.size() < count; ++i)
+    for (std::uint32_t i = 0; i < zone_count_ && chosen.size() < count; ++i)
     {
-        if (!owned.contains(i) && zones_[i].state == zone_state::empty)
+        if (!owned.contains(i) && zones_[i].current.state == zone_state::empty)
         {
             chosen.push_back(i);
         }
@@ -87,7 +87,7 @@ void stripe_array::publish_volumes(std::map<std::string, std::vector<std::uint32
     volumes_ = std::move(volumes);
     try
     {
-        publish(zones_);
+        publish();
     }
     catch (...)
     {
@@ -117,8 +117,9 @@ void stripe_array::initialize_volumes(const std::map<std::string, std::uint32_t>
         errc::invalid,
         "native group is already owned or busy"
     );
-    for (const auto& z : zones_)
+    for (std::uint32_t i = 0; i < zone_count_; ++i)
     {
+        const auto& z = zones_[i].current;
         require(z.state == zone_state::empty && !valid_bytes(z), errc::invalid, "native group contains data");
     }
     std::map<std::string, std::vector<std::uint32_t>> next;
@@ -126,7 +127,7 @@ void stripe_array::initialize_volumes(const std::map<std::string, std::uint32_t>
     for (const auto& [id, count] : volumes)
     {
         require(
-            !id.empty() && id.size() <= 128 && count && count <= zones_.size() - cursor,
+            !id.empty() && id.size() <= 128 && count && count <= zone_count_ - cursor,
             errc::bounds,
             "invalid initial native volume allocation"
         );
@@ -144,27 +145,29 @@ void stripe_array::grow_pool(std::uint32_t count)
     std::scoped_lock lock(mutex_);
     require(!rebuild_ && !maintenance_, errc::resource, "finish native jobs before extending the zone map");
     require(
-        count && count <= 1024 && zones_.size() + count < physical_zones_,
+        count && count <= 1024 && zone_count_ + count < physical_zones_,
         errc::bounds,
         "native growth must retain a spare band"
     );
-    auto next = zones_;
-    next.resize(next.size() + count);
-    for (auto i = static_cast<std::uint32_t>(zones_.size()); i < next.size(); ++i)
-    {
-        next[i].logical = i;
-    }
+    // New zones are empty and own no band; a refused publication shrinks the table again.
+    const auto zones = zone_count_;
+    resize_zones(zones + count);
     // Growth may take reserved spares; at least one always remains.
     const auto spares = journal_.reserved_spares;
-    journal_.reserved_spares =
-        std::min<std::uint32_t>(spares, physical_zones_ - static_cast<std::uint32_t>(next.size()));
+    journal_.reserved_spares = std::min<std::uint32_t>(spares, physical_zones_ - zone_count_);
+    bands_.set_reserved_spares(journal_.reserved_spares);
     try
     {
-        publish(std::move(next));
+        publish();
     }
     catch (...)
     {
-        journal_.reserved_spares = spares;
+        if (!poisoned_)
+        {
+            resize_zones(zones);
+            journal_.reserved_spares = spares;
+            bands_.set_reserved_spares(spares);
+        }
         throw;
     }
 }
@@ -197,7 +200,8 @@ void stripe_array::grow_volume(const std::string& id, std::uint32_t count)
 
 stripe_zone_report stripe_array::volume_zone_report(const std::vector<std::uint32_t>& extents, std::size_t zone) const
 {
-    const auto& z = zones_[extents[zone]];
+    require_live();
+    const auto& z = mapping(extents[zone]);
     const auto start = checked_mul(zone, zone_blocks());
     return {z.generation, start, zone_blocks(), capacity_blocks(), start + write_pointer(z), z.state};
 }
@@ -264,13 +268,14 @@ std::function<byte_buffer()> stripe_array::record_read(
 ) const
 {
     std::scoped_lock lock(mutex_);
+    require_live();
     const auto& extents = volume(id);
     const auto logical = lba / zone_blocks();
     if (logical >= extents.size())
     {
         return {};
     }
-    const auto& zone = zones_[extents[logical]];
+    const auto& zone = mapping(extents[logical]);
     const auto position = (lba % zone_blocks()) * geometry_.block_size;
     const auto bytes = static_cast<std::uint64_t>(sectors) * geometry_.block_size;
     const auto stripe = position / stripe_bytes();
@@ -388,11 +393,11 @@ std::uint64_t stripe_array::append_volume(
     const auto& extents = volume(id);
     require(index < extents.size(), errc::bounds, "native volume append out of bounds");
     require(
-        zones_[extents[index]].state != zone_state::full,
+        mapping(extents[index]).state != zone_state::full,
         errc::invalid,
         "cannot append to a full native volume zone"
     );
-    auto relative = write_pointer(zones_[extents[index]]);
+    auto relative = write_pointer(mapping(extents[index]));
     write_locked(checked_add(checked_mul(extents[index], zone_blocks()), relative), bytes, lease);
     return checked_add(checked_mul(index, zone_blocks()), relative);
 }

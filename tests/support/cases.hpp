@@ -106,4 +106,8 @@ void paged_index_deferred_tests();
 void paged_index_deferred_oracle();
 void paged_index_immediate_golden();
 void native_format_tests();
+void band_allocator_tests();
+void native_zone_limits();
+void native_zone_runtime();
+void native_band_b1_faults(unsigned layout);
 } // namespace tau::shora::test

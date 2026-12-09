@@ -1,7 +1,7 @@
 #include <tau/shora/array/stripe_array.hpp>
+#include "stripe_internal.hpp"
 
 #include <algorithm>
-#include <set>
 
 namespace tau::shora
 {
@@ -51,7 +51,7 @@ void stripe_array::begin_maintenance(stripe_maintenance_kind kind)
     maintenance_ = stripe_maintenance{kind, store_.membership_epoch(), 0, false};
     try
     {
-        publish(zones_);
+        publish();
     }
     catch (...)
     {
@@ -67,7 +67,7 @@ void stripe_array::pause_maintenance(bool paused)
     require_value(maintenance_, errc::read_only, "pause requires a writable native maintenance job").paused = paused;
     try
     {
-        publish(zones_);
+        publish();
     }
     catch (...)
     {
@@ -81,10 +81,10 @@ void stripe_array::cancel_maintenance()
     std::scoped_lock lock(mutex_);
     require(maintenance_ && can_write(), errc::read_only, "cancel requires a writable native maintenance job");
     maintenance_.reset();
-    maintenance_scan_.reset();
+    drop_scratch();
     try
     {
-        publish(zones_);
+        publish();
     }
     catch (...)
     {
@@ -108,13 +108,13 @@ bool stripe_array::step_maintenance(std::size_t max_bytes)
     try
     {
         auto index = job.zone;
-        const auto& source = zones_[index];
+        const auto& source = mapping(index);
         if (maintenance_scan_
             && (maintenance_scan_->zone != index || maintenance_scan_->band != source.band
                 || maintenance_scan_->generation != source.generation
                 || maintenance_scan_->stripes != stripe_count(source)))
         {
-            maintenance_scan_.reset();
+            drop_scratch();
         }
         if (reclaim(true))
         {
@@ -125,27 +125,17 @@ bool stripe_array::step_maintenance(std::size_t max_bytes)
             maintenance_scan_ = maintenance_scan{index, source.band, no_band, source.generation, stripe_count(source)};
             if (job.kind == stripe_maintenance_kind::rebalance && stripe_count(source) != 0)
             {
-                std::set<std::uint32_t> owned;
-                for (const auto& z : zones_)
-                {
-                    if (z.band != no_band)
-                    {
-                        owned.insert(z.band);
-                    }
-                }
-                std::uint32_t spare = 0;
-                while (owned.contains(spare))
-                {
-                    ++spare;
-                }
-                require(spare < physical_zones_, errc::no_space, "no native maintenance scratch band");
-                maintenance_scan_->scratch = spare;
+                // Scratch is never durably owned before the relocation commits (B1).
+                maintenance_scan_->scratch =
+                    value_or_throw(bands_.allocate(band_allocator::purpose::spare, band_allocator::scratch_owner));
             }
         }
         auto& scan = *maintenance_scan_;
         const auto end = std::min(scan.stripes, scan.cursor + max_bytes / unit_);
         if (scan.scratch != no_band && !scan.verifying)
         {
+            const band_pin from(bands_, source.band);
+            const band_pin to(bands_, scan.scratch);
             for (; scan.cursor < end; ++scan.cursor)
             {
                 write_stripe(
@@ -165,11 +155,7 @@ bool stripe_array::step_maintenance(std::size_t max_bytes)
             }
             return false;
         }
-        auto checked = source;
-        if (scan.scratch != no_band)
-        {
-            checked.band = scan.scratch;
-        }
+        const auto checked = band_view(source, scan.scratch != no_band ? scan.scratch : source.band);
         for (; scan.cursor < end; ++scan.cursor)
         {
             (void)read_stripe(checked, scan.cursor, true);
@@ -183,7 +169,7 @@ bool stripe_array::step_maintenance(std::size_t max_bytes)
             (void)
                 recover_tail(index, source, static_cast<std::uint32_t>(source.tail.size()), crc32c(source.tail), true);
         }
-        const bool finished = index + 1 == zones_.size();
+        const bool finished = index + 1 == zone_count_;
         if (finished && job.kind == stripe_maintenance_kind::scrub)
         {
             auto tree = indexes_.upper_bound(scan.last_scrubbed_index);
@@ -197,10 +183,10 @@ bool stripe_array::step_maintenance(std::size_t max_bytes)
                 return false;
             }
         }
-        auto next = zones_;
         if (scan.scratch != no_band)
         {
-            next[index].band = scan.scratch;
+            // The source band stays durably owned until this publication commits (B1).
+            install_band(index, scan.scratch, band_allocator::scratch_owner);
         }
         if (finished)
         {
@@ -212,7 +198,7 @@ bool stripe_array::step_maintenance(std::size_t max_bytes)
             ++job.zone;
         }
         maintenance_scan_.reset();
-        publish(std::move(next));
+        publish();
         return finished;
     }
     catch (...)

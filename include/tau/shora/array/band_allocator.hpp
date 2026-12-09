@@ -1,0 +1,97 @@
+#pragma once
+#include <tau/shora/base/base.hpp>
+
+#include <mutex>
+
+namespace tau::shora
+{
+// Physical band ownership of one native array (RFC 0023 4.8 B1, 5.4; lock L6).
+//
+// Every band has a live owner (the in-memory zone table), a durable owner (the last durable
+// checkpoint) and a count of I/O pins. Rule B1: a band is reset or reused only when neither view
+// owns it and nothing is pinned on it. A zone's first band leaves `reserved_spares` free bands
+// behind, so a remap always finds one; remaps and maintenance scratch may take them.
+class band_allocator
+{
+public:
+    static constexpr std::uint32_t no_owner = UINT32_MAX;
+    // Owner of a maintenance scratch band; logical zone numbers own every other band.
+    static constexpr std::uint32_t scratch_owner = UINT32_MAX - 1;
+
+    enum class purpose : std::uint8_t
+    {
+        zone,  // a zone's first band: keeps the reserved spares
+        spare, // a remap or a maintenance scratch band: may take them
+    };
+
+    // Every band free: unowned in both views and unpinned.
+    void reset(std::uint32_t bands, std::uint32_t reserved_spares);
+    void set_reserved_spares(std::uint32_t spares);
+    // Records a band that both views assign to `owner` (assembly).
+    status adopt(std::uint32_t band, std::uint32_t owner);
+    // The lowest free band, now live-owned by `owner`; errc::no_space when none may be taken.
+    result<std::uint32_t> allocate(purpose why, std::uint32_t owner);
+    // Moves live ownership of `band` from `from` to `to`; either may be no_owner.
+    status transfer(std::uint32_t band, std::uint32_t from, std::uint32_t to);
+    // A checkpoint holding the live owners became durable (4.4). Costs O(bands changed since).
+    void durable();
+    status pin(std::uint32_t band);
+    void unpin(std::uint32_t band);
+    // B1: unowned in both views and unpinned.
+    bool reclaimable(std::uint32_t band) const;
+    std::uint32_t live_owner(std::uint32_t band) const;
+    std::uint32_t durable_owner(std::uint32_t band) const;
+    std::uint32_t free_bands() const;
+
+private:
+    struct entry
+    {
+        std::uint32_t live = no_owner, durable = no_owner, pins = 0;
+        bool changed = false;
+    };
+
+    bool is_free(const entry& e) const
+    {
+        return e.live == no_owner && e.durable == no_owner && e.pins == 0;
+    }
+
+    // Applies `change` to the band's entry and keeps free_ exact.
+    template <class F>
+    void update(std::uint32_t band, F&& change);
+
+    mutable std::mutex mutex_;
+    std::vector<entry> entries_;
+    std::vector<std::uint32_t> changed_; // bands whose live owner changed since durable()
+    std::uint32_t reserved_ = 0, free_ = 0;
+};
+
+// Holds an I/O pin on a band for its lifetime; reclaim skips pinned bands (B1). no_owner, which is
+// also the array's "no band", pins nothing.
+class band_pin
+{
+public:
+    band_pin(band_allocator& bands, std::uint32_t band)
+        : bands_(&bands)
+        , band_(band)
+    {
+        if (band != band_allocator::no_owner)
+        {
+            value_or_throw(bands.pin(band));
+        }
+    }
+
+    band_pin(const band_pin&) = delete;
+    band_pin& operator=(const band_pin&) = delete;
+    band_pin(band_pin&&) = delete;
+    band_pin& operator=(band_pin&&) = delete;
+
+    ~band_pin()
+    {
+        bands_->unpin(band_);
+    }
+
+private:
+    band_allocator* bands_;
+    std::uint32_t band_;
+};
+} // namespace tau::shora

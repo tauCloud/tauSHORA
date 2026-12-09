@@ -154,6 +154,19 @@ semantics. The upstream device-mapper support list is restricted; tauSHORA must
 implement and test its own redundant virtual-zone contract.
 [Zoned device-mapper support](https://zonedstorage.io/docs/device-mapper)
 
+## Native zone limits (format v8)
+
+Native format v8 arrays enforce logical open and active zone caps when a request is admitted (RFC 0023
+section 3.3). Creation records them, and `shora native-inspect` reports them as `logical_max_open`,
+`logical_max_active` and `reserved_spares`. With `h(x) = min(3, x / 4)`, a member device reporting a
+limit `x` gives `x - h(x)` open and `x - max(1, h(x))` active zones (HC620: 125 each). A device
+reporting 0, meaning unlimited, gives 128 of each. That includes file-backed members, so arrays on
+file members now refuse a 129th open or active zone with a resource error where earlier formats had no
+limit. Implicitly and explicitly open zones count as open. Every zone that is neither empty nor full
+counts as active, closed partial zones included, so finish or reset zones that no longer take writes.
+`reserved_spares` is `min(2, physical zones - logical zones)` spare bands that a zone's first band
+never takes, so a remap always finds one.
+
 ## Required M0 evidence
 
 - Kernel configuration and ublk feature negotiation on both profiles.

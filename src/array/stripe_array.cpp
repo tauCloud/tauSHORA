@@ -107,6 +107,11 @@ bool stripe_array::can_write() const
            );
 }
 
+void stripe_array::require_live() const
+{
+    require(!poisoned_, errc::io, "native array needs reassembly after a failed mutation");
+}
+
 bool stripe_array::writable() const
 {
     std::scoped_lock lock(mutex_);
@@ -206,17 +211,14 @@ stripe_array::stripe_array(
     );
     rotate_ = rotate;
     compact_tails_ = count > 1024;
-    zones_.resize(logical_zones);
-    for (std::uint32_t i = 0; i < zones_.size(); ++i)
-    {
-        zones_[i].logical = i;
-    }
+    resize_zones(logical_zones);
     if (!unit_)
     {
         unit_ = 64_KiB;
     }
-    validate(zones_);
+    validate();
     create_journal_layout();
+    bands_.reset(physical_zones_, journal_.reserved_spares);
     attach(std::move(devices));
     require(can_write(), errc::read_only, "native creation needs every physical member exclusively writable");
     // A new metadata pool must not silently adopt unrelated physical data.
@@ -244,5 +246,147 @@ stripe_array::stripe_array(
 {
     decode();
     attach(std::move(devices));
+}
+
+stripe_array::~stripe_array() = default;
+
+stripe_zone_limits stripe_array::default_zone_limits(
+    const physical_geometry& geometry,
+    std::uint32_t physical_zones,
+    std::uint32_t logical_zones
+)
+{
+    auto headroom = [](std::uint32_t x) { return std::min(3U, x / 4); };
+    const auto open = geometry.max_open;
+    const auto active = geometry.max_active;
+    return {
+        .max_open = open ? open - headroom(open) : unlimited_logical_cap,
+        .max_active = active ? active - std::min(active, std::max(1U, headroom(active))) : unlimited_logical_cap,
+        .reserved_spares = physical_zones > logical_zones ? std::min(2U, physical_zones - logical_zones) : 0,
+    };
+}
+
+std::uint64_t stripe_array::zone_table_copies() const
+{
+    std::scoped_lock lock(mutex_);
+    return zone_table_copies_;
+}
+
+stripe_array::zone_mapping& stripe_array::mapping(std::uint32_t index)
+{
+    require(index < zone_count_, errc::bounds, "native zone out of bounds");
+    return zones_[index].current;
+}
+
+const stripe_array::zone_mapping& stripe_array::mapping(std::uint32_t index) const
+{
+    require(index < zone_count_, errc::bounds, "native zone out of bounds");
+    return zones_[index].current;
+}
+
+stripe_array::zone_mapping stripe_array::band_view(const zone_mapping& zone, std::uint32_t band)
+{
+    zone_mapping view;
+    view.logical = zone.logical;
+    view.sealed = zone.sealed;
+    view.generation = zone.generation;
+    view.state = zone.state;
+    view.band = band;
+    view.tail_version = zone.tail_version;
+    return view;
+}
+
+void stripe_array::resize_zones(std::uint32_t count)
+{
+    auto table = std::make_unique<zone_runtime[]>(count);
+    for (std::uint32_t i = 0; i < count; ++i)
+    {
+        if (i < zone_count_)
+        {
+            table[i] = std::move(zones_[i]);
+        }
+        table[i].current.logical = i;
+    }
+    zones_ = std::move(table);
+    zone_count_ = count;
+    ++zone_table_copies_;
+}
+
+void stripe_array::count_zones()
+{
+    open_zones_ = active_zones_ = 0;
+    for (std::uint32_t i = 0; i < zone_count_; ++i)
+    {
+        const auto state = zones_[i].current.state;
+        open_zones_ += state == zone_state::implicit_open || state == zone_state::explicit_open;
+        active_zones_ += state != zone_state::empty && state != zone_state::full;
+    }
+}
+
+void stripe_array::mark_dirty(std::uint32_t index)
+{
+    if (!zones_[index].dirty)
+    {
+        zones_[index].dirty = true;
+        dirty_zones_.push_back(index);
+    }
+}
+
+void stripe_array::set_state(std::uint32_t index, zone_state state)
+{
+    auto& z = mapping(index);
+    auto open = [](zone_state s) { return s == zone_state::implicit_open || s == zone_state::explicit_open; };
+    auto active = [](zone_state s) { return s != zone_state::empty && s != zone_state::full; };
+    open_zones_ = open_zones_ - open(z.state) + open(state);
+    active_zones_ = active_zones_ - active(z.state) + active(state);
+    z.state = state;
+    mark_dirty(index);
+}
+
+void stripe_array::check_limits(std::uint32_t index, zone_state state) const
+{
+    const auto before = mapping(index).state;
+    auto open = [](zone_state s) { return s == zone_state::implicit_open || s == zone_state::explicit_open; };
+    auto active = [](zone_state s) { return s != zone_state::empty && s != zone_state::full; };
+    // Only a growing count is checked, so a zone already counted never fails here.
+    require(
+        open(before) || !open(state) || open_zones_ < journal_.logical_max_open,
+        errc::resource,
+        "native open zone limit"
+    );
+    // A rebuild keeps one more active zone in reserve, as validate() does.
+    require(
+        active(before) || !active(state)
+            || (active_zones_ < journal_.logical_max_active
+                && (!rebuild_ || !geometry_.max_active || active_zones_ + 2 < geometry_.max_active)),
+        errc::resource,
+        "native active zone reserve exhausted"
+    );
+}
+
+void stripe_array::install_band(std::uint32_t index, std::uint32_t band, std::uint32_t from)
+{
+    auto& z = mapping(index);
+    if (z.band != no_band)
+    {
+        value_or_throw(bands_.transfer(z.band, index, band_allocator::no_owner));
+    }
+    if (from != index)
+    {
+        value_or_throw(bands_.transfer(band, from, index));
+    }
+    z.band = band;
+    mark_dirty(index);
+}
+
+void stripe_array::drop_scratch()
+{
+    if (maintenance_scan_ && maintenance_scan_->scratch != no_band)
+    {
+        value_or_throw(
+            bands_.transfer(maintenance_scan_->scratch, band_allocator::scratch_owner, band_allocator::no_owner)
+        );
+    }
+    maintenance_scan_.reset();
 }
 } // namespace tau::shora

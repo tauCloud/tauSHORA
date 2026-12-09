@@ -735,7 +735,10 @@ returns to 0 and the next tail can land in the slot the durable checkpoint still
   afterwards only B1-safe band reclaims and background remaps.
 - **T1, T2, T3** Tail rules (4.7.3).
 - **B1** A band, zone or segment is reset or reused only if neither the in-memory state nor the
-  durable state references it and no I/O is pinned on it.
+  durable state references it and no I/O is pinned on it. The one exception is rebuild's reset of a
+  zone's own band on a rebuild **target** member (`step_rebuild`, sources phase) before recopying
+  it: that zone is not yet done for the target, whose shards are pending, so no state reads them.
+  The array asserts that the zone owns the band in both views first.
 
 ## 5. Write path
 
@@ -768,7 +771,10 @@ struct zone_runtime
 ```
 
 `zones_` becomes `std::unique_ptr<zone_runtime[]>`, mutated in place (S1-7b). Admission validates
-before mutating, and mutation failures poison the array, so no rollback copy is needed.
+before mutating, and mutation failures poison the array, so no rollback copy is needed. A poisoned
+table may hold changes that were never committed, so S1-7b already brings forward the read side of
+"poison ⇒ EIO" (2.7) from S1-8a: every read, report, index lookup and scrub of a poisoned array fails
+with `errc::io` until reassembly.
 
 ### 5.2 Admission, staging and full-stripe aggregation
 
@@ -1165,7 +1171,7 @@ isolated work.
 | S1-5 | Journal runtime | rings, commit with barrier callback, `restart_epoch`, scan, replica scrub; per-member FUA and flush helpers in `checkpoint_store` | F2 | one commit = `replicas` FUA writes + barrier flushes | hard | 1,100 |
 | S1-6 | Deferred `paged_index` | overlay, `capture`, `checkpoint_durable`, J6, dirty limit | F5 (index part); existing index tests unchanged | 10^5 random ops equal the oracle; immediate mode byte-identical on media | hard | 1,000 |
 | S1-7a | Native v8 format | feature bits, journal descriptor (incl. `journal_membership`, logical open/active caps), journal region and deferred reserve at creation, reject v5–v7, replacement reserve check, `checkpoint_sequence` as a durable-commit counter, rigs to 12 MiB. Still one checkpoint per request. | format tests, rejection, fuzz corpus | suite green; v7 media refused with `unsupported` | hard | 800 |
-| S1-7b | In-place zones and band allocator | `zone_runtime`, in-place mutation, `band_allocator` (live/durable owners, pins, two reserved spares), `reclaim` through B1, logical open/active caps and `reserved_spares` with the scaled defaults of 3.3, T1 (monotonic tail version). Still one checkpoint per request. | F10 (B1 part); default-table unit test; full suite unchanged, no fixture geometry change | suite green; no copy of the zone table per request (counter) | hard | 1,150 |
+| S1-7b | In-place zones and band allocator | `zone_runtime`, in-place mutation, `band_allocator` (live/durable owners, pins, two reserved spares), `reclaim` through B1, logical open/active caps and `reserved_spares` with the scaled defaults of 3.3, T1 (monotonic tail version), poison ⇒ EIO for reads and reports (brought forward from S1-8a, 5.1). Still one checkpoint per request. | F10 (B1 part); default-table unit test; full suite unchanged, no fixture geometry change | suite green; no copy of the zone table per request (counter) | hard | 1,150 |
 | S1-7c | Journaled zone deltas and replay | zone deltas (full tails, T3), checksum overlay hooked to the journal, capture/commit per request, `recover()` with sink, J4 new epoch on every writable assembly, J5a–c re-replay after maintenance publication, proof-of-loss refusal and `accept_journal_loss`, bounded resync window, `covered == completed_seq` assertion before live `recover()` | F4, F7 (pre-switch part), all existing fault suites unchanged except the cross-reopen rebases in 10.2 (N7) | 4 KiB RAID5×4 overwrite ≤ 4 data flushes + 2 FUA writes + 1 tail-slot barrier (was ≈ 12) | hard | 1,500 |
 | S1-7d | Tails at checkpoint only | drop per-request tail records, T2 slot rule, append patches, lazy tail recovery (4.6 step 5); scrub checks the referenced slot plus committed patches; rebuild checkpoints before `repair_tail_member` writes from the referenced version (4.7.4, N2) | F10 (tail part); rebuild and scrub with a tail changed since the last checkpoint; `native_tail_tests` rebased | tail-only write: one transaction, no slot write; scrub and rebuild pass with dirty tails | hard | 850 |
 | S1-7e | Block-map deltas | `index_delta`, context patches, block maps in deferred mode | F5 (context part); block and pool suites unchanged | a translated 4 KiB write = 1 transaction | hard | 900 |

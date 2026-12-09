@@ -164,7 +164,13 @@ int main(int argc, char** argv)
             {"paged index deferred", paged_index_deferred_tests},
             {"paged index deferred oracle", paged_index_deferred_oracle},
             {"paged index immediate golden", paged_index_immediate_golden},
-            {"native format v8", native_format_tests}
+            {"native format v8", native_format_tests},
+            {"band allocator", band_allocator_tests},
+            {"native zone limits", native_zone_limits},
+            {"native zone runtime", native_zone_runtime},
+            {"native band B1 faults mirror", [] { native_band_b1_faults(0); }},
+            {"native band B1 faults RAID5x3", [] { native_band_b1_faults(1); }},
+            {"native band B1 faults RAID6x4", [] { native_band_b1_faults(2); }}
         };
         unsigned shard = 0;
         unsigned shards = 1;

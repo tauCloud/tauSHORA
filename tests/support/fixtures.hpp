@@ -384,7 +384,11 @@ inline bool advance_native_rebuild(stripe_array& array)
 struct native_io_counts
 {
     std::function<void()> before_write;
+    std::function<void(std::uint32_t, zone_op)> before_manage;
     bool subrange_reads = false, shared_flush = false, bad_shard = false;
+    // Reads at or past a zone's write pointer return zeros, as a drive may after a reset, instead of
+    // the simulator's stale bytes.
+    bool zero_past_wp = false;
     std::size_t corrupt_subrange_bytes = 0;
     std::size_t data_flushes = 0, reads = 0;
     std::size_t read = 0, written = 0, largest = 0, commands = 0, full_reports = 0;
@@ -439,6 +443,21 @@ public:
         counts_->read += length;
         counts_->largest = std::max(counts_->largest, length);
         auto data = device_->read(offset, length);
+        if (counts_->zero_past_wp)
+        {
+            const auto zone_bytes = geometry().zone_blocks * geometry().block_size;
+            for (auto at = offset; at < offset + length;)
+            {
+                const auto zone = at / zone_bytes;
+                const auto end = std::min<std::uint64_t>(offset + length, (zone + 1) * zone_bytes);
+                const auto wp = zone * zone_bytes + device_->report_zone(static_cast<std::uint32_t>(zone)).wp;
+                for (auto byte = std::max(at, wp); byte < end; ++byte)
+                {
+                    data[byte - offset] = 0;
+                }
+                at = end;
+            }
+        }
         if ((counts_->corrupt_subrange_bytes && length == counts_->corrupt_subrange_bytes) || counts_->bad_shard)
         {
             data.back() ^= 1;
@@ -475,6 +494,10 @@ public:
 
     void manage_zone(std::uint32_t zone, zone_op operation) override
     {
+        if (counts_->before_manage)
+        {
+            counts_->before_manage(zone, operation);
+        }
         ++counts_->commands;
         device_->manage_zone(zone, operation);
     }

@@ -38,8 +38,12 @@ byte_buffer stripe_array::read_stripe(
         checked_mul(stripe, unit_)
     );
     std::vector<std::optional<byte_buffer>> shards(store_.config().members);
-    auto owned = std::find_if(zones_.begin(), zones_.end(), [&](const auto& z) { return z.band == zone.band; });
-    auto index = static_cast<std::uint32_t>(owned - zones_.begin());
+    // The zone whose table entry addresses this band; a relocated copy has none.
+    auto index = bands_.live_owner(zone.band);
+    if (index >= zone_count_ || zones_[index].current.band != zone.band)
+    {
+        index = zone_count_;
+    }
     for (std::uint32_t i = 0; i < devices_.size(); ++i)
     {
         if (devices_[i] && i != exclude && (require_all || !pending_target(index, i)))
@@ -161,28 +165,18 @@ void stripe_array::write_stripe(
     );
 }
 
+// Resets only bands that rule B1 allows: owned by neither the live nor the durable state, and
+// unpinned. Then reconciles the finish and open state of owned bands.
 bool stripe_array::reclaim(bool one_operation, std::uint32_t keep_open)
 {
     bool changed = false;
-    std::set<std::uint32_t> owned;
-    for (const auto& z : zones_)
-    {
-        if (z.band != no_band)
-        {
-            owned.insert(z.band);
-        }
-    }
-    if (maintenance_scan_ && maintenance_scan_->scratch != no_band)
-    {
-        owned.insert(maintenance_scan_->scratch);
-    }
     for (std::uint32_t member = 0; member < devices_.size(); ++member)
     {
         const auto& d = devices_[member];
         const auto nonempty = d->nonempty_zones();
         for (const auto& [i, physical] : nonempty)
         {
-            if (i < physical_zones_ && !owned.contains(i))
+            if (i < physical_zones_ && bands_.reclaimable(i))
             {
                 d->manage_zone(i, zone_op::reset);
                 changed = true;
@@ -193,9 +187,9 @@ bool stripe_array::reclaim(bool one_operation, std::uint32_t keep_open)
             }
         }
         // A committed finish can precede a crash in the physical finish loop.
-        for (std::uint32_t index = 0; index < zones_.size(); ++index)
+        for (std::uint32_t index = 0; index < zone_count_; ++index)
         {
-            const auto& z = zones_[index];
+            const auto& z = zones_[index].current;
             if (z.band == no_band)
             {
                 continue;
@@ -230,15 +224,16 @@ void stripe_array::ensure_band(std::uint32_t index, bool force)
 {
     // Interrupted reset/copy can leave unreferenced open or active zones even
     // when this particular band's pointer is aligned. Release their resources.
-    const auto original = zones_[index];
-    reclaim(false, force ? no_band : original.band);
+    const auto& original = mapping(index);
+    const auto band = original.band;
+    reclaim(false, force ? no_band : band);
     auto expected = checked_mul(stripe_count(original), unit_);
-    bool aligned = original.band != no_band;
+    bool aligned = band != no_band;
     if (aligned)
     {
         for (const auto& d : devices_)
         {
-            const auto zone = d->report_zone(original.band);
+            const auto zone = d->report_zone(band);
             aligned &= zone.wp == expected && zone.state != zone_state::full;
         }
     }
@@ -248,41 +243,35 @@ void stripe_array::ensure_band(std::uint32_t index, bool force)
     }
     // Foreground remapping has priority over speculative background copying.
     // Abandoning an uncommitted scratch band cannot change logical contents.
-    maintenance_scan_.reset();
+    drop_scratch();
     reclaim();
-    std::set<std::uint32_t> owned;
-    for (const auto& z : zones_)
+    // A first band keeps the reserved spares; a remap may take one (5.4).
+    const auto why = band == no_band ? band_allocator::purpose::zone : band_allocator::purpose::spare;
+    const auto spare = value_or_throw(bands_.allocate(why, index));
     {
-        if (z.band != no_band)
+        const band_pin source(bands_, band);
+        const band_pin target(bands_, spare);
+        for (std::size_t stripe = 0; stripe < stripe_count(original); ++stripe)
         {
-            owned.insert(z.band);
+            write_stripe(spare, stripe, physical_shards(stripe, read_stripe(original, stripe)));
+        }
+        const auto copy = band_view(original, spare);
+        for (std::size_t stripe = 0; stripe < stripe_count(original); ++stripe)
+        {
+            require(
+                read_stripe(copy, stripe, true) == read_stripe(original, stripe),
+                errc::corrupt,
+                "native remap verification failed"
+            );
+        }
+        for (const auto& d : devices_)
+        {
+            d->manage_zone(spare, zone_op::close);
         }
     }
-    std::uint32_t spare = 0;
-    while (owned.contains(spare))
-    {
-        ++spare;
-    }
-    require(spare < physical_zones_, errc::no_space, "no spare physical band");
-    for (std::size_t stripe = 0; stripe < stripe_count(original); ++stripe)
-    {
-        write_stripe(spare, stripe, physical_shards(stripe, read_stripe(original, stripe)));
-    }
-    auto next = zones_;
-    next[index].band = spare;
-    for (std::size_t stripe = 0; stripe < stripe_count(original); ++stripe)
-    {
-        require(
-            read_stripe(next[index], stripe, true) == read_stripe(original, stripe),
-            errc::corrupt,
-            "native remap verification failed"
-        );
-    }
-    for (const auto& d : devices_)
-    {
-        d->manage_zone(spare, zone_op::close);
-    }
-    publish(std::move(next));
+    // The old band stays durably owned until this checkpoint commits (B1).
+    install_band(index, spare, index);
+    publish();
     reclaim();
 }
 
@@ -308,11 +297,12 @@ void stripe_array::write_locked(
         "invalid native write size"
     );
     auto index64 = lba / zone_blocks();
-    require(index64 < zones_.size(), errc::bounds, "native write out of bounds");
+    require(index64 < zone_count_, errc::bounds, "native write out of bounds");
     auto index = static_cast<std::uint32_t>(index64);
     auto relative = lba % zone_blocks();
     authorize_zone(index, lease);
-    const auto& old = zones_[index];
+    // Admission (5.2) validates everything before the zone changes; the zone is then mutated in place.
+    const auto& old = mapping(index);
     require(
         old.state != zone_state::full && relative == write_pointer(old),
         errc::invalid,
@@ -323,15 +313,17 @@ void stripe_array::write_locked(
         errc::bounds,
         "native write exceeds zone capacity"
     );
-    auto next = zones_;
-    auto& changed = next[index];
-    auto old_stripes = stripe_count(changed);
+    const auto state = relative + bytes.size() / geometry_.block_size == capacity_blocks() ? zone_state::full
+                       : old.state == zone_state::explicit_open                            ? zone_state::explicit_open
+                                                                                           : zone_state::implicit_open;
+    check_limits(index, state);
+    const auto old_stripes = stripe_count(old);
     byte_buffer joined;
     auto buffered = bytes;
-    if (!changed.tail.empty())
+    if (!old.tail.empty())
     {
-        joined.reserve(changed.tail.size() + bytes.size());
-        joined.insert(joined.end(), changed.tail.begin(), changed.tail.end());
+        joined.reserve(old.tail.size() + bytes.size());
+        joined.insert(joined.end(), old.tail.begin(), old.tail.end());
         joined.insert(joined.end(), bytes.begin(), bytes.end());
         buffered = joined;
     }
@@ -364,7 +356,6 @@ void stripe_array::write_locked(
                 gather(*devices_[i], i);
             }
         }
-        changed.sealed += full;
     }
     else
     {
@@ -382,24 +373,15 @@ void stripe_array::write_locked(
                 sums.push_back(crc32c(shard));
             }
             new_sums.push_back(std::move(sums));
-            ++changed.sealed;
             for (std::size_t member = 0; member < shards.size(); ++member)
             {
                 encoded[member].insert(encoded[member].end(), shards[member].begin(), shards[member].end());
             }
         }
     }
-    changed.tail.assign(buffered.begin() + static_cast<std::ptrdiff_t>(full * stripe_size), buffered.end());
-    changed.tail_version = checked_add(changed.tail_version, 1);
-    changed.state = relative + bytes.size() / geometry_.block_size == capacity_blocks() ? zone_state::full
-                    : changed.state == zone_state::explicit_open                        ? zone_state::explicit_open
-                                                                                        : zone_state::implicit_open;
-    // Check capacity before touching devices; a new band is assigned below.
-    (void)encode(next);
-    auto admission = next;
-    admission[index].sealed = old_stripes;
-    admission[index].tail.clear();
-    validate(admission);
+    byte_buffer tail(buffered.begin() + static_cast<std::ptrdiff_t>(full * stripe_size), buffered.end());
+    const auto generation = old.generation;
+    const auto version = checked_add(old.tail_version, 1);
     // A protected partial tail belongs to the same generation as the new
     // write pointer. Include it in the verified page phase before publishing
     // the root, even if this request does not complete a full stripe.
@@ -408,11 +390,24 @@ void stripe_array::write_locked(
     const bool native_run = !update && new_sums.size() <= checksum_budget;
     try
     {
+        // The checksum publication checks the committed stripe count, so the zone changes only
+        // inside the final commit.
+        auto commit = [&](const checkpoint_store::dependent_writes* data)
+        {
+            auto& z = mapping(index);
+            z.sealed = old_stripes + full;
+            z.tail = std::move(tail);
+            z.tail_version = version;
+            set_state(index, state);
+            publish(data);
+        };
         std::optional<checkpoint_store::dependent_writes> data;
+        std::optional<band_pin> pin;
         if (full)
         {
             ensure_band(index);
-            changed.band = zones_[index].band;
+            const auto band = mapping(index).band;
+            pin.emplace(bands_, band);
             bool share = native_run || (update && new_sums.size() <= paged_index::max_changes);
             for (std::size_t i = 0; share && i < devices_.size(); ++i)
             {
@@ -421,7 +416,7 @@ void stripe_array::write_locked(
             if (share)
             {
                 const auto address = checked_add(
-                    checked_mul(changed.band, checked_mul(geometry_.zone_blocks, geometry_.block_size)),
+                    checked_mul(band, checked_mul(geometry_.zone_blocks, geometry_.block_size)),
                     checked_mul(old_stripes, unit_)
                 );
                 data.emplace(
@@ -439,59 +434,59 @@ void stripe_array::write_locked(
             }
             else
             {
-                write_stripe(changed.band, old_stripes, encoded, verification);
+                write_stripe(band, old_stripes, encoded, verification);
                 for (const auto& dev : devices_)
                 {
-                    dev->manage_zone(changed.band, zone_op::close);
+                    dev->manage_zone(band, zone_op::close);
                 }
             }
         }
+        const auto* dependent = data ? &*data : nullptr;
+        auto record = encode_tail(index, generation, version, tail);
         if (update)
         {
             // Only inactive tail slots and fresh COW pages can be written before the root.
             // Holding the array lock keeps the checksum and map publishers in one generation.
-            auto commit = [&] { publish(std::move(next), data ? &*data : nullptr); };
             auto publish_map = [&]
             {
-                auto tail = encode_tail(index, changed);
                 std::optional<checkpoint_store::auxiliary_page> replica;
-                if (!tail.empty())
+                if (!record.empty())
                 {
-                    replica = checkpoint_store::auxiliary_page{tail_offset(index, changed), tail};
+                    replica = checkpoint_store::auxiliary_page{tail_offset(index, version), record};
                 }
                 indexes_.at(update->id)
-                    .tree->apply_joined(update->changes, update->context, index_publisher(update->id, commit), replica);
+                    .tree->apply_joined(
+                        update->changes,
+                        update->context,
+                        index_publisher(update->id, [&] { commit(dependent); }),
+                        replica
+                    );
             };
             persist_checksums(index, old_stripes, new_sums, publish_map);
         }
         else if (native_run)
         {
-            auto tail = encode_tail(index, changed);
             std::vector<checkpoint_store::auxiliary_page> pages;
-            if (!tail.empty())
+            if (!record.empty())
             {
-                pages.push_back({tail_offset(index, changed), tail});
+                pages.push_back({tail_offset(index, version), record});
             }
             store_.publish_with_pages(
                 pages,
-                [&]
-                {
-                    persist_checksums(
-                        index,
-                        old_stripes,
-                        new_sums,
-                        [&] { publish(std::move(next), data ? &*data : nullptr); }
-                    );
-                }
+                [&] { persist_checksums(index, old_stripes, new_sums, [&] { commit(dependent); }); }
             );
         }
         else
         {
-            persist_tail(index, changed);
+            if (!record.empty())
+            {
+                store_.write_auxiliary(tail_offset(index, version), record);
+            }
             persist_checksums(index, old_stripes, new_sums);
-            publish(std::move(next));
+            commit(nullptr);
         }
-        if (zones_[index].state == zone_state::full)
+        pin.reset();
+        if (mapping(index).state == zone_state::full)
         {
             reclaim();
         }
@@ -512,9 +507,9 @@ void stripe_array::write(std::uint64_t lba, std::span<const std::uint8_t> bytes)
 std::uint64_t stripe_array::append(std::uint32_t zone, std::span<const std::uint8_t> bytes)
 {
     std::scoped_lock lock(mutex_);
-    require(zone < zones_.size(), errc::bounds, "native append zone out of bounds");
-    require(zones_[zone].state != zone_state::full, errc::invalid, "cannot append to a full native zone");
-    auto lba = checked_add(checked_mul(zone, zone_blocks()), write_pointer(zones_[zone]));
+    require(zone < zone_count_, errc::bounds, "native append zone out of bounds");
+    require(mapping(zone).state != zone_state::full, errc::invalid, "cannot append to a full native zone");
+    auto lba = checked_add(checked_mul(zone, zone_blocks()), write_pointer(mapping(zone)));
     write_locked(lba, bytes);
     return lba;
 }
@@ -527,7 +522,8 @@ byte_buffer stripe_array::read(std::uint64_t lba, std::uint32_t blocks) const
 
 byte_buffer stripe_array::read_locked(std::uint64_t lba, std::uint32_t blocks) const
 {
-    auto capacity = checked_mul(zones_.size(), zone_blocks());
+    require_live();
+    auto capacity = checked_mul(zone_count_, zone_blocks());
     require(
         lba <= capacity && blocks <= capacity - lba && checked_mul(blocks, geometry_.block_size) <= stripe_io_limit(),
         errc::bounds,
@@ -539,7 +535,7 @@ byte_buffer stripe_array::read_locked(std::uint64_t lba, std::uint32_t blocks) c
     auto zone_bytes = checked_mul(zone_blocks(), geometry_.block_size);
     while (copied < out.size())
     {
-        const auto& zone = zones_[cursor / zone_bytes];
+        const auto& zone = mapping(static_cast<std::uint32_t>(cursor / zone_bytes));
         auto offset = cursor % zone_bytes;
         auto count = std::min<std::uint64_t>(out.size() - copied, zone_bytes - offset);
         if (offset < valid_bytes(zone))
@@ -633,58 +629,72 @@ void stripe_array::manage(std::uint32_t index, zone_op operation)
 void stripe_array::manage_locked(std::uint32_t index, zone_op operation, const std::shared_ptr<void>& lease)
 {
     require(can_write() && checksum_ready(), errc::read_only, "native array is read-only");
-    require(index < zones_.size(), errc::bounds, "native management zone out of bounds");
+    require(index < zone_count_, errc::bounds, "native management zone out of bounds");
     authorize_zone(index, lease);
-    auto next = zones_;
-    auto& z = next[index];
-    switch (operation)
+    auto& z = mapping(index);
+    require(
+        operation == zone_op::reset || operation == zone_op::finish || operation == zone_op::open
+            || operation == zone_op::close,
+        errc::unsupported,
+        "unsupported native zone operation"
+    );
+    require(operation != zone_op::open || z.state != zone_state::full, errc::invalid, "cannot open a full native zone");
+    if (operation == zone_op::open)
     {
-        case zone_op::reset:
-        {
-            auto generation = checked_add(z.generation, 1);
-            z = {};
-            z.logical = index;
-            z.generation = generation;
-            break;
-        }
-        case zone_op::finish:
-            z.state = zone_state::full;
-            break;
-        case zone_op::open:
-            require(z.state != zone_state::full, errc::invalid, "cannot open a full native zone");
-            z.state = zone_state::explicit_open;
-            break;
-        case zone_op::close:
-            if (z.state == zone_state::implicit_open || z.state == zone_state::explicit_open)
-            {
-                z.state = valid_bytes(z) ? zone_state::closed : zone_state::empty;
-            }
-            break;
-        default:
-            throw error(errc::unsupported, "unsupported native zone operation");
+        check_limits(index, zone_state::explicit_open);
     }
-    publish(std::move(next));
-    if (operation == zone_op::reset || operation == zone_op::finish || operation == zone_op::close)
+    try
     {
-        try
+        switch (operation)
+        {
+            case zone_op::reset:
+                // T1: a reset starts a new generation and keeps the tail version (4.7.3).
+                z.generation = checked_add(z.generation, 1);
+                z.sealed = 0;
+                z.tail.clear();
+                if (z.band != no_band)
+                {
+                    // Released live; reclaimed only once the reset is durable (B1).
+                    value_or_throw(bands_.transfer(z.band, index, band_allocator::no_owner));
+                    z.band = no_band;
+                }
+                set_state(index, zone_state::empty);
+                break;
+            case zone_op::finish:
+                set_state(index, zone_state::full);
+                break;
+            case zone_op::open:
+                set_state(index, zone_state::explicit_open);
+                break;
+            default:
+                if (z.state == zone_state::implicit_open || z.state == zone_state::explicit_open)
+                {
+                    set_state(index, valid_bytes(z) ? zone_state::closed : zone_state::empty);
+                }
+                break;
+        }
+        mark_dirty(index);
+        publish();
+        if (operation == zone_op::reset || operation == zone_op::finish || operation == zone_op::close)
         {
             reclaim();
         }
-        catch (...)
-        {
-            poisoned_ = true;
-            throw;
-        }
+    }
+    catch (...)
+    {
+        poisoned_ = true;
+        throw;
     }
 }
 
 std::vector<stripe_zone_report> stripe_array::report_zones() const
 {
     std::scoped_lock lock(mutex_);
+    require_live();
     std::vector<stripe_zone_report> report;
-    for (std::size_t i = 0; i < zones_.size(); ++i)
+    for (std::uint32_t i = 0; i < zone_count_; ++i)
     {
-        const auto& z = zones_[i];
+        const auto& z = zones_[i].current;
         auto start = checked_mul(i, zone_blocks());
         report.push_back(
             {z.generation, start, zone_blocks(), capacity_blocks(), checked_add(start, write_pointer(z)), z.state}
@@ -696,13 +706,14 @@ std::vector<stripe_zone_report> stripe_array::report_zones() const
 void stripe_array::flush() const
 {
     std::scoped_lock lock(mutex_);
-    require(!poisoned_, errc::io, "native array needs recovery after failed mutation");
+    require_live();
     // Every successful mutation already waited for all data and metadata barriers.
 }
 
 void stripe_array::scrub() const
 {
     std::scoped_lock lock(mutex_);
+    require_live();
     require(!rebuild_, errc::resource, "native member rebuild is incomplete");
     store_.scrub();
     for (const auto& [id, item] : indexes_)
@@ -710,24 +721,16 @@ void stripe_array::scrub() const
         (void)id;
         item.tree->scrub();
     }
-    for (const auto& z : zones_)
+    for (std::uint32_t index = 0; index < zone_count_; ++index)
     {
+        const auto& z = zones_[index].current;
         for (std::size_t i = 0; i < stripe_count(z); ++i)
         {
             (void)read_stripe(z, i, true);
         }
-    }
-    for (std::uint32_t i = 0; i < zones_.size(); ++i)
-    {
-        if (!zones_[i].tail.empty())
+        if (!z.tail.empty())
         {
-            (void)recover_tail(
-                i,
-                zones_[i],
-                static_cast<std::uint32_t>(zones_[i].tail.size()),
-                crc32c(zones_[i].tail),
-                true
-            );
+            (void)recover_tail(index, z, static_cast<std::uint32_t>(z.tail.size()), crc32c(z.tail), true);
         }
     }
 }
@@ -736,19 +739,20 @@ void stripe_array::repair_zone(std::uint32_t index)
 {
     std::scoped_lock lock(mutex_);
     require(can_write(), errc::read_only, "native repair needs all members writable");
-    require(index < zones_.size(), errc::bounds, "native repair zone out of bounds");
+    require(index < zone_count_, errc::bounds, "native repair zone out of bounds");
     try
     {
-        if (stripe_count(zones_[index]) != 0)
+        if (stripe_count(mapping(index)) != 0)
         {
             ensure_band(index, true);
         }
-        if (!zones_[index].tail.empty())
+        auto& z = mapping(index);
+        if (!z.tail.empty())
         {
-            auto next = zones_;
-            next[index].tail_version = checked_add(next[index].tail_version, 1);
-            persist_tail(index, next[index]);
-            publish(std::move(next));
+            z.tail_version = checked_add(z.tail_version, 1);
+            mark_dirty(index);
+            persist_tail(index, z);
+            publish();
         }
     }
     catch (...)

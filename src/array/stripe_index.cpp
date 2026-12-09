@@ -1,4 +1,5 @@
 #include <tau/shora/array/stripe_array.hpp>
+#include "stripe_internal.hpp"
 
 #include <algorithm>
 
@@ -26,7 +27,7 @@ paged_index::root_publisher stripe_array::index_publisher(const std::string& id,
             }
             else
             {
-                publish(zones_);
+                publish();
             }
         }
         catch (...)
@@ -116,13 +117,14 @@ bool stripe_array::index_writable(const std::string& id) const
 std::optional<paged_index::index_payload> stripe_array::index_get(const std::string& id, std::uint64_t key) const
 {
     std::scoped_lock lock(mutex_);
-    require(!poisoned_, errc::unavailable, "native array needs reassembly");
+    require_live();
     return index(id).tree->get(key);
 }
 
 byte_buffer stripe_array::index_context(const std::string& id) const
 {
     std::scoped_lock lock(mutex_);
+    require_live();
     return index(id).tree->context();
 }
 

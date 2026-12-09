@@ -120,7 +120,7 @@ void stripe_array::persist_checksums(
         return;
     }
     require(
-        first == stripe_count(zones_.at(zone)),
+        first == stripe_count(mapping(zone)),
         errc::corrupt,
         "checksum publication would replace committed stripes"
     );

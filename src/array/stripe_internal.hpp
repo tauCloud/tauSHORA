@@ -26,6 +26,39 @@ inline constexpr std::uint64_t journal_max_bytes = 1_GiB;
 // Logical open/active cap when the device reports no limit (3.3).
 inline constexpr std::uint32_t unlimited_logical_cap = 128;
 
+// Runtime state of one logical zone (RFC 0023 5.1). Requests mutate `current` in place: admission
+// validates before anything changes, and a failure after that poisons the array, so no rollback copy
+// of the table exists (S1-7b). The zone lock, the busy flag and the write-back fields arrive with the
+// increments that use them (S1-7c, S1-11, S1-12b).
+struct stripe_array::zone_runtime
+{
+    // Moved only when the table is rebuilt; a copy does not compile.
+    zone_runtime() = default;
+    zone_runtime(const zone_runtime&) = delete;
+    zone_runtime& operator=(const zone_runtime&) = delete;
+    zone_runtime(zone_runtime&&) = default;
+    zone_runtime& operator=(zone_runtime&&) = default;
+    ~zone_runtime() = default;
+
+    zone_mapping current; // completed state
+    // What the last durable checkpoint records for this zone (4.4).
+    std::uint64_t committed_generation = 0, committed_tail_version = 0;
+    std::uint32_t committed_sealed = 0, committed_tail = 0, committed_band = no_band;
+    zone_state committed_state = zone_state::empty;
+    bool dirty = false;
+
+    void commit()
+    {
+        committed_generation = current.generation;
+        committed_tail_version = current.tail_version;
+        committed_sealed = static_cast<std::uint32_t>(current.sealed);
+        committed_tail = static_cast<std::uint32_t>(current.tail.size());
+        committed_band = current.band;
+        committed_state = current.state;
+        dirty = false;
+    }
+};
+
 inline bool same_geometry(const physical_geometry& a, const physical_geometry& b)
 {
     return a.block_size == b.block_size && a.zone_blocks == b.zone_blocks && a.capacity_blocks == b.capacity_blocks
