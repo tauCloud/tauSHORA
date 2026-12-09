@@ -6,6 +6,8 @@ namespace tau::shora
 {
 // Persistent, regular-file-backed physical-zone emulator. One file contains
 // member identity, conventional metadata/log space, pointer journals and data.
+// Writes and explicit open/close issue no fsync: their pointer records become
+// durable with the next flush. Reset and finish are durable on completion.
 class file_zoned_device final : public zoned_device
 {
 public:
@@ -45,6 +47,12 @@ public:
     std::vector<physical_zone> report_zones() const override;
     void manage_zone(std::uint32_t index, zone_op operation) override;
 
+    // Completed fsyncs on the backing file, data and metadata views included.
+    std::uint64_t flush_count() const
+    {
+        return file_->flush_count();
+    }
+
 private:
     file_zoned_device(
         std::shared_ptr<file_device> file,
@@ -57,10 +65,12 @@ private:
     physical_geometry geometry_;
     std::vector<physical_zone> zones_;
     std::vector<std::uint64_t> versions_;
+    // Flush mark taken after each zone's newest pointer record, until a flush covers it.
+    std::vector<std::optional<std::uint64_t>> unflushed_;
     std::uint64_t records_offset_, data_offset_;
     bool poisoned_ = false;
     void check_limits(std::uint32_t index, physical_zone next) const;
-    void publish(std::uint32_t index, physical_zone next);
+    void publish(std::uint32_t index, physical_zone next, bool durable);
     byte_buffer pointer_record(std::uint32_t index, physical_zone next, std::uint64_t version) const;
     void load_pointers();
 };

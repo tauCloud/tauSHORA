@@ -90,4 +90,9 @@ void raid6_geometry_history();
 void control_socket_tests();
 void live_pool_lease_tests();
 void control_concurrency_tests();
+void volatile_cache_tests();
+void pointer_model_tests();
+void file_zoned_flush_tests();
+void file_zoned_retire_tests();
+void native_power_cut_policies();
 } // namespace tau::shora::test

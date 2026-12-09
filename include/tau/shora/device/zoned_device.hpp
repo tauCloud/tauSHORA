@@ -57,22 +57,57 @@ struct zoned_media_image
 class memory_zoned_device final : public zoned_device
 {
 public:
-    memory_zoned_device(std::shared_ptr<zoned_media_image> media, std::shared_ptr<simulation_scheduler> scheduler);
+    // When a zone's write pointer becomes durable relative to its cached data.
+    enum class pointer_model : std::uint8_t
+    {
+        // The pointer persists when a write is submitted and may lead the durable data.
+        durable_at_submit,
+        // The durable pointer ends at the longest prefix of the zone's writes whose data
+        // is fully durable. Zone commands themselves persist at submit.
+        follows_data
+    };
+
+    memory_zoned_device(
+        std::shared_ptr<zoned_media_image> media,
+        std::shared_ptr<simulation_scheduler> scheduler,
+        pointer_model pointers = pointer_model::durable_at_submit
+    );
     const std::string& identity() const override;
     std::uint64_t size() const override;
     byte_buffer read(std::uint64_t offset, std::size_t length) const override;
     void write(std::uint64_t offset, std::span<const std::uint8_t> bytes) override;
+    void write_fua(std::uint64_t offset, std::span<const std::uint8_t> bytes) override;
     void flush() override;
     const physical_geometry& geometry() const override;
     std::vector<physical_zone> report_zones() const override;
     void manage_zone(std::uint32_t index, zone_op operation) override;
-    void power_cut();
     void persist_pending(std::size_t index, std::size_t prefix = SIZE_MAX);
+    // The durable image a power cut with this policy and seed leaves; the device is unchanged.
+    std::shared_ptr<zoned_media_image> crash_image(power_cut_policy policy, std::uint64_t seed) const;
+    // Loses the cache on this device's own media and restarts from what survived.
+    void power_cut(power_cut_policy policy = power_cut_policy::drop_all, std::uint64_t seed = 0);
+
+    pointer_model pointers() const
+    {
+        return pointers_;
+    }
 
 private:
     std::shared_ptr<zoned_media_image> media_;
     std::shared_ptr<simulation_scheduler> scheduler_;
     memory_device data_;
+    pointer_model pointers_;
+    // follows_data: the pointers the device reports, ahead of media_->zones, and the
+    // offsets of writes that never fully reached the cache after their pointer moved.
+    // Writes and open/close update media_->zones in O(1); flushes, retiring commands
+    // and faults recompute it from the cache (settle).
+    std::vector<physical_zone> live_;
+    std::vector<std::uint64_t> failed_;
+    std::vector<physical_zone>& zones();
+    const std::vector<physical_zone>& zones() const;
+    std::vector<physical_zone> durable_zones(std::vector<std::uint64_t> unpersisted) const;
+    void settle();
+    void submit(std::uint64_t offset, std::span<const std::uint8_t> bytes, bool fua);
     void check_online() const;
     void publish_pointer(std::uint32_t zone, physical_zone next, const char* operation);
     void check_limits(std::uint32_t zone, physical_zone next) const;

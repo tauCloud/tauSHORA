@@ -110,6 +110,7 @@ file_zoned_device::file_zoned_device(
     , geometry_(geometry)
     , zones_(count)
     , versions_(count)
+    , unflushed_(count)
     , records_offset_(label_bytes + metadata_bytes)
     , data_offset_(data_start(count, metadata_bytes))
 {
@@ -183,6 +184,12 @@ std::shared_ptr<file_zoned_device> file_zoned_device::open(const std::string& pa
         "zoned file length mismatch"
     );
     result->load_pointers();
+    if (writable)
+    {
+        // A previous process may have left unflushed pointer records in the page
+        // cache. Make the loaded state durable before the slot rule relies on it.
+        file->flush();
+    }
     return result;
 }
 
@@ -246,17 +253,36 @@ void file_zoned_device::load_pointers()
             }
         }
         require(versions_[index], errc::corrupt, "both zone pointer copies invalid");
+        // Open state is volatile, as on a ZBC drive at power-on. A power cut can keep
+        // any subset of unflushed open/close records, so trusting them could exceed
+        // max_open and refuse unrelated zone commands.
+        auto& zone = zones_[index];
+        if (zone.state == zone_state::implicit_open || zone.state == zone_state::explicit_open)
+        {
+            zone.state = zone.wp ? zone_state::closed : zone_state::empty;
+        }
     }
 }
 
-void file_zoned_device::publish(std::uint32_t index, physical_zone next)
+// Slot rule: a record never overwrites the newest durable one. While the newest
+// record is unflushed, later records reuse its slot (version + 2), so the other
+// slot keeps the last durable record if a power cut tears or loses them.
+void file_zoned_device::publish(std::uint32_t index, physical_zone next, bool durable)
 {
-    auto version = checked_add(versions_[index], 1);
+    const auto& mark = unflushed_[index];
+    const bool covered = !mark || file_->flushed_since(*mark);
+    auto version = checked_add(versions_[index], covered ? 1 : 2);
     auto offset = records_offset_ + (2ULL * index + version % 2) * page;
     file_->write(offset, pointer_record(index, next, version));
-    file_->flush();
+    std::optional<std::uint64_t> written = file_->flush_mark();
+    if (durable)
+    {
+        file_->flush();
+        written.reset();
+    }
     zones_[index] = next;
     versions_[index] = version;
+    unflushed_[index] = written;
 }
 
 void file_zoned_device::check_limits(std::uint32_t index, physical_zone next) const
@@ -321,7 +347,7 @@ void file_zoned_device::write(std::uint64_t offset, std::span<const std::uint8_t
     check_limits(index, next);
     try
     {
-        publish(index, next);
+        publish(index, next, false);
         file_->write(data_offset_ + offset, bytes);
     }
     catch (...)
@@ -379,11 +405,12 @@ void file_zoned_device::manage_zone(std::uint32_t index, zone_op operation)
     }
     try
     {
-        if (operation == zone_op::reset || operation == zone_op::finish)
+        const bool retires = operation == zone_op::reset || operation == zone_op::finish;
+        if (retires)
         {
             file_->flush();
         }
-        publish(index, next);
+        publish(index, next, retires);
     }
     catch (...)
     {

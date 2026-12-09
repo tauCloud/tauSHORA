@@ -132,7 +132,12 @@ int main(int argc, char** argv)
             {"maintenance index foreground write", maintenance_index_foreground_write},
             {"offline translated growth", offline_translated_growth},
             {"core results", result_tests},
-            {"core byte IO", byte_io_tests}
+            {"core byte IO", byte_io_tests},
+            {"volatile write cache", volatile_cache_tests},
+            {"pointer models", pointer_model_tests},
+            {"file zoned flushes", file_zoned_flush_tests},
+            {"native power-cut policies", native_power_cut_policies},
+            {"file zoned retire", file_zoned_retire_tests}
         };
         unsigned shard = 0;
         unsigned shards = 1;

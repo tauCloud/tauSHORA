@@ -32,6 +32,13 @@ public:
         flush();
     }
 
+    // Forced unit access: completes only once this write is durable. Earlier cached
+    // writes may or may not become durable with it; the default drains them all.
+    virtual void write_fua(std::uint64_t offset, std::span<const std::uint8_t> bytes)
+    {
+        write_durable(offset, bytes);
+    }
+
     // True when I/O to distinct members may run concurrently.
     virtual bool independent_member_io() const
     {
@@ -98,6 +105,16 @@ enum class fault_kind
     io_error
 };
 
+// What a simulated power cut keeps from a device's volatile write cache. Cached
+// writes are considered in submission order, so a later write wins an overlap.
+enum class power_cut_policy : std::uint8_t
+{
+    drop_all,     // nothing cached survives (the default)
+    persist_all,  // every cached write survives
+    prefix,       // a seeded prefix survives; the next write may be torn at a 512-byte boundary
+    random_subset // each cached write survives or vanishes independently (seeded)
+};
+
 struct fault_plan
 {
     std::size_t event = 0;
@@ -125,7 +142,12 @@ class memory_device final : public storage_device
     std::shared_ptr<media_image> media_;
     std::shared_ptr<simulation_scheduler> scheduler_;
     std::vector<pending_write> pending_;
+    // Offsets of writes that left the cache only partially since the last completed
+    // flush or power cut.
+    std::vector<std::uint64_t> torn_;
+    bool last_completed_ = false;
     void check(std::uint64_t offset, std::size_t length) const;
+    void discard_cached(std::uint64_t offset, std::size_t length);
 
 public:
     memory_device(std::shared_ptr<media_image> media, std::shared_ptr<simulation_scheduler> scheduler);
@@ -133,10 +155,28 @@ public:
     std::uint64_t size() const override;
     byte_buffer read(std::uint64_t offset, std::size_t length) const override;
     void write(std::uint64_t offset, std::span<const std::uint8_t> bytes) override;
+    // Persists only this write. Older cached bytes in its range are superseded.
+    void write_fua(std::uint64_t offset, std::span<const std::uint8_t> bytes) override;
     void flush() override;
     // Persistence before a barrier can occur in any order; barriers drain all.
     void persist_pending(std::size_t index, std::size_t prefix = SIZE_MAX);
-    void power_cut();
+
+    // True when the latest write or write_fua reached the cache (or, for FUA, the
+    // media) in full, even if a power-cut fault was raised after it.
+    bool last_write_completed() const
+    {
+        return last_completed_;
+    }
+
+    // Offsets of cached writes and of writes torn since the last completed flush.
+    std::vector<std::uint64_t> unpersisted() const;
+    // Applies to `target`, a copy of this device's media, what a power cut with this
+    // policy and seed keeps, without changing the device. Returns unpersisted() minus
+    // the writes the cut persisted completely.
+    std::vector<std::uint64_t> cut_into(media_image& target, power_cut_policy policy, std::uint64_t seed) const;
+    std::shared_ptr<media_image> crash_image(power_cut_policy policy, std::uint64_t seed) const;
+    // Loses the cache as cut_into describes, on this device's own media.
+    std::vector<std::uint64_t> power_cut(power_cut_policy policy = power_cut_policy::drop_all, std::uint64_t seed = 0);
 };
 
 void save_media(const media_image& media, const std::string& path);

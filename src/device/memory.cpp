@@ -6,6 +6,65 @@
 
 namespace tau::shora
 {
+namespace
+{
+constexpr std::size_t cut_sector = 512;
+
+// splitmix64: a small deterministic generator, independent of the standard library.
+struct cut_random
+{
+    std::uint64_t state;
+
+    std::uint64_t next()
+    {
+        auto z = state += 0x9e3779b97f4a7c15ULL;
+        z = (z ^ (z >> 30)) * 0xbf58476d1ce4e5b9ULL;
+        z = (z ^ (z >> 27)) * 0x94d049bb133111ebULL;
+        return z ^ (z >> 31);
+    }
+
+    std::uint64_t below(std::uint64_t bound)
+    {
+        return next() % bound;
+    }
+};
+
+// Bytes of each cached write, in submission order, that a power cut persists.
+std::vector<std::size_t> cut_survivors(std::span<const std::size_t> sizes, power_cut_policy policy, std::uint64_t seed)
+{
+    std::vector<std::size_t> kept(sizes.size());
+    cut_random random{seed};
+    switch (policy)
+    {
+        case power_cut_policy::drop_all:
+            break;
+        case power_cut_policy::persist_all:
+            std::ranges::copy(sizes, kept.begin());
+            break;
+        case power_cut_policy::prefix:
+        {
+            auto whole = static_cast<std::size_t>(random.below(sizes.size() + 1));
+            std::copy_n(sizes.begin(), whole, kept.begin());
+            if (whole < sizes.size())
+            {
+                auto sectors = random.below(sizes[whole] / cut_sector + 1);
+                kept[whole] = static_cast<std::size_t>(sectors) * cut_sector;
+            }
+            break;
+        }
+        case power_cut_policy::random_subset:
+            for (std::size_t i = 0; i < sizes.size(); ++i)
+            {
+                kept[i] = random.below(2) ? sizes[i] : 0;
+            }
+            break;
+        default:
+            throw error(errc::invalid, "unknown power-cut policy");
+    }
+    return kept;
+}
+} // namespace
+
 std::optional<fault_plan> simulation_scheduler::next(const std::string& operation)
 {
     trace.push_back(operation);
@@ -60,6 +119,7 @@ byte_buffer memory_device::read(std::uint64_t offset, std::size_t length) const
 void memory_device::write(std::uint64_t offset, std::span<const std::uint8_t> bytes)
 {
     check(offset, bytes.size());
+    last_completed_ = false;
     auto f = scheduler_->next(identity() + ":write:" + std::to_string(offset));
     if (f && f->fault == fault_kind::crash_before)
     {
@@ -72,9 +132,73 @@ void memory_device::write(std::uint64_t offset, std::span<const std::uint8_t> by
     pending_.push_back({offset, {bytes.begin(), bytes.end()}});
     if (f && (f->fault == fault_kind::torn || f->fault == fault_kind::dropped))
     {
-        persist_pending(pending_.size() - 1, f->fault == fault_kind::torn ? f->tear_bytes : 0);
+        auto n = f->fault == fault_kind::torn ? f->tear_bytes : 0;
+        last_completed_ = n >= bytes.size();
+        persist_pending(pending_.size() - 1, n);
         throw power_cut_event();
     }
+    last_completed_ = true;
+    if (f && f->fault == fault_kind::crash_after)
+    {
+        throw power_cut_event();
+    }
+}
+
+void memory_device::discard_cached(std::uint64_t offset, std::size_t length)
+{
+    std::vector<pending_write> kept;
+    kept.reserve(pending_.size());
+    for (auto& p : pending_)
+    {
+        auto end = p.offset + p.bytes.size();
+        if (end <= offset || p.offset >= offset + length)
+        {
+            kept.push_back(std::move(p));
+            continue;
+        }
+        if (p.offset < offset)
+        {
+            kept.push_back(
+                {p.offset, {p.bytes.begin(), p.bytes.begin() + static_cast<std::ptrdiff_t>(offset - p.offset)}}
+            );
+        }
+        if (end > offset + length)
+        {
+            auto skip = static_cast<std::ptrdiff_t>(offset + length - p.offset);
+            kept.push_back({offset + length, {p.bytes.begin() + skip, p.bytes.end()}});
+        }
+    }
+    pending_ = std::move(kept);
+}
+
+void memory_device::write_fua(std::uint64_t offset, std::span<const std::uint8_t> bytes)
+{
+    check(offset, bytes.size());
+    last_completed_ = false;
+    auto f = scheduler_->next(identity() + ":fua:" + std::to_string(offset));
+    if (f && f->fault == fault_kind::crash_before)
+    {
+        throw power_cut_event();
+    }
+    if (f && f->fault == fault_kind::io_error)
+    {
+        throw error(errc::io, "injected FUA write error");
+    }
+    discard_cached(offset, bytes.size());
+    auto media = std::span(media_->bytes).subspan(offset);
+    if (f && (f->fault == fault_kind::torn || f->fault == fault_kind::dropped))
+    {
+        auto n = f->fault == fault_kind::torn ? std::min(f->tear_bytes, bytes.size()) : 0;
+        std::copy_n(bytes.begin(), n, media.begin());
+        last_completed_ = n == bytes.size();
+        if (!last_completed_)
+        {
+            torn_.push_back(offset);
+        }
+        throw power_cut_event();
+    }
+    std::ranges::copy(bytes, media.begin());
+    last_completed_ = true;
     if (f && f->fault == fault_kind::crash_after)
     {
         throw power_cut_event();
@@ -87,7 +211,55 @@ void memory_device::persist_pending(std::size_t index, std::size_t prefix)
     const auto& p = pending_[index];
     auto n = std::min(prefix, p.bytes.size());
     std::copy_n(p.bytes.begin(), n, std::span(media_->bytes).subspan(p.offset).begin());
-    pending_.erase(pending_.begin() + index);
+    if (n < p.bytes.size())
+    {
+        torn_.push_back(p.offset);
+    }
+    pending_.erase(pending_.begin() + static_cast<std::ptrdiff_t>(index));
+}
+
+std::vector<std::uint64_t> memory_device::unpersisted() const
+{
+    auto out = torn_;
+    for (const auto& p : pending_)
+    {
+        out.push_back(p.offset);
+    }
+    return out;
+}
+
+std::vector<std::uint64_t> memory_device::cut_into(
+    media_image& target,
+    power_cut_policy policy,
+    std::uint64_t seed
+) const
+{
+    require(target.bytes.size() == media_->bytes.size(), errc::invalid, "power-cut target size differs");
+    std::vector<std::size_t> sizes;
+    sizes.reserve(pending_.size());
+    for (const auto& p : pending_)
+    {
+        sizes.push_back(p.bytes.size());
+    }
+    auto kept = cut_survivors(sizes, policy, seed);
+    auto lost = torn_;
+    for (std::size_t i = 0; i < pending_.size(); ++i)
+    {
+        const auto& p = pending_[i];
+        std::copy_n(p.bytes.begin(), kept[i], std::span(target.bytes).subspan(p.offset).begin());
+        if (kept[i] < p.bytes.size())
+        {
+            lost.push_back(p.offset);
+        }
+    }
+    return lost;
+}
+
+std::shared_ptr<media_image> memory_device::crash_image(power_cut_policy policy, std::uint64_t seed) const
+{
+    auto image = std::make_shared<media_image>(*media_);
+    cut_into(*image, policy, seed);
+    return image;
 }
 
 void memory_device::flush()
@@ -114,15 +286,19 @@ void memory_device::flush()
     {
         persist_pending(0);
     }
+    torn_.clear();
     if (f && f->fault == fault_kind::crash_after)
     {
         throw power_cut_event();
     }
 }
 
-void memory_device::power_cut()
+std::vector<std::uint64_t> memory_device::power_cut(power_cut_policy policy, std::uint64_t seed)
 {
+    auto lost = cut_into(*media_, policy, seed);
     pending_.clear();
+    torn_.clear();
+    return lost;
 }
 
 void save_media(const media_image& media, const std::string& path)

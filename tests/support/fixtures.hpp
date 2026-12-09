@@ -41,12 +41,20 @@
 
 namespace tau::shora::test
 {
+// Seed of one simulated device within a rig fork; streams keep metadata and data apart.
+inline std::uint64_t device_seed(std::uint64_t seed, std::uint64_t stream, std::uint64_t index)
+{
+    return seed * 0x10000 + stream * 0x1000 + index;
+}
+
 struct test_rig
 {
     raid_config config;
     std::vector<std::shared_ptr<media_image>> media;
     std::shared_ptr<simulation_scheduler> scheduler = std::make_shared<simulation_scheduler>();
     std::vector<std::shared_ptr<storage_device>> devices;
+    // The live simulated device of each member, null while the member is missing.
+    std::vector<std::shared_ptr<memory_device>> simulated;
 
     explicit test_rig(raid_config c, std::size_t bytes = checkpoint_store::media_size)
         : config(c)
@@ -58,6 +66,7 @@ struct test_rig
         restart();
     }
 
+    // Copies only the durable images: a power cut with power_cut_policy::drop_all.
     test_rig(const test_rig& other)
         : config(other.config)
     {
@@ -71,14 +80,38 @@ struct test_rig
     void restart(const std::set<std::uint32_t>& missing = {})
     {
         devices.clear();
+        simulated.assign(media.size(), nullptr);
         scheduler = std::make_shared<simulation_scheduler>();
         for (std::uint32_t i = 0; i < config.members; ++i)
         {
             if (!missing.contains(i))
             {
-                devices.push_back(std::make_shared<memory_device>(media[i], scheduler));
+                simulated[i] = std::make_shared<memory_device>(media[i], scheduler);
+                devices.push_back(simulated[i]);
             }
         }
+    }
+
+    // Replaces each member's image with what a power cut of `source`'s live device
+    // leaves on disk, then restarts.
+    void apply_cut(const test_rig& source, power_cut_policy policy, std::uint64_t seed, std::uint64_t stream = 0)
+    {
+        for (std::size_t i = 0; i < media.size(); ++i)
+        {
+            if (source.simulated.at(i))
+            {
+                media[i] = source.simulated[i]->crash_image(policy, device_seed(seed, stream, i));
+            }
+        }
+        restart();
+    }
+
+    // A copy of this rig as a power cut with `policy` would leave it. The rig is unchanged.
+    test_rig fork(power_cut_policy policy, std::uint64_t seed = 0) const
+    {
+        test_rig out(*this);
+        out.apply_cut(*this, policy, seed);
+        return out;
     }
 
     checkpoint_store create()
@@ -153,12 +186,22 @@ inline void complete_maintenance(checkpoint_store& store, std::size_t chunk = 51
 
 struct native_rig
 {
+    using pointer_model = memory_zoned_device::pointer_model;
     test_rig metadata;
     std::vector<std::shared_ptr<zoned_media_image>> media;
     std::vector<std::shared_ptr<zoned_device>> devices;
+    pointer_model pointers = pointer_model::durable_at_submit;
+    // The live simulated data device of each member, null while the member is missing.
+    std::vector<std::shared_ptr<memory_zoned_device>> simulated;
 
-    explicit native_rig(raid_config config, std::uint32_t sector = 512, std::uint32_t zones = 4)
+    explicit native_rig(
+        raid_config config,
+        std::uint32_t sector = 512,
+        std::uint32_t zones = 4,
+        pointer_model model = pointer_model::durable_at_submit
+    )
         : metadata(config, checkpoint_store::media_size + 4_MiB)
+        , pointers(model)
     {
         for (std::uint32_t i = 0; i < config.members; ++i)
         {
@@ -173,8 +216,10 @@ struct native_rig
         restart();
     }
 
+    // Copies only the durable images: a power cut with power_cut_policy::drop_all.
     native_rig(const native_rig& other)
         : metadata(other.metadata)
+        , pointers(other.pointers)
     {
         for (const auto& m : other.media)
         {
@@ -187,13 +232,32 @@ struct native_rig
     {
         metadata.restart(missing);
         devices.clear();
+        simulated.assign(media.size(), nullptr);
         for (std::uint32_t i = 0; i < media.size(); ++i)
         {
             if (!missing.contains(i))
             {
-                devices.push_back(std::make_shared<memory_zoned_device>(media[i], metadata.scheduler));
+                simulated[i] = std::make_shared<memory_zoned_device>(media[i], metadata.scheduler, pointers);
+                devices.push_back(simulated[i]);
             }
         }
+    }
+
+    // A copy of this rig as a power cut with `policy` would leave it, applied to every
+    // live metadata and data device with its own seed. The rig is unchanged.
+    native_rig fork(power_cut_policy policy, std::uint64_t seed = 0) const
+    {
+        native_rig out(*this);
+        for (std::size_t i = 0; i < media.size(); ++i)
+        {
+            if (simulated[i])
+            {
+                out.media[i] = simulated[i]->crash_image(policy, device_seed(seed, 1, i));
+            }
+        }
+        out.metadata.apply_cut(metadata, policy, seed);
+        out.restart();
+        return out;
     }
 };
 

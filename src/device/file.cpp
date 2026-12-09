@@ -257,6 +257,23 @@ void file_device::write(std::uint64_t offset, std::span<const std::uint8_t> data
 void file_device::flush()
 {
     require(write_enabled(), errc::read_only, "device file is read-only or inherited across fork");
-    persist(fd_);
+    // After a failed fsync the kernel may have dropped dirty pages; no later flush
+    // can prove earlier writes durable, so the error sticks until reopen.
+    require(!flush_failed_.load(), errc::io, "an earlier fsync failed; reopen the device file");
+    const auto ticket = flushes_started_.fetch_add(1) + 1;
+    try
+    {
+        persist(fd_);
+    }
+    catch (...)
+    {
+        flush_failed_.store(true);
+        throw;
+    }
+    flushes_completed_.fetch_add(1);
+    auto newest = newest_completed_.load();
+    while (newest < ticket && !newest_completed_.compare_exchange_weak(newest, ticket))
+    {
+    }
 }
 } // namespace tau::shora
