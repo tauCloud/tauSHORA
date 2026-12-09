@@ -97,4 +97,7 @@ void file_zoned_retire_tests();
 void native_power_cut_policies();
 void timed_device_tests();
 void native_model_smoke();
+void journal_format_tests();
+void journal_scan_faults();
+void journal_merge_tests();
 } // namespace tau::shora::test

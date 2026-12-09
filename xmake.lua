@@ -78,4 +78,10 @@ if has_config("fuzzers") then
         add_ldflags("-fsanitize=fuzzer,address,undefined", {force = true})
         add_ldflags("-Wl,--wrap=getrandom", {force = true})
         add_links("pthread")
+    target("shora_fuzz_journal_format")
+        set_kind("binary")
+        add_files("tests/fuzz/journal-format.cpp")
+        add_deps("tau_shora_fuzz")
+        add_cxxflags("-fsanitize=fuzzer-no-link,address,undefined", "-fno-omit-frame-pointer", {force = true})
+        add_ldflags("-fsanitize=fuzzer,address,undefined", {force = true})
 end

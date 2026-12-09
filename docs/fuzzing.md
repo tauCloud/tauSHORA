@@ -66,3 +66,42 @@ physical member labels and private control packets still require separate fuzz
 targets and campaigns.
 
 The initial Clang 18 campaign completed 25,636 executions in 301 seconds with peak RSS of 609 MiB. Two seed-generation processes produced identical length and CRC32C records for all 27 fixtures. [Campaign log](evidence/native-checkpoint-fuzz.log), [seed checksums](evidence/native-checkpoint-fuzz-seeds.log).
+
+## Journal format fuzzing
+
+`shora_fuzz_journal_format` (RFC 0023 S1-4) exercises the shared-core journal codec: group headers,
+payload entries, the member scan with resync, and the cross-replica merge. It needs no seeds and touches
+only memory.
+
+```sh
+xmake f -m release --toolchain=clang --cc=clang-18 --cxx=clang++-18 \
+  --tests=n --fuzzers=y --sanitizers=n
+xmake -j2 shora_fuzz_journal_format
+mkdir -p /tmp/tau-journal-fuzz/corpus /tmp/tau-journal-fuzz/artifacts
+ASAN_OPTIONS=detect_leaks=0 build/linux/x86_64/release/shora_fuzz_journal_format \
+  /tmp/tau-journal-fuzz/corpus -max_total_time=600 -max_len=4096 -seed=83271 -timeout=10 \
+  -rss_limit_mb=3072 -artifact_prefix=/tmp/tau-journal-fuzz/artifacts/ -print_final_stats=1
+```
+
+`--write-seeds=DIR` (a new directory) writes six seeds: each fixture unchanged, one raw input, and
+the regression for review finding 1 of S1-4 (an acknowledged group with an unreadable header block
+followed by a group whose header proves it durable but whose payload is torn).
+
+The first input byte selects one of four fixtures (single member, rotating 4/2 and 5/3, RAID10 pairs
+4/2). Each is an intact journal written over the rings of an older epoch, with transactions of one or
+two groups and both entry types. The remaining bytes are a mutation program over the member rings:
+byte flips, 512 B-aligned tears, 4 KiB block copies between members, raw writes, unreadable blocks,
+and header field edits followed by a CRC refresh, so that semantic mutations get past both CRCs. The
+harness then scans every member twice, merges, and decodes every merged payload. It aborts when an
+invariant breaks: scans are deterministic and return strictly increasing LSNs; a merge returns
+consecutive LSNs ending at a `txn_end` group. Inputs whose first byte has the top bit set go straight
+to the header, payload and entry decoders, and a decoded header must re-encode to the same bytes.
+
+Programs made only of natural faults (flips, tears and unreadable blocks, and no changed header or
+payload that still passes its CRC) are judged against the fixture itself rather than the merge's own
+formula. The merge must succeed and return exactly the payloads that were written. A reference
+model of the scan, built from the fixture and the faults alone, finds the largest `durable_through`
+in headers that the scan must read. Every transaction up to that LSN is recovered, or the loss is
+reported. A program with no faults recovers everything and reports no loss. This oracle catches
+finding 1 on the code before its fix, both from the regression seed and within a minute from the
+fixture seeds alone.

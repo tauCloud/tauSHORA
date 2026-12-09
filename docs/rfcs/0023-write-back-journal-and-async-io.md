@@ -268,11 +268,56 @@ multiple of 4096.
 | 84 | u8 | member slot of this copy | no |
 | 85 | u8 | replica index | no |
 | 86 | u8 | replica count | yes |
-| 87 | u8 + u64 | reserved, zero | yes |
+| 87 | u8 | reserved, zero | yes |
+| 88 | u64 | reserved, zero | yes |
 
 The header binds incarnation, epoch, LSN and slot, so a misdirected or stale copy is rejected. The
 header CRC is independent of the payload CRC, so a copy with a corrupt payload can be skipped without
 losing the member's chain.
+
+#### 4.2.1 Encoding rules (version 1, fixed by S1-4)
+
+The codec is `meta/journal_format` (namespace `journal_format`, shared core). These details were open
+above; S1-4 fixes them, and the golden vectors in `tests/meta/journal_format_test.cpp` pin them.
+
+- **CRCs.** Both are CRC32C (`crc32c` in `base/core.hpp`). `header_crc` covers bytes 0..95 with bytes
+  12..15 zeroed. `payload_crc` covers exactly `payload_bytes` bytes after the header.
+- **Size and padding.** A group occupies `round_up(96 + payload_bytes, 4096)` bytes, which must not
+  exceed `group_max_bytes` or the rest of the region. The padding is written as zeros but no CRC covers
+  it and readers ignore it, so a tear inside the padding leaves the group intact.
+- **Header validity** (in this order, each `errc::corrupt`): magic, `header_crc`, `format == 1`, flag
+  bits 1..15 zero, both reserved fields zero, `replica_count ≥ 1` and `replica < replica_count`.
+- **LSNs start at 1.** `next_lsn ≥ 1`, so the `prev_on_member` of a member's first group in an epoch,
+  `next_lsn - 1`, is always defined.
+- **Header against the descriptor** (`check_header`): incarnation, epoch, journal membership,
+  `replica_count == replicas`, the member's slot, `replica_slot(lsn, replica) == slot`,
+  `lsn ≥ next_lsn`, `next_lsn - 1 ≤ durable_through < lsn`, and the size bound above. Everything before
+  the epoch is durable in its checkpoint, and no group can declare itself durable.
+- **Descriptor** (`journal_descriptor`): `region_bytes` is a positive multiple of 4 KiB, and
+  `group_max_bytes` a multiple of 4 KiB in `[4 KiB, region_bytes / 4]`. Placement: rotating needs
+  `1 ≤ replicas ≤ min(members, 4)` and `members ≤ 255`; RAID10 mirror pairs need an even member count
+  and exactly two replicas. `parity() + 1` never exceeds 3, so the cap of 4 replicas only bounds the
+  per-group copy list of the merge.
+- **Payload.** Exactly `entry_count` entries, packed without alignment, that consume exactly
+  `payload_bytes`. An empty payload (`entry_count = 0`) is valid. **An entry never spans groups.** An
+  index change set larger than a group (65,536 changes take 2.6 MiB) is split into several
+  `index_delta` entries for the same `index_slot`, each with ascending keys, applied in order; S1-7e
+  decides how the context fields are carried across them. A `zone_delta` is never split: with the
+  default 1 MiB groups the largest one (a full zone's sums and a tail below `stripe_bytes()`) fits.
+- **Entry header.** Non-zero `flags` or `reserved` is `errc::corrupt`. Types 3 and 4, and any type
+  other than 1 and 2, are `errc::unsupported`. A body that runs past the payload, or bytes left after
+  the last entry, is `errc::corrupt`.
+- **`zone_delta` layout.** The fields of 4.3 in table order; `tail_patch_bytes` is the length of
+  `tail_patch`, and `sums` holds `(sealed_after - base) * width` u32 values. The codec checks the rules
+  that need no replay state: `generation_after ≥ generation_before`; `1 ≤ width ≤ 255`;
+  `sealed_after ≥ base`; the sum count; `tail_offset = 0` when the tail is replaced (generation
+  changed or stripes sealed); and `tail_offset + tail_patch_bytes = tail_length_after`. Apply (S1-7c)
+  checks the rest: zone range, `state_after`, band ownership, `width == members`, the tail length bound
+  and block size, and the tail CRC.
+- **`index_delta` layout.** The fields of 4.3 in table order. Each change is 41 bytes
+  (`u64 key, u8 present, u8[32] value`); `present` is 0 or 1, and a removal's value is all zeros. Each
+  patch must lie within `[0, context_length_after)`. Apply checks `index_slot`, the
+  `paged_index::max_context` bound and `context_crc_after`.
 
 ### 4.3 Entries
 
@@ -436,6 +481,31 @@ A checkpoint supersedes the whole log; groups are never truncated individually. 
 
    Resync is safe because within an epoch a ring only grows from 0, and every writable assembly
    starts a new epoch (J4). So any same-epoch header found further on belongs to this epoch's history.
+
+   Scan details (S1-4, `journal_format::scan_member`):
+   - The scan reads through a `group_source` callback: the 4 KiB block at each position, then the rest
+     of the group in one read. The runtime serves these reads from its 1 MiB chunks.
+   - A read error (`errc::io` or `errc::unavailable`) in a header block counts as an invalid header;
+     in the rest of the group it makes the copy *damaged here*.
+   - A CRC-valid header that fails any acceptance rule, including `prev_on_member` or an LSN that does
+     not exceed the last accepted one, makes its position invalid, so the scan resyncs.
+   - The resync candidates are the positions `X, X + 4 KiB, …, X + group_max_bytes` (inclusive, because
+     the next group of an intact log can start exactly at `X + group_max_bytes`), clamped to the
+     region. `X` itself is a candidate, so a header whose only fault is its `prev_on_member` becomes a
+     gap marker in place.
+   - Accepted groups are reported as chained, damaged or resynced. A scan of an empty ring, or past the
+     log end, reads at most `group_max_bytes + 8 KiB` of headers.
+   - **Durable evidence.** The scan also reports the largest `durable_through` of every header it read
+     that passed `decode_header` and `check_header`, accepted or not: a resync candidate rejected for a
+     torn payload, or a header rejected off the chain, still proves what was durable when its group was
+     formed. Proof of loss uses this value, not only the accepted records (review round 3, finding 1).
+   - Limit: two consecutive invalid groups whose combined size exceeds the window end a member's
+     chain, and the scan never reads that member's later headers. Another replica supplies them within
+     the failure budget. With a single surviving copy (RAID0, single, or a degraded mirror), proof of
+     loss cannot see them either.
+   - Memory: a scan record is 32 bytes (`lsn`, `offset`, `durable_through`, `payload_bytes`, flags,
+     acceptance), and a member yields at most `region_bytes / 4 KiB` of them: at most 8 MiB per GiB of
+     ring per member, plus one `group_max_bytes` scratch buffer.
 3. **Merge** (`journal_format::merge`). Starting at `next_lsn`, take each LSN in order. A group needs
    at least one undamaged copy. All undamaged copies must agree on the payload bytes and on the
    header fields marked "shared" in 4.2; disagreement is `errc::corrupt`. Stop at the first LSN with
@@ -444,6 +514,27 @@ A checkpoint supersedes the whole log; groups are never truncated individually. 
      acknowledged transaction is gone. Assembly fails with `errc::corrupt`. Only
      `assemble_options::accept_journal_loss` (an explicit force flag, CLI `--accept-journal-loss`)
      allows a read-only assembly of the state before the gap, and that assembly reports the loss.
+
+   Merge details (S1-4, `journal_format::merge`):
+   - The input is the scan of any subset of the roster slots, so a degraded assembly merges the
+     survivors.
+   - Every copy the scan accepted undamaged is re-read through the same `group_source` and verified
+     again: header CRC, `check_header`, the scanned LSN and size, and the payload CRC. A copy that cannot
+     be read, or no longer verifies, counts as damaged and is skipped; the next copy takes its place.
+     Only two copies that both verify and still differ are `errc::corrupt`.
+   - The shared fields compared are flags, incarnation, epoch, LSN, `durable_through`, journal
+     membership, `payload_bytes`, `payload_crc`, `entry_count` and `replica_count`, taken from the
+     re-read headers; decoding already fixes magic, format and the reserved bytes. Payload bytes are
+     compared without the padding.
+   - Damaged copies are never compared, but their `durable_through` counts for proof of loss: the
+     header CRC vouches for it. So does each member's durable evidence from the scan.
+   - The `durable_through` baseline is `next_lsn - 1`. `merge` reports `loss` and the groups
+     `[next_lsn, end_lsn)` of complete transactions. Each `merged_group` (88 bytes) lists every copy
+     that verified, in member order, so apply can fall back to the next one. There is at most one per
+     LSN that has a verified copy, so never more than the scans' records together. `check_loss` turns
+     a proven loss into the `errc::corrupt` refusal, so the force flag can still read the state before
+     the gap.
+   - `merge` does not decode entries; apply does, with `entry_reader` or `validate_payload`.
 4. **Apply** (`journal_replay::apply`, shared core, `result<void>`), in LSN order. Each entry is
    validated against the replay state: generation, `sealed_before`, band ownership, tail offset and
    resulting CRC, index slot and context CRC. Application goes through a `replay_sink`, a table of

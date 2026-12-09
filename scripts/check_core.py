@@ -28,7 +28,9 @@ CORE = [
     "include/tau/shora/base/config.hpp",
     "include/tau/shora/base/core.hpp",
     "include/tau/shora/base/result.hpp",
+    "include/tau/shora/meta/journal_format.hpp",
     "src/base/core.cpp",
+    "src/meta/journal_format.cpp",
 ]
 
 # Built only to instantiate the core templates; shora_tests links it but never calls it.
@@ -36,10 +38,12 @@ CHECKS = ["tests/base/core_instances.cpp"]
 
 # Symbols the core objects may leave undefined. Kernel builds provide the mem* functions. __cpu_model
 # and __cpu_indicator_init come from __builtin_cpu_supports in crc32c (src/base/core.cpp); a kernel
-# build supplies its own crc32c instead. The linker defines _GLOBAL_OFFSET_TABLE_ for
+# build supplies its own crc32c instead. Clang lowers a memcmp whose result is only compared with zero
+# to bcmp, which the kernel also provides. The linker defines _GLOBAL_OFFSET_TABLE_ for
 # position-independent code.
 RUNTIME = {
     "_GLOBAL_OFFSET_TABLE_",
+    "bcmp",
     "memcmp",
     "memcpy",
     "memmove",
