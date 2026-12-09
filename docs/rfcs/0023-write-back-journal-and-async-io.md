@@ -1,0 +1,1127 @@
+# RFC 0023: Write-back journal and asynchronous I/O (S1 performance foundation)
+
+Status: proposed design, revision 3, 2026-12-09. Nothing here is implemented yet. Revision 2 resolves
+review round 1 (`local/codex/rfc0023-review-1.md`, not in the repository) and applies the supervisor's
+decisions; revision 3 resolves review round 2 (N1–N7). Section 14 maps each finding to its
+resolution.
+
+When increment S1-8a lands, this RFC replaces item 2 of the safety contract in
+[durability.md](../durability.md). It also amends:
+
+- [RFC 0004](0004-replicated-partial-stripe-records.md): tails are written only at checkpoints.
+- [RFC 0016](0016-protected-paged-index.md) and [RFC 0017](0017-native-owned-paged-block-maps.md):
+  embedded roots are published only at checkpoints.
+- [RFC 0020](0020-checkpointed-block-recovery.md): block-map changes go to the journal.
+
+Requirements come from `docs/PLAN.md` sections 1.3, 4.3.1, 4.5, 4.6 and 5, and from decisions D1,
+D3, D6, D8, D9, D10 and D11.
+
+## 0. Decisions at a glance
+
+| Topic | Decision |
+|---|---|
+| Durability contract | Standard volatile-write-cache semantics. A write completes when its bytes are held by tauSHORA's bounded write-back state (RAM tail or staging) or by the members. FLUSH and FUA are the only durability points. After power loss, all data completed before a completed FLUSH is recovered from HDD members alone. Recovered data has the standard guarantees: per-block atomicity and a lost suffix per zone (2.2). This deliberately departs from the PLAN §5 table (2.7). |
+| Per-request durability (D8) | xmake option `per_request_durability` (default off) makes every mutating request FUA. It gets no performance work and has no runtime switch. |
+| Metadata log | `meta/journal` is an append-only log in each member's protected CMR auxiliary area. Each group is written to `parity + 1` members, rotated by LSN (D6). RAID10 uses one mirror pair per group; RAID0 keeps one copy (D10). Concurrent FLUSHes share one group commit. Log entries are coalesced per-zone and block-map deltas. Each checkpoint, and every writable assembly, starts a new epoch, and the rings restart at offset 0. |
+| Ordering | A journal group is written with FUA only after the data it references is covered by a completed member flush. A partial stripe never reaches SMR: it is held in RAM, then in the journal (from FLUSH), then in an RFC 0004 tail slot (from the next checkpoint). |
+| Destructive operations | Invariant B1: a band, zone or segment is reset or reused only after the state that stops referencing it is durable. The band allocator that enforces B1 lands in S1-7b, before anything stops being synchronous. |
+| Concurrency | Each array has a `state_lock_` (shared mutex never held across I/O), a lock per logical zone (never held across I/O), a band-allocator lock and a journal pending lock. One commit thread per array runs commits and checkpoints. A busy flag on a zone replaces holding its lock during long operations. Section 6 fixes the lock order. |
+| Asynchronous I/O | New `io/` module: caller-owned intrusive requests and function-pointer completions. Backends: io_uring with a single issuer thread, a thread per device, an inline backend and a seeded simulator. |
+| v5–v7 arrays | Recreate only (D3). Opening one fails with `errc::unsupported`. |
+| Lost journal transaction | If the journal proves an acknowledged transaction is missing, assembly is refused. Read-only assembly is possible only with an explicit force flag. |
+| D11 | New shared-core code returns `result<T>` and is compiled again with `-fno-exceptions -fno-rtti` in CI. Existing classes convert results at their boundary. |
+| Delivery | The journal first lands with a commit on every request, so the contract and almost every test are unchanged (S1-7a–S1-7e). S1-8a/8b flip the contract for native, pool and block. S1-12b adds RAM staging. Concurrency and async I/O follow. |
+
+## 1. Why the current engine is slow
+
+This section shows where the cost comes from in the code. Each item names the increment that removes it.
+
+1. **Every request publishes a protected checkpoint.** `stripe_array::write_locked` ends in
+   `publish()`, which calls `checkpoint_store::commit`. The commit runs three barrier phases on every
+   member: it invalidates the bank (`write_durable`), writes the preparation and pages and flushes,
+   and writes the certificate (`write_durable`). On four members that is 12 member fsyncs per request,
+   before counting the tail and page writes. Removed by S1-7c and S1-8a.
+2. **Data is read back after every write.** With `stripe_verification::on_commit`, every stripe write
+   is followed by `verify_run`. S1-8a makes `on_read` the default.
+3. **The whole zone table is copied per request.** `auto next = zones_;` copies every `zone_mapping`,
+   tail buffers included, on every write; `validate()` and `encode()` then walk them all. S1-7b
+   replaces this with in-place mutation.
+4. **One mutex serializes everything**, including reads, and `member_phase` creates `std::async`
+   threads for every phase. Removed by S1-11, S1-12a and S1-15.
+5. **The emulators add synchronous barriers.** `file_zoned_device::write` fsyncs a pointer record
+   before every data write (`publish`). `linux_zoned_device::write_run` issues one `BLKREPORTZONE`
+   per write (`state_->observe`). Removed by S1-2 and S1-10.
+6. **RAID6 parity is computed bit by bit** (`add_scaled` calls a GF `mul` loop per byte), and RAID5/6
+   reads re-encode every stripe to check it. Replaced by S1-14.
+7. **Partial stripes are replicated to HDD on every request** (`persist_tail`). Removed by S1-7d and
+   S1-8a.
+
+## 2. Durability contract
+
+### 2.1 Definitions
+
+- **Completed**: the request's completion callback has run with success. The bytes are then held by
+  the member devices (possibly in a volatile drive cache) or by tauSHORA's bounded write-back state.
+  Frontends acknowledge only completed requests.
+- **Durable**: the state can be recovered after power loss from HDD members alone, within the failure
+  budget of `parity()` members.
+- **FLUSH**: completes only after every request that completed before the FLUSH was submitted is
+  durable. To ensure this, a FLUSH drains the array's whole staging area, not just one volume's (4.4).
+- **FUA write**: completes only after the write itself is durable. The implementation makes all
+  earlier completed writes durable as well.
+- **Commit**: one journal transaction, or one checkpoint, becoming durable. Commits may also start on
+  their own (size limit, 5 s timer when dirty, log space), but that is never promised.
+
+### 2.2 Native zoned volumes (stripe_array and pool zoned volumes)
+
+These are the standard guarantees, deliberately not stronger. After power loss with up to `parity()`
+lost members, per logical zone:
+
+| Item | Guarantee after recovery | May be lost or partial |
+|---|---|---|
+| Write pointer | `wp_r` ≥ the WP after the last write that completed before the last completed FLUSH; `wp_r` ≤ the largest WP any completed or in-flight request would produce. | Writes completed after the last FLUSH are lost as a suffix. `wp_r` may fall inside a request: at a stripe boundary or at a tail boundary of a block-size multiple. |
+| Data below `wp_r` | The bytes written there by requests in submission order, verified by stripe checksums, parity and tail CRCs. Each logical block (512 B or 4 KiB) is atomic. Unrecoverable data is an explicit error, never manufactured. | — |
+| Data at or above `wp_r` | Reads return zeros, as today. Stale physical bytes are never exposed. | — |
+| Append result | If an append completed with LBA `L` and `n` blocks, then after recovery either `wp_r ≥ L + n` and the whole append is present, or `wp_r ≤ L`, or `L < wp_r < L + n` and `[L, wp_r)` holds a prefix of the appended data. | The unflushed suffix of the append. |
+| Requests never completed | May be partially visible as a prefix: FUA writes and writes to indexed zones seal stripes before they complete. Never visible beyond their own range, never out of order within a zone. | Everything. |
+| Reset | Durable on completion. A completed reset never comes back, and no old-generation data is ever readable. | — |
+| Finish | Durable on completion. | — |
+| Explicit open, close | Volatile. A zone that was open comes back `closed` (WP > 0) or `empty`; a full zone stays full. | Open/closed state. |
+| Allocation, growth, index creation, jobs, membership | Durable on completion, unchanged: published by a synchronous checkpoint. | — |
+
+Unflushed writes in different zones have no ordering guarantee.
+
+### 2.3 Translated block volumes (block_volume, pool block volumes)
+
+After power loss, every 4 KiB logical block returns one of these, and never anything else:
+
+- the value of the last write or discard that completed before the last completed FLUSH;
+- the value of a later write or discard that completed;
+- the value of a write that was in flight at the crash.
+
+A block never returns a value never written to that LBA, another LBA's data, or a torn 4 KiB block.
+There is no ordering guarantee between unflushed blocks. GC never resets a segment that holds records
+referenced by the durable map (B1). The block layer is in maintenance mode (D5): it keeps
+`block_volume::mutex_` and gets no asynchronous API in S1.
+
+### 2.4 Pool
+
+Catalog commits (`storage_pool::commit`) already flush the catalog volume, so pool administration
+stays durable on completion. A pool FLUSH commits data groups (1..n) before the anchor group 0 (6.4).
+
+### 2.5 Compile-time per-request durability (D8)
+
+```lua
+option("per_request_durability")  -- xmake; default false
+    add_defines("TAU_SHORA_PER_REQUEST_DURABILITY=1")
+```
+
+`include/tau/shora/base/config.hpp` declares
+`inline constexpr bool per_request_durability = TAU_SHORA_PER_REQUEST_DURABILITY;` (0 when the
+macro is undefined). When it is true, `volume_view::submit` and the synchronous wrappers in
+`stripe_array`, `storage_pool` and `block_volume` set `fua = true` on every write, append, discard and
+write_zeroes request. Staging is disabled, and frontends do not advertise a volatile write cache. One
+CI job builds with the option on and runs the cases listed under F9.
+
+### 2.6 Device assumptions
+
+- A completed member flush persists every write that completed before it was issued. A completed FUA
+  write is persistent. Dishonest barriers stay out of contract.
+- The design assumes that after power loss a physical write pointer may be **ahead** of the durable
+  data (the pointer persisted, the cached data did not). That is the conservative case, and it is what
+  `memory_zoned_device` models today. The HC620's actual behaviour is measured in S7 (13.1).
+- A physical WP **behind** the journaled sealed count means durable data was lost on that member.
+  Those shards are treated as missing (degraded read, then scrub or repair).
+
+### 2.7 Departure from PLAN §5 and its consequences
+
+The PLAN §5 S1 table says a write "returns after the stripe is written to members, and partial stripes
+go through the replicated tail log". This RFC instead lets a write complete once it is in tauSHORA's
+RAM: partial-stripe tails from S1-8a, and staged full stripes from S1-12b. The supervisor accepted this
+for two reasons:
+
+- Per-request replicated tail records cost at least one barrier per member per small write, which is
+  exactly the cost S1 removes.
+- Line-rate zoned writes need batches of several MiB per member. A per-zone write depth of 1 (13.2)
+  cannot reach line rate with per-request member writes.
+
+Consequences, which the frontend must follow:
+
+- **Process death equals power loss for RAM state.** If the daemon crashes, or the array is poisoned,
+  completed but unflushed data in tauSHORA's RAM is lost even though the disks keep power. The ublk
+  frontend must therefore make the block device fail (I/O errors, then device removal). It must never
+  re-attach a new daemon under a live mount: no `UBLK_F_USER_RECOVERY`. The filesystem sees errors,
+  exactly as with a failed disk that had a volatile cache.
+- **After a poison**, every subsequent FLUSH and every I/O returns `EIO` until reassembly. A poisoned
+  array never reports a successful FLUSH.
+- ublk always advertises `UBLK_ATTR_VOLATILE_CACHE | UBLK_ATTR_FUA`, except in the D8 build.
+- Two increments change the user-visible contract: S1-8a (RAM tails) and S1-12b (RAM staging). Both
+  carry the fault matrices of 10.3.
+
+## 3. On-media layout (native format v8)
+
+### 3.1 Version policy
+
+`stripe_array::decode` accepts only version 8. Versions 5–7 fail with `errc::unsupported` and the
+message "recreate the array (D3)". There is no upgrade path. v6 and v7 used the version number to
+mean compact tails and rotating RAID5 placement. In v8 these become feature bits in one field, so the
+version number means only the format.
+
+### 3.2 Auxiliary area
+
+The per-member `checkpoint_store` prefix (two banks plus maintenance pages) is unchanged. The v8
+auxiliary area contains, in order:
+
+```text
+aux 0               tail region: 2 slots x min(physical_zones, 1024) x tail_record_size (RFC 0004)
+tail_region_size()  checksum index arena: nodes + 65 * levels + deferred_reserve (4096 pages)
+...                 journal region: region_bytes per member, 1 MiB aligned
+...                 later embedded index arenas; create_index() allocates after
+                    max(end of last arena, end of journal region)
+```
+
+The default journal size is `clamp(aux_free / 4, 4 MiB, 1 GiB)`, set at creation by
+`array_options::journal_bytes`. Test rigs (`native_rig`, the `native_tail_tests` rig) grow their
+metadata reservation from 4 MiB to 12 MiB in S1-7a.
+
+The replacement check in `stripe_array::begin_replacement` (`metadata_end`, stripe_rebuild.cpp
+152–163) becomes the end of the furthest region, journal included.
+
+### 3.3 Checkpoint payload v8
+
+```text
+string "tauSHORA-native"
+u32    8
+u32    features                bit 0 compact_tails (old v6), bit 1 rotate (old v7); others zero
+... geometry, unit, zone records, volumes, index directory: identical to v7 ...
+string "tauSHORA-journal"      mandatory; precedes the optional rebuild/maintenance suffixes
+u32    1
+u64    region_offset           aux-relative, 1 MiB aligned
+u64    region_bytes            per member
+u8     replicas                parity() + 1; RAID0 and single = 1
+u64    epoch                   unique epoch id (4.1)
+u64    next_lsn                first LSN of this epoch
+u64    journal_membership      membership epoch the rings of this epoch are written under (4.7.1)
+u32    group_max_bytes         default 1 MiB, <= region_bytes / 4
+u32    dirty_page_limit        overlay limit in force for this epoch (4.7.2)
+u32    logical_max_open        advertised to frontends; enforced at admission (defaults below)
+u32    logical_max_active      advertised; enforced; never 0 (5.2)
+u32    reserved_spares         spare bands withheld from foreground allocation (defaults below)
+```
+
+Defaults are chosen at creation and scale down for small geometries, so the existing test geometries
+keep their current limits (finding N3, nit N5). Let `h(x) = min(3, x / 4)` be the headroom kept for
+the remap spare, maintenance scratch and rebuild:
+
+| Field | Device reports a limit `x` | Device reports 0 (unlimited) |
+|---|---|---|
+| `logical_max_open` | `x - h(x)` (HC620 128 → 125; `native_rig` 2 → 2) | 128 |
+| `logical_max_active` | `x - max(1, h(x))`, which keeps today's `active < max_active` rule (4 → 3) | 128 |
+| `reserved_spares` | `min(2, physical_zones - logical_zones)`; today's `validate` already requires ≥ 1 (the `native_tail_tests` geometry, 6 physical / 5 logical, gets 1) | same |
+
+With a single reserved spare, a foreground remap and a background remap (5.4) serialize on it.
+
+Every zone record keeps `tail_version`, length and CRC. `tail_version` is now **monotonic for the
+lifetime of the logical zone, across resets** (4.7.3). Old binaries reject v8 as an unsupported
+version.
+
+## 4. Journal
+
+### 4.1 Concepts
+
+- **Epoch.** Rings restart at offset 0 in every epoch. A new epoch begins with every durable
+  checkpoint, including the recovery checkpoint that every writable assembly writes before its first
+  group (rule J4). The epoch id is the `checkpoint_store` sequence at which the epoch's checkpoint was
+  committed. That makes it unique, because the sequence never repeats.
+- **LSN.** A 64-bit group number, monotonic for the life of the array.
+- **Transaction.** The atomic unit of replay, made of 1..k consecutive groups. Only the last group
+  carries `txn_end`.
+- **Group.** One contiguous write of 4 KiB granularity, at most `group_max_bytes`, to each replica
+  member.
+- **Replica placement** (`journal::replica_slot(lsn, i, config)`, a pure function):
+  - RAID0, single, mirror, RAID5 and RAID6: slot `(lsn + i) mod n` for `i < replicas`.
+  - RAID10 with `k = n/2` pairs: pair `p = lsn mod k`, and the replicas are slots `p` and `p + k`.
+    This is the same mirror pair, so the journal survives exactly the loss patterns RAID10 data
+    survives (one member per pair). Two members from different pairs could both be lost while data
+    survives.
+
+### 4.2 Group record
+
+All integers are little-endian. A group is a 96-byte header, then the payload, padded with zeros to a
+multiple of 4096.
+
+| Off | Type | Field | Shared by all replicas |
+|---:|---|---|---|
+| 0 | u64 | magic `0x31304C4E524A5354` ("TSJRNL01") | yes |
+| 8 | u16 | format = 1 | yes |
+| 10 | u16 | flags: bit 0 `txn_end`, other bits zero | yes |
+| 12 | u32 | `header_crc`: CRC32C of bytes 0..95 with this field zeroed | no |
+| 16 | u8[16] | pool incarnation UUID (binary) | yes |
+| 32 | u64 | epoch | yes |
+| 40 | u64 | lsn | yes |
+| 48 | u64 | `prev_on_member`: LSN of the previous group in this member's ring this epoch, or `next_lsn - 1` | no |
+| 56 | u64 | `durable_through`: highest LSN whose transaction was durable when the group was formed | yes |
+| 64 | u64 | journal membership epoch | yes |
+| 72 | u32 | `payload_bytes` | yes |
+| 76 | u32 | `payload_crc` | yes |
+| 80 | u32 | `entry_count` | yes |
+| 84 | u8 | member slot of this copy | no |
+| 85 | u8 | replica index | no |
+| 86 | u8 | replica count | yes |
+| 87 | u8 + u64 | reserved, zero | yes |
+
+The header binds incarnation, epoch, LSN and slot, so a misdirected or stale copy is rejected. The
+header CRC is independent of the payload CRC, so a copy with a corrupt payload can be skipped without
+losing the member's chain.
+
+### 4.3 Entries
+
+Each entry starts with `u8 type, u8 flags (0), u16 reserved (0), u32 body_bytes`. An unknown type is
+`errc::unsupported`, which refuses assembly.
+
+**Type 1, `zone_delta`**: the coalesced change of one logical zone since the previous transaction.
+
+| Field | Type | Rule |
+|---|---|---|
+| zone | u32 | < logical zone count |
+| generation_before, generation_after | u64, u64 | `after ≥ before`. If they differ, replay resets the zone (band released, tail empty) before applying the rest. |
+| state_after | u8 | `zone_state`; open states are written as `closed` |
+| band_after | u32 | band or `no_band`; must not be owned by another zone after the transaction |
+| sealed_before, sealed_after | u32, u32 | base = generation changed ? 0 : sealed_before; sealed_after ≥ base |
+| width | u32 | = `config.members` |
+| sums | u32[(sealed_after - base) * width] | shard CRCs of the newly sealed stripes |
+| tail_offset, tail_patch_bytes | u32, u32 | 0 when the tail is replaced (stripes sealed, or the generation changed); otherwise the committed tail length (append) |
+| tail_length_after, tail_crc_after | u32, u32 | `< stripe_bytes()`, multiple of the block size |
+| tail_patch | bytes | |
+
+**Type 2, `index_delta`**: the coalesced change of one embedded index.
+
+| Field | Type | Rule |
+|---|---|---|
+| index_slot | u16 | ordinal in the sorted index directory (stable within an epoch) |
+| change_count | u32 | ≤ 65,536 |
+| changes | {u64 key, u8 present, u8[32] value} | keys ascending and unique |
+| context_length_after, context_crc_after | u32, u32 | ≤ `paged_index::max_context` |
+| patch_count, patches | u16, {u32 offset, u32 length, bytes} | applied in order to the last committed context; `{0, length_after}` carries the full context when the diff exceeds a quarter of it |
+
+**Type 3, `job_progress`**: reserved for S1-17.
+
+**Type 4, `stripe_intent`**: reserved for S1-18 (5.4). Version 1 decoders reject types 3 and 4.
+
+### 4.4 Capture, group commit and coverage
+
+State for the next transaction:
+
+- **Per zone** (in `zone_runtime`, 5.1): a `dirty` flag; the last committed snapshot; a
+  `journal_tail` byte buffer, filled at completion time with the tail bytes the request added (or with
+  the whole new tail when stripes sealed); `pending_sums`; and the batch FIFO from which
+  `oldest_unrepresented_seq` is derived (see the coverage rule below).
+- **Per index**: a coalesced `pending_changes` map and the last committed context.
+- **Global**: `completed_seq`, incremented at every completion.
+
+The commit thread loop (in inline mode the caller runs the same steps, see 7.4):
+
+```text
+wait: a FLUSH or FUA waiter exists, or pending_bytes >= commit_soft_bytes (256 KiB),
+      or 5 s elapsed and some state is dirty, or checkpoint_due()
+FLUSH/FUA waiters: run the FLUSH procedure below (force batches tagged <= target, then capture)
+if checkpoint_due() or the estimated transaction size > free space of any replica ring:
+    checkpoint(); continue                                              (4.5)
+capture, under state_lock_ exclusive, O(dirty zones + dirty indexes), no encoding:
+    cut = completed_seq
+    covered = min(cut, min over zones(oldest_unrepresented_seq) - 1)
+    for each dirty zone: take L5, snapshot fields, swap journal_tail/pending_sums with empty buffers
+    for each dirty index: swap pending_changes; copy the context pointer
+    release everything
+encode the groups from the swapped buffers (no locks)
+barrier: flush every data flush domain written since the last barrier; wait
+write: all replicas of all groups with FUA, in parallel; wait
+durable: committed snapshots := captured; durable_lsn := last; durable_seq := covered;
+         band_allocator.durable_owner := captured owners; wake waiters with target <= durable_seq
+error: poison the array (2.7); every waiter and every later request gets errc::io
+```
+
+**Coverage rule** (findings 1 and N1). `durable_seq` advances only to `covered`: the highest
+completion number such that every request completed up to it is represented in the captured state.
+`oldest_unrepresented_seq` of a zone is derived, never latched. It is the tag of the head of the
+zone's batch FIFO (5.1): the lowest completion number held by any staged or in-flight batch, or ∞
+when the FIFO is empty. Bytes in the RAM tail are representable unless a batch precedes them; in
+that case the head batch's tag is lower than theirs anyway.
+
+**FLUSH procedure.** Let `target = completed_seq` when the FLUSH is submitted. Then repeat:
+
+1. Force submission of every batch, in every zone of the array, whose tag is ≤ `target`.
+2. Wait until those batches complete.
+3. Request a capture, and wait for it to become durable.
+
+Stop when `durable_seq ≥ target`. Batches whose tags are all > `target` never block the FLUSH, so a
+sustained writer staging new stripes cannot starve it. Tail bytes covered by the FLUSH can still be
+sealed into a newer batch after the drain (case c). That batch carries their old completion numbers
+as its tag, so the next round submits it. Sealing always consumes the oldest tail bytes first, so a
+zone needs at most two rounds.
+
+A spontaneous commit can never satisfy a FLUSH whose writes are still in RAM, whichever volume they
+belong to. Reset drops its zone's staged batches together with the data and recomputes the field.
+Finish drains them. Neither can leave a stale value behind (5.4).
+
+Group commit: FLUSHes that arrive during a commit share the next capture. One transaction is in
+flight at a time.
+
+Bounds:
+
+- Admission blocks at `commit_hard_bytes` (4 MiB) of pending state. The block happens before the
+  request takes `state_lock_` (rule R6).
+- A transaction is at most `commit_hard_bytes + logical_max_active * stripe_bytes()`, split into
+  groups of `group_max_bytes`.
+- If a transaction would not fit the free space of every ring it is destined for, the capture becomes
+  a checkpoint (4.5). A 4 MiB test ring therefore never overflows; it just checkpoints more often.
+
+### 4.5 Checkpoint and truncation
+
+`checkpoint_due()` is true when any of these holds:
+
+- some ring is at least 50 % full, or the next transaction does not fit;
+- the overlay holds at least `min(dirty_page_limit, free_arena_pages / 2)` dirty pages;
+- 30 s have elapsed with commits;
+- an administrative operation, job publication, membership change or `close()` asks for one;
+- a writable assembly needs its first one (J4).
+
+The procedure runs on the commit thread:
+
+1. Capture as in 4.4, under `state_lock_` exclusive: pointer swaps only, plus the zone table, which
+   is fixed-size, at most 1024 records.
+2. Outside the lock, encode the payload, the dirty index pages (`paged_index::capture`) and the tail
+   slots of zones whose tail changed since the durable checkpoint (slot rule in 4.7.3).
+3. Barrier: flush every data flush domain.
+4. Run `checkpoint_store::publish_with_pages(pages, commit(payload))`. This is the existing protocol,
+   unchanged.
+5. On success: `paged_index::checkpoint_durable`; free the retired slots; the durable state becomes
+   the captured state; `durable_seq := covered`; rings restart at offset 0 with
+   `epoch := new store sequence` and `next_lsn := last_lsn + 1`.
+
+A checkpoint supersedes the whole log; groups are never truncated individually. The
+`dependent_writes` / `shares_flush_domain` path is removed in S1-8a.
+
+### 4.6 Replay
+
+`stripe_array::recover()` replays after `decode()`. It also runs again after every
+`checkpoint_store` maintenance publication (4.7.1).
+
+1. **Decode** the checkpoint. Do not recover tails yet (4.7.3). Open the indexes in deferred mode.
+2. **Per-member scan** (`journal_format::scan_member`, shared core). Read the ring from offset 0 in
+   1 MiB chunks. A group is accepted when all of these hold:
+   - the header CRC is valid;
+   - magic, format, incarnation, epoch and journal membership epoch match the descriptor;
+   - the slot equals this member's roster slot;
+   - the replica index matches `replica_slot`;
+   - `prev_on_member` equals the previous accepted LSN on this member, or a resync rule below
+     applies.
+
+   If the header is valid but the payload CRC fails, the LSN is recorded as *damaged here*, the scan
+   skips the padded length, and the chain continues.
+
+   If the header is invalid (a latent sector error, for example), the scan **resyncs**. It advances in
+   4 KiB steps, but only within `group_max_bytes` past the invalid position: the next group of an
+   intact log must start inside that window, and the normal log end must not cost a full-ring scan
+   at every assembly (nit N6). A candidate is accepted only when all of these hold:
+
+   - the header CRC is valid **and** the payload CRC is valid;
+   - epoch, incarnation, journal membership and slot match;
+   - `replica_slot(lsn, replica_index)` equals this slot;
+   - its LSN is greater than the last accepted one.
+
+   Its `prev_on_member` is then accepted as a gap marker: the LSNs in the gap are unknown on this
+   member. If no candidate is found in the window, the member's chain ends there. That is the normal
+   case at the log end, and it costs at most one window of reads.
+
+   Resync is safe because within an epoch a ring only grows from 0, and every writable assembly
+   starts a new epoch (J4). So any same-epoch header found further on belongs to this epoch's history.
+3. **Merge** (`journal_format::merge`). Starting at `next_lsn`, take each LSN in order. A group needs
+   at least one undamaged copy. All undamaged copies must agree on the payload bytes and on the
+   header fields marked "shared" in 4.2; disagreement is `errc::corrupt`. Stop at the first LSN with
+   no undamaged copy, and drop a trailing transaction that has no `txn_end`.
+   - **Proof of loss.** If any accepted header has `durable_through ≥` the missing LSN, an
+     acknowledged transaction is gone. Assembly fails with `errc::corrupt`. Only
+     `assemble_options::accept_journal_loss` (an explicit force flag, CLI `--accept-journal-loss`)
+     allows a read-only assembly of the state before the gap, and that assembly reports the loss.
+4. **Apply** (`journal_replay::apply`, shared core, `result<void>`), in LSN order. Each entry is
+   validated against the replay state: generation, `sealed_before`, band ownership, tail offset and
+   resulting CRC, index slot and context CRC. Application goes through a `replay_sink`, a table of
+   function pointers plus a context:
+
+   ```cpp
+   struct replay_sink {
+       status (*zone)(void*, const zone_delta_view&);
+       status (*sums)(void*, std::uint32_t zone, std::uint32_t first, std::span<const std::uint32_t>);
+       status (*index)(void*, const index_delta_view&);
+       void* context;
+   };
+   ```
+
+   The core validates and sequences; `stripe_array` implements the sink on its zone table and
+   `paged_index` overlays.
+5. **Tails.** For each zone whose final tail was not fully supplied by the journal (no entry, or only
+   append patches), read the tail the checkpoint references (`recover_tail`) and apply the patches in
+   order, checking each resulting CRC. Zones whose generation changed or whose tail was replaced in
+   the journal never read their old slot.
+6. **Physical reconciliation.** For each zone with a band, compare each member's pointer with
+   `sealed * unit`:
+   - Ahead (stripes submitted but not committed): set `needs_remap`. The remap runs in the background
+     (5.4).
+   - Behind: mark the missing shards degraded.
+7. **Writable assembly**: write the recovery checkpoint (a new epoch) **unconditionally**, even if
+   nothing was replayed. Only then reclaim unowned bands (B1) and accept requests. A crash during this
+   checkpoint replays the same epoch again, because the rings are untouched (J4). **Read-only
+   assembly** keeps the replayed state in RAM and writes nothing.
+
+Recovery I/O is bounded by `region_bytes` per member, at most 1 GiB.
+
+### 4.7 Interactions
+
+#### 4.7.1 Membership changes and degraded assembly
+
+`checkpoint_store::writable()` requires every member to be present and healthy (`healthy_`), so a
+degraded array can neither commit nor checkpoint. Replacement and repair go through
+`checkpoint_store` maintenance, which publishes the *old* payload plus a suffix, and
+`step_rebuild` then calls `decode()` (stripe_rebuild.cpp). The rules (finding 2):
+
+- **J5a.** A writable array performs a full FLUSH, then a checkpoint, immediately before
+  `checkpoint_store::begin_replacement` or `begin_repair` (finding N4). From S1-12b on, that means:
+  1. close admission (new writes wait, R6);
+  2. run the FLUSH procedure of 4.4 until every zone's batch FIFO is empty and no ticket is in
+     flight;
+  3. checkpoint;
+  4. call the store.
+
+  Admission reopens only after J5c's recovery checkpoint.
+
+  Any `recover()` on a live object (J5c, `step_rebuild`'s former `decode()` call) first asserts
+  `covered == completed_seq`, meaning no completed request is unrepresented. Otherwise it fails with
+  `errc::invalid` and poisons the array instead of silently discarding RAM state.
+- **J5b.** A degraded array replays into RAM, read-only. The descriptor's `journal_membership` field
+  names the roster the rings were written under. Groups are validated against that field, not against
+  the store's current membership epoch. A publication that changes the roster therefore does not
+  invalidate the old rings: survivors keep at least one copy of every group within the failure budget.
+- **J5c.** After every maintenance publication (`step_maintenance` returning true, or
+  `assemble` finding a completed one), `stripe_array` runs `decode()` and replay again, from the same
+  epoch's rings, now including the new members' empty rings. It then writes the recovery checkpoint
+  **before** any group, any rebuild progress publication or any foreground write.
+- `step_rebuild`'s existing `decode(); attach(...)` call becomes `recover(); attach(...);
+  checkpoint()`.
+
+#### 4.7.2 `paged_index`: deferred publication
+
+Embedded indexes (the checksum table and block maps) gain a deferred mode. Standalone indexes stay
+immediate.
+
+```cpp
+enum class index_publication : std::uint8_t { immediate, deferred };
+struct index_capture {
+    byte_buffer root;
+    std::vector<checkpoint_store::auxiliary_page> pages;  // owned buffers
+    std::vector<std::uint32_t> retire;                    // freed once this checkpoint is durable
+};
+void apply_deferred(std::span<const index_change>, std::optional<byte_buffer> context);
+result<index_capture> capture(std::uint64_t next_sequence);
+void checkpoint_durable(const index_capture&);
+std::size_t dirty_pages() const;
+```
+
+- The overlay is keyed by `(level, prefix)`, and `get()` consults it before `load()`.
+- During capture, dirty nodes are encoded children-first into slots that are free in the durable
+  bitmap, not taken earlier in this capture and not pending retirement. Page format and the RFC 0016
+  validity rules are unchanged.
+- **J6.** A slot retired while checkpoint N is in flight is freed only after checkpoint N+1 is
+  durable.
+- **J7.** The run-time dirty limit bounds the overlay that replay can need, to `dirty_page_limit`
+  plus one in-flight capture.
+
+#### 4.7.3 Tails: slot rule and monotonic versions
+
+`manage_locked(reset)` currently resets the whole `zone_mapping` (`z = {}`), so `tail_version`
+returns to 0 and the next tail can land in the slot the durable checkpoint still references
+(finding 3). The new rules:
+
+- **T1.** `tail_version` is monotonic per logical zone across resets. Reset changes the generation and
+  empties the tail but keeps the version.
+- **T2.** A checkpoint writes a changed tail with version `durable_version + 1`, which by parity is
+  the slot the durable checkpoint does **not** reference. If several checkpoint attempts fail, they
+  rewrite that same slot, never the referenced one.
+- **T3.** Before S1-7d, per-request tail records (today's `persist_tail`) also follow T1 and T2, with
+  "durable" meaning the last durable checkpoint. In those increments every `zone_delta` carries the
+  full tail (`tail_offset = 0`), so replay never needs the checkpoint's slot for a zone the journal
+  touched.
+- Slots and record format are unchanged (RFC 0004). Partial stripes never reach SMR, so RAID5/6 never
+  does a parity read-modify-write.
+
+#### 4.7.4 Rebuild, relocation and scrub
+
+- `step_rebuild` and `repair_membership_step` keep their logic. Their `publish(zones_)` calls become
+  synchronous checkpoints until S1-17.
+- **Tails in scrub and rebuild** (finding N2; lands with S1-7d). Today both `scrub()` and the last
+  step of `step_rebuild` call `recover_tail(i, z, z.tail.size(), crc32c(z.tail), true)` against the
+  *RAM* tail. `repair_tail_member` writes the RAM tail into slot `z.tail_version % 2`. Once tails
+  reach slots only at checkpoints, the RAM tail can differ from the slot, so these become:
+  - `scrub()` verifies the *referenced* slot on every member against the durable checkpoint's
+    `(tail_version, length, CRC)`. It then checks that applying the zone's committed journal patches
+    reproduces the committed tail. It never compares a slot with uncommitted RAM bytes.
+  - `step_rebuild`'s per-zone completion first writes a checkpoint, so the zone's current tail
+    becomes the referenced version (T2 writes it to the non-referenced slot on all members, targets
+    included). It then runs `repair_tail_member` from the **referenced** version's record, which is
+    built from the checkpoint's state, never from the RAM tail.
+  - `repair_tail_member` never writes the slot the durable checkpoint references unless the record
+    it writes is byte-identical to the referenced one (same version, length and CRC).
+- Rebuild targets receive replicas like any other member from their enrollment checkpoint on (J5c).
+  `pending_target` still keeps reads off their data shards.
+- Band remaps (`ensure_band`, maintenance scratch bands) publish through `zone_delta.band_after`; the
+  old band stays durably owned until that commit (B1).
+- `scrub()` re-reads every copy of every group of the current epoch. Payloads and shared header
+  fields must match across copies, and every copy must be valid. Repair writes a checkpoint; groups
+  are never rewritten in place.
+
+### 4.8 Invariants
+
+- **J1** A group is written only after every member write it references has completed and been
+  covered by a completed member flush.
+- **J2** A transaction counts as durable only when all its groups are durable on all their replicas
+  and every earlier transaction is durable. `durable_seq` advances only to the coverage defined in
+  4.4.
+- **J3** An `index_delta` is captured only in a transaction whose `zone_delta`s include every native
+  byte its values reference. Indexed zones bypass staging; cross-group translated writes commit their
+  data group first.
+- **J4** No group is written in an epoch whose checkpoint certificate is not durable on every current
+  member. Every writable assembly writes a new checkpoint before its first group.
+- **J5a–c** Membership rules (4.7.1).
+- **J6, J7** Index slot retirement and the overlay bound (4.7.2).
+- **J8** Replay writes nothing. A writable assembly then writes exactly one recovery checkpoint and
+  afterwards only B1-safe band reclaims and background remaps.
+- **T1, T2, T3** Tail rules (4.7.3).
+- **B1** A band, zone or segment is reset or reused only if neither the in-memory state nor the
+  durable state references it and no I/O is pinned on it.
+
+## 5. Write path
+
+### 5.1 Runtime zone state
+
+```cpp
+// src/array/stripe_internal.hpp (runtime only)
+struct zone_runtime
+{
+    std::mutex lock;                         // L5; never held across I/O or commits
+    std::condition_variable idle;            // waiters for !busy
+    bool busy = false;                       // reset, finish, remap or drain in progress
+    zone_mapping current;                    // completed state: generation, state, band, sealed, tail
+    // Last durable snapshot:
+    std::uint64_t committed_generation = 0, committed_tail_version = 0;
+    std::uint32_t committed_sealed = 0, committed_tail = 0, committed_band = no_band;
+    zone_state committed_state = zone_state::empty;
+    byte_buffer journal_tail;                // tail bytes for the next zone_delta (4.4)
+    std::vector<std::uint32_t> pending_sums; // bounded by commit_hard_bytes
+    std::uint64_t admitted_bytes = 0;        // includes staged and in-flight bytes
+    write_ticket* first = nullptr;           // intrusive FIFO, in-order completion
+    // S1-12b: staged and in-flight batches in zone order. Each batch carries `tag`, the lowest
+    // completion number of any request whose bytes it holds (bytes moved in from the tail included).
+    // oldest_unrepresented_seq() == (batches.empty() ? UINT64_MAX : batches.head()->tag). It is
+    // derived on demand, never stored, so it cannot go stale (finding N1).
+    batch_fifo batches;
+    std::uint64_t tail_oldest_seq = UINT64_MAX; // lowest completion number among RAM tail bytes
+    bool dirty = false, needs_remap = false;
+};
+```
+
+`zones_` becomes `std::unique_ptr<zone_runtime[]>`, mutated in place (S1-7b). Admission validates
+before mutating, and mutation failures poison the array, so no rollback copy is needed.
+
+### 5.2 Admission, staging and full-stripe aggregation
+
+1. **Budget.** Reserve the request's bytes from `writeback_bytes` and wait if `commit_hard_bytes` is
+   exceeded. Both waits happen before any lock (R6).
+2. **Admission** (`state_lock_` shared, then L5).
+   - If the zone is `busy`, release the locks, wait on `idle`, and retry.
+   - Check lease, generation and WP. For an append, assign the LBA from `admitted_bytes`.
+   - Check capacity and the **logical** open and active limits. Devices such as the HC620, and the
+     test geometry `{512, 512, 512, 0, 0}`, may report `max_active = 0` (unlimited). The array then
+     enforces `logical_max_active` from the payload (defaults in 3.3: `max_active - max(1, h)` when
+     the device reports a limit, 128 otherwise). This also bounds RAM tails to
+     `logical_max_active * stripe_bytes()` (≤ 64 MiB) and the transaction size (4.4).
+   - Compute `joined = tail + request`, the k new full stripes, and the new tail.
+3. **Stripes.** Encode the k stripes. Without staging (before S1-12b, for FUA writes, for indexed zones
+   and in the D8 build), submit them now, one write per member per band, in ticket order, at most
+   `zone_write_depth` writes in flight per member band. With staging (S1-12b), append them to the
+   open batch at the FIFO tail. The batch's tag is lowered to the smallest completion number among
+   the request and any tail bytes sealed into it (`tail_oldest_seq`). A batch is closed and submitted
+   when it reaches `zone_batch_bytes`, when a FLUSH or FUA forces it (4.4: every batch tagged
+   ≤ target), at finish, or after the 50 ms staging timer. Reset discards it (5.4).
+4. **Completion.**
+   - A staged request completes immediately. `admitted_bytes`, the open batch and the RAM tail
+     advance, `completed_seq` increments, and `tail_oldest_seq` is set if the request left bytes in
+     the tail and it was ∞.
+   - A non-staged request completes when its member writes complete (step 5).
+   - Its tail bytes are appended to `journal_tail` at that moment.
+5. **Member write completion**, in ticket order per zone. Seal the stripes in `current`, append their
+   CRCs to `pending_sums` and the checksum overlay, and set `dirty`. If the stripes belong to a
+   batch, pop that batch from the FIFO head once all its writes have completed; this is the only way
+   the derived `oldest_unrepresented_seq` moves forward. Release pins and budget.
+
+### 5.3 What a capture records
+
+A zone delta covers the *representable prefix*: the sealed stripes whose member writes completed,
+plus the tail only if no staged stripe precedes it. Coverage (4.4) accounts for the requests left
+out, so only spontaneous commits ever record less than the completed state, and no FLUSH is ever
+satisfied by them.
+
+### 5.4 Destructive operations and recovery remap
+
+| Operation | Order |
+|---|---|
+| `manage(reset)` | Take L5. Set `busy`, release L5, wait until the zone has no tickets in flight, then under L5 discard every never-submitted batch, empty the FIFO, the tail and `tail_oldest_seq` (finding N1b), and set the new generation (T1 keeps the version). Release L5, run a **synchronous commit** with no zone lock held, then reset the band via the band allocator (B1), then clear `busy`. |
+| `manage(finish)` | `busy`; force-submit and complete every batch, so the FIFO is empty; set `full`; synchronous commit; finish the physical bands; clear `busy`. |
+| `ensure_band` remap | `busy`, then L5 released. Allocate a spare band that is free in both views (B1); copy and verify with no lock held; install `band_after` under L5; let the next commit make it durable; clear `busy`. The old band is reclaimed only after `durable_owner` changes. |
+| Block GC (`step_gc_locked`) | Before `native_manage(victim, reset)`: `pool_->flush()` when pool-backed (data groups, then the anchor). For a single array, the reset's synchronous commit already covers the copies. |
+| Pool migration (`step_move_locked`) and balance | Flush the destination group before the catalog commit that points to it. The catalog commit, already flushed, happens before the source reset. |
+| Cross-group translated write (`storage_pool::write_indexed`, group ≠ 0) | The data write runs as FUA in its group, then the map change is applied in group 0 (J3). |
+
+Recovery remap cost (finding 11). Every zone with submitted but uncommitted stripes needs a remap after
+a crash: up to 256 MiB per member per zone, and up to `logical_max_active` zones.
+
+- **Spare reservation.** v8 validation keeps `physical_zones - logical_zones ≥ 2` spare bands. The
+  band allocator never lets foreground allocation take the last spare, so a remap always has one.
+- **Background remap** (S1-13). After recovery, a remap job walks the zones with `needs_remap`, one
+  band copy quantum at a time, under the same budget as rebuild. Reads are never blocked: the old band
+  stays valid below `sealed`. The first write to such a zone raises its priority and waits on `idle`.
+  It does not fail with `no_space` while a reserved spare exists.
+- **Optional adoption** (S1-18). A `stripe_intent` entry, logged by any commit after stripes are
+  submitted, records their CRCs. Recovery may then *adopt* stripes whose every member shard verifies
+  against the intent (they belong to completed requests, so 2.2 allows them) and skip the remap.
+  Deferred until the background remap is measured.
+
+### 5.5 Verification policy
+
+From S1-8a, `stripe_verification::on_read` is the default for all layouts: CRCs are checked on every
+read. `on_commit` readback remains an explicit option for tests and the D8 build. Checkpoint pages
+keep their readback, which is rare.
+
+## 6. Concurrency
+
+### 6.1 Locks and order
+
+Acquire in increasing rank only.
+
+| Rank | Lock (actual member) | Protects | Across device I/O |
+|---|---|---|---|
+| L1 | `storage_pool::block_transaction_mutex_` | pool roster vs translated transactions | yes (sync block layer) |
+| L2 | `block_volume::mutex_` of a **user** translated volume | one translated volume | yes |
+| L3 | `storage_pool::mutex_` (becomes `std::shared_mutex`) | pool state; foreground I/O shared, administration exclusive | yes |
+| L3c | `block_volume::mutex_` of the **pool catalog** volume (`pool_catalog`) | catalog writes from `storage_pool::commit`, which holds L3 | yes |
+| L4 | `stripe_array::state_lock_` (`std::shared_mutex`) | zone table shape, volumes, index directory, capture cut | **never** |
+| L5 | `zone_runtime::lock` (ascending index if several) | one zone's runtime fields | **never** |
+| L6 | `band_allocator::mutex_` | `live_owner`, `durable_owner`, `pins`, spares, physical open/active accounting | never; physical commands are queued and issued after release |
+| L7 | `paged_index::mutex_` | tree, overlay, cache | only cold page loads (R4) |
+| L8 | `journal_pending::mutex_` | `completed_seq`, coverage, waiters, dirty-index set | never |
+| L9 | io queue inboxes | | never; no callbacks while held |
+
+The catalog volume has its own rank, L3c, because `storage_pool::commit` writes it while holding the
+pool lock. A user volume's L2 is always taken before L3.
+
+### 6.2 Who takes what
+
+- **Admission and member-write completion**: L4 shared, then L5, then L6, L7, L8 as needed. Memory
+  only.
+- **Capture and checkpoint capture**: L4 exclusive, then each dirty zone's L5 briefly, then L7 and L8.
+  Only pointer swaps. Encoding, barriers and writes happen after release.
+- **Reads**: L4 shared and L5 to snapshot `{band, generation, sealed, CRCs or tail copy}`, then I/O
+  with no locks, then a generation and band check.
+  - On a generation change (a racing reset), the read is redone against the new state, which means
+    zeros or new data. It does not return an error.
+  - On a band change (a remap), it is redone against the new band.
+- **Administration**: L4 exclusive for the in-memory change, then a synchronous checkpoint without L4.
+
+### 6.3 Rules
+
+- **R1** No thread holds L4 or L5 while waiting for device I/O, a commit or a checkpoint. Long
+  per-zone operations use `busy` instead (5.4).
+- **R2** I/O completion callbacks may take L4 shared, then L5–L8, and never wait.
+- **R3** Remap, reset, finish and drain set `busy` under L5, release it, and reacquire it only to
+  install results. Captures can always take L5 of a busy zone; they record its committed or current
+  fields, which are consistent under L5.
+- **R4** Cold `paged_index` loads remain under L7, on the maintenance-mode block path or for cold
+  checksum pages.
+- **R5** Debug builds wrap L3–L8 in a `ranked_mutex` that asserts the order on a thread-local stack.
+- **R6** Waits for the admission budget or for `commit_hard_bytes` happen before L4.
+
+### 6.4 Pool and block
+
+- `storage_pool` foreground I/O holds L3 shared during its synchronous array call.
+  `storage_pool::flush()` flushes groups 1..n, then group 0. Dependencies point only from the anchor
+  to data groups, so there are no cycles.
+- `block_volume` keeps L2 per translated transaction. It gains parallelism only across volumes and
+  through `prepare_read`.
+
+## 7. Asynchronous I/O: the `io/` module
+
+The dependency order becomes `base <- raid, device <- io <- meta <- array <- pool <- block`.
+
+### 7.1 Interface (shared core, freestanding)
+
+```cpp
+// include/tau/shora/io/io.hpp
+namespace tau::shora::io
+{
+enum class opcode : std::uint8_t { read, write, flush, zone_open, zone_close, zone_finish, zone_reset };
+struct request;
+using completion = void (*)(request&) noexcept;
+
+struct request                           // caller-owned; owned by the queue from submit() to `done`
+{
+    opcode op = opcode::read;
+    bool fua = false;
+    std::uint64_t offset = 0;            // device bytes; zone index for zone ops
+    std::span<std::uint8_t> data;        // caller-owned until `done`
+    completion done = nullptr;           // runs on the queue's completion thread
+    void* context = nullptr;
+    status result{};
+    std::uint32_t transferred = 0;
+    request* link = nullptr;             // queue-private
+};
+
+class queue
+{
+public:
+    virtual ~queue() = default;
+    virtual void submit(request& r) noexcept = 0;   // thread-safe, never blocks, never fails for capacity
+    virtual std::size_t reap(bool wait) noexcept = 0;
+    virtual void stop() noexcept = 0;
+    virtual std::uint32_t depth() const noexcept = 0;
+    virtual const void* flush_domain() const noexcept = 0;
+};
+} // namespace tau::shora::io
+```
+
+Semantics:
+
+- No ordering between requests. A barrier means waiting for the completions you depend on, then
+  submitting `flush`.
+- Sequential-zone writes are serialized by the issuer, `zone_write_depth` per member band.
+- A short or failed write is never retried. The band's cached WP is invalidated.
+
+### 7.2 Backends
+
+| Backend | Notes |
+|---|---|
+| `uring_queue` (`src/io/uring_queue.cpp`, optional liburing) | One ring per physical device, set up with `IORING_SETUP_SINGLE_ISSUER`, and **one issuer thread** per ring. That thread is the only one touching the submission queue and the only one reaping completions. `submit()` from any thread pushes onto a mutex-protected intrusive inbox (L9) and wakes the issuer through an eventfd registered with the ring. Requests use O_DIRECT `READ`/`WRITE`, with `RWF_DSYNC` for FUA; flush is `FSYNC` with `DATASYNC`. Zone operations are blocking ioctls on a helper thread. |
+| `thread_queue` | One worker per device calling the existing synchronous API. Fallback without liburing; gives file members concurrency. |
+| `inline_queue` | Executes on `submit`, delivers completions on `reap` on the caller's thread. |
+| `sim_queue` | Executes and completes in a seeded order drawn from `simulation_scheduler`; `power_cut_event` propagates out of `reap`. |
+
+`linux_zoned_device`'s per-write `observe` report is replaced by a per-band submitted WP. It is
+trusted after a successful report and invalidated on any error.
+
+### 7.3 Limits (`array_options`)
+
+| Option | Default | Bound |
+|---|---|---|
+| `queue_depth` | 32 per member | ring size |
+| `zone_write_depth` | 1 | in-flight writes per member band |
+| `writeback_bytes` | 256 MiB (0 disables staging) | staging plus in-flight write buffers |
+| `zone_batch_bytes` | min(8 MiB × data members, writeback / 16) | per-zone staging |
+| `read_inflight_bytes` | 64 MiB | outstanding read buffers |
+| `commit_soft_bytes` / `commit_hard_bytes` | 256 KiB / 4 MiB | pending journal state |
+| `group_max_bytes` | 1 MiB | one group |
+| `dirty_page_limit` | 4096 pages | index overlay |
+| `stripe_cache_bytes` | 64 MiB | verified stripe cache |
+| `readahead_streams` / `readahead_window` | 16 / 8 MiB | prefetch |
+| commit / checkpoint timers | 5 s when dirty / 30 s | threaded mode only |
+| `threads` | commit thread + one issuer per device | 0 = inline deterministic mode |
+
+Request and ticket pools are sized from these limits when the array opens.
+
+### 7.4 Execution modes and ownership
+
+- **Threaded mode**: one issuer/completion thread per device and one commit thread per array.
+- **Inline mode** (`threads = 0`, every simulator test): synchronous wrappers drive `reap` and the
+  commit steps on the caller's thread. Spontaneous commits run at the end of a public call, after its
+  locks are released, or on `tick()`.
+- After `power_cut_event`, the array may only be destroyed. Destructors issue no I/O. `close()`
+  (commit, checkpoint, stop threads) is the only clean shutdown, and the CLI, `apps/lab` and `control`
+  call it.
+
+### 7.5 Asynchronous array API
+
+```cpp
+enum class volume_op : std::uint8_t { read, write, append, write_zeroes, flush, open, close, finish, reset };
+struct volume_request
+{
+    volume_op op = volume_op::read;
+    bool fua = false;
+    std::uint64_t lba = 0;
+    std::uint32_t blocks = 0;
+    std::span<std::uint8_t> data;
+    std::uint64_t result_lba = 0;
+    status result{};
+    void (*done)(volume_request&) noexcept = nullptr;
+    void* context = nullptr;
+};
+class volume_view                        // from stripe_array::open_view(id); holds the lease
+{
+public:
+    void submit(volume_request& r);       // may block only on the admission budget (R6)
+    status run(volume_request& r);        // submit + wait
+};
+```
+
+The existing `write_volume`, `append_volume`, `read_volume`, `manage_volume` and `flush` become
+wrappers over `run`. `frontend_request` gains `bool fua`.
+
+## 8. Read path
+
+- **Parallel member reads.** Per-member shard reads are submitted together. The degraded path
+  (`read_stripe` reconstruction) runs on a CRC mismatch or an `unavailable` member.
+- **Sources by region.** Below the committed sealed count, data comes from members. Staged stripes
+  and the tail are served from RAM under the L5 snapshot. Beyond the completed WP, reads return zeros.
+- **Verified stripe cache** (`stripe_cache`, replacing `fragment_cache`): sealed-stripe shards keyed
+  by `(zone, generation, band, stripe, member)`, with an LRU byte bound.
+- **Read-ahead.** A stream contiguous three times in a row gets a window that starts at 2 stripes and
+  doubles up to `readahead_window`. Prefetch is charged to `read_inflight_bytes` and dropped when over
+  budget.
+- **RAID10.** Pick the copy whose member queue has fewer reads in flight, excluding pending targets.
+- **Translated volumes.** The map page cache keeps its adjustable 4096-page cap.
+
+## 9. Error model (D11)
+
+- **S1-1** splits `base.hpp`:
+  - `base/core.hpp`: literals, `errc`, `crc32c`, and checked arithmetic returning `result`. No
+    `<stdexcept>`, `<string>` or `<vector>`.
+  - `base/result.hpp`: `result<T>` and `status`. They hold `T` or `{errc, const char*}` and never
+    allocate. `TAU_SHORA_TRY` propagates errors.
+  - `base/byte_io.hpp`: a non-throwing `byte_reader` and `byte_writer`.
+  - `base.hpp` keeps `error`, `require`, `encoder` and `decoder`, and adds `value_or_throw`.
+- **Shared-core files in S1**: `meta/journal_format.*`, `meta/journal_replay.*` (sink callbacks,
+  4.6), `io/io.hpp` and `array/stripe_plan.*` (stripe, tail and coverage arithmetic). They use spans,
+  function pointers and caller-provided or fixed-capacity storage.
+- **CI**: `scripts/check_core.py` compiles that list with `-fno-exceptions -fno-rtti` on clang and
+  gcc, and rejects allocating standard headers.
+- **Boundary**: runtime classes convert with `value_or_throw`. `power_cut_event` stays confined to
+  `sim_queue` and the test rigs. Existing modules migrate later (PLAN item 9a).
+
+## 10. Testing
+
+### 10.1 Simulator changes (S1-2)
+
+- `storage_device::write_fua`. `memory_device::write_fua` persists only that write.
+- `power_cut_policy {drop_all, persist_all, prefix, random_subset}`, applied per device by
+  `native_rig::fork(policy, seed)` and `test_rig::fork(...)`. The default stays `drop_all`.
+- `memory_zoned_device::pointer_model {durable_at_submit (today), follows_data}`.
+- `file_zoned_device` pointer records written without a per-write fsync and made durable by `flush()`.
+
+### 10.2 Existing tests
+
+**Kept green before the switch.** In S1-7a–S1-7e every request still commits before it returns.
+`checkpoint_sequence()` keeps its name but means *durable commits*: it advances by exactly 1 for
+every public mutation that commits, whether by a journal transaction or by a checkpoint chosen by
+policy for that commit. So:
+
+- the relative assertions in `native_stripe_stream_tests` (stripe_test.cpp:29–62),
+  `checkpointed_block_test.cpp` (lines 282–775) and `advance_native_rebuild` (fixtures.hpp:301) stay
+  valid;
+- maintenance, replacement and rebuild steps advance it exactly when they publish, as today.
+
+**Geometry (finding N3).** The scaled defaults of 3.3 keep every existing test geometry valid in
+S1-7b with no fixture change:
+
+- `native_rig` `{512, 32, 28, 2, 4}` keeps `logical_max_open = 2` and `logical_max_active = 3`,
+  matching today's `active < max_active`, so tests with three active zones still pass;
+- `native_tail_tests` (6 physical / 5 logical zones, `{512, 512, 512, 0, 0}`, stripe_test.cpp:521–526)
+  gets `reserved_spares = 1` and the unlimited-device cap of 128.
+
+S1-7b adds a unit test of the default table. No test geometry needs to grow.
+
+**Writable reopen now writes a checkpoint (J4, nit N7).** From S1-7c, every writable assembly
+advances the store sequence once and rewrites one certificate bank before its first request. Tests
+that compare store sequences, certificate banks or media bytes *across* a reopen are rebased in
+S1-7c:
+
+| Test | Dependency on reopen | Rebase |
+|---|---|---|
+| `joined_block_checkpoints`, torn-certificate block (checkpointed_block_test.cpp:822–852) | takes `seq` from the writer object, derives the bank of *the write's* certificate, and copies the previous rig's bytes over it | the write now commits through the journal, and the last certificate belongs to the recovery or close checkpoint. The test calls `close()`, reads the store sequence with a read-only `checkpoint_store::assemble`, and tears that bank. The oracle (old or new root; writable only when intact) is unchanged. |
+| Fault loops that count `events` on a control rig and replay cut points (`native_faults`, `native_checksum_faults`, the replacement, maintenance, pool and block fault suites) | the open's recovery checkpoint now emits scheduler events before `act` | still deterministic, because control and cut both open writable. Cut points before the plan is set never fire; only the loop bound grows. No assertion change; noted so reviewers expect the longer runtime. |
+| Read-only and degraded reopens (`joined_block_checkpoints` member-missing loop, `checkpointed_recovery_boundaries` read-only suffix) | none: read-only and degraded assemblies write nothing (J8) | unchanged |
+| Within-object comparisons (`advance_native_rebuild`, maintenance_test.cpp:35/120, replacement_test.cpp:606/700, the checkpointed_block_test.cpp counters) | none | unchanged |
+
+`native_tail_tests` also calls `a.scrub()` directly after its appends (stripe_test.cpp:545). From
+S1-7d that scrub follows the 4.7.4 rules: it checks the referenced slot plus committed patches, so
+it passes without a checkpoint. The test's corruption step is rebased as listed below.
+
+Rebased in a specific increment:
+
+| Test | Increment | Change |
+|---|---|---|
+| `native_tail_tests` (stripe_test.cpp:498) | S1-7d | Tail slots are written only at checkpoints, so the test calls `close()` before corrupting slot 1, and its slot offsets follow T2. |
+| Every test writing v5–v7 media or decoding old payloads, plus the `native-checkpoint` fuzz corpus | S1-7a | v8 only |
+| `native_faults` (stripe_test.cpp) | S1-8a | "acknowledged append survives" becomes "append + flush survives; an unflushed append is absent, partially present as a prefix, or present". Reset and finish keep "acknowledged ⇒ durable". |
+| `native_stripe_stream_tests` | S1-8a, S1-12b | durable-commit counts; `lab::native_write_buffer` replaced by array staging in S1-12b |
+| `native_checksum_faults` (checksums_test.cpp) | S1-8a | flushed pointer survives |
+| `native_replacement_faults`, `native_replacement_foreground_faults` | S1-8a | flushed data survives; job state unchanged |
+| `native_maintenance_preemption`, `native_maintenance_faults` | S1-8a | data assertions need a flush; job assertions unchanged |
+| `pool_block_faults`, `physical_block_faults` (block_test.cpp) | S1-8b | flushed value survives; unflushed value is old, new or in flight |
+| `paged_block_faults` | S1-8b | as above |
+| `block_cache_tests`, `incremental_gc_tests` (cache_gc_test.cpp) | S1-8b | cache entries follow the in-RAM map; after recovery, a new attachment makes old entries unreachable (see finding 13 in 14) |
+| `native_stripe_verify_on_read`, `fragment_and_writeback_tests`, `native_stripe_pipeline`, `native_stripe_large_run`, `joined_block_checkpoints` | S1-8a/8b | rebased I/O counts: zero flushes per unflushed write, one transaction per FLUSH |
+| `native_pool_faults`, `pool_balance_tests`, `pool_balance_faults`, `live_pool_replacement_*`, `live_pool_lease_tests` | S1-8b | data needs a flush; administration and job state unchanged |
+| Tests that write, leave scope and reopen | S1-8a/8b | add `close()` (a rig helper does it mechanically) |
+
+Unchanged: device tests, standalone `paged_index` tests, `checkpoint_store` tests, RAID layout tests
+and `physical_report_hot_paths`.
+
+### 10.3 New fault matrices
+
+| Id | Increment | Matrix | Oracle |
+|---|---|---|---|
+| F1 | S1-4 | Codec: byte flips in header and payload; tears at every 512 B; stale epoch, slot, incarnation and membership epoch; header-only corruption followed by valid groups (resync); replicas differing only in per-copy fields (accepted) vs. in shared fields or payload (corrupt); missing `txn_end`; proof of loss; RAID10 pair placement. Fuzz target and golden vectors. | exact classification |
+| F2 | S1-5 | Raw commits: crash, torn, dropped and io_error at every event × 4 power-cut policies (8 seeds) × losses ≤ parity, for RAID0, mirror, RAID5 (3/4), RAID6 (4/5), RAID10 (4) | recovered ≥ last acknowledged; no partial transaction; repeated scans identical |
+| F3 | S1-8a, rerun S1-12a/12b | Native volatile-cache loss over 3 zones (sub-stripe, multi-stripe, full zone, appends, FLUSH, FUA, reset, finish), a cut after every op and at every event, all policies, both pointer models, losses ≤ parity; then writable reopen, write, scrub. S1-12b adds a spontaneous commit with staged data followed by FLUSH; FLUSH on volume A with staged data on volume B (finding 1); a **sustained writer with a FLUSH every N writes**, asserting that each FLUSH completes within a bounded number of rounds (N1a); **reset with staged, never-submitted batches followed by FLUSH** (N1b); and FLUSH-covered tail bytes sealed into a newer batch after the drain (N1c). | 2.2 checked by an independent oracle |
+| F4 | S1-7c | Checkpoint and recovery-checkpoint cuts; an epoch whose first transaction is torn on one replica and complete on another (finding 4); repeated recovery | J4, J8 |
+| F5 | S1-6, S1-7e | Index overlay vs. `std::map` oracle across captures and cuts; J6; context patches | equality, no reachable page overwritten |
+| F6 | S1-8b | GC reset, pool move, balance and cross-group writes with cuts at every event | 2.3, B1 |
+| F7 | S1-7c, S1-8a | Crash, then member loss, then replacement **before any writable checkpoint**, with journaled flushed data (finding 2); the same with `begin_repair` of a stale member; writes and flushes during rebuild | J5a–c; every flushed write survives |
+| F8 | S1-11, S1-12b | 4–8 threads, `sim_queue` reorder seeds, a TSan run (`--sanitizers=thread`), `ranked_mutex`; reset racing reads and writes; concurrent sustained writers and FLUSHers with a watchdog on FLUSH latency (N1); replacement started under load (J5a full flush, N4) | per-zone prefix; no lock-order assertion; TSan clean |
+| F9 | D8 job | `native_faults`, `pool_block_faults`, `paged_block_faults` built with `per_request_durability=y` | acknowledged ⇒ durable |
+| F10 | S1-7b, S1-7d | B1 property: random remap, reset and reclaim with cuts, never resetting a durably owned band (finding 5); a tail slot after reset with a crash before the certificate (finding 3) | the old checkpoint still assembles |
+| F11 | S1-13 | Crash with uncommitted stripes on up to `logical_max_active` zones; background remap with cuts; writes to a zone waiting for its remap | no `no_space` while a spare is reserved; oracle |
+
+### 10.4 Measuring progress without HC620 hardware
+
+`benchmarks/native-model.cpp` (target `shora_native_model`) and `benchmarks/native-model.py` produce
+JSONL. They do not touch `benchmarks/cmr/`.
+
+- **Exact counters** (acceptance checks): member flushes, FUA writes, metadata bytes per data byte,
+  reads during writes, checkpoints, groups per FLUSH.
+- **Timing model** (`timed_device`, a virtual clock per member): 240 MiB/s transfer, 8 ms for a
+  CMR↔SMR or non-sequential seek, 4.2 ms rotation for FUA writes and flushes with dirty data, 0.1 ms
+  per command; members overlap.
+  - Workloads: sequential 1 MiB QD16 with an end flush, 4 KiB appends with a flush every N, append
+    streams on 4 zones, translated 4 KiB overwrite.
+  - **Limits**: it is a model, not hardware. It is calibrated only against the single-disk 231 MiB/s,
+    ignores the drive cache, firmware and HBA, and is used for trends and relative comparisons, never
+    for S1 acceptance.
+- **CPU path**: tmpfs file members via `thread_queue` or `uring_queue`, once the pipeline exists
+  (S1-12b). The target is software throughput ≥ 2× the hardware targets.
+- **Baseline** of today's engine recorded by S1-3 in `benchmarks/README.md`.
+
+S1 acceptance itself (PLAN 5) is S1-20 on HC620.
+
+## 11. Implementation plan
+
+Every increment leaves the tree green: suite, both compilers, clang-tidy with zero warnings, format
+and `check_layers`. Each is meant to be one reviewable change under about 1,500 changed lines, tests
+included. **Hard** means a new protocol, format or recovery logic; **routine** means mechanical or
+isolated work.
+
+### 11.1 Increments
+
+| # | Increment | Content | Tests | Acceptance | Kind | ≈ lines |
+|---|---|---|---|---|---|---:|
+| S1-1 | Core error types | `core.hpp`, `result.hpp`, `byte_io.hpp`, `config.hpp`, `value_or_throw`, `check_core.py` + CI | unit tests | core TUs build with `-fno-exceptions -fno-rtti` (clang, gcc) | routine | 450 |
+| S1-2 | Simulator volatile cache | `write_fua`, power-cut policies, pointer models, `fork`, file_zoned without per-write fsync | device tests per policy and model | suite green with `drop_all`; a file_zoned write issues 0 fsyncs | routine | 700 |
+| S1-3 | Model benchmark | `shora_native_model`, `timed_device`, counters, README baseline | smoke test | deterministic; baseline recorded | routine | 650 |
+| S1-4 | Journal codec (core) | header and entries, `scan_member` with resync, `merge` with shared-field comparison and proof of loss, `replica_slot` (RAID10 pairs) | F1, fuzz, vectors | F1; 10-minute fuzz run clean | hard | 1,300 |
+| S1-5 | Journal runtime | rings, commit with barrier callback, `restart_epoch`, scan, replica scrub; per-member FUA and flush helpers in `checkpoint_store` | F2 | one commit = `replicas` FUA writes + barrier flushes | hard | 1,100 |
+| S1-6 | Deferred `paged_index` | overlay, `capture`, `checkpoint_durable`, J6, dirty limit | F5 (index part); existing index tests unchanged | 10^5 random ops equal the oracle; immediate mode byte-identical on media | hard | 1,000 |
+| S1-7a | Native v8 format | feature bits, journal descriptor (incl. `journal_membership`, logical open/active caps), journal region and deferred reserve at creation, reject v5–v7, replacement reserve check, `checkpoint_sequence` as a durable-commit counter, rigs to 12 MiB. Still one checkpoint per request. | format tests, rejection, fuzz corpus | suite green; v7 media refused with `unsupported` | hard | 800 |
+| S1-7b | In-place zones and band allocator | `zone_runtime`, in-place mutation, `band_allocator` (live/durable owners, pins, two reserved spares), `reclaim` through B1, logical open/active caps and `reserved_spares` with the scaled defaults of 3.3, T1 (monotonic tail version). Still one checkpoint per request. | F10 (B1 part); default-table unit test; full suite unchanged, no fixture geometry change | suite green; no copy of the zone table per request (counter) | hard | 1,150 |
+| S1-7c | Journaled zone deltas and replay | zone deltas (full tails, T3), checksum overlay hooked to the journal, capture/commit per request, `recover()` with sink, J4 new epoch on every writable assembly, J5a–c re-replay after maintenance publication, proof-of-loss refusal and `accept_journal_loss`, bounded resync window, `covered == completed_seq` assertion before live `recover()` | F4, F7 (pre-switch part), all existing fault suites unchanged except the cross-reopen rebases in 10.2 (N7) | 4 KiB RAID5×4 overwrite ≤ 4 data flushes + 2 FUA writes + 1 tail-slot barrier (was ≈ 12) | hard | 1,500 |
+| S1-7d | Tails at checkpoint only | drop per-request tail records, T2 slot rule, append patches, lazy tail recovery (4.6 step 5); scrub checks the referenced slot plus committed patches; rebuild checkpoints before `repair_tail_member` writes from the referenced version (4.7.4, N2) | F10 (tail part); rebuild and scrub with a tail changed since the last checkpoint; `native_tail_tests` rebased | tail-only write: one transaction, no slot write; scrub and rebuild pass with dirty tails | hard | 850 |
+| S1-7e | Block-map deltas | `index_delta`, context patches, block maps in deferred mode | F5 (context part); block and pool suites unchanged | a translated 4 KiB write = 1 transaction | hard | 900 |
+| S1-8a | Contract switch (native) and D8 | writes complete before commit (RAM tails); FLUSH/FUA commit with coverage; reset and finish with `busy` + synchronous commit; 5 s timer when dirty; `tick()`, `close()`, destructor without I/O; poison ⇒ EIO; `frontend_request::fua`; default `on_read`; `per_request_durability`; durability.md | F3, F7, F9; native tests migrated | a 4 KiB write without FLUSH issues 0 flushes; FLUSH ≤ 1 flush per domain + `replicas` FUA writes | hard | 1,500 |
+| S1-8b | Contract switch (pool and block) | GC, migration and balance flush order, FUA cross-group indexed writes, pool flush order, catalog rank L3c | F6; pool and block tests migrated | file integration scripts pass | hard | 1,200 |
+| S1-9 | `io/` interface | `io.hpp`, `inline_queue`, `thread_queue`, `sim_queue`; journal barriers on queues | queue unit tests; F2 under 16 reorder seeds | suite green | routine | 900 |
+| S1-10 | io_uring backend | `uring_queue` with issuer thread and inbox, submitted-WP tracking in the Linux adapter | regular-file uring tests; `linux-zoned.py` on null_blk in the VM | raw queue on tmpfs ≥ 2 GiB/s at QD32; null_blk run passes | routine | 850 |
+| S1-11 | Lock split and commit thread | L4–L8, `busy`, pointer-swap capture, commit thread, threaded/inline modes, `ranked_mutex` | F8 (sync member I/O); full suite inline | F8 clean; capture and commit overlap foreground admissions (counter) | hard | 1,300 |
+| S1-12a | Async pipeline | `volume_view`, tickets with in-order completion per zone, pipelined appends, admission budgets; no staging, so the contract is as after S1-8a | F3 rerun, F8 (pipeline part) | model RAID0×4 sequential ≥ 600 MiB/s virtual; 0 reads during writes | hard | 1,100 |
+| S1-12b | Write-back staging | batch FIFO with tags, derived `oldest_unrepresented_seq`, the FLUSH procedure (4.4), reset and finish handling, J5a full flush with admission closed (N4); lab write buffer removed | F3 staging cases (N1a–c), F8 | model RAID0×4 sequential ≥ 900 MiB/s virtual; tmpfs RAID0 ≥ 1.6 GiB/s; no FLUSH exceeds 2 rounds per zone (counter) | hard | 1,100 |
+| S1-13 | Background recovery remap | remap job, priority boost on first write, spare reservation | F11 | no `no_space` with a spare reserved; reads unblocked | hard | 700 |
+| S1-14 | Parity throughput | GF log/exp tables, vectorizable XOR, CRC-only verification on normal reads | property tests vs. the old code | RAID6 encode ≥ 1.5 GiB/s per core | routine | 450 |
+| S1-15 | Read path | parallel member reads, `stripe_cache`, read-ahead, RAID10 choice | read oracles under loss and corruption; invalidation | model RAID0×4 sequential read ≥ 900 MiB/s | routine | 900 |
+| S1-16 | ublk lab on the async API | `volume_request` per tag, volatile-cache and FUA attributes (off in D8), device failure on daemon exit or poison, no `UBLK_F_USER_RECOVERY` | ublk integration scripts in the VM | XFS/Btrfs zoned mount; fsx and fsstress smoke; a killed daemon fails the device | routine | 850 |
+| S1-17 | Job progress entries (optional) | `job_progress` for rebuild, maintenance and balance | F7 rerun | rebuilding 1 GiB ≤ 1 checkpoint per 30 s | routine | 700 |
+| S1-18 | Stripe intents (optional) | `stripe_intent`, adoption at recovery | F11 rerun | the remap is skipped when all shards verify | hard | 700 |
+| S1-19 | Docs | `architecture.md`, `durability.md`, `roadmap.md` | — | review | routine | docs |
+| S1-20 | HC620 acceptance | fio raw `zbd`, XFS and Btrfs on RAID0/10/5/6 with the dm-zoned script; evidence by the supervisor | — | PLAN 5 thresholds | routine | — |
+
+### 11.2 Order rationale
+
+- S1-1 to S1-3 are independent of each other.
+- S1-7a to S1-7e keep the old contract: every request commits before it returns. All existing fault
+  suites therefore exercise the new format and journal without assertion changes. The exceptions are
+  the v5–v7 rejection (7a) and the tail-slot layout test (7d).
+- B1 (S1-7b) lands before anything becomes asynchronous (finding 5).
+- Only S1-8a/8b and S1-12b change the user-visible contract.
+- S1-11 needs S1-9's queues. S1-12a needs S1-11's zone locks and S1-12b needs S1-12a. The throughput targets sit on S1-12a and
+  later, where the pipeline exists.
+
+## 12. Alternatives considered
+
+- **A bigger checkpoint instead of a log.** It keeps three barrier phases per FLUSH and the 192 KiB
+  limit. Rejected.
+- **One ring written to every member.** It writes `n` copies per commit, against D6. Rejected.
+- **Wrap-around rings.** They need a durable head pointer and log GC. Rejected in favour of restarting
+  each epoch at offset 0.
+- **Logging every request.** It logs tail bytes repeatedly and spends journal bandwidth on obsolete
+  checksums. Rejected in favour of coalesced deltas.
+- **Asynchronous commit and pipelined transactions.** Deferred (13.7).
+- **Making S1-8a write-through.** That means completing only after member writes and journaling tails
+  per request. Rejected by the supervisor's contract decision (2.7).
+
+## 13. Open questions
+
+The supervisor adopted the reviewer's answers. Status:
+
+1. **HC620 pointer after power loss.** Designed for "pointer ahead of data". Measure in S7, together
+   with recording the WCE setting.
+2. **Per-zone write depth.** Keep `zone_write_depth = 1` with large transfers. Measure zone write
+   plugging on kernels ≥ 6.10 in S1-10 and S1-20.
+3. **1024 logical zones / 192 KiB payload.** Separate RFC, needed before S6 full-disk runs.
+4. **Stripe unit.** Keep a 64 KiB unit for S1 (the `stripe_bytes ≤ 512 KiB` limit stays).
+5. **Index page replication.** Checkpoint pages stay replicated to every member in S1.
+6. **Timer.** 5 s commit, only when dirty (decided).
+7. **Asynchronous or pipelined commits.** Deferred until the S2 C2/C5 data.
+8. **Direct partial-shard writes for RAID0/1/10.** Deferred.
+9. **v5–v7.** Recreate only (decided, 3.1).
+10. **Block layer.** Single lock in S1 (decided).
+11. **Lost transaction.** Refused; read-only only with a force flag (decided, 4.6).
+
+Still open:
+
+- The default `logical_max_active` when a device reports unlimited (128 is proposed). It is also the
+  value advertised to XFS and Btrfs.
+- Whether the background remap (S1-13) should share rebuild's I/O budget or have its own.
+
+## 14. Review round 1: resolutions
+
+| # | Resolution |
+|---|---|
+| 1 | Coverage rule: `durable_seq` advances only to the oldest unrepresented completion; every FLUSH drains all staging of the array (4.4, 5.2, F3). |
+| 2 | `journal_membership` in the descriptor; re-replay after maintenance publication; recovery checkpoint before anything else (J5a–c, 4.7.1, F7). |
+| 3 | T1 monotonic `tail_version`; T2 never writes the durably referenced slot; lazy tail recovery after replay (4.7.3, 4.6 step 5, F10). |
+| 4 | J4: every writable assembly starts a new epoch before its first group (4.6 step 7, F4). |
+| 5 | Band allocator and B1 moved to S1-7b, before any asynchronous step (F10). |
+| 6 | Contract weakened to standard semantics: block atomicity, lost suffix, partial appends, partially visible incomplete requests (2.2, 2.3). |
+| 7 | 2.7: ublk fails the device, no user recovery, EIO after poison, volatile-cache and FUA attributes; S1-12b listed as a contract change. |
+| 8 | Comparison of payload and shared header fields only; resync forward in 4 KiB steps (4.2, 4.6 steps 2–3, 4.7.4). |
+| 9 | Persistent logical open/active caps enforced at admission; a transaction that does not fit the ring becomes a checkpoint (3.3, 4.4, 5.2). |
+| 10 | `busy` zones; no L4/L5 across I/O or commits; budget waits before L4; catalog rank L3c; actual lock names; io_uring single issuer thread with an inbox (6, 7.2). |
+| 11 | Two reserved spares, background remap (S1-13), optional intent adoption (S1-18) (5.4, F11). |
+| 12 | `checkpoint_sequence` redefined as a durable-commit counter; `native_tail_tests` rebased in S1-7d; S1-7a split into 7a–7e; journal region in the replacement size check (10.2, 3.2). |
+| 13 | **Kept as designed, with rationale.** `block_volume::set_cache` draws a fresh `random_uuid()` attachment for every attachment, and the attachment is part of every `record_cache` key (`cache_key::attachment`). Entries written before a crash are therefore unreachable after reassembly, whatever sequence numbers the recovered map reuses. New invariant: a recovered or reopened `block_volume` never reuses an attachment id. A test in S1-8b reattaches the same cache device after a crash and checks for zero hits on old entries. No sequence gap is added. |
+| 14 (nits) | Reads racing a reset see the new generation (6.2); capture only swaps pointers under L4 (4.4, 4.5); replay applies through `replay_sink` callbacks (4.6); RAID10 replicas on one mirror pair (4.1); throughput targets moved to S1-12a and later (11); J8 reworded to cover reclaims and remaps (4.8). |
+
+### Review round 2
+
+| # | Resolution |
+|---|---|
+| N1 | `oldest_unrepresented_seq` is derived from a per-zone FIFO of tagged batches and is never latched. The FLUSH procedure forces every batch tagged ≤ target and repeats capture until `durable_seq ≥ target`, which bounds it to two rounds per zone. Reset discards a zone's batches and finish drains them. F3 and F8 get sustained-writer, reset-with-staged-data and tail-resealing cases (4.4, 5.1, 5.2, 5.4, S1-12b). |
+| N2 | Scrub checks the referenced slot plus committed patches. Rebuild checkpoints before `repair_tail_member`, which writes from the referenced version only (4.7.4, S1-7d). |
+| N3 | Defaults scale with the geometry: `logical_max_active = max_active - max(1, h)` and `reserved_spares = min(2, physical - logical)`. The existing test geometries keep today's limits; 10.2 lists them, and no fixture changes (3.3). |
+| N4 | J5a is a full FLUSH with admission closed until J5c's checkpoint. A live `recover()` asserts `covered == completed_seq` (4.7.1). |
+| N5 | `logical_max_open = max_open - min(3, max_open / 4)`; 128 when unlimited (3.3). |
+| N6 | Resync is limited to a `group_max_bytes` window, and a candidate needs a valid payload CRC and a correct `replica_slot` (4.6 step 2). |
+| N7 | Cross-reopen tests are listed in 10.2 under S1-7c. Only the torn-certificate block in `joined_block_checkpoints` needs a rebase. |
