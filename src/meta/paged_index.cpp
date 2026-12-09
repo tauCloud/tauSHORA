@@ -1,4 +1,5 @@
 #include <tau/shora/device/file_device.hpp>
+#include <tau/shora/meta/journal_format.hpp>
 #include <tau/shora/meta/paged_index.hpp>
 
 #include <algorithm>
@@ -7,6 +8,8 @@
 
 namespace tau::shora
 {
+static_assert(paged_index::max_deferred_changes == journal_format::max_index_changes);
+
 bool paged_index::page_ref::operator<(const page_ref& b) const
 {
     return std::tie(slot, generation, checksum) < std::tie(b.slot, b.generation, b.checksum);
@@ -197,7 +200,7 @@ void paged_index::recover(std::span<const std::uint8_t> bytes)
 byte_buffer paged_index::context() const
 {
     std::scoped_lock lock(mutex_);
-    return context_;
+    return publication_ == index_publication::deferred ? live_context_ : context_;
 }
 
 byte_buffer paged_index::encode(const index_node& n, const page_ref& r) const
@@ -398,28 +401,35 @@ void paged_index::mark(std::uint32_t slot, bool used)
     }
 }
 
-std::uint32_t paged_index::allocate(index_transaction& tx)
+// The first clear bit of `bits` at or after the allocation cursor's word, wrapping; UINT32_MAX if none.
+std::uint32_t paged_index::next_free(const std::vector<std::uint64_t>& bits) const
 {
-    require(used_ + tx.allocated.size() < pages_, errc::no_space, "index transaction cannot allocate COW pages");
     auto first = cursor_ / 64;
-    for (std::size_t scanned = 0; scanned < bitmap_.size(); ++scanned)
+    for (std::size_t scanned = 0; scanned < bits.size(); ++scanned)
     {
-        auto word = (first + scanned) % bitmap_.size();
-        auto available = ~bitmap_[word];
-        if (word == bitmap_.size() - 1 && pages_ % 64)
+        auto word = (first + scanned) % bits.size();
+        auto available = ~bits[word];
+        if (word == bits.size() - 1 && pages_ % 64)
         {
             available &= (1ULL << (pages_ % 64)) - 1;
         }
         if (available)
         {
-            auto slot = static_cast<std::uint32_t>(word * 64 + std::countr_zero(available));
-            tx.allocated.push_back(slot);
-            mark(slot, true);
-            cursor_ = slot;
-            return slot;
+            return static_cast<std::uint32_t>(word * 64 + std::countr_zero(available));
         }
     }
-    throw error(errc::corrupt, "index allocation bitmap disagrees with count");
+    return UINT32_MAX;
+}
+
+std::uint32_t paged_index::allocate(index_transaction& tx)
+{
+    require(used_ + tx.allocated.size() < pages_, errc::no_space, "index transaction cannot allocate COW pages");
+    auto slot = next_free(bitmap_);
+    require(slot != UINT32_MAX, errc::corrupt, "index allocation bitmap disagrees with count");
+    tx.allocated.push_back(slot);
+    mark(slot, true);
+    cursor_ = slot;
+    return slot;
 }
 
 paged_index::page_ref paged_index::edit(
@@ -519,24 +529,39 @@ std::optional<paged_index::index_payload> paged_index::get(std::uint64_t key) co
     std::scoped_lock lock(mutex_);
     require(!poisoned_, errc::unavailable, "index needs reassembly after interrupted publication");
     require(key < key_limit_, errc::bounds, "index key out of range");
+    // The overlay holds a node and all its ancestors, so a lookup that leaves it never returns to it.
     auto ref = root_;
     std::uint64_t prefix = 0;
-    for (int level = height_; ref.present(); --level)
+    index_node loaded;
+    for (int level = height_;; --level)
     {
-        auto n = load(ref, static_cast<std::uint8_t>(level), prefix);
+        const auto at = static_cast<std::uint8_t>(level);
+        const index_node* n = nullptr;
+        if (auto it = overlay_.find({at, prefix}); it != overlay_.end())
+        {
+            n = &it->second.node;
+        }
+        else if (ref.present())
+        {
+            loaded = load(ref, at, prefix);
+            n = &loaded;
+        }
+        else
+        {
+            return {};
+        }
         auto slot = static_cast<unsigned>((key >> (level * 6)) & 63);
-        if (!(n.mask & (1ULL << slot)))
+        if (!(n->mask & (1ULL << slot)))
         {
             return {};
         }
         if (!level)
         {
-            return n.values[slot];
+            return n->values[slot];
         }
-        ref = n.children[slot];
+        ref = n->children[slot];
         prefix = (prefix << 6) | slot;
     }
-    return {};
 }
 
 void paged_index::apply(std::span<const index_change> input, std::optional<byte_buffer> context)
@@ -552,6 +577,7 @@ void paged_index::apply_joined(
 )
 {
     std::scoped_lock lock(mutex_);
+    require(publication_ == index_publication::immediate, errc::invalid, "a deferred index publishes through capture");
     require(
         !poisoned_ && store_.writable() && membership_epoch_ == store_.membership_epoch(),
         errc::read_only,
@@ -771,6 +797,7 @@ bool paged_index::repair_membership_step()
 {
     std::scoped_lock lock(mutex_);
     require(!poisoned_ && store_.writable(), errc::read_only, "index reconstruction needs healthy enrolled members");
+    require(!dirty_count() && !pending_, errc::invalid, "index reconstruction needs a clean overlay");
     if (membership_epoch_ == store_.membership_epoch())
     {
         return true;
@@ -865,7 +892,7 @@ paged_index::statistics paged_index::stats() const
 {
     std::scoped_lock lock(mutex_);
     return {
-        entries_,
+        publication_ == index_publication::deferred ? live_entries_ : entries_,
         reads_,
         writes_,
         hits_,
@@ -875,5 +902,474 @@ paged_index::statistics paged_index::stats() const
         pages_,
         height_
     };
+}
+
+// --- Deferred publication (RFC 0023 4.7.2) ---------------------------------------------------------
+
+void paged_index::set_publication(index_publication mode, std::uint32_t dirty_page_limit)
+{
+    std::scoped_lock lock(mutex_);
+    require(!dirty_count() && !pending_, errc::invalid, "index publication changes need a clean overlay");
+    require(
+        mode == index_publication::immediate || (!owned_store_ && publisher_),
+        errc::invalid,
+        "standalone indexes publish immediately"
+    );
+    const auto limit = dirty_page_limit ? dirty_page_limit : std::min(default_dirty_page_limit, pages_);
+    require(
+        limit >= 2U * (height_ + 1U) && limit <= pages_,
+        errc::bounds,
+        "index dirty page limit must hold two root paths and fit the arena"
+    );
+    publication_ = mode;
+    dirty_limit_ = limit;
+    live_entries_ = entries_;
+    live_context_ = context_;
+}
+
+index_publication paged_index::publication() const
+{
+    std::scoped_lock lock(mutex_);
+    return publication_;
+}
+
+// Overlay nodes, plus one for a context the durable root does not carry.
+std::size_t paged_index::dirty_count() const
+{
+    const bool context = publication_ == index_publication::deferred && live_context_ != context_;
+    return overlay_.size() + (context ? 1 : 0);
+}
+
+bool paged_index::fresh(const overlay_node& node) const
+{
+    return !pending_ || node.captured_by != pending_->id || node.changed;
+}
+
+std::size_t paged_index::dirty_pages() const
+{
+    std::scoped_lock lock(mutex_);
+    return dirty_count();
+}
+
+bool paged_index::checkpoint_due() const
+{
+    std::scoped_lock lock(mutex_);
+    const auto dirty = dirty_count();
+    return dirty && dirty >= std::min<std::size_t>(dirty_limit_, (pages_ - used_) / 2);
+}
+
+void paged_index::count_overlay(const overlay_node& node, bool add)
+{
+    const std::uint32_t filled = node.node.mask ? 1 : 0;
+    const std::uint32_t based = node.base.present() ? 1 : 0;
+    overlay_pages_ = add ? overlay_pages_ + filled : overlay_pages_ - filled;
+    overlay_bases_ = add ? overlay_bases_ + based : overlay_bases_ - based;
+}
+
+// Applies `changes` (sorted, one subtree) to the node at (level, prefix), copying it into the batch
+// from the overlay, or from the durable page `ref`, or as an empty node. Returns whether it changed;
+// a changed node marks its parent changed too, so the overlay always holds whole paths to the root.
+bool paged_index::stage(
+    stage_batch& batch,
+    std::uint8_t level,
+    std::uint64_t prefix,
+    const page_ref& ref,
+    std::span<const index_change> changes
+) const
+{
+    const node_key key{level, prefix};
+    auto it = batch.nodes.find(key);
+    if (it == batch.nodes.end())
+    {
+        staged_node staged;
+        // A batch that visits more nodes than the dirty limit could never be admitted, even into an
+        // empty overlay; this also bounds the staging memory.
+        require(batch.nodes.size() < batch.limit, errc::bounds, "index batch exceeds the dirty page limit");
+        if (auto o = overlay_.find(key); o != overlay_.end())
+        {
+            staged.entry = o->second;
+        }
+        else
+        {
+            staged.entry.node.level = level;
+            staged.entry.node.prefix = prefix;
+            if (ref.present())
+            {
+                staged.entry.node = load(ref, level, prefix);
+            }
+            staged.entry.base = ref;
+            staged.added = true;
+            ++batch.added;
+        }
+        it = batch.nodes.emplace(key, staged).first;
+    }
+    auto& n = it->second.entry.node;
+    bool changed = false;
+    if (!level)
+    {
+        for (const auto& c : changes)
+        {
+            auto slot = static_cast<unsigned>(c.key & 63);
+            bool present = (n.mask >> slot) & 1;
+            if (c.value)
+            {
+                if (!present || n.values[slot] != *c.value)
+                {
+                    n.values[slot] = *c.value;
+                    n.mask |= 1ULL << slot;
+                    changed = true;
+                }
+                if (!present)
+                {
+                    ++batch.entries;
+                }
+            }
+            else if (present)
+            {
+                n.values[slot] = {};
+                n.mask &= ~(1ULL << slot);
+                --batch.entries;
+                changed = true;
+            }
+        }
+    }
+    else
+    {
+        for (std::size_t begin = 0; begin < changes.size();)
+        {
+            auto slot = static_cast<unsigned>((changes[begin].key >> (level * 6)) & 63);
+            auto end = begin + 1;
+            while (end < changes.size() && ((changes[end].key >> (level * 6)) & 63) == slot)
+            {
+                ++end;
+            }
+            const auto child = (prefix << 6) | slot;
+            const auto child_ref = (n.mask >> slot) & 1 ? n.children[slot] : page_ref{};
+            if (stage(
+                    batch,
+                    static_cast<std::uint8_t>(level - 1),
+                    child,
+                    child_ref,
+                    changes.subspan(begin, end - begin)
+                ))
+            {
+                changed = true;
+                if (batch.nodes.at({static_cast<std::uint8_t>(level - 1), child}).entry.node.mask)
+                {
+                    n.mask |= 1ULL << slot;
+                }
+                else
+                {
+                    n.mask &= ~(1ULL << slot);
+                }
+            }
+            begin = end;
+        }
+    }
+    it->second.touched |= changed;
+    return changed;
+}
+
+void paged_index::apply_deferred(std::span<const index_change> input, std::optional<byte_buffer> context)
+{
+    std::scoped_lock lock(mutex_);
+    require(publication_ == index_publication::deferred, errc::invalid, "index is not in deferred publication");
+    require(!poisoned_, errc::unavailable, "index needs reassembly after interrupted publication");
+    require(
+        (!input.empty() || context.has_value()) && input.size() <= max_deferred_changes,
+        errc::bounds,
+        "index transaction exceeds mutation budget"
+    );
+    auto next_context = context ? std::move(*context) : live_context_;
+    require(next_context.size() <= max_context, errc::bounds, "index context exceeds budget");
+    std::vector<index_change> changes(input.begin(), input.end());
+    std::sort(changes.begin(), changes.end(), [](const auto& a, const auto& b) { return a.key < b.key; });
+    for (std::size_t i = 0; i < changes.size(); ++i)
+    {
+        require(
+            changes[i].key < key_limit_ && (!i || changes[i - 1].key != changes[i].key),
+            errc::invalid,
+            "invalid or duplicate index key"
+        );
+    }
+    // A read-only assembly is replaying: the overlay it rebuilds can be the dirty limit plus the capture
+    // that was in flight (J7), and it cannot checkpoint, so only the arena bounds it there.
+    const bool replay = !store_.writable();
+    const std::uint64_t limit = replay ? pages_ : dirty_limit_;
+    stage_batch batch;
+    batch.entries = live_entries_;
+    batch.limit = limit;
+    if (!changes.empty())
+    {
+        (void)stage(batch, height_, 0, root_, changes);
+    }
+    // Admission. The whole overlay (`filled` nodes with entries, `bases` with a durable page) is what
+    // the next capture places if the capture in flight is abandoned; the fresh part (nodes changed
+    // since that capture) is what remains once it is durable. J7: the fresh part stays within the
+    // dirty limit, so replay never needs more than that limit plus the capture in flight.
+    std::uint64_t filled = overlay_pages_;
+    std::uint64_t bases = overlay_bases_;
+    std::uint64_t fresh_nodes = pending_ ? fresh_nodes_ : overlay_.size();
+    std::uint64_t fresh_pages = pending_ ? fresh_pages_ : overlay_pages_;
+    std::uint64_t own_nodes = 0;
+    std::uint64_t own_pages = 0;
+    for (const auto& [key, staged] : batch.nodes)
+    {
+        if (!staged.touched)
+        {
+            continue;
+        }
+        const std::uint64_t page = staged.entry.node.mask ? 1 : 0;
+        ++own_nodes;
+        own_pages += page + (staged.entry.base.present() ? 1 : 0);
+        if (staged.added)
+        {
+            ++fresh_nodes;
+        }
+        else
+        {
+            const auto& old = overlay_.at(key);
+            filled -= old.node.mask ? 1 : 0;
+            bases -= old.base.present() ? 1 : 0;
+            if (fresh(old))
+            {
+                fresh_pages -= old.node.mask ? 1 : 0;
+            }
+            else
+            {
+                ++fresh_nodes;
+            }
+        }
+        filled += page;
+        fresh_pages += page;
+        bases += staged.entry.base.present() ? 1 : 0;
+    }
+    if (!own_nodes && next_context == live_context_)
+    {
+        return;
+    }
+    // A batch whose own nodes exceed the limit, or whose new and replaced pages exceed the arena,
+    // can never be admitted: that is a caller error, not a reason to checkpoint and retry.
+    require(
+        own_nodes <= limit && own_pages <= pages_,
+        errc::bounds,
+        "index batch exceeds the dirty page limit or the arena"
+    );
+    const std::uint64_t free_after = pages_ - (pending_ ? pending_->used_after : used_);
+    require(
+        fresh_nodes <= limit && fresh_pages <= free_after && filled <= pages_ - used_
+            && used_ + filled <= pages_ - (height_ + 1U) + bases,
+        errc::no_space,
+        "index overlay would exceed its dirty page limit or COW reserve"
+    );
+    try
+    {
+        for (auto& [key, staged] : batch.nodes)
+        {
+            if (staged.touched)
+            {
+                staged.entry.changed = true;
+                overlay_.insert_or_assign(key, staged.entry);
+            }
+        }
+    }
+    catch (...)
+    {
+        poisoned_ = true;
+        throw;
+    }
+    overlay_pages_ = static_cast<std::uint32_t>(filled);
+    overlay_bases_ = static_cast<std::uint32_t>(bases);
+    fresh_nodes_ = static_cast<std::uint32_t>(fresh_nodes);
+    fresh_pages_ = static_cast<std::uint32_t>(fresh_pages);
+    live_entries_ = batch.entries;
+    live_context_ = std::move(next_context);
+}
+
+result<paged_index::index_capture> paged_index::capture(std::uint64_t next_sequence)
+{
+    std::scoped_lock lock(mutex_);
+    if (publication_ != index_publication::deferred)
+    {
+        return fail(errc::invalid, "index capture needs deferred publication");
+    }
+    if (poisoned_)
+    {
+        return fail(errc::unavailable, "index needs reassembly after interrupted publication");
+    }
+    if (pending_)
+    {
+        if (store_.sequence() >= pending_->sequence)
+        {
+            // Its checkpoint committed without checkpoint_durable: the tree in RAM is stale (J6).
+            poisoned_ = true;
+            return fail(errc::unavailable, "index capture committed without acknowledgement");
+        }
+        return fail(errc::invalid, "an index capture is in flight");
+    }
+    if (next_sequence != store_.sequence() + 1)
+    {
+        return fail(errc::invalid, "index capture needs the next checkpoint sequence");
+    }
+    if (overlay_pages_ > pages_ - used_ || used_ + overlay_pages_ > pages_ - (height_ + 1U) + overlay_bases_)
+    {
+        return fail(errc::no_space, "index capture does not fit the free arena pages");
+    }
+    pending_capture next;
+    next.id = ++captures_;
+    next.sequence = next_sequence;
+    next.entries = live_entries_;
+    next.root = root_;
+    next.context = live_context_;
+    index_capture out;
+    out.sequence = next_sequence;
+    out.id = next.id;
+    auto taken = bitmap_;
+    // Children first: (level, prefix) order visits every level before its parents'.
+    for (auto& [key, e] : overlay_)
+    {
+        const auto [level, prefix] = key;
+        if (level)
+        {
+            for (unsigned i = 0; i < 64; ++i)
+            {
+                if (!((e.node.mask >> i) & 1))
+                {
+                    e.node.children[i] = {};
+                }
+                else if (
+                    auto child = overlay_.find({static_cast<std::uint8_t>(level - 1), (prefix << 6) | i});
+                    child != overlay_.end()
+                )
+                {
+                    // While a child is in the overlay, reads never use this ref, so a capture that
+                    // fails leaves nothing stale behind.
+                    e.node.children[i] = child->second.captured;
+                }
+                if (((e.node.mask >> i) & 1) && !e.node.children[i].present())
+                {
+                    poisoned_ = true;
+                    return fail(errc::corrupt, "index overlay node lacks a child page");
+                }
+            }
+        }
+        e.captured = {};
+        e.captured_by = next.id;
+        e.changed = false;
+        if (e.base.present())
+        {
+            next.retired.push_back(e.base);
+            out.retire.push_back(e.base.slot);
+        }
+        if (e.node.mask)
+        {
+            auto slot = next_free(taken);
+            if (slot == UINT32_MAX)
+            {
+                poisoned_ = true;
+                return fail(errc::corrupt, "index allocation bitmap disagrees with count");
+            }
+            taken[slot / 64] |= 1ULL << (slot % 64);
+            cursor_ = slot;
+            page_ref ref{slot, next_sequence, 0};
+            auto bytes = encode(e.node, ref);
+            ref.checksum = crc32c(bytes);
+            e.captured = ref;
+            next.allocated.push_back(slot);
+            out.page_bytes.push_back(std::move(bytes));
+        }
+        if (level == height_)
+        {
+            next.root = e.captured;
+        }
+    }
+    next.used_after = static_cast<std::uint32_t>(used_ + next.allocated.size() - next.retired.size());
+    out.pages.reserve(out.page_bytes.size());
+    for (std::size_t i = 0; i < out.page_bytes.size(); ++i)
+    {
+        out.pages.push_back({offset_ + static_cast<std::uint64_t>(next.allocated[i]) * page_size, out.page_bytes[i]});
+    }
+    out.root = checkpoint(next.root, next.entries, next.context);
+    pending_ = std::move(next);
+    fresh_nodes_ = 0;
+    fresh_pages_ = 0;
+    return out;
+}
+
+void paged_index::abandon_capture(std::uint64_t id)
+{
+    std::scoped_lock lock(mutex_);
+    if (!pending_ || pending_->id != id)
+    {
+        throw error(errc::invalid, "index capture to abandon is not in flight");
+    }
+    if (store_.sequence() >= pending_->sequence)
+    {
+        poisoned_ = true;
+        throw error(errc::invalid, "an abandoned index capture reached media");
+    }
+    // Its pages are unreachable; the overlay still holds every node, so the next capture places all.
+    pending_.reset();
+}
+
+void paged_index::checkpoint_durable(const index_capture& captured)
+{
+    std::scoped_lock lock(mutex_);
+    if (publication_ != index_publication::deferred || !pending_ || pending_->id != captured.id
+        || pending_->sequence != captured.sequence || store_.sequence() != captured.sequence)
+    {
+        poisoned_ = true;
+        throw error(errc::invalid, "index checkpoint is not the capture in flight");
+    }
+    auto done = std::move(*pending_);
+    pending_.reset();
+    for (auto slot : done.allocated)
+    {
+        mark(slot, true);
+    }
+    for (const auto& old : done.retired)
+    {
+        mark(old.slot, false);
+        if (auto it = cache_index_.find(old); it != cache_index_.end())
+        {
+            cache_.erase(it->second);
+            cache_index_.erase(it);
+        }
+    }
+    used_ = done.used_after;
+    writes_ += done.allocated.size();
+    root_ = done.root;
+    entries_ = done.entries;
+    context_ = std::move(done.context);
+    // Nodes changed after the capture stay dirty against the new durable tree; the rest leave the
+    // overlay. A node that entered the overlay after the capture was clean in it, so its base holds.
+    for (auto it = overlay_.begin(); it != overlay_.end();)
+    {
+        auto& e = it->second;
+        if (e.captured_by != done.id)
+        {
+            ++it;
+            continue;
+        }
+        count_overlay(e, false);
+        if (e.changed)
+        {
+            e.base = e.captured;
+            count_overlay(e, true);
+            ++it;
+            continue;
+        }
+        if (e.captured.present())
+        {
+            try
+            {
+                remember(e.captured, e.node);
+            }
+            catch (const std::bad_alloc&)
+            {
+            }
+        }
+        it = overlay_.erase(it);
+    }
 }
 } // namespace tau::shora

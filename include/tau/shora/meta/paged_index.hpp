@@ -3,9 +3,20 @@
 
 #include <array>
 #include <list>
+#include <map>
+#include <utility>
 
 namespace tau::shora
 {
+// How an index publishes its changes (RFC 0023 4.7.2). Immediate: every apply() writes its COW pages
+// and commits a root. Deferred (embedded indexes only): apply_deferred() changes a RAM overlay, and
+// the owner publishes the overlay at its checkpoints through capture() and checkpoint_durable().
+enum class index_publication : std::uint8_t
+{
+    immediate,
+    deferred
+};
+
 // Persistent fixed-value radix index on protected HDD conventional metadata.
 // Owns an independent checkpoint_store, or borrows a native checkpoint_store with an atomic root
 // publisher. Native-owned block mappings use the embedded form.
@@ -31,6 +42,10 @@ public:
     static constexpr std::uint32_t page_size = 4096, max_pages = 1U << 24;
     static constexpr std::size_t max_changes = 64;
     static constexpr std::size_t max_context = 32_KiB;
+    // One apply_deferred() batch: the change bound of one journal index_delta (4.3).
+    static constexpr std::size_t max_deferred_changes = 65536;
+    // The default overlay limit (array_options::dirty_page_limit, 7.3).
+    static constexpr std::uint32_t default_dirty_page_limit = 4096;
     paged_index(checkpoint_store store, std::uint64_t key_limit, std::uint32_t pages, std::size_t cache_pages = 64);
     explicit paged_index(checkpoint_store store, std::size_t cache_pages = 64);
     using root_publisher = std::function<void(const byte_buffer&)>;
@@ -73,6 +88,73 @@ public:
     static constexpr std::size_t max_cache_pages = 4096;
     void set_cache_pages(std::size_t pages);
 
+    // --- Deferred publication (RFC 0023 4.7.2) ---------------------------------------------------
+    //
+    // The overlay holds every node changed since the durable checkpoint, keyed by (level, prefix), and
+    // get(), context() and stats().entries read through it. J7: the nodes changed since the capture in
+    // flight (all of them when none is) never exceed the dirty page limit, so the overlay replay can
+    // need is that limit plus the one capture in flight, whose nodes stay until checkpoint_durable().
+    //
+    // At most one capture is in flight. Its owner ends it with exactly one of checkpoint_durable()
+    // (its checkpoint committed) or abandon_capture() (it provably never reached the store). Any other
+    // ending (a mismatched acknowledgement, or a commit the index learns of without one) poisons the
+    // index: only a reassembly from media recovers it.
+    //
+    // Switches the mode. Deferred needs an embedded index; either switch needs a clean overlay and
+    // context and no capture in flight (errc::invalid). The dirty page limit must hold two root paths,
+    // 2 * (height + 1), and fit the arena (errc::bounds); 0 means min(default, arena pages).
+    void set_publication(index_publication mode, std::uint32_t dirty_page_limit = 0);
+    index_publication publication() const;
+
+    // What one checkpoint publishes for this index. The owner writes `pages` with the checkpoint
+    // (checkpoint_store::publish_with_pages) and embeds `root` in the payload it commits, at store
+    // sequence `sequence`. Move-only: `pages` views the buffers in `page_bytes`.
+    struct index_capture
+    {
+        byte_buffer root;
+        std::vector<checkpoint_store::auxiliary_page> pages;
+        std::vector<std::uint32_t> retire; // freed once this checkpoint is durable
+        std::uint64_t sequence = 0;
+        std::uint64_t id = 0; // which capture, for checkpoint_durable() and abandon_capture()
+        std::vector<byte_buffer> page_bytes;
+
+        index_capture() = default;
+        index_capture(index_capture&&) = default;
+        index_capture& operator=(index_capture&&) = default;
+        index_capture(const index_capture&) = delete;
+        index_capture& operator=(const index_capture&) = delete;
+        ~index_capture() = default;
+    };
+
+    // Atomic batch into the overlay: the apply() rules, up to max_deferred_changes changes. Nothing is
+    // written; works on a read-only assembly (replay), where the dirty page limit does not apply: the
+    // replayed overlay can be that limit plus the capture that was in flight, and a read-only
+    // assembly cannot checkpoint. A refused batch changes nothing:
+    // - errc::bounds: the batch alone visits more nodes than the dirty page limit, or needs more
+    //   pages than the arena has; it can never be admitted.
+    // - errc::no_space: the overlay is full (J7), or a capture could not place it (free arena pages,
+    //   COW reserve). With no capture in flight the owner checkpoints and retries; with one in flight
+    //   it waits for checkpoint_durable() and retries. With a clean overlay it means the index is full.
+    void apply_deferred(std::span<const index_change> input, std::optional<byte_buffer> context = {});
+    // Encodes the overlay children-first into pages of generation `next_sequence`, which must be the
+    // store's next sequence, in slots free in the durable bitmap and not taken earlier in this capture;
+    // the slots the overlay replaces go to `retire`. A capture never writes a page the durable tree
+    // references. Nodes changed after it stay dirty. errc::invalid while another capture is in flight.
+    result<index_capture> capture(std::uint64_t next_sequence);
+    // After the checkpoint carrying `captured` is durable (store sequence == captured.sequence): the
+    // captured tree becomes the durable tree, its retired slots are freed, and the nodes not changed
+    // since the capture leave the overlay. J6: a slot retired while that checkpoint was in flight
+    // belongs to the next capture's `retire` and is freed only when that one is durable.
+    void checkpoint_durable(const index_capture& captured);
+    // Ends the capture `id` whose checkpoint failed before its commit: its pages are unreachable, and
+    // the next capture places the whole overlay again. errc::invalid (and poisoned) if the store has
+    // already reached its sequence.
+    void abandon_capture(std::uint64_t id);
+    // Overlay nodes, plus one while the context differs from the durable one.
+    std::size_t dirty_pages() const;
+    // dirty_pages() is non-zero and at least min(dirty page limit, free arena pages / 2) (4.5).
+    bool checkpoint_due() const;
+
 private:
     struct page_ref
     {
@@ -94,6 +176,27 @@ private:
         std::uint64_t prefix = 0, mask = 0;
         std::array<index_payload, 64> values{};
         std::array<page_ref, 64> children{};
+    };
+
+    struct overlay_node
+    {
+        index_node node;   // live content; children[] are the refs of clean children
+        page_ref base;     // this node in the durable tree: retired by the next capture
+        page_ref captured; // this node in the capture `captured_by`
+        std::uint64_t captured_by = 0;
+        bool changed = false; // changed since capture `captured_by`
+    };
+
+    using node_key = std::pair<std::uint8_t, std::uint64_t>; // (level, prefix): children sort first
+
+    struct pending_capture
+    {
+        std::uint64_t id = 0, sequence = 0, entries = 0;
+        page_ref root;
+        byte_buffer context;
+        std::vector<std::uint32_t> allocated;
+        std::vector<page_ref> retired;
+        std::uint32_t used_after = 0;
     };
 
     struct cached_node
@@ -141,6 +244,16 @@ private:
     };
 
     std::optional<std::vector<page_visit>> repair_;
+    index_publication publication_ = index_publication::immediate;
+    std::uint32_t dirty_limit_ = default_dirty_page_limit;
+    std::map<node_key, overlay_node> overlay_;
+    // Overlay nodes with entries (each needs a page at capture) and with a durable base.
+    std::uint32_t overlay_pages_ = 0, overlay_bases_ = 0;
+    // While a capture is in flight: overlay nodes changed since it, and those of them with entries.
+    std::uint32_t fresh_nodes_ = 0, fresh_pages_ = 0;
+    std::uint64_t live_entries_ = 0, captures_ = 0;
+    byte_buffer live_context_;
+    std::optional<pending_capture> pending_;
     bool poisoned_ = false, cache_publications_ = false;
     mutable std::mutex mutex_;
     void geometry();
@@ -171,6 +284,33 @@ private:
     void mark(std::uint32_t slot, bool used);
     bool marked(std::uint32_t slot) const;
     std::uint32_t allocate(index_transaction& tx);
+    std::uint32_t next_free(const std::vector<std::uint64_t>& bits) const;
+
+    struct staged_node
+    {
+        overlay_node entry;
+        bool added = false, touched = false;
+    };
+
+    // One apply_deferred() batch, built beside the overlay and merged only once it is admitted.
+    struct stage_batch
+    {
+        std::map<node_key, staged_node> nodes;
+        std::size_t added = 0;
+        std::uint64_t entries = 0;
+        std::uint64_t limit = 0; // nodes the batch may visit
+    };
+
+    bool stage(
+        stage_batch& batch,
+        std::uint8_t level,
+        std::uint64_t prefix,
+        const page_ref& ref,
+        std::span<const index_change> changes
+    ) const;
+    void count_overlay(const overlay_node& node, bool add);
+    std::size_t dirty_count() const;
+    bool fresh(const overlay_node& node) const;
     page_ref edit(
         const page_ref& ref,
         std::uint8_t level,

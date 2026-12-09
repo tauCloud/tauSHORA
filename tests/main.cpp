@@ -150,7 +150,10 @@ int main(int argc, char** argv)
             {"journal faults RAID5x4", [] { journal_runtime_faults(3); }},
             {"journal faults RAID6x4", [] { journal_runtime_faults(4); }},
             {"journal faults RAID6x5", [] { journal_runtime_faults(5); }},
-            {"journal faults RAID10x4", [] { journal_runtime_faults(6); }}
+            {"journal faults RAID10x4", [] { journal_runtime_faults(6); }},
+            {"paged index deferred", paged_index_deferred_tests},
+            {"paged index deferred oracle", paged_index_deferred_oracle},
+            {"paged index immediate golden", paged_index_immediate_golden}
         };
         unsigned shard = 0;
         unsigned shards = 1;
