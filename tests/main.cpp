@@ -130,7 +130,9 @@ int main(int argc, char** argv)
             {"paged checksum width", paged_checksum_width},
             {"maintenance index replicas", maintenance_index_replicas},
             {"maintenance index foreground write", maintenance_index_foreground_write},
-            {"offline translated growth", offline_translated_growth}
+            {"offline translated growth", offline_translated_growth},
+            {"core results", result_tests},
+            {"core byte IO", byte_io_tests}
         };
         unsigned shard = 0;
         unsigned shards = 1;

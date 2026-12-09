@@ -1,4 +1,9 @@
 #pragma once
+// The hosted part of the base module: exceptions, allocating codecs and the bridge from results.
+// Shared-core code includes core.hpp, result.hpp and byte_io.hpp instead (RFC 0023 section 9).
+#include <tau/shora/base/core.hpp>
+#include <tau/shora/base/result.hpp>
+
 #include <cstddef>
 #include <cstdint>
 #include <optional>
@@ -12,35 +17,6 @@
 namespace tau::shora
 {
 using byte_buffer = std::vector<std::uint8_t>;
-
-// Byte-size literals such as 64_KiB and 1_MiB. They are std::size_t, so size
-// arithmetic never runs in int first.
-consteval std::size_t operator""_KiB(unsigned long long n)
-{
-    return static_cast<std::size_t>(n) * 1024U;
-}
-
-consteval std::size_t operator""_MiB(unsigned long long n)
-{
-    return static_cast<std::size_t>(n) * 1024U * 1024U;
-}
-
-consteval std::size_t operator""_GiB(unsigned long long n)
-{
-    return static_cast<std::size_t>(n) * 1024U * 1024U * 1024U;
-}
-enum class errc
-{
-    invalid,
-    bounds,
-    corrupt,
-    unavailable,
-    no_space,
-    resource,
-    read_only,
-    unsupported,
-    io
-};
 
 class error : public std::runtime_error
 {
@@ -59,6 +35,21 @@ inline void require(bool condition, errc c, const std::string& message)
     if (!condition)
     {
         throw error(c, message);
+    }
+}
+
+// Converts a core result at the boundary of code that still throws: returns the value, or throws
+// error(code, message) for a failure.
+template <class T>
+T value_or_throw(result<T> r)
+{
+    if (!r)
+    {
+        throw error(r.code(), r.message());
+    }
+    if constexpr (!std::is_void_v<T>)
+    {
+        return std::move(r).value();
     }
 }
 
@@ -109,9 +100,9 @@ auto try_or_none(F&& f) -> std::optional<std::invoke_result_t<F>>
     }
 }
 
+// Throwing forms of try_add and try_mul.
 std::uint64_t checked_add(std::uint64_t a, std::uint64_t b);
 std::uint64_t checked_mul(std::uint64_t a, std::uint64_t b);
-std::uint32_t crc32c(std::span<const std::uint8_t> data);
 
 struct encoder
 {

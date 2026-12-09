@@ -5,6 +5,8 @@
 namespace tau::shora::test
 {
 void base_tests();
+void result_tests();
+void byte_io_tests();
 void device_tests();
 void physical_zone_tests();
 void linux_guard_tests();
