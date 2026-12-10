@@ -10,7 +10,6 @@
 #include <exception>
 #include <map>
 #include <memory>
-#include <numeric>
 
 namespace tau::shora
 {
@@ -55,7 +54,54 @@ bool stripe_array::journal_loss() const
 void stripe_array::checkpoint()
 {
     std::scoped_lock lock(mutex_);
+    require_live();
     publish();
+}
+
+void stripe_array::commit_pending()
+{
+    require_live();
+    if (completed_seq_ == durable_seq_)
+    {
+        return; // nothing completed since the last commit: a FLUSH issues no I/O
+    }
+    // Every completed request is represented in the state commit_zones captures (no staging before
+    // S1-12b), so one round covers the target and the loop of 4.4 ends after it.
+    const auto target = completed_seq_;
+    try
+    {
+        commit_zones();
+        require(durable_seq_ >= target, errc::invalid, "a native commit left completed requests uncovered");
+    }
+    catch (...)
+    {
+        // Any commit failure poisons, I/O or not (4.4): the FLUSH never reports success, and nothing
+        // completed may be served from a state that might not be what the media will recover.
+        poisoned_ = true;
+        throw;
+    }
+}
+
+void stripe_array::data_barrier(bool skip_metadata)
+{
+    std::vector<std::shared_ptr<zoned_device>> flushes;
+    std::vector<const void*> domains;
+    for (std::size_t i = 0; i < devices_.size(); ++i)
+    {
+        if (!data_dirty_[i] || !devices_[i] || (skip_metadata && store_.shares_flush_domain(i, *devices_[i])))
+        {
+            continue;
+        }
+        // Devices without a domain token are their own domain.
+        const void* domain = devices_[i]->flush_domain() ? devices_[i]->flush_domain() : devices_[i].get();
+        if (std::ranges::find(domains, domain) == domains.end())
+        {
+            domains.push_back(domain);
+            flushes.push_back(devices_[i]);
+        }
+    }
+    member_phase(flushes, [](zoned_device& dev, std::size_t) { dev.flush(); });
+    std::fill(data_dirty_.begin(), data_dirty_.end(), false);
 }
 
 // The index_delta entries of every dirty index (4.3): its coalesced changes in ascending keys and the
@@ -155,14 +201,14 @@ bool stripe_array::overlay_due() const
     );
 }
 
-void stripe_array::commit_zones(const checkpoint_store::dependent_writes* data)
+void stripe_array::commit_zones()
 {
     require(can_write(), errc::read_only, "native array is read-only");
     // A band release (reset, remap) is a journaled band_after like any other change (S1-8a1): once the
     // transaction is durable, so is the release, and the band is reclaimable (B1, 4.4).
     if (!journal_writer_ || journal_writer_->checkpoint_due() || overlay_due())
     {
-        publish(data);
+        publish();
         return;
     }
     journal_transaction txn(journal_.group_max_bytes, journal_.region_bytes);
@@ -226,30 +272,17 @@ void stripe_array::commit_zones(const checkpoint_store::dependent_writes* data)
     }
     if (overflow || !journal_writer_->fits(txn))
     {
-        publish(data);
+        publish();
         return;
     }
-    // Stripes written through the commit share the metadata members' flush domain: the barrier
-    // flushes those members and reads the stripes back. Every other stripe a delta references was
-    // made durable before, and tails live in the transaction itself (J1).
     // A transaction is journaled only while no overlay is due (4.5): replay then rebuilds overlays a
     // checkpoint can always capture.
     require(!overlay_due(), errc::invalid, "a due index overlay must checkpoint instead of journaling");
-    std::function<void()> barrier;
-    if (data)
-    {
-        member_phase(devices_, [&](zoned_device&, std::size_t i) { data->write(i); });
-        barrier = [&]
-        {
-            std::vector<std::uint32_t> members(store_.config().members);
-            std::iota(members.begin(), members.end(), 0U);
-            store_.flush_members(members);
-            member_phase(devices_, [&](zoned_device&, std::size_t i) { data->verify(i); });
-        };
-    }
+    // J1: the stripes the deltas reference sit in the members' volatile caches until the barrier
+    // flushes each written flush domain once. Tails live in the transaction itself.
     try
     {
-        journal_writer_->commit(store_, txn, barrier);
+        journal_writer_->commit(store_, txn, [this] { data_barrier(false); });
     }
     catch (...)
     {

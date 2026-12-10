@@ -539,6 +539,37 @@ Native commits before the contract switch (S1-7c and S1-7d, `stripe_array::commi
     replayed zone table, not the allocator. The checkpoint-payload audit of S1-7b fails as soon as
     releases are journaled.
 
+The contract switch (S1-8a2) under the single array mutex, before S1-11:
+
+- A write or append completes after its stripes are written to the members' volatile caches and
+  its tail is in RAM; it commits only when it is FUA (`fua` on `write`, `append`, `write_volume`,
+  `append_volume` and `frontend_request`), or always in the D8 build. `index_apply` completes in
+  RAM too. `flush()` commits when some completion is not durable and issues nothing otherwise.
+  Every completion is represented in the captured state (no staging yet), so `covered` is the cut
+  and one round ends the FLUSH procedure.
+- The barrier flushes each flush domain some member's data was written to since the last barrier,
+  once. A checkpoint skips the domains it shares with a metadata member, whose flush precedes its
+  certificate. The dependent-write path (`checkpoint_store::dependent_writes`) is gone: indexed
+  writes are written like any other. Remap copies, rebuild and maintenance still write durably.
+- Reset and finish set `busy` and commit synchronously; under the array mutex no request observes
+  `busy`. Open and close complete without a commit.
+- The 5 s timer runs only in `tick()`, never at the end of a public call, so the simulator fault
+  suites stay deterministic; the ublk lab calls it from its maintenance loop. `close()` checkpoints
+  when anything is pending or the epoch holds groups, then refuses mutations; the destructor issues
+  no I/O. After a poison, requests, `flush()`, `tick()`, `close()`, administration and job steps
+  fail with `errc::io`; after `close()`, administration and job steps fail with `errc::read_only`.
+  `close()` of an array that cannot write while completions are pending fails with
+  `errc::read_only` instead of reporting a clean shutdown. Any commit failure poisons the array,
+  whether it fails before any I/O (validation, capture) or in it.
+- A checkpoint records an open zone as `closed`, or `empty`, as a `zone_delta` does (2.2).
+- A write that fills a zone finishes its physical bands at once, before the commit that makes the
+  zone full. After a crash before that commit, the recovered zone is not full but its bands are:
+  the next stripe write to it finds them misaligned and remaps (`ensure_band`), so the recovered
+  data stays readable below `sealed` and nothing is written to a finished band.
+- `scrub()` commits first, so it never compares a slot with uncommitted RAM state (4.7.4).
+- Until S1-8b, `storage_pool` and `block_volume` keep "durable on completion" by calling `flush()`
+  after each native mutation they issue.
+
 ### 4.5 Checkpoint and truncation
 
 `checkpoint_due()` is true when any of these holds:

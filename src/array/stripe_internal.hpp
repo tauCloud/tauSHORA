@@ -28,8 +28,8 @@ inline constexpr std::uint32_t unlimited_logical_cap = 128;
 
 // Runtime state of one logical zone (RFC 0023 5.1). Requests mutate `current` in place: admission
 // validates before anything changes, and a failure after that poisons the array, so no rollback copy
-// of the table exists (S1-7b). The zone lock, the busy flag and the write-back fields arrive with the
-// increments that use them (S1-7c, S1-11, S1-12b).
+// of the table exists (S1-7b). The zone lock and the write-back fields arrive with the increments that
+// use them (S1-11, S1-12b).
 struct stripe_array::zone_runtime
 {
     // Moved only when the table is rebuilt; a copy does not compile.
@@ -53,6 +53,9 @@ struct stripe_array::zone_runtime
     // referenced record's.
     bool tail_changed = false;
     bool dirty = false;
+    // A reset or finish is committing synchronously (5.4); admission waits for it to clear. Under the
+    // array mutex (until S1-11) no request ever observes it set.
+    bool busy = false;
 
     void commit()
     {

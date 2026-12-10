@@ -99,7 +99,7 @@ std::uint64_t stripe_array::write_pointer(const zone_mapping& z) const
 
 bool stripe_array::can_write() const
 {
-    return !poisoned_ && !journal_loss_ && store_.writable()
+    return !poisoned_ && !closed_ && !journal_loss_ && store_.writable()
            && std::all_of(
                store_.members().begin(),
                store_.members().end(),
@@ -110,6 +110,12 @@ bool stripe_array::can_write() const
 void stripe_array::require_live() const
 {
     require(!poisoned_, errc::io, "native array needs reassembly after a failed mutation");
+}
+
+void stripe_array::require_mutable() const
+{
+    require_live();
+    require(!closed_, errc::read_only, "native array is closed");
 }
 
 bool stripe_array::writable() const
@@ -156,6 +162,8 @@ void stripe_array::attach(std::vector<std::shared_ptr<zoned_device>> devices)
         auto it = by_id.find(id);
         devices_.push_back(it == by_id.end() ? nullptr : it->second);
     }
+    // A roster change follows a full commit (J5a), so no slot holds unflushed data here.
+    data_dirty_.assign(devices_.size(), false);
     if (store_.writable() || store_.maintenance_writable())
     {
         auto needed = store_.proposed_members();
@@ -342,9 +350,18 @@ void stripe_array::count_zones()
     }
 }
 
+void stripe_array::complete()
+{
+    if (completed_seq_ == durable_seq_)
+    {
+        dirty_since_ = std::chrono::steady_clock::now();
+    }
+    ++completed_seq_;
+}
+
 void stripe_array::mark_dirty(std::uint32_t index)
 {
-    ++completed_seq_;
+    complete();
     if (!zones_[index].dirty)
     {
         zones_[index].dirty = true;

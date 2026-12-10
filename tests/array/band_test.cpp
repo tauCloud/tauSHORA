@@ -340,6 +340,7 @@ void native_zone_runtime()
         {
             stripe_array array(rig.metadata.create(), rig.devices, 3, 1024);
             array.append(0, byte_buffer(6 * 512ULL, 7));
+            array.flush();
             array.manage(0, zone_op::close);
             rig.metadata.scheduler->plan = fault_plan{rig.metadata.scheduler->events, fault_kind::io_error, 7};
             rejects([&] { array.manage(0, zone_op::reset); });

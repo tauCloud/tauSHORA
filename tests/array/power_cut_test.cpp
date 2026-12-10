@@ -1,5 +1,5 @@
-// The engine's current contract (every request is durable on completion) under every
-// simulator power-cut policy and pointer model (RFC 0023 S1-2).
+// The engine's contract (an append is durable once a FLUSH completes after it, RFC 0023 2.2) under
+// every simulator power-cut policy and pointer model (S1-2, rebased in S1-8a).
 #include "../support/cases.hpp"
 #include "../support/fixtures.hpp"
 
@@ -30,11 +30,13 @@ void native_power_cut_policies()
             {
                 stripe_array array(base.metadata.create(), base.devices, 2, 1024);
                 array.append(0, old);
+                array.close();
             }
             native_rig control(base);
             {
                 stripe_array array(checkpoint_store::assemble(control.metadata.devices), control.devices);
                 array.append(0, suffix);
+                array.flush();
             }
             auto events = control.metadata.scheduler->events;
             for (auto fault :
@@ -50,6 +52,7 @@ void native_power_cut_policies()
                         try
                         {
                             array.append(0, suffix);
+                            array.flush();
                             acknowledged = true;
                         }
                         catch (const power_cut_event&)
@@ -70,7 +73,7 @@ void native_power_cut_policies()
                                 visible == old.size() || visible == updated.size(),
                                 "a power cut under any policy publishes an atomic old/new range"
                             );
-                            check(!acknowledged || visible == updated.size(), "an acknowledged append survives");
+                            check(!acknowledged || visible == updated.size(), "a flushed append survives");
                             auto expected = visible == old.size() ? old : updated;
                             check(
                                 recovered.read(0, static_cast<std::uint32_t>(report[0].wp)) == expected,

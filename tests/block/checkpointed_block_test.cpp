@@ -30,6 +30,7 @@ void native_stripe_verify_on_read()
             lab::native_write_buffer cache(array, "data", lease, stripe_verification::on_read);
             counts->read = 0;
             cache.write(0, first, false, false);
+            cache.flush(); // the admitting write completes before it is durable (RFC 0023 2.2)
             cache.write(8, second, false, false);
             {
                 native_rig crash(rig);
@@ -359,6 +360,7 @@ void joined_block_checkpoints()
             stripe_array array(rig.metadata.create(), rig.devices, 3, 512, true);
             array.create_volume("data", 1);
             array.write_volume("data", 0, data);
+            array.flush(); // the media checks below read the durable image
             for (auto& io : counts)
             {
                 io->read = 0;
@@ -432,6 +434,7 @@ void joined_block_checkpoints()
             array.grow_pool(1);
             array.write(array.report_zones().at(5).start, byte_buffer(512, 67));
             array.write(0, byte_buffer(std::size_t{3} * 512, 71));
+            array.close();
         }
         many.restart({2});
         auto array = block_array(many);
@@ -459,6 +462,7 @@ void joined_block_checkpoints()
             io->largest == 4096 && io->written == std::size_t{4} * 4096,
             "four full stripes append as one contiguous write per member"
         );
+        array.flush(); // the corruption below edits the durable image
         io->read = 0;
         check(
             array.read(1, 2) == byte_buffer(data.begin() + 512, data.begin() + 1536) && io->read == 2048,
@@ -808,18 +812,26 @@ void joined_block_checkpoints()
             auto commands = ops->commands;
             block.write(0, byte_buffer(std::size_t{32} * 4096, 82));
             block.flush();
+            // Each translated write commits (block keeps per-request durability until S1-8b): its
+            // barrier flushes each shared data/metadata domain once, and the stripes are written like
+            // any other, then their band is closed (RFC 0023 S1-8a removed the dependent-write path).
             check(
-                ops->data_flushes == 0 && ops->written && ops->commands == commands,
-                "same-band appends share the CMR barrier and retain one open band"
+                ops->data_flushes == 2 * shared.devices.size() && ops->written
+                    && ops->commands == commands + shared.devices.size(),
+                "same-band appends flush each shared domain once per commit and reuse their band"
             );
+            // Verification is on read by default (RFC 0023 5.5): the write reads nothing back, and a
+            // read refuses shards that fail their CRCs.
             ops->bad_shard = true;
-            rejects([&] { block.write(0, byte_buffer(std::size_t{32} * 4096, 83)); });
+            block.write(0, byte_buffer(std::size_t{32} * 4096, 83));
+            rejects([&] { (void)block.read(0, 1); });
+            ops->bad_shard = false;
         }
         shared.restart({1});
         block_volume block(block_array(shared), "block");
         check(
-            block.read(0, 32) == byte_buffer(std::size_t{32} * 4096, 82),
-            "failed shared-barrier readback leaves the last fsync recoverable after one member loss"
+            block.read(0, 32) == byte_buffer(std::size_t{32} * 4096, 83),
+            "the last committed write is recoverable after one member loss"
         );
     }
     {
@@ -829,9 +841,9 @@ void joined_block_checkpoints()
             std::shared_ptr<stripe_array> array = block_array(published);
             block_volume block(array, "block");
             block.write(0, byte_buffer(std::size_t{32} * 4096, 95));
-            // S1-7e: the write is a journal transaction of the recovery checkpoint's epoch; a checkpoint
-            // stands in for close() (S1-8a) so that the last certificate follows it.
-            array->checkpoint();
+            // S1-7e: the write is a journal transaction of the recovery checkpoint's epoch; close()
+            // checkpoints, so that the last certificate follows it.
+            array->close();
         }
         // The last certificate is the store's, whichever commit wrote it (RFC 0023 10.2, N7). Tearing it
         // falls back to the recovery checkpoint, whose ring still holds the write.
@@ -946,6 +958,7 @@ void checkpointed_recovery_boundaries()
             {
                 array->append_volume("block", zone == 1 ? 2 : 1, checkpointed_record(65, 32, 53), lease);
             }
+            array->flush(); // a durable native suffix the map does not publish
         };
         native_rig suffix(base);
         append_suffix(suffix, 0);
@@ -1033,6 +1046,7 @@ void checkpointed_recovery_boundaries()
                     std::fill(context.end() - 4, context.end(), 0);
                 }
                 array->index_apply("block", "block/block", {}, context, lease);
+                array->flush();
             }
             invalid.restart();
             rejects([&] { block_volume block(block_array(invalid), "block"); });

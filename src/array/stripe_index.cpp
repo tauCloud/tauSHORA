@@ -45,6 +45,7 @@ void stripe_array::create_index(
 )
 {
     std::scoped_lock lock(mutex_);
+    require_mutable();
     require(can_write(), errc::read_only, "native index creation needs writable members");
     require(
         volumes_.contains(owner) && !id.empty() && id.size() <= 256 && !indexes_.contains(id) && indexes_.size() < 64,
@@ -81,6 +82,7 @@ void stripe_array::create_index(
 bool stripe_array::prepare_index_step()
 {
     std::scoped_lock lock(mutex_);
+    require_mutable();
     require(can_write(), errc::read_only, "index recovery needs enrolled writable members");
     for (const auto& [id, item] : indexes_)
     {
@@ -161,23 +163,15 @@ void stripe_array::index_apply(
 )
 {
     std::scoped_lock lock(mutex_);
+    require_live();
     require(can_write(), errc::read_only, "native index mutation needs writable members");
     (void)index(id);
     auto& item = indexes_.at(id);
     require(item.owner == owner, errc::invalid, "native index belongs to another volume");
     authorize_zone(volumes_.at(owner).front(), lease);
-    // One journal transaction (S1-7e). A refused change leaves everything as it was; a failed commit
-    // poisons the array.
+    // It completes in RAM; the next commit carries it (S1-8a). A refused change leaves everything as
+    // it was; a failed checkpoint of a full overlay poisons the array.
     stage_index(item, changes, std::move(context));
-    try
-    {
-        commit_zones();
-    }
-    catch (...)
-    {
-        poisoned_ = true;
-        throw;
-    }
 }
 
 void stripe_array::stage_index(
@@ -207,7 +201,7 @@ void stripe_array::stage_index(
         item.pending.insert_or_assign(change.key, change.value);
     }
     item.dirty = true;
-    ++completed_seq_;
+    complete();
 }
 
 void stripe_array::indexes_committed()

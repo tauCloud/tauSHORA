@@ -43,6 +43,7 @@ void add_array_commands(std::vector<command>& commands)
                 unit,
                 command == "native-array-create-rotating"
             );
+            array.close();
         },
     });
     commands.push_back({
@@ -135,6 +136,7 @@ void add_array_commands(std::vector<command>& commands)
             array.begin_maintenance(
                 kind == "scrub" ? stripe_maintenance_kind::scrub : stripe_maintenance_kind::rebalance
             );
+            array.close();
         },
     });
     commands.push_back({
@@ -195,6 +197,7 @@ void add_array_commands(std::vector<command>& commands)
                     }
                 } while (array.checkpoint_sequence() == sequence);
             }
+            array.close();
         },
     });
     commands.push_back({
@@ -213,6 +216,7 @@ void add_array_commands(std::vector<command>& commands)
             array.begin_replacement(
                 {{small_number(argv[2]), {replacement.metadata.front(), replacement.data.front()}}}
             );
+            array.close();
         },
     });
     commands.push_back({
@@ -277,6 +281,7 @@ void add_array_commands(std::vector<command>& commands)
                 {
                 }
             }
+            array.close();
         },
     });
     commands.push_back({
@@ -304,6 +309,7 @@ void add_array_commands(std::vector<command>& commands)
             {
                 array.manage_volume(argv[2], small_number(argv[3]), zone_op::reset);
             }
+            array.close();
         },
     });
     commands.push_back({
@@ -319,6 +325,7 @@ void add_array_commands(std::vector<command>& commands)
             auto members = native_files(3, argc, argv, true);
             stripe_array array(checkpoint_store::assemble(members.metadata), members.data);
             array.grow_pool(small_number(argv[2]));
+            array.close();
         },
     });
     commands.push_back({
@@ -335,6 +342,8 @@ void add_array_commands(std::vector<command>& commands)
             auto members = native_files(5, argc, argv, true);
             stripe_array array(checkpoint_store::assemble(members.metadata), members.data);
             array.write_volume(argv[2], number(argv[3]), payload);
+            // A native write completes before it is durable; close() commits it (RFC 0023 7.4).
+            array.close();
         },
     });
     commands.push_back({

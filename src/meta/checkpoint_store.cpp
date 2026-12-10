@@ -464,11 +464,6 @@ bool checkpoint_store::shares_flush_domain(std::size_t slot, const storage_devic
 
 void checkpoint_store::commit(std::span<const std::uint8_t> payload)
 {
-    commit(payload, nullptr);
-}
-
-void checkpoint_store::commit(std::span<const std::uint8_t> payload, const dependent_writes* data)
-{
     require(writable(), errc::read_only, "store requires healthy exclusive assembly before writes");
     require(payload.size() <= max_payload, errc::no_space, "experimental checkpoint budget exhausted");
     store_descriptor d;
@@ -563,15 +558,7 @@ void checkpoint_store::commit(std::span<const std::uint8_t> payload, const depen
                 {
                     dev.write(media_size + page.offset, page.bytes);
                 }
-                if (data)
-                {
-                    data->write(slot);
-                }
                 dev.flush();
-                if (data)
-                {
-                    data->verify(slot);
-                }
                 for (auto& page : std::views::reverse(runs))
                 {
                     require(

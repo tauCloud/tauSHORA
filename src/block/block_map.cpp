@@ -84,6 +84,7 @@ void block_volume::map_apply(
     else
     {
         array_->index_apply(id_, "block/" + id_, changes, context, lease_);
+        array_->flush(); // durable on completion until S1-8b
     }
 }
 

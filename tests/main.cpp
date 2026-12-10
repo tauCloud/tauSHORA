@@ -181,7 +181,13 @@ int main(int argc, char** argv)
             {"native index journal faults", native_index_journal_faults},
             {"native index journal full arena", native_index_journal_full_arena},
             {"native band release journal", native_band_release_journal},
-            {"journal replay contract", journal_replay_contract_tests}
+            {"journal replay contract", journal_replay_contract_tests},
+            {"native writeback contract", native_writeback_contract},
+            {"native volatile cache faults mirror", [] { native_volatile_cache_faults(0); }},
+            {"native volatile cache faults RAID5x3", [] { native_volatile_cache_faults(1); }},
+            {"native volatile cache faults RAID6x4", [] { native_volatile_cache_faults(2); }},
+            {"native volatile cache faults RAID0x3", [] { native_volatile_cache_faults(3); }},
+            {"pool cross-group commit", pool_cross_group_commit}
         };
         unsigned shard = 0;
         unsigned shards = 1;

@@ -115,8 +115,10 @@ public:
         auto& p = parameters_;
         p.len = sizeof(p);
         p.types = UBLK_PARAM_TYPE_BASIC | UBLK_PARAM_TYPE_ZONED;
-        p.basic.attrs =
-            UBLK_ATTR_FUA | (buffered ? UBLK_ATTR_VOLATILE_CACHE : 0) | (read_only_ ? UBLK_ATTR_READ_ONLY : 0);
+        // A native write completes before it is durable (RFC 0023 2.7): the cache is volatile except in
+        // the D8 build, where every write is FUA.
+        p.basic.attrs = UBLK_ATTR_FUA | (buffered || !per_request_durability ? UBLK_ATTR_VOLATILE_CACHE : 0)
+                        | (read_only_ ? UBLK_ATTR_READ_ONLY : 0);
         p.basic.logical_bs_shift = static_cast<__u8>(std::countr_zero(array_->block_size()));
         p.basic.physical_bs_shift = p.basic.logical_bs_shift;
         p.basic.io_min_shift = p.basic.logical_bs_shift;
@@ -297,12 +299,21 @@ public:
         }
     }
 
+    void close() override
+    {
+        if (!read_only_)
+        {
+            array_->close();
+        }
+    }
+
     void maintain() override
     {
         if (read_only_)
         {
             return;
         }
+        array_->tick(); // the 5 s commit when dirty (RFC 0023 4.4)
         if (auto job = array_->rebuild_status(); job && !job->paused && array_->step_rebuild())
         {
             std::cout << "native member rebuild completed" << '\n';
@@ -348,6 +359,7 @@ public:
             request.volume = volume_;
             request.sector = io.start_sector;
             request.sectors = io.nr_sectors;
+            request.fua = (io.op_flags & UBLK_IO_F_FUA) != 0;
             if (op == UBLK_IO_OP_REPORT_ZONES)
             {
                 request.op = opcode::report;

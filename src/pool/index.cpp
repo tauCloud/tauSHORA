@@ -76,5 +76,6 @@ void storage_pool::index_apply(
     authorize_volume(name, lease);
     const auto& anchor = attached(0);
     anchor.array->index_apply(anchor.volume, index_name(name), changes, std::move(context), anchor.lease);
+    anchor.array->flush(); // durable on completion until S1-8b
 }
 } // namespace tau::shora

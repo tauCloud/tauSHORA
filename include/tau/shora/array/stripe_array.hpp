@@ -1,18 +1,27 @@
 #pragma once
 #include <tau/shora/array/band_allocator.hpp>
+#include <tau/shora/base/config.hpp>
 #include <tau/shora/device/zoned_device.hpp>
 #include <tau/shora/meta/checkpoint_store.hpp>
 #include <tau/shora/meta/journal.hpp>
 #include <tau/shora/meta/journal_replay.hpp>
 #include <tau/shora/meta/paged_index.hpp>
 
+#include <chrono>
+
 namespace tau::shora
 {
+// on_commit reads every stripe back right after writing it; on_read checks the stripe CRCs on every
+// read instead (RFC 0023 5.5).
 enum class stripe_verification
 {
     on_commit,
     on_read
 };
+
+// The default for all layouts is on_read; the D8 build keeps the readback (5.5).
+inline constexpr stripe_verification default_stripe_verification =
+    per_request_durability ? stripe_verification::on_commit : stripe_verification::on_read;
 
 struct stripe_zone_report
 {
@@ -73,6 +82,8 @@ struct array_options
     // Assembly only. When the journal proves that an acknowledged transaction is missing, assemble
     // read-only with the state before the gap instead of failing with errc::corrupt (4.6 step 3).
     bool accept_journal_loss = false;
+    // tick() commits once some completed request has waited this long for a commit (4.4, 7.3).
+    std::chrono::milliseconds commit_interval{5000};
 };
 
 // The journal descriptor of the durable native checkpoint (RFC 0023 3.3), as v8 stores it.
@@ -98,6 +109,14 @@ struct stripe_zone_limits
 };
 
 // Physical full stripes plus replicated HDD partial tails. RFCs 0003/0004; native format v8 (RFC 0023 3).
+//
+// Durability (RFC 0023 2.1, 2.2, docs/durability.md): a write or append completes once its stripes are
+// written to the members' volatile caches and its tail is in RAM. flush() and a FUA write make every
+// request completed before them durable through one journal transaction. Reset, finish and
+// administration commit before they complete; open and close are volatile. A failed mutation poisons
+// the array: every later request, flush included, fails with errc::io until reassembly. The destructor
+// issues no I/O and loses the unflushed state, as a power cut would; close() is the clean shutdown.
+// The D8 build (per_request_durability) makes every write FUA.
 class stripe_array
 {
 public:
@@ -130,13 +149,24 @@ public:
     );
     std::vector<stripe_zone_report> report_zones() const;
     byte_buffer read(std::uint64_t lba, std::uint32_t blocks) const;
-    void write(std::uint64_t lba, std::span<const std::uint8_t> bytes);
-    std::uint64_t append(std::uint32_t zone, std::span<const std::uint8_t> bytes);
+    // A FUA write is durable, with every request completed before it, when it returns.
+    void write(std::uint64_t lba, std::span<const std::uint8_t> bytes, bool fua = false);
+    std::uint64_t append(std::uint32_t zone, std::span<const std::uint8_t> bytes, bool fua = false);
     void manage(std::uint32_t index, zone_op operation);
-    void flush() const;
+    // FLUSH (2.1): every request completed before the call is durable when it returns. Issues nothing
+    // when nothing is pending; otherwise one flush per written data flush domain and one journal
+    // transaction (or a checkpoint when the rings or an overlay need one, 4.5).
+    void flush();
+    // The spontaneous commit (4.4): commits when some completed request has waited
+    // array_options::commit_interval. Inline mode has no commit thread, so the owner calls it.
+    void tick();
+    // The clean shutdown (7.4): commits and checkpoints whatever the durable checkpoint does not hold
+    // yet; the array then refuses mutations. Without it, destruction loses the unflushed state.
+    void close();
     // Writes a checkpoint now (4.5): the journal folds into it and a new epoch starts.
     void checkpoint();
-    void scrub() const;
+    // Commits first (a FLUSH), so it checks durable state only (4.7.4).
+    void scrub();
     void repair_zone(std::uint32_t index);
     void begin_maintenance(stripe_maintenance_kind kind);
     bool step_maintenance(std::size_t max_bytes = 1_MiB);
@@ -169,13 +199,15 @@ public:
         std::span<const std::uint8_t> bytes,
         const std::shared_ptr<void>& lease = {},
         const index_update* update = nullptr,
-        stripe_verification verification = stripe_verification::on_commit
+        stripe_verification verification = default_stripe_verification,
+        bool fua = false
     );
     std::uint64_t append_volume(
         const std::string& id,
         std::uint32_t index,
         std::span<const std::uint8_t> bytes,
-        const std::shared_ptr<void>& lease = {}
+        const std::shared_ptr<void>& lease = {},
+        bool fua = false
     );
     void manage_volume(
         const std::string& id,
@@ -200,6 +232,7 @@ public:
     void set_index_cache_pages(const std::string& id, std::size_t pages);
     std::optional<paged_index::statistics> checksum_stats() const;
     std::uint64_t index_limit(const std::string& id) const;
+    // Completes in RAM like a write; the next commit carries it (S1-7e, S1-8a).
     void index_apply(
         const std::string& owner,
         const std::string& id,
@@ -249,7 +282,7 @@ public:
     std::uint64_t stripe_bytes() const;
     static std::size_t indexed_write_limit(std::uint64_t stripe_bytes);
     std::size_t stripe_io_limit() const;
-    std::size_t stripe_write_limit(stripe_verification verification = stripe_verification::on_commit) const;
+    std::size_t stripe_write_limit(stripe_verification verification = default_stripe_verification) const;
 
     const std::string& identity() const
     {
@@ -335,6 +368,8 @@ private:
     static zone_mapping band_view(const zone_mapping& zone, std::uint32_t band);
     void resize_zones(std::uint32_t count);
     void count_zones();
+    // Counts one completed request (4.4); the first after a commit starts the tick() timer.
+    void complete();
     void mark_dirty(std::uint32_t index);
     void set_state(std::uint32_t index, zone_state state);
     // Admission (5.2): the logical open and active caps for `index` entering `state`.
@@ -370,16 +405,29 @@ private:
     std::unique_ptr<journal> journal_writer_;
     bool journal_loss_ = false;
     // Completion numbers (4.4): every in-place mutation completes one; a commit covers them all.
+    // Without staging (before S1-12b) every completed request is represented in the state a capture
+    // takes, so a commit advances durable_seq_ to the completed_seq_ it captured.
     std::uint64_t completed_seq_ = 0, durable_seq_ = 0;
+    // When the oldest uncommitted completion happened, for tick() (4.4).
+    std::chrono::steady_clock::time_point dirty_since_{};
+    // Per member slot: data written to its volatile cache since the last barrier (J1).
+    std::vector<bool> data_dirty_;
+    bool closed_ = false;
     // The tree publishing its own root (membership repair); a checkpoint then must not capture it.
     const paged_index* publishing_ = nullptr;
     struct replay_sink_impl;
     journal_format::journal_descriptor journal_descriptor() const;
     journal_replay::replay_limits replay_limits() const;
     // Commits the dirty zones and indexes as one journal transaction, or as a checkpoint when the rings
-    // or an index overlay need one (4.4, 4.5). `data` are stripe writes in the metadata members' flush
-    // domain: written first, then made durable by the commit's barrier and read back (J1).
-    void commit_zones(const checkpoint_store::dependent_writes* data = nullptr);
+    // or an index overlay need one (4.4, 4.5). The barrier first flushes every data flush domain written
+    // since the last one (J1).
+    void commit_zones();
+    // The FLUSH procedure (4.4) under the lock: commits when some completion is not durable yet.
+    void commit_pending();
+    // Flushes each flush domain some member's data was written to since the last barrier, once.
+    // `skip_metadata` leaves out the members whose data shares the metadata device's domain, which a
+    // checkpoint flushes anyway.
+    void data_barrier(bool skip_metadata);
     // Applies a change of an embedded index to its overlay and records it for the next commit. A full
     // overlay checkpoints the committed state and retries (J7).
     void stage_index(
@@ -433,12 +481,14 @@ private:
     // Poison => EIO (RFC 0023 2.7, brought forward from S1-8a): a failed mutation may have changed
     // the in-place table without committing it, so nothing reads or reports it any more.
     void require_live() const;
+    // Administration and jobs: EIO after a poison (2.7), and nothing after close().
+    void require_mutable() const;
     void attach(std::vector<std::shared_ptr<zoned_device>> devices);
     byte_buffer encode() const;
     void decode();
     void validate() const;
     // Commits the in-place state as a checkpoint; the live band owners become durable.
-    void publish(const checkpoint_store::dependent_writes* data = nullptr);
+    void publish();
     void read_stripe_range(
         const zone_mapping& zone,
         std::size_t stripe,
@@ -451,11 +501,13 @@ private:
         bool require_all = false,
         std::uint32_t exclude = UINT32_MAX
     ) const;
+    // A durable write flushes each member; otherwise the members are marked for the next barrier.
     void write_stripe(
         std::uint32_t band,
         std::size_t stripe,
         const std::vector<byte_buffer>& shards,
-        stripe_verification verification = stripe_verification::on_commit
+        stripe_verification verification = stripe_verification::on_commit,
+        bool durable = true
     );
     bool reclaim(bool one_operation = false, std::uint32_t keep_open = no_band);
     void ensure_band(std::uint32_t index, bool force = false);
@@ -465,7 +517,8 @@ private:
         std::span<const std::uint8_t> bytes,
         const std::shared_ptr<void>& lease = {},
         const index_update* update = nullptr,
-        stripe_verification verification = stripe_verification::on_commit
+        stripe_verification verification = default_stripe_verification,
+        bool fua = false
     );
     byte_buffer read_locked(std::uint64_t lba, std::uint32_t blocks) const;
     stripe_zone_report volume_zone_report(const std::vector<std::uint32_t>& extents, std::size_t zone) const;

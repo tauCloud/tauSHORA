@@ -18,6 +18,7 @@ void native_replacement_tests()
                 a.append(0, first);
                 a.manage(0, zone_op::finish);
                 a.append(1, second);
+                a.close();
             }
             native_replacement_rig rig(source);
             std::set<std::uint32_t> missing;
@@ -112,6 +113,7 @@ void native_replacement_faults()
             a.append(0, expected);
             a.manage(0, zone_op::finish);
             a.append(1, byte_buffer(512, 153));
+            a.close();
         }
         native_replacement_rig enrolled(source);
         {
@@ -307,6 +309,7 @@ void native_replacement_interference()
         {
             stripe_array a(source.metadata.create(), source.devices, 2, 1024);
             a.append(0, byte_buffer(stripe * 3 + 512, 161));
+            a.close();
         }
         native_replacement_rig rig(source);
         {
@@ -320,6 +323,7 @@ void native_replacement_interference()
             a.manage(0, zone_op::reset);
             a.append(1, byte_buffer(static_cast<std::size_t>(stripe) * 2, 163)); // May reuse the former physical band.
             a.append(0, byte_buffer(512, 167));
+            a.flush();
         }
         rig.restart();
         // The numeric cursor is an untrusted hint even when its journal frame
@@ -388,6 +392,7 @@ void native_replacement_foreground_faults()
             stripe_array a(source.metadata.create(), source.devices, 2, 1024);
             a.append(0, initial);
             a.append(1, byte_buffer(512, 181));
+            a.close();
         }
         native_replacement_rig base(source);
         {
@@ -405,7 +410,9 @@ void native_replacement_foreground_faults()
             {
                 if (!op)
                 {
+                    // Flushed data survives (RFC 0023 10.2); reset and finish are durable on completion.
                     a.append(0, appended);
+                    a.flush();
                 }
                 else
                 {
@@ -519,6 +526,7 @@ void native_replacement_resources()
                 a.manage(0, zone_op::close);
                 a.append(1, byte_buffer(stripe + 512, 193));
                 a.manage(1, zone_op::close);
+                a.close();
             }
             native_replacement_rig rig(source);
             {
@@ -637,6 +645,7 @@ void native_replacement_scan_budget()
                     if (steps == 6 || steps == 12)
                     {
                         a->append(1, byte_buffer(sector, 211));
+                        a->flush(); // it must survive the reopen at step 19
                         other.insert(other.end(), sector, 211);
                     }
                 }
@@ -680,6 +689,7 @@ void native_replacement_scan_mutations()
             {
                 stripe_array a(source.metadata.create(), source.devices, 2, 1024);
                 a.append(0, expected);
+                a.close();
             }
             native_replacement_rig rig(source);
             {

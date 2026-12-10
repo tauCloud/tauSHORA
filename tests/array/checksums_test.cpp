@@ -230,6 +230,7 @@ void native_checksum_faults()
             stripe_array a(base.metadata.create(), base.devices, 5, 1024);
             a.append(0, byte_buffer(1536, 17));
             a.append(1, byte_buffer(512, 91));
+            a.close();
         }
         byte_buffer before(std::size_t{11} * 512);
         std::fill_n(before.begin(), 1536, 17);
@@ -239,7 +240,9 @@ void native_checksum_faults()
             {
                 if (!operation)
                 {
+                    // The pointer an append moves is durable once a FLUSH completes (RFC 0023 2.2).
                     a.append(0, byte_buffer(4096, 23));
+                    a.flush();
                 }
                 else if (operation == 1)
                 {
@@ -334,6 +337,7 @@ void native_checksum_faults()
                         a.manage(0, zone_op::reset);
                         a.append(0, byte_buffer(2048, 59));
                         a.scrub();
+                        a.close();
                     }
                     cut.restart();
                     {
@@ -369,9 +373,10 @@ void native_checksum_batches()
             stripe_array a(checkpoint_store::assemble(control.metadata.devices), control.devices);
             opened = control.metadata.scheduler->events;
             a.append(0, byte_buffer(bytes, 71));
+            a.flush();
         }
         // The 129 stripes' checksums travel in the overlay and in one journal transaction (RFC 0023
-        // S1-7c): cut every write, flush and FUA write of the append.
+        // S1-7c): cut every write, flush and FUA write of the append and of its FLUSH.
         std::vector<std::size_t> points;
         std::size_t fua = 0;
         for (auto i = opened; i < control.metadata.scheduler->trace.size(); ++i)
@@ -402,6 +407,7 @@ void native_checksum_batches()
                     try
                     {
                         a.append(0, byte_buffer(bytes, 71));
+                        a.flush();
                     }
                     catch (const power_cut_event&)
                     {
@@ -489,6 +495,7 @@ void native_checksum_scaling()
         );
         a.grow_pool(1);
         a.append(1, byte_buffer(512, 89));
+        a.close();
     }
     {
         auto members = open_zoned_members(paths, false);

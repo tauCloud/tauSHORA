@@ -145,18 +145,24 @@ void stripe_array::write_stripe(
     std::uint32_t band,
     std::size_t stripe,
     const std::vector<byte_buffer>& shards,
-    stripe_verification verification
+    stripe_verification verification,
+    bool durable
 )
 {
     auto offset = checked_add(
         checked_mul(band, checked_mul(geometry_.zone_blocks, geometry_.block_size)),
         checked_mul(stripe, unit_)
     );
+    if (!durable)
+    {
+        // Marked before the writes: a member that fails halfway may still hold some of them.
+        std::fill(data_dirty_.begin(), data_dirty_.end(), true);
+    }
     member_phase(
         devices_,
         [&](zoned_device& dev, std::size_t i)
         {
-            dev.write_run(offset, shards[i], true);
+            dev.write_run(offset, shards[i], durable);
             if (verification == stripe_verification::on_commit)
             {
                 dev.verify_run(offset, shards[i]);
@@ -280,15 +286,12 @@ void stripe_array::write_locked(
     std::span<const std::uint8_t> bytes,
     const std::shared_ptr<void>& lease,
     const index_update* update,
-    stripe_verification verification
+    stripe_verification verification,
+    bool fua
 )
 {
+    require_live();
     require(can_write() && checksum_ready(), errc::read_only, "native array is read-only");
-    require(
-        verification == stripe_verification::on_commit || (!update && store_.config().layout == raid_layout::stripe),
-        errc::invalid,
-        "verify-on-read requires a native paged RAID0 data write"
-    );
     require(
         !bytes.empty()
             && bytes.size() <= (update ? indexed_write_limit(stripe_bytes()) : stripe_write_limit(verification))
@@ -301,6 +304,8 @@ void stripe_array::write_locked(
     auto index = static_cast<std::uint32_t>(index64);
     auto relative = lba % zone_blocks();
     authorize_zone(index, lease);
+    // Admission waits on a busy zone (5.2); under the array mutex a reset or finish never leaves one.
+    require(!zones_[index].busy, errc::resource, "native zone is busy");
     // Admission (5.2) validates everything before the zone changes; the zone is then mutated in place.
     const auto& old = mapping(index);
     require(
@@ -382,44 +387,17 @@ void stripe_array::write_locked(
     byte_buffer tail(buffered.begin() + static_cast<std::ptrdiff_t>(full * stripe_size), buffered.end());
     try
     {
-        std::optional<checkpoint_store::dependent_writes> data;
         std::optional<band_pin> pin;
         if (full)
         {
             ensure_band(index);
             const auto band = mapping(index).band;
             pin.emplace(bands_, band);
-            bool share = update && new_sums.size() <= paged_index::max_changes;
-            for (std::size_t i = 0; share && i < devices_.size(); ++i)
+            // Into the members' volatile caches: the next commit's barrier makes them durable (J1).
+            write_stripe(band, old_stripes, encoded, verification, false);
+            for (const auto& dev : devices_)
             {
-                share = store_.shares_flush_domain(i, *devices_[i]);
-            }
-            if (share)
-            {
-                const auto address = checked_add(
-                    checked_mul(band, checked_mul(geometry_.zone_blocks, geometry_.block_size)),
-                    checked_mul(old_stripes, unit_)
-                );
-                data.emplace(
-                    checkpoint_store::dependent_writes{
-                        [&, address](std::size_t i) { devices_[i]->write_run(address, encoded[i], false); },
-                        [&, address](std::size_t i)
-                        {
-                            if (verification == stripe_verification::on_commit)
-                            {
-                                devices_[i]->verify_run(address, encoded[i]);
-                            }
-                        }
-                    }
-                );
-            }
-            else
-            {
-                write_stripe(band, old_stripes, encoded, verification);
-                for (const auto& dev : devices_)
-                {
-                    dev->manage_zone(band, zone_op::close);
-                }
+                dev->manage_zone(band, zone_op::close);
             }
         }
         // The checksum overlay checks the committed stripe count, so the zone changes only after it.
@@ -441,7 +419,11 @@ void stripe_array::write_locked(
             r.change_tail();
         }
         set_state(index, state);
-        commit_zones(data ? &*data : nullptr);
+        // The request is complete. Only FUA (and every write in the D8 build) commits before returning.
+        if (fua || per_request_durability)
+        {
+            commit_zones();
+        }
         pin.reset();
         if (mapping(index).state == zone_state::full)
         {
@@ -455,19 +437,20 @@ void stripe_array::write_locked(
     }
 }
 
-void stripe_array::write(std::uint64_t lba, std::span<const std::uint8_t> bytes)
+void stripe_array::write(std::uint64_t lba, std::span<const std::uint8_t> bytes, bool fua)
 {
     std::scoped_lock lock(mutex_);
-    write_locked(lba, bytes);
+    write_locked(lba, bytes, {}, nullptr, default_stripe_verification, fua);
 }
 
-std::uint64_t stripe_array::append(std::uint32_t zone, std::span<const std::uint8_t> bytes)
+std::uint64_t stripe_array::append(std::uint32_t zone, std::span<const std::uint8_t> bytes, bool fua)
 {
     std::scoped_lock lock(mutex_);
+    require_live();
     require(zone < zone_count_, errc::bounds, "native append zone out of bounds");
     require(mapping(zone).state != zone_state::full, errc::invalid, "cannot append to a full native zone");
     auto lba = checked_add(checked_mul(zone, zone_blocks()), write_pointer(mapping(zone)));
-    write_locked(lba, bytes);
+    write_locked(lba, bytes, {}, nullptr, default_stripe_verification, fua);
     return lba;
 }
 
@@ -585,6 +568,7 @@ void stripe_array::manage(std::uint32_t index, zone_op operation)
 
 void stripe_array::manage_locked(std::uint32_t index, zone_op operation, const std::shared_ptr<void>& lease)
 {
+    require_live();
     require(can_write() && checksum_ready(), errc::read_only, "native array is read-only");
     require(index < zone_count_, errc::bounds, "native management zone out of bounds");
     authorize_zone(index, lease);
@@ -632,7 +616,14 @@ void stripe_array::manage_locked(std::uint32_t index, zone_op operation, const s
                 break;
         }
         mark_dirty(index);
-        commit_zones();
+        // Reset and finish are durable on completion (2.2): the zone is busy through a synchronous
+        // commit (5.4), which also carries every earlier completion. Open and close are volatile.
+        if (operation == zone_op::reset || operation == zone_op::finish)
+        {
+            zones_[index].busy = true;
+            commit_zones();
+            zones_[index].busy = false;
+        }
         if (operation == zone_op::reset || operation == zone_op::finish || operation == zone_op::close)
         {
             reclaim();
@@ -661,17 +652,58 @@ std::vector<stripe_zone_report> stripe_array::report_zones() const
     return report;
 }
 
-void stripe_array::flush() const
+void stripe_array::flush()
 {
     std::scoped_lock lock(mutex_);
-    require_live();
-    // Every successful mutation already waited for all data and metadata barriers.
+    commit_pending();
 }
 
-void stripe_array::scrub() const
+void stripe_array::tick()
 {
     std::scoped_lock lock(mutex_);
     require_live();
+    if (completed_seq_ != durable_seq_ && std::chrono::steady_clock::now() - dirty_since_ >= options_.commit_interval)
+    {
+        commit_pending();
+    }
+}
+
+void stripe_array::close()
+{
+    std::scoped_lock lock(mutex_);
+    require_live();
+    if (closed_)
+    {
+        return;
+    }
+    // A checkpoint folds the journal (4.5), so the next assembly replays nothing. It is skipped when the
+    // durable checkpoint already holds everything: nothing pending and no group in this epoch.
+    const bool journaled = journal_writer_ && journal_writer_->next_lsn() != journal_writer_->descriptor().next_lsn;
+    if (!can_write())
+    {
+        // Nothing is pending unless the array lost its writers: never report that as a clean close.
+        require(completed_seq_ == durable_seq_, errc::read_only, "native array cannot commit its pending state");
+    }
+    else if (completed_seq_ != durable_seq_ || journaled)
+    {
+        try
+        {
+            publish();
+        }
+        catch (...)
+        {
+            poisoned_ = true; // any commit failure poisons, I/O or not (4.4)
+            throw;
+        }
+    }
+    closed_ = true;
+}
+
+void stripe_array::scrub()
+{
+    std::scoped_lock lock(mutex_);
+    // Scrub checks durable state only, never uncommitted RAM bytes (4.7.4).
+    commit_pending();
     require(!rebuild_, errc::resource, "native member rebuild is incomplete");
     store_.scrub();
     if (journal_writer_)
@@ -698,6 +730,7 @@ void stripe_array::scrub() const
 void stripe_array::repair_zone(std::uint32_t index)
 {
     std::scoped_lock lock(mutex_);
+    require_mutable();
     require(can_write(), errc::read_only, "native repair needs all members writable");
     require(index < zone_count_, errc::bounds, "native repair zone out of bounds");
     try

@@ -26,6 +26,8 @@ void native_stripe_stream_tests()
         auto lease = array.acquire_volume("data");
         lab::native_write_buffer cache(array, "data", lease);
         check(cache.write(0, std::span(expected).first(stripe), false, false) == 0, "first stripe admits the zone");
+        // The admitting write completes before it is durable (RFC 0023 2.2); a FLUSH commits it.
+        cache.flush();
         const auto first = array.checkpoint_sequence();
         check(
             cache.write(0, std::span(expected).subspan(stripe, 2 * stripe), true, false) == 8,
@@ -189,6 +191,7 @@ void native_tests()
                 array.manage(0, zone_op::close);
                 array.manage(0, zone_op::open);
                 rejects([&] { array.write(0, byte_buffer(sector)); });
+                array.close();
             }
             rig.restart();
             stripe_array recovered(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
@@ -257,6 +260,7 @@ void native_faults()
                     updated = old;
                     updated.resize(static_cast<std::size_t>(array.report_zones()[0].capacity * 512));
                 }
+                array.close();
             }
             base.restart();
             if (operation == 1)
@@ -267,7 +271,10 @@ void native_faults()
                 base.devices[0]->flush();
                 base.restart();
             }
-            auto act = [&](stripe_array& array)
+            // `durable` is set once the contract promises the result after a crash (RFC 0023 2.2): reset
+            // and finish on completion, an append once a FLUSH completed after it, or on completion in
+            // the D8 build.
+            auto act = [&](stripe_array& array, bool& durable)
             {
                 if (operation == 2)
                 {
@@ -280,12 +287,16 @@ void native_faults()
                 else
                 {
                     array.append(0, suffix);
+                    durable = per_request_durability;
+                    array.flush();
                 }
+                durable = true;
             };
             native_rig control(base);
             {
                 stripe_array array(checkpoint_store::assemble(control.metadata.devices), control.devices);
-                act(array);
+                bool durable = false;
+                act(array, durable);
             }
             auto events = control.metadata.scheduler->events;
             for (auto fault :
@@ -299,12 +310,13 @@ void native_faults()
                 {
                     native_rig cut(base);
                     bool acknowledged = false;
+                    bool durable = false;
                     {
                         stripe_array array(checkpoint_store::assemble(cut.metadata.devices), cut.devices);
                         cut.metadata.scheduler->plan = fault_plan{point, fault, 511};
                         try
                         {
-                            act(array);
+                            act(array, durable);
                             acknowledged = true;
                         }
                         catch (const power_cut_event&)
@@ -341,9 +353,12 @@ void native_faults()
                             visible == old.size() || visible == updated.size(),
                             "native crash publishes an atomic old/new range"
                         );
-                        if (acknowledged)
+                        if (durable)
                         {
-                            check(visible == updated.size(), "acknowledged native append survives crash/member loss");
+                            check(
+                                visible == updated.size(),
+                                "a flushed append, reset or finish survives crash/member loss"
+                            );
                         }
                         auto expected = visible == old.size() ? old : updated;
                         expected.resize(static_cast<std::size_t>(report[0].length * 512));
@@ -376,6 +391,7 @@ void native_faults()
                         "native recovery remaps divergent pointers before more writes"
                     );
                     writable.scrub();
+                    writable.close();
                 }
             }
         }
@@ -551,9 +567,9 @@ void native_tail_tests()
             }
             // Scrub checks the referenced slots (none yet) plus the committed journal patches (4.7.4).
             a.scrub();
-            // Tails reach their slots only at checkpoints (close() arrives in S1-8a). T2: version 1
-            // goes to slot 1 of each zone, the slot corrupted below.
-            a.checkpoint();
+            // Tails reach their slots only at checkpoints, which close() writes. T2: version 1 goes to
+            // slot 1 of each zone, the slot corrupted below.
+            a.close();
             for (const auto& m : metadata.media)
             {
                 check(m->bytes[end_of_slot] == 77, "short tail leaves unused slot sectors untouched");

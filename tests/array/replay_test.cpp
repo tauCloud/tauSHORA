@@ -8,65 +8,6 @@ namespace tau::shora::test
 {
 namespace
 {
-struct metadata_counts
-{
-    std::size_t writes = 0, flushes = 0, fua = 0;
-};
-
-// Counts the member commands a native array issues to its metadata devices.
-class counted_metadata final : public storage_device
-{
-    std::shared_ptr<storage_device> device_;
-    std::shared_ptr<metadata_counts> counts_;
-
-public:
-    counted_metadata(std::shared_ptr<storage_device> device, std::shared_ptr<metadata_counts> counts)
-        : device_(std::move(device))
-        , counts_(std::move(counts))
-    {
-    }
-
-    const std::string& identity() const override
-    {
-        return device_->identity();
-    }
-
-    std::uint64_t size() const override
-    {
-        return device_->size();
-    }
-
-    byte_buffer read(std::uint64_t offset, std::size_t length) const override
-    {
-        return device_->read(offset, length);
-    }
-
-    void write(std::uint64_t offset, std::span<const std::uint8_t> bytes) override
-    {
-        ++counts_->writes;
-        device_->write(offset, bytes);
-    }
-
-    void flush() override
-    {
-        ++counts_->flushes;
-        device_->flush();
-    }
-
-    void write_durable(std::uint64_t offset, std::span<const std::uint8_t> bytes) override
-    {
-        ++counts_->writes;
-        ++counts_->flushes;
-        device_->write_durable(offset, bytes);
-    }
-
-    void write_fua(std::uint64_t offset, std::span<const std::uint8_t> bytes) override
-    {
-        ++counts_->fua;
-        device_->write_fua(offset, bytes);
-    }
-};
-
 std::vector<byte_buffer> metadata_images(const native_rig& rig)
 {
     std::vector<byte_buffer> images;
@@ -207,13 +148,16 @@ void native_journal_tests()
         }
         stripe_array array(rig.metadata.create(), rig.devices, 2, 4096);
         array.append(0, byte_buffer(12_KiB, 5)); // allocates the band and seals one stripe
+        array.flush();
         const auto layout = array.journal_layout();
+        // Each write and its FLUSH (S1-8a: the write alone issues nothing).
         auto expect = [&](std::size_t bytes, std::size_t data_flushes, const char* message)
         {
             *data = {};
             *meta = {};
             const auto commits = array.checkpoint_sequence();
             array.append(0, byte_buffer(bytes, 7));
+            array.flush();
             check(
                 data->data_flushes == data_flushes && meta->flushes == 0 && meta->writes == 0 && meta->fua == 2
                     && array.checkpoint_sequence() == commits + 1 && array.journal_layout().epoch == layout.epoch,
@@ -248,6 +192,7 @@ void native_journal_tests()
             array.append(0, byte_buffer(512, 25));
             array.manage(0, zone_op::reset);
             array.append(0, a);
+            array.flush();
         }
         const auto before = store_sequence(rig);
         // J8: replay writes nothing, and a read-only assembly keeps the replayed state in RAM.
@@ -315,6 +260,7 @@ void native_journal_tests()
             for (int i = 0; i < 3; ++i)
             {
                 array.append(0, byte_buffer(512, static_cast<std::uint8_t>(31 + i)));
+                array.flush();
             }
         }
         // LSN 1 is the first group on slots 1 and 2, LSN 2 on slot 0; LSN 2 survives on slot 2.
@@ -382,6 +328,7 @@ void native_journal_tests()
             for (int i = 0; i < 3; ++i)
             {
                 array.append(0, byte_buffer(512, static_cast<std::uint8_t>(41 + i)));
+                array.flush();
             }
         }
         // LSN 2 is the first group on slot 0 and the second on slot 2; LSN 3 proves it durable.
@@ -422,6 +369,7 @@ void native_journal_checkpoint_faults()
             stripe_array array(base.metadata.create(), base.devices, 2, 1024);
             array.append(0, a);
             array.append(1, b);
+            array.flush();
         }
         auto open = [](native_rig& rig, bool writable = true)
         {
@@ -503,6 +451,7 @@ void native_journal_checkpoint_faults()
             auto array = open(control);
             first = control.metadata.scheduler->events;
             array->append(0, c);
+            array->flush();
             events = control.metadata.scheduler->events;
         }
         for (auto fault : faults)
@@ -517,6 +466,7 @@ void native_journal_checkpoint_faults()
                     try
                     {
                         array->append(0, c);
+                        array->flush();
                     }
                     catch (const power_cut_event&)
                     {
@@ -539,6 +489,7 @@ void native_journal_checkpoint_faults()
                         state = zone_bytes(*writer, 0);
                         check(state == a || state == joined(a, c), "the writable assembly picks one outcome");
                         writer->append(0, d);
+                        writer->flush();
                     }
                     for (const auto& missing : single_losses(config))
                     {
@@ -578,8 +529,10 @@ void native_journal_tail_faults()
             native_rig control(base);
             auto array = open_repaired(control);
             array->append(0, x);
+            array->flush();
             first = control.metadata.scheduler->events;
             array->append(0, y);
+            array->flush();
             last = control.metadata.scheduler->events;
         }
         check(last > first, "the second append writes");
@@ -592,10 +545,12 @@ void native_journal_tail_faults()
                     native_rig live(base);
                     auto array = open_repaired(live);
                     array->append(0, x);
+                    array->flush();
                     live.metadata.scheduler->plan = fault_plan{point, fault, 511};
                     try
                     {
                         array->append(0, y);
+                        array->flush();
                     }
                     catch (const power_cut_event&)
                     {
@@ -636,6 +591,7 @@ void native_journal_tail_faults()
                     {
                         auto writer = open_repaired(cut);
                         writer->append(0, z);
+                        writer->flush();
                         state = joined(state, z);
                     }
                     cut.restart();
@@ -648,8 +604,8 @@ void native_journal_tail_faults()
     std::cout << "  " << scenarios << " second-tail-write cut scenarios\n";
 }
 
-// F7 before the contract switch: replacement and repair of a member before any writable checkpoint,
-// with journaled data, and requests during the rebuild (J5a-c).
+// F7: replacement and repair of a member before any writable checkpoint, with journaled flushed
+// data, and writes and flushes during the rebuild (J5a-c): every flushed write survives.
 void native_journal_membership_faults()
 {
     for (auto config : layouts)
@@ -663,6 +619,7 @@ void native_journal_membership_faults()
             stripe_array array(source.metadata.create(), source.devices, 2, 1024);
             array.append(0, a);
             array.append(1, b);
+            array.flush();
         }
         native_replacement_rig rig(source);
         std::set<std::uint32_t> missing;
@@ -689,13 +646,15 @@ void native_journal_membership_faults()
                 "replay after the maintenance publication keeps the journaled data (J5c)"
             );
             array.append(1, c);
+            array.flush();
             check(!array.step_rebuild(1024), "the rebuild continues after a foreground write");
+            array.append(1, byte_buffer(512, 67)); // never flushed: lost with the crash below
         }
         // A crash during the rebuild: the foreground write was journaled under the new roster.
         rig.restart();
         {
             auto array = rig.open();
-            check(zone_bytes(*array, 1) == joined(b, c), "requests during a rebuild survive a crash");
+            check(zone_bytes(*array, 1) == joined(b, c), "flushed requests during a rebuild survive a crash");
             finish_native_rebuild(*array);
             array->scrub();
         }
@@ -707,9 +666,11 @@ void native_journal_membership_faults()
         {
             stripe_array array(stale.metadata.create(), stale.devices, 2, 1024);
             array.append(0, a);
+            array.flush();
             snapshot = std::make_shared<media_image>(*stale.metadata.media[0]);
             array.create_volume("v", 1);
             array.append(1, b);
+            array.flush();
             ring = array.journal_layout();
         }
         auto& member = stale.metadata.media[0]->bytes;
@@ -880,14 +841,19 @@ void native_tail_checkpoint_faults()
         { // the recovery checkpoint, so that each scenario's open below writes nothing to the slots
             auto array = open_repaired(base);
         }
-        // Two append patches with a state-only delta between them, then a reset and a new tail.
+        // Two append patches with a state-only delta between them, then a reset and a new tail, each
+        // its own transaction (S1-8a: a FLUSH commits them).
         auto change = [&](stripe_array& array)
         {
             array.append(0, y);
+            array.flush();
             array.manage(0, zone_op::close);
+            array.flush();
             array.append(0, y2);
+            array.flush();
             array.manage(1, zone_op::reset);
             array.append(1, z);
+            array.flush();
         };
         const auto referenced = tail_slots(base, 2);
         // Slot 1 of both zones is referenced; T2 writes version 2 to slot 0.
@@ -1150,7 +1116,8 @@ struct map_workload
     }
 };
 
-// One translated write: 512 bytes at the volume's write pointer with its map change and context.
+// One translated write: 512 bytes at the volume's write pointer with its map change and context, and
+// the FLUSH that commits it (S1-8a).
 void translated_write(stripe_array& array, const std::shared_ptr<void>& lease, map_workload& w, map_oracle& oracle)
 {
     auto zone = array.report_volume_zone("v", 0);
@@ -1162,6 +1129,7 @@ void translated_write(stripe_array& array, const std::shared_ptr<void>& lease, m
     const auto changes = w.changes(oracle, 4);
     const stripe_array::index_update update{"map", changes, w.context(oracle, 600)};
     array.write_volume("v", zone.wp, byte_buffer(512, static_cast<std::uint8_t>(w.next(256))), lease, &update);
+    array.flush();
 }
 
 std::unique_ptr<stripe_array> map_array(native_rig& rig, const array_options& options, std::shared_ptr<void>& lease)
@@ -1248,9 +1216,11 @@ void native_index_journal_tests()
                 case 1:
                 case 2:
                     array->index_apply("v", "map", w.changes(oracle, group == 4_KiB ? 200 : 16), std::nullopt, lease);
+                    array->flush();
                     break;
                 case 3:
                     array->index_apply("v", "map", w.changes(oracle, 8), w.context(oracle, 6000), lease);
+                    array->flush();
                     break;
                 case 4:
                 case 5:
@@ -1343,6 +1313,7 @@ void native_index_journal_full_arena()
             try
             {
                 array->index_apply("v", "map", changes, std::nullopt, lease);
+                array->flush();
             }
             catch (const error& e)
             {
@@ -1425,6 +1396,7 @@ void native_index_journal_faults()
                  auto copy = w;
                  auto changes = copy.changes(oracle, most);
                  array.index_apply("v", "map", changes, copy.context(oracle, 6000), lease);
+                 array.flush();
              }},
             {false, [](stripe_array& array, const std::shared_ptr<void>&, map_oracle&) { array.checkpoint(); }},
         };

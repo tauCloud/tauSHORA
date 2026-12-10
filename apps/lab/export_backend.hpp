@@ -47,6 +47,12 @@ public:
     {
     }
 
+    // The clean shutdown of the arrays behind the export (RFC 0023 7.4), after every export finished.
+    // Exports may share arrays; closing twice is harmless.
+    virtual void close()
+    {
+    }
+
     virtual bool ready(const ublksrv_io_desc&)
     {
         return true;

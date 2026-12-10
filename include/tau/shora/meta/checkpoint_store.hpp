@@ -157,14 +157,8 @@ private:
     friend class paged_index;
     friend class stripe_array;
 
-    struct dependent_writes
-    {
-        std::function<void(std::size_t)> write;
-        std::function<void(std::size_t)> verify;
-    };
-
+    // True when a flush of metadata member `slot` also drains `data`'s earlier writes.
     bool shares_flush_domain(std::size_t slot, const storage_device& data) const;
-    void commit(std::span<const std::uint8_t> payload, const dependent_writes* data);
     void publish_with_pages(std::span<const auxiliary_page> pages, const std::function<void()>& publish);
     std::vector<auxiliary_page> checkpoint_pages_;
     std::vector<std::shared_ptr<storage_device>> devices_;

@@ -10,9 +10,13 @@ to block translation and the object engine.
 1. HDD members are the durable authority for array identity, membership, volume
    allocation, layout, data, logs, checkpoints, and resumable jobs. A new host
    must be able to assemble a supported healthy array using only its HDD members.
-2. Default successful write completion means the payload and all recovery state
-   are protected on HDD against the advertised member-failure budget. A protected
-   HDD redo log may satisfy this before final stripe or segment placement.
+2. Writes follow standard volatile-write-cache semantics ([RFC 0023](rfcs/0023-write-back-journal-and-async-io.md)
+   section 2). A write completes once its bytes are held by the members, possibly
+   in a volatile drive cache, or by tauSHORA's bounded RAM write-back state. FLUSH
+   and FUA are the only durability points: everything completed before a
+   completed FLUSH, and every completed FUA write, is recovered from HDD members
+   alone within the member-failure budget. Writes completed after the last FLUSH
+   may be lost as a suffix per zone (see "Write-back contract" below).
 3. A successful flush/FUA must persist its required data, mapping, and ordering
    dependencies on HDD. It is not satisfied by flushing an external cache.
 4. No sole durable state may remain permanently on SSD/Optane. Caches must be
@@ -23,6 +27,48 @@ to block translation and the object engine.
    reads, silently select conflicting history, or repair from untrusted data.
 6. Reclaim/reset may not destroy the last recoverable committed version. Metadata
    protection must be at least as strong as the advertised data protection.
+
+## Write-back contract
+
+Native zoned volumes (`stripe_array` and, from S1-8b, pool zoned volumes) give
+these guarantees after power loss with up to `parity()` lost members, per
+logical zone (RFC 0023 2.2):
+
+- The recovered write pointer is at least the pointer after the last write that
+  completed before the last completed FLUSH, and at most the largest pointer any
+  completed or in-flight request would produce. It may fall inside a request, at
+  a stripe boundary or at a tail boundary that is a multiple of the block size.
+- Data below the recovered pointer is the data written there, in submission
+  order, verified by stripe checksums, parity and tail CRCs. Each logical block is
+  atomic. Unrecoverable data is an explicit error. Above it, reads return zeros.
+- An append that completed is either wholly present, absent, or present as a
+  prefix. Writes in different zones have no ordering guarantee before a FLUSH.
+- Reset, finish, volume allocation and growth, index creation, jobs and
+  membership changes are durable on completion. Open and close are volatile: an
+  open zone comes back closed or empty.
+
+Partial-stripe tails live in RAM until a FLUSH or FUA journals them, and reach
+their tail slots only at checkpoints. A write's full stripes go to the members'
+volatile caches; a commit flushes each written flush domain once, then writes the
+journal group with FUA (`replicas` writes). A 4 KiB write without FLUSH issues no
+flush; a FLUSH costs at most one flush per data flush domain plus `replicas` FUA
+writes, unless it becomes a checkpoint. A 5 s timer (`tick()`) commits dirty
+state on its own, but that is never promised.
+
+Process death equals power loss for RAM state. If the process dies, or a failed
+mutation poisons the array, completed but unflushed data is lost even though the
+disks keep power. A poisoned array fails every later request, FLUSH included,
+with EIO until reassembly; it never reports a successful FLUSH. Destroying an
+array issues no I/O; `close()` is the clean shutdown, which commits and
+checkpoints. Frontends advertise a volatile write cache and FUA.
+
+Translated block volumes and pool volumes keep "durable on completion" until
+RFC 0023 S1-8b moves them to the same contract.
+
+The compile-time option `per_request_durability` (xmake
+`--per_request_durability=y`, decision D8) makes every write FUA, so every
+acknowledged write is durable on completion, and keeps on-commit stripe readback.
+It is experimental, gets no performance work and has no runtime switch.
 
 Mirrors tolerate one lost member per two-way group. RAID5 tolerates one lost member
 per group, including a crash at any supported persistence boundary. Additional

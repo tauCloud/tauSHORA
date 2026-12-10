@@ -389,6 +389,8 @@ struct native_io_counts
     // Reads at or past a zone's write pointer return zeros, as a drive may after a reset, instead of
     // the simulator's stale bytes.
     bool zero_past_wp = false;
+    // When set, every counted device reports this flush domain, as views of one drive would.
+    const void* domain = nullptr;
     std::size_t corrupt_subrange_bytes = 0;
     std::size_t data_flushes = 0, reads = 0;
     std::size_t read = 0, written = 0, largest = 0, commands = 0, full_reports = 0;
@@ -483,6 +485,10 @@ public:
 
     const void* flush_domain() const override
     {
+        if (counts_->domain)
+        {
+            return counts_->domain;
+        }
         return counts_->shared_flush ? device_.get() : nullptr;
     }
 
@@ -500,6 +506,65 @@ public:
         }
         ++counts_->commands;
         device_->manage_zone(zone, operation);
+    }
+};
+
+struct metadata_counts
+{
+    std::size_t writes = 0, flushes = 0, fua = 0;
+};
+
+// Counts the member commands a native array issues to its metadata devices.
+class counted_metadata final : public storage_device
+{
+    std::shared_ptr<storage_device> device_;
+    std::shared_ptr<metadata_counts> counts_;
+
+public:
+    counted_metadata(std::shared_ptr<storage_device> device, std::shared_ptr<metadata_counts> counts)
+        : device_(std::move(device))
+        , counts_(std::move(counts))
+    {
+    }
+
+    const std::string& identity() const override
+    {
+        return device_->identity();
+    }
+
+    std::uint64_t size() const override
+    {
+        return device_->size();
+    }
+
+    byte_buffer read(std::uint64_t offset, std::size_t length) const override
+    {
+        return device_->read(offset, length);
+    }
+
+    void write(std::uint64_t offset, std::span<const std::uint8_t> bytes) override
+    {
+        ++counts_->writes;
+        device_->write(offset, bytes);
+    }
+
+    void flush() override
+    {
+        ++counts_->flushes;
+        device_->flush();
+    }
+
+    void write_durable(std::uint64_t offset, std::span<const std::uint8_t> bytes) override
+    {
+        ++counts_->writes;
+        ++counts_->flushes;
+        device_->write_durable(offset, bytes);
+    }
+
+    void write_fua(std::uint64_t offset, std::span<const std::uint8_t> bytes) override
+    {
+        ++counts_->fua;
+        device_->write_fua(offset, bytes);
     }
 };
 

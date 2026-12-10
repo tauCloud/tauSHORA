@@ -38,6 +38,24 @@ jobs:
         run: |
           xmake f -m release --sanitizers=n -o build/release
           xmake -j2
+  per-request-durability:
+    # D8 (RFC 0023 2.5, F9): every mutating request is FUA, so acknowledged implies durable.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: '3.1.1'
+      - run: sudo apt-get update && sudo apt-get install -y clang-18
+      - run: xmake f -m release --toolchain=clang --cc=clang-18 --cxx=clang++-18 --per_request_durability=y
+      - run: xmake -j2
+      - name: F9 and the D8 branches of the write-back contract and F3
+        run: |
+          for test in "native faults" "array faults" "packed pool faults" "checkpointed pool faults" \
+            "native writeback contract" "native volatile cache faults"; do
+            xmake run shora_tests "$test"
+          done
   freestanding:
     # D11: shared-core files build with -fno-exceptions -fno-rtti and without allocating headers.
     runs-on: ubuntu-24.04

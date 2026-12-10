@@ -1009,12 +1009,15 @@ void storage_pool::write_locked(
         a.lease,
         x.group == 0 ? update : nullptr
     );
+    // Pool writes stay durable on completion until S1-8b switches the pool contract: commit explicitly.
+    a.array->flush();
     if (update && x.group != 0)
     {
         // The anchor cannot atomically commit another group's write pointer.
         // Recovery can replay the single durable suffix between these two commits.
         const auto& anchor = attached(0);
         anchor.array->index_apply(anchor.volume, update->id, update->changes, update->context, anchor.lease);
+        anchor.array->flush();
     }
 }
 
@@ -1077,6 +1080,7 @@ void storage_pool::manage(const std::string& name, std::uint32_t zone, zone_op o
     }
     auto& a = attached(x.group);
     a.array->manage_volume(a.volume, x.zone, op, a.lease);
+    a.array->flush(); // open and close too, until S1-8b
 }
 
 void storage_pool::flush() const
@@ -1202,6 +1206,7 @@ bool storage_pool::step_move_locked(std::size_t max_bytes)
             if (!scan_.verifying)
             {
                 dst.array->append_volume(dst.volume, m.destination.zone, bytes, dst.lease);
+                dst.array->flush(); // S1-8b orders the destination flush before the catalog commit
             }
             else
             {
@@ -1235,6 +1240,7 @@ bool storage_pool::step_move_locked(std::size_t max_bytes)
         {
             dst.array->manage_volume(dst.volume, m.destination.zone, zone_op::open, dst.lease);
         }
+        dst.array->flush();
         m.destination.native_generation = dst.array->report_volume_zone(dst.volume, m.destination.zone).generation;
         auto next = state_;
         next.volumes.at(m.volume).extents[m.zone] = m.destination;

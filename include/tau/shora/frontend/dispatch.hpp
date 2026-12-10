@@ -26,6 +26,10 @@ struct frontend_request
     std::uint64_t sector = 0; // Linux UAPI units: always 512 bytes.
     std::uint32_t sectors = 0;
     byte_buffer data;
+    // Forced unit access (RFC 0023 7.5): the write, and every request completed before it, is durable
+    // when it completes. Native volumes otherwise complete writes before they are durable (2.2); pool
+    // volumes are still durable on completion (until S1-8b).
+    bool fua = false;
 };
 
 struct zone_report

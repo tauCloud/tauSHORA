@@ -206,7 +206,7 @@ public:
             // before acknowledging a later volatile append to this zone.
             byte_buffer data(size);
             fill(std::span(data));
-            array_.write_volume(volume_, wp, data, lease_, nullptr, verification_);
+            array_.write_volume(volume_, wp, data, lease_, nullptr, verification_, fua);
             return wp;
         }
         if (size > limit_ - pending_.size())
@@ -235,6 +235,11 @@ public:
         if (fua || wp + size / bs == report.start + report.capacity)
         {
             commit();
+            if (fua)
+            {
+                // A native write completes before it is durable (RFC 0023 2.2): FUA commits it.
+                array_.flush();
+            }
         }
         else if (pending_.size() == limit_)
         {

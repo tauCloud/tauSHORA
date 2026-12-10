@@ -15,6 +15,7 @@ class block_export_backend final : public export_backend
     std::shared_ptr<pool_session> pool_session_;
     std::optional<unsigned> read_depth_;
     std::shared_ptr<tau::shora::lab::native_write_buffer> realtime_buffer_;
+    std::shared_ptr<tau::shora::stripe_array> array_; // the single-array export's array
 
 public:
     block_export_backend(
@@ -25,6 +26,7 @@ public:
     )
         : read_only_(read_only)
         , read_depth_(read_depth)
+        , array_(array)
     {
         block_ = std::make_unique<tau::shora::block_volume>(std::move(array), volume);
         block_->set_map_cache_pages(tau::shora::paged_index::max_cache_pages);
@@ -256,6 +258,22 @@ public:
     void set_cache(std::shared_ptr<tau::shora::record_cache> cache)
     {
         block_->set_cache(std::move(cache));
+    }
+
+    void close() override
+    {
+        if (read_only_)
+        {
+            return;
+        }
+        if (pool_session_)
+        {
+            pool_session_->close();
+        }
+        else
+        {
+            array_->close();
+        }
     }
 
     void maintain() override

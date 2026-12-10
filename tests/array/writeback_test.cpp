@@ -1,0 +1,690 @@
+// The native write-back contract (RFC 0023 S1-8a): writes complete before they are durable, FLUSH
+// and FUA commit with coverage, reset and finish commit synchronously, the commit timer, close(), a
+// destructor without I/O and poison => EIO, plus the F3 volatile-cache matrix.
+#include "../support/cases.hpp"
+#include "../support/fixtures.hpp"
+
+namespace tau::shora::test
+{
+namespace
+{
+template <class F>
+void rejects_with(errc code, F&& f, const char* message)
+{
+    bool rejected = false;
+    try
+    {
+        f();
+    }
+    catch (const error& e)
+    {
+        rejected = e.code == code;
+    }
+    check(rejected, message);
+}
+
+byte_buffer zone_data(const stripe_array& array, std::uint32_t zone)
+{
+    const auto report = array.report_zones()[zone];
+    return array.read(report.start, static_cast<std::uint32_t>(report.wp - report.start));
+}
+
+std::unique_ptr<stripe_array> reopen(native_rig& rig, bool writable = true)
+{
+    auto store = checkpoint_store::assemble(rig.metadata.devices, writable);
+    if (writable && !store.healthy())
+    {
+        store.begin_repair();
+        complete_maintenance(store);
+    }
+    return std::make_unique<stripe_array>(std::move(store), rig.devices);
+}
+} // namespace
+
+void native_writeback_contract()
+{
+    if constexpr (per_request_durability)
+    {
+        // D8: every write commits before it completes; F9 runs the fault suites in that build.
+        native_rig rig({raid_layout::raid5, 3});
+        stripe_array array(rig.metadata.create(), rig.devices, 2, 1024);
+        const auto commits = array.checkpoint_sequence();
+        array.append(0, byte_buffer(512, 3));
+        check(array.checkpoint_sequence() == commits + 1, "a D8 write commits before it completes");
+        auto crashed = rig.fork(power_cut_policy::drop_all);
+        check(zone_data(*reopen(crashed, false), 0) == byte_buffer(512, 3), "a D8 write is durable on completion");
+        return;
+    }
+    // Acceptance (RFC 0023 11, S1-8a): a 4 KiB write without FLUSH issues no flush and no metadata
+    // write; a FLUSH costs at most one flush per data flush domain plus `replicas` FUA writes.
+    {
+        native_rig rig({raid_layout::raid5, 4}, 4096);
+        auto data = std::make_shared<native_io_counts>();
+        auto meta = std::make_shared<metadata_counts>();
+        for (std::size_t i = 0; i < rig.devices.size(); ++i)
+        {
+            rig.devices[i] = std::make_shared<counted_zoned_device>(rig.devices[i], data);
+            rig.metadata.devices[i] = std::make_shared<counted_metadata>(rig.metadata.devices[i], meta);
+        }
+        stripe_array array(rig.metadata.create(), rig.devices, 2, 4096);
+        array.append(0, byte_buffer(12_KiB, 5)); // allocates the band (a remap commit) and seals a stripe
+        array.flush();
+        const auto layout = array.journal_layout();
+        auto reset = [&]
+        {
+            *data = {};
+            *meta = {};
+        };
+        reset();
+        const auto commits = array.checkpoint_sequence();
+        array.append(0, byte_buffer(4_KiB, 7));
+        check(
+            data->data_flushes == 0 && data->written == 0 && meta->flushes == 0 && meta->writes == 0 && meta->fua == 0
+                && array.checkpoint_sequence() == commits,
+            "a 4 KiB write without FLUSH issues no flush and no write: its tail stays in RAM"
+        );
+        array.append(0, byte_buffer(8_KiB, 9));
+        check(
+            data->data_flushes == 0 && data->written == 16_KiB && meta->flushes == 0 && meta->writes == 0
+                && meta->fua == 0,
+            "a stripe-completing write goes to the members' volatile caches without a flush"
+        );
+        array.flush();
+        std::cout << "  FLUSH after a sealed stripe: " << data->data_flushes << " data flushes, " << meta->flushes
+                  << " metadata flushes, " << meta->fua << " FUA writes\n";
+        check(
+            data->data_flushes == 4 && meta->flushes == 0 && meta->writes == 0 && meta->fua == 2
+                && array.checkpoint_sequence() == commits + 1 && array.journal_layout().epoch == layout.epoch,
+            "a FLUSH is one flush per written domain (4 members) and replicas (2) FUA writes"
+        );
+        reset();
+        array.flush();
+        check(
+            data->data_flushes == 0 && meta->fua == 0 && meta->writes == 0
+                && array.checkpoint_sequence() == commits + 1,
+            "a FLUSH with nothing completed since the last commit issues no I/O"
+        );
+        array.append(0, byte_buffer(4_KiB, 11));
+        array.flush();
+        std::cout << "  FLUSH of a 4 KiB tail-only write: " << data->data_flushes << " data flushes, " << meta->fua
+                  << " FUA writes\n";
+        check(
+            data->data_flushes == 0 && meta->flushes == 0 && meta->fua == 2,
+            "a tail-only FLUSH has no data to flush: replicas FUA writes only"
+        );
+        // FUA: durable when it completes, with everything completed before it.
+        reset();
+        array.append(1, byte_buffer(4_KiB, 15));
+        array.append(0, byte_buffer(4_KiB, 17), true);
+        check(meta->fua == 2 && data->data_flushes == 0, "a FUA tail write is one transaction");
+        auto crashed = rig.fork(power_cut_policy::drop_all);
+        auto recovered = reopen(crashed, false);
+        check(
+            zone_data(*recovered, 1) == byte_buffer(4_KiB, 15) && zone_data(*recovered, 0).size() == 32_KiB,
+            "a FUA write and the writes completed before it survive a cache loss"
+        );
+        // Members whose views share one flush domain need one flush between them. (The counted views only
+        // claim it; nothing reads the media afterwards.)
+        static const int shared_domain = 0;
+        reset();
+        data->domain = &shared_domain;
+        array.append(0, byte_buffer(12_KiB, 13));
+        array.flush();
+        std::cout << "  FLUSH with one shared data flush domain: " << data->data_flushes << " data flushes, "
+                  << meta->fua << " FUA writes\n";
+        check(data->data_flushes == 1 && meta->fua == 2, "one flush per flush domain, not per member");
+    }
+    native_rig rig({raid_layout::raid5, 3});
+    const auto stripe = 2048U;
+    std::size_t destroyed = 0;
+    {
+        stripe_array array(rig.metadata.create(), rig.devices, 3, 1024);
+        array.append(0, byte_buffer(stripe + 512, 21));
+        array.flush();
+        array.append(0, byte_buffer(stripe, 23));
+        array.append(1, byte_buffer(512, 25));
+        // Lost suffix (2.2): the flushed prefix survives, the unflushed writes are absent.
+        for (auto policy : {power_cut_policy::drop_all, power_cut_policy::persist_all})
+        {
+            auto crashed = rig.fork(policy);
+            auto recovered = reopen(crashed, false);
+            check(
+                zone_data(*recovered, 0) == byte_buffer(stripe + 512, 21) && zone_data(*recovered, 1).empty(),
+                "unflushed writes are lost as a suffix; the flushed prefix survives"
+            );
+        }
+        // Reset and finish are durable on completion and carry the writes completed before them.
+        array.manage(1, zone_op::finish);
+        {
+            auto crashed = rig.fork(power_cut_policy::drop_all);
+            auto recovered = reopen(crashed, false);
+            check(
+                recovered->report_zones()[1].state == zone_state::full
+                    && zone_data(*recovered, 0).size() == 2 * stripe + 512,
+                "finish is durable on completion"
+            );
+        }
+        // Open and close are volatile and complete without a commit.
+        const auto commits = array.checkpoint_sequence();
+        array.manage(0, zone_op::close);
+        array.manage(0, zone_op::open);
+        check(array.checkpoint_sequence() == commits, "open and close do not commit");
+        // The dispatch path carries FUA (7.5).
+        array.create_volume("v", 1);
+        dispatch(array, {opcode::append, "v", 0, 1, byte_buffer(512, 27), true});
+        {
+            auto crashed = rig.fork(power_cut_policy::drop_all);
+            check(
+                reopen(crashed, false)->read_volume("v", 0, 1) == byte_buffer(512, 27),
+                "a FUA frontend request is durable on completion"
+            );
+        }
+        // The timer commits only once a completion has waited commit_interval (5 s by default).
+        array.append(0, byte_buffer(512, 29));
+        const auto before = array.checkpoint_sequence();
+        array.tick();
+        check(array.checkpoint_sequence() == before, "a fresh completion waits for the commit timer");
+        destroyed = rig.metadata.scheduler->events;
+    }
+    // The destructor issues no I/O: the unflushed append is lost as a power cut would lose it.
+    check(rig.metadata.scheduler->events == destroyed, "destroying an array issues no I/O");
+    {
+        auto crashed = rig.fork(power_cut_policy::persist_all);
+        auto recovered = reopen(crashed, false);
+        check(
+            zone_data(*recovered, 0).size() == 2 * stripe + 512,
+            "destruction without close() loses the unflushed RAM tail"
+        );
+    }
+    rig.restart();
+    {
+        array_options options;
+        options.commit_interval = std::chrono::milliseconds(0);
+        stripe_array array(checkpoint_store::assemble(rig.metadata.devices), rig.devices, options);
+        array.append(0, byte_buffer(512, 31));
+        const auto before = array.checkpoint_sequence();
+        array.tick();
+        check(array.checkpoint_sequence() == before + 1, "tick() commits a completion that waited commit_interval");
+        array.tick();
+        check(array.checkpoint_sequence() == before + 1, "tick() does nothing when nothing is pending");
+        auto crashed = rig.fork(power_cut_policy::drop_all);
+        check(zone_data(*reopen(crashed, false), 0).size() == 2 * stripe + 1024, "a timer commit is durable");
+        // close(): commit and checkpoint, then the array refuses mutations; closing twice is harmless.
+        array.append(0, byte_buffer(512, 33));
+        const auto before_close = rig.metadata.scheduler->events;
+        array.close();
+        check(rig.metadata.scheduler->events > before_close, "close() commits");
+        array.close();
+        rejects([&] { array.append(0, byte_buffer(512, 35)); });
+        check(!array.writable(), "a closed array is not writable");
+        rejects_with(errc::read_only, [&] { array.begin_replacement({}); }, "a closed array refuses replacement");
+        rejects_with(
+            errc::read_only,
+            [&] { array.begin_maintenance(stripe_maintenance_kind::scrub); },
+            "a closed array refuses jobs"
+        );
+        check(zone_data(array, 0).size() == 2 * stripe + 1536, "a closed array still reads");
+    }
+    rig.restart();
+    {
+        auto array = reopen(rig);
+        check(
+            zone_data(*array, 0) ==
+                [&]
+                {
+                    byte_buffer expected(stripe + 512, 21);
+                    expected.resize(2 * stripe + 512, 23);
+                    expected.resize(2 * stripe + 1024, 31);
+                    expected.resize(2 * stripe + 1536, 33);
+                    return expected;
+                }(),
+            "close() makes everything durable"
+        );
+        array->close();
+    }
+    // Poison => EIO (2.7): a failed commit fails the FLUSH, and every later request and FLUSH fails
+    // with errc::io until reassembly.
+    for (auto fault : {fault_kind::io_error, fault_kind::torn})
+    {
+        native_rig cut(rig);
+        auto array = reopen(cut);
+        array->append(0, byte_buffer(512, 37));
+        cut.metadata.scheduler->plan = fault_plan{cut.metadata.scheduler->events, fault, 511};
+        bool failed = false;
+        try
+        {
+            array->flush();
+        }
+        catch (const power_cut_event&)
+        {
+            failed = true;
+        }
+        catch (const error& e)
+        {
+            failed = e.code == errc::io;
+        }
+        check(failed, "a failed commit fails the FLUSH");
+        cut.metadata.scheduler->plan.reset();
+        check(!array->writable(), "a failed commit poisons the array");
+        rejects_with(errc::io, [&] { array->flush(); }, "a poisoned array never reports a successful FLUSH");
+        rejects_with(errc::io, [&] { array->append(1, byte_buffer(512)); }, "a poisoned array refuses writes with EIO");
+        rejects_with(errc::io, [&] { array->manage(1, zone_op::finish); }, "a poisoned array refuses zone commands");
+        rejects_with(errc::io, [&] { array->read(0, 1); }, "a poisoned array refuses reads");
+        rejects_with(errc::io, [&] { array->tick(); }, "a poisoned array refuses the timer commit");
+        rejects_with(errc::io, [&] { array->close(); }, "a poisoned array cannot close cleanly");
+        rejects_with(errc::io, [&] { array->create_volume("w", 1); }, "a poisoned array refuses administration");
+        rejects_with(errc::io, [&] { array->grow_pool(1); }, "a poisoned array refuses growth");
+        rejects_with(errc::io, [&] { array->begin_replacement({}); }, "a poisoned array refuses replacement");
+        rejects_with(errc::io, [&] { (void)array->step_rebuild(1024); }, "a poisoned array refuses rebuild steps");
+    }
+}
+
+namespace
+{
+// The independent oracle of 2.2 for one logical zone: the durable state first, then every state a
+// completed or in-flight request after it produced. Within one generation each state extends the
+// previous one, so the recovered zone must be a prefix of the longest state of its generation, no
+// shorter than the durable state when that has the same generation.
+struct zone_model
+{
+    struct state
+    {
+        std::uint64_t generation = 0;
+        byte_buffer bytes;
+        bool full = false;
+    };
+
+    std::vector<state> states{state{}};
+
+    state next() const
+    {
+        return states.back();
+    }
+
+    void durable()
+    {
+        states.erase(states.begin(), states.end() - 1);
+    }
+};
+
+enum class step_kind : std::uint8_t
+{
+    append,
+    fua,
+    flush,
+    close_zone,
+    finish,
+    reset,
+    checkpoint,    // an administrative checkpoint
+    create_volume, // administration: a checkpoint of its own
+    close          // the clean shutdown: commit and checkpoint
+};
+
+struct step
+{
+    step_kind kind;
+    std::uint32_t zone = 0;
+    std::size_t bytes = 0;
+};
+
+constexpr std::uint32_t model_zones = 3; // zone 3 stays empty for create_volume
+
+struct volatile_cache_case
+{
+    raid_config config;
+    std::size_t stripe = 0, capacity = 0, zone_length = 0;
+    std::vector<step> steps;
+    std::array<zone_model, model_zones> models;
+    enum class volume_state : std::uint8_t
+    {
+        absent,
+        in_flight,
+        durable
+    } volume = volume_state::absent;
+    std::uint8_t fill = 0;
+
+    // FLUSH, FUA, reset, finish and every checkpoint make every earlier completion durable (2.1,
+    // stripe_array's contract), not only their own zone's.
+    void durable()
+    {
+        for (auto& m : models)
+        {
+            m.durable();
+        }
+        if (volume == volume_state::in_flight)
+        {
+            volume = volume_state::durable;
+        }
+    }
+
+    // Runs `s` on the array and the oracle. An exception leaves the step's state in flight.
+    void run(stripe_array& array, const step& s)
+    {
+        auto& model = models[s.zone];
+        switch (s.kind)
+        {
+            case step_kind::append:
+            case step_kind::fua:
+            {
+                auto next = model.next();
+                const byte_buffer bytes(s.bytes, ++fill);
+                next.bytes.insert(next.bytes.end(), bytes.begin(), bytes.end());
+                next.full = next.bytes.size() == capacity;
+                model.states.push_back(next);
+                array.append(s.zone, bytes, s.kind == step_kind::fua);
+                // D8: every write is FUA.
+                if (s.kind == step_kind::fua || per_request_durability)
+                {
+                    durable();
+                }
+                return;
+            }
+            case step_kind::flush:
+                array.flush();
+                break;
+            case step_kind::close_zone:
+                array.manage(s.zone, zone_op::close);
+                return;
+            case step_kind::finish:
+            {
+                auto next = model.next();
+                next.full = true;
+                model.states.push_back(next);
+                array.manage(s.zone, zone_op::finish);
+                break;
+            }
+            case step_kind::reset:
+                model.states.push_back({model.next().generation + 1, {}, false});
+                array.manage(s.zone, zone_op::reset);
+                break;
+            case step_kind::checkpoint:
+                array.checkpoint();
+                break;
+            case step_kind::create_volume:
+                volume = volume_state::in_flight;
+                array.create_volume("v", 1);
+                break;
+            case step_kind::close:
+                array.close();
+                break;
+        }
+        durable();
+    }
+
+    void verify(const stripe_array& array) const
+    {
+        const auto report = array.report_zones();
+        for (std::uint32_t z = 0; z < models.size(); ++z)
+        {
+            const auto& states = models[z].states;
+            const auto& r = report[z];
+            const zone_model::state* longest = nullptr;
+            bool full = false;
+            for (const auto& s : states)
+            {
+                if (s.generation == r.generation)
+                {
+                    if (!longest || s.bytes.size() > longest->bytes.size())
+                    {
+                        longest = &s;
+                    }
+                    full |= s.full;
+                }
+            }
+            check(longest != nullptr, "F3: the recovered generation is the durable one or a later one");
+            const auto& durable = states.front();
+            const auto visible =
+                r.state == zone_state::full ? longest->bytes.size() : static_cast<std::size_t>((r.wp - r.start) * 512);
+            check(visible <= longest->bytes.size(), "F3: the recovered pointer never passes a completed request");
+            if (durable.generation == r.generation)
+            {
+                check(
+                    visible >= durable.bytes.size() && (!durable.full || r.state == zone_state::full),
+                    "F3: everything completed before the last durability point survives"
+                );
+            }
+            check(r.state != zone_state::full || full, "F3: only a finished or filled zone comes back full");
+            // Open and close are volatile: an open zone comes back closed, or empty (2.2).
+            check(
+                r.state == zone_state::full || r.state == (visible ? zone_state::closed : zone_state::empty),
+                "F3: a recovered zone is never open"
+            );
+            byte_buffer expected(longest->bytes.begin(), longest->bytes.begin() + static_cast<std::ptrdiff_t>(visible));
+            expected.resize(zone_length);
+            check(
+                array.read(r.start, static_cast<std::uint32_t>(zone_length / 512)) == expected,
+                "F3: the recovered zone holds a prefix of its writes in order, then zeros"
+            );
+        }
+        const auto ids = array.volume_ids();
+        const bool present = std::ranges::find(ids, "v") != ids.end();
+        check(
+            volume == volume_state::in_flight || present == (volume == volume_state::durable),
+            "F3: volume creation is durable on completion and absent before it"
+        );
+    }
+};
+
+const std::array<std::pair<power_cut_policy, std::uint64_t>, 4> policies{{
+    {power_cut_policy::drop_all, 0},
+    {power_cut_policy::persist_all, 0},
+    {power_cut_policy::prefix, 1},
+    {power_cut_policy::random_subset, 2},
+}};
+
+constexpr std::array<fault_kind, 5> fault_kinds{
+    fault_kind::crash_before,
+    fault_kind::crash_after,
+    fault_kind::torn,
+    fault_kind::dropped,
+    fault_kind::io_error
+};
+
+// Every set of at most parity() lost members, the empty set first.
+std::vector<std::set<std::uint32_t>> budget_losses(const raid_config& config)
+{
+    std::vector<std::set<std::uint32_t>> losses{{}};
+    for (std::uint32_t a = 0; a < config.members && config.parity() >= 1; ++a)
+    {
+        losses.push_back({a});
+        for (std::uint32_t b = a + 1; b < config.members && config.parity() >= 2; ++b)
+        {
+            losses.push_back({a, b});
+        }
+    }
+    return losses;
+}
+
+// The oracle without losses and under every loss within the failure budget (or one, rotating),
+// read-only; then, when asked, a writable reopen that writes, flushes and scrubs.
+void verify_recovery(
+    native_rig& crashed,
+    const volatile_cache_case& c,
+    std::size_t rotation,
+    bool every_loss,
+    bool reopen_writable
+)
+{
+    const auto losses = budget_losses(c.config);
+    for (std::size_t i = 0; i < losses.size(); ++i)
+    {
+        if (!every_loss && i != 0 && i != 1 + rotation % (losses.size() - 1))
+        {
+            continue;
+        }
+        crashed.restart(losses[i]);
+        stripe_array recovered(checkpoint_store::assemble(crashed.metadata.devices, false), crashed.devices);
+        c.verify(recovered);
+    }
+    if (!reopen_writable)
+    {
+        return;
+    }
+    crashed.restart();
+    auto writable = reopen(crashed);
+    if (writable->report_zones()[0].state == zone_state::full)
+    {
+        writable->manage(0, zone_op::reset);
+    }
+    const auto before = writable->report_zones()[0].wp;
+    writable->append(0, byte_buffer(c.stripe, 97));
+    writable->flush();
+    check(
+        writable->read(before, static_cast<std::uint32_t>(c.stripe / 512)) == byte_buffer(c.stripe, 97),
+        "F3: the recovered array accepts writes"
+    );
+    writable->scrub();
+}
+
+const std::array<raid_config, 4> volatile_cache_layouts{{
+    {raid_layout::mirror, 2},
+    {raid_layout::raid5, 3},
+    {raid_layout::raid6, 4},
+    {raid_layout::stripe, 3},
+}};
+} // namespace
+
+// F3 (RFC 0023 10.3): volatile-cache loss over three zones (sub-stripe, multi-stripe and full-zone
+// appends, FLUSH, FUA, close, reset, finish, and checkpoints taken with unflushed stripes: an
+// administrative one, a volume creation and close()). Cut after every step under every power-cut
+// policy and every loss within the failure budget, and at every event with every fault kind crossed
+// with every policy; then a writable reopen writes and scrubs. Both pointer models run; the
+// follows_data run uses the smallest checksum overlay, so commits also turn into checkpoints when the
+// overlay fills. The oracle is 2.2.
+void native_volatile_cache_faults(std::size_t layout)
+{
+    using model = memory_zoned_device::pointer_model;
+    const auto config = volatile_cache_layouts.at(layout);
+    std::size_t scenarios = 0;
+    for (auto pointers : {model::durable_at_submit, model::follows_data})
+    {
+        native_rig base(config, 512, 8, pointers);
+        if (pointers == model::follows_data)
+        {
+            // Zones of 256 stripes, whose checksums span several overlay leaves (see below).
+            for (auto& media : base.media)
+            {
+                media = std::make_shared<zoned_media_image>(
+                    media->data->identity,
+                    physical_geometry{512, 512, 512, 2, 4},
+                    8
+                );
+            }
+            base.restart();
+        }
+        volatile_cache_case c;
+        c.config = config;
+        c.stripe = std::size_t{1024} * config.data_members();
+        array_options options;
+        if (pointers == model::follows_data)
+        {
+            // The smallest overlay creation accepts: at least two root paths (3.2).
+            for (options.dirty_page_limit = 2;; ++options.dirty_page_limit)
+            {
+                native_rig probe(base);
+                try
+                {
+                    stripe_array accepted(probe.metadata.create(), probe.devices, 4, 1024, false, options);
+                    break;
+                }
+                catch (const error& e)
+                {
+                    check(e.code == errc::invalid && options.dirty_page_limit < 64, "F3: some overlay limit fits");
+                }
+            }
+        }
+        {
+            stripe_array created(base.metadata.create(), base.devices, 4, 1024, false, options);
+            const auto report = created.report_zones()[0];
+            c.capacity = report.capacity * 512;
+            c.zone_length = report.length * 512;
+            created.close();
+        }
+        const auto s = c.stripe;
+        c.steps = {
+            {step_kind::append, 0, 512},
+            {step_kind::append, 1, 2 * s + 512},
+            {step_kind::flush},
+            {step_kind::close_zone, 0},
+            {step_kind::fua, 2, s / 2},
+            {step_kind::close_zone, 2},
+            {step_kind::append, 0, s},
+            {step_kind::checkpoint},
+            {step_kind::finish, 1},
+            {step_kind::append, 0, s},
+            {step_kind::create_volume},
+            {step_kind::reset, 2},
+            {step_kind::append, 2, s + 512},
+            {step_kind::flush},
+            {step_kind::close_zone, 2},
+            {step_kind::append, 0, c.capacity - 2 * s - 512},
+            {step_kind::append, 2, 512},
+            {step_kind::reset, 0},
+            {step_kind::append, 0, s + 512},
+            {step_kind::close},
+        };
+        // A cut after every step, under every policy and every loss.
+        native_rig control(base);
+        std::size_t first = 0;
+        std::uint64_t epochs = 0;
+        {
+            auto array = reopen(control);
+            first = control.metadata.scheduler->events;
+            const auto epoch = array->journal_layout().epoch;
+            auto oracle = c;
+            for (std::size_t i = 0; i < c.steps.size(); ++i)
+            {
+                oracle.run(*array, c.steps[i]);
+                for (const auto& [policy, seed] : policies)
+                {
+                    auto crashed = control.fork(policy, seed + i);
+                    verify_recovery(crashed, oracle, i, true, true);
+                    ++scenarios;
+                }
+            }
+            epochs = array->journal_layout().epoch - epoch;
+        }
+        // An administrative checkpoint, a volume creation and close() start an epoch each; the small
+        // overlay adds checkpoints of its own.
+        check(
+            pointers == model::durable_at_submit ? epochs >= 3 : epochs > 3,
+            "F3: the run commits through checkpoints, and the small overlay forces more"
+        );
+        // A cut at every event of the run, crossed with every policy; the fault kind rotates with the
+        // event (crossing every kind too made the four layouts cost minutes).
+        const auto events = control.metadata.scheduler->events;
+        for (auto point = first; point < events; ++point)
+        {
+            native_rig cut(base);
+            auto oracle = c;
+            {
+                auto array = reopen(cut);
+                cut.metadata.scheduler->plan = fault_plan{point, fault_kinds[point % fault_kinds.size()], 511};
+                try
+                {
+                    for (const auto& st : c.steps)
+                    {
+                        oracle.run(*array, st);
+                    }
+                }
+                catch (const power_cut_event&)
+                {
+                }
+                catch (const error& e)
+                {
+                    check(e.code == errc::io, "F3: an injected fault fails with errc::io");
+                }
+            }
+            for (std::size_t p = 0; p < policies.size(); ++p)
+            {
+                const auto& [policy, seed] = policies[p];
+                auto crashed = cut.fork(policy, seed + point);
+                // The writable reopen rotates over the policies: it is the expensive part.
+                verify_recovery(crashed, oracle, point + p, false, (point + p) % policies.size() == 0);
+                ++scenarios;
+            }
+        }
+    }
+    std::cout << "  " << scenarios << " volatile-cache loss scenarios\n";
+}
+} // namespace tau::shora::test

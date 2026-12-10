@@ -733,3 +733,32 @@ void shared_native_volume_tests()
     }
 }
 } // namespace tau::shora::test
+
+namespace tau::shora::test
+{
+// Until S1-8b the pool keeps "durable on completion" by committing each native change itself
+// (RFC 0023 S1-8a): a translated write whose data lands in group 1 commits that group, then the map
+// change in the anchor group 0. Both survive a power cut right after the write returns.
+void pool_cross_group_commit()
+{
+    pool_rig rig({layouts[1], layouts[1]});
+    std::shared_ptr<storage_pool> pool = storage_pool::create(rig.create(0), "cross-group");
+    pool->add_group(rig.create(1));
+    pool->create_volume("b", 4, pool->groups()[1].id);
+    block_volume b(pool, "b", 4);
+    for (std::uint64_t lba = 0; lba < 3; ++lba)
+    {
+        b.write(lba, byte_buffer(4096, static_cast<std::uint8_t>(41 + lba)));
+        pool_rig crashed(rig); // the durable images only: every cached write is dropped
+        std::shared_ptr<storage_pool> reopened = crashed.pool();
+        block_volume recovered(reopened, "b");
+        for (std::uint64_t i = 0; i <= lba; ++i)
+        {
+            check(
+                recovered.read(i, 1) == byte_buffer(4096, static_cast<std::uint8_t>(41 + i)),
+                "a completed cross-group pool write keeps its data and its map after a power cut"
+            );
+        }
+    }
+}
+} // namespace tau::shora::test

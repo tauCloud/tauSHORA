@@ -27,8 +27,15 @@ byte_buffer stripe_array::encode() const
     for (std::uint32_t i = 0; i < zone_count_; ++i)
     {
         const auto& z = zones_[i].current;
+        // Open and close are volatile (2.2): an open zone is checkpointed closed, or empty, as the
+        // journal records it (4.3).
+        auto state = z.state;
+        if (state == zone_state::implicit_open || state == zone_state::explicit_open)
+        {
+            state = valid_bytes(z) ? zone_state::closed : zone_state::empty;
+        }
         e.u64(z.generation);
-        e.u8(static_cast<std::uint8_t>(z.state));
+        e.u8(static_cast<std::uint8_t>(state));
         e.u32(z.band);
         e.u32(static_cast<std::uint32_t>(stripe_count(z)));
         e.u64(z.tail_version);
@@ -562,7 +569,7 @@ stripe_journal_layout stripe_array::journal_layout() const
     return journal_;
 }
 
-void stripe_array::publish(const checkpoint_store::dependent_writes* data)
+void stripe_array::publish()
 {
     require(can_write(), errc::read_only, "native array is read-only");
     validate();
@@ -638,13 +645,16 @@ void stripe_array::publish(const checkpoint_store::dependent_writes* data)
     }
     try
     {
+        // 4.5 step 3: data in a member's metadata flush domain is drained by the checkpoint's own
+        // flush before its certificate; every other written data domain is flushed here first.
+        data_barrier(true);
         if (!pages.empty())
         {
-            store_.publish_with_pages(pages, [&] { store_.commit(payload, data); });
+            store_.publish_with_pages(pages, [&] { store_.commit(payload); });
         }
         else
         {
-            store_.commit(payload, data);
+            store_.commit(payload);
         }
         for (const auto& c : captured)
         {

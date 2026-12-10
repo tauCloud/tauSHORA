@@ -99,6 +99,7 @@ void stripe_array::publish_volumes(std::map<std::string, std::vector<std::uint32
 void stripe_array::create_volume(const std::string& id, std::uint32_t count)
 {
     std::scoped_lock lock(mutex_);
+    require_mutable();
     require(
         !id.empty() && id.size() <= 128 && !volumes_.contains(id),
         errc::invalid,
@@ -112,6 +113,7 @@ void stripe_array::create_volume(const std::string& id, std::uint32_t count)
 void stripe_array::initialize_volumes(const std::map<std::string, std::uint32_t>& volumes)
 {
     std::scoped_lock lock(mutex_);
+    require_mutable();
     require(
         volumes_.empty() && !volumes.empty() && !rebuild_ && !maintenance_,
         errc::invalid,
@@ -143,6 +145,7 @@ void stripe_array::initialize_volumes(const std::map<std::string, std::uint32_t>
 void stripe_array::grow_pool(std::uint32_t count)
 {
     std::scoped_lock lock(mutex_);
+    require_mutable();
     require(!rebuild_ && !maintenance_, errc::resource, "finish native jobs before extending the zone map");
     require(
         count && count <= 1024 && zone_count_ + count < physical_zones_,
@@ -175,6 +178,7 @@ void stripe_array::grow_pool(std::uint32_t count)
 void stripe_array::grow_volume(const std::string& id, std::uint32_t count)
 {
     std::scoped_lock lock(mutex_);
+    require_mutable();
     const auto& owned = volume(id);
     require(
         !volume_leases_.contains(id) || volume_leases_.at(id).expired(),
@@ -362,7 +366,8 @@ void stripe_array::write_volume(
     std::span<const std::uint8_t> bytes,
     const std::shared_ptr<void>& lease,
     const index_update* update,
-    stripe_verification verification
+    stripe_verification verification,
+    bool fua
 )
 {
     std::scoped_lock lock(mutex_);
@@ -378,7 +383,8 @@ void stripe_array::write_volume(
         bytes,
         lease,
         update,
-        verification
+        verification,
+        fua
     );
 }
 
@@ -386,10 +392,12 @@ std::uint64_t stripe_array::append_volume(
     const std::string& id,
     std::uint32_t index,
     std::span<const std::uint8_t> bytes,
-    const std::shared_ptr<void>& lease
+    const std::shared_ptr<void>& lease,
+    bool fua
 )
 {
     std::scoped_lock lock(mutex_);
+    require_live();
     const auto& extents = volume(id);
     require(index < extents.size(), errc::bounds, "native volume append out of bounds");
     require(
@@ -398,7 +406,14 @@ std::uint64_t stripe_array::append_volume(
         "cannot append to a full native volume zone"
     );
     auto relative = write_pointer(mapping(extents[index]));
-    write_locked(checked_add(checked_mul(extents[index], zone_blocks()), relative), bytes, lease);
+    write_locked(
+        checked_add(checked_mul(extents[index], zone_blocks()), relative),
+        bytes,
+        lease,
+        nullptr,
+        default_stripe_verification,
+        fua
+    );
     return checked_add(checked_mul(index, zone_blocks()), relative);
 }
 

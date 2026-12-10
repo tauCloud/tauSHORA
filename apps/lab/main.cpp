@@ -408,6 +408,10 @@ int main(int argc, char** argv)
         }
         for (const auto& device : exports)
         {
+            device->backend().close();
+        }
+        for (const auto& device : exports)
+        {
             ensure(!device->failed(), "ublk worker terminated unexpectedly");
         }
         if (cache)

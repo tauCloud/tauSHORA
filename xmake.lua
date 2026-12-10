@@ -22,6 +22,13 @@ option_end()
 option("sanitizers")
     set_default(false)
 option_end()
+option("per_request_durability")
+    set_default(false)
+    set_description("D8: every mutating request is FUA (experimental, no performance work; RFC 0023 2.5)")
+option_end()
+if has_config("per_request_durability") then
+    add_defines("TAU_SHORA_PER_REQUEST_DURABILITY=1")
+end
 if has_config("sanitizers") then
     add_cxxflags("-fsanitize=address,undefined", "-fno-omit-frame-pointer")
     add_ldflags("-fsanitize=address,undefined")

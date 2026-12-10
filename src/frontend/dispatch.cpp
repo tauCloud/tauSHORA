@@ -19,7 +19,7 @@ frontend_response dispatch(stripe_array& array, const frontend_request& r, const
             break;
         case opcode::write:
             require(r.data.size() == checked_mul(r.sectors, 512), errc::invalid, "native write buffer length mismatch");
-            array.write_volume(r.volume, lba, r.data, lease);
+            array.write_volume(r.volume, lba, r.data, lease, nullptr, default_stripe_verification, r.fua);
             break;
         case opcode::append:
             require(lba % length == 0 && zone < report.size(), errc::bounds, "native append requires a zone start");
@@ -28,8 +28,10 @@ frontend_response dispatch(stripe_array& array, const frontend_request& r, const
                 errc::invalid,
                 "native append buffer length mismatch"
             );
-            out.append_sector =
-                checked_mul(array.append_volume(r.volume, static_cast<std::uint32_t>(zone), r.data, lease), factor);
+            out.append_sector = checked_mul(
+                array.append_volume(r.volume, static_cast<std::uint32_t>(zone), r.data, lease, r.fua),
+                factor
+            );
             break;
         case opcode::flush:
             array.flush();
@@ -53,8 +55,15 @@ frontend_response dispatch(stripe_array& array, const frontend_request& r, const
         }
         case opcode::write_zeroes:
             require(checked_mul(r.sectors, 512) <= 1_MiB, errc::bounds, "native zero write too large");
-            array
-                .write_volume(r.volume, lba, byte_buffer(static_cast<std::size_t>(checked_mul(r.sectors, 512))), lease);
+            array.write_volume(
+                r.volume,
+                lba,
+                byte_buffer(static_cast<std::size_t>(checked_mul(r.sectors, 512))),
+                lease,
+                nullptr,
+                default_stripe_verification,
+                r.fua
+            );
             break;
         case opcode::report:
             require(zone < report.size(), errc::bounds, "invalid native report range");

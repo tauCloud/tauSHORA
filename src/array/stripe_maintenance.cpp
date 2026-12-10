@@ -44,6 +44,7 @@ std::optional<stripe_maintenance> stripe_array::maintenance_status() const
 void stripe_array::begin_maintenance(stripe_maintenance_kind kind)
 {
     std::scoped_lock lock(mutex_);
+    require_mutable();
     require(kind <= stripe_maintenance_kind::rebalance, errc::invalid, "unknown native maintenance kind");
     require(can_write(), errc::read_only, "native maintenance needs writable members");
     require(!rebuild_ && !maintenance_ && !store_.maintenance(), errc::resource, "another native job is active");
@@ -63,6 +64,7 @@ void stripe_array::begin_maintenance(stripe_maintenance_kind kind)
 void stripe_array::pause_maintenance(bool paused)
 {
     std::scoped_lock lock(mutex_);
+    require_mutable();
     require(can_write(), errc::read_only, "pause requires a writable native maintenance job");
     require_value(maintenance_, errc::read_only, "pause requires a writable native maintenance job").paused = paused;
     try
@@ -79,6 +81,7 @@ void stripe_array::pause_maintenance(bool paused)
 void stripe_array::cancel_maintenance()
 {
     std::scoped_lock lock(mutex_);
+    require_mutable();
     require(maintenance_ && can_write(), errc::read_only, "cancel requires a writable native maintenance job");
     maintenance_.reset();
     drop_scratch();
@@ -98,6 +101,7 @@ void stripe_array::cancel_maintenance()
 bool stripe_array::step_maintenance(std::size_t max_bytes)
 {
     std::scoped_lock lock(mutex_);
+    require_mutable();
     auto& job = require_value(maintenance_, errc::invalid, "no native maintenance job");
     require(can_write(), errc::read_only, "native maintenance needs writable members");
     require(max_bytes >= unit_ && max_bytes <= 16_MiB, errc::bounds, "invalid native maintenance byte budget");

@@ -150,7 +150,14 @@ byte_buffer block_volume::native_read(std::uint64_t lba, std::uint32_t blocks) c
 
 std::uint64_t block_volume::native_append(std::uint32_t zone, std::span<const std::uint8_t> bytes)
 {
-    return pool_ ? pool_->append(id_, zone, bytes, lease_) : array_->append_volume(id_, zone, bytes, lease_);
+    if (pool_)
+    {
+        return pool_->append(id_, zone, bytes, lease_);
+    }
+    // The block layer keeps "durable on completion" until S1-8b: it commits each native change itself.
+    const auto lba = array_->append_volume(id_, zone, bytes, lease_);
+    array_->flush();
+    return lba;
 }
 
 void block_volume::native_manage(std::uint32_t zone, zone_op op)
@@ -162,6 +169,7 @@ void block_volume::native_manage(std::uint32_t zone, zone_op op)
     else
     {
         array_->manage_volume(id_, zone, op, lease_);
+        array_->flush();
     }
     zones_ = native_report();
 }
@@ -757,6 +765,7 @@ void block_volume::append_records(
     {
         stripe_array::index_update update{"block/" + id_, changes, std::move(context)};
         array_->write_volume(id_, address, bytes, lease_, &update);
+        array_->flush();
     }
     live_ = std::move(next_live);
     used_ = std::move(next_used);

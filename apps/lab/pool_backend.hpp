@@ -62,6 +62,19 @@ struct pool_session
         }
     }
 
+    // The clean shutdown of every group (RFC 0023 7.4).
+    void close()
+    {
+        if (read_only)
+        {
+            return;
+        }
+        for (const auto& s : sessions)
+        {
+            s.array->close();
+        }
+    }
+
     void maintain()
     {
         if (read_only)
@@ -216,6 +229,11 @@ public:
     std::uint32_t zone_count() const
     {
         return zone_count_;
+    }
+
+    void close() override
+    {
+        session_->close();
     }
 
     ublk_params parameters() const override

@@ -362,6 +362,7 @@ void native_maintenance_faults()
                     {
                         a.begin_maintenance(kind);
                     }
+                    a.close(); // the data assertions below need the append durable
                 }
                 auto act = [&](stripe_array& a)
                 {

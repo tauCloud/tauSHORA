@@ -87,7 +87,6 @@ smoke_result native_smoke_run()
     const auto before = disks.model->counters();
     const auto start = disks.model->sync();
     const auto sequence = array.checkpoint_sequence();
-    auto last = sequence;
     byte_buffer expected;
     for (std::uint8_t i = 1; i <= 4; ++i)
     {
@@ -97,9 +96,9 @@ smoke_result native_smoke_run()
             "timed appends land at the write pointer"
         );
         expected.insert(expected.end(), bytes.begin(), bytes.end());
-        check(array.checkpoint_sequence() > last, "the engine commits every request");
-        last = array.checkpoint_sequence();
     }
+    // Requests complete before they commit (RFC 0023 S1-8a); only the band assignment commits early.
+    check(array.checkpoint_sequence() == sequence + 1, "appends do not commit");
     array.flush();
     smoke_result out;
     out.virtual_ns = disks.model->sync() - start;
@@ -225,16 +224,20 @@ void native_model_smoke()
     const auto first = native_smoke_run();
     const auto second = native_smoke_run();
     check(first.virtual_ns == second.virtual_ns && first.virtual_ns > 0, "the model is deterministic");
-    // The first full stripe also publishes the zone's band assignment.
-    check(first.checkpoints == 5, "four appends publish five checkpoints");
+    // The first full stripe publishes the zone's band assignment; the FLUSH commits the rest.
+    check(first.checkpoints == 2, "four appends and a FLUSH are two commits");
     member_io_counters total;
     for (std::size_t i = 0; i < first.counters.size(); ++i)
     {
         check(same_counters(first.counters[i], second.counters[i]), "exact counters are deterministic");
         total += first.counters[i];
     }
-    // Requests commit through the journal (S1-7c): FUA groups, flushes for stripes and tail slots.
-    check(total.fua_writes == 10 && total.flushes > 0, "five journal transactions are two FUA writes each on RAID5");
-    check(total.data_writes > 0 && total.metadata_writes > 0 && total.reads > 0, "both views carry I/O");
+    // Commits go through the journal (S1-7c): FUA groups, and the FLUSH's barrier flushes the stripes.
+    check(total.fua_writes == 4 && total.flushes > 0, "two journal transactions are two FUA writes each on RAID5");
+    // Verification is on read (RFC 0023 5.5): writing reads nothing back.
+    check(
+        total.data_writes > 0 && total.metadata_writes > 0 && total.reads == 0,
+        "both views carry writes, and nothing is read back"
+    );
 }
 } // namespace tau::shora::test
