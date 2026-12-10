@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <exception>
+#include <memory>
 
 namespace tau::shora
 {
@@ -259,7 +260,10 @@ void stripe_array::replay_journal()
         .sums = replay_sink_impl::sums,
         .context = &impl,
     };
-    byte_buffer scratch(descriptor.group_max_bytes);
+    // payload() reads every byte it returns into the scratch first, so it is left uninitialized: most
+    // assemblies apply nothing and need not pay for filling group_max_bytes.
+    const auto buffer = std::make_unique_for_overwrite<std::uint8_t[]>(descriptor.group_max_bytes);
+    const std::span<std::uint8_t> scratch(buffer.get(), descriptor.group_max_bytes);
     for (const auto& group : found.groups)
     {
         const auto applied = jr::apply(reader.payload(group, scratch), group.entry_count, limits, sink);

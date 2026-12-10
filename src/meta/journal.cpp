@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <cstring>
+#include <memory>
 #include <utility>
 
 namespace tau::shora
@@ -564,13 +565,19 @@ journal_recovery journal_reader::recover()
     const auto slots = descriptor_.replicas.members;
     journal_recovery found;
     std::vector<std::vector<jf::scan_record>> records(slots);
+    // The two group_max_bytes scratches: the scans use the first, the merge both. The codec reads every
+    // byte it looks at into them first, so they are left uninitialized; every assembly runs this, and
+    // filling 2 MiB is a large part of recovering an empty log.
+    const std::size_t group_max = descriptor_.group_max_bytes;
+    const auto scratch = std::make_unique_for_overwrite<std::uint8_t[]>(2 * group_max);
+    const std::span<std::uint8_t> scratch_a(scratch.get(), group_max);
+    const std::span<std::uint8_t> scratch_b(scratch.get() + group_max, group_max);
     {
         // Every group takes at least 4 KiB, so a scan never yields more records than this.
         std::vector<jf::scan_record> buffer(static_cast<std::size_t>(descriptor_.region_bytes / jf::block_bytes));
-        byte_buffer scratch(descriptor_.group_max_bytes);
         for (std::uint32_t slot = 0; slot < slots; ++slot)
         {
-            auto scanned = jf::scan_member(descriptor_, slot, slot, source(), scratch, buffer);
+            auto scanned = jf::scan_member(descriptor_, slot, slot, source(), scratch_a, buffer);
             rethrow();
             const auto scan = value_or_throw(scanned);
             const auto accepted = std::span(buffer).first(scan.records);
@@ -620,9 +627,7 @@ journal_recovery journal_reader::recover()
         );
     }
     found.groups.resize(present);
-    byte_buffer a(descriptor_.group_max_bytes);
-    byte_buffer b(descriptor_.group_max_bytes);
-    auto merged = jf::merge(descriptor_, scans, source(), a, b, found.groups);
+    auto merged = jf::merge(descriptor_, scans, source(), scratch_a, scratch_b, found.groups);
     rethrow();
     found.merged = value_or_throw(merged);
     found.groups.resize(found.merged.groups);
