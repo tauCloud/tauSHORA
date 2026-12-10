@@ -11,6 +11,22 @@ inline const void* device_flush_domain(const storage_device& device)
     return domain != nullptr ? domain : &device;
 }
 
+// The fixed message a failed request reports, by operation.
+inline const char* failure_message(const request& r)
+{
+    switch (r.op)
+    {
+        case opcode::read:
+            return "member read failed";
+        case opcode::write:
+            return r.fua ? "member FUA write failed" : "member write failed";
+        case opcode::flush:
+            return "member flush failed";
+        default:
+            return "member zone operation failed";
+    }
+}
+
 class hosted_queue : public queue
 {
 public:
@@ -65,5 +81,14 @@ std::unique_ptr<hosted_queue> make_thread_queue(
     engine::shared_state& state,
     std::shared_ptr<storage_device> device,
     zoned_device* zoned
+);
+
+// An io_uring queue keeping up to `depth` requests in its ring; null when the device has no descriptor
+// access, io_uring is not built in, or the ring cannot be set up.
+std::unique_ptr<hosted_queue> make_uring_queue(
+    engine::shared_state& state,
+    const std::shared_ptr<storage_device>& device,
+    zoned_device* zoned,
+    std::uint32_t depth
 );
 } // namespace tau::shora::io

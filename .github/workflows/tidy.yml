@@ -34,7 +34,7 @@ jobs:
         run: sudo apt-get update && sudo apt-get install -y liburing-dev
       - name: Configure every optional target and export compile commands
         run: |
-          xmake f -c -m debug --tests=y --benchmarks=y --ublk_lab=y -y
+          xmake f -c -m debug --tests=y --benchmarks=y --ublk_lab=y --uring=y -y
           xmake project -k compile_commands build/cdb
       - name: Run clang-tidy on every translation unit
         run: |
@@ -43,3 +43,7 @@ jobs:
             echo "::error::clang-tidy reported problems"
             exit 1
           fi
+      - name: Run the io_uring backend tests (RFC 0023 S1-10)
+        run: |
+          xmake -j4 shora_tests
+          TAU_SHORA_REQUIRE_URING=1 xmake run shora_tests "io uring"

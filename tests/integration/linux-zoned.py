@@ -22,6 +22,9 @@ def main():
     parser.add_argument("--ublk", type=Path, help="also exercise reserved export 31 through this VM daemon")
     parser.add_argument("--pool-block-budget-only", action="store_true",
                         help="exercise four-member RAID5 with the HC620 open-zone budget")
+    parser.add_argument("--require-uring", action="store_true",
+                        help="fail unless the adapter test drives its io_uring queue checks (RFC 0023 S1-10); "
+                             "build the core with --uring=y and link both binaries with -luring")
     args = parser.parse_args()
     if args.pool_block_budget_only and not args.ublk:
         parser.error("--pool-block-budget-only requires --ublk")
@@ -173,7 +176,8 @@ def main():
         root = Path(temp)
         for sector in (512, 4096):
             with scratch(sector, 4, True) as (config, _):
-                subprocess.run([str(adapter), str(config)], check=True)
+                subprocess.run([str(adapter), str(config), *(["--require-uring"] if args.require_uring else [])],
+                               check=True)
             for layout, width, tolerance in (("mirror", 2, 1), ("raid5", 3, 1), ("raid6", 4, 2)):
                 with ExitStack() as stack:
                     devices = [stack.enter_context(scratch(sector))[1] for _ in range(width+1)]

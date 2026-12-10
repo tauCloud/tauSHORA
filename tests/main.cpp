@@ -204,7 +204,8 @@ int main(int argc, char** argv)
             {"journal reorder faults RAID6x5", [] { journal_runtime_faults(5, true); }},
             {"journal reorder faults RAID10x4", [] { journal_runtime_faults(6, true); }},
             {"native band reorder RAID5x3", [] { native_band_reorder(0); }},
-            {"native band reorder RAID6x4", [] { native_band_reorder(1); }}
+            {"native band reorder RAID6x4", [] { native_band_reorder(1); }},
+            {"io uring queue", io_uring_tests}
         };
         unsigned shard = 0;
         unsigned shards = 1;

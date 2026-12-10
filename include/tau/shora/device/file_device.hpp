@@ -7,7 +7,9 @@ namespace tau::shora
 {
 // A real persistent regular-file adapter. Physical block-device initialization
 // is deliberately a separate adapter with its own geometry/scratch checks.
-class file_device final : public storage_device
+class file_device final
+    : public storage_device
+    , public direct_access
 {
 public:
     static constexpr std::uint64_t header_size = 4096;
@@ -30,6 +32,38 @@ public:
     byte_buffer read(std::uint64_t offset, std::size_t length) const override;
     void write(std::uint64_t offset, std::span<const std::uint8_t> data) override;
     void flush() override;
+
+    // Buffered descriptor access; a direct flush keeps the counters below.
+    int descriptor() const override
+    {
+        return fd_;
+    }
+
+    std::uint32_t alignment() const override
+    {
+        return 1;
+    }
+
+    std::uint32_t write_band(std::uint64_t /*offset*/) const override
+    {
+        return no_band;
+    }
+
+    std::uint64_t begin_read(std::uint64_t offset, std::size_t length) const override;
+    std::uint64_t begin_write(std::uint64_t offset, std::size_t length) override;
+
+    // A failed ring write, an RWF_DSYNC one above all, may have consumed the writeback error a later
+    // fsync would report, so it fails every later flush as a failed fsync does.
+    void end_write(std::uint64_t /*offset*/, bool ok) noexcept override
+    {
+        if (!ok)
+        {
+            flush_failed_.store(true);
+        }
+    }
+
+    std::uint64_t begin_flush() override;
+    void end_flush(std::uint64_t token, bool ok) noexcept override;
 
     // Completed flushes (fsync calls) on this open file.
     std::uint64_t flush_count() const

@@ -6,7 +6,13 @@ namespace tau::shora
 // Linux host-managed block-device adapter. Bootstrap and metadata occupy a
 // conventional prefix; the data view contains full sequential-required zones.
 // Formatting refuses any nonzero conventional bytes or nonempty data zones.
-class linux_zoned_device final : public zoned_device
+//
+// Each band's submitted write pointer (RFC 0023 7.2) is trusted after a successful zone report and
+// advanced by every accepted write, synchronous or submitted through direct_access; an error
+// invalidates it. Writes check it instead of reporting the zone each time.
+class linux_zoned_device final
+    : public zoned_device
+    , public direct_access
 {
 public:
     static std::shared_ptr<linux_zoned_device> create_empty(const std::string& path);
@@ -47,6 +53,15 @@ public:
     physical_zone report_zone(std::uint32_t index) const override;
     std::map<std::uint32_t, physical_zone> nonempty_zones() const override;
     void manage_zone(std::uint32_t index, zone_op operation) override;
+
+    int descriptor() const override;
+    std::uint32_t alignment() const override;
+    std::uint32_t write_band(std::uint64_t offset) const override;
+    std::uint64_t begin_read(std::uint64_t offset, std::size_t length) const override;
+    std::uint64_t begin_write(std::uint64_t offset, std::size_t length) override;
+    void end_write(std::uint64_t offset, bool ok) noexcept override;
+    std::uint64_t begin_flush() override;
+    void end_flush(std::uint64_t token, bool ok) noexcept override;
 
 private:
     struct state_data;

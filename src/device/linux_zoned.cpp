@@ -347,6 +347,16 @@ struct linux_zoned_device::state_data
     std::map<std::uint32_t, physical_zone> nonempty;
     bool inventory_valid = false;
 
+    // A band's submitted write pointer and how many accepted writes on it have not ended.
+    struct band_pointer
+    {
+        physical_zone zone;
+        std::uint32_t in_flight = 0;
+    };
+
+    // Trusted submitted pointers by band; a band without an entry is reported before its next write.
+    std::map<std::uint32_t, band_pointer> submitted;
+
     ~state_data()
     {
         if (fd >= 0)
@@ -366,6 +376,12 @@ struct linux_zoned_device::state_data
             fstat(handle.fd, &st) == 0 && S_ISBLK(st.st_mode),
             errc::invalid,
             "Linux adapter requires a block device"
+        );
+        // Opened nonblocking for open() alone; io_uring must not report EAGAIN for a busy device queue.
+        require(
+            fcntl(handle.fd, F_SETFL, fcntl(handle.fd, F_GETFL) & ~O_NONBLOCK) == 0,
+            errc::io,
+            failure("clear O_NONBLOCK")
         );
         require(
             flock(handle.fd, (writable ? LOCK_EX : LOCK_SH) | LOCK_NB) == 0,
@@ -481,6 +497,10 @@ struct linux_zoned_device::state_data
         {
             remember(i, all[i]);
         }
+        for (auto& [index, band] : submitted)
+        {
+            remember(index, trust(all[index], band));
+        }
         inventory_valid = can_write();
         return all;
     }
@@ -494,14 +514,103 @@ struct linux_zoned_device::state_data
         }
     }
 
+    // A report replaces the submitted pointer unless writes accepted for the band have not ended: the
+    // device's pointer lags theirs. Returns the state the inventory records for the band, so the zone
+    // budgets count a band with writes in flight as the state those writes leave it in.
+    static physical_zone trust(physical_zone zone, band_pointer& band)
+    {
+        if (band.in_flight == 0)
+        {
+            band.zone = zone;
+        }
+        return band.zone;
+    }
+
+    // Returns the kernel's report.
     physical_zone observe(std::uint32_t index)
     {
         auto zone = zones(index, 1).front();
+        const auto recorded = trust(zone, submitted[index]);
         if (inventory_valid)
         {
-            remember(index, zone);
+            remember(index, recorded);
         }
         return zone;
+    }
+
+    void forget(std::uint32_t index)
+    {
+        auto it = submitted.find(index);
+        if (it != submitted.end() && it->second.in_flight == 0)
+        {
+            submitted.erase(it);
+        }
+    }
+
+    // Checks a write against the band's submitted pointer and the zone budgets, then advances that
+    // pointer; returns the band. Rejection leaves the device usable. The mutex is held.
+    std::uint32_t reserve(std::uint64_t offset, std::size_t length)
+    {
+        require(can_write(), errc::read_only, "Linux data device is read-only or needs recovery");
+        bounds(offset, length, zone_bytes() * layout.zones, max_member_run);
+        const auto& g = layout.geometry;
+        require(
+            length != 0 && offset % g.block_size == 0 && length % g.block_size == 0,
+            errc::invalid,
+            "unaligned Linux sequential write"
+        );
+        auto index = static_cast<std::uint32_t>(offset / zone_bytes());
+        if (!submitted.contains(index))
+        {
+            observe(index);
+        }
+        auto& band = submitted.at(index);
+        auto before = band.zone;
+        auto next = before;
+        auto relative = offset % zone_bytes();
+        auto capacity = g.capacity_blocks * g.block_size;
+        require(
+            before.state != zone_state::full && relative == before.wp,
+            errc::invalid,
+            "Linux physical write pointer mismatch"
+        );
+        require(
+            relative <= capacity && length <= capacity - relative,
+            errc::bounds,
+            "Linux physical capacity exceeded"
+        );
+        next.wp += length;
+        next.state = next.wp == capacity                         ? zone_state::full
+                     : before.state == zone_state::explicit_open ? zone_state::explicit_open
+                                                                 : zone_state::implicit_open;
+        // The kernel can split a full-zone transfer. Its first request still
+        // needs an open and active slot even when the final state is full.
+        auto during = next;
+        during.state =
+            before.state == zone_state::explicit_open ? zone_state::explicit_open : zone_state::implicit_open;
+        resources(index, during, before);
+        band.zone = next;
+        ++band.in_flight;
+        if (inventory_valid)
+        {
+            remember(index, next);
+        }
+        return index;
+    }
+
+    // Ends a write reserve() accepted. A failed or short one poisons the device and invalidates the band.
+    void settle(std::uint32_t index, bool ok)
+    {
+        auto it = submitted.find(index);
+        if (it != submitted.end() && it->second.in_flight > 0)
+        {
+            --it->second.in_flight;
+        }
+        if (!ok)
+        {
+            poisoned = true;
+            forget(index);
+        }
     }
 
     void resources(std::uint32_t index, physical_zone next, physical_zone before)
@@ -538,7 +647,9 @@ struct linux_zoned_device::state_data
     }
 };
 
-class linux_zoned_device::metadata_impl final : public storage_device
+class linux_zoned_device::metadata_impl final
+    : public storage_device
+    , public direct_access
 {
     std::shared_ptr<state_data> state_;
 
@@ -625,6 +736,56 @@ public:
         {
             state_->poisoned = true;
             throw;
+        }
+    }
+
+    int descriptor() const override
+    {
+        return state_->fd;
+    }
+
+    std::uint32_t alignment() const override
+    {
+        return state_->layout.geometry.block_size;
+    }
+
+    std::uint32_t write_band(std::uint64_t /*offset*/) const override
+    {
+        return no_band;
+    }
+
+    std::uint64_t begin_read(std::uint64_t offset, std::size_t length) const override
+    {
+        bounds(offset, length, size(), max_member_run);
+        return labels_size + offset;
+    }
+
+    std::uint64_t begin_write(std::uint64_t offset, std::size_t length) override
+    {
+        std::scoped_lock lock(state_->mutex);
+        require(state_->can_write(), errc::read_only, "Linux metadata is read-only or needs recovery");
+        bounds(offset, length, size(), max_member_run);
+        return labels_size + offset;
+    }
+
+    void end_write(std::uint64_t /*offset*/, bool ok) noexcept override
+    {
+        end_flush(0, ok);
+    }
+
+    std::uint64_t begin_flush() override
+    {
+        std::scoped_lock lock(state_->mutex);
+        require(state_->can_write(), errc::read_only, "Linux metadata is read-only or needs recovery");
+        return 0;
+    }
+
+    void end_flush(std::uint64_t /*token*/, bool ok) noexcept override
+    {
+        if (!ok)
+        {
+            std::scoped_lock lock(state_->mutex);
+            state_->poisoned = true;
         }
     }
 };
@@ -798,51 +959,17 @@ void linux_zoned_device::write_durable(std::uint64_t offset, std::span<const std
 void linux_zoned_device::write_run(std::uint64_t offset, std::span<const std::uint8_t> bytes, bool durable)
 {
     std::scoped_lock lock(state_->mutex);
-    require(state_->can_write(), errc::read_only, "Linux data device is read-only or needs recovery");
-    bounds(offset, bytes.size(), size(), max_member_run);
-    const auto& g = geometry();
-    require(
-        !bytes.empty() && offset % g.block_size == 0 && bytes.size() % g.block_size == 0,
-        errc::invalid,
-        "unaligned Linux sequential write"
-    );
-    auto index = static_cast<std::uint32_t>(offset / state_->zone_bytes());
-    auto before = state_->observe(index);
-    auto next = before;
-    auto relative = offset % state_->zone_bytes();
-    auto capacity = g.capacity_blocks * g.block_size;
-    require(
-        before.state != zone_state::full && relative == before.wp,
-        errc::invalid,
-        "Linux physical write pointer mismatch"
-    );
-    require(
-        relative <= capacity && bytes.size() <= capacity - relative,
-        errc::bounds,
-        "Linux physical capacity exceeded"
-    );
-    next.wp += bytes.size();
-    next.state = next.wp == capacity                         ? zone_state::full
-                 : before.state == zone_state::explicit_open ? zone_state::explicit_open
-                                                             : zone_state::implicit_open;
-    // The kernel can split a full-zone transfer. Its first request still
-    // needs an open and active slot even when the final state is full.
-    auto during = next;
-    during.state = before.state == zone_state::explicit_open ? zone_state::explicit_open : zone_state::implicit_open;
-    state_->resources(index, during, before);
+    const auto index = state_->reserve(offset, bytes.size());
     try
     {
-        write_bytes(state_->fd, state_->layout.conventional_bytes + offset, bytes, g.block_size, durable);
-        if (state_->inventory_valid)
-        {
-            state_->remember(index, next);
-        }
+        write_bytes(state_->fd, state_->layout.conventional_bytes + offset, bytes, geometry().block_size, durable);
     }
     catch (...)
     {
-        state_->poisoned = true;
+        state_->settle(index, false);
         throw;
     }
+    state_->settle(index, true);
 }
 
 void linux_zoned_device::flush()
@@ -906,11 +1033,66 @@ void linux_zoned_device::manage_zone(std::uint32_t index, zone_op operation)
         {
             state_->observe(index);
         }
+        else
+        {
+            state_->forget(index);
+        }
     }
     catch (...)
     {
         state_->poisoned = true;
+        state_->forget(index);
         throw;
+    }
+}
+
+int linux_zoned_device::descriptor() const
+{
+    return state_->fd;
+}
+
+std::uint32_t linux_zoned_device::alignment() const
+{
+    return geometry().block_size;
+}
+
+std::uint32_t linux_zoned_device::write_band(std::uint64_t offset) const
+{
+    return static_cast<std::uint32_t>(std::min<std::uint64_t>(offset / state_->zone_bytes(), no_band - 1));
+}
+
+std::uint64_t linux_zoned_device::begin_read(std::uint64_t offset, std::size_t length) const
+{
+    bounds(offset, length, size(), max_member_run);
+    return state_->layout.conventional_bytes + offset;
+}
+
+std::uint64_t linux_zoned_device::begin_write(std::uint64_t offset, std::size_t length)
+{
+    std::scoped_lock lock(state_->mutex);
+    state_->reserve(offset, length);
+    return state_->layout.conventional_bytes + offset;
+}
+
+void linux_zoned_device::end_write(std::uint64_t offset, bool ok) noexcept
+{
+    std::scoped_lock lock(state_->mutex);
+    state_->settle(static_cast<std::uint32_t>(offset / state_->zone_bytes()), ok);
+}
+
+std::uint64_t linux_zoned_device::begin_flush()
+{
+    std::scoped_lock lock(state_->mutex);
+    require(state_->can_write(), errc::read_only, "Linux device is read-only or needs recovery");
+    return 0;
+}
+
+void linux_zoned_device::end_flush(std::uint64_t /*token*/, bool ok) noexcept
+{
+    if (!ok)
+    {
+        std::scoped_lock lock(state_->mutex);
+        state_->poisoned = true;
     }
 }
 

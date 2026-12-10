@@ -1141,6 +1141,18 @@ transaction's FUA writes have completed on every replica, never merely after the
 `linux_zoned_device`'s per-write `observe` report is replaced by a per-band submitted WP. It is
 trusted after a successful report and invalidated on any error.
 
+As delivered in S1-10 (deviations to revisit):
+
+- The engine keys queues by device view, so a Linux member gets two rings, one for its metadata view
+  and one for its data view, rather than one per physical device. Revisit when queues are keyed by
+  flush domain.
+- The issuer wakes through an eventfd read it keeps armed in the ring, not `io_uring_register_eventfd`.
+- A request whose buffer, offset or length is not aligned to the logical block size runs on the helper
+  thread through the synchronous adapter. Journal buffers are not sector-aligned, so until the 7.3
+  buffer pools arrive (S1-11/S1-12) journal FUA writes on Linux members take the helper path.
+- On a zoned device a zone operation joins its zone's write order (it waits for the zone's writes in
+  progress and later writes wait for it), so the submitted WP is never stale.
+
 ### 7.3 Limits (`array_options`)
 
 | Option | Default | Bound |

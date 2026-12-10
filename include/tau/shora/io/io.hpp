@@ -14,6 +14,9 @@
 // - One thread at a time reaps a queue (one reaper per queue); `done` runs on that thread. Delivery to
 //   the submitting thread comes with the commit thread (S1-11).
 // - A short or failed write is never retried; the owner decides what a failure poisons.
+// - Writes to one sequential zone run one at a time, in submission order (zone_write_depth 1). On a zoned
+//   device a zone operation joins its zone's order: it waits for the zone's writes in progress and later
+//   writes wait for it, so the device's submitted write pointer is never stale (io_uring, S1-10).
 #include <tau/shora/base/result.hpp>
 
 #include <cstddef>

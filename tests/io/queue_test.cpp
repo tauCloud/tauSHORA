@@ -370,9 +370,10 @@ void simulated_backend()
 // The automatic backend keeps synchronous member I/O inline unless a device allows independent I/O.
 void automatic_backend()
 {
-    auto scheduler = std::make_shared<simulation_scheduler>();
-    auto plain = memory("m0", scheduler);
-    auto independent = std::make_shared<recording_device>(memory("m1", scheduler));
+    // One scheduler per device: a simulation_scheduler is not thread-safe, and the devices run on
+    // different threads.
+    auto plain = memory("m0", std::make_shared<simulation_scheduler>());
+    auto independent = std::make_shared<recording_device>(memory("m1", std::make_shared<simulation_scheduler>()));
     io::engine engine;
     byte_buffer bytes(512, 1);
     io::batch writes(engine);
@@ -392,10 +393,14 @@ void batch_quiesces_on_cut()
     {
         for (const auto kind : {io::backend::threads, io::backend::automatic})
         {
-            auto scheduler = std::make_shared<simulation_scheduler>();
-            auto slow = std::make_shared<scripted_device>(memory("slow", scheduler), scripted_device::mode::slow);
-            auto broken = std::make_shared<scripted_device>(memory("broken", scheduler), failing);
-            auto plain = memory("plain", scheduler);
+            // One scheduler per device, as the devices run on different threads.
+            auto slow = std::make_shared<scripted_device>(
+                memory("slow", std::make_shared<simulation_scheduler>()),
+                scripted_device::mode::slow
+            );
+            auto broken =
+                std::make_shared<scripted_device>(memory("broken", std::make_shared<simulation_scheduler>()), failing);
+            auto plain = memory("plain", std::make_shared<simulation_scheduler>());
             io::engine engine(kind);
             byte_buffer bytes(512, 4);
             bool thrown = false;

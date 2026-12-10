@@ -1,7 +1,8 @@
 #pragma once
-// The hosted side of the io module (RFC 0023 7.2, S1-9): the inline, thread and simulated backends of
-// io::queue over the synchronous device API, the engine that gives each device of an array its queue,
-// and the batch the journal barrier, its FUA writes and reclaim resets run through.
+// The hosted side of the io module (RFC 0023 7.2, S1-9, S1-10): the inline, thread and simulated backends
+// of io::queue over the synchronous device API, the optional io_uring backend over descriptor access, the
+// engine that gives each device of an array its queue, and the batch the journal barrier, its FUA writes
+// and reclaim resets run through.
 #include <tau/shora/device/zoned_device.hpp>
 #include <tau/shora/io/io.hpp>
 
@@ -20,8 +21,9 @@ status execute(storage_device& device, zoned_device* zoned, request& r);
 
 enum class backend : std::uint8_t
 {
-    // A thread_queue for devices that allow independent member I/O, inline otherwise: the behaviour of
-    // the synchronous member phases this replaces.
+    // For devices that allow independent member I/O, an io_uring queue when the device has descriptor
+    // access (direct_access: Linux members) and io_uring is built in and works, else a thread_queue;
+    // inline for the other devices: the behaviour of the synchronous member phases this replaces.
     automatic,
     // Executes on submit; completions run on reap, on the caller's thread. Deterministic.
     inline_only,
@@ -30,8 +32,15 @@ enum class backend : std::uint8_t
     // Executes nothing on submit. Each reap(true) on any queue of the engine executes and completes one
     // request of any of them, chosen in a seeded order, so a reap may complete another queue's request;
     // reap(false) completes nothing.
-    simulated
+    simulated,
+    // An io_uring queue for every device with descriptor access (regular files too), falling back as
+    // automatic does when the device has none or io_uring is unavailable.
+    uring
 };
+
+// True when the io_uring backend is built in (the xmake option `uring`) and the kernel lets this process
+// set up a ring.
+bool uring_available();
 
 // One submission or completion of the simulated backend, in the order they happened.
 struct sim_event
@@ -56,7 +65,8 @@ class hosted_queue; // the backends' common base, private to the io module
 class engine
 {
 public:
-    // `depth` is what a simulated queue reports; the other backends execute one request at a time.
+    // `depth` is what a simulated queue reports and the number of requests an io_uring queue keeps in the
+    // ring; the inline and thread backends execute one request at a time.
     explicit engine(backend kind = backend::automatic, std::uint64_t seed = 0, std::uint32_t depth = 32);
     engine(const engine&) = delete;
     engine& operator=(const engine&) = delete;

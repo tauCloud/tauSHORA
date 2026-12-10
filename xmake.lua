@@ -19,6 +19,10 @@ option("ublk_lab")
     set_default(false)
     set_description("Build the disposable-VM-only zoned ublk experiment (requires liburing)")
 option_end()
+option("uring")
+    set_default(false)
+    set_description("Build the io_uring queue backend (RFC 0023 S1-10; liburing found through pkg-config)")
+option_end()
 option("sanitizers")
     set_default(false)
 option_end()
@@ -29,6 +33,9 @@ option_end()
 if has_config("per_request_durability") then
     add_defines("TAU_SHORA_PER_REQUEST_DURABILITY=1")
 end
+if has_config("uring") then
+    add_requires("pkgconfig::liburing", {system = true})
+end
 if has_config("sanitizers") then
     add_cxxflags("-fsanitize=address,undefined", "-fno-omit-frame-pointer")
     add_ldflags("-fsanitize=address,undefined")
@@ -37,6 +44,10 @@ target("tau_shora")
     set_kind("static")
     add_includedirs("include", {public = true})
     add_files("src/**.cpp")
+    if has_config("uring") then
+        add_defines("TAU_SHORA_URING=1")
+        add_packages("pkgconfig::liburing", {public = true})
+    end
 target("shora")
     set_kind("binary")
     add_files("apps/shora/*.cpp")
@@ -50,6 +61,11 @@ if has_config("benchmarks") then
     target("shora_native_model")
         set_kind("binary")
         add_files("benchmarks/native-model.cpp")
+        add_deps("tau_shora")
+        add_links("pthread")
+    target("shora_uring_raw")
+        set_kind("binary")
+        add_files("benchmarks/uring-raw.cpp")
         add_deps("tau_shora")
         add_links("pthread")
 end

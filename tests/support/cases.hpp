@@ -131,4 +131,5 @@ void pool_flush_failure_poisons();
 void io_queue_tests();
 void io_thread_queue_tests();
 void native_band_reorder(unsigned layout);
+void io_uring_tests();
 } // namespace tau::shora::test

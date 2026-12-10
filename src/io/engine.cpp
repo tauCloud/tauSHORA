@@ -22,21 +22,6 @@ zone_op zone_operation(opcode op)
             return zone_op::reset;
     }
 }
-
-const char* failure_message(const request& r)
-{
-    switch (r.op)
-    {
-        case opcode::read:
-            return "member read failed";
-        case opcode::write:
-            return r.fua ? "member FUA write failed" : "member write failed";
-        case opcode::flush:
-            return "member flush failed";
-        default:
-            return "member zone operation failed";
-    }
-}
 } // namespace
 
 status execute(storage_device& device, zoned_device* zoned, request& r)
@@ -256,7 +241,7 @@ engine::engine(backend kind, std::uint64_t seed, std::uint32_t depth)
     : kind_(kind)
     , state_(std::make_unique<shared_state>())
 {
-    require(depth > 0, errc::invalid, "a simulated queue depth is at least 1");
+    require(depth > 0 && depth <= 4096, errc::invalid, "a queue depth is between 1 and 4096");
     state_->random = seed;
     state_->depth = depth;
 }
@@ -282,12 +267,18 @@ queue& engine::queue_for(const std::shared_ptr<storage_device>& device)
         }
     }
     auto* zoned = dynamic_cast<zoned_device*>(device.get());
+    const bool independent = device->independent_member_io();
+    const bool fallback = kind_ == backend::automatic || kind_ == backend::uring;
     std::unique_ptr<hosted_queue> q;
-    if (kind_ == backend::threads || (kind_ == backend::automatic && device->independent_member_io()))
+    if (kind_ == backend::uring || (kind_ == backend::automatic && independent))
+    {
+        q = make_uring_queue(*state_, device, zoned, state_->depth);
+    }
+    if (!q && (kind_ == backend::threads || (fallback && independent)))
     {
         q = make_thread_queue(*state_, device, zoned);
     }
-    else
+    if (!q)
     {
         q = std::make_unique<local_queue>(*state_, device, kind_ == backend::simulated);
     }

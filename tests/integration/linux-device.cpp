@@ -1,10 +1,14 @@
 // Invoked only by linux-zoned.py on newly created, memory-backed null_blk devices.
 #include <tau/shora/device/linux_zoned.hpp>
+#include <tau/shora/io/engine.hpp>
 
+#include <algorithm>
 #include <cstdarg>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <string_view>
 
 #include <fcntl.h>
 #include <linux/blkzoned.h>
@@ -78,6 +82,148 @@ void raw_write(const std::string& path, std::uint64_t offset, const byte_buffer&
     check(n == static_cast<ssize_t>(bytes.size()) && flushed == 0, "raw scratch write");
 }
 
+// Runs `requests` on `q` at once and waits for all of them.
+void run_all(io::queue& q, std::span<io::request> requests)
+{
+    std::size_t done = 0;
+    for (auto& r : requests)
+    {
+        r.done = [](io::request& c) noexcept { ++*static_cast<std::size_t*>(c.context); };
+        r.context = &done;
+        q.submit(r);
+    }
+    while (done < requests.size())
+    {
+        q.reap(true);
+    }
+}
+
+io::request make(io::opcode op, std::uint64_t offset, std::span<std::uint8_t> data)
+{
+    io::request r;
+    r.op = op;
+    r.offset = offset;
+    r.data = data;
+    return r;
+}
+
+// The io_uring queue (RFC 0023 S1-10) on both views of a member whose zones are all empty: aligned
+// requests go to the ring, a band's writes keep their submission order, the submitted write pointer
+// refuses a stale offset before submission, flushes go to the ring and zone operations and unaligned
+// metadata writes to the helper. Last, a write the kernel fails poisons the member before the band's
+// next write begins. Reopens `d` writable with every zone reset. Returns false when io_uring is
+// unavailable.
+bool ring_checks(std::shared_ptr<linux_zoned_device>& d, const std::string& path)
+{
+    if (!io::uring_available())
+    {
+        return false;
+    }
+    io::engine engine; // automatic: Linux members get io_uring
+    auto& data = engine.queue_for(d);
+    check(data.depth() == 32, "automatic gives a Linux member an io_uring queue");
+    const auto& g = d->geometry();
+    const std::size_t block = g.block_size;
+    const auto zone = g.zone_blocks * block;
+    void* memory = nullptr;
+    check(posix_memalign(&memory, 4096, 16 * block) == 0, "aligned ring buffer");
+    const std::span<std::uint8_t> buffer(static_cast<std::uint8_t*>(memory), 16 * block);
+    for (std::size_t i = 0; i < buffer.size(); ++i)
+    {
+        buffer[i] = static_cast<std::uint8_t>(i / block + 1);
+    }
+    // Eight writes to zone 1 and one to zone 2, submitted together, some FUA.
+    std::vector<io::request> writes;
+    for (std::size_t i = 0; i < 8; ++i)
+    {
+        writes.push_back(make(io::opcode::write, zone + i * block, buffer.subspan(i * block, block)));
+        writes.back().fua = i % 3 == 0;
+    }
+    writes.push_back(make(io::opcode::write, 2 * zone, buffer.subspan(8 * block, 8 * block)));
+    run_all(data, writes);
+    for (const auto& r : writes)
+    {
+        check(r.result.has_value() && r.transferred == r.data.size(), "ring writes complete in full");
+    }
+    check(d->report_zone(1).wp == 8 * block && d->report_zone(2).wp == 8 * block, "kernel write pointers");
+    // The submitted pointer refuses a write behind it without poisoning the member.
+    std::vector<io::request> stale{make(io::opcode::write, zone, buffer.subspan(0, block))};
+    run_all(data, stale);
+    check(stale[0].result.code() == errc::invalid && d->write_enabled(), "stale offset refused before submission");
+    // Reads and a flush through the ring, then finish and reset through the helper.
+    void* back = nullptr;
+    check(posix_memalign(&back, 4096, 16 * block) == 0, "aligned read buffer");
+    const std::span<std::uint8_t> read(static_cast<std::uint8_t*>(back), 16 * block);
+    std::vector<io::request> reads{
+        make(io::opcode::read, zone, read.subspan(0, 8 * block)),
+        make(io::opcode::read, 2 * zone, read.subspan(8 * block, 8 * block)),
+        make(io::opcode::flush, 0, {})
+    };
+    run_all(data, reads);
+    check(
+        reads[0].result.has_value() && reads[2].result.has_value() && std::ranges::equal(read, buffer),
+        "ring reads return the ring writes"
+    );
+    std::vector<io::request> zones{make(io::opcode::zone_finish, 1, {}), make(io::opcode::zone_reset, 2, {})};
+    run_all(data, zones);
+    check(
+        zones[0].result.has_value() && zones[1].result.has_value() && d->report_zone(1).state == zone_state::full
+            && d->report_zone(2).wp == 0,
+        "zone operations through the helper"
+    );
+    std::vector<io::request> after_reset{make(io::opcode::write, 2 * zone, buffer.subspan(0, block))};
+    run_all(data, after_reset);
+    check(after_reset[0].result.has_value() && d->report_zone(2).wp == block, "a reset band takes writes again");
+    // The metadata view: an aligned write on the ring, an unaligned one through the helper's RMW.
+    auto& meta = engine.queue_for(d->metadata());
+    std::vector<io::request> metadata{
+        make(io::opcode::write, 8 * block, buffer.subspan(0, 2 * block)),
+        make(io::opcode::write, 16 * block + 3, buffer.subspan(block + 5, 7))
+    };
+    metadata[0].fua = true;
+    run_all(meta, metadata);
+    auto stored = d->metadata()->read(8 * block, 8 * block + 10);
+    check(
+        metadata[0].result.has_value() && metadata[1].result.has_value()
+            && std::equal(stored.begin(), stored.begin() + 2 * static_cast<std::ptrdiff_t>(block), buffer.begin())
+            && std::equal(stored.end() - 7, stored.end(), buffer.begin() + static_cast<std::ptrdiff_t>(block) + 5),
+        "metadata ring and helper writes"
+    );
+    // Finish zone 3 behind the adapter's back (a shared, non-exclusive descriptor), so its submitted
+    // pointer is stale: the kernel fails the next write, which poisons the member before the band's
+    // following write begins, so that one is refused and never submitted. The scratch has one
+    // conventional zone, so zone 3 starts at byte 4 * zone.
+    std::vector<io::request> trusted{make(io::opcode::write, 3 * zone, buffer.subspan(0, block))};
+    run_all(data, trusted);
+    check(trusted[0].result.has_value(), "zone 3 pointer trusted");
+    const int shared = ::open(path.c_str(), O_RDWR | O_CLOEXEC);
+    check(shared >= 0, "shared scratch open");
+    blk_zone_range range{4 * zone / 512, zone / 512};
+    const auto finished = ioctl(shared, BLKFINISHZONE, &range);
+    ::close(shared);
+    check(finished == 0, "finish behind the adapter");
+    std::vector<io::request> doomed{
+        make(io::opcode::write, 3 * zone + block, buffer.subspan(0, block)),
+        make(io::opcode::write, 3 * zone + 2 * block, buffer.subspan(block, block))
+    };
+    run_all(data, doomed);
+    check(
+        doomed[0].result.code() == errc::io && doomed[1].result.code() == errc::read_only && !d->write_enabled(),
+        "a kernel write failure stops the band's queued writes"
+    );
+    engine.release(d.get());
+    engine.release(d->metadata().get());
+    std::free(memory);
+    std::free(back);
+    d.reset();
+    d = linux_zoned_device::open(path, true);
+    for (std::uint32_t i = 0; i < 4; ++i)
+    {
+        d->manage_zone(i, zone_op::reset);
+    }
+    return true;
+}
+
 byte_buffer raw_read(const std::string& path, std::uint64_t offset, std::size_t count)
 {
     int fd = ::open(path.c_str(), O_RDONLY | O_EXCL | O_CLOEXEC);
@@ -94,7 +240,11 @@ int main(int argc, char** argv)
 {
     try
     {
-        check(argc == 2 && geteuid() == 0 && std::filesystem::exists("/etc/taushora-disposable-vm"), "VM root guard");
+        const bool require_uring = argc == 3 && std::string_view(argv[2]) == "--require-uring";
+        check(
+            (argc == 2 || require_uring) && geteuid() == 0 && std::filesystem::exists("/etc/taushora-disposable-vm"),
+            "VM root guard"
+        );
         auto product = read_text("/sys/class/dmi/id/product_name");
         check(
             product.find("QEMU") != std::string::npos || product.find("KVM") != std::string::npos
@@ -225,7 +375,7 @@ int main(int argc, char** argv)
         d->write_run(0, run, true);
         d->verify_run(0, run);
 #ifdef TAUSHORA_TEST_REPORT_BUDGET
-        check(single_reports == 1, "whole member write checks physical pointer once");
+        check(single_reports == 0, "a reported band's submitted pointer replaces the per-write report");
 #endif
         run.back() ^= 1;
         bool corrupt = false;
@@ -279,6 +429,15 @@ int main(int argc, char** argv)
                 && recovered.at(2).wp == data.size(),
             "new writer discovers previously closed and full bands"
         );
+#ifdef TAUSHORA_TEST_REPORT_BUDGET
+        single_reports = 0;
+#endif
+        d->write(zone + data.size(), data);
+        d->write(zone + 2 * data.size(), data);
+#ifdef TAUSHORA_TEST_REPORT_BUDGET
+        check(single_reports == 1, "after reopen a band is reported once, then its submitted pointer is trusted");
+#endif
+        check(d->report_zone(1).wp == 3 * data.size(), "writes after reopen");
         d.reset();
         d = linux_zoned_device::open(path);
         check(d->identity() == id && d->metadata()->read(0, 8192) == expected, "reopen identity and RMW persistence");
@@ -303,11 +462,14 @@ int main(int argc, char** argv)
         {
             d->manage_zone(i, zone_op::reset);
         }
+        const bool ring = ring_checks(d, path);
+        check(ring || !require_uring, "io_uring required but unavailable");
         d->flush();
         d.reset();
         std::cout
             << "PASS Linux adapter " << g.block_size << "-byte sectors: " << checks
-            << " assertions; direct I/O, metadata RMW, exclusive open, budgets, full/reset, fork, bootstrap recovery\n";
+            << " assertions; direct I/O, metadata RMW, exclusive open, budgets, full/reset, fork, bootstrap recovery; "
+            << (ring ? "io_uring queue" : "io_uring unavailable") << '\n';
     }
     catch (const std::exception& e)
     {

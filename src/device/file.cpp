@@ -201,6 +201,12 @@ std::shared_ptr<file_device> file_device::open(const std::string& path, bool wri
     owned_fd file{::open(path.c_str(), (writable ? O_RDWR : O_RDONLY) | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)};
     require(file.fd >= 0, errc::io, io_error("open device file"));
     lock_file(file.fd, writable);
+    // O_NONBLOCK only keeps open() from stalling on a FIFO; I/O on the file, io_uring's included, blocks.
+    require(
+        ::fcntl(file.fd, F_SETFL, ::fcntl(file.fd, F_GETFL) & ~O_NONBLOCK) == 0,
+        errc::io,
+        io_error("clear O_NONBLOCK")
+    );
     auto first = read_header(file.fd, 0);
     auto second = read_header(file.fd, header_size);
     require(!first || !second || first == second, errc::corrupt, "conflicting device bootstrap copies");
@@ -256,23 +262,51 @@ void file_device::write(std::uint64_t offset, std::span<const std::uint8_t> data
 
 void file_device::flush()
 {
-    require(write_enabled(), errc::read_only, "device file is read-only or inherited across fork");
-    // After a failed fsync the kernel may have dropped dirty pages; no later flush
-    // can prove earlier writes durable, so the error sticks until reopen.
-    require(!flush_failed_.load(), errc::io, "an earlier fsync failed; reopen the device file");
-    const auto ticket = flushes_started_.fetch_add(1) + 1;
+    const auto ticket = begin_flush();
     try
     {
         persist(fd_);
     }
     catch (...)
     {
-        flush_failed_.store(true);
+        end_flush(ticket, false);
         throw;
+    }
+    end_flush(ticket, true);
+}
+
+std::uint64_t file_device::begin_read(std::uint64_t offset, std::size_t length) const
+{
+    check(offset, length);
+    return offset + data_offset;
+}
+
+std::uint64_t file_device::begin_write(std::uint64_t offset, std::size_t length)
+{
+    require(write_enabled(), errc::read_only, "device file is read-only or inherited across fork");
+    check(offset, length);
+    return offset + data_offset;
+}
+
+std::uint64_t file_device::begin_flush()
+{
+    require(write_enabled(), errc::read_only, "device file is read-only or inherited across fork");
+    // After a failed fsync the kernel may have dropped dirty pages; no later flush
+    // can prove earlier writes durable, so the error sticks until reopen.
+    require(!flush_failed_.load(), errc::io, "an earlier fsync failed; reopen the device file");
+    return flushes_started_.fetch_add(1) + 1;
+}
+
+void file_device::end_flush(std::uint64_t token, bool ok) noexcept
+{
+    if (!ok)
+    {
+        flush_failed_.store(true);
+        return;
     }
     flushes_completed_.fetch_add(1);
     auto newest = newest_completed_.load();
-    while (newest < ticket && !newest_completed_.compare_exchange_weak(newest, ticket))
+    while (newest < token && !newest_completed_.compare_exchange_weak(newest, token))
     {
     }
 }

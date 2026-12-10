@@ -76,6 +76,42 @@ public:
     }
 };
 
+// Descriptor-level access for an asynchronous backend (io_uring, RFC 0023 7.2). Adapters with a file
+// descriptor implement it beside storage_device. The backend checks each request with begin_*, which
+// throws error when the device refuses it (nothing is submitted then) and otherwise returns the file
+// offset to submit at; it reports the outcome with end_*. A request whose buffer, offset or length is
+// not aligned to alignment() takes the synchronous storage_device path instead.
+class direct_access
+{
+public:
+    static constexpr std::uint32_t no_band = UINT32_MAX;
+
+    direct_access() = default;
+    direct_access(const direct_access&) = delete;
+    direct_access& operator=(const direct_access&) = delete;
+    direct_access(direct_access&&) = delete;
+    direct_access& operator=(direct_access&&) = delete;
+
+    virtual int descriptor() const = 0;
+    virtual std::uint32_t alignment() const = 0;
+
+    // The band whose writes must reach the device in submission order, or no_band. On a zoned device
+    // the band is the zone index, which zone operations share.
+    virtual std::uint32_t write_band(std::uint64_t offset) const = 0;
+
+    virtual std::uint64_t begin_read(std::uint64_t offset, std::size_t length) const = 0;
+    // For a sequential zone, checks the write against the band's submitted write pointer and advances it.
+    virtual std::uint64_t begin_write(std::uint64_t offset, std::size_t length) = 0;
+    // A failed or short write invalidates what the device trusted about the band.
+    virtual void end_write(std::uint64_t offset, bool ok) noexcept = 0;
+    // Returns a token for end_flush.
+    virtual std::uint64_t begin_flush() = 0;
+    virtual void end_flush(std::uint64_t token, bool ok) noexcept = 0;
+
+protected:
+    ~direct_access() = default;
+};
+
 struct media_image
 {
     std::string identity;

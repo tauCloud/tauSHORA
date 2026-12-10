@@ -205,6 +205,24 @@ g++ -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude \
 sudo python3 tests/integration/linux-zoned.py ./shora ./linux-device --ublk ./ublk-lab
 ```
 
+The io_uring backend (RFC 0023 S1-10) is optional. To qualify it, build the core
+with it (liburing-dev installed) and add `--require-uring`; the adapter test then
+drives ring writes, reads, flushes, the submitted write pointer and helper zone
+operations on each null_blk scratch, and the CLI runs use io_uring queues for
+their Linux members:
+
+```sh
+xmake f -m release --uring=y && xmake -j2 tau_shora shora
+g++ -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude \
+  -DTAUSHORA_TEST_REPORT_BUDGET -Wl,--wrap=ioctl \
+  tests/integration/linux-device.cpp build/linux/x86_64/release/libtau_shora.a \
+  -luring -pthread -o linux-device
+sudo python3 tests/integration/linux-zoned.py build/linux/x86_64/release/shora ./linux-device --require-uring
+```
+
+Without xmake, add `-DTAU_SHORA_URING=1` to the core compilation and `-luring` to
+every link.
+
 The script requires the disposable-QEMU marker and root. It loads null_blk with
 no default devices, creates its own memory-backed configfs devices, tests both
 512/4096 sectors with reduced zone capacities, and removes its configurations.
