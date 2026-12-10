@@ -709,15 +709,19 @@ void joined_block_checkpoints()
         rig.metadata.scheduler->trace.clear();
         block.write(0, byte_buffer(4096, 37));
         block.flush();
-        check(array->checkpoint_sequence() == before + 1, "tail, mapping and recovery summary share one checkpoint");
-        for (const auto& dev : rig.metadata.devices)
-        {
-            const auto& trace = rig.metadata.scheduler->trace;
-            check(
-                std::count(trace.begin(), trace.end(), dev->identity() + ":flush") == 2,
-                "replicated root fits in one certificate after the verified page barrier"
-            );
-        }
+        check(array->checkpoint_sequence() == before + 1, "tail, mapping and recovery summary share one commit");
+        // S1-7e: the map change rides in the tail's journal transaction, written with FUA to the two
+        // RAID5 replicas; no member flushes and no page or certificate is written.
+        const auto& trace = rig.metadata.scheduler->trace;
+        check(
+            std::ranges::count_if(trace, [](const auto& op) { return op.find(":fua:") != std::string::npos; }) == 2
+                && std::ranges::none_of(
+                    trace,
+                    [](const auto& op)
+                    { return op.find(":flush") != std::string::npos || op.find(":write:") != std::string::npos; }
+                ),
+            "a translated write is one journal transaction of two FUA writes"
+        );
         before = array->checkpoint_sequence();
         block.write(1, byte_buffer(std::size_t{32} * 4096, 41));
         block.flush();
@@ -825,8 +829,12 @@ void joined_block_checkpoints()
             std::shared_ptr<stripe_array> array = block_array(published);
             block_volume block(array, "block");
             block.write(0, byte_buffer(std::size_t{32} * 4096, 95));
+            // S1-7e: the write is a journal transaction of the recovery checkpoint's epoch; a checkpoint
+            // stands in for close() (S1-8a) so that the last certificate follows it.
+            array->checkpoint();
         }
-        // The last certificate is the store's, whichever commit wrote it (RFC 0023 10.2, N7).
+        // The last certificate is the store's, whichever commit wrote it (RFC 0023 10.2, N7). Tearing it
+        // falls back to the recovery checkpoint, whose ring still holds the write.
         published.restart();
         const auto seq = checkpoint_store::assemble(published.metadata.devices, false).sequence();
         const auto bank = (seq % 2) * checkpoint_store::bank_size;
@@ -841,10 +849,14 @@ void joined_block_checkpoints()
                 std::copy_n(from.begin(), checkpoint_store::page_size - 31, to.begin());
             }
             cut.restart();
+            check(
+                checkpoint_store::assemble(cut.metadata.devices, false).sequence() == (intact ? seq : seq - 1),
+                "a certificate torn on every member falls back to the previous one"
+            );
             std::shared_ptr<stripe_array> array = block_array(cut);
             block_volume block(array, "block");
             check(
-                block.read(0, 1) == byte_buffer(4096, intact ? 95 : 37),
+                block.read(0, 1) == byte_buffer(4096, 95),
                 "torn certificate sectors cannot expose an incomplete root"
             );
             check(
@@ -871,15 +883,18 @@ void joined_block_checkpoints()
         block_volume block(array, "block");
         auto sequence = array->checkpoint_sequence();
         faulty->drop_auxiliary_writes = true;
-        rejects([&] { block.write(0, byte_buffer(4096, 75)); });
+        // S1-7e: map pages reach media only at checkpoints, so the write commits through the journal,
+        // whose other replica keeps the group, and the checkpoint's page readback fences the writer.
+        block.write(0, byte_buffer(4096, 75));
+        rejects([&] { array->checkpoint(); });
         check(
-            array->checkpoint_sequence() == sequence && !array->writable(),
+            array->checkpoint_sequence() == sequence + 1 && !array->writable(),
             "failed joined page readback fences the writer before certificate publication"
         );
     }
     rig.restart();
     block_volume reopened(block_array(rig), "block");
-    check(reopened.read(0, 1) == byte_buffer(4096, 37), "old root remains authoritative after a dropped page");
+    check(reopened.read(0, 1) == byte_buffer(4096, 75), "the journaled write survives a dropped page");
 }
 
 void checkpointed_recovery_boundaries()

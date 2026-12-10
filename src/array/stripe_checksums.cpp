@@ -141,8 +141,7 @@ std::vector<paged_index::index_change> stripe_array::checksum_changes(
 void stripe_array::persist_checksums(
     std::uint32_t zone,
     std::size_t first,
-    const std::vector<std::vector<std::uint32_t>>& sums,
-    const std::function<void()>& finish
+    const std::vector<std::vector<std::uint32_t>>& sums
 )
 {
     if (!sums.empty())
@@ -187,10 +186,6 @@ void stripe_array::persist_checksums(
             }
             at += n;
         }
-    }
-    if (finish)
-    {
-        finish();
     }
 }
 

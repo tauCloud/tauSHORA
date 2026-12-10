@@ -307,8 +307,10 @@ above; S1-4 fixes them, and the golden vectors in `tests/meta/journal_format_tes
 - **Payload.** Exactly `entry_count` entries, packed without alignment, that consume exactly
   `payload_bytes`. An empty payload (`entry_count = 0`) is valid. **An entry never spans groups.** An
   index change set larger than a group (65,536 changes take 2.6 MiB) is split into several
-  `index_delta` entries for the same `index_slot`, each with ascending keys, applied in order; S1-7e
-  decides how the context fields are carried across them. A `zone_delta` is never split: with the
+  `index_delta` entries for the same `index_slot`, each with ascending keys, applied in order. S1-7e
+  splits the patches the same way (a patch may be cut into consecutive pieces), and every entry
+  carries the final `context_length_after` and the CRC of the context it leaves, so replay checks the
+  CRC after each one. A `zone_delta` is never split: with the
   default 1 MiB groups the largest one (a full zone's sums and a tail below `stripe_bytes()`) fits.
 - **Entry header.** Non-zero `flags` or `reserved` is `errc::corrupt`. Types 3 and 4, and any type
   other than 1 and 2, are `errc::unsupported`. A body that runs past the payload, or bytes left after
@@ -324,6 +326,13 @@ above; S1-4 fixes them, and the golden vectors in `tests/meta/journal_format_tes
   (`u64 key, u8 present, u8[32] value`); `present` is 0 or 1, and a removal's value is all zeros. Each
   patch must lie within `[0, context_length_after)`. Apply checks `index_slot`, the
   `paged_index::max_context` bound and `context_crc_after`.
+- **Context patches** (S1-7e, `journal_format::diff_context` and `patch_context`). An entry's context
+  is the previous one resized to `context_length_after` (added bytes zero) with its patches written
+  in order. The encoder emits the runs where they differ, joined across equal gaps shorter than a
+  patch header (8 bytes), or the single patch `{0, length_after}` when the runs would carry more than
+  a quarter of the context, headers included, or need more than 64 patches. The core checks the slot
+  and the length bound; the sink rebuilds the context with `patch_context`, which checks the CRC, and
+  refuses keys beyond the index and the checksum index's slot (its changes are `zone_delta` sums).
 
 ### 4.3 Entries
 
@@ -463,6 +472,16 @@ Native commits before the contract switch (S1-7c and S1-7d, `stripe_array::commi
   remap). The last is a policy choice: a released band is reclaimed once no checkpoint references
   it, so B1 never depends on journal state and spare bands turn over at once.
 - `stripe_array::checkpoint()` writes an administrative checkpoint.
+- Block maps (S1-7e) publish deferred like the checksum tree. A translated write applies its map
+  change to the map's overlay before the zone changes, and the commit carries it as an `index_delta`
+  in the same transaction (J3); `index_apply` is one transaction of its own. A full overlay (J7)
+  checkpoints the committed state and retries, and a map overlay that is due (4.5) makes the commit a
+  checkpoint. Each checkpoint captures every deferred index except one publishing its own root
+  (membership repair). A map's dirty limit is `min(4096, arena pages)`. Stripes of an indexed write
+  whose members share the metadata flush domain are written unflushed; the journal barrier flushes
+  the metadata members and reads them back (the checkpoint path keeps `dependent_writes`). A
+  translated 4 KiB RAID5x4 write is one transaction of 2 FUA writes and no flush (it was a checkpoint
+  of 8 member flushes).
 - **Left for S1-8a.** Band releases (reset, remap) become journaled `band_after` deltas instead of
   checkpoints. Replay must then check band ownership per transaction, not per entry
   (`journal_replay::apply` and the per-group `durable()` in `stripe_array::replay_journal`), and
@@ -478,6 +497,13 @@ Native commits before the contract switch (S1-7c and S1-7d, `stripe_array::commi
 - 30 s have elapsed with commits;
 - an administrative operation, job publication, membership change or `close()` asks for one;
 - a writable assembly needs its first one (J4).
+
+**Invariant (S1-7e).** A transaction is journaled only when no deferred overlay is `checkpoint_due`;
+otherwise the commit is a checkpoint (`stripe_array::commit_zones` asserts it). Replay rebuilds the
+overlays in batches that need not match the requests' (split entries, coalesced changes), so it is not
+admitted against the request limits: `paged_index::apply_deferred` takes an explicit
+`deferred_source::replay`, on writable and read-only assemblies alike, and is bounded by the arena
+only. The invariant keeps every replayed overlay one that the recovery checkpoint can capture.
 
 The procedure runs on the commit thread:
 
@@ -1021,7 +1047,7 @@ trusted after a successful report and invalidated on any error.
 | `read_inflight_bytes` | 64 MiB | outstanding read buffers |
 | `commit_soft_bytes` / `commit_hard_bytes` | 256 KiB / 4 MiB | pending journal state |
 | `group_max_bytes` | 1 MiB | one group |
-| `dirty_page_limit` | 4096 pages, lowered at creation to the checksum tree size (3.2) | index overlay; ≥ `2 * (levels + 1)` |
+| `dirty_page_limit` | 4096 pages, lowered at creation to the checksum tree size (3.2) | index overlay; ≥ `2 * (levels + 1)`. Block maps use `min(4096, arena pages)` (S1-7e), not recorded on media |
 | `stripe_cache_bytes` | 64 MiB | verified stripe cache |
 | `readahead_streams` / `readahead_window` | 16 / 8 MiB | prefetch |
 | commit / checkpoint timers | 5 s when dirty / 30 s | threaded mode only |
@@ -1136,7 +1162,7 @@ S1-7c:
 
 | Test | Dependency on reopen | Rebase |
 |---|---|---|
-| `joined_block_checkpoints`, torn-certificate block (checkpointed_block_test.cpp:822–852) | takes `seq` from the writer object, derives the bank of *the write's* certificate, and copies the previous rig's bytes over it | the write now commits through the journal, and the last certificate belongs to the recovery or close checkpoint. The test calls `close()`, reads the store sequence with a read-only `checkpoint_store::assemble`, and tears that bank. The oracle (old or new root; writable only when intact) is unchanged. |
+| `joined_block_checkpoints`, torn-certificate block (checkpointed_block_test.cpp:822–852) | takes `seq` from the writer object, derives the bank of *the write's* certificate, and copies the previous rig's bytes over it | the last certificate belongs to the store, whichever commit wrote it. S1-7c reads the store sequence with a read-only `checkpoint_store::assemble` after the writer closes and tears that bank; the oracle (old or new root; writable only when intact) is unchanged there. From S1-7e the write itself is a journal transaction, so see the S1-7e row below. |
 | Fault loops that count `events` on a control rig and replay cut points (`native_faults`, `native_checksum_faults`, the replacement, maintenance, pool and block fault suites) | the open's recovery checkpoint now emits scheduler events before `act` | still deterministic, because control and cut both open writable. Cut points before the plan is set never fire; only the loop bound grows. No assertion change; noted so reviewers expect the longer runtime. |
 | Read-only and degraded reopens (`joined_block_checkpoints` member-missing loop, `checkpointed_recovery_boundaries` read-only suffix) | none: read-only and degraded assemblies write nothing (J8) | unchanged |
 | Within-object comparisons (`advance_native_rebuild`, maintenance_test.cpp:35/120, replacement_test.cpp:606/700, the checkpointed_block_test.cpp counters) | none | unchanged |
@@ -1160,6 +1186,7 @@ Rebased in a specific increment:
 
 | Test | Increment | Change |
 |---|---|---|
+| `joined_block_checkpoints` (checkpointed_block_test.cpp) | S1-7e | A translated write is a journal transaction: the 4Kn trace expects 2 FUA writes and no flush instead of 2 flushes per member; the torn-certificate block checkpoints after its write (`checkpoint()` stands in for `close()` until S1-8a), asserts the surviving store sequence (the previous one when every member is torn) and reads the journaled value whichever certificate survives, because the previous checkpoint's ring still holds the write; writable only when intact, as before; the dropped-page fence moves from the write to the checkpoint that writes the map pages. |
 | `native_tail_tests` (stripe_test.cpp:498) | S1-7d | Tail slots are written only at checkpoints, so the test calls `close()` before corrupting slot 1, and its slot offsets follow T2. |
 | Every test writing v5–v7 media or decoding old payloads, plus the `native-checkpoint` fuzz corpus | S1-7a | v8 only |
 | `native_faults` (stripe_test.cpp) | S1-8a | "acknowledged append survives" becomes "append + flush survives; an unflushed append is absent, partially present as a prefix, or present". Reset and finish keep "acknowledged ⇒ durable". |
@@ -1302,6 +1329,15 @@ Still open:
 - Recovery of a large ring reads the part beyond the retained chunks up to three times (scan, merge,
   apply; 4.6). Letting `journal_format::merge` hand each verified group to apply while its payload is
   in scratch would make it two; a larger default chunk budget would make it one at the cost of memory.
+- **Array-wide overlay budget** (for the S1-12 resource work). Each deferred index bounds its own
+  overlay, but nothing bounds their sum: 4096 dirty nodes are about 15 MiB per block map, so 63 maps
+  could hold about 0.9 GiB. An array-wide budget would checkpoint when the sum reaches it.
+
+Known limits:
+
+- **Journal writes are not read back** (S1-5, S1-7e). A member that silently drops a FUA write leaves
+  that transaction on fewer replicas than placement asks for, until the next checkpoint folds it in;
+  checkpoint pages, by contrast, are verified before the certificate. `journal::scrub` detects it.
 
 ## 14. Review round 1: resolutions
 

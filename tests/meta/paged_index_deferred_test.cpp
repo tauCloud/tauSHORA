@@ -128,6 +128,11 @@ void apply(paged_index& index, std::initializer_list<paged_index::index_change> 
     index.apply_deferred(std::span(changes.begin(), changes.size()));
 }
 
+void replay(paged_index& index, std::initializer_list<paged_index::index_change> changes)
+{
+    index.apply_deferred(std::span(changes.begin(), changes.size()), {}, deferred_source::replay);
+}
+
 void deferred_api_rules()
 {
     test_rig standalone(
@@ -195,7 +200,7 @@ void deferred_api_rules()
 
     // A read-only assembly replays into the overlay without writing.
     r.reopen(false);
-    apply(*r.index, {{0, std::nullopt}});
+    replay(*r.index, {{0, std::nullopt}});
     check(r.index->get(0) == std::nullopt && r.index->get(1) == index_value(9), "read-only replay overlay");
 }
 
@@ -357,35 +362,57 @@ void deferred_dirty_limit()
     }
 }
 
-// J7 at recovery: the journal can hold the dirty limit plus the capture that was in flight. A read-only
-// assembly replays all of it, although it exceeds the limit, because it cannot checkpoint.
+// J7 at recovery: the journal can hold the dirty limit plus the capture that was in flight. Replay
+// rebuilds all of it, on a read-only and on a writable assembly, although it exceeds the limit that
+// requests are admitted against (S1-7e: the source decides, not the store's writability).
 void deferred_replay_beyond_limit()
 {
-    deferred_rig r({raid_layout::raid5, 3}, 4096, 32, 8);
-    std::vector<std::uint64_t> journal;
-    for (std::uint64_t leaf = 0; leaf < 7; ++leaf)
+    for (bool writable : {false, true})
     {
-        journal.push_back(leaf * 64);
-        apply(*r.index, {{leaf * 64, index_value(leaf)}});
+        deferred_rig r({raid_layout::raid5, 3}, 4096, 32, 8);
+        std::vector<std::uint64_t> journal;
+        for (std::uint64_t leaf = 0; leaf < 7; ++leaf)
+        {
+            journal.push_back(leaf * 64);
+            apply(*r.index, {{leaf * 64, index_value(leaf)}});
+        }
+        auto captured = r.capture();
+        r.write_pages(captured);
+        for (std::uint64_t leaf = 7; leaf < 14; ++leaf)
+        {
+            journal.push_back(leaf * 64);
+            apply(*r.index, {{leaf * 64, index_value(leaf)}});
+        }
+        check(r.index->dirty_pages() == 15, "the limit plus the capture in flight are dirty");
+        r.reopen(writable); // power cut before the certificate
+        if (writable)
+        {
+            bool refused = false;
+            for (auto key : journal)
+            {
+                try
+                {
+                    apply(*r.index, {{key, index_value(key / 64)}});
+                }
+                catch (const error& e)
+                {
+                    refused = e.code == errc::no_space;
+                    break;
+                }
+            }
+            check(refused, "requests are admitted against the dirty limit");
+            r.reopen(true);
+        }
+        for (auto key : journal)
+        {
+            replay(*r.index, {{key, index_value(key / 64)}});
+        }
+        for (auto key : journal)
+        {
+            check(r.index->get(key) == index_value(key / 64), "the whole journal replays");
+        }
+        check(r.index->dirty_pages() == 15, "replay rebuilds the overlay beyond the limit");
     }
-    auto captured = r.capture();
-    r.write_pages(captured);
-    for (std::uint64_t leaf = 7; leaf < 14; ++leaf)
-    {
-        journal.push_back(leaf * 64);
-        apply(*r.index, {{leaf * 64, index_value(leaf)}});
-    }
-    check(r.index->dirty_pages() == 15, "the limit plus the capture in flight are dirty");
-    r.reopen(false); // power cut before the certificate
-    for (auto key : journal)
-    {
-        apply(*r.index, {{key, index_value(key / 64)}});
-    }
-    for (auto key : journal)
-    {
-        check(r.index->get(key) == index_value(key / 64), "the whole journal replays");
-    }
-    check(r.index->dirty_pages() == 15, "replay rebuilds the overlay beyond the limit");
 }
 
 // F5 (index part): random batches against a std::map oracle across captures, changes in flight,

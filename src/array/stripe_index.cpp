@@ -12,35 +12,27 @@ const stripe_array::index_state& stripe_array::index(const std::string& id) cons
     return it->second;
 }
 
-paged_index::root_publisher stripe_array::index_publisher(const std::string& id, std::function<void()> commit)
+paged_index::root_publisher stripe_array::index_publisher(const std::string& id)
 {
-    return [this, id, commit = std::move(commit)](const byte_buffer& root)
+    return [this, id](const byte_buffer& root)
     {
         auto& item = indexes_.at(id);
         auto old = item.root;
         item.root = root;
-        // A deferred checksum tree publishes its own root only with a clean overlay (membership
-        // repair), under its lock: the checkpoint must not capture it again.
-        const bool own = id == checksum_index;
-        checksum_publishing_ = own;
+        // A deferred tree publishes its own root only with a clean overlay (membership repair), under
+        // its lock: the checkpoint must not capture it again. A tree being created is not set yet.
+        publishing_ = item.tree.get();
         try
         {
-            if (commit)
-            {
-                commit();
-            }
-            else
-            {
-                publish();
-            }
+            publish();
         }
         catch (...)
         {
-            checksum_publishing_ = false;
+            publishing_ = nullptr;
             item.root = std::move(old);
             throw;
         }
-        checksum_publishing_ = false;
+        publishing_ = nullptr;
     };
 }
 
@@ -81,6 +73,9 @@ void stripe_array::create_index(
         indexes_.erase(it);
         throw;
     }
+    // Its format checkpoint is durable; from now on its changes go to the journal (4.7.2, S1-7e).
+    it->second.tree->set_publication(index_publication::deferred);
+    it->second.committed_context = it->second.tree->context();
 }
 
 bool stripe_array::prepare_index_step()
@@ -167,9 +162,65 @@ void stripe_array::index_apply(
 {
     std::scoped_lock lock(mutex_);
     require(can_write(), errc::read_only, "native index mutation needs writable members");
-    const auto& item = index(id);
+    (void)index(id);
+    auto& item = indexes_.at(id);
     require(item.owner == owner, errc::invalid, "native index belongs to another volume");
     authorize_zone(volumes_.at(owner).front(), lease);
-    item.tree->apply(changes, std::move(context));
+    // One journal transaction (S1-7e). A refused change leaves everything as it was; a failed commit
+    // poisons the array.
+    stage_index(item, changes, std::move(context));
+    try
+    {
+        commit_zones();
+    }
+    catch (...)
+    {
+        poisoned_ = true;
+        throw;
+    }
+}
+
+void stripe_array::stage_index(
+    index_state& item,
+    std::span<const paged_index::index_change> changes,
+    std::optional<byte_buffer> context
+)
+{
+    auto& tree = *item.tree;
+    require(tree.writable(), errc::read_only, "native index needs healthy writable members");
+    try
+    {
+        tree.apply_deferred(changes, context);
+    }
+    catch (const error& e)
+    {
+        if (e.code != errc::no_space)
+        {
+            throw;
+        }
+        // The overlay is full (J7): a checkpoint of the committed state empties it.
+        publish();
+        tree.apply_deferred(changes, std::move(context));
+    }
+    for (const auto& change : changes)
+    {
+        item.pending.insert_or_assign(change.key, change.value);
+    }
+    item.dirty = true;
+    ++completed_seq_;
+}
+
+void stripe_array::indexes_committed()
+{
+    for (auto& [id, item] : indexes_)
+    {
+        (void)id;
+        if (item.tree && item.dirty)
+        {
+            item.pending.clear();
+            item.dirty = false;
+            item.committed_context = item.tree->context();
+        }
+    }
 }
 } // namespace tau::shora

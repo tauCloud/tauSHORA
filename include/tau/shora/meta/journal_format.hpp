@@ -243,6 +243,33 @@ private:
     std::uint16_t left_ = 0;
 };
 
+// The fixed bytes of an index_delta body (slot, counts, context length and CRC), and of a patch header.
+inline constexpr std::size_t index_delta_fixed_bytes = 16;
+inline constexpr std::size_t context_patch_header_bytes = 8;
+
+// Context patches (4.3, S1-7e). The context an index_delta leaves is the previous one resized to
+// context_length_after, added bytes zero, with the delta's patches written over it in order.
+//
+// The patches that turn `before` into `after`: the runs where `before`, resized to after.size(), and
+// `after` differ, joined across equal gaps shorter than a patch header. When they would carry more
+// than a quarter of `after`, headers included, or need more than out.size() patches, the single
+// patch {0, after.size()} replaces them. Returns the number written to `out`; the patches view
+// `after`. errc::invalid when out is empty but a patch is needed, errc::bounds for a context of 4 GiB.
+result<std::size_t> diff_context(
+    std::span<const std::uint8_t> before,
+    std::span<const std::uint8_t> after,
+    std::span<context_patch> out
+) noexcept;
+
+// Writes the context `delta` leaves after `before` to out.first(delta.context_length_after) and checks
+// context_crc_after (errc::corrupt). errc::bounds when `out` is shorter. `out` may start where
+// `before` starts, but must not overlap it otherwise.
+status patch_context(
+    std::span<const std::uint8_t> before,
+    const index_delta_view& delta,
+    std::span<std::uint8_t> out
+) noexcept;
+
 // Size of the entry (header and body) that encode_zone_delta or encode_index_delta writes.
 result<std::size_t> entry_bytes(const zone_delta& delta) noexcept;
 result<std::size_t> entry_bytes(const index_delta& delta) noexcept;

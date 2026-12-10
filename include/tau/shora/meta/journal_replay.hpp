@@ -19,6 +19,8 @@ struct replay_limits
     std::uint32_t stripes = 0;      // stripes of a full zone
     std::uint32_t stripe_bytes = 0; // data bytes of a stripe; a tail is shorter
     std::uint32_t block_size = 0;   // a tail is a multiple of it
+    std::uint32_t indexes = 0;      // index directory entries: an index_delta names one by ordinal
+    std::uint32_t max_context = 0;  // bytes an index context may hold (paged_index::max_context)
 };
 
 // What the replay state holds for one zone before an entry applies.
@@ -41,7 +43,9 @@ struct replay_sink
     // The shard CRCs of stripes [first, first + sums.size() / width) of `zone`, whole stripes only.
     status (*sums)(void* context, std::uint32_t zone, std::uint32_t first, std::span<const std::uint32_t> sums) =
         nullptr;
-    // Optional until block maps are journaled (S1-7e): without it an index_delta is errc::unsupported.
+    // Applies a validated index_delta (S1-7e): the sink rebuilds the context with
+    // journal_format::patch_context, which checks context_crc_after, and checks the keys against the
+    // index. Without it an index_delta is errc::unsupported.
     status (*index)(void* context, const journal_format::index_delta_view& delta) = nullptr;
     void* context = nullptr;
 };
@@ -53,7 +57,8 @@ result<std::uint64_t> max_zone_delta_bytes(const replay_limits& limits) noexcept
 // Applies one group's payload. A zone_delta must name a zone and its width, follow the replay state
 // (generation_before and sealed_before), keep within the zone and the band range, take only a band
 // that no other zone owns, carry a state that is never open, and a tail below a stripe, in whole
-// blocks, either replaced (CRC checked here) or appended at the replayed length. Violations are
+// blocks, either replaced (CRC checked here) or appended at the replayed length. An index_delta must
+// name an index of the directory and keep its context within max_context. Violations are
 // errc::corrupt; unknown entry types and index deltas without a sink are errc::unsupported. Entries
 // before a failure have been applied.
 status apply(

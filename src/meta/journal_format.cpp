@@ -14,8 +14,6 @@ namespace
 {
 constexpr std::size_t header_crc_offset = 12;
 constexpr std::size_t zone_delta_fixed_bytes = 53;
-constexpr std::size_t index_delta_fixed_bytes = 16;
-constexpr std::size_t patch_header_bytes = 8;
 
 constexpr bool unreadable(const status& s) noexcept
 {
@@ -138,7 +136,7 @@ result<std::size_t> index_body_bytes(const index_delta& d) noexcept
             return fail(errc::invalid, "index_delta context patch is too large");
         }
         TAU_SHORA_TRY(check_patch(patch.offset, patch.bytes.size(), d.context_length_after, errc::invalid));
-        TAU_SHORA_TRY_ASSIGN(total, try_add(total, patch_header_bytes + patch.bytes.size()));
+        TAU_SHORA_TRY_ASSIGN(total, try_add(total, context_patch_header_bytes + patch.bytes.size()));
     }
     return try_narrow<std::size_t>(total);
 }
@@ -510,6 +508,97 @@ result<context_patch> context_patch_reader::next() noexcept
     TAU_SHORA_TRY_ASSIGN(patch.bytes, reader_.bytes(length));
     --left_;
     return patch;
+}
+
+result<std::size_t> diff_context(
+    std::span<const std::uint8_t> before,
+    std::span<const std::uint8_t> after,
+    std::span<context_patch> out
+) noexcept
+{
+    if (after.size() > UINT32_MAX)
+    {
+        return fail(errc::bounds, "index context is too large");
+    }
+    const auto old = [&](std::size_t i) -> std::uint8_t { return i < before.size() ? before[i] : 0; };
+    std::size_t count = 0;
+    std::uint64_t carried = 0;
+    bool whole = false;
+    for (std::size_t i = 0; i < after.size() && !whole;)
+    {
+        if (after[i] == old(i))
+        {
+            ++i;
+            continue;
+        }
+        // A differing run, extended over equal gaps too short to pay for another patch header.
+        auto end = i + 1;
+        for (auto j = end; j < after.size() && j - end < context_patch_header_bytes; ++j)
+        {
+            if (after[j] != old(j))
+            {
+                end = j + 1;
+            }
+        }
+        carried += context_patch_header_bytes + (end - i);
+        if (count == out.size() || carried * 4 > after.size())
+        {
+            whole = true;
+            break;
+        }
+        out[count++] = {static_cast<std::uint32_t>(i), after.subspan(i, end - i)};
+        i = end;
+    }
+    if (!whole)
+    {
+        return count;
+    }
+    if (out.empty())
+    {
+        return fail(errc::invalid, "no room for a context patch");
+    }
+    out[0] = {0, after};
+    return std::size_t{1};
+}
+
+status patch_context(
+    std::span<const std::uint8_t> before,
+    const index_delta_view& delta,
+    std::span<std::uint8_t> out
+) noexcept
+{
+    const std::size_t length = delta.context_length_after;
+    if (out.size() < length)
+    {
+        return fail(errc::bounds, "index context buffer is too small");
+    }
+    const auto keep = before.size() < length ? before.size() : length;
+    if (keep != 0 && out.data() != before.data())
+    {
+        std::memmove(out.data(), before.data(), keep);
+    }
+    for (auto i = keep; i < length; ++i)
+    {
+        out[i] = 0;
+    }
+    context_patch_reader patches(delta);
+    while (!patches.done())
+    {
+        TAU_SHORA_TRY_ASSIGN(const auto patch, patches.next());
+        if (std::uint64_t{patch.offset} + patch.bytes.size() > length)
+        {
+            return fail(errc::corrupt, "index_delta context patch exceeds context_length_after");
+        }
+        if (!patch.bytes.empty())
+        {
+            std::memcpy(out.data() + patch.offset, patch.bytes.data(), patch.bytes.size());
+        }
+    }
+    if (crc32c(out.first(length)) != delta.context_crc_after)
+    {
+        return fail(errc::corrupt, "index_delta context checksum mismatch");
+    }
+    return {};
 }
 
 result<std::size_t> entry_bytes(const zone_delta& delta) noexcept

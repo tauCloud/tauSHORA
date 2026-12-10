@@ -242,6 +242,12 @@ void stripe_array::decode()
             );
             item.tree->set_publication(index_publication::deferred, journal_.dirty_page_limit);
         }
+        else
+        {
+            // Block maps (S1-7e): the default overlay limit, min(4096, arena pages).
+            item.tree->set_publication(index_publication::deferred);
+        }
+        item.committed_context = item.tree->context();
     }
     validate();
     // Both views of every band are the decoded table (B1); the logical caps count from it.
@@ -584,31 +590,50 @@ void stripe_array::publish(const checkpoint_store::dependent_writes* data)
         records[i] = encode_tail(changed[i], z.generation, z.tail_version, z.tail);
         pages.push_back({tail_offset(changed[i], z.tail_version), records[i]});
     }
-    // The checkpoint publishes the checksum overlay (4.5 steps 1-4) unless the tree is publishing its
-    // own root, which needs a clean overlay, or does not exist yet (its format checkpoint).
-    auto& checksums = indexes_.at(checksum_index);
-    std::optional<paged_index::index_capture> captured;
-    auto root = checksums.root;
-    if (!checksum_publishing_ && checksums.tree && checksums.tree->publication() == index_publication::deferred)
+
+    // The checkpoint publishes every index overlay (4.5 steps 1-4) except that of a tree publishing its
+    // own root, which needs a clean overlay, or of one being created (its format checkpoint).
+    struct captured_index
     {
-        captured = value_or_throw(checksums.tree->capture(checked_add(store_.sequence(), 1)));
-        checksums.root = captured->root;
-        pages.insert(pages.end(), captured->pages.begin(), captured->pages.end());
-    }
-    // A checkpoint after replay starts its epoch past every LSN replay saw (4.6 step 3).
-    journal_.next_lsn = journal_writer_ ? journal_writer_->next_lsn() : std::max(journal_.next_lsn, replayed_lsn_end_);
+        index_state* item;
+        byte_buffer root; // restored if the checkpoint never reaches the store
+        paged_index::index_capture capture;
+    };
+
+    std::vector<captured_index> captured;
+    captured.reserve(indexes_.size());
+    auto abandon = [&]
+    {
+        for (auto& c : captured)
+        {
+            c.item->root = std::move(c.root);
+            c.item->tree->abandon_capture(c.capture.id);
+        }
+    };
     byte_buffer payload;
     try
     {
+        for (auto& [id, item] : indexes_)
+        {
+            (void)id;
+            if (!item.tree || item.tree.get() == publishing_ || item.tree->publication() != index_publication::deferred)
+            {
+                continue;
+            }
+            auto capture = value_or_throw(item.tree->capture(checked_add(store_.sequence(), 1)));
+            pages.insert(pages.end(), capture.pages.begin(), capture.pages.end());
+            auto old = std::move(item.root);
+            item.root = capture.root;
+            captured.push_back({&item, std::move(old), std::move(capture)});
+        }
+        // A checkpoint after replay starts its epoch past every LSN replay saw (4.6 step 3).
+        journal_.next_lsn =
+            journal_writer_ ? journal_writer_->next_lsn() : std::max(journal_.next_lsn, replayed_lsn_end_);
         payload = encode();
     }
     catch (...)
     {
-        checksums.root = std::move(root);
-        if (captured)
-        {
-            checksums.tree->abandon_capture(captured->id);
-        }
+        abandon();
         throw;
     }
     try
@@ -621,9 +646,9 @@ void stripe_array::publish(const checkpoint_store::dependent_writes* data)
         {
             store_.commit(payload, data);
         }
-        if (captured)
+        for (const auto& c : captured)
         {
-            checksums.tree->checkpoint_durable(*captured);
+            c.item->tree->checkpoint_durable(c.capture);
         }
     }
     catch (...)
@@ -639,6 +664,7 @@ void stripe_array::publish(const checkpoint_store::dependent_writes* data)
         zones_[i].checkpointed();
     }
     dirty_zones_.clear();
+    indexes_committed();
     durable_seq_ = completed_seq_;
     journal_.epoch = store_.sequence();
     journal_.membership = store_.membership_epoch();

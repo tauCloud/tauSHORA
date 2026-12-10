@@ -17,6 +17,14 @@ enum class index_publication : std::uint8_t
     deferred
 };
 
+// Who applies a deferred batch: a request, admitted against the dirty limit and the COW reserve, or
+// journal replay, which rebuilds changes requests already admitted and is bounded by the arena only.
+enum class deferred_source : std::uint8_t
+{
+    request,
+    replay
+};
+
 // Persistent fixed-value radix index on protected HDD conventional metadata.
 // Owns an independent checkpoint_store, or borrows a native checkpoint_store with an atomic root
 // publisher. Native-owned block mappings use the embedded form.
@@ -127,15 +135,23 @@ public:
     };
 
     // Atomic batch into the overlay: the apply() rules, up to max_deferred_changes changes. Nothing is
-    // written; works on a read-only assembly (replay), where the dirty page limit does not apply: the
-    // replayed overlay can be that limit plus the capture that was in flight, and a read-only
-    // assembly cannot checkpoint. A refused batch changes nothing:
+    // written; works on a read-only assembly too. A refused batch changes nothing.
+    //
+    // A request is admitted against the dirty page limit and the COW reserve:
     // - errc::bounds: the batch alone visits more nodes than the dirty page limit, or needs more
     //   pages than the arena has; it can never be admitted.
     // - errc::no_space: the overlay is full (J7), or a capture could not place it (free arena pages,
     //   COW reserve). With no capture in flight the owner checkpoints and retries; with one in flight
     //   it waits for checkpoint_durable() and retries. With a clean overlay it means the index is full.
-    void apply_deferred(std::span<const index_change> input, std::optional<byte_buffer> context = {});
+    // Replay, on a writable or a read-only assembly, rebuilds changes requests admitted, in batches
+    // that need not match theirs, so neither the dirty limit nor the reserve applies: the overlay can
+    // be that limit plus the capture that was in flight. Only an overlay with more nodes than the
+    // arena has pages is refused (errc::bounds).
+    void apply_deferred(
+        std::span<const index_change> input,
+        std::optional<byte_buffer> context = {},
+        deferred_source source = deferred_source::request
+    );
     // Encodes the overlay children-first into pages of generation `next_sequence`, which must be the
     // store's next sequence, in slots free in the durable bitmap and not taken earlier in this capture;
     // the slots the overlay replaces go to `retire`. A capture never writes a page the durable tree
@@ -260,14 +276,9 @@ private:
     void format(bool whole_auxiliary);
     void recover(std::span<const std::uint8_t> bytes);
     friend class stripe_array;
+    // Native write-size policy (stripe_array's write limits): the changes of one contiguous run.
     static constexpr std::size_t max_contiguous_changes = 1024;
-    // The enclosing native write can publish several embedded roots in one checkpoint_store commit.
-    void apply_joined(
-        std::span<const index_change> input,
-        std::optional<byte_buffer> context,
-        const root_publisher& publisher
-    );
-    void publish(const byte_buffer& root, const root_publisher& publisher = {});
+    void publish(const byte_buffer& root);
     byte_buffer checkpoint(const page_ref& root, std::uint64_t entries, std::span<const std::uint8_t> context) const;
     byte_buffer encode(const index_node& node, const page_ref& ref) const;
     index_node decode(

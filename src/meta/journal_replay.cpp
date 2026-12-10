@@ -132,6 +132,14 @@ status apply(
         {
             return fail(errc::unsupported, "index_delta replay is not supported by this array");
         }
+        if (delta.index_slot >= limits.indexes)
+        {
+            return fail(errc::corrupt, "index_delta names no index of this array");
+        }
+        if (delta.context_length_after > limits.max_context)
+        {
+            return fail(errc::corrupt, "index_delta context exceeds its bound");
+        }
         TAU_SHORA_TRY(sink.index(sink.context, delta));
     }
     return reader.finish();

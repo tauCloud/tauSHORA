@@ -1269,6 +1269,148 @@ void merge_tests()
         check(jf::merge(log.descriptor, forged, log.rings.source(), a, b, out).code() == errc::invalid, "forged");
     }
 }
+
+// F5, context part (S1-7e): diff_context and patch_context against the byte oracle, through the codec.
+void context_patches()
+{
+    std::uint64_t state = 0x5eed'c0de'7e57'0001ULL;
+    auto next = [&](std::uint64_t bound)
+    {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        return (state >> 33) % bound;
+    };
+    // Encodes one index_delta carrying the patches, decodes it, and rebuilds `after` from `before`.
+    auto roundtrip = [](std::span<const std::uint8_t> before,
+                        std::span<const std::uint8_t> after,
+                        std::span<const jf::context_patch> patches,
+                        std::uint32_t crc)
+    {
+        const jf::index_delta delta{
+            .index_slot = 3,
+            .changes = {},
+            .context_length_after = static_cast<std::uint32_t>(after.size()),
+            .context_crc_after = crc,
+            .patches = patches,
+        };
+        byte_buffer entry(value_or_throw(jf::entry_bytes(delta)));
+        byte_writer w(entry);
+        value_or_throw(jf::encode_index_delta(w, delta));
+        const auto view = value_or_throw(jf::decode_index_delta(std::span(entry).subspan(jf::entry_header_bytes)));
+        byte_buffer out(after.size() + 3, 0xee);
+        const auto built = jf::patch_context(before, view, out);
+        out.resize(after.size());
+        // In place: `out` starts where `before` does, and the context may grow or shrink.
+        byte_buffer in_place(std::max(before.size(), after.size()), 0xee);
+        std::ranges::copy(before, in_place.begin());
+        const auto again = jf::patch_context(std::span(in_place).first(before.size()), view, in_place);
+        check(
+            again.has_value() == built.has_value() && (!built || std::equal(out.begin(), out.end(), in_place.begin())),
+            "a context patches in place as it does into another buffer"
+        );
+        return std::pair{built, out};
+    };
+    std::array<jf::context_patch, 64> out{};
+    std::size_t sparse = 0;
+    std::size_t whole = 0;
+    for (int round = 0; round < 2000; ++round)
+    {
+        byte_buffer before(next(4) == 0 ? 0 : next(4096));
+        for (auto& b : before)
+        {
+            b = static_cast<std::uint8_t>(next(3) ? next(256) : 0);
+        }
+        byte_buffer after = before;
+        switch (next(4))
+        {
+            case 0: // a few scattered edits
+                for (auto n = next(6); n-- && !after.empty();)
+                {
+                    after[next(after.size())] ^= static_cast<std::uint8_t>(1 + next(255));
+                }
+                break;
+            case 1: // grow or shrink, then edit near the end
+                after.resize(next(4096));
+                if (!after.empty())
+                {
+                    after[after.size() - 1 - next(after.size())] = static_cast<std::uint8_t>(next(256));
+                }
+                break;
+            case 2: // rewrite everything
+                for (auto& b : after)
+                {
+                    b = static_cast<std::uint8_t>(next(256));
+                }
+                break;
+            default: // unchanged, or a run of edits
+                if (next(2) && !after.empty())
+                {
+                    const auto at = next(after.size());
+                    for (auto i = at; i < std::min<std::size_t>(after.size(), at + next(300)); ++i)
+                    {
+                        after[i] = static_cast<std::uint8_t>(i);
+                    }
+                }
+                break;
+        }
+        const auto count = value_or_throw(jf::diff_context(before, after, out));
+        const auto patches = std::span(out).first(count);
+        std::uint64_t carried = 0;
+        for (const auto& p : patches)
+        {
+            check(
+                !p.bytes.empty() && p.offset + p.bytes.size() <= after.size(),
+                "a context patch is within the context"
+            );
+            carried += jf::context_patch_header_bytes + p.bytes.size();
+        }
+        const bool full = count == 1 && patches[0].offset == 0 && patches[0].bytes.size() == after.size();
+        check(full || carried * 4 <= after.size(), "context patches carry at most a quarter of the context");
+        sparse += full ? 0 : count;
+        whole += full ? 1 : 0;
+        const auto crc = crc32c(after);
+        const auto [built, rebuilt] = roundtrip(before, after, patches, crc);
+        check(built.has_value() && rebuilt == after, "patches rebuild the context from the committed one");
+        fails(
+            roundtrip(before, after, patches, crc ^ 1).first,
+            errc::corrupt,
+            "index_delta context checksum mismatch",
+            "a context checksum mismatch"
+        );
+    }
+    check(sparse > 1000 && whole > 300, "the oracle exercises both patch forms");
+    // The patch budget: more runs than `out` holds fall back to the whole context.
+    byte_buffer before(4096);
+    byte_buffer after(4096);
+    for (std::size_t i = 0; i < after.size(); i += 100)
+    {
+        after[i] = 1;
+    }
+    std::array<jf::context_patch, 4> few{};
+    const auto count = value_or_throw(jf::diff_context(before, after, few));
+    check(count == 1 && few[0].offset == 0 && few[0].bytes.size() == after.size(), "too many runs carry it all");
+    check(value_or_throw(jf::diff_context(before, before, {})) == 0, "an unchanged context needs no patch");
+    fails(jf::diff_context(before, after, {}), errc::invalid, "no room for a context patch", "no patch room");
+    // Adjacent runs closer than a patch header join; farther ones stay apart.
+    after.assign(4096, 0);
+    after[10] = after[17] = after[40] = 1;
+    check(
+        value_or_throw(jf::diff_context(before, after, out)) == 2 && out[0].offset == 10 && out[0].bytes.size() == 8
+            && out[1].offset == 40 && out[1].bytes.size() == 1,
+        "runs join across gaps shorter than a patch header"
+    );
+    const auto [built, rebuilt] = roundtrip(before, after, std::span(out).first(2), crc32c(after));
+    check(built.has_value(), "joined runs rebuild the context");
+    jf::index_delta_view empty;
+    empty.context_length_after = 8;
+    empty.context_crc_after = crc32c(byte_buffer(8));
+    byte_buffer small(4);
+    fails(jf::patch_context(before, empty, small), errc::bounds, "index context buffer is too small", "short out");
+    byte_buffer grown(8, 0xff);
+    check(
+        jf::patch_context(byte_buffer{}, empty, grown).has_value() && grown == byte_buffer(8),
+        "a grown context starts from zeros"
+    );
+}
 } // namespace
 
 void journal_format_tests()
@@ -1277,6 +1419,7 @@ void journal_format_tests()
     header_rules();
     placement_rules();
     entry_rules();
+    context_patches();
 }
 
 void journal_scan_faults()

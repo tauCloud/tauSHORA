@@ -120,13 +120,12 @@ paged_index::paged_index(
     recover(root);
 }
 
-void paged_index::publish(const byte_buffer& root, const root_publisher& publisher)
+void paged_index::publish(const byte_buffer& root)
 {
     auto expected = checked_add(store_.sequence(), 1);
-    const auto& commit = publisher ? publisher : publisher_;
-    if (commit)
+    if (publisher_)
     {
-        commit(root);
+        publisher_(root);
     }
     else
     {
@@ -566,15 +565,6 @@ std::optional<paged_index::index_payload> paged_index::get(std::uint64_t key) co
 
 void paged_index::apply(std::span<const index_change> input, std::optional<byte_buffer> context)
 {
-    apply_joined(input, std::move(context), {});
-}
-
-void paged_index::apply_joined(
-    std::span<const index_change> input,
-    std::optional<byte_buffer> context,
-    const root_publisher& publisher
-)
-{
     std::scoped_lock lock(mutex_);
     require(publication_ == index_publication::immediate, errc::invalid, "a deferred index publishes through capture");
     require(
@@ -582,17 +572,8 @@ void paged_index::apply_joined(
         errc::read_only,
         "index needs healthy HDD assembly"
     );
-    // A contiguous checksum run covers at most 17 leaf pages, even when
-    // misaligned. Preserve the smaller budget for arbitrary or public edits.
-    const bool contiguous =
-        input.size() > max_changes && publisher && input.size() <= max_contiguous_changes
-        && std::adjacent_find(
-               input.begin(),
-               input.end(),
-               [](const index_change& a, const index_change& b) { return a.key == UINT64_MAX || a.key + 1 != b.key; }
-           ) == input.end();
     require(
-        (!input.empty() || context.has_value()) && (input.size() <= max_changes || contiguous),
+        (!input.empty() || context.has_value()) && input.size() <= max_changes,
         errc::bounds,
         "index transaction exceeds mutation budget"
     );
@@ -629,7 +610,7 @@ void paged_index::apply_joined(
         }
         throw;
     }
-    if (!publisher && next == root_ && next_context == context_)
+    if (next == root_ && next_context == context_)
     {
         return;
     }
@@ -641,16 +622,8 @@ void paged_index::apply_joined(
         {
             pages.push_back({offset_ + static_cast<std::uint64_t>(page.ref.slot) * page_size, page.bytes});
         }
-        auto commit = [&] { publish(checkpoint(next, tx.entries, next_context), publisher); };
-        if (publisher)
-        {
-            store_.publish_with_pages(pages, commit);
-        }
-        else
-        {
-            store_.write_verified_pages(pages);
-            commit();
-        }
+        store_.write_verified_pages(pages);
+        publish(checkpoint(next, tx.entries, next_context));
         writes_ += tx.pages.size();
         root_ = next;
         context_ = std::move(next_context);
@@ -1065,7 +1038,11 @@ bool paged_index::stage(
     return changed;
 }
 
-void paged_index::apply_deferred(std::span<const index_change> input, std::optional<byte_buffer> context)
+void paged_index::apply_deferred(
+    std::span<const index_change> input,
+    std::optional<byte_buffer> context,
+    deferred_source source
+)
 {
     std::scoped_lock lock(mutex_);
     require(publication_ == index_publication::deferred, errc::invalid, "index is not in deferred publication");
@@ -1087,9 +1064,10 @@ void paged_index::apply_deferred(std::span<const index_change> input, std::optio
             "invalid or duplicate index key"
         );
     }
-    // A read-only assembly is replaying: the overlay it rebuilds can be the dirty limit plus the capture
-    // that was in flight (J7), and it cannot checkpoint, so only the arena bounds it there.
-    const bool replay = !store_.writable();
+    // Replay rebuilds what requests already admitted, in batches that need not match theirs: the
+    // overlay can be the dirty limit plus the capture that was in flight (J7), so only the arena bounds
+    // it, on a writable assembly as on a read-only one.
+    const bool replay = source == deferred_source::replay;
     const std::uint64_t limit = replay ? pages_ : dirty_limit_;
     stage_batch batch;
     batch.entries = live_entries_;
@@ -1143,20 +1121,27 @@ void paged_index::apply_deferred(std::span<const index_change> input, std::optio
     {
         return;
     }
-    // A batch whose own nodes exceed the limit, or whose new and replaced pages exceed the arena,
-    // can never be admitted: that is a caller error, not a reason to checkpoint and retry.
-    require(
-        own_nodes <= limit && own_pages <= pages_,
-        errc::bounds,
-        "index batch exceeds the dirty page limit or the arena"
-    );
-    const std::uint64_t free_after = pages_ - (pending_ ? pending_->used_after : used_);
-    require(
-        fresh_nodes <= limit && fresh_pages <= free_after && filled <= pages_ - used_
-            && used_ + filled <= pages_ - (height_ + 1U) + bases,
-        errc::no_space,
-        "index overlay would exceed its dirty page limit or COW reserve"
-    );
+    if (replay)
+    {
+        require(fresh_nodes <= pages_, errc::bounds, "replayed index overlay exceeds the arena");
+    }
+    else
+    {
+        // A batch whose own nodes exceed the limit, or whose new and replaced pages exceed the arena,
+        // can never be admitted: that is a caller error, not a reason to checkpoint and retry.
+        require(
+            own_nodes <= limit && own_pages <= pages_,
+            errc::bounds,
+            "index batch exceeds the dirty page limit or the arena"
+        );
+        const std::uint64_t free_after = pages_ - (pending_ ? pending_->used_after : used_);
+        require(
+            fresh_nodes <= limit && fresh_pages <= free_after && filled <= pages_ - used_
+                && used_ + filled <= pages_ - (height_ + 1U) + bases,
+            errc::no_space,
+            "index overlay would exceed its dirty page limit or COW reserve"
+        );
+    }
     try
     {
         for (auto& [key, staged] : batch.nodes)

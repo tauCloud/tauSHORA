@@ -207,6 +207,38 @@ fault_summary mutate(journal_log& log, program& p)
     return faults;
 }
 
+// patch_context on untrusted, possibly overlapping patches over an arbitrary previous context: it
+// succeeds exactly when the naive reconstruction has context_crc_after, writes that reconstruction,
+// and gives the same result in place (out starting at before).
+void check_patch_context(const jf::index_delta_view& delta, std::span<const std::uint8_t> before)
+{
+    const std::size_t length = delta.context_length_after;
+    if (length > 64_KiB)
+    {
+        byte_buffer small(64);
+        invariant(jf::patch_context(before, delta, small).code() == errc::bounds);
+        return;
+    }
+    byte_buffer naive(before.begin(), before.begin() + static_cast<std::ptrdiff_t>(std::min(before.size(), length)));
+    naive.resize(length);
+    jf::context_patch_reader patches(delta);
+    while (!patches.done())
+    {
+        const auto patch = patches.next();
+        std::copy(patch->bytes.begin(), patch->bytes.end(), naive.begin() + patch->offset);
+    }
+    const bool valid = crc32c(naive) == delta.context_crc_after;
+    byte_buffer out(length);
+    const auto built = jf::patch_context(before, delta, out);
+    invariant(built.has_value() == valid && (valid || built.code() == errc::corrupt));
+    invariant(!valid || out == naive);
+    byte_buffer in_place(std::max(before.size(), length));
+    std::copy(before.begin(), before.end(), in_place.begin());
+    const auto again = jf::patch_context(std::span(in_place).first(before.size()), delta, in_place);
+    invariant(again.has_value() == valid);
+    invariant(!valid || std::equal(naive.begin(), naive.end(), in_place.begin()));
+}
+
 void touch_entries(std::span<const std::uint8_t> payload, std::uint32_t count)
 {
     jf::entry_reader entries(payload, count);
@@ -250,6 +282,7 @@ void touch_entries(std::span<const std::uint8_t> payload, std::uint32_t count)
                 invariant(patch.has_value());
                 invariant(std::uint64_t{patch->offset} + patch->bytes.size() <= index->context_length_after);
             }
+            check_patch_context(*index, entry->body);
         }
     }
     (void)entries.finish();

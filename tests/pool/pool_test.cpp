@@ -193,6 +193,33 @@ void native_pool_tests()
         p->read("mirror", 0, 1) == byte_buffer(512, 107) && p->read("parity", 0, 1) == byte_buffer(512, 109),
         "pool supports distinct immutable per-volume protection policies"
     );
+    // Open and close are volatile (RFC 0023 2.2): a migration frozen while its source zone was open
+    // resumes after the zone reassembles closed, or empty when it held no data.
+    for (bool holds_data : {false, true})
+    {
+        pool_rig opened({{raid_layout::raid5, 3}, {raid_layout::raid5, 3}});
+        {
+            auto pool = storage_pool::create(opened.create(0), "opened");
+            pool->add_group(opened.create(1));
+            pool->create_volume("o", 1);
+            if (holds_data)
+            {
+                pool->append("o", 0, byte_buffer(512, 113));
+            }
+            pool->manage("o", 0, zone_op::open);
+            const auto source = pool->volumes().at("o").extents[0].group;
+            pool->begin_move("o", 0, pool->groups()[1 - source].id);
+        }
+        opened.restart();
+        auto pool = opened.pool();
+        finish_pool_move(*pool);
+        const auto zone = pool->report_volume("o")[0];
+        check(
+            zone.wp - zone.start == (holds_data ? 1U : 0U) && zone.state != zone_state::full
+                && pool->read("o", 0, 1) == byte_buffer(512, holds_data ? 113 : 0),
+            "a migration frozen with an open source zone resumes after reassembly"
+        );
+    }
 }
 
 void pool_frontend_tests()

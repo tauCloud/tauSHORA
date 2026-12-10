@@ -1,6 +1,6 @@
-// Journaled zone deltas and replay (RFC 0023 S1-7c, S1-7d): per-request transactions, tails at
-// checkpoints only, J4 recovery checkpoints, J8, proof of loss, and the F4, F7 (pre-switch) and F10
-// (tail part) fault matrices.
+// Journaled zone deltas and replay (RFC 0023 S1-7c, S1-7d, S1-7e): per-request transactions, tails at
+// checkpoints only, block-map deltas, J4 recovery checkpoints, J8, proof of loss, and the F4, F7
+// (pre-switch), F10 (tail part) and F5 (context part) fault matrices.
 #include "../support/cases.hpp"
 #include "../support/fixtures.hpp"
 
@@ -1054,5 +1054,424 @@ void native_tail_checkpoint_faults()
         }
     }
     std::cout << "  " << scenarios << " tail checkpoint cut scenarios\n";
+}
+
+namespace
+{
+// The block-map oracle of the S1-7e tests: the values of an embedded index and its context.
+struct map_oracle
+{
+    std::map<std::uint64_t, paged_index::index_payload> values;
+    byte_buffer context;
+};
+
+constexpr std::uint64_t map_keys = 1024;
+
+bool holds_map(const stripe_array& array, const map_oracle& oracle)
+{
+    if (array.index_context("map") != oracle.context || array.index_stats("map").entries != oracle.values.size())
+    {
+        return false;
+    }
+    for (std::uint64_t key = 0; key < map_keys; ++key)
+    {
+        const auto it = oracle.values.find(key);
+        const auto value = array.index_get("map", key);
+        if (it == oracle.values.end() ? value.has_value() : value != it->second)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+// Random index changes and context edits: scattered bytes, a resize or a whole rewrite.
+struct map_workload
+{
+    std::uint64_t state;
+
+    std::uint64_t next(std::uint64_t bound)
+    {
+        state = state * 6364136223846793005ULL + 1442695040888963407ULL;
+        return (state >> 33) % bound;
+    }
+
+    std::vector<paged_index::index_change> changes(map_oracle& oracle, std::size_t most)
+    {
+        std::map<std::uint64_t, std::optional<paged_index::index_payload>> picked;
+        for (auto n = 1 + next(most); n--;)
+        {
+            const auto key = next(map_keys);
+            std::optional<paged_index::index_payload> value;
+            if (next(4) != 0)
+            {
+                value.emplace();
+                std::ranges::generate(*value, [&] { return static_cast<std::uint8_t>(next(256)); });
+            }
+            picked.insert_or_assign(key, value);
+        }
+        std::vector<paged_index::index_change> out;
+        for (const auto& [key, value] : picked)
+        {
+            out.push_back({key, value});
+            if (value)
+            {
+                oracle.values.insert_or_assign(key, *value);
+            }
+            else
+            {
+                oracle.values.erase(key);
+            }
+        }
+        return out;
+    }
+
+    byte_buffer context(map_oracle& oracle, std::size_t largest)
+    {
+        auto& c = oracle.context;
+        switch (next(3))
+        {
+            case 0:
+                c.resize(next(largest));
+                break;
+            case 1:
+                c.resize(std::max<std::size_t>(c.size(), 64));
+                std::ranges::generate(c, [&] { return static_cast<std::uint8_t>(next(256)); });
+                break;
+            default:
+                c.resize(std::max<std::size_t>(c.size(), 64));
+                for (auto n = 1 + next(4); n--;)
+                {
+                    c[next(c.size())] ^= static_cast<std::uint8_t>(1 + next(255));
+                }
+                break;
+        }
+        return c;
+    }
+};
+
+// One translated write: 512 bytes at the volume's write pointer with its map change and context.
+void translated_write(stripe_array& array, const std::shared_ptr<void>& lease, map_workload& w, map_oracle& oracle)
+{
+    auto zone = array.report_volume_zone("v", 0);
+    if (zone.wp == zone.start + zone.capacity)
+    {
+        array.manage_volume("v", 0, zone_op::reset, lease); // releases the band: a checkpoint
+        zone = array.report_volume_zone("v", 0);
+    }
+    const auto changes = w.changes(oracle, 4);
+    const stripe_array::index_update update{"map", changes, w.context(oracle, 600)};
+    array.write_volume("v", zone.wp, byte_buffer(512, static_cast<std::uint8_t>(w.next(256))), lease, &update);
+}
+
+std::unique_ptr<stripe_array> map_array(native_rig& rig, const array_options& options, std::shared_ptr<void>& lease)
+{
+    auto array = std::make_unique<stripe_array>(rig.metadata.create(), rig.devices, 2, 1024, false, options);
+    array->create_volume("v", 1);
+    lease = array->acquire_volume("v");
+    array->create_index("v", "map", map_keys, 64, lease);
+    return array;
+}
+} // namespace
+
+// S1-7e: block maps publish deferred, and their changes ride in the journal as index_delta entries
+// with context patches. A translated 4 KiB write is one transaction; replay rebuilds the map and its
+// context (F5, context part, against a std::map oracle across captures and crashes).
+void native_index_journal_tests()
+{
+    // Acceptance (RFC 0023 11, S1-7e): a translated 4 KiB RAID5x4 write is one transaction of two FUA
+    // writes, with no metadata flush, no page write and no checkpoint.
+    {
+        native_rig rig({raid_layout::raid5, 4}, 4096, 8);
+        auto data = std::make_shared<native_io_counts>();
+        auto meta = std::make_shared<metadata_counts>();
+        for (std::size_t i = 0; i < rig.devices.size(); ++i)
+        {
+            rig.devices[i] = std::make_shared<counted_zoned_device>(rig.devices[i], data);
+            rig.metadata.devices[i] = std::make_shared<counted_metadata>(rig.metadata.devices[i], meta);
+        }
+        {
+            std::shared_ptr<stripe_array> array = block_array(rig, true);
+            block_volume block(array, "block", 16);
+            // Seals a stripe, so the segment's band is allocated before the measured writes.
+            block.write(0, byte_buffer(std::size_t{4} * 4096, 61));
+            const auto epoch = array->journal_layout().epoch;
+            std::size_t tails = 0;
+            std::size_t sealing = 0;
+            for (std::uint64_t lba = 4; lba < 16; ++lba)
+            {
+                *meta = {};
+                data->data_flushes = 0;
+                data->written = 0;
+                const auto commits = array->checkpoint_sequence();
+                block.write(lba, byte_buffer(4096, static_cast<std::uint8_t>(61 + lba)));
+                check(
+                    meta->fua == 2 && meta->flushes == 0 && meta->writes == 0
+                        && array->checkpoint_sequence() == commits + 1 && array->journal_layout().epoch == epoch,
+                    "a translated 4 KiB write is one transaction: two FUA writes, no flush and no checkpoint"
+                );
+                // A tail-only write touches no data member; one that seals a stripe flushes each member once.
+                check(
+                    data->written ? data->data_flushes <= 4 : data->data_flushes == 0,
+                    "a translated write flushes data members only for the stripe it seals"
+                );
+                ++(data->written ? sealing : tails);
+            }
+            check(tails && sealing, "the measured writes include tail-only and sealing writes");
+        }
+        native_rig crashed(rig);
+        block_volume block(block_array(crashed), "block");
+        check(
+            !block.recovery_stats().records_read && block.read(0, 1) == byte_buffer(4096, 61)
+                && block.read(15, 1) == byte_buffer(4096, 76),
+            "the journal restores the map and its recovery summary without reading records"
+        );
+    }
+    // F5, context part: random map changes, contexts and translated writes, with checkpoints between,
+    // against the oracle after every crash. 4 KiB groups split large change sets and contexts over
+    // several entries.
+    std::size_t crashes = 0;
+    for (std::uint32_t group : {1_MiB, 4_KiB})
+    {
+        native_rig rig({raid_layout::raid5, 3});
+        array_options options;
+        options.group_max_bytes = group;
+        std::shared_ptr<void> lease;
+        auto array = map_array(rig, options, lease);
+        map_oracle oracle;
+        map_workload w{0x0123'4567'89ab'cdefULL + group};
+        for (int op = 0; op < 160; ++op)
+        {
+            switch (w.next(10))
+            {
+                case 0:
+                case 1:
+                case 2:
+                    array->index_apply("v", "map", w.changes(oracle, group == 4_KiB ? 200 : 16), std::nullopt, lease);
+                    break;
+                case 3:
+                    array->index_apply("v", "map", w.changes(oracle, 8), w.context(oracle, 6000), lease);
+                    break;
+                case 4:
+                case 5:
+                case 6:
+                    translated_write(*array, lease, w, oracle);
+                    break;
+                case 7:
+                    array->checkpoint(); // captures the overlay
+                    break;
+                default:
+                {
+                    native_rig crashed(rig);
+                    check(holds_map(*open_read_only(crashed), oracle), "read-only replay rebuilds the map");
+                    auto reopened = open_repaired(crashed);
+                    check(holds_map(*reopened, oracle), "writable replay rebuilds the map");
+                    reopened->scrub();
+                    ++crashes;
+                    break;
+                }
+            }
+            check(holds_map(*array, oracle), "the live map follows the oracle");
+        }
+    }
+    std::cout << "  " << crashes << " map replays checked\n";
+}
+
+// S1-7e, replay near a full arena: small map arenas, 4 KiB groups that split large change sets, and
+// batches that fill new leaves while emptying whole others. Requests near the full arena are refused
+// or checkpoint; whatever was journaled must replay on a writable assembly (replay is bounded by the
+// arena only, never by request admission).
+void native_index_journal_full_arena()
+{
+    std::size_t refused = 0;
+    std::size_t journaled = 0;
+    std::size_t split = 0;
+    std::size_t replays = 0;
+    for (std::uint64_t seed = 1; seed <= 24; ++seed)
+    {
+        map_workload w{seed * 0x9e37'79b9'7f4a'7c15ULL};
+        const auto pages = static_cast<std::uint32_t>(8 + w.next(60));
+        const std::uint64_t keys = w.next(2) ? 4096 : 64 * 64 * 8;
+        native_rig rig({raid_layout::raid5, 3});
+        array_options options;
+        options.group_max_bytes = 4_KiB;
+        auto array = std::make_unique<stripe_array>(rig.metadata.create(), rig.devices, 2, 1024, false, options);
+        array->create_volume("v", 1);
+        auto lease = array->acquire_volume("v");
+        array->create_index("v", "map", keys, pages, lease);
+        std::map<std::uint64_t, paged_index::index_payload> oracle;
+        for (int op = 0; op < 60; ++op)
+        {
+            std::map<std::uint64_t, std::optional<paged_index::index_payload>> picked;
+            const auto mode = w.next(3); // 0: inserts, 1: inserts low and empties high leaves, 2: mixed
+            const auto leaves = 1 + w.next(4);
+            std::vector<std::uint64_t> base;
+            base.reserve(leaves);
+            for (std::size_t l = 0; l < leaves; ++l)
+            {
+                base.push_back(w.next(mode == 1 ? keys / 128 : keys / 64) * 64);
+            }
+            for (auto n = 1 + w.next(250); n--;)
+            {
+                std::optional<paged_index::index_payload> value;
+                if (mode != 2 || w.next(2))
+                {
+                    value.emplace();
+                    (*value)[0] = static_cast<std::uint8_t>(w.next(256));
+                    (*value)[1] = 1;
+                }
+                picked.insert_or_assign(base[w.next(leaves)] + w.next(64), value);
+            }
+            if (mode == 1)
+            {
+                for (const auto& [key, value] : oracle)
+                {
+                    if (key >= keys / 2 && w.next(8))
+                    {
+                        picked.insert_or_assign(key, std::nullopt);
+                    }
+                }
+            }
+            std::vector<paged_index::index_change> changes;
+            changes.reserve(picked.size());
+            for (const auto& [key, value] : picked)
+            {
+                changes.push_back({key, value});
+            }
+            const auto commits = array->checkpoint_sequence();
+            const auto epoch = array->journal_layout().epoch;
+            try
+            {
+                array->index_apply("v", "map", changes, std::nullopt, lease);
+            }
+            catch (const error& e)
+            {
+                check(e.code == errc::no_space || e.code == errc::bounds, "a full map refuses the batch");
+                ++refused;
+                continue;
+            }
+            if (array->journal_layout().epoch == epoch && array->checkpoint_sequence() == commits + 1)
+            {
+                ++journaled;
+                split += changes.size() > 96 ? 1 : 0; // more than one 4 KiB group entry holds
+            }
+            for (const auto& [key, value] : picked)
+            {
+                if (value)
+                {
+                    oracle.insert_or_assign(key, *value);
+                }
+                else
+                {
+                    oracle.erase(key);
+                }
+            }
+            if (w.next(2))
+            {
+                continue;
+            }
+            native_rig crashed(rig);
+            auto reopened = open_repaired(crashed);
+            for (std::uint64_t key = 0; key < keys; ++key)
+            {
+                const auto it = oracle.find(key);
+                const auto value = reopened->index_get("map", key);
+                check(it == oracle.end() ? !value : value == it->second, "a nearly full map replays");
+            }
+            ++replays;
+        }
+    }
+    check(refused && journaled && split && replays, "the arenas fill, and split transactions replay");
+    std::cout << "  " << journaled << " journaled (" << split << " split), " << refused << " refused, " << replays
+              << " replays\n";
+}
+
+// F5 cuts (S1-7e): a translated write, an index change and the checkpoint that captures them, cut at
+// every event. Every later assembly holds the map before or after the cut operation. With 4 KiB groups
+// the index change is a transaction of several groups, each holding several split entries.
+void native_index_journal_faults()
+{
+    std::size_t scenarios = 0;
+    // The assembly in the act must not restart the rig: a restart replaces the scheduler and its plan.
+    auto open = [](native_rig& rig)
+    { return std::make_unique<stripe_array>(checkpoint_store::assemble(rig.metadata.devices), rig.devices); };
+    for (std::uint32_t group : {1_MiB, 4_KiB})
+    {
+        native_rig base({raid_layout::raid5, 3});
+        array_options options;
+        options.group_max_bytes = group;
+        map_oracle before;
+        map_workload w{0x5151'0e7eULL + group};
+        {
+            std::shared_ptr<void> lease;
+            auto array = map_array(base, options, lease);
+            for (int i = 0; i < 6; ++i)
+            {
+                translated_write(*array, lease, w, before);
+            }
+        }
+        const std::size_t most = group == 4_KiB ? 300 : 40;
+        using operation = std::function<void(stripe_array&, const std::shared_ptr<void>&, map_oracle&)>;
+        const std::vector<std::pair<bool, operation>> operations{
+            {true,
+             [&](stripe_array& array, const std::shared_ptr<void>& lease, map_oracle& oracle)
+             {
+                 auto copy = w;
+                 translated_write(array, lease, copy, oracle);
+             }},
+            {true,
+             [&](stripe_array& array, const std::shared_ptr<void>& lease, map_oracle& oracle)
+             {
+                 auto copy = w;
+                 auto changes = copy.changes(oracle, most);
+                 array.index_apply("v", "map", changes, copy.context(oracle, 6000), lease);
+             }},
+            {false, [](stripe_array& array, const std::shared_ptr<void>&, map_oracle&) { array.checkpoint(); }},
+        };
+        for (const auto& [changes_map, act] : operations)
+        {
+            // The control run counts the operation's events after the writable assembly.
+            std::size_t first = 0;
+            std::size_t events = 0;
+            map_oracle after = before;
+            {
+                native_rig control(base);
+                auto array = open(control);
+                auto lease = array->acquire_volume("v");
+                first = control.metadata.scheduler->events;
+                act(*array, lease, after);
+                events = control.metadata.scheduler->events;
+            }
+            std::size_t olds = 0;
+            std::size_t news = 0;
+            cut_every_event(
+                base,
+                first,
+                events,
+                [&](native_rig& cut)
+                {
+                    auto array = open(cut);
+                    auto lease = array->acquire_volume("v");
+                    map_oracle ignored = before;
+                    act(*array, lease, ignored);
+                    check(false, "every cut point fires inside the operation");
+                },
+                [&](native_rig& cut)
+                {
+                    cut.restart();
+                    const auto read_only = open_read_only(cut);
+                    const bool old = holds_map(*read_only, before);
+                    check(old || holds_map(*read_only, after), "a cut leaves the map before or after the operation");
+                    const auto array = open_repaired(cut);
+                    check(holds_map(*array, old ? before : after), "writable recovery agrees with read-only replay");
+                    array->scrub();
+                    ++(old ? olds : news);
+                },
+                scenarios
+            );
+            check(!changes_map || (olds && news), "cuts leave both the old and the new map");
+        }
+    }
+    std::cout << "  " << scenarios << " map cut scenarios\n";
 }
 } // namespace tau::shora::test

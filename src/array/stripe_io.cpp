@@ -382,22 +382,6 @@ void stripe_array::write_locked(
     byte_buffer tail(buffered.begin() + static_cast<std::ptrdiff_t>(full * stripe_size), buffered.end());
     try
     {
-        // The checksum overlay checks the committed stripe count, so the zone changes only after it.
-        // The tail reaches no slot here: the journal carries it until the next checkpoint writes it
-        // to the slot the durable one does not reference (T2), after any policy checkpoint the
-        // overlay asked for.
-        auto mutate = [&]
-        {
-            auto& r = zones_[index];
-            const bool changes = !r.current.tail.empty() || !tail.empty();
-            r.current.sealed = old_stripes + full;
-            r.current.tail = std::move(tail);
-            if (changes)
-            {
-                r.change_tail();
-            }
-            set_state(index, state);
-        };
         std::optional<checkpoint_store::dependent_writes> data;
         std::optional<band_pin> pin;
         if (full)
@@ -438,36 +422,26 @@ void stripe_array::write_locked(
                 }
             }
         }
-        const auto* dependent = data ? &*data : nullptr;
+        // The checksum overlay checks the committed stripe count, so the zone changes only after it.
+        persist_checksums(index, old_stripes, new_sums);
         if (update)
         {
-            // Block maps still publish at every request (until S1-7e), so this write checkpoints,
-            // and the checkpoint writes the changed tail to the unreferenced slot (T2). Holding the
-            // array lock keeps the checksum and map publishers in one generation.
-            auto publish_map = [&]
-            {
-                indexes_.at(update->id)
-                    .tree->apply_joined(
-                        update->changes,
-                        update->context,
-                        index_publisher(
-                            update->id,
-                            [&]
-                            {
-                                mutate();
-                                publish(dependent);
-                            }
-                        )
-                    );
-            };
-            persist_checksums(index, old_stripes, new_sums, publish_map);
+            // The map change joins the zone's in one transaction (J3, S1-7e). A full map overlay
+            // checkpoints the committed state first, before the zone changes.
+            stage_index(indexes_.at(update->id), update->changes, update->context);
         }
-        else
+        // The tail reaches no slot here: the journal carries it until the next checkpoint writes it
+        // to the slot the durable one does not reference (T2).
+        auto& r = zones_[index];
+        const bool changes = !r.current.tail.empty() || !tail.empty();
+        r.current.sealed = old_stripes + full;
+        r.current.tail = std::move(tail);
+        if (changes)
         {
-            persist_checksums(index, old_stripes, new_sums);
-            mutate();
-            commit_zones();
+            r.change_tail();
         }
+        set_state(index, state);
+        commit_zones(data ? &*data : nullptr);
         pin.reset();
         if (mapping(index).state == zone_state::full)
         {

@@ -10,6 +10,7 @@
 #include <exception>
 #include <map>
 #include <memory>
+#include <numeric>
 
 namespace tau::shora
 {
@@ -40,6 +41,8 @@ jr::replay_limits stripe_array::replay_limits() const
         .stripes = static_cast<std::uint32_t>(stripes),
         .stripe_bytes = static_cast<std::uint32_t>(stripe_bytes()),
         .block_size = geometry_.block_size,
+        .indexes = static_cast<std::uint32_t>(indexes_.size()),
+        .max_context = static_cast<std::uint32_t>(paged_index::max_context),
     };
 }
 
@@ -55,10 +58,106 @@ void stripe_array::checkpoint()
     publish();
 }
 
-void stripe_array::commit_zones()
+// The index_delta entries of every dirty index (4.3): its coalesced changes in ascending keys and the
+// patches that turn the committed context into the live one. Each entry fits an empty group: a larger
+// change set or patch is split, and every entry carries the context it leaves, so replay checks the
+// CRC after each one. `contexts` receives each dirty index's live context.
+void stripe_array::add_index_deltas(
+    journal_transaction& txn,
+    std::vector<std::pair<index_state*, byte_buffer>>& contexts
+)
+{
+    // Room for one entry's changes and patches in an empty group.
+    const auto room = txn.group_max_bytes() - jf::header_bytes - jf::entry_header_bytes - jf::index_delta_fixed_bytes;
+    std::uint16_t slot = 0;
+    std::vector<jf::index_change_record> changes;
+    std::vector<jf::context_patch> patches;
+    std::vector<jf::context_patch> entry;
+    for (auto& [id, item] : indexes_)
+    {
+        const auto ordinal = slot++;
+        if (!item.dirty)
+        {
+            continue;
+        }
+        require(id != checksum_index, errc::invalid, "the checksum index is journaled as zone sums");
+        auto after = item.tree->context();
+        changes.clear();
+        for (const auto& [key, value] : item.pending)
+        {
+            auto& record = changes.emplace_back();
+            record.key = key;
+            record.present = value.has_value();
+            if (value)
+            {
+                record.value = *value;
+            }
+        }
+        patches.resize(64);
+        patches.resize(value_or_throw(jf::diff_context(item.committed_context, after, patches)));
+        if (changes.empty() && patches.empty() && after.size() == item.committed_context.size())
+        {
+            contexts.emplace_back(&item, std::move(after));
+            continue;
+        }
+        // The context each entry leaves: the committed one resized, with the patches so far.
+        auto working = item.committed_context;
+        working.resize(after.size());
+        std::size_t change = 0;
+        std::size_t patch = 0;
+        std::size_t within = 0;
+        do
+        {
+            auto left = room;
+            const auto take =
+                std::min({changes.size() - change, left / jf::index_change_bytes, std::size_t{jf::max_index_changes}});
+            left -= take * jf::index_change_bytes;
+            entry.clear();
+            while (patch < patches.size() && left > jf::context_patch_header_bytes && entry.size() < UINT16_MAX)
+            {
+                const auto& p = patches[patch];
+                const auto bytes = std::min(p.bytes.size() - within, left - jf::context_patch_header_bytes);
+                const auto piece = p.bytes.subspan(within, bytes);
+                entry.push_back({static_cast<std::uint32_t>(p.offset + within), piece});
+                std::ranges::copy(piece, working.begin() + p.offset + within);
+                left -= jf::context_patch_header_bytes + bytes;
+                within += bytes;
+                if (within == p.bytes.size())
+                {
+                    ++patch;
+                    within = 0;
+                }
+            }
+            txn.add(
+                jf::index_delta{
+                    .index_slot = ordinal,
+                    .changes = std::span(changes).subspan(change, take),
+                    .context_length_after = static_cast<std::uint32_t>(after.size()),
+                    .context_crc_after = crc32c(working),
+                    .patches = entry,
+                }
+            );
+            change += take;
+        } while (change < changes.size() || patch < patches.size());
+        contexts.emplace_back(&item, std::move(after));
+    }
+}
+
+bool stripe_array::overlay_due() const
+{
+    return std::ranges::any_of(
+        indexes_,
+        [](const auto& entry)
+        {
+            const auto& tree = entry.second.tree;
+            return tree && tree->publication() == index_publication::deferred && tree->checkpoint_due();
+        }
+    );
+}
+
+void stripe_array::commit_zones(const checkpoint_store::dependent_writes* data)
 {
     require(can_write(), errc::read_only, "native array is read-only");
-    const auto& checksums = *index(checksum_index).tree;
     // A commit that releases a band (reset, remap) checkpoints by policy: the band is reclaimed only
     // once no durable checkpoint references it (B1), which keeps spare bands turning over.
     const bool releases = std::ranges::any_of(
@@ -66,9 +165,9 @@ void stripe_array::commit_zones()
         [&](auto i)
         { return zones_[i].committed_band != no_band && zones_[i].committed_band != zones_[i].current.band; }
     );
-    if (!journal_writer_ || releases || journal_writer_->checkpoint_due() || checksums.checkpoint_due())
+    if (!journal_writer_ || releases || journal_writer_->checkpoint_due() || overlay_due())
     {
-        publish();
+        publish(data);
         return;
     }
     journal_transaction txn(journal_.group_max_bytes, journal_.region_bytes);
@@ -115,16 +214,47 @@ void stripe_array::commit_zones()
         delta.sums = sums;
         txn.add(delta);
     }
-    if (!journal_writer_->fits(txn))
-    {
-        publish();
-        return;
-    }
-    // Every stripe a delta references was made durable before the request completed, and tails live
-    // in the transaction itself, so the barrier has nothing left to flush (J1).
+    // J3: the index changes ride in the transaction of the zone changes their values reference.
+    std::vector<std::pair<index_state*, byte_buffer>> contexts;
+    bool overflow = false;
     try
     {
-        journal_writer_->commit(store_, txn, {});
+        add_index_deltas(txn, contexts);
+    }
+    catch (const error& e)
+    {
+        if (e.code != errc::no_space)
+        {
+            throw;
+        }
+        overflow = true; // larger than a ring: a checkpoint publishes the overlays instead
+    }
+    if (overflow || !journal_writer_->fits(txn))
+    {
+        publish(data);
+        return;
+    }
+    // Stripes written through the commit share the metadata members' flush domain: the barrier
+    // flushes those members and reads the stripes back. Every other stripe a delta references was
+    // made durable before, and tails live in the transaction itself (J1).
+    // A transaction is journaled only while no overlay is due (4.5): replay then rebuilds overlays a
+    // checkpoint can always capture.
+    require(!overlay_due(), errc::invalid, "a due index overlay must checkpoint instead of journaling");
+    std::function<void()> barrier;
+    if (data)
+    {
+        member_phase(devices_, [&](zoned_device&, std::size_t i) { data->write(i); });
+        barrier = [&]
+        {
+            std::vector<std::uint32_t> members(store_.config().members);
+            std::iota(members.begin(), members.end(), 0U);
+            store_.flush_members(members);
+            member_phase(devices_, [&](zoned_device&, std::size_t i) { data->verify(i); });
+        };
+    }
+    try
+    {
+        journal_writer_->commit(store_, txn, barrier);
     }
     catch (...)
     {
@@ -137,6 +267,12 @@ void stripe_array::commit_zones()
         zones_[index].commit();
     }
     dirty_zones_.clear();
+    for (auto& [item, context] : contexts)
+    {
+        item->pending.clear();
+        item->dirty = false;
+        item->committed_context = std::move(context);
+    }
     durable_seq_ = completed_seq_;
     if (!txn.empty())
     {
@@ -160,6 +296,7 @@ struct stripe_array::replay_sink_impl
 
     stripe_array* array = nullptr;
     std::vector<lazy_tail> tails;
+    std::vector<index_state*> indexes; // the directory by ordinal (4.3 index_slot)
     std::exception_ptr failure;
 
     template <class F>
@@ -274,7 +411,37 @@ struct stripe_array::replay_sink_impl
             [&]
             {
                 auto& a = *sink.array;
-                a.index(checksum_index).tree->apply_deferred(a.checksum_changes(zone, first, values));
+                a.index(checksum_index)
+                    .tree->apply_deferred(a.checksum_changes(zone, first, values), {}, deferred_source::replay);
+            }
+        );
+    }
+
+    // S1-7e: the coalesced changes of one embedded index and the patches of its context.
+    static status index(void* context, const jf::index_delta_view& delta)
+    {
+        auto& sink = self(context);
+        return sink.guard(
+            [&]
+            {
+                auto& item = *sink.indexes.at(delta.index_slot);
+                require(
+                    &item != &sink.array->indexes_.at(checksum_index),
+                    errc::corrupt,
+                    "index_delta names the checksum index"
+                );
+                auto& tree = *item.tree;
+                byte_buffer after(delta.context_length_after);
+                value_or_throw(jf::patch_context(tree.context(), delta, after));
+                std::vector<paged_index::index_change> changes;
+                changes.reserve(delta.change_count);
+                for (std::uint32_t i = 0; i < delta.change_count; ++i)
+                {
+                    const auto record = delta.change(i);
+                    require(record.key < tree.key_limit(), errc::corrupt, "index_delta key exceeds its index");
+                    changes.push_back({record.key, record.present ? std::optional(record.value) : std::nullopt});
+                }
+                tree.apply_deferred(changes, std::move(after), deferred_source::replay);
             }
         );
     }
@@ -294,6 +461,11 @@ void stripe_array::replay_journal()
     replay_sink_impl impl;
     impl.array = this;
     impl.tails.resize(zone_count_);
+    for (auto& [id, item] : indexes_)
+    {
+        (void)id;
+        impl.indexes.push_back(&item);
+    }
     for (std::uint32_t i = 0; i < zone_count_; ++i)
     {
         impl.tails[i].referenced = zones_[i].referenced.length != 0;
@@ -303,6 +475,7 @@ void stripe_array::replay_journal()
         .band_owner = replay_sink_impl::band_owner,
         .zone = replay_sink_impl::zone,
         .sums = replay_sink_impl::sums,
+        .index = replay_sink_impl::index,
         .context = &impl,
     };
     // payload() reads every byte it returns into the scratch first, so it is left uninitialized: most
@@ -357,6 +530,13 @@ void stripe_array::replay_journal()
         zones_[i].commit();
     }
     dirty_zones_.clear();
+    for (auto& [id, item] : indexes_)
+    {
+        (void)id;
+        item.pending.clear();
+        item.dirty = false;
+        item.committed_context = item.tree->context();
+    }
     // The next epoch never reuses an LSN this one may have written (4.6 step 3).
     replayed_lsn_end_ = std::max(replayed_lsn_end_, found.next_free_lsn);
 }

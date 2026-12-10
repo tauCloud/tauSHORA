@@ -9,6 +9,17 @@ namespace tau::shora
 {
 namespace
 {
+// Open and close are volatile (RFC 0023 2.2): a reassembly returns an open zone as closed, or as empty
+// when it holds no data.
+zone_state durable_state(zone_state state, std::uint64_t blocks)
+{
+    if (state != zone_state::implicit_open && state != zone_state::explicit_open)
+    {
+        return state;
+    }
+    return blocks ? zone_state::closed : zone_state::empty;
+}
+
 struct pool_binding
 {
     std::string pool, group, data, catalog;
@@ -1171,7 +1182,8 @@ bool storage_pool::step_move_locked(std::size_t max_bytes)
     auto& dst = attached(m.destination.group);
     auto r = report(x);
     require(
-        r.generation == m.source_generation && r.wp - r.start == m.blocks && r.state == m.state,
+        r.generation == m.source_generation && r.wp - r.start == m.blocks
+            && durable_state(r.state, r.wp - r.start) == durable_state(m.state, m.blocks),
         errc::corrupt,
         "frozen pool migration source changed"
     );

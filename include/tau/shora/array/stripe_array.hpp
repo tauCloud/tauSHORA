@@ -348,6 +348,11 @@ private:
         std::uint32_t pages = 0;
         byte_buffer root;
         std::unique_ptr<paged_index> tree;
+        // Journal state (RFC 0023 4.4, S1-7e): the changes since the last durable commit, coalesced by
+        // key, and the context that commit recorded; the next index_delta patches it.
+        std::map<std::uint64_t, std::optional<paged_index::index_payload>> pending;
+        byte_buffer committed_context;
+        bool dirty = false;
     };
 
     std::map<std::string, index_state> indexes_;
@@ -362,15 +367,27 @@ private:
     bool journal_loss_ = false;
     // Completion numbers (4.4): every in-place mutation completes one; a commit covers them all.
     std::uint64_t completed_seq_ = 0, durable_seq_ = 0;
-    // The checksum tree is publishing its own root (membership repair); a checkpoint then must not
-    // capture it again.
-    bool checksum_publishing_ = false;
+    // The tree publishing its own root (membership repair); a checkpoint then must not capture it.
+    const paged_index* publishing_ = nullptr;
     struct replay_sink_impl;
     journal_format::journal_descriptor journal_descriptor() const;
     journal_replay::replay_limits replay_limits() const;
-    // Commits the dirty zones as one journal transaction, or as a checkpoint when the rings or the
-    // checksum overlay need one (4.4, 4.5).
-    void commit_zones();
+    // Commits the dirty zones and indexes as one journal transaction, or as a checkpoint when the rings
+    // or an index overlay need one (4.4, 4.5). `data` are stripe writes in the metadata members' flush
+    // domain: written first, then made durable by the commit's barrier and read back (J1).
+    void commit_zones(const checkpoint_store::dependent_writes* data = nullptr);
+    // Applies a change of an embedded index to its overlay and records it for the next commit. A full
+    // overlay checkpoints the committed state and retries (J7).
+    void stage_index(
+        index_state& item,
+        std::span<const paged_index::index_change> changes,
+        std::optional<byte_buffer> context
+    );
+    // Some deferred index overlay should be checkpointed (4.5).
+    bool overlay_due() const;
+    // After a durable commit: no index has changes beyond it.
+    void indexes_committed();
+    void add_index_deltas(journal_transaction& txn, std::vector<std::pair<index_state*, byte_buffer>>& contexts);
     // 4.6 steps 2-5 into RAM; writes nothing (J8).
     void replay_journal();
     // J4: the checkpoint that starts a new epoch before a writable assembly accepts anything.
@@ -392,19 +409,14 @@ private:
     bool checksum_ready() const;
     void create_checksum_index();
     std::vector<std::uint32_t> stripe_checksums(const zone_mapping& zone, std::size_t stripe) const;
-    void persist_checksums(
-        std::uint32_t zone,
-        std::size_t first,
-        const std::vector<std::vector<std::uint32_t>>& sums,
-        const std::function<void()>& finish = {}
-    );
+    void persist_checksums(std::uint32_t zone, std::size_t first, const std::vector<std::vector<std::uint32_t>>& sums);
     // Checksum index changes for consecutive stripes from `first`, one CRC per member each.
     std::vector<paged_index::index_change> checksum_changes(
         std::uint32_t zone,
         std::size_t first,
         std::span<const std::uint32_t> sums
     ) const;
-    paged_index::root_publisher index_publisher(const std::string& id, std::function<void()> commit = {});
+    paged_index::root_publisher index_publisher(const std::string& id);
     const index_state& index(const std::string& id) const;
     std::map<std::string, std::weak_ptr<void>> volume_leases_;
     mutable std::mutex mutex_;
