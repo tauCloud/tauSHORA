@@ -212,33 +212,26 @@ void stripe_array::begin_replacement(const std::map<std::uint32_t, stripe_replac
     }
 }
 
+// Rebuilds `member`'s copy of the record the durable checkpoint references, from the copies on the
+// other members (4.7.4, N2). The record written is the referenced one byte for byte, never built
+// from the RAM tail.
 void stripe_array::repair_tail_member(std::uint32_t index, std::uint32_t member)
 {
-    const auto& z = mapping(index);
-    if (z.tail.empty())
+    const auto& referenced = zones_[index].referenced;
+    if (!referenced.length)
     {
         return;
     }
-    encoder e;
-    e.string("tauSHORA-tail");
-    e.u32(1);
-    e.u32(index);
-    e.u64(z.generation);
-    e.u64(z.tail_version);
-    e.blob(z.tail);
-    auto bytes = frame(e.bytes);
-    bytes.resize(static_cast<std::size_t>(tail_record_size()));
-    auto offset = checked_mul(checked_add(checked_mul(index, 2), z.tail_version % 2), tail_record_size());
+    const auto record = encode_tail(index, referenced.generation, referenced.version, recover_tail(index, referenced));
+    const auto offset = tail_offset(index, referenced.version);
     // Repair only an invalid destination replica.
-    if (try_or_none(
-            [&] { return unframe(store_.read_auxiliary(member, offset, bytes.size())) == e.bytes; }
-        ).value_or(false))
+    if (try_or_none([&] { return store_.read_auxiliary(member, offset, record.size()) == record; }).value_or(false))
     {
         return;
     }
-    store_.write_auxiliary_member(member, offset, bytes);
+    store_.write_auxiliary_member(member, offset, record);
     require(
-        store_.read_auxiliary(member, offset, bytes.size()) == bytes,
+        store_.read_auxiliary(member, offset, record.size()) == record,
         errc::corrupt,
         "rebuilt native tail failed readback"
     );
@@ -414,6 +407,12 @@ bool stripe_array::step_rebuild(std::size_t max_bytes)
         {
             return false;
         }
+        // A tail changed since the durable checkpoint first becomes the referenced record, written by
+        // a checkpoint to every member, targets included (4.7.4, N2).
+        if (zones_[index].tail_changed)
+        {
+            publish();
+        }
         for (const auto& [member, id] : job.targets)
         {
             (void)id;
@@ -423,9 +422,9 @@ bool stripe_array::step_rebuild(std::size_t max_bytes)
                 devices_[member]->manage_zone(z.band, zone_op::finish);
             }
         }
-        if (!z.tail.empty())
+        if (const auto& referenced = zones_[index].referenced; referenced.length)
         {
-            (void)recover_tail(index, z, static_cast<std::uint32_t>(z.tail.size()), crc32c(z.tail), true);
+            (void)recover_tail(index, referenced, true);
         }
         job.done[index] = 1;
         job.zone = index;

@@ -53,29 +53,14 @@ std::uint64_t stripe_array::tail_offset(std::uint32_t index, std::uint64_t versi
     return checked_mul(checked_add(checked_mul(index, 2), version % 2), tail_record_size());
 }
 
-void stripe_array::persist_tail(std::uint32_t index, const zone_mapping& z)
-{
-    auto record = encode_tail(index, z.generation, z.tail_version, z.tail);
-    if (!record.empty())
-    {
-        store_.write_auxiliary(tail_offset(index, z.tail_version), record);
-    }
-}
-
-byte_buffer stripe_array::recover_tail(
-    std::uint32_t index,
-    const zone_mapping& z,
-    std::uint32_t length,
-    std::uint32_t checksum,
-    bool require_all
-) const
+byte_buffer stripe_array::recover_tail(std::uint32_t index, const tail_reference& tail, bool require_all) const
 {
     require(
-        length && length < stripe_bytes() && length % geometry_.block_size == 0 && z.tail_version,
+        tail.length && tail.length < stripe_bytes() && tail.length % geometry_.block_size == 0 && tail.version,
         errc::corrupt,
         "invalid partial-stripe reference"
     );
-    auto offset = checked_mul(checked_add(checked_mul(index, 2), z.tail_version % 2), tail_record_size());
+    const auto offset = tail_offset(index, tail.version);
     std::optional<byte_buffer> recovered;
     for (std::uint32_t member = 0; member < store_.config().members; ++member)
     {
@@ -89,15 +74,15 @@ byte_buffer stripe_array::recover_tail(
             auto payload = unframe(store_.read_auxiliary(member, offset, static_cast<std::size_t>(tail_record_size())));
             decoder d{payload};
             require(
-                d.string() == "tauSHORA-tail" && d.u32() == 1 && d.u32() == index && d.u64() == z.generation
-                    && d.u64() == z.tail_version,
+                d.string() == "tauSHORA-tail" && d.u32() == 1 && d.u32() == index && d.u64() == tail.generation
+                    && d.u64() == tail.version,
                 errc::corrupt,
                 "partial-stripe record identity mismatch"
             );
             auto bytes = d.blob(512_KiB);
             d.end();
             require(
-                bytes.size() == length && crc32c(bytes) == checksum,
+                bytes.size() == tail.length && crc32c(bytes) == tail.checksum,
                 errc::corrupt,
                 "partial-stripe record checksum mismatch"
             );

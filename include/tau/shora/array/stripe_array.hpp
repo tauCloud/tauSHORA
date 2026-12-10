@@ -355,6 +355,8 @@ private:
     array_options options_;
     stripe_journal_layout journal_;
     std::uint64_t journal_commits_ = 0; // journal transactions this object committed
+    // One past every LSN replay saw; the next checkpoint starts its epoch there (4.6 step 3).
+    std::uint64_t replayed_lsn_end_ = 0;
     // The writer of the current epoch; null until this object's first durable checkpoint (J4).
     std::unique_ptr<journal> journal_writer_;
     bool journal_loss_ = false;
@@ -369,7 +371,7 @@ private:
     // Commits the dirty zones as one journal transaction, or as a checkpoint when the rings or the
     // checksum overlay need one (4.4, 4.5).
     void commit_zones();
-    // 4.6 steps 2-4 into RAM; writes nothing (J8).
+    // 4.6 steps 2-5 into RAM; writes nothing (J8).
     void replay_journal();
     // J4: the checkpoint that starts a new epoch before a writable assembly accepts anything.
     void recovery_checkpoint();
@@ -464,14 +466,18 @@ private:
         std::span<const std::uint8_t> tail
     ) const;
     std::uint64_t tail_offset(std::uint32_t index, std::uint64_t version) const;
-    void persist_tail(std::uint32_t index, const zone_mapping& z);
-    byte_buffer recover_tail(
-        std::uint32_t index,
-        const zone_mapping& z,
-        std::uint32_t length,
-        std::uint32_t checksum,
-        bool require_all = false
-    ) const;
+
+    // The tail record a checkpoint references for a zone: its identity, length and CRC (RFC 0004).
+    struct tail_reference
+    {
+        std::uint64_t generation = 0, version = 0;
+        std::uint32_t length = 0, checksum = 0;
+    };
+
+    byte_buffer recover_tail(std::uint32_t index, const tail_reference& tail, bool require_all = false) const;
+    // Scrub of tails (4.7.4, N2): the referenced slot of every zone on every member, then the zone's
+    // committed journal patches applied to it must reproduce the committed tail.
+    void scrub_tails() const;
     byte_buffer encode_rebuild(const stripe_rebuild& job) const;
     stripe_rebuild decode_rebuild(decoder& decoder) const;
     byte_buffer encode_maintenance() const;

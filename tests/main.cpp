@@ -174,7 +174,9 @@ int main(int argc, char** argv)
             {"native journal replay", native_journal_tests},
             {"native journal checkpoint faults", native_journal_checkpoint_faults},
             {"native journal membership faults", native_journal_membership_faults},
-            {"native journal tail faults", native_journal_tail_faults}
+            {"native journal tail faults", native_journal_tail_faults},
+            {"native journal dirty tails", native_journal_dirty_tails},
+            {"native tail checkpoint faults", native_tail_checkpoint_faults}
         };
         unsigned shard = 0;
         unsigned shards = 1;

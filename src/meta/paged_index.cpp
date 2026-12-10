@@ -572,8 +572,7 @@ void paged_index::apply(std::span<const index_change> input, std::optional<byte_
 void paged_index::apply_joined(
     std::span<const index_change> input,
     std::optional<byte_buffer> context,
-    const root_publisher& publisher,
-    std::optional<checkpoint_store::auxiliary_page> tail
+    const root_publisher& publisher
 )
 {
     std::scoped_lock lock(mutex_);
@@ -637,11 +636,7 @@ void paged_index::apply_joined(
     try
     {
         std::vector<checkpoint_store::auxiliary_page> pages;
-        pages.reserve(tx.pages.size() + tail.has_value());
-        if (tail)
-        {
-            pages.push_back(*tail);
-        }
+        pages.reserve(tx.pages.size());
         for (const auto& page : tx.pages)
         {
             pages.push_back({offset_ + static_cast<std::uint64_t>(page.ref.slot) * page_size, page.bytes});

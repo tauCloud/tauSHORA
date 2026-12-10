@@ -530,17 +530,34 @@ void native_tail_tests()
             {
                 m->bytes[end_of_slot] = 77;
             }
+            const auto slots = static_cast<std::ptrdiff_t>(checkpoint_store::media_size + 10 * record_size);
+            std::vector<byte_buffer> before;
+            before.reserve(metadata.media.size());
+            for (const auto& m : metadata.media)
+            {
+                before.emplace_back(m->bytes.begin() + checkpoint_store::media_size, m->bytes.begin() + slots);
+            }
             for (std::uint32_t i = 0; i < 5; ++i)
             {
                 a.append(i, byte_buffer(48_KiB, static_cast<std::uint8_t>(131 + i)));
             }
+            for (std::size_t m = 0; m < metadata.media.size(); ++m)
+            {
+                const auto& bytes = metadata.media[m]->bytes;
+                check(
+                    std::equal(before[m].begin(), before[m].end(), bytes.begin() + checkpoint_store::media_size),
+                    "tail-only appends write no tail slot (S1-7d)"
+                );
+            }
+            // Scrub checks the referenced slots (none yet) plus the committed journal patches (4.7.4).
+            a.scrub();
+            // Tails reach their slots only at checkpoints (close() arrives in S1-8a). T2: version 1
+            // goes to slot 1 of each zone, the slot corrupted below.
+            a.checkpoint();
             for (const auto& m : metadata.media)
             {
                 check(m->bytes[end_of_slot] == 77, "short tail leaves unused slot sectors untouched");
             }
-            // The tails reach the checkpoint before slot 1 is corrupted below; otherwise the J4
-            // recovery checkpoint rewrites tails the journal supplied (S1-7c; RFC 10.2 for S1-7d).
-            a.checkpoint();
             auto root = checkpoint_store::assemble(metadata.devices, false);
             check(
                 root.payload().size() < 1024,

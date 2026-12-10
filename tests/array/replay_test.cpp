@@ -1,5 +1,6 @@
-// Journaled zone deltas and replay (RFC 0023 S1-7c): per-request transactions, J4 recovery
-// checkpoints, J8, proof of loss, and the F4 and F7 (pre-switch) fault matrices.
+// Journaled zone deltas and replay (RFC 0023 S1-7c, S1-7d): per-request transactions, tails at
+// checkpoints only, J4 recovery checkpoints, J8, proof of loss, and the F4, F7 (pre-switch) and F10
+// (tail part) fault matrices.
 #include "../support/cases.hpp"
 #include "../support/fixtures.hpp"
 
@@ -114,6 +115,30 @@ std::unique_ptr<stripe_array> open_read_only(native_rig& rig)
     return std::make_unique<stripe_array>(checkpoint_store::assemble(rig.metadata.devices, false), rig.devices);
 }
 
+// The tail slot region of every metadata member (RFC 0004): `zones` physical zones, two slots each,
+// for a 4 KiB stripe unit.
+std::vector<byte_buffer> tail_slots(const native_rig& rig, std::uint32_t zones = 4)
+{
+    const auto record = (4096 * rig.metadata.config.data_members() + 512 + 4095) / 4096 * 4096;
+    const auto begin = static_cast<std::ptrdiff_t>(checkpoint_store::media_size);
+    const auto end = begin + static_cast<std::ptrdiff_t>(2 * zones * record);
+    std::vector<byte_buffer> slots;
+    slots.reserve(rig.metadata.media.size());
+    for (const auto& m : rig.metadata.media)
+    {
+        slots.emplace_back(m->bytes.begin() + begin, m->bytes.begin() + end);
+    }
+    return slots;
+}
+
+// Flips one byte of `zone`'s tail record of `version` on metadata member `member`.
+void corrupt_tail_slot(native_rig& rig, std::uint32_t member, std::uint32_t zone, std::uint64_t version)
+{
+    const std::uint64_t record = (4096ULL * rig.metadata.config.data_members() + 512 + 4095) / 4096 * 4096;
+    rig.metadata.media[member]->bytes[checkpoint_store::media_size + ((2ULL * zone) + (version % 2)) * record + 100] ^=
+        1;
+}
+
 std::vector<std::set<std::uint32_t>> single_losses(const raid_config& config)
 {
     std::vector<std::set<std::uint32_t>> losses{{}};
@@ -169,8 +194,8 @@ void cut_every_event(
 
 void native_journal_tests()
 {
-    // Acceptance (RFC 0023 11, S1-7c): a 4 KiB RAID5x4 write costs at most 4 data flushes, one tail
-    // slot barrier and 2 FUA writes, and no checkpoint.
+    // Acceptance (RFC 0023 11, S1-7c, S1-7d): a 4 KiB RAID5x4 write costs at most 4 data flushes and
+    // 2 FUA writes, and no checkpoint. A tail-only write is one transaction and writes no tail slot.
     {
         native_rig rig({raid_layout::raid5, 4}, 4096);
         auto data = std::make_shared<native_io_counts>();
@@ -183,21 +208,21 @@ void native_journal_tests()
         stripe_array array(rig.metadata.create(), rig.devices, 2, 4096);
         array.append(0, byte_buffer(12_KiB, 5)); // allocates the band and seals one stripe
         const auto layout = array.journal_layout();
-        auto expect = [&](std::size_t bytes, std::size_t data_flushes, std::size_t meta_flushes, const char* message)
+        auto expect = [&](std::size_t bytes, std::size_t data_flushes, const char* message)
         {
             *data = {};
             *meta = {};
             const auto commits = array.checkpoint_sequence();
             array.append(0, byte_buffer(bytes, 7));
             check(
-                data->data_flushes == data_flushes && meta->flushes == meta_flushes && meta->fua == 2
+                data->data_flushes == data_flushes && meta->flushes == 0 && meta->writes == 0 && meta->fua == 2
                     && array.checkpoint_sequence() == commits + 1 && array.journal_layout().epoch == layout.epoch,
                 message
             );
         };
-        expect(4_KiB, 0, 4, "a tail-only 4 KiB write is one tail-slot barrier and two FUA writes");
-        expect(8_KiB, 4, 0, "a stripe-completing write is one data flush per member and two FUA writes");
-        expect(16_KiB, 4, 4, "sealing with a new tail adds only the tail-slot barrier");
+        expect(4_KiB, 0, "a tail-only 4 KiB write is one transaction of two FUA writes and no slot write");
+        expect(8_KiB, 4, "a stripe-completing write is one data flush per member and two FUA writes");
+        expect(16_KiB, 4, "sealing with a new tail writes no tail slot either");
         native_rig crashed(rig);
         stripe_array recovered(checkpoint_store::assemble(crashed.metadata.devices, false), crashed.devices);
         check(
@@ -345,6 +370,40 @@ void native_journal_tests()
             );
         }
         check(metadata_images(replacing.base) == images, "a journal-loss assembly writes nothing");
+    }
+    // Only the second transaction is lost: an assembly that accepts the loss holds the first one's
+    // tail, and its scrub rebuilds that tail from the groups before the gap.
+    {
+        native_rig rig({raid_layout::raid5, 3});
+        std::uint64_t region = 0;
+        {
+            stripe_array array(rig.metadata.create(), rig.devices, 2, 1024);
+            region = array.journal_layout().region_offset;
+            for (int i = 0; i < 3; ++i)
+            {
+                array.append(0, byte_buffer(512, static_cast<std::uint8_t>(41 + i)));
+            }
+        }
+        // LSN 2 is the first group on slot 0 and the second on slot 2; LSN 3 proves it durable.
+        for (auto [member, offset] : {std::pair{0U, 0ULL}, std::pair{2U, 4096ULL}})
+        {
+            auto& bytes = rig.metadata.media[member]->bytes;
+            std::fill_n(
+                bytes.begin() + static_cast<std::ptrdiff_t>(checkpoint_store::media_size + region + offset),
+                4096,
+                0
+            );
+        }
+        rig.restart();
+        rejects([&] { stripe_array array(checkpoint_store::assemble(rig.metadata.devices), rig.devices); });
+        array_options force;
+        force.accept_journal_loss = true;
+        stripe_array array(checkpoint_store::assemble(rig.metadata.devices), rig.devices, force);
+        check(
+            array.journal_loss() && zone_bytes(array, 0) == byte_buffer(512, 41),
+            "accept_journal_loss keeps the tail before the gap"
+        );
+        array.scrub();
     }
 }
 
@@ -497,10 +556,10 @@ void native_journal_checkpoint_faults()
     std::cout << "  " << scenarios << " checkpoint, recovery-checkpoint and torn-epoch scenarios\n";
 }
 
-// Deviation 3 (RFC 0023 4.6 apply details): the second tail-writing request of an epoch overwrites
-// the slot the first one's committed tail lives in before its own FUA writes. Cut at every event of
-// it: a read-only assembly scrubs clean, the writable one rewrites the committed tail, and every
-// later assembly, with or without a member, holds it.
+// Two tail writes in one epoch: the second is an append patch on the first's journaled tail, and
+// neither writes a tail slot (S1-7d). Cut at every event of the second: a read-only assembly scrubs
+// clean, the writable one's recovery checkpoint writes the tail to its slot (T2), and every later
+// assembly, with or without a member, holds it.
 void native_journal_tail_faults()
 {
     std::size_t scenarios = 0;
@@ -675,5 +734,325 @@ void native_journal_membership_faults()
         stripe_array array(checkpoint_store::assemble(stale.metadata.devices), stale.devices);
         check(zone_bytes(array, 1) == joined(b, c), "the repaired member carries the next epoch");
     }
+}
+
+// Scrub and rebuild with tails changed since the last checkpoint (4.7.4, N2): an append patch on a
+// referenced record, a sealed stripe that replaces the tail, and a new tail after a reset. Scrub checks
+// the referenced slots plus the committed patches; rebuild checkpoints a changed tail and copies the
+// referenced record, never the RAM tail, to its targets.
+void native_journal_dirty_tails()
+{
+    for (auto config : layouts)
+    {
+        native_rig rig(config);
+        // A 4 KiB unit keeps every tail below one stripe, so append patches stack on the record.
+        const auto stripe = 4096 * config.data_members();
+        const byte_buffer a(512, 81);
+        const byte_buffer b(1024, 83);
+        const byte_buffer c(stripe + 512, 85);
+        const byte_buffer d(512, 87);
+        std::vector<byte_buffer> expected;
+        {
+            stripe_array array(rig.metadata.create(), rig.devices, 3, 4096);
+            for (std::uint32_t zone = 0; zone < 3; ++zone)
+            {
+                array.append(zone, a);
+                array.manage(zone, zone_op::close);
+            }
+            array.checkpoint(); // every tail is referenced at version 1
+            const auto clean = tail_slots(rig);
+            array.append(0, b); // two append patches with a state-only delta between them
+            array.manage(0, zone_op::close);
+            array.append(0, d);
+            array.manage(0, zone_op::close);
+            array.append(1, c);
+            array.manage(1, zone_op::close);
+            array.manage(2, zone_op::reset);
+            array.append(2, d);
+            array.manage(2, zone_op::close);
+            check(tail_slots(rig) == clean, "journaled tail changes write no tail slot");
+            array.scrub();
+            expected = {joined(joined(a, b), d), joined(a, c), d};
+        }
+        auto holds = [&](const stripe_array& array)
+        {
+            const auto zones = array.report_zones();
+            for (std::uint32_t zone = 0; zone < 3; ++zone)
+            {
+                // Zone 2 is finished below: its write pointer moves to the end, its data stays.
+                const auto blocks = static_cast<std::uint32_t>(expected[zone].size() / 512);
+                if (zones[zone].wp < zones[zone].start + blocks
+                    || array.read(zones[zone].start, blocks) != expected[zone])
+                {
+                    return false;
+                }
+            }
+            return true;
+        };
+        {
+            native_rig crashed(rig);
+            auto ro = open_read_only(crashed);
+            check(holds(*ro), "a read-only assembly applies patches to the referenced records");
+            ro->scrub();
+        }
+        // A damaged referenced record fails scrub even where RAM no longer needs it: zone 2 was reset,
+        // so replay never reads its old record.
+        for (std::uint32_t zone : {0U, 2U})
+        {
+            native_rig broken(rig);
+            corrupt_tail_slot(broken, 0, zone, 1);
+            auto ro = open_read_only(broken);
+            check(holds(*ro), "other replicas of a damaged referenced record serve reads");
+            rejects([&] { ro->scrub(); });
+        }
+        // repair_zone retires the reference of a tail that a journaled reset emptied: its old record
+        // no longer fails scrub.
+        {
+            native_rig live(rig);
+            auto array = open_repaired(live); // the recovery checkpoint references zone 2's tail at 2
+            array->manage(2, zone_op::reset); // no band: journaled, not checkpointed
+            corrupt_tail_slot(live, 0, 2, 2);
+            rejects([&] { array->scrub(); });
+            array->repair_zone(2);
+            array->scrub();
+        }
+        // Rebuild: zone 0 changes after enrollment and is checkpointed at its completion; zone 1's
+        // record is copied to the targets from the referenced version.
+        native_replacement_rig replacing(rig);
+        {
+            auto array = std::make_unique<stripe_array>(
+                checkpoint_store::assemble(replacing.base.metadata.devices),
+                replacing.base.devices
+            );
+            check(holds(*array), "the writable assembly replays the dirty tails");
+            array->manage(2, zone_op::finish); // rebuild reserves an active zone
+            array->begin_replacement(replacing.replacements);
+            while (!array->writable())
+            {
+                check(!array->step_rebuild(4096), "enrollment is not rebuild completion");
+            }
+            array->append(0, d);
+            array->manage(0, zone_op::close);
+            expected[0] = joined(expected[0], d);
+            for (unsigned step = 0; step < 1000 && !array->step_rebuild(4096); ++step)
+            {
+            }
+            check(array->redundancy_restored(), "the rebuild completes");
+            check(holds(*array), "rebuild keeps tails that changed during it");
+            array->scrub();
+        }
+        std::set<std::string> sources;
+        for (std::uint32_t slot = config.parity(); slot < config.members && sources.size() < config.parity(); ++slot)
+        {
+            sources.insert("disk-" + std::to_string(slot));
+        }
+        replacing.restart(sources);
+        check(holds(*replacing.open()), "rebuilt targets hold the referenced tail records");
+    }
+}
+
+// F10, tail part (finding 3): append patches on a referenced record and a new tail after a reset (T1
+// keeps the version) reach their slots at the next checkpoint. Cut at every event of an administrative
+// checkpoint, of the J4 recovery checkpoint after a crash, and of the J5c step of a replacement: the
+// slots the durable checkpoint references are never written, and every assembly holds the committed
+// tails.
+void native_tail_checkpoint_faults()
+{
+    std::size_t scenarios = 0;
+    for (auto config : {raid_config{raid_layout::raid5, 3}, raid_config{raid_layout::mirror, 2}})
+    {
+        native_rig base(config);
+        const byte_buffer x(512, 91);
+        const byte_buffer y(1024, 93);
+        const byte_buffer y2(512, 94);
+        const byte_buffer z(512, 95);
+        {
+            // A 4 KiB unit keeps every tail below one stripe, so append patches stack on the record.
+            stripe_array array(base.metadata.create(), base.devices, 2, 4096);
+            for (std::uint32_t zone = 0; zone < 2; ++zone)
+            {
+                array.append(zone, x);
+                array.manage(zone, zone_op::close);
+            }
+            array.checkpoint(); // version 1 in slot 1 of both zones
+        }
+        base.restart();
+        { // the recovery checkpoint, so that each scenario's open below writes nothing to the slots
+            auto array = open_repaired(base);
+        }
+        // Two append patches with a state-only delta between them, then a reset and a new tail.
+        auto change = [&](stripe_array& array)
+        {
+            array.append(0, y);
+            array.manage(0, zone_op::close);
+            array.append(0, y2);
+            array.manage(1, zone_op::reset);
+            array.append(1, z);
+        };
+        const auto referenced = tail_slots(base, 2);
+        // Slot 1 of both zones is referenced; T2 writes version 2 to slot 0.
+        auto intact = [&](const native_rig& rig)
+        {
+            const auto slots = tail_slots(rig, 2);
+            for (std::size_t m = 0; m < slots.size(); ++m)
+            {
+                const auto record = slots[m].size() / 4;
+                for (std::size_t zone = 0; zone < 2; ++zone)
+                {
+                    const auto at = static_cast<std::ptrdiff_t>((2 * zone + 1) * record);
+                    check(
+                        std::equal(
+                            slots[m].begin() + at,
+                            slots[m].begin() + at + static_cast<std::ptrdiff_t>(record),
+                            referenced[m].begin() + at
+                        ),
+                        "a checkpoint never writes a referenced tail slot"
+                    );
+                }
+            }
+        };
+        auto holds = [&](const stripe_array& array)
+        { return zone_bytes(array, 0) == joined(joined(x, y), y2) && zone_bytes(array, 1) == z; };
+        auto recovers = [&](native_rig& cut)
+        {
+            cut.restart();
+            check(holds(*open_read_only(cut)), "a cut checkpoint keeps the committed tails");
+            for (int round = 0; round < 2; ++round)
+            {
+                auto writer = open_repaired(cut);
+                check(holds(*writer), "recovery after a cut checkpoint keeps the committed tails");
+                writer->scrub();
+            }
+            for (const auto& missing : single_losses(config))
+            {
+                cut.restart(missing);
+                check(holds(*open_read_only(cut)), "every member holds the checkpointed tails");
+            }
+            ++scenarios;
+        };
+        auto expected_cut = [](auto&& act)
+        {
+            try
+            {
+                act();
+            }
+            catch (const power_cut_event&)
+            {
+            }
+            catch (const error& e)
+            {
+                check(e.code == errc::io, "expected an injected checkpoint I/O error");
+            }
+        };
+        // An administrative checkpoint.
+        std::size_t first = 0;
+        std::size_t last = 0;
+        {
+            native_rig control(base);
+            auto array = open_repaired(control);
+            change(*array);
+            first = control.metadata.scheduler->events;
+            array->checkpoint();
+            last = control.metadata.scheduler->events;
+        }
+        for (auto fault : faults)
+        {
+            for (auto point = first; point < last; ++point)
+            {
+                for (auto policy : {power_cut_policy::drop_all, power_cut_policy::persist_all})
+                {
+                    native_rig live(base);
+                    auto array = open_repaired(live);
+                    change(*array);
+                    live.metadata.scheduler->plan = fault_plan{point, fault, 511};
+                    expected_cut([&] { array->checkpoint(); });
+                    native_rig cut = live.fork(policy, point);
+                    array.reset();
+                    intact(cut);
+                    recovers(cut);
+                }
+            }
+        }
+        // The changes are committed through the journal only, then the process dies: the J4 recovery
+        // checkpoint writes the replayed tails.
+        native_rig crashed(base);
+        {
+            auto array = open_repaired(crashed);
+            change(*array);
+        }
+        auto writable = [](native_rig& rig)
+        { return std::make_unique<stripe_array>(checkpoint_store::assemble(rig.metadata.devices), rig.devices); };
+        {
+            native_rig control(crashed);
+            (void)writable(control);
+            last = control.metadata.scheduler->events;
+        }
+        for (auto fault : faults)
+        {
+            for (std::size_t point = 0; point < last; ++point)
+            {
+                for (auto policy : {power_cut_policy::drop_all, power_cut_policy::persist_all})
+                {
+                    native_rig live(crashed);
+                    live.metadata.scheduler->plan = fault_plan{point, fault, 511};
+                    expected_cut([&] { (void)writable(live); });
+                    native_rig cut = live.fork(policy, point);
+                    intact(cut);
+                    recovers(cut);
+                }
+            }
+        }
+        // A degraded assembly cannot checkpoint; the replacement's J5c step does, from the same rings.
+        auto degraded = [](native_replacement_rig& rig)
+        {
+            rig.restart({"disk-0"});
+            std::vector<std::shared_ptr<storage_device>> metadata;
+            std::vector<std::shared_ptr<zoned_device>> data;
+            for (std::size_t i = 0; i < rig.metadata.size(); ++i)
+            {
+                if (!rig.metadata[i]->identity().starts_with("replacement"))
+                {
+                    metadata.push_back(rig.metadata[i]);
+                    data.push_back(rig.data[i]);
+                }
+            }
+            auto array = std::make_unique<stripe_array>(checkpoint_store::assemble(metadata), data);
+            array->begin_replacement(rig.replacements);
+            return array;
+        };
+        const native_replacement_rig replacing(crashed);
+        std::size_t steps = 0;
+        {
+            native_replacement_rig control(replacing);
+            auto array = degraded(control);
+            while (!array->writable())
+            {
+                first = control.base.metadata.scheduler->events;
+                (void)array->step_rebuild(4096);
+                ++steps;
+            }
+            last = control.base.metadata.scheduler->events;
+        }
+        for (auto fault : faults)
+        {
+            for (auto point = first; point < last; ++point)
+            {
+                native_replacement_rig live(replacing);
+                auto array = degraded(live);
+                for (std::size_t step = 1; step < steps; ++step)
+                {
+                    (void)array->step_rebuild(4096);
+                }
+                live.base.metadata.scheduler->plan = fault_plan{point, fault, 511};
+                expected_cut([&] { (void)array->step_rebuild(4096); });
+                array.reset();
+                intact(live.base);
+                live.restart({"disk-0"});
+                check(holds(*live.open(true)), "a cut J5c checkpoint keeps the committed tails");
+                ++scenarios;
+            }
+        }
+    }
+    std::cout << "  " << scenarios << " tail checkpoint cut scenarios\n";
 }
 } // namespace tau::shora::test

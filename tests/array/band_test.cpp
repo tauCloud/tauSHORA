@@ -253,7 +253,7 @@ void native_zone_limits()
         "refusals poison nothing"
     );
     // T1: a reset keeps the tail version, so the next tail never reuses the referenced slot's version.
-    // Requests commit through the journal (S1-7c): checkpoint before reading the durable payload.
+    // Tails and their versions reach the payload and the slots only at checkpoints (S1-7d).
     auto rig_payload = [&]
     {
         array.checkpoint();

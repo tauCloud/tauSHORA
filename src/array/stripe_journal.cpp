@@ -1,11 +1,14 @@
-// The native array's use of the metadata journal (RFC 0023 4.4-4.7, S1-7c): one transaction of zone
-// deltas per committed request, replay at assembly, and the recovery checkpoint that starts a new
-// epoch on every writable assembly (J4) and after every maintenance publication (J5c).
+// The native array's use of the metadata journal (RFC 0023 4.4-4.7, S1-7c, S1-7d): one transaction of
+// zone deltas per committed request, replay at assembly, and the recovery checkpoint that starts a new
+// epoch on every writable assembly (J4) and after every maintenance publication (J5c). Tails reach
+// their slots only at checkpoints; in between, the journal carries them as append patches or
+// replacements.
 #include <tau/shora/array/stripe_array.hpp>
 #include "stripe_internal.hpp"
 
 #include <algorithm>
 #include <exception>
+#include <map>
 #include <memory>
 
 namespace tau::shora
@@ -68,8 +71,6 @@ void stripe_array::commit_zones()
         publish();
         return;
     }
-    // Before S1-7d every delta carries the whole tail (T3), so replay never needs a tail slot for a
-    // zone the journal touched.
     journal_transaction txn(journal_.group_max_bytes, journal_.region_bytes);
     std::vector<std::uint32_t> sums;
     for (auto index : dirty_zones_)
@@ -82,6 +83,11 @@ void stripe_array::commit_zones()
             // Open and close are volatile (2.2): an open zone comes back closed, or empty.
             state = valid_bytes(z) ? zone_state::closed : zone_state::empty;
         }
+        // A tail that only grew since the last commit is an append patch at the committed length;
+        // sealed stripes or a new generation replace it (4.3).
+        const bool replaced = z.generation != r.committed_generation || z.sealed != r.committed_sealed;
+        const std::uint32_t offset = replaced ? 0 : r.committed_tail;
+        require(offset <= z.tail.size(), errc::corrupt, "native tail shrank without sealing a stripe");
         jf::zone_delta delta{
             .fields =
                 {
@@ -93,12 +99,12 @@ void stripe_array::commit_zones()
                     .sealed_before = r.committed_sealed,
                     .sealed_after = static_cast<std::uint32_t>(z.sealed),
                     .width = store_.config().members,
-                    .tail_offset = 0,
+                    .tail_offset = offset,
                     .tail_length_after = static_cast<std::uint32_t>(z.tail.size()),
                     .tail_crc_after = crc32c(z.tail),
                 },
             .sums = {},
-            .tail_patch = z.tail,
+            .tail_patch = std::span(z.tail).subspan(offset),
         };
         sums.clear();
         for (std::size_t stripe = delta.fields.sealed_base(); stripe < z.sealed; ++stripe)
@@ -114,8 +120,8 @@ void stripe_array::commit_zones()
         publish();
         return;
     }
-    // Every write a delta references (stripes, tail records) was made durable before it completed,
-    // so the barrier has nothing left to flush (J1).
+    // Every stripe a delta references was made durable before the request completed, and tails live
+    // in the transaction itself, so the barrier has nothing left to flush (J1).
     try
     {
         journal_writer_->commit(store_, txn, {});
@@ -142,7 +148,18 @@ void stripe_array::commit_zones()
 // failure is kept and rethrown once apply returns.
 struct stripe_array::replay_sink_impl
 {
+    // Step 5: a zone whose tail the journal only appended to keeps its patches here until the
+    // referenced record is read; a replaced tail or a new generation never reads it (4.6).
+    struct lazy_tail
+    {
+        bool referenced = false; // the base is the checkpoint's record, not yet read
+        bool changed = false;    // the tail or generation changed since the checkpoint
+        byte_buffer patches;     // appended bytes, in order
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> checks; // length and CRC after each patch
+    };
+
     stripe_array* array = nullptr;
+    std::vector<lazy_tail> tails;
     std::exception_ptr failure;
 
     template <class F>
@@ -165,14 +182,22 @@ struct stripe_array::replay_sink_impl
         return *static_cast<replay_sink_impl*>(context);
     }
 
+    std::uint32_t tail_length(std::uint32_t zone) const
+    {
+        const auto& lazy = tails[zone];
+        return lazy.referenced ? array->zones_[zone].referenced.length + static_cast<std::uint32_t>(lazy.patches.size())
+                               : static_cast<std::uint32_t>(array->zones_[zone].current.tail.size());
+    }
+
     static status state(void* context, std::uint32_t zone, jr::zone_state& out)
     {
-        const auto& z = self(context).array->zones_[zone].current;
+        auto& sink = self(context);
+        const auto& z = sink.array->zones_[zone].current;
         out = {
             .generation = z.generation,
             .sealed = static_cast<std::uint32_t>(z.sealed),
             .band = z.band,
-            .tail_length = static_cast<std::uint32_t>(z.tail.size()),
+            .tail_length = sink.tail_length(zone),
         };
         return {};
     }
@@ -190,9 +215,11 @@ struct stripe_array::replay_sink_impl
             {
                 auto& a = *sink.array;
                 const auto& f = delta.fields;
-                auto& r = a.zones_[f.zone];
-                auto& z = r.current;
-                if (f.generation_after != f.generation_before)
+                auto& z = a.zones_[f.zone].current;
+                auto& lazy = sink.tails[f.zone];
+                const auto before = sink.tail_length(f.zone);
+                const bool reset = f.generation_after != f.generation_before;
+                if (reset)
                 {
                     // A new generation: the zone was reset before the rest applies (4.3).
                     z.generation = f.generation_after;
@@ -212,17 +239,30 @@ struct stripe_array::replay_sink_impl
                     z.band = f.band_after;
                 }
                 z.sealed = f.sealed_after;
-                z.tail.resize(f.tail_offset);
-                z.tail.insert(z.tail.end(), delta.tail_patch.begin(), delta.tail_patch.end());
-                require(crc32c(z.tail) == f.tail_crc_after, errc::corrupt, "replayed native tail checksum mismatch");
-                z.state = static_cast<zone_state>(f.state_after);
-                if (!z.tail.empty())
+                if (reset || f.tail_offset == 0)
                 {
-                    // The version its per-request record took (T2); the recovery checkpoint rewrites
-                    // that slot, since a later uncommitted request may have overwritten it.
-                    z.tail_version = checked_add(r.committed_tail_version, 1);
+                    lazy.referenced = false;
+                    lazy.patches.clear();
+                    lazy.checks.clear();
                 }
-                r.replayed_tail = true;
+                if (lazy.referenced)
+                {
+                    // An append to the referenced record: its CRC is checked once the record is read.
+                    lazy.patches.insert(lazy.patches.end(), delta.tail_patch.begin(), delta.tail_patch.end());
+                    lazy.checks.emplace_back(f.tail_length_after, f.tail_crc_after);
+                }
+                else
+                {
+                    z.tail.resize(f.tail_offset);
+                    z.tail.insert(z.tail.end(), delta.tail_patch.begin(), delta.tail_patch.end());
+                    require(
+                        crc32c(z.tail) == f.tail_crc_after,
+                        errc::corrupt,
+                        "replayed native tail checksum mismatch"
+                    );
+                }
+                z.state = static_cast<zone_state>(f.state_after);
+                lazy.changed = lazy.changed || reset || !delta.tail_patch.empty() || f.tail_length_after != before;
             }
         );
     }
@@ -253,6 +293,11 @@ void stripe_array::replay_journal()
     const auto limits = replay_limits();
     replay_sink_impl impl;
     impl.array = this;
+    impl.tails.resize(zone_count_);
+    for (std::uint32_t i = 0; i < zone_count_; ++i)
+    {
+        impl.tails[i].referenced = zones_[i].referenced.length != 0;
+    }
     const jr::replay_sink sink{
         .state = replay_sink_impl::state,
         .band_owner = replay_sink_impl::band_owner,
@@ -275,6 +320,35 @@ void stripe_array::replay_journal()
         // A band leaves one zone and joins another only across durable commits (B1).
         bands_.durable();
     }
+    // Step 5: read the referenced record of every zone the journal did not replace, then apply its
+    // append patches in order, checking each resulting CRC.
+    for (std::uint32_t i = 0; i < zone_count_; ++i)
+    {
+        auto& lazy = impl.tails[i];
+        auto& r = zones_[i];
+        if (lazy.referenced)
+        {
+            auto tail = recover_tail(i, r.referenced);
+            std::size_t at = 0;
+            for (const auto& [length, checksum] : lazy.checks)
+            {
+                const auto grow = length - tail.size();
+                tail.insert(
+                    tail.end(),
+                    lazy.patches.begin() + static_cast<std::ptrdiff_t>(at),
+                    lazy.patches.begin() + static_cast<std::ptrdiff_t>(at + grow)
+                );
+                at += grow;
+                require(crc32c(tail) == checksum, errc::corrupt, "replayed native tail patch checksum mismatch");
+            }
+            r.current.tail = std::move(tail);
+        }
+        if (lazy.changed)
+        {
+            // T2: the recovery checkpoint writes it to the slot the durable checkpoint does not reference.
+            r.change_tail();
+        }
+    }
     count_zones();
     validate();
     bands_.durable();
@@ -284,26 +358,88 @@ void stripe_array::replay_journal()
     }
     dirty_zones_.clear();
     // The next epoch never reuses an LSN this one may have written (4.6 step 3).
-    journal_.next_lsn = std::max(journal_.next_lsn, found.next_free_lsn);
+    replayed_lsn_end_ = std::max(replayed_lsn_end_, found.next_free_lsn);
 }
 
 void stripe_array::recovery_checkpoint()
 {
-    // T2: a tail the journal supplied is written with the next version, to the slot the durable
-    // checkpoint does not reference, as part of the checkpoint that references it.
-    std::vector<byte_buffer> records;
-    records.reserve(zone_count_); // pages view these buffers
-    std::vector<checkpoint_store::auxiliary_page> pages;
+    // T2: tails the journal changed go to the slots the durable checkpoint does not reference, as
+    // pages of the checkpoint that references them.
+    publish();
+}
+
+void stripe_array::scrub_tails() const
+{
+    // Zones whose tail changed since the durable checkpoint, starting from the referenced record.
+    std::map<std::uint32_t, byte_buffer> replayed;
     for (std::uint32_t i = 0; i < zone_count_; ++i)
     {
-        auto& r = zones_[i];
-        if (r.replayed_tail && !r.current.tail.empty())
+        const auto& r = zones_[i];
+        // Every member's copy of the referenced record, never compared with RAM bytes (N2).
+        auto base = r.referenced.length ? recover_tail(i, r.referenced, true) : byte_buffer{};
+        if (r.tail_changed)
         {
-            records.push_back(encode_tail(i, r.current.generation, r.current.tail_version, r.current.tail));
-            pages.push_back({tail_offset(i, r.current.tail_version), records.back()});
+            replayed.emplace(i, std::move(base));
+        }
+        else
+        {
+            require(base == r.current.tail, errc::corrupt, "native tail differs from its referenced record");
         }
     }
-    store_.publish_with_pages(pages, [&] { publish(); });
+    if (replayed.empty())
+    {
+        return;
+    }
+    // This epoch's committed tail changes in order, as replay applied them (4.6 steps 2-5). Replay
+    // already checked them against the state; here they must rebuild the tail from the record alone.
+    // A read-only assembly has no writer; its descriptor is still the replayed epoch's.
+    const auto descriptor = journal_writer_ ? journal_writer_->descriptor() : journal_descriptor();
+    journal_reader reader(store_, descriptor, journal_.region_offset, options_.journal_cache_bytes);
+    const auto found = reader.recover();
+    // A missing transaction is a lost group, not a tail mismatch; an assembly that accepted the loss
+    // holds the state before the gap, which the groups before it rebuild.
+    if (!journal_loss_)
+    {
+        value_or_throw(jf::check_loss(found.merged));
+    }
+    const auto buffer = std::make_unique_for_overwrite<std::uint8_t[]>(descriptor.group_max_bytes);
+    const std::span<std::uint8_t> scratch(buffer.get(), descriptor.group_max_bytes);
+    for (const auto& group : found.groups)
+    {
+        jf::entry_reader entries(reader.payload(group, scratch), group.entry_count);
+        while (!entries.done())
+        {
+            const auto entry = value_or_throw(entries.next());
+            if (entry.type != jf::entry_type::zone_delta)
+            {
+                continue;
+            }
+            const auto delta = value_or_throw(jf::decode_zone_delta(entry.body));
+            const auto& f = delta.fields;
+            const auto it = replayed.find(f.zone);
+            if (it == replayed.end())
+            {
+                continue;
+            }
+            auto& tail = it->second;
+            if (f.generation_after != f.generation_before || f.tail_offset == 0)
+            {
+                tail.clear();
+            }
+            require(tail.size() == f.tail_offset, errc::corrupt, "journal tail patch does not follow its record");
+            tail.insert(tail.end(), delta.tail_patch.begin(), delta.tail_patch.end());
+            require(crc32c(tail) == f.tail_crc_after, errc::corrupt, "journal tail patch checksum mismatch");
+        }
+        value_or_throw(entries.finish());
+    }
+    for (const auto& [zone, tail] : replayed)
+    {
+        require(
+            tail == zones_[zone].current.tail,
+            errc::corrupt,
+            "committed journal patches do not reproduce the native tail"
+        );
+    }
 }
 
 void stripe_array::recover()

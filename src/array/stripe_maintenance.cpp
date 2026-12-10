@@ -164,10 +164,11 @@ bool stripe_array::step_maintenance(std::size_t max_bytes)
         {
             return false;
         }
-        if (!source.tail.empty())
+        // The referenced record on every member (4.7.4); a tail changed since then reaches its slot
+        // with the publication below.
+        if (const auto& referenced = zones_[index].referenced; referenced.length)
         {
-            (void)
-                recover_tail(index, source, static_cast<std::uint32_t>(source.tail.size()), crc32c(source.tail), true);
+            (void)recover_tail(index, referenced, true);
         }
         const bool finished = index + 1 == zone_count_;
         if (finished && job.kind == stripe_maintenance_kind::scrub)

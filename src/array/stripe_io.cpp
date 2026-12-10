@@ -380,21 +380,24 @@ void stripe_array::write_locked(
         }
     }
     byte_buffer tail(buffered.begin() + static_cast<std::ptrdiff_t>(full * stripe_size), buffered.end());
-    const auto generation = old.generation;
     try
     {
         // The checksum overlay checks the committed stripe count, so the zone changes only after it.
-        // T2/T3: a tail record takes the version after the durable checkpoint's, computed after any
-        // policy checkpoint the overlay asked for, so it never lands in the referenced slot.
-        auto mutate = [&](std::uint64_t version)
+        // The tail reaches no slot here: the journal carries it until the next checkpoint writes it
+        // to the slot the durable one does not reference (T2), after any policy checkpoint the
+        // overlay asked for.
+        auto mutate = [&]
         {
-            auto& z = mapping(index);
-            z.sealed = old_stripes + full;
-            z.tail = std::move(tail);
-            z.tail_version = version;
+            auto& r = zones_[index];
+            const bool changes = !r.current.tail.empty() || !tail.empty();
+            r.current.sealed = old_stripes + full;
+            r.current.tail = std::move(tail);
+            if (changes)
+            {
+                r.change_tail();
+            }
             set_state(index, state);
         };
-        auto next_version = [&] { return checked_add(zones_[index].committed_tail_version, 1); };
         std::optional<checkpoint_store::dependent_writes> data;
         std::optional<band_pin> pin;
         if (full)
@@ -438,18 +441,11 @@ void stripe_array::write_locked(
         const auto* dependent = data ? &*data : nullptr;
         if (update)
         {
-            // Block maps still publish at every request (until S1-7e), so this write checkpoints.
-            // Only inactive tail slots and fresh COW pages can be written before the root.
-            // Holding the array lock keeps the checksum and map publishers in one generation.
+            // Block maps still publish at every request (until S1-7e), so this write checkpoints,
+            // and the checkpoint writes the changed tail to the unreferenced slot (T2). Holding the
+            // array lock keeps the checksum and map publishers in one generation.
             auto publish_map = [&]
             {
-                const auto version = next_version();
-                const auto record = encode_tail(index, generation, version, tail);
-                std::optional<checkpoint_store::auxiliary_page> replica;
-                if (!record.empty())
-                {
-                    replica = checkpoint_store::auxiliary_page{tail_offset(index, version), record};
-                }
                 indexes_.at(update->id)
                     .tree->apply_joined(
                         update->changes,
@@ -458,11 +454,10 @@ void stripe_array::write_locked(
                             update->id,
                             [&]
                             {
-                                mutate(version);
+                                mutate();
                                 publish(dependent);
                             }
-                        ),
-                        replica
+                        )
                     );
             };
             persist_checksums(index, old_stripes, new_sums, publish_map);
@@ -470,14 +465,7 @@ void stripe_array::write_locked(
         else
         {
             persist_checksums(index, old_stripes, new_sums);
-            const auto version = next_version();
-            const auto record = encode_tail(index, generation, version, tail);
-            if (!record.empty())
-            {
-                // The tail-slot barrier: durable before the transaction completes the request.
-                store_.write_auxiliary(tail_offset(index, version), record);
-            }
-            mutate(version);
+            mutate();
             commit_zones();
         }
         pin.reset();
@@ -647,6 +635,7 @@ void stripe_array::manage_locked(std::uint32_t index, zone_op operation, const s
                 z.generation = checked_add(z.generation, 1);
                 z.sealed = 0;
                 z.tail.clear();
+                zones_[index].change_tail();
                 if (z.band != no_band)
                 {
                     // Released live; reclaimed only once the reset is durable (B1).
@@ -728,13 +717,8 @@ void stripe_array::scrub() const
         {
             (void)read_stripe(z, i, true);
         }
-        // A tail replay took from the journal has no verified slot until the recovery checkpoint
-        // rewrites it; a read-only assembly keeps it in RAM only (4.6 step 7).
-        if (!z.tail.empty() && !zones_[index].replayed_tail)
-        {
-            (void)recover_tail(index, z, static_cast<std::uint32_t>(z.tail.size()), crc32c(z.tail), true);
-        }
     }
+    scrub_tails();
 }
 
 void stripe_array::repair_zone(std::uint32_t index)
@@ -748,13 +732,13 @@ void stripe_array::repair_zone(std::uint32_t index)
         {
             ensure_band(index, true);
         }
-        auto& z = mapping(index);
-        if (!z.tail.empty())
+        // The checkpoint rewrites a tail on every member, to the slot it does not reference (T2). It
+        // also retires the reference of a tail emptied by a journaled reset, whose old record scrub
+        // would otherwise keep checking.
+        if (!mapping(index).tail.empty() || zones_[index].tail_changed)
         {
-            // T2: never the slot the durable checkpoint references.
-            z.tail_version = checked_add(zones_[index].committed_tail_version, 1);
+            zones_[index].change_tail();
             mark_dirty(index);
-            persist_tail(index, z);
             publish();
         }
     }

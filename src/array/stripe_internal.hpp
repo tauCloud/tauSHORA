@@ -46,12 +46,13 @@ struct stripe_array::zone_runtime
     std::uint64_t committed_generation = 0;
     std::uint32_t committed_sealed = 0, committed_tail = 0, committed_band = no_band;
     zone_state committed_state = zone_state::empty;
-    // The tail version the durable checkpoint references. T2/T3: a tail record written before the
-    // next checkpoint takes this version + 1, the slot that checkpoint does not reference (4.7.3).
-    std::uint64_t committed_tail_version = 0;
+    // The tail record the durable checkpoint references (4.7.3). Tails reach their slots only at
+    // checkpoints (S1-7d): until the next one, a changed tail lives in RAM and in the journal.
+    tail_reference referenced;
+    // The tail or generation changed since the durable checkpoint. Otherwise the current tail is the
+    // referenced record's.
+    bool tail_changed = false;
     bool dirty = false;
-    // Replay took the tail from the journal, so no slot is known to hold it (4.6 step 7).
-    bool replayed_tail = false;
 
     void commit()
     {
@@ -63,11 +64,32 @@ struct stripe_array::zone_runtime
         dirty = false;
     }
 
+    // After the tail or the generation changed. T2: a non-empty tail takes the version after the
+    // referenced one, the slot the durable checkpoint does not reference, however many checkpoint
+    // attempts fail before one is durable. T1: an emptied tail keeps its version.
+    void change_tail()
+    {
+        tail_changed = true;
+        if (!current.tail.empty())
+        {
+            current.tail_version = checked_add(referenced.version, 1);
+        }
+    }
+
+    // A durable checkpoint now references the current tail; its slot was written with it.
     void checkpointed()
     {
         commit();
-        committed_tail_version = current.tail_version;
-        replayed_tail = false;
+        if (tail_changed)
+        {
+            referenced = {
+                .generation = current.generation,
+                .version = current.tail_version,
+                .length = static_cast<std::uint32_t>(current.tail.size()),
+                .checksum = crc32c(current.tail),
+            };
+            tail_changed = false;
+        }
     }
 };
 

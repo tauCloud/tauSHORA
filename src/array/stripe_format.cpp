@@ -129,7 +129,6 @@ void stripe_array::decode()
     zone_count_ = 0;
     resize_zones(count);
     dirty_zones_.clear();
-    std::vector<std::pair<std::uint32_t, std::uint32_t>> tails;
     for (std::uint32_t i = 0; i < count; ++i)
     {
         auto& z = zones_[i].current;
@@ -147,7 +146,10 @@ void stripe_array::decode()
         auto length = d.u32();
         auto checksum = d.u32();
         require(length <= 512_KiB, errc::corrupt, "native tail exceeds record limit");
-        tails.emplace_back(length, checksum);
+        require(length || checksum == crc32c(byte_buffer{}), errc::corrupt, "invalid empty tail checksum");
+        // Replay reads the referenced record only if the journal does not replace it (4.6 step 5).
+        zones_[i].referenced =
+            {.generation = z.generation, .version = z.tail_version, .length = length, .checksum = checksum};
     }
     auto volumes = d.u32();
     require(volumes <= count, errc::corrupt, "too many native volumes");
@@ -226,18 +228,6 @@ void stripe_array::decode()
         maintenance_.reset();
     }
     validate();
-    for (std::uint32_t i = 0; i < count; ++i)
-    {
-        auto [length, checksum] = tails[i];
-        if (length)
-        {
-            zones_[i].current.tail = recover_tail(i, zones_[i].current, length, checksum);
-        }
-        else
-        {
-            require(checksum == crc32c(byte_buffer{}), errc::corrupt, "invalid empty tail checksum");
-        }
-    }
     for (auto& [id, item] : indexes_)
     {
         item.tree = std::make_unique<paged_index>(store_, item.offset, item.root, index_publisher(id));
@@ -570,6 +560,30 @@ void stripe_array::publish(const checkpoint_store::dependent_writes* data)
 {
     require(can_write(), errc::read_only, "native array is read-only");
     validate();
+    // 4.5 step 2 and T2: every tail changed since the durable checkpoint goes to the slot that
+    // checkpoint does not reference, as a page of this one.
+    std::vector<std::uint32_t> changed;
+    for (std::uint32_t i = 0; i < zone_count_; ++i)
+    {
+        const auto& r = zones_[i];
+        if (r.tail_changed && !r.current.tail.empty())
+        {
+            require(
+                r.current.tail_version == checked_add(r.referenced.version, 1),
+                errc::invalid,
+                "a changed native tail must take the unreferenced slot"
+            );
+            changed.push_back(i);
+        }
+    }
+    std::vector<byte_buffer> records(changed.size()); // the pages view these buffers
+    std::vector<checkpoint_store::auxiliary_page> pages;
+    for (std::size_t i = 0; i < changed.size(); ++i)
+    {
+        const auto& z = zones_[changed[i]].current;
+        records[i] = encode_tail(changed[i], z.generation, z.tail_version, z.tail);
+        pages.push_back({tail_offset(changed[i], z.tail_version), records[i]});
+    }
     // The checkpoint publishes the checksum overlay (4.5 steps 1-4) unless the tree is publishing its
     // own root, which needs a clean overlay, or does not exist yet (its format checkpoint).
     auto& checksums = indexes_.at(checksum_index);
@@ -579,11 +593,10 @@ void stripe_array::publish(const checkpoint_store::dependent_writes* data)
     {
         captured = value_or_throw(checksums.tree->capture(checked_add(store_.sequence(), 1)));
         checksums.root = captured->root;
+        pages.insert(pages.end(), captured->pages.begin(), captured->pages.end());
     }
-    if (journal_writer_)
-    {
-        journal_.next_lsn = journal_writer_->next_lsn();
-    }
+    // A checkpoint after replay starts its epoch past every LSN replay saw (4.6 step 3).
+    journal_.next_lsn = journal_writer_ ? journal_writer_->next_lsn() : std::max(journal_.next_lsn, replayed_lsn_end_);
     byte_buffer payload;
     try
     {
@@ -600,9 +613,9 @@ void stripe_array::publish(const checkpoint_store::dependent_writes* data)
     }
     try
     {
-        if (captured)
+        if (!pages.empty())
         {
-            store_.publish_with_pages(captured->pages, [&] { store_.commit(payload, data); });
+            store_.publish_with_pages(pages, [&] { store_.commit(payload, data); });
         }
         else
         {

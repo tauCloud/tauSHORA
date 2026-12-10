@@ -265,8 +265,7 @@ private:
     void apply_joined(
         std::span<const index_change> input,
         std::optional<byte_buffer> context,
-        const root_publisher& publisher,
-        std::optional<checkpoint_store::auxiliary_page> tail = {}
+        const root_publisher& publisher
     );
     void publish(const byte_buffer& root, const root_publisher& publisher = {});
     byte_buffer checkpoint(const page_ref& root, std::uint64_t entries, std::span<const std::uint8_t> context) const;

@@ -446,15 +446,18 @@ Commit runtime (S1-5, `meta/journal`):
 - `restart_epoch` takes the descriptor a checkpoint published (`next_epoch`): same incarnation,
   region and placement, a larger epoch, LSNs that do not go back.
 
-Native commits before the contract switch (S1-7c, `stripe_array::commit_zones`):
+Native commits before the contract switch (S1-7c and S1-7d, `stripe_array::commit_zones`):
 
 - A request still completes only after its commit. The commit is one transaction with a
-  `zone_delta` per zone changed since the last durable commit: the whole tail (T3) and the shard
-  CRCs of the newly sealed stripes, read back from the checksum overlay. Open zones are journaled as
-  `closed`, or `empty` when they hold no data.
-- Stripes are written with their member flush before the commit, and a changed tail goes to its
-  slot with one write and flush per member (the tail-slot barrier), so the journal barrier has
-  nothing left to flush. A 4 KiB tail-only append on RAID5×4 costs 4 member flushes and 2 FUA writes.
+  `zone_delta` per zone changed since the last durable commit: the tail and the shard CRCs of the
+  newly sealed stripes, read back from the checksum overlay. A tail that only grew since the last
+  commit is an append patch at the committed length; sealed stripes or a new generation replace it.
+  Open zones are journaled as `closed`, or `empty` when they hold no data.
+- Stripes are written with their member flush before the commit. Tails reach their slots only at
+  checkpoints (S1-7d): every checkpoint writes each tail changed since the durable one, as a page of
+  that checkpoint, to the slot T2 gives it. The journal barrier has nothing left to flush. A 4 KiB
+  tail-only append on RAID5×4 costs 2 FUA writes and no flush or slot write (S1-7c: 4 member
+  flushes for the tail-slot barrier, plus the same 2 FUA writes).
 - The commit is a checkpoint instead when the array has no epoch writer yet, a ring is half full,
   the transaction does not fit, the checksum overlay is due (4.5), or a zone releases a band (reset,
   remap). The last is a policy choice: a released band is reclaimed once no checkpoint references
@@ -488,6 +491,13 @@ The procedure runs on the commit thread:
 5. On success: `paged_index::checkpoint_durable`; free the retired slots; the durable state becomes
    the captured state; `durable_seq := covered`; rings restart at offset 0 with
    `epoch := new store sequence` and `next_lsn := last_lsn + 1`.
+
+Memory (S1-7d): step 2 encodes every changed tail at once, so a checkpoint holds at most
+min(zones, 1024) × `tail_record_size()` of tail records beside the RAM tails, plus the copies
+`checkpoint_store::commit` makes to coalesce adjacent pages into runs of at most 1 MiB.
+
+`scrub()` reads the current epoch's rings twice: once for the replica check (4.7.4) and once to
+replay the committed tail patches. Merging the two reads is a later optimisation.
 
 A checkpoint supersedes the whole log; groups are never truncated individually. The
 `dependent_writes` / `shares_flush_domain` path is removed in S1-8a.
@@ -622,10 +632,12 @@ A checkpoint supersedes the whole log; groups are never truncated individually. 
      ownership, the zone and band ranges, a state that is never open, the tail bounds and, for a
      replaced tail, its CRC. The sink checks the CRC of an appended tail. Band ownership becomes
      durable after every applied group, as it does at run time.
-   - Each zone whose tail came from the journal holds tail version `checkpoint version + 1`, the slot
-     its per-request records used (T2). The recovery checkpoint of a writable assembly rewrites those
-     records as checkpoint pages, because an uncommitted request may have overwritten that slot after
-     the last commit. Until then (a read-only assembly), `scrub()` does not check their slots.
+   - Each zone whose tail or generation the journal changed takes tail version
+     `checkpoint version + 1` when its tail is not empty (T2), and the recovery checkpoint of a
+     writable assembly writes it to that slot as a checkpoint page. Until then (a read-only
+     assembly), `scrub()` checks the referenced slot plus the committed patches (4.7.4).
+   - Step 5 (S1-7d) keeps the append patches of a zone whose base is the referenced record, with the
+     length and CRC after each, and reads the record only after the last group.
    - An assembly that accepted a journal loss also refuses `begin_replacement` and `step_rebuild`,
      whose maintenance publications would write.
    - A geometry whose largest `zone_delta` (a full zone's sums and a tail one block short of a stripe)
@@ -1140,7 +1152,9 @@ offline-growth refusal in `paged_block_test.cpp` counts events from the open on,
 
 `native_tail_tests` also calls `a.scrub()` directly after its appends (stripe_test.cpp:545). From
 S1-7d that scrub follows the 4.7.4 rules: it checks the referenced slot plus committed patches, so
-it passes without a checkpoint. The test's corruption step is rebased as listed below.
+it passes without a checkpoint. The test's corruption step is rebased as listed below; until
+`close()` exists (S1-8a), `checkpoint()` stands in for it. The F10 tail-version check keeps its
+`checkpoint()` calls: from S1-7d tails and their versions reach the payload only at checkpoints.
 
 Rebased in a specific increment:
 
