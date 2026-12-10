@@ -25,11 +25,23 @@ struct block_gc_step
 struct block_recovery_stats
 {
     bool checkpointed = false;
+    // Recovery reads the durable map only; it never replays native records (S1-8b).
     std::uint64_t records_read = 0;
+    // Record slots past the durable map's summary that recovery accounted as dead space, finish
+    // padding included. Nonzero only after a crash left a data group ahead of the map.
+    std::uint64_t dead_records = 0;
 };
 
 // Bounded conventional translation over an exclusively leased native volume.
 // Native zones hold the payload. In v4 the durable COW map also owns its record headers.
+//
+// Durability (RFC 0023 2.3, docs/durability.md): a write or discard completes without a commit.
+// flush() makes every completed one durable; after power loss each 4 KiB block holds its value at
+// the last completed flush, a later completed value or an in-flight one. A FUA request is a request
+// followed by flush(). Destruction issues no I/O; the owner of the shared array or pool closes it.
+// GC never resets a segment the durable map references (B1). After a crash, records the durable map
+// never published are dead space. The volume's mutex_ is lock rank L2 for a user volume and L3c for
+// the pool catalog (RFC 0023 6.1).
 class block_volume
 {
 public:
@@ -131,13 +143,10 @@ private:
 
     std::optional<gc_progress> gc_;
     std::uint64_t reclaimed_ = 0;
+    std::uint64_t dead_records_ = 0;
     std::uint64_t blocks_ = 0;
     bool packed_ = false;
     unsigned io_limit_ = 32, join_limit_ = max_joined_blocks;
-    std::uint64_t recovered_records_ = 0;
-    // At most one native append can precede a failed map publication. Reads
-    // after degraded recovery retain that bounded suffix without HDD writes.
-    std::map<std::uint64_t, block_map_entry> recovery_overlay_;
     block_map_entry map_entry(std::uint64_t lba) const;
     static paged_index::index_payload map_value(const block_map_entry& entry);
     static block_map_entry map_decode(const paged_index::index_payload& value);

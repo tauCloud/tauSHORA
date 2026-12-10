@@ -150,14 +150,7 @@ byte_buffer block_volume::native_read(std::uint64_t lba, std::uint32_t blocks) c
 
 std::uint64_t block_volume::native_append(std::uint32_t zone, std::span<const std::uint8_t> bytes)
 {
-    if (pool_)
-    {
-        return pool_->append(id_, zone, bytes, lease_);
-    }
-    // The block layer keeps "durable on completion" until S1-8b: it commits each native change itself.
-    const auto lba = array_->append_volume(id_, zone, bytes, lease_);
-    array_->flush();
-    return lba;
+    return pool_ ? pool_->append(id_, zone, bytes, lease_) : array_->append_volume(id_, zone, bytes, lease_);
 }
 
 void block_volume::native_manage(std::uint32_t zone, zone_op op)
@@ -169,7 +162,6 @@ void block_volume::native_manage(std::uint32_t zone, zone_op op)
     else
     {
         array_->manage_volume(id_, zone, op, lease_);
-        array_->flush();
     }
     zones_ = native_report();
 }
@@ -216,6 +208,12 @@ void block_volume::initialize(std::optional<std::uint64_t> count)
     map_apply({}, 0);
     native_append(0, header(blocks));
     native_manage(0, zone_op::finish);
+    // Formatting is administration, durable on completion. On a single array the finish commits the
+    // map with the header; a pool may keep them in different groups.
+    if (pool_)
+    {
+        pool_->flush();
+    }
 }
 
 void block_volume::recover()
@@ -344,7 +342,7 @@ void block_volume::bounds(std::uint64_t lba, std::uint32_t count) const
 void block_volume::can_modify() const
 {
     require(
-        !poisoned_ && native_writable() && map_writable() && recovery_overlay_.empty(),
+        !poisoned_ && native_writable() && map_writable(),
         errc::read_only,
         "translation requires healthy writable native array"
     );
@@ -353,7 +351,7 @@ void block_volume::can_modify() const
 bool block_volume::writable() const
 {
     std::scoped_lock lock(mutex_);
-    return !poisoned_ && native_writable() && map_writable() && recovery_overlay_.empty();
+    return !poisoned_ && native_writable() && map_writable();
 }
 
 std::optional<stripe_rebuild> block_volume::rebuild_status() const
@@ -765,7 +763,6 @@ void block_volume::append_records(
     {
         stripe_array::index_update update{"block/" + id_, changes, std::move(context)};
         array_->write_volume(id_, address, bytes, lease_, &update);
-        array_->flush();
     }
     live_ = std::move(next_live);
     used_ = std::move(next_used);
@@ -831,6 +828,13 @@ block_gc_step block_volume::step_gc_locked(std::uint32_t max_scan, std::uint32_t
     // into this victim, so a scanned prefix cannot acquire new live records.
     if (!live_[victim])
     {
+        // B1: the durable map must no longer reference the victim when it resets. On a pool, the
+        // copies and their map changes may sit in several groups: commit data groups, then the anchor
+        // (RFC 0023 5.4). On a single array the reset's own synchronous commit covers them.
+        if (pool_)
+        {
+            pool_->flush();
+        }
         native_manage(victim, zone_op::reset);
         used_[victim] = 0;
         gc_.reset();

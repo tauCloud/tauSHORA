@@ -75,7 +75,7 @@ void storage_pool::index_apply(
     can_modify();
     authorize_volume(name, lease);
     const auto& anchor = attached(0);
+    // Completes in RAM like a write; the next commit of group 0 carries it (S1-8b).
     anchor.array->index_apply(anchor.volume, index_name(name), changes, std::move(context), anchor.lease);
-    anchor.array->flush(); // durable on completion until S1-8b
 }
 } // namespace tau::shora

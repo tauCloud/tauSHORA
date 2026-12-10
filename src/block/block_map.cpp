@@ -36,10 +36,6 @@ block_volume::block_map_entry block_volume::map_decode(const paged_index::index_
 
 block_volume::block_map_entry block_volume::map_entry(std::uint64_t lba) const
 {
-    if (auto it = recovery_overlay_.find(lba); it != recovery_overlay_.end())
-    {
-        return it->second;
-    }
     auto value = pool_ ? pool_->index_get(id_, lba) : array_->index_get("block/" + id_, lba);
     auto entry = value ? map_decode(*value) : block_map_entry{};
     require(
@@ -84,7 +80,6 @@ void block_volume::map_apply(
     else
     {
         array_->index_apply(id_, "block/" + id_, changes, context, lease_);
-        array_->flush(); // durable on completion until S1-8b
     }
 }
 

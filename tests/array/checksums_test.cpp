@@ -530,6 +530,7 @@ void native_checksum_rebuild()
             a->create_volume("block", 5);
             block_volume b(a, "block", 4);
             b.write(0, byte_buffer(std::size_t{4} * 4096, 101));
+            b.flush();
         }
         native_replacement_rig rig(source);
         auto a =
@@ -553,6 +554,7 @@ void native_checksum_rebuild()
             }
             if (steps < 35 && steps % 7 == 0)
             {
+                b->flush();
                 b.reset();
                 a.reset();
                 rig.restart();
@@ -562,6 +564,7 @@ void native_checksum_rebuild()
         }
         check(wrote && a->redundancy_restored(), "native checksum metadata prepares before foreground writes resume");
         b->scrub();
+        b->flush();
         auto roster = a->group_info().members;
         b.reset();
         a.reset();
@@ -647,6 +650,7 @@ void native_checksum_rebuild_faults()
             block_volume b(a, "v", 128);
             b.write(0, byte_buffer(4096, 107));
             b.write(127, byte_buffer(4096, 109));
+            b.flush();
         }
         native_replacement_rig enrolled(source);
         {

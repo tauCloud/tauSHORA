@@ -1148,7 +1148,8 @@ std::unique_ptr<stripe_array> map_array(native_rig& rig, const array_options& op
 void native_index_journal_tests()
 {
     // Acceptance (RFC 0023 11, S1-7e): a translated 4 KiB RAID5x4 write is one transaction of two FUA
-    // writes, with no metadata flush, no page write and no checkpoint.
+    // writes, with no metadata flush, no page write and no checkpoint. From S1-8b the transaction is
+    // the FLUSH that follows the write.
     {
         native_rig rig({raid_layout::raid5, 4}, 4096, 8);
         auto data = std::make_shared<native_io_counts>();
@@ -1163,6 +1164,7 @@ void native_index_journal_tests()
             block_volume block(array, "block", 16);
             // Seals a stripe, so the segment's band is allocated before the measured writes.
             block.write(0, byte_buffer(std::size_t{4} * 4096, 61));
+            block.flush();
             const auto epoch = array->journal_layout().epoch;
             std::size_t tails = 0;
             std::size_t sealing = 0;
@@ -1173,6 +1175,13 @@ void native_index_journal_tests()
                 data->written = 0;
                 const auto commits = array->checkpoint_sequence();
                 block.write(lba, byte_buffer(4096, static_cast<std::uint8_t>(61 + lba)));
+                // S1-8b: the write completes without a commit; its FLUSH is the transaction.
+                check(
+                    meta->fua == 0 && meta->flushes == 0 && meta->writes == 0 && data->data_flushes == 0
+                        && array->checkpoint_sequence() == commits,
+                    "a translated 4 KiB write completes without a commit"
+                );
+                block.flush();
                 check(
                     meta->fua == 2 && meta->flushes == 0 && meta->writes == 0
                         && array->checkpoint_sequence() == commits + 1 && array->journal_layout().epoch == epoch,

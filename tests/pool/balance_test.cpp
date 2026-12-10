@@ -50,6 +50,7 @@ void pool_balance_tests()
         rejects([&] { pool->grow_volume("v", 1, lease); });
         rejects([&] { pool->begin_move("v", 0, pool->groups()[1].id, lease); });
         pool->append("v", 4, byte_buffer(512, 47), lease);
+        pool->flush(); // pool data survives a restart once flushed (RFC 0023 2.2)
         lease.reset();
         leases.clear();
         pool.reset();
@@ -220,6 +221,7 @@ void pool_balance_faults(unsigned layout, bool cancel)
                 pool->append("v", z, byte_buffer(512, static_cast<std::uint8_t>(41 + z)));
             }
             pool->add_group(base.create(1));
+            pool->close();
         }
         std::vector<std::set<std::string>> losses;
         std::vector<std::vector<std::set<std::string>>> choices(2);
@@ -470,6 +472,7 @@ void pool_balance_format_tests()
             auto updated = frame(root.bytes);
             updated.resize(4096);
             catalog.write(0, updated);
+            catalog.flush();
         }
         cut.restart();
         rejects([&] { (void)balance_pool_open(cut); });

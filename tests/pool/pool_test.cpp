@@ -88,6 +88,7 @@ void native_pool_tests()
         auto sequence = pool->sequence();
         check(!pool->step_move() && pool->sequence() == sequence, "paused pool move retains reservation without work");
         pool->append("b", 0, byte_buffer(512, 101));
+        pool->flush(); // pool data survives the restart once flushed (RFC 0023 2.2)
         pool.reset();
         anchor.reset();
         second.reset();
@@ -98,8 +99,11 @@ void native_pool_tests()
         pool->pause_move(false);
         finish_pool_move(*pool);
         auto after = pool->report_volume("a")[0];
+        // The open source zone reassembled closed (open is volatile, 2.2), and the destination takes
+        // that state.
         check(
-            after.generation == before.generation && after.wp == before.wp && after.state == before.state,
+            before.state == zone_state::implicit_open && after.generation == before.generation && after.wp == before.wp
+                && after.state == zone_state::closed,
             "cross-group promotion preserves logical zone contract"
         );
         check(pool->read("a", 0, 9) == expected, "pool move preserves source contents");
@@ -218,6 +222,11 @@ void native_pool_tests()
             zone.wp - zone.start == (holds_data ? 1U : 0U) && zone.state != zone_state::full
                 && pool->read("o", 0, 1) == byte_buffer(512, holds_data ? 113 : 0),
             "a migration frozen with an open source zone resumes after reassembly"
+        );
+        // The destination takes the reassembled source state, not the recorded open one.
+        check(
+            zone.state == (holds_data ? zone_state::closed : zone_state::empty),
+            "a migrated zone that reassembled closed or empty is not reopened"
         );
     }
 }
@@ -386,6 +395,7 @@ void native_pool_faults(bool live)
                 {
                     p->begin_move("v", 0, p->groups()[1].id);
                 }
+                p->close();
             }
             auto act = [&](pool_rig& rig, storage_pool& p)
             {
@@ -736,27 +746,67 @@ void shared_native_volume_tests()
 
 namespace tau::shora::test
 {
-// Until S1-8b the pool keeps "durable on completion" by committing each native change itself
-// (RFC 0023 S1-8a): a translated write whose data lands in group 1 commits that group, then the map
-// change in the anchor group 0. Both survive a power cut right after the write returns.
+// RFC 0023 5.4 (S1-8b): a translated write whose data lands in group 1 commits the data with FUA in
+// group 1 and applies its map change in group 0 without a commit. A power cut before a FLUSH leaves
+// group 1's records ahead of the durable map: recovery treats them as dead space and the block reads
+// its flushed value. After a FLUSH, data and map both survive.
 void pool_cross_group_commit()
 {
     pool_rig rig({layouts[1], layouts[1]});
     std::shared_ptr<storage_pool> pool = storage_pool::create(rig.create(0), "cross-group");
+    // Allocation prefers the group with the fewest zones: "filler" stays in group 0, "b" lands in 1.
+    pool->create_volume("filler", 5);
     pool->add_group(rig.create(1));
-    pool->create_volume("b", 4, pool->groups()[1].id);
+    pool->create_volume("b", 4);
+    const auto extents = pool->volumes().at("b").extents;
+    check(
+        std::ranges::all_of(extents, [](const auto& x) { return x.group == 1; }),
+        "the translated volume lives in data group 1"
+    );
     block_volume b(pool, "b", 4);
+    {
+        pool_rig crashed(rig); // the durable images only: every cached write is dropped
+        std::shared_ptr<storage_pool> reopened = crashed.pool();
+        block_volume recovered(reopened, "b");
+        check(
+            recovered.read(0, 4) == byte_buffer(std::size_t{4} * 4096),
+            "creating a translated volume is durable on completion"
+        );
+    }
     for (std::uint64_t lba = 0; lba < 3; ++lba)
     {
-        b.write(lba, byte_buffer(4096, static_cast<std::uint8_t>(41 + lba)));
-        pool_rig crashed(rig); // the durable images only: every cached write is dropped
+        const auto value = static_cast<std::uint8_t>(41 + lba);
+        b.write(lba, byte_buffer(4096, value));
+        {
+            pool_rig crashed(rig);
+            std::shared_ptr<storage_pool> reopened = crashed.pool();
+            block_volume recovered(reopened, "b");
+            for (std::uint64_t i = 0; i < lba; ++i)
+            {
+                check(
+                    recovered.read(i, 1) == byte_buffer(4096, static_cast<std::uint8_t>(41 + i)),
+                    "flushed cross-group writes survive a power cut"
+                );
+            }
+            // The D8 build commits the map change with the write (RFC 0023 2.5).
+            check(
+                recovered.read(lba, 1) == byte_buffer(4096, per_request_durability ? value : 0),
+                "an unflushed cross-group write whose map change was lost reads its flushed value"
+            );
+            recovered.write(lba, byte_buffer(4096, 91));
+            recovered.flush();
+            check(recovered.read(lba, 1) == byte_buffer(4096, 91), "recovery skips the unpublished records");
+            recovered.scrub();
+        }
+        b.flush();
+        pool_rig crashed(rig);
         std::shared_ptr<storage_pool> reopened = crashed.pool();
         block_volume recovered(reopened, "b");
         for (std::uint64_t i = 0; i <= lba; ++i)
         {
             check(
                 recovered.read(i, 1) == byte_buffer(4096, static_cast<std::uint8_t>(41 + i)),
-                "a completed cross-group pool write keeps its data and its map after a power cut"
+                "a flushed cross-group write keeps its data and its map after a power cut"
             );
         }
     }

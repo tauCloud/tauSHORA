@@ -105,13 +105,13 @@ frontend_response dispatch(storage_pool& pool, const frontend_request& r, const 
             break;
         case opcode::write:
             require(r.data.size() == checked_mul(r.sectors, 512), errc::invalid, "pool write buffer length mismatch");
-            pool.write(r.volume, lba, r.data, lease);
+            pool.write(r.volume, lba, r.data, lease, r.fua);
             break;
         case opcode::append:
             require(lba % length == 0 && zone < report.size(), errc::bounds, "pool append requires a zone start");
             require(r.data.size() == checked_mul(r.sectors, 512), errc::invalid, "pool append buffer length mismatch");
             out.append_sector =
-                checked_mul(pool.append(r.volume, static_cast<std::uint32_t>(zone), r.data, lease), factor);
+                checked_mul(pool.append(r.volume, static_cast<std::uint32_t>(zone), r.data, lease, r.fua), factor);
             break;
         case opcode::flush:
             pool.flush();
@@ -135,7 +135,7 @@ frontend_response dispatch(storage_pool& pool, const frontend_request& r, const 
         }
         case opcode::write_zeroes:
             require(checked_mul(r.sectors, 512) <= 1_MiB, errc::bounds, "pool zero write too large");
-            pool.write(r.volume, lba, byte_buffer(static_cast<std::size_t>(checked_mul(r.sectors, 512))), lease);
+            pool.write(r.volume, lba, byte_buffer(static_cast<std::size_t>(checked_mul(r.sectors, 512))), lease, r.fua);
             break;
         case opcode::report:
             require(zone < report.size(), errc::bounds, "invalid pool report range");

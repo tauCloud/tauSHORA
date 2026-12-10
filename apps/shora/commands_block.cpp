@@ -17,6 +17,7 @@ void add_block_commands(std::vector<command>& commands)
             [[maybe_unused]] const auto& [command, argc, argv] = in;
             auto pool = std::make_shared<storage_pool>(pool_arrays(4, argc, argv, true));
             block_volume block(pool, argv[2], number(argv[3]), command == "pool-block-create-packed");
+            pool->close();
         },
     });
     commands.push_back({
@@ -35,10 +36,12 @@ void add_block_commands(std::vector<command>& commands)
             if (command == "pool-block-write")
             {
                 block.write(number(argv[3]), input_file(argv[4]));
+                pool->close();
             }
             else if (command == "pool-block-discard")
             {
                 block.discard(number(argv[3]), small_number(argv[4]));
+                pool->close();
             }
             else
             {
@@ -67,6 +70,7 @@ void add_block_commands(std::vector<command>& commands)
             if (command == "pool-block-gc")
             {
                 std::cout << "{\"collected\":" << (block.gc() ? "true" : "false") << "}\n";
+                pool->close();
             }
             else if (command == "pool-block-scrub")
             {
@@ -89,12 +93,9 @@ void add_block_commands(std::vector<command>& commands)
         {
             [[maybe_unused]] const auto& [command, argc, argv] = in;
             auto members = native_files(4, argc, argv, true);
-            block_volume block(
-                std::make_unique<stripe_array>(checkpoint_store::assemble(members.metadata), members.data),
-                argv[2],
-                number(argv[3]),
-                command == "block-create-packed"
-            );
+            auto array = std::make_shared<stripe_array>(checkpoint_store::assemble(members.metadata), members.data);
+            block_volume block(array, argv[2], number(argv[3]), command == "block-create-packed");
+            array->close();
         },
     });
     commands.push_back({
@@ -109,17 +110,18 @@ void add_block_commands(std::vector<command>& commands)
             [[maybe_unused]] const auto& [command, argc, argv] = in;
             bool writable = command != "block-read";
             auto members = native_files(5, argc, argv, writable);
-            block_volume block(
-                std::make_unique<stripe_array>(checkpoint_store::assemble(members.metadata, writable), members.data),
-                argv[2]
-            );
+            auto array =
+                std::make_shared<stripe_array>(checkpoint_store::assemble(members.metadata, writable), members.data);
+            block_volume block(array, argv[2]);
             if (command == "block-write")
             {
                 block.write(number(argv[3]), input_file(argv[4]));
+                array->close();
             }
             else if (command == "block-discard")
             {
                 block.discard(number(argv[3]), small_number(argv[4]));
+                array->close();
             }
             else
             {
@@ -144,13 +146,13 @@ void add_block_commands(std::vector<command>& commands)
             [[maybe_unused]] const auto& [command, argc, argv] = in;
             bool writable = command == "block-gc";
             auto members = native_files(3, argc, argv, writable);
-            block_volume block(
-                std::make_unique<stripe_array>(checkpoint_store::assemble(members.metadata, writable), members.data),
-                argv[2]
-            );
+            auto array =
+                std::make_shared<stripe_array>(checkpoint_store::assemble(members.metadata, writable), members.data);
+            block_volume block(array, argv[2]);
             if (command == "block-gc")
             {
                 std::cout << "{\"collected\":" << (block.gc() ? "true" : "false") << "}\n";
+                array->close();
             }
             else if (command == "block-scrub")
             {

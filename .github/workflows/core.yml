@@ -53,7 +53,8 @@ jobs:
       - name: F9 and the D8 branches of the write-back contract and F3
         run: |
           for test in "native faults" "array faults" "packed pool faults" "checkpointed pool faults" \
-            "native writeback contract" "native volatile cache faults"; do
+            "native writeback contract" "native volatile cache faults" "pool cross-group commit" \
+            "pool block write counts" "pool block contract faults RAID5x3" "pool block dead space move"; do
             xmake run shora_tests "$test"
           done
   freestanding:

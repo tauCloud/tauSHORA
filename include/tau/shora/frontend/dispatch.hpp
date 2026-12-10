@@ -27,8 +27,8 @@ struct frontend_request
     std::uint32_t sectors = 0;
     byte_buffer data;
     // Forced unit access (RFC 0023 7.5): the write, and every request completed before it, is durable
-    // when it completes. Native volumes otherwise complete writes before they are durable (2.2); pool
-    // volumes are still durable on completion (until S1-8b).
+    // when it completes. Native and pool volumes otherwise complete writes before they are durable
+    // (2.2).
     bool fua = false;
 };
 

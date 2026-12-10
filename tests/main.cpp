@@ -187,7 +187,13 @@ int main(int argc, char** argv)
             {"native volatile cache faults RAID5x3", [] { native_volatile_cache_faults(1); }},
             {"native volatile cache faults RAID6x4", [] { native_volatile_cache_faults(2); }},
             {"native volatile cache faults RAID0x3", [] { native_volatile_cache_faults(3); }},
-            {"pool cross-group commit", pool_cross_group_commit}
+            {"pool cross-group commit", pool_cross_group_commit},
+            {"pool block write counts", pool_block_write_counts},
+            {"pool block contract faults mirror", [] { pool_block_contract_faults(0); }},
+            {"pool block contract faults RAID5x3", [] { pool_block_contract_faults(1); }},
+            {"pool block contract faults RAID6x4", [] { pool_block_contract_faults(2); }},
+            {"pool block dead space move", pool_block_dead_space_move},
+            {"pool flush failure poisons", pool_flush_failure_poisons}
         };
         unsigned shard = 0;
         unsigned shards = 1;

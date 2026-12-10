@@ -209,7 +209,8 @@ inline void inspect_block(const block_volume& block)
     std::cout << "{\"block_size\":" << block_volume::block_size << ",\"blocks\":" << block.blocks();
     auto recovery = block.recovery_stats();
     std::cout << ",\"checkpointed_recovery\":" << (recovery.checkpointed ? "true" : "false")
-              << ",\"recovery_records_read\":" << recovery.records_read;
+              << ",\"recovery_records_read\":" << recovery.records_read
+              << ",\"recovery_dead_records\":" << recovery.dead_records;
     if (auto stats = block.map_stats())
     {
         std::cout << R"(,"paged_mapping":true,"mapping_cached_pages":)" << stats->cached_pages

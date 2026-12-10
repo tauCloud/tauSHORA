@@ -19,6 +19,7 @@ void add_pool_commands(std::vector<command>& commands)
             require(groups.size() == 1, errc::invalid, "create a pool with one catalog anchor group");
             auto pool = storage_pool::create(groups[0], argv[2]);
             inspect_pool(*pool);
+            pool->close();
         },
     });
     commands.push_back({
@@ -41,6 +42,7 @@ void add_pool_commands(std::vector<command>& commands)
             auto candidate = pool_arrays(split + 1, argc, argv, true);
             require(candidate.size() == 1, errc::invalid, "add exactly one group at a time");
             pool.add_group(candidate[0]);
+            pool.close();
         },
     });
     commands.push_back({
@@ -87,6 +89,7 @@ void add_pool_commands(std::vector<command>& commands)
             require(mode == "paused" || mode == "running", errc::invalid, "balance start requires paused or running");
             storage_pool pool(pool_arrays(3, argc, argv, true));
             pool.begin_balance(pool.sequence(), {}, mode == "paused");
+            pool.close();
             std::cout << lab::balance_status_json(pool) << '\n';
         },
     });
@@ -125,6 +128,8 @@ void add_pool_commands(std::vector<command>& commands)
                     pool.step_balance();
                 }
             }
+            // Pool writes complete before they are durable (RFC 0023 2.2): close() commits them.
+            pool.close();
             std::cout << lab::balance_status_json(pool) << '\n';
         },
     });
@@ -152,6 +157,7 @@ void add_pool_commands(std::vector<command>& commands)
             {
                 pool.manage(argv[2], small_number(argv[3]), zone_op::reset);
             }
+            pool.close();
         },
     });
     commands.push_back({
@@ -166,6 +172,7 @@ void add_pool_commands(std::vector<command>& commands)
             [[maybe_unused]] const auto& [command, argc, argv] = in;
             storage_pool pool(pool_arrays(5, argc, argv, true));
             pool.create_volume(argv[2], small_number(argv[3]), argv[4]);
+            pool.close();
         },
     });
     commands.push_back({
@@ -197,6 +204,7 @@ void add_pool_commands(std::vector<command>& commands)
             auto bytes = input_file(argv[4]);
             storage_pool pool(pool_arrays(5, argc, argv, true));
             pool.write(argv[2], number(argv[3]), bytes);
+            pool.close();
         },
     });
     commands.push_back({
@@ -211,6 +219,7 @@ void add_pool_commands(std::vector<command>& commands)
             [[maybe_unused]] const auto& [command, argc, argv] = in;
             storage_pool pool(pool_arrays(5, argc, argv, true));
             pool.begin_move(argv[2], small_number(argv[3]), argv[4]);
+            pool.close();
         },
     });
     commands.push_back({
@@ -247,6 +256,10 @@ void add_pool_commands(std::vector<command>& commands)
                 while (pool.move_status() && !pool.move_status()->paused && !pool.step_move())
                 {
                 }
+            }
+            if (command != "pool-scrub")
+            {
+                pool.close();
             }
         },
     });

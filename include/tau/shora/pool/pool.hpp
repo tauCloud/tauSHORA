@@ -51,6 +51,19 @@ struct pool_balance
 
 // A bounded, HDD-authoritative multi-group directory. The first group protects
 // the catalog; each group independently protects its own native data zones.
+//
+// Durability (RFC 0023 2.2-2.4, 5.4, 6.4; docs/durability.md): pool zoned volumes follow the native
+// write-back contract. Writes, appends, open and close complete without a commit; reset and finish
+// commit their group before they complete; flush() commits data groups 1..n, then the anchor group 0.
+// A FUA write is durable, with every request completed before it, when it returns. Catalog commits
+// (administration, migration and balance) flush the catalog, so they stay durable on completion. A
+// translated write whose data lies outside group 0 writes the data with FUA in its group, then
+// applies the map change in group 0 (J3). Destroying the pool issues no I/O; close() is the clean
+// shutdown.
+//
+// Lock ranks (RFC 0023 6.1): block_transaction_mutex_ (L1) before a user block_volume's mutex (L2)
+// before mutex_ (L3) before the catalog volume's block_volume mutex (L3c), which commit() takes while
+// holding L3. Arrays' locks come after all of them.
 class storage_pool
 {
 public:
@@ -101,7 +114,8 @@ public:
         const std::string& name,
         std::uint64_t lba,
         std::span<const std::uint8_t> bytes,
-        const std::shared_ptr<void>& lease = {}
+        const std::shared_ptr<void>& lease = {},
+        bool fua = false
     );
     void write_indexed(
         const std::string& name,
@@ -109,13 +123,15 @@ public:
         std::span<const std::uint8_t> bytes,
         std::span<const paged_index::index_change> changes,
         byte_buffer context,
-        const std::shared_ptr<void>& lease
+        const std::shared_ptr<void>& lease,
+        bool fua = false
     );
     std::uint64_t append(
         const std::string& name,
         std::uint32_t zone,
         std::span<const std::uint8_t> bytes,
-        const std::shared_ptr<void>& lease = {}
+        const std::shared_ptr<void>& lease = {},
+        bool fua = false
     );
     void manage(const std::string& name, std::uint32_t zone, zone_op op, const std::shared_ptr<void>& lease = {});
     void create_index(
@@ -137,7 +153,12 @@ public:
         std::optional<byte_buffer> context,
         const std::shared_ptr<void>& lease
     );
+    // FLUSH: every request completed before the call is durable when it returns. Commits data groups
+    // 1..n, then the anchor group 0, whose map changes may reference their data (6.4).
     void flush() const;
+    // The clean shutdown: closes data groups 1..n, then the anchor (RFC 0023 7.4). The groups then
+    // refuse mutations.
+    void close();
     void scrub() const;
     void begin_move(
         const std::string& name,
@@ -179,7 +200,8 @@ private:
     mutable std::mutex block_transaction_mutex_;
     std::map<std::string, std::weak_ptr<void>> volume_leases_;
     std::map<std::string, bool> stable_views_;
-    bool poisoned_ = false;
+    // Set by any failed commit, flush or close: every later pool I/O fails with errc::io (RFC 0023 2.7).
+    mutable bool poisoned_ = false;
 
     struct scan_progress
     {
@@ -213,8 +235,11 @@ private:
         const std::string& name,
         std::uint64_t lba,
         std::span<const std::uint8_t> bytes,
+        bool fua,
         const stripe_array::index_update* update = nullptr
     );
+    void flush_locked() const;
+    void require_healthy() const;
     void begin_move_locked(
         const std::string& name,
         std::uint32_t zone,

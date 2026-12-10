@@ -120,6 +120,7 @@ void live_pool_replacement_tests()
             rejects([&] { pool->begin_group_replacement(sequence, target, expected, candidates); });
             block->scrub();
             auto roster = pool->group_members(target).members;
+            block->flush();
             block.reset();
             pool.reset();
             for (std::uint32_t a = 0; a < config.members; ++a)
@@ -357,6 +358,7 @@ void live_pool_replacement_restarts()
             block_volume block(pool, "block", 8);
             block.write(0, byte_buffer(std::size_t{8} * 4096, 61));
             block.discard(1, 1);
+            block.flush(); // translated data survives a restart once flushed (RFC 0023 2.3)
             std::map<std::uint32_t, stripe_replacement> candidates;
             std::map<std::uint32_t, std::string> expected;
             for (std::uint32_t slot = 0; slot < config.parity(); ++slot)
@@ -448,6 +450,7 @@ void live_pool_replacement_enrollment_faults()
                 block_volume block(pool, "block", 8);
                 block.write(0, byte_buffer(std::size_t{8} * 4096, 67));
                 block.discard(1, 1);
+                block.flush();
             }
             auto enroll = [&](pool_rig& rig, const std::optional<fault_plan>& plan)
             {

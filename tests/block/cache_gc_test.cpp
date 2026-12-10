@@ -125,6 +125,8 @@ void block_cache_tests()
             auto block = std::make_unique<block_volume>(block_array(rig, true), "block", 4);
             block->set_cache(cache.cache);
             block->write(0, byte_buffer(std::size_t{4} * 4096, 17));
+            // Commit before the members go offline: scrub() commits first (RFC 0023 4.7.4).
+            block->flush();
             check(block->read(0, 1) == byte_buffer(4096, 17), "prime cache after multi-record HDD seal");
             auto hits = cache.cache->stats().hits;
             // If either native data or CMR is consulted, these reads must fail.
@@ -229,7 +231,8 @@ void block_cache_tests()
                 cache_rig cache;
                 bool ack = false;
                 {
-                    block_volume block(block_array(rig, true), "block", 4);
+                    std::shared_ptr<stripe_array> array = block_array(rig, true);
+                    block_volume block(array, "block", 4);
                     block.set_cache(cache.cache);
                     cache.scheduler->plan = fault_plan{cache.scheduler->events + event, fault, 511};
                     try
@@ -244,12 +247,15 @@ void block_cache_tests()
                     {
                         check(ack && block.writable(), "optional cache I/O error cannot poison durable block write");
                     }
+                    // Cache entries follow the in-RAM map (RFC 0023 10.2): a cache fault never undoes the
+                    // native write and map change before it, which the clean shutdown commits.
+                    array->close();
                 }
                 rig.restart(config.parity() == 2 ? std::set<std::uint32_t>{0, 1} : std::set<std::uint32_t>{0});
                 block_volume recovered(block_array(rig), "block");
                 check(
                     recovered.read(0, 1) == byte_buffer(4096, 229),
-                    "every cache mutation occurs after durable HDD append even if unacknowledged"
+                    "every cache mutation occurs after the HDD append and map change even if unacknowledged"
                 );
             }
         }
@@ -284,6 +290,7 @@ void block_cache_tests()
         a->discard(0, 1);
         cache.media->online = false;
         b->write(1, byte_buffer(4096, 251));
+        b->flush();
         a.reset();
         b.reset();
         pool.reset();
@@ -298,6 +305,37 @@ void block_cache_tests()
         );
         ra.scrub();
         rb.scrub();
+    }
+    // Finding 13 (RFC 0023 14): a crash loses unflushed writes, so the recovered map reuses their
+    // sequence numbers. Every attachment draws a new id, so the same cache device reattached after the
+    // crash never serves an entry written before it, even for the same LBA, sequence and checksum.
+    {
+        native_rig rig(layouts[1], 512, 6);
+        cache_rig cache(4);
+        {
+            block_volume block(block_array(rig, true), "block", 4);
+            block.write(0, byte_buffer(4096, 61));
+            block.flush();
+            block.set_cache(cache.cache);
+            block.write(0, byte_buffer(4096, 67)); // cached, never flushed
+            check(block.read(0, 1) == byte_buffer(4096, 67), "an unflushed write reads back from the cache");
+            cache.device->flush();
+        }
+        cache.cache.reset();
+        rig.restart();
+        block_volume recovered(block_array(rig), "block");
+        check(recovered.read(0, 1) == byte_buffer(4096, 61), "the crash loses the unflushed write");
+        recovered.write(0, byte_buffer(4096, 67)); // the lost write's sequence number and checksum again
+        auto reopened = record_cache::open(cache.device);
+        recovered.set_cache(reopened);
+        check(
+            recovered.read(0, 1) == byte_buffer(4096, 67) && reopened->stats().hits == 0,
+            "a reattached cache device never hits an entry written before the crash"
+        );
+        check(
+            recovered.read(0, 1) == byte_buffer(4096, 67) && reopened->stats().hits == 1,
+            "the new attachment caches its own entries"
+        );
     }
 }
 
@@ -557,6 +595,8 @@ void incremental_gc_tests()
                     );
                     if (progress.copied && operation % 3 == 0 && !restarted)
                     {
+                        // A restart after a FLUSH: only the volatile GC cursor is lost (RFC 0023 2.3).
+                        b->flush();
                         b.reset();
                         rig.restart();
                         b = std::make_unique<block_volume>(block_array(rig), "block");
@@ -567,6 +607,7 @@ void incremental_gc_tests()
                 }
                 if (b->gc_status() && operation % 3 == 0)
                 {
+                    b->flush();
                     b.reset();
                     rig.restart();
                     b = std::make_unique<block_volume>(block_array(rig), "block");
@@ -589,8 +630,8 @@ void incremental_gc_tests()
             total_restarts += restarts;
             std::cout << "  GC pressure sector=" << sector << " members=" << config.members << " deferrals=" << deferred
                       << " restarts=" << restarts << " cancels=" << cancels << '\n';
-            b->flush();
             b->scrub();
+            b->flush();
             b.reset();
             for (std::uint32_t x = 0; x < config.members; ++x)
             {

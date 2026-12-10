@@ -199,6 +199,9 @@ void pool_block_faults(bool packed)
         pool_rig base({config, config}, 160);
         {
             std::shared_ptr<storage_pool> p = storage_pool::create(base.create(0), "block-faults");
+            // Allocation prefers the group with the fewest zones: with "filler" in group 0, four of the
+            // translated segments land in group 1, so most mutations write across groups (RFC 0023 5.4).
+            p->create_volume("filler", 3);
             p->add_group(base.create(1));
             p->create_volume("metadata", 5);
             p->create_volume("other", 1);
@@ -207,10 +210,13 @@ void pool_block_faults(bool packed)
             b.write(0, byte_buffer(std::size_t{12} * 4096, 31));
             b.write(0, byte_buffer(4096, 37));
             b.discard(1, 1);
+            b.flush();
         }
         for (unsigned operation = 0; operation < 3; ++operation)
         {
-            auto act = [&](block_volume& b)
+            // A translated mutation is durable once a FLUSH completes after it (RFC 0023 2.3); until
+            // then the block holds its old or its new value.
+            auto act = [&](block_volume& b, bool& ack)
             {
                 if (!operation)
                 {
@@ -224,12 +230,19 @@ void pool_block_faults(bool packed)
                 {
                     b.discard(2, 1);
                 }
+                // The D8 build acknowledges the mutation itself as durable (F9, RFC 0023 2.5).
+                if constexpr (per_request_durability)
+                {
+                    ack = true;
+                }
+                b.flush();
             };
             pool_rig control(base);
             {
                 std::shared_ptr<storage_pool> p = control.pool();
                 block_volume b(p, "metadata");
-                act(b);
+                bool control_ack = false;
+                act(b, control_ack);
             }
             auto events = control.scheduler->events;
             for (auto fault :
@@ -249,7 +262,7 @@ void pool_block_faults(bool packed)
                         cut.scheduler->plan = fault_plan{point, fault, 511};
                         try
                         {
-                            act(b);
+                            act(b, ack);
                             ack = true;
                         }
                         catch (const power_cut_event&)
@@ -299,7 +312,7 @@ void pool_block_faults(bool packed)
                         );
                         if (ack && operation)
                         {
-                            check(value == newer, "acknowledged pool block survives crash and independent losses");
+                            check(value == newer, "flushed pool block survives crash and independent losses");
                         }
                         check(
                             p->read("other", 0, 1) == byte_buffer(512, 99),
@@ -369,6 +382,7 @@ void physical_block_tests()
                 }
                 if (step % 13 == 0)
                 {
+                    block->flush();
                     block.reset();
                     rig.restart();
                     block = std::make_unique<block_volume>(block_array(rig), "block");
@@ -378,8 +392,8 @@ void physical_block_tests()
                     check(block->read(i, 1) == oracle[i], "physical block overwrite/discard/GC independent oracle");
                 }
             }
-            block->flush();
             block->scrub();
+            block->flush();
             block.reset();
             for (std::uint32_t member = 0; member < config.members; ++member)
             {
@@ -407,10 +421,12 @@ void physical_block_faults(bool with_cache)
             b.write(0, byte_buffer(std::size_t{4} * 4096, 31));
             b.write(0, byte_buffer(4096, 37));
             b.discard(1, 1);
+            b.flush();
         }
         for (unsigned operation = 0; operation < 3; ++operation)
         {
-            auto act = [&](block_volume& b)
+            // Flushed mutations survive; an unflushed one leaves the old or the new value (2.3).
+            auto act = [&](block_volume& b, bool& ack)
             {
                 if (!operation)
                 {
@@ -424,6 +440,12 @@ void physical_block_faults(bool with_cache)
                 {
                     b.discard(2, 1);
                 }
+                // The D8 build acknowledges the mutation itself as durable (F9, RFC 0023 2.5).
+                if constexpr (per_request_durability)
+                {
+                    ack = true;
+                }
+                b.flush();
             };
             native_rig control(base);
             {
@@ -433,7 +455,8 @@ void physical_block_faults(bool with_cache)
                 {
                     b.set_cache(cache.cache);
                 }
-                act(b);
+                bool control_ack = false;
+                act(b, control_ack);
             }
             auto events = control.metadata.scheduler->events;
             for (auto fault :
@@ -458,7 +481,7 @@ void physical_block_faults(bool with_cache)
                         cut.metadata.scheduler->plan = fault_plan{point, fault, 511};
                         try
                         {
-                            act(b);
+                            act(b, ack);
                             ack = true;
                         }
                         catch (const power_cut_event&)
@@ -502,7 +525,7 @@ void physical_block_faults(bool with_cache)
                         );
                         if (ack && operation)
                         {
-                            check(value == newer, "acknowledged translated mutation survives member loss");
+                            check(value == newer, "flushed translated mutation survives member loss");
                         }
                         ++scenarios;
                     }

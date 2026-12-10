@@ -124,4 +124,8 @@ void band_allocator_tests();
 void native_zone_limits();
 void native_zone_runtime();
 void native_band_b1_faults(unsigned layout);
+void pool_block_write_counts();
+void pool_block_contract_faults(unsigned layout);
+void pool_block_dead_space_move();
+void pool_flush_failure_poisons();
 } // namespace tau::shora::test

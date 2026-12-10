@@ -930,6 +930,7 @@ std::function<byte_buffer()> storage_pool::record_read(
 ) const
 {
     std::scoped_lock lock(mutex_);
+    require_healthy();
     const auto& v = volume(name);
     const auto length = state_.groups[v.extents.front().group].zone_blocks;
     const auto& extent = v.extents.at(lba / length);
@@ -940,6 +941,7 @@ std::function<byte_buffer()> storage_pool::record_read(
 byte_buffer storage_pool::read(const std::string& name, std::uint64_t lba, std::uint32_t blocks) const
 {
     std::scoped_lock lock(mutex_);
+    require_healthy();
     const auto& v = volume(name);
     const auto& g = state_.groups[v.extents[0].group];
     auto limit = checked_mul(v.extents.size(), g.zone_blocks);
@@ -984,9 +986,11 @@ void storage_pool::write_locked(
     const std::string& name,
     std::uint64_t lba,
     std::span<const std::uint8_t> bytes,
+    bool fua,
     const stripe_array::index_update* update
 )
 {
+    require_healthy();
     const auto& v = volume(name);
     const auto& g = state_.groups[v.extents[0].group];
     auto index = lba / g.zone_blocks;
@@ -1002,22 +1006,31 @@ void storage_pool::write_locked(
     mutable_zone(name, static_cast<std::uint32_t>(index));
     const auto& x = v.extents[index];
     auto& a = attached(x.group);
+    // The anchor cannot commit another group's write pointer with its map change. A translated write
+    // outside group 0 therefore makes its data durable (FUA) before the map change that references it
+    // is applied in group 0 (RFC 0023 J3, 5.4); that change completes in RAM like any write. After a
+    // crash, the group's write pointer may lead the durable map: recovery treats the records the map
+    // never published as dead space.
+    const bool cross_group = update && x.group != 0;
     a.array->write_volume(
         a.volume,
         x.zone * g.zone_blocks + lba % g.zone_blocks,
         bytes,
         a.lease,
-        x.group == 0 ? update : nullptr
+        x.group == 0 ? update : nullptr,
+        default_stripe_verification,
+        cross_group
     );
-    // Pool writes stay durable on completion until S1-8b switches the pool contract: commit explicitly.
-    a.array->flush();
-    if (update && x.group != 0)
+    if (cross_group)
     {
-        // The anchor cannot atomically commit another group's write pointer.
-        // Recovery can replay the single durable suffix between these two commits.
         const auto& anchor = attached(0);
         anchor.array->index_apply(anchor.volume, update->id, update->changes, update->context, anchor.lease);
-        anchor.array->flush();
+    }
+    // A FUA pool write covers every request completed before it, in every group. In the D8 build the
+    // arrays commit each write themselves; only a cross-group map change is left to commit.
+    if (fua || (per_request_durability && cross_group))
+    {
+        flush_locked();
     }
 }
 
@@ -1025,12 +1038,13 @@ void storage_pool::write(
     const std::string& name,
     std::uint64_t lba,
     std::span<const std::uint8_t> bytes,
-    const std::shared_ptr<void>& lease
+    const std::shared_ptr<void>& lease,
+    bool fua
 )
 {
     std::scoped_lock lock(mutex_);
     authorize_volume(name, lease);
-    write_locked(name, lba, bytes);
+    write_locked(name, lba, bytes, fua);
 }
 
 void storage_pool::write_indexed(
@@ -1039,20 +1053,22 @@ void storage_pool::write_indexed(
     std::span<const std::uint8_t> bytes,
     std::span<const paged_index::index_change> changes,
     byte_buffer context,
-    const std::shared_ptr<void>& lease
+    const std::shared_ptr<void>& lease,
+    bool fua
 )
 {
     std::scoped_lock lock(mutex_);
     authorize_volume(name, lease);
     stripe_array::index_update update{index_name(name), changes, std::move(context)};
-    write_locked(name, lba, bytes, &update);
+    write_locked(name, lba, bytes, fua, &update);
 }
 
 std::uint64_t storage_pool::append(
     const std::string& name,
     std::uint32_t zone,
     std::span<const std::uint8_t> bytes,
-    const std::shared_ptr<void>& lease
+    const std::shared_ptr<void>& lease,
+    bool fua
 )
 {
     std::scoped_lock lock(mutex_);
@@ -1062,13 +1078,14 @@ std::uint64_t storage_pool::append(
     auto r = report(v.extents[zone]);
     require(r.state != zone_state::full, errc::invalid, "cannot append to a full pool zone");
     auto lba = checked_add(checked_mul(zone, r.length), r.wp - r.start);
-    write_locked(name, lba, bytes);
+    write_locked(name, lba, bytes, fua);
     return lba;
 }
 
 void storage_pool::manage(const std::string& name, std::uint32_t zone, zone_op op, const std::shared_ptr<void>& lease)
 {
     std::scoped_lock lock(mutex_);
+    require_healthy();
     authorize_volume(name, lease);
     const auto& v = volume(name);
     require(zone < v.extents.size(), errc::bounds, "pool zone out of bounds");
@@ -1078,21 +1095,65 @@ void storage_pool::manage(const std::string& name, std::uint32_t zone, zone_op o
     {
         (void)checked_add(report(x).generation, 1);
     }
+    // Reset and finish commit their group before they complete; open and close are volatile (2.2).
     auto& a = attached(x.group);
     a.array->manage_volume(a.volume, x.zone, op, a.lease);
-    a.array->flush(); // open and close too, until S1-8b
 }
 
 void storage_pool::flush() const
 {
     std::scoped_lock lock(mutex_);
-    require(!poisoned_, errc::io, "pool needs recovery");
-    for (const auto& a : attached_)
+    flush_locked();
+}
+
+void storage_pool::require_healthy() const
+{
+    require(!poisoned_, errc::io, "pool needs reassembly after a failed commit");
+}
+
+void storage_pool::flush_locked() const
+{
+    require_healthy();
+    // Dependencies point only from the anchor to data groups: a map change in group 0 may reference
+    // records in group n, never the reverse. Cross-group data is already durable (FUA) before its map
+    // change exists, so committing the anchor last is defence in depth (RFC 0023 6.4).
+    try
     {
-        if (a.array)
+        for (std::size_t i = 1; i <= attached_.size(); ++i)
         {
-            a.array->flush();
+            const auto& a = attached_[i % attached_.size()];
+            if (a.array)
+            {
+                a.array->flush();
+            }
         }
+    }
+    catch (...)
+    {
+        poisoned_ = true;
+        throw;
+    }
+}
+
+void storage_pool::close()
+{
+    std::scoped_lock lock(mutex_);
+    require_healthy();
+    try
+    {
+        for (std::size_t i = 1; i <= attached_.size(); ++i)
+        {
+            const auto& a = attached_[i % attached_.size()];
+            if (a.array)
+            {
+                a.array->close();
+            }
+        }
+    }
+    catch (...)
+    {
+        poisoned_ = true;
+        throw;
     }
 }
 
@@ -1157,6 +1218,9 @@ void storage_pool::begin_move_locked(
         ++spare;
     }
     require(spare < it->zones, errc::no_space, "target group has no free migration zone");
+    // The catalog freezes the source's write pointer: make it durable first, so a reassembled source
+    // never holds less than the record (RFC 0023 5.4).
+    attached(source.group).array->flush();
     auto r = report(source);
     auto next = state_;
     next.move = pool_move{name, zone, {group, spare, r.generation, 0}, r.generation, r.wp - r.start, r.state, paused};
@@ -1206,7 +1270,6 @@ bool storage_pool::step_move_locked(std::size_t max_bytes)
             if (!scan_.verifying)
             {
                 dst.array->append_volume(dst.volume, m.destination.zone, bytes, dst.lease);
-                dst.array->flush(); // S1-8b orders the destination flush before the catalog commit
             }
             else
             {
@@ -1228,18 +1291,22 @@ bool storage_pool::step_move_locked(std::size_t max_bytes)
             scan_.verifying = true;
             return false;
         }
-        if (m.state == zone_state::full)
+        // The destination takes the source's current state, not the recorded one: open and close are
+        // volatile, so a source frozen while open reassembles closed, or empty without data (2.2).
+        if (r.state == zone_state::full)
         {
             dst.array->manage_volume(dst.volume, m.destination.zone, zone_op::finish, dst.lease);
         }
-        else if (m.state == zone_state::closed)
+        else if (r.state == zone_state::closed)
         {
             dst.array->manage_volume(dst.volume, m.destination.zone, zone_op::close, dst.lease);
         }
-        else if (m.state == zone_state::explicit_open)
+        else if (r.state == zone_state::explicit_open)
         {
             dst.array->manage_volume(dst.volume, m.destination.zone, zone_op::open, dst.lease);
         }
+        // The copy must be durable before the catalog commit that points to it; that commit, flushed,
+        // happens before the source zone can be reset for reuse (5.4).
         dst.array->flush();
         m.destination.native_generation = dst.array->report_volume_zone(dst.volume, m.destination.zone).generation;
         auto next = state_;

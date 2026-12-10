@@ -509,9 +509,15 @@ void joined_block_checkpoints()
                 0,
                 byte_buffer(std::size_t{32} * 4096)
             ); // Admit the segment before timing the joined publication.
+            // A translated write completes without a commit; the FLUSH is one transaction (S1-8b).
             auto seq = array->checkpoint_sequence();
             check(
-                block.try_join_write(63, batch) && array->checkpoint_sequence() == seq + 1,
+                block.try_join_write(63, batch) && array->checkpoint_sequence() == seq,
+                "a joined translated write completes without a commit"
+            );
+            block.flush();
+            check(
+                array->checkpoint_sequence() == seq + 1,
                 "512 KiB misaligned sequential RAID5 writes share one durable root"
             );
             check(
@@ -557,8 +563,10 @@ void joined_block_checkpoints()
             block_volume block(array, "block", 1536, true);
             check(block.io_limit_blocks() == 240, "packed 4Kn RAID5 admits five complete data stripes");
             block.write(0, data);
+            block.flush();
             const auto seq = array->checkpoint_sequence();
             block.write(240, data);
+            block.flush();
             check(
                 array->checkpoint_sequence() == seq + 1,
                 "five stripes publish their headers and checksums in one transaction"
@@ -583,7 +591,12 @@ void joined_block_checkpoints()
             auto before = array->checkpoint_sequence();
             check(
                 block.join_limit_blocks() == 1008 && block.try_join_write(480, run)
-                    && array->checkpoint_sequence() == before + 1,
+                    && array->checkpoint_sequence() == before,
+                "already queued writes spanning 21 complete stripes complete without a commit"
+            );
+            block.flush();
+            check(
+                array->checkpoint_sequence() == before + 1,
                 "already queued writes spanning 21 complete stripes share one certified root"
             );
             block.discard(29, 1);
@@ -607,7 +620,7 @@ void joined_block_checkpoints()
         struct work_counters
         {
             unsigned flushes = 0, certificates = 0;
-            std::size_t read = 0;
+            std::size_t read = 0, written = 0;
         };
 
         auto measure = [&](bool packed)
@@ -640,11 +653,12 @@ void joined_block_checkpoints()
             {
                 block.write(at, byte_buffer(std::size_t{16} * 4096, 83));
             }
+            block.flush();
             for (auto& dev : meta)
             {
                 dev->barriers = dev->durable_writes = 0;
             }
-            io->read = io->data_flushes = 0;
+            io->read = io->data_flushes = io->written = 0;
             for (unsigned written = 0; written < 480;)
             {
                 const auto count = std::min(480 - written, block.join_limit_blocks());
@@ -658,6 +672,7 @@ void joined_block_checkpoints()
             work_counters result;
             result.flushes = io->data_flushes;
             result.read = io->read;
+            result.written = io->written;
             for (auto& dev : meta)
             {
                 result.flushes += dev->barriers;
@@ -668,13 +683,16 @@ void joined_block_checkpoints()
         };
         auto before = measure(false);
         auto after = measure(true);
+        // Since S1-8b the writes complete without commits and one FLUSH commits the window, so both
+        // layouts need the same barriers and certificate writes; packing halves the member writes.
         check(
-            after.read * 2 == before.read && after.certificates < before.certificates && after.flushes < before.flushes,
-            "packing halves strict data readback and reduces barriers and durable certificate writes"
+            after.written * 2 == before.written && after.read * 2 == before.read
+                && after.certificates == before.certificates && after.flushes == before.flushes,
+            "packing halves member writes and data readback at one FLUSH's barriers and certificates"
         );
         std::cout << "  1.875 MiB RAID5 aligned window, legacy/packed member flushes " << before.flushes << "/"
                   << after.flushes << ", durable writes " << before.certificates << "/" << after.certificates
-                  << ", verified data bytes " << before.read << "/" << after.read << "\n";
+                  << ", member bytes written " << before.written << "/" << after.written << "\n";
     }
     auto io = std::make_shared<native_io_counts>();
     for (auto& dev : rig.devices)
@@ -686,6 +704,7 @@ void joined_block_checkpoints()
         array->create_volume("block", 5);
         block_volume block(array, "block", 64);
         block.write(0, byte_buffer(std::size_t{32} * 4096, 31)); // Allocate the band's first stripe.
+        block.flush();
         io->read = 0;
         check(
             block.read(0, 32) == byte_buffer(std::size_t{32} * 4096, 31) && io->read == std::size_t{3} * 65536,
@@ -740,11 +759,14 @@ void joined_block_checkpoints()
         block_volume block(array, "block");
         byte_buffer combined(std::size_t{64} * 4096, 23);
         check(block.try_join_write(0, combined), "adjacent requests fit in one protected segment");
+        block.flush();
         auto seq = array->checkpoint_sequence();
         check(
-            block.try_join_write(0, combined) && array->checkpoint_sequence() == seq + 1,
-            "two 128 KiB requests share one durable checkpoint"
+            block.try_join_write(0, combined) && array->checkpoint_sequence() == seq,
+            "two 128 KiB requests complete without a commit"
         );
+        block.flush();
+        check(array->checkpoint_sequence() == seq + 1, "two 128 KiB requests share one durable checkpoint");
         check(block.read(32, 32) == byte_buffer(std::size_t{32} * 4096, 23), "second half of joined write is readable");
         check(!block.try_join_write(1, combined), "joined range cannot cross the logical device boundary");
     }
@@ -780,10 +802,11 @@ void joined_block_checkpoints()
                 "a large noncontiguous batch falls back before using the legacy map path reserve"
             );
             check(
-                block.try_join_write(keys[0], bytes, keys) && array->checkpoint_sequence() == seq + 1,
-                "disjoint requests share a single checkpoint"
+                block.try_join_write(keys[0], bytes, keys) && array->checkpoint_sequence() == seq,
+                "disjoint requests complete without a commit"
             );
             block.flush();
+            check(array->checkpoint_sequence() == seq + 1, "disjoint requests share a single checkpoint");
         }
         separate.restart({2});
         block_volume block(block_array(separate), "block");
@@ -812,13 +835,13 @@ void joined_block_checkpoints()
             auto commands = ops->commands;
             block.write(0, byte_buffer(std::size_t{32} * 4096, 82));
             block.flush();
-            // Each translated write commits (block keeps per-request durability until S1-8b): its
-            // barrier flushes each shared data/metadata domain once, and the stripes are written like
-            // any other, then their band is closed (RFC 0023 S1-8a removed the dependent-write path).
+            // Translated writes complete without a commit (S1-8b); the FLUSH's barrier flushes each
+            // shared data/metadata domain once, and the stripes are written like any other, then their
+            // band is closed (RFC 0023 S1-8a removed the dependent-write path).
             check(
-                ops->data_flushes == 2 * shared.devices.size() && ops->written
+                ops->data_flushes == shared.devices.size() && ops->written
                     && ops->commands == commands + shared.devices.size(),
-                "same-band appends flush each shared domain once per commit and reuse their band"
+                "same-band appends flush each shared domain once per FLUSH and reuse their band"
             );
             // Verification is on read by default (RFC 0023 5.5): the write reads nothing back, and a
             // read refuses shards that fail their CRCs.
@@ -826,12 +849,13 @@ void joined_block_checkpoints()
             block.write(0, byte_buffer(std::size_t{32} * 4096, 83));
             rejects([&] { (void)block.read(0, 1); });
             ops->bad_shard = false;
+            block.flush();
         }
         shared.restart({1});
         block_volume block(block_array(shared), "block");
         check(
             block.read(0, 32) == byte_buffer(std::size_t{32} * 4096, 83),
-            "the last committed write is recoverable after one member loss"
+            "the last flushed write is recoverable after one member loss"
         );
     }
     {
@@ -841,8 +865,9 @@ void joined_block_checkpoints()
             std::shared_ptr<stripe_array> array = block_array(published);
             block_volume block(array, "block");
             block.write(0, byte_buffer(std::size_t{32} * 4096, 95));
-            // S1-7e: the write is a journal transaction of the recovery checkpoint's epoch; close()
-            // checkpoints, so that the last certificate follows it.
+            // S1-7e: the FLUSH makes the write a journal transaction of the recovery checkpoint's epoch;
+            // close() checkpoints, so that the last certificate follows it.
+            block.flush();
             array->close();
         }
         // The last certificate is the store's, whichever commit wrote it (RFC 0023 10.2, N7). Tearing it
@@ -898,6 +923,7 @@ void joined_block_checkpoints()
         // S1-7e: map pages reach media only at checkpoints, so the write commits through the journal,
         // whose other replica keeps the group, and the checkpoint's page readback fences the writer.
         block.write(0, byte_buffer(4096, 75));
+        block.flush();
         rejects([&] { array->checkpoint(); });
         check(
             array->checkpoint_sequence() == sequence + 1 && !array->writable(),
@@ -927,6 +953,7 @@ void checkpointed_recovery_boundaries()
         {
             block_volume block(block_array(base, true), "block", 64);
             block.write(0, byte_buffer(std::size_t{32} * 4096, 31));
+            block.flush();
         }
         auto append_suffix = [](native_rig& rig, unsigned mode)
         {
@@ -960,6 +987,8 @@ void checkpointed_recovery_boundaries()
             }
             array->flush(); // a durable native suffix the map does not publish
         };
+        // S1-8b: records the durable map never published are dead space, never replayed, whatever
+        // they hold: a contiguous suffix, a malformed one (modes 1-3, 5) or suffixes in two zones (4).
         native_rig suffix(base);
         append_suffix(suffix, 0);
         std::vector<std::set<std::uint32_t>> losses{{}};
@@ -982,12 +1011,12 @@ void checkpointed_recovery_boundaries()
                 suffix.devices
             );
             block_volume block(array, "block");
-            check(block.recovery_stats().records_read == 32, "read-only maximum suffix is bounded to 32 records");
+            check(block.recovery_stats().records_read == 0, "read-only recovery reads no native records");
             check(
-                block.read(0, 32) == byte_buffer(std::size_t{32} * 4096, 47),
-                "read-only suffix overlay survives maximum member loss"
+                block.read(0, 32) == byte_buffer(std::size_t{32} * 4096, 31),
+                "an unpublished suffix is dead space under maximum member loss"
             );
-            check(!block.writable(), "unpublished suffix remains read-only without a writable root");
+            check(!block.writable(), "a read-only assembly stays read-only");
             if (missing.empty())
             {
                 block.scrub();
@@ -997,19 +1026,20 @@ void checkpointed_recovery_boundaries()
         {
             block_volume block(block_array(suffix), "block");
             check(
-                block.recovery_stats().records_read == 32 && block.writable(),
-                "healthy recovery publishes suffix before writes"
+                block.recovery_stats().records_read == 0 && block.writable(),
+                "healthy recovery accounts the dead suffix before writes"
             );
             block.write(32, byte_buffer(4096, 59));
             block.scrub();
+            block.flush();
         }
         suffix.restart();
         {
             block_volume block(block_array(suffix), "block");
             check(
-                block.recovery_stats().records_read == 0 && block.read(0, 32) == byte_buffer(std::size_t{32} * 4096, 47)
+                block.recovery_stats().records_read == 0 && block.read(0, 32) == byte_buffer(std::size_t{32} * 4096, 31)
                     && block.read(32, 1) == byte_buffer(4096, 59),
-                "replayed root survives another zero-scan restart"
+                "the dead suffix stays unpublished across another restart"
             );
         }
         for (unsigned mode = 1; mode <= 5; ++mode)
@@ -1017,7 +1047,14 @@ void checkpointed_recovery_boundaries()
             native_rig invalid(base);
             append_suffix(invalid, mode);
             invalid.restart();
-            rejects([&] { block_volume block(block_array(invalid), "block"); });
+            block_volume block(block_array(invalid), "block");
+            check(
+                block.writable() && block.read(0, 32) == byte_buffer(std::size_t{32} * 4096, 31)
+                    && block.read(32, 1) == byte_buffer(4096),
+                "malformed or multi-zone unpublished records are dead space"
+            );
+            block.write(33, byte_buffer(4096, 61));
+            block.scrub();
         }
         // Even a well-framed protected summary must satisfy its semantic
         // geometry/population bounds. These mutations deliberately republish

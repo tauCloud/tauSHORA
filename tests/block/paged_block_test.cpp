@@ -16,6 +16,7 @@ void offline_translated_growth()
                 pool->create_volume("v", 4);
                 block_volume block(pool, "v", 4);
                 block.write(1, payload);
+                block.flush();
             }
             else
             {
@@ -23,6 +24,7 @@ void offline_translated_growth()
                 array->create_volume("v", 4);
                 block_volume block(array, "v", 4);
                 block.write(1, payload);
+                block.flush();
             }
             rig.restart();
             if (pooled)
@@ -112,6 +114,7 @@ void paged_block_tests()
                 }
                 if (round % 7 == 0)
                 {
+                    block->flush();
                     block.reset();
                     rig.restart();
                     block = std::make_unique<block_volume>(block_array(rig), "block");
@@ -129,6 +132,7 @@ void paged_block_tests()
                 check(block->map_stats()->cached_pages <= 64, "real block path keeps bounded mapping cache");
             }
             block->scrub();
+            block->flush();
             block.reset();
             for (std::uint32_t a = 0; a < config.members; ++a)
             {
@@ -175,6 +179,7 @@ void paged_block_tests()
             }
             block.scrub();
             check(block.map_stats()->entries == 12, "multi-group block uses anchor's protected map");
+            block.flush();
         }
         rig.restart();
         {
@@ -203,10 +208,13 @@ void paged_block_faults(bool packed)
             block.write(0, byte_buffer(std::size_t{4} * 4096, 31));
             block.write(0, byte_buffer(4096, 37));
             block.discard(1, 1);
+            block.flush();
         }
         for (unsigned operation = 0; operation < 3; ++operation)
         {
-            auto act = [&](block_volume& b)
+            // A translated mutation is durable once a FLUSH completes after it (RFC 0023 2.3); until
+            // then the block holds its old or its new value.
+            auto act = [&](block_volume& b, bool& ack)
             {
                 if (!operation)
                 {
@@ -220,11 +228,18 @@ void paged_block_faults(bool packed)
                 {
                     b.gc();
                 }
+                // The D8 build acknowledges the mutation itself as durable (F9, RFC 0023 2.5).
+                if constexpr (per_request_durability)
+                {
+                    ack = true;
+                }
+                b.flush();
             };
             native_rig control(base);
             {
                 block_volume block(block_array(control), "block");
-                act(block);
+                bool control_ack = false;
+                act(block, control_ack);
             }
             auto events = control.metadata.scheduler->events;
             std::vector<std::set<std::uint32_t>> losses{{}};
@@ -255,7 +270,7 @@ void paged_block_faults(bool packed)
                         cut.metadata.scheduler->plan = fault_plan{point, fault, 511};
                         try
                         {
-                            act(block);
+                            act(block, ack);
                             ack = true;
                         }
                         catch (const power_cut_event&)
@@ -284,7 +299,7 @@ void paged_block_faults(bool packed)
                         auto wanted = byte_buffer(4096, operation == 0 ? 41 : operation == 1 ? 0 : 31);
                         check(
                             value == wanted || (!ack && value == byte_buffer(4096, 31)),
-                            "paged data/map publication keeps acknowledged values"
+                            "paged data/map publication keeps flushed values"
                         );
                         check(
                             block.read(0, 1) == byte_buffer(4096, 37) && block.read(1, 1) == byte_buffer(4096)
@@ -305,6 +320,7 @@ void paged_block_faults(bool packed)
                         block_volume block(array, "block");
                         block.write(3, byte_buffer(4096, 49));
                         block.scrub();
+                        block.flush();
                     }
                     cut.restart();
                     {
@@ -361,6 +377,7 @@ void paged_block_scaling()
             "paged volume exceeds legacy RAM-map address limit"
         );
         check(block.map_stats()->allocator_bytes < 4096, "large real block mapping uses a small arena bitmap");
+        block.flush();
     }
     {
         auto members = open_zoned_members(paths, false);
@@ -391,6 +408,7 @@ void paged_block_rebuild()
         {
             block_volume block(block_array(source, true), "block", 4);
             block.write(0, byte_buffer(std::size_t{4} * 4096, 71));
+            block.flush();
         }
         native_replacement_rig rig(source);
         std::shared_ptr<stripe_array> array =
@@ -411,6 +429,7 @@ void paged_block_rebuild()
             }
             if (steps < 35 && steps % 7 == 0)
             {
+                block->flush();
                 block.reset();
                 array.reset();
                 rig.restart();
@@ -423,6 +442,7 @@ void paged_block_rebuild()
             "index epoch promotion restores writes during data rebuild"
         );
         block->scrub();
+        block->flush();
         auto members = array->group_info().members;
         block.reset();
         array.reset();

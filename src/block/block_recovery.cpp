@@ -85,8 +85,6 @@ void block_volume::recover_checkpointed(std::span<const std::uint8_t> context)
         "block summary disagrees with header or map population"
     );
     bool dirty = false;
-    std::optional<std::uint32_t> replay_zone;
-    std::vector<std::uint32_t> actual = used_;
     for (std::uint32_t zone = 1; zone < zones_.size(); ++zone)
     {
         const auto& report = zones_[zone];
@@ -98,7 +96,6 @@ void block_volume::recover_checkpointed(std::span<const std::uint8_t> context)
         );
         auto count = report.state == zone_state::full ? static_cast<std::uint64_t>(slots_) : written / record_sectors_;
         require(count <= slots_, errc::corrupt, "checkpointed segment exceeds geometry");
-        actual[zone] = static_cast<std::uint32_t>(count);
         if (report.generation != generations[zone])
         {
             // A zero-live GC victim can reset after the last map publication.
@@ -113,88 +110,29 @@ void block_volume::recover_checkpointed(std::span<const std::uint8_t> context)
             used_[zone] = 0;
             dirty = true;
         }
-        require(actual[zone] >= used_[zone], errc::corrupt, "native log is shorter than its protected block summary");
-        if (actual[zone] != used_[zone])
+        require(count >= used_[zone], errc::corrupt, "native log is shorter than its protected block summary");
+        if (count != used_[zone])
         {
-            require(
-                !replay_zone && actual[zone] - used_[zone] <= 32,
-                errc::corrupt,
-                "recovery exceeds one bounded native append"
-            );
-            replay_zone = zone;
+            // Records the durable map never published are dead space, whatever group holds the zone
+            // now (a pool move may have carried it to group 0). On one array, and in group 0, a record
+            // and its map change share one transaction (J3), so only a pool data group can commit
+            // records ahead of the map: it writes them with FUA, and their map change in group 0 waits
+            // for a pool FLUSH (RFC 0023 5.4). No completed FLUSH covered them, so 2.3 allows the old
+            // values. Dead space is never read; GC reclaims it.
+            dead_records_ += count - used_[zone];
+            used_[zone] = static_cast<std::uint32_t>(count);
             dirty = true;
         }
     }
-    if (packed_ && replay_zone)
-    {
-        // Only a non-anchor group can commit its WP before the map root.
-        // Unpublished payload has no certified header and is dead GC space.
-        const auto zone = *replay_zone;
-        require(
-            pool_ && pool_->volumes().at(id_).extents.at(zone).group != 0,
-            errc::corrupt,
-            "packed anchor append and map watermark disagree"
-        );
-        used_[zone] = actual[zone];
-        replay_zone.reset();
-    }
-    if (replay_zone)
-    {
-        auto zone = *replay_zone;
-        auto first = used_[zone];
-        auto count = actual[zone] - first;
-        auto bytes = native_read(
-            zones_[zone].start + static_cast<std::uint64_t>(first) * record_sectors_,
-            count * record_sectors_
-        );
-        for (std::uint32_t i = 0; i < count; ++i)
-        {
-            auto record = decode_record(
-                std::span(bytes).subspan(
-                    static_cast<std::size_t>(i) * record_sectors_ * sector_,
-                    static_cast<std::size_t>(record_sectors_) * sector_
-                )
-            );
-            ++recovered_records_;
-            require(
-                sequence_ != std::numeric_limits<std::uint64_t>::max() && record.sequence == sequence_ + 1
-                    && !recovery_overlay_.contains(record.lba),
-                errc::corrupt,
-                "noncontiguous or duplicate block replay suffix"
-            );
-            auto old = map_entry(record.lba);
-            require(old.sequence <= watermark, errc::corrupt, "block map leads its recovery watermark");
-            if (old.sequence)
-            {
-                require(
-                    old.slot < used_[old.zone] && live_[old.zone],
-                    errc::corrupt,
-                    "replay predecessor exceeds committed log"
-                );
-                --live_[old.zone];
-            }
-            recovery_overlay_[record.lba] = {record.sequence, zone, first + i, record.discarded, crc32c(record.data)};
-            ++live_[zone];
-            sequence_ = record.sequence;
-        }
-        used_[zone] = actual[zone];
-    }
     if (dirty && native_writable() && map_writable())
     {
-        std::vector<paged_index::index_change> changes;
-        changes.reserve(recovery_overlay_.size());
-        for (const auto& [lba, entry] : recovery_overlay_)
-        {
-            changes.push_back({lba, map_value(entry)});
-        }
-        map_apply(changes, sequence_);
-        recovery_overlay_.clear();
+        map_apply({}, sequence_);
     }
 }
 
 block_recovery_stats block_volume::recovery_stats() const
 {
     std::scoped_lock lock(mutex_);
-    return {true, recovered_records_};
+    return {true, 0, dead_records_};
 }
 } // namespace tau::shora

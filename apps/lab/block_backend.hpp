@@ -180,6 +180,14 @@ public:
                     return {};
                 }
                 joined_writes_ += n;
+                // A translated write completes before it is durable (RFC 0023 2.3): FUA commits it.
+                if (std::ranges::any_of(
+                        write_order,
+                        [&](auto i) { return (desc[tags[i]].op_flags & UBLK_IO_F_FUA) != 0; }
+                    ))
+                {
+                    block_->flush();
+                }
             }
         }
         catch (const error& e)
@@ -320,8 +328,10 @@ public:
         ublk_params p{};
         p.len = sizeof(p);
         p.types = UBLK_PARAM_TYPE_BASIC | UBLK_PARAM_TYPE_DISCARD;
-        p.basic.attrs =
-            UBLK_ATTR_FUA | (realtime_buffer_ ? UBLK_ATTR_VOLATILE_CACHE : 0) | (read_only_ ? UBLK_ATTR_READ_ONLY : 0);
+        // Translated writes complete before they are durable (RFC 0023 2.3), except in the D8 build.
+        p.basic.attrs = UBLK_ATTR_FUA
+                        | (realtime_buffer_ || !tau::shora::per_request_durability ? UBLK_ATTR_VOLATILE_CACHE : 0)
+                        | (read_only_ ? UBLK_ATTR_READ_ONLY : 0);
         p.basic.logical_bs_shift = 12;
         p.basic.physical_bs_shift = 12;
         p.basic.io_min_shift = 12;
@@ -384,6 +394,10 @@ public:
                 {
                     return defer();
                 }
+                if (io.op_flags & UBLK_IO_F_FUA)
+                {
+                    block_->flush();
+                }
             }
             else if (op == UBLK_IO_OP_WRITE)
             {
@@ -400,6 +414,10 @@ public:
                 if (!block_->try_write(lba, bytes))
                 {
                     return defer();
+                }
+                if (io.op_flags & UBLK_IO_F_FUA)
+                {
+                    block_->flush();
                 }
             }
             else

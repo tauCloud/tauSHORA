@@ -30,9 +30,9 @@ to block translation and the object engine.
 
 ## Write-back contract
 
-Native zoned volumes (`stripe_array` and, from S1-8b, pool zoned volumes) give
-these guarantees after power loss with up to `parity()` lost members, per
-logical zone (RFC 0023 2.2):
+Native zoned volumes (`stripe_array` and pool zoned volumes) give these
+guarantees after power loss with up to `parity()` lost members, per logical zone
+(RFC 0023 2.2):
 
 - The recovered write pointer is at least the pointer after the last write that
   completed before the last completed FLUSH, and at most the largest pointer any
@@ -62,8 +62,35 @@ with EIO until reassembly; it never reports a successful FLUSH. Destroying an
 array issues no I/O; `close()` is the clean shutdown, which commits and
 checkpoints. Frontends advertise a volatile write cache and FUA.
 
-Translated block volumes and pool volumes keep "durable on completion" until
-RFC 0023 S1-8b moves them to the same contract.
+Translated block volumes (`block_volume`, on an array or a pool) follow the same
+write-back contract per 4 KiB block (RFC 0023 2.3): after power loss each block
+holds the value of the last write or discard completed before the last completed
+FLUSH, the value of a later completed one, or the value of one in flight, and
+never another block's data or a torn block. Unflushed blocks have no ordering
+guarantee. Creating a translated volume is durable on completion. GC never
+resets a segment the durable map references: on a pool it flushes the pool first.
+
+A pool commits its groups separately. A translated write whose data lies
+outside group 0 writes the data with FUA in its group, then applies the map
+change in group 0, which waits for the next FLUSH. A pool FLUSH commits data
+groups 1..n, then the anchor group 0, whose block maps may reference their
+records; since cross-group data is already durable before its map change
+exists, committing the anchor last is defence in depth, and no test can tell
+the two orders apart.
+
+Dead-space rule: after a crash, records past the durable map's summary of a
+segment are dead space, whatever group holds the segment by then (a pool move
+may carry it into group 0). They are never replayed or read, and GC reclaims
+them. Only a data group can commit records ahead of the map, and no completed
+FLUSH covered them, so 2.3 allows the old values. On one array, and in group 0,
+a record and its map change share one transaction (J3).
+
+A pool migration or balance step flushes the source before the catalog freezes
+it and the destination before the catalog points to it. Catalog commits flush
+the catalog, so pool administration stays durable on completion. A failed group
+flush or close poisons the pool: every later pool I/O fails with EIO until
+reassembly. `close()` of a pool or array is the clean shutdown; destroying one,
+or a block volume, issues no I/O.
 
 The compile-time option `per_request_durability` (xmake
 `--per_request_durability=y`, decision D8) makes every write FUA, so every
