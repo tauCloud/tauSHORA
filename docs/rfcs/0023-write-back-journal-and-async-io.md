@@ -446,6 +446,26 @@ Commit runtime (S1-5, `meta/journal`):
 - `restart_epoch` takes the descriptor a checkpoint published (`next_epoch`): same incarnation,
   region and placement, a larger epoch, LSNs that do not go back.
 
+Native commits before the contract switch (S1-7c, `stripe_array::commit_zones`):
+
+- A request still completes only after its commit. The commit is one transaction with a
+  `zone_delta` per zone changed since the last durable commit: the whole tail (T3) and the shard
+  CRCs of the newly sealed stripes, read back from the checksum overlay. Open zones are journaled as
+  `closed`, or `empty` when they hold no data.
+- Stripes are written with their member flush before the commit, and a changed tail goes to its
+  slot with one write and flush per member (the tail-slot barrier), so the journal barrier has
+  nothing left to flush. A 4 KiB tail-only append on RAID5×4 costs 4 member flushes and 2 FUA writes.
+- The commit is a checkpoint instead when the array has no epoch writer yet, a ring is half full,
+  the transaction does not fit, the checksum overlay is due (4.5), or a zone releases a band (reset,
+  remap). The last is a policy choice: a released band is reclaimed once no checkpoint references
+  it, so B1 never depends on journal state and spare bands turn over at once.
+- `stripe_array::checkpoint()` writes an administrative checkpoint.
+- **Left for S1-8a.** Band releases (reset, remap) become journaled `band_after` deltas instead of
+  checkpoints. Replay must then check band ownership per transaction, not per entry
+  (`journal_replay::apply` and the per-group `durable()` in `stripe_array::replay_journal`), and
+  the B1 audit of F10 (`band_test.cpp`) must derive durable owners by replaying the journal, not
+  from the checkpoint payload alone.
+
 ### 4.5 Checkpoint and truncation
 
 `checkpoint_due()` is true when any of these holds:
@@ -595,6 +615,24 @@ A checkpoint supersedes the whole log; groups are never truncated individually. 
 
    The core validates and sequences; `stripe_array` implements the sink on its zone table and
    `paged_index` overlays.
+
+   Apply details (S1-7c, `meta/journal_replay`, shared core):
+   - The sink also answers the replay state of a zone (generation, sealed count, band, tail length)
+     and the owner of a band, so the core checks `generation_before`, `sealed_before`, band
+     ownership, the zone and band ranges, a state that is never open, the tail bounds and, for a
+     replaced tail, its CRC. The sink checks the CRC of an appended tail. Band ownership becomes
+     durable after every applied group, as it does at run time.
+   - Each zone whose tail came from the journal holds tail version `checkpoint version + 1`, the slot
+     its per-request records used (T2). The recovery checkpoint of a writable assembly rewrites those
+     records as checkpoint pages, because an uncommitted request may have overwritten that slot after
+     the last commit. Until then (a read-only assembly), `scrub()` does not check their slots.
+   - An assembly that accepted a journal loss also refuses `begin_replacement` and `step_rebuild`,
+     whose maintenance publications would write.
+   - A geometry whose largest `zone_delta` (a full zone's sums and a tail one block short of a stripe)
+     does not fit one group is refused at creation (`errc::invalid`) and at decoding
+     (`errc::corrupt`).
+   - The force flag is `array_options::accept_journal_loss`, and `stripe_array::journal_loss()`
+     reports an accepted loss. The CLI flag is not wired yet.
 5. **Tails.** For each zone whose final tail was not fully supplied by the journal (no entry, or only
    append patches), read the tail the checkpoint references (`recover_tail`) and apply the patches in
    order, checking each resulting CRC. Zones whose generation changed or whose tail was replaced in
@@ -1091,6 +1129,15 @@ S1-7c:
 | Read-only and degraded reopens (`joined_block_checkpoints` member-missing loop, `checkpointed_recovery_boundaries` read-only suffix) | none: read-only and degraded assemblies write nothing (J8) | unchanged |
 | Within-object comparisons (`advance_native_rebuild`, maintenance_test.cpp:35/120, replacement_test.cpp:606/700, the checkpointed_block_test.cpp counters) | none | unchanged |
 
+S1-7c also rebased tests whose premise the journal changes, without weakening their oracles: the
+F10 tail-version check and `native_tail_tests` checkpoint before reading or corrupting the payload
+and tail slots (the recovery checkpoint rewrites tails the journal supplied); `native_checksum_batches`
+cuts every event of a large append, which is now one transaction instead of several page batches;
+the format test compares the epoch with the store sequence; the timing-model smoke test expects
+the journal's FUA writes. Two more cross-reopen comparisons count the recovery checkpoint: the
+offline-growth refusal in `paged_block_test.cpp` counts events from the open on, and
+`native-maintenance-file.py` expects a paused job step to advance only the store sequence.
+
 `native_tail_tests` also calls `a.scrub()` directly after its appends (stripe_test.cpp:545). From
 S1-7d that scrub follows the 4.7.4 rules: it checks the referenced slot plus committed patches, so
 it passes without a checkpoint. The test's corruption step is rebased as listed below.
@@ -1175,7 +1222,7 @@ isolated work.
 | S1-7c | Journaled zone deltas and replay | zone deltas (full tails, T3), checksum overlay hooked to the journal, capture/commit per request, `recover()` with sink, J4 new epoch on every writable assembly, J5a–c re-replay after maintenance publication, proof-of-loss refusal and `accept_journal_loss`, bounded resync window, `covered == completed_seq` assertion before live `recover()` | F4, F7 (pre-switch part), all existing fault suites unchanged except the cross-reopen rebases in 10.2 (N7) | 4 KiB RAID5×4 overwrite ≤ 4 data flushes + 2 FUA writes + 1 tail-slot barrier (was ≈ 12) | hard | 1,500 |
 | S1-7d | Tails at checkpoint only | drop per-request tail records, T2 slot rule, append patches, lazy tail recovery (4.6 step 5); scrub checks the referenced slot plus committed patches; rebuild checkpoints before `repair_tail_member` writes from the referenced version (4.7.4, N2) | F10 (tail part); rebuild and scrub with a tail changed since the last checkpoint; `native_tail_tests` rebased | tail-only write: one transaction, no slot write; scrub and rebuild pass with dirty tails | hard | 850 |
 | S1-7e | Block-map deltas | `index_delta`, context patches, block maps in deferred mode | F5 (context part); block and pool suites unchanged | a translated 4 KiB write = 1 transaction | hard | 900 |
-| S1-8a | Contract switch (native) and D8 | writes complete before commit (RAM tails); FLUSH/FUA commit with coverage; reset and finish with `busy` + synchronous commit; 5 s timer when dirty; `tick()`, `close()`, destructor without I/O; poison ⇒ EIO; `frontend_request::fua`; default `on_read`; `per_request_durability`; durability.md | F3, F7, F9; native tests migrated | a 4 KiB write without FLUSH issues 0 flushes; FLUSH ≤ 1 flush per domain + `replicas` FUA writes | hard | 1,500 |
+| S1-8a | Contract switch (native) and D8 | writes complete before commit (RAM tails); FLUSH/FUA commit with coverage; reset and finish with `busy` + synchronous commit; band releases journaled as `band_after` deltas, with per-transaction ownership checks at replay and a journal-aware B1 audit (4.4); 5 s timer when dirty; `tick()`, `close()`, destructor without I/O; poison ⇒ EIO; `frontend_request::fua`; default `on_read`; `per_request_durability`; durability.md | F3, F7, F9; native tests migrated | a 4 KiB write without FLUSH issues 0 flushes; FLUSH ≤ 1 flush per domain + `replicas` FUA writes | hard | 1,500 |
 | S1-8b | Contract switch (pool and block) | GC, migration and balance flush order, FUA cross-group indexed writes, pool flush order, catalog rank L3c | F6; pool and block tests migrated | file integration scripts pass | hard | 1,200 |
 | S1-9 | `io/` interface | `io.hpp`, `inline_queue`, `thread_queue`, `sim_queue`; journal barriers on queues | queue unit tests; F2 under 16 reorder seeds | suite green | routine | 900 |
 | S1-10 | io_uring backend | `uring_queue` with issuer thread and inbox, submitted-WP tracking in the Linux adapter | regular-file uring tests; `linux-zoned.py` on null_blk in the VM | raw queue on tmpfs ≥ 2 GiB/s at QD32; null_blk run passes | routine | 850 |

@@ -103,7 +103,10 @@ void native_format_tests()
         array.append_volume("v", 0, byte_buffer(1024 + 512, 7));
         auto lease = array.acquire_volume("v");
         array.create_index("v", "user", 16, 16, lease);
-        check(array.journal_layout().epoch == array.checkpoint_sequence(), "the epoch follows each checkpoint");
+        check(
+            array.journal_layout().epoch == checkpoint_store::assemble(rig.metadata.devices, false).sequence(),
+            "the epoch follows each checkpoint"
+        );
     }
     {
         rig.restart();
@@ -114,9 +117,9 @@ void native_format_tests()
         auto reopened = array.journal_layout();
         check(
             reopened.region_offset == layout.region_offset && reopened.region_bytes == layout.region_bytes
-                && reopened.dirty_page_limit == layout.dirty_page_limit && reopened.epoch == sequence
+                && reopened.dirty_page_limit == layout.dirty_page_limit && reopened.epoch == sequence + 1
                 && reopened.membership == membership && reopened.logical_max_active == 3,
-            "the descriptor survives reassembly"
+            "the descriptor survives reassembly, and the recovery checkpoint starts an epoch (J4)"
         );
         check(array.read_volume("v", 0, 3) == byte_buffer(1024 + 512, 7), "v8 data survives reassembly");
         check(array.has_index("user"), "user index reassembles");

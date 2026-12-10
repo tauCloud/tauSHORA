@@ -170,7 +170,11 @@ int main(int argc, char** argv)
             {"native zone runtime", native_zone_runtime},
             {"native band B1 faults mirror", [] { native_band_b1_faults(0); }},
             {"native band B1 faults RAID5x3", [] { native_band_b1_faults(1); }},
-            {"native band B1 faults RAID6x4", [] { native_band_b1_faults(2); }}
+            {"native band B1 faults RAID6x4", [] { native_band_b1_faults(2); }},
+            {"native journal replay", native_journal_tests},
+            {"native journal checkpoint faults", native_journal_checkpoint_faults},
+            {"native journal membership faults", native_journal_membership_faults},
+            {"native journal tail faults", native_journal_tail_faults}
         };
         unsigned shard = 0;
         unsigned shards = 1;

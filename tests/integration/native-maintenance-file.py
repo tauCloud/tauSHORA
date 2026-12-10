@@ -48,7 +48,10 @@ for layout, width, tolerance in (("mirror", 2, 1), ("raid5", 3, 1), ("raid6", 4,
             run("native-job-pause", *members)
             paused = inspect()
             run("native-job-step", *members)
-            assert inspect() == paused
+            # The step's writable assembly writes only its recovery checkpoint (RFC 0023 J4).
+            stepped = inspect()
+            assert stepped.pop("sequence") == paused["sequence"] + 1
+            assert stepped == {key: value for key, value in paused.items() if key != "sequence"}
             assert paused["maintenance"]["kind"] == kind
             assert paused["maintenance"]["paused"]
             # Foreground writes remain available while a durable job is paused.

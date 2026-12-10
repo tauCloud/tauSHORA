@@ -269,9 +269,9 @@ void stripe_array::ensure_band(std::uint32_t index, bool force)
             d->manage_zone(spare, zone_op::close);
         }
     }
-    // The old band stays durably owned until this checkpoint commits (B1).
+    // The old band stays durably owned until this commit (B1).
     install_band(index, spare, index);
-    publish();
+    commit_zones();
     reclaim();
 }
 
@@ -381,26 +381,20 @@ void stripe_array::write_locked(
     }
     byte_buffer tail(buffered.begin() + static_cast<std::ptrdiff_t>(full * stripe_size), buffered.end());
     const auto generation = old.generation;
-    const auto version = checked_add(old.tail_version, 1);
-    // A protected partial tail belongs to the same generation as the new
-    // write pointer. Include it in the verified page phase before publishing
-    // the root, even if this request does not complete a full stripe.
-    const auto checksum_budget =
-        store_.config().layout == raid_layout::stripe ? paged_index::max_contiguous_changes : paged_index::max_changes;
-    const bool native_run = !update && new_sums.size() <= checksum_budget;
     try
     {
-        // The checksum publication checks the committed stripe count, so the zone changes only
-        // inside the final commit.
-        auto commit = [&](const checkpoint_store::dependent_writes* data)
+        // The checksum overlay checks the committed stripe count, so the zone changes only after it.
+        // T2/T3: a tail record takes the version after the durable checkpoint's, computed after any
+        // policy checkpoint the overlay asked for, so it never lands in the referenced slot.
+        auto mutate = [&](std::uint64_t version)
         {
             auto& z = mapping(index);
             z.sealed = old_stripes + full;
             z.tail = std::move(tail);
             z.tail_version = version;
             set_state(index, state);
-            publish(data);
         };
+        auto next_version = [&] { return checked_add(zones_[index].committed_tail_version, 1); };
         std::optional<checkpoint_store::dependent_writes> data;
         std::optional<band_pin> pin;
         if (full)
@@ -408,7 +402,7 @@ void stripe_array::write_locked(
             ensure_band(index);
             const auto band = mapping(index).band;
             pin.emplace(bands_, band);
-            bool share = native_run || (update && new_sums.size() <= paged_index::max_changes);
+            bool share = update && new_sums.size() <= paged_index::max_changes;
             for (std::size_t i = 0; share && i < devices_.size(); ++i)
             {
                 share = store_.shares_flush_domain(i, *devices_[i]);
@@ -442,13 +436,15 @@ void stripe_array::write_locked(
             }
         }
         const auto* dependent = data ? &*data : nullptr;
-        auto record = encode_tail(index, generation, version, tail);
         if (update)
         {
+            // Block maps still publish at every request (until S1-7e), so this write checkpoints.
             // Only inactive tail slots and fresh COW pages can be written before the root.
             // Holding the array lock keeps the checksum and map publishers in one generation.
             auto publish_map = [&]
             {
+                const auto version = next_version();
+                const auto record = encode_tail(index, generation, version, tail);
                 std::optional<checkpoint_store::auxiliary_page> replica;
                 if (!record.empty())
                 {
@@ -458,32 +454,31 @@ void stripe_array::write_locked(
                     .tree->apply_joined(
                         update->changes,
                         update->context,
-                        index_publisher(update->id, [&] { commit(dependent); }),
+                        index_publisher(
+                            update->id,
+                            [&]
+                            {
+                                mutate(version);
+                                publish(dependent);
+                            }
+                        ),
                         replica
                     );
             };
             persist_checksums(index, old_stripes, new_sums, publish_map);
         }
-        else if (native_run)
-        {
-            std::vector<checkpoint_store::auxiliary_page> pages;
-            if (!record.empty())
-            {
-                pages.push_back({tail_offset(index, version), record});
-            }
-            store_.publish_with_pages(
-                pages,
-                [&] { persist_checksums(index, old_stripes, new_sums, [&] { commit(dependent); }); }
-            );
-        }
         else
         {
+            persist_checksums(index, old_stripes, new_sums);
+            const auto version = next_version();
+            const auto record = encode_tail(index, generation, version, tail);
             if (!record.empty())
             {
+                // The tail-slot barrier: durable before the transaction completes the request.
                 store_.write_auxiliary(tail_offset(index, version), record);
             }
-            persist_checksums(index, old_stripes, new_sums);
-            commit(nullptr);
+            mutate(version);
+            commit_zones();
         }
         pin.reset();
         if (mapping(index).state == zone_state::full)
@@ -674,7 +669,7 @@ void stripe_array::manage_locked(std::uint32_t index, zone_op operation, const s
                 break;
         }
         mark_dirty(index);
-        publish();
+        commit_zones();
         if (operation == zone_op::reset || operation == zone_op::finish || operation == zone_op::close)
         {
             reclaim();
@@ -716,6 +711,11 @@ void stripe_array::scrub() const
     require_live();
     require(!rebuild_, errc::resource, "native member rebuild is incomplete");
     store_.scrub();
+    if (journal_writer_)
+    {
+        // Every copy of every group of this epoch (4.7.4).
+        journal_writer_->scrub(store_, options_.journal_cache_bytes);
+    }
     for (const auto& [id, item] : indexes_)
     {
         (void)id;
@@ -728,7 +728,9 @@ void stripe_array::scrub() const
         {
             (void)read_stripe(z, i, true);
         }
-        if (!z.tail.empty())
+        // A tail replay took from the journal has no verified slot until the recovery checkpoint
+        // rewrites it; a read-only assembly keeps it in RAM only (4.6 step 7).
+        if (!z.tail.empty() && !zones_[index].replayed_tail)
         {
             (void)recover_tail(index, z, static_cast<std::uint32_t>(z.tail.size()), crc32c(z.tail), true);
         }
@@ -749,7 +751,8 @@ void stripe_array::repair_zone(std::uint32_t index)
         auto& z = mapping(index);
         if (!z.tail.empty())
         {
-            z.tail_version = checked_add(z.tail_version, 1);
+            // T2: never the slot the durable checkpoint references.
+            z.tail_version = checked_add(zones_[index].committed_tail_version, 1);
             mark_dirty(index);
             persist_tail(index, z);
             publish();

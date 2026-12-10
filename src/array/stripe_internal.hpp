@@ -41,21 +41,33 @@ struct stripe_array::zone_runtime
     ~zone_runtime() = default;
 
     zone_mapping current; // completed state
-    // What the last durable checkpoint records for this zone (4.4).
-    std::uint64_t committed_generation = 0, committed_tail_version = 0;
+    // What the last durable commit (journal transaction or checkpoint) records for this zone (4.4);
+    // the next zone_delta starts from it.
+    std::uint64_t committed_generation = 0;
     std::uint32_t committed_sealed = 0, committed_tail = 0, committed_band = no_band;
     zone_state committed_state = zone_state::empty;
+    // The tail version the durable checkpoint references. T2/T3: a tail record written before the
+    // next checkpoint takes this version + 1, the slot that checkpoint does not reference (4.7.3).
+    std::uint64_t committed_tail_version = 0;
     bool dirty = false;
+    // Replay took the tail from the journal, so no slot is known to hold it (4.6 step 7).
+    bool replayed_tail = false;
 
     void commit()
     {
         committed_generation = current.generation;
-        committed_tail_version = current.tail_version;
         committed_sealed = static_cast<std::uint32_t>(current.sealed);
         committed_tail = static_cast<std::uint32_t>(current.tail.size());
         committed_band = current.band;
         committed_state = current.state;
         dirty = false;
+    }
+
+    void checkpointed()
+    {
+        commit();
+        committed_tail_version = current.tail_version;
+        replayed_tail = false;
     }
 };
 

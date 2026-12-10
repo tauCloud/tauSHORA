@@ -97,7 +97,7 @@ smoke_result native_smoke_run()
             "timed appends land at the write pointer"
         );
         expected.insert(expected.end(), bytes.begin(), bytes.end());
-        check(array.checkpoint_sequence() > last, "today's engine commits every request");
+        check(array.checkpoint_sequence() > last, "the engine commits every request");
         last = array.checkpoint_sequence();
     }
     array.flush();
@@ -233,7 +233,8 @@ void native_model_smoke()
         check(same_counters(first.counters[i], second.counters[i]), "exact counters are deterministic");
         total += first.counters[i];
     }
-    check(total.fua_writes == 0 && total.flushes > 0, "today's engine flushes and never uses FUA");
+    // Requests commit through the journal (S1-7c): FUA groups, flushes for stripes and tail slots.
+    check(total.fua_writes == 10 && total.flushes > 0, "five journal transactions are two FUA writes each on RAID5");
     check(total.data_writes > 0 && total.metadata_writes > 0 && total.reads > 0, "both views carry I/O");
 }
 } // namespace tau::shora::test

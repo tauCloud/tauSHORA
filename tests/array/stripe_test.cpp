@@ -538,6 +538,9 @@ void native_tail_tests()
             {
                 check(m->bytes[end_of_slot] == 77, "short tail leaves unused slot sectors untouched");
             }
+            // The tails reach the checkpoint before slot 1 is corrupted below; otherwise the J4
+            // recovery checkpoint rewrites tails the journal supplied (S1-7c; RFC 10.2 for S1-7d).
+            a.checkpoint();
             auto root = checkpoint_store::assemble(metadata.devices, false);
             check(
                 root.payload().size() < 1024,

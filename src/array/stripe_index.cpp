@@ -19,6 +19,10 @@ paged_index::root_publisher stripe_array::index_publisher(const std::string& id,
         auto& item = indexes_.at(id);
         auto old = item.root;
         item.root = root;
+        // A deferred checksum tree publishes its own root only with a clean overlay (membership
+        // repair), under its lock: the checkpoint must not capture it again.
+        const bool own = id == checksum_index;
+        checksum_publishing_ = own;
         try
         {
             if (commit)
@@ -32,9 +36,11 @@ paged_index::root_publisher stripe_array::index_publisher(const std::string& id,
         }
         catch (...)
         {
+            checksum_publishing_ = false;
             item.root = std::move(old);
             throw;
         }
+        checksum_publishing_ = false;
     };
 }
 

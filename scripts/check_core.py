@@ -29,8 +29,10 @@ CORE = [
     "include/tau/shora/base/core.hpp",
     "include/tau/shora/base/result.hpp",
     "include/tau/shora/meta/journal_format.hpp",
+    "include/tau/shora/meta/journal_replay.hpp",
     "src/base/core.cpp",
     "src/meta/journal_format.cpp",
+    "src/meta/journal_replay.cpp",
 ]
 
 # Built only to instantiate the core templates; shora_tests links it but never calls it.

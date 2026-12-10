@@ -253,7 +253,12 @@ void native_zone_limits()
         "refusals poison nothing"
     );
     // T1: a reset keeps the tail version, so the next tail never reuses the referenced slot's version.
-    auto rig_payload = [&] { return zone_records(checkpoint_store::assemble(metadata.devices, false).payload()); };
+    // Requests commit through the journal (S1-7c): checkpoint before reading the durable payload.
+    auto rig_payload = [&]
+    {
+        array.checkpoint();
+        return zone_records(checkpoint_store::assemble(metadata.devices, false).payload());
+    };
     check(rig_payload()[6].version == 1, "the first tail has version 1");
     array.manage(6, zone_op::reset);
     auto after = rig_payload()[6];

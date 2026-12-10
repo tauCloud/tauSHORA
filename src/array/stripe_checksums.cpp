@@ -77,6 +77,7 @@ void stripe_array::create_checksum_index()
         index_publisher(checksum_index)
     );
     it->second.tree->cache_publications_ = store_.config().layout == raid_layout::stripe;
+    it->second.tree->set_publication(index_publication::deferred, journal_.dirty_page_limit);
 }
 
 std::vector<std::uint32_t> stripe_array::stripe_checksums(const zone_mapping& zone, std::size_t stripe) const
@@ -104,6 +105,39 @@ std::vector<std::uint32_t> stripe_array::stripe_checksums(const zone_mapping& zo
     return sums;
 }
 
+std::vector<paged_index::index_change> stripe_array::checksum_changes(
+    std::uint32_t zone,
+    std::size_t first,
+    std::span<const std::uint32_t> sums
+) const
+{
+    const auto members = store_.config().members;
+    require(sums.size() % members == 0, errc::invalid, "native checksum width mismatch");
+    const auto slots = checksum_slots();
+    std::vector<paged_index::index_change> changes;
+    changes.reserve(sums.size() / members * slots);
+    for (std::size_t stripe = 0; stripe < sums.size() / members; ++stripe)
+    {
+        const auto shard = sums.subspan(stripe * members, members);
+        for (std::uint32_t slot = 0; slot < slots; ++slot)
+        {
+            encoder e;
+            const std::size_t from = static_cast<std::size_t>(slot) * checksums_per_entry;
+            const auto to = std::min<std::size_t>(members, from + checksums_per_entry);
+            for (auto i = from; i < to; ++i)
+            {
+                e.u32(shard[i]);
+            }
+            paged_index::index_payload value{};
+            std::copy(e.bytes.begin(), e.bytes.end(), value.begin());
+            changes.push_back({checksum_key(zone, first + stripe, slot), value});
+        }
+    }
+    return changes;
+}
+
+// The checksum tree publishes deferred (RFC 0023 4.7.2): the changes go to its overlay, the journal
+// carries them as zone_delta sums, and the next checkpoint captures the overlay.
 void stripe_array::persist_checksums(
     std::uint32_t zone,
     std::size_t first,
@@ -111,62 +145,52 @@ void stripe_array::persist_checksums(
     const std::function<void()>& finish
 )
 {
-    if (sums.empty())
+    if (!sums.empty())
     {
-        if (finish)
+        require(
+            first == stripe_count(mapping(zone)),
+            errc::corrupt,
+            "checksum publication would replace committed stripes"
+        );
+        auto per_zone = checked_mul(geometry_.capacity_blocks, geometry_.block_size) / unit_;
+        require(
+            first <= per_zone && sums.size() <= per_zone - first,
+            errc::bounds,
+            "checksum publication exceeds zone capacity"
+        );
+        std::vector<std::uint32_t> flat;
+        flat.reserve(sums.size() * store_.config().members);
+        for (const auto& stripe : sums)
         {
-            finish();
+            require(stripe.size() == store_.config().members, errc::invalid, "native checksum width mismatch");
+            flat.insert(flat.end(), stripe.begin(), stripe.end());
         }
-        return;
-    }
-    require(
-        first == stripe_count(mapping(zone)),
-        errc::corrupt,
-        "checksum publication would replace committed stripes"
-    );
-    auto per_zone = checked_mul(geometry_.capacity_blocks, geometry_.block_size) / unit_;
-    require(
-        first <= per_zone && sums.size() <= per_zone - first,
-        errc::bounds,
-        "checksum publication exceeds zone capacity"
-    );
-    // Intermediate batches keep the old sealed count. Only the final batch can join
-    // the block map and zone publication after all sealed stripes are durable.
-    for (std::size_t at = 0; at < sums.size();)
-    {
-        std::vector<paged_index::index_change> batch;
-        const auto slots = checksum_slots();
-        auto limit = finish && store_.config().layout == raid_layout::stripe
-                             && sums.size() * slots <= paged_index::max_contiguous_changes
-                         ? paged_index::max_contiguous_changes
-                         : paged_index::max_changes;
-        auto end = std::min(sums.size(), at + std::max<std::size_t>(1, limit / slots));
-        for (; at < end; ++at)
-        {
-            require(sums[at].size() == store_.config().members, errc::invalid, "native checksum width mismatch");
-            for (std::uint32_t slot = 0; slot < slots; ++slot)
-            {
-                encoder e;
-                const std::size_t from = static_cast<std::size_t>(slot) * checksums_per_entry;
-                const auto to = std::min(sums[at].size(), from + checksums_per_entry);
-                for (auto i = from; i < to; ++i)
-                {
-                    e.u32(sums[at][i]);
-                }
-                paged_index::index_payload value{};
-                std::copy(e.bytes.begin(), e.bytes.end(), value.begin());
-                batch.push_back({checksum_key(zone, first + at, slot), value});
-            }
-        }
+        const auto changes = checksum_changes(zone, first, flat);
         auto& tree = *index(checksum_index).tree;
-        if (finish && at == sums.size())
+        for (std::size_t at = 0; at < changes.size();)
         {
-            tree.apply_joined(batch, {}, index_publisher(checksum_index, finish));
+            const auto n = std::min(changes.size() - at, paged_index::max_deferred_changes);
+            const auto batch = std::span(changes).subspan(at, n);
+            try
+            {
+                tree.apply_deferred(batch);
+            }
+            catch (const error& e)
+            {
+                // The overlay is full (J7): a checkpoint of the committed state empties it.
+                if (e.code != errc::no_space)
+                {
+                    throw;
+                }
+                publish();
+                tree.apply_deferred(batch);
+            }
+            at += n;
         }
-        else
-        {
-            tree.apply(batch);
-        }
+    }
+    if (finish)
+    {
+        finish();
     }
 }
 

@@ -250,6 +250,7 @@ void stripe_array::decode()
                 errc::corrupt,
                 "native checksum index domain mismatch"
             );
+            item.tree->set_publication(index_publication::deferred, journal_.dirty_page_limit);
         }
     }
     validate();
@@ -257,7 +258,7 @@ void stripe_array::decode()
     bands_.reset(physical_zones_, journal_.reserved_spares);
     for (std::uint32_t i = 0; i < count; ++i)
     {
-        zones_[i].commit();
+        zones_[i].checkpointed();
         if (zones_[i].current.band != no_band)
         {
             value_or_throw(bands_.adopt(zones_[i].current.band, i));
@@ -485,6 +486,13 @@ void stripe_array::create_journal_layout()
         .replicas = journal_replicas(store_.config()),
     };
     require(journal_format::validate(descriptor).has_value(), errc::invalid, "invalid native journal group size");
+    // A zone_delta never spans groups (4.2.1), so the largest one must fit an empty group.
+    require(
+        value_or_throw(journal_replay::max_zone_delta_bytes(replay_limits())) + journal_format::header_bytes
+            <= journal_.group_max_bytes,
+        errc::invalid,
+        "the largest native zone delta does not fit a journal group"
+    );
     // validate() checks the rest once the checksum arena exists.
 }
 
@@ -511,6 +519,12 @@ void stripe_array::validate_journal() const
             && journal_.region_offset <= store_.auxiliary_size() - journal_.region_bytes,
         errc::no_space,
         "native journal exceeds conventional metadata capacity"
+    );
+    require(
+        value_or_throw(journal_replay::max_zone_delta_bytes(replay_limits())) + journal_format::header_bytes
+            <= journal_.group_max_bytes,
+        errc::corrupt,
+        "the largest native zone delta does not fit a journal group"
     );
     // The device caps bound the logical ones; today's active < max_active rule stays (3.3).
     require(
@@ -556,24 +570,65 @@ void stripe_array::publish(const checkpoint_store::dependent_writes* data)
 {
     require(can_write(), errc::read_only, "native array is read-only");
     validate();
-    auto payload = encode();
+    // The checkpoint publishes the checksum overlay (4.5 steps 1-4) unless the tree is publishing its
+    // own root, which needs a clean overlay, or does not exist yet (its format checkpoint).
+    auto& checksums = indexes_.at(checksum_index);
+    std::optional<paged_index::index_capture> captured;
+    auto root = checksums.root;
+    if (!checksum_publishing_ && checksums.tree && checksums.tree->publication() == index_publication::deferred)
+    {
+        captured = value_or_throw(checksums.tree->capture(checked_add(store_.sequence(), 1)));
+        checksums.root = captured->root;
+    }
+    if (journal_writer_)
+    {
+        journal_.next_lsn = journal_writer_->next_lsn();
+    }
+    byte_buffer payload;
     try
     {
-        store_.commit(payload, data);
+        payload = encode();
+    }
+    catch (...)
+    {
+        checksums.root = std::move(root);
+        if (captured)
+        {
+            checksums.tree->abandon_capture(captured->id);
+        }
+        throw;
+    }
+    try
+    {
+        if (captured)
+        {
+            store_.publish_with_pages(captured->pages, [&] { store_.commit(payload, data); });
+        }
+        else
+        {
+            store_.commit(payload, data);
+        }
+        if (captured)
+        {
+            checksums.tree->checkpoint_durable(*captured);
+        }
     }
     catch (...)
     {
         poisoned_ = true;
         throw;
     }
-    // The committed state is durable: so are its band owners and zone snapshots (4.4).
+    // The committed state is durable: so are its band owners and zone snapshots (4.4), and a new
+    // journal epoch starts at its sequence with the rings empty (4.5 step 5).
     bands_.durable();
-    for (auto index : dirty_zones_)
+    for (std::uint32_t i = 0; i < zone_count_; ++i)
     {
-        zones_[index].commit();
+        zones_[i].checkpointed();
     }
     dirty_zones_.clear();
+    durable_seq_ = completed_seq_;
     journal_.epoch = store_.sequence();
     journal_.membership = store_.membership_epoch();
+    journal_writer_ = std::make_unique<journal>(journal_descriptor(), journal_.region_offset);
 }
 } // namespace tau::shora

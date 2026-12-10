@@ -99,7 +99,7 @@ std::uint64_t stripe_array::write_pointer(const zone_mapping& z) const
 
 bool stripe_array::can_write() const
 {
-    return !poisoned_ && store_.writable()
+    return !poisoned_ && !journal_loss_ && store_.writable()
            && std::all_of(
                store_.members().begin(),
                store_.members().end(),
@@ -246,6 +246,13 @@ stripe_array::stripe_array(
 {
     decode();
     attach(std::move(devices));
+    replay_journal();
+    // J4: a writable assembly starts a new epoch before anything else; a read-only or degraded one
+    // keeps the replayed state in RAM and writes nothing (J8).
+    if (can_write())
+    {
+        recovery_checkpoint();
+    }
 }
 
 stripe_array::~stripe_array() = default;
@@ -325,6 +332,7 @@ void stripe_array::count_zones()
 
 void stripe_array::mark_dirty(std::uint32_t index)
 {
+    ++completed_seq_;
     if (!zones_[index].dirty)
     {
         zones_[index].dirty = true;

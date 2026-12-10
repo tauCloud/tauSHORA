@@ -100,6 +100,8 @@ void stripe_array::pause_rebuild(bool paused)
 void stripe_array::begin_replacement(const std::map<std::uint32_t, stripe_replacement>& replacements)
 {
     std::scoped_lock lock(mutex_);
+    // An assembly that accepted a journal loss is read-only: maintenance publications would write.
+    require(!journal_loss_, errc::read_only, "native array accepted a journal loss and is read-only");
     require(
         !poisoned_ && !rebuild_ && !store_.maintenance(),
         errc::resource,
@@ -175,6 +177,21 @@ void stripe_array::begin_replacement(const std::map<std::uint32_t, stripe_replac
         job.targets.emplace(slot, d->identity());
         next_devices.push_back(d);
     }
+    // Every argument is valid: only now may the call write anything.
+    if (can_write())
+    {
+        // J5a: fold the journal into a checkpoint, so the maintenance publication carries the latest
+        // state forward (every request has already committed).
+        try
+        {
+            publish();
+        }
+        catch (...)
+        {
+            poisoned_ = true;
+            throw;
+        }
+    }
     try
     {
         store_.begin_replacement(metadata, encode_rebuild(job));
@@ -230,6 +247,7 @@ void stripe_array::repair_tail_member(std::uint32_t index, std::uint32_t member)
 bool stripe_array::step_rebuild(std::size_t max_bytes)
 {
     std::scoped_lock lock(mutex_);
+    require(!journal_loss_, errc::read_only, "native array accepted a journal loss and is read-only");
     require(!poisoned_, errc::invalid, "no native member rebuild to resume");
     auto& job = require_value(rebuild_, errc::invalid, "no native member rebuild to resume");
     require(max_bytes >= unit_ && max_bytes <= 16_MiB, errc::bounds, "invalid native rebuild byte budget");
@@ -249,8 +267,14 @@ bool stripe_array::step_rebuild(std::size_t max_bytes)
         {
             if (store_.step_maintenance(std::min<std::size_t>(max_bytes, checkpoint_store::bank_size)))
             {
-                decode();
+                // J5c: replay this epoch's rings again under the new roster, then start a new epoch
+                // before any group, rebuild publication or foreground write.
+                recover();
                 attach(all_devices_);
+                if (can_write())
+                {
+                    recovery_checkpoint();
+                }
             }
             return false;
         }

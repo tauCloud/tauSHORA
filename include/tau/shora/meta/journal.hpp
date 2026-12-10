@@ -3,7 +3,8 @@
 // member's protected auxiliary area, transactions packed into groups, commits that run a data barrier
 // and then write every replica of every group with FUA, epoch restarts after checkpoints, the scan and
 // merge of the rings at recovery through a bounded chunk cache, and the replica scrub. The on-media
-// format is journal_format (S1-4). Not yet used by stripe_array; S1-7c wires it in.
+// format is journal_format (S1-4). stripe_array commits and replays native zone deltas through it
+// (S1-7c).
 //
 // Roster slot i of the journal is member i of the checkpoint_store. A journal object and a reader use
 // the store only during the call they are given it for. Neither is thread-safe; S1-11 adds the locks.

@@ -364,23 +364,25 @@ void native_checksum_batches()
         }
         auto bytes = 129 * 512 * config.data_members();
         native_rig control(base);
+        std::size_t opened = 0;
         {
             stripe_array a(checkpoint_store::assemble(control.metadata.devices), control.devices);
+            opened = control.metadata.scheduler->events;
             a.append(0, byte_buffer(bytes, 71));
         }
-        // Data offsets remain below the conventional arena in this fixture.
-        const auto arena = checkpoint_store::media_size + std::size_t{8} * 4096;
+        // The 129 stripes' checksums travel in the overlay and in one journal transaction (RFC 0023
+        // S1-7c): cut every write, flush and FUA write of the append.
         std::vector<std::size_t> points;
-        for (std::size_t i = 0; i < control.metadata.scheduler->trace.size(); ++i)
+        std::size_t fua = 0;
+        for (auto i = opened; i < control.metadata.scheduler->trace.size(); ++i)
         {
-            const auto& event = control.metadata.scheduler->trace[i];
-            auto pos = event.find(":write:");
-            if (pos != std::string::npos && std::stoull(event.substr(pos + 7)) >= arena)
-            {
-                points.push_back(i);
-            }
+            points.push_back(i);
+            fua += control.metadata.scheduler->trace[i].find(":fua:") != std::string::npos;
         }
-        check(points.size() >= std::size_t{3} * config.members, "append crosses three protected checksum batches");
+        check(
+            fua >= std::size_t{2} * (config.parity() + 1),
+            "the append commits its band and its stripes in the journal"
+        );
         for (auto point : points)
         {
             for (auto fault :
@@ -392,6 +394,8 @@ void native_checksum_batches()
             {
                 native_rig cut(base);
                 bool interrupted = false;
+                std::uint64_t durable = 0;
+                std::size_t appended = 0;
                 {
                     stripe_array a(checkpoint_store::assemble(cut.metadata.devices), cut.devices);
                     cut.metadata.scheduler->plan = fault_plan{point, fault, 511};
@@ -414,9 +418,11 @@ void native_checksum_batches()
                 {
                     cut.restart(loss);
                     stripe_array a(checkpoint_store::assemble(cut.metadata.devices, false), cut.devices);
+                    const auto wp = a.report_zones()[0].wp;
                     check(
-                        a.report_zones()[0].wp == 0 && a.read(0, bytes / 512) == byte_buffer(bytes),
-                        "intermediate checksum roots do not publish uncommitted native stripes"
+                        (wp == 0 && a.read(0, bytes / 512) == byte_buffer(bytes))
+                            || (wp == bytes / 512 && a.read(0, bytes / 512) == byte_buffer(bytes, 71)),
+                        "an interrupted append publishes all of its stripes or none"
                     );
                     ++scenarios;
                 }
@@ -429,14 +435,17 @@ void native_checksum_batches()
                 }
                 {
                     stripe_array a(std::move(store), cut.devices);
-                    a.append(0, byte_buffer(bytes, 73));
+                    durable = a.report_zones()[0].wp;
+                    // Nothing published: rewrite all 129 stripes over the unpublished keys.
+                    appended = durable == 0 ? bytes : std::size_t{512} * config.data_members();
+                    a.append(0, byte_buffer(appended, 73));
                     a.scrub();
                 }
                 cut.restart();
                 {
                     stripe_array a(checkpoint_store::assemble(cut.metadata.devices, false), cut.devices);
                     check(
-                        a.read(0, bytes / 512) == byte_buffer(bytes, 73),
+                        a.read(durable, static_cast<std::uint32_t>(appended / 512)) == byte_buffer(appended, 73),
                         "recovery overwrites unpublished checksum keys before admitting data"
                     );
                 }

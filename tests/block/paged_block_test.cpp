@@ -28,14 +28,20 @@ void offline_translated_growth()
             if (pooled)
             {
                 std::shared_ptr<storage_pool> pool = rig.pool(1);
+                // Opening writes only the recovery checkpoint (RFC 0023 J4).
+                const auto opened = rig.scheduler->events;
                 rejects([&] { pool->grow_volume("v", 1); });
-                check(rig.scheduler->events == 0, "offline pool growth refused before allocation or catalog writes");
+                check(
+                    rig.scheduler->events == opened,
+                    "offline pool growth refused before allocation or catalog writes"
+                );
             }
             else
             {
                 auto array = rig.open(0);
+                const auto opened = rig.scheduler->events;
                 rejects([&] { array->grow_volume("v", 1); });
-                check(rig.scheduler->events == 0, "offline native growth refused before publication");
+                check(rig.scheduler->events == opened, "offline native growth refused before publication");
             }
             rig.restart();
             if (pooled)

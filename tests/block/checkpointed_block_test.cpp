@@ -821,13 +821,14 @@ void joined_block_checkpoints()
     {
         native_rig previous(rig);
         native_rig published(previous);
-        std::uint64_t seq;
         {
             std::shared_ptr<stripe_array> array = block_array(published);
             block_volume block(array, "block");
             block.write(0, byte_buffer(std::size_t{32} * 4096, 95));
-            seq = array->checkpoint_sequence();
         }
+        // The last certificate is the store's, whichever commit wrote it (RFC 0023 10.2, N7).
+        published.restart();
+        const auto seq = checkpoint_store::assemble(published.metadata.devices, false).sequence();
         const auto bank = (seq % 2) * checkpoint_store::bank_size;
         for (unsigned intact : {0U, 1U, 4U})
         {

@@ -3,6 +3,7 @@
 #include <tau/shora/device/zoned_device.hpp>
 #include <tau/shora/meta/checkpoint_store.hpp>
 #include <tau/shora/meta/journal.hpp>
+#include <tau/shora/meta/journal_replay.hpp>
 #include <tau/shora/meta/paged_index.hpp>
 
 namespace tau::shora
@@ -69,6 +70,9 @@ struct array_options
     std::uint32_t dirty_page_limit = paged_index::default_dirty_page_limit;
     // Ring chunks journal recovery retains for the merge and apply (4.6 step 3).
     std::size_t journal_cache_bytes = journal_recovery_cache_bytes;
+    // Assembly only. When the journal proves that an acknowledged transaction is missing, assemble
+    // read-only with the state before the gap instead of failing with errc::corrupt (4.6 step 3).
+    bool accept_journal_loss = false;
 };
 
 // The journal descriptor of the durable native checkpoint (RFC 0023 3.3), as v8 stores it.
@@ -130,6 +134,8 @@ public:
     std::uint64_t append(std::uint32_t zone, std::span<const std::uint8_t> bytes);
     void manage(std::uint32_t index, zone_op operation);
     void flush() const;
+    // Writes a checkpoint now (4.5): the journal folds into it and a new epoch starts.
+    void checkpoint();
     void scrub() const;
     void repair_zone(std::uint32_t index);
     void begin_maintenance(stripe_maintenance_kind kind);
@@ -209,11 +215,14 @@ public:
     void pause_rebuild(bool paused);
     std::optional<stripe_rebuild> rebuild_status() const;
     bool redundancy_restored() const;
-    // The number of durable commits: checkpoints, maintenance, replacement and rebuild publications
-    // and (from S1-7c) journal transactions. A request may commit more than once (a bulk checksum
-    // write commits per batch). Only differences within one object are meaningful. Until S1-7c every
-    // commit is a checkpoint, so it equals the store sequence.
+    // The number of durable commits: checkpoints (including the recovery checkpoint of a writable
+    // assembly), maintenance, replacement and rebuild publications, and journal transactions. A
+    // request may commit more than once (a remap commits before the write). Only differences within
+    // one object are meaningful.
     std::uint64_t checkpoint_sequence() const;
+    // True when assembly accepted a proven journal loss (array_options::accept_journal_loss): the
+    // array is read-only and holds the state before the missing transaction.
+    bool journal_loss() const;
     stripe_journal_layout journal_layout() const;
     // How often this object allocated or copied its whole zone table: once at creation or assembly,
     // and once per growth. Requests and jobs mutate the table in place (S1-7b).
@@ -345,7 +354,27 @@ private:
     bool compact_tails_ = false, rotate_ = false;
     array_options options_;
     stripe_journal_layout journal_;
-    std::uint64_t journal_commits_ = 0; // journal transactions this object committed (S1-7c)
+    std::uint64_t journal_commits_ = 0; // journal transactions this object committed
+    // The writer of the current epoch; null until this object's first durable checkpoint (J4).
+    std::unique_ptr<journal> journal_writer_;
+    bool journal_loss_ = false;
+    // Completion numbers (4.4): every in-place mutation completes one; a commit covers them all.
+    std::uint64_t completed_seq_ = 0, durable_seq_ = 0;
+    // The checksum tree is publishing its own root (membership repair); a checkpoint then must not
+    // capture it again.
+    bool checksum_publishing_ = false;
+    struct replay_sink_impl;
+    journal_format::journal_descriptor journal_descriptor() const;
+    journal_replay::replay_limits replay_limits() const;
+    // Commits the dirty zones as one journal transaction, or as a checkpoint when the rings or the
+    // checksum overlay need one (4.4, 4.5).
+    void commit_zones();
+    // 4.6 steps 2-4 into RAM; writes nothing (J8).
+    void replay_journal();
+    // J4: the checkpoint that starts a new epoch before a writable assembly accepts anything.
+    void recovery_checkpoint();
+    // Decode and replay again on a live object (J5c); refuses unrepresented completions (4.7.1).
+    void recover();
     void create_journal_layout();
     void validate_journal() const;
     // Pages of a full checksum tree plus its copy-on-write reserve; `levels` receives its height.
@@ -367,6 +396,12 @@ private:
         const std::vector<std::vector<std::uint32_t>>& sums,
         const std::function<void()>& finish = {}
     );
+    // Checksum index changes for consecutive stripes from `first`, one CRC per member each.
+    std::vector<paged_index::index_change> checksum_changes(
+        std::uint32_t zone,
+        std::size_t first,
+        std::span<const std::uint32_t> sums
+    ) const;
     paged_index::root_publisher index_publisher(const std::string& id, std::function<void()> commit = {});
     const index_state& index(const std::string& id) const;
     std::map<std::string, std::weak_ptr<void>> volume_leases_;
