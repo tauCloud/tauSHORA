@@ -68,13 +68,13 @@ stripe_rebuild stripe_array::decode_rebuild(decoder& d) const
 
 std::optional<stripe_rebuild> stripe_array::rebuild_status() const
 {
-    std::scoped_lock lock(mutex_);
+    const std::shared_lock state(sync_->state);
     return rebuild_;
 }
 
 bool stripe_array::redundancy_restored() const
 {
-    std::scoped_lock lock(mutex_);
+    const std::shared_lock state(sync_->state);
     return !rebuild_ && store_.healthy()
            && std::all_of(
                indexes_.begin(),
@@ -85,13 +85,13 @@ bool stripe_array::redundancy_restored() const
 
 std::uint64_t stripe_array::checkpoint_sequence() const
 {
-    std::scoped_lock lock(mutex_);
+    const std::shared_lock state(sync_->state);
     return checked_add(store_.sequence(), journal_commits_);
 }
 
 void stripe_array::pause_rebuild(bool paused)
 {
-    std::scoped_lock lock(mutex_);
+    const exclusive_section section(*this);
     require_mutable();
     require(can_write(), errc::read_only, "pause requires enrolled writable rebuild membership");
     require_value(rebuild_, errc::read_only, "pause requires enrolled writable rebuild membership").paused = paused;
@@ -100,7 +100,7 @@ void stripe_array::pause_rebuild(bool paused)
 
 void stripe_array::begin_replacement(const std::map<std::uint32_t, stripe_replacement>& replacements)
 {
-    std::scoped_lock lock(mutex_);
+    const exclusive_section section(*this);
     require_mutable();
     // An assembly that accepted a journal loss is read-only: maintenance publications would write.
     require(!journal_loss_, errc::read_only, "native array accepted a journal loss and is read-only");
@@ -127,8 +127,13 @@ void stripe_array::begin_replacement(const std::map<std::uint32_t, stripe_replac
         errc::no_space,
         "native geometry lacks rebuilding metadata reserve"
     );
+    std::uint32_t active = 0;
+    {
+        const std::scoped_lock lock(sync_->pending);
+        active = sync_->active_zones;
+    }
     require(
-        !geometry_.max_active || active_zones_ + 1 < geometry_.max_active,
+        !geometry_.max_active || active + 1 < geometry_.max_active,
         errc::resource,
         "finish active zones to reserve rebuilding resources"
     );
@@ -190,7 +195,7 @@ void stripe_array::begin_replacement(const std::map<std::uint32_t, stripe_replac
         }
         catch (...)
         {
-            poisoned_ = true;
+            poison();
             throw;
         }
     }
@@ -208,7 +213,7 @@ void stripe_array::begin_replacement(const std::map<std::uint32_t, stripe_replac
     {
         if (store_.maintenance())
         {
-            poisoned_ = true;
+            poison();
         }
         throw;
     }
@@ -241,7 +246,7 @@ void stripe_array::repair_tail_member(std::uint32_t index, std::uint32_t member)
 
 bool stripe_array::step_rebuild(std::size_t max_bytes)
 {
-    std::scoped_lock lock(mutex_);
+    const exclusive_section section(*this);
     require_mutable();
     require(!journal_loss_, errc::read_only, "native array accepted a journal loss and is read-only");
     auto& job = require_value(rebuild_, errc::invalid, "no native member rebuild to resume");
@@ -353,7 +358,7 @@ bool stripe_array::step_rebuild(std::size_t max_bytes)
                         errc::corrupt,
                         "rebuild target reset outside its pending zone"
                     );
-                    target->manage_zone(z.band, zone_op::reset);
+                    manage_band({target}, z.band, zone_op::reset);
                     scan.prefix = scan.cursor = 0;
                     scan.phase = rebuild_scan::phase_kind::copy;
                 }
@@ -389,7 +394,7 @@ bool stripe_array::step_rebuild(std::size_t max_bytes)
                 errc::corrupt,
                 "rebuilt native stripe failed readback"
             );
-            target->manage_zone(z.band, zone_op::close);
+            manage_band({target}, z.band, zone_op::close);
             scan.prefix += chunk;
             job.zone = index;
             job.member = member;
@@ -421,7 +426,7 @@ bool stripe_array::step_rebuild(std::size_t max_bytes)
             repair_tail_member(index, member);
             if (count && z.state == zone_state::full && devices_[member]->report_zone(z.band).state != zone_state::full)
             {
-                devices_[member]->manage_zone(z.band, zone_op::finish);
+                manage_band({devices_[member]}, z.band, zone_op::finish);
             }
         }
         if (const auto& referenced = zones_[index].referenced; referenced.length)
@@ -442,7 +447,7 @@ bool stripe_array::step_rebuild(std::size_t max_bytes)
     }
     catch (...)
     {
-        poisoned_ = true;
+        poison();
         throw;
     }
 }

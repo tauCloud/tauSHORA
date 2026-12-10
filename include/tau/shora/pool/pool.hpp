@@ -150,7 +150,7 @@ public:
     void index_apply(
         const std::string& name,
         std::span<const paged_index::index_change> changes,
-        std::optional<byte_buffer> context,
+        const std::optional<byte_buffer>& context,
         const std::shared_ptr<void>& lease
     );
     // FLUSH: every request completed before the call is durable when it returns. Commits data groups

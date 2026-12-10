@@ -25,6 +25,7 @@ option("uring")
 option_end()
 option("sanitizers")
     set_default(false)
+    set_description("y: AddressSanitizer and UBSan; thread: ThreadSanitizer (RFC 0023 F8)")
 option_end()
 option("per_request_durability")
     set_default(false)
@@ -36,7 +37,10 @@ end
 if has_config("uring") then
     add_requires("pkgconfig::liburing", {system = true})
 end
-if has_config("sanitizers") then
+if get_config("sanitizers") == "thread" then
+    add_cxxflags("-fsanitize=thread", "-fno-omit-frame-pointer")
+    add_ldflags("-fsanitize=thread")
+elseif has_config("sanitizers") then
     add_cxxflags("-fsanitize=address,undefined", "-fno-omit-frame-pointer")
     add_ldflags("-fsanitize=address,undefined")
 end

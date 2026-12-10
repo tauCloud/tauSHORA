@@ -18,7 +18,8 @@ const std::vector<std::uint32_t>& stripe_array::volume(const std::string& id) co
 
 std::shared_ptr<void> stripe_array::acquire_volume(const std::string& id)
 {
-    std::scoped_lock lock(mutex_);
+    // Requests read the leases without L4; none is in progress while the map changes.
+    const exclusive_section section(*this);
     (void)volume(id);
     auto& owner = volume_leases_[id];
     require(owner.expired(), errc::resource, "native volume already has an active view");
@@ -50,7 +51,7 @@ void stripe_array::authorize_zone(std::uint32_t zone, const std::shared_ptr<void
 
 std::vector<std::string> stripe_array::volume_ids() const
 {
-    std::scoped_lock lock(mutex_);
+    const std::shared_lock state(sync_->state);
     std::vector<std::string> ids;
     for (const auto& [id, extents] : volumes_)
     {
@@ -98,7 +99,7 @@ void stripe_array::publish_volumes(std::map<std::string, std::vector<std::uint32
 
 void stripe_array::create_volume(const std::string& id, std::uint32_t count)
 {
-    std::scoped_lock lock(mutex_);
+    const exclusive_section section(*this);
     require_mutable();
     require(
         !id.empty() && id.size() <= 128 && !volumes_.contains(id),
@@ -112,7 +113,7 @@ void stripe_array::create_volume(const std::string& id, std::uint32_t count)
 
 void stripe_array::initialize_volumes(const std::map<std::string, std::uint32_t>& volumes)
 {
-    std::scoped_lock lock(mutex_);
+    const exclusive_section section(*this);
     require_mutable();
     require(
         volumes_.empty() && !volumes.empty() && !rebuild_ && !maintenance_,
@@ -144,7 +145,7 @@ void stripe_array::initialize_volumes(const std::map<std::string, std::uint32_t>
 
 void stripe_array::grow_pool(std::uint32_t count)
 {
-    std::scoped_lock lock(mutex_);
+    const exclusive_section section(*this);
     require_mutable();
     require(!rebuild_ && !maintenance_, errc::resource, "finish native jobs before extending the zone map");
     require(
@@ -177,7 +178,7 @@ void stripe_array::grow_pool(std::uint32_t count)
 
 void stripe_array::grow_volume(const std::string& id, std::uint32_t count)
 {
-    std::scoped_lock lock(mutex_);
+    const exclusive_section section(*this);
     require_mutable();
     const auto& owned = volume(id);
     require(
@@ -205,14 +206,14 @@ void stripe_array::grow_volume(const std::string& id, std::uint32_t count)
 stripe_zone_report stripe_array::volume_zone_report(const std::vector<std::uint32_t>& extents, std::size_t zone) const
 {
     require_live();
-    const auto& z = mapping(extents[zone]);
+    const auto z = snapshot(extents[zone]);
     const auto start = checked_mul(zone, zone_blocks());
     return {z.generation, start, zone_blocks(), capacity_blocks(), start + write_pointer(z), z.state};
 }
 
 stripe_zone_report stripe_array::report_volume_zone(const std::string& id, std::uint64_t zone) const
 {
-    std::scoped_lock lock(mutex_);
+    const std::shared_lock state(sync_->state);
     const auto& extents = volume(id);
     require(zone < extents.size(), errc::bounds, "volume zone out of range");
     return volume_zone_report(extents, zone);
@@ -220,7 +221,7 @@ stripe_zone_report stripe_array::report_volume_zone(const std::string& id, std::
 
 std::vector<stripe_zone_report> stripe_array::report_volume(const std::string& id) const
 {
-    std::scoped_lock lock(mutex_);
+    const std::shared_lock state(sync_->state);
     const auto& extents = volume(id);
     std::vector<stripe_zone_report> report;
     report.reserve(extents.size());
@@ -242,7 +243,6 @@ std::function<byte_buffer()> stripe_array::prepare_stripe_read(
     {
         return {};
     }
-    std::scoped_lock lock(mutex_);
     if (store_.config().layout == raid_layout::stripe)
     {
         return fetch;
@@ -271,7 +271,8 @@ std::function<byte_buffer()> stripe_array::record_read(
     bool verify_shard
 ) const
 {
-    std::scoped_lock lock(mutex_);
+    const operation op(*this);
+    const std::shared_lock state(sync_->state);
     require_live();
     const auto& extents = volume(id);
     const auto logical = lba / zone_blocks();
@@ -279,7 +280,7 @@ std::function<byte_buffer()> stripe_array::record_read(
     {
         return {};
     }
-    const auto& zone = mapping(extents[logical]);
+    const auto zone = snapshot(extents[logical]);
     const auto position = (lba % zone_blocks()) * geometry_.block_size;
     const auto bytes = static_cast<std::uint64_t>(sectors) * geometry_.block_size;
     const auto stripe = position / stripe_bytes();
@@ -334,7 +335,8 @@ std::function<byte_buffer()> stripe_array::record_read(
 
 byte_buffer stripe_array::read_volume(const std::string& id, std::uint64_t lba, std::uint32_t blocks) const
 {
-    std::scoped_lock lock(mutex_);
+    const operation op(*this);
+    const std::shared_lock state(sync_->state);
     const auto& extents = volume(id);
     auto total = checked_mul(extents.size(), zone_blocks());
     require(
@@ -370,22 +372,20 @@ void stripe_array::write_volume(
     bool fua
 )
 {
-    std::scoped_lock lock(mutex_);
-    const auto& extents = volume(id);
-    auto index = lba / zone_blocks();
-    require(index < extents.size(), errc::bounds, "native volume write out of bounds");
-    if (update)
+    std::uint32_t zone = 0;
     {
-        require(this->index(update->id).owner == id && !id.empty(), errc::invalid, "unexpected embedded map owner");
+        // The volume map changes only in exclusive sections, which drain requests (write_zone holds one).
+        const std::shared_lock state(sync_->state);
+        const auto& extents = volume(id);
+        auto index = lba / zone_blocks();
+        require(index < extents.size(), errc::bounds, "native volume write out of bounds");
+        if (update)
+        {
+            require(this->index(update->id).owner == id && !id.empty(), errc::invalid, "unexpected embedded map owner");
+        }
+        zone = extents[index];
     }
-    write_locked(
-        checked_add(checked_mul(extents[index], zone_blocks()), lba % zone_blocks()),
-        bytes,
-        lease,
-        update,
-        verification,
-        fua
-    );
+    write_zone(zone, lba % zone_blocks(), bytes, lease, update, verification, fua);
 }
 
 std::uint64_t stripe_array::append_volume(
@@ -396,24 +396,15 @@ std::uint64_t stripe_array::append_volume(
     bool fua
 )
 {
-    std::scoped_lock lock(mutex_);
-    require_live();
-    const auto& extents = volume(id);
-    require(index < extents.size(), errc::bounds, "native volume append out of bounds");
-    require(
-        mapping(extents[index]).state != zone_state::full,
-        errc::invalid,
-        "cannot append to a full native volume zone"
-    );
-    auto relative = write_pointer(mapping(extents[index]));
-    write_locked(
-        checked_add(checked_mul(extents[index], zone_blocks()), relative),
-        bytes,
-        lease,
-        nullptr,
-        default_stripe_verification,
-        fua
-    );
+    std::uint32_t zone = 0;
+    {
+        const std::shared_lock state(sync_->state);
+        require_live();
+        const auto& extents = volume(id);
+        require(index < extents.size(), errc::bounds, "native volume append out of bounds");
+        zone = extents[index];
+    }
+    const auto relative = write_zone(zone, UINT64_MAX, bytes, lease, nullptr, default_stripe_verification, fua);
     return checked_add(checked_mul(index, zone_blocks()), relative);
 }
 
@@ -424,9 +415,13 @@ void stripe_array::manage_volume(
     const std::shared_ptr<void>& lease
 )
 {
-    std::scoped_lock lock(mutex_);
-    const auto& extents = volume(id);
-    require(index < extents.size(), errc::bounds, "native volume management out of bounds");
-    manage_locked(extents[index], operation, lease);
+    std::uint32_t zone = 0;
+    {
+        const std::shared_lock state(sync_->state);
+        const auto& extents = volume(id);
+        require(index < extents.size(), errc::bounds, "native volume management out of bounds");
+        zone = extents[index];
+    }
+    manage_zone_op(zone, operation, lease);
 }
 } // namespace tau::shora

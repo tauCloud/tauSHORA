@@ -2,6 +2,7 @@
 #include "queues.hpp"
 
 #include <algorithm>
+#include <new>
 #include <utility>
 
 namespace tau::shora::io
@@ -114,11 +115,16 @@ public:
         {
             return; // abandoned
         }
+        if (!boxes_.submitted(r))
+        {
+            state_.record(std::make_exception_ptr(std::bad_alloc()));
+            return;
+        }
         if (simulated_)
         {
             try
             {
-                state_.pending.emplace_back(this, &r);
+                state_.pending.push_back({this, &r, state_.submissions++});
                 state_.trace.push_back(event(false, r));
             }
             catch (...)
@@ -129,43 +135,82 @@ public:
         }
         if (run(r))
         {
-            done_.push(r);
+            boxes_.completed(r);
         }
     }
 
     std::size_t reap(bool wait) noexcept override
     {
+        const void* me = this_submitter();
         request_list done;
         {
-            const std::scoped_lock lock(state_.mutex);
+            std::unique_lock lock(state_.mutex);
             if (state_.cut_pending())
             {
                 return 0;
             }
-            if (simulated_ && wait && !state_.pending.empty())
+            if (simulated_ && wait)
             {
-                const auto pick = static_cast<std::size_t>(state_.next() % state_.pending.size());
-                const auto [owner, r] = state_.pending[pick];
+                // The caller executes one of its own pending requests, of any queue of the engine, chosen
+                // in the seeded order among those no earlier request of their band waits ahead of. When
+                // another thread's request is ahead of all of them, it waits for that thread to execute
+                // it: the oldest pending request is always its owner's to run, so someone progresses.
+                std::size_t eligible = 0;
+                while ((eligible = eligible_count(me)) == 0)
+                {
+                    if (state_.cut_pending()
+                        || std::none_of(
+                            state_.pending.begin(),
+                            state_.pending.end(),
+                            [&](const auto& p) { return p.r->submitter == me; }
+                        ))
+                    {
+                        return 0;
+                    }
+                    state_.executed.wait(lock);
+                }
+                auto chosen = static_cast<std::size_t>(state_.next() % eligible);
+                std::size_t pick = 0;
+                for (; pick < state_.pending.size(); ++pick)
+                {
+                    if (is_eligible(pick, me) && chosen-- == 0)
+                    {
+                        break;
+                    }
+                }
+                const auto entry = state_.pending[pick];
                 state_.pending[pick] = state_.pending.back();
                 state_.pending.pop_back();
-                if (!static_cast<local_queue*>(owner)->run(*r))
+                state_.executed.notify_all();
+                auto& owner = *static_cast<local_queue*>(entry.owner);
+                if (!owner.run(*entry.r))
                 {
                     return 0;
                 }
                 try
                 {
-                    state_.trace.push_back(static_cast<local_queue*>(owner)->event(true, *r));
+                    state_.trace.push_back(owner.event(true, *entry.r));
                 }
                 catch (...)
                 {
                     state_.record(std::current_exception());
                     return 0;
                 }
-                done.push(*r);
+                // Delivered here even when it belongs to another queue: it is the caller's.
+                owner.boxes_.completed(*entry.r);
+                done = owner.boxes_.take(me);
+                if (&owner != this)
+                {
+                    auto own = boxes_.take(me);
+                    while (request* r = own.pop())
+                    {
+                        done.push(*r);
+                    }
+                }
             }
             else
             {
-                done = std::exchange(done_, {});
+                done = boxes_.take(me);
             }
         }
         std::size_t count = 0;
@@ -204,8 +249,58 @@ private:
     // The shared mutex is held.
     void drop() noexcept
     {
-        done_ = {};
-        std::erase_if(state_.pending, [&](const auto& p) { return p.first == this; });
+        boxes_.clear();
+        std::erase_if(state_.pending, [&](const auto& p) { return p.owner == this; });
+        state_.executed.notify_all();
+    }
+
+    // The band whose writes and zone operations run in submission order (7.1): the zone of a zoned
+    // device. Reads, flushes and conventional devices have none.
+    std::uint64_t band(const request& r) const noexcept
+    {
+        if (zoned_ == nullptr || r.op == opcode::read || r.op == opcode::flush)
+        {
+            return UINT64_MAX;
+        }
+        if (r.op != opcode::write)
+        {
+            return r.offset;
+        }
+        const auto& g = zoned_->geometry();
+        return r.offset / (g.zone_blocks * g.block_size);
+    }
+
+    // Pending request `i` is `submitter`'s and no earlier pending request of its queue shares its band.
+    // The shared mutex is held.
+    bool is_eligible(std::size_t i, const void* submitter) const noexcept
+    {
+        const auto& p = state_.pending[i];
+        if (p.r->submitter != submitter)
+        {
+            return false;
+        }
+        const auto& owner = *static_cast<const local_queue*>(p.owner);
+        const auto b = owner.band(*p.r);
+        if (b == UINT64_MAX)
+        {
+            return true;
+        }
+        return std::none_of(
+            state_.pending.begin(),
+            state_.pending.end(),
+            [&](const auto& other)
+            { return other.owner == p.owner && other.sequence < p.sequence && owner.band(*other.r) == b; }
+        );
+    }
+
+    std::size_t eligible_count(const void* submitter) const noexcept
+    {
+        std::size_t count = 0;
+        for (std::size_t i = 0; i < state_.pending.size(); ++i)
+        {
+            count += is_eligible(i, submitter) ? 1 : 0;
+        }
+        return count;
     }
 
     // Executes `r`; false when it met a cut, which is recorded. The shared mutex is held.
@@ -233,7 +328,7 @@ private:
     zoned_device* zoned_;
     bool simulated_;
     bool stopped_ = false;
-    request_list done_; // inline: executed, waiting for reap
+    mailboxes boxes_; // executed, waiting for their submitter's reap
 };
 } // namespace
 
@@ -357,6 +452,7 @@ void batch::complete(request& r) noexcept
     auto& e = *static_cast<entry*>(r.context);
     e.completed = true;
     --e.owner->outstanding_;
+    e.owner->failed_ = e.owner->failed_ || !r.result;
 }
 
 // A recorded cut ends the batch; run() quiesces the engine before the exception leaves it.
@@ -384,7 +480,8 @@ void batch::wait()
         e.target->submit(e.r);
         e.target->reap(false);
         rethrow_cut();
-        failed = std::ranges::any_of(entries_, [](const entry& x) { return x.completed && !x.r.result; });
+        // Only completed requests are read: a backend may still be writing the others' results.
+        failed = failed_;
     }
     while (outstanding_ > 0)
     {

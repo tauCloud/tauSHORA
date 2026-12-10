@@ -1,4 +1,5 @@
 #pragma once
+#include <tau/shora/base/ranked_mutex.hpp>
 #include <tau/shora/meta/checkpoint_store.hpp>
 
 #include <array>
@@ -271,7 +272,7 @@ private:
     byte_buffer live_context_;
     std::optional<pending_capture> pending_;
     bool poisoned_ = false, cache_publications_ = false;
-    mutable std::mutex mutex_;
+    mutable ranked_mutex mutex_{lock_rank::index};
     void geometry();
     void format(bool whole_auxiliary);
     void recover(std::span<const std::uint8_t> bytes);

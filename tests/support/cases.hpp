@@ -132,4 +132,8 @@ void io_queue_tests();
 void io_thread_queue_tests();
 void native_band_reorder(unsigned layout);
 void io_uring_tests();
+void lock_rank_tests();
+void io_submitter_delivery();
+void native_concurrency(unsigned layout);
+void native_concurrency_interleavings();
 } // namespace tau::shora::test

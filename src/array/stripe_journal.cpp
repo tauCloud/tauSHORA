@@ -47,50 +47,57 @@ jr::replay_limits stripe_array::replay_limits() const
 
 bool stripe_array::journal_loss() const
 {
-    std::scoped_lock lock(mutex_);
+    const std::shared_lock state(sync_->state);
     return journal_loss_;
 }
 
 void stripe_array::checkpoint()
 {
-    std::scoped_lock lock(mutex_);
+    const exclusive_section section(*this);
     require_live();
     publish();
 }
 
-void stripe_array::commit_pending()
+// What a capture takes from one dirty zone under its lock (4.4): the delta's fields and the swapped
+// journal buffers.
+struct stripe_array::captured_zone
 {
-    require_live();
-    if (completed_seq_ == durable_seq_)
-    {
-        return; // nothing completed since the last commit: a FLUSH issues no I/O
-    }
-    // Every completed request is represented in the state commit_zones captures (no staging before
-    // S1-12b), so one round covers the target and the loop of 4.4 ends after it.
-    const auto target = completed_seq_;
-    try
-    {
-        commit_zones();
-        require(durable_seq_ >= target, errc::invalid, "a native commit left completed requests uncovered");
-    }
-    catch (...)
-    {
-        // Any commit failure poisons, I/O or not (4.4): the FLUSH never reports success, and nothing
-        // completed may be served from a state that might not be what the media will recover.
-        poisoned_ = true;
-        throw;
-    }
-}
+    jf::zone_delta_fields fields;
+    byte_buffer tail_patch;
+    std::vector<std::uint32_t> sums;
+};
+
+// One dirty index: its ordinal, the swapped changes, and the contexts before and after.
+struct stripe_array::captured_index
+{
+    std::uint16_t ordinal = 0;
+    std::map<std::uint64_t, std::optional<paged_index::index_payload>> changes;
+    byte_buffer before, after;
+};
 
 void stripe_array::data_barrier(bool skip_metadata)
 {
-    // The flushes go out together and the barrier ends when all have completed (7.1); the journal's FUA
-    // writes are submitted only after that (J1).
+    // Taken before the flushes: a write that completes later marks its slot again for the next barrier
+    // (J1). The flushes go out together and the barrier ends when all have completed (7.1); the
+    // journal's FUA writes are submitted only after that.
+    std::vector<bool> dirty;
+    {
+        const std::scoped_lock lock(sync_->pending);
+        dirty = sync_->data_dirty;
+        for (std::size_t i = 0; i < dirty.size(); ++i)
+        {
+            const bool skipped = devices_[i] && skip_metadata && store_.shares_flush_domain(i, *devices_[i]);
+            if (!skipped)
+            {
+                sync_->data_dirty[i] = false;
+            }
+        }
+    }
     io::batch flushes(store_.io());
     std::vector<const void*> domains;
     for (std::size_t i = 0; i < devices_.size(); ++i)
     {
-        if (!data_dirty_[i] || !devices_[i] || (skip_metadata && store_.shares_flush_domain(i, *devices_[i])))
+        if (!dirty[i] || !devices_[i] || (skip_metadata && store_.shares_flush_domain(i, *devices_[i])))
         {
             continue;
         }
@@ -103,35 +110,25 @@ void stripe_array::data_barrier(bool skip_metadata)
         }
     }
     flushes.run();
-    std::fill(data_dirty_.begin(), data_dirty_.end(), false);
+    test_point("barrier.flushed");
 }
 
-// The index_delta entries of every dirty index (4.3): its coalesced changes in ascending keys and the
-// patches that turn the committed context into the live one. Each entry fits an empty group: a larger
-// change set or patch is split, and every entry carries the context it leaves, so replay checks the
-// CRC after each one. `contexts` receives each dirty index's live context.
-void stripe_array::add_index_deltas(
-    journal_transaction& txn,
-    std::vector<std::pair<index_state*, byte_buffer>>& contexts
-)
+// The index_delta entries of every captured index (4.3): its coalesced changes in ascending keys and
+// the patches that turn the captured context before into the one after. Each entry fits an empty group:
+// a larger change set or patch is split, and every entry carries the context it leaves, so replay
+// checks the CRC after each one.
+void stripe_array::add_index_deltas(journal_transaction& txn, std::vector<captured_index>& indexes)
 {
     // Room for one entry's changes and patches in an empty group.
     const auto room = txn.group_max_bytes() - jf::header_bytes - jf::entry_header_bytes - jf::index_delta_fixed_bytes;
-    std::uint16_t slot = 0;
     std::vector<jf::index_change_record> changes;
     std::vector<jf::context_patch> patches;
     std::vector<jf::context_patch> entry;
-    for (auto& [id, item] : indexes_)
+    for (auto& item : indexes)
     {
-        const auto ordinal = slot++;
-        if (!item.dirty)
-        {
-            continue;
-        }
-        require(id != checksum_index, errc::invalid, "the checksum index is journaled as zone sums");
-        auto after = item.tree->context();
+        const auto& after = item.after;
         changes.clear();
-        for (const auto& [key, value] : item.pending)
+        for (const auto& [key, value] : item.changes)
         {
             auto& record = changes.emplace_back();
             record.key = key;
@@ -142,14 +139,13 @@ void stripe_array::add_index_deltas(
             }
         }
         patches.resize(64);
-        patches.resize(value_or_throw(jf::diff_context(item.committed_context, after, patches)));
-        if (changes.empty() && patches.empty() && after.size() == item.committed_context.size())
+        patches.resize(value_or_throw(jf::diff_context(item.before, after, patches)));
+        if (changes.empty() && patches.empty() && after.size() == item.before.size())
         {
-            contexts.emplace_back(&item, std::move(after));
             continue;
         }
-        // The context each entry leaves: the committed one resized, with the patches so far.
-        auto working = item.committed_context;
+        // The context each entry leaves: the one before resized, with the patches so far.
+        auto working = item.before;
         working.resize(after.size());
         std::size_t change = 0;
         std::size_t patch = 0;
@@ -178,7 +174,7 @@ void stripe_array::add_index_deltas(
             }
             txn.add(
                 jf::index_delta{
-                    .index_slot = ordinal,
+                    .index_slot = item.ordinal,
                     .changes = std::span(changes).subspan(change, take),
                     .context_length_after = static_cast<std::uint32_t>(after.size()),
                     .context_crc_after = crc32c(working),
@@ -187,7 +183,6 @@ void stripe_array::add_index_deltas(
             );
             change += take;
         } while (change < changes.size() || patch < patches.size());
-        contexts.emplace_back(&item, std::move(after));
     }
 }
 
@@ -203,110 +198,308 @@ bool stripe_array::overlay_due() const
     );
 }
 
-void stripe_array::commit_zones()
+void stripe_array::commit_captured(std::unique_lock<ranked_shared_mutex>& state, bool hold)
 {
     require(can_write(), errc::read_only, "native array is read-only");
     // A band release (reset, remap) is a journaled band_after like any other change (S1-8a1): once the
     // transaction is durable, so is the release, and the band is reclaimable (B1, 4.4).
+    //
+    // A transaction is journaled only while no overlay is due (4.5): replay then rebuilds overlays a
+    // checkpoint can always capture. The check runs here, under L4 exclusive, against exactly the state
+    // the transaction captures; changes staged after the capture belong to the next one (S1-11).
     if (!journal_writer_ || journal_writer_->checkpoint_due() || overlay_due())
     {
         publish();
         return;
     }
-    journal_transaction txn(journal_.group_max_bytes, journal_.region_bytes);
-    std::vector<std::uint32_t> sums;
-    for (auto index : dirty_zones_)
+    // Capture (4.4): pointer swaps only, O(dirty zones + dirty indexes); nothing is encoded or hashed.
+    std::vector<captured_zone> zones;
+    std::vector<captured_index> indexes;
+    std::uint64_t cut = 0;
     {
-        const auto& r = zones_[index];
-        const auto& z = r.current;
-        auto state = z.state;
-        if (state == zone_state::implicit_open || state == zone_state::explicit_open)
+        std::vector<std::uint32_t> dirty;
         {
-            // Open and close are volatile (2.2): an open zone comes back closed, or empty.
-            state = valid_bytes(z) ? zone_state::closed : zone_state::empty;
+            const std::scoped_lock lock(sync_->pending);
+            dirty.swap(sync_->dirty_zones);
+            cut = sync_->completed;
+            sync_->journal_bytes = 0;
+            sync_->committing = true;
+            ++sync_->stats.captures;
         }
-        // A tail that only grew since the last commit is an append patch at the committed length;
-        // sealed stripes or a new generation replace it (4.3).
-        const bool replaced = z.generation != r.committed_generation || z.sealed != r.committed_sealed;
-        const std::uint32_t offset = replaced ? 0 : r.committed_tail;
-        require(offset <= z.tail.size(), errc::corrupt, "native tail shrank without sealing a stripe");
-        jf::zone_delta delta{
-            .fields =
-                {
-                    .zone = index,
-                    .generation_before = r.committed_generation,
-                    .generation_after = z.generation,
-                    .state_after = static_cast<std::uint8_t>(state),
-                    .band_after = z.band,
-                    .sealed_before = r.committed_sealed,
-                    .sealed_after = static_cast<std::uint32_t>(z.sealed),
-                    .width = store_.config().members,
-                    .tail_offset = offset,
-                    .tail_length_after = static_cast<std::uint32_t>(z.tail.size()),
-                    .tail_crc_after = crc32c(z.tail),
-                },
-            .sums = {},
-            .tail_patch = std::span(z.tail).subspan(offset),
-        };
-        sums.clear();
-        for (std::size_t stripe = delta.fields.sealed_base(); stripe < z.sealed; ++stripe)
+        zones.reserve(dirty.size());
+        for (auto index : dirty)
         {
-            const auto shard = stripe_checksums(z, stripe);
-            sums.insert(sums.end(), shard.begin(), shard.end());
+            auto& r = zones_[index];
+            const std::scoped_lock zone(*r.lock);
+            const auto& z = r.current;
+            auto state_after = z.state;
+            if (state_after == zone_state::implicit_open || state_after == zone_state::explicit_open)
+            {
+                // Open and close are volatile (2.2): an open zone comes back closed, or empty.
+                state_after = valid_bytes(z) ? zone_state::closed : zone_state::empty;
+            }
+            // A tail that only grew since the last capture is an append patch at the captured length;
+            // sealed stripes or a new generation replace it (4.3).
+            const bool replaced = r.tail_replaced();
+            const std::uint32_t offset = replaced ? 0 : r.committed_tail;
+            require(
+                offset + r.journal_tail.size() == z.tail.size(),
+                errc::corrupt,
+                "native journal tail does not follow its zone"
+            );
+            auto& c = zones.emplace_back();
+            c.fields = {
+                .zone = index,
+                .generation_before = r.committed_generation,
+                .generation_after = z.generation,
+                .state_after = static_cast<std::uint8_t>(state_after),
+                .band_after = z.band,
+                .sealed_before = r.committed_sealed,
+                .sealed_after = static_cast<std::uint32_t>(z.sealed),
+                .width = store_.config().members,
+                .tail_offset = offset,
+                .tail_length_after = static_cast<std::uint32_t>(z.tail.size()),
+                .tail_crc_after = r.tail_crc,
+            };
+            c.tail_patch.swap(r.journal_tail);
+            c.sums.swap(r.pending_sums);
+            r.commit();
         }
-        delta.sums = sums;
-        txn.add(delta);
+        // J3: the index changes ride in the transaction of the zone changes their values reference.
+        std::uint16_t slot = 0;
+        for (auto& [id, item] : indexes_)
+        {
+            const auto ordinal = slot++;
+            if (!item.dirty)
+            {
+                continue;
+            }
+            require(id != checksum_index, errc::invalid, "the checksum index is journaled as zone sums");
+            auto& c = indexes.emplace_back();
+            c.ordinal = ordinal;
+            c.changes.swap(item.pending);
+            c.after = item.tree->context();
+            c.before = std::exchange(item.committed_context, c.after);
+            item.dirty = false;
+        }
     }
-    // J3: the index changes ride in the transaction of the zone changes their values reference.
-    std::vector<std::pair<index_state*, byte_buffer>> contexts;
-    bool overflow = false;
+    const auto owners = bands_.capture();
+    // Everything below works on the captured buffers: foreground requests proceed meanwhile.
+    if (!hold)
+    {
+        state.unlock();
+    }
+    auto failed = [&]
+    {
+        poison();
+        {
+            const std::scoped_lock lock(sync_->pending);
+            sync_->committing = false;
+        }
+        sync_->changed.notify_all();
+    };
     try
     {
-        add_index_deltas(txn, contexts);
-    }
-    catch (const error& e)
-    {
-        if (e.code != errc::no_space)
+        journal_transaction txn(journal_.group_max_bytes, journal_.region_bytes);
+        for (auto& c : zones)
         {
-            throw;
+            require(
+                c.sums.size()
+                    == static_cast<std::size_t>(c.fields.sealed_after - c.fields.sealed_base()) * c.fields.width,
+                errc::corrupt,
+                "native journal sums do not follow their zone"
+            );
+            txn.add(jf::zone_delta{.fields = c.fields, .sums = c.sums, .tail_patch = c.tail_patch});
         }
-        overflow = true; // larger than a ring: a checkpoint publishes the overlays instead
-    }
-    if (overflow || !journal_writer_->fits(txn))
-    {
-        publish();
-        return;
-    }
-    // A transaction is journaled only while no overlay is due (4.5): replay then rebuilds overlays a
-    // checkpoint can always capture.
-    require(!overlay_due(), errc::invalid, "a due index overlay must checkpoint instead of journaling");
-    // J1: the stripes the deltas reference sit in the members' volatile caches until the barrier
-    // flushes each written flush domain once. Tails live in the transaction itself.
-    try
-    {
+        bool overflow = false;
+        try
+        {
+            add_index_deltas(txn, indexes);
+        }
+        catch (const error& e)
+        {
+            if (e.code != errc::no_space)
+            {
+                throw;
+            }
+            overflow = true; // larger than a ring: a checkpoint publishes the overlays instead
+        }
+        if (overflow || !journal_writer_->fits(txn) || test_point("commit.fits"))
+        {
+            // The capture is superseded: a checkpoint records everything, the captured state included,
+            // and makes the live owners of every band changed since the last durable commit durable.
+            if (!hold)
+            {
+                state.lock();
+            }
+            bands_.restore(owners);
+            {
+                const std::scoped_lock lock(sync_->pending);
+                sync_->committing = false;
+            }
+            publish();
+            return;
+        }
+        // J1: the stripes the deltas reference sit in the members' volatile caches until the barrier
+        // flushes each written flush domain once. Tails live in the transaction itself.
         journal_writer_->commit(store_, txn, [this] { data_barrier(false); });
+        if (!txn.empty())
+        {
+            ++journal_commits_;
+        }
     }
     catch (...)
     {
-        poisoned_ = true;
+        failed();
         throw;
     }
-    bands_.durable();
-    for (auto index : dirty_zones_)
+    // Only the captured owners become durable; later changes wait for their own commit (B1, 4.4).
+    bands_.durable(owners);
     {
-        zones_[index].commit();
+        const std::scoped_lock lock(sync_->pending);
+        sync_->durable = std::max(sync_->durable, cut);
+        sync_->committing = false;
+        // Completions after the cut start the timer again: they waited at most as long as this
+        // commit, so the next round is due a full interval from now, not at once.
+        if (sync_->completed > sync_->durable)
+        {
+            sync_->dirty_since = std::chrono::steady_clock::now();
+        }
     }
-    dirty_zones_.clear();
-    for (auto& [item, context] : contexts)
+    sync_->changed.notify_all();
+}
+
+void stripe_array::commit_until(std::uint64_t target)
+{
+    std::unique_lock commit(sync_->commit);
     {
-        item->pending.clear();
-        item->dirty = false;
-        item->committed_context = std::move(context);
+        const std::scoped_lock lock(sync_->pending);
+        if (sync_->durable >= target)
+        {
+            return; // group commit: another round already covered it
+        }
     }
-    durable_seq_ = completed_seq_;
-    if (!txn.empty())
+    std::unique_lock state(sync_->state);
+    require_live();
+    try
     {
-        ++journal_commits_;
+        commit_captured(state, false);
+    }
+    catch (...)
+    {
+        // Any commit failure poisons, I/O or not (4.4): the FLUSH never reports success, and nothing
+        // completed may be served from a state that might not be what the media will recover.
+        poison();
+        sync_->changed.notify_all();
+        throw;
+    }
+}
+
+void stripe_array::wait_durable(std::uint64_t target)
+{
+    std::unique_lock lock(sync_->pending);
+    // Threaded mode hands the commit to the commit thread; once it stops (close, destruction) the
+    // caller commits itself, as in inline mode.
+    while (sync_->durable < target && sync_->threaded && !sync_->stop)
+    {
+        require_live();
+        sync_->requested = std::max(sync_->requested, target);
+        sync_->changed.notify_all();
+        sync_->changed.wait(lock);
+    }
+    require_live();
+    if (sync_->durable >= target)
+    {
+        return;
+    }
+    lock.unlock();
+    // Every completed request is represented in the state a capture takes (no staging before S1-12b),
+    // so one round covers the target and the loop of 4.4 ends after it.
+    commit_until(target);
+    lock.lock();
+    require(sync_->durable >= target, errc::invalid, "a native commit left completed requests uncovered");
+}
+
+bool stripe_array::test_point(const char* point, std::uint64_t value) const
+{
+    return options_.test_hook && options_.test_hook(point, value);
+}
+
+void stripe_array::poison() noexcept
+{
+    {
+        const std::scoped_lock lock(sync_->pending);
+        poisoned_ = true;
+    }
+    sync_->changed.notify_all();
+    // Zone waiters also wake when the busy owner clears `busy`, which every failure path does.
+    for (std::uint32_t i = 0; i < zone_count_; ++i)
+    {
+        zones_[i].idle->notify_all();
+    }
+}
+
+void stripe_array::checkpoint_now()
+{
+    const std::scoped_lock commit(sync_->commit);
+    const std::scoped_lock state(sync_->state);
+    require_live();
+    publish();
+}
+
+void stripe_array::commit_loop()
+{
+    std::unique_lock lock(sync_->pending);
+    auto& s = *sync_;
+    for (;;)
+    {
+        const bool pending = s.completed != s.durable;
+        const auto due_at = s.dirty_since + options_.commit_interval;
+        const bool due = s.requested > s.durable || (pending && s.journal_bytes >= options_.commit_soft_bytes)
+                         || (pending && std::chrono::steady_clock::now() >= due_at);
+        if (s.stop || poisoned_)
+        {
+            return;
+        }
+        if (!due)
+        {
+            if (pending)
+            {
+                s.changed.wait_until(lock, due_at);
+            }
+            else
+            {
+                s.changed.wait(lock);
+            }
+            continue;
+        }
+        const auto target = s.completed;
+        ++s.stats.thread_commits;
+        lock.unlock();
+        try
+        {
+            commit_until(target);
+        }
+        catch (...)
+        {
+            // commit_until poisoned the array; every waiter sees it.
+            poison();
+        }
+        s.changed.notify_all();
+        lock.lock();
+    }
+}
+
+void stripe_array::stop_commit_thread() noexcept
+{
+    {
+        const std::scoped_lock lock(sync_->pending);
+        sync_->stop = true;
+    }
+    sync_->changed.notify_all();
+    if (sync_->committer.joinable())
+    {
+        sync_->committer.join();
     }
 }
 
@@ -590,8 +783,12 @@ void stripe_array::replay_journal()
     for (std::uint32_t i = 0; i < zone_count_; ++i)
     {
         zones_[i].commit();
+        zones_[i].tail_crc = crc32c(zones_[i].current.tail);
     }
-    dirty_zones_.clear();
+    {
+        const std::scoped_lock lock(sync_->pending);
+        sync_->dirty_zones.clear();
+    }
     for (auto& [id, item] : indexes_)
     {
         (void)id;
@@ -686,10 +883,15 @@ void stripe_array::scrub_tails() const
 
 void stripe_array::recover()
 {
-    if (durable_seq_ != completed_seq_)
+    bool covered = false;
+    {
+        const std::scoped_lock lock(sync_->pending);
+        covered = sync_->durable == sync_->completed;
+    }
+    if (!covered)
     {
         // Never silently discard a completed request that no commit represents (4.7.1, J5a).
-        poisoned_ = true;
+        poison();
         throw error(errc::invalid, "native recovery would discard completed requests");
     }
     journal_writer_.reset();

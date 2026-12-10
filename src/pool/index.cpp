@@ -67,7 +67,7 @@ paged_index::statistics storage_pool::index_stats(const std::string& name) const
 void storage_pool::index_apply(
     const std::string& name,
     std::span<const paged_index::index_change> changes,
-    std::optional<byte_buffer> context,
+    const std::optional<byte_buffer>& context,
     const std::shared_ptr<void>& lease
 )
 {
@@ -76,6 +76,6 @@ void storage_pool::index_apply(
     authorize_volume(name, lease);
     const auto& anchor = attached(0);
     // Completes in RAM like a write; the next commit of group 0 carries it (S1-8b).
-    anchor.array->index_apply(anchor.volume, index_name(name), changes, std::move(context), anchor.lease);
+    anchor.array->index_apply(anchor.volume, index_name(name), changes, context, anchor.lease);
 }
 } // namespace tau::shora

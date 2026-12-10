@@ -100,6 +100,63 @@ void band_allocator::durable()
     changed_.clear();
 }
 
+band_allocator::captured_owners band_allocator::capture()
+{
+    std::scoped_lock lock(mutex_);
+    captured_owners captured;
+    captured.owners.reserve(changed_.size());
+    for (auto band : changed_)
+    {
+        auto& e = entries_[band];
+        captured.owners.emplace_back(band, e.live);
+        e.changed = false;
+    }
+    changed_.clear();
+    return captured;
+}
+
+void band_allocator::durable(const captured_owners& captured)
+{
+    std::scoped_lock lock(mutex_);
+    for (const auto& [band, owner] : captured.owners)
+    {
+        // No checkpoint records maintenance scratch: it is never durably owned.
+        update(band, [owner](entry& e) { e.durable = owner == scratch_owner ? no_owner : owner; });
+    }
+}
+
+void band_allocator::restore(const captured_owners& captured)
+{
+    std::scoped_lock lock(mutex_);
+    for (const auto& [band, owner] : captured.owners)
+    {
+        (void)owner;
+        auto& e = entries_[band];
+        if (!e.changed)
+        {
+            e.changed = true;
+            changed_.push_back(band);
+        }
+    }
+}
+
+bool band_allocator::claim(std::uint32_t band)
+{
+    std::scoped_lock lock(mutex_);
+    if (band >= entries_.size() || !is_free(entries_[band]))
+    {
+        return false;
+    }
+    update(band, [](entry& e) { ++e.pins; });
+    return true;
+}
+
+bool band_allocator::pinned(std::uint32_t band) const
+{
+    std::scoped_lock lock(mutex_);
+    return band < entries_.size() && entries_[band].pins != 0;
+}
+
 status band_allocator::pin(std::uint32_t band)
 {
     std::scoped_lock lock(mutex_);

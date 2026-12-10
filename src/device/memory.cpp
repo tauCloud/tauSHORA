@@ -67,6 +67,7 @@ std::vector<std::size_t> cut_survivors(std::span<const std::size_t> sizes, power
 
 std::optional<fault_plan> simulation_scheduler::next(const std::string& operation)
 {
+    const std::scoped_lock lock(mutex);
     trace.push_back(operation);
     auto current = events++;
     if (plan && plan->event == current)
@@ -100,6 +101,7 @@ void memory_device::check(std::uint64_t offset, std::size_t length) const
 
 byte_buffer memory_device::read(std::uint64_t offset, std::size_t length) const
 {
+    const std::scoped_lock lock(scheduler_->mutex);
     check(offset, length);
     const auto durable = std::span(media_->bytes).subspan(offset, length);
     byte_buffer out(durable.begin(), durable.end());
@@ -118,6 +120,7 @@ byte_buffer memory_device::read(std::uint64_t offset, std::size_t length) const
 
 void memory_device::write(std::uint64_t offset, std::span<const std::uint8_t> bytes)
 {
+    const std::scoped_lock lock(scheduler_->mutex);
     check(offset, bytes.size());
     last_completed_ = false;
     auto f = scheduler_->next(identity() + ":write:" + std::to_string(offset));
@@ -173,6 +176,7 @@ void memory_device::discard_cached(std::uint64_t offset, std::size_t length)
 
 void memory_device::write_fua(std::uint64_t offset, std::span<const std::uint8_t> bytes)
 {
+    const std::scoped_lock lock(scheduler_->mutex);
     check(offset, bytes.size());
     last_completed_ = false;
     auto f = scheduler_->next(identity() + ":fua:" + std::to_string(offset));
@@ -207,6 +211,7 @@ void memory_device::write_fua(std::uint64_t offset, std::span<const std::uint8_t
 
 void memory_device::persist_pending(std::size_t index, std::size_t prefix)
 {
+    const std::scoped_lock lock(scheduler_->mutex);
     require(index < pending_.size(), errc::bounds, "pending index out of bounds");
     const auto& p = pending_[index];
     auto n = std::min(prefix, p.bytes.size());
@@ -220,6 +225,7 @@ void memory_device::persist_pending(std::size_t index, std::size_t prefix)
 
 std::vector<std::uint64_t> memory_device::unpersisted() const
 {
+    const std::scoped_lock lock(scheduler_->mutex);
     auto out = torn_;
     for (const auto& p : pending_)
     {
@@ -234,6 +240,7 @@ std::vector<std::uint64_t> memory_device::cut_into(
     std::uint64_t seed
 ) const
 {
+    const std::scoped_lock lock(scheduler_->mutex);
     require(target.bytes.size() == media_->bytes.size(), errc::invalid, "power-cut target size differs");
     std::vector<std::size_t> sizes;
     sizes.reserve(pending_.size());
@@ -257,6 +264,7 @@ std::vector<std::uint64_t> memory_device::cut_into(
 
 std::shared_ptr<media_image> memory_device::crash_image(power_cut_policy policy, std::uint64_t seed) const
 {
+    const std::scoped_lock lock(scheduler_->mutex);
     auto image = std::make_shared<media_image>(*media_);
     cut_into(*image, policy, seed);
     return image;
@@ -264,6 +272,7 @@ std::shared_ptr<media_image> memory_device::crash_image(power_cut_policy policy,
 
 void memory_device::flush()
 {
+    const std::scoped_lock lock(scheduler_->mutex);
     check(0, 0);
     auto f = scheduler_->next(identity() + ":flush");
     if (f && f->fault == fault_kind::crash_before)
@@ -295,6 +304,7 @@ void memory_device::flush()
 
 std::vector<std::uint64_t> memory_device::power_cut(power_cut_policy policy, std::uint64_t seed)
 {
+    const std::scoped_lock lock(scheduler_->mutex);
     auto lost = cut_into(*media_, policy, seed);
     pending_.clear();
     torn_.clear();

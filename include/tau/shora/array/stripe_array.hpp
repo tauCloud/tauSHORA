@@ -1,13 +1,17 @@
 #pragma once
 #include <tau/shora/array/band_allocator.hpp>
 #include <tau/shora/base/config.hpp>
+#include <tau/shora/base/ranked_mutex.hpp>
 #include <tau/shora/device/zoned_device.hpp>
 #include <tau/shora/meta/checkpoint_store.hpp>
 #include <tau/shora/meta/journal.hpp>
 #include <tau/shora/meta/journal_replay.hpp>
 #include <tau/shora/meta/paged_index.hpp>
 
+#include <atomic>
 #include <chrono>
+#include <functional>
+#include <shared_mutex>
 
 namespace tau::shora
 {
@@ -84,9 +88,34 @@ struct array_options
     bool accept_journal_loss = false;
     // tick() commits once some completed request has waited this long for a commit (4.4, 7.3).
     std::chrono::milliseconds commit_interval{5000};
-    // The queues the journal barrier, the journal's FUA writes and reclaim resets go through (7, S1-9).
-    // Null keeps the store's engine, backend::automatic unless the store was given one.
+    // The queues the journal barrier, the journal's FUA writes and every member zone operation go
+    // through (7, S1-9, S1-11). Null keeps the store's engine, backend::automatic unless the store was
+    // given one.
     std::shared_ptr<io::engine> io;
+    // Execution mode (7.4). 0 is inline mode: callers run the commits themselves (FLUSH, FUA, reset,
+    // finish, tick()). Any other value starts one commit thread per writable array, which also runs the
+    // spontaneous commits (commit_soft_bytes, commit_interval); the io engine owns the issuer threads.
+    std::uint32_t threads = 0;
+    // Threaded mode: a commit starts once this much journal state is pending (4.4).
+    std::uint64_t commit_soft_bytes = 256_KiB;
+    // Tests only: called at named points of the lock split, on the thread that reaches them, so a test
+    // can hold a thread there. "reclaim.claimed" (band; the band is pinned, no lock held),
+    // "reclaim.finishing" (band; a full zone's band about to be pinned for its finish, no lock held),
+    // "barrier.flushed" (after the barrier's flushes, before the FUA writes; the commit lock held),
+    // "commit.fits" (returning true makes the captured transaction not fit, so a checkpoint
+    // supersedes it; L4 not held). The return value matters only at "commit.fits".
+    std::function<bool(const char* point, std::uint64_t value)> test_hook;
+};
+
+// Counters of the lock split (RFC 0023 6, S1-11), cumulative over the array's life.
+struct stripe_concurrency_stats
+{
+    std::uint64_t admissions = 0; // foreground requests admitted: writes, appends, zone operations, index changes
+    // Of those, admitted while a captured transaction was being committed: capture and commit overlap
+    // foreground admissions (the S1-11 acceptance counter).
+    std::uint64_t overlapped = 0;
+    std::uint64_t captures = 0;       // journal transactions captured under L4
+    std::uint64_t thread_commits = 0; // commit rounds the commit thread ran
 };
 
 // The journal descriptor of the durable native checkpoint (RFC 0023 3.3), as v8 stores it.
@@ -168,6 +197,7 @@ public:
     void close();
     // Writes a checkpoint now (4.5): the journal folds into it and a new epoch starts.
     void checkpoint();
+    stripe_concurrency_stats concurrency_stats() const;
     // Commits first (a FLUSH), so it checks durable state only (4.7.4).
     void scrub();
     void repair_zone(std::uint32_t index);
@@ -240,7 +270,7 @@ public:
         const std::string& owner,
         const std::string& id,
         std::span<const paged_index::index_change> changes,
-        std::optional<byte_buffer> context,
+        const std::optional<byte_buffer>& context,
         const std::shared_ptr<void>& lease
     );
     bool writable() const;
@@ -361,24 +391,44 @@ private:
     struct zone_runtime;
     std::unique_ptr<zone_runtime[]> zones_;
     std::uint32_t zone_count_ = 0;
-    std::uint32_t open_zones_ = 0, active_zones_ = 0; // logical counts that admission checks
-    std::vector<std::uint32_t> dirty_zones_;          // zones changed since the last durable checkpoint
     std::uint64_t zone_table_copies_ = 0;
-    band_allocator bands_;
+    // Locks L3d-L8 other than zones, bands and indexes, and what L8 guards (RFC 0023 6.1, S1-11).
+    struct concurrency;
+    std::unique_ptr<concurrency> sync_;
+    class operation;         // a foreground request: admitted while jobs are not draining
+    class exclusive_section; // administration and jobs: L3d, drain, L3e, L4 exclusive
+    friend class operation;
+    friend class exclusive_section;
+    mutable band_allocator bands_; // mutable: a read pins the band it reads (B1)
     zone_mapping& mapping(std::uint32_t index);
     const zone_mapping& mapping(std::uint32_t index) const;
     // A tail-less copy of `zone` addressed at `band`, for reading or verifying a relocated copy.
     static zone_mapping band_view(const zone_mapping& zone, std::uint32_t band);
     void resize_zones(std::uint32_t count);
     void count_zones();
-    // Counts one completed request (4.4); the first after a commit starts the tick() timer.
-    void complete();
-    void mark_dirty(std::uint32_t index);
+    // Counts one completed request (4.4) and returns its completion number; the first after a commit
+    // starts the commit timer. Takes L8.
+    std::uint64_t complete(std::uint64_t journal_bytes = 0);
+    // The zone's L5 is held (or L4 exclusively).
+    std::uint64_t mark_dirty(std::uint32_t index, std::uint64_t journal_bytes = 0);
     void set_state(std::uint32_t index, zone_state state);
-    // Admission (5.2): the logical open and active caps for `index` entering `state`.
-    void check_limits(std::uint32_t index, zone_state state) const;
+    // Admission (5.2): the logical open and active caps for `index` going from `from` to `to`; on success
+    // the counts move with it. Takes L8.
+    void admit_state(zone_state from, zone_state to);
+    // Waits, with the zone's lock, until the zone is not busy (5.2); `state` is released while waiting.
+    void wait_idle(
+        std::shared_lock<ranked_shared_mutex>& state,
+        std::unique_lock<ranked_mutex>& zone,
+        std::uint32_t index
+    );
+    void clear_busy(std::uint32_t index) noexcept;
+    // The zone's runtime fields, consistent under its lock. The tail keeps its length but holds only the
+    // bytes from zone byte offset `from` on.
+    zone_mapping snapshot(std::uint32_t index, std::uint64_t from = UINT64_MAX) const;
+    // True when the zone still has `zone`'s generation and band.
+    bool unchanged(std::uint32_t index, const zone_mapping& zone) const;
     // Installs `band` as the zone's band; the old band stays durably owned until the next durable
-    // commit, a journal transaction or a checkpoint (B1).
+    // commit, a journal transaction or a checkpoint (B1). L4 exclusive.
     void install_band(std::uint32_t index, std::uint32_t band, std::uint32_t from = band_allocator::no_owner);
     void drop_scratch();
     std::map<std::string, std::vector<std::uint32_t>> volumes_;
@@ -390,59 +440,73 @@ private:
         std::uint32_t pages = 0;
         byte_buffer root;
         std::unique_ptr<paged_index> tree;
-        // Journal state (RFC 0023 4.4, S1-7e): the changes since the last durable commit, coalesced by
-        // key, and the context that commit recorded; the next index_delta patches it.
+        // Journal state (RFC 0023 4.4, S1-7e): the changes since the last capture, coalesced by key, and
+        // the context that capture recorded; the next index_delta patches it. Changed under `stage`
+        // (L7a) with L4 shared, captured under L4 exclusive (S1-11).
         std::map<std::uint64_t, std::optional<paged_index::index_payload>> pending;
         byte_buffer committed_context;
         bool dirty = false;
+        std::unique_ptr<ranked_mutex> stage = std::make_unique<ranked_mutex>(lock_rank::index_stage);
     };
 
     std::map<std::string, index_state> indexes_;
     bool compact_tails_ = false, rotate_ = false;
     array_options options_;
     stripe_journal_layout journal_;
-    std::uint64_t journal_commits_ = 0; // journal transactions this object committed
+    std::atomic<std::uint64_t> journal_commits_{0}; // journal transactions this object committed
     // One past every LSN replay saw; the next checkpoint starts its epoch there (4.6 step 3).
     std::uint64_t replayed_lsn_end_ = 0;
     // The writer of the current epoch; null until this object's first durable checkpoint (J4).
     std::unique_ptr<journal> journal_writer_;
     bool journal_loss_ = false;
-    // Completion numbers (4.4): every in-place mutation completes one; a commit covers them all.
-    // Without staging (before S1-12b) every completed request is represented in the state a capture
-    // takes, so a commit advances durable_seq_ to the completed_seq_ it captured.
-    std::uint64_t completed_seq_ = 0, durable_seq_ = 0;
-    // When the oldest uncommitted completion happened, for tick() (4.4).
-    std::chrono::steady_clock::time_point dirty_since_{};
-    // Per member slot: data written to its volatile cache since the last barrier (J1).
-    std::vector<bool> data_dirty_;
-    bool closed_ = false;
+    std::atomic<bool> closed_{false};
     // The tree publishing its own root (membership repair); a checkpoint then must not capture it.
     const paged_index* publishing_ = nullptr;
     struct replay_sink_impl;
     journal_format::journal_descriptor journal_descriptor() const;
     journal_replay::replay_limits replay_limits() const;
+    struct captured_zone;
+    struct captured_index;
     // Commits the dirty zones and indexes as one journal transaction, or as a checkpoint when the rings
-    // or an index overlay need one (4.4, 4.5). The barrier first flushes every data flush domain written
-    // since the last one (J1).
-    void commit_zones();
-    // The FLUSH procedure (4.4) under the lock: commits when some completion is not durable yet.
-    void commit_pending();
+    // or an index overlay need one (4.4, 4.5). The commit lock is held and `state` holds L4 exclusively:
+    // the capture takes only pointer swaps under it; then, unless `hold`, L4 is released (and stays
+    // released) for the encoding, the barrier and the FUA writes. The barrier first flushes every data
+    // flush domain written since the last one (J1).
+    void commit_captured(std::unique_lock<ranked_shared_mutex>& state, bool hold);
+    // Inline mode, or the commit thread: one commit round unless `target` is already durable. Takes the
+    // commit lock and L4; a failure poisons the array.
+    void commit_until(std::uint64_t target);
+    // The FLUSH procedure (4.4): returns once completion `target` is durable. Inline mode commits on the
+    // calling thread; threaded mode asks the commit thread and waits. No lock may be held.
+    void wait_durable(std::uint64_t target);
+    // A checkpoint for a foreground request that found an overlay full (J7): the commit lock and L4
+    // exclusive, no drain. No lock may be held.
+    void checkpoint_now();
+    // The commit thread (7.4).
+    void commit_loop();
+    void stop_commit_thread() noexcept;
+    // array_options::test_hook, if set.
+    bool test_point(const char* point, std::uint64_t value = 0) const;
+    // Any failure after admission poisons the array (2.7): sets the flag under L8 and wakes every
+    // waiter, so none misses it. No lock may be held but L4 or L5.
+    void poison() noexcept;
     // Flushes each flush domain some member's data was written to since the last barrier, once.
     // `skip_metadata` leaves out the members whose data shares the metadata device's domain, which a
     // checkpoint flushes anyway.
     void data_barrier(bool skip_metadata);
-    // Applies a change of an embedded index to its overlay and records it for the next commit. A full
-    // overlay checkpoints the committed state and retries (J7).
-    void stage_index(
+    // Applies a change of an embedded index to its overlay and records it for the next commit, under the
+    // index's staging lock; L4 is held. False, with nothing changed, when the overlay is full (J7): the
+    // caller releases its locks, checkpoints and retries.
+    bool stage_index(
         index_state& item,
         std::span<const paged_index::index_change> changes,
-        std::optional<byte_buffer> context
+        const std::optional<byte_buffer>& context
     );
     // Some deferred index overlay should be checkpointed (4.5).
     bool overlay_due() const;
     // After a durable commit: no index has changes beyond it.
     void indexes_committed();
-    void add_index_deltas(journal_transaction& txn, std::vector<std::pair<index_state*, byte_buffer>>& contexts);
+    static void add_index_deltas(journal_transaction& txn, std::vector<captured_index>& indexes);
     // 4.6 steps 2-5 into RAM; writes nothing (J8).
     void replay_journal();
     // J4: the checkpoint that starts a new epoch before a writable assembly accepts anything.
@@ -464,7 +528,8 @@ private:
     bool checksum_ready() const;
     void create_checksum_index();
     std::vector<std::uint32_t> stripe_checksums(const zone_mapping& zone, std::size_t stripe) const;
-    void persist_checksums(std::uint32_t zone, std::size_t first, const std::vector<std::vector<std::uint32_t>>& sums);
+    // False when the checksum overlay is full (J7); a retry after a checkpoint reapplies the same values.
+    bool persist_checksums(std::uint32_t zone, std::size_t first, const std::vector<std::vector<std::uint32_t>>& sums);
     // Checksum index changes for consecutive stripes from `first`, one CRC per member each.
     std::vector<paged_index::index_change> checksum_changes(
         std::uint32_t zone,
@@ -474,8 +539,7 @@ private:
     paged_index::root_publisher index_publisher(const std::string& id);
     const index_state& index(const std::string& id) const;
     std::map<std::string, std::weak_ptr<void>> volume_leases_;
-    mutable std::mutex mutex_;
-    bool poisoned_ = false;
+    std::atomic<bool> poisoned_{false};
     std::uint64_t capacity_blocks() const;
     std::uint64_t zone_blocks() const;
     std::uint64_t valid_bytes(const zone_mapping& zone) const;
@@ -504,7 +568,10 @@ private:
         bool require_all = false,
         std::uint32_t exclude = UINT32_MAX
     ) const;
-    // A durable write flushes each member; otherwise the members are marked for the next barrier.
+    // Member zone operations go through the io queues (S1-11).
+    void manage_band(const std::vector<std::shared_ptr<zoned_device>>& devices, std::uint32_t band, zone_op op);
+    // A durable write flushes each member; otherwise the caller marks the members for the next barrier
+    // once the writes completed (J1).
     void write_stripe(
         std::uint32_t band,
         std::size_t stripe,
@@ -512,20 +579,34 @@ private:
         stripe_verification verification = stripe_verification::on_commit,
         bool durable = true
     );
+    // B1 reclaim and physical finish/close reconciliation. Takes each zone's L5 briefly and claims a
+    // band before resetting it, so it runs inside a foreground request without L4, or under L4.
     bool reclaim(bool one_operation = false, std::uint32_t keep_open = no_band);
-    void ensure_band(std::uint32_t index, bool force = false);
+    // The band a write of zone `index` (busy, by the caller) appends to: `zone`'s when the members'
+    // pointers match it, else a remap under the commit lock and L4 exclusive (5.4).
+    std::uint32_t ensure_band(std::uint32_t index, const zone_mapping& zone);
+    // The remap itself; the commit lock and L4 exclusive are held (`state`), and the zone is busy or
+    // the array drained.
+    void remap(std::uint32_t index, bool force, std::unique_lock<ranked_shared_mutex>& state);
     void authorize_zone(std::uint32_t zone, const std::shared_ptr<void>& lease) const;
-    void write_locked(
-        std::uint64_t lba,
+    // A write or append (5.2): admission under L4 shared and L5, the stripes written with no lock held
+    // while the zone is busy, then the completion installed under L4 shared and L5. `relative` is the
+    // zone-relative LBA, or UINT64_MAX to append; returns the LBA written.
+    std::uint64_t write_zone(
+        std::uint32_t index,
+        std::uint64_t relative,
         std::span<const std::uint8_t> bytes,
         const std::shared_ptr<void>& lease = {},
         const index_update* update = nullptr,
         stripe_verification verification = default_stripe_verification,
         bool fua = false
     );
+    // L4 is held (shared or exclusive); each zone is read from a snapshot taken under its lock, and a
+    // read that raced a reset or remap is redone (6.2).
     byte_buffer read_locked(std::uint64_t lba, std::uint32_t blocks) const;
+    void read_segment(std::uint32_t index, std::uint64_t start, std::span<std::uint8_t> out) const;
     stripe_zone_report volume_zone_report(const std::vector<std::uint32_t>& extents, std::size_t zone) const;
-    void manage_locked(std::uint32_t index, zone_op operation, const std::shared_ptr<void>& lease = {});
+    void manage_zone_op(std::uint32_t index, zone_op kind, const std::shared_ptr<void>& lease = {});
     const std::vector<std::uint32_t>& volume(const std::string& id) const;
     std::vector<std::uint32_t> allocate(std::uint32_t count) const;
     void publish_volumes(std::map<std::string, std::vector<std::uint32_t>> volumes);

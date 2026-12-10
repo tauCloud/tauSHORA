@@ -1,8 +1,9 @@
 // thread_queue (RFC 0023 7.2): one worker per device calling the synchronous API, the fallback without
-// io_uring that gives file members concurrency. Completions run on the thread that reaps.
+// io_uring that gives file members concurrency. Completions run on the submitting thread's reap.
 #include "queues.hpp"
 
 #include <condition_variable>
+#include <new>
 #include <thread>
 
 namespace tau::shora::io
@@ -42,26 +43,27 @@ public:
             {
                 return;
             }
+            if (!boxes_.submitted(r))
+            {
+                state_.record(std::make_exception_ptr(std::bad_alloc()));
+                return;
+            }
             inbox_.push(r);
-            ++in_flight_;
         }
         wake_.notify_one();
     }
 
     std::size_t reap(bool wait) noexcept override
     {
+        const void* me = this_submitter();
         request_list done;
         {
             std::unique_lock lock(mutex_);
             if (wait)
             {
-                completed_.wait(lock, [&] { return !done_.empty() || in_flight_ == 0; });
+                completed_.wait(lock, [&] { return boxes_.ready(me); });
             }
-            done = std::exchange(done_, {});
-            for (const request* r = done.head; r != nullptr; r = r->link)
-            {
-                --in_flight_;
-            }
+            done = boxes_.take(me);
         }
         std::size_t count = 0;
         while (request* r = done.pop())
@@ -108,8 +110,7 @@ private:
     void drop()
     {
         inbox_ = {};
-        done_ = {};
-        in_flight_ = 0;
+        boxes_.clear();
         ++generation_;
         completed_.notify_all();
     }
@@ -150,7 +151,7 @@ private:
             }
             else if (generation == generation_ && !stopped_)
             {
-                done_.push(r);
+                boxes_.completed(r);
                 completed_.notify_all();
             }
         }
@@ -164,8 +165,7 @@ private:
     std::condition_variable completed_;
     std::condition_variable idle_;
     request_list inbox_;
-    request_list done_;
-    std::size_t in_flight_ = 0;    // submitted, not yet reaped and not abandoned
+    mailboxes boxes_;              // completed requests by submitter, and what each has in flight
     std::uint64_t generation_ = 0; // advanced by every drop
     bool busy_ = false;            // the worker executes a request outside the lock
     bool stopped_ = false;

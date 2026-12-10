@@ -135,7 +135,10 @@ void stripe_array::decode()
     // Assembly builds a fresh table; requests then mutate it in place.
     zone_count_ = 0;
     resize_zones(count);
-    dirty_zones_.clear();
+    {
+        const std::scoped_lock lock(sync_->pending);
+        sync_->dirty_zones.clear();
+    }
     for (std::uint32_t i = 0; i < count; ++i)
     {
         auto& z = zones_[i].current;
@@ -262,6 +265,7 @@ void stripe_array::decode()
     for (std::uint32_t i = 0; i < count; ++i)
     {
         zones_[i].checkpointed();
+        zones_[i].tail_crc = crc32c(zones_[i].current.tail);
         if (zones_[i].current.band != no_band)
         {
             value_or_throw(bands_.adopt(zones_[i].current.band, i));
@@ -565,10 +569,13 @@ std::uint64_t stripe_array::metadata_end() const
 
 stripe_journal_layout stripe_array::journal_layout() const
 {
-    std::scoped_lock lock(mutex_);
+    const std::shared_lock state(sync_->state);
     return journal_;
 }
 
+// The commit lock and L4 exclusive are held (or the object is not shared yet), across the checkpoint's
+// I/O: no request completes meanwhile, and the index captures exist only inside this call, so none is
+// pending when a request stages a change (S1-7e, S1-11).
 void stripe_array::publish()
 {
     require(can_write(), errc::read_only, "native array is read-only");
@@ -663,7 +670,7 @@ void stripe_array::publish()
     }
     catch (...)
     {
-        poisoned_ = true;
+        poison();
         throw;
     }
     // The committed state is durable: so are its band owners and zone snapshots (4.4), and a new
@@ -673,9 +680,14 @@ void stripe_array::publish()
     {
         zones_[i].checkpointed();
     }
-    dirty_zones_.clear();
     indexes_committed();
-    durable_seq_ = completed_seq_;
+    {
+        const std::scoped_lock lock(sync_->pending);
+        sync_->dirty_zones.clear();
+        sync_->journal_bytes = 0;
+        sync_->durable = sync_->completed;
+    }
+    sync_->changed.notify_all();
     journal_.epoch = store_.sequence();
     journal_.membership = store_.membership_epoch();
     journal_writer_ = std::make_unique<journal>(journal_descriptor(), journal_.region_offset);

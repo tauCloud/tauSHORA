@@ -30,8 +30,9 @@ enum class backend : std::uint8_t
     // One worker thread per device calling the synchronous API.
     threads,
     // Executes nothing on submit. Each reap(true) on any queue of the engine executes and completes one
-    // request of any of them, chosen in a seeded order, so a reap may complete another queue's request;
-    // reap(false) completes nothing.
+    // of the calling thread's requests on any of them, chosen in a seeded order, so a reap may complete
+    // another queue's request; reap(false) completes nothing. Writes and zone operations of one zone of
+    // a zoned device execute in submission order (7.1); everything else is reordered.
     simulated,
     // An io_uring queue for every device with descriptor access (regular files too), falling back as
     // automatic does when the device has none or io_uring is unavailable.
@@ -55,8 +56,9 @@ struct sim_event
 class hosted_queue; // the backends' common base, private to the io module
 
 // The queues of one array, one per device, all of one backend. queue_for, release, trace and the cut
-// are thread-safe; each queue still has one reaper at a time (io.hpp), and the owner runs one batch at a
-// time. A queue keeps its device alive until release() or the engine's destruction.
+// are thread-safe, and any number of threads may run batches at once: each reaps only its own
+// completions (io.hpp, S1-11). A queue keeps its device alive until release() or the engine's
+// destruction.
 //
 // The cut: when a backend meets an exception that is not a device error (a simulated power cut,
 // bad_alloc), it records the first one here and abandons the request; inline and simulated queues then
@@ -87,7 +89,8 @@ public:
     bool serves(const storage_device* device) const;
 
     // Quiesces every queue: queued and completed requests are abandoned, and once it returns no backend
-    // thread touches any of them. A batch calls it before it lets an exception out.
+    // thread touches any of them. A batch calls it before it lets an exception out. It drops every
+    // thread's requests, not only the caller's: the other threads' batches then fail with errc::io.
     void abandon_all() noexcept;
     bool cut_pending() const;
     // The recorded cut, which is then cleared; null when there is none.
@@ -118,8 +121,8 @@ private:
 // rethrows: nothing is in flight when run() returns or throws, and the batch's memory is never touched
 // afterwards. A batch runs once.
 //
-// The synchronous zone operations that do not use queues yet (finish and close in reclaim, rebuild and
-// maintenance; S1-11) are safe beside them only because of this: no request is ever left in flight.
+// Every member zone operation of the array goes through batches (S1-11); foreground data writes and reads
+// still call the devices directly until the asynchronous pipeline (S1-12a).
 class batch
 {
 public:
@@ -159,6 +162,7 @@ private:
     engine& engine_;
     std::vector<entry> entries_;
     std::size_t outstanding_ = 0;
+    bool failed_ = false; // some completed request failed
     bool ran_ = false;
 };
 } // namespace tau::shora::io

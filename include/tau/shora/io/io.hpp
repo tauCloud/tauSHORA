@@ -11,8 +11,9 @@
 //   or a fault of the backend itself (in hosted backends, a simulated power cut or any exception that is
 //   not a device error). An abandoned request never completes and the backend never touches it again;
 //   its owner learns about the fault from the backend's hosted state (io::engine::take_cut).
-// - One thread at a time reaps a queue (one reaper per queue); `done` runs on that thread. Delivery to
-//   the submitting thread comes with the commit thread (S1-11).
+// - A completion is delivered to the thread that submitted the request: its `done` runs on that thread,
+//   in a reap() it calls on the request's queue (S1-11). So any number of threads may submit to and reap
+//   one queue at once, each reaping only its own requests; a reap never runs another thread's `done`.
 // - A short or failed write is never retried; the owner decides what a failure poisons.
 // - Writes to one sequential zone run one at a time, in submission order (zone_write_depth 1). On a zoned
 //   device a zone operation joins its zone's order: it waits for the zone's writes in progress and later
@@ -43,14 +44,15 @@ using completion = void (*)(request&) noexcept;
 struct request
 {
     opcode op = opcode::read;
-    bool fua = false;              // write only: durable when it completes
-    std::uint64_t offset = 0;      // device bytes; the zone index for zone operations
-    std::span<std::uint8_t> data;  // caller-owned until `done`; a write only reads it
-    completion done = nullptr;     // runs on the thread that reaps the queue
-    void* context = nullptr;       // for the caller
-    status result{};               // set before `done` runs
-    std::uint32_t transferred = 0; // bytes read or written
-    request* link = nullptr;       // queue-private
+    bool fua = false;                // write only: durable when it completes
+    std::uint64_t offset = 0;        // device bytes; the zone index for zone operations
+    std::span<std::uint8_t> data;    // caller-owned until `done`; a write only reads it
+    completion done = nullptr;       // runs on the submitting thread, in its reap()
+    void* context = nullptr;         // for the caller
+    status result{};                 // set before `done` runs
+    std::uint32_t transferred = 0;   // bytes read or written
+    request* link = nullptr;         // queue-private
+    const void* submitter = nullptr; // queue-private: the thread whose reap delivers it
 };
 
 // A FIFO of requests chained through `link`, for backends. Holds no storage of its own.
@@ -106,9 +108,8 @@ public:
 
     // Thread-safe; never blocks and never fails for capacity. A failure is reported in the request.
     virtual void submit(request& r) noexcept = 0;
-    // Runs the `done` of completed requests on the calling thread and returns how many ran. With `wait`
-    // it first waits until some request of this queue completes, unless none is in flight. One reaper
-    // per queue at a time.
+    // Runs the `done` of the calling thread's completed requests of this queue and returns how many ran.
+    // With `wait` it first waits until one of them completes, unless the caller has none in flight here.
     virtual std::size_t reap(bool wait) noexcept = 0;
     // Abandons queued requests and stops the backend's threads; nothing completes after it returns.
     virtual void stop() noexcept = 0;

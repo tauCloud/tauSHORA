@@ -1,5 +1,6 @@
 #pragma once
 #include <tau/shora/base/base.hpp>
+#include <tau/shora/base/ranked_mutex.hpp>
 
 #include <mutex>
 
@@ -35,12 +36,31 @@ public:
     // Moves live ownership of `band` from `from` to `to`; either may be no_owner.
     status transfer(std::uint32_t band, std::uint32_t from, std::uint32_t to);
     // A commit holding the live owners, a journal transaction or a checkpoint, became durable (4.4).
-    // Costs O(bands changed since).
+    // Costs O(bands changed since). Only while no captured transaction is in flight.
     void durable();
+
+    // The live owner, at capture time, of every band whose owner changed since the previous capture or
+    // durable() (S1-11).
+    struct captured_owners
+    {
+        std::vector<std::pair<std::uint32_t, std::uint32_t>> owners;
+    };
+
+    // Under L4 exclusive: what the transaction being captured records. Owners that change afterwards
+    // belong to the next capture.
+    captured_owners capture();
+    // That transaction became durable: its owners, and only its, become the durable ones (4.4).
+    void durable(const captured_owners& captured);
+    // That transaction is superseded by a checkpoint: its bands count as changed again, so the
+    // checkpoint's durable() covers them.
+    void restore(const captured_owners& captured);
     status pin(std::uint32_t band);
     void unpin(std::uint32_t band);
     // B1: unowned in both views and unpinned.
     bool reclaimable(std::uint32_t band) const;
+    // Pins `band` if it is reclaimable, atomically, so no allocation takes it while it is reset.
+    bool claim(std::uint32_t band);
+    bool pinned(std::uint32_t band) const;
     std::uint32_t live_owner(std::uint32_t band) const;
     std::uint32_t durable_owner(std::uint32_t band) const;
     std::uint32_t free_bands() const;
@@ -61,7 +81,7 @@ private:
     template <class F>
     void update(std::uint32_t band, F&& change);
 
-    mutable std::mutex mutex_;
+    mutable ranked_mutex mutex_{lock_rank::bands};
     std::vector<entry> entries_;
     std::vector<std::uint32_t> changed_; // bands whose live owner changed since durable()
     std::uint32_t reserved_ = 0, free_ = 0;

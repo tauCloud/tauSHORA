@@ -261,6 +261,27 @@ struct native_rig
     }
 };
 
+// The band of every zone in the state recovery would assemble from what the members hold durably:
+// the durable checkpoint with every durable journal transaction replayed (RFC 0023 4.4, S1-8a1). A
+// read-only assembly replays into RAM and writes nothing (J8); it reads the durable images through
+// devices of its own, under the rig's simulator lock, so live devices on other threads wait meanwhile.
+inline std::vector<std::uint32_t> durable_bands(const native_rig& rig)
+{
+    // The B1 audit calls this inside a device call of the audited array, which may hold that array's
+    // locks; the array assembled here shares none of them. The one sanctioned suspension (R5).
+    const lock_rank_suspension audit;
+    const std::scoped_lock frozen(rig.metadata.scheduler->mutex);
+    auto scheduler = std::make_shared<simulation_scheduler>();
+    std::vector<std::shared_ptr<zoned_device>> data;
+    data.reserve(rig.media.size());
+    for (const auto& m : rig.media)
+    {
+        data.push_back(std::make_shared<memory_zoned_device>(m, scheduler));
+    }
+    const stripe_array replayed(checkpoint_store::assemble(connect_images(rig.metadata.media, scheduler), false), data);
+    return replayed.zone_bands();
+}
+
 struct native_replacement_rig
 {
     native_rig base;

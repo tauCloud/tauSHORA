@@ -205,7 +205,13 @@ int main(int argc, char** argv)
             {"journal reorder faults RAID10x4", [] { journal_runtime_faults(6, true); }},
             {"native band reorder RAID5x3", [] { native_band_reorder(0); }},
             {"native band reorder RAID6x4", [] { native_band_reorder(1); }},
-            {"io uring queue", io_uring_tests}
+            {"io uring queue", io_uring_tests},
+            {"lock ranks", lock_rank_tests},
+            {"io submitter delivery", io_submitter_delivery},
+            {"native concurrency RAID5x4", [] { native_concurrency(0); }},
+            {"native concurrency RAID0x4", [] { native_concurrency(1); }},
+            {"native concurrency RAID6x5", [] { native_concurrency(2); }},
+            {"native concurrency interleavings", native_concurrency_interleavings}
         };
         unsigned shard = 0;
         unsigned shards = 1;

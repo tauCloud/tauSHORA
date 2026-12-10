@@ -35,23 +35,6 @@ std::vector<zone_record> zone_records(std::span<const std::uint8_t> payload)
     return zones;
 }
 
-// The band of every zone in the state recovery would assemble from what the members hold durably:
-// the durable checkpoint with every durable journal transaction replayed (RFC 0023 4.4, S1-8a1). A
-// read-only assembly replays into RAM and writes nothing (J8); it reads the durable images through
-// devices of its own, without disturbing the live devices or their scheduler.
-std::vector<std::uint32_t> durable_bands(const native_rig& rig)
-{
-    auto scheduler = std::make_shared<simulation_scheduler>();
-    std::vector<std::shared_ptr<zoned_device>> data;
-    data.reserve(rig.media.size());
-    for (const auto& m : rig.media)
-    {
-        data.push_back(std::make_shared<memory_zoned_device>(m, scheduler));
-    }
-    const stripe_array replayed(checkpoint_store::assemble(connect_images(rig.metadata.media, scheduler), false), data);
-    return replayed.zone_bands();
-}
-
 std::shared_ptr<zoned_media_image> zoned_image(std::uint32_t member, const physical_geometry& g, std::uint32_t zones)
 {
     return std::make_shared<zoned_media_image>("disk-" + std::to_string(member), g, zones);

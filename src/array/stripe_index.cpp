@@ -19,7 +19,7 @@ paged_index::root_publisher stripe_array::index_publisher(const std::string& id)
         auto& item = indexes_.at(id);
         auto old = item.root;
         item.root = root;
-        // A deferred tree publishes its own root only with a clean overlay (membership repair), under
+        // A deferred tree publishes its own root only with a clean overlay (membership repair), outside
         // its lock: the checkpoint must not capture it again. A tree being created is not set yet.
         publishing_ = item.tree.get();
         try
@@ -44,7 +44,7 @@ void stripe_array::create_index(
     const std::shared_ptr<void>& lease
 )
 {
-    std::scoped_lock lock(mutex_);
+    const exclusive_section section(*this);
     require_mutable();
     require(can_write(), errc::read_only, "native index creation needs writable members");
     require(
@@ -81,7 +81,7 @@ void stripe_array::create_index(
 
 bool stripe_array::prepare_index_step()
 {
-    std::scoped_lock lock(mutex_);
+    const exclusive_section section(*this);
     require_mutable();
     require(can_write(), errc::read_only, "index recovery needs enrolled writable members");
     for (const auto& [id, item] : indexes_)
@@ -96,7 +96,7 @@ bool stripe_array::prepare_index_step()
             }
             catch (...)
             {
-                poisoned_ = true;
+                poison();
                 throw;
             }
             return false;
@@ -107,33 +107,33 @@ bool stripe_array::prepare_index_step()
 
 bool stripe_array::has_index(const std::string& id) const
 {
-    std::scoped_lock lock(mutex_);
+    const std::shared_lock state(sync_->state);
     return indexes_.contains(id);
 }
 
 bool stripe_array::index_writable(const std::string& id) const
 {
-    std::scoped_lock lock(mutex_);
+    const std::shared_lock state(sync_->state);
     return can_write() && index(id).tree->writable();
 }
 
 std::optional<paged_index::index_payload> stripe_array::index_get(const std::string& id, std::uint64_t key) const
 {
-    std::scoped_lock lock(mutex_);
+    const std::shared_lock state(sync_->state);
     require_live();
     return index(id).tree->get(key);
 }
 
 byte_buffer stripe_array::index_context(const std::string& id) const
 {
-    std::scoped_lock lock(mutex_);
+    const std::shared_lock state(sync_->state);
     require_live();
     return index(id).tree->context();
 }
 
 void stripe_array::set_index_cache_pages(const std::string& id, std::size_t pages)
 {
-    std::scoped_lock lock(mutex_);
+    const exclusive_section section(*this);
     auto& tree = *index(id).tree;
     tree.set_cache_pages(pages);
     // A mounted export already holds a decoded map cache. Keep freshly
@@ -144,13 +144,13 @@ void stripe_array::set_index_cache_pages(const std::string& id, std::size_t page
 
 paged_index::statistics stripe_array::index_stats(const std::string& id) const
 {
-    std::scoped_lock lock(mutex_);
+    const std::shared_lock state(sync_->state);
     return index(id).tree->stats();
 }
 
 std::uint64_t stripe_array::index_limit(const std::string& id) const
 {
-    std::scoped_lock lock(mutex_);
+    const std::shared_lock state(sync_->state);
     return index(id).tree->key_limit();
 }
 
@@ -158,29 +158,50 @@ void stripe_array::index_apply(
     const std::string& owner,
     const std::string& id,
     std::span<const paged_index::index_change> changes,
-    std::optional<byte_buffer> context,
+    const std::optional<byte_buffer>& context,
     const std::shared_ptr<void>& lease
 )
 {
-    std::scoped_lock lock(mutex_);
-    require_live();
-    require(can_write(), errc::read_only, "native index mutation needs writable members");
-    (void)index(id);
-    auto& item = indexes_.at(id);
-    require(item.owner == owner, errc::invalid, "native index belongs to another volume");
-    authorize_zone(volumes_.at(owner).front(), lease);
-    // It completes in RAM; the next commit carries it (S1-8a). A refused change leaves everything as
-    // it was; a failed checkpoint of a full overlay poisons the array.
-    stage_index(item, changes, std::move(context));
+    const operation op(*this);
+    for (bool full = false;; full = true)
+    {
+        if (full)
+        {
+            // The overlay is full (J7): a checkpoint of the committed state empties it. A failed one
+            // poisons the array.
+            checkpoint_now();
+        }
+        const std::shared_lock state(sync_->state);
+        require_live();
+        require(can_write(), errc::read_only, "native index mutation needs writable members");
+        (void)index(id);
+        auto& item = indexes_.at(id);
+        require(item.owner == owner, errc::invalid, "native index belongs to another volume");
+        authorize_zone(volumes_.at(owner).front(), lease);
+        // It completes in RAM; the next commit carries it (S1-8a). A refused change leaves everything as
+        // it was.
+        if (stage_index(item, changes, context))
+        {
+            const std::scoped_lock lock(sync_->pending);
+            ++sync_->stats.admissions;
+            sync_->stats.overlapped += sync_->committing ? 1 : 0;
+            return;
+        }
+        // A change set that does not fit even an emptied overlay is refused.
+        require(!full, errc::no_space, "native index overlay cannot hold the change set");
+    }
 }
 
-void stripe_array::stage_index(
+bool stripe_array::stage_index(
     index_state& item,
     std::span<const paged_index::index_change> changes,
-    std::optional<byte_buffer> context
+    const std::optional<byte_buffer>& context
 )
 {
     auto& tree = *item.tree;
+    // One change set at a time per index: the overlay and the recorded changes stay in step, whatever
+    // order concurrent requests apply in. Captures hold L4 exclusively, so none runs meanwhile.
+    const std::scoped_lock stage(*item.stage);
     require(tree.writable(), errc::read_only, "native index needs healthy writable members");
     try
     {
@@ -192,9 +213,7 @@ void stripe_array::stage_index(
         {
             throw;
         }
-        // The overlay is full (J7): a checkpoint of the committed state empties it.
-        publish();
-        tree.apply_deferred(changes, std::move(context));
+        return false;
     }
     for (const auto& change : changes)
     {
@@ -202,6 +221,7 @@ void stripe_array::stage_index(
     }
     item.dirty = true;
     complete();
+    return true;
 }
 
 void stripe_array::indexes_committed()

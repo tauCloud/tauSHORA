@@ -763,7 +763,7 @@ bool paged_index::membership_ready() const
 
 bool paged_index::repair_membership_step()
 {
-    std::scoped_lock lock(mutex_);
+    std::unique_lock lock(mutex_);
     require(!poisoned_ && store_.writable(), errc::read_only, "index reconstruction needs healthy enrolled members");
     require(!dirty_count() && !pending_, errc::invalid, "index reconstruction needs a clean overlay");
     if (membership_epoch_ == store_.membership_epoch())
@@ -831,12 +831,23 @@ bool paged_index::repair_membership_step()
         }
         auto previous = membership_epoch_;
         membership_epoch_ = store_.membership_epoch();
+        // The publisher runs without this tree's lock: an embedded tree's publisher checkpoints the
+        // array, which captures its other trees (L7 each, never nested; RFC 0023 6.1). The owner
+        // excludes every other user of this tree meanwhile (the array's exclusive section, the pool's
+        // lock), so nothing observes the tree between here and the end of the step.
         try
         {
-            publish(checkpoint(root_, entries_, context_));
+            const auto root = checkpoint(root_, entries_, context_);
+            lock.unlock();
+            publish(root);
+            lock.lock();
         }
         catch (...)
         {
+            if (!lock.owns_lock())
+            {
+                lock.lock();
+            }
             membership_epoch_ = previous;
             throw;
         }

@@ -1,4 +1,5 @@
 #include <tau/shora/array/stripe_array.hpp>
+#include "stripe_internal.hpp"
 
 #include <algorithm>
 
@@ -138,7 +139,7 @@ std::vector<paged_index::index_change> stripe_array::checksum_changes(
 
 // The checksum tree publishes deferred (RFC 0023 4.7.2): the changes go to its overlay, the journal
 // carries them as zone_delta sums, and the next checkpoint captures the overlay.
-void stripe_array::persist_checksums(
+bool stripe_array::persist_checksums(
     std::uint32_t zone,
     std::size_t first,
     const std::vector<std::vector<std::uint32_t>>& sums
@@ -176,22 +177,23 @@ void stripe_array::persist_checksums(
             }
             catch (const error& e)
             {
-                // The overlay is full (J7): a checkpoint of the committed state empties it.
+                // The overlay is full (J7): the caller checkpoints the committed state, which empties
+                // it, and retries; the batches applied so far are applied again, with the same values.
                 if (e.code != errc::no_space)
                 {
                     throw;
                 }
-                publish();
-                tree.apply_deferred(batch);
+                return false;
             }
             at += n;
         }
     }
+    return true;
 }
 
 std::optional<paged_index::statistics> stripe_array::checksum_stats() const
 {
-    std::scoped_lock lock(mutex_);
+    const std::shared_lock state(sync_->state);
     return index(checksum_index).tree->stats();
 }
 } // namespace tau::shora

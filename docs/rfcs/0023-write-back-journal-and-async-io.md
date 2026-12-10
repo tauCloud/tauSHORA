@@ -570,6 +570,50 @@ The contract switch (S1-8a2) under the single array mutex, before S1-11:
 - Until S1-8b, `storage_pool` and `block_volume` keep "durable on completion" by calling `flush()`
   after each native mutation they issue.
 
+The lock split (S1-11) replaces the single array mutex with the locks of 6.1 and adds the commit
+thread (7.4). A capture takes, under L4 exclusive and each dirty zone's L5, only pointer swaps: the
+zone's `journal_tail` and `pending_sums`, which completions fill (5.1), the tail CRC kept at completion,
+each dirty index's coalesced changes and a copy of its context (at most 32 KiB), and the band owners
+changed since the previous capture (`band_allocator::capture`). Encoding, the barrier and the FUA writes
+run with L4 released, so foreground requests are admitted and complete during them; the counter
+`stripe_concurrency_stats::overlapped` counts the admissions that did. One transaction is in flight at a
+time (the commit lock). The invariants that the single mutex used to give for free hold as follows:
+
+- **No pending index capture when a request stages (S1-7e).** `paged_index` captures still exist only
+  inside `publish()`, and every checkpoint runs under the commit lock and L4 exclusive across its I/O
+  (6.2). Requests stage index changes under L4 shared, so none ever finds a capture in flight; a full
+  overlay (J7) makes the request release its locks, checkpoint, and install its completion again.
+- **Reclaim after `bands_.durable()` (S1-8a1).** A journal commit makes durable only the owners its
+  capture recorded (`band_allocator::durable(captured)`); owners that changed after the capture stay
+  live-only until their own commit. A capture that a checkpoint supersedes hands its owners back
+  (`restore`). Band ownership changes only under L4, so the checkpoint's `durable()` is exact. Reclaim
+  claims a band once (checks B1 and pins it atomically under L6), resets it on every member that reports
+  anything in it after the claim, and only then unpins it, so it can run inside a foreground request
+  without L4 while no allocation takes a band that some member still holds. It pins a band it finishes
+  and skips it unless the zone still owns it. A remap also checks that its new band is empty on every
+  member before writing to it.
+- **Every batch is synchronous (S1-9).** Each thread still waits for its own batch; completions are
+  delivered to the submitting thread (7.1), so batches of the commit thread, of requests (reclaim, the
+  close after a stripe write) and of jobs run on the same queues at once.
+- **"Journaled ⇒ no overlay due".** The check moved to the capture: under L4 exclusive the commit
+  checkpoints instead when the rings or any overlay are due, against exactly the state it captures.
+  Changes staged after the capture belong to the next transaction, which checks again, so replay never
+  rebuilds an overlay that was due when its transaction was captured.
+- **J1.** A write marks its members for the barrier when its stripes have completed, at its completion,
+  and the barrier takes the marks before it flushes; a write that completes after that is left for the
+  next barrier, which its own transaction needs.
+- **Coverage.** Completions are numbered under L8 while L4 is held shared; a capture holds L4 exclusive
+  and records `completed` as its cut, so every request at or below the cut is represented in the captured
+  state and `durable_seq` advances to the cut (no staging before S1-12b).
+- **Poison wakes every waiter.** `poison()` sets the flag under L8 and notifies, so a FLUSH or an
+  admission checking it under L8 never misses it; a busy zone's waiters wake when its owner clears
+  `busy`, which every failure path does.
+- **Commit timer.** A commit that leaves completions behind restarts the timer for them, so a steady
+  writer gets one spontaneous commit per `commit_interval`, not two.
+- **`busy` is observable.** A write holds it across its member writes (until S1-12a's tickets), a
+  reset or finish across its synchronous commit and reclaim, a remap across its copy. Admission waits on
+  the zone's `idle` without L4 (R1). A capture records a busy zone's completed fields.
+
 ### 4.5 Checkpoint and truncation
 
 `checkpoint_due()` is true when any of these holds:
@@ -1021,9 +1065,12 @@ Acquire in increasing rank only.
 | L2 | `block_volume::mutex_` of a **user** translated volume | one translated volume | yes |
 | L3 | `storage_pool::mutex_` (becomes `std::shared_mutex`) | pool state; foreground I/O shared, administration exclusive | yes |
 | L3c | `block_volume::mutex_` of the **pool catalog** volume (`pool_catalog`) | catalog writes from `storage_pool::commit`, which holds L3 | yes |
-| L4 | `stripe_array::state_lock_` (`std::shared_mutex`) | zone table shape, volumes, index directory, capture cut | **never** |
+| L3d | `stripe_array` jobs lock (`concurrency::jobs`, S1-11) | administration and jobs, one at a time; held while admission closes and requests drain | yes |
+| L3e | `stripe_array` commit lock (`concurrency::commit`, S1-11) | the one commit or checkpoint in flight, the journal writer | yes |
+| L4 | `stripe_array::state_lock_` (`concurrency::state`, a writer-preferring `ranked_shared_mutex`) | zone table shape, volumes, index directory, capture cut | **never** (deviations in 6.2) |
 | L5 | `zone_runtime::lock` (ascending index if several) | one zone's runtime fields | **never** |
 | L6 | `band_allocator::mutex_` | `live_owner`, `durable_owner`, `pins`, spares, physical open/active accounting | never; physical commands are queued and issued after release |
+| L7a | `index_state::stage` (S1-11) | one embedded index's overlay change and its recorded changes, applied together | never |
 | L7 | `paged_index::mutex_` | tree, overlay, cache | only cold page loads (R4) |
 | L8 | `journal_pending::mutex_` | `completed_seq`, coverage, waiters, dirty-index set | never |
 | L9 | io queue inboxes | | never; no callbacks while held |
@@ -1044,6 +1091,49 @@ pool lock. A user volume's L2 is always taken before L3.
   - On a band change (a remap), it is redone against the new band.
 - **Administration**: L4 exclusive for the in-memory change, then a synchronous checkpoint without L4.
 
+As delivered in S1-11 (deviations to revisit):
+
+- Foreground requests (writes, appends, zone operations, index changes, reads) count as operations.
+  Administration and jobs take L3d, close admission, wait until no operation is in progress (J5a's drain,
+  without staging yet), then take L3e and L4 exclusive and keep them across their I/O: rebuild and
+  maintenance quanta, scrub, replacement, index creation and checkpoints. Remaps (5.4) take L3e and L4
+  exclusive across their copy, without the drain, until S1-13 moves them to the background. Every
+  checkpoint holds L3e and L4 exclusive across its I/O, which is what keeps index captures invisible to
+  requests (4.4); 4.5's lock-free steps 2–4 remain to do.
+- A write holds `busy` instead of a ticket across its member writes (synchronous member I/O) and copies
+  the zone's tail under L5; the stripes are encoded and written with no lock held.
+- Reads keep L4 shared across their member I/O until S1-15; they snapshot each zone under L5, pin its
+  band, and redo the read when the generation or band changed (above). L4 prefers writers, so a waiting
+  capture is never starved by reads.
+- Everything a job may change and a request reads without L4 (the volume map, leases, devices, the
+  rebuild and maintenance state, the zone table's shape) changes only in a drained exclusive section.
+- Admission budgets (`commit_hard_bytes`, `writeback_bytes`, R6) arrive with S1-12a.
+- A write's completion holds L4 shared and L5 while it stages a block-map change, which may load a
+  cold map page (R4: L7 across a page read). Prefetching the pages at admission is planned with S1-12a.
+- A cut (a simulated power cut or a backend fault) makes `io::engine::abandon_all` drop every thread's
+  requests, not only the batch that met it; the other batches fail with `errc::io` and the array is
+  poisoned, as after any power cut.
+- Draining is not fair: back-to-back jobs can keep admission closed and starve requests. Admission
+  budgets and job pacing in S1-12 address it.
+- The commit thread starts with the array whenever `threads` is set, including on an assembly that is
+  not writable yet; it does nothing until requests complete.
+- F8 as delivered (`native concurrency *`, `tests/array/concurrency_test.cpp`) runs seven threads on a
+  threaded array over seeded `sim_queue`s for RAID5×4, RAID0×4 and RAID6×5: four appenders with
+  occasional FUA, a zone whose appends race resets and a reader, a reader that accepts only bytes some
+  write produced, and a FLUSHer with a latency watchdog. A power cut taken under the simulator's lock
+  while they run must recover, per zone, a prefix holding every flushed byte; a final FLUSH and a cut of
+  every cache must keep everything. Two cuts are taken per run; at each, the zone that races resets must
+  recover a generation between the last completed reset and one in flight, and, when no reset crossed
+  the cut, the same flushed prefix. Every physical reset of a band is audited against the durable state
+  (B1, `durable_bands`). The rank check aborts on any violation, and the cases run under ThreadSanitizer
+  in CI. `native concurrency interleavings` holds threads at `array_options::test_hook` points for
+  deterministic interleavings: a reclaim's claim against a first-band allocation, a FLUSH during a
+  commit, a write completing between a barrier's flushes and its FUA writes, a capture superseded by a
+  checkpoint (`restore`), a commit-thread failure waking a FLUSH with EIO, and one spontaneous commit per
+  interval. The read retry on a racing reset (6.2) is not observable yet, because reads hold L4 shared;
+  it becomes testable with S1-15. Replacement started under load (J5a with admission closed) is left to S1-12b,
+  whose row carries it.
+
 ### 6.3 Rules
 
 - **R1** No thread holds L4 or L5 while waiting for device I/O, a commit or a checkpoint. Long
@@ -1055,6 +1145,13 @@ pool lock. A user volume's L2 is always taken before L3.
 - **R4** Cold `paged_index` loads remain under L7, on the maintenance-mode block path or for cold
   checksum pages.
 - **R5** Debug builds wrap L3–L8 in a `ranked_mutex` that asserts the order on a thread-local stack.
+  As delivered (S1-11), L3d–L8 are ranked in every build, release included (`base/ranked_mutex.hpp`;
+  about 2–7 ns per uncontended acquisition); a violation runs a handler that aborts by default. A
+  `try_lock` is recorded but not checked, as it never waits. L1–L3c stay plain mutexes. A tree
+  publishing its own root (membership repair) calls the publisher after releasing its own L7, so the
+  checkpoint's captures of the other trees never nest L7. The one sanctioned suspension
+  (`lock_rank_suspension`) is the tests' B1 audit, which assembles a separate array inside a device call
+  of the audited one.
 - **R6** Waits for the admission budget or for `commit_hard_bytes` happen before L4.
 
 ### 6.4 Pool and block
@@ -1109,13 +1206,18 @@ Semantics:
 
 - No ordering between requests. A barrier means waiting for the completions you depend on, then
   submitting `flush`.
-- One reaper per queue at a time; `done` runs on it. A submitted request completes exactly once, unless
+- Completions are delivered to the submitter (S1-11): `done` runs on the thread that submitted the
+  request, in a `reap` it calls on that queue, and a `reap` delivers only the caller's own requests, so
+  any number of threads submit to and reap one queue at once. A submitted request completes exactly once, unless
   the backend abandons it (`stop()`, or a fault of a hosted backend: a simulated power cut or any
   exception that is not a device error). An abandoned request never completes and is never touched
   again. `reap` never throws (D11): a hosted backend records the fault in its engine
   (`io::engine::take_cut`, S1-9), and the hosted `io::batch` quiesces every queue of the engine and
   rethrows it.
-- Sequential-zone writes are serialized by the issuer, `zone_write_depth` per member band.
+- Sequential-zone writes are serialized by the issuer, `zone_write_depth` per member band. Zone
+  operations keep their band order with those writes on every backend: the thread queue is FIFO, the
+  io_uring queue joins a zone operation to its zone's write order (S1-10), and the simulated queue never
+  executes a write or zone operation of a zone ahead of an earlier one of the same zone (S1-11).
 - A short or failed write is never retried. The band's cached WP is invalidated.
 
 ### 7.2 Backends
@@ -1125,13 +1227,14 @@ Semantics:
 | `uring_queue` (`src/io/uring_queue.cpp`, optional liburing) | One ring per physical device, set up with `IORING_SETUP_SINGLE_ISSUER`, and **one issuer thread** per ring. That thread is the only one touching the submission queue and the only one reaping completions. `submit()` from any thread pushes onto a mutex-protected intrusive inbox (L9) and wakes the issuer through an eventfd registered with the ring. Requests use O_DIRECT `READ`/`WRITE`, with `RWF_DSYNC` for FUA; flush is `FSYNC` with `DATASYNC`. Zone operations are blocking ioctls on a helper thread. |
 | `thread_queue` | One worker per device calling the existing synchronous API. Fallback without liburing; gives file members concurrency. |
 | `inline_queue` | Executes on `submit`, delivers completions on `reap` on the caller's thread. |
-| `sim_queue` | Executes and completes, on a waiting `reap` of any queue of its engine, one pending request in a seeded order (the engine's seed); a reap may therefore complete another queue's request. A `power_cut_event` is recorded in the engine, never thrown from `reap`. |
+| `sim_queue` | Executes and completes, on a waiting `reap` of any queue of its engine, one of the caller's pending requests in a seeded order (the engine's seed); a reap may therefore complete another queue's request. A thread whose requests all wait behind another thread's earlier request of the same zone waits until that thread executes it. A `power_cut_event` is recorded in the engine, never thrown from `reap`. |
 
 S1-9 delivers the hosted side as `io::engine` (one queue per device; `automatic` uses a
 `thread_queue` only for devices with independent member I/O and inline queues otherwise) and
 `io::batch`, which submits a set of requests, waits for all of them and never returns or throws with
-one in flight. The zone operations still issued synchronously (finish and close in reclaim, rebuild and
-maintenance) rely on that; they move to queues in S1-11.
+one in flight. From S1-11 every member zone operation of the array (reclaim's resets, finishes and
+closes, the close after a stripe write or a remap copy, rebuild's and maintenance's) goes through a
+batch; foreground data writes and reads still call the devices directly until S1-12a.
 
 B1 across backends (S1-8a1 review): a released band becomes reclaimable when its release transaction
 is durable, so an asynchronous backend must submit a reclaim's zone reset only after that
@@ -1178,6 +1281,14 @@ Request and ticket pools are sized from these limits when the array opens.
 - **Inline mode** (`threads = 0`, every simulator test): synchronous wrappers drive `reap` and the
   commit steps on the caller's thread. Spontaneous commits run at the end of a public call, after its
   locks are released, or on `tick()`.
+- As delivered (S1-11): `array_options::threads` (default 0) selects the mode. In inline mode a FLUSH,
+  a FUA write, a reset or finish and `tick()` run the commit round on the calling thread under the commit
+  lock; concurrent callers share a round when it already covers them. In threaded mode one commit thread
+  per array runs every round: it wakes for a FLUSH or FUA waiter, `commit_soft_bytes` (256 KiB)
+  of pending journal state, or `commit_interval` (5 s) after the oldest uncommitted completion. A commit
+  failure poisons the array and wakes every waiter with `errc::io`. `close()` stops the thread and commits
+  on the caller's thread; the destructor stops it without issuing I/O of its own. Requests in both modes
+  run concurrently on their callers' threads.
 - After `power_cut_event`, the array may only be destroyed. Destructors issue no I/O. `close()`
   (commit, checkpoint, stop threads) is the only clean shutdown, and the CLI, `apps/lab` and `control`
   call it.

@@ -5,7 +5,7 @@
 // armed in the ring. Writes to one band (a sequential zone) enter the ring one at a time, in submission
 // order, so the device's submitted write pointer sees them in order. Zone operations, and requests whose
 // buffer, offset or length the descriptor cannot take, run synchronously on a helper thread. As with
-// every backend, completions run on the thread that reaps, and a fault that is not a device error is
+// every backend, completions run on the submitting thread's reap, and a fault that is not a device error is
 // recorded as the engine's cut and abandons this queue. Abandoning waits until the kernel has finished
 // every request it was given: their buffers stay in use until then.
 //
@@ -17,6 +17,7 @@
 #include <cerrno>
 #include <chrono>
 #include <condition_variable>
+#include <new>
 #include <thread>
 
 #include <liburing.h>
@@ -108,8 +109,12 @@ public:
             {
                 return;
             }
+            if (!boxes_.submitted(r))
+            {
+                state_.record(std::make_exception_ptr(std::bad_alloc()));
+                return;
+            }
             inbox_.push(r);
-            ++in_flight_;
             signal = !signaled_;
             signaled_ = true;
         }
@@ -121,18 +126,15 @@ public:
 
     std::size_t reap(bool wait) noexcept override
     {
+        const void* me = this_submitter();
         request_list done;
         {
             std::unique_lock lock(mutex_);
             if (wait)
             {
-                completed_.wait(lock, [&] { return !done_.empty() || in_flight_ == 0; });
+                completed_.wait(lock, [&] { return boxes_.ready(me); });
             }
-            done = std::exchange(done_, {});
-            for (const request* r = done.head; r != nullptr; r = r->link)
-            {
-                --in_flight_;
-            }
+            done = boxes_.take(me);
         }
         std::size_t count = 0;
         while (request* r = done.pop())
@@ -213,8 +215,7 @@ private:
         inbox_ = {};
         deferred_ = {};
         helper_list_ = {};
-        done_ = {};
-        in_flight_ = 0;
+        boxes_.clear();
         ++generation_;
         bands_.clear();
         for (const auto& s : slots_)
@@ -359,7 +360,7 @@ private:
         {
             r.result = result;
             r.transferred = transferred;
-            done_.push(r);
+            boxes_.completed(r);
             completed_.notify_all();
         }
         s = {};
@@ -648,7 +649,7 @@ private:
             }
             else if (generation == generation_)
             {
-                done_.push(r);
+                boxes_.completed(r);
                 completed_.notify_all();
             }
             if (active_ == 0)
@@ -684,8 +685,7 @@ private:
     request_list inbox_;    // submitted, not yet scheduled
     request_list deferred_; // writes waiting for their band
     request_list helper_list_;
-    request_list done_;
-    std::size_t in_flight_ = 0;    // submitted, not yet reaped and not abandoned
+    mailboxes boxes_;              // completed requests by submitter, and what each has in flight
     std::uint64_t generation_ = 0; // advanced by every drop
     std::vector<slot> slots_;
     std::vector<std::uint32_t> free_;  // free slot indices

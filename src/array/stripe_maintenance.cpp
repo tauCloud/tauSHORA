@@ -37,13 +37,13 @@ void stripe_array::decode_maintenance(decoder& d)
 
 std::optional<stripe_maintenance> stripe_array::maintenance_status() const
 {
-    std::scoped_lock lock(mutex_);
+    const std::shared_lock state(sync_->state);
     return maintenance_;
 }
 
 void stripe_array::begin_maintenance(stripe_maintenance_kind kind)
 {
-    std::scoped_lock lock(mutex_);
+    const exclusive_section section(*this);
     require_mutable();
     require(kind <= stripe_maintenance_kind::rebalance, errc::invalid, "unknown native maintenance kind");
     require(can_write(), errc::read_only, "native maintenance needs writable members");
@@ -56,14 +56,14 @@ void stripe_array::begin_maintenance(stripe_maintenance_kind kind)
     }
     catch (...)
     {
-        poisoned_ = true;
+        poison();
         throw;
     }
 }
 
 void stripe_array::pause_maintenance(bool paused)
 {
-    std::scoped_lock lock(mutex_);
+    const exclusive_section section(*this);
     require_mutable();
     require(can_write(), errc::read_only, "pause requires a writable native maintenance job");
     require_value(maintenance_, errc::read_only, "pause requires a writable native maintenance job").paused = paused;
@@ -73,14 +73,14 @@ void stripe_array::pause_maintenance(bool paused)
     }
     catch (...)
     {
-        poisoned_ = true;
+        poison();
         throw;
     }
 }
 
 void stripe_array::cancel_maintenance()
 {
-    std::scoped_lock lock(mutex_);
+    const exclusive_section section(*this);
     require_mutable();
     require(maintenance_ && can_write(), errc::read_only, "cancel requires a writable native maintenance job");
     maintenance_.reset();
@@ -91,7 +91,7 @@ void stripe_array::cancel_maintenance()
     }
     catch (...)
     {
-        poisoned_ = true;
+        poison();
         throw;
     }
     // Scratch is now an orphan. Normal bounded reclamation or foreground
@@ -100,7 +100,7 @@ void stripe_array::cancel_maintenance()
 
 bool stripe_array::step_maintenance(std::size_t max_bytes)
 {
-    std::scoped_lock lock(mutex_);
+    const exclusive_section section(*this);
     require_mutable();
     auto& job = require_value(maintenance_, errc::invalid, "no native maintenance job");
     require(can_write(), errc::read_only, "native maintenance needs writable members");
@@ -148,10 +148,7 @@ bool stripe_array::step_maintenance(std::size_t max_bytes)
                     physical_shards(scan.cursor, read_stripe(source, scan.cursor, true))
                 );
             }
-            for (const auto& d : devices_)
-            {
-                d->manage_zone(scan.scratch, zone_op::close);
-            }
+            manage_band(devices_, scan.scratch, zone_op::close);
             if (scan.cursor == scan.stripes)
             {
                 scan.verifying = true;
@@ -208,7 +205,7 @@ bool stripe_array::step_maintenance(std::size_t max_bytes)
     }
     catch (...)
     {
-        poisoned_ = true;
+        poison();
         throw;
     }
 }

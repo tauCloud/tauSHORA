@@ -158,9 +158,12 @@ struct fault_plan
     std::size_t tear_bytes = 7;
 };
 
-// A shared scheduler gives all members one deterministic event order.
+// A shared scheduler gives all members one deterministic event order. Its mutex serializes every
+// operation of the simulated devices that share it, so the array's threads may call them concurrently
+// (S1-11); a test holds it to take a consistent image of all of them at once.
 struct simulation_scheduler
 {
+    std::recursive_mutex mutex;
     std::size_t events = 0;
     std::optional<fault_plan> plan;
     std::vector<std::string> trace;

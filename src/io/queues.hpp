@@ -2,6 +2,9 @@
 // Backends private to the io module (RFC 0023 7.2); engine creates them.
 #include <tau/shora/io/engine.hpp>
 
+#include <algorithm>
+#include <condition_variable>
+
 namespace tau::shora::io
 {
 // The token flush_domain() reports for `device`: its own when it has one, else the device itself.
@@ -26,6 +29,110 @@ inline const char* failure_message(const request& r)
             return "member zone operation failed";
     }
 }
+
+// The calling thread's token. Completions are delivered to the thread that submitted them (7.1, S1-11).
+inline const void* this_submitter() noexcept
+{
+    thread_local const char token = 0;
+    return &token;
+}
+
+// Completed requests waiting for their submitters, and how many requests each submitter has in flight.
+// The owning queue's mutex guards it. Bounded by the requests in flight and the submitting threads.
+class mailboxes
+{
+public:
+    // Records `r` as the calling thread's. False, with nothing recorded, when the bookkeeping cannot
+    // allocate; the caller then treats it as a cut.
+    bool submitted(request& r) noexcept
+    {
+        r.submitter = this_submitter();
+        for (auto& [owner, count] : counts_)
+        {
+            if (owner == r.submitter)
+            {
+                ++count;
+                return true;
+            }
+        }
+        try
+        {
+            counts_.emplace_back(r.submitter, 1);
+        }
+        catch (...)
+        {
+            return false;
+        }
+        return true;
+    }
+
+    void completed(request& r) noexcept
+    {
+        done_.push(r);
+    }
+
+    // Takes the completed requests `submitter` owns, in completion order.
+    request_list take(const void* submitter) noexcept
+    {
+        request_list mine;
+        request_list others;
+        std::size_t taken = 0;
+        while (request* r = done_.pop())
+        {
+            if (r->submitter == submitter)
+            {
+                mine.push(*r);
+                ++taken;
+            }
+            else
+            {
+                others.push(*r);
+            }
+        }
+        done_ = others;
+        if (taken > 0)
+        {
+            for (auto it = counts_.begin(); it != counts_.end(); ++it)
+            {
+                if (it->first == submitter)
+                {
+                    it->second -= taken;
+                    if (it->second == 0)
+                    {
+                        *it = counts_.back();
+                        counts_.pop_back();
+                    }
+                    break;
+                }
+            }
+        }
+        return mine;
+    }
+
+    // `submitter` has a completed request here, or nothing in flight.
+    bool ready(const void* submitter) const noexcept
+    {
+        for (const request* r = done_.head; r != nullptr; r = r->link)
+        {
+            if (r->submitter == submitter)
+            {
+                return true;
+            }
+        }
+        return std::none_of(counts_.begin(), counts_.end(), [&](const auto& c) { return c.first == submitter; });
+    }
+
+    // Forgets every request (abandonment).
+    void clear() noexcept
+    {
+        done_ = {};
+        counts_.clear();
+    }
+
+private:
+    request_list done_;
+    std::vector<std::pair<const void*, std::size_t>> counts_;
+};
 
 class hosted_queue : public queue
 {
@@ -62,7 +169,18 @@ struct engine::shared_state
     std::mutex mutex;
     std::uint64_t random = 0;
     std::uint32_t depth = 0;
-    std::vector<std::pair<hosted_queue*, request*>> pending; // simulated, submitted and not executed
+
+    // Simulated: submitted and not executed, with a submission number for the band order.
+    struct pending_request
+    {
+        hosted_queue* owner = nullptr;
+        request* r = nullptr;
+        std::uint64_t sequence = 0;
+    };
+
+    std::vector<pending_request> pending;
+    std::uint64_t submissions = 0;
+    std::condition_variable executed; // a pending request left `pending`
     std::vector<sim_event> trace;
 
     // splitmix64

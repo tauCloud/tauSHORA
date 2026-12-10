@@ -183,6 +183,7 @@ void memory_zoned_device::check_online() const
 
 byte_buffer memory_zoned_device::read(std::uint64_t offset, std::size_t length) const
 {
+    const std::scoped_lock lock(scheduler_->mutex);
     // Deliberately retain stale bytes after reset. Logical zeroing belongs to
     // the array's generation/valid-range metadata, never a raw-device promise.
     return data_.read(offset, length);
@@ -190,6 +191,7 @@ byte_buffer memory_zoned_device::read(std::uint64_t offset, std::size_t length) 
 
 std::vector<physical_zone> memory_zoned_device::report_zones() const
 {
+    const std::scoped_lock lock(scheduler_->mutex);
     check_online();
     return zones();
 }
@@ -253,11 +255,13 @@ void memory_zoned_device::publish_pointer(std::uint32_t zone, physical_zone next
 
 void memory_zoned_device::write(std::uint64_t offset, std::span<const std::uint8_t> bytes)
 {
+    const std::scoped_lock lock(scheduler_->mutex);
     submit(offset, bytes, false);
 }
 
 void memory_zoned_device::write_fua(std::uint64_t offset, std::span<const std::uint8_t> bytes)
 {
+    const std::scoped_lock lock(scheduler_->mutex);
     submit(offset, bytes, true);
 }
 
@@ -341,6 +345,7 @@ void memory_zoned_device::submit(std::uint64_t offset, std::span<const std::uint
 
 void memory_zoned_device::manage_zone(std::uint32_t index, zone_op operation)
 {
+    const std::scoped_lock lock(scheduler_->mutex);
     check_online();
     require(index < zones().size(), errc::bounds, "physical zone index out of bounds");
     auto next = zones()[index];
@@ -404,6 +409,7 @@ void memory_zoned_device::manage_zone(std::uint32_t index, zone_op operation)
 
 void memory_zoned_device::flush()
 {
+    const std::scoped_lock lock(scheduler_->mutex);
     check_online();
     try
     {
@@ -419,12 +425,14 @@ void memory_zoned_device::flush()
 
 void memory_zoned_device::persist_pending(std::size_t index, std::size_t prefix)
 {
+    const std::scoped_lock lock(scheduler_->mutex);
     data_.persist_pending(index, prefix);
     settle();
 }
 
 std::shared_ptr<zoned_media_image> memory_zoned_device::crash_image(power_cut_policy policy, std::uint64_t seed) const
 {
+    const std::scoped_lock lock(scheduler_->mutex);
     auto image = std::make_shared<zoned_media_image>(*media_);
     auto lost = data_.cut_into(*image->data, policy, seed);
     if (pointers_ == pointer_model::follows_data)
@@ -436,6 +444,7 @@ std::shared_ptr<zoned_media_image> memory_zoned_device::crash_image(power_cut_po
 
 void memory_zoned_device::power_cut(power_cut_policy policy, std::uint64_t seed)
 {
+    const std::scoped_lock lock(scheduler_->mutex);
     auto lost = data_.power_cut(policy, seed);
     if (pointers_ == pointer_model::follows_data)
     {

@@ -307,12 +307,14 @@ void uring_file_queue()
         check(write.result.code() == errc::read_only, "a read-only file refuses ring writes");
     }
 
-    // Several submitting threads, one reaper.
+    // Several submitting threads, each reaping the queue for its own completions (S1-11).
     file = file_device::open((dir.path / "member").string(), true);
     io::engine shared(io::backend::uring, 0, 8);
     auto& sq = shared.queue_for(file);
     tally many;
     std::vector<io::request> concurrent(128);
+    std::vector<tally> own(4);
+    std::vector<std::thread::id> ids(4);
     std::vector<std::thread> submitters;
     submitters.reserve(4);
     for (std::size_t thread = 0; thread < 4; ++thread)
@@ -320,10 +322,15 @@ void uring_file_queue()
         submitters.emplace_back(
             [&, thread]
             {
+                ids[thread] = std::this_thread::get_id();
                 for (std::size_t i = thread * 32; i < thread * 32 + 32; ++i)
                 {
-                    concurrent[i] = make(io::opcode::write, i * 4096, buffers[i % 64], many);
+                    concurrent[i] = make(io::opcode::write, i * 4096, buffers[i % 64], own[thread]);
                     sq.submit(concurrent[i]);
+                }
+                for (int spins = 0; own[thread].done < 32 && spins < 1000; ++spins)
+                {
+                    sq.reap(true);
                 }
             }
         );
@@ -332,7 +339,10 @@ void uring_file_queue()
     {
         s.join();
     }
-    drain(sq, many, concurrent.size());
+    for (std::size_t thread = 0; thread < 4; ++thread)
+    {
+        check(own[thread].done == 32 && own[thread].thread == ids[thread], "each submitter reaps its own");
+    }
     check(file->read(127ULL * 4096, 4096) == buffers[63], "concurrent submissions all complete");
 
     // abandon_all returns only once the kernel is done with the buffers, delivers nothing afterwards and
@@ -340,6 +350,7 @@ void uring_file_queue()
     for (auto& r : concurrent)
     {
         r.done = &tally::complete;
+        r.context = &many;
         sq.submit(r);
     }
     shared.abandon_all();

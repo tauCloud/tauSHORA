@@ -11,7 +11,7 @@ namespace tau::shora
 {
 void stripe_array::enable_fragment_cache()
 {
-    std::scoped_lock lock(mutex_);
+    const exclusive_section section(*this);
     if (!fragment_cache_ && unit_ > geometry_.block_size)
     {
         fragment_cache_ = std::make_shared<fragment_cache>(unit_);
@@ -120,13 +120,13 @@ void stripe_array::require_mutable() const
 
 bool stripe_array::writable() const
 {
-    std::scoped_lock lock(mutex_);
+    const std::shared_lock state(sync_->state);
     return can_write() && checksum_ready();
 }
 
 stripe_group_info stripe_array::group_info() const
 {
-    std::scoped_lock lock(mutex_);
+    const std::shared_lock state(sync_->state);
     auto members = store_.members();
     for (const auto& id : store_.proposed_members())
     {
@@ -172,7 +172,10 @@ void stripe_array::attach(std::vector<std::shared_ptr<zoned_device>> devices)
         }
     }
     // A roster change follows a full commit (J5a), so no slot holds unflushed data here.
-    data_dirty_.assign(devices_.size(), false);
+    {
+        const std::scoped_lock lock(sync_->pending);
+        sync_->data_dirty.assign(devices_.size(), false);
+    }
     if (store_.writable() || store_.maintenance_writable())
     {
         auto needed = store_.proposed_members();
@@ -208,6 +211,7 @@ stripe_array::stripe_array(
 )
     : store_(std::move(store))
     , unit_(stripe_unit)
+    , sync_(std::make_unique<concurrency>())
     , options_(std::move(options))
 {
     if (options_.io)
@@ -255,6 +259,11 @@ stripe_array::stripe_array(
         }
     }
     create_checksum_index();
+    if (options_.threads != 0)
+    {
+        sync_->threaded = true;
+        sync_->committer = std::thread([this] { commit_loop(); });
+    }
 }
 
 stripe_array::stripe_array(
@@ -263,6 +272,7 @@ stripe_array::stripe_array(
     array_options options
 )
     : store_(std::move(store))
+    , sync_(std::make_unique<concurrency>())
     , options_(std::move(options))
 {
     if (options_.io)
@@ -278,12 +288,21 @@ stripe_array::stripe_array(
     {
         recovery_checkpoint();
     }
+    // Started whatever the assembly found: an array that becomes writable later (a completed
+    // enrollment) commits on it too, and a read-only one never wakes it.
+    if (options_.threads != 0)
+    {
+        sync_->threaded = true;
+        sync_->committer = std::thread([this] { commit_loop(); });
+    }
 }
 
-// Issues no I/O (7.4). A shared array_options::io engine outlives the array, so the array drops its
-// devices' queues: the engine must not pin closed members (their worker threads and file locks).
+// Issues no I/O (7.4): the commit thread finishes the commit it is in, if any, and exits. A shared
+// array_options::io engine outlives the array, so the array drops its devices' queues: the engine must
+// not pin closed members (their worker threads and file locks).
 stripe_array::~stripe_array()
 {
+    stop_commit_thread();
     for (const auto& device : all_devices_)
     {
         store_.release_io(device.get());
@@ -309,20 +328,86 @@ stripe_zone_limits stripe_array::default_zone_limits(
 
 std::uint64_t stripe_array::zone_table_copies() const
 {
-    std::scoped_lock lock(mutex_);
+    const std::shared_lock state(sync_->state);
     return zone_table_copies_;
 }
 
 std::vector<std::uint32_t> stripe_array::zone_bands() const
 {
-    std::scoped_lock lock(mutex_);
+    const std::shared_lock state(sync_->state);
     require_live();
     std::vector<std::uint32_t> bands(zone_count_);
     for (std::uint32_t i = 0; i < zone_count_; ++i)
     {
+        const std::scoped_lock zone(*zones_[i].lock);
         bands[i] = zones_[i].current.band;
     }
     return bands;
+}
+
+stripe_concurrency_stats stripe_array::concurrency_stats() const
+{
+    const std::scoped_lock lock(sync_->pending);
+    return sync_->stats;
+}
+
+stripe_array::zone_mapping stripe_array::snapshot(std::uint32_t index, std::uint64_t from) const
+{
+    const auto& r = zones_[index];
+    const std::scoped_lock zone(*r.lock);
+    zone_mapping copy;
+    copy.logical = r.current.logical;
+    copy.sealed = r.current.sealed;
+    copy.generation = r.current.generation;
+    copy.state = r.current.state;
+    copy.band = r.current.band;
+    copy.tail_version = r.current.tail_version;
+    // The tail keeps its length; only the bytes from zone offset `from` on are copied, the rest zero.
+    const auto& tail = r.current.tail;
+    copy.tail.resize(tail.size());
+    const auto base = checked_mul(r.current.sealed, stripe_bytes());
+    if (from < base + tail.size())
+    {
+        const auto skip = static_cast<std::ptrdiff_t>(from > base ? from - base : 0);
+        std::copy(tail.begin() + skip, tail.end(), copy.tail.begin() + skip);
+    }
+    return copy;
+}
+
+bool stripe_array::unchanged(std::uint32_t index, const zone_mapping& zone) const
+{
+    const auto& r = zones_[index];
+    const std::scoped_lock lock(*r.lock);
+    return r.current.generation == zone.generation && r.current.band == zone.band;
+}
+
+void stripe_array::wait_idle(
+    std::shared_lock<ranked_shared_mutex>& state,
+    std::unique_lock<ranked_mutex>& zone,
+    std::uint32_t index
+)
+{
+    auto& r = zones_[index];
+    while (r.busy)
+    {
+        // Never wait with L4: the busy zone's owner may need a capture to finish (R1).
+        state.unlock();
+        r.idle->wait(zone, [&] { return !r.busy || poisoned_; });
+        zone.unlock();
+        state.lock();
+        zone.lock();
+        require_live();
+    }
+}
+
+void stripe_array::clear_busy(std::uint32_t index) noexcept
+{
+    auto& r = zones_[index];
+    {
+        const std::scoped_lock lock(*r.lock);
+        r.busy = false;
+    }
+    r.idle->notify_all();
 }
 
 stripe_array::zone_mapping& stripe_array::mapping(std::uint32_t index)
@@ -367,69 +452,87 @@ void stripe_array::resize_zones(std::uint32_t count)
 
 void stripe_array::count_zones()
 {
-    open_zones_ = active_zones_ = 0;
+    std::uint32_t open = 0;
+    std::uint32_t active = 0;
     for (std::uint32_t i = 0; i < zone_count_; ++i)
     {
         const auto state = zones_[i].current.state;
-        open_zones_ += state == zone_state::implicit_open || state == zone_state::explicit_open;
-        active_zones_ += state != zone_state::empty && state != zone_state::full;
+        open += state == zone_state::implicit_open || state == zone_state::explicit_open;
+        active += state != zone_state::empty && state != zone_state::full;
     }
+    const std::scoped_lock lock(sync_->pending);
+    sync_->open_zones = open;
+    sync_->active_zones = active;
 }
 
-void stripe_array::complete()
+std::uint64_t stripe_array::complete(std::uint64_t journal_bytes)
 {
-    if (completed_seq_ == durable_seq_)
+    const std::scoped_lock lock(sync_->pending);
+    auto& s = *sync_;
+    if (s.completed == s.durable)
     {
-        dirty_since_ = std::chrono::steady_clock::now();
+        s.dirty_since = std::chrono::steady_clock::now();
     }
-    ++completed_seq_;
+    s.journal_bytes += journal_bytes;
+    return ++s.completed;
 }
 
-void stripe_array::mark_dirty(std::uint32_t index)
+std::uint64_t stripe_array::mark_dirty(std::uint32_t index, std::uint64_t journal_bytes)
 {
-    complete();
-    if (!zones_[index].dirty)
+    auto& r = zones_[index];
+    const std::scoped_lock lock(sync_->pending);
+    auto& s = *sync_;
+    if (!r.dirty)
     {
-        zones_[index].dirty = true;
-        dirty_zones_.push_back(index);
+        r.dirty = true;
+        s.dirty_zones.push_back(index);
     }
+    if (s.completed == s.durable)
+    {
+        s.dirty_since = std::chrono::steady_clock::now();
+    }
+    s.journal_bytes += journal_bytes;
+    return ++s.completed;
 }
 
 void stripe_array::set_state(std::uint32_t index, zone_state state)
 {
-    auto& z = mapping(index);
-    auto open = [](zone_state s) { return s == zone_state::implicit_open || s == zone_state::explicit_open; };
-    auto active = [](zone_state s) { return s != zone_state::empty && s != zone_state::full; };
-    open_zones_ = open_zones_ - open(z.state) + open(state);
-    active_zones_ = active_zones_ - active(z.state) + active(state);
-    z.state = state;
+    mapping(index).state = state;
     mark_dirty(index);
 }
 
-void stripe_array::check_limits(std::uint32_t index, zone_state state) const
+void stripe_array::admit_state(zone_state from, zone_state to)
 {
-    const auto before = mapping(index).state;
     auto open = [](zone_state s) { return s == zone_state::implicit_open || s == zone_state::explicit_open; };
     auto active = [](zone_state s) { return s != zone_state::empty && s != zone_state::full; };
+    const std::scoped_lock lock(sync_->pending);
+    auto& s = *sync_;
     // Only a growing count is checked, so a zone already counted never fails here.
     require(
-        open(before) || !open(state) || open_zones_ < journal_.logical_max_open,
+        open(from) || !open(to) || s.open_zones < journal_.logical_max_open,
         errc::resource,
         "native open zone limit"
     );
     // A rebuild keeps one more active zone in reserve, as validate() does.
     require(
-        active(before) || !active(state)
-            || (active_zones_ < journal_.logical_max_active
-                && (!rebuild_ || !geometry_.max_active || active_zones_ + 2 < geometry_.max_active)),
+        active(from) || !active(to)
+            || (s.active_zones < journal_.logical_max_active
+                && (!rebuild_ || !geometry_.max_active || s.active_zones + 2 < geometry_.max_active)),
         errc::resource,
         "native active zone reserve exhausted"
     );
+    s.open_zones = s.open_zones - static_cast<std::uint32_t>(open(from)) + static_cast<std::uint32_t>(open(to));
+    s.active_zones = s.active_zones - static_cast<std::uint32_t>(active(from)) + static_cast<std::uint32_t>(active(to));
+    // The S1-11 acceptance counter: admissions while a captured transaction is being committed.
+    ++s.stats.admissions;
+    s.stats.overlapped += s.committing ? 1 : 0;
 }
 
 void stripe_array::install_band(std::uint32_t index, std::uint32_t band, std::uint32_t from)
 {
-    auto& z = mapping(index);
+    auto& r = zones_[index];
+    const std::scoped_lock zone(*r.lock);
+    auto& z = r.current;
     if (z.band != no_band)
     {
         value_or_throw(bands_.transfer(z.band, index, band_allocator::no_owner));

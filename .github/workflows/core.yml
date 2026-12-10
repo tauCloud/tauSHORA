@@ -57,6 +57,30 @@ jobs:
             "pool block write counts" "pool block contract faults RAID5x3" "pool block dead space move"; do
             xmake run shora_tests "$test"
           done
+  thread-sanitizer:
+    # F8 (RFC 0023 S1-11): the lock split, the commit thread and the io queues under ThreadSanitizer.
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v4
+      - uses: xmake-io/github-action-setup-xmake@v1
+        with:
+          xmake-version: '3.1.1'
+      - run: sudo apt-get update && sudo apt-get install -y clang-18
+      # ThreadSanitizer's shadow mapping does not fit the runner kernel's default ASLR entropy.
+      - run: sudo sysctl vm.mmap_rnd_bits=28
+      # Debug mode keeps symbols, so the reports name the code.
+      - run: xmake f -m debug --toolchain=clang --cc=clang-18 --cxx=clang++-18 --sanitizers=thread
+      - run: xmake -j2 shora_tests
+      - name: Concurrency cases
+        run: |
+          for test in "lock ranks" "io submitter delivery" "io queues" "io thread queue" \
+            "native concurrency RAID5x4" "native concurrency RAID0x4" "native concurrency RAID6x5" \
+            "native concurrency interleavings" "live pool replacement concurrency" "checkpointed concurrency" \
+            "control concurrency" "shared native volumes" "record cache" "incremental GC" \
+            "pool block translation"; do
+            xmake run shora_tests "$test"
+          done
   freestanding:
     # D11: shared-core files build with -fno-exceptions -fno-rtti and without allocating headers.
     runs-on: ubuntu-24.04
