@@ -156,11 +156,20 @@ void stripe_array::attach(std::vector<std::shared_ptr<zoned_device>> devices)
         );
     }
     all_devices_ = std::move(devices);
+    auto detached = std::move(devices_);
     devices_.clear();
     for (const auto& id : store_.members())
     {
         auto it = by_id.find(id);
         devices_.push_back(it == by_id.end() ? nullptr : it->second);
+    }
+    // A member that left the roster no longer needs its queue (S1-9): no batch is in flight here.
+    for (const auto& d : detached)
+    {
+        if (d && std::ranges::find(devices_, d) == devices_.end())
+        {
+            store_.release_io(d.get());
+        }
     }
     // A roster change follows a full commit (J5a), so no slot holds unflushed data here.
     data_dirty_.assign(devices_.size(), false);
@@ -195,12 +204,16 @@ stripe_array::stripe_array(
     std::uint32_t logical_zones,
     std::uint32_t stripe_unit,
     bool rotate,
-    const array_options& options
+    array_options options
 )
     : store_(std::move(store))
     , unit_(stripe_unit)
-    , options_(options)
+    , options_(std::move(options))
 {
+    if (options_.io)
+    {
+        store_.set_io(options_.io);
+    }
     require(
         store_.sequence() == 0 && !devices.empty() && devices.front(),
         errc::invalid,
@@ -247,11 +260,15 @@ stripe_array::stripe_array(
 stripe_array::stripe_array(
     checkpoint_store store,
     std::vector<std::shared_ptr<zoned_device>> devices,
-    const array_options& options
+    array_options options
 )
     : store_(std::move(store))
-    , options_(options)
+    , options_(std::move(options))
 {
+    if (options_.io)
+    {
+        store_.set_io(options_.io);
+    }
     decode();
     attach(std::move(devices));
     replay_journal();
@@ -263,7 +280,16 @@ stripe_array::stripe_array(
     }
 }
 
-stripe_array::~stripe_array() = default;
+// Issues no I/O (7.4). A shared array_options::io engine outlives the array, so the array drops its
+// devices' queues: the engine must not pin closed members (their worker threads and file locks).
+stripe_array::~stripe_array()
+{
+    for (const auto& device : all_devices_)
+    {
+        store_.release_io(device.get());
+    }
+    store_.release_io();
+}
 
 stripe_zone_limits stripe_array::default_zone_limits(
     const physical_geometry& geometry,

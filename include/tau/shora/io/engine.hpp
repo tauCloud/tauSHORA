@@ -1,0 +1,154 @@
+#pragma once
+// The hosted side of the io module (RFC 0023 7.2, S1-9): the inline, thread and simulated backends of
+// io::queue over the synchronous device API, the engine that gives each device of an array its queue,
+// and the batch the journal barrier, its FUA writes and reclaim resets run through.
+#include <tau/shora/device/zoned_device.hpp>
+#include <tau/shora/io/io.hpp>
+
+#include <exception>
+#include <memory>
+#include <mutex>
+#include <vector>
+
+namespace tau::shora::io
+{
+// Runs one request on `device` synchronously and returns its status. Zone operations need `zoned`
+// (errc::unsupported otherwise). A device error (tau::shora::error) becomes the status, with its code and
+// a fixed message naming the operation. Anything else, a simulated power cut (power_cut_event) above all,
+// propagates: the backends record it as the engine's cut and abandon the request.
+status execute(storage_device& device, zoned_device* zoned, request& r);
+
+enum class backend : std::uint8_t
+{
+    // A thread_queue for devices that allow independent member I/O, inline otherwise: the behaviour of
+    // the synchronous member phases this replaces.
+    automatic,
+    // Executes on submit; completions run on reap, on the caller's thread. Deterministic.
+    inline_only,
+    // One worker thread per device calling the synchronous API.
+    threads,
+    // Executes nothing on submit. Each reap(true) on any queue of the engine executes and completes one
+    // request of any of them, chosen in a seeded order, so a reap may complete another queue's request;
+    // reap(false) completes nothing.
+    simulated
+};
+
+// One submission or completion of the simulated backend, in the order they happened.
+struct sim_event
+{
+    bool completion = false;
+    const storage_device* device = nullptr;
+    opcode op = opcode::read;
+    bool fua = false;
+    std::uint64_t offset = 0;
+};
+
+class hosted_queue; // the backends' common base, private to the io module
+
+// The queues of one array, one per device, all of one backend. queue_for, release, trace and the cut
+// are thread-safe; each queue still has one reaper at a time (io.hpp), and the owner runs one batch at a
+// time. A queue keeps its device alive until release() or the engine's destruction.
+//
+// The cut: when a backend meets an exception that is not a device error (a simulated power cut,
+// bad_alloc), it records the first one here and abandons the request; inline and simulated queues then
+// abandon everything submitted until the cut is taken, and a thread queue abandons its own queue. Only
+// hosted code (batch) rethrows it, so power_cut_event never crosses the core interface (RFC 0023 9).
+class engine
+{
+public:
+    // `depth` is what a simulated queue reports; the other backends execute one request at a time.
+    explicit engine(backend kind = backend::automatic, std::uint64_t seed = 0, std::uint32_t depth = 32);
+    engine(const engine&) = delete;
+    engine& operator=(const engine&) = delete;
+    engine(engine&&) = delete;
+    engine& operator=(engine&&) = delete;
+    ~engine();
+
+    backend kind() const
+    {
+        return kind_;
+    }
+
+    queue& queue_for(const std::shared_ptr<storage_device>& device);
+    // Stops and drops the queue of `device`, if any, so the engine no longer holds it (a detached member,
+    // a closed array). Nothing may be in flight on it.
+    void release(const storage_device* device);
+    std::size_t queues() const;
+    bool serves(const storage_device* device) const;
+
+    // Quiesces every queue: queued and completed requests are abandoned, and once it returns no backend
+    // thread touches any of them. A batch calls it before it lets an exception out.
+    void abandon_all() noexcept;
+    bool cut_pending() const;
+    // The recorded cut, which is then cleared; null when there is none.
+    std::exception_ptr take_cut();
+
+    // Simulated backend: every submission and completion so far.
+    std::vector<sim_event> trace() const;
+
+    struct shared_state;
+
+private:
+    struct entry
+    {
+        std::shared_ptr<storage_device> device;
+        std::unique_ptr<hosted_queue> q;
+    };
+
+    backend kind_;
+    mutable std::mutex mutex_;
+    std::unique_ptr<shared_state> state_;
+    std::vector<entry> entries_;
+};
+
+// Requests submitted together and waited for together, on queues of one engine: run() submits the
+// requests in the order added, then reaps until all have completed, and throws error for the first
+// failure in that order. A failure seen while submitting stops the submission of the rest. When the
+// engine records a cut, or anything throws, run() first quiesces the engine (abandon_all) and then
+// rethrows: nothing is in flight when run() returns or throws, and the batch's memory is never touched
+// afterwards. A batch runs once.
+//
+// The synchronous zone operations that do not use queues yet (finish and close in reclaim, rebuild and
+// maintenance; S1-11) are safe beside them only because of this: no request is ever left in flight.
+class batch
+{
+public:
+    explicit batch(engine& owner)
+        : engine_(owner)
+    {
+    }
+
+    batch(const batch&) = delete;
+    batch& operator=(const batch&) = delete;
+    batch(batch&&) = delete;
+    batch& operator=(batch&&) = delete;
+    ~batch() = default;
+
+    void add(queue& q, opcode op, std::uint64_t offset = 0);
+    // A write; the queue only reads `bytes`.
+    void add_write(queue& q, std::uint64_t offset, std::span<const std::uint8_t> bytes, bool fua);
+    void run();
+
+    std::size_t size() const
+    {
+        return entries_.size();
+    }
+
+private:
+    struct entry
+    {
+        batch* owner = nullptr;
+        queue* target = nullptr;
+        request r;
+        bool completed = false;
+    };
+
+    static void complete(request& r) noexcept;
+    void wait();
+    void rethrow_cut();
+    engine& engine_;
+    std::vector<entry> entries_;
+    std::size_t outstanding_ = 0;
+    bool ran_ = false;
+};
+} // namespace tau::shora::io

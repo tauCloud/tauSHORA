@@ -193,7 +193,18 @@ int main(int argc, char** argv)
             {"pool block contract faults RAID5x3", [] { pool_block_contract_faults(1); }},
             {"pool block contract faults RAID6x4", [] { pool_block_contract_faults(2); }},
             {"pool block dead space move", pool_block_dead_space_move},
-            {"pool flush failure poisons", pool_flush_failure_poisons}
+            {"pool flush failure poisons", pool_flush_failure_poisons},
+            {"io queues", io_queue_tests},
+            {"io thread queue", io_thread_queue_tests},
+            {"journal reorder faults RAID0x3", [] { journal_runtime_faults(0, true); }},
+            {"journal reorder faults mirror", [] { journal_runtime_faults(1, true); }},
+            {"journal reorder faults RAID5x3", [] { journal_runtime_faults(2, true); }},
+            {"journal reorder faults RAID5x4", [] { journal_runtime_faults(3, true); }},
+            {"journal reorder faults RAID6x4", [] { journal_runtime_faults(4, true); }},
+            {"journal reorder faults RAID6x5", [] { journal_runtime_faults(5, true); }},
+            {"journal reorder faults RAID10x4", [] { journal_runtime_faults(6, true); }},
+            {"native band reorder RAID5x3", [] { native_band_reorder(0); }},
+            {"native band reorder RAID6x4", [] { native_band_reorder(1); }}
         };
         unsigned shard = 0;
         unsigned shards = 1;

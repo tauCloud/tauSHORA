@@ -84,7 +84,9 @@ void stripe_array::commit_pending()
 
 void stripe_array::data_barrier(bool skip_metadata)
 {
-    std::vector<std::shared_ptr<zoned_device>> flushes;
+    // The flushes go out together and the barrier ends when all have completed (7.1); the journal's FUA
+    // writes are submitted only after that (J1).
+    io::batch flushes(store_.io());
     std::vector<const void*> domains;
     for (std::size_t i = 0; i < devices_.size(); ++i)
     {
@@ -93,14 +95,14 @@ void stripe_array::data_barrier(bool skip_metadata)
             continue;
         }
         // Devices without a domain token are their own domain.
-        const void* domain = devices_[i]->flush_domain() ? devices_[i]->flush_domain() : devices_[i].get();
-        if (std::ranges::find(domains, domain) == domains.end())
+        auto& q = store_.io().queue_for(devices_[i]);
+        if (std::ranges::find(domains, q.flush_domain()) == domains.end())
         {
-            domains.push_back(domain);
-            flushes.push_back(devices_[i]);
+            domains.push_back(q.flush_domain());
+            flushes.add(q, io::opcode::flush);
         }
     }
-    member_phase(flushes, [](zoned_device& dev, std::size_t) { dev.flush(); });
+    flushes.run();
     std::fill(data_dirty_.begin(), data_dirty_.end(), false);
 }
 

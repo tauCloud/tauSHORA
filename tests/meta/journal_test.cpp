@@ -1,7 +1,10 @@
-// RFC 0023 S1-5: the journal runtime (rings, commits, epochs, recovery reads, scrub) and fault matrix F2.
+// RFC 0023 S1-5: the journal runtime (rings, commits, epochs, recovery reads, scrub) and fault matrix F2,
+// also under reorder seeds of the simulated I/O backend (S1-9).
 #include <tau/shora/meta/journal.hpp>
 #include "../support/cases.hpp"
 #include "../support/fixtures.hpp"
+
+#include <numeric>
 
 namespace tau::shora::test
 {
@@ -515,8 +518,10 @@ byte_buffer data_bytes(std::size_t t)
 }
 
 // Runs the F2 workload until it completes or the first failure (power cut or injected error). After an
-// injected I/O error, checks that the failed step poisoned what it must.
-f2_outcome run_f2(test_rig& rig, const f2_plan& plan)
+// injected I/O error, checks that the failed step poisoned what it must. With a reorder seed the store's
+// I/O runs on the simulated backend (S1-9), which executes each barrier's flushes, here of every member,
+// and each commit's FUA writes in a seeded order.
+f2_outcome run_f2(test_rig& rig, const f2_plan& plan, std::optional<std::uint64_t> reorder = {})
 {
     enum class step : std::uint8_t
     {
@@ -531,6 +536,10 @@ f2_outcome run_f2(test_rig& rig, const f2_plan& plan)
     try
     {
         store.emplace(checkpoint_store::assemble(rig.devices));
+        if (reorder)
+        {
+            store->set_io(std::make_shared<io::engine>(io::backend::simulated, *reorder));
+        }
         j.emplace(decode_epoch(*store, f2_region).first, 0);
         for (std::size_t t = 0; t < plan.txns.size(); ++t)
         {
@@ -546,7 +555,12 @@ f2_outcome run_f2(test_rig& rig, const f2_plan& plan)
             at = step::data;
             const auto member = static_cast<std::uint32_t>(t % rig.config.members);
             rig.devices[member]->write(checkpoint_store::media_size + f2_region + t * data_block, data_bytes(t));
-            const std::array<std::uint32_t, 1> flushed{member};
+            std::vector<std::uint32_t> flushed{member};
+            if (reorder)
+            {
+                flushed.resize(rig.config.members);
+                std::iota(flushed.begin(), flushed.end(), 0U);
+            }
             at = step::commit;
             j->commit(*store, make_txn(t, plan.txns[t], f2_group_max), [&] { store->flush_members(flushed); });
             out.acknowledged = t + 1;
@@ -660,7 +674,9 @@ void journal_runtime_tests()
     recovery_reads();
 }
 
-void journal_runtime_faults(unsigned layout)
+// F2 (S1-5). With `reorder`, F2 again under 16 reorder seeds of the simulated I/O backend (S1-9): every
+// loss seed, but persist_all dropped and one media seed per seeded policy.
+void journal_runtime_faults(unsigned layout, bool reorder)
 {
     const std::vector<raid_config> configs{
         {raid_layout::stripe, 3},
@@ -678,9 +694,6 @@ void journal_runtime_faults(unsigned layout)
         auto store = base.create();
         store.commit(encode_epoch(descriptor_for(store, f2_region, f2_group_max, store.sequence() + 1), 0));
     }
-    test_rig control(base);
-    check(run_f2(control, plan).acknowledged == plan.txns.size(), "F2: the workload completes without faults");
-    const auto events = control.scheduler->events;
 
     struct fault
     {
@@ -696,53 +709,76 @@ void journal_runtime_faults(unsigned layout)
         {fault_kind::dropped, 0},
         {fault_kind::io_error, 0}
     };
-    const std::vector<power_cut_policy> policies{
-        power_cut_policy::drop_all,
-        power_cut_policy::persist_all,
-        power_cut_policy::prefix,
-        power_cut_policy::random_subset
-    };
-    std::size_t scenarios = 0;
-    for (const auto& f : faults)
+    const std::vector<power_cut_policy> policies =
+        reorder ? std::vector{power_cut_policy::drop_all, power_cut_policy::prefix, power_cut_policy::random_subset}
+                : std::vector{
+                      power_cut_policy::drop_all,
+                      power_cut_policy::persist_all,
+                      power_cut_policy::prefix,
+                      power_cut_policy::random_subset
+                  };
+    std::vector<std::optional<std::uint64_t>> orders{std::nullopt};
+    if (reorder)
     {
-        for (std::size_t point = 0; point < events; ++point)
+        orders.clear();
+        for (std::uint64_t seed = 0; seed < 16; ++seed)
         {
-            test_rig cut(base);
-            cut.scheduler->plan = fault_plan{point, f.kind, f.tear};
-            const auto outcome = run_f2(cut, plan);
-            const bool cached =
-                std::ranges::any_of(cut.simulated, [](const auto& d) { return d && !d->unpersisted().empty(); });
-            for (auto policy : policies)
+            orders.emplace_back(seed);
+        }
+    }
+    std::size_t scenarios = 0;
+    std::size_t events = 0;
+    for (const auto& order : orders)
+    {
+        test_rig control(base);
+        check(
+            run_f2(control, plan, order).acknowledged == plan.txns.size(),
+            "F2: the workload completes without faults"
+        );
+        events = control.scheduler->events;
+        for (const auto& f : faults)
+        {
+            for (std::size_t point = 0; point < events; ++point)
             {
-                // Without cached writes every policy and seed leaves the same media; only the loss sets differ.
-                const bool seeded_media =
-                    cached && (policy == power_cut_policy::prefix || policy == power_cut_policy::random_subset);
-                if (!cached && policy != power_cut_policy::drop_all)
+                test_rig cut(base);
+                cut.scheduler->plan = fault_plan{point, f.kind, f.tear};
+                const auto outcome = run_f2(cut, plan, order);
+                const bool cached =
+                    std::ranges::any_of(cut.simulated, [](const auto& d) { return d && !d->unpersisted().empty(); });
+                for (auto policy : policies)
                 {
-                    continue;
-                }
-                std::optional<test_rig> shared;
-                std::set<std::set<std::uint32_t>> done;
-                for (std::uint64_t seed = 0; seed < 8; ++seed)
-                {
-                    if (!shared || seeded_media)
+                    // Without cached writes every policy and seed leaves the same media; only the loss sets differ.
+                    const bool seeded_media =
+                        cached && (policy == power_cut_policy::prefix || policy == power_cut_policy::random_subset);
+                    if (!cached && policy != power_cut_policy::drop_all)
                     {
-                        shared.emplace(cut);
-                        shared->apply_cut(cut, policy, seed);
-                        done.clear();
+                        continue;
                     }
-                    for (const auto& lost : {std::set<std::uint32_t>{}, seeded_loss(config, seed)})
+                    // Seeded media: 8 seeds, each also the loss seed; under reorder one media seed with
+                    // every loss seed. Otherwise one image and loss seeds 0..7.
+                    const std::uint64_t media_seeds = seeded_media && !reorder ? 8 : 1;
+                    const bool paired = seeded_media && !reorder;
+                    for (std::uint64_t media = 0; media < media_seeds; ++media)
                     {
-                        if (done.insert(lost).second)
+                        test_rig shared(cut);
+                        shared.apply_cut(cut, policy, media);
+                        std::set<std::set<std::uint32_t>> done;
+                        for (std::uint64_t seed = paired ? media : 0; seed < (paired ? media + 1 : 8); ++seed)
                         {
-                            check_f2(*shared, lost, plan, outcome);
-                            ++scenarios;
+                            for (const auto& lost : {std::set<std::uint32_t>{}, seeded_loss(config, seed)})
+                            {
+                                if (done.insert(lost).second)
+                                {
+                                    check_f2(shared, lost, plan, outcome);
+                                    ++scenarios;
+                                }
+                            }
                         }
                     }
                 }
             }
         }
     }
-    check(scenarios > events * faults.size(), "F2: the matrix covers its scenarios");
+    check(scenarios > events * faults.size() * orders.size(), "F2: the matrix covers its scenarios");
 }
 } // namespace tau::shora::test

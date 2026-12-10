@@ -1,5 +1,6 @@
 #pragma once
 #include <tau/shora/device/device.hpp>
+#include <tau/shora/io/engine.hpp>
 #include <tau/shora/raid/layout.hpp>
 
 #include <map>
@@ -141,10 +142,21 @@ public:
         std::span<const std::uint8_t> bytes;
     };
 
-    // One FUA write per entry: each is durable when the call returns. Nothing is flushed.
+    // One FUA write per entry, submitted together through the members' queues: each has completed,
+    // and is durable, when the call returns. Nothing is flushed.
     void write_auxiliary_fua(std::span<const member_write> writes);
-    // Flushes the volatile cache of each listed member (a barrier).
+    // Flushes the volatile cache of each listed member (a barrier) through the members' queues, and
+    // returns once every flush has completed.
     void flush_members(std::span<const std::uint32_t> members);
+
+    // The I/O queues of this store's members and of the array that owns it (RFC 0023 7, S1-9). Created
+    // with backend::automatic on first use unless set_io gave one.
+    io::engine& io();
+    void set_io(std::shared_ptr<io::engine> engine);
+    // Drops the queue of `device`, or of every device of this store, from the engine, if there is one
+    // (a detached member, or an owner done with a store whose engine it shares).
+    void release_io(const storage_device* device);
+    void release_io();
 
     // Stops all further writes, as a failed write does: a journal commit whose barrier failed may have
     // left members in an unknown state.
@@ -174,6 +186,7 @@ private:
     bool allow_writes_ = true;
     bool poisoned_ = false;
     std::optional<maintenance_state> maintenance_;
+    std::shared_ptr<io::engine> io_;
     std::map<std::string, std::shared_ptr<void>> writer_leases_;
     bool acquire_writers(const std::vector<std::string>& members);
     bool own_writers(const std::vector<std::string>& members) const;

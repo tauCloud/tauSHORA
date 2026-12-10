@@ -1,0 +1,118 @@
+#pragma once
+// The asynchronous I/O interface (RFC 0023 7.1, S1-9): caller-owned intrusive requests, function-pointer
+// completions and one queue per device. Part of the freestanding core (D11): no exceptions, no
+// allocation, no RTTI. The hosted backends (inline, thread, simulated) and the synchronous batch helper
+// are in io/engine.hpp; io_uring follows in S1-10.
+//
+// Semantics:
+// - Requests on a queue are not ordered. A barrier means waiting for the completions it depends on, then
+//   submitting `flush`.
+// - A submitted request completes exactly once (its `done` runs), unless the backend abandons it: stop(),
+//   or a fault of the backend itself (in hosted backends, a simulated power cut or any exception that is
+//   not a device error). An abandoned request never completes and the backend never touches it again;
+//   its owner learns about the fault from the backend's hosted state (io::engine::take_cut).
+// - One thread at a time reaps a queue (one reaper per queue); `done` runs on that thread. Delivery to
+//   the submitting thread comes with the commit thread (S1-11).
+// - A short or failed write is never retried; the owner decides what a failure poisons.
+#include <tau/shora/base/result.hpp>
+
+#include <cstddef>
+#include <cstdint>
+#include <span>
+
+namespace tau::shora::io
+{
+enum class opcode : std::uint8_t
+{
+    read,
+    write,
+    flush,
+    zone_open,
+    zone_close,
+    zone_finish,
+    zone_reset
+};
+
+struct request;
+using completion = void (*)(request&) noexcept;
+
+// Caller-owned; owned by the queue from submit() until `done` runs.
+struct request
+{
+    opcode op = opcode::read;
+    bool fua = false;              // write only: durable when it completes
+    std::uint64_t offset = 0;      // device bytes; the zone index for zone operations
+    std::span<std::uint8_t> data;  // caller-owned until `done`; a write only reads it
+    completion done = nullptr;     // runs on the thread that reaps the queue
+    void* context = nullptr;       // for the caller
+    status result{};               // set before `done` runs
+    std::uint32_t transferred = 0; // bytes read or written
+    request* link = nullptr;       // queue-private
+};
+
+// A FIFO of requests chained through `link`, for backends. Holds no storage of its own.
+struct request_list
+{
+    request* head = nullptr;
+    request* tail = nullptr;
+
+    bool empty() const noexcept
+    {
+        return head == nullptr;
+    }
+
+    void push(request& r) noexcept
+    {
+        r.link = nullptr;
+        if (tail != nullptr)
+        {
+            tail->link = &r;
+        }
+        else
+        {
+            head = &r;
+        }
+        tail = &r;
+    }
+
+    request* pop() noexcept
+    {
+        request* r = head;
+        if (r != nullptr)
+        {
+            head = r->link;
+            if (head == nullptr)
+            {
+                tail = nullptr;
+            }
+            r->link = nullptr;
+        }
+        return r;
+    }
+};
+
+class queue
+{
+public:
+    queue() = default;
+    queue(const queue&) = delete;
+    queue& operator=(const queue&) = delete;
+    queue(queue&&) = delete;
+    queue& operator=(queue&&) = delete;
+    virtual ~queue() = default;
+
+    // Thread-safe; never blocks and never fails for capacity. A failure is reported in the request.
+    virtual void submit(request& r) noexcept = 0;
+    // Runs the `done` of completed requests on the calling thread and returns how many ran. With `wait`
+    // it first waits until some request of this queue completes, unless none is in flight. One reaper
+    // per queue at a time.
+    virtual std::size_t reap(bool wait) noexcept = 0;
+    // Abandons queued requests and stops the backend's threads; nothing completes after it returns.
+    virtual void stop() noexcept = 0;
+    // How many requests the backend executes at once (1 for inline and thread queues, the configured
+    // depth for simulated ones, the ring size for io_uring); more may be submitted and wait their turn.
+    virtual std::uint32_t depth() const noexcept = 0;
+    // Equal tokens identify queues whose `flush` drains the same volatile cache; never null.
+    virtual const void* flush_domain() const noexcept = 0;
+};
+} // namespace tau::shora::io

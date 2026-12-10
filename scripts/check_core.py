@@ -28,6 +28,7 @@ CORE = [
     "include/tau/shora/base/config.hpp",
     "include/tau/shora/base/core.hpp",
     "include/tau/shora/base/result.hpp",
+    "include/tau/shora/io/io.hpp",
     "include/tau/shora/meta/journal_format.hpp",
     "include/tau/shora/meta/journal_replay.hpp",
     "src/base/core.cpp",

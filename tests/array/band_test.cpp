@@ -155,6 +155,21 @@ void fails_with(errc code, F&& f, const char* message)
     check(matched, message);
 }
 
+// The F10 workload: 12 steps of b1_step drawn from `seed`.
+std::vector<std::array<std::uint32_t, 3>> b1_ops(std::uint64_t seed)
+{
+    std::mt19937_64 random(seed);
+    std::vector<std::array<std::uint32_t, 3>> ops;
+    for (int i = 0; i < 12; ++i)
+    {
+        const auto pick = static_cast<std::uint32_t>(random() % 20);
+        const std::uint32_t op = pick < 7 ? 0 : pick < 9 ? 1 : pick < 13 ? 2 : pick < 14 ? 3 : pick < 16 ? 4 : 5;
+        const auto zone = static_cast<std::uint32_t>(random() % 3);
+        ops.push_back({op, zone, 1 + static_cast<std::uint32_t>(random() % 12)});
+    }
+    return ops;
+}
+
 std::vector<byte_buffer> logical_contents(const stripe_array& array)
 {
     std::vector<byte_buffer> out;
@@ -409,15 +424,7 @@ void native_band_b1_faults(unsigned layout)
     };
     const std::array<std::uint64_t, 3> seeds{235, 269, 318};
     native_rig base(configs.at(layout));
-    std::mt19937_64 random(seeds.at(layout));
-    std::vector<std::array<std::uint32_t, 3>> ops;
-    for (int i = 0; i < 12; ++i)
-    {
-        const auto pick = static_cast<std::uint32_t>(random() % 20);
-        const std::uint32_t op = pick < 7 ? 0 : pick < 9 ? 1 : pick < 13 ? 2 : pick < 14 ? 3 : pick < 16 ? 4 : 5;
-        const auto zone = static_cast<std::uint32_t>(random() % 3);
-        ops.push_back({op, zone, 1 + static_cast<std::uint32_t>(random() % 12)});
-    }
+    const auto ops = b1_ops(seeds.at(layout));
     {
         stripe_array array(base.metadata.create(), base.devices, 3, 1024);
         check(array.journal_layout().reserved_spares == 1, "3 of 4 bands leave one reserved spare");
@@ -503,5 +510,59 @@ void native_band_b1_faults(unsigned layout)
     }
     check(recovered_resets > 0, "recovered arrays reclaim bands under the audit");
     std::cout << "  " << cuts << " band reclaim cut points\n";
+}
+
+// RFC 0023 7.2 (S1-9): the F10 workload with the journal barrier, the FUA writes and reclaim resets on
+// the simulated backend, under 16 reorder seeds. A reset may be submitted only after the FUA writes of
+// the transaction that released its band have completed on every replica, never merely been submitted:
+// no FUA write may be in flight when a reset is submitted, and the B1 audit checks the durable state,
+// checkpoint plus replayed journal, at every physical reset.
+void native_band_reorder(unsigned layout)
+{
+    const std::array<raid_config, 2> configs{{{raid_layout::raid5, 3}, {raid_layout::raid6, 4}}};
+    const std::array<std::uint64_t, 2> workloads{269, 318};
+    const auto ops = b1_ops(workloads.at(layout));
+    std::size_t reordered = 0;
+    for (std::uint64_t seed = 0; seed < 16; ++seed)
+    {
+        native_rig rig(configs.at(layout));
+        auto engine = std::make_shared<io::engine>(io::backend::simulated, seed);
+        array_options options;
+        options.io = engine;
+        std::size_t resets = 0;
+        {
+            stripe_array array(rig.metadata.create(), audited(rig, resets), 3, 1024, false, options);
+            for (const auto& [op, zone, blocks] : ops)
+            {
+                b1_step(array, op, zone, blocks);
+            }
+            array.close();
+        }
+        check(resets > 0, "the reordered workload reclaims bands");
+        std::size_t fua_in_flight = 0;
+        std::size_t queued_resets = 0;
+        std::vector<std::pair<const storage_device*, std::uint64_t>> submitted;
+        std::vector<std::pair<const storage_device*, std::uint64_t>> completed;
+        for (const auto& e : engine->trace())
+        {
+            if (e.op == io::opcode::write && e.fua)
+            {
+                (e.completion ? completed : submitted).emplace_back(e.device, e.offset);
+                fua_in_flight = e.completion ? fua_in_flight - 1 : fua_in_flight + 1;
+            }
+            else if (e.op == io::opcode::zone_reset && !e.completion)
+            {
+                check(fua_in_flight == 0, "a reclaim reset waits for every FUA write of the release (7.2)");
+                ++queued_resets;
+            }
+        }
+        check(queued_resets == resets, "every physical reset went through the queues");
+        reordered += submitted != completed ? 1 : 0;
+        // The durable state reassembles with the reordered history.
+        rig.restart();
+        stripe_array reopened(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
+        reopened.scrub();
+    }
+    check(reordered > 0, "reorder seeds change the completion order of FUA writes");
 }
 } // namespace tau::shora::test

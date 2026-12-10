@@ -84,6 +84,9 @@ struct array_options
     bool accept_journal_loss = false;
     // tick() commits once some completed request has waited this long for a commit (4.4, 7.3).
     std::chrono::milliseconds commit_interval{5000};
+    // The queues the journal barrier, the journal's FUA writes and reclaim resets go through (7, S1-9).
+    // Null keeps the store's engine, backend::automatic unless the store was given one.
+    std::shared_ptr<io::engine> io;
 };
 
 // The journal descriptor of the durable native checkpoint (RFC 0023 3.3), as v8 stores it.
@@ -126,13 +129,13 @@ public:
         std::uint32_t logical_zones,
         std::uint32_t stripe_unit = 4096,
         bool rotate = false,
-        const array_options& options = {}
+        array_options options = {}
     );
     // Assembles a v8 array. Native checkpoints v5-v7 are errc::unsupported: recreate the array (D3).
     stripe_array(
         checkpoint_store store,
         std::vector<std::shared_ptr<zoned_device>> devices,
-        const array_options& options = {}
+        array_options options = {}
     );
     stripe_array(const stripe_array&) = delete;
     stripe_array& operator=(const stripe_array&) = delete;

@@ -115,7 +115,7 @@ void journal_format_tests();
 void journal_scan_faults();
 void journal_merge_tests();
 void journal_runtime_tests();
-void journal_runtime_faults(unsigned layout);
+void journal_runtime_faults(unsigned layout, bool reorder = false);
 void paged_index_deferred_tests();
 void paged_index_deferred_oracle();
 void paged_index_immediate_golden();
@@ -128,4 +128,7 @@ void pool_block_write_counts();
 void pool_block_contract_faults(unsigned layout);
 void pool_block_dead_space_move();
 void pool_flush_failure_poisons();
+void io_queue_tests();
+void io_thread_queue_tests();
+void native_band_reorder(unsigned layout);
 } // namespace tau::shora::test

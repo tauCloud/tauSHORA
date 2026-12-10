@@ -184,7 +184,12 @@ bool stripe_array::reclaim(bool one_operation, std::uint32_t keep_open)
         {
             if (i < physical_zones_ && bands_.reclaimable(i))
             {
-                d->manage_zone(i, zone_op::reset);
+                // A band is reclaimable only once the transaction releasing it is durable, that is,
+                // once every replica's FUA write has completed, never merely been submitted: the
+                // durable owners change only after the commit has reaped them all (B1, 7.2).
+                io::batch reset(store_.io());
+                reset.add(store_.io().queue_for(d), io::opcode::zone_reset, i);
+                reset.run();
                 changed = true;
                 if (one_operation)
                 {

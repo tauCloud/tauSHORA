@@ -954,12 +954,14 @@ void checkpoint_store::write_auxiliary_fua(std::span<const member_write> writes)
             "auxiliary FUA write out of bounds"
         );
     }
+    io::batch fua(io());
+    for (std::size_t i = 0; i < writes.size(); ++i)
+    {
+        fua.add_write(io().queue_for(devices[i]), media_size + writes[i].offset, writes[i].bytes, true);
+    }
     try
     {
-        member_phase(
-            devices,
-            [&](storage_device& dev, std::size_t i) { dev.write_fua(media_size + writes[i].offset, writes[i].bytes); }
-        );
+        fua.run();
     }
     catch (...)
     {
@@ -971,14 +973,52 @@ void checkpoint_store::write_auxiliary_fua(std::span<const member_write> writes)
 void checkpoint_store::flush_members(std::span<const std::uint32_t> members)
 {
     const auto devices = distinct_members(members);
+    io::batch flushes(io());
+    for (const auto& device : devices)
+    {
+        flushes.add(io().queue_for(device), io::opcode::flush);
+    }
     try
     {
-        member_phase(devices, [](storage_device& dev, std::size_t) { dev.flush(); });
+        flushes.run();
     }
     catch (...)
     {
         poisoned_ = true;
         throw;
+    }
+}
+
+io::engine& checkpoint_store::io()
+{
+    if (!io_)
+    {
+        io_ = std::make_shared<io::engine>();
+    }
+    return *io_;
+}
+
+void checkpoint_store::set_io(std::shared_ptr<io::engine> engine)
+{
+    io_ = std::move(engine);
+}
+
+void checkpoint_store::release_io(const storage_device* device)
+{
+    if (io_)
+    {
+        io_->release(device);
+    }
+}
+
+void checkpoint_store::release_io()
+{
+    if (io_)
+    {
+        for (const auto& device : devices_)
+        {
+            io_->release(device.get());
+        }
     }
 }
 

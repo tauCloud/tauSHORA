@@ -1109,6 +1109,12 @@ Semantics:
 
 - No ordering between requests. A barrier means waiting for the completions you depend on, then
   submitting `flush`.
+- One reaper per queue at a time; `done` runs on it. A submitted request completes exactly once, unless
+  the backend abandons it (`stop()`, or a fault of a hosted backend: a simulated power cut or any
+  exception that is not a device error). An abandoned request never completes and is never touched
+  again. `reap` never throws (D11): a hosted backend records the fault in its engine
+  (`io::engine::take_cut`, S1-9), and the hosted `io::batch` quiesces every queue of the engine and
+  rethrows it.
 - Sequential-zone writes are serialized by the issuer, `zone_write_depth` per member band.
 - A short or failed write is never retried. The band's cached WP is invalidated.
 
@@ -1119,7 +1125,13 @@ Semantics:
 | `uring_queue` (`src/io/uring_queue.cpp`, optional liburing) | One ring per physical device, set up with `IORING_SETUP_SINGLE_ISSUER`, and **one issuer thread** per ring. That thread is the only one touching the submission queue and the only one reaping completions. `submit()` from any thread pushes onto a mutex-protected intrusive inbox (L9) and wakes the issuer through an eventfd registered with the ring. Requests use O_DIRECT `READ`/`WRITE`, with `RWF_DSYNC` for FUA; flush is `FSYNC` with `DATASYNC`. Zone operations are blocking ioctls on a helper thread. |
 | `thread_queue` | One worker per device calling the existing synchronous API. Fallback without liburing; gives file members concurrency. |
 | `inline_queue` | Executes on `submit`, delivers completions on `reap` on the caller's thread. |
-| `sim_queue` | Executes and completes in a seeded order drawn from `simulation_scheduler`; `power_cut_event` propagates out of `reap`. |
+| `sim_queue` | Executes and completes, on a waiting `reap` of any queue of its engine, one pending request in a seeded order (the engine's seed); a reap may therefore complete another queue's request. A `power_cut_event` is recorded in the engine, never thrown from `reap`. |
+
+S1-9 delivers the hosted side as `io::engine` (one queue per device; `automatic` uses a
+`thread_queue` only for devices with independent member I/O and inline queues otherwise) and
+`io::batch`, which submits a set of requests, waits for all of them and never returns or throws with
+one in flight. The zone operations still issued synchronously (finish and close in reclaim, rebuild and
+maintenance) rely on that; they move to queues in S1-11.
 
 B1 across backends (S1-8a1 review): a released band becomes reclaimable when its release transaction
 is durable, so an asynchronous backend must submit a reclaim's zone reset only after that
@@ -1214,7 +1226,8 @@ wrappers over `run`. `frontend_request` gains `bool fua`.
 - **CI**: `scripts/check_core.py` compiles that list with `-fno-exceptions -fno-rtti` on clang and
   gcc, and rejects allocating standard headers.
 - **Boundary**: runtime classes convert with `value_or_throw`. `power_cut_event` stays confined to
-  `sim_queue` and the test rigs. Existing modules migrate later (PLAN item 9a).
+  hosted code: the simulator devices, the hosted io backends and `io::batch`, and the test rigs. The
+  core `io::queue` interface never throws. Existing modules migrate later (PLAN item 9a).
 
 ## 10. Testing
 
@@ -1364,7 +1377,7 @@ switches the contract. Elsewhere in this RFC, "S1-8a" means the contract switch,
 | S1-8b | Contract switch (pool and block) | GC, migration and balance flush order, FUA cross-group indexed writes, pool flush order, catalog rank L3c | F6; pool and block tests migrated | file integration scripts pass | hard | 1,200 |
 | S1-9 | `io/` interface | `io.hpp`, `inline_queue`, `thread_queue`, `sim_queue`; journal barriers on queues; a reclaim reset is submitted only after the release transaction's FUA writes complete (7.2) | queue unit tests; F2 under 16 reorder seeds | suite green | routine | 900 |
 | S1-10 | io_uring backend | `uring_queue` with issuer thread and inbox, submitted-WP tracking in the Linux adapter | regular-file uring tests; `linux-zoned.py` on null_blk in the VM | raw queue on tmpfs ≥ 2 GiB/s at QD32; null_blk run passes | routine | 850 |
-| S1-11 | Lock split and commit thread | L4–L8, `busy`, pointer-swap capture, commit thread, threaded/inline modes, `ranked_mutex` | F8 (sync member I/O); full suite inline | F8 clean; capture and commit overlap foreground admissions (counter) | hard | 1,300 |
+| S1-11 | Lock split and commit thread | L4–L8, `busy`, pointer-swap capture, commit thread, threaded/inline modes, `ranked_mutex`; rebuild and maintenance zone operations (and reclaim's finish and close) on queues; completions delivered to the submitter | F8 (sync member I/O); full suite inline | F8 clean; capture and commit overlap foreground admissions (counter) | hard | 1,300 |
 | S1-12a | Async pipeline | `volume_view`, tickets with in-order completion per zone, pipelined appends, admission budgets; no staging, so the contract is as after S1-8a | F3 rerun, F8 (pipeline part) | model RAID0×4 sequential ≥ 600 MiB/s virtual; 0 reads during writes | hard | 1,100 |
 | S1-12b | Write-back staging | batch FIFO with tags, derived `oldest_unrepresented_seq`, the FLUSH procedure (4.4), reset and finish handling, J5a full flush with admission closed (N4); lab write buffer removed | F3 staging cases (N1a–c), F8 | model RAID0×4 sequential ≥ 900 MiB/s virtual; tmpfs RAID0 ≥ 1.6 GiB/s; no FLUSH exceeds 2 rounds per zone (counter) | hard | 1,100 |
 | S1-13 | Background recovery remap | remap job, priority boost on first write, spare reservation | F11 | no `no_space` with a spare reserved; reads unblocked | hard | 700 |

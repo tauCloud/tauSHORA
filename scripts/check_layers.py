@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
-"""Fail when the modules under include/tau/shora and src/ include each other in a cycle.
+"""Fail when a module under include/tau/shora and src/ includes a module that is not below it.
 
     python3 scripts/check_layers.py          # check, print the module graph on failure
     python3 scripts/check_layers.py --graph  # always print the module graph
 
 A module is the first directory below include/tau/shora/ or src/. An edge A -> B means
-some file of module A includes <tau/shora/B/...>.
+some file of module A includes <tau/shora/B/...>. Every module has a layer in LAYERS, and an
+edge must go to a strictly lower layer, which also rules out include cycles.
 """
 
 import argparse
@@ -15,6 +16,22 @@ import sys
 
 ROOT = Path(__file__).resolve().parent.parent
 INCLUDE = re.compile(r'^\s*#\s*include\s*<tau/shora/([a-z_]+)/', re.M)
+
+# The dependency order of RFC 0023 section 7: base <- raid, device <- io <- meta <- array <- pool <- block,
+# and cache <- device. Modules of one layer do not include each other.
+LAYERS = {
+    "base": 0,
+    "raid": 1,
+    "device": 1,
+    "io": 2,
+    "cache": 2,
+    "meta": 3,
+    "array": 4,
+    "pool": 5,
+    "block": 6,
+    "frontend": 7,
+    "control": 7,
+}
 
 
 def module_of(path):
@@ -69,19 +86,35 @@ def find_cycle(edges):
     return None
 
 
+def layer_problems(edges):
+    problems = []
+    for source in sorted(edges):
+        if source not in LAYERS:
+            problems.append(f"module {source} has no layer in LAYERS")
+            continue
+        for target in sorted(edges[source]):
+            if target in LAYERS and LAYERS[target] >= LAYERS[source]:
+                problems.append(f"{source} (layer {LAYERS[source]}) includes {target} (layer {LAYERS[target]})")
+    return problems
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--graph", action="store_true", help="print the module graph")
     arguments = parser.parse_args()
     edges = graph()
     cycle = find_cycle(edges)
-    if arguments.graph or cycle:
+    problems = layer_problems(edges)
+    if arguments.graph or cycle or problems:
         for node in sorted(edges):
             print(f"{node} -> {', '.join(sorted(edges[node])) or '(none)'}")
     if cycle:
         print("module include cycle: " + " -> ".join(cycle), file=sys.stderr)
+    for problem in problems:
+        print(problem, file=sys.stderr)
+    if cycle or problems:
         return 1
-    print(f"{len(edges)} modules, no include cycles")
+    print(f"{len(edges)} modules, no include cycles, every include goes to a lower layer")
     return 0
 
 

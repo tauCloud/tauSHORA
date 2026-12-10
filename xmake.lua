@@ -64,7 +64,7 @@ if has_config("tests") then
     target("shora_tests")
         set_kind("binary")
         add_files("tests/main.cpp")
-        for _, module in ipairs({"base", "raid", "device", "meta", "array", "pool", "block", "control"}) do
+        for _, module in ipairs({"base", "raid", "device", "io", "meta", "array", "pool", "block", "control"}) do
             add_files("tests/" .. module .. "/*.cpp")
         end
         add_deps("tau_shora")
