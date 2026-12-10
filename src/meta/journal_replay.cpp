@@ -43,17 +43,10 @@ status apply_zone(std::span<const std::uint8_t> body, const replay_limits& limit
     {
         return fail(errc::corrupt, "zone_delta seals stripes outside its zone");
     }
-    if (f.band_after != no_band)
+    // Ownership is the sink's to check once the transaction ends (S1-8a1).
+    if (f.band_after != no_band && f.band_after >= limits.bands)
     {
-        if (f.band_after >= limits.bands)
-        {
-            return fail(errc::corrupt, "zone_delta band is out of range");
-        }
-        const auto owner = sink.band_owner(sink.context, f.band_after);
-        if (owner != no_owner && owner != f.zone)
-        {
-            return fail(errc::corrupt, "zone_delta takes a band another zone owns");
-        }
+        return fail(errc::corrupt, "zone_delta band is out of range");
     }
     if (f.tail_length_after >= limits.stripe_bytes || f.tail_length_after % limits.block_size != 0
         || f.tail_offset % limits.block_size != 0)
@@ -111,12 +104,17 @@ status apply(
     std::span<const std::uint8_t> payload,
     std::uint32_t entry_count,
     const replay_limits& limits,
-    const replay_sink& sink
+    const replay_sink& sink,
+    bool transaction_end
 ) noexcept
 {
     if (limits.width == 0 || limits.width > jf::max_members || limits.block_size == 0)
     {
         return fail(errc::invalid, "invalid replay geometry");
+    }
+    if (sink.state == nullptr || sink.zone == nullptr || sink.sums == nullptr || sink.end_transaction == nullptr)
+    {
+        return fail(errc::invalid, "incomplete replay sink");
     }
     jf::entry_reader reader(payload, entry_count);
     while (!reader.done())
@@ -142,6 +140,11 @@ status apply(
         }
         TAU_SHORA_TRY(sink.index(sink.context, delta));
     }
-    return reader.finish();
+    TAU_SHORA_TRY(reader.finish());
+    if (transaction_end)
+    {
+        return sink.end_transaction(sink.context);
+    }
+    return {};
 }
 } // namespace tau::shora::journal_replay

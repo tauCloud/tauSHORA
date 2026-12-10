@@ -158,14 +158,9 @@ bool stripe_array::overlay_due() const
 void stripe_array::commit_zones(const checkpoint_store::dependent_writes* data)
 {
     require(can_write(), errc::read_only, "native array is read-only");
-    // A commit that releases a band (reset, remap) checkpoints by policy: the band is reclaimed only
-    // once no durable checkpoint references it (B1), which keeps spare bands turning over.
-    const bool releases = std::ranges::any_of(
-        dirty_zones_,
-        [&](auto i)
-        { return zones_[i].committed_band != no_band && zones_[i].committed_band != zones_[i].current.band; }
-    );
-    if (!journal_writer_ || releases || journal_writer_->checkpoint_due() || overlay_due())
+    // A band release (reset, remap) is a journaled band_after like any other change (S1-8a1): once the
+    // transaction is durable, so is the release, and the band is reclaimable (B1, 4.4).
+    if (!journal_writer_ || journal_writer_->checkpoint_due() || overlay_due())
     {
         publish(data);
         return;
@@ -297,6 +292,10 @@ struct stripe_array::replay_sink_impl
     stripe_array* array = nullptr;
     std::vector<lazy_tail> tails;
     std::vector<index_state*> indexes; // the directory by ordinal (4.3 index_slot)
+    // The transaction being applied (S1-8a1): each zone it touched, with the band the zone held when
+    // the transaction began. Band ownership moves only when the transaction ends.
+    std::vector<std::pair<std::uint32_t, std::uint32_t>> moved;
+    std::vector<bool> touched; // per zone: listed in `moved`
     std::exception_ptr failure;
 
     template <class F>
@@ -339,9 +338,38 @@ struct stripe_array::replay_sink_impl
         return {};
     }
 
-    static std::uint32_t band_owner(void* context, std::uint32_t band)
+    // A durable transaction is atomic, so the order of its entries says nothing about ownership: release
+    // every band a zone left, then hand every band a zone took to it. A band still held by another zone
+    // at that point would end the transaction owned twice (4.3), which transfer refuses as corrupt.
+    static status end_transaction(void* context)
     {
-        return self(context).array->bands_.live_owner(band);
+        auto& sink = self(context);
+        return sink.guard(
+            [&]
+            {
+                auto& a = *sink.array;
+                for (const auto& [zone, from] : sink.moved)
+                {
+                    if (from != no_band && from != a.zones_[zone].current.band)
+                    {
+                        value_or_throw(a.bands_.transfer(from, zone, band_allocator::no_owner));
+                    }
+                }
+                // The releases are durable with the transaction (B1 holds across a durable commit).
+                a.bands_.durable();
+                for (const auto& [zone, from] : sink.moved)
+                {
+                    const auto to = a.zones_[zone].current.band;
+                    if (to != no_band && to != from)
+                    {
+                        value_or_throw(a.bands_.transfer(to, band_allocator::no_owner, zone));
+                    }
+                    sink.touched[zone] = false;
+                }
+                sink.moved.clear();
+                a.bands_.durable();
+            }
+        );
     }
 
     static status zone(void* context, const jf::zone_delta_view& delta)
@@ -363,18 +391,13 @@ struct stripe_array::replay_sink_impl
                     z.sealed = 0;
                     z.tail.clear();
                 }
-                if (f.band_after != z.band)
+                if (!sink.touched[f.zone])
                 {
-                    if (z.band != no_band)
-                    {
-                        value_or_throw(a.bands_.transfer(z.band, f.zone, band_allocator::no_owner));
-                    }
-                    if (f.band_after != no_band)
-                    {
-                        value_or_throw(a.bands_.transfer(f.band_after, band_allocator::no_owner, f.zone));
-                    }
-                    z.band = f.band_after;
+                    sink.touched[f.zone] = true;
+                    sink.moved.emplace_back(f.zone, z.band);
                 }
+                // Ownership follows when the transaction ends (end_transaction).
+                z.band = f.band_after;
                 z.sealed = f.sealed_after;
                 if (reset || f.tail_offset == 0)
                 {
@@ -461,6 +484,7 @@ void stripe_array::replay_journal()
     replay_sink_impl impl;
     impl.array = this;
     impl.tails.resize(zone_count_);
+    impl.touched.resize(zone_count_);
     for (auto& [id, item] : indexes_)
     {
         (void)id;
@@ -472,10 +496,10 @@ void stripe_array::replay_journal()
     }
     const jr::replay_sink sink{
         .state = replay_sink_impl::state,
-        .band_owner = replay_sink_impl::band_owner,
         .zone = replay_sink_impl::zone,
         .sums = replay_sink_impl::sums,
         .index = replay_sink_impl::index,
+        .end_transaction = replay_sink_impl::end_transaction,
         .context = &impl,
     };
     // payload() reads every byte it returns into the scratch first, so it is left uninitialized: most
@@ -484,15 +508,18 @@ void stripe_array::replay_journal()
     const std::span<std::uint8_t> scratch(buffer.get(), descriptor.group_max_bytes);
     for (const auto& group : found.groups)
     {
-        const auto applied = jr::apply(reader.payload(group, scratch), group.entry_count, limits, sink);
+        // Band ownership moves, and becomes durable, at the end of each transaction (S1-8a1).
+        const auto applied =
+            jr::apply(reader.payload(group, scratch), group.entry_count, limits, sink, group.txn_end());
         if (impl.failure)
         {
             std::rethrow_exception(impl.failure);
         }
         value_or_throw(applied);
-        // A band leaves one zone and joins another only across durable commits (B1).
-        bands_.durable();
     }
+    // merge drops a trailing transaction without txn_end, so every applied one has ended: no zone may
+    // be left on a band the allocator does not hold for it.
+    require(impl.moved.empty(), errc::corrupt, "native journal replay left a transaction unended");
     // Step 5: read the referenced record of every zone the journal did not replace, then apply its
     // append patches in order, checking each resulting CRC.
     for (std::uint32_t i = 0; i < zone_count_; ++i)

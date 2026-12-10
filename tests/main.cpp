@@ -179,7 +179,9 @@ int main(int argc, char** argv)
             {"native tail checkpoint faults", native_tail_checkpoint_faults},
             {"native index journal", native_index_journal_tests},
             {"native index journal faults", native_index_journal_faults},
-            {"native index journal full arena", native_index_journal_full_arena}
+            {"native index journal full arena", native_index_journal_full_arena},
+            {"native band release journal", native_band_release_journal},
+            {"journal replay contract", journal_replay_contract_tests}
         };
         unsigned shard = 0;
         unsigned shards = 1;

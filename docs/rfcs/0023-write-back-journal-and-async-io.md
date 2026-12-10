@@ -320,7 +320,7 @@ above; S1-4 fixes them, and the golden vectors in `tests/meta/journal_format_tes
   that need no replay state: `generation_after ≥ generation_before`; `1 ≤ width ≤ 255`;
   `sealed_after ≥ base`; the sum count; `tail_offset = 0` when the tail is replaced (generation
   changed or stripes sealed); and `tail_offset + tail_patch_bytes = tail_length_after`. Apply (S1-7c)
-  checks the rest: zone range, `state_after`, band ownership, `width == members`, the tail length bound
+  checks the rest: zone range, `state_after`, band ownership (the sink, per transaction, from S1-8a1), `width == members`, the tail length bound
   and block size, and the tail CRC.
 - **`index_delta` layout.** The fields of 4.3 in table order. Each change is 41 bytes
   (`u64 key, u8 present, u8[32] value`); `present` is 0 or 1, and a removal's value is all zeros. Each
@@ -346,7 +346,7 @@ Each entry starts with `u8 type, u8 flags (0), u16 reserved (0), u32 body_bytes`
 | zone | u32 | < logical zone count |
 | generation_before, generation_after | u64, u64 | `after ≥ before`. If they differ, replay resets the zone (band released, tail empty) before applying the rest. |
 | state_after | u8 | `zone_state`; open states are written as `closed` |
-| band_after | u32 | band or `no_band`; must not be owned by another zone after the transaction |
+| band_after | u32 | band or `no_band`; must not be owned by another zone after the transaction (checked by the replay sink at transaction end, not by the core; 4.6 step 4) |
 | sealed_before, sealed_after | u32, u32 | base = generation changed ? 0 : sealed_before; sealed_after ≥ base |
 | width | u32 | = `config.members` |
 | sums | u32[(sealed_after - base) * width] | shard CRCs of the newly sealed stripes |
@@ -468,9 +468,9 @@ Native commits before the contract switch (S1-7c and S1-7d, `stripe_array::commi
   tail-only append on RAID5×4 costs 2 FUA writes and no flush or slot write (S1-7c: 4 member
   flushes for the tail-slot barrier, plus the same 2 FUA writes).
 - The commit is a checkpoint instead when the array has no epoch writer yet, a ring is half full,
-  the transaction does not fit, the checksum overlay is due (4.5), or a zone releases a band (reset,
-  remap). The last is a policy choice: a released band is reclaimed once no checkpoint references
-  it, so B1 never depends on journal state and spare bands turn over at once.
+  the transaction does not fit, or the checksum overlay is due (4.5). Until S1-8a1 a zone that
+  released a band (reset, remap) also forced a checkpoint, so that B1 never depended on journal
+  state; S1-8a1 journals releases like any other change (below).
 - `stripe_array::checkpoint()` writes an administrative checkpoint.
 - Block maps (S1-7e) publish deferred like the checksum tree. A translated write applies its map
   change to the map's overlay before the zone changes, and the commit carries it as an `index_delta`
@@ -482,11 +482,62 @@ Native commits before the contract switch (S1-7c and S1-7d, `stripe_array::commi
   the metadata members and reads them back (the checkpoint path keeps `dependent_writes`). A
   translated 4 KiB RAID5x4 write is one transaction of 2 FUA writes and no flush (it was a checkpoint
   of 8 member flushes).
-- **Left for S1-8a.** Band releases (reset, remap) become journaled `band_after` deltas instead of
-  checkpoints. Replay must then check band ownership per transaction, not per entry
-  (`journal_replay::apply` and the per-group `durable()` in `stripe_array::replay_journal`), and
-  the B1 audit of F10 (`band_test.cpp`) must derive durable owners by replaying the journal, not
-  from the checkpoint payload alone.
+- **Journaled band releases (S1-8a1).** Every path that frees a band (reset, `ensure_band` remaps,
+  including `repair_zone`'s) commits a `zone_delta` whose `band_after` drops it, in the request's
+  one transaction; none forces a checkpoint. A reset or remap on RAID5×4 is one transaction of 2 FUA
+  writes and no metadata flush, and reclaim resets the released band right after it. Maintenance
+  scratch installs and rebuild progress still publish checkpoints (4.7.4) until S1-17.
+  - **Durable owner.** The durable owner of a band is its owner in the state an assembly would
+    reach now: the durable checkpoint with every durable transaction of its epoch replayed, in
+    order. `band_allocator::durable()` runs after every durable commit, journal transaction or
+    checkpoint, so its durable view is exactly that state; it is neither the checkpoint payload
+    alone nor the union of every band the checkpoint and the epoch's transactions name. B1 reads:
+    a band is reset only when that state does not own it (and neither does the live state, and no
+    I/O is pinned on it). A band a durable transaction released is free even though the durable
+    checkpoint still names its old zone, because no assembly can use that checkpoint without the
+    transaction: J2 makes it durable on every replica, so one survives within the failure budget;
+    proof of loss (4.6 step 3) refuses an assembly whose later groups prove it durable; its epoch's
+    rings are rewritten only after a newer checkpoint, which no longer names the band, is durable
+    (J4), while a torn checkpoint leaves the old certificate with untouched rings; and maintenance
+    publications replay the same rings again (J5b, J5c). Conversely, a band a durable transaction
+    acquired is durably owned although no checkpoint names it yet.
+  - **The one exception** is `accept_journal_loss` (forced, read-only, reported). Any other lost
+    transaction rolls a zone back to an older state that is still consistent, whose bytes are still
+    on its band. A lost release is the one case where the state before the gap can point a zone at
+    a band that was reset, or reset and reused, since. Reads stay safe: every read path already
+    checks shard CRCs (`read_stripe`, `read_stripe_range`, the fragment cache and the RAID0 path), so
+    a reused band's foreign bytes are refused as `errc::corrupt`, and a reset band that was not
+    reused is behind the zone's sealed count (4.6 step 6) and reads as unavailable. The zone's data
+    is lost either way, as the loss the assembly reports. The checkpoint-on-release policy would
+    have avoided this one case, at a checkpoint per reset or remap; S1-8a1 accepts it for a forced
+    read-only mode.
+  - **Why not the union.** Treating every band the checkpoint or any transaction of the epoch names
+    as durably owned would hold a released band until the next checkpoint. Spares would then turn
+    over only at checkpoints: two remaps between checkpoints would exhaust the two reserved spares,
+    and `allocate` would need a checkpoint on demand. With the replayed state, a release frees its
+    band as soon as its transaction is durable, exactly as the forced checkpoint did, so the
+    reserved-spare guarantee of 5.4 is unchanged.
+  - **Reclaim, `ensure_band` and spares.** `transfer` still refuses to hand a band whose release is
+    not yet durable to another zone, and `allocate` takes only bands free in both views. At run
+    time a band therefore never leaves one zone and joins another inside one transaction, and a
+    remap's old band stays durably owned until the remap's transaction is durable; `reclaim` then
+    resets it. A remap's new band is pinned while it is copied and live-owned from allocation, so
+    reclaim never resets it before its transaction; if that transaction is cut, replay leaves the
+    band unowned and the writable assembly reclaims it after its recovery checkpoint (4.6 step 7).
+    `reserved_spares` counts free bands in both views, so a released band counts again from the
+    moment its transaction is durable.
+  - **Replay** checks ownership per transaction, not per entry (4.3: `band_after` "must not be
+    owned by another zone after the transaction"). The sink records the band each zone held when
+    the transaction began; when the group with `txn_end` is applied, `journal_replay::apply` calls
+    `replay_sink::end_transaction`, which releases every band a zone left, then hands every band a
+    zone took to it, and fails with `errc::corrupt` when a band would end owned by two zones. Only
+    then do the owners become durable, so a release and an acquire of the same band in one
+    transaction replay in either entry order and across groups. Merge keeps only ended
+    transactions, and replay asserts that none is left open after the last group.
+  - **Audit.** F10's B1 audit (`band_test.cpp`) derives the durable owners at every physical reset
+    from a read-only assembly of the durable images, which replays the journal; it reads the
+    replayed zone table, not the allocator. The checkpoint-payload audit of S1-7b fails as soon as
+    releases are journaled.
 
 ### 4.5 Checkpoint and truncation
 
@@ -636,8 +687,11 @@ A checkpoint supersedes the whole log; groups are never truncated individually. 
      `decode_header` and `check_header`, rejected resync candidates included. The recovery checkpoint
      starts the next epoch there, so no LSN is reused, not even one of a dropped transaction.
 4. **Apply** (`journal_replay::apply`, shared core, `result<void>`), in LSN order. Each entry is
-   validated against the replay state: generation, `sealed_before`, band ownership, tail offset and
-   resulting CRC, index slot and context CRC. Application goes through a `replay_sink`, a table of
+   validated against the replay state: generation, `sealed_before`, tail offset and resulting CRC,
+   index slot and context CRC. Band ownership is checked once per transaction, not per entry
+   (S1-8a1): the core no longer checks it, and calls the sink's `end_transaction` after the group
+   with `txn_end`. Every sink, including a future kernel one, must enforce there that no band ends
+   the transaction owned by two zones (4.3). Application goes through a `replay_sink`, a table of
    function pointers plus a context:
 
    ```cpp
@@ -645,6 +699,7 @@ A checkpoint supersedes the whole log; groups are never truncated individually. 
        status (*zone)(void*, const zone_delta_view&);
        status (*sums)(void*, std::uint32_t zone, std::uint32_t first, std::span<const std::uint32_t>);
        status (*index)(void*, const index_delta_view&);
+       status (*end_transaction)(void*);  // S1-8a1: band ownership, per transaction
        void* context;
    };
    ```
@@ -653,11 +708,12 @@ A checkpoint supersedes the whole log; groups are never truncated individually. 
    `paged_index` overlays.
 
    Apply details (S1-7c, `meta/journal_replay`, shared core):
-   - The sink also answers the replay state of a zone (generation, sealed count, band, tail length)
-     and the owner of a band, so the core checks `generation_before`, `sealed_before`, band
-     ownership, the zone and band ranges, a state that is never open, the tail bounds and, for a
-     replaced tail, its CRC. The sink checks the CRC of an appended tail. Band ownership becomes
-     durable after every applied group, as it does at run time.
+   - The sink also answers the replay state of a zone (generation, sealed count, band, tail length),
+     so the core checks `generation_before`, `sealed_before`, the zone and band ranges, a state that
+     is never open, the tail bounds and, for a replaced tail, its CRC. The sink checks the CRC of an
+     appended tail. Band ownership is checked, and becomes durable, once per transaction, as it does
+     at run time (S1-8a1, 4.4): the core calls the sink's `end_transaction` after the group that
+     carries `txn_end`.
    - Each zone whose tail or generation the journal changed takes tail version
      `checkpoint version + 1` when its tail is not empty (T2), and the recovery checkpoint of a
      writable assembly writes it to that slot as a checkpoint page. Until then (a read-only
@@ -811,10 +867,11 @@ returns to 0 and the next tail can land in the slot the durable checkpoint still
   afterwards only B1-safe band reclaims and background remaps.
 - **T1, T2, T3** Tail rules (4.7.3).
 - **B1** A band, zone or segment is reset or reused only if neither the in-memory state nor the
-  durable state references it and no I/O is pinned on it. The one exception is rebuild's reset of a
-  zone's own band on a rebuild **target** member (`step_rebuild`, sources phase) before recopying
-  it: that zone is not yet done for the target, whose shards are pending, so no state reads them.
-  The array asserts that the zone owns the band in both views first.
+  durable state (the durable checkpoint with its epoch's durable transactions replayed, 4.4)
+  references it and no I/O is pinned on it. The one exception is rebuild's reset of a zone's own
+  band on a rebuild **target** member (`step_rebuild`, sources phase) before recopying it: that
+  zone is not yet done for the target, whose shards are pending, so no state reads them. The array
+  asserts that the zone owns the band in both views first.
 
 ## 5. Write path
 
@@ -1033,6 +1090,11 @@ Semantics:
 | `inline_queue` | Executes on `submit`, delivers completions on `reap` on the caller's thread. |
 | `sim_queue` | Executes and completes in a seeded order drawn from `simulation_scheduler`; `power_cut_event` propagates out of `reap`. |
 
+B1 across backends (S1-8a1 review): a released band becomes reclaimable when its release transaction
+is durable, so an asynchronous backend must submit a reclaim's zone reset only after that
+transaction's FUA writes have completed on every replica, never merely after they were submitted.
+`sim_queue` reorder seeds (S1-9) must cover a reset queued behind the release's FUA writes.
+
 `linux_zoned_device`'s per-write `observe` report is replaced by a per-band submitted WP. It is
 trusted after a successful report and invalidated on any error.
 
@@ -1217,7 +1279,7 @@ and `physical_report_hot_paths`.
 | F7 | S1-7c, S1-8a | Crash, then member loss, then replacement **before any writable checkpoint**, with journaled flushed data (finding 2); the same with `begin_repair` of a stale member; writes and flushes during rebuild | J5a–c; every flushed write survives |
 | F8 | S1-11, S1-12b | 4–8 threads, `sim_queue` reorder seeds, a TSan run (`--sanitizers=thread`), `ranked_mutex`; reset racing reads and writes; concurrent sustained writers and FLUSHers with a watchdog on FLUSH latency (N1); replacement started under load (J5a full flush, N4) | per-zone prefix; no lock-order assertion; TSan clean |
 | F9 | D8 job | `native_faults`, `pool_block_faults`, `paged_block_faults` built with `per_request_durability=y` | acknowledged ⇒ durable |
-| F10 | S1-7b, S1-7d | B1 property: random remap, reset and reclaim with cuts, never resetting a durably owned band (finding 5); a tail slot after reset with a crash before the certificate (finding 3) | the old checkpoint still assembles |
+| F10 | S1-7b, S1-7d, S1-8a1 | B1 property: random remap, reset and reclaim with cuts, never resetting a durably owned band (finding 5); a tail slot after reset with a crash before the certificate (finding 3) | the old checkpoint still assembles |
 | F11 | S1-13 | Crash with uncommitted stripes on up to `logical_max_active` zones; background remap with cuts; writes to a zone waiting for its remap | no `no_space` while a spare is reserved; oracle |
 
 ### 10.4 Measuring progress without HC620 hardware
@@ -1250,6 +1312,9 @@ isolated work.
 
 ### 11.1 Increments
 
+S1-8a is delivered in two parts: S1-8a1 journals band releases under the old contract, and S1-8a2
+switches the contract. Elsewhere in this RFC, "S1-8a" means the contract switch, S1-8a2.
+
 | # | Increment | Content | Tests | Acceptance | Kind | ≈ lines |
 |---|---|---|---|---|---|---:|
 | S1-1 | Core error types | `core.hpp`, `result.hpp`, `byte_io.hpp`, `config.hpp`, `value_or_throw`, `check_core.py` + CI | unit tests | core TUs build with `-fno-exceptions -fno-rtti` (clang, gcc) | routine | 450 |
@@ -1263,9 +1328,10 @@ isolated work.
 | S1-7c | Journaled zone deltas and replay | zone deltas (full tails, T3), checksum overlay hooked to the journal, capture/commit per request, `recover()` with sink, J4 new epoch on every writable assembly, J5a–c re-replay after maintenance publication, proof-of-loss refusal and `accept_journal_loss`, bounded resync window, `covered == completed_seq` assertion before live `recover()` | F4, F7 (pre-switch part), all existing fault suites unchanged except the cross-reopen rebases in 10.2 (N7) | 4 KiB RAID5×4 overwrite ≤ 4 data flushes + 2 FUA writes + 1 tail-slot barrier (was ≈ 12) | hard | 1,500 |
 | S1-7d | Tails at checkpoint only | drop per-request tail records, T2 slot rule, append patches, lazy tail recovery (4.6 step 5); scrub checks the referenced slot plus committed patches; rebuild checkpoints before `repair_tail_member` writes from the referenced version (4.7.4, N2) | F10 (tail part); rebuild and scrub with a tail changed since the last checkpoint; `native_tail_tests` rebased | tail-only write: one transaction, no slot write; scrub and rebuild pass with dirty tails | hard | 850 |
 | S1-7e | Block-map deltas | `index_delta`, context patches, block maps in deferred mode | F5 (context part); block and pool suites unchanged | a translated 4 KiB write = 1 transaction | hard | 900 |
-| S1-8a | Contract switch (native) and D8 | writes complete before commit (RAM tails); FLUSH/FUA commit with coverage; reset and finish with `busy` + synchronous commit; band releases journaled as `band_after` deltas, with per-transaction ownership checks at replay and a journal-aware B1 audit (4.4); 5 s timer when dirty; `tick()`, `close()`, destructor without I/O; poison ⇒ EIO; `frontend_request::fua`; default `on_read`; `per_request_durability`; durability.md | F3, F7, F9; native tests migrated | a 4 KiB write without FLUSH issues 0 flushes; FLUSH ≤ 1 flush per domain + `replicas` FUA writes | hard | 1,500 |
+| S1-8a1 | Journaled band releases | band releases (reset, remap) journaled as `band_after` deltas instead of forced checkpoints, with per-transaction ownership checks at replay (`replay_sink::end_transaction`) and a journal-aware B1 audit (4.4). Contract unchanged: every request still completes after its commit is durable. | F10 (B1 part) with the audit replaying the journal; release and acquire of one band in one two-group transaction; a transaction leaving a band owned twice is corrupt | a zone reset or remap issues no checkpoint: one journal transaction | hard | 450 |
+| S1-8a2 | Contract switch (native) and D8 | writes complete before commit (RAM tails); FLUSH/FUA commit with coverage; reset and finish with `busy` + synchronous commit; 5 s timer when dirty; `tick()`, `close()`, destructor without I/O; poison ⇒ EIO; `frontend_request::fua`; default `on_read`; `per_request_durability`; durability.md | F3, F7, F9; native tests migrated | a 4 KiB write without FLUSH issues 0 flushes; FLUSH ≤ 1 flush per domain + `replicas` FUA writes | hard | 1,500 |
 | S1-8b | Contract switch (pool and block) | GC, migration and balance flush order, FUA cross-group indexed writes, pool flush order, catalog rank L3c | F6; pool and block tests migrated | file integration scripts pass | hard | 1,200 |
-| S1-9 | `io/` interface | `io.hpp`, `inline_queue`, `thread_queue`, `sim_queue`; journal barriers on queues | queue unit tests; F2 under 16 reorder seeds | suite green | routine | 900 |
+| S1-9 | `io/` interface | `io.hpp`, `inline_queue`, `thread_queue`, `sim_queue`; journal barriers on queues; a reclaim reset is submitted only after the release transaction's FUA writes complete (7.2) | queue unit tests; F2 under 16 reorder seeds | suite green | routine | 900 |
 | S1-10 | io_uring backend | `uring_queue` with issuer thread and inbox, submitted-WP tracking in the Linux adapter | regular-file uring tests; `linux-zoned.py` on null_blk in the VM | raw queue on tmpfs ≥ 2 GiB/s at QD32; null_blk run passes | routine | 850 |
 | S1-11 | Lock split and commit thread | L4–L8, `busy`, pointer-swap capture, commit thread, threaded/inline modes, `ranked_mutex` | F8 (sync member I/O); full suite inline | F8 clean; capture and commit overlap foreground admissions (counter) | hard | 1,300 |
 | S1-12a | Async pipeline | `volume_view`, tickets with in-order completion per zone, pipelined appends, admission budgets; no staging, so the contract is as after S1-8a | F3 rerun, F8 (pipeline part) | model RAID0×4 sequential ≥ 600 MiB/s virtual; 0 reads during writes | hard | 1,100 |

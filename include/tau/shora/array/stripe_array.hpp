@@ -227,6 +227,9 @@ public:
     // How often this object allocated or copied its whole zone table: once at creation or assembly,
     // and once per growth. Requests and jobs mutate the table in place (S1-7b).
     std::uint64_t zone_table_copies() const;
+    // The physical band of every logical zone, UINT32_MAX for none; on a read-only assembly, the bands
+    // of the durable state (checkpoint plus replayed journal). For B1 audits.
+    std::vector<std::uint32_t> zone_bands() const;
 
     std::uint32_t block_size() const
     {
@@ -336,7 +339,8 @@ private:
     void set_state(std::uint32_t index, zone_state state);
     // Admission (5.2): the logical open and active caps for `index` entering `state`.
     void check_limits(std::uint32_t index, zone_state state) const;
-    // Installs `band` as the zone's band; the old band stays durably owned until the next checkpoint.
+    // Installs `band` as the zone's band; the old band stays durably owned until the next durable
+    // commit, a journal transaction or a checkpoint (B1).
     void install_band(std::uint32_t index, std::uint32_t band, std::uint32_t from = band_allocator::no_owner);
     void drop_scratch();
     std::map<std::string, std::vector<std::uint32_t>> volumes_;

@@ -279,6 +279,18 @@ std::uint64_t stripe_array::zone_table_copies() const
     return zone_table_copies_;
 }
 
+std::vector<std::uint32_t> stripe_array::zone_bands() const
+{
+    std::scoped_lock lock(mutex_);
+    require_live();
+    std::vector<std::uint32_t> bands(zone_count_);
+    for (std::uint32_t i = 0; i < zone_count_; ++i)
+    {
+        bands[i] = zones_[i].current.band;
+    }
+    return bands;
+}
+
 stripe_array::zone_mapping& stripe_array::mapping(std::uint32_t index)
 {
     require(index < zone_count_, errc::bounds, "native zone out of bounds");

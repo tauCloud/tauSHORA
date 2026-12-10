@@ -7,9 +7,10 @@ namespace tau::shora
 {
 // Physical band ownership of one native array (RFC 0023 4.8 B1, 5.4; lock L6).
 //
-// Every band has a live owner (the in-memory zone table), a durable owner (the last durable
-// checkpoint) and a count of I/O pins. Rule B1: a band is reset or reused only when neither view
-// owns it and nothing is pinned on it. A zone's first band leaves `reserved_spares` free bands
+// Every band has a live owner (the in-memory zone table), a durable owner (the state recovery would
+// assemble: the durable checkpoint with every durable journal transaction of its epoch replayed) and a
+// count of I/O pins. Rule B1: a band is reset or reused only when neither view owns it and nothing is
+// pinned on it. A zone's first band leaves `reserved_spares` free bands
 // behind, so a remap always finds one; remaps and maintenance scratch may take them.
 class band_allocator
 {
@@ -33,7 +34,8 @@ public:
     result<std::uint32_t> allocate(purpose why, std::uint32_t owner);
     // Moves live ownership of `band` from `from` to `to`; either may be no_owner.
     status transfer(std::uint32_t band, std::uint32_t from, std::uint32_t to);
-    // A checkpoint holding the live owners became durable (4.4). Costs O(bands changed since).
+    // A commit holding the live owners, a journal transaction or a checkpoint, became durable (4.4).
+    // Costs O(bands changed since).
     void durable();
     status pin(std::uint32_t band);
     void unpin(std::uint32_t band);

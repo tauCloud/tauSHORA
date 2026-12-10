@@ -1474,4 +1474,190 @@ void native_index_journal_faults()
     }
     std::cout << "  " << scenarios << " map cut scenarios\n";
 }
+
+// S1-8a1: band releases are journaled band_after deltas. A reset or a remap is one transaction and
+// no checkpoint, and the released band is reclaimed as soon as that transaction is durable. Replay
+// checks band ownership per transaction: a band may leave one zone and join another inside one
+// transaction, in either entry order and across groups, but never end it owned twice.
+void native_band_release_journal()
+{
+    constexpr auto none = UINT32_MAX;
+    {
+        native_rig rig({raid_layout::raid5, 4}, 4096);
+        auto data = std::make_shared<native_io_counts>();
+        auto meta = std::make_shared<metadata_counts>();
+        std::vector<std::uint32_t> resets;
+        data->before_manage = [&resets](std::uint32_t band, zone_op op)
+        {
+            if (op == zone_op::reset)
+            {
+                resets.push_back(band);
+            }
+        };
+        for (std::size_t i = 0; i < rig.devices.size(); ++i)
+        {
+            rig.devices[i] = std::make_shared<counted_zoned_device>(rig.devices[i], data);
+            rig.metadata.devices[i] = std::make_shared<counted_metadata>(rig.metadata.devices[i], meta);
+        }
+        stripe_array array(rig.metadata.create(), rig.devices, 2, 4096);
+        array.append(0, byte_buffer(24_KiB, 5)); // two stripes on band 0, no tail
+        array.append(1, byte_buffer(12_KiB, 6)); // one stripe on band 1
+        array.checkpoint();
+        const auto epoch = array.journal_layout().epoch;
+        auto expect = [&](std::uint32_t released, const char* message)
+        {
+            check(
+                meta->fua == 2 && meta->flushes == 0 && meta->writes == 0 && array.journal_layout().epoch == epoch
+                    && resets == std::vector<std::uint32_t>(4, released),
+                message
+            );
+        };
+        *meta = {};
+        resets.clear();
+        auto commits = array.checkpoint_sequence();
+        array.repair_zone(0); // remaps zone 0 to band 2
+        check(array.checkpoint_sequence() == commits + 1, "a remap is one durable commit");
+        expect(0, "a remap is one transaction of two FUA writes, and the old band is reclaimed at once");
+        *meta = {};
+        resets.clear();
+        commits = array.checkpoint_sequence();
+        array.manage(1, zone_op::reset);
+        check(array.checkpoint_sequence() == commits + 1, "a reset is one durable commit");
+        expect(1, "a reset is one transaction of two FUA writes, and its band is reclaimed at once");
+        native_rig crashed(rig);
+        {
+            const stripe_array replayed(checkpoint_store::assemble(crashed.metadata.devices, false), crashed.devices);
+            check(
+                replayed.zone_bands() == std::vector<std::uint32_t>{2, none}
+                    && zone_bytes(replayed, 0) == byte_buffer(24_KiB, 5) && zone_bytes(replayed, 1).empty()
+                    && replayed.report_zones()[1].generation == 1,
+                "the journaled remap and reset replay"
+            );
+        }
+        const auto recovered = open_repaired(crashed);
+        recovered->append(1, byte_buffer(12_KiB, 7));
+        check(
+            zone_bytes(*recovered, 0) == byte_buffer(24_KiB, 5) && zone_bytes(*recovered, 1) == byte_buffer(12_KiB, 7),
+            "released bands serve new data after recovery"
+        );
+        recovered->scrub();
+    }
+    // Crafted transactions on a RAID5x3 array with 4 KiB stripes and 4 KiB groups: zone 1 takes band 0
+    // in the first group, and zone 0 releases it in the second group of the same transaction, in a
+    // transaction of its own, or never.
+    native_rig rig({raid_layout::raid5, 3});
+    array_options options;
+    options.group_max_bytes = 4_KiB;
+    stripe_journal_layout layout;
+    {
+        stripe_array array(rig.metadata.create(), rig.devices, 3, 2048, false, options);
+        array.append(0, byte_buffer(8_KiB, 3)); // two stripes on band 0
+        array.manage(0, zone_op::close);
+        array.checkpoint();
+        layout = array.journal_layout();
+    }
+    const byte_buffer tail(3584, 0x77);
+    const byte_buffer small(512, 0x78);
+    enum class release : std::uint8_t
+    {
+        same,
+        next,
+        never
+    };
+    auto craft = [&](native_rig& target, release when)
+    {
+        target.restart();
+        auto store = checkpoint_store::assemble(target.metadata.devices);
+        const journal_format::journal_descriptor descriptor{
+            .incarnation = journal_incarnation(store.incarnation()),
+            .epoch = layout.epoch,
+            .next_lsn = layout.next_lsn,
+            .membership = layout.membership,
+            .region_bytes = layout.region_bytes,
+            .group_max_bytes = layout.group_max_bytes,
+            .replicas = journal_replicas(store.config()),
+        };
+        journal writer(descriptor, layout.region_offset);
+        journal_transaction txn(layout.group_max_bytes, layout.region_bytes);
+        auto delta = [](std::uint32_t zone,
+                        std::uint64_t generation,
+                        std::uint8_t state,
+                        std::uint32_t band,
+                        std::uint32_t sealed,
+                        std::span<const std::uint8_t> bytes)
+        {
+            return journal_format::zone_delta{
+                .fields =
+                    {
+                        .zone = zone,
+                        .generation_before = 0,
+                        .generation_after = generation,
+                        .state_after = state,
+                        .band_after = band,
+                        .sealed_before = sealed,
+                        .sealed_after = 0,
+                        .width = 3,
+                        .tail_offset = 0,
+                        .tail_length_after = static_cast<std::uint32_t>(bytes.size()),
+                        .tail_crc_after = crc32c(bytes),
+                    },
+                .sums = {},
+                .tail_patch = bytes,
+            };
+        };
+        constexpr auto closed = static_cast<std::uint8_t>(zone_state::closed);
+        txn.add(delta(1, 0, closed, 0, 0, tail));
+        txn.add(delta(2, 0, closed, none, 0, small));
+        if (when == release::same)
+        {
+            txn.add(delta(0, 1, 0, none, 2, {}));
+        }
+        check(txn.groups() == 2, "the crafted transaction spans two groups");
+        writer.commit(store, txn, {});
+        if (when == release::next)
+        {
+            txn.clear();
+            txn.add(delta(0, 1, 0, none, 2, {}));
+            writer.commit(store, txn, {});
+        }
+    };
+    auto corrupt = [&](native_rig& target)
+    {
+        target.restart();
+        try
+        {
+            (void)open_read_only(target);
+        }
+        catch (const error& e)
+        {
+            return e.code == errc::corrupt;
+        }
+        return false;
+    };
+    native_rig conflict(rig);
+    native_rig late(rig);
+    craft(rig, release::same);
+    rig.restart();
+    {
+        const auto replayed = open_read_only(rig);
+        check(
+            replayed->zone_bands() == std::vector<std::uint32_t>{none, 0, none} && zone_bytes(*replayed, 0).empty()
+                && zone_bytes(*replayed, 1) == tail && zone_bytes(*replayed, 2) == small,
+            "a band released and taken in one transaction replays, whatever the entry order"
+        );
+    }
+    {
+        // The writable assembly remaps zone 1 off the stale stripes of band 0 at its first stripe.
+        const auto array = open_repaired(rig);
+        array->append(1, byte_buffer(512, 0x79));
+        check(zone_bytes(*array, 1) == joined(tail, byte_buffer(512, 0x79)), "the taken band serves its new zone");
+        array->scrub();
+    }
+    craft(conflict, release::never);
+    check(corrupt(conflict), "a transaction that leaves a band owned by two zones is corrupt");
+    // Ownership is settled per transaction, not once for the whole log: a later transaction's
+    // release does not excuse an earlier one that took a band another zone still owned.
+    craft(late, release::next);
+    check(corrupt(late), "a band taken before its release is durable is corrupt");
+}
 } // namespace tau::shora::test

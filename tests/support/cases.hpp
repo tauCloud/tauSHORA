@@ -29,6 +29,8 @@ void native_tail_checkpoint_faults();
 void native_index_journal_tests();
 void native_index_journal_faults();
 void native_index_journal_full_arena();
+void native_band_release_journal();
+void journal_replay_contract_tests();
 void native_replacement_faults();
 void native_replacement_interference();
 void native_replacement_foreground_faults();

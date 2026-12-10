@@ -35,11 +35,21 @@ std::vector<zone_record> zone_records(std::span<const std::uint8_t> payload)
     return zones;
 }
 
-// What the members hold durably, read without disturbing the live devices or their scheduler.
-std::vector<zone_record> durable_zones(const native_rig& rig)
+// The band of every zone in the state recovery would assemble from what the members hold durably:
+// the durable checkpoint with every durable journal transaction replayed (RFC 0023 4.4, S1-8a1). A
+// read-only assembly replays into RAM and writes nothing (J8); it reads the durable images through
+// devices of its own, without disturbing the live devices or their scheduler.
+std::vector<std::uint32_t> durable_bands(const native_rig& rig)
 {
-    auto devices = connect_images(rig.metadata.media, std::make_shared<simulation_scheduler>());
-    return zone_records(checkpoint_store::assemble(devices, false).payload());
+    auto scheduler = std::make_shared<simulation_scheduler>();
+    std::vector<std::shared_ptr<zoned_device>> data;
+    data.reserve(rig.media.size());
+    for (const auto& m : rig.media)
+    {
+        data.push_back(std::make_shared<memory_zoned_device>(m, scheduler));
+    }
+    const stripe_array replayed(checkpoint_store::assemble(connect_images(rig.metadata.media, scheduler), false), data);
+    return replayed.zone_bands();
 }
 
 std::shared_ptr<zoned_media_image> zoned_image(std::uint32_t member, const physical_geometry& g, std::uint32_t zones)
@@ -101,9 +111,10 @@ void b1_step(stripe_array& array, std::uint32_t op, std::uint32_t zone, std::uin
     }
 }
 
-// Wraps the rig's data devices so every physical zone reset is checked against the checkpoint the
-// members hold durably at that moment (B1). Reads past a write pointer return zeros, so data on a
-// band reset too early is gone, not silently still readable.
+// Wraps the rig's data devices so every physical zone reset is checked against the durable state at
+// that moment (B1): the durable checkpoint with the durable journal replayed, since band releases and
+// acquisitions are journaled (S1-8a1). Reads past a write pointer return zeros, so data on a band
+// reset too early is gone, not silently still readable.
 std::vector<std::shared_ptr<zoned_device>> audited(const native_rig& rig, std::size_t& resets)
 {
     auto counts = std::make_shared<native_io_counts>();
@@ -115,9 +126,9 @@ std::vector<std::shared_ptr<zoned_device>> audited(const native_rig& rig, std::s
             return;
         }
         ++resets;
-        for (const auto& z : durable_zones(rig))
+        for (const auto owner : durable_bands(rig))
         {
-            check(z.band != band, "B1: a durably owned band is never reset");
+            check(owner != band, "B1: a durably owned band is never reset");
         }
     };
     std::vector<std::shared_ptr<zoned_device>> devices;
@@ -388,8 +399,8 @@ void native_zone_runtime()
 
 // F10, B1 part: random appends, resets, remaps, finishes and rebalances (some interleaved with
 // foreground writes and remaps), with a cut at every event. An audit checks every physical reset
-// against the durable checkpoint, uncut and after recovery. The checkpoint that was durable at a cut
-// must assemble with every zone's data, scrub with every shard intact, and take the next operation.
+// against the durable state, checkpoint plus replayed journal, uncut and after recovery. The checkpoint that was
+// durable at a cut must assemble with every zone's data, scrub with every shard intact, and take the next operation.
 void native_band_b1_faults(unsigned layout)
 {
     const std::array<raid_config, 3> configs{
