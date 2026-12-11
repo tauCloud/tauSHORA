@@ -143,4 +143,7 @@ void native_concurrency_interleavings();
 void native_concurrency_replacement();
 void native_pipeline_interleavings();
 void native_pipeline_regression(unsigned which);
+void native_recovery_remap(unsigned layout);
+void native_recovery_remap_threaded();
+void native_recovery_remap_faults();
 } // namespace tau::shora::test

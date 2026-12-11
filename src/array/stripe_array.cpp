@@ -287,6 +287,8 @@ stripe_array::stripe_array(
     if (can_write())
     {
         recovery_checkpoint();
+        // 4.6 step 6: zones with stripes submitted but not committed wait for the remap job (5.4, S1-13).
+        find_remaps();
     }
     // Started whatever the assembly found: an array that becomes writable later (a completed
     // enrollment) commits on it too, and a read-only one never wakes it.
@@ -452,7 +454,8 @@ void stripe_array::wait_idle(
 )
 {
     auto& r = zones_[index];
-    while (r.busy)
+    // A zone waiting for its remap is the caller's to handle (await_remap), outside its operation.
+    while (r.busy && !r.needs_remap)
     {
         // Never wait with L4: the busy zone's owner may need a capture to finish (R1). A thread with
         // writes in flight completes them meanwhile: the busy zone's owner may be draining them.
@@ -464,7 +467,7 @@ void stripe_array::wait_idle(
         }
         else
         {
-            r.idle->wait(zone, [&] { return !r.busy || poisoned_; });
+            r.idle->wait(zone, [&] { return !r.busy || r.needs_remap || poisoned_; });
             zone.unlock();
         }
         state.lock();
@@ -476,11 +479,17 @@ void stripe_array::wait_idle(
 void stripe_array::clear_busy(std::uint32_t index) noexcept
 {
     auto& r = zones_[index];
+    bool marked = false;
     {
         const std::scoped_lock lock(*r.lock);
         r.busy = false;
+        marked = r.needs_remap;
     }
     r.idle->notify_all();
+    if (marked)
+    {
+        rearm_remap(false); // the job may take the zone now (S1-13)
+    }
 }
 
 stripe_array::zone_mapping& stripe_array::mapping(std::uint32_t index)

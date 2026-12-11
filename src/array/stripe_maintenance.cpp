@@ -100,6 +100,24 @@ void stripe_array::cancel_maintenance()
 
 bool stripe_array::step_maintenance(std::size_t max_bytes)
 {
+    bool blocked = false;
+    const bool finished = try_step_maintenance(max_bytes, blocked);
+    bool threaded = false;
+    {
+        const std::scoped_lock lock(sync_->pending);
+        threaded = sync_->threaded && !sync_->stop;
+    }
+    if (blocked && !threaded)
+    {
+        // Inline mode: nothing else advances the remap job that blocks the relocation, so this caller does,
+        // one quantum of the same budget, once the section has ended (S1-13).
+        (void)step_remap(max_bytes);
+    }
+    return finished;
+}
+
+bool stripe_array::try_step_maintenance(std::size_t max_bytes, bool& blocked)
+{
     const exclusive_section section(*this, true, exclusive_section::staged_batches::unless_paused);
     require_mutable();
     auto& job = require_value(maintenance_, errc::invalid, "no native maintenance job");
@@ -129,7 +147,14 @@ bool stripe_array::step_maintenance(std::size_t max_bytes)
             maintenance_scan_ = maintenance_scan{index, source.band, no_band, source.generation, stripe_count(source)};
             if (job.kind == stripe_maintenance_kind::rebalance && stripe_count(source) != 0)
             {
-                // Scratch is never durably owned before the relocation commits (B1).
+                // Scratch is never durably owned before the relocation commits (B1). A remap has priority on the
+                // spares and the active-zone headroom (3.3, 5.4): the relocation waits while the job holds a zone.
+                if (sync_->remap.zone != no_band)
+                {
+                    maintenance_scan_.reset();
+                    blocked = true;
+                    return false;
+                }
                 maintenance_scan_->scratch =
                     value_or_throw(bands_.allocate(band_allocator::purpose::spare, band_allocator::scratch_owner));
             }

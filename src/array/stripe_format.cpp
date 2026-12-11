@@ -132,13 +132,19 @@ void stripe_array::decode()
     require(unit_, errc::corrupt, "zero native stripe unit");
     auto count = d.u32();
     require(count && count <= 1024, errc::corrupt, "invalid native logical zone count");
-    // Assembly builds a fresh table; requests then mutate it in place.
+    // Assembly builds a fresh table; requests then mutate it in place. The remap job starts over: the bands
+    // below are adopted afresh, and its spare with them (S1-13).
     zone_count_ = 0;
     resize_zones(count);
+    sync_->remap = {};
     {
         const std::scoped_lock lock(sync_->pending);
         sync_->dirty_zones.clear();
+        sync_->remaps = 0;
+        sync_->remap_boost = UINT32_MAX;
+        ++sync_->remap_epoch;
     }
+    sync_->changed.notify_all();
     for (std::uint32_t i = 0; i < count; ++i)
     {
         auto& z = zones_[i].current;

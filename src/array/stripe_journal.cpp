@@ -558,10 +558,25 @@ void stripe_array::commit_loop()
             lock.lock();
             continue;
         }
+        // The recovery remap job (5.4, S1-13): quanta back to back while a zone waits for one, each after the
+        // commits due; when a job holds L3d or nothing could be done, again remap_retry later, or as soon as a
+        // mark, a boost or the end of a job or a busy zone re-arms it.
+        if (!due && s.remaps != 0 && (s.remap_rearm || now >= s.remap_check))
+        {
+            s.remap_rearm = false;
+            lock.unlock();
+            const bool worked = remap_quantum();
+            lock.lock();
+            s.remap_check = worked            ? std::chrono::steady_clock::time_point{}
+                            : s.remap_blocked ? now + staging_interval()
+                                              : now + remap_retry;
+            continue;
+        }
         if (!due)
         {
             auto until = pending ? due_at : std::chrono::steady_clock::time_point::max();
             until = staged ? std::min(until, s.stale_check) : until;
+            until = s.remaps != 0 ? std::min(until, s.remap_check) : until;
             if (until != std::chrono::steady_clock::time_point::max())
             {
                 s.changed.wait_until(lock, until);
@@ -588,6 +603,16 @@ void stripe_array::commit_loop()
             poison();
         }
         s.changed.notify_all();
+        // A boosted zone gets a quantum after every commit, so steady FLUSH traffic never starves it.
+        bool boosted = false;
+        {
+            const std::scoped_lock pending(s.pending);
+            boosted = s.remap_boost != UINT32_MAX && s.remaps != 0 && !s.stop;
+        }
+        if (boosted)
+        {
+            (void)remap_quantum();
+        }
         lock.lock();
     }
 }

@@ -198,6 +198,26 @@ void band_allocator_tests()
         check(bands.reclaimable(0) && bands.free_bands() == 1, "the durable release frees band 0");
     }
     check(bands.reclaimable(4) && bands.free_bands() == 2, "unpinning frees the band");
+    // S1-13 (5.4): foreground allocation never takes the last spare, and a spare a remap or scratch holds
+    // counts as reserved, so it is not withheld twice.
+    {
+        band_allocator spares;
+        spares.reset(6, 2);
+        for (std::uint32_t zone = 0; zone < 3; ++zone)
+        {
+            check(spares.allocate(band_allocator::purpose::zone, zone).has_value(), "first bands");
+        }
+        auto copy = spares.allocate(band_allocator::purpose::spare, band_allocator::scratch_owner);
+        check(copy && spares.free_bands() == 2, "a remap takes a spare");
+        check(spares.allocate(band_allocator::purpose::zone, 3).has_value(), "a spare in use is not withheld twice");
+        auto last = spares.allocate(band_allocator::purpose::zone, 4);
+        check(!last && last.code() == errc::no_space, "a first band never takes the last spare");
+        auto scratch = spares.allocate(band_allocator::purpose::spare, band_allocator::scratch_owner);
+        check(scratch && spares.free_bands() == 0, "a second remap or scratch takes the last spare");
+        check(spares.transfer(*scratch, band_allocator::scratch_owner, band_allocator::no_owner).has_value(), "drop");
+        last = spares.allocate(band_allocator::purpose::zone, 4);
+        check(!last && last.code() == errc::no_space && spares.free_bands() == 1, "the dropped spare is withheld");
+    }
     check(!bands.transfer(3, 2, 0).has_value(), "a transfer from the wrong owner is refused");
     check(!bands.transfer(1, band_allocator::no_owner, 0).has_value(), "a live band cannot be taken");
     check(!bands.adopt(1, 0).has_value() && !bands.pin(9).has_value(), "conflicts and bounds are refused");

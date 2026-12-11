@@ -12,8 +12,9 @@ namespace tau::shora
 // Every band has a live owner (the in-memory zone table), a durable owner (the state recovery would
 // assemble: the durable checkpoint with every durable journal transaction of its epoch replayed) and a
 // count of I/O pins. Rule B1: a band is reset or reused only when neither view owns it and nothing is
-// pinned on it. A zone's first band leaves `reserved_spares` free bands
-// behind, so a remap always finds one; remaps and maintenance scratch may take them.
+// pinned on it. Remap targets and maintenance scratch (`scratch_owner`) may take any free band; a zone's
+// first band leaves free the reserved spares those do not hold yet, so foreground allocation never takes
+// the last spare and a remap always finds one (5.4, S1-13).
 class band_allocator
 {
 public:
@@ -32,7 +33,8 @@ public:
     void set_reserved_spares(std::uint32_t spares);
     // Records a band that both views assign to `owner` (assembly).
     status adopt(std::uint32_t band, std::uint32_t owner);
-    // The lowest free band, now live-owned by `owner`; errc::no_space when none may be taken.
+    // The lowest free band, now live-owned by `owner`; errc::no_space when none may be taken. A zone's first
+    // band needs more free bands than `reserved_spares` minus the scratch-owned bands.
     result<std::uint32_t> allocate(purpose why, std::uint32_t owner);
     // Moves live ownership of `band` from `from` to `to`; either may be no_owner.
     status transfer(std::uint32_t band, std::uint32_t from, std::uint32_t to);
@@ -65,6 +67,9 @@ public:
     std::uint32_t live_owner(std::uint32_t band) const;
     std::uint32_t durable_owner(std::uint32_t band) const;
     std::uint32_t free_bands() const;
+    // Unowned bands that are pinned: claimed by a reclaim to reset them, or still read by a request that pinned
+    // them before their release (6.2). Free again once that reset or read ends.
+    std::uint32_t claimed() const;
 
 private:
     struct entry
@@ -86,6 +91,7 @@ private:
     std::vector<entry> entries_;
     std::vector<std::uint32_t> changed_; // bands whose live owner changed since durable()
     std::uint32_t reserved_ = 0, free_ = 0;
+    std::uint32_t spares_ = 0; // bands live-owned by scratch_owner: reserved spares in use
 };
 
 // Holds an I/O pin on a band for its lifetime; reclaim skips pinned bands (B1). no_owner, which is

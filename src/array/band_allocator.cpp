@@ -1,5 +1,7 @@
 #include <tau/shora/array/band_allocator.hpp>
 
+#include <algorithm>
+
 namespace tau::shora
 {
 template <class F>
@@ -9,6 +11,8 @@ void band_allocator::update(std::uint32_t band, F&& change)
     const bool was_free = is_free(e);
     const auto live = e.live;
     std::forward<F>(change)(e);
+    spares_ = spares_ - static_cast<std::uint32_t>(live == scratch_owner)
+              + static_cast<std::uint32_t>(e.live == scratch_owner);
     if (e.live != live && !e.changed)
     {
         e.changed = true;
@@ -24,6 +28,7 @@ void band_allocator::reset(std::uint32_t bands, std::uint32_t reserved_spares)
     changed_.clear();
     reserved_ = reserved_spares;
     free_ = bands;
+    spares_ = 0;
 }
 
 void band_allocator::set_reserved_spares(std::uint32_t spares)
@@ -55,7 +60,8 @@ result<std::uint32_t> band_allocator::allocate(purpose why, std::uint32_t owner)
     {
         return fail(errc::invalid, "a band allocation needs an owner");
     }
-    if (free_ == 0 || (why == purpose::zone && free_ <= reserved_))
+    // A first band never takes a reserved spare that no remap or scratch holds yet (5.4).
+    if (free_ == 0 || (why == purpose::zone && free_ <= reserved_ - std::min(reserved_, spares_)))
     {
         return fail(errc::no_space, "no spare physical band");
     }
@@ -199,5 +205,14 @@ std::uint32_t band_allocator::free_bands() const
 {
     std::scoped_lock lock(mutex_);
     return free_;
+}
+
+std::uint32_t band_allocator::claimed() const
+{
+    std::scoped_lock lock(mutex_);
+    return static_cast<std::uint32_t>(std::ranges::count_if(
+        entries_,
+        [](const entry& e) { return e.live == no_owner && e.durable == no_owner && e.pins != 0; }
+    ));
 }
 } // namespace tau::shora

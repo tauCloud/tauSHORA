@@ -274,6 +274,7 @@ bool stripe_array::step_rebuild(std::size_t max_bytes)
                 if (can_write())
                 {
                     recovery_checkpoint();
+                    find_remaps();
                 }
             }
             return false;

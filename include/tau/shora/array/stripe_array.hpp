@@ -126,7 +126,8 @@ struct array_options
     // supersedes it; L4 not held), "ticket.written" (zone; a write's member writes completed, before
     // it may be installed; no lock held), "jobs.drained" (a job or administration closed admission and
     // drained the requests; L3d held), "admission.woken" (a request waiting for admission woke; no lock
-    // held). The return value matters only at "commit.fits".
+    // held), "remap.copied" (zone; the remap job wrote a quantum to its spare; only L3d held). The return
+    // value matters only at "commit.fits".
     std::function<bool(const char* point, std::uint64_t value)> test_hook;
 };
 
@@ -159,6 +160,10 @@ struct stripe_concurrency_stats
     // once, which queue_depth bounds (7.3) unless one request is larger than the whole budget.
     std::uint64_t timed = 0;
     std::uint64_t peak_member_writes = 0;
+    // S1-13: zone remaps the job installed (5.4), and requests that waited for one (the first write to a zone
+    // waiting for its recovery remap boosts it to the front of the job).
+    std::uint64_t remaps = 0;
+    std::uint64_t remap_waits = 0;
 };
 
 // The asynchronous array API (RFC 0023 7.5, S1-12a).
@@ -387,6 +392,15 @@ public:
     // One stripe-work quantum, including incremental verification. Zoned data
     // I/O <= (members + 2) * max_bytes; tails/checkpoints have separate bounds.
     bool step_rebuild(std::size_t max_bytes = 1_MiB);
+    // The recovery remap job (5.4, S1-13): zones whose members' pointers do not match their band after a
+    // crash (stripes submitted but not committed) are copied to a spare band, one zone at a time, in quanta of
+    // rebuild's budget (max_bytes per member), with reads served from the old band meanwhile. The commit
+    // thread runs it in threaded mode, tick() in inline mode; the first write to such a zone waits for it,
+    // boosted. One quantum here; true when no zone waits for a remap.
+    bool step_remap(std::size_t max_bytes = 1_MiB);
+    // Zones waiting for the job; a zone it failed to copy is not counted (its writes fail until a reset).
+    std::uint32_t pending_remaps() const;
+    std::vector<std::uint32_t> remap_zones() const;
     void pause_rebuild(bool paused);
     std::optional<stripe_rebuild> rebuild_status() const;
     bool redundancy_restored() const;
@@ -531,6 +545,19 @@ private:
     // `finish`, the ticket's own completion makes it durable when FUA and reclaims a filled zone; the
     // synchronous wrappers do that themselves. Throws when it is not admitted.
     void submit_write(
+        std::uint32_t index,
+        std::uint64_t relative,
+        std::span<const std::uint8_t> bytes,
+        const std::shared_ptr<void>& lease,
+        const index_update* update,
+        stripe_verification verification,
+        bool fua,
+        std::uint64_t base,
+        volume_request& owner,
+        bool finish
+    );
+    // submit_write once; false, with nothing admitted, when the zone waits for its remap (await_remap).
+    bool try_submit_write(
         std::uint32_t index,
         std::uint64_t relative,
         std::span<const std::uint8_t> bytes,
@@ -804,11 +831,45 @@ private:
     // band before resetting it, so it runs inside a foreground request without L4, or under L4.
     bool reclaim(bool one_operation = false, std::uint32_t keep_open = no_band);
     // The band a write of zone `index` (busy, by the caller) appends to: `zone`'s when the members'
-    // pointers match it, else a remap under the commit lock and L4 exclusive (5.4).
+    // pointers match it, a first band, or no_band when the zone now needs a remap (5.4, S1-13).
     std::uint32_t ensure_band(std::uint32_t index, const zone_mapping& zone);
-    // The remap itself; the commit lock and L4 exclusive are held (`state`), and the zone is busy or
-    // the array drained.
-    void remap(std::uint32_t index, bool force, std::unique_lock<ranked_shared_mutex>& state);
+    // A synchronous remap for repair_zone: the array is drained, and the commit lock and L4 exclusive are
+    // held (`state`).
+    void remap(std::uint32_t index, std::unique_lock<ranked_shared_mutex>& state);
+    // The zone's members' pointers match its band (sealed stripes, not finished). No lock held: it reports
+    // every member.
+    bool band_aligned(const zone_mapping& zone) const;
+    // Resets `band` on every member that holds anything in it; nothing references it (B1).
+    void reset_stale(std::uint32_t band);
+    // The recovery remap (5.4, S1-13). Marks the misaligned zones of a writable assembly (4.6 step 6).
+    void find_remaps();
+    // Under the zone's L5: the zone needs a remap before its next stripes; or it no longer does (installed,
+    // aligned, reset, finished, repaired); or the job failed to copy it with `code`.
+    void mark_remap(std::uint32_t index);
+    void unmark_remap(std::uint32_t index);
+    void fail_remap(std::uint32_t index, errc code);
+    // Wakes the commit thread for the job, and every request waiting for a remap.
+    void rearm_remap(bool ended);
+    bool remap_pending(std::uint32_t index) const;
+    // One quantum of the remap job, `preferred` first when it waits; L3d held. False when nothing could be
+    // done. A failure poisons the array.
+    bool remap_step(std::size_t max_bytes, std::uint32_t preferred);
+    // The job's parts, L3d held: start the zone in sync_->remap (false when it ended: aligned or failed), and
+    // copy or verify one quantum (true once the zone is copied and verified). An error fails the zone only.
+    bool remap_start(const zone_mapping& zone);
+    bool remap_copy(std::size_t max_bytes);
+    void fail_job(errc code);
+    // The commit thread or tick(): one quantum unless a job holds L3d, which it never waits for.
+    bool remap_background();
+    // step_maintenance under its section; `blocked` when the remap job holds the spares it needs.
+    bool try_step_maintenance(std::size_t max_bytes, bool& blocked);
+    // remap_background on the commit thread: a failure poisons the array, as a commit failure does.
+    bool remap_quantum() noexcept;
+    // L3d held: drops the job's zone, frees its spare and clears its busy flag; the zone still needs a remap.
+    void abandon_remap();
+    // A write or zone operation found the zone waiting for its remap; no lock and no operation held. Threaded
+    // mode boosts it and waits for the commit thread; inline mode runs the job on the calling thread (7.4).
+    void await_remap(std::uint32_t index);
     void authorize_zone(std::uint32_t zone, const std::shared_ptr<void>& lease) const;
     // A synchronous write or append (5.2): submit_write, then the calling thread's progress until its
     // ticket completes. `relative` is the zone-relative LBA, or UINT64_MAX to append; returns the LBA
@@ -828,6 +889,8 @@ private:
     void read_segment(std::uint32_t index, std::uint64_t start, std::span<std::uint8_t> out) const;
     stripe_zone_report volume_zone_report(const std::vector<std::uint32_t>& extents, std::size_t zone) const;
     void manage_zone_op(std::uint32_t index, zone_op kind, const std::shared_ptr<void>& lease = {});
+    // manage_zone_op once; false, with nothing done, when the zone waits for its remap.
+    bool try_manage_zone_op(std::uint32_t index, zone_op kind, const std::shared_ptr<void>& lease);
     const std::vector<std::uint32_t>& volume(const std::string& id) const;
     std::vector<std::uint32_t> allocate(std::uint32_t count) const;
     void publish_volumes(std::map<std::string, std::vector<std::uint32_t>> volumes);

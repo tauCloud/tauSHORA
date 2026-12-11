@@ -340,74 +340,86 @@ bool stripe_array::reclaim(bool one_operation, std::uint32_t keep_open)
     return changed;
 }
 
+bool stripe_array::band_aligned(const zone_mapping& zone) const
+{
+    const auto expected = checked_mul(stripe_count(zone), unit_);
+    bool aligned = zone.band != no_band;
+    for (std::size_t i = 0; aligned && i < devices_.size(); ++i)
+    {
+        const auto physical = devices_[i]->report_zone(zone.band);
+        aligned = physical.wp == expected && physical.state != zone_state::full;
+    }
+    return aligned;
+}
+
+void stripe_array::reset_stale(std::uint32_t band)
+{
+    // A free band is empty on every member (reclaim resets all of them before it unpins), but a crash or an
+    // interrupted reclaim may leave one behind: nothing references the band, so it is reset here before
+    // anything is written to it.
+    std::vector<std::shared_ptr<zoned_device>> stale;
+    for (const auto& d : devices_)
+    {
+        const auto physical = d->report_zone(band);
+        if (physical.wp != 0 || physical.state != zone_state::empty)
+        {
+            stale.push_back(d);
+        }
+    }
+    if (!stale.empty())
+    {
+        manage_band(stale, band, zone_op::reset);
+    }
+}
+
 std::uint32_t stripe_array::ensure_band(std::uint32_t index, const zone_mapping& zone)
 {
     // Interrupted reset/copy can leave unreferenced open or active zones even
     // when this particular band's pointer is aligned. Release their resources.
     reclaim(false, zone.band);
-    auto expected = checked_mul(stripe_count(zone), unit_);
-    bool aligned = zone.band != no_band;
-    if (aligned)
+    if (zone.band != no_band)
     {
-        for (const auto& d : devices_)
+        if (band_aligned(zone))
         {
-            const auto physical = d->report_zone(zone.band);
-            aligned &= physical.wp == expected && physical.state != zone_state::full;
+            return zone.band;
         }
+        // A remap (5.4): the remap job copies the zone with no lock held, and the write waits for it (S1-13).
+        const std::scoped_lock lock(*zones_[index].lock);
+        mark_remap(index);
+        return no_band;
     }
-    if (aligned)
-    {
-        return zone.band;
-    }
-    // A first band or a remap (5.4): the zone stays busy, and the copy and its commit run under the
-    // commit lock and L4 exclusive, until S1-13 moves remaps to the background.
+    // A first band holds nothing to copy. It is the zone's from its allocation (live owner), and the commit
+    // after the write makes it durable (5.4): a crash before that leaves it unowned, so a writable assembly
+    // reclaims it (B1). No commit stalls the zone's first stripes (S1-12a).
     const std::scoped_lock commit(sync_->commit);
-    std::unique_lock state(sync_->state);
+    const std::unique_lock state(sync_->state);
     require_live();
-    remap(index, false, state);
-    const std::scoped_lock lock(*zones_[index].lock);
-    return zones_[index].current.band;
+    reclaim();
+    const auto band = value_or_throw(bands_.allocate(band_allocator::purpose::zone, index));
+    {
+        const band_pin target(bands_, band);
+        reset_stale(band);
+    }
+    install_band(index, band, index);
+    return band;
 }
 
-void stripe_array::remap(std::uint32_t index, bool force, std::unique_lock<ranked_shared_mutex>& state)
+void stripe_array::remap(std::uint32_t index, std::unique_lock<ranked_shared_mutex>& state)
 {
     const auto original = snapshot(index);
     const auto band = original.band;
-    reclaim(false, force ? no_band : band);
+    // The drained array may hold a background remap between its quanta: its spare goes back first.
+    abandon_remap();
+    reclaim();
     // Foreground remapping has priority over speculative background copying.
     // Abandoning an uncommitted scratch band cannot change logical contents.
     drop_scratch();
     reclaim();
-    // A first band keeps the reserved spares; a remap may take one (5.4).
-    const auto why = band == no_band ? band_allocator::purpose::zone : band_allocator::purpose::spare;
-    const auto spare = value_or_throw(bands_.allocate(why, index));
+    const auto spare = value_or_throw(bands_.allocate(band_allocator::purpose::spare, index));
     {
         const band_pin source(bands_, band);
         const band_pin target(bands_, spare);
-        // A free band is empty on every member (reclaim resets all of them before it unpins), but a
-        // crash or an interrupted reclaim may leave one behind: nothing references the band, so it is
-        // reset here before anything is written to it.
-        std::vector<std::shared_ptr<zoned_device>> stale;
-        for (const auto& d : devices_)
-        {
-            const auto physical = d->report_zone(spare);
-            if (physical.wp != 0 || physical.state != zone_state::empty)
-            {
-                stale.push_back(d);
-            }
-        }
-        if (!stale.empty())
-        {
-            manage_band(stale, spare, zone_op::reset);
-        }
-        if (band == no_band)
-        {
-            // A first band holds nothing to copy. It is the zone's from its allocation (live owner), and
-            // the commit after the write makes it durable (5.4): a crash before that leaves it unowned, so
-            // a writable assembly reclaims it (B1). No commit stalls the zone's first stripes (S1-12a).
-            install_band(index, spare, index);
-            return;
-        }
+        reset_stale(spare);
         for (std::size_t stripe = 0; stripe < stripe_count(original); ++stripe)
         {
             write_stripe(spare, stripe, physical_shards(stripe, read_stripe(original, stripe)));
@@ -423,8 +435,12 @@ void stripe_array::remap(std::uint32_t index, bool force, std::unique_lock<ranke
         }
         manage_band(devices_, spare, zone_op::close);
     }
-    // The old band stays durably owned until this commit (B1).
+    // The old band stays durably owned until this commit (B1). The new one matches the members.
     install_band(index, spare, index);
+    {
+        const std::scoped_lock lock(*zones_[index].lock);
+        unmark_remap(index);
+    }
     commit_captured(state, true);
     reclaim();
 }
@@ -524,6 +540,26 @@ void stripe_array::submit_write(
     bool finish
 )
 {
+    // The first write to a zone waiting for its recovery remap raises its priority and waits (5.4, S1-13).
+    while (!try_submit_write(index, relative, bytes, lease, update, verification, fua, base, owner, finish))
+    {
+        await_remap(index);
+    }
+}
+
+bool stripe_array::try_submit_write(
+    std::uint32_t index,
+    std::uint64_t relative,
+    std::span<const std::uint8_t> bytes,
+    const std::shared_ptr<void>& lease,
+    const index_update* update,
+    stripe_verification verification,
+    bool fua,
+    std::uint64_t base,
+    volume_request& owner,
+    bool finish
+)
+{
     // The budgets count what the ticket holds in flight at most: its member runs, which carry parity and
     // may seal a tail admitted before it, and its tail; and one member write slot per piece of a run (7.3).
     const auto stripe_size = stripe_bytes();
@@ -587,6 +623,17 @@ void stripe_array::submit_write(
             // Admission (5.2) waits while the zone is busy, then validates against the state every
             // admitted write leaves: the last ticket's, or the completed one.
             wait_idle(state, zone, index);
+            // The job could not copy the zone: its writes fail until a reset (5.4, S1-13).
+            require(!r.needs_remap || !r.remap_failed, r.remap_error, "native zone remap failed; reset the zone");
+            if (r.needs_remap)
+            {
+                // Not admitted: the zone's remap comes first, waited for outside this operation (S1-13).
+                zone.unlock();
+                state.unlock();
+                release_budget(held, slots);
+                operation::leave(*sync_);
+                return false;
+            }
             const auto* last = r.last;
             const auto sealed = last ? last->first + last->sums.size() : r.current.sealed;
             const auto& tail = last ? last->tail : r.current.tail;
@@ -910,6 +957,7 @@ void stripe_array::submit_write(
             owner.done(owner);
         }
     }
+    return true;
 }
 
 void stripe_array::issue(write_ticket& t)
@@ -1918,6 +1966,15 @@ void stripe_array::manage(std::uint32_t index, zone_op operation)
 
 void stripe_array::manage_zone_op(std::uint32_t index, zone_op kind, const std::shared_ptr<void>& lease)
 {
+    // A zone waiting for its recovery remap is remapped first (5.4, S1-13).
+    while (!try_manage_zone_op(index, kind, lease))
+    {
+        await_remap(index);
+    }
+}
+
+bool stripe_array::try_manage_zone_op(std::uint32_t index, zone_op kind, const std::shared_ptr<void>& lease)
+{
     const operation op(*this);
     std::shared_lock state(sync_->state);
     require_live();
@@ -1932,6 +1989,18 @@ void stripe_array::manage_zone_op(std::uint32_t index, zone_op kind, const std::
     auto& r = zones_[index];
     std::unique_lock zone(*r.lock);
     wait_idle(state, zone, index);
+    // A zone waiting for its remap (5.4, S1-13). Reset and finish need no copy: they drop the mark (the job
+    // abandons its copy first when it holds the zone) and release or finish the band as usual. Open and close
+    // change no band: they go ahead and keep the mark, and fail like a write once the job failed the zone.
+    const bool drops = kind == zone_op::reset || kind == zone_op::finish;
+    if (r.needs_remap && drops && r.busy)
+    {
+        r.remap_cancel = true;
+        zone.unlock();
+        rearm_remap(false);
+        return false;
+    }
+    require(!r.needs_remap || drops || !r.remap_failed, r.remap_error, "native zone remap failed; reset the zone");
     // Writes in flight complete first (5.4): the zone is busy, so no later one is admitted meanwhile.
     bool held = false;
     auto release = [&]
@@ -2001,6 +2070,7 @@ void stripe_array::manage_zone_op(std::uint32_t index, zone_op kind, const std::
             r.change_tail();
             r.pending_sums.clear();
             r.completed_tail(0, true, 0);
+            unmark_remap(index);
             if (z.band != no_band)
             {
                 // Released live; reclaimed only once the reset is durable (B1).
@@ -2008,9 +2078,17 @@ void stripe_array::manage_zone_op(std::uint32_t index, zone_op kind, const std::
                 z.band = no_band;
             }
         }
+        if (kind == zone_op::finish)
+        {
+            unmark_remap(index); // a full zone takes no more stripes
+        }
         z.state = to;
         completion = mark_dirty(index);
-        r.busy = durable;
+        // The remap job may hold a marked zone busy across an open or close: that stays.
+        if (durable || held)
+        {
+            r.busy = durable;
+        }
     }
     catch (...)
     {
@@ -2049,6 +2127,7 @@ void stripe_array::manage_zone_op(std::uint32_t index, zone_op kind, const std::
     {
         clear_busy(index);
     }
+    return true;
 }
 
 std::vector<stripe_zone_report> stripe_array::report_zones() const
@@ -2105,6 +2184,17 @@ void stripe_array::tick()
     // The staging timer first (5.2 step 3): a batch staged long enough is written, so the commit below may
     // cover it.
     write_stale();
+    // The recovery remap job (5.4, S1-13): one quantum per tick in inline mode; the commit thread runs it in
+    // threaded mode.
+    bool threaded = false;
+    {
+        const std::scoped_lock lock(sync_->pending);
+        threaded = sync_->threaded;
+    }
+    if (!threaded)
+    {
+        (void)remap_background();
+    }
     std::uint64_t target = 0;
     {
         const std::scoped_lock lock(sync_->pending);
@@ -2213,7 +2303,7 @@ void stripe_array::repair_zone(std::uint32_t index)
     {
         if (stripe_count(mapping(index)) != 0)
         {
-            remap(index, true, section.state);
+            remap(index, section.state);
         }
         // The checkpoint rewrites a tail on every member, to the slot it does not reference (T2). It
         // also retires the reference of a tail emptied by a journaled reset, whose old record scrub

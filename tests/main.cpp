@@ -229,7 +229,14 @@ int main(int argc, char** argv)
             {"native concurrency replacement", native_concurrency_replacement},
             {"native staging timer", native_staging_timer},
             {"native pipeline regression staging timer behind a ticket", [] { native_pipeline_regression(8); }},
-            {"file zoned concurrency", file_zoned_concurrency_tests}
+            {"file zoned concurrency", file_zoned_concurrency_tests},
+            {"native recovery remap mirror", [] { native_recovery_remap(0); }},
+            {"native recovery remap RAID5x3", [] { native_recovery_remap(1); }},
+            {"native recovery remap RAID6x4", [] { native_recovery_remap(2); }},
+            {"native recovery remap threaded", native_recovery_remap_threaded},
+            {"native recovery remap RAID10x4", [] { native_recovery_remap(3); }},
+            {"native recovery remap RAID0x2", [] { native_recovery_remap(4); }},
+            {"native recovery remap faults", native_recovery_remap_faults}
         };
         unsigned shard = 0;
         unsigned shards = 1;

@@ -66,6 +66,17 @@ struct stripe_array::zone_runtime
     // A reset, a finish, an open or close draining the zone's writes, a first-band check or a remap is in
     // progress (5.4); admission waits on `idle` until it clears. Writes hold tickets instead (S1-12a).
     bool busy = false;
+    // The members' pointers do not match the zone's band (stripes submitted but not committed before a crash,
+    // or a moved pointer): its next stripes need a remap first (5.4, S1-13). Set at assembly or by a write's
+    // band check, cleared when the remap installs. Writes and zone operations wait for it outside their
+    // operation; reads never do. While the remap job copies the zone, it holds the zone busy too. L5.
+    bool needs_remap = false;
+    // The job could not copy the zone (an unreadable source stripe, a failed spare write): its writes and its
+    // open and close fail with `remap_error` until a reset, a finish or a reassembly. Nothing durable changed.
+    bool remap_failed = false;
+    errc remap_error = errc::io;
+    // A reset or finish wants the mark dropped while the job holds the zone: the job abandons its copy. L5.
+    bool remap_cancel = false;
     // The writes in flight, in admission order (5.1): the FIFO they are installed in. L5.
     write_ticket* first = nullptr;
     write_ticket* last = nullptr;
@@ -311,7 +322,32 @@ struct stripe_array::concurrency
     stripe_concurrency_stats stats;
     std::thread committer;
     io::buffer_pool runs{64_MiB}; // the tickets' member write buffers (7.3)
+
+    // The recovery remap job (5.4, S1-13). L3d: the zone it copies (busy, needs_remap) or no_band, the band it
+    // copies from, its spare (scratch-owned until installed, so never durably owned before), the stripes
+    // copied or verified, and the members it writes; any change of those restarts the zone.
+    struct remap_scan
+    {
+        std::uint32_t zone = no_band, band = no_band, spare = no_band;
+        std::uint64_t generation = 0;
+        std::size_t stripes = 0, cursor = 0;
+        bool verifying = false;
+        std::vector<std::shared_ptr<zoned_device>> devices;
+    } remap;
+
+    // L8: zones with needs_remap that have not failed, the zone a waiting request boosted (UINT32_MAX for
+    // none), the number of remaps ended (requests waiting for one watch it), and for the commit thread when to
+    // try the job next and whether something re-armed it meanwhile (a mark, a boost, a section that ended).
+    std::uint32_t remaps = 0, remap_boost = UINT32_MAX;
+    std::uint64_t remap_epoch = 0;
+    std::chrono::steady_clock::time_point remap_check{};
+    bool remap_rearm = false;
+    bool remap_blocked = false; // the last attempt found the array unable to write
 };
+
+// The commit thread retries the remap job this soon when it could do nothing (L3d held by a job, its zone
+// busy for a moment).
+inline constexpr std::chrono::milliseconds remap_retry{5};
 
 // A foreground request (S1-11): enters only while no job drains, and is counted until it ends, so a
 // job or administration change never runs beside a request in progress (J5a). A write ticket enters
@@ -498,6 +534,7 @@ private:
         {
             const std::scoped_lock lock(sync_.pending);
             sync_.admission_closed = false;
+            sync_.remap_rearm = sync_.remap_rearm || sync_.remaps != 0; // the job may run again (S1-13)
         }
         sync_.changed.notify_all();
     }

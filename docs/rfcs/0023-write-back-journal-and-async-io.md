@@ -811,7 +811,9 @@ A checkpoint supersedes the whole log; groups are never truncated individually. 
    `sealed * unit`:
    - Ahead (stripes submitted but not committed): set `needs_remap`. The remap runs in the background
      (5.4).
-   - Behind: mark the missing shards degraded.
+   - Behind, or finished while the zone is not full: also `needs_remap` (as delivered by S1-13, 5.4): such
+     a member cannot take the zone's next stripe either, and the copy rebuilds its shards from the others.
+     A pending rebuild target is skipped: it holds nothing of a zone it has not received yet.
 7. **Writable assembly**: write the recovery checkpoint (a new epoch) **unconditionally**, even if
    nothing was replayed. Only then reclaim unowned bands (B1) and accept requests. A crash during this
    checkpoint replays the same epoch again, because the rings are untouched (J4). **Read-only
@@ -1035,7 +1037,8 @@ As delivered in S1-12a (no staging yet, so the contract is S1-8a's):
   job that changes members or bands (replacement, rebuild, maintenance, repair) run `ensure_band` once,
   with the zone busy and drained; later tickets trust their own submitted pointer (7.2). A first band is no longer committed synchronously: the commit after the write makes it durable,
   and a crash before it leaves the band unowned; the next first-band allocation of a writable assembly
-  resets it before anything takes it (B1). Remaps with a copy still commit at once until S1-13.
+  resets it before anything takes it (B1). A misaligned band is no longer remapped here: the check marks
+  the zone `needs_remap` and the write waits for the remap job (5.4, S1-13).
 - **Budgets** (7.3, R6): before L4 a request waits for `queue_depth` member write slots (one per piece of
   a member run, so member writes per member stay within it), `writeback_bytes` of what its ticket holds
   at most (every member run, sized for the stripes it may seal, plus a tail), and `commit_hard_bytes` of
@@ -1151,6 +1154,61 @@ a crash: up to 256 MiB per member per zone, and up to `logical_max_active` zones
   band copy quantum at a time, under the same budget as rebuild. Reads are never blocked: the old band
   stays valid below `sealed`. The first write to such a zone raises its priority and waits on `idle`.
   It does not fail with `no_space` while a reserved spare exists.
+
+As delivered (S1-13):
+
+- **Marking.** A writable assembly marks, after its recovery checkpoint, every zone that is not full and
+  whose band some member holds at another pointer than `sealed * unit` or finished (4.6 step 6; one zone
+  report per member). Behind is treated like ahead: a member missing shards cannot take the next stripe
+  either. J5c's recovery checkpoint marks again, skipping pending rebuild targets, and a write's first-band
+  check (5.2) marks a zone whose pointer moved since (a job, a device) instead of remapping it inline. `needs_remap` lives under L5 and the
+  count of marked zones under L8 (`stripe_array::pending_remaps`).
+- **The job** (`remap_step`) holds L3d, the job lock, for one quantum and no longer, so remap, rebuild and
+  maintenance quanta never overlap and every member or band change happens between two quanta. It takes the
+  boosted zone first, then the lowest marked zone, sets it `busy` (it never takes a busy zone or one with
+  tickets; requests wait before admission, so a marked zone has none), allocates a spare as
+  `scratch_owner`, so the spare is never durably owned before it is installed (B1), and copies
+  `max_bytes / unit` stripes per quantum: the old band is read under L4 shared like any read (6.2), the spare
+  written and closed with no lock. Then it verifies the copy the same way, and installs `band_after` under the
+  commit lock and L4 exclusive and commits it at once (one journal transaction), so the old band is released
+  durably and reclaimed before the next zone takes a spare: one spare suffices for any number of marked zones.
+  A quantum that finds the zone's band, generation or sealed count, the members or the spare changed restarts
+  the zone. A failure to read the old band, write the spare or verify the copy fails the zone, not the array:
+  the spare goes back (never durably owned), reads go on from the old band, and the zone's writes, opens and
+  closes fail with that error until a reset, a finish or a reassembly; the job goes on with the other zones.
+  Only a failure to install or commit poisons. An array that cannot write (a replacement started) makes the
+  job give its zone and spare back and wakes every waiting request, which then fails its admission.
+- **Drivers.** The commit thread runs quanta back to back after the commits due, plus one after every
+  commit while a zone is boosted, so steady FLUSH traffic cannot starve it. When nothing could be done (L3d
+  held by a job, the zone busy for a moment) it retries 5 ms later (`remap_retry`), or at once when a mark,
+  a boost, the end of an exclusive section or the end of a busy marked zone re-arms it (a flag, so a re-arm
+  during an attempt is kept). It only `try_lock`s L3d, because a job holding L3d may be draining requests
+  that wait for a commit, and it never drains a zone or waits for a ticket. A quantum on the commit thread
+  also reclaims (one report per member plus the resets B1 allows) and, at a zone's start, may wait for a
+  reclaim of another thread that is resetting the only free band: that is one zone reset, with nothing of
+  the commit thread's own in it. Inline mode runs one quantum per `tick()`; `step_remap(max_bytes)` runs one
+  for callers that drive jobs themselves.
+- **Writes** to a marked zone are not admitted: they leave their operation (so a job's drain never waits
+  for them), complete their own tickets, and wait (`await_remap`). A reset or finish needs no copy: it drops
+  the mark (when the job holds the zone, the job first abandons its copy at its next quantum) and releases
+  or finishes the band as usual (B1). Open and close change no band and go ahead, keeping the mark. Threaded mode boosts the
+  zone (`remap_boost`), wakes the commit thread and waits for a remap to end; inline mode, or a commit thread
+  that stopped, runs the job on the calling thread under L3d until the zone is done, finishing the zone in
+  progress first; the threaded wait is also bounded (100 ms) as a backstop. `wait_idle` returns at a marked
+  zone instead of waiting for the job's `busy`. Reads never
+  look at the mark. `stripe_concurrency_stats::remaps` and `remap_waits` count both.
+- **Spares.** Every remap takes a spare as `scratch_owner`, like maintenance scratch. A zone's first band
+  leaves free the reserved spares that no scratch-owned band holds yet, so a remap in progress does not make
+  a foreground first band fail, and foreground allocation still never takes the last spare. Remaps run one
+  at a time. The job drops maintenance scratch when it starts a zone, as a foreground remap did, and a
+  relocation does not allocate scratch while the job holds a zone: the spares and the active-zone headroom
+  of 3.3 are the remap's first. `step_maintenance` then returns false without progress, after closing
+  admission and draining like any job step; a caller that loops on it in inline mode must drive the remap
+  job too (`step_remap` or `tick()`).
+- **Budget** (open question 13, decided): the job shares rebuild's budget. A quantum is at most
+  `max_bytes` (default 1 MiB, rebuild's default) per member and runs under L3d, so remap, rebuild and
+  maintenance I/O is one quantum at a time; a boosted zone gets quanta back to back.
+
 - **Optional adoption** (S1-18). A `stripe_intent` entry, logged by any commit after stripes are
   submitted, records their CRCs. Recovery may then *adopt* stripes whose every member shard verifies
   against the intent (they belong to completed requests, so 2.2 allows them) and skip the remap.
@@ -1207,7 +1265,9 @@ As delivered in S1-11 (deviations to revisit):
   Administration and jobs take L3d, close admission, wait until no operation is in progress (J5a's drain,
   without staging yet), then take L3e and L4 exclusive and keep them across their I/O: rebuild and
   maintenance quanta, scrub, replacement, index creation and checkpoints. Remaps (5.4) take L3e and L4
-  exclusive across their copy, without the drain, until S1-13 moves them to the background. Every
+  exclusive across their copy, without the drain, until S1-13 moves them to the background (5.4: the copy
+  now holds only L3d, and L4 shared for its reads of the old band, like a read; `repair_zone` still remaps
+  synchronously inside its drained section). Every
   checkpoint holds L3e and L4 exclusive across its I/O, which is what keeps index captures invisible to
   requests (4.4); 4.5's lock-free steps 2–4 remain to do.
 - A write holds a ticket, not `busy`, across its member writes (S1-12a, 5.2).
@@ -1621,7 +1681,7 @@ switches the contract. Elsewhere in this RFC, "S1-8a" means the contract switch,
 | S1-11 | Lock split and commit thread | L4–L8, `busy`, pointer-swap capture, commit thread, threaded/inline modes, `ranked_mutex`; rebuild and maintenance zone operations (and reclaim's finish and close) on queues; completions delivered to the submitter | F8 (sync member I/O); full suite inline | F8 clean; capture and commit overlap foreground admissions (counter) | hard | 1,300 |
 | S1-12a | Async pipeline | `volume_view`, tickets with in-order completion per zone, pipelined appends, admission budgets; no staging, so the contract is as after S1-8a | F3 rerun, F8 (pipeline part) | model RAID0×4 sequential ≥ 600 MiB/s virtual; 0 reads during writes | hard | 1,100 |
 | S1-12b | Write-back staging | batch FIFO with tags, derived `oldest_unrepresented_seq`, the FLUSH procedure (4.4), reset and finish handling, J5a full flush with admission closed (N4); lab write buffer removed. **Delivered** in two parts (7082cb2; part b: staging timer, `queue_depth` for batches, lab migration, tmpfs harness) | F3 staging cases (N1a–c), F8 with replacement under load, staging timer and many-zone `queue_depth` | met: model RAID0×4 sequential 915.6 MiB/s virtual (896 MiB); `shora_tmpfs_sequential` RAID0×4 3.3–3.9 GiB/s; at most 2 FLUSH rounds per zone observed | hard | 1,100 |
-| S1-13 | Background recovery remap | remap job, priority boost on first write, spare reservation | F11 | no `no_space` with a spare reserved; reads unblocked | hard | 700 |
+| S1-13 | Background recovery remap | remap job, priority boost on first write, spare reservation. **Delivered** (5.4 as delivered) | F11 | met: no `no_space` with a single reserved spare over every cut of the job; reads served while the job holds a zone mid-copy | hard | 700 |
 | S1-14 | Parity throughput | GF log/exp tables, vectorizable XOR, CRC-only verification on normal reads | property tests vs. the old code | RAID6 encode ≥ 1.5 GiB/s per core | routine | 450 |
 | S1-15 | Read path | parallel member reads, `stripe_cache`, read-ahead, RAID10 choice | read oracles under loss and corruption; invalidation | model RAID0×4 sequential read ≥ 900 MiB/s | routine | 900 |
 | S1-16 | ublk lab on the async API | `volume_request` per tag, volatile-cache and FUA attributes (off in D8), device failure on daemon exit or poison, no `UBLK_F_USER_RECOVERY` | ublk integration scripts in the VM | XFS/Btrfs zoned mount; fsx and fsstress smoke; a killed daemon fails the device | routine | 850 |
@@ -1671,12 +1731,13 @@ The supervisor adopted the reviewer's answers. Status:
 9. **v5–v7.** Recreate only (decided, 3.1).
 10. **Block layer.** Single lock in S1 (decided).
 11. **Lost transaction.** Refused; read-only only with a force flag (decided, 4.6).
+12. **Remap budget.** The background remap (S1-13) shares rebuild's I/O budget: quanta of `max_bytes` per
+    member under the job lock, one job quantum at a time (decided, 5.4).
 
 Still open:
 
 - The default `logical_max_active` when a device reports unlimited (128 is proposed). It is also the
   value advertised to XFS and Btrfs.
-- Whether the background remap (S1-13) should share rebuild's I/O budget or have its own.
 - Recovery of a large ring reads the part beyond the retained chunks up to three times (scan, merge,
   apply; 4.6). Letting `journal_format::merge` hand each verified group to apply while its payload is
   in scratch would make it two; a larger default chunk budget would make it one at the cost of memory.
