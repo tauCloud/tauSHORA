@@ -277,6 +277,13 @@ public:
         }
     }
 
+    // The device fails once the array is poisoned (RFC 0023 2.7), or, for a pool export, once the pool
+    // session failed: pool_session::maintain checks its groups on the main thread.
+    bool failed() const override
+    {
+        return array_ ? array_->poisoned() : pool_session_ && pool_session_->failed;
+    }
+
     void maintain() override
     {
         if (pool_session_)
@@ -325,9 +332,8 @@ public:
         ublk_params p{};
         p.len = sizeof(p);
         p.types = UBLK_PARAM_TYPE_BASIC | UBLK_PARAM_TYPE_DISCARD;
-        // Translated writes complete before they are durable (RFC 0023 2.3), except in the D8 build.
-        p.basic.attrs = UBLK_ATTR_FUA | (!tau::shora::per_request_durability ? UBLK_ATTR_VOLATILE_CACHE : 0)
-                        | (read_only_ ? UBLK_ATTR_READ_ONLY : 0);
+        // Translated writes complete before they are durable (RFC 0023 2.3).
+        p.basic.attrs = cache_attributes | (read_only_ ? UBLK_ATTR_READ_ONLY : 0);
         p.basic.logical_bs_shift = 12;
         p.basic.physical_bs_shift = 12;
         p.basic.io_min_shift = 12;

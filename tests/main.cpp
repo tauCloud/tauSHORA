@@ -250,7 +250,8 @@ int main(int argc, char** argv)
             {"native read RAID10 choice", native_raid10_choice},
             {"native read races", native_read_races},
             {"native read remap race", native_remap_read_race},
-            {"native concurrency reads", native_concurrency_reads}
+            {"native concurrency reads", native_concurrency_reads},
+            {"native ublk tags", native_ublk_tags}
         };
         unsigned shard = 0;
         unsigned shards = 1;

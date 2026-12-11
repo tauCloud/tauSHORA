@@ -1517,6 +1517,27 @@ public:
 The existing `write_volume`, `append_volume`, `read_volume`, `manage_volume` and `flush` become
 wrappers over `run`. `frontend_request` gains `bool fua`.
 
+As delivered in S1-16 (`apps/lab/ublk_tags.hpp`):
+
+- The native ublk export submits one `volume_request` per fetched tag, from the tag's queue thread, and
+  polls the view on that thread: every 100 µs while anything is in flight, since nothing wakes it. A tag's
+  `done` only records the completion. The queue thread commits the tag later, at most once, and copies
+  read data to Linux at that point. Consecutive fetches of a tag use alternate request objects, so a late
+  `done` from the previous fetch is ignored. The tag's buffer lives in a per-queue slot until `done`. If a
+  request is still running when the queue is destroyed, which happens only when `quiesce()` failed, the
+  whole slot table is kept for the process's life. WRITE_ZEROES becomes a write of zeroes; REPORT_ZONES
+  and RESET_ALL are served on the queue thread. Coalesced and parallel reads (`batch`) are kept.
+- **Deviation: FUA and FLUSH stall the whole queue.** A FLUSH runs `stripe_array::flush()` inside
+  `start`. A FUA ticket's commit (`wait_durable`, via `finish_own`) runs inside the queue's poll. So
+  during a commit no new tag starts and no completed tag is committed. Reads and non-FUA writes overlap
+  only between commits.
+- Pool and translated exports stay synchronous: `storage_pool` and `block_volume` have no
+  `volume_request` API yet. All persistent exports advertise `UBLK_ATTR_VOLATILE_CACHE | UBLK_ATTR_FUA`,
+  and neither in the D8 build. The device fails (2.7) when `stripe_array::poisoned()` is set on a
+  native or single-array translated export. A pool export's device fails when its session fails:
+  `pool_session::maintain` sets that on the main thread when any group is poisoned (or a maintenance
+  step fails), and from then on every request of the pool fails with EIO, healthy groups' included.
+
 ## 8. Read path
 
 - **Parallel member reads.** Per-member shard reads are submitted together. The degraded path
@@ -1798,6 +1819,10 @@ Still open:
 - **Array-wide overlay budget** (for the S1-12 resource work). Each deferred index bounds its own
   overlay, but nothing bounds their sum: 4096 dirty nodes are about 15 MiB per block map, so 63 maps
   could hold about 0.9 GiB. An array-wide budget would checkpoint when the sum reaches it.
+
+- **ublk queue stalls (after S1-20).** Complete FUA and FLUSH tags without blocking the queue thread: such
+  a tag completes once `durable >= target`, so commits overlap with new tags (7.5, S1-16). Replace the
+  100 µs poll with an eventfd that the array signals when the thread's requests can progress.
 
 Known limits:
 

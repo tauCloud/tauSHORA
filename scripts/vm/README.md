@@ -96,6 +96,51 @@ its own files after successful unmount and device removal. Native startup may
 reclaim a DEAD ublk registration only when its marker, UID and exited owner PID
 match; it never takes over a live export.
 
+### Asynchronous native export (RFC 0023 S1-16)
+
+The native export serves each ublk tag as one asynchronous `volume_request`, so a
+queue keeps many tags in flight. It advertises a volatile write cache with FUA
+(`queue/write_cache` is `write back`, `queue/fua` is `1`), except in a
+`per_request_durability` (D8) build, which advertises neither. It never sets
+`UBLK_F_USER_RECOVERY`: if the daemon dies or the array is poisoned, I/O fails
+with EIO and the disk is removed.
+
+fsx and fsstress come from a built xfstests checkout (Debian packages neither):
+
+```sh
+sudo apt-get install -y git make gcc autoconf automake libtool pkg-config \
+  uuid-dev libattr1-dev libacl1-dev libaio-dev liburing-dev xfslibs-dev fio
+git clone --depth 1 https://git.kernel.org/pub/scm/fs/xfs/xfstests-dev.git
+make -C xfstests-dev -j2        # builds xfstests-dev/ltp/fsx and ltp/fsstress
+```
+
+Build the frontend against a fresh core library and run, as guest root. The
+guest links the packaged liburing (`-luring`). A host build without liburing-dev
+instead uses the repository copy:
+`-Ilocal/liburing/include ... local/liburing/lib/liburing.a`.
+
+```sh
+g++ -std=c++20 -Wall -Wextra -Werror -O2 -pthread -Iinclude \
+  apps/lab/main.cpp build/linux/x86_64/release/libtau_shora.a -luring -o ublk-lab
+sudo FSTESTS=$PWD/xfstests-dev bash tests/integration/ublk-async.sh ./shora ./ublk-lab btrfs raid5
+sudo FSTESTS=$PWD/xfstests-dev MKFS_XFS=/path/to/mkfs.xfs \
+  bash tests/integration/ublk-async.sh ./shora ./ublk-lab xfs raid5
+sudo bash tests/integration/native-stripe-ublk.sh ./shora ./ublk-lab
+```
+
+`ublk-async.sh` reserves ID 28 and creates its own file members. It checks the
+queue attributes in sysfs, runs a verified QD16 zoned fio job on the raw device,
+formats a zoned Btrfs, or zoned XFS with a loop-image metadata device, and runs
+fsx (buffered and O_DIRECT) and fsstress on the mount; without them it prints
+`SKIP`. It then SIGKILLs the daemon under a fsync workload. The writer must stop
+on EIO. A direct read of the device must fail with EIO without hanging; ENOENT or
+ENXIO also count, but only when the disk is gone afterwards, and the PASS line
+says which happened. An O_DIRECT read in the mount must fail with EIO, and the
+disk must go away. Every wait and tool run is time-limited. A fresh assembly must keep every file whose
+fsync returned. Set `EXPECT_D8=1` for a D8 lab, which expects `write through` and
+`fua` 0. Btrfs uses the baseline 6.12 kernel; zoned XFS uses the enhanced kernel
+and the xfsprogs 6.15 build.
+
 `tests/integration/native-guest-restart.py prepare CLI NEW_DIRECTORY` creates a
 separate acknowledged-write fixture. After an intentionally ungraceful reboot of
 this disposable guest, run its `verify` mode with the same CLI and directory.

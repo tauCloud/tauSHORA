@@ -47,7 +47,7 @@ start() {
     for ((i=0;i<500;i++)); do
         kill -0 "$p" || { cat daemon.log; return 1; }
         if grep -qx "paired native/block exports ready; pid=$p" daemon.log && [[ -b /dev/ublkb28 && -b /dev/ublkb29 ]]; then
-            cat /sys/class/block/ublkb28/queue/{zoned,write_cache,max_hw_sectors_kb}
+            cat /sys/class/block/ublkb28/queue/{zoned,write_cache,fua,max_hw_sectors_kb}
             return 0
         fi
         sleep .1
@@ -57,6 +57,7 @@ start() {
 }
 start "${cache_options[@]}"
 grep -q 'write back' /sys/class/block/ublkb28/queue/write_cache
+grep -qx 1 /sys/class/block/ublkb28/queue/fua
 dd if=/dev/urandom of=expected bs=1M count=11 status=none
 dd if=expected of=/dev/ublkb28 bs=1M count=10 oflag=direct conv=fsync status=none
 dd if=expected of=/dev/ublkb28 bs=1M skip=10 seek=10 count=1 oflag=direct,dsync status=none

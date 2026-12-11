@@ -412,6 +412,14 @@ public:
         const std::shared_ptr<void>& lease
     );
     bool writable() const;
+
+    // A failed mutation or commit poisoned the array: every request fails with errc::io until reassembly
+    // (2.7). Any thread may ask; a frontend fails its device on it (S1-16).
+    bool poisoned() const noexcept
+    {
+        return poisoned_;
+    }
+
     void begin_replacement(const std::map<std::uint32_t, stripe_replacement>& replacements);
     // One stripe-work quantum, including incremental verification. Zoned data
     // I/O <= (members + 2) * max_bytes; tails/checkpoints have separate bounds.

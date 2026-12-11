@@ -744,3 +744,42 @@ Sanitizer results above disable leak detection and use no race suppressions.
 Healthy planned replacement is distinct from repairing an already failed live
 session. Continuous hotspot writes can repeatedly invalidate native verification;
 these results do not establish starvation-free completion or strict latency bounds.
+
+## Asynchronous ublk export (RFC 0023 S1-16), not yet run
+
+The native export now serves each ublk tag as one asynchronous `volume_request`, so a
+queue keeps many tags in flight. The request's `done` callback only records the
+completion; the queue thread commits the tag to Linux later. The export advertises
+`UBLK_ATTR_VOLATILE_CACHE | UBLK_ATTR_FUA`, except in a D8 (`per_request_durability`)
+build, which advertises neither. It never sets `UBLK_F_USER_RECOVERY`. A poisoned
+array, or for a pool export a poisoned group, fails every request with EIO and makes
+the daemon stop the device. A killed daemon leaves Linux to fail I/O and remove the
+disk. Known deviation: a FLUSH, or the commit of a FUA write, stalls the whole queue
+while it runs; no tag starts or is committed meanwhile (RFC 0023 7.5). Without a kernel,
+the `native ublk tags` core case covers out-of-order, duplicate and stale completions,
+invalid requests, a short payload, and faults (an I/O error and a power cut) while FUA
+writes are in flight.
+
+Acceptance (section 11) requires these guest runs, with their logs recorded here
+before any PASS is claimed. Tool installation is in [the VM guide](../scripts/vm/README.md):
+
+```sh
+# Baseline 6.12 kernel: zoned Btrfs
+sudo FSTESTS=$PWD/xfstests-dev bash tests/integration/ublk-async.sh ./shora ./ublk-lab btrfs mirror
+sudo FSTESTS=$PWD/xfstests-dev bash tests/integration/ublk-async.sh ./shora ./ublk-lab btrfs raid5
+# Enhanced kernel and xfsprogs 6.15: zoned XFS
+sudo FSTESTS=$PWD/xfstests-dev MKFS_XFS=/opt/xfsprogs-6.15/sbin/mkfs.xfs \
+  bash tests/integration/ublk-async.sh ./shora ./ublk-lab xfs raid5
+# Regressions over the same binary
+sudo bash tests/integration/native-stripe-ublk.sh ./shora ./ublk-lab
+sudo bash tests/integration/native-filesystem.sh ./shora ./ublk-lab btrfs raid5
+sudo bash tests/integration/protected-xfs.sh ./shora ./ublk-lab raid5 /path/to/mkfs.xfs /path/to/xfs_growfs
+```
+
+Each `ublk-async.sh` run must end with its final `PASS:` line, and must print the
+`PASS fsx smoke`, `PASS fsstress smoke` and `PASS a killed daemon fails the device`
+lines. A `SKIP` for fsx or fsstress means xfstests was not built, and the run does
+not count toward acceptance. The kill line names the device outcome it saw: `EIO from
+the device`, or `disk already removed (ENOENT/ENXIO)`, which counts only when the disk
+was gone after the read. The writer must stop on EIO, and an O_DIRECT read in the
+mount must fail with EIO. Every wait and tool run in the script has a time limit.

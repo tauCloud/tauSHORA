@@ -75,6 +75,16 @@ struct pool_session
 
     void maintain()
     {
+        {
+            // A poisoned group fails the whole pool (RFC 0023 2.7): every export's requests fail with EIO,
+            // healthy groups' included, and the exports stop their devices. The groups change only on this
+            // thread, under this lock.
+            const std::scoped_lock lock(administration);
+            if (std::ranges::any_of(sessions, [](const auto& s) { return s.array->poisoned(); }))
+            {
+                failed = true;
+            }
+        }
         if (read_only)
         {
             return;
@@ -206,10 +216,8 @@ public:
         auto& p = parameters_;
         p.len = sizeof(p);
         p.types = UBLK_PARAM_TYPE_BASIC | UBLK_PARAM_TYPE_ZONED;
-        // Pool writes complete before they are durable (RFC 0023 2.2): FLUSH and FUA commit them. The D8
-        // build makes every write durable on completion and advertises no volatile cache (2.5).
-        p.basic.attrs = UBLK_ATTR_FUA | (tau::shora::per_request_durability ? 0 : UBLK_ATTR_VOLATILE_CACHE)
-                        | (read_only_ ? UBLK_ATTR_READ_ONLY : 0);
+        // Pool writes complete before they are durable (RFC 0023 2.2): FLUSH and FUA commit them.
+        p.basic.attrs = cache_attributes | (read_only_ ? UBLK_ATTR_READ_ONLY : 0);
         p.basic.logical_bs_shift = static_cast<__u8>(std::countr_zero(sector));
         p.basic.physical_bs_shift = p.basic.logical_bs_shift;
         p.basic.io_min_shift = p.basic.logical_bs_shift;
@@ -299,6 +307,12 @@ public:
     void maintain() override
     {
         session_->maintain();
+    }
+
+    // Set by a poisoned group or a failed maintenance step (main thread); the device fails (2.7).
+    bool failed() const override
+    {
+        return session_->failed;
     }
 
     void resume_maintenance() override

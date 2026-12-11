@@ -47,43 +47,25 @@ inline native_session open_native(const std::vector<std::string>& paths, bool re
 class native_backend final : public export_backend
 {
     std::shared_ptr<tau::shora::stripe_array> array_;
-    std::shared_ptr<void> lease_;
+    // Holds the volume's lease (7.5). The queue thread submits through it, so its completions are delivered
+    // on that thread.
+    std::unique_ptr<tau::shora::volume_view> view_;
     std::string volume_;
     ublk_params parameters_{};
     std::uint64_t read_batches_ = 0, read_tags_ = 0, random_tags_ = 0;
     std::optional<tau::shora::lab::read_workers> read_workers_;
     bool read_only_;
+    std::unique_ptr<native_tags> tags_; // after the view and the array: destroyed first
 
 public:
     static int error_code(tau::shora::errc code)
     {
-        using tau::shora::errc;
-        switch (code)
-        {
-            case errc::invalid:
-            case errc::bounds:
-                return -EINVAL;
-            case errc::no_space:
-                return -ENOSPC;
-            case errc::read_only:
-                return -EROFS;
-            case errc::unsupported:
-                return -EOPNOTSUPP;
-            case errc::resource:
-                return -EBUSY;
-            default:
-                return -EIO;
-        }
+        return ublk_error(code);
     }
 
     static int copy_to_request(int fd, const void* data, std::size_t length, off_t position)
     {
-        ssize_t result;
-        do
-        {
-            result = pwrite(fd, data, length, position);
-        } while (result < 0 && errno == EINTR);
-        return std::cmp_equal(result, length) ? static_cast<int>(result) : -EIO;
+        return tau::shora::lab::copy_to_request(fd, data, length, position);
     }
 
     native_backend(
@@ -93,7 +75,7 @@ public:
         bool read_only = false
     )
         : array_(session.array)
-        , lease_(array_->acquire_volume(volume))
+        , view_(array_->open_view(volume))
         , volume_(std::move(volume))
         , read_only_(read_only)
     {
@@ -104,9 +86,8 @@ public:
         p.len = sizeof(p);
         p.types = UBLK_PARAM_TYPE_BASIC | UBLK_PARAM_TYPE_ZONED;
         // A native write completes before it is durable, staged in the array's RAM or in the members' caches
-        // (RFC 0023 2.7): the cache is volatile except in the D8 build, where every write is FUA.
-        p.basic.attrs = UBLK_ATTR_FUA | (!per_request_durability ? UBLK_ATTR_VOLATILE_CACHE : 0)
-                        | (read_only_ ? UBLK_ATTR_READ_ONLY : 0);
+        // (RFC 0023 2.7).
+        p.basic.attrs = cache_attributes | (read_only_ ? UBLK_ATTR_READ_ONLY : 0);
         p.basic.logical_bs_shift = static_cast<__u8>(std::countr_zero(array_->block_size()));
         p.basic.physical_bs_shift = p.basic.logical_bs_shift;
         p.basic.io_min_shift = p.basic.logical_bs_shift;
@@ -129,7 +110,19 @@ public:
         );
         p.zoned.max_open_zones = geometry.max_open ? geometry.max_open - reserved_zones : 0;
         p.zoned.max_active_zones = geometry.max_active ? geometry.max_active - active_reserve : 0;
+        tags_ = std::make_unique<native_tags>(
+            *array_,
+            *view_,
+            volume_,
+            native_tags::geometry{array_->block_size(), length, p.basic.max_sectors},
+            queue_depth()
+        );
     }
+
+    native_backend(const native_backend&) = delete;
+    native_backend& operator=(const native_backend&) = delete;
+    native_backend(native_backend&&) = delete;
+    native_backend& operator=(native_backend&&) = delete;
 
     static std::vector<int> complete_reads(
         tau::shora::lab::read_workers& workers,
@@ -156,9 +149,7 @@ public:
             else
             {
                 const auto& bytes = completed[i].bytes;
-                auto pos =
-                    static_cast<off_t>(UBLKSRV_IO_BUF_OFFSET + (static_cast<std::uint64_t>(tags[i]) << UBLK_TAG_OFF));
-                result[i] = copy_to_request(fd, bytes.data(), bytes.size(), pos);
+                result[i] = copy_to_request(fd, bytes.data(), bytes.size(), ublk_position(tags[i]));
             }
         }
         return result;
@@ -169,7 +160,8 @@ public:
         using namespace tau::shora;
         const auto& first = desc[tags.front()];
         const auto factor = array_->block_size() / 512;
-        if ((first.op_flags & 0xff) != UBLK_IO_OP_READ || first.start_sector % factor)
+        // A poisoned array fails each tag on its own (2.7).
+        if ((first.op_flags & 0xff) != UBLK_IO_OP_READ || first.start_sector % factor || array_->poisoned())
         {
             return {};
         }
@@ -237,9 +229,7 @@ public:
             {
                 const auto tag = tags[i];
                 const auto length = desc[tag].nr_sectors * 512U;
-                auto pos =
-                    static_cast<off_t>(UBLKSRV_IO_BUF_OFFSET + (static_cast<std::uint64_t>(tag) << UBLK_TAG_OFF));
-                results[i] = copy_to_request(fd, bytes.data() + offset, length, pos);
+                results[i] = copy_to_request(fd, bytes.data() + offset, length, ublk_position(tag));
                 offset += length;
             }
             ++read_batches_;
@@ -306,132 +296,40 @@ public:
         return parameters_;
     }
 
-    int process(int cfd, unsigned tag, const ublksrv_io_desc& io, std::uint64_t& append) override
+    // Every tag is served by start(); process() is not used.
+    int process(int, unsigned, const ublksrv_io_desc&, std::uint64_t&) override
     {
-        using namespace tau::shora;
-        try
-        {
-            auto op = io.op_flags & 0xff;
-            auto position =
-                static_cast<off_t>(UBLKSRV_IO_BUF_OFFSET + (static_cast<std::uint64_t>(tag) << UBLK_TAG_OFF));
-            frontend_request request;
-            request.volume = volume_;
-            request.sector = io.start_sector;
-            request.sectors = io.nr_sectors;
-            request.fua = (io.op_flags & UBLK_IO_F_FUA) != 0;
-            if (op == UBLK_IO_OP_REPORT_ZONES)
-            {
-                request.op = opcode::report;
-                request.sectors = 0;
-                auto result = dispatch(*array_, request, lease_);
-                std::vector<blk_zone> zones;
-                for (std::size_t i = 0; i < std::min<std::size_t>(io.nr_zones, result.zones.size()); ++i)
-                {
-                    const auto& r = result.zones[i];
-                    blk_zone z{};
-                    z.start = r.start_sector;
-                    z.len = r.length_sectors;
-                    z.capacity = r.capacity_sectors;
-                    z.wp = r.wp_sector;
-                    z.type = BLK_ZONE_TYPE_SEQWRITE_REQ;
-                    switch (r.state)
-                    {
-                        case zone_state::empty:
-                            z.cond = BLK_ZONE_COND_EMPTY;
-                            break;
-                        case zone_state::implicit_open:
-                            z.cond = BLK_ZONE_COND_IMP_OPEN;
-                            break;
-                        case zone_state::explicit_open:
-                            z.cond = BLK_ZONE_COND_EXP_OPEN;
-                            break;
-                        case zone_state::closed:
-                            z.cond = BLK_ZONE_COND_CLOSED;
-                            break;
-                        case zone_state::full:
-                            z.cond = BLK_ZONE_COND_FULL;
-                            break;
-                    }
-                    zones.push_back(z);
-                }
-                return copy_to_request(cfd, zones.data(), zones.size() * sizeof(blk_zone), position);
-            }
-            if (op == UBLK_IO_OP_ZONE_RESET_ALL)
-            {
-                auto zones = array_->report_volume(volume_);
-                for (std::uint32_t i = 0; i < zones.size(); ++i)
-                {
-                    array_->manage_volume(volume_, i, zone_op::reset, lease_);
-                }
-                return 0;
-            }
-            if (op == UBLK_IO_OP_FLUSH)
-            {
-                array_->flush();
-                return 0;
-            }
-            if (op == UBLK_IO_OP_ZONE_OPEN || op == UBLK_IO_OP_ZONE_CLOSE || op == UBLK_IO_OP_ZONE_FINISH
-                || op == UBLK_IO_OP_ZONE_RESET)
-            {
-                require(
-                    !io.nr_sectors || io.nr_sectors == parameters_.basic.chunk_sectors,
-                    errc::invalid,
-                    "unexpected zone command length"
-                );
-                request.sectors = parameters_.basic.chunk_sectors;
-                request.op = op == UBLK_IO_OP_ZONE_OPEN     ? opcode::open
-                             : op == UBLK_IO_OP_ZONE_CLOSE  ? opcode::close
-                             : op == UBLK_IO_OP_ZONE_FINISH ? opcode::finish
-                                                            : opcode::reset;
-                dispatch(*array_, request, lease_);
-                return 0;
-            }
-            require(
-                io.nr_sectors && io.nr_sectors <= parameters_.basic.max_sectors,
-                errc::bounds,
-                "native ublk I/O too large"
-            );
-            if (op == UBLK_IO_OP_READ)
-            {
-                request.op = opcode::read;
-                auto response = dispatch(*array_, request, lease_);
-                return copy_to_request(cfd, response.data.data(), response.data.size(), position);
-            }
-            if (op == UBLK_IO_OP_WRITE_ZEROES)
-            {
-                request.op = opcode::write_zeroes;
-                dispatch(*array_, request, lease_);
-                return static_cast<int>(io.nr_sectors * 512);
-            }
-            if (op != UBLK_IO_OP_WRITE && op != UBLK_IO_OP_ZONE_APPEND)
-            {
-                return -EOPNOTSUPP;
-            }
-            request.op = op == UBLK_IO_OP_WRITE ? opcode::write : opcode::append;
-            const auto size = io.nr_sectors * 512U;
-            auto fill = [&](std::span<std::uint8_t> data)
-            {
-                ssize_t copied;
-                do
-                {
-                    copied = pread(cfd, data.data(), data.size(), position);
-                } while (copied < 0 && errno == EINTR);
-                require(std::cmp_equal(copied, data.size()), errc::io, "incomplete ublk write payload");
-            };
-            request.data.resize(size);
-            fill(request.data);
-            auto response = dispatch(*array_, request, lease_);
-            if (op == UBLK_IO_OP_ZONE_APPEND)
-            {
-                append = response.append_sector;
-            }
-            return static_cast<int>(size);
-        }
-        catch (const error& error)
-        {
-            std::cerr << "native request: " << error.what() << '\n';
-            return error_code(error.code);
-        }
+        return -EOPNOTSUPP;
+    }
+
+    bool asynchronous() const override
+    {
+        return true;
+    }
+
+    void start(int cfd, unsigned tag, const ublksrv_io_desc& io) override
+    {
+        tags_->start(cfd, tag, io);
+    }
+
+    bool poll() override
+    {
+        return tags_->poll(false);
+    }
+
+    std::vector<tag_result> take(int cfd) override
+    {
+        return tags_->take(cfd);
+    }
+
+    void quiesce() noexcept override
+    {
+        tags_->quiesce();
+    }
+
+    bool failed() const override
+    {
+        return tags_->failed();
     }
 };
 } // namespace tau::shora::lab

@@ -71,6 +71,8 @@ public:
         const auto depth = backend_->queue_depth();
         info.queue_depth = depth;
         info.max_io_buf_bytes = p.basic.max_sectors * 512;
+        // Never UBLK_F_USER_RECOVERY (RFC 0023 2.7): completed writes may live only in this process's RAM,
+        // so its death must fail the device (EIO, then removal), never re-attach a daemon under a mount.
         info.flags = required | UBLK_F_CMD_IOCTL_ENCODE;
         if (probe_grow)
         {
@@ -132,11 +134,22 @@ public:
                     ready->set_value();
                     initialized = true;
                     std::vector<unsigned> pending;
+                    const bool async = backend_->asynchronous();
+                    auto report = [&](unsigned tag, int result)
+                    {
+                        if (result < 0)
+                        {
+                            const auto& io = descriptors[tag];
+                            std::cerr << "I/O error: device=" << id_ << " op=" << (io.op_flags & 0xff)
+                                      << " sector=" << io.start_sector << " sectors=" << io.nr_sectors
+                                      << " result=" << result << '\n';
+                        }
+                    };
                     // Keep serving owned tags during STOP_DEV: the kernel waits
                     // for them before it cancels outstanding fetches.
                     while (true)
                     {
-                        bool progress = !stop_ && backend_->poll();
+                        bool progress = !async && !stop_ && backend_->poll();
                         while (!stop_ && pending.size() >= 2)
                         {
                             const auto results = backend_->batch(character_.fd, pending, descriptors);
@@ -151,34 +164,71 @@ public:
                             pending.erase(pending.begin(), pending.begin() + results.size());
                             ensure(io_uring_submit(&queue.ring) >= 0, "batch completion submission failed");
                         }
-                        bool submitted = tau::shora::lab::drain_pending(
-                            pending,
-                            descriptors,
-                            [&] { return static_cast<bool>(stop_); },
-                            [&](const auto& io) { return backend_->ready(io); },
-                            [&](const auto& before, const auto& after) { return backend_->conflicts(before, after); },
-                            [&](unsigned tag, const auto& io)
+                        bool submitted = false;
+                        bool busy = false;
+                        if (async)
+                        {
+                            // One request per tag (RFC 0023 S1-16): started in fetch order, committed from
+                            // take() once its `done` ran, in any order. A stopping device fails what it has
+                            // not started; what is in flight completes first, as Linux waits for it.
+                            for (const auto tag : pending)
                             {
-                                tau::shora::lab::completion out;
-                                out.result = backend_->process(character_.fd, tag, io, out.append);
-                                return out;
-                            },
-                            [&](unsigned tag, const auto& io, const auto& out)
-                            {
-                                if (out.result < 0)
+                                if (stop_)
                                 {
-                                    std::cerr << "I/O error: device=" << id_ << " op=" << (io.op_flags & 0xff)
-                                              << " sector=" << io.start_sector << " sectors=" << io.nr_sectors
-                                              << " result=" << out.result << '\n';
+                                    submit(queue, character_.fd, tag, true, -EIO, 0);
+                                    submitted = true;
                                 }
-                                submit(queue, character_.fd, tag, true, out.result, out.append);
+                                else
+                                {
+                                    backend_->start(character_.fd, tag, descriptors[tag]);
+                                }
                             }
-                        );
+                            pending.clear();
+                            busy = backend_->poll();
+                            for (const auto& done : backend_->take(character_.fd))
+                            {
+                                report(done.tag, done.result);
+                                submit(queue, character_.fd, done.tag, true, done.result, done.append);
+                                submitted = true;
+                            }
+                        }
+                        else
+                        {
+                            submitted = tau::shora::lab::drain_pending(
+                                pending,
+                                descriptors,
+                                [&] { return static_cast<bool>(stop_); },
+                                [&](const auto& io) { return backend_->ready(io); },
+                                [&](const auto& before, const auto& after)
+                                { return backend_->conflicts(before, after); },
+                                [&](unsigned tag, const auto& io)
+                                {
+                                    tau::shora::lab::completion out;
+                                    out.result = backend_->process(character_.fd, tag, io, out.append);
+                                    return out;
+                                },
+                                [&](unsigned tag, const auto&, const auto& out)
+                                {
+                                    report(tag, out.result);
+                                    submit(queue, character_.fd, tag, true, out.result, out.append);
+                                }
+                            );
+                        }
                         if (submitted)
                         {
                             ensure(io_uring_submit(&queue.ring) >= 0, "completion submission failed");
                         }
-                        __kernel_timespec timeout{0, progress ? 1000000 : 100000000};
+                        // A poisoned array fails the device (RFC 0023 2.7): its requests already fail with
+                        // EIO; the main thread now stops every export, and Linux removes the disk.
+                        if (!stop_ && !failed_ && backend_->failed())
+                        {
+                            std::cerr << "/dev/ublkb" << id_
+                                      << ": array poisoned or a completion failed; failing the device" << '\n';
+                            failed_ = true;
+                        }
+                        // Requests in flight are delivered only by polling the array on this thread, which
+                        // nothing wakes: every 100 us while any is in flight (RFC 0023 7.5).
+                        __kernel_timespec timeout{0, busy ? 100000 : progress ? 1000000 : 100000000};
                         io_uring_cqe* cqe = nullptr;
                         int ret = io_uring_wait_cqe_timeout(&queue.ring, &cqe, &timeout);
                         if (ret == -ETIME || ret == -EINTR)
@@ -226,6 +276,8 @@ public:
                         failed_ = true;
                     }
                 }
+                // Every request in flight completes on this thread before its tag buffers can go away.
+                backend_->quiesce();
                 if (mapping != MAP_FAILED)
                 {
                     munmap(mapping, 4096);

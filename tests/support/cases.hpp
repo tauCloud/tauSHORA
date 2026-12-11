@@ -155,4 +155,5 @@ void native_raid10_choice();
 void native_read_races();
 void native_remap_read_race();
 void native_concurrency_reads();
+void native_ublk_tags();
 } // namespace tau::shora::test
