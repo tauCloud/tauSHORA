@@ -10,6 +10,7 @@
 #include <atomic>
 #include <chrono>
 #include <condition_variable>
+#include <deque>
 #include <functional>
 #include <future>
 #include <mutex>
@@ -423,7 +424,7 @@ stripe_concurrency_stats f8_run(raid_config config, std::uint64_t seed, std::chr
     std::atomic<std::int64_t> slowest{0}; // microseconds
     std::mutex racer_mutex;               // the racer's generation and its flushed floor change together
     std::vector<std::thread> threads;
-    threads.reserve(writers + 3);
+    threads.reserve(writers + 4);
 
     auto guarded = [&](auto body)
     {
@@ -440,30 +441,86 @@ stripe_concurrency_stats f8_run(raid_config config, std::uint64_t seed, std::chr
             }
         };
     };
-    // Appenders, one per zone. A FUA append makes everything before it durable too.
-    for (std::uint32_t zone = 0; zone < writers; ++zone)
+    // Pipelined appenders (S1-12a), through views of the whole array with up to four appends in flight
+    // each: one per zone, and a second one on zone 0, so one zone's writes are installed by either thread.
+    // Appends complete in zone order, so a completed one covers every earlier one of its zone; a FUA
+    // append makes everything before it durable too.
+    std::mutex shared_zone; // zone 0's two appenders: an offset is reserved and admitted together
+    auto raise = [](std::atomic<std::uint64_t>& value, std::uint64_t to)
     {
+        for (auto seen = value.load(); seen < to && !value.compare_exchange_weak(seen, to);)
+        {
+        }
+    };
+    for (std::uint32_t appender = 0; appender <= writers; ++appender)
+    {
+        const auto zone = appender % writers;
         threads.emplace_back(guarded(
-            [&, zone]
+            [&, appender, zone]
             {
-                std::mt19937_64 random(seed * 97 + zone);
+                std::mt19937_64 random(seed * 97 + appender);
                 auto& o = oracle[zone];
+                struct in_flight
+                {
+                    volume_request request;
+                    byte_buffer bytes;
+                    std::uint64_t end = 0;
+                };
+                std::deque<in_flight> flight; // outlives the view, which completes it when unwound
+                auto view = array->open_view();
+                auto retire = [&]
+                {
+                    auto& oldest = flight.front();
+                    while (!oldest.request.completed)
+                    {
+                        view->poll(true);
+                    }
+                    if (!oldest.request.result)
+                    {
+                        throw std::runtime_error("a pipelined append failed");
+                    }
+                    if (oldest.request.result_lba * 512 + oldest.bytes.size() != starts[zone] * 512 + oldest.end)
+                    {
+                        throw std::runtime_error("a pipelined append went to the wrong place");
+                    }
+                    raise(o.written, oldest.end);
+                    if (oldest.request.fua)
+                    {
+                        raise(o.flushed, oldest.end);
+                    }
+                    flight.pop_front();
+                };
                 while (!stop && !failure.failed())
                 {
-                    const auto at = o.written.load();
+                    if (flight.size() >= 1 + random() % 4)
+                    {
+                        retire();
+                        continue;
+                    }
+                    std::unique_lock lock(shared_zone, std::defer_lock);
+                    if (zone == 0)
+                    {
+                        lock.lock();
+                    }
+                    const auto at = o.admitted.load();
                     const auto length = std::min<std::uint64_t>(512 * (1 + random() % 12), capacity - at);
                     if (length == 0)
                     {
                         break;
                     }
-                    const bool fua = random() % 16 == 0;
-                    o.admitted = at + length;
-                    array->append(zone, pattern_bytes(zone, 0, at, length), fua);
-                    o.written = at + length;
-                    if (fua)
-                    {
-                        o.flushed = at + length;
-                    }
+                    auto& next = flight.emplace_back();
+                    next.bytes = pattern_bytes(zone, 0, at, length);
+                    next.end = at + length;
+                    next.request.op = volume_op::append;
+                    next.request.lba = starts[zone];
+                    next.request.fua = random() % 16 == 0;
+                    next.request.data = next.bytes;
+                    o.admitted = next.end;
+                    view->submit(next.request);
+                }
+                while (!flight.empty())
+                {
+                    retire();
                 }
             }
         ));
@@ -1031,6 +1088,829 @@ void native_concurrency_interleavings()
             rounds > 0 && rounds <= static_cast<std::uint64_t>(duration / options.commit_interval) + 2,
             "one commit per interval"
         );
+    }
+}
+} // namespace tau::shora::test
+
+namespace tau::shora::test
+{
+// The asynchronous pipeline (RFC 0023 S1-12a): writes of one zone complete in admission order whatever
+// order their member writes complete in, drain fairness between back-to-back jobs, the admission budgets
+// and the prefetch of cold index pages.
+void native_pipeline_interleavings()
+{
+    using namespace std::chrono_literals;
+    // A write whose member writes completed is held before it may be installed: a later write of the same
+    // zone from another thread completes its member writes too, but neither returns nor moves the zone's
+    // write pointer until the earlier one is installed (its installer installs both).
+    {
+        hooked_array h;
+        auto& a = *h.array;
+        const auto stripe = a.stripe_bytes();
+        a.append(0, byte_buffer(stripe, 1)); // the band is checked once
+        gate g;
+        std::thread::id first_id;
+        std::mutex id_mutex;
+        *h.hook = [&](const char* point, std::uint64_t value)
+        {
+            std::unique_lock lock(id_mutex);
+            if (std::string_view(point) == "ticket.written" && value == 0 && std::this_thread::get_id() == first_id
+                && g.stage == 0)
+            {
+                lock.unlock();
+                g.set(1);
+                g.wait_for(2);
+            }
+            return false;
+        };
+        std::atomic<bool> failed{false};
+        std::thread first(
+            [&]
+            {
+                {
+                    const std::scoped_lock lock(id_mutex);
+                    first_id = std::this_thread::get_id();
+                }
+                try
+                {
+                    a.append(0, byte_buffer(stripe, 2));
+                }
+                catch (const std::exception&)
+                {
+                    failed = true;
+                }
+            }
+        );
+        check(g.wait_for(1), "the first write's member writes completed");
+        std::atomic<bool> returned{false};
+        std::thread second(
+            [&]
+            {
+                try
+                {
+                    a.append(0, byte_buffer(stripe, 3));
+                    returned = true;
+                }
+                catch (const std::exception&)
+                {
+                    failed = true;
+                }
+            }
+        );
+        std::this_thread::sleep_for(200ms);
+        const bool early = returned || failed;
+        std::uint64_t wp = 0;
+        try
+        {
+            wp = a.report_zones()[0].wp - h.start(0);
+        }
+        catch (const error&)
+        {
+            failed = true; // poisoned by a write installed out of order
+        }
+        g.set(2);
+        first.join();
+        second.join();
+        *h.hook = nullptr;
+        check(!failed && !early && wp == stripe / 512, "a later write of the zone waits for the earlier one");
+        byte_buffer expected(stripe, 1);
+        expected.insert(expected.end(), stripe, 2);
+        expected.insert(expected.end(), stripe, 3);
+        check(
+            a.read(h.start(0), static_cast<std::uint32_t>(3 * stripe / 512)) == expected,
+            "the zone holds the writes in admission order"
+        );
+        check(a.concurrency_stats().pipelined > 0, "the later write was admitted while the earlier was in flight");
+    }
+    // One thread keeps eight appends of one zone in flight through a view over simulated queues that
+    // reorder member writes (16 seeds): the appends complete in submission order, each where it was
+    // admitted, and the zone holds them all after a FLUSH and a cut of every cache.
+    for (std::uint64_t seed = 0; seed < 16; ++seed)
+    {
+        array_options options;
+        options.io = std::make_shared<io::engine>(io::backend::simulated, seed);
+        hooked_array h(options);
+        auto view = h.array->open_view();
+        const auto stripe = h.array->stripe_bytes();
+
+        struct record
+        {
+            std::vector<int>* order = nullptr;
+            int id = 0;
+        };
+
+        std::vector<int> order;
+        std::vector<record> records(8);
+        std::vector<volume_request> requests(8);
+        std::vector<byte_buffer> data;
+        byte_buffer expected;
+        for (int i = 0; i < 8; ++i)
+        {
+            // Sub-stripe, whole-stripe and multi-stripe appends, so tails join the next stripes.
+            data.emplace_back(
+                static_cast<std::size_t>(
+                    i % 3 == 0   ? 1536
+                    : i % 3 == 1 ? stripe
+                                 : 2 * stripe + 512
+                ),
+                i + 1
+            );
+            expected.insert(expected.end(), data.back().begin(), data.back().end());
+            records[i] = {&order, i};
+            auto& r = requests[i];
+            r.op = volume_op::append;
+            r.lba = h.start(1);
+            r.data = data.back();
+            r.context = &records[i];
+            r.done = [](volume_request& done) noexcept
+            {
+                auto& rec = *static_cast<record*>(done.context);
+                rec.order->push_back(done.result ? rec.id : -1);
+            };
+            view->submit(r);
+        }
+        while (view->poll(true))
+        {
+        }
+        check(order == std::vector<int>{0, 1, 2, 3, 4, 5, 6, 7}, "a zone's appends complete in admission order");
+        std::uint64_t at = h.start(1);
+        for (int i = 0; i < 8; ++i)
+        {
+            check(requests[i].result_lba == at, "each append reports where it was admitted");
+            at += data[i].size() / 512;
+        }
+        h.array->flush();
+        std::unique_ptr<native_rig> keep;
+        check(
+            h.crashed(keep)->read(h.start(1), static_cast<std::uint32_t>(expected.size() / 512)) == expected,
+            "the flushed appends survive a cut of every cache"
+        );
+    }
+    // Drain fairness: a request that waited while one job held admission closed is admitted before the
+    // next job closes it again. The waiting request is held after it wakes until the next job has drained
+    // or a while has passed; without fairness that job closes admission first and drains without it.
+    {
+        hooked_array h;
+        auto& a = *h.array;
+        gate held;
+        std::atomic<bool> first_released{false};
+        std::atomic<bool> next_drained{false};
+        std::atomic<bool> admitted_before_next{false};
+        std::thread::id first_id;
+        std::thread::id next_id;
+        std::thread::id writer_id;
+        std::mutex ids;
+        std::uint64_t admissions = 0;
+        *h.hook = [&](const char* point, std::uint64_t)
+        {
+            const auto me = std::this_thread::get_id();
+            std::thread::id first_job;
+            std::thread::id next_job;
+            std::thread::id writer;
+            {
+                const std::scoped_lock lock(ids);
+                first_job = first_id;
+                next_job = next_id;
+                writer = writer_id;
+            }
+            const std::string_view p(point);
+            if (p == "jobs.drained" && me == first_job && held.stage == 0)
+            {
+                held.set(1);
+                held.wait_for(2);
+            }
+            else if (p == "jobs.drained" && me == next_job)
+            {
+                admitted_before_next = a.concurrency_stats().admissions > admissions;
+                next_drained = true;
+            }
+            else if (p == "admission.woken" && me == writer)
+            {
+                const auto start = std::chrono::steady_clock::now();
+                while (!next_drained && !(first_released && std::chrono::steady_clock::now() - start > 300ms))
+                {
+                    std::this_thread::sleep_for(5ms);
+                }
+            }
+            return false;
+        };
+        admissions = a.concurrency_stats().admissions;
+        std::thread first(
+            [&]
+            {
+                {
+                    const std::scoped_lock lock(ids);
+                    first_id = std::this_thread::get_id();
+                }
+                a.checkpoint();
+            }
+        );
+        check(held.wait_for(1), "the first job holds admission closed");
+        std::thread writer(
+            [&]
+            {
+                {
+                    const std::scoped_lock lock(ids);
+                    writer_id = std::this_thread::get_id();
+                }
+                a.append(0, byte_buffer(512, 7));
+            }
+        );
+        std::this_thread::sleep_for(100ms); // the write waits for admission
+        std::thread next(
+            [&]
+            {
+                {
+                    const std::scoped_lock lock(ids);
+                    next_id = std::this_thread::get_id();
+                }
+                a.checkpoint();
+            }
+        );
+        std::this_thread::sleep_for(50ms); // the next job waits for the first
+        first_released = true;
+        held.set(2);
+        first.join();
+        next.join();
+        writer.join();
+        *h.hook = nullptr;
+        check(admitted_before_next, "a request waiting through one job enters before the next job");
+    }
+    // Admission budgets. queue_depth bounds the writes in flight: a view that submits more waits, and
+    // completes its own earlier writes meanwhile. commit_hard_bytes bounds the pending journal state: a
+    // stream of tail appends commits without any FLUSH once it is reached.
+    {
+        array_options options;
+        options.queue_depth = 2;
+        options.commit_hard_bytes = 8_KiB;
+        hooked_array h(options);
+        auto view = h.array->open_view();
+        std::vector<volume_request> requests(6);
+        const byte_buffer bytes(h.array->stripe_bytes(), 4);
+        std::size_t most = 0;
+        for (std::size_t i = 0; i < requests.size(); ++i)
+        {
+            auto& r = requests[i];
+            r.op = volume_op::append;
+            r.lba = h.start(0);
+            r.data = std::span(const_cast<std::uint8_t*>(bytes.data()), bytes.size());
+            view->submit(r);
+            const auto submitted = std::span(requests).first(i + 1);
+            most = std::max<std::size_t>(
+                most,
+                static_cast<std::size_t>(std::ranges::count_if(submitted, [](const auto& q) { return !q.completed; }))
+            );
+        }
+        while (view->poll(true))
+        {
+        }
+        check(
+            std::ranges::all_of(requests, [](const auto& r) { return r.completed && r.result; }),
+            "every write completed"
+        );
+        const auto stats = h.array->concurrency_stats();
+        check(stats.budget_waits > 0 && most <= 2, "at most queue_depth writes are in flight");
+        const auto sequence = h.array->checkpoint_sequence();
+        for (int i = 0; i < 40; ++i)
+        {
+            h.array->append(2, byte_buffer(512, static_cast<std::uint8_t>(i)));
+        }
+        check(h.array->checkpoint_sequence() > sequence, "pending journal state beyond commit_hard_bytes commits");
+    }
+    // Prefetch: after a reassembly the checksum leaf of a zone is on media only. The write reads it at
+    // admission, with no zone lock, so its installation never releases its locks to read it.
+    {
+        hooked_array h;
+        const auto stripe = h.array->stripe_bytes();
+        h.array->append(0, byte_buffer(4 * stripe, 5));
+        h.array->close();
+        h.array.reset();
+        h.array = std::make_unique<stripe_array>(checkpoint_store::assemble(h.rig.metadata.devices), h.rig.devices);
+        // Only zone 1's empty path stays cached.
+        (void)h.array->read(h.start(1), 1);
+        h.array->set_index_cache_pages("native/checksums", 1);
+        h.array->set_index_cache_pages("native/checksums", 64);
+        const auto reads = h.array->checksum_stats()->reads;
+        h.array->append(0, byte_buffer(stripe, 6));
+        check(h.array->checksum_stats()->reads > reads, "the write's cold checksum pages were read");
+        check(h.array->concurrency_stats().cold_retries == 0, "they were read at admission, not at installation");
+    }
+}
+} // namespace tau::shora::test
+
+namespace tau::shora::test
+{
+namespace
+{
+// Fails the run (a hang cannot be unwound) when `done` is not set within `limit`.
+class deadline
+{
+public:
+    deadline(const char* what, std::chrono::seconds limit)
+        : watchdog_(
+              [this, what, limit]
+              {
+                  std::unique_lock lock(mutex_);
+                  if (!cv_.wait_for(lock, limit, [&] { return done_; }))
+                  {
+                      std::cerr << "FAIL: deadlock: " << what << '\n';
+                      std::_Exit(1);
+                  }
+              }
+          )
+    {
+    }
+
+    deadline(const deadline&) = delete;
+    deadline& operator=(const deadline&) = delete;
+    deadline(deadline&&) = delete;
+    deadline& operator=(deadline&&) = delete;
+
+    ~deadline()
+    {
+        {
+            const std::scoped_lock lock(mutex_);
+            done_ = true;
+        }
+        cv_.notify_all();
+        watchdog_.join();
+    }
+
+private:
+    std::mutex mutex_;
+    std::condition_variable cv_;
+    bool done_ = false;
+    std::thread watchdog_;
+};
+
+// A data member whose writes to one band can be held, and whose flush can fail as a backend fault (an
+// exception that is not a device error: the engine records it as a cut).
+class gated_device final : public zoned_device
+{
+public:
+    explicit gated_device(std::shared_ptr<zoned_device> inner)
+        : inner_(std::move(inner))
+    {
+    }
+
+    const std::string& identity() const override
+    {
+        return inner_->identity();
+    }
+
+    std::uint64_t size() const override
+    {
+        return inner_->size();
+    }
+
+    const physical_geometry& geometry() const override
+    {
+        return inner_->geometry();
+    }
+
+    std::vector<physical_zone> report_zones() const override
+    {
+        return inner_->report_zones();
+    }
+
+    byte_buffer read(std::uint64_t offset, std::size_t length) const override
+    {
+        return inner_->read(offset, length);
+    }
+
+    void write(std::uint64_t offset, std::span<const std::uint8_t> bytes) override
+    {
+        const auto band = offset / (geometry().zone_blocks * geometry().block_size);
+        {
+            std::unique_lock lock(mutex);
+            if (held_band == band)
+            {
+                entered = true;
+                cv.notify_all();
+                cv.wait(lock, [&] { return held_band != band; });
+            }
+        }
+        inner_->write(offset, bytes);
+    }
+
+    void flush() override
+    {
+        if (fail_flush)
+        {
+            throw std::runtime_error("simulated backend fault");
+        }
+        inner_->flush();
+    }
+
+    void manage_zone(std::uint32_t zone, zone_op operation) override
+    {
+        inner_->manage_zone(zone, operation);
+    }
+
+    std::mutex mutex;
+    std::condition_variable cv;
+    std::uint64_t held_band = UINT64_MAX;
+    bool entered = false;
+    std::atomic<bool> fail_flush{false};
+
+private:
+    std::shared_ptr<zoned_device> inner_;
+};
+} // namespace
+
+// Regressions from the S1-12a reviews; each failed on the code they reviewed (ASan for memory safety).
+void native_pipeline_regression(unsigned which)
+{
+    using namespace std::chrono_literals;
+    if (per_request_durability && (which == 4 || which == 6))
+    {
+        return; // D8 commits every write at once: no FLUSH finds one pending, no first band stays uncommitted
+    }
+    // A non-owner installing a ticket whose checksum page is cold releases its locks to read it; the
+    // owner may install and free that ticket meanwhile. Four writers, two on one zone, a checkpointing
+    // thread that keeps emptying the overlay, and a one-page checksum cache.
+    if (which == 0)
+    {
+        hooked_array h;
+        auto& a = *h.array;
+        const auto stripe = a.stripe_bytes();
+        for (std::uint32_t zone = 0; zone < 3; ++zone)
+        {
+            a.append(zone, byte_buffer(stripe, 1));
+        }
+        a.set_index_cache_pages("native/checksums", 1);
+        std::atomic<bool> failed{false};
+        std::atomic<int> writers{4};
+        std::vector<std::thread> threads;
+        threads.reserve(5);
+        for (int k = 0; k < 4; ++k)
+        {
+            threads.emplace_back(
+                [&, k]
+                {
+                    const auto zone = static_cast<std::uint32_t>(k < 2 ? 0 : k - 1);
+                    for (int i = 0; i < 120 && !failed; ++i)
+                    {
+                        try
+                        {
+                            a.append(zone, byte_buffer(stripe, static_cast<std::uint8_t>(i)));
+                        }
+                        catch (const error&)
+                        {
+                            failed = true;
+                        }
+                    }
+                    --writers;
+                }
+            );
+        }
+        threads.emplace_back(
+            [&]
+            {
+                while (writers > 0 && !failed)
+                {
+                    try
+                    {
+                        a.checkpoint();
+                    }
+                    catch (const error&)
+                    {
+                        failed = true;
+                    }
+                    std::this_thread::sleep_for(2ms);
+                }
+            }
+        );
+        for (auto& t : threads)
+        {
+            t.join();
+        }
+        check(!failed, "cold installations by any thread complete every write");
+    }
+    // A view's `done` submits again while the queue depth is used up: the nested progress must not free a
+    // ticket the outer one is finishing.
+    if (which == 1)
+    {
+        array_options options;
+        options.queue_depth = 2;
+        options.io = std::make_shared<io::engine>(io::backend::simulated, 5);
+        hooked_array h(options);
+        auto& a = *h.array;
+        const auto stripe = a.stripe_bytes();
+        a.append(0, byte_buffer(stripe, 1));
+        a.append(2, byte_buffer(stripe, 1));
+        auto view = a.open_view();
+
+        struct context
+        {
+            volume_view* view;
+            std::uint64_t lba;
+            byte_buffer bytes;
+            std::deque<volume_request> extra;
+            bool fired = false;
+        } c{view.get(), h.start(0), byte_buffer(stripe, 7), {}, false};
+
+        byte_buffer big(2 * stripe, 4);
+        volume_request stripes; // member writes in flight
+        stripes.op = volume_op::append;
+        stripes.lba = h.start(0);
+        stripes.data = big;
+        view->submit(stripes);
+        byte_buffer small(512, 5);
+        volume_request tail; // tail only: ready at once
+        tail.op = volume_op::append;
+        tail.lba = h.start(1);
+        tail.data = small;
+        tail.context = &c;
+        tail.done = [](volume_request& r) noexcept
+        {
+            auto& c = *static_cast<context*>(r.context);
+            if (std::exchange(c.fired, true))
+            {
+                return;
+            }
+            for (int i = 0; i < 2; ++i)
+            {
+                auto& e = c.extra.emplace_back();
+                e.op = volume_op::append;
+                e.lba = c.lba;
+                e.data = c.bytes;
+                c.view->submit(e);
+            }
+        };
+        view->submit(tail);
+        while (view->poll(true))
+        {
+        }
+        check(
+            stripes.completed && tail.completed && c.extra.size() == 2 && c.extra[1].completed && c.extra[1].result,
+            "a completion that submits again finishes every write"
+        );
+    }
+    // A thread with a write in flight starts a job while another job drains that write: it completes its
+    // own writes before it waits for the jobs lock (L3d).
+    if (which == 2)
+    {
+        hooked_array h;
+        auto& a = *h.array;
+        const auto stripe = a.stripe_bytes();
+        a.append(0, byte_buffer(stripe, 1));
+        auto view = a.open_view();
+        byte_buffer bytes(stripe, 2);
+        volume_request r;
+        r.op = volume_op::append;
+        r.lba = h.start(0);
+        r.data = bytes;
+        view->submit(r); // in flight, not polled
+        std::thread job([&] { a.checkpoint(); });
+        std::this_thread::sleep_for(300ms); // the job holds L3d and drains the write
+        {
+            const deadline guard("a ticket owner waits for the jobs lock while that job drains it", 20s);
+            a.checkpoint();
+        }
+        job.join();
+        check(r.completed && r.result, "the drained write completed");
+    }
+    // Threaded mode over simulated queues of the default depth: 32 appends in flight from one view and a
+    // FLUSH. The commit thread's barrier flushes are pending behind the view's writes; they must not wait
+    // for the view's thread, which waits for the FLUSH.
+    if (which == 3)
+    {
+        array_options options;
+        options.threads = 1;
+        options.io = std::make_shared<io::engine>(io::backend::simulated, 1);
+        hooked_array h(options);
+        auto& a = *h.array;
+        const auto stripe = a.stripe_bytes();
+        a.append(0, byte_buffer(stripe, 1));
+        a.append(1, byte_buffer(stripe, 1)); // completed and not durable: the FLUSH has a barrier
+        auto view = a.open_view();
+        std::vector<byte_buffer> data(32, byte_buffer(stripe, 3));
+        std::vector<volume_request> writes(32);
+        for (std::size_t i = 0; i < writes.size(); ++i)
+        {
+            writes[i].op = volume_op::append;
+            writes[i].lba = h.start(0);
+            writes[i].data = data[i];
+            view->submit(writes[i]);
+        }
+        volume_request flush;
+        flush.op = volume_op::flush;
+        {
+            const deadline guard("a FLUSH behind a view's 32 pending writes in the simulated window", 20s);
+            view->submit(flush);
+            while (view->poll(true))
+            {
+            }
+        }
+        check(
+            flush.result && std::ranges::all_of(writes, [](const auto& w) { return w.completed && w.result; }),
+            "all completed"
+        );
+    }
+    // A thread whose member write the backend still holds when another thread's batch meets a cut quiesces
+    // the engine itself before it frees the write (thread queues: the abandon waits for the worker).
+    if (which == 4)
+    {
+        native_rig rig({raid_layout::stripe, 2});
+        for (auto& media : rig.media)
+        {
+            media =
+                std::make_shared<zoned_media_image>(media->data->identity, physical_geometry{512, 4096, 4096, 0, 0}, 6);
+        }
+        rig.restart();
+        std::vector<std::shared_ptr<gated_device>> gated;
+        std::vector<std::shared_ptr<zoned_device>> devices;
+        devices.reserve(rig.devices.size());
+        for (const auto& d : rig.devices)
+        {
+            devices.push_back(gated.emplace_back(std::make_shared<gated_device>(d)));
+        }
+        array_options options;
+        options.io = std::make_shared<io::engine>(io::backend::threads);
+        stripe_array a(rig.metadata.create(), devices, 3, 1024, false, options);
+        const auto stripe = a.stripe_bytes();
+        const auto start = a.report_zones()[0].start;
+        a.append(0, byte_buffer(stripe, 1));
+        a.append(1, byte_buffer(stripe, 1)); // completed: the next FLUSH flushes every member
+        const auto band = a.zone_bands()[0];
+        {
+            const std::scoped_lock lock(gated[1]->mutex);
+            gated[1]->held_band = band;
+        }
+        std::atomic<bool> writer_returned{false};
+        std::thread writer(
+            [&]
+            {
+                try
+                {
+                    a.append(0, byte_buffer(stripe, 2));
+                }
+                catch (const std::exception&)
+                {
+                    // the abandoned write fails: the array is poisoned
+                    writer_returned = true;
+                    return;
+                }
+                writer_returned = true;
+            }
+        );
+        {
+            std::unique_lock lock(gated[1]->mutex);
+            check(gated[1]->cv.wait_for(lock, 10s, [&] { return gated[1]->entered; }), "the member write is held");
+        }
+        gated[0]->fail_flush = true;
+        std::thread flusher(
+            [&]
+            {
+                try
+                {
+                    a.flush();
+                }
+                catch (const std::exception&)
+                {
+                    return; // the cut fails the FLUSH
+                }
+            }
+        );
+        for (int i = 0; i < 100 && !writer_returned; ++i)
+        {
+            std::this_thread::sleep_for(10ms);
+        }
+        const bool early = writer_returned;
+        {
+            const std::scoped_lock lock(gated[1]->mutex);
+            gated[1]->held_band = UINT64_MAX;
+        }
+        gated[1]->cv.notify_all();
+        writer.join();
+        flusher.join();
+        check(!early, "a write the backend holds is not freed before the engine let go of it");
+        (void)start;
+    }
+    // ready_band: after a job that may move bands or change members (here a maintenance step), the next
+    // write to a zone checks its band again instead of trusting the pointer it checked before; a member
+    // whose pointer moved meanwhile makes it remap.
+    if (which == 5)
+    {
+        native_rig rig({raid_layout::raid5, 3});
+        for (auto& media : rig.media)
+        {
+            media =
+                std::make_shared<zoned_media_image>(media->data->identity, physical_geometry{512, 512, 512, 0, 0}, 5);
+        }
+        rig.restart();
+        stripe_array a(rig.metadata.create(), rig.devices, 2, 1024);
+        const auto stripe = a.stripe_bytes();
+        byte_buffer expected(2 * stripe, 1);
+        a.append(0, expected); // the band is checked
+        a.checkpoint();
+        a.begin_maintenance(stripe_maintenance_kind::scrub);
+        a.step_maintenance(1024);
+        a.pause_maintenance(true);
+        const auto band = a.zone_bands()[0];
+        // The pointer of member 0's band moves behind the array's back.
+        const auto& g = rig.devices[0]->geometry();
+        rig.devices[0]->write(band * g.zone_blocks * g.block_size + stripe, byte_buffer(512, 9));
+        a.append(0, byte_buffer(stripe, 2));
+        expected.insert(expected.end(), stripe, 2);
+        check(a.zone_bands()[0] != band, "the write checked the band again and remapped");
+        check(
+            a.read(a.report_zones()[0].start, static_cast<std::uint32_t>(expected.size() / 512)) == expected,
+            "the zone holds its writes"
+        );
+    }
+    // A first band is committed by the next FLUSH, not at allocation (5.4). Cut after its stripes and
+    // before any commit: no assembly owns it, a writable one resets it (B1, audited at every reset), and
+    // the reserved spares are unchanged.
+    if (which == 6)
+    {
+        native_rig rig({raid_layout::raid5, 3});
+        std::uint32_t band = 0;
+        std::uint32_t spares = 0;
+        std::unique_ptr<native_rig> crashed;
+        {
+            stripe_array a(rig.metadata.create(), rig.devices, 2, 1024);
+            spares = a.journal_layout().reserved_spares;
+            a.append(0, byte_buffer(2 * a.stripe_bytes(), 9));
+            band = a.zone_bands()[0];
+            crashed = std::make_unique<native_rig>(rig.fork(power_cut_policy::persist_all));
+        }
+        check(crashed->devices[0]->report_zone(band).wp != 0, "the first band's stripes reached the media");
+        {
+            const stripe_array recovered(
+                checkpoint_store::assemble(crashed->metadata.devices, false),
+                crashed->devices
+            );
+            check(recovered.zone_bands()[0] == UINT32_MAX, "no assembly owns an uncommitted first band");
+        }
+        f8_failure failure;
+        std::vector<std::shared_ptr<zoned_device>> audited;
+        audited.reserve(crashed->devices.size());
+        for (std::uint32_t i = 0; i < crashed->devices.size(); ++i)
+        {
+            audited.push_back(std::make_shared<audited_device>(crashed->devices[i], *crashed, i == 0, failure));
+        }
+        audited_device::resets = 0;
+        stripe_array writable(checkpoint_store::assemble(crashed->metadata.devices), audited);
+        check(writable.journal_layout().reserved_spares == spares, "the reserved spares are unchanged");
+        // The next first band's reclaim resets the stale band before anything takes it.
+        const auto stripe = writable.stripe_bytes();
+        writable.append(0, byte_buffer(stripe, 10));
+        check(!failure.failed() && audited_device::resets > 0, "the stale band is reset, and no durably owned one");
+        const auto now = writable.zone_bands()[0];
+        for (const auto& d : crashed->devices)
+        {
+            const auto physical = d->report_zone(band);
+            check(
+                now == band ? physical.wp == stripe / 2 : physical.wp == 0 && physical.state == zone_state::empty,
+                "the stale band holds nothing of the cut write"
+            );
+        }
+        check(
+            writable.read(writable.report_zones()[0].start, static_cast<std::uint32_t>(stripe / 512))
+                == byte_buffer(stripe, 10),
+            "the zone takes a band again"
+        );
+    }
+    // A `done` that starts a job while later tickets of the same poll are still ending: every ended ticket
+    // has left its operation before any completion runs, so the job's drain does not wait for its own
+    // thread.
+    if (which == 7)
+    {
+        hooked_array h;
+        auto& a = *h.array;
+        auto view = a.open_view();
+        byte_buffer bytes(512, 3);
+        volume_request x;
+        volume_request y;
+        for (auto* r : {&x, &y})
+        {
+            r->op = volume_op::append;
+            r->lba = h.start(r == &x ? 1 : 2);
+            r->data = bytes;
+        }
+        x.context = &a;
+        x.done = [](volume_request& r) noexcept
+        {
+            try
+            {
+                static_cast<stripe_array*>(r.context)->checkpoint();
+            }
+            catch (const error&)
+            {
+                r.result = fail(errc::io, "checkpoint failed");
+            }
+        };
+        view->submit(x);
+        view->submit(y);
+        {
+            const deadline guard("a completion's job waits for a ticket of the same poll", 20s);
+            while (view->poll(true))
+            {
+            }
+        }
+        check(x.result && y.result && y.completed, "a completion may start a job");
     }
 }
 } // namespace tau::shora::test

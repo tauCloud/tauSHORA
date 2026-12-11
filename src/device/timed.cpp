@@ -74,7 +74,7 @@ void timing_model::issue(std::uint32_t member, command kind, region where, std::
 {
     std::scoped_lock lock(mutex_);
     require(member < disks_.size(), errc::bounds, "timed member out of range");
-    if (last_member_ && member < *last_member_)
+    if (!queued_ && last_member_ && member < *last_member_)
     {
         issue_at_ = std::max(issue_at_, horizon_);
     }
@@ -154,6 +154,35 @@ void timing_model::issue(std::uint32_t member, command kind, region where, std::
     d.free_at = checked_add(start, service);
     c.busy_ns += service;
     horizon_ = std::max(horizon_, d.free_at);
+    if (queued_ && (kind == command::read || kind == command::zone_report))
+    {
+        issue_at_ = d.free_at; // the host needs the result
+    }
+}
+
+void timing_model::set_queued(bool queued)
+{
+    std::scoped_lock lock(mutex_);
+    queued_ = queued;
+    last_member_.reset();
+}
+
+std::uint64_t timing_model::now() const
+{
+    std::scoped_lock lock(mutex_);
+    return issue_at_;
+}
+
+std::uint64_t timing_model::horizon() const
+{
+    std::scoped_lock lock(mutex_);
+    return horizon_;
+}
+
+void timing_model::wait_until(std::uint64_t ns)
+{
+    std::scoped_lock lock(mutex_);
+    issue_at_ = std::max(issue_at_, ns);
 }
 
 std::uint64_t timing_model::sync()

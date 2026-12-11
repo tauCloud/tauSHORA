@@ -2,8 +2,10 @@
 #include <tau/shora/array/stripe_array.hpp>
 #include <tau/shora/array/translated_volume.hpp>
 #include <tau/shora/device/member_phase.hpp>
+#include <tau/shora/io/engine.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <bit>
 #include <condition_variable>
 #include <set>
@@ -61,9 +63,15 @@ struct stripe_array::zone_runtime
     // referenced record's.
     bool tail_changed = false;
     bool dirty = false;
-    // A write's stripes, a reset, a finish or a remap is in progress (5.4); admission waits on `idle`
-    // until it clears. Until the ticket pipeline (S1-12a) a write holds it across its member writes.
+    // A reset, a finish, an open or close draining the zone's writes, a first-band check or a remap is in
+    // progress (5.4); admission waits on `idle` until it clears. Writes hold tickets instead (S1-12a).
     bool busy = false;
+    // The writes in flight, in admission order (5.1): the FIFO they are installed in. L5.
+    write_ticket* first = nullptr;
+    write_ticket* last = nullptr;
+    // The band whose member write pointers admission last checked (ensure_band), or no_band: until the
+    // band changes or a job runs, writes to it trust their own submitted pointer (7.2). L5.
+    std::uint32_t ready_band = no_band;
     // What the next zone_delta carries (4.4), filled at completion: the tail bytes added since the
     // capture, or the whole tail once stripes sealed or the generation changed, and the shard CRCs of
     // the stripes sealed since then. A capture swaps them out.
@@ -137,6 +145,76 @@ struct stripe_array::zone_runtime
     }
 };
 
+// A write or append in flight (RFC 0023 5.1, 5.2, S1-12a). It is admitted under its zone's lock in zone
+// order, which is also the order its member writes are submitted in (one per member, at most
+// zone_write_depth 1 per band on every backend), and installed in that order once its writes completed,
+// by whichever thread finds it at the head of the zone's FIFO. The submitting thread owns it: its member
+// writes complete on that thread (7.1), which then checks them, and finishes and frees it once installed.
+struct stripe_array::write_ticket
+{
+    enum class phase : std::uint8_t
+    {
+        writing,   // member writes in flight
+        written,   // ready to install once it heads the FIFO
+        installed, // completed; left the FIFO
+        failed     // left the FIFO without completing
+    };
+
+    write_ticket(stripe_array& a, volume_request& o)
+        : array(a)
+        , owner(o)
+    {
+    }
+
+    stripe_array& array;
+    volume_request& owner;
+    std::uint32_t zone = 0;
+    std::uint64_t relative = 0, base = 0;         // the zone-relative LBA written; the owner's LBA of the zone
+    std::size_t first = 0;                        // the first stripe it seals
+    std::vector<std::vector<std::uint32_t>> sums; // per stripe it seals, one CRC per member
+    byte_buffer tail;                             // the zone's tail after it
+    zone_state state_after = zone_state::empty;
+    const index_update* update = nullptr; // borrowed until the ticket finishes
+    stripe_verification verification = default_stripe_verification;
+    bool fua = false, finish = false;
+    std::uint64_t budget = 0; // bytes of writeback_bytes it holds
+    std::uint32_t slots = 1;  // member write slots of queue_depth it holds (pieces per member)
+    std::uint64_t offset = 0; // member byte offset of its first stripe
+    std::uint32_t band = no_band;
+    band_pin pin;                      // empty until it writes stripes
+    std::vector<io::buffer> runs;      // per member: the shards it writes, sector-aligned (7.3)
+    std::vector<io::request> requests; // `pieces` per member, member by member
+    std::size_t pieces = 1;
+    std::uint32_t outstanding = 0; // member writes not yet delivered; the owner's thread only
+    status failure{};
+    // Changed under L5; the owner also reads it without the lock. Atomic, so the owner observes an
+    // installation by another thread, with the completion number and failure written before it.
+    std::atomic<phase> state{phase::writing};
+    std::uint64_t completion = 0;     // its completion number, once installed
+    write_ticket* next = nullptr;     // the zone's FIFO, L5
+    write_ticket* next_own = nullptr; // the owner's list, its thread only
+
+    // A member write completed: runs on the owner's thread, in a reap (7.1).
+    static void written(io::request& r) noexcept
+    {
+        auto& t = *static_cast<write_ticket*>(r.context);
+        r.done = nullptr; // marks it delivered
+        --t.outstanding;
+        if (!r.result && t.failure)
+        {
+            t.failure = r.result;
+        }
+    }
+};
+
+// The index keys a ticket's installation stages, copied so that they outlive the ticket.
+struct stripe_array::prefetch_set
+{
+    std::vector<paged_index::index_change> checksums;
+    std::string index;
+    std::vector<paged_index::index_change> changes;
+};
+
 // Everything the lock split adds beside zones, bands and indexes (RFC 0023 6.1, S1-11).
 struct stripe_array::concurrency
 {
@@ -160,26 +238,31 @@ struct stripe_array::concurrency
     // (J1). Marked when the writes have completed, taken by the barrier before it flushes.
     std::vector<bool> data_dirty;
     std::uint32_t open_zones = 0, active_zones = 0; // logical counts that admission checks
-    std::size_t operations = 0;                     // foreground requests in progress
+    std::size_t operations = 0;                     // foreground requests in progress, tickets included
     bool admission_closed = false;                  // a job or administration is draining them
-    bool committing = false;                        // a captured transaction is being committed
-    bool threaded = false;                          // a commit thread runs the commits (7.4)
-    bool stop = false;                              // the commit thread must exit
+    // Requests waiting for admission while it was closed: the next job closes it only once they are in
+    // (drain fairness, S1-12a).
+    std::size_t waiting = 0;
+    std::uint32_t tickets = 0;  // member write slots of the writes in flight (array_options::queue_depth)
+    std::uint64_t buffered = 0; // the memory they hold (array_options::writeback_bytes)
+    bool committing = false;    // a captured transaction is being committed
+    bool threaded = false;      // a commit thread runs the commits (7.4)
+    bool stop = false;          // the commit thread must exit
     stripe_concurrency_stats stats;
     std::thread committer;
+    io::buffer_pool runs{64_MiB}; // the tickets' member write buffers (7.3)
 };
 
 // A foreground request (S1-11): enters only while no job drains, and is counted until it ends, so a
-// job or administration change never runs beside a request in progress (J5a).
+// job or administration change never runs beside a request in progress (J5a). A write ticket enters
+// the same way and leaves when it finishes (S1-12a).
 class stripe_array::operation
 {
 public:
     explicit operation(const stripe_array& array)
         : sync_(*array.sync_)
     {
-        std::unique_lock lock(sync_.pending);
-        sync_.changed.wait(lock, [&] { return !sync_.admission_closed || array.poisoned_; });
-        ++sync_.operations;
+        enter(array);
     }
 
     operation(const operation&) = delete;
@@ -189,11 +272,66 @@ public:
 
     ~operation()
     {
+        leave(sync_);
+    }
+
+    // While admission is closed, the caller's own tickets keep progressing, so a job draining them
+    // never waits for a thread that waits for it.
+    static void enter(const stripe_array& array)
+    {
+        auto& s = *array.sync_;
+        std::unique_lock lock(s.pending);
+        if (s.admission_closed && !array.poisoned_)
         {
-            const std::scoped_lock lock(sync_.pending);
-            --sync_.operations;
+            ++s.waiting;
+            try
+            {
+                while (s.admission_closed && !array.poisoned_)
+                {
+                    lock.unlock();
+                    if (!array.owns_tickets() || !const_cast<stripe_array&>(array).progress(true))
+                    {
+                        lock.lock();
+                        if (!s.admission_closed || array.poisoned_)
+                        {
+                            break;
+                        }
+                        s.changed.wait(lock);
+                        if (array.options_.test_hook)
+                        {
+                            lock.unlock();
+                            array.test_point("admission.woken");
+                        }
+                    }
+                    if (!lock.owns_lock())
+                    {
+                        lock.lock();
+                    }
+                }
+            }
+            catch (...)
+            {
+                if (!lock.owns_lock())
+                {
+                    lock.lock();
+                }
+                --s.waiting;
+                s.changed.notify_all();
+                throw;
+            }
+            --s.waiting;
+            s.changed.notify_all();
         }
-        sync_.changed.notify_all();
+        ++s.operations;
+    }
+
+    static void leave(concurrency& s) noexcept
+    {
+        {
+            const std::scoped_lock lock(s.pending);
+            --s.operations;
+        }
+        s.changed.notify_all();
     }
 
 private:
@@ -206,17 +344,50 @@ private:
 class stripe_array::exclusive_section
 {
 public:
-    explicit exclusive_section(const stripe_array& array)
+    // `bands`: the job may change members or move bands (replacement, rebuild, maintenance, repair).
+    explicit exclusive_section(const stripe_array& array, bool bands = false)
         : sync_(*array.sync_)
-        , jobs_(sync_.jobs)
+        , jobs_(sync_.jobs, std::defer_lock)
     {
+        // The caller's own writes complete before it waits for L3d: the job holding it may be draining
+        // them (nobody waits for a thread that waits for them).
+        while (array.owns_tickets() && const_cast<stripe_array&>(array).progress(true))
+        {
+        }
+        jobs_.lock();
         {
             std::unique_lock lock(sync_.pending);
+            // Fairness: requests that waited while the previous job held admission closed enter first,
+            // so back-to-back jobs never starve them (S1-12a).
+            sync_.changed.wait(lock, [&] { return sync_.waiting == 0 || array.poisoned_; });
             sync_.admission_closed = true;
-            sync_.changed.wait(lock, [&] { return sync_.operations == 0; });
+            // The caller's own tickets keep progressing while the others drain.
+            while (sync_.operations != 0)
+            {
+                lock.unlock();
+                if (!array.owns_tickets() || !const_cast<stripe_array&>(array).progress(true))
+                {
+                    lock.lock();
+                    if (sync_.operations != 0)
+                    {
+                        sync_.changed.wait(lock);
+                    }
+                }
+                if (!lock.owns_lock())
+                {
+                    lock.lock();
+                }
+            }
         }
+        array.test_point("jobs.drained");
         commit_ = std::unique_lock(sync_.commit);
         state = std::unique_lock(sync_.state);
+        // Such a job may leave a member's write pointer behind a zone's (a replacement member, a moved
+        // band): the next write to each zone checks its band again (7.2).
+        for (std::uint32_t i = 0; bands && i < array.zone_count_; ++i)
+        {
+            array.zones_[i].ready_band = no_band;
+        }
     }
 
     exclusive_section(const exclusive_section&) = delete;

@@ -8,6 +8,7 @@
 //
 // Roster slot i of the journal is member i of the checkpoint_store. A journal object and a reader use
 // the store only during the call they are given it for. Neither is thread-safe; S1-11 adds the locks.
+#include <tau/shora/io/engine.hpp>
 #include <tau/shora/meta/checkpoint_store.hpp>
 #include <tau/shora/meta/journal_format.hpp>
 
@@ -25,6 +26,8 @@ journal_format::incarnation_id journal_incarnation(const std::string& uuid);
 inline constexpr std::uint64_t journal_chunk_bytes = 1_MiB;
 // Default bound on the chunks recovery retains for the merge's re-reads and for apply.
 inline constexpr std::size_t journal_recovery_cache_bytes = 64_MiB;
+// Aligned commit buffers a writer keeps for reuse (7.3).
+inline constexpr std::size_t journal_buffer_bytes = 16_MiB;
 
 // One transaction being assembled (4.1): entries packed in order into groups of at most
 // group_max_bytes. An entry never spans groups; one that cannot fit an empty group is errc::invalid.
@@ -146,6 +149,7 @@ private:
     std::vector<std::uint64_t> prev_;   // per slot: LSN of the slot's last group this epoch
     std::vector<std::uint64_t> copies_; // per slot: groups written this epoch
     bool poisoned_ = false;
+    io::buffer_pool buffers_{journal_buffer_bytes}; // the commits' aligned member buffers (7.3)
 
     void start_epoch();
     std::vector<std::uint64_t> placed_bytes(const journal_transaction& txn) const;

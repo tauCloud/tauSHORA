@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <charconv>
+#include <deque>
 #include <iomanip>
 #include <iostream>
 #include <optional>
@@ -323,39 +324,81 @@ void report(
     std::cout << out.str() << '\n';
 }
 
-// Writes `count` 1 MiB requests in order through the volume's zones.
-recorder sequential(model_rig& rig, std::uint64_t count, std::uint64_t flush_every)
+// Writes `count` 1 MiB requests in order through the volume's zones, `depth` in flight (S1-12a): the
+// requests go through a volume_view and the model runs queued. A request's virtual completion is when
+// the last command issued for it ends (the engine completes a zone's writes in order); before it submits
+// another request beyond `depth`, the driver waits for the oldest one. The engine's own verification
+// default applies (on_read).
+recorder sequential(model_rig& rig, std::uint64_t count, std::uint64_t flush_every, unsigned depth)
 {
     rig.array->create_volume("seq", volume_zones);
-    auto lease = rig.array->acquire_volume("seq");
-    const auto blocks = 1_MiB / rig.array->block_size();
     const auto zone = rig.array->report_volume_zone("seq", 0);
+    auto view = rig.array->open_view("seq");
+    const auto blocks = 1_MiB / rig.array->block_size();
+    rig.model->set_queued(true);
     recorder r(rig);
-    r.verification = stripe_verification::on_commit;
+
+    struct slot
+    {
+        volume_request request;
+        byte_buffer bytes;
+        std::uint64_t issued = 0, done_at = 0;
+    };
+
+    std::deque<slot> flight;
+    auto retire = [&]
+    {
+        auto& oldest = flight.front();
+        rig.model->wait_until(oldest.done_at);
+        while (!oldest.request.completed)
+        {
+            view->poll(true);
+        }
+        require(static_cast<bool>(oldest.request.result), errc::io, "sequential write failed");
+        r.requests.push_back(oldest.done_at - oldest.issued);
+        flight.pop_front();
+        rig.scheduler->trace.clear();
+    };
+    auto flush = [&]
+    {
+        while (!flight.empty())
+        {
+            retire();
+        }
+        r.request([&] { rig.array->flush(); }, true);
+    };
     std::uint64_t index = 0;
     std::uint64_t offset = 0;
     for (std::uint64_t i = 0; i < count; ++i)
     {
+        if (flight.size() == depth)
+        {
+            retire();
+        }
         if (offset + blocks > zone.capacity)
         {
             ++index;
             offset = 0;
         }
         require(index < volume_zones, errc::bounds, "sequential workload exceeds the volume");
-        const auto bytes = payload(1_MiB, i);
-        r.request(
-            [&]
-            { rig.array->write_volume("seq", index * zone.length + offset, bytes, lease, nullptr, *r.verification); }
-        );
+        auto& s = flight.emplace_back();
+        s.bytes = payload(1_MiB, i);
+        s.request.op = volume_op::write;
+        s.request.lba = index * zone.length + offset;
+        s.request.data = s.bytes;
+        s.issued = rig.model->now();
+        view->submit(s.request);
+        s.done_at = rig.model->horizon();
+        r.max_in_flight = std::max<unsigned>(r.max_in_flight, static_cast<unsigned>(flight.size()));
         offset += blocks;
         if (flush_every && (i + 1) % flush_every == 0)
         {
-            r.request([&] { rig.array->flush(); }, true);
+            flush();
         }
     }
     if (!flush_every || count % flush_every)
     {
-        r.request([&] { rig.array->flush(); }, true);
+        flush();
     }
     r.finish();
     return r;
@@ -437,7 +480,7 @@ int main(int argc, char** argv)
         model_rig rig(layout_config(layout, static_cast<std::uint32_t>(members)));
         if (workload == "sequential")
         {
-            report(sequential(rig, count, flush_every), layout, workload, 1_MiB, flush_every, 16);
+            report(sequential(rig, count, flush_every, 16), layout, workload, 1_MiB, flush_every, 16);
         }
         else if (workload == "append")
         {

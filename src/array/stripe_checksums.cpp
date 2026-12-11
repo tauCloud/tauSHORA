@@ -139,10 +139,11 @@ std::vector<paged_index::index_change> stripe_array::checksum_changes(
 
 // The checksum tree publishes deferred (RFC 0023 4.7.2): the changes go to its overlay, the journal
 // carries them as zone_delta sums, and the next checkpoint captures the overlay.
-bool stripe_array::persist_checksums(
+stripe_array::staged stripe_array::persist_checksums(
     std::uint32_t zone,
     std::size_t first,
-    const std::vector<std::vector<std::uint32_t>>& sums
+    const std::vector<std::vector<std::uint32_t>>& sums,
+    deferred_source source
 )
 {
     if (!sums.empty())
@@ -173,7 +174,10 @@ bool stripe_array::persist_checksums(
             const auto batch = std::span(changes).subspan(at, n);
             try
             {
-                tree.apply_deferred(batch);
+                if (!tree.apply_deferred(batch, {}, source))
+                {
+                    return staged::cold;
+                }
             }
             catch (const error& e)
             {
@@ -183,12 +187,12 @@ bool stripe_array::persist_checksums(
                 {
                     throw;
                 }
-                return false;
+                return staged::full;
             }
             at += n;
         }
     }
-    return true;
+    return staged::applied;
 }
 
 std::optional<paged_index::statistics> stripe_array::checksum_stats() const

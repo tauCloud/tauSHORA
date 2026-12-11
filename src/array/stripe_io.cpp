@@ -387,6 +387,14 @@ void stripe_array::remap(std::uint32_t index, bool force, std::unique_lock<ranke
         {
             manage_band(stale, spare, zone_op::reset);
         }
+        if (band == no_band)
+        {
+            // A first band holds nothing to copy. It is the zone's from its allocation (live owner), and
+            // the commit after the write makes it durable (5.4): a crash before that leaves it unowned, so
+            // a writable assembly reclaims it (B1). No commit stalls the zone's first stripes (S1-12a).
+            install_band(index, spare, index);
+            return;
+        }
         for (std::size_t stripe = 0; stripe < stripe_count(original); ++stripe)
         {
             write_stripe(spare, stripe, physical_shards(stripe, read_stripe(original, stripe)));
@@ -408,6 +416,873 @@ void stripe_array::remap(std::uint32_t index, bool force, std::unique_lock<ranke
     reclaim();
 }
 
+stripe_array::write_ticket*& stripe_array::own_tickets() noexcept
+{
+    thread_local write_ticket* own = nullptr;
+    return own;
+}
+
+bool stripe_array::owns_tickets() const noexcept
+{
+    for (const auto* t = own_tickets(); t != nullptr; t = t->next_own)
+    {
+        if (&t->array == this)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void stripe_array::reserve_budget(std::uint64_t bytes, std::uint32_t slots)
+{
+    auto& s = *sync_;
+    std::unique_lock lock(s.pending);
+    bool waited = false;
+    for (;;)
+    {
+        require_live();
+        // A request larger than a whole budget still runs, alone.
+        const auto fits = [&]
+        {
+            return (s.tickets == 0 || s.tickets + slots <= options_.queue_depth)
+                   && (s.buffered == 0 || s.buffered + bytes <= options_.writeback_bytes);
+        };
+        const bool journal = s.journal_bytes < options_.commit_hard_bytes || s.completed == s.durable;
+        if (fits() && journal)
+        {
+            s.tickets += slots;
+            s.buffered += bytes;
+            s.stats.budget_waits += waited ? 1 : 0;
+            return;
+        }
+        waited = true;
+        const auto target = s.completed;
+        lock.unlock();
+        if (!journal)
+        {
+            // Nobody waits for a thread that waits for them: the thread's own writes complete first. Then
+            // a commit empties the pending journal state; inline mode runs it on this thread.
+            while (progress(true))
+            {
+            }
+            wait_durable(target);
+        }
+        else if (!progress(true))
+        {
+            lock.lock();
+            if (!fits())
+            {
+                s.changed.wait(lock);
+            }
+            continue;
+        }
+        lock.lock();
+    }
+}
+
+void stripe_array::submit_write(
+    std::uint32_t index,
+    std::uint64_t relative,
+    std::span<const std::uint8_t> bytes,
+    const std::shared_ptr<void>& lease,
+    const index_update* update,
+    stripe_verification verification,
+    bool fua,
+    std::uint64_t base,
+    volume_request& owner,
+    bool finish
+)
+{
+    // The budgets count what the ticket holds in flight at most: its member runs, which carry parity and
+    // may seal a tail admitted before it, and its tail; and one member write slot per piece of a run (7.3).
+    const auto stripe_size = stripe_bytes();
+    const auto members = devices_.size();
+    const auto most = (bytes.size() + stripe_size - 1) / stripe_size * unit_; // bytes of each member run
+    const auto slots =
+        static_cast<std::uint32_t>(std::max<std::size_t>(1, (most + member_transfer - 1) / member_transfer));
+    const auto held = most * members + stripe_size;
+    reserve_budget(held, slots);
+    auto t = std::make_unique<write_ticket>(*this, owner);
+    t->budget = held;
+    t->slots = slots;
+    try
+    {
+        operation::enter(*this);
+        // Taken before any lock (the pool has a lock of its own) and sized for the most it may need.
+        for (std::size_t m = 0; m < members && most != 0; ++m)
+        {
+            t->runs.push_back(sync_->runs.acquire(most));
+        }
+    }
+    catch (...)
+    {
+        release_budget(held, slots);
+        throw;
+    }
+    t->zone = index;
+    t->base = base;
+    t->update = update;
+    t->verification = verification;
+    t->fua = fua;
+    t->finish = finish;
+    std::shared_lock state(sync_->state, std::defer_lock);
+    std::unique_lock<ranked_mutex> zone;
+    bool queued = false;
+    try
+    {
+        state.lock();
+        require_live();
+        require(can_write() && checksum_ready(), errc::read_only, "native array is read-only");
+        require(
+            !bytes.empty()
+                && bytes.size() <= (update ? indexed_write_limit(stripe_bytes()) : stripe_write_limit(verification))
+                && bytes.size() % geometry_.block_size == 0,
+            errc::invalid,
+            "invalid native write size"
+        );
+        require(index < zone_count_, errc::bounds, "native write out of bounds");
+        authorize_zone(index, lease);
+        auto& r = zones_[index];
+        zone = std::unique_lock(*r.lock);
+        const auto stripe_size = stripe_bytes();
+        for (;;)
+        {
+            // Admission (5.2) waits while the zone is busy, then validates against the state every
+            // admitted write leaves: the last ticket's, or the completed one.
+            wait_idle(state, zone, index);
+            const auto* last = r.last;
+            const auto sealed = last ? last->first + last->sums.size() : r.current.sealed;
+            const auto& tail = last ? last->tail : r.current.tail;
+            const auto from = last ? last->state_after : r.current.state;
+            const auto wp = from == zone_state::full ? capacity_blocks()
+                                                     : (sealed * stripe_size + tail.size()) / geometry_.block_size;
+            const auto at = relative == UINT64_MAX ? wp : relative;
+            require(from != zone_state::full, errc::invalid, "cannot append to a full native zone");
+            require(at == wp, errc::invalid, "native write pointer mismatch");
+            require(
+                at <= capacity_blocks() && bytes.size() / geometry_.block_size <= capacity_blocks() - at,
+                errc::bounds,
+                "native write exceeds zone capacity"
+            );
+            const auto full = (tail.size() + bytes.size()) / stripe_size;
+            if (full != 0 && (r.current.band == no_band || r.ready_band != r.current.band))
+            {
+                // The first stripes on this band since assembly, a reset or a job: with the zone busy and
+                // its writes drained, check the members' pointers or remap (5.4), then admit again.
+                r.busy = true;
+                zone.unlock();
+                state.unlock();
+                try
+                {
+                    drain_zone(index);
+                    const auto band = ensure_band(index, snapshot(index));
+                    const std::scoped_lock lock(*r.lock);
+                    r.ready_band = band;
+                }
+                catch (...)
+                {
+                    poison();
+                    clear_busy(index);
+                    throw;
+                }
+                clear_busy(index);
+                state.lock();
+                zone.lock();
+                require_live();
+                continue;
+            }
+            const auto state_after = at + bytes.size() / geometry_.block_size == capacity_blocks() ? zone_state::full
+                                     : from == zone_state::explicit_open ? zone_state::explicit_open
+                                                                         : zone_state::implicit_open;
+            admit_state(from, state_after);
+            t->relative = at;
+            t->first = sealed;
+            t->state_after = state_after;
+            break;
+        }
+        // Encoded under the zone's lock, from the tail every admitted write leaves.
+        const auto& tail = r.last ? r.last->tail : r.current.tail;
+        byte_buffer joined;
+        auto buffered = bytes;
+        if (!tail.empty())
+        {
+            joined.reserve(tail.size() + bytes.size());
+            joined.insert(joined.end(), tail.begin(), tail.end());
+            joined.insert(joined.end(), bytes.begin(), bytes.end());
+            buffered = joined;
+        }
+        const auto full = buffered.size() / stripe_size;
+        for (auto& run : t->runs)
+        {
+            run.resize(full * unit_);
+        }
+        if (store_.config().layout == raid_layout::stripe)
+        {
+            t->sums.assign(full, std::vector<std::uint32_t>(members));
+            auto gather = [&](zoned_device&, std::size_t member)
+            {
+                for (std::size_t i = 0; i < full; ++i)
+                {
+                    auto shard = buffered.subspan(i * stripe_size + member * unit_, unit_);
+                    t->sums[i][member] = crc32c(shard);
+                    std::ranges::copy(shard, t->runs[member].span().begin() + static_cast<std::ptrdiff_t>(i * unit_));
+                }
+            };
+            if (buffered.size() >= 8_MiB)
+            {
+                member_phase(devices_, gather);
+            }
+            else
+            {
+                for (std::size_t i = 0; i < members && full != 0; ++i)
+                {
+                    gather(*devices_[i], i);
+                }
+            }
+        }
+        else
+        {
+            for (std::size_t i = 0; i < full; ++i)
+            {
+                auto shards = physical_shards(t->first + i, buffered.subspan(i * stripe_size, stripe_size));
+                auto& sums = t->sums.emplace_back();
+                for (std::size_t member = 0; member < shards.size(); ++member)
+                {
+                    sums.push_back(crc32c(shards[member]));
+                    std::ranges::copy(
+                        shards[member],
+                        t->runs[member].span().begin() + static_cast<std::ptrdiff_t>(i * unit_)
+                    );
+                }
+            }
+        }
+        t->tail.assign(buffered.begin() + static_cast<std::ptrdiff_t>(full * stripe_size), buffered.end());
+        {
+            const std::scoped_lock lock(sync_->pending);
+            sync_->stats.pipelined += r.first != nullptr ? 1 : 0;
+        }
+        // Queued: from here on a failure poisons the array (5.1).
+        (r.last ? r.last->next : r.first) = t.get();
+        r.last = t.get();
+        queued = true;
+        // The thread's list keeps submission order, so its writes finish in zone order.
+        auto** end = &own_tickets();
+        while (*end != nullptr)
+        {
+            end = &(*end)->next_own;
+        }
+        *end = t.get();
+        auto* ticket = t.release();
+        if (full == 0)
+        {
+            ticket->state = write_ticket::phase::written;
+        }
+        else
+        {
+            // Into the members' volatile caches, in zone order; the next commit's barrier makes them
+            // durable (J1). Submission never blocks (7.1).
+            ticket->band = r.current.band;
+            ticket->pin = band_pin(bands_, ticket->band);
+            ticket->offset = checked_add(
+                checked_mul(ticket->band, checked_mul(geometry_.zone_blocks, geometry_.block_size)),
+                checked_mul(ticket->first, unit_)
+            );
+            // Each member's run in pieces of at most member_transfer, the adapter limit.
+            const auto run = full * unit_;
+            ticket->pieces = (run + member_transfer - 1) / member_transfer;
+            ticket->requests.resize(members * ticket->pieces);
+            ticket->outstanding = static_cast<std::uint32_t>(ticket->requests.size());
+            for (std::size_t j = 0; j < ticket->requests.size(); ++j)
+            {
+                const auto m = j / ticket->pieces;
+                const auto at = j % ticket->pieces * member_transfer;
+                auto& q = ticket->requests[j];
+                q.op = io::opcode::write;
+                q.offset = ticket->offset + at;
+                q.data = ticket->runs[m].span().subspan(at, std::min(member_transfer, run - at));
+                q.done = &write_ticket::written;
+                q.context = ticket;
+                store_.io().queue_for(devices_[m]).submit(q);
+            }
+        }
+        auto keys = prefetch_keys(*ticket);
+        zone.unlock();
+        state.unlock();
+        // Cold index pages are read now, with no zone lock, not at installation (R4, S1-12a).
+        prefetch(keys);
+    }
+    catch (...)
+    {
+        if (zone.owns_lock())
+        {
+            zone.unlock();
+        }
+        if (state.owns_lock())
+        {
+            state.unlock();
+        }
+        if (queued)
+        {
+            // Nothing of the thread stays in flight, nothing installs after its tickets, and they end
+            // before the caller's request does.
+            store_.io().abandon_all();
+            poison();
+            abandon_own();
+            throw;
+        }
+        // Not admitted: nothing changed.
+        release_budget(held, slots);
+        operation::leave(*sync_);
+        throw;
+    }
+}
+
+void stripe_array::release_budget(std::uint64_t bytes, std::uint32_t slots) noexcept
+{
+    {
+        const std::scoped_lock lock(sync_->pending);
+        sync_->tickets -= slots;
+        sync_->buffered -= bytes;
+    }
+    sync_->changed.notify_all();
+}
+
+// Copied under the zone's lock: the ticket may be installed and freed by its owner once it is released.
+stripe_array::prefetch_set stripe_array::prefetch_keys(const write_ticket& t) const
+{
+    prefetch_set keys;
+    if (!t.sums.empty())
+    {
+        std::vector<std::uint32_t> flat;
+        for (const auto& sums : t.sums)
+        {
+            flat.insert(flat.end(), sums.begin(), sums.end());
+        }
+        keys.checksums = checksum_changes(t.zone, t.first, flat);
+    }
+    if (t.update)
+    {
+        keys.index = t.update->id;
+        keys.changes.assign(t.update->changes.begin(), t.update->changes.end());
+    }
+    return keys;
+}
+
+void stripe_array::prefetch(const prefetch_set& keys) const
+{
+    // Best effort: a page that cannot be read now is read, and its failure reported, at installation.
+    try
+    {
+        if (!keys.checksums.empty())
+        {
+            index(checksum_index).tree->prefetch(keys.checksums);
+        }
+        if (!keys.changes.empty())
+        {
+            index(keys.index).tree->prefetch(keys.changes);
+        }
+    }
+    catch (const error&)
+    {
+        return;
+    }
+}
+
+// The ticket's member writes completed and it heads its zone: check them (on_commit readback), close the
+// band when no later write is in flight, and mark it ready to install. No lock is held.
+void stripe_array::handle_written(write_ticket& ticket)
+{
+    auto* t = &ticket;
+    auto ok = t->failure;
+    auto& r = zones_[t->zone];
+    if (ok && t->verification == stripe_verification::on_commit)
+    {
+        try
+        {
+            for (std::size_t m = 0; m < devices_.size(); ++m)
+            {
+                devices_[m]->verify_run(t->offset, t->runs[m].span());
+            }
+        }
+        catch (const error& e)
+        {
+            ok = fail(e.code, "native stripe failed readback verification");
+        }
+    }
+    bool last = false;
+    {
+        const std::scoped_lock lock(*r.lock);
+        last = r.last == t;
+    }
+    if (ok && last && t->state_after != zone_state::full)
+    {
+        // The zone has no later write in flight: its band is closed, as after every synchronous write
+        // (physical open limits). A later tail-only write leaves it open; reclaim closes it.
+        try
+        {
+            manage_band(devices_, t->band, zone_op::close);
+        }
+        catch (const error& e)
+        {
+            ok = fail(e.code, "native band close failed");
+        }
+    }
+    test_point("ticket.written", t->zone);
+    if (!ok)
+    {
+        t->failure = ok;
+        poison();
+    }
+    {
+        const std::scoped_lock lock(*r.lock);
+        t->state = write_ticket::phase::written;
+    }
+    r.idle->notify_all();
+}
+
+// Finishes the thread's tickets of this array that left their FIFO; true when there was one.
+bool stripe_array::finish_own()
+{
+    // Unlinked first, then finished: a `done` callback may submit and progress again, which changes the
+    // thread's list.
+    write_ticket* ended = nullptr;
+    write_ticket** tail = &ended;
+    for (auto** link = &own_tickets(); *link != nullptr;)
+    {
+        auto* t = *link;
+        if (&t->array != this
+            || (t->state != write_ticket::phase::installed && t->state != write_ticket::phase::failed))
+        {
+            link = &t->next_own;
+            continue;
+        }
+        *link = t->next_own;
+        t->next_own = nullptr;
+        *tail = t;
+        tail = &t->next_own;
+    }
+    const bool any = ended != nullptr;
+    // Each one's result first (a view's FUA commit, a filled zone's reclaim), then every one ends at once:
+    // no `done` runs while a later ticket still holds its operation and budgets.
+    for (auto* t = ended; t != nullptr; t = t->next_own)
+    {
+        status result{};
+        if (t->state == write_ticket::phase::failed)
+        {
+            result = t->failure ? status(fail(errc::io, "native array needs reassembly after a failed mutation"))
+                                : t->failure;
+        }
+        else if (t->finish)
+        {
+            // A view's request ends like the synchronous wrappers: durable first when FUA (and in the D8
+            // build), and a filled zone's bands finished.
+            try
+            {
+                if (t->fua || per_request_durability)
+                {
+                    wait_durable(t->completion);
+                }
+                if (t->state_after == zone_state::full)
+                {
+                    reclaim();
+                }
+            }
+            catch (const error& e)
+            {
+                poison();
+                result = fail(e.code, "native write completion failed");
+            }
+            catch (...)
+            {
+                // A cut: this one and the rest end abandoned.
+                for (auto* rest = t; rest != nullptr; rest = rest->next_own)
+                {
+                    rest->failure = fail(errc::io, "native write abandoned");
+                }
+                end_tickets(ended);
+                throw;
+            }
+        }
+        t->failure = result;
+    }
+    end_tickets(ended);
+    return any;
+}
+
+bool stripe_array::progress(bool wait)
+{
+    auto& own = own_tickets();
+    try
+    {
+        // Deliver the thread's completed member writes: one non-waiting reap of each queue it has one
+        // in flight on, then, to wait, one waiting reap.
+        std::vector<io::queue*> queues;
+        io::queue* waiting_on = nullptr;
+        const io::request* waited = nullptr;
+        bool mine = false;
+        for (auto* t = own; t != nullptr; t = t->next_own)
+        {
+            if (&t->array != this)
+            {
+                continue;
+            }
+            mine = true;
+            for (std::size_t j = 0; j < t->requests.size() && t->outstanding != 0; ++j)
+            {
+                if (t->requests[j].done != nullptr)
+                {
+                    auto* q = &store_.io().queue_for(devices_[j / t->pieces]);
+                    if (std::ranges::find(queues, q) == queues.end())
+                    {
+                        queues.push_back(q);
+                    }
+                    if (waiting_on == nullptr)
+                    {
+                        waiting_on = q;
+                        waited = &t->requests[j];
+                    }
+                }
+            }
+        }
+        if (!mine)
+        {
+            return false;
+        }
+        auto& engine = store_.io();
+        auto cut = [&]
+        {
+            if (engine.cut_pending())
+            {
+                engine.abandon_all();
+                poison();
+                abandon_own();
+                if (auto e = engine.take_cut())
+                {
+                    std::rethrow_exception(e);
+                }
+            }
+        };
+        std::size_t delivered = 0;
+        for (auto* q : queues)
+        {
+            delivered += q->reap(false);
+            cut();
+        }
+        if (wait && delivered == 0 && waiting_on != nullptr)
+        {
+            delivered = waiting_on->reap(true);
+            cut();
+            if (delivered == 0 && waited->done != nullptr)
+            {
+                // Abandoned: another thread met a cut and is quiescing the engine (S1-11). Its quiescing
+                // may still wait for the backend to let go of this thread's requests, so this thread
+                // quiesces it too before it frees them.
+                engine.abandon_all();
+                poison();
+                abandon_own();
+                return true;
+            }
+        }
+        // A ticket is checked once its writes completed and it heads its zone's FIFO, then installed and
+        // finished; earlier ones of other threads install it along with theirs. A waiting call returns
+        // once one of the thread's tickets finished, so the thread sees its writes complete in order.
+        bool progressed = delivered != 0;
+        for (bool finished = false; !(wait && finished);)
+        {
+            write_ticket* ready = nullptr;
+            for (auto* t = own; t != nullptr && ready == nullptr; t = t->next_own)
+            {
+                if (&t->array == this && t->outstanding == 0 && t->state == write_ticket::phase::writing)
+                {
+                    const std::scoped_lock lock(*zones_[t->zone].lock);
+                    ready = zones_[t->zone].first == t ? t : nullptr;
+                }
+            }
+            if (ready != nullptr)
+            {
+                handle_written(*ready);
+                progressed = true;
+            }
+            for (auto* t = own; t != nullptr; t = t->next_own)
+            {
+                if (&t->array == this && t->outstanding == 0
+                    && (t->state == write_ticket::phase::written || t->state == write_ticket::phase::writing))
+                {
+                    install_ready(t->zone);
+                }
+            }
+            // Finish what left the FIFO.
+            const bool any = finish_own();
+            finished = finished || any;
+            progressed = progressed || any;
+            if (ready == nullptr && !any)
+            {
+                break;
+            }
+        }
+        if (wait && !progressed)
+        {
+            // Everything of the thread's waits behind another thread's write: wait for its zone to move.
+            for (auto* t = own; t != nullptr; t = t->next_own)
+            {
+                if (&t->array == this && t->outstanding == 0
+                    && (t->state == write_ticket::phase::written || t->state == write_ticket::phase::writing))
+                {
+                    auto& r = zones_[t->zone];
+                    std::unique_lock lock(*r.lock);
+                    auto* head = r.first;
+                    if (head != t)
+                    {
+                        r.idle->wait(
+                            lock,
+                            [&]
+                            {
+                                return r.first != head || head == nullptr || head->state != write_ticket::phase::writing
+                                       || poisoned_;
+                            }
+                        );
+                    }
+                    break;
+                }
+            }
+        }
+        return true;
+    }
+    catch (...)
+    {
+        // Whatever ends this early (a cut above all) leaves no request of the thread in flight.
+        store_.io().abandon_all();
+        poison();
+        abandon_own();
+        throw;
+    }
+}
+
+void stripe_array::install_ready(std::uint32_t index)
+{
+    auto& r = zones_[index];
+    unsigned cold = 0;
+    bool overlay_full = false;
+    for (;;)
+    {
+        std::shared_lock state(sync_->state);
+        std::unique_lock zone(*r.lock);
+        auto* t = r.first;
+        if (t == nullptr || t->state != write_ticket::phase::written)
+        {
+            return;
+        }
+        auto outcome = staged::applied;
+        if (!poisoned_)
+        {
+            try
+            {
+                // Resident first: the zone's lock is never held across a cold page read (R4), unless the
+                // cache keeps losing the prefetched pages.
+                outcome = install(*t, cold < 2 ? deferred_source::resident : deferred_source::request);
+            }
+            catch (const error& e)
+            {
+                t->failure = fail(e.code, "native write completion failed");
+                outcome = staged::applied;
+                poisoned_ = true; // poison() below, without the zone's lock
+            }
+        }
+        if (outcome == staged::applied)
+        {
+            r.first = t->next;
+            if (r.first == nullptr)
+            {
+                r.last = nullptr;
+            }
+            // Once it is marked, its owner may finish and free it: nothing reads it afterwards.
+            const bool failed = poisoned_;
+            t->state = failed ? write_ticket::phase::failed : write_ticket::phase::installed;
+            cold = 0;
+            overlay_full = false;
+            zone.unlock();
+            state.unlock();
+            if (failed)
+            {
+                poison();
+            }
+            r.idle->notify_all();
+            continue;
+        }
+        // Still the head under L5. Once the locks are released another thread may install it and its
+        // owner free it, so nothing below reads it.
+        if (outcome == staged::full && overlay_full)
+        {
+            // A completion that does not fit even emptied overlays fails, and poisons.
+            t->failure = fail(errc::no_space, "native index overlay cannot hold the completion");
+            poisoned_ = true;
+            continue;
+        }
+        const auto keys = outcome == staged::cold ? prefetch_keys(*t) : prefetch_set{};
+        zone.unlock();
+        state.unlock();
+        if (outcome == staged::cold)
+        {
+            ++cold;
+            {
+                const std::scoped_lock lock(sync_->pending);
+                ++sync_->stats.cold_retries;
+            }
+            prefetch(keys);
+            continue;
+        }
+        // An overlay is full (J7): a checkpoint of the committed state empties it, then the completion is
+        // installed again from the start.
+        overlay_full = true;
+        checkpoint_now();
+    }
+}
+
+stripe_array::staged stripe_array::install(write_ticket& t, deferred_source source)
+{
+    auto& r = zones_[t.zone];
+    // The checksum overlay checks the committed stripe count, so the zone changes only after it. The map
+    // change joins the zone's in one transaction (J3, S1-7e).
+    auto outcome = persist_checksums(t.zone, t.first, t.sums, source);
+    if (outcome == staged::applied && t.update)
+    {
+        outcome = stage_index(indexes_.at(t.update->id), t.update->changes, t.update->context, source);
+    }
+    if (outcome != staged::applied)
+    {
+        return outcome;
+    }
+    // The tail reaches no slot here: the journal carries it until the next checkpoint writes it to the
+    // slot the durable one does not reference (T2).
+    auto& z = r.current;
+    const auto before_length = z.tail.size();
+    const bool changes = !z.tail.empty() || !t.tail.empty();
+    const auto full = t.sums.size();
+    z.sealed = t.first + full;
+    z.tail = std::move(t.tail);
+    if (changes)
+    {
+        r.change_tail();
+    }
+    z.state = t.state_after;
+    const bool replaced = r.tail_replaced();
+    const auto added = replaced ? z.tail.size() : z.tail.size() - before_length;
+    r.completed_tail(before_length, replaced, crc32c(z.tail));
+    for (const auto& sums : t.sums)
+    {
+        r.pending_sums.insert(r.pending_sums.end(), sums.begin(), sums.end());
+    }
+    if (full)
+    {
+        // The stripes completed: the next barrier flushes their members (J1).
+        const std::scoped_lock lock(sync_->pending);
+        std::fill(sync_->data_dirty.begin(), sync_->data_dirty.end(), true);
+    }
+    t.completion = mark_dirty(t.zone, added + full * devices_.size() * sizeof(std::uint32_t));
+    return staged::applied;
+}
+
+void stripe_array::end_tickets(write_ticket* ended) noexcept
+{
+    // Every ticket leaves its operation and budgets before any completion runs: a `done` may start a job,
+    // which waits until no operation is left.
+    for (auto* t = ended; t != nullptr; t = t->next_own)
+    {
+        t->pin.reset();
+        for (auto& run : t->runs)
+        {
+            sync_->runs.release(std::move(run));
+        }
+        release_budget(t->budget, t->slots);
+        operation::leave(*sync_);
+    }
+    while (ended != nullptr)
+    {
+        const std::unique_ptr<write_ticket> t(ended);
+        ended = t->next_own;
+        auto& owner = t->owner;
+        owner.result = t->failure;
+        owner.result_lba = t->base + t->relative;
+        owner.completed = true;
+        if (owner.done != nullptr)
+        {
+            owner.done(owner);
+        }
+    }
+}
+
+void stripe_array::abandon_own() noexcept
+{
+    // Unlinked from the thread's list and their FIFOs first, then finished (`done` may submit again).
+    write_ticket* ended = nullptr;
+    write_ticket** tail = &ended;
+    for (auto** link = &own_tickets(); *link != nullptr;)
+    {
+        auto* t = *link;
+        if (&t->array != this)
+        {
+            link = &t->next_own;
+            continue;
+        }
+        *link = t->next_own;
+        t->next_own = nullptr;
+        *tail = t;
+        tail = &t->next_own;
+        auto& r = zones_[t->zone];
+        {
+            const std::scoped_lock lock(*r.lock);
+            write_ticket* previous = nullptr;
+            for (auto* at = r.first; at != nullptr; previous = at, at = at->next)
+            {
+                if (at == t)
+                {
+                    (previous ? previous->next : r.first) = t->next;
+                    if (r.last == t)
+                    {
+                        r.last = previous;
+                    }
+                    break;
+                }
+            }
+        }
+        r.idle->notify_all();
+    }
+    for (auto* t = ended; t != nullptr; t = t->next_own)
+    {
+        t->failure = fail(errc::io, "native write abandoned");
+    }
+    end_tickets(ended);
+}
+
+void stripe_array::drain_zone(std::uint32_t index)
+{
+    auto& r = zones_[index];
+    for (;;)
+    {
+        {
+            const std::scoped_lock lock(*r.lock);
+            if (r.first == nullptr)
+            {
+                return;
+            }
+        }
+        require_live();
+        if (!progress(true))
+        {
+            // Another thread's writes: wait until they move, and install what is ready.
+            {
+                std::unique_lock lock(*r.lock);
+                r.idle->wait(
+                    lock,
+                    [&] { return r.first == nullptr || r.first->state != write_ticket::phase::writing || poisoned_; }
+                );
+            }
+            install_ready(index);
+        }
+    }
+}
+
 std::uint64_t stripe_array::write_zone(
     std::uint32_t index,
     std::uint64_t relative,
@@ -418,204 +1293,33 @@ std::uint64_t stripe_array::write_zone(
     bool fua
 )
 {
-    const operation op(*this);
-    std::shared_lock state(sync_->state);
-    require_live();
-    require(can_write() && checksum_ready(), errc::read_only, "native array is read-only");
-    require(
-        !bytes.empty()
-            && bytes.size() <= (update ? indexed_write_limit(stripe_bytes()) : stripe_write_limit(verification))
-            && bytes.size() % geometry_.block_size == 0,
-        errc::invalid,
-        "invalid native write size"
-    );
-    require(index < zone_count_, errc::bounds, "native write out of bounds");
-    authorize_zone(index, lease);
-    auto& r = zones_[index];
-    std::unique_lock zone(*r.lock);
-    // Admission (5.2) waits while the zone is busy, then validates everything before the zone changes;
-    // the zone is then mutated in place.
-    wait_idle(state, zone, index);
-    const auto& old = r.current;
-    if (relative == UINT64_MAX)
+    volume_request owner;
+    submit_write(index, relative, bytes, lease, update, verification, fua, 0, owner, false);
+    while (!owner.completed)
     {
-        require(old.state != zone_state::full, errc::invalid, "cannot append to a full native zone");
-        relative = write_pointer(old);
+        (void)progress(true);
     }
-    require(
-        old.state != zone_state::full && relative == write_pointer(old),
-        errc::invalid,
-        "native write pointer mismatch"
-    );
-    require(
-        relative <= capacity_blocks() && bytes.size() / geometry_.block_size <= capacity_blocks() - relative,
-        errc::bounds,
-        "native write exceeds zone capacity"
-    );
-    const auto state_after = relative + bytes.size() / geometry_.block_size == capacity_blocks() ? zone_state::full
-                             : old.state == zone_state::explicit_open ? zone_state::explicit_open
-                                                                      : zone_state::implicit_open;
-    admit_state(old.state, state_after);
-    // The zone is this request's until its completion is installed (R3): the stripes are encoded and
-    // written with no lock held. A failure from here on poisons the array (5.1).
-    const zone_mapping before = r.current;
-    r.busy = true;
-    zone.unlock();
-    state.unlock();
-    std::uint64_t completion = 0;
-    try
+    if (!owner.result)
     {
-        const auto old_stripes = stripe_count(before);
-        byte_buffer joined;
-        auto buffered = bytes;
-        if (!before.tail.empty())
-        {
-            joined.reserve(before.tail.size() + bytes.size());
-            joined.insert(joined.end(), before.tail.begin(), before.tail.end());
-            joined.insert(joined.end(), bytes.begin(), bytes.end());
-            buffered = joined;
-        }
-        const auto stripe_size = stripe_bytes();
-        auto full = buffered.size() / stripe_size;
-        std::vector<byte_buffer> encoded(devices_.size());
-        std::vector<std::vector<std::uint32_t>> new_sums;
-        if (store_.config().layout == raid_layout::stripe)
-        {
-            new_sums.assign(full, std::vector<std::uint32_t>(devices_.size()));
-            auto gather = [&](zoned_device&, std::size_t member)
-            {
-                auto& run = encoded[member];
-                run.reserve(full * unit_);
-                for (std::size_t i = 0; i < full; ++i)
-                {
-                    auto shard = buffered.subspan(i * stripe_size + member * unit_, unit_);
-                    new_sums[i][member] = crc32c(shard);
-                    run.insert(run.end(), shard.begin(), shard.end());
-                }
-            };
-            if (buffered.size() >= 8_MiB)
-            {
-                member_phase(devices_, gather);
-            }
-            else
-            {
-                for (std::size_t i = 0; i < devices_.size(); ++i)
-                {
-                    gather(*devices_[i], i);
-                }
-            }
-        }
-        else
-        {
-            for (auto& member : encoded)
-            {
-                member.reserve(full * unit_);
-            }
-            for (std::size_t i = 0; i < full; ++i)
-            {
-                auto shards = physical_shards(old_stripes + i, buffered.subspan(i * stripe_size, stripe_size));
-                std::vector<std::uint32_t> sums;
-                sums.reserve(shards.size());
-                for (const auto& shard : shards)
-                {
-                    sums.push_back(crc32c(shard));
-                }
-                new_sums.push_back(std::move(sums));
-                for (std::size_t member = 0; member < shards.size(); ++member)
-                {
-                    encoded[member].insert(encoded[member].end(), shards[member].begin(), shards[member].end());
-                }
-            }
-        }
-        byte_buffer tail(buffered.begin() + static_cast<std::ptrdiff_t>(full * stripe_size), buffered.end());
-        const auto tail_crc = crc32c(tail);
-        std::optional<band_pin> pin;
-        if (full)
-        {
-            const auto band = ensure_band(index, before);
-            pin.emplace(bands_, band);
-            // Into the members' volatile caches: the next commit's barrier makes them durable (J1).
-            write_stripe(band, old_stripes, encoded, verification, false);
-            manage_band(devices_, band, zone_op::close);
-        }
-        // Completion (5.2 step 5), under L4 shared and L5 so a capture sees all of it or none of it.
-        for (bool overlay_full = false;; overlay_full = true)
-        {
-            if (overlay_full)
-            {
-                // An overlay is full (J7): a checkpoint of the committed state empties it, then the
-                // completion is installed again from the start.
-                checkpoint_now();
-            }
-            state.lock();
-            zone.lock();
-            require_live();
-            // The checksum overlay checks the committed stripe count, so the zone changes only after it.
-            // The map change joins the zone's in one transaction (J3, S1-7e).
-            if (!persist_checksums(index, old_stripes, new_sums)
-                || (update && !stage_index(indexes_.at(update->id), update->changes, update->context)))
-            {
-                // A completion that does not fit even emptied overlays fails (and poisons, as any
-                // failure after admission does).
-                require(!overlay_full, errc::no_space, "native index overlay cannot hold the completion");
-                zone.unlock();
-                state.unlock();
-                continue;
-            }
-            // The tail reaches no slot here: the journal carries it until the next checkpoint writes it
-            // to the slot the durable one does not reference (T2).
-            auto& z = r.current;
-            const auto before_length = z.tail.size();
-            const bool changes = !z.tail.empty() || !tail.empty();
-            z.sealed = old_stripes + full;
-            z.tail = std::move(tail);
-            if (changes)
-            {
-                r.change_tail();
-            }
-            z.state = state_after;
-            const bool replaced = r.tail_replaced();
-            const auto added = replaced ? z.tail.size() : z.tail.size() - before_length;
-            r.completed_tail(before_length, replaced, tail_crc);
-            for (const auto& sums : new_sums)
-            {
-                r.pending_sums.insert(r.pending_sums.end(), sums.begin(), sums.end());
-            }
-            if (full)
-            {
-                // The stripes completed: the next barrier flushes their members (J1).
-                const std::scoped_lock lock(sync_->pending);
-                std::fill(sync_->data_dirty.begin(), sync_->data_dirty.end(), true);
-            }
-            completion = mark_dirty(index, added + full * devices_.size() * sizeof(std::uint32_t));
-            break;
-        }
-        zone.unlock();
-        state.unlock();
-        pin.reset();
+        throw error(owner.result.code(), owner.result.message());
     }
-    catch (...)
-    {
-        poison();
-        if (zone.owns_lock())
-        {
-            zone.unlock();
-        }
-        if (state.owns_lock())
-        {
-            state.unlock();
-        }
-        clear_busy(index);
-        sync_->changed.notify_all();
-        throw;
-    }
-    clear_busy(index);
     // The request is complete. Only FUA (and every write in the D8 build) commits before returning.
     if (fua || per_request_durability)
     {
-        wait_durable(completion);
+        // Completion numbers are per array; the ticket's own made durable means every earlier one too.
+        std::uint64_t target = 0;
+        {
+            const std::scoped_lock lock(sync_->pending);
+            target = sync_->completed;
+        }
+        wait_durable(target);
     }
-    if (state_after == zone_state::full)
+    const auto state = [&]
+    {
+        const std::scoped_lock lock(*zones_[index].lock);
+        return zones_[index].current.state;
+    }();
+    if (state == zone_state::full)
     {
         try
         {
@@ -627,7 +1331,7 @@ std::uint64_t stripe_array::write_zone(
             throw;
         }
     }
-    return relative;
+    return owner.result_lba;
 }
 
 void stripe_array::write(std::uint64_t lba, std::span<const std::uint8_t> bytes, bool fua)
@@ -812,15 +1516,48 @@ void stripe_array::manage_zone_op(std::uint32_t index, zone_op kind, const std::
     auto& r = zones_[index];
     std::unique_lock zone(*r.lock);
     wait_idle(state, zone, index);
+    // Writes in flight complete first (5.4): the zone is busy, so no later one is admitted meanwhile.
+    bool held = false;
+    auto release = [&]
+    {
+        if (zone.owns_lock())
+        {
+            zone.unlock();
+        }
+        if (held)
+        {
+            clear_busy(index);
+        }
+    };
     auto& z = r.current;
-    require(kind != zone_op::open || z.state != zone_state::full, errc::invalid, "cannot open a full native zone");
-    const bool is_open = z.state == zone_state::implicit_open || z.state == zone_state::explicit_open;
-    const auto to = kind == zone_op::reset    ? zone_state::empty
-                    : kind == zone_op::finish ? zone_state::full
-                    : kind == zone_op::open   ? zone_state::explicit_open
-                    : is_open                 ? (valid_bytes(z) ? zone_state::closed : zone_state::empty)
-                                              : z.state;
-    admit_state(z.state, to);
+    zone_state to = z.state;
+    try
+    {
+        if (r.first != nullptr)
+        {
+            r.busy = true;
+            held = true;
+            zone.unlock();
+            state.unlock();
+            drain_zone(index);
+            state.lock();
+            zone.lock();
+            require_live();
+        }
+        require(kind != zone_op::open || z.state != zone_state::full, errc::invalid, "cannot open a full native zone");
+        const bool is_open = z.state == zone_state::implicit_open || z.state == zone_state::explicit_open;
+        to = kind == zone_op::reset    ? zone_state::empty
+             : kind == zone_op::finish ? zone_state::full
+             : kind == zone_op::open   ? zone_state::explicit_open
+             : is_open                 ? (valid_bytes(z) ? zone_state::closed : zone_state::empty)
+                                       : z.state;
+        admit_state(z.state, to);
+    }
+    catch (...)
+    {
+        release();
+        throw;
+    }
     // Reset and finish are durable on completion (2.2): the zone stays busy through a synchronous
     // commit (5.4), which also carries every earlier completion. Open and close are volatile.
     const bool durable = kind == zone_op::reset || kind == zone_op::finish;
@@ -850,10 +1587,15 @@ void stripe_array::manage_zone_op(std::uint32_t index, zone_op kind, const std::
     catch (...)
     {
         poison();
+        release();
         throw;
     }
     zone.unlock();
     state.unlock();
+    if (held && !durable)
+    {
+        r.idle->notify_all();
+    }
     try
     {
         if (durable)
@@ -1015,7 +1757,7 @@ void stripe_array::scrub()
 
 void stripe_array::repair_zone(std::uint32_t index)
 {
-    exclusive_section section(*this);
+    exclusive_section section(*this, true);
     require_mutable();
     require(can_write(), errc::read_only, "native repair needs all members writable");
     require(index < zone_count_, errc::bounds, "native repair zone out of bounds");

@@ -9,6 +9,7 @@
 #include <exception>
 #include <memory>
 #include <mutex>
+#include <span>
 #include <vector>
 
 namespace tau::shora::io
@@ -55,6 +56,78 @@ struct sim_event
 
 class hosted_queue; // the backends' common base, private to the io module
 
+// A sector-aligned I/O buffer (RFC 0023 7.3, S1-12a). io_uring submits only buffers aligned to the
+// device's logical block size; any other buffer takes the helper thread (7.2). Its storage is aligned to
+// `alignment` bytes and its capacity is a multiple of it. Move-only; the contents start unspecified.
+class buffer
+{
+public:
+    static constexpr std::size_t alignment = 4096;
+
+    buffer() = default;
+    explicit buffer(std::size_t bytes);
+
+    std::span<std::uint8_t> span() noexcept
+    {
+        return {data_.get(), size_};
+    }
+
+    std::span<const std::uint8_t> span() const noexcept
+    {
+        return {data_.get(), size_};
+    }
+
+    std::size_t size() const noexcept
+    {
+        return size_;
+    }
+
+    std::size_t capacity() const noexcept
+    {
+        return capacity_;
+    }
+
+    // Within the capacity only.
+    void resize(std::size_t bytes);
+
+private:
+    struct release
+    {
+        void operator()(std::uint8_t* bytes) const noexcept;
+    };
+
+    std::unique_ptr<std::uint8_t[], release> data_;
+    std::size_t size_ = 0, capacity_ = 0;
+};
+
+// The buffer pools of 7.3: released buffers are kept for reuse, at most `limit` bytes of capacity, and
+// the rest is freed. Thread-safe.
+class buffer_pool
+{
+public:
+    explicit buffer_pool(std::size_t limit)
+        : limit_(limit)
+    {
+    }
+
+    // A buffer of `bytes`, reused when a kept one is large enough.
+    buffer acquire(std::size_t bytes);
+    void release(buffer b) noexcept;
+
+private:
+    std::mutex mutex_;
+    std::vector<buffer> kept_;
+    std::size_t limit_, held_ = 0;
+};
+
+// Writes io_uring queues started, by path: the ring, or the synchronous helper thread for a request the
+// descriptor cannot take (an unaligned buffer, offset or length).
+struct uring_paths
+{
+    std::uint64_t ring_writes = 0, helper_writes = 0; // FUA writes included
+    std::uint64_t ring_fua = 0, helper_fua = 0;
+};
+
 // The queues of one array, one per device, all of one backend. queue_for, release, trace and the cut
 // are thread-safe, and any number of threads may run batches at once: each reaps only its own
 // completions (io.hpp, S1-11). A queue keeps its device alive until release() or the engine's
@@ -98,6 +171,8 @@ public:
 
     // Simulated backend: every submission and completion so far.
     std::vector<sim_event> trace() const;
+    // io_uring backend: the paths its writes took so far.
+    uring_paths paths() const;
 
     struct shared_state;
 
@@ -121,8 +196,8 @@ private:
 // rethrows: nothing is in flight when run() returns or throws, and the batch's memory is never touched
 // afterwards. A batch runs once.
 //
-// Every member zone operation of the array goes through batches (S1-11); foreground data writes and reads
-// still call the devices directly until the asynchronous pipeline (S1-12a).
+// Every member zone operation of the array goes through batches (S1-11); foreground data writes go through
+// the queues as tickets (S1-12a), and reads still call the devices directly until S1-15.
 class batch
 {
 public:

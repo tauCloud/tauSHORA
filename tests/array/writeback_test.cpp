@@ -311,6 +311,7 @@ enum class step_kind : std::uint8_t
 {
     append,
     fua,
+    pipeline, // four appends in flight at once through a view (S1-12a)
     flush,
     close_zone,
     finish,
@@ -374,6 +375,40 @@ struct volatile_cache_case
                 array.append(s.zone, bytes, s.kind == step_kind::fua);
                 // D8: every write is FUA.
                 if (s.kind == step_kind::fua || per_request_durability)
+                {
+                    durable();
+                }
+                return;
+            }
+            case step_kind::pipeline:
+            {
+                std::vector<volume_request> requests(4); // outlive the view, which completes them when unwound
+                std::vector<byte_buffer> pieces;
+                auto view = array.open_view();
+                pieces.reserve(requests.size());
+                for (auto& r : requests)
+                {
+                    auto next = model.next();
+                    const auto& bytes = pieces.emplace_back(s.bytes / requests.size(), ++fill);
+                    next.bytes.insert(next.bytes.end(), bytes.begin(), bytes.end());
+                    next.full = next.bytes.size() == capacity;
+                    model.states.push_back(next);
+                    r.op = volume_op::append;
+                    r.lba = s.zone * zone_length / 512;
+                    r.data = std::span(const_cast<std::uint8_t*>(bytes.data()), bytes.size());
+                    view->submit(r);
+                }
+                while (view->poll(true))
+                {
+                }
+                for (const auto& r : requests)
+                {
+                    if (!r.result)
+                    {
+                        throw error(r.result.code(), r.result.message());
+                    }
+                }
+                if (per_request_durability)
                 {
                     durable();
                 }
@@ -451,10 +486,14 @@ struct volatile_cache_case
             );
             byte_buffer expected(longest->bytes.begin(), longest->bytes.begin() + static_cast<std::ptrdiff_t>(visible));
             expected.resize(zone_length);
-            check(
-                array.read(r.start, static_cast<std::uint32_t>(zone_length / 512)) == expected,
-                "F3: the recovered zone holds a prefix of its writes in order, then zeros"
-            );
+            byte_buffer zone;
+            for (std::size_t at = 0; at < zone_length; at += 1_MiB) // within the read limit
+            {
+                const auto part =
+                    array.read(r.start + at / 512, static_cast<std::uint32_t>(std::min(1_MiB, zone_length - at) / 512));
+                zone.insert(zone.end(), part.begin(), part.end());
+            }
+            check(zone == expected, "F3: the recovered zone holds a prefix of its writes in order, then zeros");
         }
         const auto ids = array.volume_ids();
         const bool present = std::ranges::find(ids, "v") != ids.end();
@@ -615,6 +654,7 @@ void native_volatile_cache_faults(std::size_t layout)
             {step_kind::create_volume},
             {step_kind::reset, 2},
             {step_kind::append, 2, s + 512},
+            {step_kind::pipeline, 2, 2 * s + 2048},
             {step_kind::flush},
             {step_kind::close_zone, 2},
             {step_kind::append, 0, c.capacity - 2 * s - 512},
@@ -686,5 +726,129 @@ void native_volatile_cache_faults(std::size_t layout)
         }
     }
     std::cout << "  " << scenarios << " volatile-cache loss scenarios\n";
+}
+} // namespace tau::shora::test
+
+namespace tau::shora::test
+{
+// F3 over simulated queues (S1-12a review): writes of more than 2 MiB per member, so each member run goes
+// out in two pieces that the seeded queues reorder, two writes in flight on one zone, and a FLUSH from a
+// second view between them, which covers neither. A cut at every event under every policy; the oracle is
+// 2.2: the zone holds a prefix of the writes in admission order, at least what the last FLUSH covered.
+void native_volatile_cache_pipeline()
+{
+    const raid_config config{raid_layout::stripe, 2};
+    native_rig base(config);
+    for (auto& media : base.media)
+    {
+        // 4 MiB zones: three logical ones and two spares.
+        media = std::make_shared<zoned_media_image>(media->data->identity, physical_geometry{512, 8192, 8192, 0, 0}, 5);
+    }
+    base.restart();
+    volatile_cache_case c;
+    c.config = config;
+    c.stripe = std::size_t{4096} * config.data_members();
+    {
+        stripe_array created(base.metadata.create(), base.devices, 3, 4096);
+        const auto report = created.report_zones()[0];
+        c.capacity = report.capacity * 512;
+        c.zone_length = report.length * 512;
+        created.close();
+    }
+    const byte_buffer first(4_MiB + 8_KiB + 512, 41); // two pieces per member
+    const byte_buffer second(1_MiB, 42);
+    auto run = [&](stripe_array& array, volatile_cache_case& oracle)
+    {
+        std::array<volume_request, 2> writes; // outlives the views, which complete them when unwound
+        auto writer = array.open_view();
+        auto flusher = array.open_view();
+        auto& model = oracle.models[0];
+        for (std::size_t i = 0; i < writes.size(); ++i)
+        {
+            const auto& bytes = i == 0 ? first : second;
+            auto next = model.next();
+            next.bytes.insert(next.bytes.end(), bytes.begin(), bytes.end());
+            model.states.push_back(next);
+            writes[i].op = volume_op::append;
+            writes[i].data = std::span(const_cast<std::uint8_t*>(bytes.data()), bytes.size());
+            writer->submit(writes[i]);
+            if (i == 0)
+            {
+                // Covers only what completed before it: not the write in flight.
+                volume_request flush;
+                flush.op = volume_op::flush;
+                if (!flusher->run(flush))
+                {
+                    throw error(flush.result.code(), flush.result.message());
+                }
+            }
+        }
+        while (writer->poll(true))
+        {
+        }
+        for (const auto& w : writes)
+        {
+            if (!w.result)
+            {
+                throw error(w.result.code(), w.result.message());
+            }
+        }
+        volume_request flush;
+        flush.op = volume_op::flush;
+        if (!flusher->run(flush))
+        {
+            throw error(flush.result.code(), flush.result.message());
+        }
+        oracle.durable();
+    };
+    auto open = [&](native_rig& rig, std::uint64_t seed)
+    {
+        array_options options;
+        options.io = std::make_shared<io::engine>(io::backend::simulated, seed);
+        return std::make_unique<stripe_array>(checkpoint_store::assemble(rig.metadata.devices), rig.devices, options);
+    };
+    std::size_t scenarios = 0;
+    for (std::uint64_t seed = 1; seed <= 6; ++seed)
+    {
+        native_rig control(base);
+        std::size_t start = 0;
+        {
+            auto array = open(control, seed);
+            start = control.metadata.scheduler->events;
+            auto oracle = c;
+            run(*array, oracle);
+            auto crashed = control.fork(power_cut_policy::drop_all);
+            verify_recovery(crashed, oracle, 0, true, true);
+        }
+        const auto events = control.metadata.scheduler->events;
+        for (auto point = start; point < events; ++point)
+        {
+            native_rig cut(base);
+            auto oracle = c;
+            {
+                auto array = open(cut, seed);
+                cut.metadata.scheduler->plan = fault_plan{point, fault_kinds[point % fault_kinds.size()], 511};
+                try
+                {
+                    run(*array, oracle);
+                }
+                catch (const power_cut_event&)
+                {
+                }
+                catch (const error& e)
+                {
+                    check(e.code == errc::io, "F3 pipeline: an injected fault fails with errc::io");
+                }
+            }
+            for (std::size_t p = 0; p < policies.size(); ++p)
+            {
+                const auto& [policy, policy_seed] = policies[p];
+                auto crashed = cut.fork(policy, policy_seed + point);
+                verify_recovery(crashed, oracle, point + p, false, (point + p) % policies.size() == 0);
+                ++scenarios;
+            }
+        }
+    }
+    std::cout << "  " << scenarios << " pipelined volatile-cache loss scenarios\n";
 }
 } // namespace tau::shora::test

@@ -180,7 +180,7 @@ void stripe_array::index_apply(
         authorize_zone(volumes_.at(owner).front(), lease);
         // It completes in RAM; the next commit carries it (S1-8a). A refused change leaves everything as
         // it was.
-        if (stage_index(item, changes, context))
+        if (stage_index(item, changes, context) == staged::applied)
         {
             const std::scoped_lock lock(sync_->pending);
             ++sync_->stats.admissions;
@@ -192,10 +192,11 @@ void stripe_array::index_apply(
     }
 }
 
-bool stripe_array::stage_index(
+stripe_array::staged stripe_array::stage_index(
     index_state& item,
     std::span<const paged_index::index_change> changes,
-    const std::optional<byte_buffer>& context
+    const std::optional<byte_buffer>& context,
+    deferred_source source
 )
 {
     auto& tree = *item.tree;
@@ -205,7 +206,10 @@ bool stripe_array::stage_index(
     require(tree.writable(), errc::read_only, "native index needs healthy writable members");
     try
     {
-        tree.apply_deferred(changes, context);
+        if (!tree.apply_deferred(changes, context, source))
+        {
+            return staged::cold;
+        }
     }
     catch (const error& e)
     {
@@ -213,7 +217,7 @@ bool stripe_array::stage_index(
         {
             throw;
         }
-        return false;
+        return staged::full;
     }
     for (const auto& change : changes)
     {
@@ -221,7 +225,7 @@ bool stripe_array::stage_index(
     }
     item.dirty = true;
     complete();
-    return true;
+    return staged::applied;
 }
 
 void stripe_array::indexes_committed()

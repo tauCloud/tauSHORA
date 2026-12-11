@@ -211,7 +211,18 @@ int main(int argc, char** argv)
             {"native concurrency RAID5x4", [] { native_concurrency(0); }},
             {"native concurrency RAID0x4", [] { native_concurrency(1); }},
             {"native concurrency RAID6x5", [] { native_concurrency(2); }},
-            {"native concurrency interleavings", native_concurrency_interleavings}
+            {"native concurrency interleavings", native_concurrency_interleavings},
+            {"native pipeline interleavings", native_pipeline_interleavings},
+            {"native volatile cache pipeline RAID0x2", native_volatile_cache_pipeline},
+            {"native pipeline regression cold install", [] { native_pipeline_regression(0); }},
+            {"native pipeline regression reentrant done", [] { native_pipeline_regression(1); }},
+            {"native pipeline regression jobs lock", [] { native_pipeline_regression(2); }},
+            {"native pipeline regression sim window", [] { native_pipeline_regression(3); }},
+            {"native pipeline regression abandoned write", [] { native_pipeline_regression(4); }},
+            {"native pipeline regression band check after a job", [] { native_pipeline_regression(5); }},
+            {"native pipeline regression first band cut", [] { native_pipeline_regression(6); }},
+            {"native pipeline regression job from a completion", [] { native_pipeline_regression(7); }},
+            {"io buffer pool", io_buffer_pool_tests}
         };
         unsigned shard = 0;
         unsigned shards = 1;

@@ -974,6 +974,11 @@ bool paged_index::stage(
             staged.entry.node.prefix = prefix;
             if (ref.present())
             {
+                if (batch.resident && !cache_index_.contains(ref))
+                {
+                    batch.cold = true;
+                    return false;
+                }
                 staged.entry.node = load(ref, level, prefix);
             }
             staged.entry.base = ref;
@@ -1049,7 +1054,21 @@ bool paged_index::stage(
     return changed;
 }
 
-void paged_index::apply_deferred(
+void paged_index::prefetch(std::span<const index_change> changes) const
+{
+    // A batch visits the path to each key, so a lookup of one key per leaf loads every node it needs.
+    std::uint64_t leaf = UINT64_MAX;
+    for (const auto& c : changes)
+    {
+        if (c.key < key_limit_ && c.key >> 6 != leaf)
+        {
+            leaf = c.key >> 6;
+            (void)get(c.key);
+        }
+    }
+}
+
+bool paged_index::apply_deferred(
     std::span<const index_change> input,
     std::optional<byte_buffer> context,
     deferred_source source
@@ -1083,9 +1102,14 @@ void paged_index::apply_deferred(
     stage_batch batch;
     batch.entries = live_entries_;
     batch.limit = limit;
+    batch.resident = source == deferred_source::resident;
     if (!changes.empty())
     {
         (void)stage(batch, height_, 0, root_, changes);
+    }
+    if (batch.cold)
+    {
+        return false;
     }
     // Admission. The whole overlay (`filled` nodes with entries, `bases` with a durable page) is what
     // the next capture places if the capture in flight is abandoned; the fresh part (nodes changed
@@ -1130,7 +1154,7 @@ void paged_index::apply_deferred(
     }
     if (!own_nodes && next_context == live_context_)
     {
-        return;
+        return true;
     }
     if (replay)
     {
@@ -1175,6 +1199,7 @@ void paged_index::apply_deferred(
     fresh_pages_ = static_cast<std::uint32_t>(fresh_pages);
     live_entries_ = batch.entries;
     live_context_ = std::move(next_context);
+    return true;
 }
 
 result<paged_index::index_capture> paged_index::capture(std::uint64_t next_sequence)

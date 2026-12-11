@@ -100,7 +100,7 @@ void stripe_array::pause_rebuild(bool paused)
 
 void stripe_array::begin_replacement(const std::map<std::uint32_t, stripe_replacement>& replacements)
 {
-    const exclusive_section section(*this);
+    const exclusive_section section(*this, true);
     require_mutable();
     // An assembly that accepted a journal loss is read-only: maintenance publications would write.
     require(!journal_loss_, errc::read_only, "native array accepted a journal loss and is read-only");
@@ -246,7 +246,7 @@ void stripe_array::repair_tail_member(std::uint32_t index, std::uint32_t member)
 
 bool stripe_array::step_rebuild(std::size_t max_bytes)
 {
-    const exclusive_section section(*this);
+    const exclusive_section section(*this, true);
     require_mutable();
     require(!journal_loss_, errc::read_only, "native array accepted a journal loss and is read-only");
     auto& job = require_value(rebuild_, errc::invalid, "no native member rebuild to resume");

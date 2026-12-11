@@ -3,6 +3,7 @@
 #include <tau/shora/io/engine.hpp>
 
 #include <algorithm>
+#include <atomic>
 #include <condition_variable>
 
 namespace tau::shora::io
@@ -163,6 +164,18 @@ struct engine::shared_state
     {
         const std::scoped_lock lock(cut_mutex);
         return static_cast<bool>(cut);
+    }
+
+    // Writes an io_uring queue started, by the path they took (S1-12a).
+    std::atomic<std::uint64_t> ring_writes{0}, helper_writes{0}, ring_fua{0}, helper_fua{0};
+
+    void count_write(bool ring, bool fua) noexcept
+    {
+        ++(ring ? ring_writes : helper_writes);
+        if (fua)
+        {
+            ++(ring ? ring_fua : helper_fua);
+        }
     }
 
     // Guards everything below; inline and simulated queues execute under it.

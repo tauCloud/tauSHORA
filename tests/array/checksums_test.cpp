@@ -385,8 +385,8 @@ void native_checksum_batches()
             fua += control.metadata.scheduler->trace[i].find(":fua:") != std::string::npos;
         }
         check(
-            fua >= std::size_t{2} * (config.parity() + 1),
-            "the append commits its band and its stripes in the journal"
+            fua >= std::size_t{config.parity()} + 1,
+            "the FLUSH commits the append's band and its stripes in the journal"
         );
         for (auto point : points)
         {

@@ -43,7 +43,7 @@ std::optional<stripe_maintenance> stripe_array::maintenance_status() const
 
 void stripe_array::begin_maintenance(stripe_maintenance_kind kind)
 {
-    const exclusive_section section(*this);
+    const exclusive_section section(*this, true);
     require_mutable();
     require(kind <= stripe_maintenance_kind::rebalance, errc::invalid, "unknown native maintenance kind");
     require(can_write(), errc::read_only, "native maintenance needs writable members");
@@ -80,7 +80,7 @@ void stripe_array::pause_maintenance(bool paused)
 
 void stripe_array::cancel_maintenance()
 {
-    const exclusive_section section(*this);
+    const exclusive_section section(*this, true);
     require_mutable();
     require(maintenance_ && can_write(), errc::read_only, "cancel requires a writable native maintenance job");
     maintenance_.reset();
@@ -100,7 +100,7 @@ void stripe_array::cancel_maintenance()
 
 bool stripe_array::step_maintenance(std::size_t max_bytes)
 {
-    const exclusive_section section(*this);
+    const exclusive_section section(*this, true);
     require_mutable();
     auto& job = require_value(maintenance_, errc::invalid, "no native maintenance job");
     require(can_write(), errc::read_only, "native maintenance needs writable members");

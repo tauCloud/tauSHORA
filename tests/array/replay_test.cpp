@@ -215,7 +215,7 @@ void native_journal_tests()
             const auto layout = array.journal_layout();
             next_lsn = layout.next_lsn;
             check(
-                layout.epoch == before + 1 && next_lsn > 6 && zone_bytes(array, 0) == a,
+                layout.epoch == before + 1 && next_lsn > 3 && zone_bytes(array, 0) == a, // finish, reset, FLUSH
                 "a writable assembly writes one recovery checkpoint before anything else"
             );
             array.append(0, byte_buffer(512, 27));

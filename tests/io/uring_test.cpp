@@ -500,6 +500,143 @@ void failed_ring_write_sticks()
     rejects([&] { file->flush(); });
     check(!file->flushed_since(0), "no flush proves durability after a failed ring write");
 }
+
+// A regular file that asks for 4 KiB-aligned direct I/O, as a Linux member's metadata view does for its
+// logical block size: a request that is not aligned takes the queue's helper thread.
+class sector_file final
+    : public storage_device
+    , public direct_access
+{
+public:
+    explicit sector_file(std::shared_ptr<file_device> file)
+        : file_(std::move(file))
+    {
+    }
+
+    const std::string& identity() const override
+    {
+        return file_->identity();
+    }
+
+    std::uint64_t size() const override
+    {
+        return file_->size();
+    }
+
+    byte_buffer read(std::uint64_t offset, std::size_t length) const override
+    {
+        return file_->read(offset, length);
+    }
+
+    void write(std::uint64_t offset, std::span<const std::uint8_t> data) override
+    {
+        file_->write(offset, data);
+    }
+
+    void write_fua(std::uint64_t offset, std::span<const std::uint8_t> data) override
+    {
+        file_->write_fua(offset, data);
+    }
+
+    void flush() override
+    {
+        file_->flush();
+    }
+
+    int descriptor() const override
+    {
+        return file_->descriptor();
+    }
+
+    std::uint32_t alignment() const override
+    {
+        return 4096;
+    }
+
+    std::uint32_t write_band(std::uint64_t offset) const override
+    {
+        return file_->write_band(offset);
+    }
+
+    std::uint64_t begin_read(std::uint64_t offset, std::size_t length) const override
+    {
+        return file_->begin_read(offset, length);
+    }
+
+    std::uint64_t begin_write(std::uint64_t offset, std::size_t length) override
+    {
+        return file_->begin_write(offset, length);
+    }
+
+    void end_write(std::uint64_t offset, bool ok) noexcept override
+    {
+        file_->end_write(offset, ok);
+    }
+
+    std::uint64_t begin_flush() override
+    {
+        return file_->begin_flush();
+    }
+
+    void end_flush(std::uint64_t token, bool ok) noexcept override
+    {
+        file_->end_flush(token, ok);
+    }
+
+private:
+    std::shared_ptr<file_device> file_;
+};
+
+// S1-12a: journal groups are encoded into sector-aligned pool buffers (7.3), so members that submit through
+// io_uring take the journal's FUA writes on their rings, not on their helper threads.
+void uring_journal_writes()
+{
+    temp_directory dir;
+    auto engine = std::make_shared<io::engine>(io::backend::uring);
+    if (unavailable("uring journal writes"))
+    {
+        return;
+    }
+    // File-backed metadata that asks for aligned I/O, whose queues are rings, and simulated data members of the same
+    // identities.
+    auto scheduler = std::make_shared<simulation_scheduler>();
+    std::vector<std::shared_ptr<storage_device>> metadata;
+    std::vector<std::shared_ptr<zoned_device>> data;
+    metadata.reserve(3);
+    data.reserve(3);
+    for (int i = 0; i < 3; ++i)
+    {
+        const auto path = (dir.path / ("member-" + std::to_string(i))).string();
+        metadata.push_back(
+            std::make_shared<sector_file>(file_device::create(path, checkpoint_store::media_size + 16_MiB))
+        );
+        data.push_back(
+            std::make_shared<memory_zoned_device>(
+                std::make_shared<zoned_media_image>(
+                    metadata.back()->identity(),
+                    physical_geometry{512, 4096, 4096, 0, 0},
+                    6
+                ),
+                scheduler
+            )
+        );
+    }
+    array_options options;
+    options.io = engine;
+    stripe_array
+        array(checkpoint_store::create(metadata, {raid_layout::raid5, 3}, "uring"), data, 2, 1024, false, options);
+    const auto before = engine->paths();
+    for (int i = 0; i < 8; ++i)
+    {
+        array.append(0, byte_buffer(1536, static_cast<std::uint8_t>(i)));
+        array.flush();
+    }
+    const auto after = engine->paths();
+    const auto ring = after.ring_fua - before.ring_fua;
+    const auto helper = after.helper_fua - before.helper_fua;
+    std::cout << "  journal FUA writes: " << ring << " on the ring, " << helper << " on the helper\n";
+    check(ring >= 16 && helper == 0, "journal FUA writes take the ring");
+}
 } // namespace
 
 void io_uring_tests()
@@ -507,5 +644,6 @@ void io_uring_tests()
     failed_ring_write_sticks();
     uring_file_queue();
     uring_band_order();
+    uring_journal_writes();
 }
 } // namespace tau::shora::test

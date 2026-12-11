@@ -3,6 +3,7 @@
 #include <tau/shora/base/ranked_mutex.hpp>
 
 #include <mutex>
+#include <utility>
 
 namespace tau::shora
 {
@@ -88,10 +89,12 @@ private:
 };
 
 // Holds an I/O pin on a band for its lifetime; reclaim skips pinned bands (B1). no_owner, which is
-// also the array's "no band", pins nothing.
+// also the array's "no band", pins nothing. A default-constructed or moved-from pin is empty.
 class band_pin
 {
 public:
+    band_pin() = default;
+
     band_pin(band_allocator& bands, std::uint32_t band)
         : bands_(&bands)
         , band_(band)
@@ -104,16 +107,47 @@ public:
 
     band_pin(const band_pin&) = delete;
     band_pin& operator=(const band_pin&) = delete;
-    band_pin(band_pin&&) = delete;
-    band_pin& operator=(band_pin&&) = delete;
+
+    band_pin(band_pin&& other) noexcept
+        : bands_(std::exchange(other.bands_, nullptr))
+        , band_(std::exchange(other.band_, band_allocator::no_owner))
+    {
+    }
+
+    band_pin& operator=(band_pin&& other) noexcept
+    {
+        if (this != &other)
+        {
+            reset();
+            bands_ = std::exchange(other.bands_, nullptr);
+            band_ = std::exchange(other.band_, band_allocator::no_owner);
+        }
+        return *this;
+    }
 
     ~band_pin()
     {
-        bands_->unpin(band_);
+        reset();
+    }
+
+    // Releases the pin now; the pin is empty afterwards.
+    void reset() noexcept
+    {
+        if (bands_ != nullptr)
+        {
+            bands_->unpin(band_);
+            bands_ = nullptr;
+            band_ = band_allocator::no_owner;
+        }
+    }
+
+    bool empty() const noexcept
+    {
+        return bands_ == nullptr;
     }
 
 private:
-    band_allocator* bands_;
-    std::uint32_t band_;
+    band_allocator* bands_ = nullptr;
+    std::uint32_t band_ = band_allocator::no_owner;
 };
 } // namespace tau::shora

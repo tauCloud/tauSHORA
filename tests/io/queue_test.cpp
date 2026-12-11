@@ -558,3 +558,42 @@ void io_thread_queue_tests()
     check(q.reap(true) == 0 && t.done == after + 1, "a stopped queue completes nothing");
 }
 } // namespace tau::shora::test
+
+namespace tau::shora::test
+{
+// Sector-aligned buffers and their pool (RFC 0023 7.3, S1-12a), outside any io_uring build.
+void io_buffer_pool_tests()
+{
+    io::buffer b(5000);
+    check(
+        b.size() == 5000 && b.capacity() == 8192 && reinterpret_cast<std::uintptr_t>(b.span().data()) % 4096 == 0,
+        "a buffer is 4 KiB aligned, its capacity a multiple of 4 KiB"
+    );
+    rejects([&] { b.resize(8193); });
+    b.resize(8192);
+    check(b.size() == 8192, "a buffer grows within its capacity");
+    io::buffer_pool pool(12_KiB);
+    auto first = pool.acquire(4096);
+    auto second = pool.acquire(8192);
+    const auto* small = first.span().data();
+    const auto* large = second.span().data();
+    pool.release(std::move(second));
+    pool.release(std::move(first)); // 12 KiB kept
+    auto fit = pool.acquire(100);
+    check(fit.span().data() == small && fit.size() == 100, "the smallest kept buffer that fits is reused");
+    auto big = pool.acquire(8000);
+    check(big.span().data() == large && big.size() == 8000, "a larger kept buffer is reused");
+    pool.release(std::move(fit));
+    pool.release(std::move(big));
+    pool.release(io::buffer(4096)); // beyond the limit: freed
+    auto fresh = pool.acquire(8192);
+    auto other = pool.acquire(4096);
+    auto third = pool.acquire(4096);
+    check(
+        fresh.span().data() == large && other.span().data() == small && third.span().data() != small
+            && third.span().data() != large,
+        "the pool keeps at most its limit"
+    );
+    pool.release(io::buffer{}); // an empty buffer is ignored
+}
+} // namespace tau::shora::test

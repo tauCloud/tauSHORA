@@ -610,9 +610,10 @@ time (the commit lock). The invariants that the single mutex used to give for fr
   `busy`, which every failure path does.
 - **Commit timer.** A commit that leaves completions behind restarts the timer for them, so a steady
   writer gets one spontaneous commit per `commit_interval`, not two.
-- **`busy` is observable.** A write holds it across its member writes (until S1-12a's tickets), a
-  reset or finish across its synchronous commit and reclaim, a remap across its copy. Admission waits on
-  the zone's `idle` without L4 (R1). A capture records a busy zone's completed fields.
+- **`busy` is observable.** A reset or finish holds it across its synchronous commit and reclaim, a
+  remap across its copy, and (S1-12a) a zone operation or a first-band check while it drains the zone's
+  tickets; writes hold tickets instead (5.2). Admission waits on the zone's `idle` without L4 (R1). A
+  capture records a busy zone's completed fields.
 
 ### 4.5 Checkpoint and truncation
 
@@ -1015,6 +1016,45 @@ with `errc::io` until reassembly.
    batch, pop that batch from the FIFO head once all its writes have completed; this is the only way
    the derived `oldest_unrepresented_seq` moves forward. Release pins and budget.
 
+As delivered in S1-12a (no staging yet, so the contract is S1-8a's):
+
+- **Tickets.** A write or append is admitted under L4 shared and L5 against the state every admitted
+  write leaves (the last ticket's, or `current`), encoded there, queued in the zone's ticket FIFO and
+  its member writes submitted, all under L5, so they reach the queues in zone order (one request per
+  member, split at the 2 MiB adapter limit). Submission never blocks; an inline queue executes on submit,
+  so in inline mode the simulated write runs under L5. Encoding under L5 is a deviation until S1-14 makes
+  parity cheap. The submitting thread owns the ticket: its member writes complete on that thread (7.1),
+  which checks them (on_commit readback; a band close when no later ticket is in flight) once the ticket
+  heads its FIFO, and installs it under L4 shared and L5 (5.2 step 5). The installer also installs every
+  following ticket whose writes were checked, whoever owns it; each owner then finishes its own (FUA
+  commit, reclaim of a filled zone, budgets, the view's `done`), in submission order.
+- **Band checks.** A zone's first stripes on a band since assembly, a reset, a move of its band, or a
+  job that changes members or bands (replacement, rebuild, maintenance, repair) run `ensure_band` once,
+  with the zone busy and drained; later tickets trust their own submitted pointer (7.2). A first band is no longer committed synchronously: the commit after the write makes it durable,
+  and a crash before it leaves the band unowned; the next first-band allocation of a writable assembly
+  resets it before anything takes it (B1). Remaps with a copy still commit at once until S1-13.
+- **Budgets** (7.3, R6): before L4 a request waits for `queue_depth` member write slots (one per piece of
+  a member run, so member writes per member stay within it), `writeback_bytes` of what its ticket holds
+  at most (every member run, sized for the stripes it may seal, plus a tail), and `commit_hard_bytes` of
+  pending journal state, which a commit empties (inline mode runs it on the waiting thread). A request
+  larger than a whole budget runs alone. A thread that waits for admission, a budget, a busy zone, a
+  drain or the jobs lock (L3d) meanwhile completes its own tickets, and one that waits for a commit
+  completes them first, so nobody waits for a thread that waits for them. The run buffers are taken
+  from the pool before any lock. F8 does not exercise the budgets (removing the wait passes it); the
+  pipeline cases do.
+- **Prefetch** (R4): after submitting, the request reads the checksum and block-map pages its
+  installation will stage, with no zone lock. The installation stages them resident only
+  (`deferred_source::resident`); a page evicted since is read after releasing L4 and L5, from keys copied
+  under L5 (another thread's ticket may be installed and freed once they are released), and only after
+  two such misses does an installation read a page under L5.
+- **Ending.** A thread's finished tickets are unlinked before their completions run, so a `done` that
+  submits again cannot change the list being walked. A thread that finds its requests abandoned (another
+  thread met a cut) quiesces the engine itself, then poisons the array, then frees them.
+- **API** (7.5): `stripe_array::open_view(id)` returns a `volume_view` over a volume, or over the whole
+  array for an empty id. Writes and appends are pipelined; reads, FLUSH and zone operations complete in
+  `submit`. `write_zeroes` is not supported yet. The synchronous wrappers share the ticket path
+  (`submit_write`, then the caller's progress) rather than calling `run`.
+
 ### 5.3 What a capture records
 
 A zone delta covers the *representable prefix*: the sealed stripes whose member writes completed,
@@ -1074,6 +1114,7 @@ Acquire in increasing rank only.
 | L7 | `paged_index::mutex_` | tree, overlay, cache | only cold page loads (R4) |
 | L8 | `journal_pending::mutex_` | `completed_seq`, coverage, waiters, dirty-index set | never |
 | L9 | io queue inboxes | | never; no callbacks while held |
+| — | `io::buffer_pool::mutex_` (S1-12a) | the kept aligned buffers; an unranked leaf, nothing is taken under it | never |
 
 The catalog volume has its own rank, L3c, because `storage_pool::commit` writes it while holding the
 pool lock. A user volume's L2 is always taken before L3.
@@ -1100,21 +1141,20 @@ As delivered in S1-11 (deviations to revisit):
   exclusive across their copy, without the drain, until S1-13 moves them to the background. Every
   checkpoint holds L3e and L4 exclusive across its I/O, which is what keeps index captures invisible to
   requests (4.4); 4.5's lock-free steps 2–4 remain to do.
-- A write holds `busy` instead of a ticket across its member writes (synchronous member I/O) and copies
-  the zone's tail under L5; the stripes are encoded and written with no lock held.
+- A write holds a ticket, not `busy`, across its member writes (S1-12a, 5.2).
 - Reads keep L4 shared across their member I/O until S1-15; they snapshot each zone under L5, pin its
   band, and redo the read when the generation or band changed (above). L4 prefers writers, so a waiting
   capture is never starved by reads.
 - Everything a job may change and a request reads without L4 (the volume map, leases, devices, the
   rebuild and maintenance state, the zone table's shape) changes only in a drained exclusive section.
-- Admission budgets (`commit_hard_bytes`, `writeback_bytes`, R6) arrive with S1-12a.
-- A write's completion holds L4 shared and L5 while it stages a block-map change, which may load a
-  cold map page (R4: L7 across a page read). Prefetching the pages at admission is planned with S1-12a.
+- Admission budgets (`commit_hard_bytes`, `writeback_bytes`, `queue_depth`, R6) arrived with S1-12a.
+- A write's installation holds L4 shared and L5 while it stages its checksum and block-map changes; since
+  S1-12a it stages only cached pages, which the request prefetched with no zone lock (5.2).
 - A cut (a simulated power cut or a backend fault) makes `io::engine::abandon_all` drop every thread's
   requests, not only the batch that met it; the other batches fail with `errc::io` and the array is
   poisoned, as after any power cut.
-- Draining is not fair: back-to-back jobs can keep admission closed and starve requests. Admission
-  budgets and job pacing in S1-12 address it.
+- Draining is fair since S1-12a: a job closes admission only once every request that waited while the
+  previous job held it closed has entered. Job pacing remains for S1-12b.
 - The commit thread starts with the array whenever `threads` is set, including on an assembly that is
   not writable yet; it does nothing until requests complete.
 - F8 as delivered (`native concurrency *`, `tests/array/concurrency_test.cpp`) runs seven threads on a
@@ -1234,7 +1274,8 @@ S1-9 delivers the hosted side as `io::engine` (one queue per device; `automatic`
 `io::batch`, which submits a set of requests, waits for all of them and never returns or throws with
 one in flight. From S1-11 every member zone operation of the array (reclaim's resets, finishes and
 closes, the close after a stripe write or a remap copy, rebuild's and maintenance's) goes through a
-batch; foreground data writes and reads still call the devices directly until S1-12a.
+batch; foreground data writes go through the queues from S1-12a (tickets, 5.2), and reads still call the
+devices directly until S1-15.
 
 B1 across backends (S1-8a1 review): a released band becomes reclaimable when its release transaction
 is durable, so an asynchronous backend must submit a reclaim's zone reset only after that
@@ -1251,8 +1292,9 @@ As delivered in S1-10 (deviations to revisit):
   flush domain.
 - The issuer wakes through an eventfd read it keeps armed in the ring, not `io_uring_register_eventfd`.
 - A request whose buffer, offset or length is not aligned to the logical block size runs on the helper
-  thread through the synchronous adapter. Journal buffers are not sector-aligned, so until the 7.3
-  buffer pools arrive (S1-11/S1-12) journal FUA writes on Linux members take the helper path.
+  thread through the synchronous adapter. Since S1-12a the journal encodes its groups, and tickets their
+  member runs, into 4 KiB-aligned buffers from `io::buffer_pool`s (7.3), so both take the ring;
+  `io::engine::paths()` counts the ring and helper writes.
 - On a zoned device a zone operation joins its zone's write order (it waits for the zone's writes in
   progress and later writes wait for it), so the submitted WP is never stale.
 
@@ -1260,7 +1302,7 @@ As delivered in S1-10 (deviations to revisit):
 
 | Option | Default | Bound |
 |---|---|---|
-| `queue_depth` | 32 per member | ring size |
+| `queue_depth` | 32 per member | ring size; from S1-12a the tickets in flight per array, so member writes per member (an admission limit). `io::queue::depth()` reports what a backend has in progress at once: 1 for inline and thread queues, the ring size, and for simulated queues the reorder window of each submitter's oldest pending requests (only zone order makes one thread wait for another's request) |
 | `zone_write_depth` | 1 | in-flight writes per member band |
 | `writeback_bytes` | 256 MiB (0 disables staging) | staging plus in-flight write buffers |
 | `zone_batch_bytes` | min(8 MiB × data members, writeback / 16) | per-zone staging |

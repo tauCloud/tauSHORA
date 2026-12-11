@@ -270,8 +270,10 @@ private:
         return r.offset / (g.zone_blocks * g.block_size);
     }
 
-    // Pending request `i` is `submitter`'s and no earlier pending request of its queue shares its band.
-    // The shared mutex is held.
+    // Pending request `i` is `submitter`'s, it is among the submitter's first depth() pending requests of
+    // its queue (the seeded order reorders within that window), and no earlier pending request of its
+    // queue shares its band. Only the zone order makes one thread wait for another's request, as on every
+    // real backend; the window never does. The shared mutex is held.
     bool is_eligible(std::size_t i, const void* submitter) const noexcept
     {
         const auto& p = state_.pending[i];
@@ -281,16 +283,23 @@ private:
         }
         const auto& owner = *static_cast<const local_queue*>(p.owner);
         const auto b = owner.band(*p.r);
-        if (b == UINT64_MAX)
+        std::size_t earlier = 0;
+        for (const auto& other : state_.pending)
         {
-            return true;
+            if (other.owner != p.owner || other.sequence >= p.sequence)
+            {
+                continue;
+            }
+            if (b != UINT64_MAX && owner.band(*other.r) == b)
+            {
+                return false;
+            }
+            if (other.r->submitter == submitter && ++earlier >= state_.depth)
+            {
+                return false;
+            }
         }
-        return std::none_of(
-            state_.pending.begin(),
-            state_.pending.end(),
-            [&](const auto& other)
-            { return other.owner == p.owner && other.sequence < p.sequence && owner.band(*other.r) == b; }
-        );
+        return true;
     }
 
     std::size_t eligible_count(const void* submitter) const noexcept
@@ -427,6 +436,83 @@ std::vector<sim_event> engine::trace() const
 {
     const std::scoped_lock lock(state_->mutex);
     return state_->trace;
+}
+
+uring_paths engine::paths() const
+{
+    return {
+        .ring_writes = state_->ring_writes,
+        .helper_writes = state_->helper_writes,
+        .ring_fua = state_->ring_fua,
+        .helper_fua = state_->helper_fua,
+    };
+}
+
+buffer::buffer(std::size_t bytes)
+    : data_(
+          static_cast<std::uint8_t*>(
+              ::operator new[]((bytes + alignment - 1) / alignment * alignment, std::align_val_t{alignment})
+          )
+      )
+    , size_(bytes)
+    , capacity_((bytes + alignment - 1) / alignment * alignment)
+{
+}
+
+void buffer::release::operator()(std::uint8_t* bytes) const noexcept
+{
+    ::operator delete[](bytes, std::align_val_t{alignment});
+}
+
+void buffer::resize(std::size_t bytes)
+{
+    require(bytes <= capacity_, errc::bounds, "an I/O buffer grows only within its capacity");
+    size_ = bytes;
+}
+
+buffer buffer_pool::acquire(std::size_t bytes)
+{
+    {
+        const std::scoped_lock lock(mutex_);
+        // The smallest kept buffer that is large enough.
+        auto best = kept_.end();
+        for (auto it = kept_.begin(); it != kept_.end(); ++it)
+        {
+            if (it->capacity() >= bytes && (best == kept_.end() || it->capacity() < best->capacity()))
+            {
+                best = it;
+            }
+        }
+        if (best != kept_.end())
+        {
+            auto out = std::move(*best);
+            *best = std::move(kept_.back());
+            kept_.pop_back();
+            held_ -= out.capacity();
+            out.resize(bytes);
+            return out;
+        }
+    }
+    return buffer(bytes);
+}
+
+void buffer_pool::release(buffer b) noexcept
+{
+    const auto capacity = b.capacity();
+    const std::scoped_lock lock(mutex_);
+    if (capacity == 0 || held_ + capacity > limit_)
+    {
+        return; // freed
+    }
+    try
+    {
+        kept_.push_back(std::move(b));
+        held_ += capacity;
+    }
+    catch (...)
+    {
+        return; // freed when the bookkeeping cannot grow
+    }
 }
 
 void batch::add(queue& q, opcode op, std::uint64_t offset)

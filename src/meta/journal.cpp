@@ -242,12 +242,16 @@ void journal::commit(checkpoint_store& store, const journal_transaction& txn, co
     }
     // Encode every copy. The copies a member receives are adjacent in its ring, so each member gets one
     // buffer and one FUA write.
+    // The buffers are sector-aligned and come from the journal's pool (7.3), so a member that submits
+    // directly (io_uring) takes them on its ring, not on its helper thread (S1-12a). Padding is zero.
     const auto slots = descriptor_.replicas.members;
-    std::vector<byte_buffer> buffers(slots);
+    std::vector<io::buffer> buffers;
+    buffers.reserve(slots);
     std::vector<std::size_t> filled(slots, 0);
     for (std::uint32_t slot = 0; slot < slots; ++slot)
     {
-        buffers[slot].resize(static_cast<std::size_t>(placed[slot]));
+        auto& b = buffers.emplace_back(buffers_.acquire(static_cast<std::size_t>(placed[slot])));
+        std::ranges::fill(b.span(), std::uint8_t{0});
     }
     auto prev = prev_;
     auto copies = copies_;
@@ -270,9 +274,8 @@ void journal::commit(checkpoint_store& store, const journal_transaction& txn, co
                 .replica = static_cast<std::uint8_t>(i),
                 .replica_count = static_cast<std::uint8_t>(descriptor_.replicas.replicas),
             };
-            filled[slot] += value_or_throw(
-                jf::encode_group(header, txn.payload(g), std::span(buffers[slot]).subspan(filled[slot]))
-            );
+            filled[slot] +=
+                value_or_throw(jf::encode_group(header, txn.payload(g), buffers[slot].span().subspan(filled[slot])));
             prev[slot] = lsn;
             ++copies[slot];
         }
@@ -280,9 +283,9 @@ void journal::commit(checkpoint_store& store, const journal_transaction& txn, co
     std::vector<checkpoint_store::member_write> writes;
     for (std::uint32_t slot = 0; slot < slots; ++slot)
     {
-        if (!buffers[slot].empty())
+        if (buffers[slot].size() != 0)
         {
-            writes.push_back({.member = slot, .offset = region_offset_ + tail_[slot], .bytes = buffers[slot]});
+            writes.push_back({.member = slot, .offset = region_offset_ + tail_[slot], .bytes = buffers[slot].span()});
         }
     }
     try
@@ -302,6 +305,7 @@ void journal::commit(checkpoint_store& store, const journal_transaction& txn, co
     for (std::uint32_t slot = 0; slot < slots; ++slot)
     {
         tail_[slot] += placed[slot];
+        buffers_.release(std::move(buffers[slot]));
     }
     prev_ = std::move(prev);
     copies_ = std::move(copies);

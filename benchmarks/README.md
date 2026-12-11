@@ -148,12 +148,12 @@ workload passes, or `null` where it uses the engine's default (`on_commit`
 today). Every profile starts from a fresh array; volume creation and the
 translated volume's initial fill are outside the measurement.
 `queue_depth_requested` is the RFC's workload depth; `queue_depth_effective` is
-the largest number of requests the driver had in flight, which today's
-synchronous API keeps at 1.
+the largest number of requests the driver had in flight: 16 for the sequential
+workload (S1-12a), 1 for the others, which use the synchronous API.
 
 | Workload | Requests | Definition |
 |---|---:|---|
-| sequential 1 MiB | 64 | `write_volume` of 1 MiB with `on_commit` at the write pointer through a 4-zone volume, one FLUSH at the end. RFC 0023 asks for QD16; it runs at QD1. |
+| sequential 1 MiB | 64 | From S1-12a: 1 MiB writes at the write pointer through a `volume_view` of a 4-zone volume, 16 in flight, with the engine's default verification (`on_read`), one FLUSH at the end; the model runs queued (below). Until S1-12a: `write_volume` with `on_commit` at QD1. |
 | append 4 KiB, FLUSH every N | 1024 | `append_volume` of 4 KiB to one zone, `flush()` after every N appends (N = 1 and 32). |
 | 4 streams, 128 KiB | 256 | `append_volume` of 128 KiB round-robin over 4 zones (requested QD4), one FLUSH at the end. |
 | translated 4 KiB overwrite | 2048 | `block_volume::write` of one 4 KiB block at a seeded uniform LBA over 4,096 populated blocks (format default, 4-zone native volume), one FLUSH at the end. |
@@ -213,3 +213,31 @@ No row issued a FUA write. Reading the baseline:
   Linux member no drive I/O, while each `write_run` adds a hidden report.
 - RAID10×4 and RAID6×4 have the same shard geometry (two data and two redundant
   64 KiB shards per stripe) and therefore identical counts.
+
+## S1-12a: the pipelined sequential workload
+
+The sequential workload now keeps 16 requests in flight through the asynchronous
+API, and the model runs **queued** (`timing_model::set_queued`): a command
+starts once the host has issued it and its disk has finished the commands
+issued before it, and the host waits only for reads and zone reports (their
+results feed it), for the request the driver waits for, and in `sync()`. A
+request's virtual completion is when the last command issued while submitting
+it ends; the engine completes one zone's writes in order. The other workloads
+keep the S1-3 phase model at QD1, so their rows are unchanged.
+
+RAID0×4, 64 requests of 1 MiB (exact counters, then virtual time):
+
+| Engine and driver | Verification | QD | Reads during writes | Virtual MiB/s |
+|---|---|---:|---:|---:|
+| S1-11 (beb09bb), `write_volume` | `on_commit` | 1 | 256 | 87.97 |
+| S1-11 (beb09bb), `write_volume` | `on_read` | 1 | 0 | 449.39 |
+| S1-12a, `volume_view` | `on_read` | 16 | 0 | 649.75 |
+
+The S1-12a row issues no per-write zone reports or closes: a zone's first stripes
+check its band once (24 engine zone report calls, 8 drive reports in all), the
+first band is committed by the FLUSH instead of at once (1 commit: 4 member
+flushes and 1 FUA write), and the band is closed only when no later write is in
+flight. The rest of the virtual time is the members' transfer and the end FLUSH.
+RAID10×4 and RAID6×4 reach 384.66 and RAID5×4 522.47 virtual MiB/s, all with 0
+reads during writes.
+

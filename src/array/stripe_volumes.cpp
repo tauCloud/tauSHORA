@@ -425,3 +425,141 @@ void stripe_array::manage_volume(
     manage_zone_op(zone, operation, lease);
 }
 } // namespace tau::shora
+
+namespace tau::shora
+{
+std::unique_ptr<volume_view> stripe_array::open_view(const std::string& id)
+{
+    auto lease = id.empty() ? std::shared_ptr<void>{} : acquire_volume(id);
+    return std::unique_ptr<volume_view>(new volume_view(*this, id, std::move(lease)));
+}
+
+volume_view::volume_view(stripe_array& array, std::string id, std::shared_ptr<void> lease)
+    : array_(array)
+    , id_(std::move(id))
+    , lease_(std::move(lease))
+{
+}
+
+volume_view::~volume_view()
+{
+    try
+    {
+        while (array_.progress(true))
+        {
+        }
+    }
+    catch (...)
+    {
+        // A cut or a poison: the thread's requests were completed with errors or abandoned.
+        return;
+    }
+}
+
+std::pair<std::uint32_t, std::uint64_t> volume_view::zone_of(std::uint64_t lba) const
+{
+    const auto blocks = array_.zone_blocks();
+    const auto index = lba / blocks;
+    if (id_.empty())
+    {
+        require(index < UINT32_MAX, errc::bounds, "native request out of bounds");
+        return {static_cast<std::uint32_t>(index), index * blocks};
+    }
+    // The volume map changes only in drained exclusive sections.
+    const std::shared_lock state(array_.sync_->state);
+    const auto& extents = array_.volume(id_);
+    require(index < extents.size(), errc::bounds, "native volume request out of bounds");
+    return {extents[index], index * blocks};
+}
+
+void volume_view::submit(volume_request& r)
+{
+    r.completed = false;
+    r.result = {};
+    auto complete = [&r](status result)
+    {
+        r.result = result;
+        r.completed = true;
+        if (r.done != nullptr)
+        {
+            r.done(r);
+        }
+    };
+    try
+    {
+        switch (r.op)
+        {
+            case volume_op::write:
+            case volume_op::append:
+            {
+                const auto [zone, base] = zone_of(r.lba);
+                const auto relative = r.op == volume_op::append ? UINT64_MAX : r.lba - base;
+                // D8: every write is FUA (2.5).
+                array_.submit_write(
+                    zone,
+                    relative,
+                    r.data,
+                    lease_,
+                    nullptr,
+                    default_stripe_verification,
+                    r.fua || per_request_durability,
+                    base,
+                    r,
+                    true
+                );
+                return;
+            }
+            case volume_op::read:
+            {
+                require(r.data.size() / array_.block_size() >= r.blocks, errc::invalid, "native read buffer too small");
+                const auto bytes =
+                    id_.empty() ? array_.read(r.lba, r.blocks) : array_.read_volume(id_, r.lba, r.blocks);
+                std::ranges::copy(bytes, r.data.begin());
+                r.result_lba = r.lba;
+                break;
+            }
+            case volume_op::flush:
+                array_.flush();
+                break;
+            case volume_op::write_zeroes:
+                throw error(errc::unsupported, "native write_zeroes is not supported");
+            default:
+            {
+                const auto [zone, base] = zone_of(r.lba);
+                const auto kind = r.op == volume_op::open     ? zone_op::open
+                                  : r.op == volume_op::close  ? zone_op::close
+                                  : r.op == volume_op::finish ? zone_op::finish
+                                                              : zone_op::reset;
+                array_.manage_zone_op(zone, kind, lease_);
+                r.result_lba = base;
+                break;
+            }
+        }
+    }
+    catch (const error& e)
+    {
+        if (!r.completed)
+        {
+            complete(fail(e.code, "native volume request failed"));
+        }
+        return;
+    }
+    complete({});
+}
+
+status volume_view::run(volume_request& r)
+{
+    submit(r);
+    while (!r.completed)
+    {
+        require(array_.progress(true) || r.completed, errc::invalid, "a native request was lost");
+    }
+    return r.result;
+}
+
+bool volume_view::poll(bool wait)
+{
+    (void)array_.progress(wait);
+    return array_.owns_tickets();
+}
+} // namespace tau::shora

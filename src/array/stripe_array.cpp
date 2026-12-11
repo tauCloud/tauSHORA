@@ -390,10 +390,19 @@ void stripe_array::wait_idle(
     auto& r = zones_[index];
     while (r.busy)
     {
-        // Never wait with L4: the busy zone's owner may need a capture to finish (R1).
+        // Never wait with L4: the busy zone's owner may need a capture to finish (R1). A thread with
+        // writes in flight completes them meanwhile: the busy zone's owner may be draining them.
         state.unlock();
-        r.idle->wait(zone, [&] { return !r.busy || poisoned_; });
-        zone.unlock();
+        if (owns_tickets())
+        {
+            zone.unlock();
+            (void)progress(true);
+        }
+        else
+        {
+            r.idle->wait(zone, [&] { return !r.busy || poisoned_; });
+            zone.unlock();
+        }
         state.lock();
         zone.lock();
         require_live();

@@ -283,6 +283,10 @@ private:
         {
             bands_.push_back(band);
         }
+        if (r.op == opcode::write)
+        {
+            state_.count_write(to == path::ring, r.fua);
+        }
         if (to == path::helper)
         {
             helper_list_.push(r);

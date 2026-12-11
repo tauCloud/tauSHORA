@@ -87,6 +87,16 @@ public:
     void count_engine_report(std::uint32_t member);
     // The host waits for every issued command. Returns the virtual time afterwards.
     std::uint64_t sync();
+    // Queued mode (S1-12a), for a host that keeps several requests in flight: a command starts once the
+    // host has issued it and its disk has finished the commands issued before it; the host waits only for
+    // reads and zone reports, whose results it needs, and in wait_until() and sync(). Off: the phases
+    // above, for a host that waits for each request.
+    void set_queued(bool queued);
+    // The host's current virtual time, and when every command issued so far has completed.
+    std::uint64_t now() const;
+    std::uint64_t horizon() const;
+    // The host waits until virtual time `ns` (a request it waits for completes then).
+    void wait_until(std::uint64_t ns);
     std::vector<member_io_counters> counters() const;
     member_io_counters totals() const;
     // Token shared by both views of one member: a flush on either drains both.
@@ -129,6 +139,7 @@ private:
     std::vector<disk> disks_;
     std::uint64_t issue_at_ = 0, horizon_ = 0;
     std::optional<std::uint32_t> last_member_;
+    bool queued_ = false;
     std::uint64_t transfer_ns(std::uint64_t bytes) const;
 };
 

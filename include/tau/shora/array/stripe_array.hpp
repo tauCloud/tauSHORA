@@ -98,12 +98,22 @@ struct array_options
     std::uint32_t threads = 0;
     // Threaded mode: a commit starts once this much journal state is pending (4.4).
     std::uint64_t commit_soft_bytes = 256_KiB;
+    // Admission budgets (5.2 step 1, 7.3, S1-12a); a request waits for them before it takes L4 (R6).
+    // Member writes in flight per member (each piece of a member run takes one), and the memory the writes
+    // in flight hold: their member runs, parity included, and tails.
+    std::uint32_t queue_depth = 32;
+    std::uint64_t writeback_bytes = 256_MiB;
+    // Pending journal state: beyond it, admission waits for a commit (inline mode runs it).
+    std::uint64_t commit_hard_bytes = 4_MiB;
     // Tests only: called at named points of the lock split, on the thread that reaches them, so a test
     // can hold a thread there. "reclaim.claimed" (band; the band is pinned, no lock held),
     // "reclaim.finishing" (band; a full zone's band about to be pinned for its finish, no lock held),
     // "barrier.flushed" (after the barrier's flushes, before the FUA writes; the commit lock held),
     // "commit.fits" (returning true makes the captured transaction not fit, so a checkpoint
-    // supersedes it; L4 not held). The return value matters only at "commit.fits".
+    // supersedes it; L4 not held), "ticket.written" (zone; a write's member writes completed, before
+    // it may be installed; no lock held), "jobs.drained" (a job or administration closed admission and
+    // drained the requests; L3d held), "admission.woken" (a request waiting for admission woke; no lock
+    // held). The return value matters only at "commit.fits".
     std::function<bool(const char* point, std::uint64_t value)> test_hook;
 };
 
@@ -116,6 +126,76 @@ struct stripe_concurrency_stats
     std::uint64_t overlapped = 0;
     std::uint64_t captures = 0;       // journal transactions captured under L4
     std::uint64_t thread_commits = 0; // commit rounds the commit thread ran
+    // S1-12a: writes admitted while an earlier write of their zone was still in flight, and requests
+    // that waited for an admission budget.
+    std::uint64_t pipelined = 0;
+    std::uint64_t budget_waits = 0;
+    // Installations that found an index page cold and released their locks to read it (R4): the
+    // prefetch at admission missed it.
+    std::uint64_t cold_retries = 0;
+};
+
+// The asynchronous array API (RFC 0023 7.5, S1-12a).
+enum class volume_op : std::uint8_t
+{
+    read,
+    write,
+    append,
+    write_zeroes, // not supported yet: completes with errc::unsupported
+    flush,
+    open,
+    close,
+    finish,
+    reset
+};
+
+// Caller-owned from submit() until it completes; `completed` is set, then `done` runs (if set), on the
+// submitting thread. LBAs are the view's: a volume's own, or the array's for a view of the whole array.
+struct volume_request
+{
+    volume_op op = volume_op::read;
+    bool fua = false;
+    std::uint64_t lba = 0;        // any LBA of the zone for append, open, close, finish and reset
+    std::uint32_t blocks = 0;     // read: into `data`, which holds at least that many
+    std::span<std::uint8_t> data; // write and append: the bytes; only read
+    std::uint64_t result_lba = 0; // where a write or append went
+    status result{};
+    void (*done)(volume_request&) noexcept = nullptr;
+    void* context = nullptr;
+    bool completed = false;
+};
+
+class stripe_array;
+
+// A writer's view of one volume, or of the whole array, holding its lease (7.5). Writes and appends are
+// pipelined: submit() admits them, writes their stripes to the members and returns, and they complete
+// in zone order once their member writes have (tickets, 5.2). Reads, FLUSH and zone operations complete
+// within submit(). Completions are delivered to the submitting thread when it calls poll() or run().
+class volume_view
+{
+public:
+    volume_view(const volume_view&) = delete;
+    volume_view& operator=(const volume_view&) = delete;
+    volume_view(volume_view&&) = delete;
+    volume_view& operator=(volume_view&&) = delete;
+    // Completes the calling thread's requests first.
+    ~volume_view();
+    // Waits only for the admission budgets (R6), progressing the caller's own requests meanwhile.
+    void submit(volume_request& r);
+    status run(volume_request& r);
+    // Completes the calling thread's finished requests of the array and runs their `done`; with `wait`,
+    // waits for progress first. False when the thread has nothing in flight on the array.
+    bool poll(bool wait);
+
+private:
+    friend class stripe_array;
+    volume_view(stripe_array& array, std::string id, std::shared_ptr<void> lease);
+    // The array zone of view LBA `lba`, and the view LBA its zone starts at.
+    std::pair<std::uint32_t, std::uint64_t> zone_of(std::uint64_t lba) const;
+
+    stripe_array& array_;
+    std::string id_;
+    std::shared_ptr<void> lease_;
 };
 
 // The journal descriptor of the durable native checkpoint (RFC 0023 3.3), as v8 stores it.
@@ -217,6 +297,9 @@ public:
     // Exclusive in-process view. Mutations of its zones require this capability;
     // releasing it permits another view to recover the volume's current state.
     std::shared_ptr<void> acquire_volume(const std::string& id);
+    // The asynchronous API (7.5) for volume `id`, whose lease the view holds, or for the whole array when
+    // `id` is empty (array LBAs, no lease).
+    std::unique_ptr<volume_view> open_view(const std::string& id = {});
     byte_buffer read_volume(const std::string& id, std::uint64_t lba, std::uint32_t blocks) const;
 
     struct index_update
@@ -325,6 +408,7 @@ public:
 private:
     friend class storage_pool;
     friend class block_volume;
+    friend class volume_view;
     std::function<byte_buffer()> record_read(
         const std::string& id,
         std::uint64_t lba,
@@ -406,6 +490,59 @@ private:
     static zone_mapping band_view(const zone_mapping& zone, std::uint32_t band);
     void resize_zones(std::uint32_t count);
     void count_zones();
+    // A write or append from admission to completion (5.1, 5.2, S1-12a); stripe_internal.hpp.
+    struct write_ticket;
+    // The calling thread's tickets, of any array, until it finishes them.
+    static write_ticket*& own_tickets() noexcept;
+    bool owns_tickets() const noexcept;
+    // The admission budgets (7.3), before L4 (R6): array_options::queue_depth tickets, writeback_bytes of
+    // write buffers and commit_hard_bytes of pending journal state. Progresses the caller's own tickets
+    // while it waits.
+    void reserve_budget(std::uint64_t bytes, std::uint32_t slots);
+    void release_budget(std::uint64_t bytes, std::uint32_t slots) noexcept;
+    // Admits a write or append (5.2), submits its member writes and returns; its completion fills `owner`
+    // with result_lba = `base` + the zone-relative LBA written. `relative` is UINT64_MAX to append. With
+    // `finish`, the ticket's own completion makes it durable when FUA and reclaims a filled zone; the
+    // synchronous wrappers do that themselves. Throws when it is not admitted.
+    void submit_write(
+        std::uint32_t index,
+        std::uint64_t relative,
+        std::span<const std::uint8_t> bytes,
+        const std::shared_ptr<void>& lease,
+        const index_update* update,
+        stripe_verification verification,
+        bool fua,
+        std::uint64_t base,
+        volume_request& owner,
+        bool finish
+    );
+    // Delivers the calling thread's completed member writes, installs what is ready in zone order and
+    // finishes the thread's installed tickets; with `wait`, first waits until something of the thread's
+    // can progress. False when the thread has no ticket on this array. No lock may be held.
+    bool progress(bool wait);
+    void handle_written(write_ticket& t);
+    bool finish_own();
+    // Installs, in zone order, the zone's tickets whose member writes completed (5.2 step 5).
+    void install_ready(std::uint32_t index);
+    enum class staged : std::uint8_t
+    {
+        applied,
+        full, // an overlay is full (J7): checkpoint and retry
+        cold  // a resident change needs a page that is not cached: prefetch and retry
+    };
+    // The ticket's completion under L4 shared and its zone's lock.
+    staged install(write_ticket& t, deferred_source source);
+    struct prefetch_set;
+    // Under the ticket's zone lock: what prefetch() reads, copied.
+    prefetch_set prefetch_keys(const write_ticket& t) const;
+    void prefetch(const prefetch_set& keys) const;
+    // The thread's ended tickets (a list through next_own), each with its result in `failure`: resources
+    // released for all of them first, then `owner` completed and the ticket freed, one by one.
+    void end_tickets(write_ticket* ended) noexcept;
+    // After a cut: every ticket the thread owns on this array is failed and freed (its I/O is abandoned).
+    void abandon_own() noexcept;
+    // Waits, the zone held busy by the caller and no lock held, until no ticket of it is in flight.
+    void drain_zone(std::uint32_t index);
     // Counts one completed request (4.4) and returns its completion number; the first after a commit
     // starts the commit timer. Takes L8.
     std::uint64_t complete(std::uint64_t journal_bytes = 0);
@@ -495,12 +632,13 @@ private:
     // checkpoint flushes anyway.
     void data_barrier(bool skip_metadata);
     // Applies a change of an embedded index to its overlay and records it for the next commit, under the
-    // index's staging lock; L4 is held. False, with nothing changed, when the overlay is full (J7): the
-    // caller releases its locks, checkpoints and retries.
-    bool stage_index(
+    // index's staging lock; L4 is held. staged::full, with nothing changed, when the overlay is full (J7):
+    // the caller releases its locks, checkpoints and retries; staged::cold likewise for a resident source.
+    staged stage_index(
         index_state& item,
         std::span<const paged_index::index_change> changes,
-        const std::optional<byte_buffer>& context
+        const std::optional<byte_buffer>& context,
+        deferred_source source = deferred_source::request
     );
     // Some deferred index overlay should be checkpointed (4.5).
     bool overlay_due() const;
@@ -528,8 +666,14 @@ private:
     bool checksum_ready() const;
     void create_checksum_index();
     std::vector<std::uint32_t> stripe_checksums(const zone_mapping& zone, std::size_t stripe) const;
-    // False when the checksum overlay is full (J7); a retry after a checkpoint reapplies the same values.
-    bool persist_checksums(std::uint32_t zone, std::size_t first, const std::vector<std::vector<std::uint32_t>>& sums);
+    // staged::full when the checksum overlay is full (J7): a retry after a checkpoint reapplies the same
+    // values; staged::cold only for a resident source.
+    staged persist_checksums(
+        std::uint32_t zone,
+        std::size_t first,
+        const std::vector<std::vector<std::uint32_t>>& sums,
+        deferred_source source = deferred_source::request
+    );
     // Checksum index changes for consecutive stripes from `first`, one CRC per member each.
     std::vector<paged_index::index_change> checksum_changes(
         std::uint32_t zone,
@@ -589,9 +733,9 @@ private:
     // the array drained.
     void remap(std::uint32_t index, bool force, std::unique_lock<ranked_shared_mutex>& state);
     void authorize_zone(std::uint32_t zone, const std::shared_ptr<void>& lease) const;
-    // A write or append (5.2): admission under L4 shared and L5, the stripes written with no lock held
-    // while the zone is busy, then the completion installed under L4 shared and L5. `relative` is the
-    // zone-relative LBA, or UINT64_MAX to append; returns the LBA written.
+    // A synchronous write or append (5.2): submit_write, then the calling thread's progress until its
+    // ticket completes. `relative` is the zone-relative LBA, or UINT64_MAX to append; returns the LBA
+    // written.
     std::uint64_t write_zone(
         std::uint32_t index,
         std::uint64_t relative,

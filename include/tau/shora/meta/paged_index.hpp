@@ -23,7 +23,10 @@ enum class index_publication : std::uint8_t
 enum class deferred_source : std::uint8_t
 {
     request,
-    replay
+    replay,
+    // A request that must not read media (S1-12a): a node it would load is not cached, so the batch is
+    // refused, nothing changed, and apply_deferred returns false. The caller prefetches and retries.
+    resident
 };
 
 // Persistent fixed-value radix index on protected HDD conventional metadata.
@@ -147,12 +150,16 @@ public:
     // Replay, on a writable or a read-only assembly, rebuilds changes requests admitted, in batches
     // that need not match theirs, so neither the dirty limit nor the reserve applies: the overlay can
     // be that limit plus the capture that was in flight. Only an overlay with more nodes than the
-    // arena has pages is refused (errc::bounds).
-    void apply_deferred(
+    // arena has pages is refused (errc::bounds). Returns false only for a resident batch that needs a
+    // node that is not cached.
+    bool apply_deferred(
         std::span<const index_change> input,
         std::optional<byte_buffer> context = {},
         deferred_source source = deferred_source::request
     );
+    // Loads into the cache every node a batch of these changes visits (S1-12a): a request reads cold
+    // pages here, under the index's own lock only, before it stages the batch with its zone locked.
+    void prefetch(std::span<const index_change> changes) const;
     // Encodes the overlay children-first into pages of generation `next_sequence`, which must be the
     // store's next sequence, in slots free in the durable bitmap and not taken earlier in this capture;
     // the slots the overlay replaces go to `retire`. A capture never writes a page the durable tree
@@ -310,6 +317,8 @@ private:
         std::size_t added = 0;
         std::uint64_t entries = 0;
         std::uint64_t limit = 0; // nodes the batch may visit
+        bool resident = false;   // must not load: a cold node sets `cold` instead
+        bool cold = false;
     };
 
     bool stage(
