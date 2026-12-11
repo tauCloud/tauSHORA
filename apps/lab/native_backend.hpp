@@ -12,7 +12,8 @@ struct native_session
     tau::shora::physical_geometry geometry;
 };
 
-inline native_session open_native(const std::vector<std::string>& paths, bool read_only = false)
+// `batch_mib`: the array's zone_batch_bytes in MiB, 0 for its default (RFC 0023 5.2, 7.3).
+inline native_session open_native(const std::vector<std::string>& paths, bool read_only = false, unsigned batch_mib = 0)
 {
     using namespace tau::shora;
     auto members = open_zoned_members(paths, !read_only);
@@ -28,7 +29,9 @@ inline native_session open_native(const std::vector<std::string>& paths, bool re
         {
         }
     }
-    auto array = std::make_shared<stripe_array>(std::move(store), members.data);
+    array_options options;
+    options.zone_batch_bytes = static_cast<std::uint64_t>(batch_mib) << 20;
+    auto array = std::make_shared<stripe_array>(std::move(store), members.data, options);
     // Index reconstruction is part of metadata assembly before exposing writes.
     // A paused native data-copy job remains paused through this preparation.
     if (!read_only)
@@ -50,7 +53,6 @@ class native_backend final : public export_backend
     std::uint64_t read_batches_ = 0, read_tags_ = 0, random_tags_ = 0;
     std::optional<tau::shora::lab::read_workers> read_workers_;
     bool read_only_;
-    std::shared_ptr<tau::shora::lab::native_write_buffer> write_buffer_;
 
 public:
     static int error_code(tau::shora::errc code)
@@ -88,10 +90,7 @@ public:
         std::string volume,
         const native_session& session,
         std::uint32_t reserved_zones = 0,
-        bool read_only = false,
-        bool buffered = false,
-        tau::shora::stripe_verification verification = tau::shora::stripe_verification::on_commit,
-        unsigned batch_mib = 64
+        bool read_only = false
     )
         : array_(session.array)
         , lease_(array_->acquire_volume(volume))
@@ -100,24 +99,14 @@ public:
     {
         using namespace tau::shora;
         array_->enable_fragment_cache();
-        if (buffered)
-        {
-            write_buffer_ = std::make_shared<lab::native_write_buffer>(
-                *array_,
-                volume_,
-                lease_,
-                verification,
-                static_cast<std::size_t>(batch_mib) << 20
-            );
-        }
         auto zones = array_->report_volume(volume_);
         auto factor = array_->block_size() / 512;
         auto& p = parameters_;
         p.len = sizeof(p);
         p.types = UBLK_PARAM_TYPE_BASIC | UBLK_PARAM_TYPE_ZONED;
-        // A native write completes before it is durable (RFC 0023 2.7): the cache is volatile except in
-        // the D8 build, where every write is FUA.
-        p.basic.attrs = UBLK_ATTR_FUA | (buffered || !per_request_durability ? UBLK_ATTR_VOLATILE_CACHE : 0)
+        // A native write completes before it is durable, staged in the array's RAM or in the members' caches
+        // (RFC 0023 2.7): the cache is volatile except in the D8 build, where every write is FUA.
+        p.basic.attrs = UBLK_ATTR_FUA | (!per_request_durability ? UBLK_ATTR_VOLATILE_CACHE : 0)
                         | (read_only_ ? UBLK_ATTR_READ_ONLY : 0);
         p.basic.logical_bs_shift = static_cast<__u8>(std::countr_zero(array_->block_size()));
         p.basic.physical_bs_shift = p.basic.logical_bs_shift;
@@ -204,10 +193,6 @@ public:
         {
             if (count < 2 && first.nr_sectors == 8)
             {
-                if (write_buffer_)
-                {
-                    write_buffer_->flush();
-                }
                 std::vector<lab::read_workers::read_function> reads;
                 for (auto tag : tags)
                 {
@@ -247,10 +232,6 @@ public:
                 return {};
             }
             std::vector<int> results(count);
-            if (write_buffer_)
-            {
-                write_buffer_->flush();
-            }
             auto bytes = array_->read_volume(volume_, first.start_sector / factor, sectors / factor);
             std::size_t offset = 0;
             for (std::size_t i = 0; i < count; ++i)
@@ -276,27 +257,11 @@ public:
 
     ~native_backend() override
     {
-        if (write_buffer_)
-        {
-            auto stats = write_buffer_->stats();
-            std::cout << "native_write_cache runs=" << stats.runs << " bytes=" << stats.bytes
-                      << " largest=" << stats.largest << '\n';
-        }
+        const auto stats = array_->concurrency_stats();
+        std::cout << "native_staging requests=" << stats.staged << " batches=" << stats.batches
+                  << " forced=" << stats.forced << " timed=" << stats.timed << '\n';
         std::cout << "native_read batches=" << read_batches_ << " coalesced_tags=" << read_tags_
                   << " parallel_random_tags=" << random_tags_ << '\n';
-    }
-
-    auto write_buffer() const
-    {
-        return write_buffer_;
-    }
-
-    void finish() override
-    {
-        if (write_buffer_)
-        {
-            write_buffer_->flush();
-        }
     }
 
     void close() override
@@ -313,7 +278,7 @@ public:
         {
             return;
         }
-        array_->tick(); // the 5 s commit when dirty (RFC 0023 4.4)
+        array_->tick(); // the staging timer and the 5 s commit when dirty (RFC 0023 5.2, 4.4)
         if (auto job = array_->rebuild_status(); job && !job->paused && array_->step_rebuild())
         {
             std::cout << "native member rebuild completed" << '\n';
@@ -350,11 +315,6 @@ public:
             auto op = io.op_flags & 0xff;
             auto position =
                 static_cast<off_t>(UBLKSRV_IO_BUF_OFFSET + (static_cast<std::uint64_t>(tag) << UBLK_TAG_OFF));
-            const bool write = op == UBLK_IO_OP_WRITE || op == UBLK_IO_OP_ZONE_APPEND;
-            if (write_buffer_ && !write)
-            {
-                write_buffer_->flush();
-            }
             frontend_request request;
             request.volume = volume_;
             request.sector = io.start_sector;
@@ -459,35 +419,12 @@ public:
                 } while (copied < 0 && errno == EINTR);
                 require(std::cmp_equal(copied, data.size()), errc::io, "incomplete ublk write payload");
             };
-            if (write_buffer_)
+            request.data.resize(size);
+            fill(request.data);
+            auto response = dispatch(*array_, request, lease_);
+            if (op == UBLK_IO_OP_ZONE_APPEND)
             {
-                auto factor = array_->block_size() / 512;
-                require(
-                    io.start_sector % factor == 0 && io.nr_sectors % factor == 0,
-                    errc::invalid,
-                    "unaligned buffered write"
-                );
-                auto offset = write_buffer_->write_from(
-                    io.start_sector / factor,
-                    size,
-                    op == UBLK_IO_OP_ZONE_APPEND,
-                    (io.op_flags & UBLK_IO_F_FUA) != 0,
-                    fill
-                );
-                if (op == UBLK_IO_OP_ZONE_APPEND)
-                {
-                    append = offset * factor;
-                }
-            }
-            else
-            {
-                request.data.resize(size);
-                fill(request.data);
-                auto response = dispatch(*array_, request, lease_);
-                if (op == UBLK_IO_OP_ZONE_APPEND)
-                {
-                    append = response.append_sector;
-                }
+                append = response.append_sector;
             }
             return static_cast<int>(size);
         }

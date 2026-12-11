@@ -79,7 +79,8 @@ jobs:
           for test in "lock ranks" "io submitter delivery" "io queues" "io thread queue" \
             "native concurrency RAID5x4" "native concurrency RAID0x4" "native concurrency RAID6x5" \
             "native concurrency interleavings" "native pipeline interleavings" "native pipeline regression" \
-            "native concurrency replacement" "native volatile cache staging RAID0x3" \
+            "native concurrency replacement" "native volatile cache staging RAID0x3" "native staging timer" \
+            "file zoned concurrency" \
             "live pool replacement concurrency" \
             "checkpointed concurrency" \
             "control concurrency" "shared native volumes" "record cache" "incremental GC" \

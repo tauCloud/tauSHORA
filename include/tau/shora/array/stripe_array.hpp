@@ -8,6 +8,7 @@
 #include <tau/shora/meta/journal_replay.hpp>
 #include <tau/shora/meta/paged_index.hpp>
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -110,6 +111,11 @@ struct array_options
     // disable it: every write then completes once its member writes have (S1-12a tickets).
     std::uint64_t zone_batch_bytes = 0;
     bool staging = true;
+    // A staged batch nothing else closes is written once it has waited this long (5.2 step 3), and once it
+    // heads its zone's FIFO: by the commit thread within about two intervals, or in inline mode when tick()
+    // runs. It counts as at least 1 ms (the commit thread checks at most once per interval) and at most 24
+    // hours (so clock arithmetic never overflows).
+    std::chrono::milliseconds staging_interval{50};
     // Pending journal state: beyond it, admission waits for a commit (inline mode runs it).
     std::uint64_t commit_hard_bytes = 4_MiB;
     // Tests only: called at named points of the lock split, on the thread that reaches them, so a test
@@ -149,6 +155,10 @@ struct stripe_concurrency_stats
     std::uint64_t forced = 0;
     std::uint64_t flush_rounds = 0;
     std::uint64_t flush_zone_rounds = 0;
+    // Batches the staging timer wrote, and the most member writes (per member) issued and not yet ended at
+    // once, which queue_depth bounds (7.3) unless one request is larger than the whole budget.
+    std::uint64_t timed = 0;
+    std::uint64_t peak_member_writes = 0;
 };
 
 // The asynchronous array API (RFC 0023 7.5, S1-12a).
@@ -549,7 +559,26 @@ private:
     void submit_batch(write_ticket& b);
     // Submits every staged batch tagged at or below `target` (4.4 step 1). With `rounds`, which has an
     // entry per zone, counts each zone that holds any batch so tagged. Takes L4 shared and each zone's lock.
-    void submit_staged(std::uint64_t target, std::vector<std::uint8_t>* rounds);
+    // With `before`, only batches staged no later than it (the staging timer).
+    void submit_staged(
+        std::uint64_t target,
+        std::vector<std::uint8_t>* rounds,
+        std::chrono::steady_clock::time_point before = std::chrono::steady_clock::time_point::max()
+    );
+    // The staging timer (5.2 step 3): writes the batches staged at least staging_interval ago and completes
+    // them on the calling thread. No lock may be held.
+    void write_stale();
+
+    // array_options::staging_interval within [1 ms, 24 hours].
+    std::chrono::milliseconds staging_interval() const
+    {
+        return std::clamp<std::chrono::milliseconds>(
+            options_.staging_interval,
+            std::chrono::milliseconds(1),
+            std::chrono::hours(24)
+        );
+    }
+
     // Waits until no submitted batch of the zone is tagged at or below `target` (4.4 step 2). No lock held.
     void wait_batches(std::uint32_t index, std::uint64_t target);
     // A batch that never left its zone: its resources released, then freed (reset, unowned installation).

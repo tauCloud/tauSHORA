@@ -2184,5 +2184,70 @@ void native_pipeline_regression(unsigned which)
         }
         check(x.result && y.result && y.completed, "a completion may start a job");
     }
+    // The staging timer never waits for another thread's ticket (S1-12b review): a FUA ticket heads zone 0,
+    // its owner never reaps it while its FLUSH waits for a capture, and a batch is staged behind it after the
+    // FLUSH took its target. The timer leaves that batch for a later check, so the commit thread serves the
+    // capture; writing it would leave the commit thread waiting on the ticket, and the FLUSH on the thread.
+    if (which == 8)
+    {
+        if constexpr (per_request_durability)
+        {
+            return; // nothing is staged
+        }
+        array_options options;
+        options.threads = 1;
+        options.staging_interval = std::chrono::milliseconds(20);
+        hooked_array h(options);
+        auto& a = *h.array;
+        const auto stripe = a.stripe_bytes();
+        a.append(0, byte_buffer(stripe, 1)); // the band is checked once
+        std::atomic<int> phase{0};
+        std::promise<void> forced;
+        std::promise<void> staged;
+        auto staged_gate = staged.get_future().share();
+        *h.hook = [&](const char* point, std::uint64_t)
+        {
+            auto expected = 1;
+            if (std::string_view(point) == "flush.forced" && phase.compare_exchange_strong(expected, 2))
+            {
+                forced.set_value();
+                staged_gate.wait();
+            }
+            return false;
+        };
+        byte_buffer fua_bytes(stripe, 2);
+        auto owner = std::async(
+            std::launch::async,
+            [&]
+            {
+                auto view = a.open_view();
+                volume_request f;
+                f.op = volume_op::append;
+                f.fua = true;
+                f.data = fua_bytes;
+                view->submit(f); // in flight: only this thread reaps it
+                phase = 1;
+                volume_request flush;
+                flush.op = volume_op::flush;
+                const auto result = view->run(flush);
+                while (view->poll(true))
+                {
+                }
+                return static_cast<bool>(result) && static_cast<bool>(f.result);
+            }
+        );
+        check(forced.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready, "the FLUSH forced");
+        a.append(0, byte_buffer(2 * stripe, 3));                     // staged behind the FUA ticket
+        std::this_thread::sleep_for(std::chrono::milliseconds(100)); // the timer checks several times
+        staged.set_value();
+        check(owner.wait_for(std::chrono::seconds(10)) == std::future_status::ready, "the FLUSH completes");
+        check(owner.get(), "the FUA write and the FLUSH succeed");
+        a.flush();
+        std::unique_ptr<native_rig> keep;
+        check(
+            h.crashed(keep)->report_zones()[0].wp - h.start(0) == 4 * stripe / 512,
+            "every write survives the final FLUSH"
+        );
+    }
 }
 } // namespace tau::shora::test

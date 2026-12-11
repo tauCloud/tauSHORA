@@ -98,7 +98,10 @@ smoke_result native_smoke_run()
         expected.insert(expected.end(), bytes.begin(), bytes.end());
     }
     // Requests complete before they commit (RFC 0023 S1-8a); a first band commits with them (S1-12a).
-    check(array.checkpoint_sequence() == sequence, "appends do not commit");
+    check(
+        array.checkpoint_sequence() == sequence + (per_request_durability ? 4 : 0),
+        "appends do not commit (D8: each does, once)"
+    );
     array.flush();
     smoke_result out;
     out.virtual_ns = disks.model->sync() - start;
@@ -224,8 +227,10 @@ void native_model_smoke()
     const auto first = native_smoke_run();
     const auto second = native_smoke_run();
     check(first.virtual_ns == second.virtual_ns && first.virtual_ns > 0, "the model is deterministic");
-    // The FLUSH commits the appends with their zone's first band (S1-12a).
-    check(first.checkpoints == 1, "four appends and a FLUSH are one commit");
+    // The FLUSH commits the appends with their zone's first band (S1-12a). The D8 build commits each append,
+    // with readback (2.5, 5.5), and the FLUSH then finds nothing.
+    constexpr std::uint64_t commits = per_request_durability ? 4 : 1;
+    check(first.checkpoints == commits, "four appends and a FLUSH are one commit");
     member_io_counters total;
     for (std::size_t i = 0; i < first.counters.size(); ++i)
     {
@@ -233,10 +238,10 @@ void native_model_smoke()
         total += first.counters[i];
     }
     // Commits go through the journal (S1-7c): FUA groups, and the FLUSH's barrier flushes the stripes.
-    check(total.fua_writes == 2 && total.flushes > 0, "one journal transaction is two FUA writes on RAID5");
+    check(total.fua_writes == 2 * commits && total.flushes > 0, "one journal transaction is two FUA writes on RAID5");
     // Verification is on read (RFC 0023 5.5): writing reads nothing back.
     check(
-        total.data_writes > 0 && total.metadata_writes > 0 && total.reads == 0,
+        total.data_writes > 0 && total.metadata_writes > 0 && (per_request_durability || total.reads == 0),
         "both views carry writes, and nothing is read back"
     );
 }

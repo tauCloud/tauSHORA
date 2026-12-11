@@ -487,15 +487,21 @@ void stripe_array::reserve_budget(std::uint64_t bytes, std::uint32_t slots)
             }
             commit_round(target);
         }
+        else if (progress(true))
+        {
+            // The thread's own writes, its batches included, ended or moved: that may free enough.
+        }
         else if (staged)
         {
             // Write-back pressure: staged batches are written (this thread owns them) to free their budget.
+            // Only once the thread has nothing in flight of its own, so open batches are not cut short.
             submit_staged(UINT64_MAX, nullptr);
         }
-        else if (!progress(true))
+        else
         {
+            // Staged batches may have taken the budget since it was read: then the pressure path runs.
             lock.lock();
-            if (!fits())
+            if (!fits() && s.staged == 0)
             {
                 s.changed.wait(lock);
             }
@@ -558,6 +564,7 @@ void stripe_array::submit_write(
     bool queued = false;
     bool staged = false;      // completed into staging: ends after the try, with nothing left to fail
     prefetch_set staged_keys; // the checksum pages its batch's installation will stage
+    std::uint32_t lent = 0;   // of its queue_depth slots, those its batch keeps for its member writes
     try
     {
         state.lock();
@@ -702,8 +709,7 @@ void stripe_array::submit_write(
             auto* b = r.staged_batch();
             // At most as many stripes as one write may seal, so an installation stays within its bounds.
             const auto stripes = std::clamp<std::uint64_t>(batch / stripe_size, 1, paged_index::max_contiguous_changes);
-            if (b != nullptr && full != 0 && !b->runs.empty()
-                && (b->sums.size() + full) * unit_ > b->runs.front().capacity())
+            if (b != nullptr && full != 0 && b->sums.size() + full > std::max<std::uint64_t>(stripes, full))
             {
                 submit_batch(*b);
                 b = nullptr;
@@ -722,27 +728,56 @@ void stripe_array::submit_write(
                 {
                     auto fresh = std::make_unique<write_ticket>(*this, nullptr);
                     fresh->batch = true;
-                    fresh->slots = 0; // staged requests issue no member write of their own
+                    fresh->slots = 0; // grows with its stripes, from the slots of the requests it holds
                     fresh->state = write_ticket::phase::staged;
                     fresh->zone = index;
                     fresh->first = t->first;
+                    fresh->staged_at = std::chrono::steady_clock::now();
                     fresh->verification = verification;
                     b = fresh.release();
                     (r.last ? r.last->next : r.first) = b;
                     r.last = b;
                 }
-                if (full != 0 && b->runs.empty())
+                const auto need = (b->sums.size() + full) * unit_;
+                // The pool may hand out larger buffers: the smallest member's capacity is what is left.
+                auto have = b->runs.empty() ? std::size_t{0} : b->runs.front().capacity();
+                for (const auto& run : b->runs)
                 {
-                    // The batch's buffers count against writeback_bytes from now on, without waiting under
-                    // the zone's lock: the next admission waits for them, or writes the batches (7.3).
+                    have = std::min(have, run.capacity());
+                }
+                if (full != 0 && (b->runs.empty() || need > have))
+                {
+                    // The buffers grow by doubling, up to the batch size, so they hold at most twice what was
+                    // staged; they count against writeback_bytes from now on, without waiting under the zone's
+                    // lock: the next admission waits for them, or writes the batches (7.3).
+                    const auto size = std::max<std::size_t>(need, std::min<std::size_t>(2 * have, stripes * unit_));
+                    std::uint64_t old_charge = 0;
+                    for (const auto& run : b->runs)
+                    {
+                        old_charge += run.capacity();
+                    }
                     std::uint64_t charge = 0;
                     for (std::size_t m = 0; m < members; ++m)
                     {
-                        b->runs.push_back(sync_->runs.acquire(std::max<std::size_t>(full, stripes) * unit_));
-                        charge += b->runs.back().capacity();
+                        auto grown = sync_->runs.acquire(size);
+                        if (m < b->runs.size())
+                        {
+                            std::ranges::copy(b->runs[m].span(), grown.span().begin());
+                            sync_->runs.release(std::exchange(b->runs[m], std::move(grown)));
+                        }
+                        else
+                        {
+                            b->runs.push_back(std::move(grown));
+                        }
+                        charge += b->runs[m].capacity();
                     }
+                    charge -= old_charge;
                     b->budget += charge;
                     const std::scoped_lock lock(sync_->pending);
+                    if (sync_->staged == 0 && sync_->threaded)
+                    {
+                        sync_->changed.notify_all(); // the commit thread's staging timer starts
+                    }
                     sync_->buffered += charge;
                     sync_->staged += charge;
                 }
@@ -750,6 +785,16 @@ void stripe_array::submit_write(
                 if (full != 0)
                 {
                     encode(b->runs, added, b->sums);
+                    // The batch keeps a queue_depth slot per piece of its member runs (7.3), taken from the
+                    // slots this request reserved before any lock: its stripes never add more pieces than
+                    // its own would have.
+                    const auto pieces =
+                        static_cast<std::uint32_t>((b->sums.size() * unit_ + member_transfer - 1) / member_transfer);
+                    if (pieces > b->slots)
+                    {
+                        lent = std::min(pieces - b->slots, slots);
+                        b->slots += lent;
+                    }
                 }
                 b->tail.assign(buffered.begin() + static_cast<std::ptrdiff_t>(full * stripe_size), buffered.end());
                 b->state_after = t->state_after;
@@ -840,7 +885,7 @@ void stripe_array::submit_write(
             if (t)
             {
                 // A staged request ends here: its ticket was never queued.
-                release_budget(held, slots);
+                release_budget(held, slots - lent);
                 operation::leave(*sync_);
             }
             throw;
@@ -852,9 +897,9 @@ void stripe_array::submit_write(
     }
     if (staged)
     {
-        // Completed into staging. Its budget is released whole: its batch's buffers carry their own
-        // charge, and it issues no member write of its own (7.3).
-        release_budget(held, slots);
+        // Completed into staging. Its bytes are released whole, as its batch's buffers carry their own
+        // charge, and its slots but those its batch keeps (7.3).
+        release_budget(held, slots - lent);
         operation::leave(*sync_);
         // Cold index pages are read now, with no zone lock, not at installation (R4).
         prefetch(staged_keys);
@@ -917,6 +962,12 @@ void stripe_array::issue(write_ticket& t)
     t.requests = std::move(requests);
     t.outstanding = static_cast<std::uint32_t>(t.requests.size());
     t.state = write_ticket::phase::writing;
+    {
+        const std::scoped_lock lock(sync_->pending);
+        sync_->member_writes += t.requests.size();
+        sync_->stats.peak_member_writes =
+            std::max<std::uint64_t>(sync_->stats.peak_member_writes, sync_->member_writes / members);
+    }
     for (std::size_t j = 0; j < t.requests.size(); ++j)
     {
         const auto m = j / pieces;
@@ -961,7 +1012,11 @@ void stripe_array::require_live_own()
     }
 }
 
-void stripe_array::submit_staged(std::uint64_t target, std::vector<std::uint8_t>* rounds)
+void stripe_array::submit_staged(
+    std::uint64_t target,
+    std::vector<std::uint8_t>* rounds,
+    std::chrono::steady_clock::time_point before
+)
 {
     try
     {
@@ -975,12 +1030,16 @@ void stripe_array::submit_staged(std::uint64_t target, std::vector<std::uint8_t>
                 ++(*rounds)[i];
             }
             auto* b = r.staged_batch();
-            if (b != nullptr && b->tag <= target)
+            // The timer writes only a batch that heads its FIFO: its writer then waits for its own I/O
+            // alone, never for another thread's ticket ahead of it, whose owner may be waiting for the commit
+            // thread (S1-12b review). A batch behind one waits for the next check.
+            const bool timed = before != std::chrono::steady_clock::time_point::max();
+            if (b != nullptr && b->tag <= target && b->staged_at <= before && (!timed || r.first == b))
             {
-                if (rounds != nullptr)
+                if (rounds != nullptr || timed)
                 {
                     const std::scoped_lock lock(sync_->pending);
-                    ++sync_->stats.forced;
+                    ++(rounds != nullptr ? sync_->stats.forced : sync_->stats.timed);
                 }
                 submit_batch(*b);
             }
@@ -1050,7 +1109,7 @@ void stripe_array::free_batch(write_ticket* b) noexcept
         const std::scoped_lock lock(sync_->pending);
         sync_->staged -= b->state == write_ticket::phase::staged ? b->budget : 0;
     }
-    release_budget(b->budget, 0);
+    release_budget(b->budget, b->slots);
 }
 
 void stripe_array::release_budget(std::uint64_t bytes, std::uint32_t slots) noexcept
@@ -1519,6 +1578,10 @@ void stripe_array::end_tickets(write_ticket* ended) noexcept
         for (auto& run : t->runs)
         {
             sync_->runs.release(std::move(run));
+        }
+        {
+            const std::scoped_lock lock(sync_->pending);
+            sync_->member_writes -= t->requests.size();
         }
         release_budget(t->budget, t->slots);
         operation::leave(*sync_);
@@ -2016,9 +2079,32 @@ void stripe_array::flush()
     wait_durable(target);
 }
 
+void stripe_array::write_stale()
+{
+    if (batch_bytes() == 0)
+    {
+        return;
+    }
+    {
+        const std::scoped_lock lock(sync_->pending);
+        if (sync_->staged == 0)
+        {
+            return;
+        }
+    }
+    submit_staged(UINT64_MAX, nullptr, std::chrono::steady_clock::now() - staging_interval());
+    // Its batches are this thread's to complete (7.1).
+    while (progress(true))
+    {
+    }
+}
+
 void stripe_array::tick()
 {
     require_live();
+    // The staging timer first (5.2 step 3): a batch staged long enough is written, so the commit below may
+    // cover it.
+    write_stale();
     std::uint64_t target = 0;
     {
         const std::scoped_lock lock(sync_->pending);

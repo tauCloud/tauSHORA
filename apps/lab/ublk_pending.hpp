@@ -49,8 +49,7 @@ inline std::vector<std::size_t> plan_block_writes(
     const ublksrv_io_desc* descriptors,
     unsigned request_blocks,
     unsigned join_blocks,
-    unsigned scatter_blocks,
-    bool paired_cache
+    unsigned scatter_blocks
 )
 {
     const auto flags = descriptors[tags.front()].op_flags;
@@ -62,10 +61,9 @@ inline std::vector<std::size_t> plan_block_writes(
     for (std::size_t i = 0; i < tags.size(); ++i)
     {
         const auto& io = descriptors[tags[i]];
-        // Paired FUA also orders the realtime data device; process it alone.
-        if ((io.op_flags & 0xff) != UBLK_IO_OP_WRITE || (paired_cache && (io.op_flags & UBLK_IO_F_FUA))
-            || ((io.op_flags ^ flags) & ~UBLK_IO_F_FUA) || !io.nr_sectors || io.start_sector % 8 || io.nr_sectors % 8
-            || io.nr_sectors / 8 > request_blocks || io.start_sector > UINT64_MAX - io.nr_sectors
+        if ((io.op_flags & 0xff) != UBLK_IO_OP_WRITE || ((io.op_flags ^ flags) & ~UBLK_IO_F_FUA) || !io.nr_sectors
+            || io.start_sector % 8 || io.nr_sectors % 8 || io.nr_sectors / 8 > request_blocks
+            || io.start_sector > UINT64_MAX - io.nr_sectors
             || total + io.nr_sectors > static_cast<std::uint64_t>(join_blocks) * 8)
         {
             break;

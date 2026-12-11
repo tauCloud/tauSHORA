@@ -107,7 +107,6 @@ int main(int argc, char** argv)
                  native_stripe_stream_tests();
                  native_stripe_large_run();
                  native_stripe_verify_on_read();
-                 native_stripe_pipeline();
              }},
             {"native placement", native_tests},
             {"native faults", native_faults},
@@ -227,7 +226,10 @@ int main(int argc, char** argv)
             {"native volatile cache staging RAID5x3", [] { native_volatile_cache_staging(1); }},
             {"native volatile cache staging RAID6x4", [] { native_volatile_cache_staging(2); }},
             {"native volatile cache staging RAID0x3", [] { native_volatile_cache_staging(3); }},
-            {"native concurrency replacement", native_concurrency_replacement}
+            {"native concurrency replacement", native_concurrency_replacement},
+            {"native staging timer", native_staging_timer},
+            {"native pipeline regression staging timer behind a ticket", [] { native_pipeline_regression(8); }},
+            {"file zoned concurrency", file_zoned_concurrency_tests}
         };
         unsigned shard = 0;
         unsigned shards = 1;

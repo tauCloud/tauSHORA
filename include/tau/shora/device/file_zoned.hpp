@@ -2,6 +2,9 @@
 #include <tau/shora/device/file_device.hpp>
 #include <tau/shora/device/zoned_device.hpp>
 
+#include <atomic>
+#include <mutex>
+
 namespace tau::shora
 {
 // Persistent, regular-file-backed physical-zone emulator. One file contains
@@ -63,14 +66,21 @@ private:
     std::shared_ptr<file_device> file_;
     std::shared_ptr<storage_device> metadata_;
     physical_geometry geometry_;
+    // Guards the zone pointers, their versions and flush marks: a member's writes, zone commands and
+    // reports may come from several threads (the array's queues, its commit thread, a foreground reclaim).
+    // A leaf, held only for those fields and a pointer record's small write, never across data writes or
+    // fsyncs.
+    mutable std::mutex mutex_;
     std::vector<physical_zone> zones_;
     std::vector<std::uint64_t> versions_;
     // Flush mark taken after each zone's newest pointer record, until a flush covers it.
     std::vector<std::optional<std::uint64_t>> unflushed_;
     std::uint64_t records_offset_, data_offset_;
-    bool poisoned_ = false;
+    std::atomic<bool> poisoned_{false};
     void check_limits(std::uint32_t index, physical_zone next) const;
-    void publish(std::uint32_t index, physical_zone next, bool durable);
+    // Writes the zone's next pointer record and installs it; returns its version. `mutex_` is held; the
+    // record becomes durable with the next flush.
+    std::uint64_t publish(std::uint32_t index, physical_zone next);
     byte_buffer pointer_record(std::uint32_t index, physical_zone next, std::uint64_t version) const;
     void load_pointers();
 };

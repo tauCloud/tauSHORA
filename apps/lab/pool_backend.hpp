@@ -92,6 +92,11 @@ struct pool_session
                     "pool group needs recovery"
                 );
             }
+            // The staging timer and the 5 s commit of every group (RFC 0023 5.2, 4.4), data groups first.
+            for (auto it = sessions.rbegin(); it != sessions.rend(); ++it)
+            {
+                it->array->tick();
+            }
             for (const auto& s : sessions)
             {
                 if (auto job = s.array->maintenance_status(); job && !job->paused)

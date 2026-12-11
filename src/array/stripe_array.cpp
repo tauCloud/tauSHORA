@@ -542,7 +542,10 @@ std::uint64_t stripe_array::complete(std::uint64_t journal_bytes, bool staged)
 {
     const std::scoped_lock lock(sync_->pending);
     auto& s = *sync_;
-    s.changes += staged ? 0 : 1;
+    if (!staged && s.changes++ == 0 && s.threaded)
+    {
+        s.changed.notify_all(); // the commit thread's timer starts now, not at its next wakeup
+    }
     if (s.completed == s.durable)
     {
         s.dirty_since = std::chrono::steady_clock::now();
@@ -561,7 +564,10 @@ std::uint64_t stripe_array::mark_dirty(std::uint32_t index, std::uint64_t journa
         r.dirty = true;
         s.dirty_zones.push_back(index);
     }
-    ++s.changes;
+    if (s.changes++ == 0 && s.threaded)
+    {
+        s.changed.notify_all(); // a batch installed by any thread starts the commit timer (S1-12b review)
+    }
     if (s.completed == s.durable)
     {
         s.dirty_since = std::chrono::steady_clock::now();

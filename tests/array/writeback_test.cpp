@@ -974,6 +974,7 @@ void native_volatile_cache_staging(std::size_t layout)
         oracle.hook = std::make_shared<std::function<void()>>();
         array_options options;
         options.commit_interval = std::chrono::milliseconds(0); // tick() commits at once
+        options.staging_interval = std::chrono::hours(1);       // and never writes a batch itself
         options.zone_batch_bytes = 3 * s;
         options.test_hook = [hook = oracle.hook](const char* point, std::uint64_t)
         {
@@ -1057,5 +1058,124 @@ void native_volatile_cache_staging(std::size_t layout)
         }
     }
     std::cout << "  " << scenarios << " staging volatile-cache loss scenarios\n";
+}
+
+// The staging timer and queue_depth for batches (RFC 0023 5.2 step 3, 7.3; S1-12b part b). A staged batch
+// that nothing forces is written once staging_interval has passed, by tick() in inline mode and by the commit
+// thread in threaded mode, and the next spontaneous commit makes it durable without any FLUSH. A FLUSH over
+// more zones than queue_depth never has more member writes in flight per member than queue_depth: a batch
+// keeps the slots of the requests it holds, so admission writes staged batches before it exceeds them.
+void native_staging_timer()
+{
+    if constexpr (per_request_durability)
+    {
+        return; // nothing is staged
+    }
+    const raid_config config{raid_layout::stripe, 2};
+    auto rig_with = [&](std::uint32_t zones)
+    {
+        native_rig rig(config);
+        for (std::uint32_t i = 0; i < config.members; ++i)
+        {
+            rig.media[i] = std::make_shared<zoned_media_image>(
+                "disk-" + std::to_string(i),
+                physical_geometry{512, 4096, 4096, 0, 0},
+                zones
+            );
+        }
+        rig.restart();
+        return rig;
+    };
+    auto durable_bytes = [](const native_rig& rig, std::uint32_t zone)
+    {
+        // Under the simulator's lock, so a commit thread's I/O never crosses the cut.
+        auto crashed = [&]
+        {
+            const std::scoped_lock frozen(rig.metadata.scheduler->mutex);
+            return rig.fork(power_cut_policy::drop_all);
+        }();
+        stripe_array recovered(checkpoint_store::assemble(crashed.metadata.devices, false), crashed.devices);
+        return zone_data(recovered, zone);
+    };
+    using clock = std::chrono::steady_clock;
+    constexpr auto interval = std::chrono::milliseconds(50);
+    // Inline: a tick() before the interval leaves the batch staged; the first one after it writes the batch
+    // and commits it.
+    {
+        auto rig = rig_with(4);
+        array_options options;
+        options.commit_interval = std::chrono::milliseconds(0);
+        options.staging_interval = interval;
+        stripe_array array(rig.metadata.create(), rig.devices, 2, 1024, false, options);
+        const byte_buffer bytes(2 * array.stripe_bytes() + 512, 5);
+        const auto staged_at = clock::now();
+        array.append(0, bytes);
+        array.tick();
+        if (clock::now() - staged_at < interval)
+        {
+            check(array.concurrency_stats().timed == 0, "a tick() before the interval leaves the batch staged");
+        }
+        check(durable_bytes(rig, 0).empty(), "the batch is not durable");
+        std::this_thread::sleep_for(interval);
+        array.tick();
+        check(array.concurrency_stats().timed == 1, "tick() writes a batch staged longer than the interval");
+        check(durable_bytes(rig, 0) == bytes, "and its commit makes it durable without a FLUSH");
+    }
+    // Threaded: the commit thread writes it after at least one interval and within about two (1 s allows for
+    // slow runners), then commits it within commit_interval.
+    {
+        auto rig = rig_with(4);
+        array_options options;
+        options.threads = 1;
+        options.commit_interval = std::chrono::milliseconds(20);
+        options.staging_interval = interval;
+        stripe_array array(rig.metadata.create(), rig.devices, 2, 1024, false, options);
+        const byte_buffer bytes(2 * array.stripe_bytes() + 512, 7);
+        const auto staged_at = clock::now();
+        array.append(0, bytes);
+        auto written = clock::time_point::max();
+        while (written == clock::time_point::max() && clock::now() - staged_at < std::chrono::seconds(10))
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            if (array.concurrency_stats().timed == 1)
+            {
+                written = clock::now();
+            }
+        }
+        const auto waited = written - staged_at;
+        std::cout << "  the commit thread wrote the batch after "
+                  << std::chrono::duration_cast<std::chrono::milliseconds>(waited).count() << " ms (interval "
+                  << interval.count() << " ms)\n";
+        check(waited >= interval && waited <= std::chrono::seconds(1), "the timer writes the batch on time");
+        bool durable = false;
+        for (int i = 0; i < 500 && !durable; ++i)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(10));
+            durable = durable_bytes(rig, 0) == bytes;
+        }
+        check(durable, "the commit thread commits it without a FLUSH");
+    }
+    // queue_depth bounds a FLUSH over twelve zones of staged batches (7.3).
+    {
+        constexpr std::uint32_t zones = 12;
+        auto rig = rig_with(zones + 2);
+        array_options options;
+        options.queue_depth = 4;
+        stripe_array array(rig.metadata.create(), rig.devices, zones, 1024, false, options);
+        const byte_buffer bytes(4 * array.stripe_bytes(), 9);
+        for (std::uint32_t zone = 0; zone < zones; ++zone)
+        {
+            array.append(zone, bytes);
+        }
+        array.flush();
+        const auto stats = array.concurrency_stats();
+        std::cout << "  " << stats.batches << " batches, at most " << stats.peak_member_writes
+                  << " member writes per member in flight (queue_depth 4)\n";
+        check(stats.batches >= zones && stats.peak_member_writes <= 4, "batch pieces stay within queue_depth");
+        for (std::uint32_t zone = 0; zone < zones; ++zone)
+        {
+            check(durable_bytes(rig, zone) == bytes, "every staged zone is durable after the FLUSH");
+        }
+    }
 }
 } // namespace tau::shora::test

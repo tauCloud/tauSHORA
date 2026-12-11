@@ -324,7 +324,10 @@ void block_cache_tests()
         cache.cache.reset();
         rig.restart();
         block_volume recovered(block_array(rig), "block");
-        check(recovered.read(0, 1) == byte_buffer(4096, 61), "the crash loses the unflushed write");
+        check(
+            recovered.read(0, 1) == byte_buffer(4096, per_request_durability ? 67 : 61),
+            "the crash loses the unflushed write (D8: every write is durable)"
+        );
         recovered.write(0, byte_buffer(4096, 67)); // the lost write's sequence number and checksum again
         auto reopened = record_cache::open(cache.device);
         recovered.set_cache(reopened);

@@ -201,9 +201,10 @@ struct stripe_array::write_ticket
     // A batch: the lowest completion number of a request whose bytes it holds, the tail bytes it sealed
     // included (5.2 step 3); FLUSH forces every batch tagged at or below its target (4.4).
     std::uint64_t tag = UINT64_MAX;
-    std::uint64_t budget = 0; // bytes of writeback_bytes it holds
-    std::uint32_t slots = 1;  // member write slots of queue_depth it holds (pieces per member)
-    std::uint64_t offset = 0; // member byte offset of its first stripe
+    std::chrono::steady_clock::time_point staged_at{}; // a batch: when it was opened (the staging timer)
+    std::uint64_t budget = 0;                          // bytes of writeback_bytes it holds
+    std::uint32_t slots = 1;                           // member write slots of queue_depth it holds (pieces per member)
+    std::uint64_t offset = 0;                          // member byte offset of its first stripe
     std::uint32_t band = no_band;
     band_pin pin;                      // empty until it writes stripes
     std::vector<io::buffer> runs;      // per member: the shards it writes, sector-aligned (7.3)
@@ -288,6 +289,8 @@ struct stripe_array::concurrency
     // Changes since the last capture that one would record: a spontaneous commit with none would capture
     // nothing, while staged completions keep `completed` ahead of `durable` (S1-12b).
     std::uint64_t changes = 0;
+    std::chrono::steady_clock::time_point stale_check{}; // threaded: the staging timer's next check
+    std::uint64_t member_writes = 0;                     // issued by tickets and batches not yet ended
     std::uint64_t journal_bytes = 0;                     // pending journal state, for commit_soft_bytes
     std::chrono::steady_clock::time_point dirty_since{}; // oldest uncommitted completion
     std::vector<std::uint32_t> dirty_zones;              // zones changed since the last capture

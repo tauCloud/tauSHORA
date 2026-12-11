@@ -24,30 +24,47 @@ void native_stripe_stream_tests()
         }
         array.create_volume("data", 2);
         auto lease = array.acquire_volume("data");
-        lab::native_write_buffer cache(array, "data", lease);
-        check(cache.write(0, std::span(expected).first(stripe), false, false) == 0, "first stripe admits the zone");
-        // The admitting write completes before it is durable (RFC 0023 2.2); a FLUSH commits it.
-        cache.flush();
+        // Array staging (RFC 0023 S1-12b) replaced the lab's write buffer: full stripes stay in RAM until a
+        // FLUSH or FUA, coalesced across requests into one batch per zone.
+        // The D8 build commits every write (2.5).
+        constexpr std::uint64_t each = per_request_durability ? 1 : 0;
+        array.write_volume("data", 0, std::span(expected).first(stripe), lease);
+        array.flush();
         const auto first = array.checkpoint_sequence();
         check(
-            cache.write(0, std::span(expected).subspan(stripe, 2 * stripe), true, false) == 8,
-            "first volatile append LBA"
+            array.append_volume("data", 0, std::span(expected).subspan(stripe, stripe), lease) == 8
+                && array.append_volume("data", 0, std::span(expected).subspan(2 * stripe, stripe), lease) == 16,
+            "volatile append LBAs"
         );
-        rejects([&] { cache.write(8, byte_buffer(512), false, false); });
-        check(array.checkpoint_sequence() == first, "ordinary sequential appends coalesce across requests");
+        rejects([&] { array.write_volume("data", 8, byte_buffer(512), lease); });
+        check(array.checkpoint_sequence() == first + 2 * each, "ordinary sequential appends commit nothing");
         // Only the admitted prefix is on disk before a barrier.
         native_rig crashed(rig);
         stripe_array old(checkpoint_store::assemble(crashed.metadata.devices), crashed.devices);
+        const std::uint64_t durable = per_request_durability ? 24 : 8;
         check(
-            old.report_volume("data")[0].wp == 8
-                && old.read_volume("data", 0, 8) == byte_buffer(expected.begin(), expected.begin() + stripe),
+            old.report_volume("data")[0].wp == durable
+                && old.read_volume("data", 0, static_cast<std::uint32_t>(durable))
+                       == byte_buffer(expected.begin(), expected.begin() + static_cast<std::ptrdiff_t>(durable * 512)),
             "lost volatile writes recover at the previous durable pointer"
         );
-        check(
-            cache.write(24, std::span(expected).subspan(3 * stripe, stripe), false, true) == 24,
-            "FUA includes all earlier dirty appends"
+        array.write_volume(
+            "data",
+            24,
+            std::span(expected).subspan(3 * stripe, stripe),
+            lease,
+            nullptr,
+            default_stripe_verification,
+            true
         );
-        check(array.checkpoint_sequence() == first + 1, "FUA joins stripes, checksums and write pointer in one root");
+        check(
+            array.checkpoint_sequence() == first + 2 * each + 1,
+            "FUA joins stripes, checksums and write pointer in one root"
+        );
+        check(
+            per_request_durability || array.concurrency_stats().batches == 2,
+            "the two appends' stripes coalesce into one batch, written when the FUA write closes it"
+        );
         {
             native_rig committed(rig);
             stripe_array restored(checkpoint_store::assemble(committed.metadata.devices), committed.devices);
@@ -58,10 +75,10 @@ void native_stripe_stream_tests()
                 "FUA survives a volatile cache loss"
             );
         }
-        cache.write(32, std::span(expected).subspan(4 * stripe), false, false);
-        cache.flush();
+        array.write_volume("data", 32, std::span(expected).subspan(4 * stripe), lease);
+        array.flush();
         check(
-            array.checkpoint_sequence() == first + 2,
+            array.checkpoint_sequence() == first + 2 + 2 * each,
             "explicit flush joins a partial tail with the sealed stripe checksums"
         );
         counts->read = counts->reads = 0;
@@ -81,17 +98,27 @@ void native_stripe_stream_tests()
         counts->bad_shard = true;
         rejects([&] { array.read_volume("data", 0, 32); });
         counts->bad_shard = false;
-        cache.write(49, byte_buffer(stripe, 91), false, false);
-        counts->bad_shard = true;
-        rejects([&] { cache.flush(); });
-        rejects([&] { cache.flush(); });
+        // A batch written with readback fails its verification: the FLUSH fails, and every later one. In the
+        // D8 build the write itself commits, so it fails.
+        if constexpr (per_request_durability)
+        {
+            counts->bad_shard = true;
+            rejects([&] { array.write_volume("data", 49, byte_buffer(stripe, 91), lease); });
+        }
+        else
+        {
+            array.write_volume("data", 49, byte_buffer(stripe, 91), lease, nullptr, stripe_verification::on_commit);
+            counts->bad_shard = true;
+        }
+        rejects([&] { array.flush(); });
+        rejects([&] { array.flush(); });
     }
     rig.restart();
     stripe_array after(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
     check(
         after.report_volume("data")[0].wp == expected.size() / 512
             && after.read_volume("data", 0, expected.size() / 512) == expected,
-        "failed data verification fences the cache and preserves the last flushed root"
+        "failed data verification poisons the array and preserves the last flushed root"
     );
 }
 

@@ -11,7 +11,7 @@ int main(int argc, char** argv)
         ensure(
             argc >= 3 && std::string(argv[1]) == "--disposable-vm",
             "usage: shora_ublk_lab --disposable-vm DEVICE_ID [--cache-file PATH] [--control SOCKET] [--range FIRST "
-            "COUNT] [--read-depth 1..32] [--native-write-cache [--verify-on-read [--native-batch-mib 1..256]]] "
+            "COUNT] [--read-depth 1..32] [--native-batch-mib 1..256] "
             "[--probe-grow | --delete-dead | --pool VOLUME GROUPS | --pool-read-only VOLUME GROUPS | --pool-block "
             "VOLUME GROUPS | --pool-block-read-only VOLUME GROUPS | --pool-xfs DATA METADATA GROUPS | "
             "--pool-xfs-read-only DATA METADATA GROUPS | --native VOLUME FILE... | --block VOLUME FILE... | --xfs "
@@ -21,8 +21,6 @@ int main(int argc, char** argv)
         std::string control_path;
         std::optional<std::pair<std::uint32_t, std::uint32_t>> range;
         std::optional<unsigned> read_depth;
-        bool buffered = false;
-        auto verification = tau::shora::stripe_verification::on_commit;
         std::optional<unsigned> batch_mib;
         while (argc > 3)
         {
@@ -35,18 +33,6 @@ int main(int argc, char** argv)
                 ensure(path.empty(), "duplicate export option");
                 path = argv[4];
                 consumed = 2;
-            }
-            else if (option == "--native-write-cache")
-            {
-                ensure(!buffered, "duplicate --native-write-cache");
-                buffered = true;
-                consumed = 1;
-            }
-            else if (option == "--verify-on-read")
-            {
-                ensure(verification == tau::shora::stripe_verification::on_commit, "duplicate --verify-on-read");
-                verification = tau::shora::stripe_verification::on_read;
-                consumed = 1;
             }
             else if (option == "--native-batch-mib")
             {
@@ -90,17 +76,10 @@ int main(int argc, char** argv)
         bool block = argc >= 7 && std::string(argv[3]) == "--block";
         bool persistent = pool_mode || paired || block || (argc >= 7 && std::string(argv[3]) == "--native");
         ensure(control_path.empty() || pool_mode, "control socket requires a pool export");
+        // The array stages full stripes itself (RFC 0023 S1-12b); this sets its batch size.
         ensure(
-            verification == tau::shora::stripe_verification::on_commit || buffered,
-            "--verify-on-read requires --native-write-cache"
-        );
-        ensure(
-            !batch_mib || verification == tau::shora::stripe_verification::on_read,
-            "--native-batch-mib requires --verify-on-read"
-        );
-        ensure(
-            !buffered || (mode == "--xfs" || mode == "--native"),
-            "--native-write-cache requires a writable native export"
+            !batch_mib || mode == "--xfs" || mode == "--native",
+            "--native-batch-mib requires a native zoned export"
         );
         ensure(!read_depth || pool_block || block, "--read-depth requires a conventional block export");
         ensure(!range || (pool_mode && !pool_block), "range requires a zoned pool export");
@@ -201,7 +180,7 @@ int main(int argc, char** argv)
             {
                 paths.emplace_back(argv[i]);
             }
-            auto session = open_native(paths, read_only);
+            auto session = open_native(paths, read_only, batch_mib.value_or(0));
             if (block)
             {
                 backends.push_back(std::make_unique<block_export_backend>(argv[4], session.array, false, read_depth));
@@ -217,22 +196,14 @@ int main(int argc, char** argv)
                 // geometry fails closed if no data-export budget remains.
                 auto reserved =
                     paired ? session.array->report_zones().size() - session.array->report_volume(argv[4]).size() : 0;
-                auto data = std::make_unique<native_backend>(
-                    argv[4],
-                    session,
-                    static_cast<std::uint32_t>(reserved),
-                    read_only,
-                    buffered,
-                    verification,
-                    batch_mib.value_or(64)
-                );
-                auto write_buffer = data->write_buffer();
+                auto data =
+                    std::make_unique<native_backend>(argv[4], session, static_cast<std::uint32_t>(reserved), read_only);
                 backends.push_back(std::move(data));
                 if (paired)
                 {
-                    auto metadata = std::make_unique<block_export_backend>(argv[5], session.array, read_only);
-                    metadata->set_realtime_buffer(std::move(write_buffer));
-                    backends.push_back(std::move(metadata));
+                    // A FLUSH or FUA on the metadata export flushes the whole array, the realtime data's
+                    // staged batches included (RFC 0023 4.4).
+                    backends.push_back(std::make_unique<block_export_backend>(argv[5], session.array, read_only));
                 }
             }
         }

@@ -52,16 +52,19 @@ their tail slots only at checkpoints. A write's full stripes are staged in RAM
 too: a write that is not FUA and changes no block map completes once its stripes
 join its zone's batch (RFC 0023 5.2, S1-12b). A batch goes to the members'
 volatile caches when it reaches its size (by default min(8 MiB per data member,
-writeback_bytes / 16)), when its zone fills or drains, under write-back memory
-pressure, or when a FLUSH or FUA forces it. A FLUSH forces every batch holding a
+writeback_bytes / 16)), when its zone fills or drains, under write-back memory or
+queue-depth pressure, by the staging timer once it heads its zone's queue (up to
+about two `staging_interval`s of 50 ms after it opened with a commit thread; in
+inline mode only when `tick()` runs), or when a FLUSH or FUA forces it. A FLUSH forces every batch holding a
 request completed before it, in every zone of the array, waits for them, then
 commits; it needs at most two such rounds per zone. A reset drops its zone's
 staged batch with the data. A commit flushes each written flush domain once,
 then writes the journal group with FUA (`replicas` writes). A 4 KiB write
 without FLUSH issues no flush; a FLUSH costs at most one flush per data flush
 domain plus `replicas` FUA writes, unless it becomes a checkpoint. A 5 s timer
-(`tick()`) commits installed state on its own, never a staged batch, and that is
-never promised. Starting a member replacement, rebuild or maintenance step, or
+(`tick()`) commits written state on its own, batches the staging timer wrote
+included, so unflushed data rarely stays in RAM for more than a few seconds; that
+is never promised. Starting a member replacement, rebuild or maintenance step, or
 `close()`, writes every staged batch first.
 
 Process death equals power loss for RAM state. If the process dies, or a failed

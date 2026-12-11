@@ -7,7 +7,6 @@
 #include <tau/shora/device/linux_zoned.hpp>
 #include <tau/shora/frontend/dispatch.hpp>
 #include "../common/pool_balance_json.hpp"
-#include "native_write_buffer.hpp"
 #include "pool_zone_budget.hpp"
 #include "ublk_pending.hpp"
 #include "ublk_read_workers.hpp"

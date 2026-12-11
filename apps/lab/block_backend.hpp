@@ -14,7 +14,6 @@ class block_export_backend final : public export_backend
     std::uint64_t gc_steps_ = 0, gc_copies_ = 0, gc_reclaimed_ = 0, deferred_requests_ = 0;
     std::shared_ptr<pool_session> pool_session_;
     std::optional<unsigned> read_depth_;
-    std::shared_ptr<tau::shora::lab::native_write_buffer> realtime_buffer_;
     std::shared_ptr<tau::shora::stripe_array> array_; // the single-array export's array
 
 public:
@@ -60,7 +59,7 @@ public:
     std::vector<int> batch(int cfd, std::span<const unsigned> tags, const ublksrv_io_desc* desc) override
     {
         using namespace tau::shora;
-        if (tags.size() < 2 || (realtime_buffer_ && (desc[tags.front()].op_flags & UBLK_IO_F_FUA)))
+        if (tags.size() < 2)
         {
             return {};
         }
@@ -89,8 +88,7 @@ public:
                 desc,
                 block_->io_limit_blocks(),
                 block_->join_limit_blocks(),
-                block_volume::max_scattered_blocks,
-                static_cast<bool>(realtime_buffer_)
+                block_volume::max_scattered_blocks
             );
             n = write_order.size();
             for (auto index : write_order)
@@ -258,11 +256,6 @@ public:
         return export_backend::deferred;
     }
 
-    void set_realtime_buffer(std::shared_ptr<tau::shora::lab::native_write_buffer> buffer)
-    {
-        realtime_buffer_ = std::move(buffer);
-    }
-
     void set_cache(std::shared_ptr<tau::shora::record_cache> cache)
     {
         block_->set_cache(std::move(cache));
@@ -294,6 +287,10 @@ public:
         if (read_only_)
         {
             return;
+        }
+        if (array_)
+        {
+            array_->tick(); // the staging timer and the 5 s commit when dirty (RFC 0023 5.2, 4.4)
         }
         if (auto job = block_->rebuild_status(); job && !job->paused && block_->step_rebuild())
         {
@@ -329,8 +326,7 @@ public:
         p.len = sizeof(p);
         p.types = UBLK_PARAM_TYPE_BASIC | UBLK_PARAM_TYPE_DISCARD;
         // Translated writes complete before they are durable (RFC 0023 2.3), except in the D8 build.
-        p.basic.attrs = UBLK_ATTR_FUA
-                        | (realtime_buffer_ || !tau::shora::per_request_durability ? UBLK_ATTR_VOLATILE_CACHE : 0)
+        p.basic.attrs = UBLK_ATTR_FUA | (!tau::shora::per_request_durability ? UBLK_ATTR_VOLATILE_CACHE : 0)
                         | (read_only_ ? UBLK_ATTR_READ_ONLY : 0);
         p.basic.logical_bs_shift = 12;
         p.basic.physical_bs_shift = 12;
@@ -364,10 +360,6 @@ public:
         try
         {
             auto op = io.op_flags & 0xff;
-            if (realtime_buffer_ && (op == UBLK_IO_OP_FLUSH || (io.op_flags & UBLK_IO_F_FUA)))
-            {
-                realtime_buffer_->flush();
-            }
             if (op == UBLK_IO_OP_FLUSH)
             {
                 block_->flush();

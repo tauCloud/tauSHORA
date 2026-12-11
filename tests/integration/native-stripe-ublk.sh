@@ -5,9 +5,10 @@ cli=$(realpath "${1:?CLI binary}")
 daemon=$(realpath "${2:?ublk binary}")
 layout=${4:-raid0}
 case "$layout" in raid0|raid10|raid5) ;; *) echo "unsupported test layout" >&2; exit 2;; esac
-cache_options=(--native-write-cache)
-if [[ ${3-} == --verify-on-read ]]; then
-    cache_options+=(--verify-on-read --native-batch-mib 4)
+# The array stages full stripes itself (RFC 0023 S1-12b); a small batch exercises size-closed batches.
+cache_options=()
+if [[ ${3-} == --small-batches ]]; then
+    cache_options+=(--native-batch-mib 4)
 fi
 modprobe ublk_drv
 for n in 28 29; do

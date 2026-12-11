@@ -11,7 +11,6 @@
 #include <tau/shora/frontend/dispatch.hpp>
 #include <tau/shora/meta/paged_index.hpp>
 #include <tau/shora/pool/pool.hpp>
-#include "../../apps/lab/native_write_buffer.hpp"
 #include "../../apps/lab/pool_zone_budget.hpp"
 #include "../../apps/lab/ublk_pending.hpp"
 #include "../../apps/lab/ublk_read_workers.hpp"

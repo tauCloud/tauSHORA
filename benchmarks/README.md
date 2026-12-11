@@ -260,14 +260,28 @@ then virtual time):
 | S1-12a (654047e) | 64 | 256 | 8 | 649.75 |
 | S1-12b | 64 | 32 | 4 | 691.90 |
 | S1-12a (654047e) | 896 | 3,584 | 1,412 | 753.59 |
-| S1-12b | 896 | 512 | 96 | 913.75 |
+| S1-12b | 896 | 448 | 92 | 915.62 |
 
 The S1-12a rows of 896 requests ran its engine with this benchmark source. The 64-request run is
 dominated by the fixed costs, 8 ms for the first seek and 16.8 ms for the FLUSH (data flush, CMR
 seek, FUA write); 64 MiB take at least 66.7 ms at 4 × 240 MiB/s.
 
-On tmpfs (RAID0×4 file members, thread queues, 4 GiB of 1 MiB writes at QD16 through a
-`volume_view`, a scratch driver rather than a committed harness) staging wrote 2.1–2.5 GiB/s, above
-the 1.6 GiB/s target, and write-through tickets (`staging = false`) 3.1 GiB/s: on a CPU-bound path the
-batch's encoding under the zone lock and its wait for its own batch cost more than fewer, larger
-member writes save. That is accepted: HDD members are what staging is for.
+### tmpfs acceptance harness (S1-12b part b)
+
+`shora_tmpfs_sequential` (`benchmarks/tmpfs-sequential.cpp`, built with `--benchmarks=y`, never part of
+the test shards) measures the software path on tmpfs: four file members in `/dev/shm` with 256 MiB zones,
+a RAID0×4 array with one `thread_queue` per member and a commit thread, 4 GiB of 1 MiB writes through a
+`volume_view` at QD16, then one FLUSH. It reads a sample of every zone back and fails below 1.6 GiB/s
+(`--minimum`, 0 disables the check). `--write-through` turns staging off for comparison.
+
+```sh
+build/codex/linux/x86_64/release/shora_tmpfs_sequential [DIRECTORY] [GIB] [DEPTH] [--write-through]
+```
+
+On the S1-3 host (24 threads, WSL2), six runs wrote 3.3–3.9 GiB/s with staging (256 batches of
+16 MiB, at most 30 member writes per member in flight) and 5.3–5.6 GiB/s write-through. Staging is slower on
+this CPU-bound path, where its encoding under the zone lock and the writer's wait for its own batches cost
+more than fewer, larger member writes save. That is accepted: HDD members are what staging is for, and
+the target is met. The S1-12b model rows above are part b's (batches grow by doubling, and a writer under
+budget pressure completes its own batches before it cuts open ones short); part a measured 913.75 virtual
+MiB/s with 512 data writes for 896 MiB.

@@ -547,34 +547,19 @@ fences the member until reopen. Verified preparation compares the entire run
 against one aligned direct read before committing the root. The ordinary
 device read/write API keeps its 2 MiB transfer limit.
 
-A writable `--native` or `--xfs` striped export also accepts
-`--native-write-cache` before the export mode. This advertises a volatile device
-write cache. The first write admits the zone through its normal resource checks.
-Subsequent contiguous writes to the open zone can accumulate up to 64 MiB,
-bounded further by the stripe geometry. A full buffer, zone change, FUA, flush,
-read, zone management request or orderly shutdown drains the run. FUA and flush
-on the paired XFS metadata export also drain pending realtime data. A successful
-barrier covers data, readback, checksum pages and the durable zone pointer.
-Recovery after a daemon crash can discard ordinary writes following the last
-barrier. This option uses daemon memory and is independent of P4801X writeback.
-With `--native-write-cache --verify-on-read` on a paged RAID0 export, a
-successful device persistence barrier is sufficient for complete data stripes.
-The checksum tree, replicated partial tail, metadata readback and final durable
-certificate use the same commit protocol. Readers and scrub validate stored
-shards, including after a cold assembly. Silent media errors in these full
-stripes can therefore surface only on later access. Mode selection is per
-export and requires no format conversion. Rebuild and maintenance continue
-their normal readback. An optional `--native-batch-mib` bounds coalescing in
-this mode (default 64 MiB, up to 256 MiB across four disks and 64 MiB per
-member). A full ordinary batch can be submitted in the background while the
-next batch fills. This mode can hold two input buffers of the configured size,
-in addition to transient per-member data. At most one commit is in flight per export. FUA, flush, reads,
-zone management, zone changes and orderly shutdown wait for earlier commits.
-A failed commit fences the write cache and is reported by the next barrier.
+A native export writes through the array's write-back staging (RFC 0023 5.2,
+S1-12b), which replaced the lab's `--native-write-cache` buffer. The export
+advertises a volatile write cache and FUA, except in the D8 build. Full stripes
+stay in RAM per zone until their batch fills, the zone fills, the staging timer
+(50 ms, driven by the lab's maintenance loop) writes it, or a FLUSH or FUA forces
+it; a FLUSH or FUA on the paired XFS metadata export flushes the whole array, the
+realtime data included. An optional `--native-batch-mib` sets the array's batch
+size (`array_options::zone_batch_bytes`; default min(8 MiB per data member,
+writeback budget / 16)). Reads see staged data. A daemon crash loses what no
+FLUSH covered, as power loss would (RFC 0023 2.7).
 
-The default native export acknowledges each write after durable publication.
-`tests/integration/native-stripe-ublk.sh CLI DAEMON` exercises flush, FUA,
-daemon loss and verified recovery using four temporary VM file members.
+`tests/integration/native-stripe-ublk.sh CLI DAEMON [--small-batches]` exercises
+flush, FUA, daemon loss and verified recovery using four temporary VM file members.
 
 Mirror, RAID5 and RAID6 can append small writes, seal full stripes, finish/reset
 zones, reconstruct checksum erasures, scrub and repair a damaged band. Divergent

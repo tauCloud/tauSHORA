@@ -648,13 +648,14 @@ void native_journal_membership_faults()
             array.append(1, c);
             array.flush();
             check(!array.step_rebuild(1024), "the rebuild continues after a foreground write");
-            array.append(1, byte_buffer(512, 67)); // never flushed: lost with the crash below
+            array.append(1, byte_buffer(512, 67)); // never flushed: lost with the crash below (D8: kept)
         }
         // A crash during the rebuild: the foreground write was journaled under the new roster.
         rig.restart();
         {
             auto array = rig.open();
-            check(zone_bytes(*array, 1) == joined(b, c), "flushed requests during a rebuild survive a crash");
+            const auto expected = per_request_durability ? joined(joined(b, c), byte_buffer(512, 67)) : joined(b, c);
+            check(zone_bytes(*array, 1) == expected, "flushed requests during a rebuild survive a crash");
             finish_native_rebuild(*array);
             array->scrub();
         }
@@ -1175,11 +1176,14 @@ void native_index_journal_tests()
                 data->written = 0;
                 const auto commits = array->checkpoint_sequence();
                 block.write(lba, byte_buffer(4096, static_cast<std::uint8_t>(61 + lba)));
-                // S1-8b: the write completes without a commit; its FLUSH is the transaction.
+                // S1-8b: the write completes without a commit; its FLUSH is the transaction. In the D8 build
+                // the write is that transaction itself, and the FLUSH finds nothing left.
                 check(
-                    meta->fua == 0 && meta->flushes == 0 && meta->writes == 0 && data->data_flushes == 0
-                        && array->checkpoint_sequence() == commits,
-                    "a translated 4 KiB write completes without a commit"
+                    per_request_durability
+                        ? meta->fua == 2 && meta->flushes == 0 && array->checkpoint_sequence() == commits + 1
+                        : meta->fua == 0 && meta->flushes == 0 && meta->writes == 0 && data->data_flushes == 0
+                              && array->checkpoint_sequence() == commits,
+                    "a translated 4 KiB write completes without a commit (D8: with its own)"
                 );
                 block.flush();
                 check(

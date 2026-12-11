@@ -3,6 +3,12 @@
 
 namespace tau::shora::test
 {
+namespace
+{
+// The commits a translated write takes before it completes: none, or its own in the D8 build (2.5).
+constexpr std::uint64_t own_commit = per_request_durability ? 1 : 0;
+} // namespace
+
 void native_stripe_verify_on_read()
 {
     constexpr unsigned stripe = 4096;
@@ -27,38 +33,28 @@ void native_stripe_verify_on_read()
             stripe_array array(rig.metadata.create(), rig.devices, 2, 1024);
             array.create_volume("data", 1);
             auto lease = array.acquire_volume("data");
-            lab::native_write_buffer cache(array, "data", lease, stripe_verification::on_read);
+            // Staged in the array (RFC 0023 S1-12b), with the on_read default: no readback.
             counts->read = 0;
-            cache.write(0, first, false, false);
-            cache.flush(); // the admitting write completes before it is durable (RFC 0023 2.2)
-            cache.write(8, second, false, false);
+            array.write_volume("data", 0, first, lease);
+            array.flush(); // the write completes before it is durable (RFC 0023 2.2)
+            array.write_volume("data", 8, second, lease);
             {
                 native_rig crash(rig);
                 stripe_array recovered(checkpoint_store::assemble(crash.metadata.devices), crash.devices);
+                // The D8 build commits every write (2.5), the unflushed one included.
+                const std::uint64_t durable = per_request_durability ? 16 : 8;
                 check(
-                    recovered.report_volume("data")[0].wp == 8 && recovered.read_volume("data", 0, 8) == first,
-                    "drive-barrier mode recovers the certified prefix before FUA"
+                    recovered.report_volume("data")[0].wp == durable && recovered.read_volume("data", 0, 8) == first,
+                    "a power cut recovers the flushed prefix before FUA"
                 );
             }
-            rejects(
-                [&]
-                {
-                    cache.write_from(
-                        16,
-                        first.size(),
-                        false,
-                        false,
-                        [](auto dest)
-                        {
-                            dest.front() = 255;
-                            throw error(errc::io, "injected short ublk copy");
-                        }
-                    );
-                }
+            array.write_volume("data", 16, first, lease, nullptr, default_stripe_verification, true);
+            // D8 keeps the readback (5.5).
+            check(
+                per_request_durability || counts->read == 0,
+                "complete RAID0 stripe data skips immediate readback on both flush-domain paths"
             );
-            cache.write(16, first, false, true);
-            check(counts->read == 0, "complete RAID0 stripe data skips immediate readback on both flush-domain paths");
-            cache.flush();
+            array.flush();
             check(array.read_volume("data", 8, 8) == second, "drive-barrier reads validate written data");
             auto read = array.prepare_stripe_read("data", 9, 1);
             check(
@@ -68,17 +64,25 @@ void native_stripe_verify_on_read()
             counts->bad_shard = true;
             rejects([&] { (void)read(); });
             counts->bad_shard = false;
-            cache.write(24, second, false, false);
-            rig.media[1]->data->online = false;
-            rejects([&] { cache.flush(); });
-            rejects([&] { cache.flush(); });
+            if constexpr (per_request_durability)
+            {
+                rig.media[1]->data->online = false;
+                rejects([&] { array.write_volume("data", 24, second, lease); }); // it commits itself
+            }
+            else
+            {
+                array.write_volume("data", 24, second, lease);
+                rig.media[1]->data->online = false;
+            }
+            rejects([&] { array.flush(); });
+            rejects([&] { array.flush(); });
             rig.media[1]->data->online = true;
         }
         rig.restart();
         stripe_array array(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
         check(
             array.report_volume("data")[0].wp == 24 && array.read_volume("data", 16, 8) == first,
-            "failure after FUA fences writes and preserves the durable checkpoint"
+            "a member failure after FUA poisons the array and preserves the durable state"
         );
         auto& disk = *rig.media[0];
         auto used = std::find_if(disk.zones.begin(), disk.zones.end(), [](const auto& z) { return z.wp != 0; });
@@ -106,9 +110,8 @@ void fragment_and_writeback_tests()
             stripe_array array(rig.metadata.create(), rig.devices, 2, 2048);
             array.create_volume("data", 1);
             auto lease = array.acquire_volume("data");
-            lab::native_write_buffer buffer(array, "data", lease);
             byte_buffer payload(array.stripe_bytes() * 2, 91);
-            buffer.write(0, payload, false, true);
+            array.write_volume("data", 0, payload, lease, nullptr, default_stripe_verification, true);
             array.enable_fragment_cache();
             for (auto& io : counts)
             {
@@ -136,7 +139,15 @@ void fragment_and_writeback_tests()
                 counts[3]->bad_shard = false;
             }
             array.manage_volume("data", 0, zone_op::reset, lease);
-            buffer.write(0, byte_buffer(payload.size(), 53), false, true);
+            array.write_volume(
+                "data",
+                0,
+                byte_buffer(payload.size(), 53),
+                lease,
+                nullptr,
+                default_stripe_verification,
+                true
+            );
             check(
                 array.read_volume("data", 0, 1) == byte_buffer(512, 53),
                 "reset cannot reuse a cached old-generation shard"
@@ -147,7 +158,7 @@ void fragment_and_writeback_tests()
         }
         rig.restart();
         stripe_array reopened(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
-        check(reopened.read_volume("data", 0, 1) == byte_buffer(512, 53), "protected buffered FUA survives reopen");
+        check(reopened.read_volume("data", 0, 1) == byte_buffer(512, 53), "a FUA write survives reopen");
     }
     ublksrv_io_desc desc[5]{};
     const std::vector<unsigned> tags{0, 1, 2, 3, 4};
@@ -162,96 +173,13 @@ void fragment_and_writeback_tests()
     desc[1].op_flags |= UBLK_IO_F_FUA;
     desc[3].op_flags = UBLK_IO_OP_FLUSH;
     check(
-        lab::plan_block_writes(tags, desc, 32, 128, 32, false) == std::vector<std::size_t>{1, 2, 0},
+        lab::plan_block_writes(tags, desc, 32, 128, 32) == std::vector<std::size_t>{1, 2, 0},
         "out-of-order contiguous writeback tags share one root before a flush"
-    );
-    check(
-        lab::plan_block_writes(tags, desc, 32, 128, 32, true) == std::vector<std::size_t>{0},
-        "paired FUA waits for the realtime buffer separately"
     );
     desc[2].start_sector = 0;
     check(
-        lab::plan_block_writes(tags, desc, 32, 128, 32, false) == std::vector<std::size_t>{0},
+        lab::plan_block_writes(tags, desc, 32, 128, 32) == std::vector<std::size_t>{0},
         "overlap cannot be reordered or admitted beyond the scatter reserve"
-    );
-}
-
-void native_stripe_pipeline()
-{
-    using namespace std::chrono_literals;
-    native_rig rig({raid_layout::stripe, 4});
-    for (auto& disk : rig.media)
-    {
-        disk = std::make_shared<zoned_media_image>(disk->data->identity, physical_geometry{512, 2048, 2048, 0, 0}, 4);
-    }
-    for (auto& member : rig.metadata.media)
-    {
-        member = std::make_shared<media_image>(member->identity, checkpoint_store::media_size + 12_MiB);
-    }
-    rig.restart();
-    auto counts = std::make_shared<native_io_counts>();
-    for (auto& disk : rig.devices)
-    {
-        disk = std::make_shared<counted_zoned_device>(disk, counts);
-    }
-    byte_buffer first(65536, 7);
-    byte_buffer large(1U << 20, 17);
-    byte_buffer next(65536, 29);
-    {
-        // The lab buffer's own background batches need the write-through array it was built on: array
-        // staging (S1-12b) completes them before any member write, and replaces the buffer next.
-        array_options options;
-        options.staging = false;
-        stripe_array array(rig.metadata.create(), rig.devices, 2, 16384, false, options);
-        array.create_volume("data", 2);
-        auto lease = array.acquire_volume("data");
-        lab::native_write_buffer cache(array, "data", lease, stripe_verification::on_read, 1U << 20);
-        cache.write(0, first, false, true);
-        std::promise<void> entered;
-        std::promise<void> release;
-        auto started = entered.get_future();
-        auto gate = release.get_future();
-        bool once = true;
-        counts->before_write = [&]
-        {
-            if (std::exchange(once, false))
-            {
-                entered.set_value();
-                require(gate.wait_for(8s) == std::future_status::ready, errc::io, "pipeline test gate expired");
-            }
-        };
-        const auto at = first.size() / 512;
-        const auto second = at + large.size() / 512;
-        cache.write(at, large, false, false);
-        check(started.wait_for(2s) == std::future_status::ready, "full ordinary batch starts a background write");
-        auto append = std::async(std::launch::async, [&] { return cache.write(0, next, true, false); });
-        const bool overlaps = append.wait_for(2s) == std::future_status::ready;
-        auto fua =
-            std::async(std::launch::async, [&] { return cache.write(second + next.size() / 512, first, false, true); });
-        const bool waited = fua.wait_for(50ms) == std::future_status::timeout;
-        release.set_value();
-        check(
-            overlaps && append.get() == second,
-            "a subsequent zone append completes while the prior batch is blocked"
-        );
-        check(waited && fua.get() == second + next.size() / 512, "FUA waits for both ordered batches");
-        cache.flush();
-        counts->before_write = {};
-        check(cache.stats().runs == 2, "both successful publications are accounted once");
-        rig.media[0]->data->online = false;
-        cache.write(second + (next.size() + first.size()) / 512, large, false, false);
-        rejects([&] { cache.flush(); });
-        rejects([&] { cache.flush(); });
-        rig.media[0]->data->online = true;
-    }
-    rig.restart();
-    stripe_array array(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
-    const auto end = (first.size() * 2 + large.size() + next.size()) / 512;
-    check(array.report_volume("data")[0].wp == end, "asynchronous member failure preserves the last FUA boundary");
-    check(
-        array.read_volume("data", first.size() / 512, large.size() / 512) == large
-            && array.read_volume("data", (first.size() + large.size()) / 512, next.size() / 512) == next,
-        "independent reopen preserves both overlapped batches"
     );
 }
 
@@ -282,29 +210,38 @@ void native_stripe_large_run()
         stripe_array array(rig.metadata.create(), rig.devices, 2, unit);
         array.create_volume("data", 1);
         auto lease = array.acquire_volume("data");
-        lab::native_write_buffer cache(array, "data", lease);
-        cache.write(0, byte_buffer(stripe, 53), false, true);
+        array.write_volume("data", 0, byte_buffer(stripe, 53), lease, nullptr, default_stripe_verification, true);
         auto sequence = array.checkpoint_sequence();
         ops->largest = ops->read = ops->written = 0;
         for (std::size_t at = 0; at < run.size();)
         {
             const auto n = std::min<std::size_t>(1_MiB, run.size() - at);
-            cache.write((stripe + at) / 512, std::span(run).subspan(at, n), false, false);
+            // Readback on, as the lab's buffer had it: every member run is verified when written.
+            array.write_volume(
+                "data",
+                (stripe + at) / 512,
+                std::span(run).subspan(at, n),
+                lease,
+                nullptr,
+                stripe_verification::on_commit
+            );
             at += n;
         }
-        cache.flush();
+        array.flush();
+        // The D8 build commits each of the nine 1 MiB writes on its own, as a ticket of its own (2.5).
         check(
-            array.checkpoint_sequence() == sequence + 1,
+            array.checkpoint_sequence() == sequence + (per_request_durability ? (run.size() + 1_MiB - 1) / 1_MiB : 1),
             "140 sequential stripe checksums and the partial tail share one certificate"
         );
         check(
-            ops->largest == 2_MiB && ops->written == 140 * stripe && ops->read == ops->written,
+            (per_request_durability || ops->largest == 2_MiB) && ops->written == 140 * stripe
+                && ops->read == ops->written,
             "large member runs are split at the adapter limit and verified completely"
         );
-        const auto stats = cache.stats();
+        const auto stats = array.concurrency_stats();
         check(
-            stats.runs == 1 && stats.bytes == run.size() && stats.largest == run.size(),
-            "cache counters describe the complete published run"
+            per_request_durability || (stats.batches == 1 && stats.forced == 1),
+            "the FLUSH writes the whole run, nine requests, as one staged batch"
         );
         const auto before = array.checksum_stats()->reads;
         for (std::size_t pos = 0; pos < run.size();)
@@ -321,9 +258,28 @@ void native_stripe_large_run()
             array.checksum_stats()->reads == before,
             "a first sequential read does not seek back to newly certified CMR checksum pages"
         );
-        cache.write((stripe + run.size()) / 512, byte_buffer(stripe, 77), false, false);
-        ops->bad_shard = true;
-        rejects([&] { cache.flush(); });
+        auto failing = [&]
+        {
+            array.write_volume(
+                "data",
+                (stripe + run.size()) / 512,
+                byte_buffer(stripe, 77),
+                lease,
+                nullptr,
+                stripe_verification::on_commit
+            );
+        };
+        if constexpr (per_request_durability)
+        {
+            ops->bad_shard = true;
+            rejects(failing); // it commits itself
+        }
+        else
+        {
+            failing();
+            ops->bad_shard = true;
+        }
+        rejects([&] { array.flush(); });
     }
     rig.restart();
     stripe_array array(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
@@ -517,8 +473,8 @@ void joined_block_checkpoints()
             // A translated write completes without a commit; the FLUSH is one transaction (S1-8b).
             auto seq = array->checkpoint_sequence();
             check(
-                block.try_join_write(63, batch) && array->checkpoint_sequence() == seq,
-                "a joined translated write completes without a commit"
+                block.try_join_write(63, batch) && array->checkpoint_sequence() == seq + own_commit,
+                "a joined translated write completes without a commit (D8: with one)"
             );
             block.flush();
             check(
@@ -596,13 +552,13 @@ void joined_block_checkpoints()
             auto before = array->checkpoint_sequence();
             check(
                 block.join_limit_blocks() == 1008 && block.try_join_write(480, run)
-                    && array->checkpoint_sequence() == before,
+                    && array->checkpoint_sequence() == before + own_commit,
                 "already queued writes spanning 21 complete stripes complete without a commit"
             );
             block.flush();
             check(
                 array->checkpoint_sequence() == before + 1,
-                "already queued writes spanning 21 complete stripes share one certified root"
+                "already queued writes spanning 21 complete stripes share one certified root (D8: their own)"
             );
             block.discard(29, 1);
             block.write(35, byte_buffer(4096, 211));
@@ -690,9 +646,11 @@ void joined_block_checkpoints()
         auto after = measure(true);
         // Since S1-8b the writes complete without commits and one FLUSH commits the window, so both
         // layouts need the same barriers and certificate writes; packing halves the member writes.
+        // In the D8 build each joined write commits on its own (2.5), so only the member work compares.
         check(
             after.written * 2 == before.written && after.read * 2 == before.read
-                && after.certificates == before.certificates && after.flushes == before.flushes,
+                && (per_request_durability
+                    || (after.certificates == before.certificates && after.flushes == before.flushes)),
             "packing halves member writes and data readback at one FLUSH's barriers and certificates"
         );
         std::cout << "  1.875 MiB RAID5 aligned window, legacy/packed member flushes " << before.flushes << "/"
@@ -767,7 +725,7 @@ void joined_block_checkpoints()
         block.flush();
         auto seq = array->checkpoint_sequence();
         check(
-            block.try_join_write(0, combined) && array->checkpoint_sequence() == seq,
+            block.try_join_write(0, combined) && array->checkpoint_sequence() == seq + own_commit,
             "two 128 KiB requests complete without a commit"
         );
         block.flush();
@@ -807,7 +765,7 @@ void joined_block_checkpoints()
                 "a large noncontiguous batch falls back before using the legacy map path reserve"
             );
             check(
-                block.try_join_write(keys[0], bytes, keys) && array->checkpoint_sequence() == seq,
+                block.try_join_write(keys[0], bytes, keys) && array->checkpoint_sequence() == seq + own_commit,
                 "disjoint requests complete without a commit"
             );
             block.flush();
@@ -844,16 +802,23 @@ void joined_block_checkpoints()
             // shared data/metadata domain once, and the stripes are written like any other, then their
             // band is closed (RFC 0023 S1-8a removed the dependent-write path).
             check(
-                ops->data_flushes == shared.devices.size() && ops->written
-                    && ops->commands == commands + shared.devices.size(),
+                per_request_durability
+                    || (ops->data_flushes == shared.devices.size() && ops->written
+                        && ops->commands == commands + shared.devices.size()),
                 "same-band appends flush each shared domain once per FLUSH and reuse their band"
             );
             // Verification is on read by default (RFC 0023 5.5): the write reads nothing back, and a
-            // read refuses shards that fail their CRCs.
-            ops->bad_shard = true;
+            // read refuses shards that fail their CRCs. The D8 build reads back at the write instead.
+            if constexpr (!per_request_durability)
+            {
+                ops->bad_shard = true;
+            }
             block.write(0, byte_buffer(std::size_t{32} * 4096, 83));
-            rejects([&] { (void)block.read(0, 1); });
-            ops->bad_shard = false;
+            if constexpr (!per_request_durability)
+            {
+                rejects([&] { (void)block.read(0, 1); });
+                ops->bad_shard = false;
+            }
             block.flush();
         }
         shared.restart({1});

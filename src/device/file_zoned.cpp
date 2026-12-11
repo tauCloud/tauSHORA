@@ -267,22 +267,17 @@ void file_zoned_device::load_pointers()
 // Slot rule: a record never overwrites the newest durable one. While the newest
 // record is unflushed, later records reuse its slot (version + 2), so the other
 // slot keeps the last durable record if a power cut tears or loses them.
-void file_zoned_device::publish(std::uint32_t index, physical_zone next, bool durable)
+std::uint64_t file_zoned_device::publish(std::uint32_t index, physical_zone next)
 {
     const auto& mark = unflushed_[index];
     const bool covered = !mark || file_->flushed_since(*mark);
     auto version = checked_add(versions_[index], covered ? 1 : 2);
     auto offset = records_offset_ + (2ULL * index + version % 2) * page;
     file_->write(offset, pointer_record(index, next, version));
-    std::optional<std::uint64_t> written = file_->flush_mark();
-    if (durable)
-    {
-        file_->flush();
-        written.reset();
-    }
     zones_[index] = next;
     versions_[index] = version;
-    unflushed_[index] = written;
+    unflushed_[index] = file_->flush_mark();
+    return version;
 }
 
 void file_zoned_device::check_limits(std::uint32_t index, physical_zone next) const
@@ -313,6 +308,7 @@ byte_buffer file_zoned_device::read(std::uint64_t offset, std::size_t length) co
 std::vector<physical_zone> file_zoned_device::report_zones() const
 {
     require(!poisoned_, errc::io, "persistent zoned device requires reopen");
+    const std::scoped_lock lock(mutex_);
     return zones_;
 }
 
@@ -329,6 +325,7 @@ void file_zoned_device::write(std::uint64_t offset, std::span<const std::uint8_t
     auto index = static_cast<std::uint32_t>(offset / zone_bytes);
     auto relative = offset % zone_bytes;
     auto capacity = checked_mul(geometry_.capacity_blocks, geometry_.block_size);
+    std::unique_lock lock(mutex_);
     auto next = zones_[index];
     require(
         next.state != zone_state::full && relative == next.wp,
@@ -347,7 +344,11 @@ void file_zoned_device::write(std::uint64_t offset, std::span<const std::uint8_t
     check_limits(index, next);
     try
     {
-        publish(index, next, false);
+        // The pointer is reserved under the lock, before the data, as before: a later write to the zone
+        // starts at the new pointer, so the data writes never overlap, and a power cut can leave the record
+        // ahead of the data, which recovery tolerates (pointer_model). The data write needs no lock.
+        publish(index, next);
+        lock.unlock();
         file_->write(data_offset_ + offset, bytes);
     }
     catch (...)
@@ -375,42 +376,80 @@ void file_zoned_device::manage_zone(std::uint32_t index, zone_op operation)
 {
     require(write_enabled(), errc::read_only, "persistent zoned device is read-only");
     require(index < zones_.size(), errc::bounds, "persistent zone index out of bounds");
-    auto next = zones_[index];
-    switch (operation)
+    // The zone's next pointer, checked against the limits; `mutex_` is held. False when nothing changes.
+    auto next_of = [&](physical_zone& next)
     {
-        case zone_op::open:
-            require(next.state != zone_state::full, errc::invalid, "cannot open full persistent zone");
-            next.state = zone_state::explicit_open;
-            break;
-        case zone_op::close:
-            if (next.state == zone_state::implicit_open || next.state == zone_state::explicit_open)
-            {
-                next.state = next.wp ? zone_state::closed : zone_state::empty;
-            }
-            break;
-        case zone_op::finish:
-            next.wp = checked_mul(geometry_.capacity_blocks, geometry_.block_size);
-            next.state = zone_state::full;
-            break;
-        case zone_op::reset:
-            next = {};
-            break;
-        default:
-            throw error(errc::unsupported, "unsupported persistent zone operation");
-    }
-    check_limits(index, next);
-    if (next.wp == zones_[index].wp && next.state == zones_[index].state)
+        next = zones_[index];
+        switch (operation)
+        {
+            case zone_op::open:
+                require(next.state != zone_state::full, errc::invalid, "cannot open full persistent zone");
+                next.state = zone_state::explicit_open;
+                break;
+            case zone_op::close:
+                if (next.state == zone_state::implicit_open || next.state == zone_state::explicit_open)
+                {
+                    next.state = next.wp ? zone_state::closed : zone_state::empty;
+                }
+                break;
+            case zone_op::finish:
+                next.wp = checked_mul(geometry_.capacity_blocks, geometry_.block_size);
+                next.state = zone_state::full;
+                break;
+            case zone_op::reset:
+                next = {};
+                break;
+            default:
+                throw error(errc::unsupported, "unsupported persistent zone operation");
+        }
+        check_limits(index, next);
+        return next.wp != zones_[index].wp || next.state != zones_[index].state;
+    };
+    const bool retires = operation == zone_op::reset || operation == zone_op::finish;
+    physical_zone next;
     {
-        return;
+        const std::scoped_lock lock(mutex_);
+        if (!next_of(next))
+        {
+            return;
+        }
     }
+    // A reset or finish is durable on completion: everything written before it is flushed first, then its
+    // record. Both fsyncs run without the lock, which only covers the pointers and the record's write.
     try
     {
-        const bool retires = operation == zone_op::reset || operation == zone_op::finish;
         if (retires)
         {
             file_->flush();
         }
-        publish(index, next, retires);
+        std::uint64_t version = 0;
+        {
+            const std::scoped_lock lock(mutex_);
+            if (!next_of(next))
+            {
+                return; // another command got there first
+            }
+            version = publish(index, next);
+        }
+        if (retires)
+        {
+            file_->flush();
+            // Durable now, unless a later record of the zone replaced it meanwhile.
+            const std::scoped_lock lock(mutex_);
+            if (versions_[index] == version)
+            {
+                unflushed_[index].reset();
+            }
+        }
+    }
+    catch (const error& e)
+    {
+        // A command refused on the second check wrote nothing; any other failure poisons the device.
+        if (e.code != errc::invalid && e.code != errc::resource)
+        {
+            poisoned_ = true;
+        }
+        throw;
     }
     catch (...)
     {

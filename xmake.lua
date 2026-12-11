@@ -72,6 +72,11 @@ if has_config("benchmarks") then
         add_files("benchmarks/uring-raw.cpp")
         add_deps("tau_shora")
         add_links("pthread")
+    target("shora_tmpfs_sequential")
+        set_kind("binary")
+        add_files("benchmarks/tmpfs-sequential.cpp")
+        add_deps("tau_shora")
+        add_links("pthread")
 end
 if has_config("ublk_lab") then
     target("shora_ublk_lab")

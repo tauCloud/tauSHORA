@@ -1074,13 +1074,24 @@ As delivered in S1-12b (staging; the second contract change of 2.7):
   in `current` directly. A non-staged write closes the open batch first, so it installs after it. A batch
   is closed when it reaches `zone_batch_bytes` (at most 1,024 stripes, the limit of one write's checksum
   changes), when its zone fills, when a FLUSH or FUA forces it, when its zone drains (finish, open, close,
-  a band check) and under `writeback_bytes` pressure; the 50 ms staging timer is not implemented (below).
-  Its run buffers come from the pool under L5 when the batch takes its first stripes.
-- **Budgets.** A staged request releases its own budgets once staged. A batch's buffers count against
+  a band check), under `writeback_bytes` or `queue_depth` pressure once the waiting thread has nothing of
+  its own in flight, and by the staging timer (below). Its run buffers come from the pool under L5 and
+  grow by doubling up to the batch size, copied.
+- **Staging timer** (part b). A batch that has waited `staging_interval` (50 ms, at most 24 hours) is
+  written by the commit thread, which checks every interval while anything is staged and completes the
+  batches itself, or in inline mode by `tick()` before its spontaneous commit. The timer writes a batch
+  only once it heads its zone's FIFO, so its writer waits for its own device I/O alone, never for another
+  thread's ticket whose owner may be waiting for the commit thread (review); a batch behind one waits for
+  a later check. A batch heading its FIFO waits at most about two intervals with a commit thread, and in
+  inline mode until the next `tick()` (the ublk lab ticks every 100 ms, in every export). The commit thread is also woken when the first batch is charged and when a
+  change follows a capture with none, so a batch installed by another thread starts the commit timer.
+- **Budgets.** A staged request releases its bytes once staged. A batch's buffers count against
   `writeback_bytes` from their allocation (under L5, without waiting: the next admission waits for them),
-  so open batches are bounded by the budget plus one batch per admitting thread. A request that finds the
-  budget exhausted by staged batches submits them all first. Batch pieces take no `queue_depth` slots
-  yet (a FLUSH may issue zones × pieces member writes at once): proposed for the follow-up part.
+  so open batches are bounded by the budget plus one batch per admitting thread. A batch keeps one
+  `queue_depth` slot per 2 MiB piece of its member runs, lent by the requests it holds from the slots they
+  reserved before any lock (their stripes never add more pieces than their own runs would have); the rest
+  they release. Staged and in-flight pieces together therefore stay within `queue_depth`, so a FLUSH over
+  many zones never has more member writes in flight per member (`peak_member_writes`, part b).
 - **Reads and reports** see completed requests: the installed stripes from the members, then the bytes of
   every FIFO entry up to the last batch, and its tail, copied from RAM under L5 (8). Reports give that
   completed write pointer and state.
@@ -1106,12 +1117,12 @@ As delivered in S1-12b (staging; the second contract change of 2.7):
 - **Reclaim** remembers the band and generation it last found finished on every member and does not report
   them again, so a zone switch no longer reports every full zone (a timing-model cost of S1-12a).
 
-Deviations: the 50 ms staging timer is left to the follow-up part, so a staged batch that no FLUSH, size, drain or
-pressure closes stays in RAM; the tail tag of 5.2 step 3 is conservative here, because a batch's
-installation also installs its tail (a covered tail sealed into a newer batch costs a second round).
-Not yet delivered: removing `lab::native_write_buffer` (the ublk lab still layers it over array staging,
-and `native_stripe_pipeline` runs it over a write-through array) and a tmpfs RAID0 acceptance harness;
-both are proposed as a follow-up part of S1-12b.
+- **Lab** (part b). `lab::native_write_buffer` is removed: native and XFS exports write through array
+  staging, `--native-batch-mib` sets `zone_batch_bytes`, the lab's maintenance loop drives `tick()`, and a
+  FLUSH or FUA on the paired metadata export flushes the whole array, realtime data included.
+
+Deviation: the tail tag of 5.2 step 3 is conservative here, because a batch's installation also installs
+its tail (a covered tail sealed into a newer batch costs a second round).
 
 ### 5.3 What a capture records
 
@@ -1366,6 +1377,7 @@ As delivered in S1-10 (deviations to revisit):
 | `writeback_bytes` | 256 MiB (0 disables staging) | staging plus in-flight write buffers |
 | `zone_batch_bytes` | min(8 MiB × data members, writeback / 16) | per-zone staging; at most 1,024 stripes (S1-12b) |
 | `staging` (S1-12b) | true | false keeps S1-12a's write-through tickets; the pipeline tests use it |
+| `staging_interval` (S1-12b) | 50 ms | a staged batch nothing closes is written after it (commit thread, or `tick()`) |
 | `read_inflight_bytes` | 64 MiB | outstanding read buffers |
 | `commit_soft_bytes` / `commit_hard_bytes` | 256 KiB / 4 MiB | pending journal state |
 | `group_max_bytes` | 1 MiB | one group |
@@ -1521,9 +1533,10 @@ Rebased in a specific increment:
 | `native_tail_tests` (stripe_test.cpp:498) | S1-7d | Tail slots are written only at checkpoints, so the test calls `close()` before corrupting slot 1, and its slot offsets follow T2. |
 | Every test writing v5–v7 media or decoding old payloads, plus the `native-checkpoint` fuzz corpus | S1-7a | v8 only |
 | `native_faults` (stripe_test.cpp) | S1-8a | "acknowledged append survives" becomes "append + flush survives; an unflushed append is absent, partially present as a prefix, or present". Reset and finish keep "acknowledged ⇒ durable". |
-| `native_stripe_stream_tests` | S1-8a, S1-12b | durable-commit counts; `lab::native_write_buffer` replaced by array staging in S1-12b |
+| `native_stripe_stream_tests`, `native_stripe_verify_on_read`, `native_stripe_large_run`, `fragment_and_writeback_tests` | S1-8a, S1-12b | durable-commit counts; from S1-12b part b they write through the array (staging, `flush()`, FUA writes, `on_commit` where the lab buffer read back) instead of `lab::native_write_buffer`, which is removed. `native_stripe_pipeline` tested that buffer's background batches and is removed with it. |
 | `native_writeback_contract`, `joined_block_checkpoints`, `paged_checksum_width`, `native_checksum_scaling` | S1-12b | a stripe-completing write is staged: member writes and checksum entries are counted after a FLUSH |
-| `native_pipeline_interleavings`, `native pipeline regression abandoned write`, `native_stripe_pipeline` | S1-12b | they hold tickets or the lab buffer's batches at their member writes: write-through (`staging = false`) |
+| `native_pipeline_interleavings`, `native pipeline regression abandoned write` | S1-12b | they hold tickets or the lab buffer's batches at their member writes: write-through (`staging = false`) |
+| `native_stripe_stream_tests`, `native_stripe_verify_on_read`, `native_stripe_large_run`, `joined_block_checkpoints`, `block_cache_tests`, `native_index_journal_tests`, the F7 rebuild crash in `replay_test.cpp`, `native_model_smoke` | S1-12b part b | D8 alternatives where they assert that a write completes without a commit or that unflushed data is lost: the D8 build commits every write and reads it back (2.5, 5.5). The whole suite now passes in the D8 build. |
 | `native pipeline regression first band cut` | S1-12b | batches of one stripe (`zone_batch_bytes = 1`), so the first band's stripes reach the members before any commit |
 | `native_checksum_faults` (checksums_test.cpp) | S1-8a | flushed pointer survives |
 | `native_replacement_faults`, `native_replacement_foreground_faults` | S1-8a | flushed data survives; job state unchanged |
@@ -1607,7 +1620,7 @@ switches the contract. Elsewhere in this RFC, "S1-8a" means the contract switch,
 | S1-10 | io_uring backend | `uring_queue` with issuer thread and inbox, submitted-WP tracking in the Linux adapter | regular-file uring tests; `linux-zoned.py` on null_blk in the VM | raw queue on tmpfs ≥ 2 GiB/s at QD32; null_blk run passes | routine | 850 |
 | S1-11 | Lock split and commit thread | L4–L8, `busy`, pointer-swap capture, commit thread, threaded/inline modes, `ranked_mutex`; rebuild and maintenance zone operations (and reclaim's finish and close) on queues; completions delivered to the submitter | F8 (sync member I/O); full suite inline | F8 clean; capture and commit overlap foreground admissions (counter) | hard | 1,300 |
 | S1-12a | Async pipeline | `volume_view`, tickets with in-order completion per zone, pipelined appends, admission budgets; no staging, so the contract is as after S1-8a | F3 rerun, F8 (pipeline part) | model RAID0×4 sequential ≥ 600 MiB/s virtual; 0 reads during writes | hard | 1,100 |
-| S1-12b | Write-back staging | batch FIFO with tags, derived `oldest_unrepresented_seq`, the FLUSH procedure (4.4), reset and finish handling, J5a full flush with admission closed (N4); lab write buffer removed | F3 staging cases (N1a–c), F8 | model RAID0×4 sequential ≥ 900 MiB/s virtual; tmpfs RAID0 ≥ 1.6 GiB/s; no FLUSH exceeds 2 rounds per zone (counter) | hard | 1,100 |
+| S1-12b | Write-back staging | batch FIFO with tags, derived `oldest_unrepresented_seq`, the FLUSH procedure (4.4), reset and finish handling, J5a full flush with admission closed (N4); lab write buffer removed. **Delivered** in two parts (7082cb2; part b: staging timer, `queue_depth` for batches, lab migration, tmpfs harness) | F3 staging cases (N1a–c), F8 with replacement under load, staging timer and many-zone `queue_depth` | met: model RAID0×4 sequential 915.6 MiB/s virtual (896 MiB); `shora_tmpfs_sequential` RAID0×4 3.3–3.9 GiB/s; at most 2 FLUSH rounds per zone observed | hard | 1,100 |
 | S1-13 | Background recovery remap | remap job, priority boost on first write, spare reservation | F11 | no `no_space` with a spare reserved; reads unblocked | hard | 700 |
 | S1-14 | Parity throughput | GF log/exp tables, vectorizable XOR, CRC-only verification on normal reads | property tests vs. the old code | RAID6 encode ≥ 1.5 GiB/s per core | routine | 450 |
 | S1-15 | Read path | parallel member reads, `stripe_cache`, read-ahead, RAID10 choice | read oracles under loss and corruption; invalidation | model RAID0×4 sequential read ≥ 900 MiB/s | routine | 900 |

@@ -527,17 +527,44 @@ void stripe_array::commit_loop()
         const bool pending = s.completed != s.durable && s.changes != 0;
         const auto due_at = s.dirty_since + options_.commit_interval;
         const bool requested = s.round_requested > s.round_served;
-        const bool due = requested || (pending && s.journal_bytes >= options_.commit_soft_bytes)
-                         || (pending && std::chrono::steady_clock::now() >= due_at);
+        const auto now = std::chrono::steady_clock::now();
+        const bool due =
+            requested || (pending && s.journal_bytes >= options_.commit_soft_bytes) || (pending && now >= due_at);
         if (s.stop || poisoned_)
         {
             return;
         }
+        // The staging timer (5.2 step 3): while anything is staged, every staging_interval the batches staged
+        // that long and heading their zone's FIFO are written; this thread completes them. A batch waits at
+        // most about two intervals once it heads its FIFO. The next check is always one interval away, even
+        // when nothing could be written, so the thread never spins.
+        const bool staged = s.staged != 0 && batch_bytes() != 0;
+        if (!staged)
+        {
+            s.stale_check = now + staging_interval();
+        }
+        else if (now >= s.stale_check && !requested)
+        {
+            s.stale_check = now + staging_interval();
+            lock.unlock();
+            try
+            {
+                write_stale();
+            }
+            catch (...)
+            {
+                poison();
+            }
+            lock.lock();
+            continue;
+        }
         if (!due)
         {
-            if (pending)
+            auto until = pending ? due_at : std::chrono::steady_clock::time_point::max();
+            until = staged ? std::min(until, s.stale_check) : until;
+            if (until != std::chrono::steady_clock::time_point::max())
             {
-                s.changed.wait_until(lock, due_at);
+                s.changed.wait_until(lock, until);
             }
             else
             {

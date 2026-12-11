@@ -469,4 +469,36 @@ void file_zoned_retire_tests()
         "zones left open before a reopen do not hold open resources"
     );
 }
+
+// The file emulator's pointers under concurrent writes, zone commands and reports (S1-12b review): the
+// array's queues, its commit thread and a foreground reclaim may reach one member at once. ThreadSanitizer
+// runs it in CI.
+void file_zoned_concurrency_tests()
+{
+    temp_directory dir;
+    const physical_geometry g{512, 256, 256, 0, 0};
+    auto file = file_zoned_device::create((dir.path / "zoned").string(), g, 4, 1_MiB);
+    std::atomic<bool> done{false};
+    std::thread writer(
+        [&]
+        {
+            for (std::uint64_t i = 0; i < 256; ++i)
+            {
+                file->write(i * 512, byte_buffer(512, static_cast<std::uint8_t>(i)));
+            }
+            done = true;
+        }
+    );
+    std::size_t reports = 0;
+    while (!done)
+    {
+        const auto zones = file->report_zones();
+        check(zones[0].wp % 512 == 0, "a report sees whole writes");
+        file->manage_zone(2, zone_op::open);
+        file->manage_zone(2, zone_op::close);
+        ++reports;
+    }
+    writer.join();
+    check(file->report_zones()[0].state == zone_state::full && reports > 0, "the zone filled while reported");
+}
 } // namespace tau::shora::test
