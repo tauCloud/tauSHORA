@@ -2,6 +2,7 @@
 // Zoned export of a multi-group pool volume.
 #include "native_backend.hpp"
 
+#include <ranges>
 #include <utility>
 
 namespace tau::shora::lab
@@ -93,9 +94,9 @@ struct pool_session
                 );
             }
             // The staging timer and the 5 s commit of every group (RFC 0023 5.2, 4.4), data groups first.
-            for (auto it = sessions.rbegin(); it != sessions.rend(); ++it)
+            for (auto& s : std::views::reverse(sessions))
             {
-                it->array->tick();
+                s.array->tick();
             }
             for (const auto& s : sessions)
             {
