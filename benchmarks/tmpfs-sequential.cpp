@@ -6,8 +6,9 @@
 //
 // Creates four file members in DIRECTORY (default /dev/shm) with 256 MiB zones, a RAID0 array with one
 // thread queue per member and a commit thread, and writes GIB GiB (default 4) of 1 MiB writes through a
-// volume_view, DEPTH of them in flight (default 16), then one FLUSH. It reads a 1 MiB sample of every zone
-// back, prints the throughput and the staging counters, closes the array and removes the members. It fails
+// volume_view, DEPTH of them in flight (default 16), then one FLUSH. It then reads everything back in order,
+// 1 MiB at a time on one thread (S1-15: parallel member reads and read-ahead), checking a byte of every 4 KiB,
+// prints both throughputs and the staging and read counters, closes the array and removes the members. It fails
 // when the throughput is below --minimum (default 1.6 GiB/s; 0 disables the check). --write-through turns
 // staging off, for comparison.
 #include <tau/shora/array/stripe_array.hpp>
@@ -171,8 +172,9 @@ int main(int argc, char** argv)
         require(static_cast<bool>(view->run(flush)), errc::io, "the FLUSH failed");
         const auto seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - begin).count();
         view.reset();
-        // A sample of every zone reads back.
-        for (std::uint64_t mib = 0; mib < total; mib += zone.capacity / blocks)
+        // Everything reads back in order.
+        const auto read_begin = std::chrono::steady_clock::now();
+        for (std::uint64_t mib = 0; mib < total; ++mib)
         {
             const auto index = mib * blocks / zone.capacity;
             const auto bytes = array.read_volume(
@@ -182,10 +184,12 @@ int main(int argc, char** argv)
             );
             for (std::size_t i = 0; i < bytes.size(); i += 4096)
             {
-                require(bytes[i] == pattern(mib, i), errc::corrupt, "a sample read back differs");
+                require(bytes[i] == pattern(mib, i), errc::corrupt, "a read back differs");
             }
         }
+        const auto read_seconds = std::chrono::duration<double>(std::chrono::steady_clock::now() - read_begin).count();
         const auto stats = array.concurrency_stats();
+        const auto reads = array.read_stats();
         array.close();
         const auto gibps = static_cast<double>(total) / 1024.0 / seconds;
         std::printf(
@@ -201,6 +205,17 @@ int main(int argc, char** argv)
             static_cast<unsigned long long>(stats.forced),
             static_cast<unsigned long long>(stats.timed),
             static_cast<unsigned long long>(stats.peak_member_writes)
+        );
+        std::printf(
+            "tmpfs RAID0x%u sequential read: %llu MiB in %.3f s = %.2f GiB/s; %llu member reads, %llu cache hits, "
+            "%llu shards read ahead\n",
+            members,
+            static_cast<unsigned long long>(total),
+            read_seconds,
+            static_cast<double>(total) / 1024.0 / read_seconds,
+            static_cast<unsigned long long>(reads.member_reads),
+            static_cast<unsigned long long>(reads.cache_hits),
+            static_cast<unsigned long long>(reads.prefetched)
         );
         if (minimum > 0 && gibps < minimum)
         {

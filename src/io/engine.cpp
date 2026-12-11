@@ -533,6 +533,12 @@ void batch::add_write(queue& q, std::uint64_t offset, std::span<const std::uint8
     r.data = {const_cast<std::uint8_t*>(bytes.data()), bytes.size()};
 }
 
+void batch::add_read(queue& q, std::uint64_t offset, std::span<std::uint8_t> bytes)
+{
+    add(q, opcode::read, offset);
+    entries_.back().r.data = bytes;
+}
+
 void batch::complete(request& r) noexcept
 {
     auto& e = *static_cast<entry*>(r.context);
@@ -567,7 +573,7 @@ void batch::wait()
         e.target->reap(false);
         rethrow_cut();
         // Only completed requests are read: a backend may still be writing the others' results.
-        failed = failed_;
+        failed = failed_ && !each_;
     }
     while (outstanding_ > 0)
     {
@@ -607,10 +613,16 @@ void batch::run()
     }
     for (const auto& e : entries_)
     {
-        if (!e.r.result)
+        if (!e.r.result && !each_)
         {
             throw error(e.r.result.code(), e.r.result.message());
         }
     }
+}
+
+void batch::run_each()
+{
+    each_ = true;
+    run();
 }
 } // namespace tau::shora::io

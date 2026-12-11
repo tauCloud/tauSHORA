@@ -197,7 +197,7 @@ private:
 // afterwards. A batch runs once.
 //
 // Every member zone operation of the array goes through batches (S1-11); foreground data writes go through
-// the queues as tickets (S1-12a), and reads still call the devices directly until S1-15.
+// the queues as tickets (S1-12a), and member reads through batches run with run_each() (S1-15).
 class batch
 {
 public:
@@ -215,7 +215,17 @@ public:
     void add(queue& q, opcode op, std::uint64_t offset = 0);
     // A write; the queue only reads `bytes`.
     void add_write(queue& q, std::uint64_t offset, std::span<const std::uint8_t> bytes, bool fua);
+    // A read into `bytes`, which must stay valid until the batch has run.
+    void add_read(queue& q, std::uint64_t offset, std::span<std::uint8_t> bytes);
     void run();
+    // Like run(), but submits every request whatever fails and throws only for a cut: each request's
+    // outcome is result(i), in the order added (S1-15: a read falls back per shard).
+    void run_each();
+
+    const status& result(std::size_t i) const
+    {
+        return entries_[i].r.result;
+    }
 
     std::size_t size() const
     {
@@ -239,5 +249,6 @@ private:
     std::size_t outstanding_ = 0;
     bool failed_ = false; // some completed request failed
     bool ran_ = false;
+    bool each_ = false; // run_each(): a failure stops nothing
 };
 } // namespace tau::shora::io

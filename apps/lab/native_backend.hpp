@@ -98,7 +98,6 @@ public:
         , read_only_(read_only)
     {
         using namespace tau::shora;
-        array_->enable_fragment_cache();
         auto zones = array_->report_volume(volume_);
         auto factor = array_->block_size() / 512;
         auto& p = parameters_;

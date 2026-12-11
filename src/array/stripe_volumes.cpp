@@ -194,7 +194,7 @@ void stripe_array::grow_volume(const std::string& id, std::uint32_t count)
             errc::unsupported,
             "cannot grow a translated backing volume"
         );
-        auto sector = read_locked(checked_mul(owned.front(), zone_blocks()), 1);
+        auto sector = read_locked(checked_mul(owned.front(), zone_blocks()), 1, true);
         require(!has_translated_header(sector, id), errc::unsupported, "cannot grow a translated backing volume");
     }
     auto extents = allocate(count);
@@ -301,19 +301,32 @@ std::function<byte_buffer()> stripe_array::record_read(
             return {};
         }
         const auto expected = stripe_checksums(zone, stripe).at(member);
-        if (fragment_cache_ && bytes < unit_)
+        if (reads_->limit >= unit_ && bytes < unit_)
         {
-            return [cache = fragment_cache_,
-                    dev,
-                    member,
-                    logical = zone.logical,
-                    generation = zone.generation,
-                    base,
-                    unit = unit_,
-                    expected,
-                    within,
-                    bytes]
-            { return cache->read(dev, member, logical, generation, base, unit, expected, within, bytes); };
+            // Through the stripe cache, keyed and checked like any read's (S1-15).
+            const read_state::key key{
+                zone.logical,
+                zone.band,
+                static_cast<std::uint32_t>((position % stripe_bytes()) / unit_),
+                zone.generation,
+                stripe
+            };
+            return [reads = reads_, dev, key, base, unit = unit_, expected, within, bytes]
+            {
+                byte_buffer out(bytes);
+                if (!reads->lookup(key, expected, within, out))
+                {
+                    auto shard = dev->read(base, unit);
+                    require(
+                        shard.size() == unit && crc32c(shard) == expected,
+                        errc::corrupt,
+                        "invalid native data shard"
+                    );
+                    reads->insert(key, expected, shard, false);
+                    std::copy_n(shard.begin() + static_cast<std::ptrdiff_t>(within), bytes, out.begin());
+                }
+                return out;
+            };
         }
         return [dev, base, within, bytes, unit = unit_, expected]
         {
@@ -334,8 +347,12 @@ std::function<byte_buffer()> stripe_array::record_read(
 byte_buffer stripe_array::read_volume(const std::string& id, std::uint64_t lba, std::uint32_t blocks) const
 {
     const operation op(*this);
-    const std::shared_lock state(sync_->state);
-    const auto& extents = volume(id);
+    // The volume map changes only in drained exclusive sections, which wait for this operation (6.2).
+    const auto& extents = [&]() -> const std::vector<std::uint32_t>&
+    {
+        const std::shared_lock state(sync_->state);
+        return volume(id);
+    }();
     auto total = checked_mul(extents.size(), zone_blocks());
     require(
         lba <= total && blocks <= total - lba && checked_mul(blocks, geometry_.block_size) <= stripe_io_limit(),

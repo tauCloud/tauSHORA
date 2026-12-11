@@ -404,6 +404,7 @@ inline bool advance_native_rebuild(stripe_array& array)
 struct native_io_counts
 {
     std::function<void()> before_write;
+    std::function<void()> before_read;
     std::function<void(std::uint32_t, zone_op)> before_manage;
     bool subrange_reads = false, shared_flush = false, bad_shard = false;
     // Reads at or past a zone's write pointer return zeros, as a drive may after a reset, instead of
@@ -461,6 +462,10 @@ public:
 
     byte_buffer read(std::uint64_t offset, std::size_t length) const override
     {
+        if (counts_->before_read)
+        {
+            counts_->before_read();
+        }
         ++counts_->reads;
         counts_->read += length;
         counts_->largest = std::max(counts_->largest, length);

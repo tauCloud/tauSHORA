@@ -584,4 +584,58 @@ void native_recovery_remap_faults()
         a.close();
     }
 }
+
+// A read held after its snapshot (S1-15: no lock across its member I/O) while the job copies its zone and
+// installs the new band: the install no longer waits for the read, the read's pin keeps the old band from
+// being reclaimed under it (B1), and the read is redone against the new band.
+void native_remap_read_race()
+{
+    for (const auto config : {raid_config{raid_layout::raid5, 3}, raid_config{raid_layout::raid10, 4}})
+    {
+        std::vector<byte_buffer> committed;
+        auto rig = crashed_rig(config, committed, logical_zones, 1);
+        std::mutex mutex;
+        std::condition_variable cv;
+        bool armed = true;
+        bool held = false;
+        bool go = false;
+        array_options options;
+        options.test_hook = [&](const char* point, std::uint64_t)
+        {
+            std::unique_lock lock(mutex);
+            if (armed && std::string_view(point) == "read.issued")
+            {
+                armed = false;
+                held = true;
+                cv.notify_all();
+                cv.wait(lock, [&] { return go; });
+            }
+            return false;
+        };
+        auto a = assemble(rig, options);
+        check(a->pending_remaps() == 1, "one zone waits for its remap");
+        const auto old = a->zone_bands()[0];
+        byte_buffer seen;
+        std::thread reader([&] { seen = zone_data(*a, 0); });
+        {
+            std::unique_lock lock(mutex);
+            check(cv.wait_for(lock, 30s, [&] { return held; }), "the read is held after its snapshot");
+        }
+        for (int step = 0; !a->step_remap(); ++step)
+        {
+            check(step < 1000, "the remap job ends");
+        }
+        check(a->zone_bands()[0] != old, "the remap installed a new band under the held read");
+        check(rig.devices[0]->report_zone(old).wp != 0, "B1: the band the read pinned is not reset under it");
+        {
+            const std::scoped_lock lock(mutex);
+            go = true;
+            cv.notify_all();
+        }
+        reader.join();
+        check(seen == committed[0], "a read racing a remap install returns the zone's bytes");
+        check(a->read_stats().retries >= 1, "the read is redone against the new band");
+        check_remapped(*a, committed, "the remapped zones read back and take writes");
+    }
+}
 } // namespace tau::shora::test

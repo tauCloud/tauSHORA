@@ -1289,9 +1289,13 @@ As delivered in S1-11 (deviations to revisit):
   checkpoint holds L3e and L4 exclusive across its I/O, which is what keeps index captures invisible to
   requests (4.4); 4.5's lock-free steps 2–4 remain to do.
 - A write holds a ticket, not `busy`, across its member writes (S1-12a, 5.2).
-- Reads keep L4 shared across their member I/O until S1-15; they snapshot each zone under L5, pin its
-  band, and redo the read when the generation or band changed (above). L4 prefers writers, so a waiting
-  capture is never starved by reads.
+- Reads kept L4 shared across their member I/O until S1-15. Since S1-15 they hold L4 shared only for
+  the snapshot: each zone's installed fields and RAM bytes and the pin on its band, together under L5
+  (L6 under L5, as `install_band` takes them), and the shard CRCs of every stripe to read; the member I/O runs with no lock, and the read is redone when the
+  generation or band changed (above). After 8 redone attempts one keeps L4 shared across its I/O, as
+  before, so a read always progresses. The read keeps its operation, so the devices, the jobs' state and
+  the zone table's shape hold still; a capture, a reset's commit or a remap's install no longer waits for
+  a read's I/O, and the pin keeps a released band from being reset under it (B1).
 - Everything a job may change and a request reads without L4 (the volume map, leases, devices, the
   rebuild and maintenance state, the zone table's shape) changes only in a drained exclusive section.
 - Admission budgets (`commit_hard_bytes`, `writeback_bytes`, `queue_depth`, R6) arrived with S1-12a.
@@ -1317,8 +1321,9 @@ As delivered in S1-11 (deviations to revisit):
   deterministic interleavings: a reclaim's claim against a first-band allocation, a FLUSH during a
   commit, a write completing between a barrier's flushes and its FUA writes, a capture superseded by a
   checkpoint (`restore`), a commit-thread failure waking a FLUSH with EIO, and one spontaneous commit per
-  interval. The read retry on a racing reset (6.2) is not observable yet, because reads hold L4 shared;
-  it becomes testable with S1-15. Replacement started under load (J5a with admission closed) arrived with
+  interval. The read retry on a racing reset (6.2) became observable with S1-15: `native read races` and
+  `native read remap race` hold a read at the `read.issued` hook while a reset or a remap installs, and
+  fail when the retry is removed. Replacement started under load (J5a with admission closed) arrived with
   S1-12b as `native concurrency replacement`; with staging on by default, F8's appenders stage and every
   run checks that no FLUSH took more than two rounds for a zone.
 
@@ -1422,8 +1427,8 @@ S1-9 delivers the hosted side as `io::engine` (one queue per device; `automatic`
 `io::batch`, which submits a set of requests, waits for all of them and never returns or throws with
 one in flight. From S1-11 every member zone operation of the array (reclaim's resets, finishes and
 closes, the close after a stripe write or a remap copy, rebuild's and maintenance's) goes through a
-batch; foreground data writes go through the queues from S1-12a (tickets, 5.2), and reads still call the
-devices directly until S1-15.
+batch; foreground data writes go through the queues from S1-12a (tickets, 5.2), and reads through batches from
+S1-15 (`io::batch::run_each`, every member at once, each request's outcome checked on its own).
 
 B1 across backends (S1-8a1 review): a released band becomes reclaimable when its release transaction
 is durable, so an asynchronous backend must submit a reclaim's zone reset only after that
@@ -1456,7 +1461,7 @@ As delivered in S1-10 (deviations to revisit):
 | `zone_batch_bytes` | min(8 MiB × data members, writeback / 16) | per-zone staging; at most 1,024 stripes (S1-12b) |
 | `staging` (S1-12b) | true | false keeps S1-12a's write-through tickets; the pipeline tests use it |
 | `staging_interval` (S1-12b) | 50 ms | a staged batch nothing closes is written after it (commit thread, or `tick()`) |
-| `read_inflight_bytes` | 64 MiB | outstanding read buffers |
+| `read_inflight_bytes` | 64 MiB | read-ahead in flight: a window beyond it is dropped (S1-15). Demand reads are charged but never wait; their buffers are bounded by the request size |
 | `commit_soft_bytes` / `commit_hard_bytes` | 256 KiB / 4 MiB | pending journal state |
 | `group_max_bytes` | 1 MiB | one group |
 | `dirty_page_limit` | 4096 pages, lowered at creation to the checksum tree size (3.2) | index overlay; ≥ `2 * (levels + 1)`. Block maps use `min(4096, arena pages)` (S1-7e), not recorded on media |
@@ -1525,6 +1530,37 @@ wrappers over `run`. `frontend_request` gains `bool fua`.
   budget.
 - **RAID10.** Pick the copy whose member queue has fewer reads in flight, excluding pending targets.
 - **Translated volumes.** The map page cache keeps its adjustable 4096-page cap.
+
+As delivered (S1-15):
+
+- **Snapshot, then I/O.** See 6.2. A read gathers the shards it needs from the cache, then reads the rest
+  in one `io::batch` (one run per member of contiguous shards, at most `member_transfer`, members in
+  ascending order) and checks each shard's CRC; a stripe with a mismatch or a missing member is decoded by
+  `read_stripe`, itself one parallel batch (5.5 unchanged). RAID0 fails such a read.
+- **Stripe cache invalidation.** Entries are keyed by `(zone, generation, band, stripe, data shard)` and
+  carry the CRC they verified against; a hit needs the reading snapshot's generation, band and CRC.
+  Sealed stripes never change within a generation, so: reset changes the generation, a remap, maintenance
+  relocation or `ensure_band` move changes the band (`install_band`), rebuild and replacement (`attach`)
+  and J5c's `recover()` clear the cache, staged batches and tails are never cached, and finish changes
+  no sealed stripe. Reset and `install_band` also free the zone's entries at once. A cached shard was
+  verified when read, so media damage after that stays hidden until the entry is evicted (a demand read
+  drops a read-ahead shard it consumes to its end) or scrub finds it: scrub, rebuild, maintenance and remap
+  copies read through `read_stripe`, never the cache. That is why the tests that edit media between reads
+  (10.2: `native_stripe_verify_on_read` and two blocks of `joined_block_checkpoints`) set
+  `stripe_cache_bytes = 0`. Only partial shards and read-ahead are inserted; `fragment_cache` and `enable_fragment_cache` are gone (prepared reads use the
+  cache). The cache's mutex is an unranked leaf.
+- **Read-ahead** refills once half the window is consumed, so each refill is one large member read. A
+  stream's window is at most `stripe_cache_bytes / (2 × tracked streams)`, so all windows together fit half
+  the cache, and a read-ahead shard a demand read consumes is dropped: eight interleaved streams read 100%
+  of their demand from the members (`native read cache`). A discarded window (a retry, an error) is read
+  again. Prefetch shares the demand read's batch: reads stay synchronous. Read-ahead CRC lookups may load
+  cold checksum pages under L4 shared (R4), like demand ones.
+- **RAID10**: per read, one copy per data shard: the one other threads have fewer reads in flight on,
+  then the copy whose last read ends where this one starts, then the stripe's parity. A sequential stream
+  therefore stays on one copy and never seeks between them.
+- **Liveness**: a read waits for no ticket, no commit and no job; only for L4 shared during its snapshot
+  (writer-preferring, so behind a capture or a checkpoint's critical section) and its own I/O. Inline
+  queues run under one engine lock, so a stalled device stalls every inline queue (unchanged).
 
 ## 9. Error model (D11)
 
@@ -1701,7 +1737,7 @@ switches the contract. Elsewhere in this RFC, "S1-8a" means the contract switch,
 | S1-12b | Write-back staging | batch FIFO with tags, derived `oldest_unrepresented_seq`, the FLUSH procedure (4.4), reset and finish handling, J5a full flush with admission closed (N4); lab write buffer removed. **Delivered** in two parts (7082cb2; part b: staging timer, `queue_depth` for batches, lab migration, tmpfs harness) | F3 staging cases (N1a–c), F8 with replacement under load, staging timer and many-zone `queue_depth` | met: model RAID0×4 sequential 915.6 MiB/s virtual (896 MiB); `shora_tmpfs_sequential` RAID0×4 3.3–3.9 GiB/s; at most 2 FLUSH rounds per zone observed | hard | 1,100 |
 | S1-13 | Background recovery remap | remap job, priority boost on first write, spare reservation. **Delivered** (5.4 as delivered) | F11 | met: no `no_space` with a single reserved spare over every cut of the job; reads served while the job holds a zone mid-copy | hard | 700 |
 | S1-14 | Parity throughput | GF log/exp tables, vectorizable XOR, CRC-only verification on normal reads. **Delivered** (5.5; normal reads were already CRC-only, so the change is the parity code and the decode check) | property tests vs. the old code | met: `shora_parity` RAID6×4–×10 encode 12.3–14.0 GiB/s per core (was 0.56–0.78) | routine | 450 |
-| S1-15 | Read path | parallel member reads, `stripe_cache`, read-ahead, RAID10 choice | read oracles under loss and corruption; invalidation | model RAID0×4 sequential read ≥ 900 MiB/s | routine | 900 |
+| S1-15 | Read path | parallel member reads, `stripe_cache`, read-ahead, RAID10 choice. **Delivered** (8 as delivered) | read oracles under loss and corruption; invalidation; reads racing reset, remap, staging, FLUSH and replacement; F8 with sequential readers | met: model RAID0×4 sequential read 933.4 MiB/s virtual (896 MiB); `shora_tmpfs_sequential` read 2.7 GiB/s | routine | 900 |
 | S1-16 | ublk lab on the async API | `volume_request` per tag, volatile-cache and FUA attributes (off in D8), device failure on daemon exit or poison, no `UBLK_F_USER_RECOVERY` | ublk integration scripts in the VM | XFS/Btrfs zoned mount; fsx and fsstress smoke; a killed daemon fails the device | routine | 850 |
 | S1-17 | Job progress entries (optional) | `job_progress` for rebuild, maintenance and balance | F7 rerun | rebuilding 1 GiB ≤ 1 checkpoint per 30 s | routine | 700 |
 | S1-18 | Stripe intents (optional) | `stripe_intent`, adoption at recovery | F11 rerun | the remap is skipped when all shards verify | hard | 700 |

@@ -149,4 +149,10 @@ void native_recovery_remap_faults();
 void raid_parity_kernels();
 void raid_parity_properties();
 void native_parity_verification(unsigned layout);
+void native_read_oracles(unsigned layout);
+void native_read_cache();
+void native_raid10_choice();
+void native_read_races();
+void native_remap_read_race();
+void native_concurrency_reads();
 } // namespace tau::shora::test

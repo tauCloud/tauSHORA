@@ -1,0 +1,569 @@
+// The read path (RFC 0023 6.2, 8, S1-15): snapshots under L4 shared and the zone lock, member I/O with no
+// lock held and the band pinned, parallel member reads through the io queues, the verified stripe cache,
+// read-ahead and the RAID10 copy choice.
+#include <tau/shora/array/stripe_array.hpp>
+#include "stripe_internal.hpp"
+
+#include <algorithm>
+#include <numeric>
+
+namespace tau::shora
+{
+stripe_array::read_state::read_state(const array_options& options, std::size_t unit, std::uint32_t members)
+    : limit(static_cast<std::size_t>(std::min<std::uint64_t>(options.stripe_cache_bytes, SIZE_MAX)))
+    , streams(limit >= unit ? options.readahead_streams : 0)
+    , window_limit(std::min<std::uint64_t>(options.readahead_window, limit / 2))
+    , inflight_limit(options.read_inflight_bytes)
+    , member_reads(std::make_unique<std::atomic<std::uint32_t>[]>(members))
+    , last_end(std::make_unique<std::atomic<std::uint64_t>[]>(members))
+    , buffers(static_cast<std::size_t>(std::min<std::uint64_t>(options.read_inflight_bytes / 4, 16_MiB)))
+{
+    require(options.readahead_streams <= 1024, errc::invalid, "at most 1024 read-ahead streams");
+}
+
+bool stripe_array::read_state::lookup(const key& k, std::uint32_t crc, std::size_t offset, std::span<std::uint8_t> out)
+{
+    const std::scoped_lock lock(mutex);
+    const auto it = index.find(k);
+    if (it == index.end() || it->second->crc != crc)
+    {
+        return false;
+    }
+    auto& e = *it->second;
+    std::copy_n(e.bytes.begin() + static_cast<std::ptrdiff_t>(offset), out.size(), out.begin());
+    if (!e.prefetched)
+    {
+        lru.splice(lru.begin(), lru, it->second);
+    }
+    else if (offset + out.size() == e.bytes.size())
+    {
+        held -= e.bytes.size();
+        lru.erase(it->second);
+        index.erase(it);
+    }
+    else
+    {
+        lru.splice(lru.end(), lru, it->second);
+    }
+    return true;
+}
+
+bool stripe_array::read_state::contains(const key& k, std::uint32_t crc) const
+{
+    const std::scoped_lock lock(mutex);
+    const auto it = index.find(k);
+    return it != index.end() && it->second->crc == crc;
+}
+
+void stripe_array::read_state::insert(
+    const key& k,
+    std::uint32_t crc,
+    std::span<const std::uint8_t> bytes,
+    bool prefetched
+)
+{
+    if (bytes.size() > limit)
+    {
+        return;
+    }
+    std::list<entry> node;
+    node.push_back({k, crc, byte_buffer(bytes.begin(), bytes.end()), prefetched});
+    const std::scoped_lock lock(mutex);
+    // The only allocation under the lock is the hash node; when it fails nothing has changed.
+    const auto [it, inserted] = index.try_emplace(k, node.begin());
+    if (!inserted)
+    {
+        held -= it->second->bytes.size();
+        lru.erase(it->second);
+        it->second = node.begin();
+    }
+    lru.splice(lru.begin(), node);
+    held += bytes.size();
+    while (held > limit)
+    {
+        held -= lru.back().bytes.size();
+        index.erase(lru.back().k);
+        lru.pop_back();
+    }
+}
+
+void stripe_array::read_state::forget(std::uint32_t zone)
+{
+    const std::scoped_lock lock(mutex);
+    for (auto it = lru.begin(); it != lru.end();)
+    {
+        if (it->k.zone == zone)
+        {
+            held -= it->bytes.size();
+            index.erase(it->k);
+            it = lru.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+}
+
+void stripe_array::read_state::clear()
+{
+    const std::scoped_lock lock(mutex);
+    lru.clear();
+    index.clear();
+    held = 0;
+    std::ranges::fill(streams, stream{});
+}
+
+std::pair<std::uint64_t, std::uint64_t> stripe_array::read_state::advance(
+    std::uint64_t start,
+    std::uint64_t end,
+    std::uint64_t bound,
+    std::uint64_t stripe
+)
+{
+    const std::scoped_lock lock(mutex);
+    if (streams.empty())
+    {
+        return {};
+    }
+    auto s = std::ranges::find(streams, start, &stream::next);
+    if (s == streams.end())
+    {
+        s = std::ranges::min_element(streams, {}, &stream::used);
+        *s = {.ahead = end};
+    }
+    s->next = end;
+    s->used = ++tick;
+    if (++s->run < 3)
+    {
+        return {};
+    }
+    // Every tracked stream may read ahead soon: counting only those already reading ahead would let the first
+    // ones take windows the later ones then evict.
+    const auto active =
+        static_cast<std::uint64_t>(std::ranges::count_if(streams, [](const stream& t) { return t.run != 0; }));
+    const auto cap = std::min<std::uint64_t>(window_limit, limit / (2 * active));
+    s->window = std::min(s->window ? s->window * 2 : 2 * stripe, cap);
+    s->ahead = std::max(s->ahead, end);
+    const auto to = std::min(end + s->window, bound);
+    // Refill once half the window is consumed, so each refill is a large member read.
+    if (s->ahead - end >= s->window / 2 || to <= s->ahead)
+    {
+        return {};
+    }
+    const auto bytes = to - s->ahead;
+    if (inflight.fetch_add(bytes) + bytes > inflight_limit)
+    {
+        inflight -= bytes;
+        ++dropped;
+        return {};
+    }
+    return {std::exchange(s->ahead, to), to};
+}
+
+void stripe_array::read_state::rewind(std::uint64_t next, std::uint64_t from, std::uint64_t to)
+{
+    const std::scoped_lock lock(mutex);
+    for (auto& s : streams)
+    {
+        if (s.next == next && s.ahead == to)
+        {
+            s.ahead = from;
+        }
+    }
+}
+
+stripe_read_stats stripe_array::read_state::stats() const
+{
+    stripe_read_stats out{
+        .member_reads = member_requests,
+        .cache_hits = hits,
+        .prefetched = prefetched,
+        .prefetch_dropped = dropped,
+        .degraded = degraded,
+        .retries = retries,
+    };
+    const std::scoped_lock lock(mutex);
+    out.cached_bytes = held;
+    return out;
+}
+
+stripe_read_stats stripe_array::read_stats() const
+{
+    return reads_ ? reads_->stats() : stripe_read_stats{};
+}
+
+std::uint32_t stripe_array::read_copy(const zone_mapping& zone, std::size_t stripe, std::uint32_t shard) const
+{
+    const auto primary = physical_slot(stripe, shard);
+    const auto replica = primary + store_.config().data_members();
+    const auto usable = [&](std::uint32_t m) { return devices_[m] && !pending_target(zone.logical, m); };
+    if (!usable(primary) || !usable(replica))
+    {
+        return usable(primary) ? primary : replica;
+    }
+    const std::uint32_t loads[2] = {reads_->member_reads[primary], reads_->member_reads[replica]};
+    if (loads[0] != loads[1])
+    {
+        return loads[0] < loads[1] ? primary : replica;
+    }
+    const auto at = checked_add(
+        checked_mul(zone.band, checked_mul(geometry_.zone_blocks, geometry_.block_size)),
+        checked_mul(stripe, unit_)
+    );
+    if (reads_->last_end[primary] != at && reads_->last_end[replica] == at)
+    {
+        return replica;
+    }
+    return reads_->last_end[primary] == at || stripe % 2 == 0 ? primary : replica;
+}
+
+void stripe_array::read_segment(std::uint32_t index, std::uint64_t start, std::span<std::uint8_t> out, bool held) const
+{
+    // After this many redone attempts, one keeps L4 shared across its I/O (as before S1-15), so a zone reset
+    // or remapped again and again cannot starve a read.
+    constexpr unsigned retry_bound = 8;
+    const auto stripe_size = stripe_bytes();
+    const auto members = store_.config().members;
+    const auto base = checked_mul(std::uint64_t{index}, checked_mul(zone_blocks(), geometry_.block_size));
+    // Read-ahead is decided once per zone read and charged to read_inflight_bytes until it is done.
+    std::uint64_t from = 0;
+    std::uint64_t to = 0;
+
+    class uncharge
+    {
+    public:
+        uncharge(read_state& reads, const std::uint64_t& from, const std::uint64_t& to)
+            : reads_(reads)
+            , from_(from)
+            , to_(to)
+        {
+        }
+
+        uncharge(const uncharge&) = delete;
+        uncharge& operator=(const uncharge&) = delete;
+        uncharge(uncharge&&) = delete;
+        uncharge& operator=(uncharge&&) = delete;
+
+        ~uncharge()
+        {
+            reads_.inflight -= to_ - from_;
+        }
+
+    private:
+        read_state& reads_;
+        const std::uint64_t& from_;
+        const std::uint64_t& to_;
+    } const release(*reads_, from, to);
+
+    for (unsigned attempt = 0;; ++attempt)
+    {
+        read_view seen;
+        band_pin pin;
+        std::vector<std::uint32_t> sums;
+        std::uint64_t end = start;
+        std::size_t ahead = 0;
+        std::size_t ahead_end = 0;
+        std::shared_lock state(sync_->state, std::defer_lock);
+        if (!held)
+        {
+            state.lock();
+        }
+        {
+            // The snapshot (6.2): the zone's installed fields and RAM bytes, with its band pinned, under the
+            // zone's lock, and the CRCs of every stripe to read, all under L4 shared. The member I/O then runs
+            // with no lock. The CRC lookups of the read-ahead stripes may load cold checksum pages under L4
+            // shared (R4), like the demand stripes'.
+            require_live();
+            seen = view(index, start, out.size(), &pin);
+            const auto sealed = checked_mul(stripe_count(seen.zone), stripe_size);
+            end = std::min({start + out.size(), seen.valid, std::max(sealed, start)});
+            if (attempt == 0)
+            {
+                std::tie(from, to) =
+                    reads_->advance(base + start, base + start + out.size(), base + sealed, stripe_size);
+                if (to != from)
+                {
+                    ahead = static_cast<std::size_t>((from - base) / stripe_size);
+                    ahead_end = static_cast<std::size_t>((to - base + stripe_size - 1) / stripe_size);
+                }
+            }
+            const auto lo = start / stripe_size;
+            const auto stop = std::max<std::size_t>(end > start ? (end - 1) / stripe_size + 1 : lo, ahead_end);
+            sums.reserve((stop - lo) * members);
+            for (auto s = lo; s < stop; ++s)
+            {
+                const auto stripe = stripe_checksums(seen.zone, s);
+                sums.insert(sums.end(), stripe.begin(), stripe.end());
+            }
+        }
+        if (state.owns_lock() && attempt < retry_bound)
+        {
+            state.unlock();
+        }
+        test_point("read.issued", index);
+        std::ranges::fill(out, std::uint8_t{0});
+        // Completed bytes beyond the installed stripes come from RAM (8), copied in the snapshot.
+        if (!seen.bytes.empty())
+        {
+            std::ranges::copy(seen.bytes, out.begin() + static_cast<std::ptrdiff_t>(seen.from - start));
+        }
+        bool done = false;
+        try
+        {
+            if (end > start || ahead < ahead_end)
+            {
+                read_sealed(seen.zone, start, out.first(end - start), ahead, ahead_end, sums);
+            }
+            done = unchanged(index, seen.zone);
+        }
+        catch (const error&)
+        {
+            if (unchanged(index, seen.zone))
+            {
+                reads_->rewind(base + start + out.size(), from, to);
+                throw;
+            }
+        }
+        if (done)
+        {
+            return;
+        }
+        // A reset or a band change raced the read: redo it against the new state, without read-ahead, which
+        // the stream reads again next time.
+        if (ahead < ahead_end)
+        {
+            reads_->rewind(base + start + out.size(), from, to);
+        }
+        ++reads_->retries;
+    }
+}
+
+void stripe_array::read_sealed(
+    const zone_mapping& zone,
+    std::uint64_t offset,
+    std::span<std::uint8_t> out,
+    std::size_t ahead,
+    std::size_t ahead_end,
+    std::span<const std::uint32_t> sums
+) const
+{
+    const auto& config = store_.config();
+    const auto members = config.members;
+    const auto k = config.data_members();
+    const auto stripe_size = stripe_bytes();
+    const auto end = offset + out.size();
+    const auto lo = static_cast<std::size_t>(offset / stripe_size);
+    const auto hi = out.empty() ? lo : static_cast<std::size_t>((end - 1) / stripe_size + 1);
+    const auto band = checked_mul(zone.band, checked_mul(geometry_.zone_blocks, geometry_.block_size));
+    auto& reads = *reads_;
+    const bool caching = reads.limit >= unit_;
+    const auto piece = std::max<std::size_t>(1, member_transfer / unit_);
+
+    // The shards to read: their demanded part [within, within + length) goes to out at `at`.
+    struct want
+    {
+        std::size_t stripe = 0;
+        std::uint32_t shard = 0, member = 0;
+        std::size_t within = 0, length = 0, at = 0;
+    };
+
+    std::vector<want> wants;
+    std::vector<std::uint8_t> failed(hi - lo);
+    errc failure = errc::corrupt;
+    // RAID10 takes one copy per shard for the whole read (8).
+    std::vector<std::uint32_t> chosen(k, UINT32_MAX);
+    std::uint64_t demand = 0;
+    for (auto s = lo; s < std::max(hi, ahead_end); ++s)
+    {
+        for (std::uint32_t d = 0; d < k; ++d)
+        {
+            const auto logical = s * stripe_size + std::uint64_t{d} * unit_;
+            const auto begin = std::max(offset, logical);
+            const auto stop = std::min(end, logical + unit_);
+            const bool demanded = begin < stop;
+            // Read-ahead covers whole stripes from the one holding its start; shards before the demand's end
+            // were read already (a consumed read-ahead shard is gone from the cache).
+            if (!demanded && (s < ahead || s >= ahead_end || logical < end))
+            {
+                continue;
+            }
+            auto m = physical_slot(s, d);
+            if (config.layout == raid_layout::raid10)
+            {
+                if (chosen[d] == UINT32_MAX)
+                {
+                    chosen[d] = read_copy(zone, s, d);
+                }
+                m = chosen[d];
+            }
+            if (!devices_[m] || pending_target(zone.logical, m))
+            {
+                if (demanded)
+                {
+                    failed[s - lo] = 1;
+                    failure = errc::unavailable;
+                }
+                continue;
+            }
+            const auto crc = sums[(s - lo) * members + m];
+            const read_state::key key{zone.logical, zone.band, d, zone.generation, s};
+            if (!demanded)
+            {
+                if (caching && reads.contains(key, crc))
+                {
+                    continue;
+                }
+                wants.push_back({s, d, m, 0, 0, 0});
+                continue;
+            }
+            const auto part = out.subspan(begin - offset, stop - begin);
+            if (caching && reads.lookup(key, crc, begin - logical, part))
+            {
+                ++reads.hits;
+                continue;
+            }
+            wants.push_back({s, d, m, begin - logical, part.size(), begin - offset});
+            demand += unit_;
+        }
+    }
+    // Member runs: each member's shards of consecutive stripes, contiguous on the member, in pieces of at most
+    // member_transfer, issued together in ascending member order.
+    std::vector<std::size_t> order(wants.size());
+    std::iota(order.begin(), order.end(), std::size_t{0});
+    std::ranges::stable_sort(order, {}, [&](std::size_t i) { return wants[i].member; });
+
+    struct run
+    {
+        std::size_t first = 0, count = 0;
+        io::buffer bytes;
+    };
+
+    std::vector<run> runs;
+    for (std::size_t i = 0; i < order.size(); ++i)
+    {
+        const auto& w = wants[order[i]];
+        if (!runs.empty())
+        {
+            const auto& last = wants[order[runs.back().first + runs.back().count - 1]];
+            if (last.member == w.member && last.stripe + 1 == w.stripe && runs.back().count < piece)
+            {
+                ++runs.back().count;
+                continue;
+            }
+        }
+        runs.push_back({i, 1, {}});
+    }
+    // Reads change nothing the store guards; its engine is shared by every queue user.
+    auto& engine = const_cast<checkpoint_store&>(store_).io();
+    io::batch batch(engine);
+    for (auto& r : runs)
+    {
+        const auto& w = wants[order[r.first]];
+        r.bytes = reads.buffers.acquire(r.count * unit_);
+        const auto at = band + w.stripe * unit_;
+        batch.add_read(engine.queue_for(devices_[w.member]), at, r.bytes.span());
+        reads.last_end[w.member] = at + r.count * unit_;
+    }
+    for (const auto& r : runs)
+    {
+        ++reads.member_reads[wants[order[r.first]].member];
+    }
+    reads.member_requests += runs.size();
+    reads.inflight += demand;
+    const auto settle = [&]() noexcept
+    {
+        for (const auto& r : runs)
+        {
+            --reads.member_reads[wants[order[r.first]].member];
+        }
+        reads.inflight -= demand;
+    };
+    try
+    {
+        batch.run_each();
+    }
+    catch (...)
+    {
+        settle();
+        throw;
+    }
+    settle();
+    // Each shard read and verified, or the stripe it belongs to fails.
+    const auto shard_of = [&](const run& r, std::size_t j) { return r.bytes.span().subspan(j * unit_, unit_); };
+    const auto verified = [&](std::size_t i, std::size_t j)
+    {
+        const auto& w = wants[order[runs[i].first + j]];
+        return batch.result(i) && crc32c(shard_of(runs[i], j)) == sums[(w.stripe - lo) * members + w.member];
+    };
+    for (std::size_t i = 0; i < runs.size(); ++i)
+    {
+        for (std::size_t j = 0; j < runs[i].count; ++j)
+        {
+            const auto& w = wants[order[runs[i].first + j]];
+            if (w.length != 0 && !verified(i, j))
+            {
+                failed[w.stripe - lo] = 1;
+                failure = batch.result(i) ? errc::corrupt : batch.result(i).code();
+            }
+        }
+    }
+    // Shards of the stripes to decode that were read and verified: read_stripe does not read them again.
+    std::vector<std::vector<byte_buffer>> have(hi - lo);
+    for (std::size_t i = 0; i < runs.size(); ++i)
+    {
+        auto& r = runs[i];
+        for (std::size_t j = 0; j < r.count; ++j)
+        {
+            const auto& w = wants[order[r.first + j]];
+            if (!verified(i, j))
+            {
+                continue;
+            }
+            const auto shard = shard_of(r, j);
+            const auto crc = sums[(w.stripe - lo) * members + w.member];
+            if (w.stripe < hi && failed[w.stripe - lo])
+            {
+                auto& kept = have[w.stripe - lo];
+                kept.resize(members);
+                kept[w.member].assign(shard.begin(), shard.end());
+            }
+            std::copy_n(
+                shard.begin() + static_cast<std::ptrdiff_t>(w.within),
+                w.length,
+                out.begin() + static_cast<std::ptrdiff_t>(w.at)
+            );
+            // Partial shards and read-ahead are kept: a later read needs the rest (verified, so any read with
+            // this snapshot's generation, band and CRC may use them).
+            if (caching && w.length < unit_)
+            {
+                reads.insert({zone.logical, zone.band, w.shard, zone.generation, w.stripe}, crc, shard, w.length == 0);
+                reads.prefetched += w.length == 0 ? 1 : 0;
+            }
+        }
+        reads.buffers.release(std::move(r.bytes));
+    }
+    // A shard that failed its CRC or could not be read: decode its stripe from the other members (5.5).
+    for (auto s = lo; s < hi; ++s)
+    {
+        if (!failed[s - lo])
+        {
+            continue;
+        }
+        if (config.layout == raid_layout::stripe)
+        {
+            throw error(failure, "native RAID0 read found a missing or corrupt shard");
+        }
+        ++reads.degraded;
+        const auto data =
+            read_stripe(zone, s, false, UINT32_MAX, sums.subspan((s - lo) * members, members), have[s - lo]);
+        const auto from = std::max<std::uint64_t>(offset, s * stripe_size);
+        const auto to = std::min<std::uint64_t>(end, (s + 1) * stripe_size);
+        std::copy_n(
+            data.begin() + static_cast<std::ptrdiff_t>(from - s * stripe_size),
+            to - from,
+            out.begin() + static_cast<std::ptrdiff_t>(from - offset)
+        );
+    }
+}
+} // namespace tau::shora

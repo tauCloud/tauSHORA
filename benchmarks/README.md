@@ -314,3 +314,23 @@ the heap after each call, which hits other widths in other processes (about 16�
 trimming disabled). Two-erasure decodes use a 256-entry product table per factor and are scalar. In the
 "lose 1" column a RAID5 decode has no shard left over to check, so it is not comparable with the
 verify column.
+
+## S1-15: the read path
+
+`sequential-read` writes 1 MiB requests as `sequential` does, outside the measurement, then reads them
+back in order, one synchronous 1 MiB read at a time, checking every byte. Reads complete within their
+call, so the model runs in phases, not queued: a read's member requests start together and the next read
+waits for them. Read-ahead (a window doubling from 2 stripes to 8 MiB, refilled once half consumed) makes
+each member request about 1.25 MiB.
+
+| Profile | Virtual MiB/s | Member reads |
+|---|---:|---:|
+| raid0×4 sequential-read, 896 × 1 MiB (S1-15 acceptance, ≥ 900) | 933.4 | 744 |
+| raid5×4 sequential-read, 256 × 1 MiB | 683.2 | 243 |
+| raid10×4 sequential-read, 256 × 1 MiB | 464.3 | 200 |
+| raid6×4 sequential-read, 256 × 1 MiB | 464.3 | 200 |
+
+RAID10 reads each shard of a stream from one copy (the other copies serve other threads), so a stream moves
+two members' worth of data, like RAID6×4 with the same two data members. RAID5/6 members skip their parity
+units, so each member's runs are not contiguous and pay the model's 8 ms seek. These are model trends only. `shora_tmpfs_sequential` now reads its whole run back the same way: 2.7–3.1 GiB/s for
+RAID0×4 on tmpfs (4 GiB, thread queues), beside 3.9 GiB/s for the writes.

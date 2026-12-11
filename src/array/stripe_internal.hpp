@@ -8,8 +8,10 @@
 #include <atomic>
 #include <bit>
 #include <condition_variable>
+#include <list>
 #include <set>
 #include <thread>
+#include <unordered_map>
 
 // Internal to src/array; not a public header.
 namespace tau::shora
@@ -591,53 +593,96 @@ inline bool same_geometry(const physical_geometry& a, const physical_geometry& b
            && a.max_open == b.max_open && a.max_active == b.max_active;
 }
 
-// Cache only verified, sealed shards used for partial reads. Each set owns its
-// lock so two workers fetching the same shard share one physical read.
-struct stripe_array::fragment_cache
+// The read path's shared state (RFC 0023 8, S1-15). Its mutex is an unranked leaf, like io::buffer_pool's:
+// never held across I/O, nothing is taken under it, and it may be taken under any array lock.
+//
+// The stripe cache keeps verified shards of sealed stripes, keyed by (zone, generation, band, stripe,
+// shard), with the shard CRC they verified against; an LRU bound of stripe_cache_bytes. Invalidation:
+// a sealed stripe's bytes never change within a generation (zones are append-only), so a hit needs the
+// generation, the band and the expected CRC of the read's own snapshot to match. A reset changes the
+// generation; a remap, a maintenance relocation or an ensure_band move changes the band (install_band);
+// rebuild and replacement (attach) and J5c's recover() clear everything; staged batches and tails are
+// never cached (reads copy them from RAM under L5), so staging and the batches that install them change
+// nothing cached; finish changes no sealed stripe. The reset and install hooks also free a zone's entries
+// at once. Read-ahead fills only this cache, so the same rule covers prefetched shards.
+//
+// A cached shard was verified when it was read: media damage after that is not seen until the entry is
+// evicted (a demand read drops a prefetched shard it consumes to its end) or scrub, which reads through
+// read_stripe, finds it. `held` counts shard bytes only; each entry adds about 150 bytes of list and hash
+// nodes beyond its bound (under 15% at the smallest stripe unit, 1 KiB).
+struct stripe_array::read_state
 {
-    struct stripe_slot
+    struct key
     {
-        std::mutex mutex;
-        std::shared_ptr<zoned_device> device;
-        std::uint64_t address = 0, generation = 0;
-        std::uint32_t zone = 0, checksum = 0;
-        byte_buffer shard;
+        std::uint32_t zone = 0, band = 0, shard = 0;
+        std::uint64_t generation = 0, stripe = 0;
+        bool operator==(const key&) const = default;
     };
 
-    explicit fragment_cache(std::size_t unit)
-        : slots(std::min<std::size_t>(4096, (32U << 20) / unit))
+    struct key_hash
     {
-    }
-
-    std::vector<stripe_slot> slots;
-
-    byte_buffer read(
-        const std::shared_ptr<zoned_device>& device,
-        std::uint32_t member,
-        std::uint32_t zone,
-        std::uint64_t generation,
-        std::uint64_t address,
-        std::size_t unit,
-        std::uint32_t checksum,
-        std::size_t offset,
-        std::size_t length
-    )
-    {
-        auto& slot = slots[(address / unit + 997ULL * member) % slots.size()];
-        std::scoped_lock lock(slot.mutex);
-        if (slot.device != device || slot.address != address || slot.zone != zone || slot.generation != generation
-            || slot.checksum != checksum)
+        std::size_t operator()(const key& k) const noexcept
         {
-            auto shard = device->read(address, unit);
-            require(shard.size() == unit && crc32c(shard) == checksum, errc::corrupt, "invalid native data shard");
-            slot.shard = std::move(shard);
-            slot.device = device;
-            slot.address = address;
-            slot.zone = zone;
-            slot.generation = generation;
-            slot.checksum = checksum;
+            auto h = (std::uint64_t{k.zone} << 32 | k.band) * 0x9E3779B97F4A7C15ULL;
+            h ^= (k.generation * 0xC2B2AE3D27D4EB4FULL) + (k.stripe << 8 | k.shard);
+            return static_cast<std::size_t>(h ^ (h >> 29));
         }
-        return {slot.shard.begin() + offset, slot.shard.begin() + offset + length};
-    }
+    };
+
+    struct entry
+    {
+        key k;
+        std::uint32_t crc = 0;
+        byte_buffer bytes;
+        bool prefetched = false; // read ahead and not yet consumed by a demand read
+    };
+
+    // A sequential stream (8): `next` is the array byte where its next read starts, `ahead` how far its
+    // read-ahead reached, `window` its current window.
+    struct stream
+    {
+        std::uint64_t next = UINT64_MAX, ahead = 0, window = 0, used = 0;
+        std::uint32_t run = 0;
+    };
+
+    read_state(const array_options& options, std::size_t unit, std::uint32_t members);
+
+    // A demand read: copies bytes [offset, offset + out.size()) of the cached shard into `out` when it is there
+    // with `crc`. A prefetched shard read to its end is dropped (read-ahead is used once); one read in part is
+    // demoted to the LRU end; any other hit becomes the most recent.
+    bool lookup(const key& k, std::uint32_t crc, std::size_t offset, std::span<std::uint8_t> out);
+    // Read-ahead: true when the shard is cached with `crc`; changes nothing.
+    bool contains(const key& k, std::uint32_t crc) const;
+    // Allocates outside the lock, so a bad_alloc leaves the cache unchanged.
+    void insert(const key& k, std::uint32_t crc, std::span<const std::uint8_t> bytes, bool prefetched);
+    void forget(std::uint32_t zone);
+    void clear();
+    // Records a read of array bytes [start, end) and returns the array bytes to read ahead, below `bound`
+    // (the zone's sealed end); empty when none. They are charged to `inflight`, or dropped over its budget.
+    // Each stream's window is at most limit / (2 x tracked streams), so the windows together take at most
+    // half the cache and read-ahead is consumed before it is evicted.
+    std::pair<std::uint64_t, std::uint64_t> advance(
+        std::uint64_t start,
+        std::uint64_t end,
+        std::uint64_t bound,
+        std::uint64_t stripe
+    );
+    // The read-ahead [from, to) of the stream now at `next` was discarded (a retry or an error): it is read
+    // again next time.
+    void rewind(std::uint64_t next, std::uint64_t from, std::uint64_t to);
+    stripe_read_stats stats() const;
+
+    mutable std::mutex mutex;
+    std::list<entry> lru; // most recent first
+    std::unordered_map<key, std::list<entry>::iterator, key_hash> index;
+    std::size_t held = 0, limit = 0;
+    std::vector<stream> streams;
+    std::uint64_t window_limit = 0, inflight_limit = 0, tick = 0;
+    std::atomic<std::uint64_t> inflight{0}; // read buffers in flight, bytes
+    // Per member slot: reads in flight, and the device byte where its last read ended (RAID10 choice).
+    std::unique_ptr<std::atomic<std::uint32_t>[]> member_reads;
+    std::unique_ptr<std::atomic<std::uint64_t>[]> last_end;
+    io::buffer_pool buffers;
+    mutable std::atomic<std::uint64_t> member_requests{0}, hits{0}, prefetched{0}, dropped{0}, degraded{0}, retries{0};
 };
 } // namespace tau::shora

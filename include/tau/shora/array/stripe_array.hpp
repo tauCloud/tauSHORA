@@ -118,6 +118,15 @@ struct array_options
     std::chrono::milliseconds staging_interval{50};
     // Pending journal state: beyond it, admission waits for a commit (inline mode runs it).
     std::uint64_t commit_hard_bytes = 4_MiB;
+    // The read path (8, S1-15). Verified sealed shards are kept in an LRU cache of at most stripe_cache_bytes
+    // (less than one stripe unit disables it, and read-ahead with it). A stream read contiguously three times
+    // in a row prefetches into it, in a window that starts at 2 stripes and doubles up to readahead_window
+    // (at most half the cache); readahead_streams streams are tracked. A prefetch that would take the read
+    // buffers in flight beyond read_inflight_bytes is dropped; a demand read never waits for that budget.
+    std::uint64_t stripe_cache_bytes = 64_MiB;
+    std::uint32_t readahead_streams = 16;
+    std::uint64_t readahead_window = 8_MiB;
+    std::uint64_t read_inflight_bytes = 64_MiB;
     // Tests only: called at named points of the lock split, on the thread that reaches them, so a test
     // can hold a thread there. "reclaim.claimed" (band; the band is pinned, no lock held),
     // "reclaim.finishing" (band; a full zone's band about to be pinned for its finish, no lock held),
@@ -128,6 +137,7 @@ struct array_options
     // drained the requests; L3d held), "admission.woken" (a request waiting for admission woke; no lock
     // held), "remap.copied" (zone; the remap job wrote a quantum to its spare; only L3d held). The return
     // value matters only at "commit.fits".
+    // "read.issued" (zone; a read took its snapshot and pinned its band, no lock held, before its member I/O).
     std::function<bool(const char* point, std::uint64_t value)> test_hook;
 };
 
@@ -164,6 +174,19 @@ struct stripe_concurrency_stats
     // waiting for its recovery remap boosts it to the front of the job).
     std::uint64_t remaps = 0;
     std::uint64_t remap_waits = 0;
+};
+
+// Counters of the read path (RFC 0023 8, S1-15), cumulative over the array's life except cached_bytes.
+struct stripe_read_stats
+{
+    std::uint64_t member_reads = 0;     // member read requests issued, read-ahead included
+    std::uint64_t cache_hits = 0;       // shards served from the stripe cache
+    std::uint64_t prefetched = 0;       // shards read ahead into the cache
+    std::uint64_t prefetch_dropped = 0; // read-ahead windows dropped over read_inflight_bytes
+    std::uint64_t degraded =
+        0;                     // stripes decoded with parity or the other copy after a CRC mismatch or a missing member
+    std::uint64_t retries = 0; // zone reads redone after a racing reset or band change (6.2)
+    std::uint64_t cached_bytes = 0; // what the stripe cache holds now
 };
 
 // The asynchronous array API (RFC 0023 7.5, S1-12a).
@@ -309,6 +332,7 @@ public:
     // Writes a checkpoint now (4.5): the journal folds into it and a new epoch starts.
     void checkpoint();
     stripe_concurrency_stats concurrency_stats() const;
+    stripe_read_stats read_stats() const;
     // Commits first (a FLUSH), so it checks durable state only (4.7.4).
     void scrub();
     void repair_zone(std::uint32_t index);
@@ -433,8 +457,6 @@ public:
         std::uint64_t lba,
         std::uint32_t sectors
     ) const;
-    // Opt in for mounted exports. Scrub, rebuild and commit verification always read media.
-    void enable_fragment_cache();
     std::uint64_t stripe_bytes() const;
     static std::size_t indexed_write_limit(std::uint64_t stripe_bytes);
     std::size_t stripe_io_limit() const;
@@ -468,9 +490,15 @@ private:
         byte_buffer tail;
         std::uint64_t tail_version = 0;
     };
-    struct fragment_cache;
-    std::shared_ptr<fragment_cache> fragment_cache_;
+    // The read path's state (8, S1-15): the verified stripe cache, read-ahead streams, read budgets.
+    struct read_state;
+    std::shared_ptr<read_state> reads_;
     std::uint32_t read_member(const zone_mapping& zone, std::size_t stripe, std::uint32_t logical) const;
+    // RAID10 (8): the copy of data shard `shard` from stripe `stripe` on that other reads have fewer requests
+    // in flight on; on a tie the copy whose last read ended where this one starts, else the one the stripe's
+    // parity names. Excludes missing members and pending targets. A read takes one copy per shard, so a
+    // sequential stream stays on one member per shard and never seeks between the copies.
+    std::uint32_t read_copy(const zone_mapping& zone, std::size_t stripe, std::uint32_t shard) const;
     checkpoint_store store_;
     std::vector<std::shared_ptr<zoned_device>> devices_;
     std::vector<std::shared_ptr<zoned_device>> all_devices_;
@@ -659,7 +687,9 @@ private:
     // What a read of zone bytes [from, from + length) sees (8, S1-12b): the installed stripes on the members,
     // and the completed bytes beyond them, tail and staged or in-flight stripes, copied from RAM.
     struct read_view;
-    read_view view(std::uint32_t index, std::uint64_t from, std::uint64_t length) const;
+    // With `pin`, the zone's band is pinned there under the zone's lock (L6 under L5), so a reset's release can
+    // never let the band be reclaimed between the snapshot and the pin (B1, S1-15).
+    read_view view(std::uint32_t index, std::uint64_t from, std::uint64_t length, band_pin* pin = nullptr) const;
     // The zone's report: its completed write pointer and state, staged requests included.
     stripe_zone_report report_zone(std::uint32_t index, std::uint64_t start) const;
     // True when the zone still has `zone`'s generation and band.
@@ -804,17 +834,17 @@ private:
     void validate() const;
     // Commits the in-place state as a checkpoint; the live band owners become durable.
     void publish();
-    void read_stripe_range(
-        const zone_mapping& zone,
-        std::size_t stripe,
-        std::size_t offset,
-        std::span<std::uint8_t> output
-    ) const;
+    // Reads every available member's shard in parallel and decodes, checking the shard CRCs (`sums`, one per
+    // member, when the caller has them; looked up otherwise) and, when degraded, parity (5.5). `have`, if not
+    // empty, holds per member a shard the caller already read and verified (moved from) or an empty buffer;
+    // those members are not read again.
     byte_buffer read_stripe(
         const zone_mapping& zone,
         std::size_t stripe,
         bool require_all = false,
-        std::uint32_t exclude = UINT32_MAX
+        std::uint32_t exclude = UINT32_MAX,
+        std::span<const std::uint32_t> sums = {},
+        std::span<byte_buffer> have = {}
     ) const;
     // Member zone operations go through the io queues (S1-11).
     void manage_band(const std::vector<std::shared_ptr<zoned_device>>& devices, std::uint32_t band, zone_op op);
@@ -883,10 +913,23 @@ private:
         stripe_verification verification = default_stripe_verification,
         bool fua = false
     );
-    // L4 is held (shared or exclusive); each zone is read from a snapshot taken under its lock, and a
-    // read that raced a reset or remap is redone (6.2).
-    byte_buffer read_locked(std::uint64_t lba, std::uint32_t blocks) const;
-    void read_segment(std::uint32_t index, std::uint64_t start, std::span<std::uint8_t> out) const;
+    // Each zone is read from a snapshot taken under L4 shared and its lock, with its band pinned, then the
+    // member I/O runs with no lock held, and a read that raced a reset or remap is redone (6.2, S1-15). With
+    // `held`, the caller holds L4 (shared or exclusive) and the snapshot takes only the zone locks.
+    byte_buffer read_locked(std::uint64_t lba, std::uint32_t blocks, bool held = false) const;
+    void read_segment(std::uint32_t index, std::uint64_t start, std::span<std::uint8_t> out, bool held) const;
+    // The member part of a zone read: bytes [offset, offset + out.size()) of sealed stripes, from the cache or
+    // the members in one parallel batch together with the stripes [ahead, ahead_end) read ahead; a stripe
+    // whose shard fails its CRC or cannot be read is decoded with read_stripe. `sums` holds the members' CRCs
+    // of every stripe from offset's to ahead_end. No lock held.
+    void read_sealed(
+        const zone_mapping& zone,
+        std::uint64_t offset,
+        std::span<std::uint8_t> out,
+        std::size_t ahead,
+        std::size_t ahead_end,
+        std::span<const std::uint32_t> sums
+    ) const;
     stripe_zone_report volume_zone_report(const std::vector<std::uint32_t>& extents, std::size_t zone) const;
     void manage_zone_op(std::uint32_t index, zone_op kind, const std::shared_ptr<void>& lease = {});
     // manage_zone_op once; false, with nothing done, when the zone waits for its remap.

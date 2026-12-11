@@ -386,7 +386,12 @@ struct f8_cut
     std::uint64_t racer_before = 0, racer_after = 0; // the racer's generation around the cut
 };
 
-stripe_concurrency_stats f8_run(raid_config config, std::uint64_t seed, std::chrono::milliseconds duration)
+stripe_concurrency_stats f8_run(
+    raid_config config,
+    std::uint64_t seed,
+    std::chrono::milliseconds duration,
+    bool sequential = false
+)
 {
     // Unlimited device zone limits, so seven threads never hit the logical open and active caps.
     const physical_geometry geometry{512, 4096, 4096, 0, 0};
@@ -554,6 +559,23 @@ stripe_concurrency_stats f8_run(raid_config config, std::uint64_t seed, std::chr
     ));
     // A reader checking completed bytes of every zone, the racer's above all. A read racing a reset
     // returns the old generation's bytes, the new one's, or zeros past the write pointer (6.2).
+    auto read_checked = [&](std::uint32_t zone, std::uint64_t generation, std::uint64_t from, std::uint64_t count)
+    {
+        const auto bytes = array->read(starts[zone] + from / 512, static_cast<std::uint32_t>(count / 512));
+        const auto later = oracle[zone].generation.load();
+        for (std::size_t i = 0; i < bytes.size(); ++i)
+        {
+            bool ok = bytes[i] == 0 && zone == racer;
+            for (auto g = generation; !ok && g <= later; ++g)
+            {
+                ok = bytes[i] == pattern(zone, g, from + i);
+            }
+            if (!ok)
+            {
+                throw std::runtime_error("a concurrent read returned bytes no write produced");
+            }
+        }
+    };
     threads.emplace_back(guarded(
         [&]
         {
@@ -568,24 +590,30 @@ stripe_concurrency_stats f8_run(raid_config config, std::uint64_t seed, std::chr
                     continue;
                 }
                 const auto from = random() % (length / 512) * 512;
-                const auto count = std::min<std::uint64_t>(length - from, 16_KiB);
-                const auto bytes = array->read(starts[zone] + from / 512, static_cast<std::uint32_t>(count / 512));
-                const auto later = oracle[zone].generation.load();
-                for (std::size_t i = 0; i < bytes.size(); ++i)
-                {
-                    bool ok = bytes[i] == 0 && zone == racer;
-                    for (auto g = generation; !ok && g <= later; ++g)
-                    {
-                        ok = bytes[i] == pattern(zone, g, from + i);
-                    }
-                    if (!ok)
-                    {
-                        throw std::runtime_error("a concurrent read returned bytes no write produced");
-                    }
-                }
+                read_checked(zone, generation, from, std::min<std::uint64_t>(length - from, 16_KiB));
             }
         }
     ));
+    // S1-15: sequential readers, so read-ahead and the stripe cache race the appends, the FLUSHes and the
+    // racer's resets; one follows an appender's zone, one the racer's.
+    for (std::uint32_t reader = 0; sequential && reader < 2; ++reader)
+    {
+        threads.emplace_back(guarded(
+            [&, reader]
+            {
+                const auto zone = reader == 0 ? 1U : racer;
+                while (!stop && !failure.failed())
+                {
+                    const auto generation = oracle[zone].generation.load();
+                    const auto length = oracle[zone].written.load() / 512 * 512;
+                    for (std::uint64_t from = 0; from + 4_KiB <= length && !stop; from += 4_KiB)
+                    {
+                        read_checked(zone, generation, from, 4_KiB);
+                    }
+                }
+            }
+        ));
+    }
     // A FLUSHer with a latency watchdog (N1): every FLUSH ends within a bound.
     threads.emplace_back(guarded(
         [&]
@@ -670,6 +698,15 @@ stripe_concurrency_stats f8_run(raid_config config, std::uint64_t seed, std::chr
     // N1: a sustained writer never holds a FLUSH up for more than two rounds of any zone.
     check(per_request_durability || stats.staged > 0, "F8 appends complete into staging");
     check(stats.flush_zone_rounds <= 2, "no FLUSH takes more than two rounds for a zone");
+    if (sequential)
+    {
+        const auto reads = array->read_stats();
+        std::cout << "  F8 reads: " << reads.member_reads << " member reads, " << reads.cache_hits << " cache hits, "
+                  << reads.prefetched << " shards read ahead, " << reads.degraded << " decoded, " << reads.retries
+                  << " retried\n";
+        check(reads.prefetched > 0 && reads.cache_hits > 0, "sequential readers read ahead under load");
+        check(reads.degraded == 0, "no read decodes an intact stripe");
+    }
 
     // The mid-run cuts: every appender zone holds a prefix of what it wrote, at least what a FLUSH made
     // durable before the cut. A reset is durable on completion, so the racer recovers a generation no
@@ -988,6 +1025,15 @@ void native_concurrency(unsigned layout)
     }
     // Acceptance (S1-11): capture and commit overlap foreground admissions.
     check(overlapped > 0, "foreground admissions overlap commits");
+}
+
+// F8 with sequential readers beside the random one (S1-15): reads hold no lock across their member I/O, read
+// ahead and use the stripe cache while appends, FLUSHes and resets race them; RAID10 adds its copy choice.
+// The rank check, the oracles and TSan (CI) apply as in F8.
+void native_concurrency_reads()
+{
+    f8_run({raid_layout::raid10, 4}, 41, std::chrono::milliseconds(300), true);
+    f8_run({raid_layout::raid5, 4}, 42, std::chrono::milliseconds(300), true);
 }
 
 namespace

@@ -30,7 +30,10 @@ void native_stripe_verify_on_read()
         byte_buffer first(stripe, 17);
         byte_buffer second(stripe, 91);
         {
-            stripe_array array(rig.metadata.create(), rig.devices, 2, 1024);
+            // Without the stripe cache (S1-15), which would serve the prepared read's verified shard again.
+            array_options options;
+            options.stripe_cache_bytes = 0;
+            stripe_array array(rig.metadata.create(), rig.devices, 2, 1024, false, options);
             array.create_volume("data", 1);
             auto lease = array.acquire_volume("data");
             // Staged in the array (RFC 0023 S1-12b), with the on_read default: no readback.
@@ -112,7 +115,6 @@ void fragment_and_writeback_tests()
             auto lease = array.acquire_volume("data");
             byte_buffer payload(array.stripe_bytes() * 2, 91);
             array.write_volume("data", 0, payload, lease, nullptr, default_stripe_verification, true);
-            array.enable_fragment_cache();
             for (auto& io : counts)
             {
                 io->read = 0;
@@ -411,7 +413,10 @@ void joined_block_checkpoints()
         {
             dev = std::make_shared<counted_zoned_device>(dev, io);
         }
-        stripe_array array(rig.metadata.create(), rig.devices, 3, 1024);
+        // Every read reaches the media here: no stripe cache (S1-15) serves the shards the damage edits.
+        array_options options;
+        options.stripe_cache_bytes = 0;
+        stripe_array array(rig.metadata.create(), rig.devices, 3, 1024, false, options);
         byte_buffer data(4 * 3_KiB);
         for (std::size_t i = 0; i < data.size(); ++i)
         {
@@ -663,7 +668,10 @@ void joined_block_checkpoints()
         dev = std::make_shared<counted_zoned_device>(dev, io);
     }
     {
-        auto array = std::make_shared<stripe_array>(rig.metadata.create(), rig.devices, 5, 65536);
+        // The read counts below are media reads: no stripe cache (S1-15).
+        array_options options;
+        options.stripe_cache_bytes = 0;
+        auto array = std::make_shared<stripe_array>(rig.metadata.create(), rig.devices, 5, 65536, false, options);
         array->create_volume("block", 5);
         block_volume block(array, "block", 64);
         block.write(0, byte_buffer(std::size_t{32} * 4096, 31)); // Allocate the band's first stripe.

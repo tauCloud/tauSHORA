@@ -20,6 +20,8 @@ PROFILES = [
     ('sequential', 64, 0),
     # S1-12b acceptance: 896 MiB, the largest run four 256 MiB simulated members hold with RAID0 zones.
     ('sequential', 896, 0, {'raid0'}),
+    # S1-15 acceptance: the same 896 MiB read back in order, 1 MiB at a time, at least 900 virtual MiB/s.
+    ('sequential-read', 896, 0, {'raid0'}),
     ('append', 1024, 1),
     ('append', 1024, 32),
     ('streams', 256, 0),
@@ -27,6 +29,7 @@ PROFILES = [
 ]
 SMOKE_PROFILES = [
     ('sequential', 4, 0),
+    ('sequential-read', 8, 0),
     ('append', 8, 4),
     ('streams', 8, 0),
     ('translated', 8, 0),

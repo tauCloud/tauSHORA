@@ -28,16 +28,29 @@ byte_buffer stripe_array::read_stripe(
     const zone_mapping& zone,
     std::size_t stripe,
     bool require_all,
-    std::uint32_t exclude
+    std::uint32_t exclude,
+    std::span<const std::uint32_t> sums,
+    std::span<byte_buffer> have
 ) const
 {
     require(stripe < stripe_count(zone), errc::bounds, "native stripe index out of bounds");
-    auto sums = stripe_checksums(zone, stripe);
+    const auto looked_up = sums.empty() ? stripe_checksums(zone, stripe) : std::vector<std::uint32_t>{};
+    if (sums.empty())
+    {
+        sums = looked_up;
+    }
     auto offset = checked_add(
         checked_mul(zone.band, checked_mul(geometry_.zone_blocks, geometry_.block_size)),
         checked_mul(stripe, unit_)
     );
     std::vector<std::optional<byte_buffer>> shards(store_.config().members);
+    for (std::size_t i = 0; i < have.size(); ++i)
+    {
+        if (!have[i].empty())
+        {
+            shards[i] = std::move(have[i]);
+        }
+    }
     // The zone whose table entry addresses this band; a relocated copy has none.
     auto index = bands_.live_owner(zone.band);
     if (index < zone_count_)
@@ -52,25 +65,32 @@ byte_buffer stripe_array::read_stripe(
     {
         index = zone_count_;
     }
+    // Every member's shard at once, through the io queues (S1-15), into aligned buffers (7.2).
+    auto& engine = const_cast<checkpoint_store&>(store_).io();
+    io::batch batch(engine);
+    std::vector<std::uint32_t> slots;
+    std::vector<io::buffer> bytes(devices_.size());
     for (std::uint32_t i = 0; i < devices_.size(); ++i)
     {
-        if (devices_[i] && i != exclude && (require_all || !pending_target(index, i)))
+        if (!shards[i] && devices_[i] && i != exclude && (require_all || !pending_target(index, i)))
         {
-            try
-            {
-                auto bytes = devices_[i]->read(offset, unit_);
-                if (crc32c(bytes) == sums[i])
-                {
-                    shards[i] = std::move(bytes);
-                }
-            }
-            catch (const error& e)
-            {
-                if (e.code != errc::unavailable && e.code != errc::io)
-                {
-                    throw;
-                }
-            }
+            bytes[i] = io::buffer(unit_);
+            batch.add_read(engine.queue_for(devices_[i]), offset, bytes[i].span());
+            slots.push_back(i);
+        }
+    }
+    batch.run_each();
+    for (std::size_t j = 0; j < slots.size(); ++j)
+    {
+        const auto& result = batch.result(j);
+        if (!result && result.code() != errc::unavailable && result.code() != errc::io)
+        {
+            throw error(result.code(), result.message());
+        }
+        const auto shard = bytes[slots[j]].span();
+        if (result && crc32c(shard) == sums[slots[j]])
+        {
+            shards[slots[j]].emplace(shard.begin(), shard.end());
         }
     }
     if (require_all)
@@ -85,68 +105,6 @@ byte_buffer stripe_array::read_stripe(
         std::rotate(shards.begin(), shards.begin() + stripe % shards.size(), shards.end());
     }
     return decode_shards(store_.config(), shards, static_cast<std::size_t>(stripe_bytes()));
-}
-
-void stripe_array::read_stripe_range(
-    const zone_mapping& zone,
-    std::size_t stripe,
-    std::size_t offset,
-    std::span<std::uint8_t> output
-) const
-{
-    const auto sums = stripe_checksums(zone, stripe);
-    const auto address = checked_add(
-        checked_mul(zone.band, checked_mul(geometry_.zone_blocks, geometry_.block_size)),
-        checked_mul(stripe, unit_)
-    );
-    while (!output.empty())
-    {
-        const auto member = read_member(zone, stripe, static_cast<std::uint32_t>(offset / unit_));
-        const auto within = offset % unit_;
-        const auto count = std::min<std::size_t>(output.size(), unit_ - within);
-        if (devices_[member] && !pending_target(zone.logical, member))
-        {
-            try
-            {
-                if (fragment_cache_ && count < unit_)
-                {
-                    auto bytes = fragment_cache_->read(
-                        devices_[member],
-                        member,
-                        zone.logical,
-                        zone.generation,
-                        address,
-                        unit_,
-                        sums[member],
-                        within,
-                        count
-                    );
-                    std::copy(bytes.begin(), bytes.end(), output.begin());
-                    output = output.subspan(count);
-                    offset += count;
-                    continue;
-                }
-                auto shard = devices_[member]->read(address, unit_);
-                if (crc32c(shard) == sums[member])
-                {
-                    std::copy_n(shard.begin() + within, count, output.begin());
-                    output = output.subspan(count);
-                    offset += count;
-                    continue;
-                }
-            }
-            catch (const error& e)
-            {
-                if (e.code != errc::unavailable && e.code != errc::io && e.code != errc::corrupt)
-                {
-                    throw;
-                }
-            }
-        }
-        const auto data = read_stripe(zone, stripe);
-        std::copy_n(data.begin() + offset, output.size(), output.begin());
-        return;
-    }
 }
 
 void stripe_array::write_stripe(
@@ -1820,12 +1778,13 @@ std::uint64_t stripe_array::append(std::uint32_t zone, std::span<const std::uint
 
 byte_buffer stripe_array::read(std::uint64_t lba, std::uint32_t blocks) const
 {
+    // An operation, so the zone table's shape, the devices and the jobs' state hold still (6.2); L4 only for
+    // each zone's snapshot (S1-15).
     const operation op(*this);
-    const std::shared_lock state(sync_->state);
     return read_locked(lba, blocks);
 }
 
-byte_buffer stripe_array::read_locked(std::uint64_t lba, std::uint32_t blocks) const
+byte_buffer stripe_array::read_locked(std::uint64_t lba, std::uint32_t blocks, bool held) const
 {
     require_live();
     auto capacity = checked_mul(zone_count_, zone_blocks());
@@ -1842,121 +1801,16 @@ byte_buffer stripe_array::read_locked(std::uint64_t lba, std::uint32_t blocks) c
     {
         const auto offset = cursor % zone_bytes;
         const auto count = std::min<std::uint64_t>(out.size() - copied, zone_bytes - offset);
-        read_segment(static_cast<std::uint32_t>(cursor / zone_bytes), offset, std::span(out).subspan(copied, count));
+        read_segment(
+            static_cast<std::uint32_t>(cursor / zone_bytes),
+            offset,
+            std::span(out).subspan(copied, count),
+            held
+        );
         copied += count;
         cursor += count;
     }
     return out;
-}
-
-// One zone's part of a read (6.2): a snapshot under the zone's lock, the I/O with only L4 shared and a
-// pin on the band, then a generation and band check. A read that raced a reset or remap is redone
-// against the new state, whatever it failed with; bytes past the write pointer read as zeros.
-void stripe_array::read_segment(std::uint32_t index, std::uint64_t start, std::span<std::uint8_t> out) const
-{
-    for (;;)
-    {
-        // The installed stripes come from the members; completed bytes beyond them from RAM (8).
-        const auto seen = view(index, start, out.size());
-        const auto& zone = seen.zone;
-        const band_pin pin(bands_, zone.band);
-        std::ranges::fill(out, std::uint8_t{0});
-        try
-        {
-            std::uint64_t offset = start;
-            std::size_t copied = 0;
-            while (copied < out.size() && offset < seen.valid)
-            {
-                auto count = std::min<std::uint64_t>(out.size() - copied, seen.valid - offset);
-                auto stripe = offset / stripe_bytes();
-                auto in_stripe = offset % stripe_bytes();
-                if (stripe < stripe_count(zone))
-                {
-                    const auto stripe_size = stripe_bytes();
-                    if (store_.config().layout == raid_layout::stripe && count >= stripe_size && devices_.size() > 1)
-                    {
-                        // Bound each contiguous member run to one physical transfer.
-                        const auto end_stripe =
-                            std::min<std::uint64_t>(stripe_count(zone), stripe + member_transfer / unit_);
-                        count = std::min(count, end_stripe * stripe_size - offset);
-                        const auto end = offset + count;
-                        const auto last = (end - 1) / stripe_size;
-                        std::vector<std::vector<std::uint32_t>> sums;
-                        for (auto i = stripe; i <= last; ++i)
-                        {
-                            sums.push_back(stripe_checksums(zone, i));
-                        }
-                        const auto band =
-                            checked_mul(zone.band, checked_mul(geometry_.zone_blocks, geometry_.block_size));
-                        for (const auto& dev : devices_)
-                        {
-                            require(static_cast<bool>(dev), errc::unavailable, "RAID0 read requires every member");
-                        }
-                        member_phase(
-                            devices_,
-                            [&](zoned_device& dev, std::size_t member)
-                            {
-                                const auto position = member * unit_;
-                                const auto first = stripe + (in_stripe >= position + unit_);
-                                const auto stop = last + (end > last * stripe_size + position);
-                                if (first >= stop)
-                                {
-                                    return;
-                                }
-                                const auto size = (stop - first) * unit_;
-                                auto bytes = dev.read(band + first * unit_, size);
-                                require(bytes.size() == size, errc::io, "short contiguous stripe read");
-                                for (auto i = first; i < stop; ++i)
-                                {
-                                    const auto shard = std::span(bytes).subspan((i - first) * unit_, unit_);
-                                    require(
-                                        crc32c(shard) == sums[i - stripe][member],
-                                        errc::corrupt,
-                                        "native stripe checksum mismatch"
-                                    );
-                                    const auto logical = i * stripe_size + position;
-                                    const auto begin = std::max(offset, logical);
-                                    const auto length = std::min(end, logical + unit_) - begin;
-                                    std::copy_n(
-                                        shard.begin() + static_cast<std::ptrdiff_t>(begin - logical),
-                                        length,
-                                        out.begin() + static_cast<std::ptrdiff_t>(copied + (begin - offset))
-                                    );
-                                }
-                            }
-                        );
-                    }
-                    else
-                    {
-                        count = std::min(count, stripe_bytes() - in_stripe);
-                        read_stripe_range(zone, stripe, in_stripe, out.subspan(copied, count));
-                    }
-                }
-                else
-                {
-                    std::copy_n(
-                        seen.bytes.begin() + static_cast<std::ptrdiff_t>(offset - seen.from),
-                        count,
-                        out.begin() + static_cast<std::ptrdiff_t>(copied)
-                    );
-                }
-                copied += count;
-                offset += count;
-            }
-        }
-        catch (const error&)
-        {
-            if (unchanged(index, zone))
-            {
-                throw;
-            }
-            continue;
-        }
-        if (unchanged(index, zone))
-        {
-            return;
-        }
-    }
 }
 
 void stripe_array::manage(std::uint32_t index, zone_op operation)
@@ -2071,6 +1925,7 @@ bool stripe_array::try_manage_zone_op(std::uint32_t index, zone_op kind, const s
             r.pending_sums.clear();
             r.completed_tail(0, true, 0);
             unmark_remap(index);
+            reads_->forget(index); // the new generation misses them anyway; this frees them now
             if (z.band != no_band)
             {
                 // Released live; reclaimed only once the reset is durable (B1).

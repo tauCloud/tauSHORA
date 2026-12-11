@@ -410,6 +410,39 @@ recorder sequential(model_rig& rig, std::uint64_t count, std::uint64_t flush_eve
     return r;
 }
 
+// Writes `count` 1 MiB requests as `sequential` does, outside the measurement, then reads them back in order,
+// one 1 MiB read at a time (S1-15). A read completes within its call, so the model runs in phases (not
+// queued): a read's member requests start together and the next read waits for them. Read-ahead and the
+// stripe cache make each member request larger. Every read is checked against what was written.
+recorder sequential_read(model_rig& rig, std::uint64_t count)
+{
+    (void)sequential(rig, count, 0, 16);
+    rig.model->set_queued(false);
+    const auto zone = rig.array->report_volume_zone("seq", 0);
+    const auto blocks = static_cast<std::uint32_t>(1_MiB / rig.array->block_size());
+    recorder r(rig);
+    std::uint64_t index = 0;
+    std::uint64_t offset = 0;
+    for (std::uint64_t i = 0; i < count; ++i)
+    {
+        if (offset + blocks > zone.capacity)
+        {
+            ++index;
+            offset = 0;
+        }
+        r.request(
+            [&]
+            {
+                const auto bytes = rig.array->read_volume("seq", index * zone.length + offset, blocks);
+                require(bytes == payload(1_MiB, i), errc::corrupt, "sequential read returned other bytes");
+            }
+        );
+        offset += blocks;
+    }
+    r.finish();
+    return r;
+}
+
 // Appends `count` requests of `bytes` round-robin over `zones` volume zones.
 recorder appends(model_rig& rig, std::uint64_t count, std::uint64_t flush_every, std::size_t bytes, std::uint32_t zones)
 {
@@ -474,7 +507,8 @@ int main(int argc, char** argv)
         require(
             argc == 6,
             errc::invalid,
-            "usage: raid0|mirror|raid5|raid6|raid10 MEMBERS sequential|append|streams|translated COUNT FLUSH_EVERY"
+            "usage: raid0|mirror|raid5|raid6|raid10 MEMBERS sequential|sequential-read|append|streams|translated COUNT "
+            "FLUSH_EVERY"
         );
         const std::string layout = argv[1];
         const auto members = number(argv[2]);
@@ -486,7 +520,7 @@ int main(int argc, char** argv)
         const auto config = layout_config(layout, static_cast<std::uint32_t>(members));
         // A sequential run gets as many zones as its 1 MiB requests fill.
         const auto zone_mib = zone_bytes / 1_MiB * config.data_members();
-        const auto zones = workload == "sequential"
+        const auto zones = workload == "sequential" || workload == "sequential-read"
                                ? std::max<std::uint64_t>(volume_zones, (count + zone_mib - 1) / zone_mib)
                                : volume_zones;
         require(zones <= 1000, errc::bounds, "sequential run exceeds the benchmark geometry");
@@ -494,6 +528,10 @@ int main(int argc, char** argv)
         if (workload == "sequential")
         {
             report(sequential(rig, count, flush_every, 16), layout, workload, 1_MiB, flush_every, 16);
+        }
+        else if (workload == "sequential-read")
+        {
+            report(sequential_read(rig, count), layout, workload, 1_MiB, 0, 1);
         }
         else if (workload == "append")
         {

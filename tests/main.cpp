@@ -240,7 +240,17 @@ int main(int argc, char** argv)
             {"raid parity kernels", raid_parity_kernels},
             {"raid parity properties", raid_parity_properties},
             {"native parity verification RAID5x4", [] { native_parity_verification(0); }},
-            {"native parity verification RAID6x4", [] { native_parity_verification(1); }}
+            {"native parity verification RAID6x4", [] { native_parity_verification(1); }},
+            {"native read oracles RAID5x4", [] { native_read_oracles(0); }},
+            {"native read oracles RAID6x5", [] { native_read_oracles(1); }},
+            {"native read oracles RAID10x4", [] { native_read_oracles(2); }},
+            {"native read oracles mirror", [] { native_read_oracles(3); }},
+            {"native read oracles RAID0x4", [] { native_read_oracles(4); }},
+            {"native read cache", native_read_cache},
+            {"native read RAID10 choice", native_raid10_choice},
+            {"native read races", native_read_races},
+            {"native read remap race", native_remap_read_race},
+            {"native concurrency reads", native_concurrency_reads}
         };
         unsigned shard = 0;
         unsigned shards = 1;

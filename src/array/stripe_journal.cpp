@@ -1022,6 +1022,7 @@ void stripe_array::recover()
         throw error(errc::invalid, "native recovery would discard completed requests");
     }
     journal_writer_.reset();
+    reads_->clear();
     decode();
     replay_journal();
 }

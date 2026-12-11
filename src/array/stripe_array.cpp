@@ -9,28 +9,13 @@
 
 namespace tau::shora
 {
-void stripe_array::enable_fragment_cache()
-{
-    const exclusive_section section(*this, false, exclusive_section::staged_batches::keep);
-    if (!fragment_cache_ && unit_ > geometry_.block_size)
-    {
-        fragment_cache_ = std::make_shared<fragment_cache>(unit_);
-    }
-}
-
 std::uint32_t stripe_array::read_member(const zone_mapping& zone, std::size_t stripe, std::uint32_t logical) const
 {
-    auto member = physical_slot(stripe, logical);
     if (store_.config().layout == raid_layout::raid10)
     {
-        auto replica = member + store_.config().data_members();
-        if ((stripe % 2 || !devices_[member] || pending_target(zone.logical, member)) && devices_[replica]
-            && !pending_target(zone.logical, replica))
-        {
-            return replica;
-        }
+        return read_copy(zone, stripe, logical);
     }
-    return member;
+    return physical_slot(stripe, logical);
 }
 
 std::uint64_t stripe_array::stripe_bytes() const
@@ -156,6 +141,13 @@ void stripe_array::attach(std::vector<std::shared_ptr<zoned_device>> devices)
         );
     }
     all_devices_ = std::move(devices);
+    // Members change: nothing cached survives (S1-15). Reads are drained here, or none exists yet.
+    if (!reads_)
+    {
+        reads_ = std::make_shared<read_state>(options_, unit_, store_.config().members);
+    }
+    reads_->clear();
+    (void)store_.io(); // created now: const reads only look it up
     auto detached = std::move(devices_);
     devices_.clear();
     for (const auto& id : store_.members())
@@ -370,11 +362,20 @@ stripe_array::zone_mapping stripe_array::snapshot(std::uint32_t index) const
     return copy;
 }
 
-stripe_array::read_view stripe_array::view(std::uint32_t index, std::uint64_t from, std::uint64_t length) const
+stripe_array::read_view stripe_array::view(
+    std::uint32_t index,
+    std::uint64_t from,
+    std::uint64_t length,
+    band_pin* pin
+) const
 {
     const auto& r = zones_[index];
     const auto stripe_size = stripe_bytes();
     const std::scoped_lock zone(*r.lock);
+    if (pin != nullptr)
+    {
+        *pin = band_pin(bands_, r.current.band);
+    }
     read_view v;
     v.zone = band_view(r.current, r.current.band);
     const auto base = checked_mul(r.current.sealed, stripe_size);
@@ -656,6 +657,7 @@ void stripe_array::install_band(std::uint32_t index, std::uint32_t band, std::ui
         value_or_throw(bands_.transfer(band, from, index));
     }
     z.band = band;
+    reads_->forget(index); // a band change misses them anyway; this frees them now (S1-15)
     mark_dirty(index);
 }
 
