@@ -146,4 +146,7 @@ void native_pipeline_regression(unsigned which);
 void native_recovery_remap(unsigned layout);
 void native_recovery_remap_threaded();
 void native_recovery_remap_faults();
+void raid_parity_kernels();
+void raid_parity_properties();
+void native_parity_verification(unsigned layout);
 } // namespace tau::shora::test

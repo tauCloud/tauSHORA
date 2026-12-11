@@ -52,7 +52,8 @@ This section shows where the cost comes from in the code. Each item names the in
    before every data write (`publish`). `linux_zoned_device::write_run` issues one `BLKREPORTZONE`
    per write (`state_->observe`). Removed by S1-2 and S1-10.
 6. **RAID6 parity is computed bit by bit** (`add_scaled` calls a GF `mul` loop per byte), and RAID5/6
-   reads re-encode every stripe to check it. Replaced by S1-14.
+   reads re-encode every stripe to check it. Replaced by S1-14 (log/exp tables and vectorizable loops;
+   normal reads check shard CRCs only, 5.5).
 7. **Partial stripes are replicated to HDD on every request** (`persist_tail`). Removed by S1-7d and
    S1-8a.
 
@@ -1027,8 +1028,14 @@ As delivered in S1-12a (no staging yet, so the contract is S1-8a's):
   write leaves (the last ticket's, or `current`), encoded there, queued in the zone's ticket FIFO and
   its member writes submitted, all under L5, so they reach the queues in zone order (one request per
   member, split at the 2 MiB adapter limit). Submission never blocks; an inline queue executes on submit,
-  so in inline mode the simulated write runs under L5. Encoding under L5 is a deviation until S1-14 makes
-  parity cheap. The submitting thread owns the ticket: its member writes complete on that thread (7.1),
+  so in inline mode the simulated write runs under L5. Encoding under L5 was a deviation until S1-14 made
+  parity cheap, and S1-14 resolves it by cost rather than by moving the encode: per full stripe of 64 KiB
+  units, the encode, the shard CRCs and the copies into the member runs now hold L5 for 39–107 µs on one
+  core (RAID6×4 to ×10; it was 186–979 µs), and the shard CRCs, not parity, are now the larger part.
+  L5 is one zone's lock and a 1 MiB request costs each HDD member milliseconds, so this stays. Moving the
+  encode out of L5 (reserve the ticket and its tail under L5, encode unlocked, submit in zone order) is
+  not trivial and is left until the HC620 runs (S1-20) show contention on a zone.
+  The submitting thread owns the ticket: its member writes complete on that thread (7.1),
   which checks them (on_commit readback; a band close when no later ticket is in flight) once the ticket
   heads its FIFO, and installs it under L4 shared and L5 (5.2 step 5). The installer also installs every
   following ticket whose writes were checked, whoever owns it; each owner then finishes its own (FUA
@@ -1219,6 +1226,17 @@ As delivered (S1-13):
 From S1-8a, `stripe_verification::on_read` is the default for all layouts: CRCs are checked on every
 read. `on_commit` readback remains an explicit option for tests and the D8 build. Checkpoint pages
 keep their readback, which is rare.
+
+Parity is checked only where it adds information (S1-14). Every sealed shard's CRC32C is recorded when
+its stripe is sealed (5.2 step 5) and is durable with the stripe (`sums`, 4.3), so a shard that matches
+its CRC holds the bytes that were sealed, and 2.2 promises only those. A **normal read** therefore reads
+the data shards it needs, checks their CRCs and never reads or re-encodes parity (8). Parity is checked
+by **scrub** (every shard of every stripe, then a re-encode), by a **degraded read** after a CRC mismatch
+or an unavailable member (the reconstruction from `data_members()` shards is checked against every
+other shard present), and by rebuild, maintenance and remap copies, which read through the same
+reconstruction. A shard damaged so that its CRC still matches (probability 2⁻³² for random damage)
+passes a normal read and is found by the next scrub; checkpoint payloads are checked by their payload
+CRC after decoding.
 
 ## 6. Concurrency
 
@@ -1682,7 +1700,7 @@ switches the contract. Elsewhere in this RFC, "S1-8a" means the contract switch,
 | S1-12a | Async pipeline | `volume_view`, tickets with in-order completion per zone, pipelined appends, admission budgets; no staging, so the contract is as after S1-8a | F3 rerun, F8 (pipeline part) | model RAID0×4 sequential ≥ 600 MiB/s virtual; 0 reads during writes | hard | 1,100 |
 | S1-12b | Write-back staging | batch FIFO with tags, derived `oldest_unrepresented_seq`, the FLUSH procedure (4.4), reset and finish handling, J5a full flush with admission closed (N4); lab write buffer removed. **Delivered** in two parts (7082cb2; part b: staging timer, `queue_depth` for batches, lab migration, tmpfs harness) | F3 staging cases (N1a–c), F8 with replacement under load, staging timer and many-zone `queue_depth` | met: model RAID0×4 sequential 915.6 MiB/s virtual (896 MiB); `shora_tmpfs_sequential` RAID0×4 3.3–3.9 GiB/s; at most 2 FLUSH rounds per zone observed | hard | 1,100 |
 | S1-13 | Background recovery remap | remap job, priority boost on first write, spare reservation. **Delivered** (5.4 as delivered) | F11 | met: no `no_space` with a single reserved spare over every cut of the job; reads served while the job holds a zone mid-copy | hard | 700 |
-| S1-14 | Parity throughput | GF log/exp tables, vectorizable XOR, CRC-only verification on normal reads | property tests vs. the old code | RAID6 encode ≥ 1.5 GiB/s per core | routine | 450 |
+| S1-14 | Parity throughput | GF log/exp tables, vectorizable XOR, CRC-only verification on normal reads. **Delivered** (5.5; normal reads were already CRC-only, so the change is the parity code and the decode check) | property tests vs. the old code | met: `shora_parity` RAID6×4–×10 encode 12.3–14.0 GiB/s per core (was 0.56–0.78) | routine | 450 |
 | S1-15 | Read path | parallel member reads, `stripe_cache`, read-ahead, RAID10 choice | read oracles under loss and corruption; invalidation | model RAID0×4 sequential read ≥ 900 MiB/s | routine | 900 |
 | S1-16 | ublk lab on the async API | `volume_request` per tag, volatile-cache and FUA attributes (off in D8), device failure on daemon exit or poison, no `UBLK_F_USER_RECOVERY` | ublk integration scripts in the VM | XFS/Btrfs zoned mount; fsx and fsstress smoke; a killed daemon fails the device | routine | 850 |
 | S1-17 | Job progress entries (optional) | `job_progress` for rebuild, maintenance and balance | F7 rerun | rebuilding 1 GiB ≤ 1 checkpoint per 30 s | routine | 700 |

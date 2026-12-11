@@ -285,3 +285,32 @@ more than fewer, larger member writes save. That is accepted: HDD members are wh
 the target is met. The S1-12b model rows above are part b's (batches grow by doubling, and a writer under
 budget pressure completes its own batches before it cuts open ones short); part a measured 913.75 virtual
 MiB/s with 512 data writes for 896 MiB.
+
+## S1-14: parity throughput
+
+`shora_parity` (`benchmarks/parity.cpp`, built with `--benchmarks=y`, never part of the test shards) times
+the parity code on one core with 64 KiB shards, in GiB of payload per second: `encode_shards` of one full
+stripe, the CRC32C of the data shards that a normal read checks, `decode_shards` with every shard present
+(the re-encode a scrub runs, and what reads cost before they were CRC-only), and decodes with one or two
+data shards missing. `L5 us` is what a write does per full stripe under the zone lock: encode, CRC every
+shard, copy it into its member run. It fails when a RAID6 encode is below 1.5 GiB/s (`--minimum`).
+
+```sh
+build/codex/linux/x86_64/release/shora_parity [UNIT_KIB] [--minimum GIBPS]
+```
+
+On the S1-3 host (clang-18 release, no `-march`), before and after S1-14:
+
+| layout | encode | verify (scrub) | lose 1 | lose 2 | L5 µs per stripe |
+|---|---|---|---|---|---|
+| RAID5×4 | 1.73 → 3.20 | 0.80 → 14.99 | 0.71 → 20.40 | — | 88 → 39 |
+| RAID5×10 | 3.14 → 19.62 | 0.77 → 17.46 | 0.65 → 15.85 | — | 245 → 100 |
+| RAID6×4 | 0.78 → 12.34 | 0.68 → 10.16 | 0.62 → 9.71 | 0.22 → 2.25 | 186 → 39 |
+| RAID6×10 | 0.56 → 13.76 | 0.54 → 12.70 | 0.47 → 9.38 | 0.20 → 2.13 | 979 → 107 |
+
+The CRC of a normal read runs at 9.6–9.9 GiB/s throughout. `encode_shards` is bounded by its
+per-stripe allocations, and the low RAID5×4 encode figure (before and after) comes from glibc trimming
+the heap after each call, which hits other widths in other processes (about 16–17.5 GiB/s with
+trimming disabled). Two-erasure decodes use a 256-entry product table per factor and are scalar. In the
+"lose 1" column a RAID5 decode has no shard left over to check, so it is not comparable with the
+verify column.

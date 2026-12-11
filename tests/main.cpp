@@ -236,7 +236,11 @@ int main(int argc, char** argv)
             {"native recovery remap threaded", native_recovery_remap_threaded},
             {"native recovery remap RAID10x4", [] { native_recovery_remap(3); }},
             {"native recovery remap RAID0x2", [] { native_recovery_remap(4); }},
-            {"native recovery remap faults", native_recovery_remap_faults}
+            {"native recovery remap faults", native_recovery_remap_faults},
+            {"raid parity kernels", raid_parity_kernels},
+            {"raid parity properties", raid_parity_properties},
+            {"native parity verification RAID5x4", [] { native_parity_verification(0); }},
+            {"native parity verification RAID6x4", [] { native_parity_verification(1); }}
         };
         unsigned shard = 0;
         unsigned shards = 1;

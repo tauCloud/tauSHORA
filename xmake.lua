@@ -77,6 +77,10 @@ if has_config("benchmarks") then
         add_files("benchmarks/tmpfs-sequential.cpp")
         add_deps("tau_shora")
         add_links("pthread")
+    target("shora_parity")
+        set_kind("binary")
+        add_files("benchmarks/parity.cpp")
+        add_deps("tau_shora")
 end
 if has_config("ublk_lab") then
     target("shora_ublk_lab")
