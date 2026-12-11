@@ -54,12 +54,13 @@ jobs:
         run: |
           for test in "native faults" "array faults" "packed pool faults" "checkpointed pool faults" \
             "native writeback contract" "native volatile cache faults" "pool cross-group commit" \
-            "pool block write counts" "pool block contract faults RAID5x3" "pool block dead space move"; do
+            "pool block write counts" "pool block contract faults RAID5x3" "pool block dead space move" \
+            "native concurrency replacement"; do
             xmake run shora_tests "$test"
           done
   thread-sanitizer:
-    # F8 (RFC 0023 S1-11, S1-12a): the lock split, the commit thread, the ticket pipeline and the io queues
-    # under ThreadSanitizer.
+    # F8 (RFC 0023 S1-11, S1-12a, S1-12b): the lock split, the commit thread, the ticket pipeline, staging
+    # and the io queues under ThreadSanitizer.
     runs-on: ubuntu-24.04
     timeout-minutes: 60
     steps:
@@ -78,6 +79,7 @@ jobs:
           for test in "lock ranks" "io submitter delivery" "io queues" "io thread queue" \
             "native concurrency RAID5x4" "native concurrency RAID0x4" "native concurrency RAID6x5" \
             "native concurrency interleavings" "native pipeline interleavings" "native pipeline regression" \
+            "native concurrency replacement" "native volatile cache staging RAID0x3" \
             "live pool replacement concurrency" \
             "checkpointed concurrency" \
             "control concurrency" "shared native volumes" "record cache" "incremental GC" \

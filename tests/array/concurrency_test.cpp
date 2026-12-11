@@ -664,7 +664,12 @@ stripe_concurrency_stats f8_run(raid_config config, std::uint64_t seed, std::chr
     std::cout << "  F8 " << config.members << " members seed " << seed << ": " << stats.admissions << " admissions, "
               << stats.overlapped << " overlapped a commit, " << stats.captures << " captures, " << stats.thread_commits
               << " commit-thread rounds, " << flushes << " FLUSHes (slowest " << slowest / 1000 << " ms), "
-              << audited_device::resets.exchange(0) << " audited resets\n";
+              << audited_device::resets.exchange(0) << " audited resets, " << stats.staged << " staged, "
+              << stats.batches << " batches, FLUSH rounds at most " << stats.flush_rounds << " (per zone "
+              << stats.flush_zone_rounds << ")\n";
+    // N1: a sustained writer never holds a FLUSH up for more than two rounds of any zone.
+    check(per_request_durability || stats.staged > 0, "F8 appends complete into staging");
+    check(stats.flush_zone_rounds <= 2, "no FLUSH takes more than two rounds for a zone");
 
     // The mid-run cuts: every appender zone holds a prefix of what it wrote, at least what a FLUSH made
     // durable before the cut. A reset is durable on completion, so the racer recovers a generation no
@@ -720,6 +725,258 @@ stripe_concurrency_stats f8_run(raid_config config, std::uint64_t seed, std::chr
 }
 } // namespace
 
+// F8, replacement under load (J5a, N4; deferred from S1-11): appenders with staged data keep running while
+// a member replacement starts. Its exclusive section closes admission, writes every staged batch and
+// checkpoints before the store changes the roster, so the rebuild's recover() finds every completed request
+// represented (it refuses otherwise, 4.7.1) and nothing completed before the replacement is lost. Writes
+// are refused while the metadata enrollment runs and resume after it; the rebuild then completes under load.
+void native_concurrency_replacement()
+{
+    for (std::uint64_t seed = 1; seed <= 4; ++seed)
+    {
+        const raid_config config{raid_layout::raid5, 4};
+        const physical_geometry geometry{512, 4096, 4096, 0, 0};
+        constexpr std::uint32_t logical = 4;     // the appenders' zones
+        constexpr std::uint32_t staged_zone = 4; // staged by this thread just before the replacement
+        native_rig source(config);
+        for (std::uint32_t i = 0; i < config.members; ++i)
+        {
+            source.media[i] = std::make_shared<zoned_media_image>("disk-" + std::to_string(i), geometry, logical + 3);
+        }
+        source.restart();
+        {
+            stripe_array created(source.metadata.create(), source.devices, logical + 1, 1024);
+            created.close();
+        }
+        native_replacement_rig rig(source);
+        std::vector<zone_oracle> oracle(logical);
+        std::uint64_t capacity = 0;
+        std::uint64_t staged_bytes = 0;
+        std::vector<std::uint64_t> starts;
+        {
+            array_options options;
+            options.io = std::make_shared<io::engine>(io::backend::simulated, seed);
+            options.threads = 1;
+            stripe_array array(checkpoint_store::assemble(rig.base.metadata.devices), rig.base.devices, options);
+            capacity = array.report_zones()[0].capacity * 512;
+            for (const auto& report : array.report_zones())
+            {
+                starts.push_back(report.start);
+            }
+            f8_failure failure;
+            std::atomic<bool> stop{false};
+            std::atomic<std::uint64_t> refused{0};
+            std::vector<std::thread> threads;
+            threads.reserve(logical + 3);
+            for (std::uint32_t zone = 0; zone < logical; ++zone)
+            {
+                threads.emplace_back(
+                    [&, zone]
+                    {
+                        try
+                        {
+                            std::mt19937_64 random(seed * 16 + zone);
+                            auto& o = oracle[zone];
+                            while (!stop && !failure.failed())
+                            {
+                                const auto at = o.written.load();
+                                const auto length = std::min<std::uint64_t>(512 * (1 + random() % 8), capacity - at);
+                                if (length == 0)
+                                {
+                                    break;
+                                }
+                                try
+                                {
+                                    (void)array.append(zone, pattern_bytes(zone, 0, at, length));
+                                    o.written = at + length;
+                                }
+                                catch (const error& e)
+                                {
+                                    // Writes wait out the metadata enrollment (2.2: membership changes are
+                                    // administration); nothing else may fail.
+                                    if (e.code != errc::read_only)
+                                    {
+                                        throw;
+                                    }
+                                    ++refused;
+                                    std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                                }
+                            }
+                        }
+                        catch (const std::exception& e)
+                        {
+                            failure.record(e.what());
+                        }
+                    }
+                );
+            }
+            // FLUSHes run outside any request and may write batches while the replacement drains (review);
+            // the first seeds run without them, so only the replacement's own drain writes the staged batch.
+            for (int flusher = 0; flusher < (seed > 2 ? 3 : 0); ++flusher)
+            {
+                threads.emplace_back(
+                    [&]
+                    {
+                        try
+                        {
+                            while (!stop && !failure.failed())
+                            {
+                                array.flush();
+                            }
+                        }
+                        catch (const std::exception& e)
+                        {
+                            failure.record(std::string("a FLUSH failed: ") + e.what());
+                        }
+                    }
+                );
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(5)); // the appenders are still writing
+            std::vector<std::uint64_t> floors;
+            floors.reserve(logical);
+            for (auto& o : oracle)
+            {
+                floors.push_back(o.written);
+            }
+            std::string error;
+            try
+            {
+                // The appenders may have filled their zones already; this batch is staged for certain.
+                staged_bytes = 2 * array.stripe_bytes() + 512;
+                (void)array.append(staged_zone, pattern_bytes(staged_zone, 0, 0, staged_bytes));
+                const auto before = array.concurrency_stats();
+                array.begin_replacement(rig.replacements);
+                check(
+                    per_request_durability || array.concurrency_stats().batches > before.batches,
+                    "a replacement under load writes the staged batches before the roster changes"
+                );
+                // J5c's recover() refuses unrepresented completions.
+                for (unsigned step = 0; !array.step_rebuild(1_MiB); ++step)
+                {
+                    check(step < 100000, "the rebuild under load terminates");
+                }
+                std::this_thread::sleep_for(std::chrono::milliseconds(20));
+            }
+            catch (const std::exception& e)
+            {
+                error = e.what();
+            }
+            stop = true;
+            for (auto& t : threads)
+            {
+                t.join();
+            }
+            check(error.empty(), error.c_str());
+            check(!failure.failed(), failure.message.c_str());
+            check(array.redundancy_restored(), "the replacement under load completes its rebuild");
+            for (std::uint32_t zone = 0; zone < logical; ++zone)
+            {
+                check(oracle[zone].written >= floors[zone], "writes completed before the replacement are kept");
+                check(
+                    recovered_prefix(array, zone, 0, oracle[zone].written, oracle[zone].written),
+                    "every completed write reads back after the replacement"
+                );
+            }
+            check(
+                recovered_prefix(array, staged_zone, 0, staged_bytes, staged_bytes),
+                "the batch staged before the replacement reads back"
+            );
+            std::cout << "  replacement under load, seed " << seed << ": " << refused
+                      << " writes refused during enrollment\n";
+            array.flush();
+        }
+        // A power cut after the final FLUSH: the rebuilt roster recovers every completed write.
+        rig.restart();
+        auto recovered = rig.open();
+        for (std::uint32_t zone = 0; zone < logical; ++zone)
+        {
+            check(
+                recovered_prefix(*recovered, zone, 0, oracle[zone].written, oracle[zone].written),
+                "the rebuilt array recovers every flushed write"
+            );
+        }
+        check(
+            recovered_prefix(*recovered, staged_zone, 0, staged_bytes, staged_bytes),
+            "the rebuilt array recovers the batch staged before the replacement"
+        );
+    }
+    if constexpr (per_request_durability)
+    {
+        return; // nothing is staged
+    }
+    // Deterministic (S1-12b review): a FLUSH writes a staged batch after the replacement's drain and before
+    // its own submission, outside any request. The job finds the batch in flight under L4 and drains again,
+    // so its checkpoint covers every completion and the FLUSH never commits into the enrollment.
+    const raid_config config{raid_layout::raid5, 4};
+    const physical_geometry geometry{512, 4096, 4096, 0, 0};
+    constexpr std::uint32_t logical = 2;
+    native_rig source(config);
+    for (std::uint32_t i = 0; i < config.members; ++i)
+    {
+        source.media[i] = std::make_shared<zoned_media_image>("disk-" + std::to_string(i), geometry, logical + 3);
+    }
+    source.restart();
+    {
+        stripe_array created(source.metadata.create(), source.devices, logical, 1024);
+        created.close();
+    }
+    native_replacement_rig rig(source);
+    std::atomic<int> phase{0};
+    std::promise<void> drained;
+    std::promise<void> forced;
+    std::promise<void> go_job;
+    std::promise<void> go_flush;
+    const auto job_gate = go_job.get_future().share();
+    const auto flush_gate = go_flush.get_future().share();
+    array_options options;
+    options.test_hook = [&](const char* point, std::uint64_t)
+    {
+        const std::string_view p(point);
+        auto expected = 1;
+        if (p == "jobs.drained" && phase.compare_exchange_strong(expected, 2))
+        {
+            drained.set_value();
+            job_gate.wait();
+        }
+        expected = 2;
+        if (p == "flush.forced" && phase.compare_exchange_strong(expected, 3))
+        {
+            forced.set_value();
+            flush_gate.wait();
+        }
+        return false;
+    };
+    stripe_array array(checkpoint_store::assemble(rig.base.metadata.devices), rig.base.devices, options);
+    const auto bytes = 2 * array.stripe_bytes() + 512;
+    (void)array.append(0, pattern_bytes(0, 0, 0, bytes));
+    phase = 1;
+    auto job = std::async(std::launch::async, [&] { array.begin_replacement(rig.replacements); });
+    check(drained.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready, "the job drained");
+    auto flushed = std::async(std::launch::async, [&] { array.flush(); });
+    check(forced.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready, "the FLUSH forced");
+    go_job.set_value();
+    std::this_thread::sleep_for(std::chrono::milliseconds(50)); // the job reaches its recheck
+    go_flush.set_value();
+    std::string failed;
+    for (auto* f : {&flushed, &job})
+    {
+        try
+        {
+            f->get();
+        }
+        catch (const std::exception& e)
+        {
+            failed = e.what();
+        }
+    }
+    check(failed.empty(), "a FLUSH racing the replacement's drain fails neither");
+    for (unsigned step = 0; !array.step_rebuild(1_MiB); ++step)
+    {
+        check(step < 100000, "the rebuild terminates");
+    }
+    check(recovered_prefix(array, 0, 0, bytes, bytes), "the batch the FLUSH wrote is kept");
+}
+
 void native_concurrency(unsigned layout)
 {
     const std::vector<raid_config> configs{{raid_layout::raid5, 4}, {raid_layout::stripe, 4}, {raid_layout::raid6, 5}};
@@ -757,6 +1014,15 @@ struct gate
         return cv.wait_for(lock, limit, [&] { return stage >= s; });
     }
 };
+
+// The pipeline tests hold tickets at their member writes, which staging (S1-12b) would leave in RAM with
+// the requests already complete: they run write-through, as every FUA or indexed write still does.
+array_options write_through()
+{
+    array_options options;
+    options.staging = false;
+    return options;
+}
 
 // A RAID5x3 array over unlimited zones whose test hook forwards to `hook`.
 struct hooked_array
@@ -1104,7 +1370,7 @@ void native_pipeline_interleavings()
     // zone from another thread completes its member writes too, but neither returns nor moves the zone's
     // write pointer until the earlier one is installed (its installer installs both).
     {
-        hooked_array h;
+        hooked_array h(write_through());
         auto& a = *h.array;
         const auto stripe = a.stripe_bytes();
         a.append(0, byte_buffer(stripe, 1)); // the band is checked once
@@ -1187,7 +1453,7 @@ void native_pipeline_interleavings()
     // admitted, and the zone holds them all after a FLUSH and a cut of every cache.
     for (std::uint64_t seed = 0; seed < 16; ++seed)
     {
-        array_options options;
+        auto options = write_through();
         options.io = std::make_shared<io::engine>(io::backend::simulated, seed);
         hooked_array h(options);
         auto view = h.array->open_view();
@@ -1250,7 +1516,7 @@ void native_pipeline_interleavings()
     // next job closes it again. The waiting request is held after it wakes until the next job has drained
     // or a while has passed; without fairness that job closes admission first and drains without it.
     {
-        hooked_array h;
+        hooked_array h(write_through());
         auto& a = *h.array;
         gate held;
         std::atomic<bool> first_released{false};
@@ -1340,7 +1606,7 @@ void native_pipeline_interleavings()
     // completes its own earlier writes meanwhile. commit_hard_bytes bounds the pending journal state: a
     // stream of tail appends commits without any FLUSH once it is reached.
     {
-        array_options options;
+        auto options = write_through();
         options.queue_depth = 2;
         options.commit_hard_bytes = 8_KiB;
         hooked_array h(options);
@@ -1380,7 +1646,7 @@ void native_pipeline_interleavings()
     // Prefetch: after a reassembly the checksum leaf of a zone is on media only. The write reads it at
     // admission, with no zone lock, so its installation never releases its locks to read it.
     {
-        hooked_array h;
+        hooked_array h(write_through());
         const auto stripe = h.array->stripe_bytes();
         h.array->append(0, byte_buffer(4 * stripe, 5));
         h.array->close();
@@ -1726,7 +1992,7 @@ void native_pipeline_regression(unsigned which)
         {
             devices.push_back(gated.emplace_back(std::make_shared<gated_device>(d)));
         }
-        array_options options;
+        auto options = write_through();
         options.io = std::make_shared<io::engine>(io::backend::threads);
         stripe_array a(rig.metadata.create(), devices, 3, 1024, false, options);
         const auto stripe = a.stripe_bytes();
@@ -1830,7 +2096,11 @@ void native_pipeline_regression(unsigned which)
         std::uint32_t spares = 0;
         std::unique_ptr<native_rig> crashed;
         {
-            stripe_array a(rig.metadata.create(), rig.devices, 2, 1024);
+            // Batches of one stripe go to the members at once, unflushed (S1-12b staging otherwise keeps
+            // them in RAM until the FLUSH that commits them).
+            array_options options;
+            options.zone_batch_bytes = 1;
+            stripe_array a(rig.metadata.create(), rig.devices, 2, 1024, false, options);
             spares = a.journal_layout().reserved_spares;
             a.append(0, byte_buffer(2 * a.stripe_bytes(), 9));
             band = a.zone_bands()[0];
@@ -1852,7 +2122,9 @@ void native_pipeline_regression(unsigned which)
             audited.push_back(std::make_shared<audited_device>(crashed->devices[i], *crashed, i == 0, failure));
         }
         audited_device::resets = 0;
-        stripe_array writable(checkpoint_store::assemble(crashed->metadata.devices), audited);
+        array_options unstaged;
+        unstaged.zone_batch_bytes = 1;
+        stripe_array writable(checkpoint_store::assemble(crashed->metadata.devices), audited, unstaged);
         check(writable.journal_layout().reserved_spares == spares, "the reserved spares are unchanged");
         // The next first band's reclaim resets the stale band before anything takes it.
         const auto stripe = writable.stripe_bytes();

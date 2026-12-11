@@ -19,7 +19,7 @@ const std::vector<std::uint32_t>& stripe_array::volume(const std::string& id) co
 std::shared_ptr<void> stripe_array::acquire_volume(const std::string& id)
 {
     // Requests read the leases without L4; none is in progress while the map changes.
-    const exclusive_section section(*this);
+    const exclusive_section section(*this, false, exclusive_section::staged_batches::keep);
     (void)volume(id);
     auto& owner = volume_leases_[id];
     require(owner.expired(), errc::resource, "native volume already has an active view");
@@ -206,9 +206,7 @@ void stripe_array::grow_volume(const std::string& id, std::uint32_t count)
 stripe_zone_report stripe_array::volume_zone_report(const std::vector<std::uint32_t>& extents, std::size_t zone) const
 {
     require_live();
-    const auto z = snapshot(extents[zone]);
-    const auto start = checked_mul(zone, zone_blocks());
-    return {z.generation, start, zone_blocks(), capacity_blocks(), start + write_pointer(z), z.state};
+    return report_zone(extents[zone], checked_mul(zone, zone_blocks()));
 }
 
 stripe_zone_report stripe_array::report_volume_zone(const std::string& id, std::uint64_t zone) const
@@ -553,6 +551,10 @@ status volume_view::run(volume_request& r)
     while (!r.completed)
     {
         require(array_.progress(true) || r.completed, errc::invalid, "a native request was lost");
+    }
+    // A batch the request closed is the thread's to complete, as after write() (7.1).
+    while (array_.progress(true))
+    {
     }
     return r.result;
 }

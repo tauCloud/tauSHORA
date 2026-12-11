@@ -198,7 +198,11 @@ void native_stripe_pipeline()
     byte_buffer large(1U << 20, 17);
     byte_buffer next(65536, 29);
     {
-        stripe_array array(rig.metadata.create(), rig.devices, 2, 16384);
+        // The lab buffer's own background batches need the write-through array it was built on: array
+        // staging (S1-12b) completes them before any member write, and replaces the buffer next.
+        array_options options;
+        options.staging = false;
+        stripe_array array(rig.metadata.create(), rig.devices, 2, 16384, false, options);
         array.create_volume("data", 2);
         auto lease = array.acquire_volume("data");
         lab::native_write_buffer cache(array, "data", lease, stripe_verification::on_read, 1U << 20);
@@ -458,6 +462,7 @@ void joined_block_checkpoints()
             data[i] = (i / 512) * 9;
         }
         array.write(0, data);
+        array.flush(); // staged until a FLUSH writes the batch (S1-12b)
         check(
             io->largest == 4096 && io->written == std::size_t{4} * 4096,
             "four full stripes append as one contiguous write per member"

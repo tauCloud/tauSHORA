@@ -580,6 +580,17 @@ void stripe_array::publish()
 {
     require(can_write(), errc::read_only, "native array is read-only");
     validate();
+    // The checkpoint captures the installed state: completions up to the cut, below any staged or
+    // in-flight batch (4.4, 4.5 step 5).
+    std::uint64_t round = 0;
+    std::uint64_t cut = 0;
+    {
+        const std::scoped_lock lock(sync_->pending);
+        cut = sync_->completed;
+        round = ++sync_->rounds;
+        sync_->changes = 0;
+    }
+    cut = covered_cut(cut);
     // 4.5 step 2 and T2: every tail changed since the durable checkpoint goes to the slot that
     // checkpoint does not reference, as a page of this one.
     std::vector<std::uint32_t> changed;
@@ -685,7 +696,8 @@ void stripe_array::publish()
         const std::scoped_lock lock(sync_->pending);
         sync_->dirty_zones.clear();
         sync_->journal_bytes = 0;
-        sync_->durable = sync_->completed;
+        sync_->durable = std::max(sync_->durable, cut);
+        sync_->rounds_durable = std::max(sync_->rounds_durable, round);
     }
     sync_->changed.notify_all();
     journal_.epoch = store_.sequence();

@@ -100,7 +100,7 @@ void stripe_array::cancel_maintenance()
 
 bool stripe_array::step_maintenance(std::size_t max_bytes)
 {
-    const exclusive_section section(*this, true);
+    const exclusive_section section(*this, true, exclusive_section::staged_batches::unless_paused);
     require_mutable();
     auto& job = require_value(maintenance_, errc::invalid, "no native maintenance job");
     require(can_write(), errc::read_only, "native maintenance needs writable members");

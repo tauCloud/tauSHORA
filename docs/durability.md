@@ -48,12 +48,21 @@ guarantees after power loss with up to `parity()` lost members, per logical zone
   open zone comes back closed or empty.
 
 Partial-stripe tails live in RAM until a FLUSH or FUA journals them, and reach
-their tail slots only at checkpoints. A write's full stripes go to the members'
-volatile caches; a commit flushes each written flush domain once, then writes the
-journal group with FUA (`replicas` writes). A 4 KiB write without FLUSH issues no
-flush; a FLUSH costs at most one flush per data flush domain plus `replicas` FUA
-writes, unless it becomes a checkpoint. A 5 s timer (`tick()`) commits dirty
-state on its own, but that is never promised.
+their tail slots only at checkpoints. A write's full stripes are staged in RAM
+too: a write that is not FUA and changes no block map completes once its stripes
+join its zone's batch (RFC 0023 5.2, S1-12b). A batch goes to the members'
+volatile caches when it reaches its size (by default min(8 MiB per data member,
+writeback_bytes / 16)), when its zone fills or drains, under write-back memory
+pressure, or when a FLUSH or FUA forces it. A FLUSH forces every batch holding a
+request completed before it, in every zone of the array, waits for them, then
+commits; it needs at most two such rounds per zone. A reset drops its zone's
+staged batch with the data. A commit flushes each written flush domain once,
+then writes the journal group with FUA (`replicas` writes). A 4 KiB write
+without FLUSH issues no flush; a FLUSH costs at most one flush per data flush
+domain plus `replicas` FUA writes, unless it becomes a checkpoint. A 5 s timer
+(`tick()`) commits installed state on its own, never a staged batch, and that is
+never promised. Starting a member replacement, rebuild or maintenance step, or
+`close()`, writes every staged batch first.
 
 Process death equals power loss for RAM state. If the process dies, or a failed
 mutation poisons the array, completed but unflushed data is lost even though the
@@ -95,7 +104,8 @@ or a block volume, issues no I/O.
 The compile-time option `per_request_durability` (xmake
 `--per_request_durability=y`, decision D8) makes every write FUA, so every
 acknowledged write is durable on completion, and keeps on-commit stripe readback.
-It is experimental, gets no performance work and has no runtime switch.
+Nothing is staged in that build. It is experimental, gets no performance work
+and has no runtime switch.
 
 Mirrors tolerate one lost member per two-way group. RAID5 tolerates one lost member
 per group, including a crash at any supported persistence boundary. Additional

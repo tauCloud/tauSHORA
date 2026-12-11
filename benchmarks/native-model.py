@@ -18,6 +18,8 @@ import time
 # (workload, requests, flush every N requests; 0 flushes once at the end)
 PROFILES = [
     ('sequential', 64, 0),
+    # S1-12b acceptance: 896 MiB, the largest run four 256 MiB simulated members hold with RAID0 zones.
+    ('sequential', 896, 0, {'raid0'}),
     ('append', 1024, 1),
     ('append', 1024, 32),
     ('streams', 256, 0),
@@ -73,8 +75,8 @@ print(json.dumps({
 }), flush=True)
 
 for layout in args.layout or LAYOUTS:
-    for workload, count, flush_every in SMOKE_PROFILES if args.smoke else PROFILES:
-        if args.workload and workload not in args.workload:
+    for workload, count, flush_every, *only in SMOKE_PROFILES if args.smoke else PROFILES:
+        if (args.workload and workload not in args.workload) or (only and layout not in only[0]):
             continue
         command = [str(binary), layout, str(args.members), workload, str(count), str(flush_every)]
         outputs = []

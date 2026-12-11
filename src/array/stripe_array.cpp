@@ -11,7 +11,7 @@ namespace tau::shora
 {
 void stripe_array::enable_fragment_cache()
 {
-    const exclusive_section section(*this);
+    const exclusive_section section(*this, false, exclusive_section::staged_batches::keep);
     if (!fragment_cache_ && unit_ > geometry_.block_size)
     {
         fragment_cache_ = std::make_shared<fragment_cache>(unit_);
@@ -303,6 +303,14 @@ stripe_array::stripe_array(
 stripe_array::~stripe_array()
 {
     stop_commit_thread();
+    // Staged batches belong to their zones; every other ticket has ended with its thread's requests.
+    for (std::uint32_t i = 0; i < zone_count_; ++i)
+    {
+        if (auto* b = zones_[i].staged_batch())
+        {
+            free_batch(b);
+        }
+    }
     for (const auto& device : all_devices_)
     {
         store_.release_io(device.get());
@@ -351,27 +359,83 @@ stripe_concurrency_stats stripe_array::concurrency_stats() const
     return sync_->stats;
 }
 
-stripe_array::zone_mapping stripe_array::snapshot(std::uint32_t index, std::uint64_t from) const
+stripe_array::zone_mapping stripe_array::snapshot(std::uint32_t index) const
 {
     const auto& r = zones_[index];
     const std::scoped_lock zone(*r.lock);
-    zone_mapping copy;
-    copy.logical = r.current.logical;
-    copy.sealed = r.current.sealed;
-    copy.generation = r.current.generation;
-    copy.state = r.current.state;
-    copy.band = r.current.band;
-    copy.tail_version = r.current.tail_version;
-    // The tail keeps its length; only the bytes from zone offset `from` on are copied, the rest zero.
-    const auto& tail = r.current.tail;
-    copy.tail.resize(tail.size());
-    const auto base = checked_mul(r.current.sealed, stripe_bytes());
-    if (from < base + tail.size())
-    {
-        const auto skip = static_cast<std::ptrdiff_t>(from > base ? from - base : 0);
-        std::copy(tail.begin() + skip, tail.end(), copy.tail.begin() + skip);
-    }
+    auto copy = band_view(r.current, r.current.band);
+    copy.tail.resize(r.current.tail.size());
     return copy;
+}
+
+stripe_array::read_view stripe_array::view(std::uint32_t index, std::uint64_t from, std::uint64_t length) const
+{
+    const auto& r = zones_[index];
+    const auto stripe_size = stripe_bytes();
+    const std::scoped_lock zone(*r.lock);
+    read_view v;
+    v.zone = band_view(r.current, r.current.band);
+    const auto base = checked_mul(r.current.sealed, stripe_size);
+    // Completed requests reach as far as the FIFO's last batch: a later entry is a request in flight.
+    const write_ticket* last = nullptr;
+    for (const auto* t = r.first; t != nullptr; t = t->next)
+    {
+        last = t->batch ? t : last;
+    }
+    v.valid = last ? checked_add(checked_mul(last->first + last->sums.size(), stripe_size), last->tail.size())
+                   : checked_add(base, r.current.tail.size());
+    v.zone.state = last ? last->state_after : r.current.state;
+    v.from = std::max(from, base);
+    const auto end = std::min(checked_add(from, length), v.valid);
+    if (v.from >= end)
+    {
+        return v;
+    }
+    v.bytes.resize(end - v.from);
+    // Copies the part of zone bytes [at, at + bytes.size()) within the view.
+    auto copy = [&](std::uint64_t at, std::span<const std::uint8_t> bytes)
+    {
+        const auto begin = std::max(at, v.from);
+        const auto stop = std::min(at + bytes.size(), end);
+        if (begin < stop)
+        {
+            std::copy_n(
+                bytes.begin() + static_cast<std::ptrdiff_t>(begin - at),
+                stop - begin,
+                v.bytes.begin() + static_cast<std::ptrdiff_t>(begin - v.from)
+            );
+        }
+    };
+    copy(base, r.current.tail);
+    for (const auto* t = r.first; t != nullptr; t = t->next)
+    {
+        // A data shard of stripe `s` is the run of member physical_slot(s, shard), unchanged (raid/layout).
+        for (std::size_t i = 0; i < t->sums.size(); ++i)
+        {
+            const auto s = t->first + i;
+            for (std::uint32_t shard = 0; shard < store_.config().data_members(); ++shard)
+            {
+                const auto at = s * stripe_size + std::uint64_t{shard} * unit_;
+                if (at < end && at + unit_ > v.from)
+                {
+                    copy(at, t->runs[physical_slot(s, shard)].span().subspan(i * unit_, unit_));
+                }
+            }
+        }
+        copy((t->first + t->sums.size()) * stripe_size, t->tail);
+        if (t == last)
+        {
+            break;
+        }
+    }
+    return v;
+}
+
+stripe_zone_report stripe_array::report_zone(std::uint32_t index, std::uint64_t start) const
+{
+    const auto v = view(index, 0, 0);
+    const auto wp = v.zone.state == zone_state::full ? capacity_blocks() : v.valid / geometry_.block_size;
+    return {v.zone.generation, start, zone_blocks(), capacity_blocks(), checked_add(start, wp), v.zone.state};
 }
 
 bool stripe_array::unchanged(std::uint32_t index, const zone_mapping& zone) const
@@ -474,10 +538,11 @@ void stripe_array::count_zones()
     sync_->active_zones = active;
 }
 
-std::uint64_t stripe_array::complete(std::uint64_t journal_bytes)
+std::uint64_t stripe_array::complete(std::uint64_t journal_bytes, bool staged)
 {
     const std::scoped_lock lock(sync_->pending);
     auto& s = *sync_;
+    s.changes += staged ? 0 : 1;
     if (s.completed == s.durable)
     {
         s.dirty_since = std::chrono::steady_clock::now();
@@ -486,7 +551,7 @@ std::uint64_t stripe_array::complete(std::uint64_t journal_bytes)
     return ++s.completed;
 }
 
-std::uint64_t stripe_array::mark_dirty(std::uint32_t index, std::uint64_t journal_bytes)
+std::uint64_t stripe_array::mark_dirty(std::uint32_t index, std::uint64_t journal_bytes, bool completes)
 {
     auto& r = zones_[index];
     const std::scoped_lock lock(sync_->pending);
@@ -496,12 +561,37 @@ std::uint64_t stripe_array::mark_dirty(std::uint32_t index, std::uint64_t journa
         r.dirty = true;
         s.dirty_zones.push_back(index);
     }
+    ++s.changes;
     if (s.completed == s.durable)
     {
         s.dirty_since = std::chrono::steady_clock::now();
     }
     s.journal_bytes += journal_bytes;
-    return ++s.completed;
+    return completes ? ++s.completed : s.completed;
+}
+
+std::uint64_t stripe_array::covered_cut(std::uint64_t cut) const
+{
+    // Coverage (4.4, N1): below the oldest completion a batch still holds, whichever zone holds it.
+    for (std::uint32_t i = 0; i < zone_count_; ++i)
+    {
+        const auto& r = zones_[i];
+        const std::scoped_lock zone(*r.lock);
+        const auto oldest = r.oldest_unrepresented();
+        cut = oldest <= cut ? oldest - 1 : cut;
+    }
+    return cut;
+}
+
+std::uint64_t stripe_array::batch_bytes() const
+{
+    if (per_request_durability || !options_.staging || options_.writeback_bytes == 0)
+    {
+        return 0;
+    }
+    return options_.zone_batch_bytes != 0
+               ? options_.zone_batch_bytes
+               : std::min<std::uint64_t>(8_MiB * store_.config().data_members(), options_.writeback_bytes / 16);
 }
 
 void stripe_array::set_state(std::uint32_t index, zone_state state)

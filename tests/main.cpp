@@ -222,7 +222,12 @@ int main(int argc, char** argv)
             {"native pipeline regression band check after a job", [] { native_pipeline_regression(5); }},
             {"native pipeline regression first band cut", [] { native_pipeline_regression(6); }},
             {"native pipeline regression job from a completion", [] { native_pipeline_regression(7); }},
-            {"io buffer pool", io_buffer_pool_tests}
+            {"io buffer pool", io_buffer_pool_tests},
+            {"native volatile cache staging mirror", [] { native_volatile_cache_staging(0); }},
+            {"native volatile cache staging RAID5x3", [] { native_volatile_cache_staging(1); }},
+            {"native volatile cache staging RAID6x4", [] { native_volatile_cache_staging(2); }},
+            {"native volatile cache staging RAID0x3", [] { native_volatile_cache_staging(3); }},
+            {"native concurrency replacement", native_concurrency_replacement}
         };
         unsigned shard = 0;
         unsigned shards = 1;

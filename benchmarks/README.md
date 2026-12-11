@@ -241,3 +241,33 @@ flight. The rest of the virtual time is the members' transfer and the end FLUSH.
 RAID10×4 and RAID6×4 reach 384.66 and RAID5×4 522.47 virtual MiB/s, all with 0
 reads during writes.
 
+
+## S1-12b: write-back staging
+
+Full stripes are staged in RAM per zone and written as batches of `zone_batch_bytes`
+(16 MiB for RAID0×4: 4 MiB per member, two 2 MiB commands each) when a batch fills, its
+zone fills, or the FLUSH forces it. A sequential run gets as many zones as its requests fill
+(`model_rig` adds one logical zone and one spare band beyond them); the 896-request profile is
+the largest the four 256 MiB simulated members hold, and runs for RAID0 only. Reclaim no longer
+reports every full zone at each zone switch: those reports, issued one member after another,
+left the other members idle.
+
+RAID0×4, 1 MiB writes at QD16 through a `volume_view`, one FLUSH at the end (exact counters,
+then virtual time):
+
+| Engine | Requests | Data writes | Drive zone reports | Virtual MiB/s |
+|---|---:|---:|---:|---:|
+| S1-12a (654047e) | 64 | 256 | 8 | 649.75 |
+| S1-12b | 64 | 32 | 4 | 691.90 |
+| S1-12a (654047e) | 896 | 3,584 | 1,412 | 753.59 |
+| S1-12b | 896 | 512 | 96 | 913.75 |
+
+The S1-12a rows of 896 requests ran its engine with this benchmark source. The 64-request run is
+dominated by the fixed costs, 8 ms for the first seek and 16.8 ms for the FLUSH (data flush, CMR
+seek, FUA write); 64 MiB take at least 66.7 ms at 4 × 240 MiB/s.
+
+On tmpfs (RAID0×4 file members, thread queues, 4 GiB of 1 MiB writes at QD16 through a
+`volume_view`, a scratch driver rather than a committed harness) staging wrote 2.1–2.5 GiB/s, above
+the 1.6 GiB/s target, and write-through tickets (`staging = false`) 3.1 GiB/s: on a CPU-bound path the
+batch's encoding under the zone lock and its wait for its own batch cost more than fewer, larger
+member writes save. That is accepted: HDD members are what staging is for.

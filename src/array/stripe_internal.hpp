@@ -72,12 +72,25 @@ struct stripe_array::zone_runtime
     // The band whose member write pointers admission last checked (ensure_band), or no_band: until the
     // band changes or a job runs, writes to it trust their own submitted pointer (7.2). L5.
     std::uint32_t ready_band = no_band;
+    // The band and generation whose physical finish reclaim last found complete on every member: it skips
+    // them until either changes or a job runs (S1-12b: a zone switch no longer reports every full zone).
+    std::uint32_t finished_band = no_band;
+    std::uint64_t finished_generation = 0;
+    // The lowest completion number among the bytes of the tail every admitted write leaves, UINT64_MAX
+    // when none is known (5.1, S1-12b). A batch that seals them takes it as its tag. L5.
+    std::uint64_t tail_oldest = UINT64_MAX;
     // What the next zone_delta carries (4.4), filled at completion: the tail bytes added since the
     // capture, or the whole tail once stripes sealed or the generation changed, and the shard CRCs of
     // the stripes sealed since then. A capture swaps them out.
     byte_buffer journal_tail;
     std::vector<std::uint32_t> pending_sums;
     std::uint32_t tail_crc = 0; // crc32c(current.tail), kept at completion so a capture never hashes
+
+    // The lowest completion number held by a batch of the FIFO, staged or in flight, UINT64_MAX when none
+    // (4.4, finding N1): derived on demand, never stored, so it cannot go stale. L5.
+    std::uint64_t oldest_unrepresented() const;
+    // The FIFO's staged batch, never submitted, which is always its last entry; null when there is none.
+    write_ticket* staged_batch() const;
 
     // The tail changed by a completion that started from `before` (the zone's state at admission):
     // keeps journal_tail, tail_crc and tail_changed. A replaced tail is journaled whole.
@@ -145,29 +158,36 @@ struct stripe_array::zone_runtime
     }
 };
 
-// A write or append in flight (RFC 0023 5.1, 5.2, S1-12a). It is admitted under its zone's lock in zone
-// order, which is also the order its member writes are submitted in (one per member, at most
-// zone_write_depth 1 per band on every backend), and installed in that order once its writes completed,
-// by whichever thread finds it at the head of the zone's FIFO. The submitting thread owns it: its member
-// writes complete on that thread (7.1), which then checks them, and finishes and frees it once installed.
+// A write or append in flight (RFC 0023 5.1, 5.2, S1-12a), or a batch of staged writes (S1-12b). It is
+// admitted under its zone's lock in zone order, which is also the order its member writes are submitted in
+// (one per member, at most zone_write_depth 1 per band on every backend), and installed in that order once
+// its writes completed, by whichever thread finds it at the head of the zone's FIFO. The submitting thread
+// owns it: its member writes complete on that thread (7.1), which then checks them, and finishes and frees
+// it once installed.
+//
+// A batch holds the stripes of requests that completed when they were staged: it has no owner request.
+// While it is `staged` it belongs to its zone, always as the FIFO's last entry, and later staged requests
+// append to it; whoever closes it submits it and owns it from then on (5.2 step 3). One without stripes
+// is installed as soon as it heads the FIFO.
 struct stripe_array::write_ticket
 {
     enum class phase : std::uint8_t
     {
+        staged,    // a batch accepting staged requests; no member write submitted
         writing,   // member writes in flight
         written,   // ready to install once it heads the FIFO
         installed, // completed; left the FIFO
         failed     // left the FIFO without completing
     };
 
-    write_ticket(stripe_array& a, volume_request& o)
+    write_ticket(stripe_array& a, volume_request* o)
         : array(a)
         , owner(o)
     {
     }
 
     stripe_array& array;
-    volume_request& owner;
+    volume_request* owner; // null for a batch
     std::uint32_t zone = 0;
     std::uint64_t relative = 0, base = 0;         // the zone-relative LBA written; the owner's LBA of the zone
     std::size_t first = 0;                        // the first stripe it seals
@@ -177,6 +197,10 @@ struct stripe_array::write_ticket
     const index_update* update = nullptr; // borrowed until the ticket finishes
     stripe_verification verification = default_stripe_verification;
     bool fua = false, finish = false;
+    bool batch = false;
+    // A batch: the lowest completion number of a request whose bytes it holds, the tail bytes it sealed
+    // included (5.2 step 3); FLUSH forces every batch tagged at or below its target (4.4).
+    std::uint64_t tag = UINT64_MAX;
     std::uint64_t budget = 0; // bytes of writeback_bytes it holds
     std::uint32_t slots = 1;  // member write slots of queue_depth it holds (pieces per member)
     std::uint64_t offset = 0; // member byte offset of its first stripe
@@ -207,6 +231,29 @@ struct stripe_array::write_ticket
     }
 };
 
+inline std::uint64_t stripe_array::zone_runtime::oldest_unrepresented() const
+{
+    auto oldest = UINT64_MAX;
+    for (const auto* t = first; t != nullptr; t = t->next)
+    {
+        oldest = t->batch ? std::min(oldest, t->tag) : oldest;
+    }
+    return oldest;
+}
+
+inline stripe_array::write_ticket* stripe_array::zone_runtime::staged_batch() const
+{
+    return last != nullptr && last->state == write_ticket::phase::staged ? last : nullptr;
+}
+
+struct stripe_array::read_view
+{
+    zone_mapping zone;       // the installed fields, without tail bytes
+    std::uint64_t valid = 0; // completed bytes: installed, then staged and in flight
+    std::uint64_t from = 0;  // the zone offset of `bytes`
+    byte_buffer bytes;       // completed bytes beyond the installed stripes, within the range asked for
+};
+
 // The index keys a ticket's installation stages, copied so that they outlive the ticket.
 struct stripe_array::prefetch_set
 {
@@ -226,12 +273,22 @@ struct stripe_array::concurrency
     ranked_mutex pending{lock_rank::journal_pending};
     // Signals every change below: durability, admission, operations, commit requests, stop.
     std::condition_variable_any changed;
-    // Completion numbers (4.4): every in-place mutation completes one. Without staging (before S1-12b)
-    // every completed request is represented in the state a capture takes, so a commit advances
-    // `durable` to the `completed` it captured.
+    // Completion numbers (4.4): every in-place mutation and every staged request completes one. A commit
+    // advances `durable` to what its capture covers: the cut, below the oldest completion a batch still
+    // holds (S1-12b).
     std::uint64_t completed = 0, durable = 0;
-    std::uint64_t requested = 0;     // threaded mode: the highest completion a FLUSH or FUA waits for
-    std::uint64_t journal_bytes = 0; // pending journal state, for commit_soft_bytes
+    // Captures (journal transactions and checkpoints): the number of the last one taken and of the last
+    // one durable, and in threaded mode the capture a FLUSH waits for (4.4: one taken after its drain).
+    std::uint64_t rounds = 0, rounds_durable = 0;
+    // Threaded mode: requests for such a capture and how many the commit thread took up, and the highest
+    // completion they wait for: a request already covered needs no capture (a job's checkpoint may have
+    // made it durable, and a capture then could find the array unable to write).
+    std::uint64_t round_requested = 0, round_served = 0, round_target = 0;
+    std::uint64_t staged = 0; // writeback_bytes held by staged batches (5.2)
+    // Changes since the last capture that one would record: a spontaneous commit with none would capture
+    // nothing, while staged completions keep `completed` ahead of `durable` (S1-12b).
+    std::uint64_t changes = 0;
+    std::uint64_t journal_bytes = 0;                     // pending journal state, for commit_soft_bytes
     std::chrono::steady_clock::time_point dirty_since{}; // oldest uncommitted completion
     std::vector<std::uint32_t> dirty_zones;              // zones changed since the last capture
     // Per member slot: data written to its volatile cache, by completed writes, since the last barrier
@@ -344,14 +401,29 @@ private:
 class stripe_array::exclusive_section
 {
 public:
+    // What happens to the staged batches (S1-12b): written, so every checkpoint covers every completed
+    // request and a job never runs beside a batch it could move (J5a, N4); kept by sections that publish
+    // nothing; or written unless the rebuild or maintenance job is paused, which then issues no write.
+    enum class staged_batches : std::uint8_t
+    {
+        write,
+        keep,
+        unless_paused
+    };
+
     // `bands`: the job may change members or move bands (replacement, rebuild, maintenance, repair).
-    explicit exclusive_section(const stripe_array& array, bool bands = false)
+    explicit exclusive_section(
+        const stripe_array& array,
+        bool bands = false,
+        staged_batches staged = staged_batches::write
+    )
         : sync_(*array.sync_)
         , jobs_(sync_.jobs, std::defer_lock)
     {
+        auto& self = const_cast<stripe_array&>(array);
         // The caller's own writes complete before it waits for L3d: the job holding it may be draining
         // them (nobody waits for a thread that waits for them).
-        while (array.owns_tickets() && const_cast<stripe_array&>(array).progress(true))
+        while (array.owns_tickets() && self.progress(true))
         {
         }
         jobs_.lock();
@@ -361,32 +433,49 @@ public:
             // so back-to-back jobs never starve them (S1-12a).
             sync_.changed.wait(lock, [&] { return sync_.waiting == 0 || array.poisoned_; });
             sync_.admission_closed = true;
-            // The caller's own tickets keep progressing while the others drain.
-            while (sync_.operations != 0)
+        }
+        try
+        {
+            // Staged batches are written too: admission is closed and no request is in progress, so none
+            // is staged meanwhile, and the batches this thread submits are its own to complete.
+            const bool paused =
+                (array.rebuild_ && array.rebuild_->paused) || (array.maintenance_ && array.maintenance_->paused);
+            const bool write = staged == staged_batches::write || (staged == staged_batches::unless_paused && !paused);
+            for (;;)
             {
-                lock.unlock();
-                if (!array.owns_tickets() || !const_cast<stripe_array&>(array).progress(true))
+                drain(self);
+                array.test_point("jobs.drained");
+                if (write)
                 {
-                    lock.lock();
-                    if (sync_.operations != 0)
+                    self.submit_staged(UINT64_MAX, nullptr);
+                    while (self.progress(true))
                     {
-                        sync_.changed.wait(lock);
                     }
                 }
-                if (!lock.owns_lock())
+                commit_ = std::unique_lock(sync_.commit);
+                state = std::unique_lock(sync_.state);
+                // A FLUSH or a request under write-back pressure submits batches outside any operation,
+                // and may have done so since the drain (J5a): with L4 exclusive nobody submits any more, so
+                // whatever is left is checked here, and drained again (S1-12b review).
+                if (array.poisoned_ || quiet(array, write))
                 {
-                    lock.lock();
+                    break;
                 }
+                state.unlock();
+                commit_.unlock();
             }
         }
-        array.test_point("jobs.drained");
-        commit_ = std::unique_lock(sync_.commit);
-        state = std::unique_lock(sync_.state);
+        catch (...)
+        {
+            reopen();
+            throw;
+        }
         // Such a job may leave a member's write pointer behind a zone's (a replacement member, a moved
         // band): the next write to each zone checks its band again (7.2).
         for (std::uint32_t i = 0; bands && i < array.zone_count_; ++i)
         {
             array.zones_[i].ready_band = no_band;
+            array.zones_[i].finished_band = no_band;
         }
     }
 
@@ -397,6 +486,12 @@ public:
 
     ~exclusive_section()
     {
+        reopen();
+    }
+
+private:
+    void reopen() noexcept
+    {
         {
             const std::scoped_lock lock(sync_.pending);
             sync_.admission_closed = false;
@@ -404,7 +499,44 @@ public:
         sync_.changed.notify_all();
     }
 
-private:
+    // Waits until no request is in progress; the caller's own tickets keep progressing meanwhile.
+    void drain(stripe_array& array)
+    {
+        std::unique_lock lock(sync_.pending);
+        while (sync_.operations != 0 && !array.poisoned_)
+        {
+            lock.unlock();
+            if (!array.owns_tickets() || !array.progress(true))
+            {
+                lock.lock();
+                if (sync_.operations != 0 && !array.poisoned_)
+                {
+                    sync_.changed.wait(lock);
+                }
+            }
+            if (!lock.owns_lock())
+            {
+                lock.lock();
+            }
+        }
+    }
+
+    // L4 exclusive: no request or batch is in flight, and with `write` nothing is staged either.
+    static bool quiet(const stripe_array& array, bool write)
+    {
+        for (std::uint32_t i = 0; i < array.zone_count_; ++i)
+        {
+            const auto& r = array.zones_[i];
+            const std::scoped_lock lock(*r.lock);
+            if (r.first != nullptr && (write || r.first != r.staged_batch()))
+            {
+                return false;
+            }
+        }
+        const std::scoped_lock lock(array.sync_->pending);
+        return array.sync_->operations == 0;
+    }
+
     concurrency& sync_;
     std::unique_lock<ranked_mutex> jobs_;
     std::unique_lock<ranked_mutex> commit_;

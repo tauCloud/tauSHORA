@@ -18,7 +18,9 @@ namespace
 {
 constexpr std::uint32_t sector = 4096;
 constexpr std::uint64_t zone_bytes = 16_MiB;
-constexpr std::uint32_t physical_zones = 6, logical_zones = 5, volume_zones = 4;
+// Volumes have four zones, more for a sequential run that needs them (S1-12b); the array keeps one more
+// logical zone and one spare band beyond its volume.
+constexpr std::uint32_t volume_zones = 4;
 constexpr std::uint32_t stripe_unit = 64_KiB;
 constexpr std::uint64_t metadata_bytes = 32_MiB;
 constexpr std::uint64_t translated_blocks = 4096;
@@ -71,9 +73,13 @@ struct model_rig
     std::shared_ptr<timing_model> model;
     std::shared_ptr<simulation_scheduler> scheduler = std::make_shared<simulation_scheduler>();
     std::shared_ptr<stripe_array> array;
+    std::uint32_t volume, logical, physical;
 
-    explicit model_rig(raid_config config)
+    explicit model_rig(raid_config config, std::uint32_t volume_zones)
         : model(std::make_shared<timing_model>(config.members))
+        , volume(volume_zones)
+        , logical(volume_zones + 1)
+        , physical(volume_zones + 2)
     {
         std::vector<std::shared_ptr<storage_device>> metadata;
         std::vector<std::shared_ptr<zoned_device>> data;
@@ -86,7 +92,7 @@ struct model_rig
                 i,
                 std::make_shared<memory_device>(std::make_shared<media_image>(id, metadata_bytes), scheduler),
                 std::make_shared<memory_zoned_device>(
-                    std::make_shared<zoned_media_image>(id, geometry, physical_zones),
+                    std::make_shared<zoned_media_image>(id, geometry, physical),
                     scheduler
                 )
             );
@@ -96,7 +102,7 @@ struct model_rig
         array = std::make_shared<stripe_array>(
             checkpoint_store::create(metadata, config, "native-model"),
             data,
-            logical_zones,
+            logical,
             stripe_unit
         );
     }
@@ -262,8 +268,8 @@ void report(
         .field("sector_bytes", sector)
         .field("stripe_unit_bytes", stripe_unit)
         .field("physical_zone_bytes", zone_bytes)
-        .field("physical_zones", physical_zones)
-        .field("logical_zones", logical_zones);
+        .field("physical_zones", r.rig.physical)
+        .field("logical_zones", r.rig.logical);
     if (r.verification)
     {
         json.text("verification", *r.verification == stripe_verification::on_commit ? "on_commit" : "on_read");
@@ -331,7 +337,7 @@ void report(
 // default applies (on_read).
 recorder sequential(model_rig& rig, std::uint64_t count, std::uint64_t flush_every, unsigned depth)
 {
-    rig.array->create_volume("seq", volume_zones);
+    rig.array->create_volume("seq", rig.volume);
     const auto zone = rig.array->report_volume_zone("seq", 0);
     auto view = rig.array->open_view("seq");
     const auto blocks = 1_MiB / rig.array->block_size();
@@ -380,7 +386,7 @@ recorder sequential(model_rig& rig, std::uint64_t count, std::uint64_t flush_eve
             ++index;
             offset = 0;
         }
-        require(index < volume_zones, errc::bounds, "sequential workload exceeds the volume");
+        require(index < rig.volume, errc::bounds, "sequential workload exceeds the volume");
         auto& s = flight.emplace_back();
         s.bytes = payload(1_MiB, i);
         s.request.op = volume_op::write;
@@ -477,7 +483,14 @@ int main(int argc, char** argv)
         const auto flush_every = number(argv[5]);
         require(members >= 2 && members <= 8, errc::bounds, "benchmark supports 2 to 8 members");
         require(count >= 1 && count <= 100000, errc::bounds, "benchmark request count outside bounded profile");
-        model_rig rig(layout_config(layout, static_cast<std::uint32_t>(members)));
+        const auto config = layout_config(layout, static_cast<std::uint32_t>(members));
+        // A sequential run gets as many zones as its 1 MiB requests fill.
+        const auto zone_mib = zone_bytes / 1_MiB * config.data_members();
+        const auto zones = workload == "sequential"
+                               ? std::max<std::uint64_t>(volume_zones, (count + zone_mib - 1) / zone_mib)
+                               : volume_zones;
+        require(zones <= 1000, errc::bounds, "sequential run exceeds the benchmark geometry");
+        model_rig rig(config, static_cast<std::uint32_t>(zones));
         if (workload == "sequential")
         {
             report(sequential(rig, count, flush_every, 16), layout, workload, 1_MiB, flush_every, 16);

@@ -216,6 +216,7 @@ void stripe_array::commit_captured(std::unique_lock<ranked_shared_mutex>& state,
     std::vector<captured_zone> zones;
     std::vector<captured_index> indexes;
     std::uint64_t cut = 0;
+    std::uint64_t round = 0;
     {
         std::vector<std::uint32_t> dirty;
         {
@@ -223,9 +224,13 @@ void stripe_array::commit_captured(std::unique_lock<ranked_shared_mutex>& state,
             dirty.swap(sync_->dirty_zones);
             cut = sync_->completed;
             sync_->journal_bytes = 0;
+            sync_->changes = 0;
             sync_->committing = true;
             ++sync_->stats.captures;
+            round = ++sync_->rounds;
         }
+        // Coverage (4.4): staged requests are represented only once their batch is installed.
+        cut = covered_cut(cut);
         zones.reserve(dirty.size());
         for (auto index : dirty)
         {
@@ -358,6 +363,7 @@ void stripe_array::commit_captured(std::unique_lock<ranked_shared_mutex>& state,
     {
         const std::scoped_lock lock(sync_->pending);
         sync_->durable = std::max(sync_->durable, cut);
+        sync_->rounds_durable = std::max(sync_->rounds_durable, round);
         sync_->committing = false;
         // Completions after the cut start the timer again: they waited at most as long as this
         // commit, so the next round is due a full interval from now, not at once.
@@ -395,29 +401,93 @@ void stripe_array::commit_until(std::uint64_t target)
     }
 }
 
-void stripe_array::wait_durable(std::uint64_t target)
+void stripe_array::commit_round(std::uint64_t target)
 {
     std::unique_lock lock(sync_->pending);
-    // Threaded mode hands the commit to the commit thread; once it stops (close, destruction) the
-    // caller commits itself, as in inline mode.
-    while (sync_->durable < target && sync_->threaded && !sync_->stop)
-    {
-        require_live();
-        sync_->requested = std::max(sync_->requested, target);
-        sync_->changed.notify_all();
-        sync_->changed.wait(lock);
-    }
     require_live();
     if (sync_->durable >= target)
     {
         return;
     }
+    // Threaded mode hands the capture to the commit thread; once it stops (close, destruction) the caller
+    // commits itself, as in inline mode.
+    if (sync_->threaded && !sync_->stop)
+    {
+        const auto wanted = sync_->rounds + 1;
+        ++sync_->round_requested;
+        sync_->round_target = std::max(sync_->round_target, target);
+        sync_->changed.notify_all();
+        while (sync_->durable < target && sync_->rounds_durable < wanted && sync_->threaded && !sync_->stop)
+        {
+            require_live();
+            sync_->changed.wait(lock);
+        }
+        require_live();
+        if (sync_->durable >= target || sync_->rounds_durable >= wanted)
+        {
+            return;
+        }
+    }
+    require_live();
     lock.unlock();
-    // Every completed request is represented in the state a capture takes (no staging before S1-12b),
-    // so one round covers the target and the loop of 4.4 ends after it.
     commit_until(target);
-    lock.lock();
-    require(sync_->durable >= target, errc::invalid, "a native commit left completed requests uncovered");
+}
+
+void stripe_array::wait_durable(std::uint64_t target)
+{
+    // The FLUSH procedure (4.4): rounds of force, wait and capture until the target is covered. Batches
+    // tagged above the target never hold it up, and a zone needs at most two rounds: a second one only for
+    // tail bytes the first covered that a newer batch sealed after its drain (N1).
+    std::vector<std::uint8_t> zone_rounds;
+    std::uint64_t round = 0;
+    for (;;)
+    {
+        require_live_own();
+        {
+            std::unique_lock lock(sync_->pending);
+            require_live();
+            if (sync_->durable >= target)
+            {
+                // The batches this FLUSH forced end with it, whoever installed them: their operations
+                // would hold up a job (J5a).
+                if (round != 0)
+                {
+                    lock.unlock();
+                    (void)finish_own();
+                    lock.lock();
+                }
+                sync_->stats.flush_rounds = std::max(sync_->stats.flush_rounds, round);
+                for (const auto count : zone_rounds)
+                {
+                    sync_->stats.flush_zone_rounds = std::max<std::uint64_t>(sync_->stats.flush_zone_rounds, count);
+                }
+                return;
+            }
+        }
+        ++round;
+        if (batch_bytes() != 0)
+        {
+            zone_rounds.resize(zone_count_);
+            submit_staged(target, &zone_rounds);
+            if (!std::ranges::all_of(zone_rounds, [](auto count) { return count <= 2; }))
+            {
+                // The batches just forced are the thread's to complete before it fails.
+                while (progress(true))
+                {
+                }
+                throw error(errc::invalid, "a native FLUSH needed more than two rounds for one zone");
+            }
+            test_point("flush.forced", target);
+            for (std::uint32_t i = 0; i < zone_count_; ++i)
+            {
+                if (zone_rounds[i] != 0)
+                {
+                    wait_batches(i, target);
+                }
+            }
+        }
+        commit_round(target);
+    }
 }
 
 bool stripe_array::test_point(const char* point, std::uint64_t value) const
@@ -453,9 +523,11 @@ void stripe_array::commit_loop()
     auto& s = *sync_;
     for (;;)
     {
-        const bool pending = s.completed != s.durable;
+        // Staged completions alone give a spontaneous capture nothing to record.
+        const bool pending = s.completed != s.durable && s.changes != 0;
         const auto due_at = s.dirty_since + options_.commit_interval;
-        const bool due = s.requested > s.durable || (pending && s.journal_bytes >= options_.commit_soft_bytes)
+        const bool requested = s.round_requested > s.round_served;
+        const bool due = requested || (pending && s.journal_bytes >= options_.commit_soft_bytes)
                          || (pending && std::chrono::steady_clock::now() >= due_at);
         if (s.stop || poisoned_)
         {
@@ -473,7 +545,10 @@ void stripe_array::commit_loop()
             }
             continue;
         }
-        const auto target = s.completed;
+        // A requested round captures unless its waiters are covered already; a spontaneous one only while
+        // something is pending.
+        const auto target = requested ? std::exchange(s.round_target, 0) : s.completed;
+        s.round_served = s.round_requested;
         ++s.stats.thread_commits;
         lock.unlock();
         try

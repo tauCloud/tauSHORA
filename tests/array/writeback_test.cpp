@@ -84,12 +84,13 @@ void native_writeback_contract()
             "a 4 KiB write without FLUSH issues no flush and no write: its tail stays in RAM"
         );
         array.append(0, byte_buffer(8_KiB, 9));
+        // S1-12b: a stripe-completing write is staged in RAM; the FLUSH writes its batch, then commits.
         check(
-            data->data_flushes == 0 && data->written == 16_KiB && meta->flushes == 0 && meta->writes == 0
-                && meta->fua == 0,
-            "a stripe-completing write goes to the members' volatile caches without a flush"
+            data->data_flushes == 0 && data->written == 0 && meta->flushes == 0 && meta->writes == 0 && meta->fua == 0,
+            "a stripe-completing write is staged in RAM"
         );
         array.flush();
+        check(data->written == 16_KiB, "the FLUSH writes the staged batch");
         std::cout << "  FLUSH after a sealed stripe: " << data->data_flushes << " data flushes, " << meta->flushes
                   << " metadata flushes, " << meta->fua << " FUA writes\n";
         check(
@@ -318,7 +319,12 @@ enum class step_kind : std::uint8_t
     reset,
     checkpoint,    // an administrative checkpoint
     create_volume, // administration: a checkpoint of its own
-    close          // the clean shutdown: commit and checkpoint
+    close,         // the clean shutdown: commit and checkpoint
+    // S1-12b staging (F3, N1):
+    tick,           // a spontaneous commit: it promises nothing, so the oracle makes nothing durable
+    flush_volume,   // a FLUSH through volume "v"'s view, while other zones hold staged data (finding 1)
+    flush_resealed, // a FLUSH whose first round lets a writer seal the zone's covered tail (N1c)
+    sustained       // six appends with a FLUSH after every third, each resealed as above (N1a)
 };
 
 struct step
@@ -343,6 +349,43 @@ struct volatile_cache_case
         durable
     } volume = volume_state::absent;
     std::uint8_t fill = 0;
+    // Run at the array's "flush.forced" test point (S1-12b), once, when set.
+    std::shared_ptr<std::function<void()>> hook;
+
+    void append(stripe_array& array, std::uint32_t zone, std::size_t length, bool fua = false)
+    {
+        auto& model = models[zone];
+        auto next = model.next();
+        const byte_buffer bytes(length, ++fill);
+        next.bytes.insert(next.bytes.end(), bytes.begin(), bytes.end());
+        next.full = next.bytes.size() == capacity;
+        model.states.push_back(next);
+        array.append(zone, bytes, fua);
+    }
+
+    // A FLUSH during whose first round a writer appends `length` bytes to `zone`, sealing the tail the
+    // FLUSH covers into a batch newer than its drain (N1c). The FLUSH covers only what completed before it.
+    void resealed_flush(stripe_array& array, std::uint32_t zone, std::size_t length)
+    {
+        std::vector<std::size_t> covered;
+        covered.reserve(models.size());
+        for (const auto& m : models)
+        {
+            covered.push_back(m.states.size() - 1);
+        }
+        *hook = [this, &array, zone, length] { append(array, zone, length); };
+        array.flush();
+        *hook = nullptr;
+        for (std::size_t z = 0; z < models.size(); ++z)
+        {
+            auto& states = models[z].states;
+            states.erase(states.begin(), states.begin() + static_cast<std::ptrdiff_t>(covered[z]));
+        }
+        if (volume == volume_state::in_flight)
+        {
+            volume = volume_state::durable;
+        }
+    }
 
     // FLUSH, FUA, reset, finish and every checkpoint make every earlier completion durable (2.1,
     // stripe_array's contract), not only their own zone's.
@@ -442,6 +485,33 @@ struct volatile_cache_case
             case step_kind::close:
                 array.close();
                 break;
+            case step_kind::tick:
+                array.tick();
+                return;
+            case step_kind::flush_volume:
+            {
+                auto view = array.open_view("v");
+                volume_request flush;
+                flush.op = volume_op::flush;
+                if (!view->run(flush))
+                {
+                    throw error(flush.result.code(), flush.result.message());
+                }
+                break;
+            }
+            case step_kind::flush_resealed:
+                resealed_flush(array, s.zone, s.bytes);
+                return;
+            case step_kind::sustained:
+                for (int i = 1; i <= 6; ++i)
+                {
+                    append(array, s.zone, s.bytes);
+                    if (i % 3 == 0)
+                    {
+                        resealed_flush(array, s.zone, s.bytes);
+                    }
+                }
+                return;
         }
         durable();
     }
@@ -850,5 +920,142 @@ void native_volatile_cache_pipeline()
         }
     }
     std::cout << "  " << scenarios << " pipelined volatile-cache loss scenarios\n";
+}
+
+// F3 staging cases (RFC 0023 S1-12b, N1): staged batches under the volatile-cache oracle. A spontaneous
+// commit with staged data, then a FLUSH; a FLUSH through one volume with staged data in other zones; a reset
+// that drops a batch never submitted, then a FLUSH; FLUSH-covered tail bytes sealed into a newer batch after
+// the drain; a sustained writer with a FLUSH every three writes; and a batch written because it reached
+// zone_batch_bytes. A cut after every step under every policy and loss, and at every event; the control run
+// also checks that no FLUSH took more than two rounds for a zone and that the dropped batch was never written.
+void native_volatile_cache_staging(std::size_t layout)
+{
+    if constexpr (per_request_durability)
+    {
+        return; // D8: nothing is staged
+    }
+    const auto config = volatile_cache_layouts.at(layout);
+    native_rig base(config, 512, 8);
+    volatile_cache_case c;
+    c.config = config;
+    c.stripe = std::size_t{1024} * config.data_members();
+    const auto s = c.stripe;
+    {
+        stripe_array created(base.metadata.create(), base.devices, 4, 1024);
+        const auto report = created.report_zones()[0];
+        c.capacity = report.capacity * 512;
+        c.zone_length = report.length * 512;
+        created.close();
+    }
+    // At most two zones open at once (the rig's logical open limit).
+    c.steps = {
+        {step_kind::append, 0, 2 * s + 512},
+        {step_kind::tick},
+        {step_kind::flush},
+        {step_kind::close_zone, 0},
+        {step_kind::append, 1, s + 512},
+        {step_kind::create_volume},
+        {step_kind::append, 1, 2 * s},
+        {step_kind::flush_volume},
+        {step_kind::close_zone, 1},
+        {step_kind::append, 2, s + 512},
+        {step_kind::reset, 2},
+        {step_kind::flush},
+        {step_kind::append, 0, 2 * s}, // with the 512-byte tail: two stripes staged, the tail kept
+        {step_kind::flush_resealed, 0, s},
+        {step_kind::close_zone, 0},
+        {step_kind::sustained, 1, s / 2 + 512},
+        {step_kind::close_zone, 1},
+        {step_kind::append, 2, 3 * s},
+        {step_kind::close},
+    };
+    auto open = [&](native_rig& rig, volatile_cache_case& oracle)
+    {
+        oracle.hook = std::make_shared<std::function<void()>>();
+        array_options options;
+        options.commit_interval = std::chrono::milliseconds(0); // tick() commits at once
+        options.zone_batch_bytes = 3 * s;
+        options.test_hook = [hook = oracle.hook](const char* point, std::uint64_t)
+        {
+            if (std::string_view(point) == "flush.forced" && *hook)
+            {
+                const auto run = std::move(*hook);
+                *hook = nullptr;
+                run();
+            }
+            return false;
+        };
+        return std::make_unique<stripe_array>(checkpoint_store::assemble(rig.metadata.devices), rig.devices, options);
+    };
+    std::size_t scenarios = 0;
+    native_rig control(base);
+    std::size_t first = 0;
+    {
+        auto oracle = c;
+        auto array = open(control, oracle);
+        first = control.metadata.scheduler->events;
+        for (std::size_t i = 0; i < c.steps.size(); ++i)
+        {
+            const auto before = array->concurrency_stats();
+            oracle.run(*array, c.steps[i]);
+            const auto after = array->concurrency_stats();
+            if (c.steps[i].kind == step_kind::reset)
+            {
+                check(after.batches == before.batches, "F3 staging: a reset drops the staged batch unwritten (N1b)");
+            }
+            if (c.steps[i].kind == step_kind::flush_resealed)
+            {
+                check(after.flush_rounds == 2, "F3 staging: a resealed covered tail takes a second round (N1c)");
+            }
+            if (c.steps[i].kind == step_kind::tick)
+            {
+                check(after.batches == before.batches, "F3 staging: a spontaneous commit writes no staged batch");
+            }
+            for (const auto& [policy, seed] : policies)
+            {
+                auto crashed = control.fork(policy, seed + i);
+                verify_recovery(crashed, oracle, i, true, i % 4 == 0);
+                ++scenarios;
+            }
+        }
+        const auto stats = array->concurrency_stats();
+        std::cout << "  " << stats.staged << " staged requests, " << stats.batches << " batches (" << stats.forced
+                  << " forced), FLUSH rounds at most " << stats.flush_rounds << ", per zone " << stats.flush_zone_rounds
+                  << '\n';
+        check(stats.flush_zone_rounds == 2, "F3 staging: no FLUSH took more than two rounds for a zone (N1)");
+        check(stats.batches > stats.forced, "F3 staging: a batch is also written when it reaches its size");
+    }
+    const auto events = control.metadata.scheduler->events;
+    for (auto point = first; point < events; ++point)
+    {
+        native_rig cut(base);
+        auto oracle = c;
+        {
+            auto array = open(cut, oracle);
+            cut.metadata.scheduler->plan = fault_plan{point, fault_kinds[point % fault_kinds.size()], 511};
+            try
+            {
+                for (const auto& st : c.steps)
+                {
+                    oracle.run(*array, st);
+                }
+            }
+            catch (const power_cut_event&)
+            {
+            }
+            catch (const error& e)
+            {
+                check(e.code == errc::io, "F3 staging: an injected fault fails with errc::io");
+            }
+        }
+        for (std::size_t p = 0; p < policies.size(); ++p)
+        {
+            const auto& [policy, seed] = policies[p];
+            auto crashed = cut.fork(policy, seed + point);
+            verify_recovery(crashed, oracle, point + p, false, (point + p) % policies.size() == 0);
+            ++scenarios;
+        }
+    }
+    std::cout << "  " << scenarios << " staging volatile-cache loss scenarios\n";
 }
 } // namespace tau::shora::test

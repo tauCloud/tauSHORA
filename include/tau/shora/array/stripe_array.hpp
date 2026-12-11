@@ -103,6 +103,13 @@ struct array_options
     // in flight hold: their member runs, parity included, and tails.
     std::uint32_t queue_depth = 32;
     std::uint64_t writeback_bytes = 256_MiB;
+    // Staging (5.2 step 3, S1-12b): a write that is not FUA and changes no index completes once its stripes
+    // are appended to its zone's open batch in RAM. A batch is written when it reaches this size, when a
+    // FLUSH or FUA forces it, when its zone fills or drains, or under writeback_bytes pressure. 0 picks
+    // min(8 MiB x data members, writeback_bytes / 16). `staging` false, writeback_bytes 0 and the D8 build
+    // disable it: every write then completes once its member writes have (S1-12a tickets).
+    std::uint64_t zone_batch_bytes = 0;
+    bool staging = true;
     // Pending journal state: beyond it, admission waits for a commit (inline mode runs it).
     std::uint64_t commit_hard_bytes = 4_MiB;
     // Tests only: called at named points of the lock split, on the thread that reaches them, so a test
@@ -133,6 +140,15 @@ struct stripe_concurrency_stats
     // Installations that found an index page cold and released their locks to read it (R4): the
     // prefetch at admission missed it.
     std::uint64_t cold_retries = 0;
+    // S1-12b: requests completed into staging, batches written, and of those the ones a FLUSH or FUA
+    // forced. A FLUSH round forces the batches tagged at or below its target, waits for them, then
+    // captures (4.4); `flush_rounds` is the most rounds one FLUSH took, and `flush_zone_rounds` the most
+    // rounds in which one zone had such a batch, which the RFC bounds by 2.
+    std::uint64_t staged = 0;
+    std::uint64_t batches = 0;
+    std::uint64_t forced = 0;
+    std::uint64_t flush_rounds = 0;
+    std::uint64_t flush_zone_rounds = 0;
 };
 
 // The asynchronous array API (RFC 0023 7.5, S1-12a).
@@ -524,6 +540,23 @@ private:
     bool finish_own();
     // Installs, in zone order, the zone's tickets whose member writes completed (5.2 step 5).
     void install_ready(std::uint32_t index);
+    // Staging (5.2 step 3): the batch size, 0 when staging is off.
+    std::uint64_t batch_bytes() const;
+    // Joins the calling thread's tickets and submits the ticket's member writes. Its zone's lock is held.
+    void issue(write_ticket& t);
+    // Closes the zone's staged batch and submits its member writes; the calling thread owns it from now
+    // on. Its zone's lock is held.
+    void submit_batch(write_ticket& b);
+    // Submits every staged batch tagged at or below `target` (4.4 step 1). With `rounds`, which has an
+    // entry per zone, counts each zone that holds any batch so tagged. Takes L4 shared and each zone's lock.
+    void submit_staged(std::uint64_t target, std::vector<std::uint8_t>* rounds);
+    // Waits until no submitted batch of the zone is tagged at or below `target` (4.4 step 2). No lock held.
+    void wait_batches(std::uint32_t index, std::uint64_t target);
+    // A batch that never left its zone: its resources released, then freed (reset, unowned installation).
+    void free_batch(write_ticket* b) noexcept;
+    // require_live(), but on a poisoned array the calling thread's tickets end first (failed), so none is
+    // left that nobody else can end. No lock may be held.
+    void require_live_own();
     enum class staged : std::uint8_t
     {
         applied,
@@ -541,13 +574,19 @@ private:
     void end_tickets(write_ticket* ended) noexcept;
     // After a cut: every ticket the thread owns on this array is failed and freed (its I/O is abandoned).
     void abandon_own() noexcept;
-    // Waits, the zone held busy by the caller and no lock held, until no ticket of it is in flight.
-    void drain_zone(std::uint32_t index);
+    // Waits, the zone held busy by the caller and no lock held, until no ticket of it is in flight. A
+    // staged batch is submitted and waited for too, unless `keep_staged`: then it is left heading the FIFO.
+    void drain_zone(std::uint32_t index, bool keep_staged = false);
     // Counts one completed request (4.4) and returns its completion number; the first after a commit
     // starts the commit timer. Takes L8.
-    std::uint64_t complete(std::uint64_t journal_bytes = 0);
-    // The zone's L5 is held (or L4 exclusively).
-    std::uint64_t mark_dirty(std::uint32_t index, std::uint64_t journal_bytes = 0);
+    // A staged completion (`staged`) gives a capture nothing to record until its batch is installed.
+    std::uint64_t complete(std::uint64_t journal_bytes = 0, bool staged = false);
+    // The zone's L5 is held (or L4 exclusively). Without `completes` (a batch's installation, whose
+    // requests completed when they were staged), no completion number is taken.
+    std::uint64_t mark_dirty(std::uint32_t index, std::uint64_t journal_bytes = 0, bool completes = true);
+    // The capture cut's coverage (4.4): every completion up to it is represented in the zones' installed
+    // state. L4 exclusive.
+    std::uint64_t covered_cut(std::uint64_t cut) const;
     void set_state(std::uint32_t index, zone_state state);
     // Admission (5.2): the logical open and active caps for `index` going from `from` to `to`; on success
     // the counts move with it. Takes L8.
@@ -559,9 +598,14 @@ private:
         std::uint32_t index
     );
     void clear_busy(std::uint32_t index) noexcept;
-    // The zone's runtime fields, consistent under its lock. The tail keeps its length but holds only the
-    // bytes from zone byte offset `from` on.
-    zone_mapping snapshot(std::uint32_t index, std::uint64_t from = UINT64_MAX) const;
+    // The zone's installed fields, consistent under its lock; the tail keeps its length but holds no bytes.
+    zone_mapping snapshot(std::uint32_t index) const;
+    // What a read of zone bytes [from, from + length) sees (8, S1-12b): the installed stripes on the members,
+    // and the completed bytes beyond them, tail and staged or in-flight stripes, copied from RAM.
+    struct read_view;
+    read_view view(std::uint32_t index, std::uint64_t from, std::uint64_t length) const;
+    // The zone's report: its completed write pointer and state, staged requests included.
+    stripe_zone_report report_zone(std::uint32_t index, std::uint64_t start) const;
     // True when the zone still has `zone`'s generation and band.
     bool unchanged(std::uint32_t index, const zone_mapping& zone) const;
     // Installs `band` as the zone's band; the old band stays durably owned until the next durable
@@ -613,9 +657,13 @@ private:
     // Inline mode, or the commit thread: one commit round unless `target` is already durable. Takes the
     // commit lock and L4; a failure poisons the array.
     void commit_until(std::uint64_t target);
-    // The FLUSH procedure (4.4): returns once completion `target` is durable. Inline mode commits on the
-    // calling thread; threaded mode asks the commit thread and waits. No lock may be held.
+    // The FLUSH procedure (4.4): returns once completion `target` is durable. Each round forces the batches
+    // tagged at or below `target` and waits for them, then a capture taken after that: inline mode commits
+    // on the calling thread, threaded mode asks the commit thread and waits. No lock may be held.
     void wait_durable(std::uint64_t target);
+    // One capture taken from now on, unless `target` is durable already (a spontaneous commit: nothing is
+    // forced). No lock may be held.
+    void commit_round(std::uint64_t target);
     // A checkpoint for a foreground request that found an overlay full (J7): the commit lock and L4
     // exclusive, no drain. No lock may be held.
     void checkpoint_now();

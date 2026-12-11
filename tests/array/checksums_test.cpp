@@ -20,6 +20,7 @@ void paged_checksum_width()
             {
                 stripe_array array(rig.metadata.create(), rig.devices, 2, 512);
                 array.append(0, stripes);
+                array.flush(); // the checksum index holds installed stripes, not staged ones (S1-12b)
                 check(
                     array.checksum_stats()->entries == 2ULL * ((width + 7) / 8),
                     "each stripe uses one checksum key per eight members"
@@ -485,6 +486,7 @@ void native_checksum_scaling()
             a.append(0, byte_buffer(static_cast<std::size_t>(count) * 512, 83));
             at += count;
         }
+        a.flush(); // the checksum index holds installed stripes, not staged ones (S1-12b)
         check(
             a.checksum_stats()->entries == 25000 && std::size_t{25000} * 8 > checkpoint_store::max_payload,
             "real checksum contents exceed the entire legacy checkpoint"
@@ -512,6 +514,7 @@ void native_checksum_scaling()
         stripe_array a(checkpoint_store::assemble(members.metadata), members.data);
         a.manage(0, zone_op::reset);
         a.append(0, byte_buffer(512, 97));
+        a.flush();
         check(
             a.checksum_stats()->entries == 25001 && a.read(1, 1) == byte_buffer(512),
             "native reset reuses bounded keys and ignores stale stripe entries"

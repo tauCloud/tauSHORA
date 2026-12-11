@@ -839,7 +839,10 @@ degraded array can neither commit nor checkpoint. Replacement and repair go thro
   3. checkpoint;
   4. call the store.
 
-  Admission reopens only after J5c's recovery checkpoint.
+  Admission reopens only after J5c's recovery checkpoint. As delivered (S1-12b): steps 1–2 are the
+  exclusive section of a job that changes members or bands (5.2, S1-12b), and writes are refused while
+  the store's maintenance publication runs, because the array cannot write; `native concurrency
+  replacement` starts a replacement under load.
 
   Any `recover()` on a live object (J5c, `step_rebuild`'s former `decode()` call) first asserts
   `covered == completed_seq`, meaning no completed request is unrepresented. Otherwise it fails with
@@ -1055,6 +1058,61 @@ As delivered in S1-12a (no staging yet, so the contract is S1-8a's):
   `submit`. `write_zeroes` is not supported yet. The synchronous wrappers share the ticket path
   (`submit_write`, then the caller's progress) rather than calling `run`.
 
+As delivered in S1-12b (staging; the second contract change of 2.7):
+
+- **Batches are tickets.** A batch is a `write_ticket` without an owner request, tagged with the lowest
+  completion number it holds. While `staged` it is its zone's FIFO's last entry and belongs to the zone;
+  the thread that closes it submits its member writes and owns it from then on, so it completes on that
+  thread (7.1) and holds an operation like a request in flight. Installing it seals its stripes, takes its
+  tail and marks the zone dirty, but takes no completion number: its requests completed when they were
+  staged. The installed state (`current`) is therefore exactly the representable prefix of 5.3, and
+  `oldest_unrepresented_seq` is the lowest tag of any batch in the FIFO, computed under L5 at each capture
+  (`covered_cut`), never stored.
+- **Staged requests.** A write that is not FUA and changes no index (J3), outside the D8 build and with
+  `array_options::staging` on, completes in `submit`: its stripes are encoded into the zone's open batch,
+  or a new one, and its tail into the batch's. A tail-only write whose zone has nothing in flight completes
+  in `current` directly. A non-staged write closes the open batch first, so it installs after it. A batch
+  is closed when it reaches `zone_batch_bytes` (at most 1,024 stripes, the limit of one write's checksum
+  changes), when its zone fills, when a FLUSH or FUA forces it, when its zone drains (finish, open, close,
+  a band check) and under `writeback_bytes` pressure; the 50 ms staging timer is not implemented (below).
+  Its run buffers come from the pool under L5 when the batch takes its first stripes.
+- **Budgets.** A staged request releases its own budgets once staged. A batch's buffers count against
+  `writeback_bytes` from their allocation (under L5, without waiting: the next admission waits for them),
+  so open batches are bounded by the budget plus one batch per admitting thread. A request that finds the
+  budget exhausted by staged batches submits them all first. Batch pieces take no `queue_depth` slots
+  yet (a FLUSH may issue zones × pieces member writes at once): proposed for the follow-up part.
+- **Reads and reports** see completed requests: the installed stripes from the members, then the bytes of
+  every FIFO entry up to the last batch, and its tail, copied from RAM under L5 (8). Reports give that
+  completed write pointer and state.
+- **FLUSH** (`wait_durable`): rounds of force (`submit_staged`), wait (`wait_batches`) and a capture taken
+  after them (`commit_round`; in threaded mode the commit thread runs a capture requested by number).
+  `stripe_concurrency_stats::flush_zone_rounds` counts the rounds in which one zone held a batch tagged at
+  or below the target, and a FLUSH that would need a third round for a zone fails with `errc::invalid`.
+  FUA writes, reset and finish use the same procedure. Spontaneous commits (`tick()`, the commit thread's
+  timer and `commit_soft_bytes`, and the `commit_hard_bytes` wait) force nothing, and are skipped when no
+  change but staged completions happened since the last capture. A requested capture carries its waiters'
+  target, so the commit thread skips one a job's checkpoint already covered.
+- **Reset** waits for the zone's submitted entries, then drops a staged batch with its data (N1b): the
+  zone takes the batch's logical state first, so the open and active counts stay right. Every other zone
+  operation writes the batch.
+- **J5a** (4.7.1): every exclusive section writes the staged batches after admission closed and the
+  requests drained, except volume leases, the fragment cache and paused job steps. A FLUSH and a request
+  under write-back pressure submit batches outside any operation, so after taking L3e and L4 exclusive the
+  section checks that no operation and no FIFO entry is left, and drains again otherwise (S1-12b review).
+  A thread that waited for its batches ends the ones another thread installed (`finish_own`), so no
+  operation outlives its FLUSH; on a poisoned array a thread ends its own tickets before it throws.
+- **Sync wrappers** (`write`, `append`, `write_volume`, `append_volume`) complete the thread's own batches
+  before returning: nobody else can (7.1). A `volume_view` user progresses them with `poll()`.
+- **Reclaim** remembers the band and generation it last found finished on every member and does not report
+  them again, so a zone switch no longer reports every full zone (a timing-model cost of S1-12a).
+
+Deviations: the 50 ms staging timer is left to the follow-up part, so a staged batch that no FLUSH, size, drain or
+pressure closes stays in RAM; the tail tag of 5.2 step 3 is conservative here, because a batch's
+installation also installs its tail (a covered tail sealed into a newer batch costs a second round).
+Not yet delivered: removing `lab::native_write_buffer` (the ublk lab still layers it over array staging,
+and `native_stripe_pipeline` runs it over a write-through array) and a tmpfs RAID0 acceptance harness;
+both are proposed as a follow-up part of S1-12b.
+
 ### 5.3 What a capture records
 
 A zone delta covers the *representable prefix*: the sealed stripes whose member writes completed,
@@ -1171,8 +1229,9 @@ As delivered in S1-11 (deviations to revisit):
   commit, a write completing between a barrier's flushes and its FUA writes, a capture superseded by a
   checkpoint (`restore`), a commit-thread failure waking a FLUSH with EIO, and one spontaneous commit per
   interval. The read retry on a racing reset (6.2) is not observable yet, because reads hold L4 shared;
-  it becomes testable with S1-15. Replacement started under load (J5a with admission closed) is left to S1-12b,
-  whose row carries it.
+  it becomes testable with S1-15. Replacement started under load (J5a with admission closed) arrived with
+  S1-12b as `native concurrency replacement`; with staging on by default, F8's appenders stage and every
+  run checks that no FLUSH took more than two rounds for a zone.
 
 ### 6.3 Rules
 
@@ -1305,7 +1364,8 @@ As delivered in S1-10 (deviations to revisit):
 | `queue_depth` | 32 per member | ring size; from S1-12a the tickets in flight per array, so member writes per member (an admission limit). `io::queue::depth()` reports what a backend has in progress at once: 1 for inline and thread queues, the ring size, and for simulated queues the reorder window of each submitter's oldest pending requests (only zone order makes one thread wait for another's request) |
 | `zone_write_depth` | 1 | in-flight writes per member band |
 | `writeback_bytes` | 256 MiB (0 disables staging) | staging plus in-flight write buffers |
-| `zone_batch_bytes` | min(8 MiB × data members, writeback / 16) | per-zone staging |
+| `zone_batch_bytes` | min(8 MiB × data members, writeback / 16) | per-zone staging; at most 1,024 stripes (S1-12b) |
+| `staging` (S1-12b) | true | false keeps S1-12a's write-through tickets; the pipeline tests use it |
 | `read_inflight_bytes` | 64 MiB | outstanding read buffers |
 | `commit_soft_bytes` / `commit_hard_bytes` | 256 KiB / 4 MiB | pending journal state |
 | `group_max_bytes` | 1 MiB | one group |
@@ -1462,6 +1522,9 @@ Rebased in a specific increment:
 | Every test writing v5–v7 media or decoding old payloads, plus the `native-checkpoint` fuzz corpus | S1-7a | v8 only |
 | `native_faults` (stripe_test.cpp) | S1-8a | "acknowledged append survives" becomes "append + flush survives; an unflushed append is absent, partially present as a prefix, or present". Reset and finish keep "acknowledged ⇒ durable". |
 | `native_stripe_stream_tests` | S1-8a, S1-12b | durable-commit counts; `lab::native_write_buffer` replaced by array staging in S1-12b |
+| `native_writeback_contract`, `joined_block_checkpoints`, `paged_checksum_width`, `native_checksum_scaling` | S1-12b | a stripe-completing write is staged: member writes and checksum entries are counted after a FLUSH |
+| `native_pipeline_interleavings`, `native pipeline regression abandoned write`, `native_stripe_pipeline` | S1-12b | they hold tickets or the lab buffer's batches at their member writes: write-through (`staging = false`) |
+| `native pipeline regression first band cut` | S1-12b | batches of one stripe (`zone_batch_bytes = 1`), so the first band's stripes reach the members before any commit |
 | `native_checksum_faults` (checksums_test.cpp) | S1-8a | flushed pointer survives |
 | `native_replacement_faults`, `native_replacement_foreground_faults` | S1-8a | flushed data survives; job state unchanged |
 | `native_maintenance_preemption`, `native_maintenance_faults` | S1-8a | data assertions need a flush; job assertions unchanged |

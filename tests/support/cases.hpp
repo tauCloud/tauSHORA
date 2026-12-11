@@ -109,6 +109,7 @@ void native_power_cut_policies();
 void native_writeback_contract();
 void native_volatile_cache_faults(std::size_t layout);
 void native_volatile_cache_pipeline();
+void native_volatile_cache_staging(std::size_t layout);
 void pool_cross_group_commit();
 void timed_device_tests();
 void native_model_smoke();
@@ -138,6 +139,7 @@ void lock_rank_tests();
 void io_submitter_delivery();
 void native_concurrency(unsigned layout);
 void native_concurrency_interleavings();
+void native_concurrency_replacement();
 void native_pipeline_interleavings();
 void native_pipeline_regression(unsigned which);
 } // namespace tau::shora::test

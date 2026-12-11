@@ -278,8 +278,11 @@ bool stripe_array::reclaim(bool one_operation, std::uint32_t keep_open)
             const band_pin pin(bands_, band);
             {
                 const std::scoped_lock lock(*zones_[index].lock);
-                const auto& z = zones_[index].current;
-                if (z.band != band || z.state != zone_state::full || z.generation != generation)
+                const auto& r = zones_[index];
+                const auto& z = r.current;
+                // A band found finished on every member before needs no report again (S1-12b).
+                if (z.band != band || z.state != zone_state::full || z.generation != generation
+                    || (r.finished_band == band && r.finished_generation == generation))
                 {
                     continue;
                 }
@@ -295,6 +298,16 @@ bool stripe_array::reclaim(bool one_operation, std::uint32_t keep_open)
             if (!targets.empty())
             {
                 manage_band(targets, band, zone_op::finish);
+            }
+            if (!rebuild_)
+            {
+                const std::scoped_lock lock(*zones_[index].lock);
+                auto& r = zones_[index];
+                if (r.current.band == band && r.current.generation == generation)
+                {
+                    r.finished_band = band;
+                    r.finished_generation = generation;
+                }
             }
         }
         // A pinned band has a write or copy in progress; its owner closes it.
@@ -441,7 +454,12 @@ void stripe_array::reserve_budget(std::uint64_t bytes, std::uint32_t slots)
     bool waited = false;
     for (;;)
     {
-        require_live();
+        // The batches its pressure path submitted end with it on a poisoned array.
+        if (poisoned_)
+        {
+            lock.unlock();
+            require_live_own();
+        }
         // A request larger than a whole budget still runs, alone.
         const auto fits = [&]
         {
@@ -457,6 +475,7 @@ void stripe_array::reserve_budget(std::uint64_t bytes, std::uint32_t slots)
             return;
         }
         waited = true;
+        const bool staged = s.staged != 0 && !fits();
         const auto target = s.completed;
         lock.unlock();
         if (!journal)
@@ -466,7 +485,12 @@ void stripe_array::reserve_budget(std::uint64_t bytes, std::uint32_t slots)
             while (progress(true))
             {
             }
-            wait_durable(target);
+            commit_round(target);
+        }
+        else if (staged)
+        {
+            // Write-back pressure: staged batches are written (this thread owns them) to free their budget.
+            submit_staged(UINT64_MAX, nullptr);
         }
         else if (!progress(true))
         {
@@ -502,15 +526,18 @@ void stripe_array::submit_write(
     const auto slots =
         static_cast<std::uint32_t>(std::max<std::size_t>(1, (most + member_transfer - 1) / member_transfer));
     const auto held = most * members + stripe_size;
+    // Staging (5.2 step 3): not for FUA writes or index changes (J3), nor in the D8 build.
+    const auto batch = update == nullptr && !fua ? batch_bytes() : 0;
     reserve_budget(held, slots);
-    auto t = std::make_unique<write_ticket>(*this, owner);
+    auto t = std::make_unique<write_ticket>(*this, &owner);
     t->budget = held;
     t->slots = slots;
     try
     {
         operation::enter(*this);
-        // Taken before any lock (the pool has a lock of its own) and sized for the most it may need.
-        for (std::size_t m = 0; m < members && most != 0; ++m)
+        // Taken before any lock (the pool has a lock of its own) and sized for the most it may need. A
+        // staged request writes into its zone's batch instead.
+        for (std::size_t m = 0; m < members && most != 0 && batch == 0; ++m)
         {
             t->runs.push_back(sync_->runs.acquire(most));
         }
@@ -529,6 +556,8 @@ void stripe_array::submit_write(
     std::shared_lock state(sync_->state, std::defer_lock);
     std::unique_lock<ranked_mutex> zone;
     bool queued = false;
+    bool staged = false;      // completed into staging: ends after the try, with nothing left to fail
+    prefetch_set staged_keys; // the checksum pages its batch's installation will stage
     try
     {
         state.lock();
@@ -613,104 +642,183 @@ void stripe_array::submit_write(
             buffered = joined;
         }
         const auto full = buffered.size() / stripe_size;
-        for (auto& run : t->runs)
+        // The shards of `full` stripes into `runs` from stripe `at` of the runs on, their CRCs into `sums`.
+        auto encode = [&](std::vector<io::buffer>& runs, std::size_t at, std::vector<std::vector<std::uint32_t>>& sums)
         {
-            run.resize(full * unit_);
-        }
-        if (store_.config().layout == raid_layout::stripe)
-        {
-            t->sums.assign(full, std::vector<std::uint32_t>(members));
-            auto gather = [&](zoned_device&, std::size_t member)
+            for (auto& run : runs)
             {
-                for (std::size_t i = 0; i < full; ++i)
-                {
-                    auto shard = buffered.subspan(i * stripe_size + member * unit_, unit_);
-                    t->sums[i][member] = crc32c(shard);
-                    std::ranges::copy(shard, t->runs[member].span().begin() + static_cast<std::ptrdiff_t>(i * unit_));
-                }
-            };
-            if (buffered.size() >= 8_MiB)
-            {
-                member_phase(devices_, gather);
+                run.resize((at + full) * unit_);
             }
-            else
+            const auto first = sums.size();
+            if (store_.config().layout == raid_layout::stripe)
             {
-                for (std::size_t i = 0; i < members && full != 0; ++i)
+                sums.resize(first + full, std::vector<std::uint32_t>(members));
+                auto gather = [&](zoned_device&, std::size_t member)
                 {
-                    gather(*devices_[i], i);
+                    for (std::size_t i = 0; i < full; ++i)
+                    {
+                        auto shard = buffered.subspan(i * stripe_size + member * unit_, unit_);
+                        sums[first + i][member] = crc32c(shard);
+                        std::ranges::copy(
+                            shard,
+                            runs[member].span().begin() + static_cast<std::ptrdiff_t>((at + i) * unit_)
+                        );
+                    }
+                };
+                if (buffered.size() >= 8_MiB)
+                {
+                    member_phase(devices_, gather);
                 }
+                else
+                {
+                    for (std::size_t i = 0; i < members && full != 0; ++i)
+                    {
+                        gather(*devices_[i], i);
+                    }
+                }
+                return;
             }
-        }
-        else
-        {
             for (std::size_t i = 0; i < full; ++i)
             {
                 auto shards = physical_shards(t->first + i, buffered.subspan(i * stripe_size, stripe_size));
-                auto& sums = t->sums.emplace_back();
+                auto& crcs = sums.emplace_back();
                 for (std::size_t member = 0; member < shards.size(); ++member)
                 {
-                    sums.push_back(crc32c(shards[member]));
+                    crcs.push_back(crc32c(shards[member]));
                     std::ranges::copy(
                         shards[member],
-                        t->runs[member].span().begin() + static_cast<std::ptrdiff_t>(i * unit_)
+                        runs[member].span().begin() + static_cast<std::ptrdiff_t>((at + i) * unit_)
                     );
                 }
             }
-        }
-        t->tail.assign(buffered.begin() + static_cast<std::ptrdiff_t>(full * stripe_size), buffered.end());
+        };
+        if (batch != 0)
         {
-            const std::scoped_lock lock(sync_->pending);
-            sync_->stats.pipelined += r.first != nullptr ? 1 : 0;
-        }
-        // Queued: from here on a failure poisons the array (5.1).
-        (r.last ? r.last->next : r.first) = t.get();
-        r.last = t.get();
-        queued = true;
-        // The thread's list keeps submission order, so its writes finish in zone order.
-        auto** end = &own_tickets();
-        while (*end != nullptr)
-        {
-            end = &(*end)->next_own;
-        }
-        *end = t.get();
-        auto* ticket = t.release();
-        if (full == 0)
-        {
-            ticket->state = write_ticket::phase::written;
+            // Staged (5.2 steps 3-4): the request completes now, in RAM. Its stripes join the zone's open
+            // batch, or a new one, which a FLUSH, FUA, drain, size or a full zone writes later. A tail-only
+            // request completes in the installed state itself when nothing precedes it.
+            queued = true;
+            auto& keys = staged_keys;
+            auto* b = r.staged_batch();
+            // At most as many stripes as one write may seal, so an installation stays within its bounds.
+            const auto stripes = std::clamp<std::uint64_t>(batch / stripe_size, 1, paged_index::max_contiguous_changes);
+            if (b != nullptr && full != 0 && !b->runs.empty()
+                && (b->sums.size() + full) * unit_ > b->runs.front().capacity())
+            {
+                submit_batch(*b);
+                b = nullptr;
+            }
+            std::uint64_t completion = 0;
+            if (b == nullptr && r.first == nullptr && full == 0)
+            {
+                t->first = r.current.sealed;
+                t->tail.assign(buffered.begin(), buffered.end());
+                (void)install(*t, deferred_source::resident);
+                completion = t->completion;
+            }
+            else
+            {
+                if (b == nullptr)
+                {
+                    auto fresh = std::make_unique<write_ticket>(*this, nullptr);
+                    fresh->batch = true;
+                    fresh->slots = 0; // staged requests issue no member write of their own
+                    fresh->state = write_ticket::phase::staged;
+                    fresh->zone = index;
+                    fresh->first = t->first;
+                    fresh->verification = verification;
+                    b = fresh.release();
+                    (r.last ? r.last->next : r.first) = b;
+                    r.last = b;
+                }
+                if (full != 0 && b->runs.empty())
+                {
+                    // The batch's buffers count against writeback_bytes from now on, without waiting under
+                    // the zone's lock: the next admission waits for them, or writes the batches (7.3).
+                    std::uint64_t charge = 0;
+                    for (std::size_t m = 0; m < members; ++m)
+                    {
+                        b->runs.push_back(sync_->runs.acquire(std::max<std::size_t>(full, stripes) * unit_));
+                        charge += b->runs.back().capacity();
+                    }
+                    b->budget += charge;
+                    const std::scoped_lock lock(sync_->pending);
+                    sync_->buffered += charge;
+                    sync_->staged += charge;
+                }
+                const auto added = b->sums.size();
+                if (full != 0)
+                {
+                    encode(b->runs, added, b->sums);
+                }
+                b->tail.assign(buffered.begin() + static_cast<std::ptrdiff_t>(full * stripe_size), buffered.end());
+                b->state_after = t->state_after;
+                if (verification == stripe_verification::on_commit)
+                {
+                    b->verification = verification;
+                }
+                completion = complete(0, true);
+                // The batch's tag: the oldest completion among the requests and the tail bytes it holds.
+                b->tag = std::min({b->tag, completion, full != 0 ? r.tail_oldest : UINT64_MAX});
+                if (full != 0)
+                {
+                    r.tail_oldest = UINT64_MAX;
+                    std::vector<std::uint32_t> flat;
+                    for (auto i = added; i < b->sums.size(); ++i)
+                    {
+                        flat.insert(flat.end(), b->sums[i].begin(), b->sums[i].end());
+                    }
+                    keys.checksums = checksum_changes(index, b->first + added, flat);
+                }
+                if (b->sums.size() >= stripes || b->state_after == zone_state::full)
+                {
+                    submit_batch(*b);
+                }
+            }
+            if (!buffered.subspan(full * stripe_size).empty())
+            {
+                r.tail_oldest = std::min(r.tail_oldest, completion);
+            }
+            {
+                const std::scoped_lock lock(sync_->pending);
+                ++sync_->stats.staged;
+            }
+            staged = true;
+            owner.result_lba = base + t->relative;
+            t.reset();
+            zone.unlock();
+            state.unlock();
         }
         else
         {
-            // Into the members' volatile caches, in zone order; the next commit's barrier makes them
-            // durable (J1). Submission never blocks (7.1).
-            ticket->band = r.current.band;
-            ticket->pin = band_pin(bands_, ticket->band);
-            ticket->offset = checked_add(
-                checked_mul(ticket->band, checked_mul(geometry_.zone_blocks, geometry_.block_size)),
-                checked_mul(ticket->first, unit_)
-            );
-            // Each member's run in pieces of at most member_transfer, the adapter limit.
-            const auto run = full * unit_;
-            ticket->pieces = (run + member_transfer - 1) / member_transfer;
-            ticket->requests.resize(members * ticket->pieces);
-            ticket->outstanding = static_cast<std::uint32_t>(ticket->requests.size());
-            for (std::size_t j = 0; j < ticket->requests.size(); ++j)
+            // Not staged: a staged batch is written first, so this ticket installs after it.
+            if (auto* b = r.staged_batch())
             {
-                const auto m = j / ticket->pieces;
-                const auto at = j % ticket->pieces * member_transfer;
-                auto& q = ticket->requests[j];
-                q.op = io::opcode::write;
-                q.offset = ticket->offset + at;
-                q.data = ticket->runs[m].span().subspan(at, std::min(member_transfer, run - at));
-                q.done = &write_ticket::written;
-                q.context = ticket;
-                store_.io().queue_for(devices_[m]).submit(q);
+                submit_batch(*b);
             }
+            encode(t->runs, 0, t->sums);
+            t->tail.assign(buffered.begin() + static_cast<std::ptrdiff_t>(full * stripe_size), buffered.end());
+            if (full != 0)
+            {
+                r.tail_oldest = UINT64_MAX; // the tail it sealed is in its stripes; its own completes at install
+            }
+            {
+                const std::scoped_lock lock(sync_->pending);
+                sync_->stats.pipelined += r.first != nullptr ? 1 : 0;
+            }
+            // Issued first: it changes nothing when it fails. Queued: from here on a failure poisons the
+            // array (5.1).
+            issue(*t);
+            (r.last ? r.last->next : r.first) = t.get();
+            r.last = t.get();
+            queued = true;
+            auto* ticket = t.release();
+            auto keys = prefetch_keys(*ticket);
+            zone.unlock();
+            state.unlock();
+            // Cold index pages are read now, with no zone lock, not at installation (R4, S1-12a).
+            prefetch(keys);
         }
-        auto keys = prefetch_keys(*ticket);
-        zone.unlock();
-        state.unlock();
-        // Cold index pages are read now, with no zone lock, not at installation (R4, S1-12a).
-        prefetch(keys);
     }
     catch (...)
     {
@@ -729,6 +837,12 @@ void stripe_array::submit_write(
             store_.io().abandon_all();
             poison();
             abandon_own();
+            if (t)
+            {
+                // A staged request ends here: its ticket was never queued.
+                release_budget(held, slots);
+                operation::leave(*sync_);
+            }
             throw;
         }
         // Not admitted: nothing changed.
@@ -736,6 +850,207 @@ void stripe_array::submit_write(
         operation::leave(*sync_);
         throw;
     }
+    if (staged)
+    {
+        // Completed into staging. Its budget is released whole: its batch's buffers carry their own
+        // charge, and it issues no member write of its own (7.3).
+        release_budget(held, slots);
+        operation::leave(*sync_);
+        // Cold index pages are read now, with no zone lock, not at installation (R4).
+        prefetch(staged_keys);
+        owner.result = {};
+        owner.completed = true;
+        if (owner.done != nullptr)
+        {
+            owner.done(owner);
+        }
+    }
+}
+
+void stripe_array::issue(write_ticket& t)
+{
+    // What can fail comes first, so a failure leaves the ticket as it was: not the thread's, nothing
+    // submitted.
+    const auto full = t.sums.size();
+    const auto members = devices_.size();
+    const auto run = full * unit_;
+    // Each member's run in pieces of at most member_transfer, the adapter limit. A batch takes the zone's
+    // band when it is written, not when staged.
+    const auto band = zones_[t.zone].current.band;
+    const auto pieces = (run + member_transfer - 1) / member_transfer;
+    band_pin pin;
+    std::vector<io::request> requests;
+    std::vector<io::queue*> queues;
+    std::uint64_t offset = 0;
+    if (full != 0)
+    {
+        offset = checked_add(
+            checked_mul(band, checked_mul(geometry_.zone_blocks, geometry_.block_size)),
+            checked_mul(t.first, unit_)
+        );
+        requests.resize(members * pieces);
+        queues.reserve(members);
+        for (std::size_t m = 0; m < members; ++m)
+        {
+            queues.push_back(&store_.io().queue_for(devices_[m]));
+        }
+        pin = band_pin(bands_, band);
+    }
+    // The thread's list keeps submission order, so its writes finish in zone order.
+    auto** end = &own_tickets();
+    while (*end != nullptr)
+    {
+        end = &(*end)->next_own;
+    }
+    *end = &t;
+    if (full == 0)
+    {
+        t.state = write_ticket::phase::written;
+        return;
+    }
+    // Into the members' volatile caches, in zone order; the next commit's barrier makes them durable (J1).
+    // Submission never blocks (7.1).
+    t.band = band;
+    t.pin = std::move(pin);
+    t.offset = offset;
+    t.pieces = pieces;
+    t.requests = std::move(requests);
+    t.outstanding = static_cast<std::uint32_t>(t.requests.size());
+    t.state = write_ticket::phase::writing;
+    for (std::size_t j = 0; j < t.requests.size(); ++j)
+    {
+        const auto m = j / pieces;
+        const auto at = j % pieces * member_transfer;
+        auto& q = t.requests[j];
+        q.op = io::opcode::write;
+        q.offset = offset + at;
+        q.data = t.runs[m].span().subspan(at, std::min(member_transfer, run - at));
+        q.done = &write_ticket::written;
+        q.context = &t;
+        queues[m]->submit(q);
+    }
+}
+
+void stripe_array::submit_batch(write_ticket& b)
+{
+    // A failure leaves it staged. A written batch holds an operation like a request in flight, so jobs wait
+    // for it (J5a); jobs recheck that none is left before they start, whoever submitted it.
+    issue(b);
+    const std::scoped_lock lock(sync_->pending);
+    ++sync_->operations;
+    sync_->staged -= b.budget;
+    ++sync_->stats.batches;
+}
+
+void stripe_array::require_live_own()
+{
+    if (poisoned_)
+    {
+        // The thread's own tickets end, failed, before it throws: nobody else can end them (7.1).
+        try
+        {
+            while (progress(true))
+            {
+            }
+        }
+        catch (...)
+        {
+            (void)0; // progress abandoned them
+        }
+        require_live();
+    }
+}
+
+void stripe_array::submit_staged(std::uint64_t target, std::vector<std::uint8_t>* rounds)
+{
+    try
+    {
+        const std::shared_lock state(sync_->state);
+        for (std::uint32_t i = 0; i < zone_count_ && !poisoned_; ++i)
+        {
+            auto& r = zones_[i];
+            const std::scoped_lock zone(*r.lock);
+            if (rounds != nullptr && r.oldest_unrepresented() <= target)
+            {
+                ++(*rounds)[i];
+            }
+            auto* b = r.staged_batch();
+            if (b != nullptr && b->tag <= target)
+            {
+                if (rounds != nullptr)
+                {
+                    const std::scoped_lock lock(sync_->pending);
+                    ++sync_->stats.forced;
+                }
+                submit_batch(*b);
+            }
+        }
+    }
+    catch (...)
+    {
+        // As a failed admission (5.1): the batches this thread submitted end, and the array is poisoned.
+        store_.io().abandon_all();
+        poison();
+        abandon_own();
+        throw;
+    }
+}
+
+void stripe_array::wait_batches(std::uint32_t index, std::uint64_t target)
+{
+    auto& r = zones_[index];
+    auto pending = [&]
+    {
+        for (const auto* t = r.first; t != nullptr; t = t->next)
+        {
+            if (t->batch && t->state != write_ticket::phase::staged && t->tag <= target)
+            {
+                return true;
+            }
+        }
+        return false;
+    };
+    for (;;)
+    {
+        {
+            std::unique_lock lock(*r.lock);
+            if (!pending())
+            {
+                lock.unlock();
+                // Another thread may have installed this thread's batches: they end here, releasing their
+                // operations, which a job waits for (J5a).
+                (void)finish_own();
+                return;
+            }
+        }
+        require_live_own();
+        if (!progress(true))
+        {
+            // Another thread's batch: wait until the zone's head moves, then install what is ready.
+            {
+                std::unique_lock lock(*r.lock);
+                r.idle->wait(
+                    lock,
+                    [&] { return !pending() || r.first->state != write_ticket::phase::writing || poisoned_; }
+                );
+            }
+            install_ready(index);
+        }
+    }
+}
+
+void stripe_array::free_batch(write_ticket* b) noexcept
+{
+    const std::unique_ptr<write_ticket> owned(b);
+    for (auto& run : b->runs)
+    {
+        sync_->runs.release(std::move(run));
+    }
+    {
+        const std::scoped_lock lock(sync_->pending);
+        sync_->staged -= b->state == write_ticket::phase::staged ? b->budget : 0;
+    }
+    release_budget(b->budget, 0);
 }
 
 void stripe_array::release_budget(std::uint64_t bytes, std::uint32_t slots) noexcept
@@ -1069,7 +1384,10 @@ void stripe_array::install_ready(std::uint32_t index)
         std::shared_lock state(sync_->state);
         std::unique_lock zone(*r.lock);
         auto* t = r.first;
-        if (t == nullptr || t->state != write_ticket::phase::written)
+        // A staged batch without stripes has nothing to write: it installs as soon as it heads the FIFO,
+        // and nobody owns it, so its installer frees it.
+        const bool loose = t != nullptr && t->state == write_ticket::phase::staged && t->sums.empty();
+        if (t == nullptr || (t->state != write_ticket::phase::written && !loose))
         {
             return;
         }
@@ -1098,7 +1416,10 @@ void stripe_array::install_ready(std::uint32_t index)
             }
             // Once it is marked, its owner may finish and free it: nothing reads it afterwards.
             const bool failed = poisoned_;
-            t->state = failed ? write_ticket::phase::failed : write_ticket::phase::installed;
+            if (!loose)
+            {
+                t->state = failed ? write_ticket::phase::failed : write_ticket::phase::installed;
+            }
             cold = 0;
             overlay_full = false;
             zone.unlock();
@@ -1106,6 +1427,10 @@ void stripe_array::install_ready(std::uint32_t index)
             if (failed)
             {
                 poison();
+            }
+            if (loose)
+            {
+                free_batch(t);
             }
             r.idle->notify_all();
             continue;
@@ -1179,7 +1504,8 @@ stripe_array::staged stripe_array::install(write_ticket& t, deferred_source sour
         const std::scoped_lock lock(sync_->pending);
         std::fill(sync_->data_dirty.begin(), sync_->data_dirty.end(), true);
     }
-    t.completion = mark_dirty(t.zone, added + full * devices_.size() * sizeof(std::uint32_t));
+    // A batch's requests completed when they were staged; its installation only makes them representable.
+    t.completion = mark_dirty(t.zone, added + full * devices_.size() * sizeof(std::uint32_t), !t.batch);
     return staged::applied;
 }
 
@@ -1201,13 +1527,17 @@ void stripe_array::end_tickets(write_ticket* ended) noexcept
     {
         const std::unique_ptr<write_ticket> t(ended);
         ended = t->next_own;
-        auto& owner = t->owner;
-        owner.result = t->failure;
-        owner.result_lba = t->base + t->relative;
-        owner.completed = true;
-        if (owner.done != nullptr)
+        auto* owner = t->owner;
+        if (owner == nullptr)
         {
-            owner.done(owner);
+            continue; // a batch: its requests completed when they were staged
+        }
+        owner->result = t->failure;
+        owner->result_lba = t->base + t->relative;
+        owner->completed = true;
+        if (owner->done != nullptr)
+        {
+            owner->done(*owner);
         }
     }
 }
@@ -1255,19 +1585,40 @@ void stripe_array::abandon_own() noexcept
     end_tickets(ended);
 }
 
-void stripe_array::drain_zone(std::uint32_t index)
+void stripe_array::drain_zone(std::uint32_t index, bool keep_staged)
 {
     auto& r = zones_[index];
     for (;;)
     {
+        bool done = false;
+        try
         {
+            const std::shared_lock state(sync_->state);
             const std::scoped_lock lock(*r.lock);
-            if (r.first == nullptr)
+            auto* b = r.staged_batch();
+            if (r.first == nullptr || (keep_staged && r.first == b))
             {
-                return;
+                done = true;
+            }
+            else if (b != nullptr && !keep_staged)
+            {
+                submit_batch(*b);
             }
         }
-        require_live();
+        catch (...)
+        {
+            store_.io().abandon_all();
+            poison();
+            abandon_own();
+            throw;
+        }
+        if (done)
+        {
+            // Tickets of this thread that another installed end here (their operations, J5a).
+            (void)finish_own();
+            return;
+        }
+        require_live_own();
         if (!progress(true))
         {
             // Another thread's writes: wait until they move, and install what is ready.
@@ -1295,9 +1646,10 @@ std::uint64_t stripe_array::write_zone(
 {
     volume_request owner;
     submit_write(index, relative, bytes, lease, update, verification, fua, 0, owner, false);
-    while (!owner.completed)
+    // A staged request completes at once; a batch it closed is the thread's to complete before it returns,
+    // as nobody else can (7.1).
+    while (progress(true))
     {
-        (void)progress(true);
     }
     if (!owner.result)
     {
@@ -1393,16 +1745,18 @@ void stripe_array::read_segment(std::uint32_t index, std::uint64_t start, std::s
 {
     for (;;)
     {
-        const auto zone = snapshot(index, start);
+        // The installed stripes come from the members; completed bytes beyond them from RAM (8).
+        const auto seen = view(index, start, out.size());
+        const auto& zone = seen.zone;
         const band_pin pin(bands_, zone.band);
         std::ranges::fill(out, std::uint8_t{0});
         try
         {
             std::uint64_t offset = start;
             std::size_t copied = 0;
-            while (copied < out.size() && offset < valid_bytes(zone))
+            while (copied < out.size() && offset < seen.valid)
             {
-                auto count = std::min<std::uint64_t>(out.size() - copied, valid_bytes(zone) - offset);
+                auto count = std::min<std::uint64_t>(out.size() - copied, seen.valid - offset);
                 auto stripe = offset / stripe_bytes();
                 auto in_stripe = offset % stripe_bytes();
                 if (stripe < stripe_count(zone))
@@ -1469,9 +1823,8 @@ void stripe_array::read_segment(std::uint32_t index, std::uint64_t start, std::s
                 }
                 else
                 {
-                    count = std::min<std::uint64_t>(count, zone.tail.size() - in_stripe);
                     std::copy_n(
-                        zone.tail.begin() + static_cast<std::ptrdiff_t>(in_stripe),
+                        seen.bytes.begin() + static_cast<std::ptrdiff_t>(offset - seen.from),
                         count,
                         out.begin() + static_cast<std::ptrdiff_t>(copied)
                     );
@@ -1533,16 +1886,28 @@ void stripe_array::manage_zone_op(std::uint32_t index, zone_op kind, const std::
     zone_state to = z.state;
     try
     {
-        if (r.first != nullptr)
+        // A reset drops the staged batch, never submitted, with the data (5.4, N1b); every other operation
+        // writes it first. A FLUSH may submit it meanwhile: then it is waited for like any other.
+        while (r.first != nullptr && (kind != zone_op::reset || r.first != r.staged_batch()))
         {
             r.busy = true;
             held = true;
             zone.unlock();
             state.unlock();
-            drain_zone(index);
+            drain_zone(index, kind == zone_op::reset);
             state.lock();
             zone.lock();
             require_live();
+        }
+        if (auto* b = r.staged_batch())
+        {
+            // The zone's logical state is the one its staged requests left; then nothing of them remains
+            // (5.4): the FIFO, the tail's completion number and the batch's budget.
+            z.state = b->state_after;
+            r.first = nullptr;
+            r.last = nullptr;
+            r.tail_oldest = UINT64_MAX;
+            free_batch(b);
         }
         require(kind != zone_op::open || z.state != zone_state::full, errc::invalid, "cannot open a full native zone");
         const bool is_open = z.state == zone_state::implicit_open || z.state == zone_state::explicit_open;
@@ -1628,14 +1993,10 @@ std::vector<stripe_zone_report> stripe_array::report_zones() const
     const std::shared_lock state(sync_->state);
     require_live();
     std::vector<stripe_zone_report> report;
+    report.reserve(zone_count_);
     for (std::uint32_t i = 0; i < zone_count_; ++i)
     {
-        const std::scoped_lock zone(*zones_[i].lock);
-        const auto& z = zones_[i].current;
-        auto start = checked_mul(i, zone_blocks());
-        report.push_back(
-            {z.generation, start, zone_blocks(), capacity_blocks(), checked_add(start, write_pointer(z)), z.state}
-        );
+        report.push_back(report_zone(i, checked_mul(i, zone_blocks())));
     }
     return report;
 }
@@ -1661,14 +2022,15 @@ void stripe_array::tick()
     std::uint64_t target = 0;
     {
         const std::scoped_lock lock(sync_->pending);
-        if (sync_->completed == sync_->durable
+        if (sync_->completed == sync_->durable || sync_->changes == 0
             || std::chrono::steady_clock::now() - sync_->dirty_since < options_.commit_interval)
         {
             return;
         }
         target = sync_->completed;
     }
-    wait_durable(target);
+    // A spontaneous commit forces nothing: it covers what is installed, never a staged batch (4.4).
+    commit_round(target);
 }
 
 void stripe_array::close()

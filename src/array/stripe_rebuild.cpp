@@ -246,7 +246,7 @@ void stripe_array::repair_tail_member(std::uint32_t index, std::uint32_t member)
 
 bool stripe_array::step_rebuild(std::size_t max_bytes)
 {
-    const exclusive_section section(*this, true);
+    const exclusive_section section(*this, true, exclusive_section::staged_batches::unless_paused);
     require_mutable();
     require(!journal_loss_, errc::read_only, "native array accepted a journal loss and is read-only");
     auto& job = require_value(rebuild_, errc::invalid, "no native member rebuild to resume");
