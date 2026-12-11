@@ -17,7 +17,7 @@ jobs:
       - uses: xmake-io/github-action-setup-xmake@v1
         with:
           xmake-version: '3.1.1'
-      - run: sudo apt-get update && sudo apt-get install -y gcc-14 g++-14 clang-18
+      - run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y gcc-14 g++-14 clang-18
       - name: Configure GCC
         if: matrix.compiler == 'gcc'
         run: xmake f -m release --cc=gcc-14 --cxx=g++-14 --sanitizers=y
@@ -47,7 +47,7 @@ jobs:
       - uses: xmake-io/github-action-setup-xmake@v1
         with:
           xmake-version: '3.1.1'
-      - run: sudo apt-get update && sudo apt-get install -y clang-18
+      - run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y clang-18
       - run: xmake f -m release --toolchain=clang --cc=clang-18 --cxx=clang++-18 --per_request_durability=y
       - run: xmake -j2
       - name: F9 and the D8 branches of the write-back contract and F3
@@ -68,7 +68,7 @@ jobs:
       - uses: xmake-io/github-action-setup-xmake@v1
         with:
           xmake-version: '3.1.1'
-      - run: sudo apt-get update && sudo apt-get install -y clang-18
+      - run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y clang-18
       # ThreadSanitizer's shadow mapping does not fit the runner kernel's default ASLR entropy.
       - run: sudo sysctl vm.mmap_rnd_bits=28
       # Debug mode keeps symbols, so the reports name the code.
@@ -93,6 +93,6 @@ jobs:
     timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
-      - run: sudo apt-get update && sudo apt-get install -y gcc-14 g++-14 clang-18
+      - run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y gcc-14 g++-14 clang-18
       - name: Check the shared core with both compilers
         run: python3 scripts/check_core.py --cxx clang++-18 --cxx g++-14

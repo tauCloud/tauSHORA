@@ -31,7 +31,7 @@ jobs:
           package-cache: true
           package-cache-key: tidy
       - name: Install optional target dependencies
-        run: sudo apt-get update && sudo apt-get install -y liburing-dev
+        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y liburing-dev
       - name: Configure every optional target and export compile commands
         run: |
           xmake f -c -m debug --tests=y --benchmarks=y --ublk_lab=y --uring=y -y
