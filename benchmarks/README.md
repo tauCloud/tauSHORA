@@ -75,8 +75,9 @@ and neither is a hardware measurement:
   (metadata) and SMR (data) write commands and bytes, reads issued during writes,
   zone commands, zone reports and checkpoints (`checkpoint_sequence` delta).
   They do not depend on the timing parameters. **Only these support before/after
-  claims** between increments. `journal_groups` and `groups_per_flush` are `null`
-  until the engine has a journal to count.
+  claims** between increments. `journal_groups` and `groups_per_flush` are `null`:
+  the benchmark does not count journal groups yet (the engine has had a journal
+  since S1-5).
 - **Timing model** (`"model"`): virtual time from a deterministic clock per member
   (RFC 0023 10.4): 240 MiB/s transfer, 8 ms for a CMR↔SMR switch or any
   non-sequential access, 4.2 ms rotation for a FUA write or a flush with dirty
@@ -108,11 +109,14 @@ Zone reports are reported twice:
 - `drive_zone_reports`: the `BLKREPORTZONE` commands the Linux adapter would send
   for them: one per `report_zones` and `report_zone`, none per `nonempty_zones`
   (answered from its cached inventory), one hidden report per `write_run` and two
-  per `manage_zone` (before and after). Only these cost model time.
+  per `manage_zone` (before and after). Only these cost model time. Since S1-10
+  the Linux adapter trusts its submitted write pointer and no longer reports
+  before every `write_run`, so the model overstates that cost; since S1-12a
+  foreground stripes are written through the io queues, not `write_run`.
 
 ## Known biases
 
-- **Optimistic for today's engine.** Every member loop is modelled as parallel,
+- **Optimistic for the S1-3 baseline engine.** Every member loop is modelled as parallel,
   including serial loops outside `member_phase` (`read_stripe`, the
   `ensure_band` report loop, `reclaim`, the zone close loop and the
   `checkpoint_store` repair and scrub loops). On hardware these run one member
@@ -122,8 +126,8 @@ Zone reports are reported twice:
 - **Pessimistic for read-after-write.** Every readback pays a full 8 ms seek
   because the model has no drive cache, although a drive usually serves a
   just-written range from its cache. Readback seeks are 24–39% of member busy
-  time in the baseline below. Switching to `on_read` verification (S1-8a) will
-  be credited with savings that hardware may not deliver; check
+  time in the baseline below. Switching to `on_read` verification (S1-8a) is
+  credited with savings that hardware may not deliver; check
   `readback_seeks` and the exact read counters instead of virtual latency.
 
 ## Running
@@ -144,8 +148,8 @@ build/codex/linux/x86_64/release/shora_native_model raid5 4 translated 2048 0
 Geometry: four members with 4 KiB sectors, six 16 MiB physical zones each
 (capacity = zone size, 128 open/active zones), 32 MiB of CMR metadata, five
 logical zones and a 64 KiB stripe unit. `verification` is the policy the
-workload passes, or `null` where it uses the engine's default (`on_commit`
-today). Every profile starts from a fresh array; volume creation and the
+workload passes, or `null` where it uses the engine's default (`on_read` since
+S1-8a, `on_commit` in the D8 build; it was `on_commit` for the baseline below). Every profile starts from a fresh array; volume creation and the
 translated volume's initial fill are outside the measurement.
 `queue_depth_requested` is the RFC's workload depth; `queue_depth_effective` is
 the largest number of requests the driver had in flight: 16 for the sequential

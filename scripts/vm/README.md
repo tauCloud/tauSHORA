@@ -4,7 +4,7 @@ No integration script is a host hardware test. They require root, a QEMU DMI
 vendor and `/etc/taushora-disposable-vm` inside the guest. The ublk frontend
 exports only requested IDs 20–31 and never opens physical disks. Its default
 anonymous-file backend is volatile. `--native VOLUME FILE...` instead assembles
-persistent file-backed NativeArray members; `--block VOLUME FILE...` exposes
+persistent file-backed `stripe_array` members; `--block VOLUME FILE...` exposes
 conventional translation over those members. Both persistent modes test recovery.
 
 Provision Debian 13 with QEMU, an overlay of the official genericcloud image,
@@ -208,8 +208,8 @@ python3 tests/integration/native-pool-file.py ./shora
 The file test creates its own temporary members, adds groups, grows volumes,
 pauses/resumes/cancels cross-group movement, and reopens after every command.
 It checks all independent maximum-loss combinations across three groups and
-missing-group isolation. Run the full core suite as well for shared NativeArray
-and BlockVolume regressions. Record the source manifest and compiler flags.
+missing-group isolation. Run the full core suite as well for shared `stripe_array`
+and `block_volume` regressions. Record the source manifest and compiler flags.
 
 The `--pool VOLUME GROUPS...` and `--pool-read-only VOLUME GROUPS...` modes export
 one zoned pool volume; separate member groups with `--group`. The raw kernel
@@ -223,7 +223,7 @@ It checks deferred source writes, unrelated-zone progress, flush ordering,
 resume, SIGKILL recovery, degraded read-only exports and shutdown with a deferred
 request. Close client descriptors after their I/O completes/fails; synchronous
 baseline deletion waits for them. The original native/block/protected-XFS
-scripts validate single NativeArrays and cannot qualify multi-group growth.
+scripts validate single arrays and cannot qualify multi-group growth.
 
 The separate baseline Btrfs pool harness enrolls a second group with the export
 closed, grows the actual volume from 1 to 2 GiB, re-exports with a new zone count,

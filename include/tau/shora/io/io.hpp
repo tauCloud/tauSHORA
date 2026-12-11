@@ -1,8 +1,8 @@
 #pragma once
 // The asynchronous I/O interface (RFC 0023 7.1, S1-9): caller-owned intrusive requests, function-pointer
 // completions and one queue per device. Part of the freestanding core (D11): no exceptions, no
-// allocation, no RTTI. The hosted backends (inline, thread, simulated) and the synchronous batch helper
-// are in io/engine.hpp; io_uring follows in S1-10.
+// allocation, no RTTI. The hosted backends (inline, thread, simulated, and the optional io_uring backend
+// of S1-10) and the synchronous batch helper are in io/engine.hpp.
 //
 // Semantics:
 // - Requests on a queue are not ordered. A barrier means waiting for the completions it depends on, then

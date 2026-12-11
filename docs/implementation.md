@@ -1,5 +1,13 @@
 # Implementation status and developer guide
 
+Note, 2026-12-11: RFC 0023 (stage S1, increments S1-1 to S1-16) changed the write path, the
+durability contract, locking, I/O and the read path. Measurements and protocol descriptions below
+that predate it describe the engine of their time: writes then completed only after a protected
+checkpoint, partial tails were replicated to HDD on every request, every stripe was read back after
+it was written, and one mutex serialized the array. For the current behaviour see
+[architecture.md](architecture.md) and [durability.md](durability.md); writes now complete before
+they are durable, and FLUSH and FUA are the durability points.
+
 The repository now contains an executable C++20 storage laboratory. It begins
 M0–M5, but does not complete their release gates. An experimental Linux adapter
 now accepts empty whole host-managed disks with a conventional prefix, alongside
@@ -146,7 +154,7 @@ All four members appended the completed stripes of each request in contiguous ba
 | hdd3 | 12,513 | 10,667 | 0.075 / 0.112 |
 | hdd4 | 12,547 | 10,577 | 0.075 / 0.113 |
 
-Each raw member was read directly and read-only from an 8 MiB written band prefix. Each fio job used an 8 s measurement after a 1 s ramp. A healthy sealed read now checks the covering data shards. Reconstruction and scrub retain the full-stripe path. The ublk queue still executes requests synchronously.
+Each raw member was read directly and read-only from an 8 MiB written band prefix. Each fio job used an 8 s measurement after a 1 s ramp. A healthy sealed read now checks the covering data shards. Reconstruction and scrub retain the full-stripe path. The ublk queue then executed requests synchronously; since RFC 0023 S1-16 the native export serves each tag asynchronously.
 
 A new 384 MiB ext4 volume on the same four-member RAID5 ran three sequential passes over 320 MiB with a 256 MiB P4801X writecache. Each pass used distinct content, direct 128 KiB writes and fsync every 8 MiB. High/low watermarks were 90/75% and writeback_jobs was 128.
 
@@ -177,9 +185,9 @@ The previous ext4 reference on these four drives was 1069.9 KiB/s including flus
 
 The old executable was also profiled in place before the first format-feature upgrade. The median of five single-checkpoint 128 KiB writes was 110.92 ms. Overlapping member calls were counted once in wall time. Median component times were 23.01 ms for data persistence, 24.25 ms for bank invalidation, 29.37 ms for preparation, 9.78 ms for certificate publication and 13.35 ms for zone ioctls. Component medians need not add up to the median request time.
 
-The final same-data request had an 88.37 ms median over 6 single-checkpoint probes. The shared data and page flush accounted for 60.16 ms, certificate publication 13.81 ms, other reads and writes 3.45 ms, zone ioctls 7.99 ms and residual time 4.99 ms. Each such write issued four member fsync calls and four durable certificate writes. The profiler assigns the shared flush to the final data append. The median host bytes submitted to the four drives were 656 KiB per 128 KiB request, including the four certificate sectors. On 4Kn each 4 KiB payload also occupies one 4 KiB record-header sector. Each ordinary write completes after the protected root is durable. At QD1 a second application request becomes available only after that completion.
+The final same-data request had an 88.37 ms median over 6 single-checkpoint probes. The shared data and page flush accounted for 60.16 ms, certificate publication 13.81 ms, other reads and writes 3.45 ms, zone ioctls 7.99 ms and residual time 4.99 ms. Each such write issued four member fsync calls and four durable certificate writes. The profiler assigns the shared flush to the final data append. The median host bytes submitted to the four drives were 656 KiB per 128 KiB request, including the four certificate sectors. On 4Kn each 4 KiB payload also occupies one 4 KiB record-header sector. Each ordinary write then completed after the protected root was durable (before RFC 0023). At QD1 a second application request became available only after that completion.
 
-The fresh compact layout put 1 GiB of conventional metadata starting at 130 GiB on each member and its sequential area starting at 147 GiB. It exposed 4,096 physical bands to an array with 24 logical zones. Version 6 reserves 392 MiB for partial tails on this geometry. The old per-physical-band scheme would reserve 1,568 MiB for those tails alone. The original pool's on-disk addresses were preserved. New large paged arrays use native format 6. A joined small checkpoint also uses Store descriptor feature bits 3 on existing arrays, so their recovery tools need the updated reader. The placement comparison includes the effects of formatting a fresh pool and changing its geometry. The single-drive XFS control used xfsprogs 6.15 with a conventional metadata slice and a sequential realtime slice on the same HC620. The streaming file's realtime flag was checked before measurement.
+The fresh compact layout put 1 GiB of conventional metadata starting at 130 GiB on each member and its sequential area starting at 147 GiB. It exposed 4,096 physical bands to an array with 24 logical zones. Version 6 reserves 392 MiB for partial tails on this geometry. The old per-physical-band scheme would reserve 1,568 MiB for those tails alone. The original pool's on-disk addresses were preserved. New large paged arrays then used native format 6 (only format v8 is supported now). A joined small checkpoint also uses Store descriptor feature bits 3 on existing arrays, so their recovery tools need the updated reader. The placement comparison includes the effects of formatting a fresh pool and changing its geometry. The single-drive XFS control used xfsprogs 6.15 with a conventional metadata slice and a sequential realtime slice on the same HC620. The streaming file's realtime flag was checked before measurement.
 
 The P4801X writeback target held 65,280 usable 4 KiB blocks. The application wrote three distinct versions of a 320 MiB file with fsync every 8 MiB. High and low watermarks were 90% and 75%, with 128 writeback jobs.
 
@@ -195,7 +203,7 @@ The final drain took 103.21 s. Logical throughput over 960 MiB including drain w
 
 #### RAID placement used for filesystem comparisons
 
-`native-array-create-rotating raid5` creates a paged RAID5 array in native format 7. For stripe number *s* within a band, logical data or parity slot *i* resides on physical member *(i + s) mod N*. Checksums retain physical-member order. Reads, parity reconstruction, scrub, rebalance and replacement all use the persisted placement. Formats 3 through 6 keep their original addressing. A format-7 array requires a format-7-capable reader.
+`native-array-create-rotating raid5` creates a RAID5 array with rotating placement, recorded as the `rotate` feature bit of native format v8. For stripe number *s* within a band, logical data or parity slot *i* resides on physical member *(i + s) mod N*. Checksums retain physical-member order. Reads, parity reconstruction, scrub, rebalance and replacement all use the persisted placement. `native-array-create` keeps fixed placement. Only format v8 is supported; older arrays must be recreated (RFC 0023 3.1).
 
 The `single`, `raid0` and `raid10` layout arguments create respectively a one-member array, a pure stripe, and a stripe of mirror pairs. For four-member RAID10 the pairs are slots 0/2 and 1/3. Degraded reads need a surviving member of each pair. The replacement API enrolls one RAID10 replacement per campaign.
 
@@ -209,7 +217,8 @@ Four-member RAID5 with a 64 KiB stripe unit writes 192 KiB of user data and
 on this geometry. Up to 21 complete stripes from already queued contiguous
 writes can share a checkpoint when their flags and destination segment permit.
 A short request or a durability boundary commits a partial tail as necessary.
-RAID5 retains data readback before the root certificate is published.
+Until RFC 0023 S1-8, RAID5 read data back before the root certificate was published; writes are now
+verified when read, except in the D8 build.
 
 The committed map selects the payload on recovery. If a non-anchor group
 appended data before its map publication failed, recovery retains the old map
@@ -226,8 +235,9 @@ In translation formats v1–v3 on 4Kn media, a record occupies one 4 KiB header 
 4 KiB of application data. Four-member RAID5 adds one parity shard per three
 data shards. Filling full stripes therefore takes about 2.67 MiB of member
 writes per MiB of application payload before checkpoint and partial-tail I/O.
-Each healthy foreground write still checks the newly stored stripe data before
-publishing its map. A 256 MiB SSD writeback slice accepts a fitting burst at
+Before RFC 0023 S1-8 each healthy foreground write checked the newly stored
+stripe data before publishing its map; writes are now verified when read, except
+in the D8 build. A 256 MiB SSD writeback slice accepts a fitting burst at
 SSD speed, then its reusable space depends on this HDD path. The conventional
 export now joins up to 128 contiguous 4 KiB records from queued requests
 (512 KiB of payload, 1 MiB encoded on 4Kn) at a time. The map and data share
@@ -279,27 +289,23 @@ limitation separately. This still runs AddressSanitizer and UndefinedBehaviorSan
 
 ## Protected paged block mappings
 
-`block-create-paged` and `pool-block-create-paged` format version-2 block volumes
-whose maps live in protected HDD conventional metadata. Native-owned index roots
+Every translated volume keeps its map in protected HDD conventional metadata.
+`block-create` and `pool-block-create` format version 3, the default, and the
+`-packed` variants format version 4; versions 1 (RAM maps) and 2 and their
+`-paged`/`-checkpointed` commands were removed. Native-owned index roots
 share the array checkpoint, with data-before-map publication, a bounded replay
 overlay after interruption, and mapping publication before GC source reclamation.
-The same block and ublk APIs detect the format when opening it. Legacy formatting
-commands retain version-1 RAM maps.
+The same block and ublk APIs detect the format when opening it.
 
 The map LRU is capped at 64 pages per index. A sparse-file test exercises
 1,048,577 logical blocks, exceeding the legacy 4 GiB map ceiling. The bitmap,
-replay overlay and I/O buffers have explicit bounds. On native versions 3/4, checksum vectors and
-the pool directory retain their earlier limits, and opening still scans
-retained records and logical addresses. Member replacement now reconstructs
+replay overlay and I/O buffers have explicit bounds. Member replacement now reconstructs
 reachable index pages before promoting their membership epoch.
 
 See [RFC 0017](rfcs/0017-native-owned-paged-block-maps.md) for formats, publication,
 recovery and replacement; [RFC 0016](rfcs/0016-protected-paged-index.md) describes
 the underlying index. File-member creation accepts an optional metadata MiB
-reservation for larger maps. Existing populated version-1 block volumes are not
-migrated automatically. Use `TAUSHORA_PAGED_MAP=1` with the updated integration
-harnesses to select the new format; prior filesystem logs retain their old scope.
-The new path passes 885,321 core assertions, both VM kernels' array/pool GC
+reservation for larger maps. When it was introduced, the paged path passed 885,321 core assertions, both VM kernels' array/pool GC
 pressure matrices, baseline ext4 foreground writes during member reconstruction,
 and baseline ordinary XFS on a RAID6 pool with complete external-cache removal.
 See the [paged-map validation record](vm-validation.md#native-owned-paged-block-maps)
@@ -307,9 +313,9 @@ for source identities and exact test scopes.
 
 ## Scope by milestone
 
-Native checkpoint version 5 additionally stores stripe checksums in an internal
-protected index. `native-array-create-paged` opts into it; original creation
-retains versions 3/4. This removes the per-stripe RAM vector and its checkpoint
+Native arrays store stripe checksums in an internal protected index (introduced
+with native checkpoint version 5; every v8 array uses it, and the
+`native-array-create-paged` command and versions 3/4 were removed). This removes the per-stripe RAM vector and its checkpoint
 capacity restriction while preserving fixed zone/directory, tail-arena and CMR
 limits. [RFC 0018](rfcs/0018-paged-native-checksums.md) specifies multi-batch append
 publication, reset/key reuse, reconstruction and format compatibility. Its
@@ -323,35 +329,36 @@ See [version-5 evidence](vm-validation.md#paged-native-checksum-integration).
 | Milestone | Implemented experiment | Still required for the roadmap gate |
 | --- | --- | --- |
 | M0 | Read-only inventory and full zone reports on four [HC620 SAS drives](evidence/m0-hc620-inventory.log); native-engine zoned ublk export; killed-daemon reassembly; filesystem/dm-linear growth harness | Production frontend lifecycle/replay, full profile qualification and Backports Btrfs small-volume limits |
-| M1 | Binary codec, CRC32C, CMR checkpoint protocol, protected paged-index primitive and native checkpoint embedding, persistent file/Linux bootstrap UUIDs and writer fencing, deterministic faults, HDD-only assembly, physical write-pointer/data divergence model, logical oracle, [native checkpoint fuzzing](fuzzing.md) | Production bootstrap/WAL/checkpoint format, asynchronous timeout/replay model, controller failure and timeout qualification, remaining metadata/frontend parser coverage and hardware power-cut qualification |
+| M1 | Binary codec, CRC32C, CMR checkpoint protocol, protected paged-index primitive and native checkpoint embedding, persistent file/Linux bootstrap UUIDs and writer fencing, deterministic faults, HDD-only assembly, physical write-pointer/data divergence model, logical oracle, [native checkpoint fuzzing](fuzzing.md), per-member metadata journal with group commit and replay, simulated volatile drive caches and power-cut policies ([RFC 0023](rfcs/0023-write-back-journal-and-async-io.md)) | Frozen production bootstrap/journal/checkpoint format, asynchronous timeout/replay model, controller failure and timeout qualification, remaining metadata/frontend parser coverage and hardware power-cut qualification |
 | M2a | Memory/file/Linux-backed mirror stripes, native zone allocation/remap, divergent-pointer recovery, generation reset, named volumes, shared protected XFS metadata/data exports and native filesystem harness | Broader filesystem workloads and controller/media-fault qualification beyond the HC620 member-omission and replacement tests |
 | M2b | Sequential k+1 stripes, fully replicated HDD partial-stripe records, checksummed seal/remap/reset, crash-plus-loss tests, shared protected XFS metadata/data exports, native filesystem harness, opt-in paged native checksum tables with bounded cache and multi-batch publication | Larger directory/CMR geometries and broader recovery/filesystem qualification |
 | M3 | Logical/native pool and volume growth, restartable checkpoint maintenance, native member enrollment and verified stripe/tail rebuild, bounded stripe-copy/verification quanta, persistent pause/resume, interleaved foreground I/O, native band repair, restartable native scrub/intra-group relocation, protected multi-group directory, stable extent growth, restartable cross-group zone moves and VM zoned pool exports with deferred source requests, translated pool volumes and shared zoned/conventional exports, mirror/RAID5/RAID6 Btrfs growth and mirror/RAID5/RAID6 XFS growth onto an added group, same-owner live pool administration and fixed-range tail exports, healthy planned online member replacement for zoned/translated/paired exports, larger replacement members with a fixed addressable prefix; opt-in persistent capacity-weighted automatic balance (RFC 0022), with 40,320 fault workflows and paired-export traffic on both VM kernels | Mounted-filesystem qualification during automatic balance, strict total-I/O/latency budgets, failed-target retargeting |
 | M4 | P/Q codec at widths 4–8, physical-emulator RAID5 widths 3–8 and RAID6 widths 4–8 with paged checksum tables, exhaustive allowed erasures, reset/growth and maintenance, 512/4096-byte sectors; four HC620 HDDs with all six two-member readback combinations | Broader sustained geometry workloads and full two-failure hardware qualification |
-| M5 | Native array/pool block translation with persistent version records, discard/tombstones, incremental segment GC with scan/copy budgets, deferred ublk writes and disjoint-read progress, conventional ublk export and ext4/XFS VM acceptance; native-owned HDD paged maps and native checksum tables for arrays/pools with bounded cache/replay, metadata-page replacement, capacity beyond the RAM-map limit, dual-kernel GC checks, enhanced-kernel cache/migration checks and ext4/mirror plus XFS/RAID6 acceptance; optional disposable file-backed record cache with HDD-first completion and native/pool integration; opt-in v3 protected segment summaries and at-most-one-append block recovery (RFC 0020), six regular-file cache/reclaim performance profiles and a 94.92%-occupied HC620 mirror-pool measurement | Live translated growth, strict total native I/O/latency budgets, write coalescing/destage optimization, physical cache qualification, broader filesystem, full-drive-scale and mixed-live-record GC performance qualification |
+| M5 | Native array/pool block translation with persistent version records, discard/tombstones, incremental segment GC with scan/copy budgets, deferred ublk writes and disjoint-read progress, conventional ublk export and ext4/XFS VM acceptance; native-owned HDD paged maps and native checksum tables for arrays/pools with bounded cache/replay, metadata-page replacement, capacity beyond the RAM-map limit, dual-kernel GC checks, enhanced-kernel cache/migration checks and ext4/mirror plus XFS/RAID6 acceptance; optional disposable file-backed record cache with native/pool integration; v3 protected segment summaries (now the default format) and at-most-one-append block recovery (RFC 0020), six regular-file cache/reclaim performance profiles and a 94.92%-occupied HC620 mirror-pool measurement | Live translated growth, strict total native I/O/latency budgets, write coalescing/destage optimization, physical cache qualification, broader filesystem, full-drive-scale and mixed-live-record GC performance qualification |
 
-The snapshot store is an experimental **CMR** backend with memory and persistent
-regular-file and Linux conventional-prefix adapters. The native data view issues
-sequential Linux writes and zone-management ioctls. Every root
-publication rewrites the bounded checkpoint. The older `Engine` keeps its data
-there; `NativeArray` uses it for mappings and references, with outboard data and
-replicated tails. Read [RFC 0001](rfcs/0001-experimental-cmr-checkpoints.md)
+The checkpoint store (`checkpoint_store`) is an experimental **CMR** backend with
+memory and persistent regular-file and Linux conventional-prefix adapters. The
+native data view issues sequential Linux writes and zone-management ioctls. Every
+checkpoint rewrites the bounded payload. `stripe_array` uses it for mappings and
+references, with outboard data and replicated tails; the legacy `Engine` that kept
+its data there was removed. Read [RFC 0001](rfcs/0001-experimental-cmr-checkpoints.md)
 and [RFC 0002](rfcs/0002-membership-and-file-devices.md) before modifying recovery
 or making durability claims. RFC 0002 changes the experimental descriptor format;
 older laboratory images are not automatically upgraded.
 
-The public engine is synchronous and serializes operations with one mutex.
-`Store` enforces one writer per opened adapter; persistent files additionally use
-exclusive host-local `flock` locks. Exceptions use `Error` with
-an `Errc`; simulator power cuts use a separate `PowerCut`. Reads return zeros for
+The native array no longer serializes operations on one mutex: RFC 0023 S1-11
+split its lock (see [architecture](architecture.md#concurrency)). A completed
+write is durable only after a FLUSH or FUA covers it ([durability](durability.md)).
+`checkpoint_store` enforces one writer per opened adapter; persistent files
+additionally use exclusive host-local `flock` locks. Exceptions use `error` with
+an `errc`; simulator power cuts use a separate `power_cut_event`. Reads return zeros for
 unwritten ranges and the unwritable tail between zone capacity and zone length.
-Partial/cross-zone writes are rejected. Every successful mutation is durable in
-the simulator; degraded assembly is read-only. The optional cache can be dropped
-at any time and is invalidated on publication.
+Partial/cross-zone writes are rejected. Degraded assembly is read-only. The
+optional cache can be dropped at any time and is invalidated on publication.
 
 ## Multi-group pool experiment
 
-`NativePool` places stable whole-zone volume extents across independent groups.
+`storage_pool` places stable whole-zone volume extents across independent groups.
 The first group protects the HDD catalog; each group independently protects its
 mapped data. Explicit cross-group moves persist reservation/pause/promotion,
 freeze only the affected logical zone, and verify data before changing its
@@ -432,7 +439,7 @@ and [VM evidence](vm-validation.md#live-pool-administration) for completed runs.
 
 ## Pool translation and shared XFS devices
 
-`BlockVolume` can use a pool volume as its protected log/segment backing. A
+`block_volume` can use a pool volume as its protected log/segment backing. A
 volume lease excludes raw writes/resets and concurrent translation views. Other
 pool volumes remain writable while translation performs GC. Stable translated
 views pin their backing layout; close them before moving their header/data
@@ -480,71 +487,36 @@ never accepts existing device paths. The latest status and exact logs are in
 controller flush behavior or power loss. Production scalability and recovery
 qualification remain required.
 
-## Persistent file arrays and member maintenance
-
-`file-create` exclusively creates a new regular file with two durable bootstrap
-copies and a persistent UUID. Existing files are never truncated. Paths can be
-reordered or renamed; assembly uses identities. The following unprivileged test
-uses temporary files, separate CLI processes, all three layouts, replacement and
-same-roster repair, and member loss after successful repair:
-
-```sh
-python3 tests/integration/file-array.py build/linux/x86_64/debug/shora
-```
-
-Use the binary path for your configured output directory. For manual experiments:
-
-```sh
-xmake run shora file-create /tmp/member-a
-xmake run shora file-create /tmp/member-b
-xmake run shora file-array-create mirror lab /tmp/member-a /tmp/member-b
-xmake run shora file-volume-create data conventional 2 /tmp/member-a /tmp/member-b
-xmake run shora file-inspect /tmp/member-b /tmp/member-a
-xmake run shora file-create /tmp/member-new
-xmake run shora file-replace 0 /tmp/member-new /tmp/member-b
-xmake run shora file-step /tmp/member-new /tmp/member-b
-xmake run shora file-resume /tmp/member-new /tmp/member-b
-```
-
-Inspection is read-only and reports health separately from write ownership.
-`file-write ID LBA INPUT FILE...` accepts block-aligned input;
-`file-read ID LBA BLOCKS FILE...` writes binary data to stdout. Engine blocks
-default to 512 bytes. Arrays remain limited to a 192 KiB serialized checkpoint,
-including metadata, logical data and logs. These files are not raw disk images
-or production block devices.
-
-Replacement persists an intent naming new UUIDs, copies verified preparations
-in bounded steps and publishes the new membership only after all preparations
-are durable. `file-repair` performs the same protocol without changing identities.
-Both resume after process restart using the member files alone. Foreground writes
-are frozen during this checkpoint operation; missing destinations keep it
-read-only. The separate native-member rebuild described below restores zoned
-data after this short checkpoint enrollment and allows interleaved foreground I/O.
-
 ## Native sequential stripe engine
 
-`NativeArray` uses `ZonedDevice` for full-stripe data and a reserved conventional
-area for mappings and replicated partial-stripe records. `MemoryZonedDevice`
-injects faults into pointer persistence independently of data. `FileZonedDevice`
+`stripe_array` uses `zoned_device` for full-stripe data and a reserved conventional
+area for mappings and replicated partial-stripe records. Since RFC 0023 S1-7d a
+tail reaches its replicated slot only at a checkpoint; between checkpoints it is
+held in RAM and committed through the journal. `memory_zoned_device`
+injects faults into pointer persistence independently of data. `file_zoned_device`
 persists conventional metadata, pointer journals and physical data in one locked
 member file. Both enforce sequential writes and retain stale bytes after reset;
 logical generations and valid ranges prevent stale exposure.
 
 The native striped export advertises 1 MiB requests. Contiguous reads from the
 ublk queue can share a read of up to 2 MiB per member. Each disk reads its
-contiguous shard run in parallel and the array checks every shard before
-returning data. Paged RAID0 commits the new checksum pages, partial tail and zone
-write pointer in one checkpoint. Data and CMR pages on the same device share a
-verified preparation barrier before the final durable certificate. The striped
+contiguous shard run in parallel and the array checks every shard it reads
+against its CRC before returning data. Since RFC 0023 a write commits nothing by
+itself: a FLUSH or FUA commits the new shard checksums, the tail and the zone
+write pointer as one journal transaction, and a later checkpoint publishes the
+checksum pages and tail slots. The striped
 checksum index retains newly certified pages in its bounded decoded-page cache.
 A read after a flush can therefore verify data without a second seek to those
 CMR pages. Cold assembly and strict scrub still validate pages from disk.
 
-For a contiguous Linux member write, the adapter checks the kernel zone write
-pointer, remaining capacity and transient open/active slots once for the run.
+For a contiguous Linux member write, the adapter checks the run against the
+write pointer it tracks per band, the remaining capacity and transient
+open/active slots. Since RFC 0023 S1-10 it trusts its submitted write pointer and
+reports a zone only for a band it has no entry for.
 One aligned direct write can span several kernel requests. An ambiguous write
-fences the member until reopen. Verified preparation compares the entire run
-against one aligned direct read before committing the root. The ordinary
+fences the member until reopen. With `on_commit` verification (tests and the D8
+build only since RFC 0023 S1-8), the run is compared against one aligned direct
+read before it is committed. The ordinary
 device read/write API keeps its 2 MiB transfer limit.
 
 A native export writes through the array's write-back staging (RFC 0023 5.2,
@@ -578,10 +550,8 @@ mapping/checksum metadata and tail references. Full stripes and replicated tails
 are outside it. Two reserved slots per zone provide bounded tail reclamation;
 the mapping metadata still needs a scalable replacement. Admission checks require
 the root to represent the entire advertised data capacity, not only current usage.
-The `file-*` CLI operates the older checkpoint-only `Engine`; `native-*` commands
-operate `NativeArray`. Experimental native schemas 1 and 2 are not auto-upgraded.
-Checkpoint member replacement does **not** rebuild outboard native stripe data;
-a native replacement protocol must copy that data before publishing membership.
+The `native-*` commands operate `stripe_array`. Only native format v8 is
+supported; older arrays must be recreated.
 
 ```sh
 xmake run shora_tests native
@@ -633,13 +603,15 @@ different scopes. Neither is a physical HM-SMR or controller qualification.
 
 ## Conventional translation on native data zones
 
-`BlockVolume` implements random 4096-byte I/O over a named native volume. It
+`block_volume` implements random 4096-byte I/O over a named native volume. It
 persists versioned data and tombstones in sequential native zones, reconstructs
 its map from member records, and copies live records before resetting a GC victim.
-An optional disposable record cache now populates only after HDD durability; see
+An optional disposable record cache holds copies of completed records, taken at
+write completion (before any FLUSH since RFC 0023 S1-8b). It is never
+authoritative: entries are keyed by a fresh attachment UUID per `set_cache` plus
+sequence and CRC, so none survives a reassembly. See
 [RFC 0014](rfcs/0014-disposable-block-record-cache.md) for identity, invalidation,
-corruption fallback and external-file setup. The separate `Engine` checkpoint-only
-cache/destage demo is not in this path.
+corruption fallback and external-file setup.
 Read [RFC 0006](rfcs/0006-physical-block-translation.md) for the capacity reservation,
 RAM bound and recovery protocol. [RFC 0015](rfcs/0015-incremental-block-gc.md)
 describes incremental reclamation, copy-space reservation after restart, deferred
@@ -714,8 +686,7 @@ conventional-pool and paired zoned/block replacement in all three layouts, with
 foreground mutation during enrollment and 4/9/36 independent maximum-loss
 combinations. M3 still needs the other operational/performance gates in the table.
 
-Native rebuilding now has its own durable lifecycle; generic `file-replace` is
-still only a checkpoint operation. Create a new zoned member file matching the
+Native rebuilding has its own durable lifecycle. Create a new zoned member file matching the
 array geometry, then enroll it with `native-replace SLOT NEWFILE CURRENT_FILES...`.
 The failed old member may be absent. Subsequent commands include the new member
 and surviving current members. `native-inspect` distinguishes pending checkpoint
@@ -737,8 +708,9 @@ The VM frontend advances unpaused jobs in the background; SIGUSR2 resumes a
 persisted pause while an export is active. Complete the job before claiming full
 redundancy. [RFC 0007](rfcs/0007-online-native-member-rebuild.md) records the protocol
 and remaining limitations, including CMR/tail/report overhead outside the stripe
-budget, synchronous foreground remapping, exact geometry matching, and absence
-of cancellation/failed-target retargeting. Prefix/source/final stripe checks now
+budget, synchronous foreground remapping (recovery remaps run in a background job
+since RFC 0023 S1-13), exact geometry matching, and absence of
+cancellation/failed-target retargeting. Prefix/source/final stripe checks now
 yield between bounded quanta. Read-only scan progress is discarded on reopen;
 the CLI's `native-step` keeps running microsteps until a durable checkpoint changes
 so separate invocations can advance past a long prefix.
@@ -750,7 +722,7 @@ member files in the marked QEMU guest and never initializes a physical drive.
 ## Protected zoned XFS metadata
 
 The paired VM frontend exports a native zoned volume and a different translated
-metadata volume from one shared `NativeArray`. Both use the array's member
+metadata volume from one shared `stripe_array`. Both use the array's member
 redundancy. Per-volume capabilities prevent conflicting live views or raw
 mutations from bypassing the translation map. Details and lifecycle limitations
 are in [RFC 0008](rfcs/0008-shared-native-and-block-exports.md).
@@ -775,8 +747,8 @@ Validation evidence and exact scope are recorded in [VM validation](vm-validatio
 ## Restartable native scrub and relocation
 
 Native maintenance persists completed-zone progress and pause state. Each step
-checks or copies a bounded stripe quantum, yielding the array lock between
-steps. Interrupted work on the current zone restarts from verified source data.
+checks or copies a bounded stripe quantum, yielding to foreground requests
+between steps. Interrupted work on the current zone restarts from verified source data.
 `native-job-start rebalance` moves bands within one redundancy group. The
 separate pool move API in RFC 0010 moves whole logical zones between groups;
 RFC 0022 adds an opt-in capacity-weighted policy. [RFC 0009](rfcs/0009-native-scrub-and-relocation-jobs.md)

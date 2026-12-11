@@ -1,411 +1,362 @@
 # tauSHORA storage architecture
 
-Status: initial proposal, 2026-11-20. This defines intended contracts and
-implementation order; the on-disk format and API are not frozen.
+Status: describes the code on branch `s1` after RFC 0023 increments S1-1 to S1-16, 2026-12-11.
+The on-disk format and the API are not frozen. [RFC 0023](rfcs/0023-write-back-journal-and-async-io.md)
+holds the detailed design of the write path, journal, locks and I/O engine; this document is the
+overview. The durability contract is in [durability.md](durability.md), and the stage plan in
+[roadmap.md](roadmap.md).
 
-## Scope and design choices
+## Scope
 
-Build one single-host storage engine in C++20 with xmake. Debian 13 is the first
-userspace platform. The [compatibility plan](compatibility.md) distinguishes
-stock-kernel operation from the enhanced profile required by the native XFS
-target. Networking code uses PACE.
+tauSHORA is a single-host storage engine for host-managed SMR (HM-SMR) disks, written in C++20 and
+built with xmake. Debian 13 is the first userspace platform; [compatibility.md](compatibility.md)
+covers the kernel profiles.
 
-Mirroring and RAID5 are equally high-priority native RAID deliverables. Btrfs
-integration starts in the initial feasibility stage; XFS remains a primary
-target on a user-managed upgraded kernel. Whole-zone logical volumes are the
-accepted allocation model. External SSD/Optane devices are caches only: the HDD
-array must contain all authoritative data, metadata, and recoverable log state.
-The [durability specification](durability.md) defines the corresponding release
-gates and deterministic in-memory failure simulator.
+What exists today:
 
-The three products share device discovery, allocation, redundant placement,
-metadata transactions, recovery, checksums, and background scheduling. Their
-logical write contracts differ and must remain explicit:
+- **Native zoned volumes**: logical zones striped over the members of one redundancy group
+  (`stripe_array`), with sequential writes, zone append, open, close, finish and reset.
+- **Pools**: several groups behind one catalog, with whole-zone volume extents, growth, cross-group
+  zone moves and capacity-weighted balance (`storage_pool`).
+- **Translated block volumes**: random 4 KiB writes turned into append-only records in native zones,
+  with a protected block map and segment GC (`block_volume`).
+- An optional disposable record cache for translated volumes (`record_cache`, RFC 0014).
+- The `shora` CLI, a local administration socket (`control`), and a VM-only ublk laboratory
+  (`apps/lab`) that exports native, pool and translated volumes to Linux.
 
-| Interface | Write contract | Owner of reclaim decisions |
-| --- | --- | --- |
-| Native zoned volume | Sequential writes within each zone, explicit zone reset | Filesystem or raw zoned client |
-| Conventional block volume | Random logical block overwrite | tauSHORA translation layer |
-| Native object/extent API | Append immutable records and publish object versions | tauSHORA object engine |
+Layouts are single, RAID0 (`stripe`), mirror, RAID5, RAID6 and RAID10. Protection is per group;
+`parity()` is the number of members a group can lose.
 
-```mermaid
-flowchart TB
-    X[Zoned XFS / Btrfs / raw clients] --> Z[Zoned volume frontend]
-    E[ext4 / conventional XFS / remote block clients] --> B[Conventional block frontend]
-    B --> T[Random-write translation]
-    A[Databases / future NFS, SMB and object gateways] --> O[Object and extent engine]
-    T --> L[Shared segment services]
-    O --> L
-    Z --> P[Pool allocation and redundant placement]
-    L --> P
-    P --> D[HM-SMR HDD array including protected metadata]
-    M[Metadata transactions, recovery and scheduling] --- P
-    M --- L
-```
+Not implemented: the native object and extent API, network export (planned to use PACE for
+tauSHORA-owned network code), a daemon, packaging, and shoraFS. See the roadmap.
 
-No extent may be owned simultaneously by a mounted filesystem and the object
-engine. Protocol gateways consume a defined interface; they do not bypass its
-ownership rules. Cluster replication, multi-host active/active access, boot/root
-volumes, snapshots, deduplication, and compression are outside the first release.
+Principles that every part keeps:
+
+- HDD members are the only durable authority. Array identity, membership, layout, mappings, the
+  journal, checkpoints and job state live on the members and assemble without any host
+  configuration or external cache.
+- External SSD or Optane devices are caches only. The record cache holds copies of completed
+  translated records, written at write completion (before any FLUSH). It is never authoritative: an
+  entry is keyed by a fresh attachment UUID per `set_cache` plus the record's sequence and CRC, so
+  nothing in it survives a reassembly, and it can be dropped at any time.
+- A zone's logical write pointer comes from committed metadata, never from the minimum or maximum
+  of the physical pointers. Physical pointers are recovery evidence.
+- Reset starts a new zone generation. Old-generation data is never readable again.
+- Unrecoverable data is an explicit error, never manufactured.
+
+## Module layering
+
+Public headers are in `include/tau/shora/<module>/`, sources in `src/<module>/`, namespace
+`tau::shora`. `scripts/check_layers.py` assigns each module a layer and fails when a module includes a
+module that is not strictly below it, which also rules out include cycles. CI runs it.
+
+| Layer | Module | Contents |
+|---:|---|---|
+| 0 | `base` | Byte-size literals, `errc`, CRC32C, checked arithmetic, `result<T>` and `status`, non-throwing byte codecs, `config.hpp` (the D8 switch), ranked mutexes; plus the hosted `error` exception and encoders |
+| 1 | `raid` | `raid_config` and the GF(2^8) parity code (log/exp tables since S1-14) |
+| 1 | `device` | `storage_device` and `zoned_device`; memory devices with a volatile cache model (the simulator), regular-file and file-backed zoned members, the Linux HM-SMR adapter, the timing-model wrappers, read-only discovery |
+| 2 | `io` | The asynchronous queue interface and its backends (below) |
+| 2 | `cache` | The disposable record cache |
+| 3 | `meta` | `checkpoint_store`, the journal format, runtime and replay, `paged_index` |
+| 4 | `array` | `stripe_array`, `band_allocator`, the translated-volume contract |
+| 5 | `pool` | `storage_pool` and its catalog interface |
+| 6 | `block` | `block_volume`, block maps, block recovery, the pool catalog implementation |
+| 7 | `frontend` | Dispatch of Linux sector requests to native and pool volumes |
+| 7 | `control` | The same-UID local administration socket |
+
+Modules of one layer do not include each other. The applications in `apps/` (`shora`, the ublk lab
+and shared helpers) sit above all of them.
+
+A subset of `base`, `io` and `meta` is the **freestanding core** (decision D11, RFC 0023 section 9):
+`base/core.hpp`, `base/result.hpp`, `base/byte_io.hpp`, `base/config.hpp`, `io/io.hpp`, the journal
+format and the journal replay. It never throws or allocates. `scripts/check_core.py` compiles it with
+`-fno-exceptions -fno-rtti` on clang and GCC. The rest is hosted code that converts results at its
+boundary (`value_or_throw`).
 
 ## Storage model
 
-- **Device:** a stable identity, block geometry, zone descriptors, health, and
-  capabilities. Discover SATA/SAS HM-SMR first. Reject drive-managed SMR as a
-  native zoned member; reserve NVMe ZNS for later qualification.
-- **Member:** a device enrolled with a pool UUID and generation. Discovery uses
-  persistent identifiers, never `/dev/sdX` names as identity.
-- **Redundancy group:** a fixed-width mirror or RAID5 group, with members in
-  separate device failure domains. RAID6 is a subsequent extension.
-- **Zone set:** physical zones that implement one redundant allocation unit.
-- **Pool:** groups plus protected metadata and reserved repair capacity.
-- **Volume:** a stable UUID, logical address space, immutable geometry, ownership
-  mode, allocation extents, and protection policy.
-- **Segment:** an append-only record container used by translation and object
-  modes, with checksummed records, generations, and a recoverable index.
-
-Use explicit sector, byte, zone, and device identifier types. Linux zone UAPI
-sector units must not be confused with device logical block size. Initial
-members have matching logical block size and zone size, compatible capacities,
-and a tested maximum I/O size. Reject incompatible devices rather than silently
-changing the exported geometry. A mirrored virtual zone's capacity is no larger
-than the minimum mapped member capacity; parity geometry requires its own
-validated mapping and capacity accounting. Zone length and writable capacity
-are distinct. Exclude unusable tail fragments.
-
-Report usable capacity after redundancy, metadata, repair spares, and reclaim
-reserves. Never advertise reserve space as freely writable. For equal devices
-of capacity C, idealized mirror and k+m parity capacities are n*C/2 and k*C;
-actual advertised capacity is smaller. New protection layouts are selected per
-group or volume, not changed implicitly for existing data.
-
-## Native zoned RAID
-
-### Mirror layout
-
-The mirror path starts with two members. Each virtual zone maps to a zone on both
-members, with identical logical offsets. Scale to multiple mirror groups by
-distributing whole virtual zones across groups. This provides a RAID10-style
-capacity and failure model, but is explicitly **zone-granular placement**, not
-compatibility with an md RAID10 on-disk format or small-block stripe layout.
-Two failed members of the same mirror lose availability even when other groups
-are healthy.
-
-A sequential stream within one virtual zone initially uses one mirror group's
-bandwidth. Multiple active zones can use multiple groups. Fine-grained striping
-is a separate performance decision, not an assumed benefit.
-
-Mirror and RAID5 share the durability contract described below. A small mirror
-prototype can exercise the common infrastructure first, but RAID5 design and
-failure tests start in the same initial implementation phase; neither layout
-waits for completion of all operations on the other.
-
-Healthy writes complete only after the configured HDD protection policy is satisfied.
-The first release uses durable completion: data and required recovery metadata
-are persisted on the HDD array before success. Batching is allowed without weakening this
-contract. Optional degraded writes require a recorded membership transition,
-explicit policy, and clear reduced-protection reporting; fail closed by default.
-
-Do not derive the virtual write pointer by simply taking the minimum or maximum
-physical pointer. An error or power loss may advance one member only. Committed
-transaction state determines the logical prefix; physical pointers are recovery
-evidence. A damaged or divergent zone is reconstructed into fresh reserved zones
-and remapped transactionally before normal writes resume. Never rewind a device
-pointer or reset the only valid copy to make pointers match.
-
-### Exposed contract
-
-| Operation | Required behavior |
-| --- | --- |
-| Report zones | Stable virtual boundaries, types, capacities, conditions, and committed write pointers |
-| Read | Return verified committed data, reconstructing from parity when necessary; define zero reads for unwritten logical ranges |
-| Sequential write | Validate offset, alignment, capacity, and ordering; serialize conflicting operations per virtual zone |
-| Zone append | Allocate one logical offset, protect the write through the selected layout, and return one virtual completion LBA |
-| Open / close / finish | Apply virtual state transitions consistently with device resources and persistent state |
-| Reset | Establish a new zone generation atomically; old data must never reappear after recovery |
-| Flush / FUA | Persist all data and metadata required by the barrier across the relevant failure domains |
-| Discard / write zeroes | Advertise only implemented semantics; partial discard is not an implicit zone reset |
-
-HM-SMR need not supply a native append command. A zone owner can emulate append
-with ordered writes at the selected offset. Do not independently append to two
-members and assume they choose the same address. Physical management commands
-such as firmware updates and vendor passthrough stay in the management plane;
-“preserve interfaces” means a truthful virtual zoned block contract, not exposing
-destructive member commands through the RAID device.
-
-Calculate open/active-zone admission per physical device and placement group,
-subtracting resources reserved for recovery, metadata, and background work.
-Closing a zone does not necessarily release active-zone resources. Export limits
-that remain valid under the supported failure policy; queue with bounded
-backpressure or return the appropriate resource error when exhausted.
-
-### RAID5 as an initial layout
-
-RAID5 uses fixed-width k+1 groups (k >= 2) and must be qualified in the initial
-native RAID release alongside mirroring. Its single-member-failure tolerance
-must include metadata, partial-stripe logs, and mappings, not just sealed data
-stripes. The initial redundancy service isolates encoding so the object engine
-and block interfaces can share it. Conventional in-place parity updates are not
-a viable default for sequential-write-required zones.
-
-Evaluate append-only full-stripe segments with a partial-stripe redo log protected
-on distinct HDD members. Persist payload, logical identity, and the recovery
-commit on HDD before acknowledging an incomplete stripe. Reads must resolve that
-committed log state until sealing. Seal, encode, and place the stripe before
-committing the transition to its final mapping. Reclaim the log only after the
-stripe and mapping are durable on HDD. SSD/Optane may cache these records but
-cannot be the only durable log. Budget the log and enforce backpressure when full.
-
-For a native zoned export, prove how arbitrary aligned small writes, flushes,
-finish, reset, reads, and reported logical pointers map onto that physical log.
-Padding must not consume unreported logical capacity. Validate virtual zone size
-against kernel and filesystem geometry constraints: k times a physical zone is
-not automatically a supported geometry. Parity cannot be enabled by merely
-adding XOR to the mirror write path.
-
-Before RAID5 release, specify its complete record format, stripe commit protocol,
-degraded-read reconstruction, partial-write recovery, mapping memory cost, and
-behavior beyond the single-failure budget. Failure injection must cover a crash
-combined with one missing member. RAID6 and its two-failure behavior follow as a
-separate extension; they are not prerequisites for initial RAID5 qualification.
-RAID0 may be a clearly labelled benchmark mode, never the default protection.
-
-## Logical volumes and partition-like allocation
-
-Provide a native volume allocator with whole-zone extents. A user can dedicate
-part of a pool to a filesystem and leave the rest unformatted or assigned to
-other volume types. Do not require XFS to own the pool before allocation.
-
-Native volumes have disjoint zone ownership and volume-relative zone reports.
-Never allow a reset on one volume to touch another volume or pool metadata.
-Logical volume maps live in replicated pool metadata. Use dm-linear where its
-verified semantics fit; direct per-volume ublk exports remain an option.
-The [platform constraints](compatibility.md) govern ordinary partition tables.
-
-Conventional space is separately budgeted for pool metadata, XFS metadata,
-translation logs, and optional conventional data volumes. A leading CMR region
-belongs to the physical disk's failure domain; it is not an independent replica.
-Pair each native XFS data volume with its own protected metadata allocation.
-The metadata device must not depend on the XFS instance it is supporting, and its
-durable backing must be on HDD. An external SSD-only XFS metadata device would
-violate the cache-only requirement. If suitable HDD conventional space is absent,
-defer that XFS configuration until an HDD-backed random-write metadata adapter is
-qualified; continue early Btrfs work independently.
-
-## Metadata and crash consistency
-
-Array information, mappings, logs, checkpoints, and job state must be recoverable
-from HDD members without the host configuration directory or external caches.
-Use reserved CMR regions on distinct HDD members for the first metadata profile.
-Design an append-only journal/checkpoint profile for disks without enough CMR;
-qualify it independently with rotating bootstrap locations and crash-safe reset.
-Reject unsupported geometry until that profile passes. External SSD storage is
-never the fallback authority. See [HDD metadata and assembly](durability.md).
-
-Separate three roles even when they share hardware: pool control metadata,
-acknowledged-but-not-destaged user data, and filesystem metadata. Each must have
-an explicit HDD redundancy and durability policy. Even mirrored external SSDs
-cannot be the sole durable home of array information or acknowledged writes.
-
-Persist versioned, checksummed superblocks with pool/member/volume UUIDs,
-membership epochs, geometry, feature bits, and metadata locations. Use bounded
-write-ahead logs and alternating checkpoints; encode fields explicitly rather
-than serializing C++ object layouts. Keep bootstrap locations discoverable after
-loss of the host configuration directory.
-
-A typical mutation is:
-
-1. Validate the current generation and reserve destination space and resources.
-2. Persist recovery intent, including enough payload or surviving-copy evidence
-   to recover from an interrupted overwrite or replica divergence.
-3. Write data and checksums; issue the required persistence barriers.
-4. Persist the mapping/state commit on the required metadata replicas.
-5. Complete the request, then retire old space only after no reader references it.
-
-The exact protocol differs for sequential writes, conventional overwrites, and
-resets and must be specified before coding the disk format. Conventional mirror
-writes need their own write-hole protection, including XFS metadata writes.
-
-Recovery validates checksums and sequence numbers, replays only committed
-transactions, reconciles physical zone reports, repairs incomplete operations,
-and establishes ownership before exposing writes. Reset uses a new generation
-and durable intent; replay cannot turn an old write into data in a reused zone.
-A journaled reset with no completion may resolve to either pre-reset or reset
-state, but never a mixture presented as consistent.
-
-One host and one daemon own a pool. Use exclusive opens and host-level ownership
-controls; metadata epochs alone do not fence another host. Do not automatically
-assemble conflicting members by choosing the numerically largest generation.
-Degraded membership and stale-member rejoining need a documented authority rule;
-ambiguous recovery stops for operator selection. No multi-host failover claim is
-made without an external fencing design.
-
-CRC/checksum detection and replicas serve different roles. A mirror disagreement
-without trusted checksum/version evidence is not permission to choose a copy
-silently. Corruption beyond the protection policy yields an explicit I/O error.
-Checksums should cover payload, logical identity, and generation to detect
-misdirected writes as well as bit corruption.
-
-## Expansion, replacement, rebuild, and scrub
-
-Implement these as persistent jobs with progress, pause/resume, bounded I/O,
-and restart recovery. A paused job does not abandon its allocation reservations.
-
-| Feature | Initial policy | Later work |
-| --- | --- | --- |
-| Add capacity | Add complete mirror or RAID5 groups; retain old address mappings | Additional qualified group layouts |
-| Grow a volume | Append zone extents after successful platform and filesystem tests | More frontend combinations |
-| Replace a disk | Equal or larger compatible geometry; reconstruct into new zones | Heterogeneous capacity policies |
-| Rebuild | Mirror copy or RAID5 reconstruction, including committed log state; verify before promotion | RAID6 reconstruction |
-| Rebalance | Move whole virtual zones with stable logical addresses | Policy-based placement optimization |
-| Scrub | Check payload, metadata, and RAID5 parity; repair only with authoritative evidence | RAID6 consistency checks |
-| Shrink / change RAID width | Excluded from first release | Explicit evacuation and reshape protocols |
-
-Growing the pool, exposing a larger device, and growing the filesystem are
-separate transactions with separate status. No automatic restriping of existing
-groups is required when adding capacity. Expanding a zoned filesystem remains
-a qualification gate even if the underlying mapping grows successfully.
-
-For rebuild of a busy zone, serialize writes to that zone while copying its
-committed prefix, or implement a proven tail-catchup log. Start with bounded
-per-zone quiescence and let unrelated zones continue. Publish the replacement
-mapping only after verification and a durable commit. Rejoining stale members
-are rebuild destinations, never immediately trusted read sources.
-
-A spare is capacity within the correct failure domain and geometry, not just a
-free byte count. Reserve independent space for rebuild and reclaim so background
-jobs can progress near full capacity. If reconstruction cannot meet redundancy,
-report degraded or unavailable state rather than marking the job complete.
-
-Native zoned mode does not know which filesystem blocks are dead. It may copy a
-zone's committed prefix during relocation, but may not perform filesystem-aware
-compaction. The upper client releases data by reset; only translation/object
-owners can use record liveness for garbage collection.
-
-## Conventional block translation
-
-The second product exports a normal random-write block device over protected
-segments. Choose 4 KiB logical blocks initially unless device compatibility
-requires a different explicit profile. Translate writes using an LBA-to-record
-map, checksummed append records, a persistent transaction log, and checkpoints.
-
-External SSD/Optane storage is an optional cache, never a permanent metadata or
-log tier. Every journal record must reach protected HDD storage, or be superseded
-by an equivalent durable HDD checkpoint before it is retired. HDD-only assembly
-must succeed after removal of all external caches. The default policy also
-preserves every successful write under such cache loss.
-
-Cache modes have explicit completion contracts:
-
-| Mode | Completion rule | Failure consequence |
-| --- | --- | --- |
-| Disposable read cache | Authoritative data remains on protected HDD storage | Cache loss only affects performance |
-| Write-through or batched staging, default | Success after recoverable data and mapping/log state are protected on HDD | Cache loss cannot lose successful writes |
-| Optional future volatile write-back | Ordinary completions are explicitly non-durable; flush/FUA must commit to HDD | Cache loss may lose writes since the last successful durability barrier; not enabled in the first release |
-| HDD CMR buffering | Protected HDD CMR log may establish durability before final SMR placement | Shares HDD failure domains and bandwidth; limited capacity |
-
-Optane means an ordinary supported persistent block device in this design; DAX
-and persistent-memory programming are separate work. Validate persistence
-behavior for each device, but cache power-loss protection does not change the
-requirement that successful durability barriers reach the HDD array.
-
-Destage writes sequential HDD segments, persists their HDD mappings, and then
-retires cache records. Reads may use a validated cache copy of the latest
-committed version. With default durable completion, acknowledged records still
-awaiting final segment placement already have sufficient protected HDD log data
-for recovery. Startup invalidates stale cache generations; a cache must never
-overwrite newer HDD state.
-Discard invalidates mappings transactionally; it does not reset zones containing
-other live records. Write-zeroes must preserve the advertised zero-read contract.
-
-GC copies live records, commits new mappings, waits for readers, then resets the
-old zones. Budget hot/cold separation, cleaning bandwidth, emergency free zones,
-and metadata space. Cache exhaustion triggers bounded backpressure; cache failure
-never silently converts dirty data to a disposable read cache. Planned cache
-removal drains pending work and commits the transition on HDD. Unexpected cache
-loss recovers from HDD; only an explicitly selected future volatile policy may
-lose unflushed writes. No cache record may be pinned forever as sole metadata.
-
-Keep the mapping scalable. A flat 8-byte entry per 4 KiB block costs 2 GiB per
-TiB of exported capacity, before indexes and replication. Use extent compression,
-persistent multilevel mapping, and a bounded RAM cache; measure worst-case random
-workloads before choosing the final format.
-
-Benchmark sustained behavior after the fast tier fills, near-full GC, mixed
-reads/writes, recovery, and concurrent rebuild. Burst SSD throughput is not an
-HM-SMR throughput guarantee.
-
-## Native object and extent engine
-
-The third product calls the storage engine directly, bypassing ublk, filesystem
-allocation, and random-write block translation. Reuse segment framing, recovery,
-checksums, placement, and scheduling; keep object keys independent of block LBAs.
-
-Proposed embedded API concepts are `put`, `get`, `read_range`, `delete`, `list`,
-`append_extent`, `commit_manifest`, and `sync`. These are design vocabulary, not
-existing C++ symbols. Expose opaque stable object/extent handles rather than
-physical LBAs so compaction and rebuild do not break clients.
-
-Begin with immutable extent writes and atomic publication of one object's
-manifest. Add version checks for conditional replacement. A successful durable
-commit survives restart; an unpublished extent is reclaimable. Large objects
-span multiple segments, and small objects are packed into shared segments.
-Define deletion, tombstone retention, listing consistency, and interrupted
-uploads before publishing a stable API.
-
-Future database clients may supply lifetime hints, ordered streams, and explicit
-transaction boundaries. Do not promise arbitrary multi-object transactions,
-POSIX semantics, S3 compatibility, or a distributed consensus system as a
-consequence of having an object API. NFS and SMB gateways additionally need
-directories, permissions, locks, leases, and protocol-specific recovery.
-
-## Networking and PACE
-
-PACE is the required networking dependency for tauSHORA-owned network code.
-The local checkout reviewed for this plan is
-`8c2a4c2b82807249074692662db4be7e36a1be0b` and declares version 0.6.0. Pin and test
-the revision selected for integration rather than relying on a moving branch.
-[PACE repository](https://github.com/TabNahida/PACE)
-
-Use its modular targets: `pace_net` for custom TCP protocols, and appropriate
-HTTP/TLS modules for management or object gateways. Storage uses a separate
-completion-I/O abstraction over liburing. PACE's current io_uring backend is
-socket readiness polling, not a disk-I/O engine or automatic zero-copy path.
-[PACE backend contract](https://github.com/TabNahida/PACE/blob/8c2a4c2b82807249074692662db4be7e36a1be0b/docs/reference/io-backends.md)
-
-Initial administration uses local IPC and a CLI. For remote block access,
-qualify conventional volumes first. Consider existing Linux target stacks as
-an interoperability path, with lifecycle orchestration in tauSHORA; their
-kernel transports are not replaced by PACE. Any native tauSHORA target implements
-its transport with PACE. Begin with one of iSCSI/TCP or NVMe/TCP after a protocol
-cost comparison, rather than implementing both before storage recovery works.
-
-Protocol work includes command parsing, negotiated limits, flush/FUA mapping,
-task aborts, disconnect recovery, authentication, access control, bounded memory,
-and standard initiator tests. One writable initiator owns a non-clustered
-filesystem volume. Multi-initiator writes require reservations/fencing and a
-compatible upper layer. TCP transport does not imply NVMe/RDMA support; PACE
-capability work and RDMA libraries would need a separate decision.
-
-Remote export of native zoned semantics is a later interoperability experiment:
-do not assume an iSCSI LUN or NVMe-oF namespace automatically propagates every
-local zoned operation. Reject unsupported commands and advertise actual limits.
-
-## Runtime and management
-
-Use a bounded per-zone ownership model and sharded queues, with explicit buffer
-lifetimes across submission, cancellation, and completion. A coroutine timeout
-does not undo a submitted disk write. Keep slow zone management ioctls away from
-PACE's network reactors, and return completions through a bounded adapter.
-
-Provide `taushorad` for ownership and job execution and `taushora` for inspection
-and administration. Planned CLI areas are device, pool, volume, job, scrub,
-cache, export, and diagnostics. Mutating operations validate device identity,
-mounted/held state, ownership, and requested protection before execution.
-Produce machine-readable output alongside readable summaries.
-
-Monitor degraded groups, checksum errors, write-pointer divergence, free/dirty
-space, journal pressure, per-device open/active zones, GC amplification, I/O
-latency, rebuild progress, and stalled jobs. Keep diagnostic logging bounded.
-Package a systemd service and udev rules only after the daemon recovery contract
-is tested; daemon restart must never cause automatic reformatting or re-enrollment.
+- **Member**: a zoned device with a protected conventional (CMR) metadata prefix and sequential
+  zones. Linux members are whole HM-SMR disks initialized by `linux-member-create --confirm-empty`
+  (RFC 0012). File-backed members emulate them for tests and the VM lab.
+- **Group (array)**: one `stripe_array` over equal members with one layout and a stripe unit. A
+  **band** is one physical zone index across all members.
+- **Logical zone**: owns at most one band at a time. Full stripes go to the band; the bytes after the
+  last full stripe are the zone's **tail**. Spare bands (`reserved_spares`, by default
+  `min(2, physical zones − logical zones)`) are kept for remaps.
+- **Volume**: a named, non-overlapping list of logical zones. A writer holds the volume's lease; a
+  translated volume's lease keeps raw zone writes and resets out.
+- **Pool**: up to 16 groups. Group 0, the anchor, holds the catalog in a translated volume. A pool
+  volume is a list of whole-zone extents that may span groups.
+- **Embedded index**: a `paged_index` tree in a member's CMR arena. Each array has one for shard
+  CRCs, and each translated volume one for its block map.
+
+Format: native v8 only (RFC 0023 section 3). Opening v5–v7 media fails with `errc::unsupported`;
+such arrays must be recreated (decision D3). Logical open and active zone caps are recorded at
+creation and enforced at admission (see [compatibility.md](compatibility.md#native-zone-limits-format-v8)).
+
+## Metadata: checkpoints, journal and tails
+
+Each member's CMR prefix holds, in order: the `checkpoint_store` banks, the tail slots, the checksum
+index arena, the journal ring, and further index arenas (RFC 0023 3.2).
+
+**Checkpoints.** `checkpoint_store` publishes one payload (at most 192 KiB) with index pages, using
+two banks and a certificate per member (RFC 0001). A torn publication leaves the previous checkpoint
+valid. The payload holds geometry, feature bits, the zone table, volumes, the index directory, the
+journal descriptor and job state. A checkpoint runs:
+
+- when a journal ring is half full or a transaction does not fit;
+- when an index overlay is due (its dirty pages reach their limit);
+- for administration, job publications (rebuild and maintenance progress), membership changes and
+  `close()`;
+- once at every writable assembly, before anything else (rule J4).
+
+Checkpoint publication still issues its member writes through synchronous parallel calls
+(`member_phase`), not the io queues, and holds the commit lock and `state_lock_` exclusive across its
+I/O (RFC 0023 6.2).
+
+**Journal.** `meta/journal` is an append-only log in each member's CMR area (RFC 0023 section 4). A
+transaction is one or more groups of at most `group_max_bytes` (1 MiB). Each group is written with FUA
+to `parity() + 1` members, rotated by LSN; RAID10 writes one mirror pair; RAID0 and single keep one
+copy. Entries are coalesced per-zone deltas (`zone_delta`: generation, state, band, newly sealed shard
+CRCs, tail patch) and block-map deltas (`index_delta`). Each checkpoint starts a new epoch, and the
+rings restart at offset 0. A default ring is `clamp(free auxiliary space / 4, 4 MiB, 1 GiB)` per
+member.
+
+**Tails.** A tail lives in RAM. A commit carries it in the journal (`zone_delta` tail patch), and the
+next checkpoint writes it to the zone's tail slot that the durable checkpoint does not reference
+(rules T1 and T2, RFC 0004 slot format). Partial stripes never reach SMR, so RAID5/6 never does a
+parity read-modify-write.
+
+**Recovery** (`stripe_array::recover`, RFC 0023 4.6): decode the checkpoint, scan every member's ring
+with a bounded resync after a bad header, merge the copies by LSN, and replay complete transactions
+through `journal_replay`. If a later header proves that a durable transaction is missing, assembly
+fails unless `accept_journal_loss` is set (see [durability.md](durability.md#lost-journal-transactions)).
+Then the tails are rebuilt from their slots plus journal patches, and each zone's band is compared
+with the member pointers. A writable assembly writes its recovery checkpoint, reclaims unowned bands
+and marks zones whose band is misaligned for the background remap. A degraded or read-only assembly
+keeps the replayed state in RAM and writes nothing (J8).
+
+**Band ownership (B1).** `band_allocator` tracks a live and a durable owner per band, pins for I/O in
+flight, and the reserved spares. A band is reset or reused only when neither the in-memory state nor
+the durable state (the checkpoint with its epoch's durable transactions replayed) owns it and no I/O
+is pinned on it.
+
+## Write path
+
+Native writes and appends go through `stripe_array::open_view(id)`, which returns a `volume_view`, or
+through the synchronous wrappers (`write`, `append`, `write_volume`, `append_volume`), which use the
+same path (RFC 0023 5.2 and 7.5). The steps:
+
+1. **Budgets.** Before taking any lock (rule R6) the request waits for `queue_depth` member write
+   slots (32 per member), `writeback_bytes` of buffer space (256 MiB) and room under
+   `commit_hard_bytes` (4 MiB) of pending journal state. A thread that waits meanwhile completes its
+   own tickets.
+2. **Admission.** Under `state_lock_` shared and the zone's lock: wait if the zone is busy (reset,
+   finish, remap or drain) or marked for remap; check the lease, generation, write pointer, capacity
+   and the logical open and active caps; assign an append's LBA; split `tail + request` into new full
+   stripes and a new tail.
+3. **Staging or ticket.**
+   - A write that is not FUA, changes no block map, and runs outside the D8 build with
+     `array_options::staging` on, is **staged**: its stripes are encoded into the zone's open batch in
+     RAM and it completes at once. A tail-only write whose zone has nothing in flight goes straight to
+     the RAM tail.
+   - Any other write is a **ticket**: its stripes are encoded under the zone lock and submitted to the
+     member queues in zone order, one write per member (split at 2 MiB), at most one write in flight
+     per member band (`zone_write_depth` 1, a fixed rule of the io queues, not an option).
+   - A batch is closed and written when it reaches `zone_batch_bytes` (default
+     `min(8 MiB × data members, writeback_bytes / 16)`, at most 1,024 stripes), when its zone fills or
+     drains, when a FLUSH or FUA forces it, under budget pressure, or by the staging timer
+     (`staging_interval`, 50 ms) once it heads its zone's queue. A written batch is a ticket without an
+     owner request.
+4. **Member queues.** Member writes complete on the thread that submitted them (RFC 0023 7.1).
+5. **Install.** When a ticket's writes have completed and it heads its zone's ticket list, the
+   installer, under `state_lock_` shared and the zone lock, seals its stripes in the zone's completed
+   state, appends their shard CRCs to the checksum overlay and the pending journal state, stages
+   block-map changes (from pages the request prefetched without a zone lock), and marks the zone
+   dirty. It also installs every following ticket that is ready, whoever owns it. A non-staged
+   request completes here, a FUA request after its commit.
+6. **Commit.** A capture takes, under the commit lock and `state_lock_` exclusive, only pointer swaps
+   of the dirty zones' pending tails and CRCs, the dirty indexes' changes and the changed band
+   owners. With the lock released it encodes the groups, flushes every data flush domain written
+   since the last barrier, and writes each group's replicas with FUA. Then the captured state becomes
+   durable, waiters whose target it covers wake, and released bands become reclaimable. A failure
+   poisons the array.
+
+**Coverage.** A completion number is assigned to every completed request. A commit makes durable
+only up to the oldest completion that a staged or in-flight batch still holds (`covered_cut`), so a
+commit never claims a request whose bytes are still in RAM batches. A FLUSH forces every batch tagged
+at or before its target in every zone of the array, waits for them, and requests a capture; it stops
+when the target is durable. A zone needs at most two such rounds.
+
+**Who runs commits.** `array_options::threads = 0` (the default, and every simulator test) is inline
+mode: FLUSH, FUA, reset, finish and `tick()` run the commit on the calling thread, and the owner calls
+`tick()` for the staging timer, the 5 s spontaneous commit (`commit_interval`) and one remap quantum.
+The ublk lab and the CLI use inline mode; the lab calls `tick()` about every 100 ms. With
+`threads > 0` one commit thread per array runs every commit: for FLUSH or FUA waiters, at
+`commit_soft_bytes` (256 KiB) of pending state, `commit_interval` after the oldest uncommitted
+completion, and for the staging timer and remap quanta. Group commit: FLUSHes that arrive during a
+commit share the next capture; one transaction is in flight at a time.
+
+**Zone operations.** Reset sets the zone busy, waits for its tickets, drops staged batches with their
+data, starts a new generation, commits synchronously and only then releases the band (B1). Finish
+writes every batch, commits, then finishes the physical band. Open and close change only volatile
+state. A write that fills a zone finishes its bands before the commit.
+
+**Pool and block.** `storage_pool::mutex_` is a plain mutex today, held across each synchronous
+array call, so pool I/O is serialized; RFC 0023 6.1 and 6.4 plan a shared mutex held shared for I/O. A
+translated write whose data lies outside group 0 writes the data with FUA in its group, then applies
+the map change in group 0. A pool FLUSH commits groups 1..n, then group 0. `block_volume` is in
+maintenance mode (decision D5): one mutex per volume, synchronous, with no asynchronous API. Its
+writes change a block map, so they are never staged; the record and its map change share one
+transaction (rule J3).
+
+## Read path
+
+Reads are synchronous: `volume_view::submit` completes a read before it returns (RFC 0023 section 8,
+S1-15).
+
+1. **Snapshot.** Under `state_lock_` shared and each zone's lock: the installed fields (band,
+   generation, sealed count), a copy of staged and tail bytes, the shard CRCs of every stripe to read,
+   and a pin on the band.
+2. **I/O without locks.** Shards found in the stripe cache are used directly. The rest are read in one
+   `io::batch`: one run of contiguous shards per member, all members at once. Each shard is checked
+   against its CRC.
+3. **Degraded decode.** A stripe with a CRC mismatch or an unavailable member is decoded from the
+   other shards (`read_stripe`, also one parallel batch), and the result is checked against every
+   other shard present. RAID0 fails such a read.
+4. **Retry.** If the zone's generation or band changed meanwhile (a racing reset or remap), the read
+   is redone against the new state. After 8 retries an attempt keeps `state_lock_` shared across its
+   I/O, so a read always progresses.
+
+Data comes from three places: below the installed sealed count from the members, staged batches and
+the tail from RAM, and beyond the completed write pointer zeros.
+
+Normal reads never read or re-encode parity; they check shard CRCs only. Parity is checked by scrub,
+degraded reads, and rebuild, maintenance and remap copies (RFC 0023 5.5). Verification after a write
+(`stripe_verification::on_commit`) is used only by tests and the D8 build; the default is `on_read`.
+
+**Stripe cache.** The stripe cache (part of the array's `read_state`) keeps verified data shards in an LRU of `stripe_cache_bytes`
+(64 MiB), keyed by zone, generation, band, stripe and shard, and checked against the shard's current
+CRC. Reset, band changes, rebuild, replacement and recovery invalidate it; staged data and tails are
+never cached. Scrub, rebuild, maintenance and remap copies bypass it.
+
+**Read-ahead.** A stream read contiguously three times gets a window that starts at 2 stripes and
+doubles up to `readahead_window` (8 MiB), refilled when half is consumed. All windows together fit in
+half the cache (`readahead_streams`, 16, are tracked). Prefetch that would exceed
+`read_inflight_bytes` (64 MiB) is dropped; demand reads never wait for that budget. A prefetched shard
+is dropped from the cache once a demand read has consumed it to its end.
+
+**RAID10.** Each data shard is read from one copy: the one with fewer reads in flight from other
+threads, then the one whose last read ends where this read starts, so a sequential stream stays on
+one copy.
+
+Translated volumes keep a decoded map-page cache (4,096 pages per volume in the ublk lab).
+
+## Jobs
+
+An array's jobs share its jobs lock (rank L3d), so their quanta never overlap. A rebuild or
+maintenance step, like administration, closes admission, waits for in-flight requests to drain,
+writes every staged batch, and then holds the commit lock and `state_lock_` exclusive across its I/O.
+The remap job holds only L3d and takes `state_lock_` shared for its reads, like a read.
+
+| Job | Driver | Persistence | Reference |
+|---|---|---|---|
+| Member rebuild after replacement or repair | `step_rebuild`, in quanta | Progress published by checkpoints | RFC 0007, 0021 |
+| Maintenance: scrub and intra-group relocation (`rebalance`) | `step_maintenance`, in quanta | Completed zones and pause state in checkpoints | RFC 0009 |
+| Recovery remap | Commit thread, or `tick()` / `step_remap` in inline mode | None: recomputed at each writable assembly | RFC 0023 5.4 (S1-13) |
+| Pool zone move and balance | `storage_pool` steps | Pool catalog | RFC 0010, 0019, 0022 |
+| Block segment GC | `block_volume` steps, or a deferred write | Restarts from the durable map | RFC 0006, 0015 |
+
+**Recovery remap.** A writable assembly marks every non-full zone whose band some member holds at a
+pointer other than `sealed × unit`, or has finished. The remap job copies one marked zone at a time
+into a spare band, in quanta of `max_bytes` per member (default 1 MiB, rebuild's budget), verifies the
+copy, installs the new band and commits it at once, then reclaims the old band. Reads continue from
+the old band. A write to a marked zone boosts it to the front and waits. A copy that cannot read the
+old band or verify the spare fails only that zone. The job is not persistent and has no journal entry
+of its own.
+
+A pool move or balance step flushes the source group before the catalog freezes the zone and the
+destination before the catalog points to it. Block GC on a pool flushes the pool before it resets a
+victim segment.
+
+## Concurrency
+
+Locks are acquired in increasing rank only (RFC 0023 6.1 has the full table):
+
+| Rank | Lock | Protects |
+|---|---|---|
+| L1 | `storage_pool::block_transaction_mutex_` | pool roster versus translated transactions |
+| L2 | a user `block_volume::mutex_` | one translated volume |
+| L3 | `storage_pool::mutex_` | pool state; a plain mutex today (RFC 0023 plans shared for I/O, exclusive for administration) |
+| L3c | the pool catalog's `block_volume::mutex_` | catalog writes |
+| L3d | array jobs lock | administration and jobs, one at a time |
+| L3e | array commit lock | the one commit or checkpoint in flight |
+| L4 | `state_lock_` (writer-preferring shared mutex) | zone table shape, volumes, index directory, capture cut |
+| L5 | per-zone lock | one zone's runtime fields |
+| L6 | `band_allocator` mutex | band owners, pins, spares |
+| L7a, L7 | index stage lock, `paged_index` mutex | one index's overlay and tree |
+| L8 | journal pending lock | completion numbers, coverage, waiters |
+| L9 | io queue inboxes | |
+
+The buffer pool and read-state (stripe cache) mutexes are unranked leaves.
+
+Rules (RFC 0023 6.3): no thread holds L4 or L5 while waiting for device I/O or a commit; long
+per-zone operations set the zone `busy` instead. Budget waits happen before L4. L3d to L8 are
+`ranked_mutex` types in every build, and an out-of-order acquisition aborts. The known exceptions to
+"no L4 across I/O" are checkpoints and job steps (L4 exclusive), a read after 8 retries (L4 shared),
+and cold index page loads under L7.
+
+Foreground requests count as operations. Jobs and administration close admission and drain the
+operations before their exclusive section, so a job never runs beside a request.
+
+## I/O engine
+
+`io/io.hpp` defines the freestanding interface (RFC 0023 section 7): a caller-owned intrusive
+`io::request` with a function-pointer completion, and an `io::queue` per device whose `submit` never
+blocks and never fails for capacity. There is no ordering between requests: a barrier means waiting
+for the completions one depends on, then submitting `flush`. Completions are delivered to the
+submitting thread in its own `reap`. A short or failed write is never retried.
+
+`io::engine` (hosted) gives each device of an array its queue:
+
+| Backend | Behaviour |
+|---|---|
+| `inline_only` | Executes on `submit`, completes on `reap` on the caller's thread. Deterministic. |
+| `threads` | One worker thread per device calling the synchronous device API. |
+| `simulated` | Completes the caller's pending requests in a seeded order, keeping writes and zone operations of one zone in order. Used by the concurrency tests (F8). |
+| `uring` | One io_uring ring and one issuer thread per device view, O_DIRECT, `RWF_DSYNC` for FUA and `FSYNC` (datasync) for flush; zone operations and unaligned buffers run on a helper thread in their zone's order. Optional: xmake `--uring=y`. |
+| `automatic` | `uring` for Linux members when built in and working, else `threads` for devices with independent member I/O, else inline. |
+
+`io::batch` submits a set of requests and waits for all of them; it never returns with one in flight.
+`io::buffer_pool` supplies 4 KiB-aligned buffers so the journal and member runs can take the ring.
+The Linux adapter tracks a submitted write pointer per band instead of reporting the zone on every
+write. A simulated power cut or a backend fault is recorded in the engine;
+`io::engine::abandon_all` then drops every thread's requests, and the array is poisoned.
+
+What goes through the queues: foreground member writes (tickets and batches), reads, the journal
+barrier and FUA writes, and every member zone operation. Checkpoint publication does not (see above).
+
+## Frontends
+
+- **`shora` CLI** (`apps/shora`): one process per command. It assembles the array or pool, runs the
+  command and calls `close()`, which commits and checkpoints.
+- **ublk lab** (`apps/lab`, xmake `--ublk_lab=y`, disposable VMs only): native, pool, translated and
+  paired XFS exports. The native export serves each ublk tag as one asynchronous `volume_request`
+  (S1-16); pool and translated exports are synchronous. All exports advertise a volatile write cache
+  and FUA except in the D8 build. A poisoned array or pool group, or the daemon's exit, fails the
+  device; `UBLK_F_USER_RECOVERY` is never set. A FUA write or FLUSH still stalls its queue while it
+  commits (RFC 0023 7.5). `--native-batch-mib` sets `zone_batch_bytes`.
+- **`control`**: a same-UID Unix socket for live pool administration (RFC 0019). The owning event loop
+  executes the commands.
+
+## Testing infrastructure
+
+The deterministic suite (`shora_tests`) runs the real engine on memory devices that separate durable
+media from a volatile device cache. A simulated power cut keeps a chosen image (`power_cut_policy`:
+drop all, persist all, prefix, random subset) under either pointer model, and the next assembly
+starts from it. Fault matrices F1–F11 (RFC 0023 10.3) and the older suites check recovered state
+against independent oracles. The concurrency cases run threaded arrays over seeded simulated queues,
+and CI also runs them under ThreadSanitizer. The file-backed integration scripts in
+`tests/integration/` run the CLI in separate processes. `benchmarks/` holds the timing model, the
+tmpfs harness, the parity benchmark and the translated steady-state workload; see
+[benchmarks/README.md](../benchmarks/README.md).

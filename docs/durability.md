@@ -1,295 +1,291 @@
-# HDD durability and failure simulation
+# Durability contract
 
-Status: initial design requirements, 2026-11-20. These are implementation and
-release gates, not claims of completed validation. This specification applies
-to native mirror and RAID5 volumes from their first implementation, and later
-to block translation and the object engine.
+Status: the contract of the code on branch `s1` after RFC 0023 increments S1-1 to S1-16, 2026-12-11.
+[RFC 0023](rfcs/0023-write-back-journal-and-async-io.md) section 2 is the normative statement; this
+page restates it for users and adds what failures do. Simulation backs every claim here; real-disk
+power-cut tests have not been run (see "Limits of the evidence").
 
-## Safety contract
+## Principles
 
-1. HDD members are the durable authority for array identity, membership, volume
-   allocation, layout, data, logs, checkpoints, and resumable jobs. A new host
-   must be able to assemble a supported healthy array using only its HDD members.
-2. Writes follow standard volatile-write-cache semantics ([RFC 0023](rfcs/0023-write-back-journal-and-async-io.md)
-   section 2). A write completes once its bytes are held by the members, possibly
-   in a volatile drive cache, or by tauSHORA's bounded RAM write-back state. FLUSH
-   and FUA are the only durability points: everything completed before a
-   completed FLUSH, and every completed FUA write, is recovered from HDD members
-   alone within the member-failure budget. Writes completed after the last FLUSH
-   may be lost as a suffix per zone (see "Write-back contract" below).
-3. A successful flush/FUA must persist its required data, mapping, and ordering
-   dependencies on HDD. It is not satisfied by flushing an external cache.
-4. No sole durable state may remain permanently on SSD/Optane. Caches must be
-   drainable, removable, and reconstructible from HDD. Historical log bytes need
-   not be retained forever: a committed HDD checkpoint may replace their state.
-5. Recover acknowledged data within the specified fault model. Beyond it, detect
-   uncertainty and stop or return explicit errors; never manufacture successful
-   reads, silently select conflicting history, or repair from untrusted data.
-6. Reclaim/reset may not destroy the last recoverable committed version. Metadata
-   protection must be at least as strong as the advertised data protection.
+1. HDD members are the durable authority for array identity, membership, volume allocation, layout,
+   data, the journal, checkpoints and resumable jobs. A new host assembles a healthy array from its
+   HDD members alone.
+2. Writes follow standard volatile-write-cache semantics. FLUSH and FUA are the only durability
+   points.
+3. A successful FLUSH or FUA persists its data, mappings and ordering dependencies on HDD members. It
+   is never satisfied by an external cache.
+4. No durable state lives only on SSD or Optane. The record cache holds copies of completed
+   translated records, taken at write completion, before any FLUSH. It is never authoritative: each
+   entry is keyed by a fresh attachment UUID per `set_cache` plus the record's sequence and CRC, so
+   nothing in it survives a reassembly, and it can be removed at any time. Journal bytes need not be kept forever: a durable
+   checkpoint replaces them.
+5. Within the fault model, recovered data is data that was written. Beyond it, tauSHORA returns an
+   explicit error or refuses to assemble. It never manufactures data or silently picks one of two
+   conflicting histories.
+6. A reset or reclaim never destroys the last recoverable committed version (invariant B1). Metadata
+   is protected at least as strongly as data.
 
-## Write-back contract
+## Terms
 
-Native zoned volumes (`stripe_array` and pool zoned volumes) give these
-guarantees after power loss with up to `parity()` lost members, per logical zone
-(RFC 0023 2.2):
+- **Completed**: the request's completion has been reported with success. Its bytes are then held by
+  the members (possibly in a volatile drive cache) or by tauSHORA's bounded RAM write-back state.
+  Frontends acknowledge only completed requests.
+- **Durable**: recoverable after power loss from the HDD members alone, with up to `parity()` members
+  lost.
+- **FLUSH**: completes only after every request that completed before the FLUSH was submitted is
+  durable, in every volume of the array.
+- **FUA write**: completes only after the write itself is durable. The implementation also makes every
+  request completed before it durable.
 
-- The recovered write pointer is at least the pointer after the last write that
-  completed before the last completed FLUSH, and at most the largest pointer any
-  completed or in-flight request would produce. It may fall inside a request, at
-  a stripe boundary or at a tail boundary that is a multiple of the block size.
-- Data below the recovered pointer is the data written there, in submission
-  order, verified by stripe checksums, parity and tail CRCs. Each logical block is
-  atomic. Unrecoverable data is an explicit error. Above it, reads return zeros.
-- An append that completed is either wholly present, absent, or present as a
-  prefix. Writes in different zones have no ordering guarantee before a FLUSH.
-- Reset, finish, volume allocation and growth, index creation, jobs and
-  membership changes are durable on completion. Open and close are volatile: an
-  open zone comes back closed or empty.
+## When data is durable
 
-Partial-stripe tails live in RAM until a FLUSH or FUA journals them, and reach
-their tail slots only at checkpoints. A write's full stripes are staged in RAM
-too: a write that is not FUA and changes no block map completes once its stripes
-join its zone's batch (RFC 0023 5.2, S1-12b). A batch goes to the members'
-volatile caches when it reaches its size (by default min(8 MiB per data member,
-writeback_bytes / 16)), when its zone fills or drains, under write-back memory or
-queue-depth pressure, by the staging timer once it heads its zone's queue (up to
-about two `staging_interval`s of 50 ms after it opened with a commit thread; in
-inline mode only when `tick()` runs), or when a FLUSH or FUA forces it. A FLUSH forces every batch holding a
-request completed before it, in every zone of the array, waits for them, then
-commits; it needs at most two such rounds per zone. A reset drops its zone's
-staged batch with the data. A commit flushes each written flush domain once,
-then writes the journal group with FUA (`replicas` writes). A 4 KiB write
-without FLUSH issues no flush; a FLUSH costs at most one flush per data flush
-domain plus `replicas` FUA writes, unless it becomes a checkpoint. A 5 s timer
-(`tick()`) commits written state on its own, batches the staging timer wrote
-included, so unflushed data rarely stays in RAM for more than a few seconds; that
-is never promised. Starting a member replacement, rebuild or maintenance step, or
-`close()`, writes every staged batch first.
+### Native zoned volumes
 
-Process death equals power loss for RAM state. If the process dies, or a failed
-mutation poisons the array, completed but unflushed data is lost even though the
-disks keep power. A poisoned array fails every later request, FLUSH included,
-with EIO until reassembly; it never reports a successful FLUSH. Destroying an
-array issues no I/O; `close()` is the clean shutdown, which commits and
-checkpoints. Frontends advertise a volatile write cache and FUA.
+This covers `stripe_array` volumes and pool zoned volumes (RFC 0023 2.2). After power loss with up to
+`parity()` lost members, per logical zone:
 
-Translated block volumes (`block_volume`, on an array or a pool) follow the same
-write-back contract per 4 KiB block (RFC 0023 2.3): after power loss each block
-holds the value of the last write or discard completed before the last completed
-FLUSH, the value of a later completed one, or the value of one in flight, and
-never another block's data or a torn block. Unflushed blocks have no ordering
-guarantee. Creating a translated volume is durable on completion. GC never
-resets a segment the durable map references: on a pool it flushes the pool first.
+- **Write pointer.** The recovered pointer is at least the pointer after the last write that completed
+  before the last completed FLUSH, and at most the largest pointer any completed or in-flight request
+  would produce. It may fall inside a request, at a stripe boundary or at a tail boundary that is a
+  multiple of the block size.
+- **Lost suffix.** Writes completed after the last FLUSH may be lost, as a suffix of the zone.
+- **Data below the pointer** is the data written there, in submission order, verified by shard CRCs,
+  parity and tail CRCs. Each logical block (512 B or 4 KiB) is atomic. Data that cannot be recovered is
+  an explicit error. Reads at or above the pointer return zeros; stale physical bytes are never
+  exposed.
+- **Appends.** An append that completed at LBA `L` with `n` blocks is afterwards wholly present,
+  absent, or present as a prefix `[L, pointer)`.
+- **Requests that never completed** may be partly visible, as a prefix, but never beyond their own
+  range and never out of order within a zone.
+- **Reset and finish** are durable on completion. A completed reset never comes back, and no
+  old-generation data is ever readable.
+- **Open and close** are volatile. A zone that was open comes back closed (pointer above zero) or
+  empty; a full zone stays full.
+- **Administration**: volume allocation and growth, index creation, job state and membership changes
+  are durable on completion; each publishes a checkpoint.
+- Unflushed writes in different zones have no ordering guarantee.
 
-A pool commits its groups separately. A translated write whose data lies
-outside group 0 writes the data with FUA in its group, then applies the map
-change in group 0, which waits for the next FLUSH. A pool FLUSH commits data
-groups 1..n, then the anchor group 0, whose block maps may reference their
-records; since cross-group data is already durable before its map change
-exists, committing the anchor last is defence in depth, and no test can tell
-the two orders apart.
+### Where a completed write waits
 
-Dead-space rule: after a crash, records past the durable map's summary of a
-segment are dead space, whatever group holds the segment by then (a pool move
-may carry it into group 0). They are never replayed or read, and GC reclaims
-them. Only a data group can commit records ahead of the map, and no completed
-FLUSH covered them, so 2.3 allows the old values. On one array, and in group 0,
-a record and its map change share one transaction (J3).
+Before a FLUSH, a completed write's bytes can be in three places:
 
-A pool migration or balance step flushes the source before the catalog freezes
-it and the destination before the catalog points to it. Catalog commits flush
-the catalog, so pool administration stays durable on completion. A failed group
-flush or close poisons the pool: every later pool I/O fails with EIO until
-reassembly. `close()` of a pool or array is the clean shutdown; destroying one,
-or a block volume, issues no I/O.
+1. **The RAM tail.** Bytes after the zone's last full stripe stay in RAM. A commit carries them in the
+   journal, and the next checkpoint writes them to a tail slot. Partial stripes never reach SMR.
+2. **A staged batch.** A write that is not FUA and changes no block map completes once its full
+   stripes are copied into its zone's open batch in RAM (RFC 0023 5.2, S1-12b). A batch goes to the
+   members when it reaches `zone_batch_bytes` (default `min(8 MiB × data members,
+   writeback_bytes / 16)`, at most 1,024 stripes), when its zone fills or drains, under write-back
+   memory or queue-depth pressure, when a FLUSH or FUA forces it, or by the staging timer.
+3. **The members' volatile caches.** Writes that are not staged and not FUA (writes that change a
+   block map, and writes with staging off) complete once their member writes complete, before any
+   member flush. A FUA write completes only after its commit.
 
-The compile-time option `per_request_durability` (xmake
-`--per_request_durability=y`, decision D8) makes every write FUA, so every
-acknowledged write is durable on completion, and keeps on-commit stripe readback.
-Nothing is staged in that build. It is experimental, gets no performance work
-and has no runtime switch.
+Two timers and two size limits bound how long this usually lasts. None of them is a promise:
 
-Mirrors tolerate one lost member per two-way group. RAID5 tolerates one lost member
-per group, including a crash at any supported persistence boundary. Additional
-unrecoverable sectors or corruption can exceed that budget. Multiple metadata
-copies on the same HDD do not create independent member-failure protection.
-The initial design assumes devices honor successful persistence barriers;
-simulate dishonest barriers as an out-of-contract detection experiment, without
-claiming software alone can guarantee data that the hardware never persisted.
+- **Staging timer** (`staging_interval`, 50 ms). A batch that has waited this long is written once it
+  heads its zone's queue. With a commit thread that takes up to about two intervals. In inline mode the
+  timer runs when the owner calls `tick()`; the ublk lab calls it about every 100 ms. Batches are also
+  written when they fill or under memory pressure (above).
+- **Spontaneous commit** (`commit_interval`, 5 s). Once a completed request has waited this long, a
+  commit makes the installed state durable. It forces no batch: data still in a staged batch waits for
+  the staging timer first. In inline mode the timer runs from `tick()`.
+- **Pending journal state.** In threaded mode the commit thread also commits once
+  `commit_soft_bytes` (256 KiB) of journal state is pending. In both modes a request waits at
+  admission while `commit_hard_bytes` (4 MiB) is pending, until a commit empties it; in inline mode
+  the waiting thread runs that commit itself.
 
-## Array metadata on HDD
+A commit flushes each data flush domain written since the last commit once, then writes the journal
+group to `parity() + 1` members with FUA. So a 4 KiB write without FLUSH issues no member flush. A
+FLUSH forces every batch holding a request completed before it, in every zone of the array, waits for
+those writes, then commits; it repeats until its target is durable, at most two rounds per zone
+(RFC 0023 4.4). A FLUSH with nothing pending issues no I/O. A commit becomes a checkpoint instead when
+a ring is half full, the transaction does not fit, or an index overlay is due.
 
-The first format RFC must describe byte layouts, checksums, update ordering,
-validity rules, and recovery decisions for each record below.
+Starting a member replacement, rebuild or maintenance step, and `close()`, write every staged batch
+first. `close()` is the clean shutdown: it commits and checkpoints. Destroying an array, pool or block
+volume issues no I/O and loses unflushed state, as power loss would.
 
-| Record family | Required durable information |
-| --- | --- |
-| Bootstrap/superblock | Magic, format version, incompatible features, array/member UUIDs, device identity, geometry and metadata locations |
-| Membership | Group membership, slot/role, layout version, epochs, committed transitions and stale/removed member status |
-| Volume map | UUID, mode, logical geometry, ownership, extent map and allocation generation |
-| Zone/stripe map | Physical placement, logical generation, committed prefix, stripe membership, checksum locations and pending log-backed data |
-| Journal/checkpoint | Transaction identity, predecessor/sequence, record length/checksum, commit state, checkpoint roots and covered log range |
-| Background jobs | Operation identity, source/destination generation, progress, reservations and publication state |
+### Translated block volumes
 
-Reserve metadata and recovery capacity before advertising usable volume space.
-CMR metadata regions on HDD members are the first profile. Disks without enough
-CMR need a separately qualified append-only metadata profile: discoverable
-rotating anchors, at least two checkpoint areas, and log-zone reclamation that
-always leaves a recoverable root. Cache devices cannot supply missing HDD space.
+`block_volume`, on an array or a pool (RFC 0023 2.3). After power loss each 4 KiB logical block holds
+one of:
 
-Replicate bootstrap and recovery-critical records across independent HDD members.
-For the initial one-member-failure policy, a committed redo payload and its map
-must retain a complete recoverable copy after any one member is removed; two
-independent copies are a lower bound, not a substitute for a full commit protocol.
-Metadata placement, record generations, and degraded-mode rules must be specified
-alongside the data layout. Reserve resources for repairing metadata itself.
+- the value of the last write or discard that completed before the last completed FLUSH;
+- the value of a later write or discard that completed;
+- the value of a write that was in flight at the crash.
 
-Prefer explicit binary encodings and bounded lengths. Validate arithmetic,
-addresses, format features, and checksums before allocating memory or issuing
-I/O from an on-disk record. Unknown incompatible versions fail safely. Checksums
-include logical identity and generation so a valid record at the wrong address
-cannot be mistaken for the intended one.
+It never holds a value never written to that block, another block's data, or a torn block. Unflushed
+blocks have no ordering guarantee. Creating a translated volume is durable on completion. Translated
+writes change the block map, so they are never staged: the record and its map change commit in one
+journal transaction (rule J3). GC never resets a segment the durable map references; on a pool it
+flushes the pool first.
 
-## Assembly and recovery
+### Pools
 
-Assembly begins read-only. Inspect independent bootstrap copies, identify pool
-and member identities, validate geometry and format compatibility, and establish
-the authoritative committed history before enabling writes. Device path changes
-or cable reorder must not change member roles. Reject foreign or duplicate member
-identities and quarantine stale members instead of automatically incorporating
-them into reads or rebuild sources.
+A pool commits each group separately. Catalog commits flush the catalog, so pool administration
+(volume creation and growth, moves, balance) stays durable on completion.
 
-Do not use the largest generation number or a checksum-valid isolated record as
-sufficient proof of authority. The M1 RFC must specify commit evidence, expected
-participants, and the rules for interrupted membership transitions. If surviving
-evidence cannot distinguish histories, refuse writable assembly and preserve
-diagnostics for operator-directed recovery. Initial degraded writes are disabled
-unless their authority and recovery rules have separately passed testing.
+- A translated write whose data lies outside group 0 writes the data with FUA in its group, then
+  applies the map change in group 0, which waits for the next FLUSH.
+- A pool FLUSH commits data groups 1..n, then the anchor group 0, whose block maps may reference their
+  records. Cross-group data is already durable before its map change exists, so committing the anchor
+  last is defence in depth.
+- A FUA pool write makes every request completed before it durable, in every group.
+- A move or balance step flushes the source group before the catalog freezes the zone, and the
+  destination before the catalog points to it.
+- After a crash, records past the durable map's summary of a segment are dead space, whichever group
+  holds the segment by then. They are never replayed or read, and GC reclaims them. Only a data group
+  can commit records ahead of the map, and no completed FLUSH covered them, so the old values are
+  allowed.
 
-Select a consistent checkpoint and replay its valid committed log. Reconcile
-each logical zone with the physical write pointers and pending intents. Resolve
-or quarantine partial writes/resets before exposing the volume. Incomplete
-transactions can leave orphan records; they must not publish a mixed mapping or
-overwrite an unrelated committed version. Repeated recovery must be idempotent.
+A failed group flush or close poisons the pool: every later pool request fails with EIO until
+reassembly.
 
-An offline inspector must report members, metadata copies, rejected records,
-and recovery decisions without modifying disks. Repair writes are explicit and
-preserve the original evidence where possible. Losing the host configuration or
-external cache must not force array creation, formatting, or data initialization.
+### Per-request durability (D8)
 
-## Mirror and RAID5 transaction boundaries
+The compile-time option `per_request_durability` (xmake `--per_request_durability=y`, decision D8,
+RFC 0023 2.5) makes every write, append and discard FUA, so every completed write is durable on
+completion. Nothing is staged, and writes are read back before they complete
+(`stripe_verification::on_commit`). Frontends then advertise neither a volatile write cache nor FUA.
+The option is experimental, gets no performance work and has no runtime switch. The whole test suite
+passes in this build (RFC 0023 10.2).
 
-The shared transaction protocol records intent, protects payload/recovery
-evidence on HDD, publishes committed mappings, and retires obsolete records only
-after readers and recovery no longer need them. Conventional HDD metadata
-overwrites require journaling too; mirroring alone does not make an interrupted
-overwrite atomic.
+## What failures do
 
-For RAID5, the protocol must distinguish log-backed committed partial stripes
-from sealed parity stripes. A small write may complete from a replicated HDD
-redo log before the final stripe fills. Its published state must identify which
-bytes are authoritative and how they are recovered with any one member absent.
-On sealing, persist data/parity/checksums, then the mapping transition, then retire
-the redo log. A crash at each step must recover either the log-backed state or
-the sealed state without losing an acknowledged update.
+### Power loss or crash
 
-Parity consistency alone cannot identify the correct history or always locate
-corruption. Use checksums and transaction versions; if reconstruction exceeds
-the available redundancy, return an explicit error. Rebuild and scrub cannot
-silently declare success while dropping unreadable ranges.
+On the next assembly, tauSHORA decodes the last durable checkpoint and replays the journal's
+complete transactions (RFC 0023 4.6). Everything a completed FLUSH or FUA covered comes back, with
+the guarantees above. A trailing transaction with no complete copy on any member is dropped; no
+FLUSH or FUA waited for it, because a commit completes only when every group is durable on every
+replica (rule J2).
 
-## External cache semantics
+Each zone's band is then compared with the member write pointers:
 
-The default cache can accelerate reads, coalesce writes, and stage transfers.
-Write completion still waits for recoverability on HDD. This can reduce random
-work and improve batching, but does not promise SSD-only durable write latency.
-Disk CMR regions may hold the protected redo log and later destage into SMR.
+- A member pointer **ahead** of the committed sealed count means stripes were submitted but not
+  committed. They are not visible.
+- A member pointer **behind** it means durable data was lost on that member. Those shards are treated
+  as missing, and reads reconstruct them from the other members.
+- In both cases, and for a band finished while its zone is not full, the zone is marked for the
+  background remap (S1-13). The remap copies the verified data to a spare band before the zone takes
+  writes again. Reads go on from the old band meanwhile.
 
-Every cached entry carries array/volume identity, logical generation, version,
-and integrity information. On restart or reattachment, validate it against HDD
-authority; invalidate stale or foreign entries. Dirty eviction may occur only
-after the required HDD state is durable. Use bounded occupancy and age policies
-for destage. If HDD destage is blocked or space is exhausted, apply backpressure
-or fail pending operations; never discard the only recoverable payload.
+A writable assembly then writes one recovery checkpoint before it accepts requests. A crash during it
+replays the same journal again. Repeated recovery gives the same state.
 
-If a future optional volatile write-back mode is introduced, ordinary completion
-must explicitly mean accepted into a volatile cache. Flush/FUA and any explicit
-durable acknowledgement still require HDD persistence. Cache loss may lose
-unflushed writes in that mode, even if the SSD had power-loss protection. It is
-excluded from the first release and cannot silently replace the default policy.
+### Process death and poisoning
 
-## Deterministic in-memory virtual devices
+Process death equals power loss for everything in tauSHORA's RAM (RFC 0023 2.7). If the daemon dies,
+any completed write that no FLUSH or FUA covered may be lost, even though the disks keep power: data in
+RAM tails and staged batches, and also stripes already on the members that no commit recorded. The ublk lab therefore fails the block device when the daemon exits and never re-attaches a
+new daemon under a live mount (`UBLK_F_USER_RECOVERY` is never set). The filesystem sees I/O errors,
+as with a failed disk that had a volatile cache.
 
-Implement a production-compatible device interface with an in-memory backend.
-Tests must use the actual storage engine, metadata codec, and recovery code,
-replacing only the device, clock, and scheduling adapters.
+A failed commit, a failed member write, or another failed mutation **poisons** the array. A poisoned
+array fails every later request, reads, reports and FLUSH included, with EIO (`errc::io`) until it is
+reassembled, and it never reports a successful FLUSH. Its unflushed RAM state is lost. A poisoned
+array or pool group makes the ublk lab fail the device. Reassembly recovers the durable state as
+after power loss.
 
-Each virtual HDD or cache has two distinct layers: durable media bytes and zone
-state, plus volatile device-cache/pending-command state. The test harness owns
-the media layer independently of the engine. A simulated power cut destroys the
-engine, host queues, and volatile device state but retains the selected persisted
-media image. Restart constructs a fresh engine from that image. RAM allocation
-does not mean the simulated device is volatile; this separation models durability.
+### Torn writes
 
-Parameterize sector size, zone length/capacity, conventional regions, open/active
-limits, write caching, persistence behavior, and device identity. Include profiles
-where payload persistence and observed pointer progress diverge after failure,
-subject to the chosen device model. Do not implement a convenient simulator
-whose writes always persist atomically or whose errors always leave state intact.
+- **Data stripes.** A stripe counts only once a journal transaction records it, and that happens only
+  after its member writes completed and a member flush covered them (rule J1). A torn stripe is beyond
+  the committed sealed count and is never read; its zone is remapped.
+- **Journal groups.** A group whose payload CRC fails on one member is damaged there, and another
+  replica supplies it. A torn header makes the scan resync within one `group_max_bytes` window.
+- **Checkpoints.** The checkpoint store keeps the previous checkpoint until the new certificate is
+  durable (RFC 0001). The previous epoch's rings are rewritten only after a newer checkpoint is
+  durable (rule J4), so a torn checkpoint falls back to the old checkpoint plus its journal.
+- **Tails.** A checkpoint writes a changed tail to the slot the durable checkpoint does not reference
+  (rule T2), so a torn tail slot never destroys the referenced copy.
 
-The scheduler can stop between submission, physical effects, persistence, and
-completion. Test accepted writes with lost completions, late completions after
-timeouts, torn sectors/records, and out-of-order persistence before a barrier.
-Successful barriers enforce the modeled durability guarantees. Virtual time
-keeps timeouts reproducible without real sleeps.
+### Member loss
 
-Support seeded random histories, exhaustive short traces around transactions,
-and explicit scripted scenarios. A failure artifact records the seed, device
-profile, operation/fault trace, completion history, and media snapshots. Minimize
-failing traces and keep them as regression fixtures. An optional file-backed
-snapshot adapter allows reproduction across actual test-process restarts.
+A group's failure budget is `parity()` members: none for RAID0 and single, one for mirror, RAID5 and
+RAID10, two for RAID6. A RAID10 group also survives losses in different mirror pairs. The journal is
+written to `parity() + 1` members, and for RAID10 to one mirror pair, so it survives the same losses
+as the data.
 
-## Required fault matrix
+- Reads reconstruct missing shards from parity or the mirror copy.
+- A degraded array assembles **read-only**: commits need every member present. It replays the
+  journal into RAM and writes nothing.
+- A replacement or repair (RFC 0007, 0021) enrolls a new member, which makes the array writable again,
+  and a rebuild job copies the data back. Redundancy is restored only when the rebuild completes.
+- Beyond `parity()` losses, assembly fails or reads return an explicit error.
 
-| Fault or interruption | Required observation |
-| --- | --- |
-| Process crash versus whole-system power cut | Distinct volatile-state loss; committed HDD state remains recoverable |
-| Torn/reordered/dropped writes before persistence | No acceptance of partially valid metadata or mixed transaction state |
-| Completed write with lost response; late completion | Recovery follows commit evidence; no duplicate append or stale-buffer use |
-| One mirror member advances or resets alone | Preserve the committed prefix; rebuild/remap before normal writes resume |
-| RAID5 data/parity partially written | Recover from protected HDD log or a fully committed stripe |
-| Crash plus any one RAID5 member missing | Preserve all durable acknowledgements, including partial-stripe data |
-| Bit flips, bad sectors, misdirected or stale reads | Detect using checksums/identity; repair within budget or return explicit errors |
-| Missing/corrupted superblock or checkpoint copy | Assemble from valid independent evidence, or stop with diagnosis |
-| All external caches disappear during any operation | Default mode recovers all acknowledged data from HDD alone |
-| Stale cache or member reattached, disks reordered | Reject stale authority and preserve identity-based placement |
-| Crash during checkpoint rotation, reset or GC | At least one recoverable root/version; no cross-volume data resurrection |
-| Crash during rebuild, replace, grow or rebalance | Job resumes consistently; incomplete destination never becomes trusted |
-| Journal full, spare exhaustion, zone limits | Bounded backpressure/errors; protected reserve prevents unsafe reclamation |
-| Device timeout/offline, short I/O, flush failure | No false durable completion; dependent operations respect failed ordering |
-| More failures than protection permits | Detect affected uncertainty and stop/error without invented repair |
+Multiple metadata copies on one HDD do not add member-failure protection.
 
-Exercise faults on metadata paths as well as user data paths, with combinations
-such as a crash during rebuild, cache disappearance during checkpoint rotation,
-and a surviving-member read error during degraded RAID5 reconstruction.
+### Media damage
 
-## Independent oracle and release evidence
+Every sealed shard has a CRC32C recorded when its stripe is sealed and made durable with it. A read
+that finds a mismatch reconstructs the stripe from the other shards and checks the result against
+every other shard present; RAID0 fails the read. Damage beyond the redundancy is an explicit error
+(`errc::corrupt` or `errc::unavailable`). A read does not rewrite the damaged shard; scrub reports
+it, and `repair_zone` or a rebuild rewrites it.
 
-The oracle stores logical operation history, successful durability boundaries,
-volume ownership, and expected zone generations. It must not use the engine's
-mapping/recovery algorithm to decide correctness. Model ambiguous unacknowledged
-operations as allowed outcomes while enforcing order and atomic publication.
+### Lost journal transactions
 
-After restart, compare reads, mappings exposed through the public contract,
-write pointers, zone state, capacity, and job state against the oracle. Check
-that no physical allocation is simultaneously owned by unrelated volumes and
-that reset never exposes a previous generation. Repeat recovery and scrub to
-verify that they do not alter valid data.
+If the journal proves that an acknowledged transaction is missing (a surviving header records a later
+durable LSN, but no copy of the missing group verifies), assembly fails with `errc::corrupt`
+(RFC 0023 4.6 step 3).
 
-Before M2 release, both mirror and RAID5 must pass the common fault suite, their
-layout-specific cases, and HDD-only assembly with empty host configuration and
-all external caches absent. Btrfs and XFS workloads add end-to-end evidence.
-Simulation explores schedules and fault boundaries; real disks and controlled
-power-cut tests are still required for actual controller/firmware persistence
-claims. No finite test campaign proves recovery from every possible corruption.
+`array_options::accept_journal_loss` forces a read-only assembly of the state before the gap instead.
+`stripe_array::journal_loss()` then reports the loss, and replacement and rebuild are refused. Data
+covered by the lost transactions is lost. Where a lost transaction had released a band that was later
+reset or reused, the zone's reads fail with `errc::corrupt` or `errc::unavailable`; they never return
+another zone's bytes. The flag is available to programs that assemble arrays through the library; the
+`shora` CLI has no option for it yet.
+
+### Device assumptions
+
+- A completed member flush persists every write that completed before it was issued, and a completed
+  FUA write is persistent. Drives that lie about barriers are outside the contract; software cannot
+  recover data the hardware never persisted.
+- After power loss a physical write pointer may be ahead of the durable data. The design assumes this
+  conservative case, which the simulator models. The HC620's actual behaviour has not been measured
+  (RFC 0023 open question 1).
+
+## What normal reads check, and what scrub checks
+
+A **normal read** reads the data shards it needs and checks each against its CRC. It never reads or
+re-encodes parity (RFC 0023 5.5). A shard that matches its CRC holds the bytes that were sealed, and
+the contract promises only those. Damage that leaves the CRC matching (probability 2⁻³² for random
+damage) passes a normal read.
+
+The **stripe cache** keeps shards that a read already verified (RFC 0023 8). Media damage that happens
+after a shard was cached stays hidden from reads until the entry is evicted. Scrub bypasses the
+cache, so it finds the damage, but it does not evict the cached copy.
+Tests that damage media between reads disable the cache (`stripe_cache_bytes = 0`).
+
+Writes are not read back by default (`stripe_verification::on_read`); a bad write is found by the
+first read or by scrub. Journal groups are not read back either: a member that silently drops a FUA
+write leaves that transaction on fewer replicas until the next checkpoint folds it in. Checkpoint
+pages are verified before their certificate.
+
+**Scrub** (`stripe_array::scrub`, or the restartable maintenance scrub of RFC 0009) commits first, so
+it checks durable state only, and bypasses the stripe cache. It checks:
+
+- every copy of the checkpoint store's metadata;
+- every copy of every journal group of the current epoch;
+- every page of every embedded index;
+- every shard of every stripe against its CRC, then re-encodes parity and compares it;
+- every member's copy of each zone's referenced tail slot, plus the committed journal patches.
+
+Scrub stops at the first check that fails and throws (`errc::corrupt` or `errc::unavailable`), so
+it reports one failure per run, not every failure; it does not repair. It refuses to run while a member rebuild is
+incomplete. Degraded reads, rebuild, maintenance and remap copies also check parity.
+
+## Limits of the evidence
+
+The deterministic simulator separates durable media from each device's volatile cache. A simulated
+power cut keeps a chosen image (drop all, persist all, a prefix, or a random subset, under either
+pointer model), and the next assembly starts from it. The fault matrices of RFC 0023 10.3 (F1–F11) and
+the older suites check recovered state against independent oracles that do not use the engine's
+recovery code. They cover crashes at every I/O event, torn and dropped writes, I/O errors, member loss
+up to `parity()`, and concurrent writers, FLUSHes and resets.
+
+This is simulation. Real-disk power-cut campaigns, controller and firmware persistence behaviour, and
+the HC620 write-pointer behaviour after power loss are still required before durability claims for
+hardware. The VM acceptance runs of the asynchronous ublk export (S1-16) and the HC620 acceptance
+(S1-20) are pending; see the [roadmap](roadmap.md).

@@ -288,7 +288,7 @@ void report(
     json.open("exact")
         .field("flush_requests", r.flushes.size())
         .field("checkpoints", checkpoints)
-        .null("journal_groups") // the engine has no journal to count yet
+        .null("journal_groups") // not counted by this benchmark yet
         .null("groups_per_flush")
         .field("member_commands", c.commands)
         .field("member_flushes", c.flushes)

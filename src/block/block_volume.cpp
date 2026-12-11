@@ -610,7 +610,7 @@ void block_volume::cache_copy(std::uint64_t lba, const block_map_entry& entry, s
     }
     catch (const std::bad_alloc&)
     {
-    } // Optional allocation cannot fail an HDD-durable write.
+    } // Optional allocation cannot fail a completed write.
 }
 
 bool block_volume::settle_one()

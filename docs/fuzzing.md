@@ -33,17 +33,17 @@ five transformations: offset/XOR edits, an overwrite at an offset, truncation,
 append, or a replacement payload. Offsets are little-endian u16 values. This
 keeps mutations useful around valid nested structures and process-local roots;
 the raw replacement mode also permits entirely malformed payloads. The harness
-clones each fixture and commits the changed payload through `Store`, producing
-valid outer checksums, parity and publication certificates. `NativeArray`
+clones each fixture and commits the changed payload through `checkpoint_store`, producing
+valid outer checksums, parity and publication certificates. `stripe_array`
 therefore parses the inner checkpoint rather than rejecting every mutation at
 the storage CRC. Accepted assemblies proceed through zone/volume reports,
 bounded reads, user-index lookup and scrub when no rebuild is active.
 
 The default example limits **mutation-program size** to 4 KiB; the target accepts
-up to `Store::max_payload`. That profile is not exhaustive coverage of every
+up to `checkpoint_store::max_payload`. That profile is not exhaustive coverage of every
 maximum-size payload. Five minutes and/or 100,000 runs are finite campaign
 limits, not proof that no malformed checkpoint can escape validation. Expected
-`Error` rejections are caught; other exceptions, allocation failures, sanitizer
+`error` rejections are caught; other exceptions, allocation failures, sanitizer
 findings and hangs remain failures. This is parser/assembly robustness testing,
 not a durability oracle for arbitrary semantically valid metadata edits.
 
@@ -64,7 +64,7 @@ ASAN_OPTIONS=detect_leaks=0 build/linux/x86_64/release/shora_fuzz_native_checkpo
 After a fix, retain a minimized regression and replay the existing corpus before
 starting a fresh campaign. Archive results against their source snapshot; the
 new optional build target does not retroactively requalify older milestone
-evidence. Store bootstrap descriptors, pool catalogs, block recovery summaries,
+evidence. Checkpoint-store bootstrap descriptors, pool catalogs, block recovery summaries,
 physical member labels and private control packets still require separate fuzz
 targets and campaigns.
 

@@ -17,12 +17,13 @@ The project will share one storage foundation across three interfaces:
    object services that access HM-SMR without a filesystem or block translation
    layer in the data path.
 
-These are product goals, not qualified features. The repository now includes a
-bounded CMR storage laboratory with memory and persistent file adapters,
-mirror/RAID5/experimental RAID6, crash recovery, resumable member replacement,
-logical zoned volumes, and conventional block translation.
-A native stripe engine supports sequential placement, replicated partial-stripe
-logs, pointer-divergence recovery and isolated volume growth on memory and
+These are product goals, not qualified features. The repository includes the
+native zoned array engine (`stripe_array`) on memory, regular-file and Linux
+HM-SMR members, with single, RAID0, mirror, RAID5, RAID6 and RAID10 layouts,
+crash recovery and resumable member replacement, plus translated block volumes
+on top of it. The engine supports sequential placement, partial-stripe tails
+protected by a per-member metadata journal and replicated tail slots,
+pointer-divergence recovery and isolated volume growth on memory and
 persistent file-backed zoned devices. An experimental Linux adapter now provides
 direct I/O and zone management for explicitly initialized, empty whole
 host-managed devices with a conventional metadata prefix. Conventional translation now stores versioned
@@ -54,35 +55,42 @@ scan/copy steps and lets disjoint VM reads progress while writes await space.
 with array/pool block volumes through native-owned HDD arenas and checkpoint roots.
 The new format bounds map-cache and replay memory, supports metadata-page
 replacement, and removes the old block-map capacity ceiling.
-[Paged native checksum tables](docs/rfcs/0018-paged-native-checksums.md) additionally
-remove per-stripe checksum vectors from RAM and the native checkpoint in the new
-opt-in format. [Live pool control](docs/rfcs/0019-live-pool-control.md) now adds
+[Paged native checksum tables](docs/rfcs/0018-paged-native-checksums.md) keep
+per-stripe checksums out of RAM and out of the native checkpoint; every array
+(native format v8) uses them. [Live pool control](docs/rfcs/0019-live-pool-control.md) now adds
 same-owner enrollment, migration controls and fixed-range tail exports without
 closing the original device. Both kernel profiles pass its three-layout control
 and crash-recovery matrix; mounted filesystem qualification is recorded in the
 [VM results](docs/vm-validation.md#live-pool-administration).
 [Persistent automatic balance](docs/rfcs/0022-persistent-pool-balance.md) adds
-capacity-weighted whole-zone placement with durable pause/resume/cancel. It opts
-the pool directory into version 2 and keeps active translated extents fixed.
+capacity-weighted whole-zone placement with durable pause/resume/cancel, stored
+in pool directory version 2, the only pool directory format. Active translated
+extents stay fixed.
 Both kernel profiles pass its paired zoned/block traffic matrix; the sanitizer fault matrix passed. The original optimized failure and replay
 are documented in [VM validation](docs/vm-validation.md#persistent-automatic-pool-balance).
-Opt-in [checkpointed block recovery](docs/rfcs/0020-checkpointed-block-recovery.md)
-adds protected segment summaries: clean block-layer recovery skips historical
+[Checkpointed block recovery](docs/rfcs/0020-checkpointed-block-recovery.md)
+(translation format v3, the default; only the v4 packed format is opt-in) adds
+protected segment summaries: clean block-layer recovery skips historical
 records, and interrupted publication replays at most 32 records. Kernel and sanitizer results are recorded in the validation matrix. Live translated-volume growth
 and sustained performance qualification remain open.
 
 Durable array metadata and deterministic failure simulation are foundational
-release requirements. The default completion policy persists recoverable data
-and metadata to protected HDD storage before reporting success.
+release requirements. Writes follow standard volatile-write-cache semantics: a
+write may complete while its data is still in tauSHORA's bounded RAM write-back
+state or in a drive cache, and FLUSH and FUA are the only durability points.
+Everything a completed FLUSH or FUA covers is recoverable from the HDD members
+alone; see the [durability contract](docs/durability.md). This is the result of
+[RFC 0023](docs/rfcs/0023-write-back-journal-and-async-io.md) (stage S1), whose
+status is in the [roadmap](docs/roadmap.md).
 
 ## Project plan
 
 | Document | Purpose |
 | --- | --- |
-| [Architecture](docs/architecture.md) | Storage model, RAID, volumes, durability, translation, object API, and PACE integration |
-| [Durability and failure testing](docs/durability.md) | HDD authority, array assembly, cache semantics, and in-memory fault simulation |
+| [Architecture](docs/architecture.md) | Module layering, storage model, write and read paths, journal and checkpoints, jobs, locks, and the I/O engine |
+| [Durability contract](docs/durability.md) | When data is durable, what failures do, and what scrub checks |
 | [Platform compatibility](docs/compatibility.md) | Verified upstream constraints and required platform experiments |
-| [Development roadmap](docs/roadmap.md) | Milestones, acceptance criteria, repository structure, and validation |
+| [Development roadmap](docs/roadmap.md) | Stage status, pending acceptance runs, deferred work, and release gates |
 | [中文规划摘要](docs/overview.zh-CN.md) | Chinese companion to the English design |
 
 Debian 13's default kernel and the enhanced kernel profile have different

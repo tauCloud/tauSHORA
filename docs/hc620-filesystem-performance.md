@@ -85,7 +85,7 @@
 
 旧矩阵中，单盘模拟普通块设备时，ext4、XFS、Btrfs 的无傲腾到盘顺写集中在 2.92–3.04 MiB/s，顺读在 38.49–40.01 MiB/s，4 KiB QD1 随机写只有 29–30 IOPS。同一块盘上，原生 zoned XFS 和 Btrfs 到盘顺写分别为 193.74 和 203.20 MiB/s，顺读分别为 239.14 和 229.19 MiB/s。即使省掉跨盘校验和镜像复制，旧转换路径仍然很慢。单盘常规区直出 ext4 是另一个有价值的基线，已有的 128 KiB QD1 实测到盘为 88.62 MiB/s；与它同轮、同工况的旧四盘 RAID5/ext4 为 1.29 MiB/s。[完整矩阵](evidence/hc620-filesystem-matrix-results.csv) · [单盘常规区实测及参数](implementation.md#per-request-persistence-read-concurrency-and-data-placement)
 
-旧转换格式在 4Kn 盘上为 4 KiB 数据另写 4 KiB 头，再提交映射、校验和检查点。v4 将记录头并入受保护的映射叶页，连续载荷可按条带对齐成批提交。同轮 RAID5 无傲腾从旧版到新版，前台成员盘写入从 2,016 降到 828 MiB，读取从 2,021 降到 829 MiB，独立 flush 从 10,212 降到 1,704 次。顺写从 4.30 升到 24.17 MiB/s，单发随机写仍约 26 IOPS。早期 128 KiB 分阶段探针测得，共享 flush 和证书发布分别占中位 60.16 和 13.81 ms。QD1 只有一个请求在途，当前请求必须等提交完成，后继请求无法参与本批摊销。[记录和映射提交](../src/pool/block_volume.cpp) · [分阶段探针](implementation.md#per-request-persistence-read-concurrency-and-data-placement) · [打包格式对照](hc620-packed-raid5.md)
+旧转换格式在 4Kn 盘上为 4 KiB 数据另写 4 KiB 头，再提交映射、校验和检查点。v4 将记录头并入受保护的映射叶页，连续载荷可按条带对齐成批提交。同轮 RAID5 无傲腾从旧版到新版，前台成员盘写入从 2,016 降到 828 MiB，读取从 2,021 降到 829 MiB，独立 flush 从 10,212 降到 1,704 次。顺写从 4.30 升到 24.17 MiB/s，单发随机写仍约 26 IOPS。早期 128 KiB 分阶段探针测得，共享 flush 和证书发布分别占中位 60.16 和 13.81 ms。QD1 只有一个请求在途，当前请求必须等提交完成，后继请求无法参与本批摊销。[记录和映射提交](../src/block/block_volume.cpp) · [分阶段探针](implementation.md#per-request-persistence-read-concurrency-and-data-placement) · [打包格式对照](hc620-packed-raid5.md)
 
 ### 随机覆写后再顺读的代价
 
@@ -97,14 +97,14 @@
 | RAID5 ext4 无傲腾 | 140.97 → 101.71 | 11,351 → 15,456 | 1.14× → 1.66× |
 | RAID5 ext4 写入时有傲腾 | 129.10 → 27.34 | 11,345 → 64,293 | 1.14× → 7.61× |
 
-RAID0 覆写后四盘累计读取 8,193 MiB，平均每个成员请求约 64 KiB。源码对局部分片读取校验整个分片，长且连续的条带范围可走成员并行整段读取。另一次未做随机覆写的冷重组顺读仍有 878.22 MiB/s。应将 XFS FIEMAP 的 extent 长度与 ublk 请求长度、物理分片地址、CRC 读取字节对应，区分文件碎片和重复分片读取各占多少。如果同一批内反复访问相同分片，可按分片和版本合并读取，校验一次后分发，并保留故障隔离。收益取决于实测重复率。[成员读取实现](../src/raid/native.cpp) · [未覆写的冷重组对照](hc620-raid0-sequential.md)
+RAID0 覆写后四盘累计读取 8,193 MiB，平均每个成员请求约 64 KiB。源码对局部分片读取校验整个分片，长且连续的条带范围可走成员并行整段读取。另一次未做随机覆写的冷重组顺读仍有 878.22 MiB/s。应将 XFS FIEMAP 的 extent 长度与 ublk 请求长度、物理分片地址、CRC 读取字节对应，区分文件碎片和重复分片读取各占多少。如果同一批内反复访问相同分片，可按分片和版本合并读取，校验一次后分发，并保留故障隔离。收益取决于实测重复率。[成员读取实现](../src/array/stripe_read.cpp) · [未覆写的冷重组对照](hc620-raid0-sequential.md)
 
 ### 各场景的优化取舍
 
 - **傲腾写回。** 新版 RAID5 在前台结束时仍占用 255 MiB，约 48.29 秒后才排空，折合 5.28 MiB/s。仅这一阶段就增加了 4,128 次独立 HDD flush。4 KiB × 128 个回写在途块只提供 512 KiB 窗口。建议先记录下层实际收到的请求长度、合并块数和每次根发布的载荷，再对照回写窗口、开始回写的水位及无写回基线。同时观察到盘吞吐和并发读 p99。该内核对原生 zoned 设备直接叠同一写回层的探针返回 EINVAL。可丢弃的 `--cache-file` 则在 HDD 映射发布后接收副本，应另测可重复读取的热区和命中率。[排空时间线](evidence/hc620-packed-drain.log) · [zoned 探针](evidence/hc620-dm-writecache-zoned-vm.log) · [内核写回参数与计数](https://docs.kernel.org/admin-guide/device-mapper/writecache.html)
 - **RAID0。** 连续新文件的原生 XFS 顺读已接近四盘独立顺读 903.40 MiB/s。流式写可采用已测的原生批提交与读时校验配置，分别验收普通写、FLUSH/FUA、卸载到盘。易失缓冲依赖上层发出持久化请求，读时校验将新写数据错误的发现延后到读取或 scrub。当前这条快速路径针对 paged RAID0。[原生选项与屏障对照](hc620-raid0-sequential.md)
-- **RAID10。** 旧转换卷三种文件系统到盘顺写都在 2.49–2.72 MiB/s，但无傲腾 QD32 随机读已有 523–545 IOPS。旧原生 XFS / Btrfs 的到盘顺写只有 0.79 / 0.78 MiB/s。原生 XFS 的 QD32 随机读在四盘分别有 1,130、1,214、20、24 次物理请求。先查哪些读路径实际使用健康镜像副本，再比较按队列负载选副本与现有选择策略。写端分别测两个镜像对的完成时间，优化跨对并行和同一屏障之前的写合并，维持两份副本的持久化要求。[逐盘计数](evidence/hc620-filesystem-matrix-results.csv) · [副本选择和读取路径](../src/raid/native.cpp)
-- **RAID5。** 优先在新建 v4 测试卷上评估整条带追加与组提交，旧卷仍按卷头格式读取。测部分条带尾日志、映射页、读回字节和成员 flush。这里以追加和持久化尾记录处理未满条带，传统原地读改写公式无法直接描述实测放大。4 KiB 并发读可先复用现有选项，旧 RAID5/ext4 把 16 槽、8 个读线程扩大到 32 槽、最多 32 个线程，QD32 从 560–563 升到 783–814 IOPS，p99 从约 117 降至 66–68 ms，QD1 基本持平。[读并发实测](evidence/hc620-read-depth-results.csv) · [条带提交实现](../src/raid/native.cpp)
+- **RAID10。** 旧转换卷三种文件系统到盘顺写都在 2.49–2.72 MiB/s，但无傲腾 QD32 随机读已有 523–545 IOPS。旧原生 XFS / Btrfs 的到盘顺写只有 0.79 / 0.78 MiB/s。原生 XFS 的 QD32 随机读在四盘分别有 1,130、1,214、20、24 次物理请求。先查哪些读路径实际使用健康镜像副本，再比较按队列负载选副本与现有选择策略。写端分别测两个镜像对的完成时间，优化跨对并行和同一屏障之前的写合并，维持两份副本的持久化要求。[逐盘计数](evidence/hc620-filesystem-matrix-results.csv) · [副本选择和读取路径](../src/array/stripe_read.cpp)
+- **RAID5。** 优先在新建 v4 测试卷上评估整条带追加与组提交，旧卷仍按卷头格式读取。测部分条带尾日志、映射页、读回字节和成员 flush。这里以追加和持久化尾记录处理未满条带，传统原地读改写公式无法直接描述实测放大。4 KiB 并发读可先复用现有选项，旧 RAID5/ext4 把 16 槽、8 个读线程扩大到 32 槽、最多 32 个线程，QD32 从 560–563 升到 783–814 IOPS，p99 从约 117 降至 66–68 ms，QD1 基本持平。[读并发实测](evidence/hc620-read-depth-results.csv) · [条带提交实现](../src/array/stripe_io.cpp)
 - **文件系统。** ext4 可作为普通块基线，将 journal 提交时间与下层检查点关联。XFS 流式文件可测原生 realtime 路径，分别采集常规元数据卷和 realtime 设备。Btrfs 原生单盘适合做 zoned 对照，矩阵中 data、metadata 均用 single。旧矩阵的四盘 Btrfs 转换卷加傲腾，逐写 fsync p99 达 4.46–5.40 秒，每组仅 43–53 个同步样本；XFS 同类工况约 33–37 ms。建议延长采样，对齐 Btrfs 事务或 tree-log 提交、dm 脏块和 HDD 屏障后再归因。[逐次同步统计](evidence/hc620-filesystem-matrix-performance.log)
 
 ### 实盘复测与验收
@@ -132,8 +132,8 @@ RAID0 覆写后四盘累计读取 8,193 MiB，平均每个成员请求约 64 KiB
 | 上述顺读的成员盘读取量，MiB | 606.56 | 301.68 | 160.95 |
 | 上述顺读的成员盘读请求数 | 9,741 | 4,861 | 16,533 |
 
-- **普通块卷。** ublk 可按逻辑地址整理同一批内互不覆盖的写请求，共用一次持久化映射提交。处理 FLUSH、配对设备 FUA 和重叠覆写时保留其顺序约束。packed 卷可按实际需要读取碎片中的块，通过已有块校验和验证数据。卷内定位单个 zone 可直接查询其状态，减少前台读写的元数据遍历。[队列处理](../apps/lab/ublk_pending.hpp) · [块卷](../src/pool/block_volume.cpp)
-- **原生阵列。** 原生导出可复用同一成员、zone 代际及校验和下已验证的分片，数据缓存上限为每阵列 32 MiB。RAID10 分散小读到健康镜像；RAID5 和 RAID10 支持合并受保护写入，在提交时校验。新建 paged 阵列可显式指定 `--stripe-unit-kib 4`。混合负载下它减少了冷读字节数，同时增加了请求数。现有卷无需重新格式化，HDD 默认条带单元仍为 64 KiB。[原生读写](../src/raid/native.cpp) · [CLI](../apps/shora/main.cpp)
+- **普通块卷。** ublk 可按逻辑地址整理同一批内互不覆盖的写请求，共用一次持久化映射提交。处理 FLUSH、配对设备 FUA 和重叠覆写时保留其顺序约束。packed 卷可按实际需要读取碎片中的块，通过已有块校验和验证数据。卷内定位单个 zone 可直接查询其状态，减少前台读写的元数据遍历。[队列处理](../apps/lab/ublk_pending.hpp) · [块卷](../src/block/block_volume.cpp)
+- **原生阵列。** 原生导出可复用同一成员、zone 代际及校验和下已验证的分片，数据缓存上限为每阵列 32 MiB。RAID10 分散小读到健康镜像；RAID5 和 RAID10 支持合并受保护写入，在提交时校验。新建 paged 阵列可显式指定 `--stripe-unit-kib 4`。混合负载下它减少了冷读字节数，同时增加了请求数。现有卷无需重新格式化，HDD 默认条带单元仍为 64 KiB。[原生读写](../src/array/stripe_io.cpp) · [CLI](../apps/shora/main.cpp)
 - **傲腾写回。** 对已有普通块卷和专用缓存切片，`writecache-table.py` 可以生成三种 dm-writecache 表。legacy 为 90/75 水位、128 个 4 KiB 回写块，window 只调整回写并发，early 再改为 70/45 水位。模拟测试在 ext4、XFS 和 Btrfs 分别验证三种配置，九组均排空并从源卷读回。实盘应依据到盘速度及 fsync p99 选参数。[写回参数生成器](../benchmarks/writecache-table.py) · [排空与读回测试](../tests/integration/translated-writeback.sh)
 
 核心套件共 105 组，首次并行运行有两组 balance 故障注入用例收到 SIGSEGV，同一二进制分别完整重跑通过。另用 ASan/UBSan 各重测 1/64 的场景，两组均通过，首次退出原因尚未确认。文件模拟成员上的原生 RAID0/10/5 和 packed RAID5/ext4 均通过已同步写入后强制终止导出进程、重新组装并核对数据的测试。进程终止覆盖守护进程恢复路径，整机断电的持久性需另测。[回归与恢复日志](evidence/m5-simulated-io.tar.gz)

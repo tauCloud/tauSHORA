@@ -3,8 +3,10 @@
 
 namespace tau::shora
 {
-// Disposable, direct-mapped copies of records already durable on HDD. No dirty
-// state, replay, persistence barrier, or capacity-sized RAM index is needed.
+// Disposable, direct-mapped copies of completed records whose authoritative copy is
+// on HDD (taken at write completion, before a FLUSH makes it durable; RFC 0023
+// S1-8b). No dirty state, replay, persistence barrier, or capacity-sized RAM index
+// is needed.
 class record_cache
 {
 public:

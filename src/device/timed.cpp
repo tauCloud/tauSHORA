@@ -371,7 +371,8 @@ const physical_geometry& timed_zoned_device::geometry() const
 
 void timed_zoned_device::write_run(std::uint64_t offset, std::span<const std::uint8_t> bytes, bool durable)
 {
-    // The Linux adapter observes the zone pointer, then writes the run in one command.
+    // The run is one command. The model also charges the zone report the Linux adapter issued before every
+    // run until S1-10; the adapter now trusts its submitted write pointer, so this overstates reports.
     views_->data->write_run(offset, bytes, false);
     model_->issue(member_, command::zone_report);
     model_->issue(member_, command::write, region::data, offset, bytes.size());

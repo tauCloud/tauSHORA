@@ -1,9 +1,11 @@
 # RFC 0023: Write-back journal and asynchronous I/O (S1 performance foundation)
 
-Status: proposed design, revision 3, 2026-12-09. Nothing here is implemented yet. Revision 2 resolves
-review round 1 (`local/codex/rfc0023-review-1.md`, not in the repository) and applies the supervisor's
-decisions; revision 3 resolves review round 2 (N1–N7). Section 14 maps each finding to its
-resolution.
+Status: revision 3, 2026-12-09; implementation status updated 2026-12-11. Increments S1-1 to S1-16
+and S1-19 are delivered on branch `s1`; the "as delivered" notes in sections 4–8 record where the code
+departs from the design text. S1-17 and S1-18 are optional and not done, S1-20 (HC620 acceptance) is
+pending, and section 13 lists what remains open. Revision 2 resolves review round 1
+(`local/codex/rfc0023-review-1.md`, not in the repository) and applies the supervisor's decisions;
+revision 3 resolves review round 2 (N1–N7). Section 14 maps each finding to its resolution.
 
 When increment S1-8a lands, this RFC replaces item 2 of the safety contract in
 [durability.md](../durability.md). It also amends:
@@ -1762,7 +1764,7 @@ switches the contract. Elsewhere in this RFC, "S1-8a" means the contract switch,
 | S1-16 | ublk lab on the async API | `volume_request` per tag, volatile-cache and FUA attributes (off in D8), device failure on daemon exit or poison, no `UBLK_F_USER_RECOVERY` | ublk integration scripts in the VM | XFS/Btrfs zoned mount; fsx and fsstress smoke; a killed daemon fails the device | routine | 850 |
 | S1-17 | Job progress entries (optional) | `job_progress` for rebuild, maintenance and balance | F7 rerun | rebuilding 1 GiB ≤ 1 checkpoint per 30 s | routine | 700 |
 | S1-18 | Stripe intents (optional) | `stripe_intent`, adoption at recovery | F11 rerun | the remap is skipped when all shards verify | hard | 700 |
-| S1-19 | Docs | `architecture.md`, `durability.md`, `roadmap.md` | — | review | routine | docs |
+| S1-19 | Docs | `architecture.md`, `durability.md`, `roadmap.md`. **Delivered**, together with a refresh of the other English docs for statements S1 made false | — | review | routine | docs |
 | S1-20 | HC620 acceptance | fio raw `zbd`, XFS and Btrfs on RAID0/10/5/6 with the dm-zoned script; evidence by the supervisor | — | PLAN 5 thresholds | routine | — |
 
 ### 11.2 Order rationale
@@ -1809,20 +1811,37 @@ The supervisor adopted the reviewer's answers. Status:
 12. **Remap budget.** The background remap (S1-13) shares rebuild's I/O budget: quanta of `max_bytes` per
     member under the job lock, one job quantum at a time (decided, 5.4).
 
-Still open:
+Still open (status 2026-12-11):
 
 - The default `logical_max_active` when a device reports unlimited (128 is proposed). It is also the
   value advertised to XFS and Btrfs.
 - Recovery of a large ring reads the part beyond the retained chunks up to three times (scan, merge,
   apply; 4.6). Letting `journal_format::merge` hand each verified group to apply while its payload is
   in scratch would make it two; a larger default chunk budget would make it one at the cost of memory.
-- **Array-wide overlay budget** (for the S1-12 resource work). Each deferred index bounds its own
-  overlay, but nothing bounds their sum: 4096 dirty nodes are about 15 MiB per block map, so 63 maps
-  could hold about 0.9 GiB. An array-wide budget would checkpoint when the sum reaches it.
+- **Checkpoint timer.** 4.5 and 7.3 specify a checkpoint after 30 s with commits; the code has none.
+  Checkpoints run when a ring is half full or a transaction does not fit, when an overlay is due, for
+  administration, job publications and membership changes, at `close()`, and at every writable
+  assembly. Either add the timer (it bounds replay time) or drop it from the design.
+- **`accept_journal_loss` in the CLI.** The force flag exists as `array_options::accept_journal_loss`
+  (4.6 step 4); `shora` has no `--accept-journal-loss` option yet.
 
-- **ublk queue stalls (after S1-20).** Complete FUA and FLUSH tags without blocking the queue thread: such
-  a tag completes once `durable >= target`, so commits overlap with new tags (7.5, S1-16). Replace the
+Deferred until after S1-20:
+
+- **Encode outside L5.** Reserve the ticket and its tail under L5, encode unlocked, submit in zone
+  order (5.2, as delivered in S1-12a). Only if the HC620 runs show contention on a zone.
+- **ublk queue stalls.** Complete FUA and FLUSH tags without blocking the queue thread: such a tag
+  completes once `durable >= target`, so commits overlap with new tags (7.5, S1-16). Replace the
   100 µs poll with an eventfd that the array signals when the thread's requests can progress.
+- **Measurements on HC620**: the cost of the FUA and FLUSH queue stall, and RAID10's per-shard copy
+  choice (8, as delivered in S1-15).
+- **Array-wide overlay budget.** Each deferred index bounds its own overlay, but nothing bounds their
+  sum: 4096 dirty nodes are about 15 MiB per block map, so 63 maps could hold about 0.9 GiB. An
+  array-wide budget would checkpoint when the sum reaches it.
+- **`zone_write_depth > 1`** (decided item 2): only after zone write plugging is measured.
+
+Acceptance runs still pending: the null_blk run of `linux-zoned.py --require-uring` (S1-10); the VM
+runs of `ublk-async.sh` on zoned XFS and Btrfs with fsx, fsstress and the killed daemon (S1-16); and
+S1-20 on HC620.
 
 Known limits:
 

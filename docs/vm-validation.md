@@ -6,6 +6,15 @@ ublk frontend. Earlier volatile frontend experiments are identified separately.
 The VM results use virtual members. The separate [HC620 acceptance
 record](evidence/hc620-raid6-acceptance.log) covers a four-drive SAS array.
 
+Note, 2026-12-11: every run recorded here predates RFC 0023 (stage S1), except the
+pending S1-16 section at the end. Those runs used the earlier engine, in which a
+write completed only after it was durable, remaps ran synchronously and the native
+ublk export executed requests synchronously. Statements below about acknowledged data
+surviving a daemon kill, or about synchronous remapping, describe that engine.
+Since S1, writes complete before they are durable and only FLUSH and FUA
+guarantee survival; see [durability.md](durability.md). None of these runs has
+been repeated with the S1 engine yet.
+
 ## Debian 13 acceptance revalidation
 
 The two Debian 13 kernel profiles are 6.12.117+deb13-amd64 (stable) and

@@ -115,6 +115,14 @@ append can allocate a second location. Begin with conservative failure of
 uncertain in-flight requests; add replay only when durable transaction identity
 and the frontend's request identity establish safe reconciliation.
 
+Since RFC 0023 the ublk lab takes the conservative path. Writes complete before
+they are durable, so a daemon's death loses completed but unflushed data, as
+power loss would. The lab therefore never sets `UBLK_F_USER_RECOVERY`: when the
+daemon exits, or the array is poisoned, the device fails with I/O errors and is
+removed, and no new daemon is attached under a live mount (RFC 0023 section 2.7).
+Exports advertise a volatile write cache and FUA, except in the D8 build. The VM
+acceptance runs of this behaviour (S1-16) are pending.
+
 ## Partitioning and logical volumes
 
 Linux removed partition-table support for host-managed zoned devices in 5.5.

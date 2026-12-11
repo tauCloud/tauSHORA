@@ -277,9 +277,9 @@ struct stripe_zone_limits
 // Physical full stripes plus replicated HDD partial tails. RFCs 0003/0004; native format v8 (RFC 0023 3).
 //
 // Durability (RFC 0023 2.1, 2.2, docs/durability.md): a write or append completes once its stripes are
-// written to the members' volatile caches and its tail is in RAM. flush() and a FUA write make every
-// request completed before them durable through one journal transaction. Reset, finish and
-// administration commit before they complete; open and close are volatile. A failed mutation poisons
+// staged in RAM (S1-12b) or written to the members' volatile caches, and its tail is in RAM. flush() and
+// a FUA write make every request completed before them durable through a journal commit. Reset, finish
+// and administration commit before they complete; open and close are volatile. A failed mutation poisons
 // the array: every later request, flush included, fails with errc::io until reassembly. The destructor
 // issues no I/O and loses the unflushed state, as a power cut would; close() is the clean shutdown.
 // The D8 build (per_request_durability) makes every write FUA.
