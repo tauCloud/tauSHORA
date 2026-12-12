@@ -180,7 +180,9 @@ def main():
                                check=True)
             for layout, width, tolerance in (("mirror", 2, 1), ("raid5", 3, 1), ("raid6", 4, 2)):
                 with ExitStack() as stack:
-                    devices = [stack.enter_context(scratch(sector))[1] for _ in range(width+1)]
+                    # Two 8 MiB conventional zones: the native journal (RFC 0023) needs at least 4 MiB,
+                    # 1 MiB-aligned, after the checksum arena, which one zone cannot hold for RAID5/6.
+                    devices = [stack.enter_context(scratch(sector, conventional=2))[1] for _ in range(width+1)]
                     for device in devices:
                         run("linux-member-create", "--confirm-empty", device)
                     original, replacement = devices[:-1], devices[-1]
@@ -235,7 +237,7 @@ def main():
 
             for layout, width, tolerance in (("mirror", 2, 1), ("raid5", 3, 1), ("raid6", 4, 2)):
                 with ExitStack() as stack:
-                    groups = [[stack.enter_context(scratch(sector, 12))[1] for _ in range(width)] for _ in range(2)]
+                    groups = [[stack.enter_context(scratch(sector, 12, conventional=2))[1] for _ in range(width)] for _ in range(2)]
                     for index, members in enumerate(groups):
                         for device in members:
                             run("linux-member-create", "--confirm-empty", device)
@@ -248,24 +250,24 @@ def main():
                     run("pool-write", "data", 0, source, *groups[0])
                     original = json.loads(run("pool-inspect", *groups[0]))["volumes"][0]
                     run("pool-add-group", *groups[0], "--new", *groups[1])
-                    args = [*groups[0], "--group", *groups[1]]
-                    run("pool-grow-volume", "data", 4, *args)
-                    state = json.loads(run("pool-inspect", *args))
+                    pool_args = [*groups[0], "--group", *groups[1]]
+                    run("pool-grow-volume", "data", 4, *pool_args)
+                    state = json.loads(run("pool-inspect", *pool_args))
                     volume = state["volumes"][0]
                     assert volume["uuid"] == original["uuid"] and volume["extents"][:2] == original["extents"]
                     target = state["groups"][1]["id"]
                     zone = state["groups"][0]["zone_blocks"]
-                    run("pool-move-start", "data", 0, target, *args)
-                    run("pool-move-pause", *args)
-                    assert json.loads(run("pool-inspect", *args))["move"]["paused"]
+                    run("pool-move-start", "data", 0, target, *pool_args)
+                    run("pool-move-pause", *pool_args)
+                    assert json.loads(run("pool-inspect", *pool_args))["move"]["paused"]
                     source.write_bytes(bytes([87])*sector)
-                    run("pool-write", "data", zone, source, *args)
-                    run("pool-move-resume", *args)
-                    state = json.loads(run("pool-inspect", *args))
+                    run("pool-write", "data", zone, source, *pool_args)
+                    run("pool-move-resume", *pool_args)
+                    state = json.loads(run("pool-inspect", *pool_args))
                     assert state["move"] is None and state["volumes"][0]["extents"][0]["group"] == 1
-                    if kernel_io("--pool", "data", args, len(payload), payload[:sector], bytes([155])*sector):
+                    if kernel_io("--pool", "data", pool_args, len(payload), payload[:sector], bytes([155])*sector):
                         payload += bytes([155])*sector
-                    run("pool-scrub", *args)
+                    run("pool-scrub", *pool_args)
                     combinations = list(itertools.combinations(range(width), tolerance))
                     for losses in itertools.product(combinations, repeat=2):
                         surviving = [[m for i, m in enumerate(group) if i not in lost] for group, lost in zip(groups, losses)]

@@ -29,14 +29,14 @@ scope, tests and acceptance; the "as delivered" notes in its sections 4–8 reco
 | S1-8a1, S1-8a2 | Journaled band releases; the write-back contract for native arrays and D8 `per_request_durability` | Delivered |
 | S1-8b | The write-back contract for pools and translated volumes | Delivered |
 | S1-9 | `io/` queue interface: inline, thread and simulated queues | Delivered |
-| S1-10 | io_uring queue backend | Delivered; null_blk VM run pending |
+| S1-10 | io_uring queue backend | Delivered; null_blk VM run passed |
 | S1-11 | Lock split, ranked locks and the commit thread | Delivered |
 | S1-12a | Pipelined writes through per-zone tickets and admission budgets | Delivered |
 | S1-12b | Write-back staging with the 50 ms staging timer; the lab write buffer removed | Delivered |
 | S1-13 | Background recovery remap | Delivered |
 | S1-14 | GF-table parity; documents the CRC-only rule for normal reads (in force since S1-8a) | Delivered |
 | S1-15 | Parallel member reads without holding L4, `stripe_cache`, read-ahead, RAID10 copy choice | Delivered |
-| S1-16 | Asynchronous ublk lab: one `volume_request` per tag | Delivered; VM acceptance pending |
+| S1-16 | Asynchronous ublk lab: one `volume_request` per tag | Delivered; VM acceptance passed |
 | S1-19 | Documentation (this page, [architecture](architecture.md), [durability](durability.md)) | Delivered |
 
 ## S1: not done
@@ -47,14 +47,10 @@ scope, tests and acceptance; the "as delivered" notes in its sections 4–8 reco
 | S1-18 | Stripe intents, so recovery can adopt verified stripes instead of remapping them | Optional; not done |
 | S1-20 | HC620 acceptance: fio raw `zbd`, XFS and Btrfs on RAID0/10/5/6, run on real hardware by the supervisor | Pending |
 
-VM acceptance runs still pending:
-
-- **S1-10**: `tests/integration/linux-zoned.py --require-uring` on null_blk in the VM, with the core
-  built with `--uring=y` ([VM guide](../scripts/vm/README.md)).
-- **S1-16**: `tests/integration/ublk-async.sh` on zoned Btrfs (baseline kernel) and zoned XFS
-  (enhanced kernel), including its fsx and fsstress smoke runs and the killed-daemon check, plus the
-  regression scripts listed in [VM validation](vm-validation.md#asynchronous-ublk-export-rfc-0023-s1-16-not-yet-run).
-  No PASS is claimed until their logs are recorded.
+The S1-10 and S1-16 VM acceptance runs passed on 2026-12-12 under QEMU (TCG): `linux-zoned.py
+--require-uring` on null_blk, and `ublk-async.sh` on zoned Btrfs and zoned XFS with fsx, fsstress and
+the killed daemon, plus the regression scripts. Logs and the environment are in
+[VM validation](vm-validation.md#rfc-0023-acceptance-2026-12-12).
 
 ## Deferred until after S1-20
 

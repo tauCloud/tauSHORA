@@ -121,7 +121,8 @@ power loss would. The lab therefore never sets `UBLK_F_USER_RECOVERY`: when the
 daemon exits, or the array is poisoned, the device fails with I/O errors and is
 removed, and no new daemon is attached under a live mount (RFC 0023 section 2.7).
 Exports advertise a volatile write cache and FUA, except in the D8 build. The VM
-acceptance runs of this behaviour (S1-16) are pending.
+acceptance runs of this behaviour (S1-16) passed; see
+[VM validation](vm-validation.md#rfc-0023-acceptance-2026-12-12).
 
 ## Partitioning and logical volumes
 

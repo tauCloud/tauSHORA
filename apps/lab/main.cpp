@@ -6,6 +6,9 @@
 int main(int argc, char** argv)
 {
     using namespace tau::shora::lab;
+    // The VM harnesses redirect stdout to a file and poll it for "ready; pid=" and progress lines, so every
+    // line must reach the file as soon as it is written.
+    std::cout << std::unitbuf;
     try
     {
         ensure(

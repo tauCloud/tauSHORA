@@ -1,0 +1,581 @@
+# S1-16 suites on 7.3.4+deb13-amd64, xfsprogs 6.15.0
+# ===== async-xfs-mirror
+{"member":"7693ef3f-d140-493f-b6f6-266a57f38e09","zone_bytes":67108864}
+{"member":"c7e18ee1-26aa-42ee-8d83-4656c04800f3","zone_bytes":67108864}
+Linux taushora-lab 7.3.4+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 7.3.4-1~bpo13+1 (2026-11-15) x86_64 GNU/Linux
+zoned=host-managed
+write_cache=write back
+fua=1
+nr_requests=32
+max_hw_sectors_kb=1024
+chunk_sectors=131072
+  read: IOPS=527, BW=66.0MiB/s (69.2MB/s)(256MiB/3881msec)
+    slat (usec): min=33, max=417, avg=89.60, stdev=43.16
+  write: IOPS=422, BW=52.8MiB/s (55.3MB/s)(256MiB/4852msec); 0 zone resets
+    slat (usec): min=831, max=4682, avg=968.95, stdev=148.30
+meta-data=/dev/loop0             isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=512   attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=512   sunit=0 blks, lazy-count=1
+realtime =/dev/ublkb28           extsz=4096   blocks=524288, rtextents=524288
+         =                       rgcount=32   rgsize=16384 extents
+         =                       zoned=1      start=0 reserved=0
+Discarding blocks...Done.
+Resetting zones...Done.
+All 20000 operations completed A-OK!
+All 5000 operations completed A-OK!
+PASS fsx smoke (buffered and O_DIRECT)
+PASS fsstress smoke
+tests/integration/ublk-async.sh: line 180: /var/tmp/taushora-ublk-async.a8n4AC/acked: No such file or directory
+tests/integration/ublk-async.sh: line 187:   739 Killed                  "$daemon" --disposable-vm $id --native filesystem "${members[@]}" >> "$scratch/daemon.log" 2>&1
+writer stopped after 9 files: [Errno 5] Input/output error
+dd: failed to open '/dev/ublkb28': No such file or directory
+mount read: [Errno 5] Input/output error: '/var/tmp/taushora-ublk-async.a8n4AC/mount/kill/f0'
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    import os,sys; f=open(sys.argv[1],"wb"); f.write(b"x"*4096); f.flush(); os.fsync(f.fileno())
+                     ~~~~^^^^^^^^^^^^^^^^^^
+OSError: [Errno 5] Input/output error: '/var/tmp/taushora-ublk-async.a8n4AC/mount/after-kill'
+read_status=1 mount_status=5 fsync_status=1
+PASS a killed daemon fails the device: writer stopped on EIO, disk already removed (ENOENT/ENXIO), EIO in the mount, disk removed
+PASS 9 fsynced files intact after reassembly
+native_staging requests=0 batches=0 forced=0 timed=0
+native_read batches=0 coalesced_tags=0 parallel_random_tags=0
+PASS: async ublk xfs on native mirror; attributes, QD16 zoned fio, fsx/fsstress smoke, SIGKILL fails the device, acknowledged writes survive
+
+# ===== async-xfs-raid5
+{"member":"2b694056-e776-4d0a-b3c6-8f30e23412db","zone_bytes":33554432}
+{"member":"ab68f558-1a30-4de9-b329-b920e79279a9","zone_bytes":33554432}
+{"member":"35da46b6-0736-4efe-94c4-ebc1b4bb0dd4","zone_bytes":33554432}
+Linux taushora-lab 7.3.4+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 7.3.4-1~bpo13+1 (2026-11-15) x86_64 GNU/Linux
+zoned=host-managed
+write_cache=write back
+fua=1
+nr_requests=32
+max_hw_sectors_kb=1024
+chunk_sectors=131072
+  read: IOPS=491, BW=61.4MiB/s (64.4MB/s)(256MiB/4167msec)
+    slat (usec): min=38, max=1000, avg=99.49, stdev=62.25
+    clat (usec): min=909, max=605783, avg=31481.29, stdev=53257.31
+     lat (usec): min=996, max=605848, avg=31580.78, stdev=53255.29
+meta-data=/dev/loop0             isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=512   attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=512   sunit=0 blks, lazy-count=1
+realtime =/dev/ublkb28           extsz=4096   blocks=524288, rtextents=524288
+         =                       rgcount=32   rgsize=16384 extents
+         =                       zoned=1      start=0 reserved=0
+Discarding blocks...Done.
+Resetting zones...Done.
+All 20000 operations completed A-OK!
+All 5000 operations completed A-OK!
+PASS fsx smoke (buffered and O_DIRECT)
+PASS fsstress smoke
+tests/integration/ublk-async.sh: line 180: /var/tmp/taushora-ublk-async.mlRKOF/acked: No such file or directory
+tests/integration/ublk-async.sh: line 180: /var/tmp/taushora-ublk-async.mlRKOF/acked: No such file or directory
+tests/integration/ublk-async.sh: line 187:   970 Killed                  "$daemon" --disposable-vm $id --native filesystem "${members[@]}" >> "$scratch/daemon.log" 2>&1
+writer stopped after 10 files: [Errno 5] Input/output error
+dd: failed to open '/dev/ublkb28': No such file or directory
+mount read: [Errno 5] Input/output error: '/var/tmp/taushora-ublk-async.mlRKOF/mount/kill/f0'
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    import os,sys; f=open(sys.argv[1],"wb"); f.write(b"x"*4096); f.flush(); os.fsync(f.fileno())
+                     ~~~~^^^^^^^^^^^^^^^^^^
+OSError: [Errno 5] Input/output error: '/var/tmp/taushora-ublk-async.mlRKOF/mount/after-kill'
+read_status=1 mount_status=5 fsync_status=1
+PASS a killed daemon fails the device: writer stopped on EIO, disk already removed (ENOENT/ENXIO), EIO in the mount, disk removed
+PASS 10 fsynced files intact after reassembly
+native_staging requests=0 batches=0 forced=0 timed=0
+native_read batches=0 coalesced_tags=0 parallel_random_tags=0
+PASS: async ublk xfs on native raid5; attributes, QD16 zoned fio, fsx/fsstress smoke, SIGKILL fails the device, acknowledged writes survive
+
+# ===== async-xfs-raid6
+{"member":"48540d5b-c909-4c35-a525-d163411d1a0c","zone_bytes":33554432}
+{"member":"92e09605-57f2-4c36-8585-d6efed87f556","zone_bytes":33554432}
+{"member":"ada64fc0-1e85-405c-a761-7e3400ba3d50","zone_bytes":33554432}
+{"member":"eaf35f67-b665-4635-b1c3-0650f74ba5a7","zone_bytes":33554432}
+Linux taushora-lab 7.3.4+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 7.3.4-1~bpo13+1 (2026-11-15) x86_64 GNU/Linux
+zoned=host-managed
+write_cache=write back
+fua=1
+nr_requests=32
+max_hw_sectors_kb=1024
+chunk_sectors=131072
+  read: IOPS=561, BW=70.2MiB/s (73.6MB/s)(256MiB/3647msec)
+    slat (usec): min=37, max=726, avg=105.12, stdev=58.52
+  write: IOPS=402, BW=50.4MiB/s (52.8MB/s)(256MiB/5083msec); 0 zone resets
+    slat (usec): min=832, max=2193, avg=984.54, stdev=149.98
+meta-data=/dev/loop0             isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=512   attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=512   sunit=0 blks, lazy-count=1
+realtime =/dev/ublkb28           extsz=4096   blocks=524288, rtextents=524288
+         =                       rgcount=32   rgsize=16384 extents
+         =                       zoned=1      start=0 reserved=0
+Discarding blocks...Done.
+Resetting zones...Done.
+All 20000 operations completed A-OK!
+All 5000 operations completed A-OK!
+PASS fsx smoke (buffered and O_DIRECT)
+PASS fsstress smoke
+tests/integration/ublk-async.sh: line 180: /var/tmp/taushora-ublk-async.UYkOmX/acked: No such file or directory
+tests/integration/ublk-async.sh: line 180: /var/tmp/taushora-ublk-async.UYkOmX/acked: No such file or directory
+tests/integration/ublk-async.sh: line 187:  1206 Killed                  "$daemon" --disposable-vm $id --native filesystem "${members[@]}" >> "$scratch/daemon.log" 2>&1
+writer stopped after 10 files: [Errno 5] Input/output error
+dd: failed to open '/dev/ublkb28': No such file or directory
+mount read: [Errno 5] Input/output error: '/var/tmp/taushora-ublk-async.UYkOmX/mount/kill/f0'
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    import os,sys; f=open(sys.argv[1],"wb"); f.write(b"x"*4096); f.flush(); os.fsync(f.fileno())
+                     ~~~~^^^^^^^^^^^^^^^^^^
+OSError: [Errno 5] Input/output error: '/var/tmp/taushora-ublk-async.UYkOmX/mount/after-kill'
+read_status=1 mount_status=5 fsync_status=1
+PASS a killed daemon fails the device: writer stopped on EIO, disk already removed (ENOENT/ENXIO), EIO in the mount, disk removed
+PASS 10 fsynced files intact after reassembly
+native_staging requests=0 batches=0 forced=0 timed=0
+native_read batches=0 coalesced_tags=0 parallel_random_tags=0
+PASS: async ublk xfs on native raid6; attributes, QD16 zoned fio, fsx/fsstress smoke, SIGKILL fails the device, acknowledged writes survive
+
+# ===== native-fs-xfs-mirror
+{"member":"205f9694-2554-4923-ab8a-c485d633a7e2","zone_bytes":67108864}
+{"member":"87a16737-b6f8-4481-83aa-c553308abc80","zone_bytes":67108864}
+Linux taushora-lab 7.3.4+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 7.3.4-1~bpo13+1 (2026-11-15) x86_64 GNU/Linux
+  start: 0x000000000, len 0x020000, cap 0x020000, wptr 0x000000 reset:0 non-seq:0, zcond: 1(em) [type: 2(SEQ_WRITE_REQUIRED)]
+  start: 0x000020000, len 0x020000, cap 0x020000, wptr 0x000000 reset:0 non-seq:0, zcond: 1(em) [type: 2(SEQ_WRITE_REQUIRED)]
+meta-data=/dev/loop0             isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=512   attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=512   sunit=0 blks, lazy-count=1
+realtime =/dev/mapper/taushora-native-validation extsz=4096   blocks=262144, rtextents=262144
+         =                       rgcount=16   rgsize=16384 extents
+         =                       zoned=1      start=0 reserved=0
+Discarding blocks...Done.
+Resetting zones...Done.
+/var/tmp/taushora-native-fs.xRZ83T/mount/preserved: OK
+meta-data=/dev/loop0             isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=512   attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=512   sunit=0 blks, lazy-count=1
+realtime =/dev/mapper/taushora-native-validation extsz=4096   blocks=262144, rtextents=262144
+         =                       rgcount=16   rgsize=16384 extents
+         =                       zoned=1      start=0 reserved=0
+realtime blocks changed from 262144 to 524288
+/var/tmp/taushora-native-fs.xRZ83T/mount/preserved: OK
+/var/tmp/taushora-native-fs.xRZ83T/mount/preserved: OK
+/var/tmp/taushora-native-fs.xRZ83T/mount/concurrent: OK
+PASS: xfs on persistent native mirror; killed-daemon reopen, remount, concurrent fsync and 1-to-2 GiB dm growth
+
+# ===== native-fs-xfs-raid5
+{"member":"51a14369-10d4-4ce3-9f28-a4c28b910414","zone_bytes":33554432}
+{"member":"c4db4336-db15-470d-8fd0-d5b23d05bb43","zone_bytes":33554432}
+{"member":"77a677e2-0e65-41f8-adc6-434ba0ec1f32","zone_bytes":33554432}
+Linux taushora-lab 7.3.4+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 7.3.4-1~bpo13+1 (2026-11-15) x86_64 GNU/Linux
+  start: 0x000000000, len 0x020000, cap 0x020000, wptr 0x000000 reset:0 non-seq:0, zcond: 1(em) [type: 2(SEQ_WRITE_REQUIRED)]
+  start: 0x000020000, len 0x020000, cap 0x020000, wptr 0x000000 reset:0 non-seq:0, zcond: 1(em) [type: 2(SEQ_WRITE_REQUIRED)]
+meta-data=/dev/loop0             isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=512   attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=512   sunit=0 blks, lazy-count=1
+realtime =/dev/mapper/taushora-native-validation extsz=4096   blocks=262144, rtextents=262144
+         =                       rgcount=16   rgsize=16384 extents
+         =                       zoned=1      start=0 reserved=0
+Discarding blocks...Done.
+Resetting zones...Done.
+/var/tmp/taushora-native-fs.hcWN1H/mount/preserved: OK
+meta-data=/dev/loop0             isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=512   attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=512   sunit=0 blks, lazy-count=1
+realtime =/dev/mapper/taushora-native-validation extsz=4096   blocks=262144, rtextents=262144
+         =                       rgcount=16   rgsize=16384 extents
+         =                       zoned=1      start=0 reserved=0
+realtime blocks changed from 262144 to 524288
+/var/tmp/taushora-native-fs.hcWN1H/mount/preserved: OK
+/var/tmp/taushora-native-fs.hcWN1H/mount/preserved: OK
+/var/tmp/taushora-native-fs.hcWN1H/mount/concurrent: OK
+PASS: xfs on persistent native raid5; killed-daemon reopen, remount, concurrent fsync and 1-to-2 GiB dm growth
+
+# ===== protected-xfs-mirror
+{"member":"fb846805-9586-4d7a-bd3d-80e31d84e891","zone_bytes":67108864}
+{"member":"718853d1-32cc-4a0a-9e1d-07798d12f167","zone_bytes":67108864}
+PASS: partial paired startup rolls back its own device and preserves the occupied device
+Linux taushora-lab 7.3.4+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 7.3.4-1~bpo13+1 (2026-11-15) x86_64 GNU/Linux
+meta-data=/dev/ublkb29           isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=4096  attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=4096  sunit=1 blks, lazy-count=1
+realtime =/dev/mapper/taushora-protected-xfs extsz=4096   blocks=262144, rtextents=262144
+         =                       rgcount=16   rgsize=16384 extents
+         =                       zoned=1      start=0 reserved=0
+Discarding blocks...Done.
+Resetting zones...Done.
+{"member":"d0578b70-585e-4045-ac3d-e36637876b31","zone_bytes":67108864}
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/preserved: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-0: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-1: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-10: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-11: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-12: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-13: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-14: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-15: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-16: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-17: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-18: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-19: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-2: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-20: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-21: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-22: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-23: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-3: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-4: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-5: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-6: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-7: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-8: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-9: OK
+meta-data=/dev/ublkb29           isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=4096  attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=4096  sunit=1 blks, lazy-count=1
+realtime =/dev/mapper/taushora-protected-xfs extsz=4096   blocks=262144, rtextents=262144
+         =                       rgcount=16   rgsize=16384 extents
+         =                       zoned=1      start=0 reserved=0
+realtime blocks changed from 262144 to 524288
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/preserved: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-0: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-1: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-10: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-11: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-12: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-13: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-14: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-15: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-16: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-17: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-18: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-19: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-2: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-20: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-21: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-22: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-23: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-3: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-4: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-5: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-6: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-7: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-8: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-9: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/preserved: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-0: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-1: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-10: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-11: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-12: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-13: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-14: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-15: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-16: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-17: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-18: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-19: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-2: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-20: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-21: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-22: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-23: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-3: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-4: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-5: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-6: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-7: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-8: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/metadata-9: OK
+/var/tmp/taushora-protected-xfs.ZfhEDF/mount/concurrent: OK
+PASS: protected native XFS mirror; both devices on the array, killed-daemon recovery, rebuild under fsync, 1-to-2 GiB growth, and 1-member-loss read-only mount
+
+# ===== protected-xfs-raid5
+{"member":"65b63b7a-af18-4a87-bfbf-060fa7625729","zone_bytes":33554432}
+{"member":"75761852-1047-42f3-8ab7-bb7f899e0665","zone_bytes":33554432}
+{"member":"45e3420f-672e-4e0e-a572-166739391050","zone_bytes":33554432}
+PASS: partial paired startup rolls back its own device and preserves the occupied device
+Linux taushora-lab 7.3.4+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 7.3.4-1~bpo13+1 (2026-11-15) x86_64 GNU/Linux
+meta-data=/dev/ublkb29           isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=4096  attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=4096  sunit=1 blks, lazy-count=1
+realtime =/dev/mapper/taushora-protected-xfs extsz=4096   blocks=262144, rtextents=262144
+         =                       rgcount=16   rgsize=16384 extents
+         =                       zoned=1      start=0 reserved=0
+Discarding blocks...Done.
+Resetting zones...Done.
+{"member":"6b7071d1-ee97-4f4d-94ed-f8d0f2212e00","zone_bytes":33554432}
+/var/tmp/taushora-protected-xfs.RBGczS/mount/preserved: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-0: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-1: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-10: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-11: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-12: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-13: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-14: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-15: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-16: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-17: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-18: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-19: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-2: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-20: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-21: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-22: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-23: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-3: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-4: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-5: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-6: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-7: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-8: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-9: OK
+meta-data=/dev/ublkb29           isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=4096  attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=4096  sunit=1 blks, lazy-count=1
+realtime =/dev/mapper/taushora-protected-xfs extsz=4096   blocks=262144, rtextents=262144
+         =                       rgcount=16   rgsize=16384 extents
+         =                       zoned=1      start=0 reserved=0
+realtime blocks changed from 262144 to 524288
+/var/tmp/taushora-protected-xfs.RBGczS/mount/preserved: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-0: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-1: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-10: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-11: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-12: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-13: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-14: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-15: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-16: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-17: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-18: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-19: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-2: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-20: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-21: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-22: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-23: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-3: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-4: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-5: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-6: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-7: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-8: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-9: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/preserved: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-0: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-1: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-10: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-11: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-12: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-13: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-14: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-15: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-16: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-17: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-18: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-19: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-2: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-20: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-21: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-22: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-23: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-3: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-4: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-5: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-6: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-7: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-8: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/metadata-9: OK
+/var/tmp/taushora-protected-xfs.RBGczS/mount/concurrent: OK
+PASS: protected native XFS raid5; both devices on the array, killed-daemon recovery, rebuild under fsync, 1-to-2 GiB growth, and 1-member-loss read-only mount
+
+# ===== protected-xfs-raid6
+{"member":"1f36f3fd-d57b-49f7-ada1-29b26faff35d","zone_bytes":33554432}
+{"member":"e184d289-278f-4f90-8749-c64f4f32f9a4","zone_bytes":33554432}
+{"member":"c659b026-0ecb-4d94-8418-178efd76fe20","zone_bytes":33554432}
+{"member":"64491227-abf2-4142-b00a-a3b79b1e4792","zone_bytes":33554432}
+PASS: partial paired startup rolls back its own device and preserves the occupied device
+Linux taushora-lab 7.3.4+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 7.3.4-1~bpo13+1 (2026-11-15) x86_64 GNU/Linux
+meta-data=/dev/ublkb29           isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=4096  attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=4096  sunit=1 blks, lazy-count=1
+realtime =/dev/mapper/taushora-protected-xfs extsz=4096   blocks=262144, rtextents=262144
+         =                       rgcount=16   rgsize=16384 extents
+         =                       zoned=1      start=0 reserved=0
+Discarding blocks...Done.
+Resetting zones...Done.
+{"member":"9f59cd07-7106-4b67-81a6-b10f0ced2d3b","zone_bytes":33554432}
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/preserved: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-0: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-1: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-10: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-11: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-12: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-13: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-14: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-15: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-16: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-17: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-18: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-19: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-2: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-20: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-21: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-22: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-23: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-3: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-4: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-5: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-6: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-7: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-8: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-9: OK
+meta-data=/dev/ublkb29           isize=512    agcount=4, agsize=32768 blks
+         =                       sectsz=4096  attr=2, projid32bit=1
+         =                       crc=1        finobt=1, sparse=1, rmapbt=1
+         =                       reflink=0    bigtime=1 inobtcount=1 nrext64=1
+         =                       exchange=1   metadir=1
+data     =                       bsize=4096   blocks=131072, imaxpct=25
+         =                       sunit=0      swidth=0 blks
+naming   =version 2              bsize=4096   ascii-ci=0, ftype=1, parent=0
+log      =internal log           bsize=4096   blocks=16384, version=2
+         =                       sectsz=4096  sunit=1 blks, lazy-count=1
+realtime =/dev/mapper/taushora-protected-xfs extsz=4096   blocks=262144, rtextents=262144
+         =                       rgcount=16   rgsize=16384 extents
+         =                       zoned=1      start=0 reserved=0
+realtime blocks changed from 262144 to 524288
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/preserved: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-0: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-1: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-10: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-11: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-12: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-13: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-14: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-15: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-16: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-17: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-18: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-19: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-2: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-20: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-21: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-22: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-23: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-3: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-4: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-5: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-6: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-7: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-8: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-9: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/preserved: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-0: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-1: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-10: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-11: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-12: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-13: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-14: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-15: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-16: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-17: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-18: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-19: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-2: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-20: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-21: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-22: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-23: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-3: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-4: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-5: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-6: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-7: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-8: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/metadata-9: OK
+/var/tmp/taushora-protected-xfs.JpQy2I/mount/concurrent: OK
+PASS: protected native XFS raid6; both devices on the array, killed-daemon recovery, rebuild under fsync, 1-to-2 GiB growth, and 2-member-loss read-only mount
+

@@ -1839,9 +1839,9 @@ Deferred until after S1-20:
   array-wide budget would checkpoint when the sum reaches it.
 - **`zone_write_depth > 1`** (decided item 2): only after zone write plugging is measured.
 
-Acceptance runs still pending: the null_blk run of `linux-zoned.py --require-uring` (S1-10); the VM
-runs of `ublk-async.sh` on zoned XFS and Btrfs with fsx, fsstress and the killed daemon (S1-16); and
-S1-20 on HC620.
+Acceptance: the null_blk run of `linux-zoned.py --require-uring` (S1-10) and the VM runs of
+`ublk-async.sh` on zoned XFS and Btrfs with fsx, fsstress and the killed daemon (S1-16) passed on
+2026-12-12 (docs/vm-validation.md). S1-20 on HC620 is still pending.
 
 Known limits:
 

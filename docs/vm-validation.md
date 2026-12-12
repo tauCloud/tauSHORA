@@ -6,14 +6,14 @@ ublk frontend. Earlier volatile frontend experiments are identified separately.
 The VM results use virtual members. The separate [HC620 acceptance
 record](evidence/hc620-raid6-acceptance.log) covers a four-drive SAS array.
 
-Note, 2026-12-11: every run recorded here predates RFC 0023 (stage S1), except the
-pending S1-16 section at the end. Those runs used the earlier engine, in which a
+Note, 2026-12-12: every run recorded here predates RFC 0023 (stage S1), except the
+[RFC 0023 section](#rfc-0023-acceptance-2026-12-12) at the end. Those runs used the earlier engine, in which a
 write completed only after it was durable, remaps ran synchronously and the native
 ublk export executed requests synchronously. Statements below about acknowledged data
 surviving a daemon kill, or about synchronous remapping, describe that engine.
 Since S1, writes complete before they are durable and only FLUSH and FUA
-guarantee survival; see [durability.md](durability.md). None of these runs has
-been repeated with the S1 engine yet.
+guarantee survival; see [durability.md](durability.md). Apart from that last section,
+none of these runs has been repeated with the S1 engine yet.
 
 ## Debian 13 acceptance revalidation
 
@@ -754,7 +754,36 @@ Healthy planned replacement is distinct from repairing an already failed live
 session. Continuous hotspot writes can repeatedly invalidate native verification;
 these results do not establish starvation-free completion or strict latency bounds.
 
-## Asynchronous ublk export (RFC 0023 S1-16), not yet run
+## RFC 0023 acceptance, 2026-12-12
+
+The guest was Debian 13.8 under QEMU with TCG (the host user had no KVM access), 8 vCPUs and
+8 GiB, booted into the generic 6.12.121 (baseline) and 7.3.4 Backports (enhanced) kernels.
+The CLI, the lab and the adapter test were built on the host from c3c375f with io_uring enabled,
+plus the two harness fixes below, and copied into the guest. Zoned XFS used xfsprogs 6.15.0
+built from the kernel.org tarball; fsx and fsstress came from xfstests-dev 7164121.
+[Environment, flags and binary hashes](evidence/s1-acceptance-environment.txt).
+
+Two harness defects were fixed before these runs:
+
+- Since the clang-tidy cleanup (4cbe80d) replaced `std::endl`, the lab wrote its `ready; pid=`
+  line without flushing. Every harness that redirects the daemon's output to a file and waits for
+  that line timed out. The lab now unit-buffers stdout.
+- `linux-zoned.py` gave each array and pool member one 8 MiB conventional zone. The native
+  journal needs at least 4 MiB, 1 MiB-aligned, after the checksum arena, and that does not fit
+  for RAID5 or RAID6. Those members now get two. Its pool loop also rebound `args`, so the
+  4096-byte adapter run failed before it could pass `--require-uring`.
+
+TCG is slow and has no real device timing: these runs test ordering, error paths and recovery,
+not throughput. They do not cover physical disks or power loss.
+
+### io_uring queue backend on null_blk (S1-10)
+
+| Run | Result |
+|---|---|
+| `linux-zoned.py --require-uring`, baseline kernel | PASS, 14 cases: the adapter test (99 assertions each, io_uring queue) at 512- and 4096-byte sectors, then mirror, RAID5 and RAID6 arrays (reopen, every tolerated loss combination, replacement with pause and resume, reset and reuse) and two-group pools at both sector sizes. [Log](evidence/s1-10-null-blk.log) |
+| The same with `--ublk`, through the lab | PASS, 15 cases, adding the four-member RAID5 `--pool-block` export with `max_open=128`. Same log |
+
+### Asynchronous ublk export (S1-16)
 
 The native export now serves each ublk tag as one asynchronous `volume_request`, so a
 queue keeps many tags in flight. The request's `done` callback only records the
@@ -769,15 +798,22 @@ the `native ublk tags` core case covers out-of-order, duplicate and stale comple
 invalid requests, a short payload, and faults (an I/O error and a power cut) while FUA
 writes are in flight.
 
-Acceptance (section 11) requires these guest runs, with their logs recorded here
-before any PASS is claimed. Tool installation is in [the VM guide](../scripts/vm/README.md):
+| Run | Result |
+|---|---|
+| `ublk-async.sh` zoned Btrfs, baseline kernel | PASS on mirror, RAID5 and RAID6: `write back` and FUA in sysfs, QD16 verified zoned fio, fsx (buffered and O_DIRECT), fsstress, SIGKILL under fsync load (the writer stopped on EIO, the disk was removed, EIO in the mount), and every fsynced file intact after reassembly. [Log](evidence/s1-16-baseline.log) |
+| `ublk-async.sh` zoned Btrfs, D8 build, baseline kernel | PASS on RAID5 with `EXPECT_D8=1`: `write through`, FUA 0, and the same checks. Same log |
+| `ublk-async.sh` zoned XFS, enhanced kernel | PASS on mirror, RAID5 and RAID6, with the same checks. [Log](evidence/s1-16-enhanced.log) |
+| `native-stripe-ublk.sh`, baseline kernel | PASS: 11 MiB of direct 1 MiB writes, flush, dsync, abrupt daemon exit, durable fresh assembly, QD16 direct reads. [Log](evidence/s1-16-baseline.log) |
+| `native-filesystem.sh` | PASS for Btrfs on mirror, RAID5 and RAID6 (baseline) and for XFS on mirror and RAID5 (enhanced): killed-daemon reopen, remount, concurrent fsync and 1-to-2 GiB dm-linear growth. Both logs |
+| `protected-xfs.sh`, enhanced kernel | PASS on mirror, RAID5 and RAID6: both XFS devices on one array, killed-daemon recovery, rebuild under fsync, 1-to-2 GiB realtime growth and a maximum-loss read-only mount. [Log](evidence/s1-16-enhanced.log) |
+
+To repeat these runs (tool installation is in [the VM guide](../scripts/vm/README.md)):
 
 ```sh
 # Baseline 6.12 kernel: zoned Btrfs
-sudo FSTESTS=$PWD/xfstests-dev bash tests/integration/ublk-async.sh ./shora ./ublk-lab btrfs mirror
 sudo FSTESTS=$PWD/xfstests-dev bash tests/integration/ublk-async.sh ./shora ./ublk-lab btrfs raid5
 # Enhanced kernel and xfsprogs 6.15: zoned XFS
-sudo FSTESTS=$PWD/xfstests-dev MKFS_XFS=/opt/xfsprogs-6.15/sbin/mkfs.xfs \
+sudo FSTESTS=$PWD/xfstests-dev MKFS_XFS=/path/to/mkfs.xfs \
   bash tests/integration/ublk-async.sh ./shora ./ublk-lab xfs raid5
 # Regressions over the same binary
 sudo bash tests/integration/native-stripe-ublk.sh ./shora ./ublk-lab

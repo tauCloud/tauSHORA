@@ -287,5 +287,5 @@ up to `parity()`, and concurrent writers, FLUSHes and resets.
 
 This is simulation. Real-disk power-cut campaigns, controller and firmware persistence behaviour, and
 the HC620 write-pointer behaviour after power loss are still required before durability claims for
-hardware. The VM acceptance runs of the asynchronous ublk export (S1-16) and the HC620 acceptance
-(S1-20) are pending; see the [roadmap](roadmap.md).
+hardware. The VM acceptance runs of the asynchronous ublk export (S1-16) passed in QEMU; the HC620
+acceptance (S1-20) is pending. See the [roadmap](roadmap.md).

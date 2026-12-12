@@ -1,0 +1,420 @@
+# S1-16 suites on 6.12.121+deb13-amd64
+# ===== async-btrfs-mirror
+{"member":"8578dea0-eabf-44de-9256-52668531f505","zone_bytes":67108864}
+{"member":"189fcd06-aca5-443a-95ae-a61f2e0ec8fd","zone_bytes":67108864}
+Linux taushora-lab 6.12.121+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.121-1 (2026-12-06) x86_64 GNU/Linux
+zoned=host-managed
+write_cache=write back
+fua=1
+nr_requests=32
+max_hw_sectors_kb=1024
+chunk_sectors=131072
+  read: IOPS=548, BW=68.5MiB/s (71.9MB/s)(256MiB/3736msec)
+    slat (usec): min=18, max=582, avg=59.73, stdev=44.21
+    clat (usec): min=1226, max=545706, avg=28149.38, stdev=47155.84
+     lat (usec): min=1274, max=545727, avg=28209.11, stdev=47155.39
+btrfs-progs v6.14
+See https://btrfs.readthedocs.io for more information.
+
+Resetting device zones /dev/ublkb28 (32 zones) ...
+NOTE: several default settings have changed in version 5.15, please make sure
+      this does not affect your deployments:
+      - DUP for metadata (-m dup)
+      - enabled no-holes (-O no-holes)
+      - enabled free-space-tree (-R free-space-tree)
+
+Label:              (null)
+UUID:               2d4d9f6b-871b-42b9-9eba-1df24449e2a7
+Node size:          16384
+Sector size:        4096	(CPU page size: 4096)
+Filesystem size:    2.00GiB
+Block group profiles:
+  Data:             single           64.00MiB
+  Metadata:         DUP              64.00MiB
+  System:           DUP              64.00MiB
+SSD detected:       yes
+Zoned device:       yes
+  Zone size:        64.00MiB
+Features:           extref, skinny-metadata, no-holes, free-space-tree, zoned
+Checksum:           crc32c
+Number of devices:  1
+Devices:
+   ID        SIZE  ZONES  PATH        
+    1     2.00GiB     32  /dev/ublkb28
+
+All 20000 operations completed A-OK!
+All 5000 operations completed A-OK!
+PASS fsx smoke (buffered and O_DIRECT)
+PASS fsstress smoke
+tests/integration/ublk-async.sh: line 180: /var/tmp/taushora-ublk-async.NFTyne/acked: No such file or directory
+tests/integration/ublk-async.sh: line 180: /var/tmp/taushora-ublk-async.NFTyne/acked: No such file or directory
+tests/integration/ublk-async.sh: line 187: 42482 Killed                  "$daemon" --disposable-vm $id --native filesystem "${members[@]}" >> "$scratch/daemon.log" 2>&1
+writer stopped after 9 files: [Errno 5] Input/output error
+dd: failed to open '/dev/ublkb28': No such file or directory
+mount read: [Errno 5] Input/output error
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    import os,sys; f=open(sys.argv[1],"wb"); f.write(b"x"*4096); f.flush(); os.fsync(f.fileno())
+                     ~~~~^^^^^^^^^^^^^^^^^^
+OSError: [Errno 30] Read-only file system: '/var/tmp/taushora-ublk-async.NFTyne/mount/after-kill'
+read_status=1 mount_status=5 fsync_status=1
+PASS a killed daemon fails the device: writer stopped on EIO, disk already removed (ENOENT/ENXIO), EIO in the mount, disk removed
+PASS 9 fsynced files intact after reassembly
+native_staging requests=3 batches=2 forced=2 timed=0
+native_read batches=0 coalesced_tags=0 parallel_random_tags=0
+PASS: async ublk btrfs on native mirror; attributes, QD16 zoned fio, fsx/fsstress smoke, SIGKILL fails the device, acknowledged writes survive
+
+# ===== async-btrfs-raid5
+{"member":"009011b6-c259-42db-96c4-3aaa1aba61c4","zone_bytes":33554432}
+{"member":"a470b500-192d-4142-b214-dbad73585290","zone_bytes":33554432}
+{"member":"3c5ff05f-9f78-4f2a-a78c-c5c25befcfb9","zone_bytes":33554432}
+Linux taushora-lab 6.12.121+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.121-1 (2026-12-06) x86_64 GNU/Linux
+zoned=host-managed
+write_cache=write back
+fua=1
+nr_requests=32
+max_hw_sectors_kb=1024
+chunk_sectors=131072
+  read: IOPS=580, BW=72.5MiB/s (76.0MB/s)(256MiB/3530msec)
+    slat (usec): min=22, max=608, avg=52.54, stdev=40.84
+  write: IOPS=517, BW=64.7MiB/s (67.8MB/s)(256MiB/3957msec); 0 zone resets
+    slat (usec): min=839, max=3579, avg=961.87, stdev=145.65
+btrfs-progs v6.14
+See https://btrfs.readthedocs.io for more information.
+
+Resetting device zones /dev/ublkb28 (32 zones) ...
+NOTE: several default settings have changed in version 5.15, please make sure
+      this does not affect your deployments:
+      - DUP for metadata (-m dup)
+      - enabled no-holes (-O no-holes)
+      - enabled free-space-tree (-R free-space-tree)
+
+Label:              (null)
+UUID:               2b817e42-e326-4366-b77a-50a73b52f446
+Node size:          16384
+Sector size:        4096	(CPU page size: 4096)
+Filesystem size:    2.00GiB
+Block group profiles:
+  Data:             single           64.00MiB
+  Metadata:         DUP              64.00MiB
+  System:           DUP              64.00MiB
+SSD detected:       yes
+Zoned device:       yes
+  Zone size:        64.00MiB
+Features:           extref, skinny-metadata, no-holes, free-space-tree, zoned
+Checksum:           crc32c
+Number of devices:  1
+Devices:
+   ID        SIZE  ZONES  PATH        
+    1     2.00GiB     32  /dev/ublkb28
+
+All 20000 operations completed A-OK!
+All 5000 operations completed A-OK!
+PASS fsx smoke (buffered and O_DIRECT)
+PASS fsstress smoke
+tests/integration/ublk-async.sh: line 180: /var/tmp/taushora-ublk-async.apN5Qj/acked: No such file or directory
+tests/integration/ublk-async.sh: line 180: /var/tmp/taushora-ublk-async.apN5Qj/acked: No such file or directory
+writer stopped after 9 files: [Errno 5] Input/output error
+tests/integration/ublk-async.sh: line 187: 42783 Killed                  "$daemon" --disposable-vm $id --native filesystem "${members[@]}" >> "$scratch/daemon.log" 2>&1
+dd: failed to open '/dev/ublkb28': No such file or directory
+mount read: [Errno 5] Input/output error
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    import os,sys; f=open(sys.argv[1],"wb"); f.write(b"x"*4096); f.flush(); os.fsync(f.fileno())
+                     ~~~~^^^^^^^^^^^^^^^^^^
+OSError: [Errno 5] Input/output error: '/var/tmp/taushora-ublk-async.apN5Qj/mount/after-kill'
+read_status=1 mount_status=5 fsync_status=1
+PASS a killed daemon fails the device: writer stopped on EIO, disk already removed (ENOENT/ENXIO), EIO in the mount, disk removed
+PASS 9 fsynced files intact after reassembly
+native_staging requests=3 batches=2 forced=2 timed=0
+native_read batches=0 coalesced_tags=0 parallel_random_tags=0
+PASS: async ublk btrfs on native raid5; attributes, QD16 zoned fio, fsx/fsstress smoke, SIGKILL fails the device, acknowledged writes survive
+
+# ===== async-btrfs-raid6
+{"member":"71ecf3fb-883e-4e67-a072-0ca8535ff47a","zone_bytes":33554432}
+{"member":"c6dfb20b-0fde-429a-83e4-79c0c3e3b574","zone_bytes":33554432}
+{"member":"1ab7e9ad-647f-4991-8459-b6b2aeae8959","zone_bytes":33554432}
+{"member":"0ffa64d1-de5e-4fc0-92ca-df02d8c4626d","zone_bytes":33554432}
+Linux taushora-lab 6.12.121+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.121-1 (2026-12-06) x86_64 GNU/Linux
+zoned=host-managed
+write_cache=write back
+fua=1
+nr_requests=32
+max_hw_sectors_kb=1024
+chunk_sectors=131072
+  read: IOPS=533, BW=66.6MiB/s (69.9MB/s)(256MiB/3841msec)
+    slat (usec): min=19, max=448, avg=56.95, stdev=37.24
+    clat (usec): min=964, max=699039, avg=28977.06, stdev=60042.96
+     lat (usec): min=1006, max=699058, avg=29034.01, stdev=60042.05
+btrfs-progs v6.14
+See https://btrfs.readthedocs.io for more information.
+
+Resetting device zones /dev/ublkb28 (32 zones) ...
+NOTE: several default settings have changed in version 5.15, please make sure
+      this does not affect your deployments:
+      - DUP for metadata (-m dup)
+      - enabled no-holes (-O no-holes)
+      - enabled free-space-tree (-R free-space-tree)
+
+Label:              (null)
+UUID:               007bcd0a-156a-4ece-a33c-d5c8b0b4efd6
+Node size:          16384
+Sector size:        4096	(CPU page size: 4096)
+Filesystem size:    2.00GiB
+Block group profiles:
+  Data:             single           64.00MiB
+  Metadata:         DUP              64.00MiB
+  System:           DUP              64.00MiB
+SSD detected:       yes
+Zoned device:       yes
+  Zone size:        64.00MiB
+Features:           extref, skinny-metadata, no-holes, free-space-tree, zoned
+Checksum:           crc32c
+Number of devices:  1
+Devices:
+   ID        SIZE  ZONES  PATH        
+    1     2.00GiB     32  /dev/ublkb28
+
+All 20000 operations completed A-OK!
+All 5000 operations completed A-OK!
+PASS fsx smoke (buffered and O_DIRECT)
+PASS fsstress smoke
+tests/integration/ublk-async.sh: line 180: /var/tmp/taushora-ublk-async.d0i5PP/acked: No such file or directory
+tests/integration/ublk-async.sh: line 180: /var/tmp/taushora-ublk-async.d0i5PP/acked: No such file or directory
+tests/integration/ublk-async.sh: line 187: 43069 Killed                  "$daemon" --disposable-vm $id --native filesystem "${members[@]}" >> "$scratch/daemon.log" 2>&1
+writer stopped after 9 files: [Errno 5] Input/output error
+dd: failed to open '/dev/ublkb28': No such file or directory
+mount read: [Errno 5] Input/output error
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    import os,sys; f=open(sys.argv[1],"wb"); f.write(b"x"*4096); f.flush(); os.fsync(f.fileno())
+                                                                            ~~~~~~~~^^^^^^^^^^^^
+OSError: [Errno 5] Input/output error
+read_status=1 mount_status=5 fsync_status=1
+PASS a killed daemon fails the device: writer stopped on EIO, disk already removed (ENOENT/ENXIO), EIO in the mount, disk removed
+PASS 9 fsynced files intact after reassembly
+native_staging requests=3 batches=0 forced=0 timed=0
+native_read batches=0 coalesced_tags=0 parallel_random_tags=0
+PASS: async ublk btrfs on native raid6; attributes, QD16 zoned fio, fsx/fsstress smoke, SIGKILL fails the device, acknowledged writes survive
+
+# ===== async-btrfs-raid5-d8
+{"member":"6e7f5be3-a021-4efd-969c-8ec3354ea017","zone_bytes":33554432}
+{"member":"316edea2-9dde-4fef-ba86-3c9c3528e0a3","zone_bytes":33554432}
+{"member":"da326794-d49a-483b-b51f-f2a9f1201462","zone_bytes":33554432}
+Linux taushora-lab 6.12.121+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.121-1 (2026-12-06) x86_64 GNU/Linux
+zoned=host-managed
+write_cache=write through
+fua=0
+nr_requests=32
+max_hw_sectors_kb=1024
+chunk_sectors=131072
+  read: IOPS=676, BW=84.6MiB/s (88.7MB/s)(256MiB/3027msec)
+    slat (usec): min=18, max=859, avg=54.93, stdev=48.58
+    clat (usec): min=973, max=123258, avg=22636.80, stdev=12600.58
+     lat (usec): min=1014, max=123288, avg=22691.72, stdev=12600.60
+btrfs-progs v6.14
+See https://btrfs.readthedocs.io for more information.
+
+Resetting device zones /dev/ublkb28 (32 zones) ...
+NOTE: several default settings have changed in version 5.15, please make sure
+      this does not affect your deployments:
+      - DUP for metadata (-m dup)
+      - enabled no-holes (-O no-holes)
+      - enabled free-space-tree (-R free-space-tree)
+
+Label:              (null)
+UUID:               eca0bcb8-1d2d-410f-8e11-e1cb12679554
+Node size:          16384
+Sector size:        4096	(CPU page size: 4096)
+Filesystem size:    2.00GiB
+Block group profiles:
+  Data:             single           64.00MiB
+  Metadata:         DUP              64.00MiB
+  System:           DUP              64.00MiB
+SSD detected:       yes
+Zoned device:       yes
+  Zone size:        64.00MiB
+Features:           extref, skinny-metadata, no-holes, free-space-tree, zoned
+Checksum:           crc32c
+Number of devices:  1
+Devices:
+   ID        SIZE  ZONES  PATH        
+    1     2.00GiB     32  /dev/ublkb28
+
+All 20000 operations completed A-OK!
+All 5000 operations completed A-OK!
+PASS fsx smoke (buffered and O_DIRECT)
+PASS fsstress smoke
+tests/integration/ublk-async.sh: line 180: /var/tmp/taushora-ublk-async.Pcmriu/acked: No such file or directory
+tests/integration/ublk-async.sh: line 180: /var/tmp/taushora-ublk-async.Pcmriu/acked: No such file or directory
+tests/integration/ublk-async.sh: line 187: 43378 Killed                  "$daemon" --disposable-vm $id --native filesystem "${members[@]}" >> "$scratch/daemon.log" 2>&1
+writer stopped after 8 files: [Errno 5] Input/output error
+dd: failed to open '/dev/ublkb28': No such file or directory
+mount read: [Errno 5] Input/output error
+Traceback (most recent call last):
+  File "<string>", line 1, in <module>
+    import os,sys; f=open(sys.argv[1],"wb"); f.write(b"x"*4096); f.flush(); os.fsync(f.fileno())
+                     ~~~~^^^^^^^^^^^^^^^^^^
+OSError: [Errno 30] Read-only file system: '/var/tmp/taushora-ublk-async.Pcmriu/mount/after-kill'
+read_status=1 mount_status=5 fsync_status=1
+PASS a killed daemon fails the device: writer stopped on EIO, disk already removed (ENOENT/ENXIO), EIO in the mount, disk removed
+PASS 8 fsynced files intact after reassembly
+native_staging requests=0 batches=0 forced=0 timed=0
+native_read batches=0 coalesced_tags=0 parallel_random_tags=0
+PASS: async ublk btrfs on native raid5; attributes, QD16 zoned fio, fsx/fsstress smoke, SIGKILL fails the device, acknowledged writes survive
+
+# ===== native-stripe-ublk
+{"member":"42154855-f5d2-4f72-aeb3-2dffc9da44c3","zone_bytes":4194304}
+{"member":"698b91be-bbe7-4d74-b18a-4a867f8a7670","zone_bytes":4194304}
+{"member":"1f102ef0-75bc-4a86-8281-c623c3712352","zone_bytes":4194304}
+{"member":"45186996-248d-43de-b171-5e20ecdcfe66","zone_bytes":4194304}
+host-managed
+write back
+1
+1024
+tests/integration/native-stripe-ublk.sh: line 65: 43781 Killed                  "$daemon" --disposable-vm 28 "$@" --xfs data meta "${members[@]}" > daemon.log 2>&1
+host-managed
+write back
+1
+1024
+b740ccf2f19a9174960146b245f181ff44c4920e3caa74b23d7b7a106458e7fc  expected
+b740ccf2f19a9174960146b245f181ff44c4920e3caa74b23d7b7a106458e7fc  actual
+negotiated_features=510
+/dev/ublkb28 ready; persistent native file members; pid=43809
+/dev/ublkb29 ready; persistent native file members; pid=43809
+paired native/block exports ready; pid=43809
+native_staging requests=0 batches=0 forced=0 timed=0
+native_read batches=2 coalesced_tags=10 parallel_random_tags=0
+block_batch joined_writes=0 parallel_reads=0
+block_gc steps=0 copies=0 reclaimed=0 deferrals=0
+PASS 11 MiB direct 1 MiB writes, flush, dsync, abrupt daemon exit, durable fresh assembly, QD16 direct reads
+
+# ===== native-fs-btrfs-mirror
+{"member":"66a4a04f-aba3-466f-8e71-a373d3d97d57","zone_bytes":67108864}
+{"member":"11e75c3c-8913-4352-a1d3-422c4fbb50ef","zone_bytes":67108864}
+Linux taushora-lab 6.12.121+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.121-1 (2026-12-06) x86_64 GNU/Linux
+  start: 0x000000000, len 0x020000, cap 0x020000, wptr 0x000000 reset:0 non-seq:0, zcond: 1(em) [type: 2(SEQ_WRITE_REQUIRED)]
+  start: 0x000020000, len 0x020000, cap 0x020000, wptr 0x000000 reset:0 non-seq:0, zcond: 1(em) [type: 2(SEQ_WRITE_REQUIRED)]
+btrfs-progs v6.14
+See https://btrfs.readthedocs.io for more information.
+
+Resetting device zones /dev/mapper/taushora-native-validation (16 zones) ...
+NOTE: several default settings have changed in version 5.15, please make sure
+      this does not affect your deployments:
+      - DUP for metadata (-m dup)
+      - enabled no-holes (-O no-holes)
+      - enabled free-space-tree (-R free-space-tree)
+
+Label:              (null)
+UUID:               4b89428b-9b35-44b1-9357-efc1b15edaa6
+Node size:          16384
+Sector size:        4096	(CPU page size: 4096)
+Filesystem size:    1.00GiB
+Block group profiles:
+  Data:             single           64.00MiB
+  Metadata:         DUP              64.00MiB
+  System:           DUP              64.00MiB
+SSD detected:       yes
+Zoned device:       yes
+  Zone size:        64.00MiB
+Features:           extref, skinny-metadata, no-holes, free-space-tree, zoned
+Checksum:           crc32c
+Number of devices:  1
+Devices:
+   ID        SIZE  ZONES  PATH                                  
+    1     1.00GiB     16  /dev/mapper/taushora-native-validation
+
+/var/tmp/taushora-native-fs.QjKmCw/mount/preserved: OK
+Resize device id 1 (/dev/mapper/taushora-native-validation) from 1.00GiB to max
+/var/tmp/taushora-native-fs.QjKmCw/mount/preserved: OK
+/var/tmp/taushora-native-fs.QjKmCw/mount/preserved: OK
+/var/tmp/taushora-native-fs.QjKmCw/mount/concurrent: OK
+PASS: btrfs on persistent native mirror; killed-daemon reopen, remount, concurrent fsync and 1-to-2 GiB dm growth
+
+# ===== native-fs-btrfs-raid5
+{"member":"b53736f4-9823-494d-843c-38ea08902775","zone_bytes":33554432}
+{"member":"ab808291-2c79-4bcf-afa4-a4d440272e53","zone_bytes":33554432}
+{"member":"7ff0f49c-6662-4f73-aaed-ef2623a61823","zone_bytes":33554432}
+Linux taushora-lab 6.12.121+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.121-1 (2026-12-06) x86_64 GNU/Linux
+  start: 0x000000000, len 0x020000, cap 0x020000, wptr 0x000000 reset:0 non-seq:0, zcond: 1(em) [type: 2(SEQ_WRITE_REQUIRED)]
+  start: 0x000020000, len 0x020000, cap 0x020000, wptr 0x000000 reset:0 non-seq:0, zcond: 1(em) [type: 2(SEQ_WRITE_REQUIRED)]
+btrfs-progs v6.14
+See https://btrfs.readthedocs.io for more information.
+
+Resetting device zones /dev/mapper/taushora-native-validation (16 zones) ...
+NOTE: several default settings have changed in version 5.15, please make sure
+      this does not affect your deployments:
+      - DUP for metadata (-m dup)
+      - enabled no-holes (-O no-holes)
+      - enabled free-space-tree (-R free-space-tree)
+
+Label:              (null)
+UUID:               f5fd6710-8571-4b4b-ae5c-125678238ebe
+Node size:          16384
+Sector size:        4096	(CPU page size: 4096)
+Filesystem size:    1.00GiB
+Block group profiles:
+  Data:             single           64.00MiB
+  Metadata:         DUP              64.00MiB
+  System:           DUP              64.00MiB
+SSD detected:       yes
+Zoned device:       yes
+  Zone size:        64.00MiB
+Features:           extref, skinny-metadata, no-holes, free-space-tree, zoned
+Checksum:           crc32c
+Number of devices:  1
+Devices:
+   ID        SIZE  ZONES  PATH                                  
+    1     1.00GiB     16  /dev/mapper/taushora-native-validation
+
+/var/tmp/taushora-native-fs.tAzHgf/mount/preserved: OK
+Resize device id 1 (/dev/mapper/taushora-native-validation) from 1.00GiB to max
+/var/tmp/taushora-native-fs.tAzHgf/mount/preserved: OK
+/var/tmp/taushora-native-fs.tAzHgf/mount/preserved: OK
+/var/tmp/taushora-native-fs.tAzHgf/mount/concurrent: OK
+PASS: btrfs on persistent native raid5; killed-daemon reopen, remount, concurrent fsync and 1-to-2 GiB dm growth
+
+# ===== native-fs-btrfs-raid6
+{"member":"987b537f-6cc3-4df7-8d1b-5c243b2124ef","zone_bytes":33554432}
+{"member":"bf1bfad7-e005-4938-b419-9258bb6f914d","zone_bytes":33554432}
+{"member":"3da49301-a6bd-4add-8133-dcbfcc6144db","zone_bytes":33554432}
+{"member":"1dbb784d-4f39-41d4-bfb3-de57e67f2393","zone_bytes":33554432}
+Linux taushora-lab 6.12.121+deb13-amd64 #1 SMP PREEMPT_DYNAMIC Debian 6.12.121-1 (2026-12-06) x86_64 GNU/Linux
+  start: 0x000000000, len 0x020000, cap 0x020000, wptr 0x000000 reset:0 non-seq:0, zcond: 1(em) [type: 2(SEQ_WRITE_REQUIRED)]
+  start: 0x000020000, len 0x020000, cap 0x020000, wptr 0x000000 reset:0 non-seq:0, zcond: 1(em) [type: 2(SEQ_WRITE_REQUIRED)]
+btrfs-progs v6.14
+See https://btrfs.readthedocs.io for more information.
+
+Resetting device zones /dev/mapper/taushora-native-validation (16 zones) ...
+NOTE: several default settings have changed in version 5.15, please make sure
+      this does not affect your deployments:
+      - DUP for metadata (-m dup)
+      - enabled no-holes (-O no-holes)
+      - enabled free-space-tree (-R free-space-tree)
+
+Label:              (null)
+UUID:               2c642a01-bc78-4c36-8c53-19d7b7ef98f8
+Node size:          16384
+Sector size:        4096	(CPU page size: 4096)
+Filesystem size:    1.00GiB
+Block group profiles:
+  Data:             single           64.00MiB
+  Metadata:         DUP              64.00MiB
+  System:           DUP              64.00MiB
+SSD detected:       yes
+Zoned device:       yes
+  Zone size:        64.00MiB
+Features:           extref, skinny-metadata, no-holes, free-space-tree, zoned
+Checksum:           crc32c
+Number of devices:  1
+Devices:
+   ID        SIZE  ZONES  PATH                                  
+    1     1.00GiB     16  /dev/mapper/taushora-native-validation
+
+/var/tmp/taushora-native-fs.GgEBLe/mount/preserved: OK
+Resize device id 1 (/dev/mapper/taushora-native-validation) from 1.00GiB to max
+/var/tmp/taushora-native-fs.GgEBLe/mount/preserved: OK
+/var/tmp/taushora-native-fs.GgEBLe/mount/preserved: OK
+/var/tmp/taushora-native-fs.GgEBLe/mount/concurrent: OK
+PASS: btrfs on persistent native raid6; killed-daemon reopen, remount, concurrent fsync and 1-to-2 GiB dm growth
+
