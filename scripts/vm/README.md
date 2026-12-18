@@ -194,6 +194,41 @@ growing the realtime dm view. The final maximum-tolerance read-only mount
 checks both devices. This mode exercises intra-group band relocation; it does
 not create additional redundancy groups.
 
+## S1.5 pool and block regression
+
+All eight scripts below import `tests/integration/pool_matrix.py`. Keep it beside
+the scripts when copying them into the guest. Each test creates new sparse file
+members. The default profiles remain mirror ×2, RAID5 ×3 and RAID6 ×4.
+`--four-drive` selects RAID0, RAID10, RAID5 and RAID6 with **four members per
+group**. Append `--layout raid10`, for example, to isolate one four-drive case.
+Unset `TAUSHORA_WIDE_RAID6` for this matrix.
+
+The three file tests need only the CLI. Run unprivileged in the checkout.
+
+```sh
+set -e
+for test in native-pool-file pool-balance-file pool-block-file; do
+    python3 "tests/integration/$test.py" ./shora --four-drive
+done
+```
+
+Run the following only as root in a marked disposable QEMU guest. Use the
+write-back build with `--ublk_lab=y`, Python with assertions enabled, kmod,
+util-linux `blockdev`, ublk_drv, and unused lab IDs 28–31. Keep `/var/tmp`
+available for sparse members. Run the scripts serially within a guest.
+The two exports of `--pool-xfs` are exercised directly without formatting.
+
+```sh
+set -e
+for test in native-pool-ublk pool-paired-ublk live-pool-balance incremental-gc-ublk block-cache-ublk; do
+    python3 "tests/integration/$test.py" ./shora ./shora_ublk_lab --four-drive
+done
+```
+
+Expect 12 file and 28 ublk PASS lines. Omit `--four-drive` for the original
+9 file and 21 ublk cases. The [recorded runs](../../docs/vm-validation.md#s15-pool-and-block-recovery)
+include both profiles, the observed GC work and cache fault counters.
+
 ## Multi-group core and CLI acceptance
 
 The pool tests currently exercise the in-memory simulator and persistent member

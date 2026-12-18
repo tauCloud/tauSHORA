@@ -8,16 +8,12 @@ import re
 import signal
 import struct
 import subprocess
-import sys
 import tempfile
 import time
 
-assert os.geteuid() == 0
-assert Path('/etc/taushora-disposable-vm').is_file()
-assert Path('/sys/class/dmi/id/sys_vendor').read_text().strip() == 'QEMU'
-cli, daemon = [str(Path(p).resolve(strict=True)) for p in sys.argv[1:3]]
-assert all(not Path(f'/dev/ublk{kind}{n}').exists() for kind in ('b', 'c') for n in (30, 31))
-subprocess.run(['modprobe', 'ublk_drv'], check=True)
+from pool_matrix import check_writeback, ublk_matrix
+
+cli, daemon, profiles = ublk_matrix((30, 31))
 
 
 def run(*args):
@@ -31,7 +27,7 @@ def joined(groups):
     return [str(v) for i, group in enumerate(groups) for v in ((['--group'] if i else []) + group)]
 
 
-for layout, width, tolerance in [('mirror', 2, 1), ('raid5', 3, 1), ('raid6', 4, 2)]:
+for layout, width, tolerance in profiles:
     for pooled in (False, True):
         with tempfile.TemporaryDirectory(prefix='taushora-cache-', dir='/var/tmp') as tmp:
             root = Path(tmp)
@@ -44,6 +40,7 @@ for layout, width, tolerance in [('mirror', 2, 1), ('raid5', 3, 1), ('raid6', 4,
 
             def start(cache_path=cache, degraded=False):
                 global process
+                offset = log.tell()
                 members = [g[tolerance:] for g in groups] if degraded else groups
                 mode = '--pool-xfs-read-only' if degraded else ('--pool-xfs' if pooled else '--block')
                 volumes = ['data', 'block'] if pooled else ['block']
@@ -51,22 +48,27 @@ for layout, width, tolerance in [('mirror', 2, 1), ('raid5', 3, 1), ('raid6', 4,
                 for _ in range(900):
                     if process.poll() is not None:
                         raise RuntimeError((root / 'daemon.log').read_text())
-                    text = (root / 'daemon.log').read_text()
+                    text = (root / 'daemon.log').read_text()[offset:]
                     if block.exists() and f'pid={process.pid}\n' in text:
+                        expected = ('cache_mode=disposable-write-through cache_slots=1'
+                                    if cache_path == cache and cache.exists() else 'optional cache disabled:')
+                        assert expected in text, text
                         return
                     time.sleep(.1)
                 raise RuntimeError('cache export readiness timeout')
 
             def stop(kill=False):
                 global process
+                if kill:
+                    process.kill()  # no close of the client descriptor before the crash
                 for fd in fds:
                     os.close(fd)
                 fds.clear()
                 if process:
-                    process.send_signal(signal.SIGKILL if kill else signal.SIGTERM)
-                    code = process.wait(timeout=60)
                     if not kill:
-                        assert code == 0, (root / 'daemon.log').read_text()
+                        process.terminate()
+                    code = process.wait(timeout=60)
+                    assert code == (-signal.SIGKILL if kill else 0), (root / 'daemon.log').read_text()
                     process = None
                 for _ in range(300):
                     if all(not Path(f'/dev/ublkb{n}').exists() for n in (30, 31)):
@@ -74,8 +76,9 @@ for layout, width, tolerance in [('mirror', 2, 1), ('raid5', 3, 1), ('raid6', 4,
                     time.sleep(.1)
                 raise RuntimeError('cache export removal timeout')
 
-            def opened(read_only=False):
-                fd = os.open(block, (os.O_RDONLY if read_only else os.O_RDWR) | os.O_DIRECT)
+            def opened(read_only=False, sync=False):
+                fd = os.open(block, (os.O_RDONLY if read_only else os.O_RDWR) | os.O_DIRECT
+                             | (os.O_DSYNC if sync else 0))
                 fds.append(fd)
                 return fd
 
@@ -105,6 +108,7 @@ for layout, width, tolerance in [('mirror', 2, 1), ('raid5', 3, 1), ('raid6', 4,
                     run('block-create', 'block', 64, *args)
                 run('cache-file-create', cache, 1)
                 start()
+                check_writeback(block)
                 fd = opened()
                 oracle = [bytes([i + 71]) * 4096 for i in range(4)]
                 for i, data in enumerate(oracle):
@@ -144,6 +148,21 @@ for layout, width, tolerance in [('mirror', 2, 1), ('raid5', 3, 1), ('raid6', 4,
                 fd = opened()
                 for i, data in enumerate(oracle):
                     assert io(fd, i) == data
+                # Lose a working cache and the daemon together. The last write
+                # requests FUA via O_DSYNC, with no subsequent fsync or clean close.
+                oracle[0] = bytes([224]) * 4096
+                assert io(fd, 0, oracle[0]) == oracle[0]
+                sync_fd = opened(sync=True)
+                oracle[1] = bytes([225]) * 4096
+                with mmap.mmap(-1, 4096) as buf:
+                    buf[:] = oracle[1]
+                    assert os.pwrite(sync_fd, buf, 4096) == 4096
+                stop(kill=True)
+                cache.unlink()
+                start()
+                fd = opened()
+                for i, data in enumerate(oracle):
+                    assert io(fd, i) == data
                 stop()
                 # Selecting an HDD member as cache must not write its bytes or
                 # prevent its already-owned native backend from being exported.
@@ -153,7 +172,6 @@ for layout, width, tolerance in [('mirror', 2, 1), ('raid5', 3, 1), ('raid6', 4,
                     assert io(fd, i) == data
                 stop()
                 if pooled:
-                    cache.unlink()
                     start(degraded=True)
                     fd = opened(True)
                     for i, data in enumerate(oracle):
@@ -161,7 +179,9 @@ for layout, width, tolerance in [('mirror', 2, 1), ('raid5', 3, 1), ('raid6', 4,
                     stop()
                 run('pool-block-gc' if pooled else 'block-gc', 'block', *args)
                 run('pool-block-scrub' if pooled else 'block-scrub', 'block', *args)
-                print(f'PASS {layout} {"paired pool" if pooled else "native block"}: direct I/O cache hits, one-slot pressure, corruption fallback, attached cache short-read loss, durable writes/discard, absent-cache restart, SIGKILL, foreign-role refusal, HDD scrub', flush=True)
+                print(f'PASS {layout} {"paired pool" if pooled else "native block"}: one-slot hits, corruption fallback, '
+                      'short-read loss, discard, FLUSH and O_DSYNC survived SIGKILL and complete cache removal, '
+                      'foreign-role refusal and HDD-only scrub', flush=True)
             finally:
                 if process is not None:
                     stop(kill=True)

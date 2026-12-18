@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Multi-group HDD-only pool assembly and cross-group movement, separate CLI processes."""
-import os
 import itertools
 import json
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 
-cli = str(Path(sys.argv[1]).resolve())
+from pool_matrix import file_matrix
+
+cli, profiles = file_matrix()
 
 
 def run(*args, ok=True):
@@ -29,7 +29,8 @@ def joined(groups):
     return args
 
 
-for layout, width, tolerance in (("mirror", 2, 1), ("raid5", 3, 1), ("raid6", 4, 2)):
+for profile in profiles:
+    layout, width, _ = profile
     with tempfile.TemporaryDirectory(prefix="taushora-pool-") as tmp:
         root = Path(tmp)
         groups = [[root / f"group-{g}-member-{m}" for m in range(width)] for g in range(3)]
@@ -77,7 +78,7 @@ for layout, width, tolerance in (("mirror", 2, 1), ("raid5", 3, 1), ("raid6", 4,
         run("pool-scrub", *args)
         # Recovery uses only member files. Group order and member order are not identities.
         assert run("pool-read", "a", 0, len(expected) // 512, *joined([list(reversed(g)) for g in reversed(groups)])) == expected
-        loss_sets = list(itertools.combinations(range(width), tolerance))
+        loss_sets = profile.loss_sets()
         checks = 0
         for missing in itertools.product(loss_sets, repeat=3):
             survivors = [[p for m, p in enumerate(group) if m not in lost] for group, lost in zip(groups, missing)]
@@ -91,4 +92,4 @@ for layout, width, tolerance in (("mirror", 2, 1), ("raid5", 3, 1), ("raid6", 4,
         failed_zone = next(i for i, x in enumerate(partial_info["volumes"][0]["extents"]) if x["group"] == 1)
         run("pool-read", "a", failed_zone * length, 1, *partial, ok=False)
         run("pool-inspect", *joined(groups[1:]), ok=False)
-        print(f"PASS: {layout} multi-group pool; stable growth, frozen-source migration, unrelated writes, cancellation, reordered discovery, {checks} independent maximal-loss combinations and unavailable-group isolation", flush=True)
+        print(f"PASS: {layout} multi-group pool; stable growth, frozen-source migration, unrelated writes, cancellation, reordered discovery, member-loss cases={checks} and unavailable-group isolation", flush=True)

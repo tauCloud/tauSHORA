@@ -1,13 +1,14 @@
 #!/usr/bin/env python3
 """Automatic balance, separate processes and HDD-only reassembly on fresh files."""
-from itertools import combinations, product
+from itertools import product
 import json
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 
-cli = str(Path(sys.argv[1]).resolve(strict=True))
+from pool_matrix import file_matrix
+
+cli, profiles = file_matrix()
 
 
 def call(*args, ok=True):
@@ -23,7 +24,8 @@ def joined(groups):
     return [str(p) for i, group in enumerate(groups) for p in (['--group'] if i else []) + group]
 
 
-for layout, width, parity in [('mirror', 2, 1), ('raid5', 3, 1), ('raid6', 4, 2)]:
+for profile in profiles:
+    layout, width, _ = profile
     with tempfile.TemporaryDirectory(prefix='tau-balance-') as tmp:
         root = Path(tmp)
         groups = [[root/f'g{g}-m{i}' for i in range(width)] for g in range(2)]
@@ -63,7 +65,7 @@ for layout, width, parity in [('mirror', 2, 1), ('raid5', 3, 1), ('raid6', 4, 2)
         assert sum(x['group'] == 1 for x in info['volumes'][0]['extents']) == 3
         assert json.loads(call('pool-balance-plan', *args))['plan'] is None
         call('pool-scrub', *args)
-        choices = list(combinations(range(width), parity))
+        choices = profile.loss_sets()
         checks = 0
         for losses in product(choices, repeat=2):
             survivors = [[p for i, p in enumerate(g) if i not in lost] for g, lost in zip(groups, losses)]
@@ -74,4 +76,4 @@ for layout, width, parity in [('mirror', 2, 1), ('raid5', 3, 1), ('raid6', 4, 2)
             assert json.loads(call('pool-balance-status', *joined(survivors)))['balance'] is None
             checks += 1
         print(f'PASS {layout}: separate-process pause/cancel/resume, v2 HDD-only reassembly, '
-              f'3 capacity-weighted moves, {checks} independent maximum-loss combinations', flush=True)
+              f'3 capacity-weighted moves, member-loss cases={checks}', flush=True)

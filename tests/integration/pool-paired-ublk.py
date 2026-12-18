@@ -11,15 +11,11 @@ import sys
 import tempfile
 import time
 
-assert os.geteuid() == 0
-assert Path('/etc/taushora-disposable-vm').is_file()
-assert Path('/sys/class/dmi/id/sys_vendor').read_text().strip() == 'QEMU'
-cli, daemon = map(lambda p: str(Path(p).resolve()), sys.argv[1:3])
+from pool_matrix import check_writeback, ublk_matrix
+
+cli, daemon, profiles = ublk_matrix((30, 31))
 device = Path('/dev/ublkb30')
 metadata = Path('/dev/ublkb31')
-assert not device.exists() and not Path('/dev/ublkc30').exists()
-assert not metadata.exists() and not Path('/dev/ublkc31').exists()
-subprocess.run(['modprobe', 'ublk_drv'], check=True)
 
 
 def run(*args):
@@ -70,7 +66,7 @@ def block_io(value, write=False):
         os.close(fd)
 
 
-for layout, width, tolerance in [('mirror', 2, 1), ('raid5', 3, 1), ('raid6', 4, 2)]:
+for layout, width, tolerance in profiles:
     with tempfile.TemporaryDirectory(prefix='taushora-pool-ublk-', dir='/var/tmp') as tmp:
         root = Path(tmp)
         groups = [[root / f'g{g}-m{m}' for m in range(width)] for g in range(2)]
@@ -110,6 +106,7 @@ for layout, width, tolerance in [('mirror', 2, 1), ('raid5', 3, 1), ('raid6', 4,
             run('pool-move-start', 'v', 0, target, *args)
             run('pool-move-pause', *args)
             start('--pool-xfs', groups)
+            check_writeback(device, metadata)
             fd = os.open(device, os.O_RDWR | os.O_DIRECT)
             blocked = workers.submit(direct_write, fd, 512, 43)
             time.sleep(.3)
@@ -131,7 +128,7 @@ for layout, width, tolerance in [('mirror', 2, 1), ('raid5', 3, 1), ('raid6', 4,
             os.close(fd)
             fd = None
             process.kill()
-            process.wait(timeout=30)
+            assert process.wait(timeout=30) == -signal.SIGKILL
             process = None
             wait_removed()
             assert run('pool-read', 'v', 0, 2, *args) == bytes([41]) * 512 + bytes([43]) * 512
@@ -176,7 +173,9 @@ for layout, width, tolerance in [('mirror', 2, 1), ('raid5', 3, 1), ('raid6', 4,
             run('pool-move-cancel', *args)
             assert run('pool-read', 'v', 2, 1, *args) == bytes(512)
             run('pool-scrub', *args)
-            print(f'PASS: {layout} paired pool ublk; deferred zoned source write, translated metadata and unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL and independently degraded read-only export and pending-request shutdown', flush=True)
+            print(f'PASS: {layout} paired pool ublk; deferred zoned source write, translated metadata and '
+                  'unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL, '
+                  f'read-only export with {tolerance} missing per group and pending-request shutdown', flush=True)
         except BaseException:
             log.flush()
             print((root / 'daemon.log').read_text(), file=sys.stderr, flush=True)

@@ -1,23 +1,20 @@
 #!/usr/bin/env python3
 """Automatic balance with paired ublk traffic, restricted to disposable QEMU."""
 from concurrent.futures import ThreadPoolExecutor
-from itertools import combinations, product
+from itertools import product
 import json
 import mmap
 import os
+import signal
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 import time
 
-assert os.geteuid() == 0
-assert Path('/etc/taushora-disposable-vm').is_file()
-assert Path('/sys/class/dmi/id/sys_vendor').read_text().strip() == 'QEMU'
-cli, daemon = [str(Path(p).resolve(strict=True)) for p in sys.argv[1:3]]
+from pool_matrix import check_writeback, ublk_matrix
+
 ids = (28, 29)
-assert all(not Path(f'/dev/ublk{k}{i}').exists() for i in ids for k in ('b', 'c'))
-subprocess.run(['modprobe', 'ublk_drv'], check=True)
+cli, daemon, profiles = ublk_matrix(ids)
 
 
 def call(*args, ok=True):
@@ -43,7 +40,8 @@ def direct(fd, offset, value=None, size=4096):
         return buf[:]
 
 
-for layout, width, parity in [('mirror', 2, 1), ('raid5', 3, 1), ('raid6', 4, 2)]:
+for profile in profiles:
+    layout, width, _ = profile
     with tempfile.TemporaryDirectory(prefix='tau-live-balance-', dir='/var/tmp') as tmp:
         root = Path(tmp)
         groups = [[root/f'g{g}-m{i}' for i in range(width)] for g in range(2)]
@@ -97,7 +95,7 @@ for layout, width, parity in [('mirror', 2, 1), ('raid5', 3, 1), ('raid6', 4, 2)
             native = block = None
             process.kill() if kill else process.terminate()
             code = process.wait(timeout=90)
-            assert kill or code == 0, log_path.read_text()
+            assert code == (-signal.SIGKILL if kill else 0), log_path.read_text()
             process = None
             for _ in range(300):
                 if all(not Path(f'/dev/ublkb{i}').exists() for i in ids):
@@ -122,6 +120,7 @@ for layout, width, parity in [('mirror', 2, 1), ('raid5', 3, 1), ('raid6', 4, 2)
             call('pool-volume-create', 'data', 2, *groups[0])
             call('pool-add-group', *groups[0], '--new', *groups[1])
             start()
+            check_writeback('/dev/ublkb28', '/dev/ublkb29')
             before = status()
             zone_bytes = before['groups'][0]['zone_sectors']*512
             pinned = extents('block', 4)
@@ -183,9 +182,20 @@ for layout, width, parity in [('mirror', 2, 1), ('raid5', 3, 1), ('raid6', 4, 2)
             final = status()
             assert final['directory_version'] == 2
             assert [v['uuid'] for v in final['volumes']] == [v['uuid'] for v in before['volumes']]
+            # Reassemble after the acknowledged barriers without folding the journal on close.
+            stop(kill=True)
+            start()
+            recovered = status()
+            assert recovered['balance'] is None and recovered['move'] is None
+            assert [v['uuid'] for v in recovered['volumes']] == [v['uuid'] for v in before['volumes']]
+            assert extents('block', 4) == pinned
+            assert all(x['group'] == 1 for x in extents('data', 2))
+            for z in range(2):
+                assert direct(native, z*zone_bytes+128*1024) == bytes([67 if z == source else 71])*4096
+            assert direct(block, 4096) == bytes([73])*4096
             stop()
             call('pool-scrub', *joined(groups))
-            choices = list(combinations(range(width), parity))
+            choices = profile.loss_sets()
             checks = 0
             for losses in product(choices, repeat=2):
                 survivors = [[p for i, p in enumerate(g) if i not in lost] for g, lost in zip(groups, losses)]
@@ -195,9 +205,9 @@ for layout, width, parity in [('mirror', 2, 1), ('raid5', 3, 1), ('raid6', 4, 2)
                     assert call('pool-read', 'data', z*zone_bytes//512+256, 8, *joined(survivors)) == bytes([value])*4096
                 assert call('pool-block-read', 'block', 0, 2, *joined(survivors)) == bytes([59])*4096+bytes([73])*4096
                 checks += 1
-            print(f'PASS {layout}: paused move/SIGKILL/reassembly, queued source write, disjoint zoned and '
+            print(f'PASS {layout}: paused and post-FLUSH SIGKILL/reassembly, queued source write, disjoint zoned and '
                   f'translated writes, fixed block extents, {reads} completion-overlap reads, '
-                  f'{checks} independent maximum-loss combinations', flush=True)
+                  f'member-loss cases={checks}', flush=True)
         except BaseException:
             print(log_path.read_text(), flush=True)
             raise

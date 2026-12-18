@@ -41,6 +41,12 @@ jobs:
       - name: Check four-member model counters and repeatability
         if: matrix.shard == 0
         run: python3 benchmarks/native-model.py build/release/linux/x86_64/release/shora_native_model --smoke
+      - name: Reassemble four-member pool groups after migration, balance and GC
+        if: matrix.shard == 0 && matrix.compiler == 'clang'
+        run: |
+          for test in native-pool-file pool-balance-file pool-block-file; do
+            python3 "tests/integration/$test.py" build/release/linux/x86_64/release/shora --four-drive
+          done
   per-request-durability:
     # D8 (RFC 0023 2.5, F9): every mutating request is FUA, so acknowledged implies durable.
     runs-on: ubuntu-24.04

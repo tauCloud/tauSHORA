@@ -1,0 +1,185 @@
+2026-12-18 | S1.5-B pool and block write-back regression
+s1 e9d1204 with test changes. No engine or frontend source changes.
+Clang 18 Release, xmake 3.1.1, --tests=y --ublk_lab=y --uring=y, per_request_durability=n
+CLI and core tests on Linux x86_64. Three disposable QEMU 8.2.2 TCG guests,
+pc-i440fx-8.2 -cpu max -smp 4 -m 6144, initramfs only, no disks or NIC.
+Ubuntu Linux 7.0.0-44-generic, Python 3.12, ublk_drv, sparse files in guest tmpfs.
+Each BEGIN names the integration script without .py. Legacy uses the defaults.
+Four uses --four-drive. Each group has four members in this profile.
+Process crashes and member file omission only. Counters describe exercised paths.
+
+SHA-256
+e94e4daaaa5f94e7ecd2def8bdd67c3bef8f37cff5a0d0c5bcb1cc46ce45bbd5  shora
+04743d68bda40f2e278cc03d99fd61ce475b2b1a3614a1a801f4c6e3fa66fe95  shora_ublk_lab
+addb678920824aad8d02ccf60f2ac349e73223224f8e1f45b5f579dd77b10b8c  shora_tests
+92c6390678ad0fc1b3531933d8bd3115e822f45974fa527419e71b7bc7fd6216  tests/integration/pool_matrix.py
+e5ff854dde9c621c8d2e104315e6f1f17bc67e28a86360340bf14acd1f1c9af6  tests/integration/native-pool-ublk.py
+d832cc8872f5e8731b91ba4a8b132362a80ead2a1a4cfbf08dd13779e1dd90f7  tests/integration/pool-paired-ublk.py
+b6d094ff948cb5b2649157dc72b0b097dec8db29b28dce329950308ab39497d3  tests/integration/live-pool-balance.py
+47d100d20250d7b88d421037b10ef11464b5308a4995fb8b580cb5455eda293c  tests/integration/incremental-gc-ublk.py
+0227c7815a9e0859e89763e7d1d5556b8f7d1c60247c7a4fe5e262417306eb15  tests/integration/block-cache-ublk.py
+d359f5a5198878eb3f2d0431102a96e4abee473cfe5fd76b937943d2fa8abb6a  tests/integration/native-pool-file.py
+e6bf7595bbf530f7dad32bdffdd2ca032d143d2981dd2473810c5d8901d924fc  tests/integration/pool-balance-file.py
+a0b22cb4115397c52063894446942ca60ff33752defc233c052da796731f093f  tests/integration/pool-block-file.py
+
+Focused core cases
+pool balance faults mirror cancel PASS 51898 assertions
+pool balance faults mirror complete PASS 80364 assertions
+pool balance format PASS 11 assertions
+pool balance PASS 159 assertions
+pool block open budget PASS 7 assertions
+record cache PASS 29 assertions
+incremental GC PASS 23574 assertions
+native multi-group pool PASS 73 assertions
+pool balance faults raid5 cancel PASS 64939 assertions
+pool frontend PASS 100 assertions
+pool cross-group commit PASS 18 assertions
+pool block write counts PASS 15 assertions
+pool block translation PASS 1781 assertions
+pool balance faults raid5 complete PASS 109301 assertions
+pool block contract faults mirror PASS 25894 assertions
+pool block dead space move PASS 33 assertions
+pool flush failure poisons PASS 11 assertions
+pool block contract faults RAID5x3 PASS 22492 assertions
+pool block contract faults RAID6x4 PASS 15310 assertions
+pool balance faults raid6 cancel PASS 250201 assertions
+pool balance faults raid6 complete PASS 423204 assertions
+PASS 21 cases
+
+Separate CLI processes
+BEGIN legacy native-pool-file
+PASS: mirror multi-group pool; stable growth, frozen-source migration, unrelated writes, cancellation, reordered discovery, member-loss cases=8 and unavailable-group isolation
+PASS: raid5 multi-group pool; stable growth, frozen-source migration, unrelated writes, cancellation, reordered discovery, member-loss cases=27 and unavailable-group isolation
+PASS: raid6 multi-group pool; stable growth, frozen-source migration, unrelated writes, cancellation, reordered discovery, member-loss cases=216 and unavailable-group isolation
+BEGIN legacy pool-balance-file
+PASS mirror: separate-process pause/cancel/resume, v2 HDD-only reassembly, 3 capacity-weighted moves, member-loss cases=4
+PASS raid5: separate-process pause/cancel/resume, v2 HDD-only reassembly, 3 capacity-weighted moves, member-loss cases=9
+PASS raid6: separate-process pause/cancel/resume, v2 HDD-only reassembly, 3 capacity-weighted moves, member-loss cases=36
+BEGIN legacy pool-block-file
+PASS mirror: pool block overwrite/discard/GC, separate-process reopen, header/data migration, unrelated zoned data, member-loss cases=4
+PASS raid5: pool block overwrite/discard/GC, separate-process reopen, header/data migration, unrelated zoned data, member-loss cases=9
+PASS raid6: pool block overwrite/discard/GC, separate-process reopen, header/data migration, unrelated zoned data, member-loss cases=36
+BEGIN four native-pool-file
+PASS: raid0 multi-group pool; stable growth, frozen-source migration, unrelated writes, cancellation, reordered discovery, member-loss cases=1 and unavailable-group isolation
+PASS: raid10 multi-group pool; stable growth, frozen-source migration, unrelated writes, cancellation, reordered discovery, member-loss cases=64 and unavailable-group isolation
+PASS: raid5 multi-group pool; stable growth, frozen-source migration, unrelated writes, cancellation, reordered discovery, member-loss cases=64 and unavailable-group isolation
+PASS: raid6 multi-group pool; stable growth, frozen-source migration, unrelated writes, cancellation, reordered discovery, member-loss cases=216 and unavailable-group isolation
+BEGIN four pool-balance-file
+PASS raid0: separate-process pause/cancel/resume, v2 HDD-only reassembly, 3 capacity-weighted moves, member-loss cases=1
+PASS raid10: separate-process pause/cancel/resume, v2 HDD-only reassembly, 3 capacity-weighted moves, member-loss cases=16
+PASS raid5: separate-process pause/cancel/resume, v2 HDD-only reassembly, 3 capacity-weighted moves, member-loss cases=16
+PASS raid6: separate-process pause/cancel/resume, v2 HDD-only reassembly, 3 capacity-weighted moves, member-loss cases=36
+BEGIN four pool-block-file
+PASS raid0: pool block overwrite/discard/GC, separate-process reopen, header/data migration, unrelated zoned data, member-loss cases=1
+PASS raid10: pool block overwrite/discard/GC, separate-process reopen, header/data migration, unrelated zoned data, member-loss cases=16
+PASS raid5: pool block overwrite/discard/GC, separate-process reopen, header/data migration, unrelated zoned data, member-loss cases=16
+PASS raid6: pool block overwrite/discard/GC, separate-process reopen, header/data migration, unrelated zoned data, member-loss cases=36
+
+Guest ublk
+profile=legacy
+BEGIN native-pool-ublk
+PASS: mirror width=2 pool ublk; deferred source write, unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL, read-only export with 1 missing per group and pending-request shutdown
+PASS: raid5 width=3 pool ublk; deferred source write, unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL, read-only export with 1 missing per group and pending-request shutdown
+PASS: raid6 width=4 pool ublk; deferred source write, unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL, read-only export with 2 missing per group and pending-request shutdown
+END native-pool-ublk
+BEGIN pool-paired-ublk
+PASS: mirror paired pool ublk; deferred zoned source write, translated metadata and unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL, read-only export with 1 missing per group and pending-request shutdown
+PASS: raid5 paired pool ublk; deferred zoned source write, translated metadata and unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL, read-only export with 1 missing per group and pending-request shutdown
+PASS: raid6 paired pool ublk; deferred zoned source write, translated metadata and unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL, read-only export with 2 missing per group and pending-request shutdown
+END pool-paired-ublk
+BEGIN live-pool-balance
+PASS mirror: paused and post-FLUSH SIGKILL/reassembly, queued source write, disjoint zoned and translated writes, fixed block extents, 5 completion-overlap reads, member-loss cases=4
+PASS raid5: paused and post-FLUSH SIGKILL/reassembly, queued source write, disjoint zoned and translated writes, fixed block extents, 5 completion-overlap reads, member-loss cases=9
+PASS raid6: paused and post-FLUSH SIGKILL/reassembly, queued source write, disjoint zoned and translated writes, fixed block extents, 5 completion-overlap reads, member-loss cases=36
+END live-pool-balance
+BEGIN incremental-gc-ublk
+  mirror native: steps=330 copies=322 reclaimed=8 deferrals=330 concurrent_reads=296
+PASS mirror native block: saturated GC, disjoint direct reads, 320 blocks checked after clean restart and overwrite/FLUSH/SIGKILL, owned-write shutdown and strict scrub
+  mirror pool: steps=330 copies=322 reclaimed=8 deferrals=330 concurrent_reads=267
+PASS mirror paired pool: saturated GC, disjoint direct reads, 320 blocks checked after clean restart and overwrite/FLUSH/SIGKILL, owned-write shutdown and strict scrub
+  raid5 native: steps=335 copies=331 reclaimed=3 deferrals=335 concurrent_reads=277
+PASS raid5 native block: saturated GC, disjoint direct reads, 640 blocks checked after clean restart and overwrite/FLUSH/SIGKILL, owned-write shutdown and strict scrub
+  raid5 pool: steps=335 copies=331 reclaimed=3 deferrals=335 concurrent_reads=311
+PASS raid5 paired pool: saturated GC, disjoint direct reads, 640 blocks checked after clean restart and overwrite/FLUSH/SIGKILL, owned-write shutdown and strict scrub
+  raid6 native: steps=335 copies=331 reclaimed=3 deferrals=335 concurrent_reads=342
+PASS raid6 native block: saturated GC, disjoint direct reads, 640 blocks checked after clean restart and overwrite/FLUSH/SIGKILL, owned-write shutdown and strict scrub
+  raid6 pool: steps=335 copies=331 reclaimed=3 deferrals=335 concurrent_reads=339
+PASS raid6 paired pool: saturated GC, disjoint direct reads, 640 blocks checked after clean restart and overwrite/FLUSH/SIGKILL, owned-write shutdown and strict scrub
+END incremental-gc-ublk
+BEGIN block-cache-ublk
+  cache stats: hits=5 misses=4 writes=6 corrupt=1 errors=1 enabled=0
+PASS mirror native block: one-slot hits, corruption fallback, short-read loss, discard, FLUSH and O_DSYNC survived SIGKILL and complete cache removal, foreign-role refusal and HDD-only scrub
+  cache stats: hits=5 misses=4 writes=6 corrupt=1 errors=1 enabled=0
+PASS mirror paired pool: one-slot hits, corruption fallback, short-read loss, discard, FLUSH and O_DSYNC survived SIGKILL and complete cache removal, foreign-role refusal and HDD-only scrub
+  cache stats: hits=5 misses=4 writes=6 corrupt=1 errors=1 enabled=0
+PASS raid5 native block: one-slot hits, corruption fallback, short-read loss, discard, FLUSH and O_DSYNC survived SIGKILL and complete cache removal, foreign-role refusal and HDD-only scrub
+  cache stats: hits=5 misses=4 writes=6 corrupt=1 errors=1 enabled=0
+PASS raid5 paired pool: one-slot hits, corruption fallback, short-read loss, discard, FLUSH and O_DSYNC survived SIGKILL and complete cache removal, foreign-role refusal and HDD-only scrub
+  cache stats: hits=5 misses=4 writes=6 corrupt=1 errors=1 enabled=0
+PASS raid6 native block: one-slot hits, corruption fallback, short-read loss, discard, FLUSH and O_DSYNC survived SIGKILL and complete cache removal, foreign-role refusal and HDD-only scrub
+  cache stats: hits=5 misses=4 writes=6 corrupt=1 errors=1 enabled=0
+PASS raid6 paired pool: one-slot hits, corruption fallback, short-read loss, discard, FLUSH and O_DSYNC survived SIGKILL and complete cache removal, foreign-role refusal and HDD-only scrub
+END block-cache-ublk
+VM exit=0
+
+Guest ublk
+profile=four
+BEGIN native-pool-ublk
+PASS: raid0 width=4 pool ublk; deferred source write, unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL, read-only export with 0 missing per group and pending-request shutdown
+PASS: raid10 width=4 pool ublk; deferred source write, unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL, read-only export with 2 missing per group and pending-request shutdown
+PASS: raid5 width=4 pool ublk; deferred source write, unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL, read-only export with 1 missing per group and pending-request shutdown
+PASS: raid6 width=4 pool ublk; deferred source write, unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL, read-only export with 2 missing per group and pending-request shutdown
+END native-pool-ublk
+BEGIN pool-paired-ublk
+PASS: raid0 paired pool ublk; deferred zoned source write, translated metadata and unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL, read-only export with 0 missing per group and pending-request shutdown
+PASS: raid10 paired pool ublk; deferred zoned source write, translated metadata and unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL, read-only export with 2 missing per group and pending-request shutdown
+PASS: raid5 paired pool ublk; deferred zoned source write, translated metadata and unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL, read-only export with 1 missing per group and pending-request shutdown
+PASS: raid6 paired pool ublk; deferred zoned source write, translated metadata and unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL, read-only export with 2 missing per group and pending-request shutdown
+END pool-paired-ublk
+BEGIN live-pool-balance
+PASS raid0: paused and post-FLUSH SIGKILL/reassembly, queued source write, disjoint zoned and translated writes, fixed block extents, 5 completion-overlap reads, member-loss cases=1
+PASS raid10: paused and post-FLUSH SIGKILL/reassembly, queued source write, disjoint zoned and translated writes, fixed block extents, 5 completion-overlap reads, member-loss cases=16
+PASS raid5: paused and post-FLUSH SIGKILL/reassembly, queued source write, disjoint zoned and translated writes, fixed block extents, 5 completion-overlap reads, member-loss cases=16
+PASS raid6: paused and post-FLUSH SIGKILL/reassembly, queued source write, disjoint zoned and translated writes, fixed block extents, 4 completion-overlap reads, member-loss cases=36
+END live-pool-balance
+VM exit=0
+
+Guest ublk
+profile=four
+BEGIN incremental-gc-ublk
+  raid0 native: steps=540 copies=533 reclaimed=3 deferrals=540 concurrent_reads=528
+PASS raid0 native block: saturated GC, disjoint direct reads, 1280 blocks checked after clean restart and overwrite/FLUSH/SIGKILL, owned-write shutdown and strict scrub
+  raid0 pool: steps=540 copies=533 reclaimed=3 deferrals=540 concurrent_reads=457
+PASS raid0 paired pool: saturated GC, disjoint direct reads, 1280 blocks checked after clean restart and overwrite/FLUSH/SIGKILL, owned-write shutdown and strict scrub
+  raid10 native: steps=335 copies=331 reclaimed=3 deferrals=335 concurrent_reads=258
+PASS raid10 native block: saturated GC, disjoint direct reads, 640 blocks checked after clean restart and overwrite/FLUSH/SIGKILL, owned-write shutdown and strict scrub
+  raid10 pool: steps=335 copies=331 reclaimed=3 deferrals=335 concurrent_reads=265
+PASS raid10 paired pool: saturated GC, disjoint direct reads, 640 blocks checked after clean restart and overwrite/FLUSH/SIGKILL, owned-write shutdown and strict scrub
+  raid5 native: steps=419 copies=413 reclaimed=3 deferrals=419 concurrent_reads=342
+PASS raid5 native block: saturated GC, disjoint direct reads, 960 blocks checked after clean restart and overwrite/FLUSH/SIGKILL, owned-write shutdown and strict scrub
+  raid5 pool: steps=419 copies=413 reclaimed=3 deferrals=419 concurrent_reads=351
+PASS raid5 paired pool: saturated GC, disjoint direct reads, 960 blocks checked after clean restart and overwrite/FLUSH/SIGKILL, owned-write shutdown and strict scrub
+  raid6 native: steps=335 copies=331 reclaimed=3 deferrals=335 concurrent_reads=325
+PASS raid6 native block: saturated GC, disjoint direct reads, 640 blocks checked after clean restart and overwrite/FLUSH/SIGKILL, owned-write shutdown and strict scrub
+  raid6 pool: steps=335 copies=331 reclaimed=3 deferrals=335 concurrent_reads=274
+PASS raid6 paired pool: saturated GC, disjoint direct reads, 640 blocks checked after clean restart and overwrite/FLUSH/SIGKILL, owned-write shutdown and strict scrub
+END incremental-gc-ublk
+BEGIN block-cache-ublk
+  cache stats: hits=5 misses=4 writes=6 corrupt=1 errors=1 enabled=0
+PASS raid0 native block: one-slot hits, corruption fallback, short-read loss, discard, FLUSH and O_DSYNC survived SIGKILL and complete cache removal, foreign-role refusal and HDD-only scrub
+  cache stats: hits=5 misses=4 writes=6 corrupt=1 errors=1 enabled=0
+PASS raid0 paired pool: one-slot hits, corruption fallback, short-read loss, discard, FLUSH and O_DSYNC survived SIGKILL and complete cache removal, foreign-role refusal and HDD-only scrub
+  cache stats: hits=5 misses=4 writes=6 corrupt=1 errors=1 enabled=0
+PASS raid10 native block: one-slot hits, corruption fallback, short-read loss, discard, FLUSH and O_DSYNC survived SIGKILL and complete cache removal, foreign-role refusal and HDD-only scrub
+  cache stats: hits=5 misses=4 writes=6 corrupt=1 errors=1 enabled=0
+PASS raid10 paired pool: one-slot hits, corruption fallback, short-read loss, discard, FLUSH and O_DSYNC survived SIGKILL and complete cache removal, foreign-role refusal and HDD-only scrub
+  cache stats: hits=5 misses=4 writes=6 corrupt=1 errors=1 enabled=0
+PASS raid5 native block: one-slot hits, corruption fallback, short-read loss, discard, FLUSH and O_DSYNC survived SIGKILL and complete cache removal, foreign-role refusal and HDD-only scrub
+  cache stats: hits=5 misses=4 writes=6 corrupt=1 errors=1 enabled=0
+PASS raid5 paired pool: one-slot hits, corruption fallback, short-read loss, discard, FLUSH and O_DSYNC survived SIGKILL and complete cache removal, foreign-role refusal and HDD-only scrub
+  cache stats: hits=5 misses=4 writes=6 corrupt=1 errors=1 enabled=0
+PASS raid6 native block: one-slot hits, corruption fallback, short-read loss, discard, FLUSH and O_DSYNC survived SIGKILL and complete cache removal, foreign-role refusal and HDD-only scrub
+  cache stats: hits=5 misses=4 writes=6 corrupt=1 errors=1 enabled=0
+PASS raid6 paired pool: one-slot hits, corruption fallback, short-read loss, discard, FLUSH and O_DSYNC survived SIGKILL and complete cache removal, foreign-role refusal and HDD-only scrub
+END block-cache-ublk
+VM exit=0

@@ -2,13 +2,14 @@
 """Pool block translation, separate-process reopen, migration and independent loss."""
 import itertools
 import json
-import os
 from pathlib import Path
 import subprocess
-import sys
 import tempfile
 
-binary = str(Path(sys.argv[1]).resolve(strict=True))
+from pool_matrix import file_matrix
+
+binary, profiles = file_matrix()
+
 
 def run(*args):
     result = subprocess.run([binary, *map(str, args)], capture_output=True)
@@ -16,7 +17,8 @@ def run(*args):
         raise RuntimeError(f"{args[0]}: {result.stderr.decode(errors='replace')}")
     return result.stdout
 
-for layout, width, tolerance in (("mirror", 2, 1), ("raid5", 3, 1), ("raid6", 4, 2)):
+for profile in profiles:
+    layout, width, _ = profile
     with tempfile.TemporaryDirectory(prefix="taushora-pool-block-") as tmp:
         root = Path(tmp)
         groups = [[root/f"g{g}-m{m}" for m in range(width)] for g in range(2)]
@@ -61,10 +63,10 @@ for layout, width, tolerance in (("mirror", 2, 1), ("raid5", 3, 1), ("raid6", 4,
             run("pool-move-resume", *args)
             assert run("pool-block-read", "metadata", 0, 32, *args) == value
         run("pool-block-scrub", "metadata", *args)
-        losses = list(itertools.combinations(range(width), tolerance))
+        losses = profile.loss_sets()
         for pair in itertools.product(losses, repeat=2):
             survivors = [[p for i,p in enumerate(g) if i not in lost] for g,lost in zip(groups,pair)]
             selected = [*survivors[0], "--group", *survivors[1]]
             assert run("pool-block-read", "metadata", 0, 32, *selected) == value
             assert run("pool-read", "data", 0, 8, *selected) == bytes([81])*4096
-        print(f"PASS {layout}: pool block overwrite/discard/GC, separate-process reopen, header/data migration, unrelated zoned data, {len(losses)**2} independent maximum-loss combinations", flush=True)
+        print(f"PASS {layout}: pool block overwrite/discard/GC, separate-process reopen, header/data migration, unrelated zoned data, member-loss cases={len(losses)**2}", flush=True)

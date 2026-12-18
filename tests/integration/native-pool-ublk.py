@@ -12,13 +12,11 @@ import sys
 import tempfile
 import time
 
-assert os.geteuid() == 0
-assert Path('/etc/taushora-disposable-vm').is_file()
-assert Path('/sys/class/dmi/id/sys_vendor').read_text().strip() == 'QEMU'
-cli, daemon = map(lambda p: str(Path(p).resolve()), sys.argv[1:3])
+from pool_matrix import check_writeback, ublk_matrix
+
+wide = os.environ.get('TAUSHORA_WIDE_RAID6') == '1'
+cli, daemon, profiles = ublk_matrix((30,), wide=wide)
 device = Path('/dev/ublkb30')
-assert not device.exists() and not Path('/dev/ublkc30').exists()
-subprocess.run(['modprobe', 'ublk_drv'], check=True)
 
 
 def run(*args):
@@ -55,12 +53,8 @@ def direct_read(fd, offset):
         return buf[:512]
 
 
-profiles = [('mirror', 2, 1), ('raid5', 3, 1), ('raid6', 4, 2)]
-wide = os.environ.get('TAUSHORA_WIDE_RAID6') == '1'
-if wide:
-    profiles = [('raid6', width, 2) for width in range(4, 9)]
-
-for layout, width, tolerance in profiles:
+for profile in profiles:
+    layout, width, tolerance = profile
     with tempfile.TemporaryDirectory(prefix='taushora-pool-ublk-', dir='/var/tmp') as tmp:
         root = Path(tmp)
         groups = [[root / f'g{g}-m{m}' for m in range(width)] for g in range(2)]
@@ -92,8 +86,8 @@ for layout, width, tolerance in profiles:
             seed = root / 'seed'
             # Paged arrays created by the CLI use a 64 KiB stripe unit.
             # Cross a full stripe so degraded reads exercise P/Q and the tail.
-            payload = (random.Random(width).randbytes((width - 2) * 65536 + 512)
-                       if wide else bytes([41]) * 512)
+            payload = (random.Random(width).randbytes(profile.shards * 65536 + 512)
+                       if wide or width == 4 else bytes([41]) * 512)
             # Each CLI input is bounded to 192 KiB, including on wide arrays.
             chunk_size = 192 * 1024
             for offset in range(0, len(payload), chunk_size):
@@ -105,6 +99,7 @@ for layout, width, tolerance in profiles:
             run('pool-move-start', 'v', 0, target, *args)
             run('pool-move-pause', *args)
             start('--pool', groups)
+            check_writeback(device)
             fd = os.open(device, os.O_RDWR | os.O_DIRECT)
             blocked = workers.submit(direct_write, fd, len(payload), 43)
             time.sleep(.3)
@@ -124,15 +119,14 @@ for layout, width, tolerance in profiles:
             os.close(fd)
             fd = None
             process.kill()
-            process.wait(timeout=30)
+            assert process.wait(timeout=30) == -signal.SIGKILL
             process = None
             wait_removed()
             assert run('pool-read', 'v', 0, len(payload) // 512 + 1, *args) == payload + bytes([43]) * 512
             info = json.loads(run('pool-inspect', *args))
             assert info['move'] is None and info['volumes'][0]['extents'][0]['group'] == 1
             survivors = [g[tolerance:] for g in groups]
-            if wide:
-                # A missing pair of data shards in this fixed-width P/Q layout.
+            if wide or width == 4:
                 assert run('pool-read', 'v', 0, len(payload) // 512, *joined(survivors)) == payload
             start('--pool-read-only', survivors)
             assert subprocess.check_output(['blockdev', '--getro', str(device)]).strip() == b'1'
@@ -169,7 +163,9 @@ for layout, width, tolerance in profiles:
             run('pool-move-cancel', *args)
             assert run('pool-read', 'v', len(payload) // 512 + 1, 1, *args) == bytes(512)
             run('pool-scrub', *args)
-            print(f'PASS: {layout} width={width} pool ublk; deferred source write, unrelated-zone progress, ordered flush, resumed migration, acknowledged data after SIGKILL and independently degraded read-only export and pending-request shutdown', flush=True)
+            print(f'PASS: {layout} width={width} pool ublk; deferred source write, unrelated-zone progress, '
+                  'ordered flush, resumed migration, acknowledged data after SIGKILL, '
+                  f'read-only export with {tolerance} missing per group and pending-request shutdown', flush=True)
         except BaseException:
             log.flush()
             print((root / 'daemon.log').read_text(), file=sys.stderr, flush=True)

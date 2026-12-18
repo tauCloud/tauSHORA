@@ -926,3 +926,80 @@ on other kernels remain open. The successful matrix covers 130-zone volumes.
 
 Debian profile qualification, physical power interruption and HC620
 throughput remain separate [roadmap items](roadmap.md#s15-correctness-and-hardware-acceptance).
+
+## S1.5 pool and block recovery
+
+On 2026-12-18, the write-back build at `e9d1204` passed these tests with the
+updated harnesses. [Run log, toolchain and hashes](evidence/s15-pool-writeback.log)
+· [Reproduction](../scripts/vm/README.md#s15-pool-and-block-regression).
+The CLI ran separate processes on fresh sparse files. Three isolated QEMU
+8.2.2 TCG guests ran the ublk tests on Linux 7.0.0-44-generic with 4 vCPUs
+and 6 GiB RAM each. Each tested queue advertised write back and FUA.
+The paired tests drove the zoned and translated devices directly.
+
+| Coverage | Four members per group | Original profiles |
+|---|---:|---:|
+| Three-group growth, pause, cancellation, migration, unordered discovery and missing-group isolation | 4 | 3 |
+| Capacity-weighted balance, pause, cancellation and restart from the catalog | 4 | 3 |
+| Translated overwrite, discard, GC, migration of all five backing zones and scrub | 4 | 3 |
+| Live native and paired migration under ublk | 8 | 6 |
+| Live automatic balance under paired ublk | 4 | 3 |
+| Incremental GC under ublk, single array and paired pool | 8 | 6 |
+| External record-cache loss under ublk, single array and paired pool | 8 | 6 |
+| Total | 40 | 30 |
+
+Four-member groups used RAID0, RAID10, RAID5 and RAID6. A pool with two
+such groups has eight member files. The original profiles use mirror ×2,
+RAID5 ×3 and RAID6 ×4. Another 21 focused core tests covered commit ordering,
+faults and recovery, including failure of a pool FLUSH.
+
+**Migration and balance.** A paused source write stayed queued while other
+zones and the paired block device progressed. A later FLUSH on the zoned
+device waited for the source write. After resume, SIGKILL and reassembly,
+the destination mapping and acknowledged bytes matched. Cancellation after
+shutdown left no pending write visible. In the balance test, one SIGKILL
+preserved a paused move. A second, after completion and fsync on both
+devices, preserved the new data placement, pinned block extents, volume
+UUIDs and contents.
+
+The file tests and live balance enumerated independent loss sets per group.
+RAID0 used intact members only. RAID10 omitted one member from each pair
+(0/2 and 1/3), RAID5 omitted one and RAID6 omitted two. This yields 1, 16,
+16 and 36 two-group combinations respectively, including the intact RAID0
+control. The three-group file test checked 1, 64, 64 and 216. Two losses
+on different RAID10 pairs are a read-recovery check. The replacement budget
+remains one member per campaign.
+
+**GC.** The pressure phase required nonzero copies, reclaimed zones,
+deferred requests and concurrent reads outside the overwrite range. The
+test collected the counters at clean shutdown, checked every block on
+reopen, overwrote the entire volume again, issued fsync and killed the
+daemon. A fresh export matched every 4 KiB block. Shutdown with an active
+writer and a final strict scrub also passed.
+
+For each four-member layout the single-array and paired-pool runs recorded
+the same step, copy and reclaim counts. Each step followed one deferral.
+The read columns count completed 4 KiB requests concurrent with pressure.
+These are coverage counters. Scheduling and host load affect read counts.
+
+| Layout | Blocks checked per restart | GC steps | Records copied | Zones reclaimed | Single-array reads | Paired-pool reads |
+|---|---:|---:|---:|---:|---:|---:|
+| RAID0 | 1,280 | 540 | 533 | 3 | 528 | 457 |
+| RAID10 | 640 | 335 | 331 | 3 | 258 | 265 |
+| RAID5 | 960 | 419 | 413 | 3 | 342 | 351 |
+| RAID6 | 640 | 335 | 331 | 3 | 325 | 274 |
+
+**External-cache loss.** Each test exercised one-slot hits, corruption
+fallback and cache disablement on truncation. In each four-member case
+the first cache session recorded five hits, four misses, six writes, one
+corruption and one I/O error, and ended with the cache disabled. The test
+verified the overwrite and discard after restarting without the cache. It
+then attached a new cache, completed an fsync and an O_DSYNC write, killed
+the daemon and deleted the cache before reassembly. Only member files supplied the recovered data. Attempting to
+use a member as cache disabled caching. The paired variants also checked
+read-only recovery. This concerns the disposable translated record cache.
+The optional RAM file cache is independent.
+
+These runs cover process crashes, omitted members and disposable cache files.
+Physical media failure, SSD power loss and HC620 performance require separate
+hardware evidence.

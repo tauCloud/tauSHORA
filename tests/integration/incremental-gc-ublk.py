@@ -8,17 +8,13 @@ import random
 import re
 import signal
 import subprocess
-import sys
 import tempfile
 import threading
 import time
 
-assert os.geteuid() == 0
-assert Path('/etc/taushora-disposable-vm').is_file()
-assert Path('/sys/class/dmi/id/sys_vendor').read_text().strip() == 'QEMU'
-cli, daemon = [str(Path(p).resolve(strict=True)) for p in sys.argv[1:3]]
-assert all(not Path(f'/dev/ublk{kind}{n}').exists() for kind in ('b', 'c') for n in (30, 31))
-subprocess.run(['modprobe', 'ublk_drv'], check=True)
+from pool_matrix import check_writeback, ublk_matrix
+
+cli, daemon, profiles = ublk_matrix((30, 31))
 
 
 def run(*args):
@@ -42,12 +38,13 @@ def direct(fd, lba, count, data=None):
         return buf[:]
 
 
-for layout, width in [('mirror', 2), ('raid5', 3), ('raid6', 4)]:
+for profile in profiles:
+    layout, width, _ = profile
     for pooled in (False, True):
         with tempfile.TemporaryDirectory(prefix='taushora-gc-', dir='/var/tmp') as tmp:
             root = Path(tmp)
             groups = [[root / f'g{g}-m{i}' for i in range(width)] for g in range(2 if pooled else 1)]
-            blocks = 320 if layout == 'mirror' else 640
+            blocks = profile.shards * 320
             oracle = [bytes([i % 239 + 1]) * 4096 for i in range(blocks)]
             block = Path('/dev/ublkb31' if pooled else '/dev/ublkb30')
             process = None
@@ -66,10 +63,10 @@ for layout, width in [('mirror', 2), ('raid5', 3), ('raid6', 4)]:
                     time.sleep(.1)
                 raise RuntimeError('export readiness timeout')
 
-            def stop():
+            def stop(kill=False):
                 global process
-                process.send_signal(signal.SIGTERM)
-                assert process.wait(timeout=90) == 0, (root / 'daemon.log').read_text()
+                process.send_signal(signal.SIGKILL if kill else signal.SIGTERM)
+                assert process.wait(timeout=90) == (-signal.SIGKILL if kill else 0), (root / 'daemon.log').read_text()
                 process = None
                 for _ in range(300):
                     if all(not Path(f'/dev/ublkb{n}').exists() for n in (30, 31)):
@@ -94,6 +91,7 @@ for layout, width in [('mirror', 2), ('raid5', 3), ('raid6', 4)]:
                     run('native-volume-create', 'block', 5, *args)
                     run('block-create', 'block', blocks, *args)
                 start()
+                check_writeback(block)
                 fd = os.open(block, os.O_RDWR | os.O_DIRECT)
                 try:
                     for lba in range(0, blocks, 32):
@@ -107,7 +105,8 @@ for layout, width in [('mirror', 2), ('raid5', 3), ('raid6', 4)]:
                     fd = os.open(block, os.O_RDWR | os.O_DIRECT)
                     try:
                         rng = random.Random(941)
-                        for step in range(64):
+                        # Scale the overwrite volume with writable capacity, excluding RAID5 padding.
+                        for step in range(max(64, 32 * profile.shards)):
                             lba = rng.randrange(1, blocks // 32) * 32
                             data = bytes([step + 71]) * (32 * 4096)
                             direct(fd, lba, 32, data)
@@ -140,13 +139,31 @@ for layout, width in [('mirror', 2), ('raid5', 3), ('raid6', 4)]:
                 steps, copies, reclaimed, deferrals = map(int, stats)
                 assert steps and copies and reclaimed and deferrals, stats
                 print(f'  {layout} {"pool" if pooled else "native"}: steps={steps} copies={copies} reclaimed={reclaimed} deferrals={deferrals} concurrent_reads={reads}', flush=True)
+
+                def verify():
+                    fd = os.open(block, os.O_RDONLY | os.O_DIRECT)
+                    try:
+                        for lba in range(0, blocks, 32):
+                            assert direct(fd, lba, 32) == b''.join(oracle[lba:lba+32]), lba
+                    finally:
+                        os.close(fd)
+
                 start()
-                fd = os.open(block, os.O_RDONLY | os.O_DIRECT)
+                verify()
+                # The first clean close collected GC statistics. Overwrite the reclaimed
+                # volume again and lose the daemon without a close-time checkpoint.
+                fd = os.open(block, os.O_RDWR | os.O_DIRECT)
                 try:
                     for lba in range(0, blocks, 32):
-                        assert direct(fd, lba, 32) == b''.join(oracle[lba:lba+32])
+                        data = bytes([lba // 32 + 151]) * 4096
+                        direct(fd, lba, 32, data * 32)
+                        oracle[lba:lba+32] = [data] * 32
+                    os.fsync(fd)
                 finally:
                     os.close(fd)
+                stop(kill=True)
+                start()
+                verify()
                 # Stop with a client issuing owned writes. The client closes its
                 # descriptor after EIO, before device deletion finishes.
                 writing_started = threading.Event()
@@ -181,7 +198,9 @@ for layout, width in [('mirror', 2), ('raid5', 3), ('raid6', 4)]:
                 for lba in range(0, blocks, 32):
                     assert run('pool-block-read' if pooled else 'block-read', 'block', lba, 32, *args) == b''.join(oracle[lba:lba+32])
                 run('pool-block-scrub' if pooled else 'block-scrub', 'block', *args)
-                print(f'PASS {layout} {"paired pool" if pooled else "native block"}: saturated GC, disjoint direct reads, flush, full HDD-only restart oracle, owned-write shutdown and strict scrub', flush=True)
+                print(f'PASS {layout} {"paired pool" if pooled else "native block"}: saturated GC, disjoint direct reads, '
+                      f'{blocks} blocks checked after clean restart and overwrite/FLUSH/SIGKILL, '
+                      'owned-write shutdown and strict scrub', flush=True)
             finally:
                 if process is not None:
                     process.send_signal(signal.SIGTERM)
