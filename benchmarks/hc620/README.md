@@ -1,9 +1,11 @@
 # S1.5-C · Four HC620 drives
 
 This directory prepares the [S1-20 measurements](../../docs/roadmap.md#s1-20-hc620-acceptance).
-It does not provision real media or run a workload. Permission to inspect a disk does
-not authorise writing it. The [preparation record](../../docs/evidence/s15-hc620-preflight.log)
-is separate from hardware performance results.
+**Only `media.py --write-empty-zones` runs a physical workload. It writes raw disks.**
+Permission to inspect a disk does not authorise writing it. The
+[preparation record](../../docs/evidence/s15-hc620-preflight.log) describes
+the state before the first media test. See the [measured media ceiling](../../docs/hc620-media-ceiling.md)
+and [per-job CSV](../results/s15-hc620-media.csv).
 
 ## Before reserving the disks
 
@@ -50,6 +52,53 @@ the system disk and result directory are separate. Keep the daemon's
 disposable QEMU guard in place. A marker file, root access or absence of
 signatures alone is insufficient to designate a machine for destructive tests.
 
+## Bounded media test
+
+Use only on four exclusively reserved, disposable HC620 drives. An empty zone
+can still be allocated to a live array. Stop other raw users. The exclusive
+block claims guard against new mounts and device-mapper claims but cannot
+prevent a concurrent raw writer or access from a second host.
+
+The native initialisation check above rejects **any** nonempty sequential
+zone. If the only findings are nonempty zones and the owner has explicitly
+released separate empty ranges for benchmarking, the media test can use
+those ranges. It repeats the inventory by WWN and compares the kernel,
+geometry, identity hashes, WCE, queue settings and zone counts. It requires
+six adjacent 128-zone windows empty on every member. It assigns alternating
+windows to the single and parallel cases so paired repetitions cover adjacent
+positions without a reset. The inventory digest pins the reviewed snapshot.
+
+```sh
+# Read-only. Review the proposed zero-based starting zones before writing.
+digest=$(sha256sum inventory.json | cut -d' ' -f1)
+sudo python3 -B benchmarks/hc620/media.py inventory.json --sha256 "$digest"
+```
+
+The following command consumes **192 GiB on HDD0 and 96 GiB on each other
+HDD**. It needs fio with zbd, a trusted code directory, a new output path
+on the separate system disk and an uninterrupted session. Run only after
+authorising these writes. Keep all output private until scrubbed.
+
+```sh
+sudo python3 -B benchmarks/hc620/media.py inventory.json --sha256 "$digest" \
+    --write-empty-zones /path/on/system-disk/new-run
+python3 benchmarks/hc620/acceptance.py media /path/on/system-disk/new-run
+```
+
+The runner checks each selected range immediately before use, runs the write
+with final fsync, checks for full zones, then runs fio with `--readonly`.
+It checks per-disk written and discarded sectors and finally compares all
+other zone reports with the original maps. Reads measure throughput and
+completion. They do not check payload contents. No reset or rollback is
+performed. If a run stops, retain the partial results, inspect the media
+again and request approval before any additional writes.
+
+The media report needs all 12 results. For the combined short report, keep
+`windows.json`, `completed.json` and `results/` together when adding later
+layout runs. A missing final check, overlapping offsets or wrong job options
+invalidates a rotated run. The fixed templates below are an alternative only
+on freshly prepared disks.
+
 ## Short run sheet
 
 Use the same kernel, fio, firmware, WCE, member order, scheduler, stripe policy,
@@ -58,8 +107,9 @@ kernel and binary SHA-256, actual queue backend and counters. Pin the write-back
 build with per-request durability disabled. Use the same four drives throughout.
 
 1. Measure HDD0, then all four in parallel. The first sequential zone is 524.
-   Use 32 GiB **per member**. Re-establish the same empty range before each
-   repetition. Check all four independent fio jobs finish. The four-job ceiling
+   Use 32 GiB **per member**. Rotate through the verified empty windows above
+   or re-establish the same empty range before each repetition under separate
+   approval. Check all four independent fio jobs finish. The four-job ceiling
    uses total payload divided by the window from first start to last finish.
 2. For each RAID0/10/5/6 use a fresh native raw volume, zoned XFS with protected
    same-array conventional metadata, and zoned Btrfs with default DUP. Keep
@@ -82,7 +132,7 @@ unbound templates for review. Bind copies only after checking the target.
 
 | Placeholder | Binding | Range |
 |---|---|---|
-| `@HDD0@` … `@HDD3@` | Approved member WWN links | Zones 524–651 inclusive |
+| `@HDD0@` … `@HDD3@` | Approved member WWN links | From `windows.json`, or 524–651 for fixed templates |
 | `@EXPORT@` | Checked standalone zoned ublk export | Starts at logical zone zero |
 | `@FILE@` | Fresh 32 GiB sparse regular file on the verified mount | Same file for the read |
 

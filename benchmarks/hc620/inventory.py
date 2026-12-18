@@ -9,7 +9,7 @@ import os
 from pathlib import Path
 import sys
 
-from acceptance import FIRST_SEQUENTIAL, MIB, ZONE_MIB
+from acceptance import FIRST_SEQUENTIAL, MIB, ZONE_COUNT, ZONE_MIB
 
 # Use the existing whole-disk, alias, mount, holder, signature and WCE checks.
 source = Path(__file__).resolve().parents[1] / "cmr" / "cmr-bench.py"
@@ -19,10 +19,10 @@ sys.modules[spec.name] = cmr
 spec.loader.exec_module(cmr)
 
 MODEL = "HSH721414AL42M0"
-ZONES = 52156
+ZONES = ZONE_COUNT
 
 
-def inspect(system, paths):
+def inspect(system, paths, *, media_maps=None):
     if len(paths) != 4:
         raise ValueError("supply exactly four explicit /dev/disk/by-id/ paths")
     if not system.read_text("/proc/self/mountinfo") or not system.read_text("/proc/swaps"):
@@ -55,7 +55,11 @@ def inspect(system, paths):
                 for i, z in enumerate(dev.zones)):
             errors.append(f"{role}: expected 524 conventional then 51632 sequential 256 MiB zones")
         sequential = dev.zones[FIRST_SEQUENTIAL:]
-        if any(z.cond != 1 or z.wptr for z in sequential):
+        # Native initialisation requires empty members. A bounded media run
+        # checks its entire write window separately and preserves other zones.
+        if media_maps is not None:
+            media_maps.append(dev.zones)
+        elif any(z.cond != 1 or z.wptr for z in sequential):
             errors.append(f"{role}: sequential zones are not all empty")
         records.append(dict(role=role, model=model, firmware=revision, wce=dev.wce,
                             id_sha256=hashlib.sha256(wwn.encode()).hexdigest(),

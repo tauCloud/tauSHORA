@@ -17,7 +17,9 @@ SIZE = 32 << 30
 LAYOUTS = {"raid0": (4, 800), "raid10": (2, 400), "raid5": (3, 550), "raid6": (2, 400)}
 STACKS = ("raw", "xfs", "btrfs", "dm-ext4", "dm-xfs")
 FIRST_SEQUENTIAL = 524
+ZONE_COUNT = 52156
 ZONE_MIB = 256
+MEDIA_SPAN = SIZE // (ZONE_MIB * MIB)
 ROUNDS = range(1, 4)
 
 
@@ -89,8 +91,10 @@ def number(value, label):
     return value
 
 
-def sample(raw, name, layout, stack, op):
+def sample(raw, name, layout, stack, op, *, first_zone=FIRST_SEQUENTIAL):
     opts, targets = job(layout, stack, op)
+    if layout == "media":
+        opts["offset"] = f"{first_zone * ZONE_MIB}M"
     jobs = raw["jobs"]
     if len(jobs) != len(targets):
         raise ValueError("wrong number of jobs")
@@ -115,15 +119,40 @@ def sample(raw, name, layout, stack, op):
     return rate, max(p99) / 1e6
 
 
-def report(directory, stream):
+def media_offsets(directory):
+    path = directory / "windows.json"
+    if not path.exists():
+        return {}  # Fixed-offset templates for freshly prepared disks.
+    windows = json.loads(path.read_text())
+    expected = {f"{stack}-{rep}" for stack in ("single", "parallel") for rep in ROUNDS}
+    if not isinstance(windows, dict) or set(windows) != expected:
+        raise ValueError("incomplete media window manifest")
+    if any(type(n) is not int or not FIRST_SEQUENTIAL <= n <= ZONE_COUNT - MEDIA_SPAN
+           for n in windows.values()):
+        raise ValueError("media window outside sequential area")
+    starts = sorted(windows.values())
+    if any(right - left < MEDIA_SPAN for left, right in zip(starts, starts[1:])):
+        raise ValueError("overlapping media windows")
+    return windows
+
+
+def report(directory, stream, *, media_only=False):
+    windows = media_offsets(directory)
+    if windows:
+        checks = json.loads((directory / "completed.json").read_text())
+        if checks.get("outside_unchanged") is not True or checks.get("jobs") != 12:
+            raise ValueError("missing final media verification")
     data = {}
     versions = set()
     for name, layout, stack, rep, op in matrix():
+        if media_only and layout != "media":
+            continue
         path = directory / "results" / f"{name}.json"
         try:
             raw = json.loads(path.read_text())
             versions.add(raw["fio version"])
-            data.setdefault((layout, stack, op), []).append(sample(raw, name, layout, stack, op))
+            first = windows.get(f"{stack}-{rep}", FIRST_SEQUENTIAL)
+            data.setdefault((layout, stack, op), []).append(sample(raw, name, layout, stack, op, first_zone=first))
         except (KeyError, ValueError, TypeError, OSError) as exc:
             raise ValueError(f"{path.name}: {exc}") from exc
     if len(versions) != 1:
@@ -159,13 +188,13 @@ def report(directory, stream):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["plan", "report"])
+    parser.add_argument("command", choices=["plan", "media", "report"])
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()
     try:
         if args.command == "plan":
             plan(args.directory)
-        elif not report(args.directory, sys.stdout):
+        elif not report(args.directory, sys.stdout, media_only=args.command == "media"):
             return 1
     except (OSError, ValueError) as exc:
         parser.error(str(exc))

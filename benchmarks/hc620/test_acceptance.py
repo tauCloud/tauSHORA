@@ -90,6 +90,33 @@ class Matrix(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "unexpected fio options"):
                 a.report(directory, io.StringIO())
 
+    def test_media_manifest(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            (root / "results").mkdir()
+            offsets = {}
+            for name, layout, stack, rep, op in a.matrix():
+                if layout != "media":
+                    continue
+                key = f"{stack}-{rep}"
+                first = offsets.setdefault(key, 700 + len(offsets) * 128)
+                raw = sample(layout, stack, op, rep=rep)
+                raw["global options"]["offset"] = f"{first * 256}M"
+                (root / "results" / f"{name}.json").write_text(json.dumps(raw))
+            windows = root / "windows.json"
+            windows.write_text(json.dumps(offsets))
+            with self.assertRaises(FileNotFoundError):
+                a.report(root, io.StringIO(), media_only=True)
+            (root / "completed.json").write_text('{"outside_unchanged":true,"jobs":12}')
+            stream = io.StringIO()
+            self.assertTrue(a.report(root, stream, media_only=True))
+            self.assertEqual(len(stream.getvalue().splitlines()), 5)
+            for first in [523, 701, 52156, 690.5, 550]:
+                offsets["single-1"] = first
+                windows.write_text(json.dumps(offsets))
+                with self.assertRaises(ValueError):
+                    a.report(root, io.StringIO(), media_only=True)
+
 
 class Host(inv.cmr.FakeSystem):
     def read_text(self, path):
