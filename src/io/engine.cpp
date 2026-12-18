@@ -359,6 +359,12 @@ engine::~engine()
     entries_.clear();
 }
 
+queue_counts engine::queues_created() const
+{
+    const std::scoped_lock lock(mutex_);
+    return counts_;
+}
+
 queue& engine::queue_for(const std::shared_ptr<storage_device>& device)
 {
     require(static_cast<bool>(device), errc::invalid, "an I/O queue needs a device");
@@ -374,19 +380,24 @@ queue& engine::queue_for(const std::shared_ptr<storage_device>& device)
     const bool independent = device->independent_member_io();
     const bool fallback = kind_ == backend::automatic || kind_ == backend::uring;
     std::unique_ptr<hosted_queue> q;
+    auto* count = &counts_.uring;
     if (kind_ == backend::uring || (kind_ == backend::automatic && independent))
     {
         q = make_uring_queue(*state_, device, zoned, state_->depth);
     }
     if (!q && (kind_ == backend::threads || (fallback && independent)))
     {
+        count = &counts_.threads;
         q = make_thread_queue(*state_, device, zoned);
     }
     if (!q)
     {
+        count = kind_ == backend::simulated ? &counts_.simulated : &counts_.inline_queues;
         q = std::make_unique<local_queue>(*state_, device, kind_ == backend::simulated);
     }
-    return *entries_.emplace_back(entry{device, std::move(q)}).q;
+    auto& added = entries_.emplace_back(entry{device, std::move(q)});
+    ++*count;
+    return *added.q;
 }
 
 void engine::release(const storage_device* device)

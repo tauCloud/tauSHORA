@@ -1,6 +1,6 @@
 # Development roadmap
 
-**2026-12-16 · S1.5 is in progress.** The next milestone is a reproducible four-drive array that
+**2026-12-18 · S1.5 is in progress.** The next milestone is a reproducible four-drive array that
 can recover committed data, replace failed members within its redundancy budget and sustain a
 measured workload. S1-20 on HC620 is still open. All numeric thresholds below are targets.
 [Implementation history](implementation.md) and [VM results](vm-validation.md) identify the versions
@@ -60,7 +60,7 @@ the killed daemon, plus the regression scripts. Logs and the environment are in
 | Step | Exit condition | Evidence and remaining work |
 |---|---|---|
 | S1.5-A · Capacity and recovery | Every admitted redundant layout retains space for replacement after growth or index changes. Frontends honour persisted resource limits. Both orders of a FLUSH racing replacement preserve the completed data. | v8 budget, read-only `native-inspect` preflight, in-flight index reservations, native and pool export checks and isolated drain tests implemented. [Boundary tests](../tests/array/band_test.cpp), [replacement tests](../tests/array/concurrency_test.cpp), [export tests](../tests/array/ublk_tags_test.cpp), [Linux VM](vm-validation.md#s15-zone-limits-and-recovery). |
-| S1.5-B · Four-drive rehearsal | Run raw zoned I/O, zoned Btrfs and zoned XFS on four members in each of RAID0, RAID10, RAID5 and RAID6. Verify reported length, writable capacity and the unwritable tail of three-data-shard RAID5. Use same-array metadata for XFS with the layout's protection. | [Four-member device tests](../tests/integration/native-zone-limits.py) passed on files in QEMU. The full workload and filesystem matrix is pending. Keep the loop-backed XFS control separate. Repeat online replacement where redundant, pool migration, balance, translated GC and external-cache loss under the current FLUSH/FUA contract. |
+| S1.5-B · Four-drive rehearsal | Run raw zoned I/O, zoned Btrfs and zoned XFS on four members in each of RAID0, RAID10, RAID5 and RAID6. Verify reported length, writable capacity and the unwritable tail of three-data-shard RAID5. Use same-array metadata for XFS with the layout's protection. | [Device limits](../tests/integration/native-zone-limits.py) and the [12-case VM matrix](vm-validation.md#s15-four-drive-matrix) passed, including eight filesystem restarts after SIGKILL and six online replacements. Keep the loop-backed XFS control separate. Still open are the small-volume Btrfs retest, pool migration, balance, translated GC and external-cache loss under the current FLUSH/FUA contract. |
 | S1.5-C · S1-20 | Publish the matched hardware runs below with environment, inputs, raw output and repeatability. | Pending physical HC620 runs. Preserve S1-20 as the S1 acceptance identifier. |
 | S1.5-D · Recovery and scale | Record a real power interruption on a designated disposable array. Design and simulate the full-drive metadata layout before freezing the shoraFS format. | Pending. Preserve the S1-20 evidence before reusing media. Both results are required before S3. |
 
@@ -69,10 +69,10 @@ created by `0959f6a`. The candidate completed replacement and recovered the orig
 after a second member was removed following rebuild. The 940-zone mirror required 196,496
 of 196,608 budgeted bytes. Additional indexes change the boundary.
 
-For S1.5-B, split full checkpoints, journal transactions and journal groups in the timing model.
-Its current `checkpoints` counter uses `checkpoint_sequence()`, which also advances on journal
-commits. Record the actual queue backend and FLUSH/FUA wait times. Use foreground p99 during
-rebuild and the measured recovery cost to decide on S1-17 and S1-18.
+The [S1.5-B timing model](../benchmarks/README.md#s15-b-publication-and-durability-accounting)
+separates full checkpoints, journal transactions and logical groups. The VM run records actual
+member queues, FLUSH/FUA waits, reopen time and foreground read p99 during rebuild. Use matched
+physical runs to decide on S1-17 and S1-18. The guest uses software emulation and file members.
 
 ### S1-20 HC620 acceptance
 

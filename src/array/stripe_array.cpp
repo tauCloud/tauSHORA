@@ -347,6 +347,12 @@ std::vector<std::uint32_t> stripe_array::zone_bands() const
     return bands;
 }
 
+io::queue_counts stripe_array::queues_created()
+{
+    const std::shared_lock state(sync_->state);
+    return store_.io().queues_created();
+}
+
 stripe_concurrency_stats stripe_array::concurrency_stats() const
 {
     const std::scoped_lock lock(sync_->pending);

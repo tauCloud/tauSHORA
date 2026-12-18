@@ -380,6 +380,12 @@ void automatic_backend()
     writes.add_write(engine.queue_for(plain), 0, bytes, false);
     writes.add_write(engine.queue_for(independent), 0, bytes, false);
     writes.run();
+    (void)engine.queue_for(plain);
+    const auto queues = engine.queues_created();
+    check(
+        queues.inline_queues == 1 && queues.threads == 1 && queues.uring == 0 && queues.simulated == 0,
+        "automatic counts created queues after fallback, not lookups"
+    );
     check(independent->thread != std::this_thread::get_id(), "independent devices get a worker thread");
     check(plain->read(0, 512) == bytes && independent->read(0, 512) == bytes, "both writes ran");
 }

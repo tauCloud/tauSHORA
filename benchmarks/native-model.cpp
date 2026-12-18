@@ -113,7 +113,8 @@ struct recorder
 {
     model_rig& rig;
     std::vector<member_io_counters> before, after;
-    std::uint64_t start_ns, sequence, end_ns = 0, end_sequence = 0;
+    std::uint64_t start_ns, end_ns = 0;
+    stripe_concurrency_stats initial, final_stats;
     std::vector<std::uint64_t> requests, flushes;
     // Requests in flight at once; the synchronous API keeps this at one.
     unsigned in_flight = 0, max_in_flight = 0;
@@ -124,7 +125,7 @@ struct recorder
         : rig(r)
         , before(r.model->counters())
         , start_ns(r.model->sync())
-        , sequence(r.array->checkpoint_sequence())
+        , initial(r.array->concurrency_stats())
     {
     }
 
@@ -143,7 +144,7 @@ struct recorder
     {
         end_ns = rig.model->sync();
         after = rig.model->counters();
-        end_sequence = rig.array->checkpoint_sequence();
+        final_stats = rig.array->concurrency_stats();
     }
 };
 
@@ -256,7 +257,10 @@ void report(
     const auto per_byte = [&](std::uint64_t value)
     { return static_cast<double>(value) / static_cast<double>(user_bytes); };
     const auto seconds = static_cast<double>(elapsed) / 1e9;
-    const auto checkpoints = r.end_sequence - r.sequence;
+    const auto checkpoints = r.final_stats.full_checkpoints - r.initial.full_checkpoints;
+    const auto transactions = r.final_stats.journal_transactions - r.initial.journal_transactions;
+    const auto groups = r.final_stats.journal_groups - r.initial.journal_groups;
+    const auto queues = r.rig.array->queues_created();
     const auto& p = model.parameters();
     std::ostringstream out;
     out << std::setprecision(6);
@@ -288,9 +292,23 @@ void report(
     json.open("exact")
         .field("flush_requests", r.flushes.size())
         .field("checkpoints", checkpoints)
-        .null("journal_groups") // not counted by this benchmark yet
-        .null("groups_per_flush")
-        .field("member_commands", c.commands)
+        .field("journal_transactions", transactions)
+        .field("journal_groups", groups)
+        .field("fua_requests", r.final_stats.fua_waits.count - r.initial.fua_waits.count)
+        .field("dirty_flush_waits", r.final_stats.flush_waits.count - r.initial.flush_waits.count)
+        .field("inline_queues", queues.inline_queues)
+        .field("thread_queues", queues.threads)
+        .field("uring_queues", queues.uring)
+        .field("simulated_queues", queues.simulated);
+    if (r.flushes.empty())
+    {
+        json.null("groups_per_flush");
+    }
+    else
+    {
+        json.field("groups_per_flush", static_cast<double>(groups) / static_cast<double>(r.flushes.size()));
+    }
+    json.field("member_commands", c.commands)
         .field("member_flushes", c.flushes)
         .field("member_dirty_flushes", c.dirty_flushes)
         .field("fua_writes", c.fua_writes)
@@ -444,7 +462,14 @@ recorder sequential_read(model_rig& rig, std::uint64_t count)
 }
 
 // Appends `count` requests of `bytes` round-robin over `zones` volume zones.
-recorder appends(model_rig& rig, std::uint64_t count, std::uint64_t flush_every, std::size_t bytes, std::uint32_t zones)
+recorder appends(
+    model_rig& rig,
+    std::uint64_t count,
+    std::uint64_t flush_every,
+    std::size_t bytes,
+    std::uint32_t zones,
+    bool fua = false
+)
 {
     rig.array->create_volume("append", volume_zones);
     auto lease = rig.array->acquire_volume("append");
@@ -453,13 +478,13 @@ recorder appends(model_rig& rig, std::uint64_t count, std::uint64_t flush_every,
     {
         const auto data = payload(bytes, i);
         const auto zone = static_cast<std::uint32_t>(i % zones);
-        r.request([&] { (void)rig.array->append_volume("append", zone, data, lease); });
+        r.request([&] { (void)rig.array->append_volume("append", zone, data, lease, fua); });
         if (flush_every && (i + 1) % flush_every == 0)
         {
             r.request([&] { rig.array->flush(); }, true);
         }
     }
-    if (!flush_every || count % flush_every)
+    if (!fua && (!flush_every || count % flush_every))
     {
         r.request([&] { rig.array->flush(); }, true);
     }
@@ -507,7 +532,8 @@ int main(int argc, char** argv)
         require(
             argc == 6,
             errc::invalid,
-            "usage: raid0|mirror|raid5|raid6|raid10 MEMBERS sequential|sequential-read|append|streams|translated COUNT "
+            "usage: raid0|mirror|raid5|raid6|raid10 MEMBERS "
+            "sequential|sequential-read|append|append-fua|streams|translated COUNT "
             "FLUSH_EVERY"
         );
         const std::string layout = argv[1];
@@ -536,6 +562,11 @@ int main(int argc, char** argv)
         else if (workload == "append")
         {
             report(appends(rig, count, flush_every, 4_KiB, 1), layout, workload, 4_KiB, flush_every, 1);
+        }
+        else if (workload == "append-fua")
+        {
+            require(flush_every == 0, errc::invalid, "append-fua does not issue explicit flushes");
+            report(appends(rig, count, 0, 4_KiB, 1, true), layout, workload, 4_KiB, 0, 1);
         }
         else if (workload == "streams")
         {

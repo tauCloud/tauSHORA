@@ -1261,7 +1261,7 @@ bool stripe_array::finish_own()
             {
                 if (t->fua || per_request_durability)
                 {
-                    wait_durable(t->completion);
+                    wait_durable(t->completion, t->fua ? &sync_->stats.fua_waits : nullptr);
                 }
                 if (t->state_after == zone_state::full)
                 {
@@ -1733,7 +1733,7 @@ std::uint64_t stripe_array::write_zone(
             const std::scoped_lock lock(sync_->pending);
             target = sync_->completed;
         }
-        wait_durable(target);
+        wait_durable(target, fua ? &sync_->stats.fua_waits : nullptr);
     }
     const auto state = [&]
     {
@@ -2010,7 +2010,7 @@ void stripe_array::flush()
         }
         target = sync_->completed;
     }
-    wait_durable(target);
+    wait_durable(target, &sync_->stats.flush_waits);
 }
 
 void stripe_array::write_stale()

@@ -743,6 +743,7 @@ void stripe_array::publish()
     indexes_committed();
     {
         const std::scoped_lock lock(sync_->pending);
+        ++sync_->stats.full_checkpoints;
         sync_->dirty_zones.clear();
         sync_->journal_bytes = 0;
         sync_->durable = std::max(sync_->durable, cut);

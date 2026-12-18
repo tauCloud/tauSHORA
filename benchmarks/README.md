@@ -73,11 +73,17 @@ and neither is a hardware measurement:
 - **Exact counters** (`"exact"` in the JSONL): command counts of the engine's
   member I/O during the measured phase: member flushes, FUA writes, CMR
   (metadata) and SMR (data) write commands and bytes, reads issued during writes,
-  zone commands, zone reports and checkpoints (`checkpoint_sequence` delta).
-  They do not depend on the timing parameters. **Only these support before/after
-  claims** between increments. `journal_groups` and `groups_per_flush` are `null`:
-  the benchmark does not count journal groups yet (the engine has had a journal
-  since S1-5).
+  zone commands and zone reports. As of S1.5-B, `checkpoints` counts full
+  publications only. `journal_transactions` counts successful nonempty commits,
+  `journal_groups` counts their logical groups once regardless of replica count.
+  A capture superseded by a full checkpoint contributes only to `checkpoints`.
+  Historical `checkpoint_sequence` deltas can include both types of publication.
+  `groups_per_flush` divides all groups in the measured phase by explicit workload
+  FLUSHes, or is null when there are none. It includes groups triggered by
+  internal operations. `dirty_flush_waits` and `fua_requests` count successful
+  array waits. `fua_writes` counts member commands. Queue fields count actual
+  queue creations over the engine lifetime, including setup and any fallback
+  from io_uring. The timing model's devices use inline queues.
 - **Timing model** (`"model"`): virtual time from a deterministic clock per member
   (RFC 0023 10.4): 240 MiB/s transfer, 8 ms for a CMR↔SMR switch or any
   non-sequential access, 4.2 ms rotation for a FUA write or a flush with dirty
@@ -159,8 +165,33 @@ workload (S1-12a), 1 for the others, which use the synchronous API.
 |---|---:|---|
 | sequential 1 MiB | 64 | From S1-12a: 1 MiB writes at the write pointer through a `volume_view` of a 4-zone volume, 16 in flight, with the engine's default verification (`on_read`), one FLUSH at the end; the model runs queued (below). Until S1-12a: `write_volume` with `on_commit` at QD1. |
 | append 4 KiB, FLUSH every N | 1024 | `append_volume` of 4 KiB to one zone, `flush()` after every N appends (N = 1 and 32). |
+| append-fua 4 KiB | 1024 | One FUA append per request. No explicit FLUSH. The request latency includes the durability wait. |
 | 4 streams, 128 KiB | 256 | `append_volume` of 128 KiB round-robin over 4 zones (requested QD4), one FLUSH at the end. |
 | translated 4 KiB overwrite | 2048 | `block_volume::write` of one 4 KiB block at a seeded uniform LBA over 4,096 populated blocks (format default, 4-zone native volume), one FLUSH at the end. |
+
+## S1.5-B publication and durability accounting
+
+[Full model output](results/s15-native-model.jsonl) covers 26 four-member
+profiles. Each ran twice with byte-identical benchmark output. In the RAID5
+4 KiB append profiles, 1,024 requests gave these measured-phase counts.
+
+| Durability | Full checkpoints | Transactions | Logical groups | FLUSH requests | FUA requests |
+|---|---:|---:|---:|---:|---:|
+| FLUSH after each append | 1 | 1,023 | 1,023 | 1,024 | 0 |
+| FLUSH every 32 | 0 | 32 | 32 | 32 | 0 |
+| FUA on each append | 1 | 1,023 | 1,023 | 0 | 1,024 |
+
+The [four-drive VM matrix](../docs/vm-validation.md#s15-four-drive-matrix)
+measures actual elapsed times in a guest. The lab's `native_metrics` line is
+cumulative over a native session, including assembly, formatting, shared XFS
+metadata, and clean close when applicable. The `flush` and `fua` fields give
+counts, total nanoseconds and maximum nanoseconds from entering the array's
+durability wait to successful completion. They include staging drains and
+commit work, exclude clean FLUSH, implicit D8 waits and zone-management
+commands, and can overlap between callers. A zero count means no such wait
+was observed. The guest's ublk transport and the engine's member queues are
+separate layers. Enabling io_uring in the build does not force the file
+emulator to select it.
 
 ## Baseline: engine at commit cfe7d0a (before the journal)
 

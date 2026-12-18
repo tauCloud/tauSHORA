@@ -235,6 +235,15 @@ public:
     ~native_backend() override
     {
         const auto stats = array_->concurrency_stats();
+        const auto queues = array_->queues_created();
+        std::cout << "native_metrics checkpoints=" << stats.full_checkpoints
+                  << " journal_transactions=" << stats.journal_transactions
+                  << " journal_groups=" << stats.journal_groups << " inline_queues=" << queues.inline_queues
+                  << " thread_queues=" << queues.threads << " uring_queues=" << queues.uring
+                  << " simulated_queues=" << queues.simulated << " flush_waits=" << stats.flush_waits.count
+                  << " flush_wait_ns=" << stats.flush_waits.total_ns << " flush_max_ns=" << stats.flush_waits.max_ns
+                  << " fua_waits=" << stats.fua_waits.count << " fua_wait_ns=" << stats.fua_waits.total_ns
+                  << " fua_max_ns=" << stats.fua_waits.max_ns << '\n';
         std::cout << "native_staging requests=" << stats.staged << " batches=" << stats.batches
                   << " forced=" << stats.forced << " timed=" << stats.timed << '\n';
         std::cout << "native_read batches=" << read_batches_ << " coalesced_tags=" << read_tags_

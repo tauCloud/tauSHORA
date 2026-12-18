@@ -141,9 +141,22 @@ struct array_options
     std::function<bool(const char* point, std::uint64_t value)> test_hook;
 };
 
+struct durability_wait_stats
+{
+    std::uint64_t count = 0;
+    std::uint64_t total_ns = 0;
+    std::uint64_t max_ns = 0;
+};
+
 // Counters of the lock split (RFC 0023 6, S1-11), cumulative over the array's life.
 struct stripe_concurrency_stats
 {
+    std::uint64_t full_checkpoints = 0;
+    std::uint64_t journal_transactions = 0;
+    std::uint64_t journal_groups = 0; // logical groups, independent of replica count
+    // Successful waits for a durability target. Clean FLUSHes and zone management do not wait here.
+    durability_wait_stats flush_waits;
+    durability_wait_stats fua_waits;
     std::uint64_t admissions = 0; // foreground requests admitted: writes, appends, zone operations, index changes
     // Of those, admitted while a captured transaction was being committed: capture and commit overlap
     // foreground admissions (the S1-11 acceptance counter).
@@ -345,6 +358,7 @@ public:
     // Writes a checkpoint now (4.5): the journal folds into it and a new epoch starts.
     void checkpoint();
     stripe_concurrency_stats concurrency_stats() const;
+    io::queue_counts queues_created();
     stripe_read_stats read_stats() const;
     // Commits first (a FLUSH), so it checks durable state only (4.7.4).
     void scrub();
@@ -775,7 +789,7 @@ private:
     // The FLUSH procedure (4.4): returns once completion `target` is durable. Each round forces the batches
     // tagged at or below `target` and waits for them, then a capture taken after that: inline mode commits
     // on the calling thread, threaded mode asks the commit thread and waits. No lock may be held.
-    void wait_durable(std::uint64_t target);
+    void wait_durable(std::uint64_t target, durability_wait_stats* waits = nullptr);
     // One capture taken from now on, unless `target` is durable already (a spontaneous commit: nothing is
     // forced). No lock may be held.
     void commit_round(std::uint64_t target);

@@ -1208,6 +1208,32 @@ void native_index_journal_tests()
             "the journal restores the map and its recovery summary without reading records"
         );
     }
+    // Two logical groups, each replicated twice. Folding them must count as one checkpoint.
+    {
+        native_rig rig({raid_layout::raid5, 3});
+        array_options options;
+        options.group_max_bytes = 4_KiB;
+        std::shared_ptr<void> lease;
+        auto array = map_array(rig, options, lease);
+        const auto before = array->concurrency_stats();
+        array->index_apply("v", "map", {}, byte_buffer(6000, 7), lease);
+        array->flush();
+        const auto after = array->concurrency_stats();
+        check(
+            after.journal_transactions == before.journal_transactions + 1
+                && after.journal_groups == before.journal_groups + 2
+                && after.full_checkpoints == before.full_checkpoints,
+            "split context counts one transaction and two groups"
+        );
+        array->checkpoint();
+        const auto folded = array->concurrency_stats();
+        check(
+            folded.full_checkpoints == before.full_checkpoints + 1
+                && folded.journal_transactions == after.journal_transactions
+                && folded.journal_groups == after.journal_groups,
+            "fold counts only a full checkpoint"
+        );
+    }
     // F5, context part: random map changes, contexts and translated writes, with checkpoints between,
     // against the oracle after every crash. 4 KiB groups split large change sets and contexts over
     // several entries.

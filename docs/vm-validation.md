@@ -850,7 +850,79 @@ In an earlier run Linux rejected `SET_PARAMS` when the limit exceeded the export
 volume's zone count. Both reported limits are now capped by that count. The Linux
 regressions above passed with the cap in place.
 
-These are device and process-recovery checks. The paired test exercises the two
-devices used by zoned XFS without mounting a filesystem. The full four-member
-filesystem workload, Debian profile qualification, HC620 throughput and physical
-power interruption remain separate [roadmap items](roadmap.md#s15-correctness-and-hardware-acceptance).
+The paired device test above does not mount a filesystem. The next experiment
+uses the paired devices as an XFS filesystem.
+
+## S1.5 four-drive matrix
+
+On 2026-12-18 the [guest test](../tests/integration/native-four-drive.py)
+passed all twelve cases in one boot. Each case used four fresh sparse tmpfs
+file members in an isolated QEMU 8.2.2 TCG guest, 4 vCPUs and 6 GiB RAM.
+Linux 7.0.0-44-generic ran fio 3.36, xfsprogs 7.2.0 and btrfs-progs 6.6.3.
+[JSONL measurements and hashes](../benchmarks/results/s15-four-drive.jsonl) ·
+[Reproduction](../scripts/vm/README.md#s15-four-drive-matrix) ·
+[Counter definitions](../benchmarks/README.md#s15-b-publication-and-durability-accounting).
+
+The 32 MiB physical zones yielded 128/128 MiB length/capacity on RAID0,
+64/64 on RAID10 and RAID6, and 128/96 on RAID5. Each data volume had 130
+zones. The kernel advertised 128 open and active zones for raw and Btrfs.
+For XFS, the same array supplied the zoned realtime device and a translated
+512 MiB metadata device. Reserving 22 zones for metadata left 106 slots.
+RAID0 provides no redundancy for either device. The separate zone-boundary
+test above checks that writes into the RAID5 padding fail.
+
+Each row is a single guest run under shared host load. Do not rank layouts
+or extrapolate HC620 throughput from these times. fio requested direct
+libaio I/O at QD16, 64 sequential 1 MiB writes with end_fsync, then 64
+sequential 1 MiB reads. It requested zbd mode on raw exports. The table
+shows fio bandwidth and completion latency p99. With 64 operations this
+percentile represents the slowest bucket. The JSON includes observed depth
+and IOPS. The native counters cover the first export from assembly through
+clean shutdown, including mkfs, mount and unmount for filesystems and an
+extra 4 KiB O_DSYNC write on the second zone for raw. All file members
+used inline queues. The ublk transport itself uses io_uring.
+
+| Layout | Target | Write MiB/s | Read MiB/s | Write / read p99 ms | Reopen s | Rebuild s | 4 KiB reads | Rebuild read p99 ms |
+|---|---|---:|---:|---:|---:|---:|---:|---:|
+| RAID0 | Raw | 17.81 | 16.82 | 1351 / 1602 | 1.50 | — | — | — |
+| RAID0 | XFS | 18.53 | 16.28 | 935 / 1451 | 4.57 | — | — | — |
+| RAID0 | Btrfs | 6.98 | 7.57 | 2164 / 3506 | 1.61 | — | — | — |
+| RAID10 | Raw | 8.33 | 9.44 | 3876 / 2802 | 1.12 | — | — | — |
+| RAID10 | XFS | 7.25 | 6.84 | 2433 / 4245 | 2.14 | 39.26 | 742 | 367.8 |
+| RAID10 | Btrfs | 7.38 | 15.99 | 2399 / 1267 | 0.83 | 31.11 | 878 | 134.8 |
+| RAID5 | Raw | 14.11 | 16.86 | 1938 / 1070 | 0.97 | — | — | — |
+| RAID5 | XFS | 9.48 | 13.64 | 1971 / 1736 | 3.03 | 32.42 | 651 | 285.6 |
+| RAID5 | Btrfs | 7.29 | 12.43 | 2533 / 1804 | 1.77 | 32.09 | 618 | 252.6 |
+| RAID6 | Raw | 18.37 | 39.58 | 1502 / 667 | 0.26 | — | — | — |
+| RAID6 | XFS | 20.04 | 36.85 | 935 / 591 | 0.85 | 28.93 | 961 | 101.4 |
+| RAID6 | Btrfs | 19.10 | 32.42 | 784 / 684 | 0.44 | 27.58 | 1015 | 60.4 |
+
+Reopen time starts just before starting a fresh daemon and ends at device
+readiness for raw or completion of the filesystem mount. It includes
+readiness polling and excludes data verification. Raw used a clean restart.
+For each filesystem, after a clean fio session the test remounted, wrote
+and overwrote a file, fsynced it, renamed it, fsynced the directory and
+killed the daemon with SIGKILL while mounted. All eight remounts preserved
+the expected filename, both 4 KiB halves and the entire fio payload.
+This exercises process loss with the guest still running.
+
+For each redundant filesystem, the test replaced member zero, paused
+the job, started the export and resumed the job with SIGUSR2. Rebuild time
+covers resume through the observed completion message. A foreground
+reader issued one verified 4 KiB direct read at a time with a 251-block
+stride, sleeping 20 ms between reads. The nearest-rank p99 excludes sleeps
+and byte comparisons. All six cases reported restored redundancy and
+matched the files again on a fresh mount with the replacement.
+
+### Btrfs small-volume observation
+
+A preliminary 32-zone Btrfs volume stalled in writeback on this kernel.
+In an independent [null_blk control](evidence/s15-btrfs-small.log) with
+the same 128/96 MiB geometry, the 32-zone case with no active/open limit
+was still in `cow_file_range` after 10 seconds. The 32-zone case limited to
+24 and the 130-zone cases with limits 128 and 0 completed. This isolates
+a configuration that reproduces without tauSHORA. The cause and behaviour
+on other kernels remain open. The successful matrix covers 130-zone volumes.
+
+Debian profile qualification, physical power interruption and HC620
+throughput remain separate [roadmap items](roadmap.md#s15-correctness-and-hardware-acceptance).

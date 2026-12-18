@@ -70,6 +70,7 @@ void native_writeback_contract()
         array.append(0, byte_buffer(12_KiB, 5)); // allocates the band (a remap commit) and seals a stripe
         array.flush();
         const auto layout = array.journal_layout();
+        const auto initial = array.concurrency_stats();
         auto reset = [&]
         {
             *data = {};
@@ -118,6 +119,20 @@ void native_writeback_contract()
         array.append(1, byte_buffer(4_KiB, 15));
         array.append(0, byte_buffer(4_KiB, 17), true);
         check(meta->fua == 2 && data->data_flushes == 0, "a FUA tail write is one transaction");
+        const auto stats = array.concurrency_stats();
+        check(
+            stats.full_checkpoints == initial.full_checkpoints
+                && stats.journal_transactions == initial.journal_transactions + 3
+                && stats.journal_groups == initial.journal_groups + 3,
+            "journal groups exclude replica copies and checkpoints"
+        );
+        check(
+            stats.flush_waits.count == initial.flush_waits.count + 2
+                && stats.fua_waits.count == initial.fua_waits.count + 1
+                && stats.flush_waits.max_ns <= stats.flush_waits.total_ns
+                && stats.fua_waits.max_ns <= stats.fua_waits.total_ns,
+            "only dirty FLUSH and FUA wait for durability"
+        );
         auto crashed = rig.fork(power_cut_policy::drop_all);
         auto recovered = reopen(crashed, false);
         check(

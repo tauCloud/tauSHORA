@@ -292,6 +292,33 @@ zone's capacity and length, writes and syncs metadata with every advertised data
 slot open, verifies the RAID5 padding rejects writes, and reopens both volumes.
 Filesystem mount and recovery tests remain separate.
 
+### S1.5 four-drive matrix
+
+Use a disposable QEMU guest with the marker above, a write-back build,
+unused ublk IDs 28 and 29, and sparse-file support in `TMPDIR`. The recorded
+guest used 6 GiB RAM, tmpfs, Python 3, util-linux with `blkzone capacity`,
+fio with libaio and zbd, zoned Btrfs and XFS, and an xfsprogs build accepting
+`-r rtdev=...,zoned=1`. Load the filesystem modules if needed. Run as guest
+root. Set `MKFS_XFS` to select a non-default formatter.
+
+```sh
+python3 tests/integration/native-four-drive.py ./shora ./ublk-lab
+# Select one case for diagnosis. Both options can be repeated.
+python3 tests/integration/native-four-drive.py ./shora ./ublk-lab --layout raid5 --target xfs
+```
+
+Expect twelve JSON result lines in a complete run. Each case creates fresh
+file members. The script checks the zone length, writable capacity, open
+and active limits, write cache and FUA. It writes and reads 64 MiB with fio
+and independently checks every byte after reassembly. Raw tests also check a
+direct synchronous write in the next zone. Filesystem tests kill the daemon
+after fsync of a file and its renamed directory entry. Kernel device removal
+messages during this step are expected. The six redundant filesystem cases
+replace member zero, resume an initially paused job under direct read load,
+then check restored redundancy and data on a fresh assembly. Allow time for
+rebuild. Failure retains the scratch directory in the disposable guest.
+See [results and limitations](../../docs/vm-validation.md#s15-four-drive-matrix).
+
 ## Pool block translation and paired XFS
 
 Create the pool's native metadata volume first, then use `pool-block-create`

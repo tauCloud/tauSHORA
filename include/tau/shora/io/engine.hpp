@@ -128,7 +128,16 @@ struct uring_paths
     std::uint64_t ring_fua = 0, helper_fua = 0;
 };
 
-// The queues of one array, one per device, all of one backend. queue_for, release, trace and the cut
+// Queue creations after backend selection and fallback, including queues since released.
+struct queue_counts
+{
+    std::uint64_t inline_queues = 0;
+    std::uint64_t simulated = 0;
+    std::uint64_t threads = 0;
+    std::uint64_t uring = 0;
+};
+
+// The queues of one array, one per device. queue_for, release, trace and the cut
 // are thread-safe, and any number of threads may run batches at once: each reaps only its own
 // completions (io.hpp, S1-11). A queue keeps its device alive until release() or the engine's
 // destruction.
@@ -154,6 +163,7 @@ public:
         return kind_;
     }
 
+    queue_counts queues_created() const;
     queue& queue_for(const std::shared_ptr<storage_device>& device);
     // Stops and drops the queue of `device`, if any, so the engine no longer holds it (a detached member,
     // a closed array). Nothing may be in flight on it.
@@ -184,6 +194,7 @@ private:
     };
 
     backend kind_;
+    queue_counts counts_;
     mutable std::mutex mutex_;
     std::unique_ptr<shared_state> state_;
     std::vector<entry> entries_;

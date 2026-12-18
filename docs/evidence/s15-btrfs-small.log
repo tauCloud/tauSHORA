@@ -1,0 +1,64 @@
+2026-12-18 | S1.5-B Btrfs small-volume diagnostic
+Disposable QEMU 8.2.2 TCG, Linux 7.0.0-44-generic, btrfs-progs 6.6.3
+mkfs.btrfs -f -O zoned, default mount. All disks below are guest scratch devices.
+
+Initial four-member RAID5, base 4061927, 32 data zones, length 128 MiB, capacity 96 MiB.
+fio 3.36, 16 MiB write, 1 MiB bs, psync, buffered, no fallocate, end_fsync=1.
+Selected blocked task stack. The trial was terminated without a completed write measurement.
+[   43.591218] task:fio             state:D stack:0     pid:152   tgid:152   ppid:150    task_flags:0x400040 flags:0x00080000
+[   43.591511] Call Trace:
+[   43.592018]  <TASK>
+[   43.592142]  __schedule+0x2b5/0x640
+[   43.592397]  ? __pfx_bit_wait_io+0x10/0x10
+[   43.592407]  schedule+0x27/0xb0
+[   43.592414]  io_schedule+0x4c/0x80
+[   43.592420]  bit_wait_io+0x11/0x90
+[   43.592427]  __wait_on_bit+0x34/0xa0
+[   43.592435]  out_of_line_wait_on_bit+0x8a/0xb0
+[   43.592442]  ? __pfx_wake_bit_function+0x10/0x10
+[   43.592483]  cow_file_range+0x50f/0x550 [btrfs]
+[   43.593157]  run_delalloc_cow+0x90/0xd0 [btrfs]
+[   43.593308]  btrfs_run_delalloc_range+0x167/0x1e0 [btrfs]
+[   43.593435]  writepage_delalloc+0x34f/0x710 [btrfs]
+[   43.593574]  extent_writepage+0x125/0x3a0 [btrfs]
+[   43.593799]  extent_write_cache_pages+0x19b/0x590 [btrfs]
+[   43.593939]  ? __btrfs_qgroup_free_meta+0x2e/0x170 [btrfs]
+[   43.594094]  btrfs_writepages+0x74/0x130 [btrfs]
+[   43.594230]  do_writepages+0xc4/0x180
+[   43.594249]  filemap_writeback+0xd1/0x100
+[   43.594273]  filemap_fdatawrite_range+0x16/0x30
+[   43.594281]  btrfs_fdatawrite_range+0x28/0x70 [btrfs]
+[   43.594413]  start_ordered_ops.constprop.0+0x50/0x90 [btrfs]
+[   43.594587]  btrfs_sync_file+0xa8/0x630 [btrfs]
+
+Independent Linux null_blk control, no tauSHORA process or ublk export.
+Each fresh memory-backed disk used 4096-byte sectors, no conventional zones,
+128 MiB zone length and 96 MiB zone capacity. Size = 128 MiB times zone count.
+Set zone_max_open and zone_max_active to the same value before powering on.
+One dd per mounted device, if=/dev/zero bs=1M count=1 conv=fsync, separate files.
+CONTROL gives device, zones, configured limit and sysfs max_active_zones.
+RESULT gives zones, configured limit and exit status 10 seconds after the last launch.
+None means still waiting. The guest was terminated after collection.
+CONTROL /dev/scratch128_130 130 128 128
+CONTROL /dev/scratch24_32 32 24 24
+CONTROL /dev/scratch0_32 32 0 0
+CONTROL /dev/scratch0_130 130 0 0
+RESULT 130 128 0
+RESULT 32 24 0
+RESULT 32 0 None
+[<0>] cow_file_range+0x50f/0x550 [btrfs]
+[<0>] run_delalloc_cow+0x90/0xd0 [btrfs]
+[<0>] btrfs_run_delalloc_range+0x167/0x1e0 [btrfs]
+[<0>] writepage_delalloc+0x34f/0x710 [btrfs]
+[<0>] extent_writepage+0x125/0x3a0 [btrfs]
+[<0>] extent_write_cache_pages+0x19b/0x590 [btrfs]
+[<0>] btrfs_writepages+0x74/0x130 [btrfs]
+[<0>] do_writepages+0xc4/0x180
+[<0>] filemap_writeback+0xd1/0x100
+[<0>] filemap_fdatawrite_range+0x16/0x30
+[<0>] btrfs_fdatawrite_range+0x28/0x70 [btrfs]
+[<0>] start_ordered_ops.constprop.0+0x50/0x90 [btrfs]
+[<0>] btrfs_sync_file+0xa8/0x630 [btrfs]
+[<0>] do_fsync+0x5a/0xe0
+[<0>] __x64_sys_fsync+0x13/0x20
+RESULT 130 0 0

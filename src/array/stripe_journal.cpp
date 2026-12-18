@@ -351,6 +351,9 @@ void stripe_array::commit_captured(std::unique_lock<ranked_shared_mutex>& state,
         if (!txn.empty())
         {
             ++journal_commits_;
+            const std::scoped_lock lock(sync_->pending);
+            ++sync_->stats.journal_transactions;
+            sync_->stats.journal_groups += txn.groups();
         }
     }
     catch (...)
@@ -433,8 +436,9 @@ void stripe_array::commit_round(std::uint64_t target)
     commit_until(target);
 }
 
-void stripe_array::wait_durable(std::uint64_t target)
+void stripe_array::wait_durable(std::uint64_t target, durability_wait_stats* waits)
 {
+    const auto start = std::chrono::steady_clock::now();
     // The FLUSH procedure (4.4): rounds of force, wait and capture until the target is covered. Batches
     // tagged above the target never hold it up, and a zone needs at most two rounds: a second one only for
     // tail bytes the first covered that a newer batch sealed after its drain (N1).
@@ -455,6 +459,16 @@ void stripe_array::wait_durable(std::uint64_t target)
                     lock.unlock();
                     (void)finish_own();
                     lock.lock();
+                }
+                if (waits)
+                {
+                    const auto elapsed = std::chrono::steady_clock::now() - start;
+                    const auto ns = static_cast<std::uint64_t>(
+                        std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count()
+                    );
+                    ++waits->count;
+                    waits->total_ns += ns;
+                    waits->max_ns = std::max(waits->max_ns, ns);
                 }
                 sync_->stats.flush_rounds = std::max(sync_->stats.flush_rounds, round);
                 for (const auto count : zone_rounds)

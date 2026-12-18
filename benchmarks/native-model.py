@@ -23,6 +23,7 @@ PROFILES = [
     # S1-15 acceptance: the same 896 MiB read back in order, 1 MiB at a time, at least 900 virtual MiB/s.
     ('sequential-read', 896, 0, {'raid0'}),
     ('append', 1024, 1),
+    ('append-fua', 1024, 0),
     ('append', 1024, 32),
     ('streams', 256, 0),
     ('translated', 2048, 0),
@@ -31,6 +32,7 @@ SMOKE_PROFILES = [
     ('sequential', 4, 0),
     ('sequential-read', 8, 0),
     ('append', 8, 4),
+    ('append-fua', 8, 0),
     ('streams', 8, 0),
     ('translated', 8, 0),
 ]
@@ -95,6 +97,14 @@ for layout in args.layout or LAYOUTS:
         row = json.loads(outputs[0])
         if row['requests'] != count:
             raise RuntimeError(f'{" ".join(command)} ran {row["requests"]} requests, expected {count}')
+        exact = row['exact']
+        if (exact['journal_groups'] < exact['journal_transactions']
+                or (exact['groups_per_flush'] is None) != (exact['flush_requests'] == 0)
+                or exact['inline_queues'] == 0
+                or any(exact[key] for key in ('thread_queues', 'uring_queues', 'simulated_queues'))):
+            raise RuntimeError(f'inconsistent simulated member accounting: {exact}')
+        if workload == 'append-fua' and (exact['fua_requests'] != count or exact['flush_requests']):
+            raise RuntimeError(f'inconsistent FUA accounting: {exact}')
         row['deterministic_runs'] = args.repeat
         row['host_wall_seconds'] = round(wall, 3)
         print(json.dumps(row), flush=True)

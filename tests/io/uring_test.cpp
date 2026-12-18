@@ -252,9 +252,13 @@ void uring_file_queue()
     auto& q = engine.queue_for(file);
     if (unavailable("uring file queue"))
     {
-        check(q.depth() == 1, "uring falls back to inline without io_uring");
+        check(
+            q.depth() == 1 && engine.queues_created().inline_queues == 1 && engine.queues_created().uring == 0,
+            "uring falls back to inline without io_uring"
+        );
         return;
     }
+    check(engine.queues_created().uring == 1, "a successful ring setup counts as uring");
     check(q.depth() == 8 && q.flush_domain() == file.get(), "a ring of the engine's depth");
     std::vector<byte_buffer> buffers;
     buffers.reserve(64);
