@@ -6,14 +6,19 @@ namespace tau::shora::test
 void pool_block_open_budget()
 {
     physical_geometry member{4096, 65536, 65536, 128, 0};
-    lab::check_pool_zone_budget(member, 128, true, false);
-    rejects([&] { lab::check_pool_zone_budget(member, 129, true, false); });
-    rejects([&] { lab::check_pool_zone_budget(member, 128, false, false); });
-    lab::check_pool_zone_budget(member, 129, true, true);
-    member.max_active = 129;
-    rejects([&] { lab::check_pool_zone_budget(member, 128, true, false); });
-    member.max_active = 130;
-    lab::check_pool_zone_budget(member, 128, true, false);
+    stripe_journal_layout layout{.logical_max_open = 125, .logical_max_active = 128};
+    lab::check_pool_zone_budget(member, layout, 125, true, false);
+    rejects([&] { lab::check_pool_zone_budget(member, layout, 126, true, false); });
+    rejects([&] { lab::check_pool_zone_budget(member, layout, 125, false, false); });
+    lab::check_pool_zone_budget(member, layout, 129, true, true);
+    member.max_active = 4;
+    layout.logical_max_active = 3;
+    rejects([&] { lab::check_pool_zone_budget(member, layout, 3, true, false); });
+    lab::check_pool_zone_budget(member, layout, 2, true, false);
+    member.max_open = member.max_active = 0;
+    layout.logical_max_open = layout.logical_max_active = 128;
+    lab::check_pool_zone_budget(member, layout, 128, false, false);
+    rejects([&] { lab::check_pool_zone_budget(member, layout, 129, false, false); });
     pool_rig rig({{raid_layout::raid5, 4}}, 240, 4096);
     for (auto& media : rig.groups.front().metadata)
     {
@@ -25,7 +30,13 @@ void pool_block_open_budget()
         media->geometry.max_open = 128;
     }
     auto group = rig.create(0);
-    lab::check_pool_zone_budget(rig.groups.front().zd.front()->geometry(), group->report_zones().size(), true, false);
+    lab::check_pool_zone_budget(
+        rig.groups.front().zd.front()->geometry(),
+        group->journal_layout(),
+        group->report_zones().size(),
+        true,
+        false
+    );
     std::shared_ptr<storage_pool> pool = storage_pool::create(group, "finite-raid5");
     pool->create_volume("fs", 4);
     byte_buffer data(128_KiB, 57);

@@ -44,6 +44,10 @@ def main():
             # File members report 0/0 limits, so v8 enforces the unlimited-device caps (RFC 0023 3.3).
             assert state["logical_max_open"] == 128 and state["logical_max_active"] == 128
             assert 1 <= state["reserved_spares"] <= 2
+            budget = state["checkpoint_budget"]
+            assert budget["limit_bytes"] == 192 * 1024 and budget["replacement_bytes"] == 4096
+            assert budget["fits"] and budget["replacement_bytes"] < budget["required_bytes"] <= budget["limit_bytes"]
+            assert json.loads(run("native-inspect", *members[1:]))["checkpoint_budget"] == budget
             volumes = {v["id"]: v for v in state["volumes"]}
             assert volumes["a"]["zones"] == 4 and volumes["b"]["zones"] == 1
             final_zone = volumes["a"]["zone_blocks"] * 3

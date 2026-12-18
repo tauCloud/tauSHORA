@@ -274,6 +274,19 @@ struct stripe_zone_limits
     std::uint32_t max_open = 0, max_active = 0, reserved_spares = 0;
 };
 
+// Worst-case v8 payload, including space for enrolling failed members on redundant layouts.
+// This is a capacity check only. Replacement also requires suitable members and zone resources.
+struct stripe_checkpoint_budget
+{
+    static constexpr auto limit_bytes = checkpoint_store::max_payload;
+    std::uint64_t required_bytes = 0, replacement_bytes = 0;
+
+    bool fits() const
+    {
+        return required_bytes <= limit_bytes;
+    }
+};
+
 // Physical full stripes plus replicated HDD partial tails. RFCs 0003/0004; native format v8 (RFC 0023 3).
 //
 // Durability (RFC 0023 2.1, 2.2, docs/durability.md): a write or append completes once its stripes are
@@ -445,6 +458,8 @@ public:
     // array is read-only and holds the state before the missing transaction.
     bool journal_loss() const;
     stripe_journal_layout journal_layout() const;
+    // Includes replayed index contexts and outstanding reservations. Safe on a read-only assembly.
+    stripe_checkpoint_budget checkpoint_budget() const;
     // How often this object allocated or copied its whole zone table: once at creation or assembly,
     // and once per growth. Requests and jobs mutate the table in place (S1-7b).
     std::uint64_t zone_table_copies() const;
@@ -715,6 +730,9 @@ private:
         std::uint32_t pages = 0;
         byte_buffer root;
         std::unique_ptr<paged_index> tree;
+        // The v2 root has fixed-width fields except for its context. L8 guards the live size
+        // while an overlay is ahead of the checkpoint.
+        std::size_t root_header = 0, live_root_bytes = 0;
         // Journal state (RFC 0023 4.4, S1-7e): the changes since the last capture, coalesced by key, and
         // the context that capture recorded; the next index_delta patches it. Changed under `stage`
         // (L7a) with L4 shared, captured under L4 exclusive (S1-11).
@@ -725,6 +743,9 @@ private:
     };
 
     std::map<std::string, index_state> indexes_;
+    struct root_reservation;
+    stripe_checkpoint_budget checkpoint_budget_locked(std::uint32_t zones) const;
+    void check_checkpoint_budget(std::uint32_t zones) const; // L4 and L8 held
     bool compact_tails_ = false, rotate_ = false;
     array_options options_;
     stripe_journal_layout journal_;

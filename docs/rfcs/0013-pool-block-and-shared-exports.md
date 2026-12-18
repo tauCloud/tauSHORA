@@ -83,13 +83,14 @@ failure state. The disposable VM daemon adds:
 
 For a standalone writable conventional export, the frontend checks the budget
 of each group independently. Its entire configured native logical zone count
-(including the catalog) must fit the open-zone limit of one member. A finite
-active-zone limit must also leave two slots for replacement. For example, a
-four-member RAID5 with 128 open zones per disk admits up to 128 configured
-native logical zones under this conservative rule. The physical HDD may have
-many more zones. Read-only conventional exports consume no new slots. Live
-group addition applies the same checks. Zoned and paired exports, including
-live range exports, still require unlimited member resources.
+(including the catalog) must fit the group's persisted [v8 logical
+limits](../compatibility.md#what-the-ublk-lab-exports). A finite physical
+active-zone limit must also leave two slots for replacement. A four-member
+RAID5 with 128 open slots per member and unlimited active slots admits up to
+125 configured logical zones at the defaults. Read-only conventional exports
+consume no new slots. Live group addition applies the same checks. Zoned and
+paired exports, including live ranges, still require unlimited physical
+resources and writable groups must fit their logical limits.
 
 The paired modes export a zoned realtime device and a conventional metadata
 device at consecutive reserved IDs. Names must differ. Both backends share the

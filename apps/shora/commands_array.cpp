@@ -68,9 +68,14 @@ void add_array_commands(std::vector<command>& commands)
                       << ",\"block_size\":" << array.block_size();
             // The logical caps v8 enforces at admission (RFC 0023 3.3).
             const auto layout = array.journal_layout();
+            const auto budget = array.checkpoint_budget();
             std::cout << ",\"logical_max_open\":" << layout.logical_max_open
                       << ",\"logical_max_active\":" << layout.logical_max_active
-                      << ",\"reserved_spares\":" << layout.reserved_spares << ",\"volumes\":[";
+                      << ",\"reserved_spares\":" << layout.reserved_spares
+                      << R"(,"checkpoint_budget":{"required_bytes":)" << budget.required_bytes
+                      << ",\"limit_bytes\":" << stripe_checkpoint_budget::limit_bytes
+                      << ",\"replacement_bytes\":" << budget.replacement_bytes
+                      << ",\"fits\":" << (budget.fits() ? "true" : "false") << "},\"volumes\":[";
             bool first = true;
             for (const auto& id : array.volume_ids())
             {

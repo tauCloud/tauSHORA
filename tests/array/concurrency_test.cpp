@@ -762,6 +762,58 @@ stripe_concurrency_stats f8_run(
 }
 } // namespace
 
+// Reproduce both orders at the admission boundary without other appenders or a staging timer.
+// In the second order a concurrent FLUSH completes before the replacement samples any counters.
+void native_replacement_drain()
+{
+    if constexpr (per_request_durability)
+    {
+        return;
+    }
+    native_rig source({raid_layout::raid5, 4});
+    {
+        stripe_array created(source.metadata.create(), source.devices, 2, 1024);
+        created.close();
+    }
+    for (bool flush_first : {false, true})
+    {
+        native_replacement_rig rig(source);
+        std::uint64_t length = 0;
+        {
+            stripe_array array(checkpoint_store::assemble(rig.base.metadata.devices), rig.base.devices);
+            length = 2 * array.stripe_bytes() + 512;
+            const auto initial = array.concurrency_stats();
+            (void)array.append(0, pattern_bytes(0, 0, 0, length));
+            const auto staged = array.concurrency_stats();
+            check(
+                staged.staged == initial.staged + 1 && staged.batches == initial.batches,
+                "the test batch is still staged"
+            );
+            if (flush_first)
+            {
+                std::async(std::launch::async, [&] { array.flush(); }).get();
+            }
+            check(
+                array.concurrency_stats().batches == initial.batches + (flush_first ? 1 : 0),
+                "only the earlier FLUSH can have drained the batch"
+            );
+            array.begin_replacement(rig.replacements);
+            check(
+                array.concurrency_stats().batches == initial.batches + 1,
+                "replacement drains a pending batch exactly once and never resubmits a flushed one"
+            );
+            // Cut power immediately after enrollment, without any later FLUSH to hide an omission.
+        }
+        rig.restart();
+        auto recovered = rig.open();
+        finish_native_rebuild(*recovered);
+        check(
+            recovered_prefix(*recovered, 0, 0, length, length),
+            "the enrollment checkpoint recovers the sealed stripes and tail in both orders"
+        );
+    }
+}
+
 // F8, replacement under load (J5a, N4; deferred from S1-11): appenders with staged data keep running while
 // a member replacement starts. Its exclusive section closes admission, writes every staged batch and
 // checkpoints before the store changes the roster, so the rebuild's recover() finds every completed request
@@ -847,8 +899,7 @@ void native_concurrency_replacement()
                     }
                 );
             }
-            // FLUSHes run outside any request and may write batches while the replacement drains (review);
-            // the first seeds run without them, so only the replacement's own drain writes the staged batch.
+            // The last seeds add explicit FLUSHes. Even without one the staging timer can drain a batch.
             for (int flusher = 0; flusher < (seed > 2 ? 3 : 0); ++flusher)
             {
                 threads.emplace_back(
@@ -878,15 +929,11 @@ void native_concurrency_replacement()
             std::string error;
             try
             {
-                // The appenders may have filled their zones already; this batch is staged for certain.
+                // Any flusher can drain this batch before begin_replacement. Check this zone's contents
+                // below, including after restart. The isolated test above checks who wrote the batch.
                 staged_bytes = 2 * array.stripe_bytes() + 512;
                 (void)array.append(staged_zone, pattern_bytes(staged_zone, 0, 0, staged_bytes));
-                const auto before = array.concurrency_stats();
                 array.begin_replacement(rig.replacements);
-                check(
-                    per_request_durability || array.concurrency_stats().batches > before.batches,
-                    "a replacement under load writes the staged batches before the roster changes"
-                );
                 // J5c's recover() refuses unrepresented completions.
                 for (unsigned step = 0; !array.step_rebuild(1_MiB); ++step)
                 {

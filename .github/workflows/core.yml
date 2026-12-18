@@ -80,10 +80,11 @@ jobs:
             "native concurrency RAID5x4" "native concurrency RAID0x4" "native concurrency RAID6x5" \
             "native concurrency interleavings" "native pipeline interleavings" "native pipeline regression" \
             "native concurrency replacement" "native volatile cache staging RAID0x3" "native staging timer" \
+            "native replacement index concurrency" \
             "file zoned concurrency" \
             "live pool replacement concurrency" \
             "checkpointed concurrency" \
-            "control concurrency" "shared native volumes" "record cache" "incremental GC" \
+            "control concurrency" "shared native volumes" "record cache" "file cache" "incremental GC" \
             "pool block translation"; do
             xmake run shora_tests "$test"
           done

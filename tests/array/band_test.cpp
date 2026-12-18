@@ -4,6 +4,7 @@
 #include "../support/fixtures.hpp"
 
 #include <array>
+#include <future>
 #include <memory>
 
 namespace tau::shora::test
@@ -296,6 +297,260 @@ void native_zone_limits()
     check(rig_payload()[6].version == 2, "the next tail continues the version");
 }
 
+void native_replacement_checkpoint_budget()
+{
+    // The old replacement-only charge of 4 KiB stranded arrays at 921..940 zones. Include a
+    // grown mirror, a maximally fragmented volume directory and a double replacement on RAID6.
+    constexpr auto metadata_bytes = checkpoint_store::media_size + 16_MiB;
+    constexpr physical_geometry geometry{512, 4, 4, 0, 0};
+    for (auto layout : {raid_layout::mirror, raid_layout::raid5, raid_layout::raid6, raid_layout::raid10})
+    {
+        const bool mirror = layout == raid_layout::mirror;
+        const raid_config config{layout, mirror ? 2U : 4U};
+        native_rig rig(config);
+        for (std::uint32_t i = 0; i < config.members; ++i)
+        {
+            rig.metadata.media[i]->bytes.resize(metadata_bytes);
+            rig.media[i] = zoned_image(i, geometry, 950);
+        }
+        rig.restart();
+        const auto count = layout == raid_layout::raid6 ? 940U : 921U;
+        const auto name = [](unsigned i)
+        {
+            const auto suffix = std::to_string(i);
+            return std::string(128 - suffix.size(), 'v') + suffix;
+        };
+        const byte_buffer data(1024, 57);
+        {
+            stripe_array array(rig.metadata.create(), rig.devices, mirror ? 920 : count, 1024);
+            if (mirror)
+            {
+                array.grow_pool(1);
+            }
+            std::map<std::string, std::uint32_t> owners;
+            for (unsigned i = 0; i < count; ++i)
+            {
+                owners.emplace(name(i), 1);
+            }
+            array.initialize_volumes(owners);
+            array.append_volume(name(0), 0, data);
+            if (layout == raid_layout::raid6)
+            {
+                fails_with(errc::no_space, [&] { array.grow_pool(1); }, "941 zones exceed the v8 budget");
+                array.begin_maintenance(stripe_maintenance_kind::rebalance);
+            }
+            array.close();
+        }
+        native_replacement_rig replacement(rig);
+        std::set<std::uint32_t> missing;
+        for (auto& [slot, media] : replacement.replacement_metadata)
+        {
+            media->bytes.resize(metadata_bytes);
+            missing.insert(slot);
+        }
+        replacement.restart();
+        replacement.base.restart(missing);
+        {
+            stripe_array degraded(
+                checkpoint_store::assemble(replacement.base.metadata.devices),
+                replacement.base.devices
+            );
+            check(degraded.read_volume(name(0), 0, 2) == data, "degraded read before replacement");
+            const auto budget = degraded.checkpoint_budget();
+            check(
+                budget.fits() && budget.replacement_bytes == checkpoint_store::max_payload_suffix,
+                "a degraded preflight includes the complete replacement reserve"
+            );
+            degraded.begin_replacement(replacement.replacements);
+            check(
+                degraded.checkpoint_budget().required_bytes == budget.required_bytes,
+                "enrollment spends the existing reserve only once"
+            );
+            const auto job = degraded.rebuild_status();
+            check(job && job->done.size() == count, "every admitted zone can be rebuilt");
+        }
+        replacement.restart(
+            layout == raid_layout::raid6 ? std::set<std::string>{"disk-0", "disk-1"} : std::set<std::string>{"disk-0"}
+        );
+        auto reopened = replacement.open();
+        const auto job = reopened->rebuild_status();
+        check(job && job->targets.size() == missing.size(), "enrollment survives restart");
+        check(!reopened->maintenance_status(), "replacement supersedes the maintenance annotation");
+        if (mirror)
+        {
+            for (unsigned step = 0; !reopened->step_rebuild(1_MiB); ++step)
+            {
+                check(step < 2000, "the large mirror rebuild makes progress");
+            }
+            reopened.reset();
+            replacement.restart({"disk-0", "disk-1"});
+            check(replacement.open()->read_volume(name(0), 0, 2) == data, "new member alone recovers the data");
+        }
+    }
+}
+
+void native_replacement_index_budget()
+{
+    const raid_config config{raid_layout::mirror, 2};
+    native_rig rig(config);
+    for (std::uint32_t i = 0; i < config.members; ++i)
+    {
+        rig.metadata.media[i]->bytes.resize(checkpoint_store::media_size + 16_MiB);
+        rig.media[i] = zoned_image(i, {512, 4, 4, 0, 0}, 950);
+    }
+    rig.restart();
+    fails_with(
+        errc::no_space,
+        [&] { stripe_array rejected(rig.metadata.create(), rig.devices, 941, 1024); },
+        "creation includes the mandatory checksum root"
+    );
+    const byte_buffer context(9_KiB, 19);
+    const byte_buffer original(1024, 72);
+    stripe_journal_layout layout;
+    {
+        stripe_array array(rig.metadata.create(), rig.devices, 890, 1024);
+        array.create_volume("v", 1);
+        auto owner = array.acquire_volume("v");
+        array.create_index("v", "a", 16, 16, owner);
+        array.index_apply("v", "a", {}, context, owner);
+        array.flush();
+        const auto before = array.checkpoint_sequence();
+        fails_with(errc::no_space, [&] { array.grow_pool(9); }, "growth accounts for a journaled large context");
+        fails_with(errc::no_space, [&] { array.create_index("v", "b", 16, 16, owner); }, "one index too many");
+        const stripe_array::index_update update{"a", {}, byte_buffer(16_KiB)};
+        fails_with(
+            errc::no_space,
+            [&] { array.index_apply("v", "a", {}, update.context, owner); },
+            "an oversized index-only change is refused before staging"
+        );
+        fails_with(
+            errc::no_space,
+            [&] { array.write_volume("v", 0, byte_buffer(1024), owner, &update); },
+            "an oversized joined update is refused before member I/O"
+        );
+        check(
+            array.writable() && array.checkpoint_sequence() == before && !array.has_index("b")
+                && array.index_context("a") == context && array.report_volume("v")[0].wp == 0,
+            "refused changes leave the journal, directory, index and data untouched"
+        );
+        array.grow_pool(2);
+        array.append_volume("v", 0, original, owner);
+        array.close();
+        layout = array.journal_layout();
+    }
+    // Before S1.5 the journal could carry an enlarged context beyond the checkpoint budget.
+    // Reproduce that durable v8 state directly, without disabling admission on the new writer.
+    {
+        native_replacement_rig legacy(rig);
+        const byte_buffer oversized(16_KiB, 33);
+        {
+            auto store = checkpoint_store::assemble(legacy.base.metadata.devices);
+            const journal_format::journal_descriptor descriptor{
+                .incarnation = journal_incarnation(store.incarnation()),
+                .epoch = layout.epoch,
+                .next_lsn = layout.next_lsn,
+                .membership = layout.membership,
+                .region_bytes = layout.region_bytes,
+                .group_max_bytes = layout.group_max_bytes,
+                .replicas = journal_replicas(store.config()),
+            };
+            journal writer(descriptor, layout.region_offset);
+            journal_transaction txn(layout.group_max_bytes, layout.region_bytes);
+            const std::array patches{journal_format::context_patch{0, oversized}};
+            txn.add(
+                journal_format::index_delta{
+                    .index_slot = 0, // "a" sorts before "native/checksums"
+                    .changes = {},
+                    .context_length_after = static_cast<std::uint32_t>(oversized.size()),
+                    .context_crc_after = crc32c(oversized),
+                    .patches = patches,
+                }
+            );
+            writer.commit(store, txn, {});
+        }
+        legacy.base.restart({0});
+        stripe_array degraded(checkpoint_store::assemble(legacy.base.metadata.devices), legacy.base.devices);
+        check(
+            degraded.index_context("a") == oversized && !degraded.checkpoint_budget().fits(),
+            "read-only inspection flags the oversized legacy journal"
+        );
+        fails_with(
+            errc::no_space,
+            [&] { degraded.begin_replacement(legacy.replacements); },
+            "enrollment cannot publish the oversized legacy context"
+        );
+        check(
+            !degraded.rebuild_status() && degraded.read_volume("v", 0, 2) == original,
+            "the survivor remains available for read-only migration"
+        );
+    }
+    native_replacement_rig replacement(rig);
+    replacement.replacement_metadata.at(0)->bytes.resize(checkpoint_store::media_size + 16_MiB);
+    replacement.restart();
+    stripe_array array(checkpoint_store::assemble(replacement.base.metadata.devices), replacement.base.devices);
+    check(array.index_context("a") == context, "large index context persists");
+    array.begin_replacement(replacement.replacements);
+    check(array.rebuild_status().has_value(), "the additional index leaves space for replacement");
+}
+
+void native_replacement_index_concurrency()
+{
+    // Either index can grow to 16 KiB, but they cannot both do so. Stop a joined write after
+    // member I/O and before its context is installed. An independent edit must see the reservation.
+    native_rig rig({raid_layout::mirror, 2});
+    for (std::uint32_t i = 0; i < rig.media.size(); ++i)
+    {
+        rig.metadata.media[i]->bytes.resize(checkpoint_store::media_size + 16_MiB);
+        rig.media[i] = zoned_image(i, {512, 4, 4, 0, 0}, 810);
+    }
+    rig.restart();
+    std::promise<void> written;
+    std::promise<void> resume;
+    auto gate = resume.get_future().share();
+    array_options options;
+    options.test_hook = [&](std::string_view point, std::uint64_t)
+    {
+        if (point == "ticket.written")
+        {
+            written.set_value();
+            if (gate.wait_for(std::chrono::seconds(10)) != std::future_status::ready)
+            {
+                throw std::runtime_error("timed out waiting for the competing index edit");
+            }
+        }
+        return false;
+    };
+    stripe_array array(rig.metadata.create(), rig.devices, 800, 1024, false, options);
+    array.create_volume("v", 1);
+    const auto owner = array.acquire_volume("v");
+    array.create_index("v", "a", 16, 16, owner);
+    array.create_index("v", "b", 16, 16, owner);
+    const auto baseline = array.checkpoint_budget().required_bytes;
+    const stripe_array::index_update update{"a", {}, byte_buffer(16_KiB, 9)};
+    auto write = std::async(std::launch::async, [&] { array.write_volume("v", 0, byte_buffer(1024), owner, &update); });
+    check(
+        written.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready,
+        "the joined update is in flight"
+    );
+    check(array.checkpoint_budget().required_bytes > baseline, "inspection sees an outstanding reservation");
+    fails_with(
+        errc::no_space,
+        [&] { array.index_apply("v", "b", {}, update.context, owner); },
+        "a concurrent edit cannot spend an in-flight reservation"
+    );
+    resume.set_value();
+    write.get();
+    check(
+        array.index_context("a") == update.context && array.index_context("b").empty(),
+        "only the admitted update installed"
+    );
+    array.index_apply("v", "a", {}, byte_buffer{}, owner);
+    check(array.checkpoint_budget().required_bytes == baseline, "shrinking a context releases its excess budget");
+    array.index_apply("v", "b", {}, update.context, owner);
+    array.checkpoint();
+    check(array.writable() && array.index_context("b") == update.context, "shrinking a root returns its budget");
+}
+
 void native_zone_runtime()
 {
     // Requests, management, indexed writes, remaps and maintenance mutate the table in place.
@@ -321,7 +576,7 @@ void native_zone_runtime()
         check(array.zone_table_copies() == 1, "no request or job copies the zone table");
         check(array.read_volume("v", 0, 6) == byte_buffer(6 * 512ULL, 4), "relocated data survives in place");
     }
-    // Growth rebuilds the table; a growth the checkpoint cannot hold shrinks it back unpoisoned.
+    // A growth the checkpoint cannot hold is refused before rebuilding the table.
     {
         const raid_config config{raid_layout::mirror, 2};
         test_rig metadata(config, checkpoint_store::media_size + 16_MiB);
@@ -338,12 +593,12 @@ void native_zone_runtime()
         fails_with(errc::no_space, [&] { array.grow_pool(50); }, "950 zones exceed the mapping checkpoint");
         check(
             array.writable() && array.report_zones().size() == 900 && array.journal_layout().reserved_spares == 2
-                && array.zone_table_copies() == 3,
-            "a refused growth restores the table and the reserve"
+                && array.zone_table_copies() == 1,
+            "a refused growth leaves the table and the reserve untouched"
         );
         array.grow_pool(10);
         array.append(909, byte_buffer(512, 7));
-        check(array.report_zones().size() == 910 && array.zone_table_copies() == 4, "growth still works");
+        check(array.report_zones().size() == 910 && array.zone_table_copies() == 2, "growth still works");
         metadata.restart();
         stripe_array reopened(checkpoint_store::assemble(metadata.devices), devices);
         check(

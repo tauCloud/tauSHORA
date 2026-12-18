@@ -117,9 +117,17 @@ int main(int argc, char** argv)
             {"native replacement interference", native_replacement_interference},
             {"native replacement foreground", native_replacement_foreground_faults},
             {"native replacement resources", native_replacement_resources},
+            {"native replacement checkpoint budget", native_replacement_checkpoint_budget},
+            {"native replacement index budget", native_replacement_index_budget},
+            {"native replacement index concurrency", native_replacement_index_concurrency},
             {"native replacement scan budget", native_replacement_scan_budget},
             {"native replacement scan mutations", native_replacement_scan_mutations},
             {"record cache", record_cache_tests},
+            {"file cache hot reads", file_cache_hot_reads},
+            {"file cache manual selections", file_cache_manual},
+            {"file cache concurrent invalidation", file_cache_invalidation},
+            {"file cache pressure", file_cache_pressure},
+            {"file cache native snapshots", file_cache_native},
             {"block cache", block_cache_tests},
             {"deferred IO", deferred_io_tests},
             {"incremental GC", incremental_gc_tests},
@@ -227,6 +235,7 @@ int main(int argc, char** argv)
             {"native volatile cache staging RAID6x4", [] { native_volatile_cache_staging(2); }},
             {"native volatile cache staging RAID0x3", [] { native_volatile_cache_staging(3); }},
             {"native concurrency replacement", native_concurrency_replacement},
+            {"native concurrency replacement drain", native_replacement_drain},
             {"native staging timer", native_staging_timer},
             {"native pipeline regression staging timer behind a ticket", [] { native_pipeline_regression(8); }},
             {"file zoned concurrency", file_zoned_concurrency_tests},
@@ -251,6 +260,7 @@ int main(int argc, char** argv)
             {"native read races", native_read_races},
             {"native read remap race", native_remap_read_race},
             {"native concurrency reads", native_concurrency_reads},
+            {"native ublk zone limits", native_ublk_zone_limits},
             {"native ublk tags", native_ublk_tags}
         };
         unsigned shard = 0;

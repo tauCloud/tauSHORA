@@ -1,4 +1,4 @@
-# VM validation, 2026-11-20–22
+# VM validation
 
 These are local experiments, not a production support matrix. The latest
 filesystem tests use the persistent file-backed NativeArray through the VM-only
@@ -6,14 +6,15 @@ ublk frontend. Earlier volatile frontend experiments are identified separately.
 The VM results use virtual members. The separate [HC620 acceptance
 record](evidence/hc620-raid6-acceptance.log) covers a four-drive SAS array.
 
-Note, 2026-12-12: every run recorded here predates RFC 0023 (stage S1), except the
-[RFC 0023 section](#rfc-0023-acceptance-2026-12-12) at the end. Those runs used the earlier engine, in which a
+The [RFC 0023 acceptance](#rfc-0023-acceptance-2026-12-12) and the
+[S1.5 regressions](#s15-zone-limits-and-recovery) use the write-back engine.
+The historical runs preceding those sections used the earlier engine, in which a
 write completed only after it was durable, remaps ran synchronously and the native
 ublk export executed requests synchronously. Statements below about acknowledged data
 surviving a daemon kill, or about synchronous remapping, describe that engine.
 Since S1, writes complete before they are durable and only FLUSH and FUA
-guarantee survival; see [durability.md](durability.md). Apart from that last section,
-none of these runs has been repeated with the S1 engine yet.
+guarantee survival. See [durability.md](durability.md). Check the dated sections for the
+specific cases repeated with the current engine.
 
 ## Debian 13 acceptance revalidation
 
@@ -828,3 +829,28 @@ not count toward acceptance. The kill line names the device outcome it saw: `EIO
 the device`, or `disk already removed (ENOENT/ENXIO)`, which counts only when the disk
 was gone after the read. The writer must stop on EIO, and an O_DIRECT read in the
 mount must fail with EIO. Every wait and tool run in the script has a time limit.
+
+## S1.5 zone limits and recovery
+
+On 2026-12-16 a disposable x86-64 QEMU 8.2.2 TCG guest ran Linux 7.0.0-44-generic
+with 4 vCPUs and 3,584 MiB RAM. The guest used an initramfs, memory-backed
+null_blk and disposable file members. The Clang 18 Release build enabled
+`--uring=y --ublk_lab=y`. Both scripts returned success.
+[Guest output and hashes](evidence/s15-ublk-zone-limits.log) ·
+[Build and run instructions](../scripts/vm/README.md#linux-host-managed-adapter-acceptance).
+
+| Test | Observed result |
+|---|---|
+| [Linux adapter and array](../tests/integration/linux-zoned.py) with `--ublk` and `--require-uring` | 17 PASS lines. Both 512-byte and 4Kn adapters exercised io_uring. Array and pool tests included replacement, reopen and loss combinations. The four-member RAID5 pool block case used 128 physical open slots and no active limit. |
+| Native mirror on null_blk | With member limits of 8/8, sysfs reported 6/6. A closed partial zone on a sibling volume reduced both to 5. The last open succeeded, an extra open failed, and reset and reuse preserved the sibling's bytes. |
+| [Four-member native and paired devices](../tests/integration/native-zone-limits.py) | Four PASS lines. With unlimited file members, RAID0, RAID10, RAID5 and RAID6 exposed 128/128 standalone and 123/123 paired. With all 123 data slots open the metadata device still accepted a direct write and fsync. Data and metadata matched after reopening. |
+| RAID5 with three data shards | A 1 MiB physical zone yielded 4 MiB logical length and 3 MiB capacity. The kernel reported both correctly. Three 1 MiB writes succeeded and a write into the padding failed. |
+
+In an earlier run Linux rejected `SET_PARAMS` when the limit exceeded the exported
+volume's zone count. Both reported limits are now capped by that count. The Linux
+regressions above passed with the cap in place.
+
+These are device and process-recovery checks. The paired test exercises the two
+devices used by zoned XFS without mounting a filesystem. The full four-member
+filesystem workload, Debian profile qualification, HC620 throughput and physical
+power interruption remain separate [roadmap items](roadmap.md#s15-correctness-and-hardware-acceptance).

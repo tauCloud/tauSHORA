@@ -194,9 +194,7 @@ int main(int argc, char** argv)
                     !paired || std::string(argv[4]) != argv[5],
                     "XFS data and metadata must use different native volumes"
                 );
-                // Conservatively reserve every non-data logical zone for other
-                // uses. Unlimited file geometry remains unlimited; finite
-                // geometry fails closed if no data-export budget remains.
+                // Reserve every non-data zone against the array's logical caps, including on files.
                 auto reserved =
                     paired ? session.array->report_zones().size() - session.array->report_volume(argv[4]).size() : 0;
                 auto data =

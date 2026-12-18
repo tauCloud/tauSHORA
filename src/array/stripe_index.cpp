@@ -5,6 +5,37 @@
 
 namespace tau::shora
 {
+stripe_array::root_reservation::root_reservation(stripe_array& array, const std::string& id, std::size_t context)
+    : sync(*array.sync_)
+{
+    require(context <= paged_index::max_context, errc::bounds, "index context exceeds budget");
+    const auto bytes = array.index(id).root_header + context;
+    if (bytes <= index_root_reserve)
+    {
+        return;
+    }
+    const std::scoped_lock lock(sync.pending);
+    entry = sync.reserved_roots.emplace(id, bytes);
+    try
+    {
+        array.check_checkpoint_budget(array.zone_count_);
+    }
+    catch (...)
+    {
+        sync.reserved_roots.erase(*entry);
+        throw;
+    }
+}
+
+stripe_array::root_reservation::~root_reservation()
+{
+    if (entry)
+    {
+        const std::scoped_lock lock(sync.pending);
+        sync.reserved_roots.erase(*entry);
+    }
+}
+
 const stripe_array::index_state& stripe_array::index(const std::string& id) const
 {
     auto it = indexes_.find(id);
@@ -63,6 +94,10 @@ void stripe_array::create_index(
     (void)inserted;
     try
     {
+        {
+            const std::scoped_lock lock(sync_->pending);
+            check_checkpoint_budget(zone_count_);
+        }
         it->second.tree = std::make_unique<paged_index>(
             store_,
             paged_index::page_arena{offset, limit, pages, 64},
@@ -77,6 +112,8 @@ void stripe_array::create_index(
     // Its format checkpoint is durable; from now on its changes go to the journal (4.7.2, S1-7e).
     it->second.tree->set_publication(index_publication::deferred);
     it->second.committed_context = it->second.tree->context();
+    it->second.root_header = it->second.root.size();
+    it->second.live_root_bytes = it->second.root.size();
 }
 
 bool stripe_array::prepare_index_step()
@@ -178,6 +215,11 @@ void stripe_array::index_apply(
         auto& item = indexes_.at(id);
         require(item.owner == owner, errc::invalid, "native index belongs to another volume");
         authorize_zone(volumes_.at(owner).front(), lease);
+        std::optional<root_reservation> reserve;
+        if (context)
+        {
+            reserve.emplace(*this, id, context->size());
+        }
         // It completes in RAM; the next commit carries it (S1-8a). A refused change leaves everything as
         // it was.
         if (stage_index(item, changes, context) == staged::applied)
@@ -224,6 +266,11 @@ stripe_array::staged stripe_array::stage_index(
         item.pending.insert_or_assign(change.key, change.value);
     }
     item.dirty = true;
+    if (context && item.live_root_bytes != item.root_header + context->size())
+    {
+        const std::scoped_lock lock(sync_->pending);
+        item.live_root_bytes = item.root_header + context->size();
+    }
     complete();
     return staged::applied;
 }

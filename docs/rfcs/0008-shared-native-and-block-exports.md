@@ -53,12 +53,10 @@ control thread. The read-only mode opens survivors read-only, skips publication
 repair and background rebuilding, and marks both devices read-only. Degraded XFS
 recovery must use `ro,norecovery`; this path does not replay a dirty journal.
 
-For finite physical zone resources, the native frontend conservatively reserves
-all non-data logical zones from the open-zone budget and an additional repair
-reserve from the active-zone budget. A geometry with no remaining data budget
-is rejected rather than advertised as unlimited. Current file-based filesystem
-acceptance uses unlimited resource geometry; this is not finite-resource
-hardware qualification.
+The [v8 frontend rules](../compatibility.md#what-the-ublk-lab-exports) apply even
+when physical resources are unlimited. The native frontend reserves all non-data
+zones against both stored limits for a pair, preserves physical repair headroom
+and refuses registration when the data export has no budget left.
 
 ## Boundaries
 

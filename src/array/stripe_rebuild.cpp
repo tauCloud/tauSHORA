@@ -26,7 +26,11 @@ byte_buffer stripe_array::encode_rebuild(const stripe_rebuild& job) const
     e.u32(job.member);
     e.u64(job.copied_bytes);
     e.u8(job.paused);
-    require(e.bytes.size() <= 4096, errc::no_space, "native rebuild descriptor exceeds annotation reserve");
+    require(
+        e.bytes.size() <= checkpoint_store::max_payload_suffix,
+        errc::no_space,
+        "native rebuild descriptor exceeds annotation reserve"
+    );
     return e.bytes;
 }
 
@@ -114,22 +118,10 @@ void stripe_array::begin_replacement(const std::map<std::uint32_t, stripe_replac
         errc::invalid,
         "invalid native replacement count"
     );
-    std::uint64_t index_reserve = 0;
-    for (const auto& [id, item] : indexes_)
-    {
-        index_reserve = checked_add(
-            index_reserve,
-            std::max<std::size_t>(8192, item.root.size()) + id.size() + item.owner.size() + 32
-        );
-    }
-    require(
-        checked_add(index_reserve, checked_add(checked_mul(zone_count_, 200), 4352)) <= checkpoint_store::max_payload,
-        errc::no_space,
-        "native geometry lacks rebuilding metadata reserve"
-    );
     std::uint32_t active = 0;
     {
         const std::scoped_lock lock(sync_->pending);
+        check_checkpoint_budget(zone_count_);
         active = sync_->active_zones;
     }
     require(

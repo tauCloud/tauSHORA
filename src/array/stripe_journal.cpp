@@ -922,6 +922,7 @@ void stripe_array::replay_journal()
         item.pending.clear();
         item.dirty = false;
         item.committed_context = item.tree->context();
+        item.live_root_bytes = item.root_header + item.committed_context.size();
     }
     // The next epoch never reuses an LSN this one may have written (4.6 step 3).
     replayed_lsn_end_ = std::max(replayed_lsn_end_, found.next_free_lsn);

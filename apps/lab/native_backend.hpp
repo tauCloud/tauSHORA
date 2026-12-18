@@ -97,19 +97,7 @@ public:
         p.basic.max_sectors = 1_MiB / 512;
         p.basic.chunk_sectors = static_cast<__u32>(length);
         p.basic.dev_sectors = checked_mul(zones.size(), length);
-        p.zoned.max_zone_append_sectors = p.basic.max_sectors;
-        auto geometry = session.geometry;
-        auto active_reserve = reserved_zones + (array_->rebuild_status() ? 2U : 1U);
-        ensure(
-            !geometry.max_open || geometry.max_open > reserved_zones,
-            "insufficient open-zone budget for paired exports"
-        );
-        ensure(
-            !geometry.max_active || geometry.max_active > active_reserve,
-            "insufficient active-zone budget for native export"
-        );
-        p.zoned.max_open_zones = geometry.max_open ? geometry.max_open - reserved_zones : 0;
-        p.zoned.max_active_zones = geometry.max_active ? geometry.max_active - active_reserve : 0;
+        p.zoned = native_zone_parameters(*array_, session.geometry, zones, reserved_zones, p.basic.max_sectors);
         tags_ = std::make_unique<native_tags>(
             *array_,
             *view_,

@@ -1,6 +1,6 @@
 # Durability contract
 
-Status: the contract of the code on branch `s1` after RFC 0023 increments S1-1 to S1-16, 2026-12-11.
+This page describes the durability contract on branch `s1` through S1.5, 2026-12-16.
 [RFC 0023](rfcs/0023-write-back-journal-and-async-io.md) section 2 is the normative statement; this
 page restates it for users and adds what failures do. Simulation backs every claim here; real-disk
 power-cut tests have not been run (see "Limits of the evidence").
@@ -24,6 +24,9 @@ power-cut tests have not been run (see "Limits of the evidence").
    conflicting histories.
 6. A reset or reclaim never destroys the last recoverable committed version (invariant B1). Metadata
    is protected at least as strongly as data.
+7. The optional [file cache](file-cache.md) holds clean RAM copies of a caller's file snapshot.
+   Pinning controls eviction only. It never acknowledges writes or satisfies a persistence barrier.
+   Dropping every page and pin requires no recovery step.
 
 ## Terms
 

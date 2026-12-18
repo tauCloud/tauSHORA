@@ -226,7 +226,8 @@ void validate_job(const checkpoint_store::maintenance_state& j)
     require(
         a.sequence < UINT64_MAX && b.sequence == a.sequence + 1 && a.pool == b.pool && a.incarnation == b.incarnation
             && a.config.layout == b.config.layout && a.config.members == b.config.members
-            && j.payload_suffix.size() <= 4096 && b.length == a.length + j.payload_suffix.size(),
+            && j.payload_suffix.size() <= checkpoint_store::max_payload_suffix
+            && b.length == a.length + j.payload_suffix.size(),
         errc::corrupt,
         "invalid maintenance descriptors"
     );
@@ -313,7 +314,7 @@ std::optional<checkpoint_store::maintenance_state> read_job(const storage_device
         if (r.pos != r.bytes.size())
         {
             require(r.u32() == 1, errc::unsupported, "unknown maintenance annotation version");
-            j.payload_suffix = r.blob(4096);
+            j.payload_suffix = r.blob(checkpoint_store::max_payload_suffix);
             require(!j.payload_suffix.empty(), errc::corrupt, "empty maintenance annotation");
         }
         r.end();
@@ -1149,7 +1150,7 @@ void checkpoint_store::begin_maintenance(
         next.transition_sequence = next.sequence;
     }
     require(
-        suffix.size() <= 4096 && payload_.size() + suffix.size() <= max_payload,
+        suffix.size() <= max_payload_suffix && payload_.size() + suffix.size() <= max_payload,
         errc::no_space,
         "maintenance annotation exceeds checkpoint budget"
     );

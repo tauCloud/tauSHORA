@@ -8,8 +8,10 @@ it was written, and one mutex serialized the array. For the current behaviour se
 [architecture.md](architecture.md) and [durability.md](durability.md); writes now complete before
 they are durable, and FLUSH and FUA are the durability points.
 
-The repository now contains an executable C++20 storage laboratory. It begins
-M0–M5, but does not complete their release gates. An experimental Linux adapter
+The repository contains an executable C++20 storage laboratory. M0–M5 describe its history.
+The [current roadmap](roadmap.md) tracks S1.5 recovery and hardware acceptance.
+The [file cache](file-cache.md) is a hosted C++ API for immutable file snapshots.
+An experimental Linux adapter
 now accepts empty whole host-managed disks with a conventional prefix, alongside
 the memory/file emulators. Its explicit `linux-member-create --confirm-empty`
 command writes bootstrap labels; see RFC 0012 before using it. An optional
@@ -392,10 +394,11 @@ The catalog is limited to 16 groups, 64 volumes, 1024 extents and 32 KiB encoded
 state. Anchor loss beyond its protection budget prevents pool assembly. An
 unavailable data group isolates its extents. The VM daemon now has `--pool` and `--pool-read-only` exports with deferred
 source-zone requests during migration; see [RFC 0011](rfcs/0011-pool-zoned-frontend.md).
-The export currently requires unlimited emulated zone resources and every group
-present. Translated pool volumes and paired zoned/conventional VM exports now share one
+The zoned export requires unlimited physical zone resources and every group present.
+Writable exports also check the [v8 logical limits](compatibility.md#native-zone-limits-format-v8)
+for each group. Translated pool volumes and paired zoned/conventional VM exports now share one
 pool session. The control channel below adds live enrollment, migration controls
-and fixed-range tail exports; automatic balancing remains outstanding. Earlier
+and fixed-range tail exports. [RFC 0022](rfcs/0022-persistent-pool-balance.md) describes automatic balancing. Earlier
 mirror, RAID5 and RAID6 Btrfs tests passed growth onto a newly added group,
 including a 1025 MiB payload exceeding the original 1 GiB device. Those earlier
 tests closed the export for enrollment and resized the filesystem after re-export.
@@ -691,6 +694,8 @@ array geometry, then enroll it with `native-replace SLOT NEWFILE CURRENT_FILES..
 The failed old member may be absent. Subsequent commands include the new member
 and surviving current members. `native-inspect` distinguishes pending checkpoint
 handoff, physical rebuild progress, persisted pause, and restored redundancy.
+Its read-only [checkpoint budget](architecture.md#metadata-checkpoints-journal-and-tails)
+also accounts for replayed index contexts and the space for enrollment.
 
 ```sh
 xmake run shora native-replace 0 /tmp/new-member /tmp/member-b
@@ -699,6 +704,19 @@ xmake run shora native-inspect /tmp/new-member /tmp/member-b
 xmake run shora native-resume /tmp/new-member /tmp/member-b
 xmake run shora native-scrub /tmp/new-member /tmp/member-b
 python3 tests/integration/native-rebuild-file.py build/linux/x86_64/debug/shora
+```
+
+The [cross-version regression](../tests/integration/native-v8-upgrade.py) uses
+two CLI builds. It creates fresh sparse files, reproduces the old refusal,
+checks the candidate's read-only budget, completes the rebuild and verifies the
+data with another original member absent. The seven cases include a mirror
+grown from 920 to 921 zones, mirrors at 921, 930 and 940, and four-member
+RAID5, RAID6 and RAID10 at 921. [All seven cases passed](evidence/s15-v8-upgrade.log)
+on 2026-12-16. Run separately from the short file tests
+because every rebuild advances hundreds of durable checkpoints.
+
+```sh
+python3 tests/integration/native-v8-upgrade.py /path/to/shora-0959f6a /path/to/current/shora
 ```
 
 Enrollment alone does not restore the original failure budget. Pending targets

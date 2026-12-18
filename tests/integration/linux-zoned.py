@@ -46,13 +46,14 @@ def main():
         return result.stdout
 
     @contextmanager
-    def scratch(sector, zones=10, limits=False, max_open=0, conventional=1):
+    def scratch(sector, zones=10, limits=False, max_open=0, conventional=1, max_active=0):
         config = base / f"taushora-linux-{os.getpid()}-{next(sequence)}"
         config.mkdir()
         try:
             for name, value in {"memory_backed": 1, "blocksize": sector, "size": 8*(zones+conventional),
                                 "zoned": 1, "zone_size": 8, "zone_capacity": 6, "zone_nr_conv": conventional,
-                                "zone_max_open": 2 if limits else max_open, "zone_max_active": 3 if limits else 0,
+                                "zone_max_open": 2 if limits else max_open,
+                                "zone_max_active": 3 if limits else max_active,
                                 "power": 1}.items():
                 (config/name).write_text(str(value))
             candidates = [Path("/dev")/config.name, Path("/dev/nullb" + (config/"index").read_text().strip())]
@@ -74,7 +75,7 @@ def main():
             (config/"power").write_text("0")
             config.rmdir()
 
-    def kernel_io(mode, volume, members, offset, before, value):
+    def kernel_io(mode, volume, members, offset, before, value, zone_limit=None):
         if daemon is None:
             return False
         subprocess.run(["modprobe", "ublk_drv"], check=True)
@@ -93,6 +94,17 @@ def main():
                     time.sleep(.1)
                 else:
                     raise RuntimeError("Linux member export startup timeout")
+                if zone_limit is not None:
+                    queue = Path("/sys/class/block") / device.name / "queue"
+                    for attribute in ("max_open_zones", "max_active_zones"):
+                        assert int((queue / attribute).read_text()) == zone_limit, attribute
+                    sectors = int((queue / "chunk_sectors").read_text())
+                    subprocess.run(["blkzone", "open", "-c", str(zone_limit), device], check=True)
+                    extra = subprocess.run(["blkzone", "open", "-o", str(zone_limit * sectors),
+                                            "-c", "1", device], capture_output=True)
+                    if extra.returncode == 0:
+                        raise AssertionError("an extra zone opened past the exported budget")
+                    subprocess.run(["blkzone", "reset", device], check=True)
                 fd = os.open(device, os.O_RDWR | os.O_DIRECT)
                 try:
                     with mmap.mmap(-1, 4096) as buf:
@@ -171,6 +183,27 @@ def main():
                   "max_active=0, 4Kn, direct 4K write/fsync and independent reopen", flush=True)
         if args.pool_block_budget_only:
             return
+        with ExitStack() as stack:
+            members = [stack.enter_context(scratch(4096, max_open=8, max_active=8, conventional=2))[1]
+                       for _ in range(2)]
+            for device in members:
+                run("linux-member-create", "--confirm-empty", device)
+            run("native-array-create", "mirror", "zone-budget", 9, *members)
+            run("native-volume-create", "raw", 8, *members)
+            value = bytes([172]) * 4096
+            kernel_io("--native", "raw", members, 0, bytes(4096), value, zone_limit=6)
+            assert run("native-read", "raw", 0, 1, *members) == value
+            print("PASS native ublk: physical 8/8, sysfs 6/6, last open, refusal, reset and reuse", flush=True)
+            run("native-volume-create", "sibling", 1, *members)
+            with tempfile.NamedTemporaryFile() as payload:
+                payload.write(value)
+                payload.flush()
+                run("native-write", "sibling", 0, payload.name, *members)
+            # After reopen the sibling's partial zone is closed but active. The partial zone
+            # inside raw counts towards its own five slots. Reset only the exported range.
+            kernel_io("--native", "raw", members, 0, bytes(4096), value, zone_limit=5)
+            assert run("native-read", "sibling", 0, 1, *members) == value
+            print("PASS native ublk: closed sibling leaves 5/5, data survives export reset", flush=True)
 
     with tempfile.TemporaryDirectory(prefix="taushora-linux-test-") as temp:
         root = Path(temp)

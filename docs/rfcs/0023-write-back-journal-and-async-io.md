@@ -15,8 +15,8 @@ When increment S1-8a lands, this RFC replaces item 2 of the safety contract in
   embedded roots are published only at checkpoints.
 - [RFC 0020](0020-checkpointed-block-recovery.md): block-map changes go to the journal.
 
-Requirements come from `docs/PLAN.md` sections 1.3, 4.3.1, 4.5, 4.6 and 5, and from decisions D1,
-D3, D6, D8, D9, D10 and D11.
+The [roadmap](../roadmap.md#s1-20-hc620-acceptance) records the public performance targets and
+acceptance procedure. The design follows decisions D1, D3, D6, D8, D9, D10 and D11.
 
 ## 0. Decisions at a glance
 
@@ -229,6 +229,14 @@ the remap spare, maintenance scratch and rebuild:
 | `reserved_spares` | `min(2, physical_zones - logical_zones)`; today's `validate` already requires ≥ 1 (the `native_tail_tests` geometry, 6 physical / 5 logical, gets 1) | same |
 
 With a single reserved spare, a foreground remap and a background remap (5.4) serialize on it.
+
+**S1.5 clarification, v8 unchanged.** The [ublk rules](../compatibility.md#what-the-ublk-lab-exports)
+use these persisted limits. The 192 KiB checkpoint admission bound includes 256 fixed bytes,
+200 bytes per logical zone and each index's names, 32 bytes of framing and at least 8 KiB for
+its root. The mandatory checksum index has no variable user context. On redundant arrays its
+allowance includes 4 KiB for the store's replacement suffix. Creation, growth, index changes
+and membership enrollment use the same calculation. For large user contexts, reserve the
+largest live or in-flight root per index before any associated data write.
 
 Every zone record keeps `tail_version`, length and CRC. `tail_version` is now **monotonic for the
 lifetime of the logical zone, across resets** (4.7.3). Old binaries reject v8 as an unsupported
@@ -1723,7 +1731,7 @@ JSONL. They do not touch `benchmarks/cmr/`.
   (S1-12b). The target is software throughput ≥ 2× the hardware targets.
 - **Baseline** of today's engine recorded by S1-3 in `benchmarks/README.md`.
 
-S1 acceptance itself (PLAN 5) is S1-20 on HC620.
+S1 acceptance is [S1-20 on HC620](../roadmap.md#s1-20-hc620-acceptance), tracked in S1.5.
 
 ## 11. Implementation plan
 
@@ -1765,7 +1773,7 @@ switches the contract. Elsewhere in this RFC, "S1-8a" means the contract switch,
 | S1-17 | Job progress entries (optional) | `job_progress` for rebuild, maintenance and balance | F7 rerun | rebuilding 1 GiB ≤ 1 checkpoint per 30 s | routine | 700 |
 | S1-18 | Stripe intents (optional) | `stripe_intent`, adoption at recovery | F11 rerun | the remap is skipped when all shards verify | hard | 700 |
 | S1-19 | Docs | `architecture.md`, `durability.md`, `roadmap.md`. **Delivered**, together with a refresh of the other English docs for statements S1 made false | — | review | routine | docs |
-| S1-20 | HC620 acceptance | fio raw `zbd`, XFS and Btrfs on RAID0/10/5/6 with the dm-zoned script; evidence by the supervisor | — | PLAN 5 thresholds | routine | — |
+| S1-20 | HC620 acceptance | fio raw `zbd`, XFS and Btrfs on four-member RAID0/10/5/6 with the dm-zoned baseline | — | [S1.5-C targets](../roadmap.md#s1-20-hc620-acceptance) | routine | — |
 
 ### 11.2 Order rationale
 

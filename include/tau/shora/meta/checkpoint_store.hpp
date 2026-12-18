@@ -20,6 +20,7 @@ public:
     static constexpr std::size_t media_size = maintenance_offset + 2 * maintenance_page_size;
     static_assert(media_size == checkpoint_reservation_bytes);
     static constexpr std::size_t max_payload = 192_KiB;
+    static constexpr std::size_t max_payload_suffix = 4_KiB;
     static checkpoint_store create(
         std::vector<std::shared_ptr<storage_device>> devices,
         raid_config config,

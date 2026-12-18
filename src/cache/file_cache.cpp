@@ -1,0 +1,420 @@
+#include <tau/shora/cache/file_cache.hpp>
+
+#include <algorithm>
+#include <list>
+#include <map>
+#include <mutex>
+
+namespace tau::shora
+{
+namespace
+{
+using file = file_cache::file;
+using page_data = std::shared_ptr<const byte_buffer>;
+constexpr auto page_size = file_cache::page_size;
+constexpr auto batch_pages = 1_MiB / page_size;
+
+struct selection
+{
+    std::uint64_t first, end;
+};
+
+selection select_pages(const file& source, std::uint64_t offset, std::optional<std::uint64_t> length)
+{
+    require(offset <= source.size, errc::bounds, "file offset past end");
+    const auto bytes = length.value_or(source.size - offset);
+    require(bytes <= source.size - offset, errc::bounds, "file range past end");
+    const auto first = offset / page_size;
+    return {first, bytes ? (offset + bytes - 1) / page_size + 1 : first};
+}
+
+// Coalesce adjacent misses. A caller can provide a snapshot on a filesystem or translate the
+// range to verified extents on a native volume. No loader runs under the cache's mutex.
+void fill(const file& source, std::uint64_t first, std::span<page_data> pages)
+{
+    for (std::size_t i = 0; i < pages.size();)
+    {
+        if (pages[i])
+        {
+            ++i;
+            continue;
+        }
+        auto end = i + 1;
+        while (end < pages.size() && end - i < batch_pages && !pages[end])
+        {
+            ++end;
+        }
+        const auto offset = (first + i) * page_size;
+        const auto bytes =
+            static_cast<std::size_t>(std::min<std::uint64_t>(source.size - offset, (end - i) * page_size));
+        require(static_cast<bool>(source.read_at), errc::invalid, "missing file reader");
+        auto data = source.read_at(offset, bytes);
+        require(data.size() == bytes, errc::io, "file reader returned a different length");
+        if (end == i + 1 && data.capacity() <= page_size)
+        {
+            pages[i++] = std::make_shared<const byte_buffer>(std::move(data));
+            continue;
+        }
+        for (std::size_t at = 0; i < end; ++i, at += page_size)
+        {
+            const auto part = std::span(data).subspan(at, std::min(page_size, bytes - at));
+            pages[i] = std::make_shared<const byte_buffer>(part.begin(), part.end());
+        }
+    }
+}
+} // namespace
+
+struct file_cache::implementation
+{
+    struct address
+    {
+        std::uint64_t id, page;
+    };
+
+    using queue = std::list<address>;
+
+    struct entry
+    {
+        page_data data; // empty for first-touch history
+        queue::iterator position;
+        bool pinned = false;
+    };
+
+    struct generation
+    {
+        std::uint64_t id, version, size;
+        std::map<std::uint64_t, entry> pages;
+        std::size_t users = 0;
+        bool current = true;
+    };
+
+    std::mutex mutex;
+    const std::size_t slots;
+    const bool automatic;
+    std::map<std::uint64_t, std::shared_ptr<generation>> files;
+    queue history, lru, pins;
+    statistics counters;
+
+    implementation(std::size_t bytes, bool admit)
+        : slots(bytes / page_size)
+        , automatic(admit)
+    {
+    }
+
+    queue& order(const entry& e)
+    {
+        if (!e.data)
+        {
+            return history;
+        }
+        return e.pinned ? pins : lru;
+    }
+
+    void drop(std::uint64_t id)
+    {
+        auto it = files.find(id);
+        if (it == files.end())
+        {
+            return;
+        }
+        auto& g = *it->second;
+        g.current = false;
+        for (const auto& [number, e] : g.pages)
+        {
+            (void)number;
+            order(e).erase(e.position);
+        }
+        g.pages.clear();
+        files.erase(it);
+    }
+
+    // An in-flight read may finish against its original snapshot after invalidation. Its token
+    // keeps the old generation alive but prevents it from repopulating the cache, even after clear.
+    struct access
+    {
+        implementation& cache;
+        std::shared_ptr<generation> token;
+
+        access(implementation& owner, const file& source)
+            : cache(owner)
+        {
+            const std::scoped_lock lock(cache.mutex);
+            auto it = cache.files.find(source.id);
+            if (it != cache.files.end())
+            {
+                const auto& g = *it->second;
+                if (source.version < g.version)
+                {
+                    return; // an old snapshot reads through and cannot displace a newer pin
+                }
+                if (source.version == g.version)
+                {
+                    require(source.size == g.size, errc::invalid, "file size changed without a new version");
+                    token = it->second;
+                }
+                else
+                {
+                    cache.drop(source.id);
+                }
+            }
+            if (!token)
+            {
+                token = std::make_shared<generation>(generation{source.id, source.version, source.size, {}});
+                cache.files.emplace(source.id, token);
+            }
+            ++token->users;
+        }
+
+        access(const access&) = delete;
+        access& operator=(const access&) = delete;
+        access(access&&) = delete;
+        access& operator=(access&&) = delete;
+
+        ~access()
+        {
+            const std::scoped_lock lock(cache.mutex);
+            if (token && --token->users == 0 && token->current && token->pages.empty())
+            {
+                cache.files.erase(token->id);
+            }
+        }
+    };
+
+    void evict(queue& q)
+    {
+        const auto address = q.back();
+        q.pop_back();
+        auto& g = *files.at(address.id);
+        g.pages.erase(address.page);
+        if (g.pages.empty() && !g.users)
+        {
+            files.erase(address.id);
+        }
+    }
+
+    enum class admission
+    {
+        demand,
+        prefetch,
+        pin
+    };
+
+    // One list node per tracked page. Splicing a page between queues keeps its iterator valid.
+    void put(generation& g, std::uint64_t number, const page_data& data, admission mode)
+    {
+        auto it = g.pages.find(number);
+        if (it == g.pages.end())
+        {
+            // Prepare both nodes before linking them. An allocation failure must leave the queues
+            // and the directory in agreement.
+            queue node{{g.id, number}};
+            it = g.pages.emplace(number, entry{{}, node.begin()}).first;
+            history.splice(history.begin(), node);
+            if (mode == admission::demand)
+            {
+                if (history.size() > slots)
+                {
+                    evict(history);
+                }
+                return;
+            }
+        }
+        auto& e = it->second;
+        if (!e.data)
+        {
+            if (pins.size() == slots)
+            {
+                return;
+            }
+            if (pins.size() + lru.size() == slots)
+            {
+                evict(lru);
+                ++counters.evictions;
+            }
+            lru.splice(lru.begin(), history, e.position);
+            e.data = data;
+            if (mode == admission::demand)
+            {
+                ++counters.promotions;
+            }
+        }
+        if (!e.pinned)
+        {
+            const auto pin = mode == admission::pin;
+            auto& target = pin ? pins : lru;
+            target.splice(target.begin(), lru, e.position);
+            e.pinned = pin;
+        }
+    }
+
+    // Check both before I/O and before installing, since a different selection can be pinned while
+    // the reader runs. Pins already inside the range only need one slot each.
+    void check_room(const generation& g, selection range) const
+    {
+        std::size_t available = slots - pins.size();
+        for (auto it = g.pages.lower_bound(range.first); it != g.pages.end() && it->first < range.end; ++it)
+        {
+            available += it->second.pinned;
+        }
+        require(range.end - range.first <= available, errc::no_space, "file selection exceeds unpinned cache space");
+    }
+
+    void warm(const file& source, selection range, admission mode)
+    {
+        const access use(*this, source);
+        require(static_cast<bool>(use.token), errc::invalid, "cannot cache an older file version");
+        if (range.first == range.end)
+        {
+            return;
+        }
+        require(range.end - range.first <= slots, errc::no_space, "file selection exceeds cache capacity");
+        auto& g = *use.token;
+        std::vector<page_data> pages;
+        {
+            const std::scoped_lock lock(mutex);
+            check_room(g, range);
+            pages.resize(range.end - range.first);
+            for (auto it = g.pages.lower_bound(range.first); it != g.pages.end() && it->first < range.end; ++it)
+            {
+                pages[it->first - range.first] = it->second.data;
+            }
+        }
+        fill(source, range.first, pages);
+        const std::scoped_lock lock(mutex);
+        require(g.current, errc::unavailable, "file invalidated during cache fill");
+        check_room(g, range);
+        // Protect existing pages in the selection from eviction by its own misses.
+        for (auto it = g.pages.lower_bound(range.first); it != g.pages.end() && it->first < range.end; ++it)
+        {
+            const auto& e = it->second;
+            if (e.data && !e.pinned)
+            {
+                lru.splice(lru.begin(), lru, e.position);
+            }
+        }
+        for (std::size_t i = 0; i < pages.size(); ++i)
+        {
+            put(g, range.first + i, pages[i], mode);
+        }
+    }
+};
+
+file_cache::file_cache(std::size_t capacity_bytes, bool automatic)
+    : impl_(std::make_unique<implementation>(capacity_bytes, automatic))
+{
+}
+
+file_cache::~file_cache() = default;
+
+byte_buffer file_cache::read(const file& source, std::uint64_t offset, std::size_t length)
+{
+    const auto range = select_pages(source, offset, length);
+    auto& cache = *impl_;
+    const implementation::access use(cache, source);
+    byte_buffer result(length);
+    for (auto first = range.first; first < range.end;)
+    {
+        const auto count = std::min<std::uint64_t>(range.end - first, batch_pages);
+        std::vector<page_data> pages(count);
+        std::size_t hits = 0;
+        {
+            const std::scoped_lock lock(cache.mutex);
+            if (use.token && use.token->current)
+            {
+                auto& map = use.token->pages;
+                for (auto it = map.lower_bound(first); it != map.end() && it->first < first + count; ++it)
+                {
+                    const auto& e = it->second;
+                    pages[it->first - first] = e.data;
+                    hits += static_cast<bool>(e.data);
+                    if (e.data && !e.pinned)
+                    {
+                        cache.lru.splice(cache.lru.begin(), cache.lru, e.position);
+                    }
+                }
+            }
+            cache.counters.hits += hits;
+            cache.counters.misses += count - hits;
+        }
+        fill(source, first, pages);
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            const auto start = (first + i) * page_size;
+            const auto from = std::max(offset, start);
+            const auto to = std::min(offset + length, start + pages[i]->size());
+            const auto part = std::span(*pages[i]).subspan(from - start, to - from);
+            std::copy(part.begin(), part.end(), result.data() + (from - offset));
+        }
+        if (hits != count && cache.automatic && cache.slots && use.token)
+        {
+            const std::scoped_lock lock(cache.mutex);
+            if (use.token->current)
+            {
+                for (std::size_t i = 0; i < count; ++i)
+                {
+                    cache.put(*use.token, first + i, pages[i], implementation::admission::demand);
+                }
+            }
+        }
+        first += count;
+    }
+    return result;
+}
+
+void file_cache::prefetch(const file& source, std::uint64_t offset, std::optional<std::uint64_t> length)
+{
+    impl_->warm(source, select_pages(source, offset, length), implementation::admission::prefetch);
+}
+
+void file_cache::pin(const file& source, std::uint64_t offset, std::optional<std::uint64_t> length)
+{
+    impl_->warm(source, select_pages(source, offset, length), implementation::admission::pin);
+}
+
+void file_cache::unpin(const file& source, std::uint64_t offset, std::optional<std::uint64_t> length)
+{
+    const auto range = select_pages(source, offset, length);
+    const implementation::access use(*impl_, source);
+    if (!use.token)
+    {
+        return; // a delayed release of an older snapshot cannot affect a newer pin
+    }
+    const std::scoped_lock lock(impl_->mutex);
+    auto& map = use.token->pages;
+    for (auto it = map.lower_bound(range.first); it != map.end() && it->first < range.end; ++it)
+    {
+        auto& e = it->second;
+        if (e.pinned)
+        {
+            impl_->lru.splice(impl_->lru.begin(), impl_->pins, e.position);
+            e.pinned = false;
+        }
+    }
+}
+
+void file_cache::invalidate(std::uint64_t id)
+{
+    const std::scoped_lock lock(impl_->mutex);
+    impl_->drop(id);
+}
+
+void file_cache::clear()
+{
+    const std::scoped_lock lock(impl_->mutex);
+    while (!impl_->files.empty())
+    {
+        impl_->drop(impl_->files.begin()->first);
+    }
+}
+
+file_cache::statistics file_cache::stats() const
+{
+    const std::scoped_lock lock(impl_->mutex);
+    auto result = impl_->counters;
+    result.capacity_bytes = impl_->slots * page_size;
+    result.pinned_bytes = impl_->pins.size() * page_size;
+    result.resident_bytes = result.pinned_bytes + impl_->lru.size() * page_size;
+    result.history_pages = impl_->history.size();
+    return result;
+}
+} // namespace tau::shora

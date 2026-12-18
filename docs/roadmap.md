@@ -1,16 +1,19 @@
 # Development roadmap
 
-Status: 2026-12-11. This page records where the stages stand. It promises no dates and no performance
-numbers before hardware measurements. [Implementation status](implementation.md) and
-[VM validation](vm-validation.md) hold the measured results.
+**2026-12-16 · S1.5 is in progress.** The next milestone is a reproducible four-drive array that
+can recover committed data, replace failed members within its redundancy budget and sustain a
+measured workload. S1-20 on HC620 is still open. All numeric thresholds below are targets.
+[Implementation history](implementation.md) and [VM results](vm-validation.md) identify the versions
+and environments behind earlier results.
 
 ## Stages
 
-Work is organised in stages. S0 cleaned up the repository: the legacy logical engine, old formats
-and the CMR-only laboratory were removed, and modules, naming, formatting, static analysis and CI were
-reorganised. S1 is the performance foundation: write-back durability, the journal and asynchronous
-I/O, specified by [RFC 0023](rfcs/0023-write-back-journal-and-async-io.md). S1 is accepted only by
-the HC620 runs of S1-20.
+S0 completed the module, tooling and CI reorganisation. S1 delivered the write-back engine,
+journal and asynchronous I/O specified by [RFC 0023](rfcs/0023-write-back-journal-and-async-io.md).
+S1.5 brings its correctness, observability and hardware acceptance work together before S2.
+S2 evaluates CMR and caching. S3–S5 build shoraFS in userspace. S6–S8 cover comparative
+measurements, hardening and a kernel implementation. The earlier M0–M5 names identify historical
+experiments. Conventional translation stays in maintenance and supports protected XFS metadata.
 
 ## S1: delivered increments
 
@@ -45,12 +48,69 @@ scope, tests and acceptance; the "as delivered" notes in its sections 4–8 reco
 |---|---|---|
 | S1-17 | Journal entries for job progress, so rebuild, maintenance and balance stop publishing checkpoints | Optional; not done |
 | S1-18 | Stripe intents, so recovery can adopt verified stripes instead of remapping them | Optional; not done |
-| S1-20 | HC620 acceptance: fio raw `zbd`, XFS and Btrfs on RAID0/10/5/6, run on real hardware by the supervisor | Pending |
+| S1-20 | Four-drive HC620 acceptance, tracked under [S1.5-C](#s1-20-hc620-acceptance) | Pending |
 
 The S1-10 and S1-16 VM acceptance runs passed on 2026-12-12 under QEMU (TCG): `linux-zoned.py
 --require-uring` on null_blk, and `ublk-async.sh` on zoned Btrfs and zoned XFS with fsx, fsstress and
 the killed daemon, plus the regression scripts. Logs and the environment are in
 [VM validation](vm-validation.md#rfc-0023-acceptance-2026-12-12).
+
+## S1.5 correctness and hardware acceptance
+
+| Step | Exit condition | Evidence and remaining work |
+|---|---|---|
+| S1.5-A · Capacity and recovery | Every admitted redundant layout retains space for replacement after growth or index changes. Frontends honour persisted resource limits. Both orders of a FLUSH racing replacement preserve the completed data. | v8 budget, read-only `native-inspect` preflight, in-flight index reservations, native and pool export checks and isolated drain tests implemented. [Boundary tests](../tests/array/band_test.cpp), [replacement tests](../tests/array/concurrency_test.cpp), [export tests](../tests/array/ublk_tags_test.cpp), [Linux VM](vm-validation.md#s15-zone-limits-and-recovery). |
+| S1.5-B · Four-drive rehearsal | Run raw zoned I/O, zoned Btrfs and zoned XFS on four members in each of RAID0, RAID10, RAID5 and RAID6. Verify reported length, writable capacity and the unwritable tail of three-data-shard RAID5. Use same-array metadata for XFS with the layout's protection. | [Four-member device tests](../tests/integration/native-zone-limits.py) passed on files in QEMU. The full workload and filesystem matrix is pending. Keep the loop-backed XFS control separate. Repeat online replacement where redundant, pool migration, balance, translated GC and external-cache loss under the current FLUSH/FUA contract. |
+| S1.5-C · S1-20 | Publish the matched hardware runs below with environment, inputs, raw output and repeatability. | Pending physical HC620 runs. Preserve S1-20 as the S1 acceptance identifier. |
+| S1.5-D · Recovery and scale | Record a real power interruption on a designated disposable array. Design and simulate the full-drive metadata layout before freezing the shoraFS format. | Pending. Preserve the S1-20 evidence before reusing media. Both results are required before S3. |
+
+The [v8 cross-version regression](evidence/s15-v8-upgrade.log) passed on seven arrays
+created by `0959f6a`. The candidate completed replacement and recovered the original bytes
+after a second member was removed following rebuild. The 940-zone mirror required 196,496
+of 196,608 budgeted bytes. Additional indexes change the boundary.
+
+For S1.5-B, split full checkpoints, journal transactions and journal groups in the timing model.
+Its current `checkpoints` counter uses `checkpoint_sequence()`, which also advances on journal
+commits. Record the actual queue backend and FLUSH/FUA wait times. Use foreground p99 during
+rebuild and the measured recovery cost to decide on S1-17 and S1-18.
+
+### S1-20 HC620 acceptance
+
+Use the same four drives for the member ceiling, tauSHORA and dm-zoned runs. Measure one drive,
+then four in parallel, then each layout. Report efficiency against the same run's media ceiling
+alongside the original absolute targets.
+
+| Four-member layout | Raw sequential write target (MiB/s) | Current HC620 result |
+|---|---:|---|
+| RAID0 | ≥ 800 | Pending |
+| RAID10 | ≥ 400 | Pending |
+| RAID5 | ≥ 550 | Pending |
+| RAID6 | ≥ 400 | Pending |
+
+1. Run at least three repetitions per case. The short filesystem test uses a 32 GiB file,
+   1 MiB direct I/O at QD16 and a final fsync. Compare each zoned filesystem's sequential read
+   and write rates with the matching dm-zoned baseline, targeting an improvement in both.
+   Use the same request semantics for raw `fio --zonemode=zbd` runs. Measure random overwrite
+   only on a layer supporting it.
+2. Archive a sanitised fio job and summary, kernel and binary hashes, firmware, zone range,
+   drive write-cache state, queue backend, layout and cache configuration. Reset or rotate
+   baseline buffer state between groups. Separate application completion, final persistence
+   and cache-drain times.
+3. Repeat after caches fill and at 90–95% occupancy with reclamation active where supported.
+   Report spread, sustained throughput, p99, write amplification, foreground latency during
+   rebuild, peak memory and recovery time. State the size of the tested volume.
+
+### Recovery and full-drive design
+
+Before S3, verify the last completed FLUSH and FUA, an advanced device write pointer, partial
+stripes and HDD-only reassembly after a physical power cut. Keep process-kill and simulated cuts
+as separate evidence. S7 extends this experiment across GC, rebuild and checkpoint rotation.
+
+The v8 table caps one array at 1,024 logical zones. Its 192 KiB payload budget can reduce that
+further. The target HC620 geometry has 51,632 sequential zones per drive. An RFC and simulator
+prototype must bound the on-demand zone map, job progress, all index overlays, caches, recovery
+I/O and recovery time at that geometry. Specify a compatibility or migration path and decide
+whether the 30 s checkpoint timer is needed from measured recovery cost.
 
 ## Deferred until after S1-20
 
@@ -73,21 +133,32 @@ Also open in RFC 0023 section 13: the default `logical_max_active` for unlimited
 recovery read amplification of a large journal ring, the 30 s checkpoint timer that the RFC specifies
 and the code does not implement, and the CLI flag for `accept_journal_loss`, which is not wired.
 
-## S2 and later
+## S2 — CMR and file caching
 
-S2 is an experimental stage, not a set of product commitments:
+- **CMR decision.** Prioritise [C2, C4 and C5](../benchmarks/cmr/README.md) for commit latency,
+  shared-head interference and redundant writes. Repeat protected commits under mixed load.
+  Consider CMR small-write staging only with commit p99 ≤ 20 ms and SMR throughput loss ≤ 15%.
+  Otherwise keep CMR for metadata and the necessary journal. C1, C3 and C6 provide controls.
+  Real-device experiments remain pending.
+- **Clean reads.** The [C++ file cache](file-cache.md) already supports automatic second-touch
+  promotion, explicit whole-file and range prefetch, pin and unpin in RAM. Measure cold scans,
+  repeated hot sets, manual selection and a mixed workload with and without it. Track page hits,
+  backing bytes, eviction, memory and p99. Evaluate an optional SSD/Optane tier with version and
+  checksum validation. The HDD members remain the sole durable authority.
 
-- **CMR experiments.** Measure whether the conventional zones at the start of an HM-SMR disk can
-  serve as a durable staging tier for small writes when no non-volatile cache exists. The harness for
-  experiments C1–C6 is in [benchmarks/cmr](../benchmarks/cmr/README.md) and has not run on real disks
-  yet. Its results also inform deferred S1 questions, such as asynchronous or pipelined commits (RFC
-  0023 open question 7).
-- **Cache layer.** A cache tier with RAM and non-volatile (SSD or Optane) implementations, under the
-  same rule as today: HDD members remain the only durable authority.
+## S3 to S8
 
-Later stages plan shoraFS, a copy-on-write filesystem designed for HM-SMR and built on the native
-zoned RAID layer. It has no design document in this repository yet. Remote block export and the
-native object and extent API are not scheduled.
+| Stage | First deliverable and acceptance |
+|---|---|
+| S3 · Minimal shoraFS | Specify transaction ordering between the array journal, CoW root publication and space reuse. With FUSE, create, append and overwrite a file, fsync it, rename atomically, fsync its directory, cut power in simulation, remount and verify bytes with a read-only checker. Cover stale-data resurrection and member loss. |
+| S4 · File caching and GC | Bind file IDs and versions to shoraFS transactions, expose selective caching to mounted clients, pack by temperature and apply backpressure. Lose the entire cache and recover from HDD. Demonstrate steady operation at 95% occupancy. |
+| S5 · Operations | Add offline checking and repair, online scrub, replacement, growth and service management with foreground traffic and recovery tests. |
+| S6 · Comparison | Repeat the four-layout, six-workload matrix across shoraFS, native XFS/Btrfs and the comparable raw workloads. Keep translated volumes in compatibility regressions. |
+| S7 · Hardening | Complete the power-cut matrix, xfstests coverage, Debian packaging and operator recovery procedures. |
+| S8 · Kernel | Port the shared C++ core and RAID with a kernel adapter. Require matching format vectors, crash outcomes and performance comparisons with FUSE. Keep the freestanding build check active throughout. |
+
+Network exports and the object/extent API remain deferred. If a network frontend needs PACE,
+start evaluation at 1.2.0. Disk queues and the file-cache API have no PACE dependency.
 
 ## Release gates
 

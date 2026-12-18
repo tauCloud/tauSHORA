@@ -5,20 +5,24 @@
 tauSHORA is an experimental C++20 storage system for host-managed shingled magnetic
 recording (HM-SMR) disks, built with xmake and targeting Debian 13 first.
 
-The project will share one storage foundation across three interfaces:
+**Current work is [S1.5](docs/roadmap.md#s15-correctness-and-hardware-acceptance).**
+The write-back engine is implemented. Four-drive HC620 performance acceptance
+and physical power-loss qualification remain open. Use disposable media for experiments.
 
-1. **Zoned RAID volumes** that preserve logical zone semantics for zoned-aware
-   applications and filesystems. Mirroring and RAID5 are both first-release
-   priorities; Btrfs integration starts early alongside the XFS target.
-2. **Conventional block volumes** that translate random writes into sequential
-   storage. External SSD and Optane devices are optional caches; all authoritative
-   data, metadata, and logs reside on the HDD array.
-3. **A native object and extent API** for future databases, file gateways, and
-   object services that access HM-SMR without a filesystem or block translation
-   layer in the data path.
+1. **Native zoned RAID** is the main storage interface. The VM lab exercises
+   zoned Btrfs and XFS, including paired HDD-backed XFS metadata.
+2. **Translated block volumes** support random overwrites and remain in maintenance.
+3. **shoraFS** is planned as a copy-on-write filesystem on native RAID, with
+   a FUSE prototype first. The [file cache API](docs/file-cache.md) can already
+   cache hot pages or pin selected files and ranges in RAM. Mounted integration,
+   network export and the object/extent API remain future work.
 
-These are product goals, not qualified features. The repository includes the
-native zoned array engine (`stripe_array`) on memory, regular-file and Linux
+Ordinary writes can complete in volatile memory. A successful FLUSH or FUA
+protects the covered data on HDD members. See the [durability contract](docs/durability.md).
+
+## Storage laboratory
+
+The repository includes the native zoned array engine (`stripe_array`) on memory, regular-file and Linux
 HM-SMR members, with single, RAID0, mirror, RAID5, RAID6 and RAID10 layouts,
 crash recovery and resumable member replacement, plus translated block volumes
 on top of it. The engine supports sequential placement, partial-stripe tails
@@ -44,10 +48,10 @@ all three layouts have also passed the corresponding protected paired-device
 XFS growth test. Broader filesystem qualification, live member replacement controls, scalable
 metadata and physical
 hardware/production qualification remain outstanding.
-See the [implementation status and build guide](docs/implementation.md) for exact
-M0–M5 scope, commands, limitations, and outstanding release gates.
+See the [build guide](docs/implementation.md#build-and-run) and the
+[roadmap](docs/roadmap.md) for commands and release gates. M0–M5 identify earlier experiments.
 The native-array/pool block path now also supports an optional
-[disposable external file cache](docs/rfcs/0014-disposable-block-record-cache.md)
+[disposable translated-record cache](docs/rfcs/0014-disposable-block-record-cache.md)
 whose loss cannot replace or invalidate HDD authority.
 [Incremental GC](docs/rfcs/0015-incremental-block-gc.md) now yields between bounded
 scan/copy steps and lets disjoint VM reads progress while writes await space.
@@ -74,21 +78,13 @@ protected segment summaries: clean block-layer recovery skips historical
 records, and interrupted publication replays at most 32 records. Kernel and sanitizer results are recorded in the validation matrix. Live translated-volume growth
 and sustained performance qualification remain open.
 
-Durable array metadata and deterministic failure simulation are foundational
-release requirements. Writes follow standard volatile-write-cache semantics: a
-write may complete while its data is still in tauSHORA's bounded RAM write-back
-state or in a drive cache, and FLUSH and FUA are the only durability points.
-Everything a completed FLUSH or FUA covers is recoverable from the HDD members
-alone; see the [durability contract](docs/durability.md). This is the result of
-[RFC 0023](docs/rfcs/0023-write-back-journal-and-async-io.md) (stage S1), whose
-status is in the [roadmap](docs/roadmap.md).
-
 ## Project plan
 
 | Document | Purpose |
 | --- | --- |
 | [Architecture](docs/architecture.md) | Module layering, storage model, write and read paths, journal and checkpoints, jobs, locks, and the I/O engine |
 | [Durability contract](docs/durability.md) | When data is durable, what failures do, and what scrub checks |
+| [File cache API](docs/file-cache.md) | Hot reads, prefetch, pinning, version changes and memory limits |
 | [Platform compatibility](docs/compatibility.md) | Verified upstream constraints and required platform experiments |
 | [Development roadmap](docs/roadmap.md) | Stage status, pending acceptance runs, deferred work, and release gates |
 | [中文规划摘要](docs/overview.zh-CN.md) | Chinese companion to the English design |

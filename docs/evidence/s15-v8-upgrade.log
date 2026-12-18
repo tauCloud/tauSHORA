@@ -1,0 +1,21 @@
+2026-12-16 | tauSHORA v8 cross-version test | sparse file members
+Creator: 0959f6ac516425bd10ac7698d5c6f67dbcd3ceca
+Candidate: S1.5 working tree, Clang 18 Release, --uring=y
+Member files: 950 x 1 MiB zones plus 256 MiB metadata on mirrors, 512 MiB on four-member layouts.
+Old CLI writes 128 KiB, reads after member 0 loss, then refuses replacement for lack of metadata reserve.
+Candidate checks the budget, enrolls, resumes, checks restored redundancy and reads without member 1.
+Budget limit 196608 bytes. Required bytes include the 4096-byte replacement allowance.
+
+SHA-256
+cb30fc062886cf32c15e252393da2131f8c543a4e4a8b98d15cfe9417ab7f9ab  shora-0959f6a
+2dd68b080bd67ead53a493667e38cda7866b791f52fa87a05b107a1b8d14ad46  shora
+5bfeb316aae557a6e44e9877a5ec0ae3887c8f3952cbf833d51df1d2bbcb220f  native-v8-upgrade.py
+
+python3 tests/integration/native-v8-upgrade.py shora-0959f6a shora --jobs 4
+PASS mirror 930+0: old refusal, 194496 bytes reserved, replacement complete, degraded read matched
+PASS mirror 921+0: old refusal, 192696 bytes reserved, replacement complete, degraded read matched
+PASS mirror 920+1: old refusal, 192696 bytes reserved, replacement complete, degraded read matched
+PASS mirror 940+0: old refusal, 196496 bytes reserved, replacement complete, degraded read matched
+PASS raid5 921+0: old refusal, 192696 bytes reserved, replacement complete, degraded read matched
+PASS raid10 921+0: old refusal, 192696 bytes reserved, replacement complete, degraded read matched
+PASS raid6 921+0: old refusal, 192696 bytes reserved, replacement complete, degraded read matched

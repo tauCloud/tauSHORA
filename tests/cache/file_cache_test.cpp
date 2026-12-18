@@ -1,0 +1,368 @@
+#include <tau/shora/cache/file_cache.hpp>
+#include "../support/cases.hpp"
+#include "../support/fixtures.hpp"
+
+#include <future>
+
+namespace tau::shora::test
+{
+namespace
+{
+constexpr auto page = file_cache::page_size;
+
+byte_buffer pattern(std::uint64_t offset, std::size_t length)
+{
+    byte_buffer data(length);
+    for (std::size_t i = 0; i < length; ++i)
+    {
+        data[i] = static_cast<std::uint8_t>((offset + i) % 251);
+    }
+    return data;
+}
+} // namespace
+
+void file_cache_hot_reads()
+{
+    std::size_t reads = 0;
+    const file_cache::file f{
+        17,
+        1,
+        1024 * page + 13,
+        [&](auto offset, auto length)
+        {
+            ++reads;
+            return pattern(offset, length);
+        }
+    };
+    file_cache cache(3 * page - 1);
+    const auto at = page - 7;
+    for (int i = 0; i < 3; ++i)
+    {
+        check(cache.read(f, at, 11) == pattern(at, 11), "an unaligned read spans two pages");
+    }
+    auto stats = cache.stats();
+    check(
+        reads == 2 && stats.promotions == 2 && stats.hits == 2 && stats.misses == 4,
+        "coalesced misses promote on the second read and serve the third"
+    );
+    check(
+        stats.resident_bytes == 2 * page && stats.capacity_bytes == 2 * page,
+        "the cache rounds its budget down to whole pages"
+    );
+    const auto count = f.size - 2 * page;
+    check(cache.read(f, 2 * page, count) == pattern(2 * page, count), "a long scan includes the short last page");
+    check(
+        cache.stats().history_pages == 2 && !cache.stats().evictions,
+        "a single scan neither displaces hot data nor grows unbounded history"
+    );
+    const auto before = reads;
+    check(cache.read(f, 0, 8) == pattern(0, 8) && reads == before, "the first page is hot");
+    check(cache.read(f, f.size - 1, 1) == pattern(f.size - 1, 1), "the short page promotes");
+    check(
+        cache.stats().evictions == 1 && cache.read(f, 0, 8) == pattern(0, 8) && reads == before + 1,
+        "a promotion evicts the least recently used page"
+    );
+    check(
+        cache.read(f, page, 8) == pattern(page, 8) && reads == before + 2,
+        "the displaced page reads from its source"
+    );
+    check(cache.read(f, f.size, 0).empty(), "empty read at EOF");
+    rejects([&] { (void)cache.read(f, f.size, 1); });
+    rejects([&] { (void)cache.read(f, UINT64_MAX, 2); });
+    rejects([&] { cache.prefetch(f, 1, UINT64_MAX); });
+    const file_cache::file huge{19, 1, UINT64_MAX, pattern};
+    check(cache.read(huge, UINT64_MAX - 3, 3) == pattern(UINT64_MAX - 3, 3), "the last page cannot wrap");
+    file_cache off(0);
+    check(
+        off.read(f, 0, 9) == pattern(0, 9) && !off.stats().resident_bytes && !off.stats().history_pages,
+        "zero capacity reads through"
+    );
+    rejects([&] { off.pin(f); });
+}
+
+void file_cache_manual()
+{
+    temp_directory directory;
+    const auto path = directory.path / "source";
+    const auto expected = pattern(0, 3 * page + 5);
+    {
+        std::ofstream out(path, std::ios::binary);
+        out.write(reinterpret_cast<const char*>(expected.data()), static_cast<std::streamsize>(expected.size()));
+    }
+    std::size_t reads = 0;
+    const file_cache::file selected{
+        42,
+        1,
+        expected.size(),
+        [&](auto offset, auto length)
+        {
+            ++reads;
+            std::ifstream input(path, std::ios::binary);
+            input.seekg(static_cast<std::streamoff>(offset));
+            byte_buffer data(length);
+            input.read(reinterpret_cast<char*>(data.data()), static_cast<std::streamsize>(length));
+            data.resize(static_cast<std::size_t>(input.gcount()));
+            return data;
+        }
+    };
+    file_cache cache(4 * page, false);
+    cache.pin(selected, page - 1, 2);
+    cache.pin(selected, page, 1);
+    check(cache.stats().pinned_bytes == 2 * page && reads == 1, "partial pins round out and overlap idempotently");
+    cache.prefetch(selected);
+    check(
+        cache.read(selected, 0, expected.size()) == expected && reads == 2,
+        "whole-file prefetch only loads the missing suffix"
+    );
+    check(cache.stats().pinned_bytes == 2 * page, "prefetch preserves existing pins");
+    const file_cache::file other{18, 1, 3 * page, pattern};
+    rejects([&] { cache.pin(other); });
+    cache.unpin(selected, 0, 1);
+    cache.pin(other);
+    check(cache.stats().pinned_bytes == 4 * page, "a range unpin makes space for another chosen file");
+    check(cache.read(selected, page, 1) == pattern(page, 1) && reads == 2, "the remaining pin survives pressure");
+    check(cache.read(selected, 0, 1) == pattern(0, 1) && reads == 3, "a full pinned cache still allows misses");
+    cache.unpin(other);
+    cache.pin(selected);
+    check(
+        cache.stats().pinned_bytes == 4 * page && cache.read(selected, 0, expected.size()) == expected,
+        "whole-file pin preserves the pages it already holds"
+    );
+    cache.pin({selected.id, 2, 0, {}});
+    check(!cache.stats().resident_bytes, "truncation to zero retires every old pin");
+    cache.pin({selected.id, 3, page, pattern});
+    cache.unpin(selected);
+    check(cache.stats().pinned_bytes == page, "a late unpin of a retired version preserves newer pins");
+    cache.unpin({selected.id, 4, 0, {}});
+    check(!cache.stats().resident_bytes, "observing a newer version on unpin retires stale pages");
+    cache.pin(other);
+    cache.invalidate(other.id);
+    check(!cache.stats().resident_bytes && !cache.stats().pinned_bytes, "invalidating a file also releases pins");
+    cache.read(selected, 0, 10);
+    cache.read(selected, 0, 10);
+    check(!cache.stats().resident_bytes && !cache.stats().history_pages, "manual-only mode never admits on read");
+
+    file_cache broken(2_MiB);
+    const file_cache::file short_read{
+        3,
+        1,
+        1_MiB + page,
+        [](auto offset, auto length) { return byte_buffer(offset ? length - 1 : length); }
+    };
+    rejects([&] { broken.pin(short_read); });
+    check(!broken.stats().resident_bytes && !broken.stats().pinned_bytes, "failed fills publish no partial pin");
+    rejects([&] { (void)broken.read(short_read, 1_MiB, 1); });
+    check(!broken.stats().history_pages, "a short read adds no heat");
+}
+
+void file_cache_invalidation()
+{
+    file_cache cache(2 * page);
+    for (bool manual : {false, true})
+    {
+        std::promise<void> started;
+        std::promise<void> resume;
+        auto release = resume.get_future().share();
+        const file_cache::file blocked{
+            1,
+            1,
+            page,
+            [&](auto, auto length)
+            {
+                started.set_value();
+                if (release.wait_for(std::chrono::seconds(10)) != std::future_status::ready)
+                {
+                    throw std::runtime_error("file cache held its lock across backing I/O");
+                }
+                return byte_buffer(length, 1);
+            }
+        };
+        auto future = std::async(
+            std::launch::async,
+            [&]
+            {
+                if (!manual)
+                {
+                    return cache.read(blocked, 0, 16) == byte_buffer(16, 1);
+                }
+                try
+                {
+                    cache.pin(blocked);
+                }
+                catch (const error& e)
+                {
+                    return e.code == errc::unavailable;
+                }
+                return false;
+            }
+        );
+        started.get_future().get();
+        if (manual)
+        {
+            cache.invalidate(blocked.id);
+        }
+        else
+        {
+            cache.clear();
+        }
+        const file_cache::file fresh{1, 2, 17, [](auto, auto length) { return byte_buffer(length, 2); }};
+        cache.pin(fresh);
+        resume.set_value();
+        check(future.get(), "an invalidated load completes only against its own snapshot");
+        check(
+            cache.read(fresh, 0, 17) == byte_buffer(17, 2) && cache.stats().pinned_bytes == page
+                && !cache.stats().history_pages,
+            "an older load cannot restore retired pages or history"
+        );
+        rejects([&] { cache.pin(blocked); });
+        auto resized = fresh;
+        ++resized.size;
+        rejects([&] { (void)cache.read(resized, 0, 1); });
+        ++resized.version;
+        check(
+            cache.read(resized, 0, 18) == byte_buffer(18, 2) && !cache.stats().pinned_bytes,
+            "a new version retires old pins automatically"
+        );
+        cache.clear();
+    }
+    // The loader can use the cache itself. Fill one slot after the original room check and
+    // before publication of a two-page selection. Neither the existing pin nor its bytes may move.
+    const file_cache::file winner{3, 1, page, pattern};
+    const file_cache::file loser{
+        4,
+        1,
+        2 * page,
+        [&](auto offset, auto length)
+        {
+            cache.pin(winner);
+            return pattern(offset, length);
+        }
+    };
+    bool full = false;
+    try
+    {
+        cache.pin(loser);
+    }
+    catch (const error& e)
+    {
+        full = e.code == errc::no_space;
+    }
+    check(
+        full && cache.stats().pinned_bytes == page && cache.stats().resident_bytes == page,
+        "a competing pin during I/O prevents partial publication"
+    );
+    check(cache.read({winner.id, winner.version, page, {}}, 0, page) == pattern(0, page), "the earlier pin survives");
+}
+
+void file_cache_pressure()
+{
+    // Independent readers keep their own byte oracle while competing over the same six slots.
+    constexpr std::size_t slots = 6;
+    file_cache cache(slots * page);
+    std::vector<std::future<bool>> tasks;
+    constexpr unsigned readers = 4;
+    tasks.reserve(readers);
+    for (unsigned seed = 0; seed < readers; ++seed)
+    {
+        tasks.emplace_back(
+            std::async(
+                std::launch::async,
+                [&, seed]
+                {
+                    std::mt19937_64 random(seed);
+                    for (int i = 0; i < 400; ++i)
+                    {
+                        const auto id = random() % 8;
+                        const auto bias = 23 * id;
+                        const file_cache::file
+                            current{id, 1, 4 * page + 29, [bias](auto at, auto n) { return pattern(bias + at, n); }};
+                        const auto offset = random() % current.size;
+                        const auto length = std::min(current.size - offset, 1 + random() % (2 * page));
+                        const auto operation = random() % 12;
+                        try
+                        {
+                            switch (operation)
+                            {
+                                case 0:
+                                    cache.invalidate(id);
+                                    break;
+                                case 1:
+                                    cache.unpin(current);
+                                    break;
+                                case 2:
+                                    cache.pin(current, offset, length);
+                                    break;
+                                case 3:
+                                    cache.prefetch(current, offset, length);
+                                    break;
+                                default:
+                                    if (cache.read(current, offset, length) != pattern(bias + offset, length))
+                                    {
+                                        return false;
+                                    }
+                            }
+                        }
+                        catch (const error& e)
+                        {
+                            if ((operation != 2 && operation != 3)
+                                || (e.code != errc::no_space && e.code != errc::unavailable))
+                            {
+                                throw;
+                            }
+                        }
+                        const auto stats = cache.stats();
+                        if (stats.pinned_bytes > stats.resident_bytes || stats.resident_bytes > slots * page
+                            || stats.history_pages > slots)
+                        {
+                            return false;
+                        }
+                    }
+                    return true;
+                }
+            )
+        );
+    }
+    for (auto& task : tasks)
+    {
+        check(task.get(), "competing pins, evictions and invalidations respect file IDs and capacity");
+    }
+}
+
+void file_cache_native()
+{
+    native_rig rig({raid_layout::mirror, 2});
+    stripe_array array(rig.metadata.create(), rig.devices, 2, 1024);
+    array.create_volume("data", 1);
+    const auto original = pattern(0, 2 * page);
+    array.append_volume("data", 0, original);
+    array.flush();
+    unsigned loads = 0;
+    file_cache::file file{
+        1,
+        1,
+        original.size(),
+        [&](auto offset, auto length)
+        {
+            ++loads;
+            return array.read_volume("data", offset / 512, static_cast<std::uint32_t>(length / 512));
+        }
+    };
+    file_cache cache(2 * page);
+    cache.pin(file);
+    check(cache.read(file, 0, original.size()) == original && loads == 1, "a verified native read fills the cache");
+    array.manage_volume("data", 0, zone_op::reset);
+    array.append_volume("data", 0, byte_buffer(page, 203));
+    array.flush();
+    ++file.version;
+    file.size = page;
+    check(
+        cache.read(file, 0, page) == byte_buffer(page, 203) && !cache.stats().pinned_bytes,
+        "a replaced and truncated file cannot read the old generation"
+    );
+    cache.clear();
+    check(
+        cache.read(file, 0, page) == byte_buffer(page, 203) && loads == 3,
+        "discarding the cache preserves HDD-only reads"
+    );
+}
+} // namespace tau::shora::test

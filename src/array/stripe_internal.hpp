@@ -31,6 +31,7 @@ inline constexpr std::uint64_t journal_min_bytes = 4_MiB;
 inline constexpr std::uint64_t journal_max_bytes = 1_GiB;
 // Logical open/active cap when the device reports no limit (3.3).
 inline constexpr std::uint32_t unlimited_logical_cap = 128;
+inline constexpr std::size_t index_root_reserve = 8_KiB;
 
 // Runtime state of one logical zone (RFC 0023 5.1). Requests mutate `current` in place: admission
 // validates before anything changes, and a failure after that poisons the array, so no rollback copy
@@ -285,6 +286,9 @@ struct stripe_array::concurrency
 
     // L8 (journal_pending) and what it guards.
     ranked_mutex pending{lock_rank::journal_pending};
+    // Large index contexts admitted but not yet installed. Concurrent writes to the same index
+    // need room for the largest root only. A membership change may rebuild the index objects.
+    std::multimap<std::string, std::size_t> reserved_roots;
     // Signals every change below: durability, admission, operations, commit requests, stop.
     std::condition_variable_any changed;
     // Completion numbers (4.4): every in-place mutation and every staged request completes one. A commit
@@ -345,6 +349,21 @@ struct stripe_array::concurrency
     std::chrono::steady_clock::time_point remap_check{};
     bool remap_rearm = false;
     bool remap_blocked = false; // the last attempt found the array unable to write
+};
+
+// Reserve before submitting any data. A refused write or failed index edit releases its reservation
+// as well. The usual small context is entirely covered by the directory entry's fixed budget.
+struct stripe_array::root_reservation
+{
+    root_reservation(stripe_array& array, const std::string& id, std::size_t context);
+    ~root_reservation();
+    root_reservation(const root_reservation&) = delete;
+    root_reservation& operator=(const root_reservation&) = delete;
+    root_reservation(root_reservation&&) = delete;
+    root_reservation& operator=(root_reservation&&) = delete;
+
+    concurrency& sync;
+    std::optional<decltype(concurrency::reserved_roots)::iterator> entry;
 };
 
 // The commit thread retries the remap job this soon when it could do nothing (L3d held by a job, its zone

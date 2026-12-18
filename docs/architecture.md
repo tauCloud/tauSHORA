@@ -1,6 +1,6 @@
 # tauSHORA storage architecture
 
-Status: describes the code on branch `s1` after RFC 0023 increments S1-1 to S1-16, 2026-12-11.
+This page covers branch `s1` through the initial S1.5 changes of 2026-12-16.
 The on-disk format and the API are not frozen. [RFC 0023](rfcs/0023-write-back-journal-and-async-io.md)
 holds the detailed design of the write path, journal, locks and I/O engine; this document is the
 overview. The durability contract is in [durability.md](durability.md), and the stage plan in
@@ -21,6 +21,8 @@ What exists today:
 - **Translated block volumes**: random 4 KiB writes turned into append-only records in native zones,
   with a protected block map and segment GC (`block_volume`).
 - An optional disposable record cache for translated volumes (`record_cache`, RFC 0014).
+- An opt-in [RAM file cache](file-cache.md) for versioned snapshots, with hot-page admission
+  and manual whole-file or range selection.
 - The `shora` CLI, a local administration socket (`control`), and a VM-only ublk laboratory
   (`apps/lab`) that exports native, pool and translated volumes to Linux.
 
@@ -56,7 +58,7 @@ module that is not strictly below it, which also rules out include cycles. CI ru
 | 1 | `raid` | `raid_config` and the GF(2^8) parity code (log/exp tables since S1-14) |
 | 1 | `device` | `storage_device` and `zoned_device`; memory devices with a volatile cache model (the simulator), regular-file and file-backed zoned members, the Linux HM-SMR adapter, the timing-model wrappers, read-only discovery |
 | 2 | `io` | The asynchronous queue interface and its backends (below) |
-| 2 | `cache` | The disposable record cache |
+| 2 | `cache` | The disposable translated-record cache and the hosted file read cache |
 | 3 | `meta` | `checkpoint_store`, the journal format, runtime and replay, `paged_index` |
 | 4 | `array` | `stripe_array`, `band_allocator`, the translated-volume contract |
 | 5 | `pool` | `storage_pool` and its catalog interface |
@@ -109,6 +111,19 @@ journal descriptor and job state. A checkpoint runs:
 - for administration, job publications (rebuild and maintenance progress), membership changes and
   `close()`;
 - once at every writable assembly, before anything else (rule J4).
+
+The v8 admission budget includes the mandatory checksum tree even during initial format.
+On redundant arrays its 8 KiB root allowance covers the fixed, context-free checksum root
+and a 4 KiB membership annotation. Each user index reserves at least 8 KiB for its root.
+Growth and index creation account for live roots and outstanding larger contexts. An indexed
+write reserves that space before member I/O. This keeps the same capacity boundary at replacement.
+
+`shora native-inspect MEMBER...` opens the members read-only. Its `checkpoint_budget` reports
+the worst-case `required_bytes` after replay, the included `replacement_bytes` (zero without
+redundancy), the `limit_bytes` and whether the payload `fits`. An older journal may contain
+a context that grew beyond the original checkpoint reservation. If `fits` is false, use the
+read-only assembly to copy the data out before changing membership. A passing budget covers
+payload space only. Physical zone resources, replacement geometry and member health still matter.
 
 Checkpoint publication still issues its member writes through synchronous parallel calls
 (`member_phase`), not the io queues, and holds the commit lock and `state_lock_` exclusive across its
@@ -251,6 +266,12 @@ threads, then the one whose last read ends where this read starts, so a sequenti
 one copy.
 
 Translated volumes keep a decoded map-page cache (4,096 pages per volume in the ublk lab).
+
+**File reads.** A caller with a stable file ID and a versioned, verified reader can share
+`file_cache` across its reads. It keeps clean 4 KiB pages, a bounded history for second-touch
+admission and a separate set of pins within the same capacity. An invalidated generation
+cannot publish an in-flight fill. A block export has no file identities. Integration with
+shoraFS follows its transaction design.
 
 ## Jobs
 

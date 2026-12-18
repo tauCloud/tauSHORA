@@ -271,10 +271,26 @@ every link.
 The script requires the disposable-QEMU marker and root. It loads null_blk with
 no default devices, creates its own memory-backed configfs devices, tests both
 512/4096 sectors with reduced zone capacities, and removes its configurations.
-It accepts no pre-existing block-device argument. The raw adapter tests use
-finite open/active limits; array tests use unlimited limits. Null_blk data survives
+It accepts no pre-existing block-device argument. With `--ublk` it also tests a
+four-member RAID5 pool block export and a mirror with finite zone limits. Check
+that sysfs reports 6 open and active slots with physical limits of 8, then 5
+with a closed partial zone on a sibling volume. The last open must succeed,
+the next must fail, and reset must preserve the sibling's data. Null_blk data survives
 process reopen, not guest power loss. See RFC 0012 for admission restrictions and
 hardware qualification gaps. Do not substitute host or existing guest disks.
+
+To check both the standalone and paired v8 limits on four file members, reserve
+unused lab IDs 28 and 29. Run in a disposable VM with the same ublk prerequisites
+and a version of `blkzone` supporting `capacity`.
+
+```sh
+sudo python3 tests/integration/native-zone-limits.py ./shora ./ublk-lab
+```
+
+Expect four PASS lines for RAID0, RAID10, RAID5 and RAID6. This checks the first
+zone's capacity and length, writes and syncs metadata with every advertised data
+slot open, verifies the RAID5 padding rejects writes, and reopens both volumes.
+Filesystem mount and recovery tests remain separate.
 
 ## Pool block translation and paired XFS
 

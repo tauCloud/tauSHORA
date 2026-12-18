@@ -309,6 +309,83 @@ void native_inflight_faults()
 }
 } // namespace
 
+void native_ublk_zone_limits()
+{
+    auto exercise = [](std::uint32_t limit, std::uint32_t reserved, bool rebuild, std::uint32_t expected)
+    {
+        const physical_geometry geometry{512, 32, 28, limit, limit};
+        const auto count = expected + reserved + 1;
+        native_rig source({raid_layout::mirror, 2});
+        for (auto& media : source.media)
+        {
+            media = std::make_shared<zoned_media_image>(media->data->identity, geometry, count + 2);
+        }
+        source.restart();
+        {
+            stripe_array created(source.metadata.create(), source.devices, count, 1024);
+            created.create_volume("data", count - reserved);
+            if (reserved)
+            {
+                created.create_volume("metadata", reserved);
+            }
+            created.close();
+        }
+        native_replacement_rig rig(source);
+        stripe_array array(checkpoint_store::assemble(rig.base.metadata.devices), rig.base.devices);
+        if (rebuild)
+        {
+            array.begin_replacement(rig.replacements);
+            for (unsigned i = 0; !array.writable(); ++i)
+            {
+                check(i < 100 && !array.step_rebuild(1_MiB), "enroll before checking the rebuilding export");
+            }
+        }
+        const auto zones = array.report_volume("data");
+        const auto params = lab::native_zone_parameters(array, geometry, zones, reserved, 2048);
+        check(
+            params.max_open_zones == expected && params.max_active_zones == expected
+                && params.max_zone_append_sectors == 2048,
+            "native ublk exports its share of both logical caps"
+        );
+        const auto small = lab::native_zone_parameters(array, geometry, std::span(zones).first(1), reserved, 2048);
+        check(small.max_open_zones == 1 && small.max_active_zones == 1, "a small volume fits the kernel bounds");
+        rejects([&] { (void)lab::native_zone_parameters(array, geometry, zones, reserved + expected, 2048); });
+        rejects([&] { (void)lab::native_zone_parameters(array, geometry, zones, UINT32_MAX, 2048); });
+        for (std::uint32_t i = 0; i < reserved; ++i)
+        {
+            array.manage_volume("metadata", i, zone_op::open);
+        }
+        if (reserved)
+        {
+            array.append_volume("metadata", 0, byte_buffer(512));
+            array.manage_volume("metadata", 0, zone_op::close);
+            const auto single = lab::native_zone_parameters(array, geometry, zones, 0, 2048);
+            check(
+                single.max_active_zones == expected && single.max_open_zones == expected,
+                "a standalone export accounts for a closed sibling zone"
+            );
+            array.manage_volume("metadata", 0, zone_op::open);
+        }
+        for (std::uint32_t i = 0; i < params.max_open_zones; ++i)
+        {
+            array.manage_volume("data", i, zone_op::open);
+        }
+        rejects([&] { array.manage_volume("data", expected, zone_op::open); });
+        check(array.writable(), "the first admission past the exported budget leaves the array usable");
+    };
+    exercise(8, 0, false, 6);
+    exercise(128, 0, false, 125);
+    exercise(0, 0, false, 128);
+    exercise(8, 2, false, 4);
+    exercise(0, 3, false, 125);
+    exercise(4, 1, true, 1);
+    exercise(8, 2, true, 4);
+    // A valid v8 descriptor can choose lower caps than today's creation defaults.
+    const stripe_journal_layout layout{.logical_max_open = 3, .logical_max_active = 5};
+    const auto custom = lab::export_zone_budget({512, 32, 28, 128, 128}, layout, false, {1, 1});
+    check(custom.max_open == 2 && custom.max_active == 4, "preserve asymmetric persisted limits");
+}
+
 void native_ublk_tags()
 {
     slot_state_machine();

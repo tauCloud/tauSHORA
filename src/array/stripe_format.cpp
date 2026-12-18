@@ -264,6 +264,8 @@ void stripe_array::decode()
             item.tree->set_publication(index_publication::deferred);
         }
         item.committed_context = item.tree->context();
+        item.root_header = item.root.size() - item.committed_context.size();
+        item.live_root_bytes = item.root.size();
     }
     validate();
     // Both views of every band are the decoded table (B1); the logical caps count from it.
@@ -278,6 +280,56 @@ void stripe_array::decode()
         }
     }
     count_zones();
+}
+
+stripe_checkpoint_budget stripe_array::checkpoint_budget() const
+{
+    const std::shared_lock state(sync_->state);
+    const std::scoped_lock lock(sync_->pending);
+    return checkpoint_budget_locked(zone_count_);
+}
+
+stripe_checkpoint_budget stripe_array::checkpoint_budget_locked(std::uint32_t zones) const
+{
+    // v8: 33 bytes per zone, at most one 128-byte volume name, its two lengths and one extent
+    // per zone. The fixed 256 bytes cover both headers, directory counts and a maintenance job
+    // (which may still be present when the store appends the replacement annotation).
+    auto bytes = checked_add(256, checked_mul(zones, 200));
+    // The mandatory checksum tree has no user context. Split its existing 8 KiB allowance between
+    // its small fixed root and the store's maximum rebuild suffix, even before format creates it.
+    // This keeps the v8 capacity boundary and charges the suffix exactly once.
+    const auto suffix = store_.config().parity() ? checkpoint_store::max_payload_suffix : 0;
+    static_assert(checkpoint_store::max_payload_suffix < index_root_reserve);
+    const auto checksums = indexes_.find(checksum_index);
+    const auto root = checksums == indexes_.end() ? 0 : checksums->second.root.size();
+    bytes = checked_add(
+        bytes,
+        std::string_view(checksum_index).size() + 32 + std::max(index_root_reserve - suffix, root) + suffix
+    );
+    for (const auto& [id, item] : indexes_)
+    {
+        if (id == checksum_index)
+        {
+            continue;
+        }
+        auto reserved = std::max(index_root_reserve, item.tree ? item.live_root_bytes : item.root.size());
+        const auto [first, last] = sync_->reserved_roots.equal_range(id);
+        for (auto it = first; it != last; ++it)
+        {
+            reserved = std::max(reserved, it->second);
+        }
+        bytes = checked_add(bytes, reserved + id.size() + item.owner.size() + 32);
+    }
+    return {.required_bytes = bytes, .replacement_bytes = suffix};
+}
+
+void stripe_array::check_checkpoint_budget(std::uint32_t zones) const
+{
+    require(
+        checkpoint_budget_locked(zones).fits(),
+        errc::no_space,
+        "native checkpoint lacks mapping, index or replacement space"
+    );
 }
 
 void stripe_array::validate() const
@@ -305,19 +357,10 @@ void stripe_array::validate() const
         "insufficient reserved HDD partial-stripe log space"
     );
     auto maximum_stripes = checked_mul(geometry_.capacity_blocks, geometry_.block_size) / unit_;
-    std::uint64_t index_reserve = 0;
-    for (const auto& [id, item] : indexes_)
     {
-        index_reserve = checked_add(
-            index_reserve,
-            std::max<std::size_t>(8192, item.root.size()) + id.size() + item.owner.size() + 32
-        );
+        const std::scoped_lock lock(sync_->pending);
+        check_checkpoint_budget(zone_count_);
     }
-    require(
-        checked_add(index_reserve, checked_add(checked_mul(zone_count_, 200), 256)) <= checkpoint_store::max_payload,
-        errc::no_space,
-        "mapping checkpoint cannot cover advertised native capacity"
-    );
     require(indexes_.size() <= 64, errc::no_space, "native index directory is full");
     std::vector<std::pair<std::uint64_t, std::uint64_t>> arenas;
     auto tails_end = tail_region_size();

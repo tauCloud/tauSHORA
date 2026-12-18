@@ -1,0 +1,55 @@
+#pragma once
+#include <tau/shora/base/base.hpp>
+
+#include <functional>
+#include <memory>
+
+namespace tau::shora
+{
+// Clean, process-local copies of verified file data. Use one cache per file-ID namespace.
+// Callers bind each operation to an immutable snapshot, including its backing reader.
+class file_cache
+{
+public:
+    struct file
+    {
+        std::uint64_t id = 0, version = 0, size = 0;
+        // Return exactly the requested bytes or throw. Called synchronously without the cache lock.
+        std::function<byte_buffer(std::uint64_t offset, std::size_t length)> read_at;
+    };
+
+    struct statistics
+    {
+        std::size_t capacity_bytes = 0, resident_bytes = 0, pinned_bytes = 0, history_pages = 0;
+        std::uint64_t hits = 0, misses = 0, promotions = 0, evictions = 0;
+    };
+
+    static constexpr std::size_t page_size = 4_KiB;
+    // Round down to whole pages. With automatic admission, a second touch of a recently missed
+    // page promotes it. The history holds at most as many keys as there are data slots.
+    explicit file_cache(std::size_t capacity_bytes, bool automatic = true);
+    ~file_cache();
+    file_cache(const file_cache&) = delete;
+    file_cache& operator=(const file_cache&) = delete;
+    file_cache(file_cache&&) = delete;
+    file_cache& operator=(file_cache&&) = delete;
+
+    // Exact, in-bounds byte ranges. Increase version on every change, including truncation and ID
+    // reuse. Observing a newer version retires all older pages and pins for that file.
+    byte_buffer read(const file& source, std::uint64_t offset, std::size_t length);
+
+    // Warm complete pages intersecting the selection. By default select the entire file.
+    // Prefetch is evictable. Pin is idempotent and excludes the pages from eviction until unpin,
+    // version change, invalidate or clear. A range too large to coexist with other pins fails.
+    void prefetch(const file& source, std::uint64_t offset = 0, std::optional<std::uint64_t> length = {});
+    void pin(const file& source, std::uint64_t offset = 0, std::optional<std::uint64_t> length = {});
+    void unpin(const file& source, std::uint64_t offset = 0, std::optional<std::uint64_t> length = {});
+    void invalidate(std::uint64_t id);
+    void clear();
+    statistics stats() const;
+
+private:
+    struct implementation;
+    std::unique_ptr<implementation> impl_;
+};
+} // namespace tau::shora

@@ -167,14 +167,38 @@ implement and test its own redundant virtual-zone contract.
 
 Native format v8 arrays enforce logical open and active zone caps when a request is admitted (RFC 0023
 section 3.3). Creation records them, and `shora native-inspect` reports them as `logical_max_open`,
-`logical_max_active` and `reserved_spares`. With `h(x) = min(3, x / 4)`, a member device reporting a
-limit `x` gives `x - h(x)` open and `x - max(1, h(x))` active zones (HC620: 125 each). A device
-reporting 0, meaning unlimited, gives 128 of each. That includes file-backed members, so arrays on
+`logical_max_active` and `reserved_spares`. With `h(x) = min(3, x / 4)`, a finite limit `x` gives
+`x - h(x)` open or `x - max(1, h(x))` active zones. A zero limit means the member imposes no cap
+on that resource and gives a default logical cap of 128. That includes file-backed members, so arrays on
 file members now refuse a 129th open or active zone with a resource error where earlier formats had no
 limit. Implicitly and explicitly open zones count as open. Every zone that is neither empty nor full
 counts as active, closed partial zones included, so finish or reset zones that no longer take writes.
 `reserved_spares` is `min(2, physical zones - logical zones)` spare bands that a zone's first band
 never takes, so a remap always finds one.
+
+### What the ublk lab exports
+
+At registration, the native backend starts with the **stored** caps. A finite physical active
+limit must still leave one slot for remapping, or two during rebuild. Use the smaller of that
+physical remainder and the stored active cap. A paired XFS export reserves every non-data zone
+against both caps. A standalone export accounts for open and active zones outside its volume,
+including closed partial zones. A depleted budget fails registration because zero would
+advertise an unlimited resource. Both fields fit the volume's zone count and open ≤ active.
+The initial conservative budget lasts until re-export.
+
+| Physical open / active | v8 default | Native export with room for the full limit |
+|---|---|---|
+| 8 / 8 | 6 / 6 | 6 / 6, or 4 / 4 with two zones reserved for paired metadata |
+| 128 / 128 | 125 / 125 | 125 / 125 |
+| 128 / 0 | 125 / 128 | 125 / 128 |
+| 0 / 0 | 128 / 128 | 128 / 128 |
+| 4 / 4 | 3 / 3 | 2 / 2 while rebuilding |
+
+Pool exports have no per-group limit in the Linux request interface. For a writable export,
+each group's configured logical zone count, including catalog and migration space, must fit
+its own v8 open and active caps with two physical active slots available for replacement.
+Zoned and paired pool exports also require physically unlimited members. Conventional
+read-only exports consume no additional slots. The same checks apply to live group additions.
 
 ## Required M0 evidence
 

@@ -153,6 +153,10 @@ void stripe_array::grow_pool(std::uint32_t count)
         errc::bounds,
         "native growth must retain a spare band"
     );
+    {
+        const std::scoped_lock lock(sync_->pending);
+        check_checkpoint_budget(zone_count_ + count);
+    }
     // New zones are empty and own no band; a refused publication shrinks the table again.
     const auto zones = zone_count_;
     resize_zones(zones + count);
@@ -388,6 +392,7 @@ void stripe_array::write_volume(
 )
 {
     std::uint32_t zone = 0;
+    std::optional<root_reservation> reserve;
     {
         // The volume map changes only in exclusive sections, which drain requests (write_zone holds one).
         const std::shared_lock state(sync_->state);
@@ -397,6 +402,7 @@ void stripe_array::write_volume(
         if (update)
         {
             require(this->index(update->id).owner == id && !id.empty(), errc::invalid, "unexpected embedded map owner");
+            reserve.emplace(*this, update->id, update->context.size());
         }
         zone = extents[index];
     }

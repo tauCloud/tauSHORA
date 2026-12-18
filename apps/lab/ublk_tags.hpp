@@ -3,6 +3,7 @@
 // liburing: the queue loop in ublk_export.hpp fetches and commits the tags, and the unit tests drive this
 // state machine with a fake queue.
 #include <tau/shora/array/stripe_array.hpp>
+#include "pool_zone_budget.hpp"
 
 #include <algorithm>
 #include <array>
@@ -20,6 +21,42 @@
 
 namespace tau::shora::lab
 {
+inline ublk_param_zoned native_zone_parameters(
+    const stripe_array& array,
+    const physical_geometry& geometry,
+    std::span<const stripe_zone_report> zones,
+    std::uint32_t reserved,
+    std::uint32_t append_sectors
+)
+{
+    require(!zones.empty() && zones.size() <= UINT32_MAX, errc::bounds, "invalid native ublk zone count");
+    zone_usage other{reserved, reserved};
+    if (!reserved)
+    {
+        // Compute once before serving requests. A closed partial zone on a different volume
+        // still consumes an active slot even when this is the only live export.
+        const auto all = array.report_zones();
+        const auto outside = [&](auto uses)
+        {
+            const auto n = std::ranges::count_if(all, uses) - std::ranges::count_if(zones, uses);
+            require(n >= 0, errc::resource, "zone usage changed during export");
+            return static_cast<std::uint32_t>(n);
+        };
+        other.open = outside([](const auto& z)
+                             { return z.state == zone_state::implicit_open || z.state == zone_state::explicit_open; });
+        other.active =
+            outside([](const auto& z) { return z.state != zone_state::empty && z.state != zone_state::full; });
+    }
+    const auto limits = export_zone_budget(geometry, array.journal_layout(), array.rebuild_status().has_value(), other);
+    // SET_PARAMS rejects a limit larger than the exported device, even if the array is larger.
+    const auto count = static_cast<std::uint32_t>(zones.size());
+    ublk_param_zoned zoned{};
+    zoned.max_open_zones = std::min(limits.max_open, count);
+    zoned.max_active_zones = std::min(limits.max_active, count);
+    zoned.max_zone_append_sectors = append_sectors;
+    return zoned;
+}
+
 inline int ublk_error(errc code)
 {
     switch (code)

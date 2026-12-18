@@ -38,6 +38,7 @@ struct pool_session
     {
         tau::shora::lab::check_pool_zone_budget(
             group.geometry,
+            group.array->journal_layout(),
             group.array->report_zones().size(),
             conventional_only,
             read_only

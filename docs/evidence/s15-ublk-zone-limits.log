@@ -1,0 +1,40 @@
+2026-12-16 | tauSHORA S1.5 working tree based on 0959f6a
+Clang 18 Release, xmake 3.1.1, --uring=y --ublk_lab=y, liburing 2.5
+linux-device: -DTAUSHORA_TEST_REPORT_BUDGET -Wl,--wrap=ioctl
+QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)
+TCG, pc-i440fx-8.2, 4 vCPUs, 3584 MiB, no disks or NIC, initramfs only
+Guest: Ubuntu 7.0.0-44-generic x86_64, null_blk, ublk_drv, Python 3.12
+
+SHA-256 of guest programs and tests
+2dd68b080bd67ead53a493667e38cda7866b791f52fa87a05b107a1b8d14ad46  bin/shora
+b72ab53b915a3fd2220294362f86ef7269afb27ec6d3ce65fd8354f5f8459297  bin/shora_ublk_lab
+35593c4257401bf7ee499212ffe9ae0cce672f391ee67f511c45fb4357392d1e  bin/linux-device
+79e097a1f7f0512d4d3bc74242b2f799cfdd7fb46a72459a79507f2961894c74  linux-zoned.py
+4b3a8212b19a30987b87dc722d010c579b3dcbf6e73b798005f724f422d3445b  native-zone-limits.py
+
+python3.12 /linux-zoned.py /bin/shora /bin/linux-device --ublk /bin/shora_ublk_lab --require-uring
+python3.12 /native-zone-limits.py /bin/shora /bin/shora_ublk_lab
+
+Guest serial output (PASS lines and combined exit status)
+PASS four-member RAID5 --pool-block: max_open=128 per member, max_active=0, 4Kn, direct 4K write/fsync and independent reopen
+PASS native ublk: physical 8/8, sysfs 6/6, last open, refusal, reset and reuse
+PASS native ublk: closed sibling leaves 5/5, data survives export reset
+PASS Linux adapter 512-byte sectors: 99 assertions; direct I/O, metadata RMW, exclusive open, budgets, full/reset, fork, bootstrap recovery; io_uring queue
+PASS Linux 512 mirror: process reopen, stripes/tails, translated overwrite, all 1-member loss combinations, absent-member replacement/pause/mutation/resume, stale member, reset/reuse; ublk=True
+PASS Linux 512 raid5: process reopen, stripes/tails, translated overwrite, all 1-member loss combinations, absent-member replacement/pause/mutation/resume, stale member, reset/reuse; ublk=True
+PASS Linux 512 raid6: process reopen, stripes/tails, translated overwrite, all 2-member loss combinations, absent-member replacement/pause/mutation/resume, stale member, reset/reuse; ublk=True
+PASS Linux pool 512 mirror: add group, stable growth, paused cross-group move, unrelated write, resume/readback, 4 independent maximum-loss combinations; ublk=True
+PASS Linux pool 512 raid5: add group, stable growth, paused cross-group move, unrelated write, resume/readback, 9 independent maximum-loss combinations; ublk=True
+PASS Linux pool 512 raid6: add group, stable growth, paused cross-group move, unrelated write, resume/readback, 36 independent maximum-loss combinations; ublk=True
+PASS Linux adapter 4096-byte sectors: 99 assertions; direct I/O, metadata RMW, exclusive open, budgets, full/reset, fork, bootstrap recovery; io_uring queue
+PASS Linux 4096 mirror: process reopen, stripes/tails, translated overwrite, all 1-member loss combinations, absent-member replacement/pause/mutation/resume, stale member, reset/reuse; ublk=True
+PASS Linux 4096 raid5: process reopen, stripes/tails, translated overwrite, all 1-member loss combinations, absent-member replacement/pause/mutation/resume, stale member, reset/reuse; ublk=True
+PASS Linux 4096 raid6: process reopen, stripes/tails, translated overwrite, all 2-member loss combinations, absent-member replacement/pause/mutation/resume, stale member, reset/reuse; ublk=True
+PASS Linux pool 4096 mirror: add group, stable growth, paused cross-group move, unrelated write, resume/readback, 4 independent maximum-loss combinations; ublk=True
+PASS Linux pool 4096 raid5: add group, stable growth, paused cross-group move, unrelated write, resume/readback, 9 independent maximum-loss combinations; ublk=True
+PASS Linux pool 4096 raid6: add group, stable growth, paused cross-group move, unrelated write, resume/readback, 36 independent maximum-loss combinations; ublk=True
+PASS four-member raid0: unlimited members, sysfs 128/128 native and 123/123 paired, last open, 4/4 MiB writable/length, data and metadata reopen
+PASS four-member raid10: unlimited members, sysfs 128/128 native and 123/123 paired, last open, 2/2 MiB writable/length, data and metadata reopen
+PASS four-member raid5: unlimited members, sysfs 128/128 native and 123/123 paired, last open, 3/4 MiB writable/length, data and metadata reopen
+PASS four-member raid6: unlimited members, sysfs 128/128 native and 123/123 paired, last open, 2/2 MiB writable/length, data and metadata reopen
+VM integration exit=0
