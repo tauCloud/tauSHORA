@@ -60,6 +60,13 @@ Btrfs metadata profile `mkfs.btrfs -m single`, the 1 GiB, 16-zone mirror and
 RAID5 exports both passed the same fsync, remount and digest checks. The
 underlying native layouts supplied the redundancy in those runs. [Backports geometry results](evidence/btrfs-backports-geometry.log).
 
+For small standalone native Btrfs exports on Backports, use
+`--finite-zone-limits --native VOLUME FILE...` on every lab start. The
+[four-drive retest](vm-validation.md#btrfs-small-volume-retest) kept the
+default DUP metadata and system profiles on both 16 and 32 zones. This
+option changes the limits reported at registration and requires no reformat.
+It does not change dm-linear, pool or paired XFS exports.
+
 On the Backports 1 GiB single-metadata fixture, a dm-linear reload using
 ordinary suspend triggered a Btrfs unfreeze error and a read-only mount.
 With `dmsetup suspend --nolockfs`, target I/O still suspended for reload;
@@ -185,6 +192,13 @@ against both caps. A standalone export accounts for open and active zones outsid
 including closed partial zones. A depleted budget fails registration because zero would
 advertise an unlimited resource. Both fields fit the volume's zone count and open ≤ active.
 The initial conservative budget lasts until re-export.
+
+On the tested kernels, Linux reports a limit equal to the volume's zone
+count as zero (unlimited). The optional `--finite-zone-limits` flag for
+`--native` caps each advertised limit at the zone count minus one. Tighter
+budgets still apply. A one-zone volume or a volume with every zone active
+cannot meet this constraint and registration fails. The flag changes
+neither the addressable zones nor the persisted array caps.
 
 | Physical open / active | v8 default | Native export with room for the full limit |
 |---|---|---|

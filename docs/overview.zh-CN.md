@@ -37,7 +37,8 @@
 |---|---|
 | A 容量和恢复 | v8 创建、扩容、索引更新和换盘共用检查点预算。校验和根的 8 KiB 预留中，冗余布局留出 4 KiB 给换盘描述符。扩容和加索引后仍可换盘。并发测试分别验证 FLUSH 先完成和换盘主动排空。 |
 | A 资源限额 | 原生 ublk 采用已持久化的 open/active 上限，考虑卷大小、其他卷占用、配对预留及重建。物理 8/8 的默认逻辑上限为 6/6，物理 128/128 对应 125/125，物理无限制对应 128/128。详见[限额规则](compatibility.md#what-the-ublk-lab-exports)。 |
-| B 四盘虚拟机演练 | [裸卷、同阵列元数据 XFS、Btrfs 共 12 组](vm-validation.md#s15-four-drive-matrix)通过。8 组文件系统均通过强杀导出进程后的恢复，6 组冗余布局通过在线重建。已记录读写吞吐、p99、重开耗时、成员队列及 FLUSH/FUA 等待。[确定性模型](../benchmarks/README.md#s15-b-publication-and-durability-accounting)分开计数完整检查点、日志事务与日志组。仍需在目标内核复测 Btrfs 小卷。 |
+| B 四盘虚拟机演练 | [裸卷、同阵列元数据 XFS、Btrfs 共 12 组](vm-validation.md#s15-four-drive-matrix)通过。8 组文件系统均通过强杀导出进程后的恢复，6 组冗余布局通过在线重建。已记录读写吞吐、p99、重开耗时、成员队列及 FLUSH/FUA 等待。[确定性模型](../benchmarks/README.md#s15-b-publication-and-durability-accounting)分开计数完整检查点、日志事务与日志组。 |
+| B Btrfs 小卷 | [16 区和 32 区复测](vm-validation.md#btrfs-small-volume-retest)覆盖上述四种布局。Debian 6.12 默认通过。Backports 7.3.4 的四盘 RAID5 在首次同步时仍会卡住。独立原生卷每次导出都加 `--finite-zone-limits` 后，四种布局均保留默认 DUP 元数据并通过强杀恢复。 |
 | B 池与块卷恢复 | [四盘组复测](vm-validation.md#s15-pool-and-block-recovery)通过 12 组独立进程测试和 28 组 ublk 测试。覆盖迁移期间的写入与 FLUSH 顺序、暂停和完成均衡后的重启、GC 后整卷覆盖与读回，以及移除外置记录缓存后仅靠成员文件恢复。 |
 | C 真盘性能 | 保留 S1-20 编号。同一批 HC620 先测介质上限，再与 dm-zoned 同条件复测。每组至少三次，文件系统短测用 32 GiB、1 MiB 直接 I/O、QD16 和末尾 fsync。单列缓存饱和、90%–95% 占用、GC 与重建时的吞吐、p99、写放大、内存和恢复时间。 |
 | D 掉电和规模 | 进入 S3 前，在指定的可丢弃阵列验证真机掉电、最后完成的 FLUSH/FUA、部分条带及重新组装。整盘元数据 RFC 和模拟器按每盘 51,632 个顺序区验证，明确分页、总内存和恢复时间预算。 |

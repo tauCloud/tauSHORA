@@ -72,7 +72,8 @@ public:
         std::string volume,
         const native_session& session,
         std::uint32_t reserved_zones = 0,
-        bool read_only = false
+        bool read_only = false,
+        bool finite_zone_limits = false
     )
         : array_(session.array)
         , view_(array_->open_view(volume))
@@ -97,7 +98,14 @@ public:
         p.basic.max_sectors = 1_MiB / 512;
         p.basic.chunk_sectors = static_cast<__u32>(length);
         p.basic.dev_sectors = checked_mul(zones.size(), length);
-        p.zoned = native_zone_parameters(*array_, session.geometry, zones, reserved_zones, p.basic.max_sectors);
+        p.zoned = native_zone_parameters(
+            *array_,
+            session.geometry,
+            zones,
+            reserved_zones,
+            p.basic.max_sectors,
+            finite_zone_limits
+        );
         tags_ = std::make_unique<native_tags>(
             *array_,
             *view_,

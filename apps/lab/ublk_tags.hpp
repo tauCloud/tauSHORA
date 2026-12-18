@@ -26,7 +26,8 @@ inline ublk_param_zoned native_zone_parameters(
     const physical_geometry& geometry,
     std::span<const stripe_zone_report> zones,
     std::uint32_t reserved,
-    std::uint32_t append_sectors
+    std::uint32_t append_sectors,
+    bool finite_zone_limits = false
 )
 {
     require(!zones.empty() && zones.size() <= UINT32_MAX, errc::bounds, "invalid native ublk zone count");
@@ -49,7 +50,22 @@ inline ublk_param_zoned native_zone_parameters(
     }
     const auto limits = export_zone_budget(geometry, array.journal_layout(), array.rebuild_status().has_value(), other);
     // SET_PARAMS rejects a limit larger than the exported device, even if the array is larger.
-    const auto count = static_cast<std::uint32_t>(zones.size());
+    auto count = static_cast<std::uint32_t>(zones.size());
+    // Linux reports a limit equal to the zone count as zero (unlimited). Small
+    // zoned Btrfs volumes can stall on first fsync in that mode on Backports.
+    if (finite_zone_limits)
+    {
+        require(count > 1, errc::bounds, "finite zone limits require at least two zones");
+        --count;
+        require(
+            std::ranges::any_of(
+                zones,
+                [](const auto& z) { return z.state == zone_state::empty || z.state == zone_state::full; }
+            ),
+            errc::resource,
+            "all zones already active, cannot advertise a finite active limit"
+        );
+    }
     ublk_param_zoned zoned{};
     zoned.max_open_zones = std::min(limits.max_open, count);
     zoned.max_active_zones = std::min(limits.max_active, count);

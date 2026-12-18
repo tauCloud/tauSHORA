@@ -48,6 +48,8 @@ The default DUP profile passed a 1 MiB fsync/remount/hash test on 64 × 64 MiB
 logical zones on both mirror and RAID5. On 16 × 64 MiB the same test timed out
 in `cow_file_range`; single metadata passed that small-geometry workload on
 both layouts. [Geometry controls](evidence/btrfs-backports-geometry.log).
+The later [S1.5-B small-volume retest](#btrfs-small-volume-retest) kept DUP
+on standalone four-member exports with finite queue limits.
 
 The small Backports Btrfs dm-linear expansion also needed
 `dmsetup suspend --nolockfs` with single metadata. With ordinary suspend,
@@ -914,18 +916,40 @@ stride, sleeping 20 ms between reads. The nearest-rank p99 excludes sleeps
 and byte comparisons. All six cases reported restored redundancy and
 matched the files again on a fresh mount with the replacement.
 
-### Btrfs small-volume observation
+### Btrfs small-volume retest
 
-A preliminary 32-zone Btrfs volume stalled in writeback on this kernel.
-In an independent [null_blk control](evidence/s15-btrfs-small.log) with
-the same 128/96 MiB geometry, the 32-zone case with no active/open limit
-was still in `cow_file_range` after 10 seconds. The 32-zone case limited to
-24 and the 130-zone cases with limits 128 and 0 completed. This isolates
-a configuration that reproduces without tauSHORA. The cause and behaviour
-on other kernels remain open. The successful matrix covers 130-zone volumes.
+The [original 32-zone stall](evidence/s15-btrfs-small.log) reproduced on
+Debian Backports with the same four-drive RAID5 geometry, 128 MiB length
+and 96 MiB writable capacity per zone. On 2026-12-18 we ran the
+[small-volume cases](../scripts/vm/README.md#small-zoned-btrfs-volumes)
+in disposable QEMU guests with a shared Debian 13.8 userspace, btrfs-progs
+6.14 and fio 3.39. All used the default DUP metadata and system profiles.
+[Versions, hashes, results and blocked stacks](evidence/s15-btrfs-retest.log).
 
-Debian profile qualification, physical power interruption and HC620
-throughput remain separate [roadmap items](roadmap.md#s15-correctness-and-hardware-acceptance).
+| Kernel | Default open/active 0/0 | With `--finite-zone-limits` |
+|---|---|---|
+| Debian 6.12.121+deb13-amd64 | 8 passed | 8 passed |
+| Backports 7.3.4+deb13-amd64 | RAID5 stalled at 16 and 32 zones | 8 passed |
+| Ubuntu 7.0.0-44-generic | RAID5 stalled at 16 and 32 zones | 8 passed |
+
+Each group of eight covers 16 and 32 zones on RAID0, RAID10, RAID5 and
+RAID6. Each pass includes a 16 MiB buffered write with final fsync, a
+separate 16 MiB direct write with final fsync and direct read, a synced
+rename, and full byte checks after daemon SIGKILL and reassembly. A
+130-zone RAID0 control passed on Backports with the default 128/128 limits.
+
+With zero limits (unlimited), the four stalled guests still showed fio in
+`cow_file_range` under `btrfs_sync_file` when a 100-second guest watchdog
+fired. Independent memory-backed null_blk devices reproduced the wait
+with 128/96 and 64/64 MiB geometry on both 7.x kernels. Limiting open
+zones alone also completed the null_blk 1 MiB fsync probe at 128/96 MiB.
+
+For standalone `--native` lab exports, specify `--finite-zone-limits` on
+every start to advertise at most 15/15 or 31/31 on these volumes. This
+preserves all addressable zones and the existing metadata profile. The
+underlying kernel cause remains open. These results cover fresh standalone
+volumes. Pool exports, dm-linear growth, HC620 performance and physical
+power loss require separate validation.
 
 ## S1.5 pool and block recovery
 

@@ -349,6 +349,16 @@ void native_ublk_zone_limits()
         );
         const auto small = lab::native_zone_parameters(array, geometry, std::span(zones).first(1), reserved, 2048);
         check(small.max_open_zones == 1 && small.max_active_zones == 1, "a small volume fits the kernel bounds");
+        const auto finite = [&](auto subset)
+        { return lab::native_zone_parameters(array, geometry, subset, reserved, 2048, true); };
+        rejects([&] { (void)finite(std::span(zones).first(1)); });
+        const auto bounded = finite(std::span(zones).first(2));
+        check(bounded.max_open_zones == 1 && bounded.max_active_zones == 1, "keep both limits below the zone count");
+        const auto unchanged = finite(std::span(zones));
+        check(
+            unchanged.max_open_zones == expected && unchanged.max_active_zones == expected,
+            "the workaround preserves a tighter budget, including during rebuild"
+        );
         rejects([&] { (void)lab::native_zone_parameters(array, geometry, zones, reserved + expected, 2048); });
         rejects([&] { (void)lab::native_zone_parameters(array, geometry, zones, UINT32_MAX, 2048); });
         for (std::uint32_t i = 0; i < reserved; ++i)
@@ -372,6 +382,13 @@ void native_ublk_zone_limits()
         }
         rejects([&] { array.manage_volume("data", expected, zone_op::open); });
         check(array.writable(), "the first admission past the exported budget leaves the array usable");
+        if (expected >= 2 && !rebuild)
+        {
+            array.append_volume("data", 0, byte_buffer(512));
+            array.manage_volume("data", 0, zone_op::close);
+            const auto busy = array.report_volume("data");
+            rejects([&] { (void)finite(std::span(busy).first(2)); });
+        }
     };
     exercise(8, 0, false, 6);
     exercise(128, 0, false, 125);

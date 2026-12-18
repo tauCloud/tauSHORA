@@ -14,7 +14,7 @@ int main(int argc, char** argv)
         ensure(
             argc >= 3 && std::string(argv[1]) == "--disposable-vm",
             "usage: shora_ublk_lab --disposable-vm DEVICE_ID [--cache-file PATH] [--control SOCKET] [--range FIRST "
-            "COUNT] [--read-depth 1..32] [--native-batch-mib 1..256] "
+            "COUNT] [--read-depth 1..32] [--native-batch-mib 1..256] [--finite-zone-limits] "
             "[--probe-grow | --delete-dead | --pool VOLUME GROUPS | --pool-read-only VOLUME GROUPS | --pool-block "
             "VOLUME GROUPS | --pool-block-read-only VOLUME GROUPS | --pool-xfs DATA METADATA GROUPS | "
             "--pool-xfs-read-only DATA METADATA GROUPS | --native VOLUME FILE... | --block VOLUME FILE... | --xfs "
@@ -25,6 +25,7 @@ int main(int argc, char** argv)
         std::optional<std::pair<std::uint32_t, std::uint32_t>> range;
         std::optional<unsigned> read_depth;
         std::optional<unsigned> batch_mib;
+        bool finite_zone_limits = false;
         while (argc > 3)
         {
             std::string option = argv[3];
@@ -36,6 +37,12 @@ int main(int argc, char** argv)
                 ensure(path.empty(), "duplicate export option");
                 path = argv[4];
                 consumed = 2;
+            }
+            else if (option == "--finite-zone-limits")
+            {
+                ensure(!finite_zone_limits, "duplicate --finite-zone-limits");
+                finite_zone_limits = true;
+                consumed = 1;
             }
             else if (option == "--native-batch-mib")
             {
@@ -79,6 +86,7 @@ int main(int argc, char** argv)
         bool block = argc >= 7 && std::string(argv[3]) == "--block";
         bool persistent = pool_mode || paired || block || (argc >= 7 && std::string(argv[3]) == "--native");
         ensure(control_path.empty() || pool_mode, "control socket requires a pool export");
+        ensure(!finite_zone_limits || mode == "--native", "--finite-zone-limits requires --native");
         // The array stages full stripes itself (RFC 0023 S1-12b); this sets its batch size.
         ensure(
             !batch_mib || mode == "--xfs" || mode == "--native",
@@ -197,8 +205,13 @@ int main(int argc, char** argv)
                 // Reserve every non-data zone against the array's logical caps, including on files.
                 auto reserved =
                     paired ? session.array->report_zones().size() - session.array->report_volume(argv[4]).size() : 0;
-                auto data =
-                    std::make_unique<native_backend>(argv[4], session, static_cast<std::uint32_t>(reserved), read_only);
+                auto data = std::make_unique<native_backend>(
+                    argv[4],
+                    session,
+                    static_cast<std::uint32_t>(reserved),
+                    read_only,
+                    finite_zone_limits
+                );
                 backends.push_back(std::move(data));
                 if (paired)
                 {

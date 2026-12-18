@@ -1,0 +1,120 @@
+2026-12-18 | S1.5-B small zoned Btrfs, s1 6c86280 with lab and test changes
+QEMU 8.2.2 TCG, pc-i440fx-8.2 -cpu max -smp 4 -m 4608, no disks or NIC.
+Debian 13.8 initramfs for all kernels. Debian linux-image 6.12.121-1,
+7.3.4-1~bpo13+1 and the earlier Ubuntu generic kernel as a control.
+btrfs-progs 6.14-1, fio 3.39-1, util-linux 2.41.5-0+deb13u1, liburing2 2.9-1,
+Python 3.13.5. Clang 18 release, ublk_lab=y uring=y per_request_durability=n.
+Fresh file members on tmpfs, 32 MiB physical zones. No real power interruption.
+
+SHA-256
+1d041a799fbe403db42d6f7f5b446bf8f8ae61266b7884690fab0d84dcb144b0 vmlinuz-6.12.121+deb13-amd64
+954e792b6f3772e3e73ce4b91dd1ef322cbbc0f330249c79c831ae0c8ce0a6b0 vmlinuz-7.3.4+deb13-amd64
+b9bf9d1463a63a53512e473f3589e66097eb6d40981d6059af231b6ef251a3b9 ubuntu
+e94e4daaaa5f94e7ecd2def8bdd67c3bef8f37cff5a0d0c5bcb1cc46ce45bbd5 shora
+473d2ccc6b62faa03daec0a846233b63513cd0c49920a90b38e20f2983aef753 shora_ublk_lab
+acd04d396096be3836386fa49ac5863f747157c2a2f4b887a51c207627a8328c native-four-drive.py
+
+Positive runs | native-four-drive.py /bin/shora /bin/shora_ublk_lab --small-btrfs N [--finite-zone-limits]
+One VM per kernel, size and mode. All four layouts per VM. Queue limits read from sysfs.
+mkfs.btrfs -f -O zoned, default DUP metadata and system, default mount.
+Each row reached the end of the script's per-layout checks. 16 MiB psync buffered
+write with end_fsync then separate 16 MiB libaio direct write with end_fsync and
+direct read. File and rename fsync, daemon SIGKILL, reassembly and full byte checks.
+Selected JSON fields. Length and capacity in MiB, limits in zones, reopen in ns.
+kernel zones mode layout length capacity open active buffered_bytes direct_write_bytes direct_read_bytes flush_waits fua_waits reopen_ns restart
+6.12.121+deb13-amd64 16 default raid0 128 128 0 0 16777216 16777216 16777216 18 2 739939271 SIGKILL
+6.12.121+deb13-amd64 16 default raid10 64 64 0 0 16777216 16777216 16777216 18 2 1319021469 SIGKILL
+6.12.121+deb13-amd64 16 default raid5 128 96 0 0 16777216 16777216 16777216 18 2 784423226 SIGKILL
+6.12.121+deb13-amd64 16 default raid6 64 64 0 0 16777216 16777216 16777216 18 2 1032930054 SIGKILL
+6.12.121+deb13-amd64 16 finite raid0 128 128 15 15 16777216 16777216 16777216 18 2 1014370528 SIGKILL
+6.12.121+deb13-amd64 16 finite raid10 64 64 15 15 16777216 16777216 16777216 18 2 641068003 SIGKILL
+6.12.121+deb13-amd64 16 finite raid5 128 96 15 15 16777216 16777216 16777216 18 2 991501818 SIGKILL
+6.12.121+deb13-amd64 16 finite raid6 64 64 15 15 16777216 16777216 16777216 18 2 717722324 SIGKILL
+6.12.121+deb13-amd64 32 default raid0 128 128 0 0 16777216 16777216 16777216 18 2 795390088 SIGKILL
+6.12.121+deb13-amd64 32 default raid10 64 64 0 0 16777216 16777216 16777216 18 2 904190368 SIGKILL
+6.12.121+deb13-amd64 32 default raid5 128 96 0 0 16777216 16777216 16777216 18 2 1719351534 SIGKILL
+6.12.121+deb13-amd64 32 default raid6 64 64 0 0 16777216 16777216 16777216 18 2 1022716630 SIGKILL
+6.12.121+deb13-amd64 32 finite raid0 128 128 31 31 16777216 16777216 16777216 18 2 1097358204 SIGKILL
+6.12.121+deb13-amd64 32 finite raid10 64 64 31 31 16777216 16777216 16777216 18 2 896394274 SIGKILL
+6.12.121+deb13-amd64 32 finite raid5 128 96 31 31 16777216 16777216 16777216 18 2 1462966092 SIGKILL
+6.12.121+deb13-amd64 32 finite raid6 64 64 31 31 16777216 16777216 16777216 18 2 774858725 SIGKILL
+7.3.4+deb13-amd64 16 finite raid0 128 128 15 15 16777216 16777216 16777216 19 3 775896728 SIGKILL
+7.3.4+deb13-amd64 16 finite raid10 64 64 15 15 16777216 16777216 16777216 19 3 987991751 SIGKILL
+7.3.4+deb13-amd64 16 finite raid5 128 96 15 15 16777216 16777216 16777216 19 3 947461333 SIGKILL
+7.3.4+deb13-amd64 16 finite raid6 64 64 15 15 16777216 16777216 16777216 19 3 758235691 SIGKILL
+7.3.4+deb13-amd64 32 finite raid0 128 128 31 31 16777216 16777216 16777216 19 3 902244630 SIGKILL
+7.3.4+deb13-amd64 32 finite raid10 64 64 31 31 16777216 16777216 16777216 19 3 1159623521 SIGKILL
+7.3.4+deb13-amd64 32 finite raid5 128 96 31 31 16777216 16777216 16777216 19 3 864365843 SIGKILL
+7.3.4+deb13-amd64 32 finite raid6 64 64 31 31 16777216 16777216 16777216 19 3 661550672 SIGKILL
+7.0.0-44-generic 16 finite raid0 128 128 15 15 16777216 16777216 16777216 19 3 845106493 SIGKILL
+7.0.0-44-generic 16 finite raid10 64 64 15 15 16777216 16777216 16777216 19 3 1271909393 SIGKILL
+7.0.0-44-generic 16 finite raid5 128 96 15 15 16777216 16777216 16777216 19 3 1048777644 SIGKILL
+7.0.0-44-generic 16 finite raid6 64 64 15 15 16777216 16777216 16777216 19 3 969620678 SIGKILL
+7.0.0-44-generic 32 finite raid0 128 128 31 31 16777216 16777216 16777216 19 3 914577560 SIGKILL
+7.0.0-44-generic 32 finite raid10 64 64 31 31 16777216 16777216 16777216 19 3 1390133224 SIGKILL
+7.0.0-44-generic 32 finite raid5 128 96 31 31 16777216 16777216 16777216 19 3 1247118584 SIGKILL
+7.0.0-44-generic 32 finite raid6 64 64 31 31 16777216 16777216 16777216 19 3 1228907062 SIGKILL
+PASS 32 small cases across 8 VMs
+Additional 7.3.4 default 130-zone control --target btrfs --layout raid0
+{"capacity_mib": 128, "export": {"checkpoints": 2, "flush_max_ns": 40069285, "flush_wait_ns": 135498208, "flush_waits": 18, "fua_max_ns": 652844, "fua_wait_ns": 1010171, "fua_waits": 2, "inline_queues": 8, "journal_groups": 22, "journal_transactions": 22, "simulated_queues": 0, "thread_queues": 0, "uring_queues": 0}, "fua": "1", "layout": "raid0", "max_active_zones": "128", "max_open_zones": "128", "members": 4, "read": {"bw_bytes_s": 18538360, "bytes": 67108864, "clat_p99_ns": 1551892480, "depth16_pct": 76.5625, "iops": 17.679558}, "reopen_ns": 1415477085, "restart": "SIGKILL", "target": "btrfs", "write": {"bw_bytes_s": 24218283, "bytes": 67108864, "clat_p99_ns": 834666496, "depth16_pct": 76.5625, "iops": 23.096355}, "write_cache": "write back", "zone_mib": 128}
+
+Negative controls | same script --small-btrfs N --layout raid5 without the flag
+Fresh VM per case. 100 s guest watchdog started before Python, SysRq-w then
+poweroff without sync. Timestamps below are time since boot, not fio duration.
+Selected serial lines. No completed first write or positive result in these runs.
+7.3.4+deb13-amd64 16 zones
+Testing first buffered fsync with DUP and open/active=0
+[  109.037519] task:fio             state:D stack:0     pid:168   tgid:168   ppid:166    task_flags:0x400040 flags:0x00080000
+[  109.037686]  cow_file_range+0x5e4/0x6d0 [btrfs]
+[  109.039732]  btrfs_sync_file+0xa2/0x590 [btrfs]
+[  109.040151]  __x64_sys_fsync+0x13/0x20
+7.3.4+deb13-amd64 32 zones
+Testing first buffered fsync with DUP and open/active=0
+[  110.407304] task:fio             state:D stack:0     pid:170   tgid:170   ppid:168    task_flags:0x400040 flags:0x00080000
+[  110.407392]  cow_file_range+0x5e4/0x6d0 [btrfs]
+[  110.409516]  btrfs_sync_file+0xa2/0x590 [btrfs]
+[  110.409671]  __x64_sys_fsync+0x13/0x20
+7.0.0-44-generic 16 zones
+Testing first buffered fsync with DUP and open/active=0
+[  110.846570] task:fio             state:D stack:0     pid:153   tgid:153   ppid:151    task_flags:0x400040 flags:0x00080000
+[  110.846770]  cow_file_range+0x50f/0x550 [btrfs]
+[  110.852006]  btrfs_sync_file+0xa8/0x630 [btrfs]
+[  110.852442]  __x64_sys_fsync+0x13/0x20
+7.0.0-44-generic 32 zones
+Testing first buffered fsync with DUP and open/active=0
+[  110.371962] task:fio             state:D stack:0     pid:155   tgid:155   ppid:153    task_flags:0x400040 flags:0x00080000
+[  110.372034]  cow_file_range+0x50f/0x550 [btrfs]
+[  110.379979]  btrfs_sync_file+0xa8/0x630 [btrfs]
+[  110.380802]  __x64_sys_fsync+0x13/0x20
+
+Independent null_blk controls | no tauSHORA array or ublk device
+modprobe null_blk nr_devices=0, fresh configfs device for each combination.
+memory_backed=1 blocksize=4096 size=zones*zone_size (MiB) zoned=1 zone_nr_conv=0
+zone_size=length zone_capacity=capacity zone_max_open=open zone_max_active=active power=1
+Same mkfs and mount. One dd if=/dev/zero of=MOUNT/test bs=1M count=1 conv=fsync
+per device. Sample all writers 10 s after starting the last one in each VM.
+PASS = dd exited 0. WAIT = still running with cow_file_range in /proc/PID/stack.
+length capacity zones open active 6.12.121 7.3.4 7.0.0-44
+128 96 32 31 31 PASS PASS PASS
+128 96 32 31 0 PASS PASS PASS
+128 96 32 0 0 PASS WAIT WAIT
+128 96 16 15 15 PASS PASS PASS
+128 96 16 15 0 PASS PASS PASS
+128 96 16 0 0 PASS WAIT WAIT
+128 96 130 128 128 PASS PASS PASS
+128 96 32 24 24 PASS PASS PASS
+128 96 130 0 0 PASS PASS PASS
+64 64 32 31 31 PASS PASS PASS
+64 64 16 15 15 PASS PASS PASS
+64 64 16 0 0 PASS WAIT WAIT
+64 64 16 12 12 PASS PASS PASS
+64 64 32 24 24 PASS PASS PASS
+64 64 32 0 0 PASS WAIT WAIT
+
+Host regression filters | Clang 18 release, GCC 13 release, Clang 18 ASan/UBSan with leak checks
+All three builds passed each filter. Assertions per build
+native ublk                  174
+native zone                   73
+native replacement resources   7
+pool block open budget          7
+The unfiltered serial suite was interrupted. No full-suite result claimed.

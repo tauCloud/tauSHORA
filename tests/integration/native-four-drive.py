@@ -6,6 +6,7 @@ import json
 import mmap
 import os
 from pathlib import Path
+import re
 import shutil
 import signal
 import subprocess
@@ -51,13 +52,15 @@ def teardown(daemon, ident):
 
 
 @contextmanager
-def export(daemon, members, fs, metrics, crash=False):
+def export(daemon, members, fs, metrics, crash=False, finite=False):
     paired = fs == "xfs"
     ids = (28, 29) if paired else (28,)
     for ident in ids:
         if any(Path(f"/dev/ublk{kind}{ident}").exists() for kind in ("b", "c")):
             raise RuntimeError(f"reserved lab ID {ident} is in use")
     mode = ["--xfs", "data", "meta"] if paired else ["--native", "data"]
+    if finite:
+        mode.insert(0, "--finite-zone-limits")
     with tempfile.TemporaryFile() as log:
         def output():
             return os.pread(log.fileno(), os.fstat(log.fileno()).st_size, 0).decode(errors="replace")
@@ -93,7 +96,7 @@ def export(daemon, members, fs, metrics, crash=False):
 
 
 @contextmanager
-def mount(fs, root, create=False):
+def mount(fs, root, create=False, require_dup=False):
     if fs == "raw":
         yield DATA
         return
@@ -104,7 +107,10 @@ def mount(fs, root, create=False):
         run("mount", "-t", fs, "-o", f"rtdev={DATA}", META, mnt)
     else:
         if create:
-            run("mkfs.btrfs", "-f", "-O", "zoned", DATA)
+            output = run("mkfs.btrfs", "-f", "-O", "zoned", DATA)
+            if require_dup and not all(re.search(rf"^\s*{key}:\s+DUP\b", output, re.M)
+                                       for key in ("Metadata", "System")):
+                raise AssertionError(f"expected default DUP metadata and system profiles: {output}")
         run("mount", "-t", fs, DATA, mnt)
     try:
         yield mnt / "payload"
@@ -112,26 +118,28 @@ def mount(fs, root, create=False):
         run("umount", mnt)
 
 
-def fio(path, op):
-    options = ["--zonemode=zbd", "--max_open_zones=8"] if path == DATA else [f"--size={SIZE}"]
+def fio(path, op, size=SIZE, buffered=False):
+    options = ["--zonemode=zbd", "--max_open_zones=8"] if path == DATA else [f"--size={size}"]
+    options += (["--iodepth=1", "--ioengine=psync", "--direct=0"] if buffered
+                else ["--iodepth=16", "--ioengine=libaio", "--direct=1"])
     if op == "write":
         options += ["--end_fsync=1", "--buffer_pattern=0x5a"]
     job, = json.loads(run("fio", "--name=seq", f"--filename={path}", f"--rw={op}", "--bs=1M",
-                          f"--io_size={SIZE}", "--iodepth=16", "--ioengine=libaio", "--direct=1",
+                          f"--io_size={size}",
                           "--fallocate=none", "--eta=never", "--output-format=json", *options,
                           timeout=300))["jobs"]
     stats = job[op]
-    if job["error"] or stats["io_bytes"] != SIZE or stats["total_ios"] != SIZE // MIB:
+    if job["error"] or stats["io_bytes"] != size or stats["total_ios"] != size // MIB:
         raise RuntimeError(f"incomplete fio {op}: {job}")
     return {"bytes": stats["io_bytes"], "bw_bytes_s": stats["bw_bytes"], "iops": stats["iops"],
             "clat_p99_ns": stats["clat_ns"]["percentile"]["99.000000"],
             "depth16_pct": job["iodepth_level"]["16"]}
 
 
-def verify(path):
+def verify(path, size=SIZE):
     expected = b"Z" * MIB
     with path.open("rb") as stream:
-        for offset in range(SIZE // MIB):
+        for offset in range(size // MIB):
             if stream.read(MIB) != expected:
                 raise AssertionError(f"data mismatch at MiB {offset}")
         if path != DATA and stream.read(1):
@@ -189,14 +197,13 @@ def rebuild(cli, daemon, members, fs, root):
             "read_4k_p99_ns": sorted(samples)[(99 * len(samples) - 1) // 100]}
 
 
-def exercise(cli, daemon, layout, fs, root):
+def exercise(cli, daemon, layout, fs, root, small=None, finite=False):
     members = [root / f"member-{i}" for i in range(4)]
     (root / "mnt").mkdir()
     for member in members:
         run(cli, "native-member-create", member, "32", "155", "128")
     run(cli, "native-array-create", layout, "matrix", "152", *members)
-    # More zones than the persisted limit so Linux advertises a finite active-zone budget.
-    run(cli, "native-volume-create", "data", "130", *members)
+    run(cli, "native-volume-create", "data", str(small or 130), *members)
     if fs == "xfs":
         run(cli, "native-volume-create", "meta", "22", *members)
         run(cli, "block-create", "meta", "131072", *members)
@@ -204,19 +211,26 @@ def exercise(cli, daemon, layout, fs, root):
     result = {"layout": layout, "target": fs, "members": 4, "zone_mib": length,
               "capacity_mib": capacity, "export": {}}
     queue = Path("/sys/class/block") / DATA.name / "queue"
-    with export(daemon, members, fs, result["export"]):
+    size = 16 * MIB if small else SIZE
+    with export(daemon, members, fs, result["export"], finite=finite):
         if (int((queue / "chunk_sectors").read_text()) != length * MIB // 512
                 or int(run("blkzone", "capacity", "-c", "1", DATA), 0) != capacity * MIB // 512):
             raise AssertionError("unexpected zone geometry")
         for name in ("max_open_zones", "max_active_zones", "write_cache", "fua"):
             result[name] = (queue / name).read_text().strip()
         expected = "106" if fs == "xfs" else "128"
+        if small:
+            expected = str(small - 1) if finite else "0"
+            result.update(zones=small, metadata="DUP", system="DUP", kernel=os.uname().release)
         if (result["max_open_zones"] != expected or result["max_active_zones"] != expected
                 or result["write_cache"] != "write back" or result["fua"] != "1"):
             raise AssertionError(f"unexpected write-back queue: {result}")
-        with mount(fs, root, create=True) as path:
+        with mount(fs, root, create=True, require_dup=bool(small)) as path:
+            if small:
+                print(f"Testing first buffered fsync with DUP and open/active={expected}", flush=True)
+                result["buffered_write"] = fio(path.with_name("buffered"), "write", size, buffered=True)
             for op in ("write", "read"):
-                result[op] = fio(path, op)
+                result[op] = fio(path, op, size)
             if fs == "raw":
                 # Make a separate synchronous write to the next zone after the fio window.
                 fd = os.open(path, os.O_WRONLY | os.O_DIRECT | os.O_DSYNC)
@@ -228,16 +242,18 @@ def exercise(cli, daemon, layout, fs, root):
                 finally:
                     os.close(fd)
     if fs != "raw":
-        with export(daemon, members, fs, {}, crash=True) as (process, _):
+        with export(daemon, members, fs, {}, crash=True, finite=finite) as (process, _):
             with mount(fs, root):
                 acknowledge(root)
                 process.kill()
                 process.wait(timeout=30)
     start = time.monotonic_ns()
-    with export(daemon, members, fs, {}):
+    with export(daemon, members, fs, {}, finite=finite):
         with mount(fs, root) as path:
             result["reopen_ns"] = time.monotonic_ns() - start
-            verify(path)
+            verify(path, size)
+            if small:
+                verify(path.with_name("buffered"), size)
             if fs != "raw":
                 if ((path.parent / "acked").read_bytes() != b"a" * 4096 + b"b" * 4096
                         or (path.parent / "new").exists()):
@@ -247,7 +263,7 @@ def exercise(cli, daemon, layout, fs, root):
                     stream.seek(length * MIB)
                     if stream.read(4096) != b"D" * 4096:
                         raise AssertionError("lost dsync write")
-    if layout != "raid0" and fs != "raw":
+    if layout != "raid0" and fs != "raw" and not small:
         result["rebuild"] = rebuild(cli, daemon, members, fs, root)
         with export(daemon, members, fs, {}):
             with mount(fs, root) as path:
@@ -264,16 +280,25 @@ def main():
     parser.add_argument("daemon", type=Path)
     parser.add_argument("--layout", choices=LAYOUTS, action="append")
     parser.add_argument("--target", choices=["raw", "xfs", "btrfs"], action="append")
+    parser.add_argument("--small-btrfs", type=int, choices=[16, 32],
+                        help="run the small zoned Btrfs fsync and restart regression only")
+    parser.add_argument("--finite-zone-limits", action="store_true",
+                        help="keep open/active limits below the small Btrfs volume's zone count")
     args = parser.parse_args()
+    if args.small_btrfs and args.target:
+        parser.error("--small-btrfs already selects Btrfs")
+    if args.finite_zone_limits and not args.small_btrfs:
+        parser.error("--finite-zone-limits requires --small-btrfs")
     if (os.geteuid() or not Path("/etc/taushora-disposable-vm").is_file()
             or Path("/sys/class/dmi/id/sys_vendor").read_text().strip() != "QEMU"):
         raise SystemExit("requires the designated disposable QEMU VM")
     run("modprobe", "ublk_drv")
     for layout in args.layout or LAYOUTS:
-        for target in args.target or ("raw", "xfs", "btrfs"):
+        for target in (["btrfs"] if args.small_btrfs else args.target or ("raw", "xfs", "btrfs")):
             root = Path(tempfile.mkdtemp(prefix="taushora-matrix-"))
             print(f"Testing {layout} {target} in {root}", flush=True)
-            exercise(args.binary.resolve(strict=True), args.daemon.resolve(strict=True), layout, target, root)
+            exercise(args.binary.resolve(strict=True), args.daemon.resolve(strict=True), layout, target, root,
+                     args.small_btrfs, args.finite_zone_limits)
             # Leave failed cases intact, including any mount that could not be unmounted.
             shutil.rmtree(root)
 

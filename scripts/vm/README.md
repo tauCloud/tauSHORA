@@ -354,6 +354,31 @@ then check restored redundancy and data on a fresh assembly. Allow time for
 rebuild. Failure retains the scratch directory in the disposable guest.
 See [results and limitations](../../docs/vm-validation.md#s15-four-drive-matrix).
 
+#### Small zoned Btrfs volumes
+
+Use the same disposable guest and write-back build. Only Btrfs tools are
+needed alongside fio, util-linux and the ublk setup for these cases.
+
+```sh
+for zones in 16 32; do
+    python3 tests/integration/native-four-drive.py ./shora ./ublk-lab \
+        --small-btrfs "$zones" --finite-zone-limits || exit 1
+done
+```
+
+Each run covers all four layouts unless restricted with `--layout`. It
+checks default DUP metadata and system profiles, both queue limits, a
+16 MiB buffered write with final fsync, a separate 16 MiB direct write
+and read, and both files plus a synced rename after SIGKILL and reassembly.
+The 130-zone suite covers replacement separately.
+
+On Debian 6.12, omit `--finite-zone-limits` to check the default queue.
+On Backports 7.3.4 and Ubuntu 7.0, the same control with `--layout raid5`
+can block in kernel writeback. Use a fresh VM with a host-side timeout
+for each negative control. Capture blocked tasks with SysRq-w from the
+guest before discarding it. A userspace timeout alone can leave a stuck
+mount. See the [kernel comparison](../../docs/vm-validation.md#btrfs-small-volume-retest).
+
 ## Pool block translation and paired XFS
 
 Create the pool's native metadata volume first, then use `pool-block-create`
