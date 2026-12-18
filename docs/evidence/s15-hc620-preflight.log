@@ -1,0 +1,55 @@
+2026-12-18 | S1.5-C / S1-20 preparation, s1 bf9d381 with benchmark scripts
+Status BLOCKED for destructive runs. No physical benchmark samples.
+The NAS used a separate QEMU system disk. No writes, resets, formatting, cache
+changes or mount operations were directed at the HC620s or the NVMe device.
+This record omits the host address, disk identifiers, usernames and paths.
+
+Debian 13.7 amd64, Linux 7.3.4+deb13-amd64
+BLK_DEV_ZONED=y BLK_DEV_UBLK=m BTRFS_FS=m XFS_FS=m XFS_RT=y DM_ZONED=m
+fio 3.39-1, liburing2 2.9-1, util-linux 2.41.5-0+deb13u1
+mdadm 4.4-11, dm-zoned-tools 2.2.2-1+b1, dmsetup 2:1.02.205-2
+sdparm 1.12-2, btrfs-progs 6.14-1
+System mkfs.xfs 6.13.0 rejected -r zoned=1. Isolated Debian xfsprogs
+7.2.0-1 mkfs.xfs accepted this option under -N with no device specified.
+It reported the missing data device as expected. No filesystem was created.
+The 7.2 package SHA-256 matched the signed Debian forky Packages index.
+The lab required the disposable QEMU marker. It was absent and remains required.
+
+SHA-256
+954e792b6f3772e3e73ce4b91dd1ef322cbbc0f330249c79c831ae0c8ce0a6b0  vmlinuz
+383b58e9f8fc2a0bfc9270fae73ac9491eefd0b375da9b79c57a7abeeff566ef  fio
+aeb4a7a99af6540eb8818ccf8cd1238cda0e4122aeb49d39ce3b8429a12f0c5b  mkfs.btrfs
+72453d0e64fd521be11f49efc9a54ad8e6db77f9660295843ffe76336c80f8ac  system mkfs.xfs
+bfc39ebd7e9a71202c21197d2ec5a1d697664d0b038dd3766bf209f36d76198f  xfsprogs_7.2.0-1_amd64.deb
+85180ad8940720aefbca45e7b78851c3aa935bc18a480a5f8a3ca35262065f96  isolated mkfs.xfs
+cd6923e28a4a332013c76bbac67aa9bc4c2fbaa8d7d3e2f2033a90c8ac07f37f  sdparm
+e94e4daaaa5f94e7ecd2def8bdd67c3bef8f37cff5a0d0c5bcb1cc46ce45bbd5  shora
+473d2ccc6b62faa03daec0a846233b63513cd0c49920a90b38e20f2983aef753  shora_ublk_lab
+
+Read-only inventory.py (nonzero, four findings)
+Four unique SAS HSH721414AL42M0, firmware A10B, 4096/4096 bytes, 14000519643136 bytes each.
+Each reported 52156 zones of 256 MiB full capacity, 524 conventional and 51632
+sequential-write-required. Open/active 128/0, WCE=1, write back, FUA=1, mq-deadline.
+No visible partition, mount, swap, holder or detected signature on the four HDDs.
+One separate Intel SSDPEL1K375GA E2010600 visible. Its contents were not checked.
+
+role    empty   implicit-open   closed   full   nonempty
+hdd0    51491              17       13    111        141
+hdd1    51495              20        9    108        137
+hdd2    51494              20       10    108        138
+hdd3    51487              19       13    113        145
+Each disk failed the empty-zone check. The 131 GiB conventional prefix contents
+were not checked for zeroes. These results do not establish ownership or data value.
+
+Offline checks
+All 132 unbound fio templates parsed on both fio 3.36 and 3.39. No fio jobs ran
+against the disks. Six Python tests passed locally and on the NAS with fake
+inventory and synthetic scoring cases. The rehearsal used private temporary
+sparse files on the system filesystem. Four 512-byte-sector file members with
+256 MiB zones per case, 64 KiB stripe unit, 130 data + 22 metadata zones.
+Both environments returned the same lengths, capacities and v8 checkpoint budgets.
+layout   length_MiB   capacity_MiB   required_bytes   limit_bytes   replacement_bytes
+raid0          1024           1024            47134        196608                   0
+raid10          512            512            47134        196608                4096
+raid5          1024            768            47134        196608                4096
+raid6           512            512            47134        196608                4096

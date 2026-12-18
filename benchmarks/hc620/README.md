@@ -1,0 +1,129 @@
+# S1.5-C · Four HC620 drives
+
+This directory prepares the [S1-20 measurements](../../docs/roadmap.md#s1-20-hc620-acceptance).
+It does not provision real media or run a workload. Permission to inspect a disk does
+not authorise writing it. The [preparation record](../../docs/evidence/s15-hc620-preflight.log)
+is separate from hardware performance results.
+
+## Before reserving the disks
+
+From the repository root with Python 3.11 or later, prepare a new directory on the
+system disk. No root access or block device is required.
+
+```sh
+python3 -m unittest discover -s benchmarks/hc620
+python3 benchmarks/hc620/rehearse.py /path/to/shora
+python3 benchmarks/hc620/acceptance.py plan local/s1-20
+for job in local/s1-20/jobs/*.fio.in; do fio --parse-only "$job" || exit 1; done
+```
+
+The rehearsal uses four fresh sparse files in a temporary directory per layout.
+Each file has a 1 GiB metadata reservation and 155 simulated 256 MiB zones.
+Use a filesystem with sparse file support and at least 40 GiB **per-file size**
+support. The CLI checks a 152-zone array, a 130-zone data volume and a 22-zone
+metadata volume backing a 131072-block conventional export. It reads back the
+checkpoint budget and geometry. File members use 512-byte sectors and unlimited
+hardware slots. This checks the layout only.
+
+On the designated host, use explicit whole-disk WWN links for all four SAS
+members, in stable slot order. With util-linux, sdparm and access to the disks,
+run the following from a trusted copy. Keep stderr private.
+
+```sh
+sudo python3 -B benchmarks/hc620/inventory.py "$HDD0" "$HDD1" "$HDD2" "$HDD3" \
+    > inventory.json 2> inventory.private.log
+```
+
+This reuses the read-only checks from the [CMR harness](../cmr/README.md).
+It checks identities, claims, partitions, mounts, swap, signatures, WCE,
+queue limits and the full zone map. Exit nonzero means stop and investigate.
+JSON contains pseudonymous WWN hashes. Keep it with the private run log.
+No inventory can guarantee that a disk is disposable. Even a successful
+report does not verify the contents of the 131 GiB conventional prefix.
+The native initializer requires all of it to be zero and all sequential
+zones empty. Member ceiling tests leave written zones behind.
+
+Before any writes, obtain explicit approval for the exact four drives,
+the Optane range if used, and each destructive transition between stacks.
+Recheck identities and usage immediately before each transition. Verify
+the system disk and result directory are separate. Keep the daemon's
+disposable QEMU guard in place. A marker file, root access or absence of
+signatures alone is insufficient to designate a machine for destructive tests.
+
+## Short run sheet
+
+Use the same kernel, fio, firmware, WCE, member order, scheduler, stripe policy,
+cache policy and placement range across repetitions. Record package versions,
+kernel and binary SHA-256, actual queue backend and counters. Pin the write-back
+build with per-request durability disabled. Use the same four drives throughout.
+
+1. Measure HDD0, then all four in parallel. The first sequential zone is 524.
+   Use 32 GiB **per member**. Re-establish the same empty range before each
+   repetition. Check all four independent fio jobs finish. The four-job ceiling
+   uses total payload divided by the window from first start to last finish.
+2. For each RAID0/10/5/6 use a fresh native raw volume, zoned XFS with protected
+   same-array conventional metadata, and zoned Btrfs with default DUP. Keep
+   64 KiB native stripe units and 130 data zones. For XFS use the paired
+   allocation above and a formatter accepting `-r rtdev=...,zoned=1`.
+   Check the actual open/active limits and checkpoint fit. Record any different
+   allocation. Do not substitute a loop-backed metadata device.
+3. Repeat ext4 and XFS on the matching dm-zoned stack. The reference configuration
+   has one dm-zoned target per HDD, fresh 40 GiB slices, md metadata 1.2,
+   256 KiB chunks, RAID10 n2, a 60 GiB origin and dm-cache in writethrough
+   mode with smq, 64 KiB cache blocks, 8 GiB Optane data and 64 MiB metadata.
+   Ensure md is healthy and idle. Reset or rotate dm-zoned buffers between groups
+   and record their generation and free space. A new slice alone does not
+   establish a fresh buffer state. Historical results cannot fill new rows.
+
+Templates use libaio, direct 1 MiB I/O at QD16, one job per target, seed 47011
+and final fsync on writes. Run three independent repetitions, each write
+immediately followed by its read. Follow `measurements.csv` order. Keep the
+unbound templates for review. Bind copies only after checking the target.
+
+| Placeholder | Binding | Range |
+|---|---|---|
+| `@HDD0@` … `@HDD3@` | Approved member WWN links | Zones 524–651 inclusive |
+| `@EXPORT@` | Checked standalone zoned ublk export | Starts at logical zone zero |
+| `@FILE@` | Fresh 32 GiB sparse regular file on the verified mount | Same file for the read |
+
+All jobs disallow file creation. Pre-size a fresh sparse test file before the
+write, outside the timed interval. Use simple paths without fio metacharacters.
+Raw jobs use zbd. RAID5 needs 43 × 1024 MiB address space for 32 GiB of payload
+because only 768 MiB per zone is writable. The other raw jobs cover 32 GiB.
+Do not truncate, reset or remount between write and read. Verify a recorded digest
+after reassembly separately from measured I/O.
+
+For each reviewed, bound job, collect fio JSON with `--output-format=json`
+and `--output=.../results/NAME.json` where NAME drops `.fio.in`. Use
+`--readonly` for reads. Keep options in the job file. Record member counter
+deltas and timestamps independently for application completion, final sync and
+return to baseline dirty cache level. Leave unavailable values explicitly
+unknown. fio end_fsync alone cannot separate these times.
+
+```sh
+python3 benchmarks/hc620/acceptance.py report local/s1-20 > local/s1-20/short.csv
+```
+
+The report requires 132 matching jobs (66 write/read pairs, with four workers
+in each parallel job). It checks job names, option sets, fio version consistency,
+error status, I/O count and bytes. Exit 2 means invalid or missing input,
+1 means a throughput miss, 0 means all **short rate** targets were met.
+It reports min/median/max MiB/s, worst per-job total latency p99 in ms and
+median efficiency against the matching repetition's four-member ceiling
+scaled by data width / 4. Use median raw write rates against 800/400/550/400
+MiB/s in layout order. For each filesystem and direction require a strict
+improvement over the faster of the two matching dm baseline medians.
+
+## Remaining evidence
+
+The CSV cannot validate physical identity, placement, data integrity, cache
+state or persistence. Review the run sheet and actual telemetry alongside it.
+Keep raw files private. Publish only scrubbed templates, summaries and hashes
+without device names, serials, WWNs, host details or paths.
+
+Repeat after cache saturation and at 90–95% **tested-volume** occupancy. Record
+volume size, actual occupancy, GC progress where supported, sustained rates,
+p99, physical write bytes / payload bytes, peak RSS, recovery time and foreground
+latency during rebuild. A replacement requires separately designated media.
+Keep random overwrite on conventional layers. The 130-zone export does not
+establish full-drive behaviour. Physical power interruption belongs to S1.5-D.

@@ -1,3 +1,9 @@
+# HC620 hardware acceptance
+
+The [S1.5-C run sheet](hc620/README.md) covers read-only disk inspection,
+sparse-file layout checks, generation of unbound fio jobs and scoring the
+three-repetition short matrix. Physical performance results are pending.
+
 # Reclaiming conventional-volume workload
 
 `block-steady` measures a finite, verified workload on fresh regular-file zoned
