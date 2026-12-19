@@ -22,6 +22,12 @@ public:
         return default_depth;
     }
 
+    // The queue should wake promptly to service a partially filled batch.
+    virtual bool buffered() const
+    {
+        return false;
+    }
+
     virtual bool poll()
     {
         return false;

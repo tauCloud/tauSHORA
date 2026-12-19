@@ -1,6 +1,7 @@
 #pragma once
 // Conventional export of a translated block volume.
 #include "pool_backend.hpp"
+#include "random_writeback.hpp"
 
 #include <utility>
 
@@ -9,6 +10,7 @@ namespace tau::shora::lab
 class block_export_backend final : public export_backend
 {
     std::unique_ptr<tau::shora::block_volume> block_;
+    std::optional<random_writeback> writeback_;
     bool read_only_;
     bool deferred_ = false, failed_ = false;
     std::uint64_t gc_steps_ = 0, gc_copies_ = 0, gc_reclaimed_ = 0, deferred_requests_ = 0;
@@ -59,7 +61,9 @@ public:
     std::vector<int> batch(int cfd, std::span<const unsigned> tags, const ublksrv_io_desc* desc) override
     {
         using namespace tau::shora;
-        if (tags.size() < 2)
+        // Preserve the queue order across a staged prefix. The single-tag
+        // path drains before reads, discards, large writes or barriers.
+        if (tags.size() < 2 || buffered() || (writeback_ && writeback_->failed()))
         {
             return {};
         }
@@ -213,8 +217,17 @@ public:
                || block_->writable();
     }
 
+    bool buffered() const override
+    {
+        return writeback_ && writeback_->pending();
+    }
+
     bool poll() override
     {
+        if (buffered() && !writeback_->failed())
+        {
+            writeback_->poll();
+        }
         std::unique_lock<std::mutex> administration;
         if (pool_session_)
         {
@@ -256,9 +269,27 @@ public:
         return export_backend::deferred;
     }
 
-    void set_cache(std::shared_ptr<tau::shora::record_cache> cache)
+    void set_cache(std::shared_ptr<tau::shora::record_cache> cache, bool writeback)
     {
-        block_->set_cache(std::move(cache));
+        // Called once, before the queue starts. Allocate before attaching so
+        // allocation failure can fall back to a fully uncached export.
+        if (writeback)
+        {
+            ensure(!pool_session_ && !read_only_, "write-back requires a writable standalone volume");
+            random_writeback buffer(*block_);
+            block_->set_cache(std::move(cache), tau::shora::block_volume::cache_admission::random);
+            writeback_.emplace(std::move(buffer));
+            return;
+        }
+        block_->set_cache(std::move(cache), tau::shora::block_volume::cache_admission::random);
+    }
+
+    void finish() override
+    {
+        if (writeback_)
+        {
+            writeback_->drain();
+        }
     }
 
     void close() override
@@ -281,7 +312,8 @@ public:
     // session failed: pool_session::maintain checks its groups on the main thread.
     bool failed() const override
     {
-        return array_ ? array_->poisoned() : pool_session_ && pool_session_->failed;
+        return (writeback_ && writeback_->failed())
+               || (array_ ? array_->poisoned() : pool_session_ && pool_session_->failed);
     }
 
     void maintain() override
@@ -366,6 +398,12 @@ public:
         try
         {
             auto op = io.op_flags & 0xff;
+            const bool stage =
+                writeback_ && op == UBLK_IO_OP_WRITE && !(io.op_flags & UBLK_IO_F_FUA) && io.nr_sectors == 8;
+            if (writeback_ && !stage)
+            {
+                writeback_->drain();
+            }
             if (op == UBLK_IO_OP_FLUSH)
             {
                 block_->flush();
@@ -408,6 +446,11 @@ public:
                 if (std::cmp_not_equal(n, bytes.size()))
                 {
                     return -EIO;
+                }
+                if (stage)
+                {
+                    writeback_->stage(lba, bytes);
+                    return static_cast<int>(bytes.size());
                 }
                 if (!block_->try_write(lba, bytes))
                 {

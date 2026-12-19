@@ -1591,15 +1591,22 @@ As delivered (S1-15):
   (10.2: `native_stripe_verify_on_read` and two blocks of `joined_block_checkpoints`) set
   `stripe_cache_bytes = 0`. Only partial shards and read-ahead are inserted; `fragment_cache` and `enable_fragment_cache` are gone (prepared reads use the
   cache). The cache's mutex is an unranked leaf.
-- **Read-ahead** refills once half the window is consumed, so each refill is one large member read. A
-  stream's window is at most `stripe_cache_bytes / (2 × tracked streams)`, so all windows together fit half
+- **Read-ahead** refills once half the window is consumed. A
+  stream's window is at most `stripe_cache_bytes / (2 × tracked streams)`, so ordinary windows together fit half
   the cache, and a read-ahead shard a demand read consumes is dropped: eight interleaved streams read 100%
   of their demand from the members (`native read cache`). A discarded window (a retry, an error) is read
   again. Prefetch shares the demand read's batch: reads stay synchronous. Read-ahead CRC lookups may load
   cold checksum pages under L4 shared (R4), like demand ones.
-- **RAID10**: per read, one copy per data shard: the one other threads have fewer reads in flight on,
-  then the copy whose last read ends where this one starts, then the stripe's parity. A sequential stream
-  therefore stays on one copy and never seeks between them.
+- **RAID10.** Demand chooses the eligible copy with fewer reads in flight, then the one whose
+  last read ends at this start, then stripe parity. S1.5-C shares the read-ahead budget among
+  sequential streams seen within the last `readahead_streams` observations. An isolated probe
+  cannot permanently shrink the window. Refill on the half-window boundary. Over successive
+  refills one idle, healthy member reads the first span and its partner prefetches the next span
+  at the same relative offsets, with at least 1 MiB of work for the partner. Each span is bounded
+  by half the sealed region, 256 MiB and one quarter of the per-stream cache share. Both reads
+  share the pinned band, checksum snapshot and in-flight budget. A dropped or corrupt prefetch
+  leaves normal demand handling intact. The lab uses an 8 MiB window, a 1 GiB verified cache
+  ceiling and a 256 MiB in-flight limit for RAID10. Library defaults stay unchanged.
 - **Liveness**: a read waits for no ticket, no commit and no job; only for L4 shared during its snapshot
   (writer-preferring, so behind a capture or a checkpoint's critical section) and its own I/O. Inline
   queues run under one engine lock, so a stalled device stalls every inline queue (unchanged).
@@ -1851,8 +1858,8 @@ Deferred until after S1-20:
 - **ublk queue stalls.** Complete FUA and FLUSH tags without blocking the queue thread: such a tag
   completes once `durable >= target`, so commits overlap with new tags (7.5, S1-16). Replace the
   100 µs poll with an eventfd that the array signals when the thread's requests can progress.
-- **Measurements on HC620**: the cost of the FUA and FLUSH queue stall, and RAID10's per-shard copy
-  choice (8, as delivered in S1-15).
+- **Measurements on HC620.** Quantify the cost of the FUA and FLUSH queue stall and follow up
+  the [RAID10 sequential retest](../hc620-raid10.md) with concurrent readers.
 - **Array-wide overlay budget.** Each deferred index bounds its own overlay, but nothing bounds their
   sum: 4096 dirty nodes are about 15 MiB per block map, so 63 maps could hold about 0.9 GiB. An
   array-wide budget would checkpoint when the sum reaches it.

@@ -392,6 +392,102 @@ void native_read_cache()
     }
 }
 
+// Refill a long stream from both mirrors across a cached gap ahead of demand.
+// Each physical byte should be read only once.
+void native_raid10_stream()
+{
+    const raid_config config{raid_layout::raid10, 4};
+    native_rig rig(config);
+    for (std::uint32_t i = 0; i < config.members; ++i)
+    {
+        rig.media[i] = std::make_shared<zoned_media_image>(
+            "disk-" + std::to_string(i),
+            physical_geometry{512, 16384, 16384, 0, 0},
+            6
+        );
+    }
+    auto data = pattern(16_MiB, 9);
+    for (std::size_t i = 0; i < data.size(); i += 64_KiB)
+    {
+        data[i] = static_cast<std::uint8_t>(i / 64_KiB);
+    }
+    for (const bool missing : {false, true})
+    {
+        rig.restart(missing ? std::set<std::uint32_t>{0} : std::set<std::uint32_t>{});
+        std::array<std::shared_ptr<native_io_counts>, 4> counts;
+        rig.devices.clear();
+        for (std::size_t i = 0; i < counts.size(); ++i)
+        {
+            counts[i] = std::make_shared<native_io_counts>();
+            if (rig.simulated[i])
+            {
+                rig.devices.push_back(std::make_shared<counted_zoned_device>(rig.simulated[i], counts[i]));
+            }
+        }
+        auto read_stream = [&](stripe_array& a)
+        {
+            // Probing many unrelated offsets before fio used to leave every
+            // stream slot occupied, permanently capping read-ahead at 2 MiB.
+            for (unsigned i = 0; i < 16; ++i)
+            {
+                (void)a.read(blocks(16_MiB) + 8 * i, 1);
+            }
+            for (const auto& c : counts)
+            {
+                c->read = 0;
+            }
+            for (std::size_t at = 0; at < data.size(); at += 1_MiB)
+            {
+                const auto bytes = a.read(at / 512, blocks(1_MiB));
+                check(std::ranges::equal(bytes, std::span(data).subspan(at, 1_MiB)), "mirror stream bytes");
+            }
+            check(a.read_stats().degraded == 0, "no decode needed on a usable pair");
+            for (std::size_t i = 0; i < 2; ++i)
+            {
+                const auto primary = counts[i]->read;
+                const auto replica = counts[i + 2]->read;
+                check(primary + replica == data.size() / 2, "no duplicate mirror I/O");
+                if (missing && i == 0)
+                {
+                    check(primary == 0, "a missing mirror is never scheduled");
+                }
+                else
+                {
+                    check(std::min(primary, replica) >= 1_MiB, "a long refill uses both idle copies");
+                }
+            }
+        };
+        if (!missing)
+        {
+            stripe_array a(rig.metadata.create(), rig.devices, 4, 64_KiB);
+            for (std::size_t at = 0; at < data.size(); at += 1_MiB)
+            {
+                a.append(0, std::span(data).subspan(at, 1_MiB));
+            }
+            a.flush();
+            read_stream(a);
+            a.close();
+        }
+        else
+        {
+            stripe_array a(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
+            read_stream(a);
+        }
+    }
+    rig.restart();
+    array_options options;
+    options.read_inflight_bytes = 3_MiB;
+    options.readahead_window = 2_MiB;
+    stripe_array limited(checkpoint_store::assemble(rig.metadata.devices), rig.devices, options);
+    for (std::size_t at = 0; at < data.size(); at += 1_MiB)
+    {
+        auto bytes = limited.read(at / 512, blocks(1_MiB));
+        check(std::ranges::equal(bytes, std::span(data).subspan(at, 1_MiB)), "optional mirror refill can be dropped");
+    }
+    const auto stats = limited.read_stats();
+    check(stats.prefetch_dropped && stats.prefetched, "charge the second span to the same in-flight limit");
+}
+
 // RAID10 (8): the copy with fewer reads in flight; on a tie the copy whose last read ends where this one
 // starts, else the one the stripe's parity names. A missing member or pending target is never chosen.
 void native_raid10_choice()

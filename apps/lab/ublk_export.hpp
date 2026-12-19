@@ -228,7 +228,12 @@ public:
                         }
                         // Requests in flight are delivered only by polling the array on this thread, which
                         // nothing wakes: every 100 us while any is in flight (RFC 0023 7.5).
-                        __kernel_timespec timeout{0, busy ? 100000 : progress ? 1000000 : 100000000};
+                        __kernel_timespec timeout{
+                            0,
+                            busy                                 ? 100000
+                            : (progress || backend_->buffered()) ? 1000000
+                                                                 : 100000000
+                        };
                         io_uring_cqe* cqe = nullptr;
                         int ret = io_uring_wait_cqe_timeout(&queue.ring, &cqe, &timeout);
                         if (ret == -ETIME || ret == -EINTR)

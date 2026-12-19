@@ -13,7 +13,8 @@ int main(int argc, char** argv)
     {
         ensure(
             argc >= 3 && std::string(argv[1]) == "--disposable-vm",
-            "usage: shora_ublk_lab --disposable-vm DEVICE_ID [--cache-file PATH] [--control SOCKET] [--range FIRST "
+            "usage: shora_ublk_lab --disposable-vm DEVICE_ID [--cache-file PATH] [--random-writeback] [--control "
+            "SOCKET] [--range FIRST "
             "COUNT] [--read-depth 1..32] [--native-batch-mib 1..256] [--finite-zone-limits] "
             "[--probe-grow | --delete-dead | --pool VOLUME GROUPS | --pool-read-only VOLUME GROUPS | --pool-block "
             "VOLUME GROUPS | --pool-block-read-only VOLUME GROUPS | --pool-xfs DATA METADATA GROUPS | "
@@ -26,6 +27,7 @@ int main(int argc, char** argv)
         std::optional<unsigned> read_depth;
         std::optional<unsigned> batch_mib;
         bool finite_zone_limits = false;
+        bool random_writeback = false;
         while (argc > 3)
         {
             std::string option = argv[3];
@@ -37,6 +39,12 @@ int main(int argc, char** argv)
                 ensure(path.empty(), "duplicate export option");
                 path = argv[4];
                 consumed = 2;
+            }
+            else if (option == "--random-writeback")
+            {
+                ensure(!random_writeback, "duplicate --random-writeback");
+                random_writeback = true;
+                consumed = 1;
             }
             else if (option == "--finite-zone-limits")
             {
@@ -95,6 +103,10 @@ int main(int argc, char** argv)
         ensure(!read_depth || pool_block || block, "--read-depth requires a conventional block export");
         ensure(!range || (pool_mode && !pool_block), "range requires a zoned pool export");
         ensure(cache_path.empty() || block || paired || pool_block, "cache requires a conventional block export");
+        ensure(
+            !random_writeback || (block && !cache_path.empty() && !tau::shora::per_request_durability),
+            "--random-writeback requires --block, --cache-file and volatile write-back support"
+        );
         bool delete_dead = argc == 4 && std::string(argv[3]) == "--delete-dead";
         bool probe_grow = argc == 4 && !delete_dead;
         ensure(persistent || argc == 3 || probe_grow || delete_dead, "invalid backend arguments");
@@ -235,10 +247,11 @@ int main(int argc, char** argv)
                 {
                     if (auto* block_backend = dynamic_cast<block_export_backend*>(backend.get()))
                     {
-                        block_backend->set_cache(cache);
+                        block_backend->set_cache(cache, random_writeback);
                     }
                 }
-                std::cout << "cache_mode=disposable-write-through cache_slots=" << cache->stats().slots << '\n';
+                std::cout << "cache_mode=disposable-write-through cache_slots=" << cache->stats().slots
+                          << " admission=random ram_writeback=" << random_writeback << '\n';
             }
             catch (const tau::shora::error& error)
             {

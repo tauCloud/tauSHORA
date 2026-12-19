@@ -92,10 +92,18 @@ dm-zoned control by 32.5%–180.9% in the [short matrix](../benchmarks/results/s
 The [follow-up controls](hc620-dm-controls.md) cover both filesystems with
 and without dm-cache plus cached 4 KiB random I/O at QD1 and QD32. Comparing
 the previous native results against the faster uncached control gives 14/16.
-Both RAID10 reads trail the 502.65 MiB/s reference by about 8.5%. Prioritise
-mirror read distribution, RAID0/10 write tails and sustained runs after
-dm-zoned buffer saturation. Track Btrfs memory over time against the NAS
-memory budget. Report random cache effects only after a matched uncached run.
+Both previous RAID10 reads trailed the 502.65 MiB/s reference by about 8.5%.
+The [RAID10-only retest](hc620-raid10.md) reached 688.215 MiB/s raw,
+688.765 MiB/s on XFS and 670.089 MiB/s on Btrfs. Both filesystems now
+beat that reference. The table below preserves the earlier four-layout run.
+Track higher raw and Btrfs read p99, RAID0/10 write tails, sustained runs
+after dm-zoned buffer saturation and Btrfs RSS under long loads.
+
+The [experimental translated cache policy](durability.md#experimental-ublk-cache-policy)
+now bypasses bulk scans and optionally batches small writes in volatile RAM.
+Next, measure cold and warm random I/O against the same uncached export,
+including the final sync, GC and HDD-only recovery. Keep those results separate
+from the kernel dm-cache controls.
 
 Use the [run sheet and fio templates](../benchmarks/hc620/README.md) for the
 short sequential matrix. The preflight and sparse-file layout checks do not
@@ -147,8 +155,8 @@ RFC 0023 records these for after the HC620 runs (section 13 and the "as delivere
 - **Non-blocking FUA and FLUSH in the ublk lab.** A FUA write or a FLUSH currently stalls its whole
   ublk queue while it commits. Such tags should complete once their target is durable while new tags
   start, and an eventfd signalled by the array should replace the 100 µs poll (7.5).
-- **Measurements on HC620**: how much the queue stall costs, and how RAID10's per-shard copy choice
-  behaves on real disks.
+- **Measurements on HC620.** Quantify the queue stall and measure RAID10 read tails
+  with concurrent streams and a missing member.
 - **Array-wide overlay memory budget.** Each deferred index bounds its own overlay, but nothing
   bounds their sum (about 15 MiB per block map at 4,096 dirty pages).
 - **`zone_write_depth > 1`.** S1 keeps one write in flight per member band with large transfers;

@@ -235,6 +235,39 @@ Its `--summary` output groups by layout, filesystem, cache mode, direction
 and depth. Latency columns use total fio latency in ms. Cache counters and
 disk activity include the 10 s ramp. Timed fio statistics exclude it.
 
+## RAID10 mirror reads
+
+Use `python3 benchmarks/hc620/raid10.py DIRECTORY` on an extracted
+[RAID10 series](../../docs/hc620-raid10.md#复算). It checks the fio options,
+geometry, queue count, sampled verification records and member counters for
+all 18 jobs. Each member traffic field counts 512-byte sectors in array order.
+The peak RSS and next export open time describe a write/read pair and repeat
+on both rows. Preserve the original four-layout matrix separately.
+
+## Follow-up on cache admission
+
+Use a conventional translated RAID10 volume for the lab experiment. Compare
+the same export without a cache, with `--cache-file PATH`, and with
+`--cache-file PATH --random-writeback` before `--block`. Use a disposable
+cache file on a dedicated filesystem. Keep the kernel dm-cache runs in
+their own series. See the [ordering contract](../../docs/durability.md#experimental-ublk-cache-policy).
+
+1. Start each repetition with the same volume occupancy and a fresh attachment.
+   Count **usable** cache bytes as slots × 4096. Record file size separately.
+   Write and read the 32 GiB sequential file first. Check record-cache counters
+   and Optane traffic across this phase to catch unintended bulk admissions.
+2. Use the 4 KiB direct I/O options from `dmrandom.options` at QD1 and QD32.
+   Recreate starting state for each direction and depth. Compare cold and
+   warmed reads on an identical LBA sequence. Then run a longer overwrite
+   exceeding the usable cache size, recording one-second bandwidth, latency,
+   cache activity and member sectors. Track GC and confirm the working set
+   actually exceeds the cache before reporting steady state.
+3. Time application completion, final fsync and shutdown separately. Record
+   p50, p95, p99, p99.9 and maximum latency alongside the recovery time.
+   Reopen without the cache and verify the final synced contents. Repeat at
+   90–95% tested-volume occupancy. An earlier completion alone does not
+   demonstrate faster durable writes.
+
 ## Remaining evidence
 
 The CSV cannot validate physical identity, placement, data integrity, cache

@@ -31,6 +31,13 @@ inline native_session open_native(const std::vector<std::string>& paths, bool re
     }
     array_options options;
     options.zone_batch_bytes = static_cast<std::uint64_t>(batch_mib) << 20;
+    if (store.config().layout == raid_layout::raid10)
+    {
+        // Keep the next mirror span in cache while the first is consumed.
+        options.stripe_cache_bytes = 1024_MiB;
+        options.read_inflight_bytes = 256_MiB;
+        options.readahead_window = 8_MiB;
+    }
     auto array = std::make_shared<stripe_array>(std::move(store), members.data, options);
     // Index reconstruction is part of metadata assembly before exposing writes.
     // A paused native data-copy job remains paused through this preparation.
@@ -255,8 +262,11 @@ public:
         std::cout << "native_staging requests=" << stats.staged << " batches=" << stats.batches
                   << " forced=" << stats.forced << " timed=" << stats.timed << " budget_waits=" << stats.budget_waits
                   << " peak_member_writes=" << stats.peak_member_writes << '\n';
+        const auto reads = array_->read_stats();
         std::cout << "native_read batches=" << read_batches_ << " coalesced_tags=" << read_tags_
-                  << " parallel_random_tags=" << random_tags_ << '\n';
+                  << " parallel_random_tags=" << random_tags_ << " member_reads=" << reads.member_reads
+                  << " cache_hits=" << reads.cache_hits << " prefetched=" << reads.prefetched
+                  << " prefetch_dropped=" << reads.prefetch_dropped << " degraded=" << reads.degraded << '\n';
     }
 
     void close() override

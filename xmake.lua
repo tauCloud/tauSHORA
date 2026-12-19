@@ -98,6 +98,10 @@ if has_config("tests") then
         end
         add_deps("tau_shora")
         add_links("pthread")
+        if has_config("ublk_lab") then
+            add_defines("TAU_SHORA_TEST_UBLK_LAB")
+            add_links("uring")
+        end
         add_tests("core")
 end
 if has_config("fuzzers") then

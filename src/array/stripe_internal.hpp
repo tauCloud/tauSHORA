@@ -678,13 +678,15 @@ struct stripe_array::read_state
     void clear();
     // Records a read of array bytes [start, end) and returns the array bytes to read ahead, below `bound`
     // (the zone's sealed end); empty when none. They are charged to `inflight`, or dropped over its budget.
-    // Each stream's window is at most limit / (2 x tracked streams), so the windows together take at most
-    // half the cache and read-ahead is consumed before it is evicted.
+    // Divide half the cache among tracked streams. RAID10 counts only recent sequential streams
+    // so old partition probes cannot indefinitely prevent a two-member refill.
     std::pair<std::uint64_t, std::uint64_t> advance(
         std::uint64_t start,
         std::uint64_t end,
         std::uint64_t bound,
-        std::uint64_t stripe
+        std::uint64_t stripe,
+        bool mirrored,
+        std::uint64_t& mirror_span
     );
     // The read-ahead [from, to) of the stream now at `next` was discarded (a retry or an error): it is read
     // again next time.

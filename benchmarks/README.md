@@ -11,6 +11,8 @@ The [filesystem measurements](../docs/hc620-filesystems.md) include
 [full short matrix](results/s15-hc620-short.csv) for all four layouts.
 The [dm-zoned follow-up](../docs/hc620-dm-controls.md) compares sequential
 I/O with and without dm-cache and includes [cached random IOPS and latency](results/s15-hc620-dm-summary.csv).
+The [RAID10 retest](../docs/hc620-raid10.md) records [per-member traffic and latency](results/s15-hc620-raid10.csv)
+for three new raw, XFS and Btrfs rounds. The original matrix remains intact.
 
 # Reclaiming conventional-volume workload
 

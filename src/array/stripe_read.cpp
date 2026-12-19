@@ -118,7 +118,9 @@ std::pair<std::uint64_t, std::uint64_t> stripe_array::read_state::advance(
     std::uint64_t start,
     std::uint64_t end,
     std::uint64_t bound,
-    std::uint64_t stripe
+    std::uint64_t stripe,
+    bool mirrored,
+    std::uint64_t& mirror_span
 )
 {
     const std::scoped_lock lock(mutex);
@@ -138,16 +140,23 @@ std::pair<std::uint64_t, std::uint64_t> stripe_array::read_state::advance(
     {
         return {};
     }
-    // Every tracked stream may read ahead soon: counting only those already reading ahead would let the first
-    // ones take windows the later ones then evict.
-    const auto active =
-        static_cast<std::uint64_t>(std::ranges::count_if(streams, [](const stream& t) { return t.run != 0; }));
+    // Single probes can otherwise reserve space forever. For mirrors, share the
+    // budget among streams that reached the threshold within one rotation of
+    // the table. A returning stream still keeps its cursor. The LRU and the
+    // in-flight limit bound actual usage when the set of readers changes.
+    const auto active = static_cast<std::uint64_t>(std::ranges::count_if(
+        streams,
+        [&](const stream& t) { return mirrored ? t.run >= 3 && tick - t.used < streams.size() : t.run != 0; }
+    ));
     const auto cap = std::min<std::uint64_t>(window_limit, limit / (2 * active));
     s->window = std::min(s->window ? s->window * 2 : 2 * stripe, cap);
     s->ahead = std::max(s->ahead, end);
     const auto to = std::min(end + s->window, bound);
     // Refill once half the window is consumed, so each refill is a large member read.
-    if (s->ahead - end >= s->window / 2 || to <= s->ahead)
+    // Refill mirrors on the half-window boundary, avoiding a short trailing
+    // member I/O on every refill of an aligned stream.
+    const auto remaining = s->ahead - end;
+    if (to <= s->ahead || (mirrored ? remaining > s->window / 2 : remaining >= s->window / 2))
     {
         return {};
     }
@@ -157,6 +166,12 @@ std::pair<std::uint64_t, std::uint64_t> stripe_array::read_state::advance(
         inflight -= bytes;
         ++dropped;
         return {};
+    }
+    if (mirrored)
+    {
+        // Each active mirror stream gets two equal spans. Leave room in the
+        // stripe cache for normal lookahead, partial reads and changing readers.
+        mirror_span = std::min<std::uint64_t>(limit / (4 * active), 256_MiB) / stripe;
     }
     return {std::exchange(s->ahead, to), to};
 }
@@ -233,10 +248,8 @@ void stripe_array::read_segment(std::uint32_t index, std::uint64_t start, std::s
     class uncharge
     {
     public:
-        uncharge(read_state& reads, const std::uint64_t& from, const std::uint64_t& to)
+        explicit uncharge(read_state& reads)
             : reads_(reads)
-            , from_(from)
-            , to_(to)
         {
         }
 
@@ -247,14 +260,14 @@ void stripe_array::read_segment(std::uint32_t index, std::uint64_t start, std::s
 
         ~uncharge()
         {
-            reads_.inflight -= to_ - from_;
+            reads_.inflight -= charged;
         }
+
+        std::uint64_t charged = 0;
 
     private:
         read_state& reads_;
-        const std::uint64_t& from_;
-        const std::uint64_t& to_;
-    } const release(*reads_, from, to);
+    } release(*reads_);
 
     for (unsigned attempt = 0;; ++attempt)
     {
@@ -264,6 +277,8 @@ void stripe_array::read_segment(std::uint32_t index, std::uint64_t start, std::s
         std::uint64_t end = start;
         std::size_t ahead = 0;
         std::size_t ahead_end = 0;
+        std::size_t mirror_start = 0;
+        std::uint64_t span = 0;
         std::shared_lock state(sync_->state, std::defer_lock);
         if (!held)
         {
@@ -280,8 +295,15 @@ void stripe_array::read_segment(std::uint32_t index, std::uint64_t start, std::s
             end = std::min({start + out.size(), seen.valid, std::max(sealed, start)});
             if (attempt == 0)
             {
-                std::tie(from, to) =
-                    reads_->advance(base + start, base + start + out.size(), base + sealed, stripe_size);
+                std::tie(from, to) = reads_->advance(
+                    base + start,
+                    base + start + out.size(),
+                    base + sealed,
+                    stripe_size,
+                    store_.config().layout == raid_layout::raid10,
+                    span
+                );
+                release.charged = to - from;
                 if (to != from)
                 {
                     ahead = static_cast<std::size_t>((from - base) / stripe_size);
@@ -290,11 +312,43 @@ void stripe_array::read_segment(std::uint32_t index, std::uint64_t start, std::s
             }
             const auto lo = start / stripe_size;
             const auto stop = std::max<std::size_t>(end > start ? (end - 1) / stripe_size + 1 : lo, ahead_end);
-            sums.reserve((stop - lo) * members);
-            for (auto s = lo; s < stop; ++s)
+            auto snapshot = [&](std::size_t first, std::size_t last)
             {
-                const auto stripe = stripe_checksums(seen.zone, s);
-                sums.insert(sums.end(), stripe.begin(), stripe.end());
+                sums.reserve(sums.size() + (last - first) * members);
+                for (auto s = first; s < last; ++s)
+                {
+                    const auto stripe = stripe_checksums(seen.zone, s);
+                    sums.insert(sums.end(), stripe.begin(), stripe.end());
+                }
+            };
+            snapshot(lo, stop);
+            // Feed both heads consecutive runs over many refills. While one
+            // reads the first span, its mirror reads the following span into
+            // cache. Never fetch across the sealed boundary or a zone change.
+            span = std::min(span, sealed / stripe_size / 2);
+            if (span && ahead_end > ahead && ahead_end - ahead <= span)
+            {
+                const auto position = ahead % (2 * span);
+                const auto near = position < span ? ahead : ahead + 2 * span - position;
+                const auto far = near + span;
+                const auto count = near < ahead_end && far < sealed / stripe_size
+                                       ? std::min({ahead_end - near, span - near % span, sealed / stripe_size - far})
+                                       : 0;
+                if (count * unit_ >= 1_MiB)
+                {
+                    const auto bytes = count * stripe_size;
+                    if (reads_->inflight.fetch_add(bytes) + bytes <= reads_->inflight_limit)
+                    {
+                        release.charged += bytes;
+                        mirror_start = far;
+                        snapshot(far, far + count);
+                    }
+                    else
+                    {
+                        reads_->inflight -= bytes;
+                        ++reads_->dropped;
+                    }
+                }
             }
         }
         if (state.owns_lock() && attempt < retry_bound)
@@ -313,7 +367,7 @@ void stripe_array::read_segment(std::uint32_t index, std::uint64_t start, std::s
         {
             if (end > start || ahead < ahead_end)
             {
-                read_sealed(seen.zone, start, out.first(end - start), ahead, ahead_end, sums);
+                read_sealed(seen.zone, start, out.first(end - start), ahead, ahead_end, mirror_start, sums);
             }
             done = unchanged(index, seen.zone);
         }
@@ -345,6 +399,7 @@ void stripe_array::read_sealed(
     std::span<std::uint8_t> out,
     std::size_t ahead,
     std::size_t ahead_end,
+    std::size_t mirror_start,
     std::span<const std::uint32_t> sums
 ) const
 {
@@ -364,18 +419,28 @@ void stripe_array::read_sealed(
     struct want
     {
         std::size_t stripe = 0;
-        std::uint32_t shard = 0, member = 0;
+        std::uint32_t shard = 0, member = 0, crc = 0;
         std::size_t within = 0, length = 0, at = 0;
     };
 
     std::vector<want> wants;
     std::vector<std::uint8_t> failed(hi - lo);
     errc failure = errc::corrupt;
-    // RAID10 takes one copy per shard for the whole read (8).
-    std::vector<std::uint32_t> chosen(k, UINT32_MAX);
-    std::uint64_t demand = 0;
-    for (auto s = lo; s < std::max(hi, ahead_end); ++s)
+    const auto stop_stripe = std::max(hi, ahead_end);
+    const auto extra = sums.size() / members - (stop_stripe - lo);
+
+    struct mirror_choice
     {
+        std::uint32_t demand = UINT32_MAX;
+        bool split = false;
+    };
+
+    std::vector<mirror_choice> chosen(config.layout == raid_layout::raid10 ? k : 0);
+    std::uint64_t demand = 0;
+    for (auto slot = lo; slot < stop_stripe + extra; ++slot)
+    {
+        const bool remote = slot >= stop_stripe;
+        const auto s = remote ? mirror_start + (slot - stop_stripe) : slot;
         for (std::uint32_t d = 0; d < k; ++d)
         {
             const auto logical = s * stripe_size + std::uint64_t{d} * unit_;
@@ -384,18 +449,26 @@ void stripe_array::read_sealed(
             const bool demanded = begin < stop;
             // Read-ahead covers whole stripes from the one holding its start; shards before the demand's end
             // were read already (a consumed read-ahead shard is gone from the cache).
-            if (!demanded && (s < ahead || s >= ahead_end || logical < end))
+            if (!remote && !demanded && (s < ahead || s >= ahead_end || logical < end))
             {
                 continue;
             }
             auto m = physical_slot(s, d);
             if (config.layout == raid_layout::raid10)
             {
-                if (chosen[d] == UINT32_MAX)
+                auto& copy = chosen[d];
+                if (copy.demand == UINT32_MAX)
                 {
-                    chosen[d] = read_copy(zone, s, d);
+                    copy.demand = read_copy(zone, s, d);
+                    copy.split = extra && devices_[m] && devices_[m + k] && !pending_target(zone.logical, m)
+                                 && !pending_target(zone.logical, m + k) && !reads.member_reads[m]
+                                 && !reads.member_reads[m + k];
                 }
-                m = chosen[d];
+                if (remote && !copy.split)
+                {
+                    continue;
+                }
+                m = remote ? m + k : (copy.split && !demanded ? m : copy.demand);
             }
             if (!devices_[m] || pending_target(zone.logical, m))
             {
@@ -406,7 +479,7 @@ void stripe_array::read_sealed(
                 }
                 continue;
             }
-            const auto crc = sums[(s - lo) * members + m];
+            const auto crc = sums[(slot - lo) * members + m];
             const read_state::key key{zone.logical, zone.band, d, zone.generation, s};
             if (!demanded)
             {
@@ -414,7 +487,7 @@ void stripe_array::read_sealed(
                 {
                     continue;
                 }
-                wants.push_back({s, d, m, 0, 0, 0});
+                wants.push_back({s, d, m, crc, 0, 0, 0});
                 continue;
             }
             const auto part = out.subspan(begin - offset, stop - begin);
@@ -423,7 +496,7 @@ void stripe_array::read_sealed(
                 ++reads.hits;
                 continue;
             }
-            wants.push_back({s, d, m, begin - logical, part.size(), begin - offset});
+            wants.push_back({s, d, m, crc, begin - logical, part.size(), begin - offset});
             demand += unit_;
         }
     }
@@ -494,7 +567,7 @@ void stripe_array::read_sealed(
     const auto verified = [&](std::size_t i, std::size_t j)
     {
         const auto& w = wants[order[runs[i].first + j]];
-        return batch.result(i) && crc32c(shard_of(runs[i], j)) == sums[(w.stripe - lo) * members + w.member];
+        return batch.result(i) && crc32c(shard_of(runs[i], j)) == w.crc;
     };
     for (std::size_t i = 0; i < runs.size(); ++i)
     {
@@ -521,7 +594,7 @@ void stripe_array::read_sealed(
                 continue;
             }
             const auto shard = shard_of(r, j);
-            const auto crc = sums[(w.stripe - lo) * members + w.member];
+            const auto crc = w.crc;
             if (w.stripe < hi && failed[w.stripe - lo])
             {
                 auto& kept = have[w.stripe - lo];

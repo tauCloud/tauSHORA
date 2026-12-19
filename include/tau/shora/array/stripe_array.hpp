@@ -973,6 +973,7 @@ private:
         std::span<std::uint8_t> out,
         std::size_t ahead,
         std::size_t ahead_end,
+        std::size_t mirror_start,
         std::span<const std::uint32_t> sums
     ) const;
     stripe_zone_report volume_zone_report(const std::vector<std::uint32_t>& extents, std::size_t zone) const;

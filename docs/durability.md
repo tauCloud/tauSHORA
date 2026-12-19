@@ -1,6 +1,6 @@
 # Durability contract
 
-This page describes the durability contract on branch `s1` through S1.5, 2026-12-16.
+This page describes the durability contract on branch `s1` through S1.5, 2026-12-19.
 [RFC 0023](rfcs/0023-write-back-journal-and-async-io.md) section 2 is the normative statement; this
 page restates it for users and adds what failures do. Simulation backs every claim here; real-disk
 power-cut tests have not been run (see "Limits of the evidence").
@@ -15,7 +15,7 @@ power-cut tests have not been run (see "Limits of the evidence").
 3. A successful FLUSH or FUA persists its data, mappings and ordering dependencies on HDD members. It
    is never satisfied by an external cache.
 4. No durable state lives only on SSD or Optane. The record cache holds copies of completed
-   translated records, taken at write completion, before any FLUSH. It is never authoritative: each
+   translated records, populated when their mapping is published. It is never authoritative. Each
    entry is keyed by a fresh attachment UUID per `set_cache` plus the record's sequence and CRC, so
    nothing in it survives a reassembly, and it can be removed at any time. Journal bytes need not be kept forever: a durable
    checkpoint replaces them.
@@ -119,9 +119,34 @@ one of:
 
 It never holds a value never written to that block, another block's data, or a torn block. Unflushed
 blocks have no ordering guarantee. Creating a translated volume is durable on completion. Translated
-writes change the block map, so they are never staged: the record and its map change commit in one
+writes bypass native stripe staging. The record and its map change commit in one
 journal transaction (rule J3). GC never resets a segment the durable map references; on a pool it
 flushes the pool first.
+
+#### Experimental ublk cache policy
+
+The lab's `--cache-file PATH` uses random admission for translated records. Contiguous
+transfers of at least 128 KiB bypass both lookup and insertion, including joined
+sequential writes. Smaller requests continuing at the previous end LBA also bypass
+the cache. Reads and writes track one stream each. A first small request or an
+interleaved scan can still enter. Scattered joins remain eligible. GC copies bypass
+insertion. The library default for `block_volume::set_cache` remains `all`.
+
+With an attached cache, `--random-writeback --block` optionally acknowledges
+ordinary single-page writes in the standalone export's volatile RAM. Up to 32
+distinct 4 KiB pages share an append. A full batch, a repeated LBA or a queue
+poll at least 2 ms after the first page triggers draining. A ready batch can
+also go straight to the volume. The queue performs this work synchronously.
+GC or a segment boundary may require individual writes. The timer is a target,
+not a latency guarantee.
+
+Reads, discards, other writes, FLUSH, FUA and clean shutdown first drain the
+pending pages. A failed drain stops the export and prevents a successful barrier.
+Only a completed HDD commit satisfies a persistence request. Losing the process
+can lose unflushed pages. The cache file, including one on Optane, can be lost
+at any time. No recovery reads it. The option is unavailable for pool, paired
+XFS and per-request-durability exports. A missing cache at startup falls back to
+ordinary uncached I/O. This experiment is separate from the dm-cache controls.
 
 ### Pools
 

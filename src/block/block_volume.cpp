@@ -478,6 +478,7 @@ byte_buffer block_volume::read(std::uint64_t lba, std::uint32_t count) const
 {
     std::scoped_lock lock(mutex_);
     bounds(lba, count);
+    const auto use_cache = admit_record(next_read_, lba, count);
     byte_buffer out(static_cast<std::size_t>(count) * block_size);
     std::vector<block_map_entry> entries(count);
     for (std::uint32_t i = 0; i < count; ++i)
@@ -499,15 +500,18 @@ byte_buffer block_volume::read(std::uint64_t lba, std::uint32_t count) const
             ++i;
             continue;
         }
-        if (auto hit = cached(lba + i, e))
+        if (use_cache)
         {
-            std::copy(hit->begin(), hit->end(), out.begin() + static_cast<std::size_t>(i) * block_size);
-            ++i;
-            continue;
+            if (auto hit = cached(lba + i, e))
+            {
+                std::copy(hit->begin(), hit->end(), out.begin() + static_cast<std::size_t>(i) * block_size);
+                ++i;
+                continue;
+            }
         }
         auto end = i + 1;
-        while (!cache_ && end < count && entries[end].sequence && !entries[end].discarded && entries[end].zone == e.zone
-               && entries[end].slot == e.slot + (end - i))
+        while (!use_cache && end < count && entries[end].sequence && !entries[end].discarded
+               && entries[end].zone == e.zone && entries[end].slot == e.slot + (end - i))
         {
             ++end;
         }
@@ -515,7 +519,7 @@ byte_buffer block_volume::read(std::uint64_t lba, std::uint32_t count) const
         const auto sectors = (end - i) * record_sectors_;
         // A fragmented range may contain just one record per physical shard.
         // Its certified map already contains independent payload checksums.
-        if (packed_ && !cache_)
+        if (packed_ && !use_cache)
         {
             auto fetch = pool_ ? pool_->record_read(id_, address, sectors) : array_->record_read(id_, address, sectors);
             if (fetch)
@@ -557,7 +561,10 @@ byte_buffer block_volume::read(std::uint64_t lba, std::uint32_t count) const
                 errc::corrupt,
                 "translation map no longer matches record"
             );
-            cache_copy(lba + i, entry, r.data);
+            if (use_cache)
+            {
+                cache_copy(lba + i, entry, r.data);
+            }
             std::copy(r.data.begin(), r.data.end(), out.begin() + static_cast<std::size_t>(i) * block_size);
             remaining = remaining.subspan(record_bytes);
         }
@@ -565,7 +572,20 @@ byte_buffer block_volume::read(std::uint64_t lba, std::uint32_t count) const
     return out;
 }
 
-void block_volume::set_cache(std::shared_ptr<record_cache> cache)
+bool block_volume::admit_record(std::optional<std::uint64_t>& next, std::uint64_t lba, std::uint32_t count) const
+{
+    if (!cache_ || admission_ == cache_admission::all)
+    {
+        return static_cast<bool>(cache_);
+    }
+    // Classify the host operation before segment splitting. Track each direction
+    // separately so interleaved reads and writes can each continue a scan.
+    const bool admit = count < 128_KiB / block_size && next != lba;
+    next = lba + count;
+    return admit;
+}
+
+void block_volume::set_cache(std::shared_ptr<record_cache> cache, cache_admission policy)
 {
     std::scoped_lock lock(mutex_);
     if (!cache)
@@ -577,6 +597,9 @@ void block_volume::set_cache(std::shared_ptr<record_cache> cache)
     }
     auto owner = pool_ ? pool_->id() + "/" + pool_->volumes().at(id_).uuid : array_->identity() + "/" + id_;
     auto attachment = random_uuid();
+    next_read_.reset();
+    next_write_.reset();
+    admission_ = policy;
     cache_owner_ = std::move(owner);
     cache_attachment_ = std::move(attachment);
     cache_ = std::move(cache);
@@ -697,6 +720,7 @@ void block_volume::append_records(
     std::span<const std::uint8_t> data,
     std::uint32_t count,
     bool discarded,
+    bool populate,
     std::span<const std::uint64_t> addresses
 )
 {
@@ -772,7 +796,7 @@ void block_volume::append_records(
         zones_[zone].state = zone_state::full;
     }
     // Publish every HDD-derived map entry before touching the optional cache.
-    if (cache_ && !discarded)
+    if (populate && !discarded)
     {
         for (std::uint32_t i = 0; i < count; ++i)
         {
@@ -859,7 +883,7 @@ block_gc_step block_volume::step_gc_locked(std::uint32_t max_scan, std::uint32_t
             );
             auto zone = destination(victim, false);
             require(zone != no_zone, errc::no_space, "no GC copy reserve");
-            append_records(zone, lba, record.data, 1, entry.discarded);
+            append_records(zone, lba, record.data, 1, entry.discarded, cache_ && admission_ == cache_admission::all);
             result.finished += finish_zone(zone);
             ++result.copied;
         }
@@ -983,6 +1007,7 @@ bool block_volume::try_mutate(
             require(start_gc_locked(), errc::no_space, "translation GC cannot free space");
             return false;
         }
+        const bool populate = !discarded && admit_record(next_write_, lba, count);
         while (count)
         {
             if (discarded && (!map_entry(lba).sequence || map_entry(lba).discarded))
@@ -1010,7 +1035,7 @@ bool block_volume::try_mutate(
                     }
                 }
             }
-            append_records(zone, lba, data, chunk, discarded);
+            append_records(zone, lba, data, chunk, discarded, populate);
             finish_zone(zone);
             count -= chunk;
             lba += chunk;
@@ -1046,6 +1071,7 @@ bool block_volume::try_join_write(
     {
         return false;
     }
+    bool contiguous = true;
     if (addresses.empty())
     {
         if (lba >= blocks_ || count > blocks_ - lba)
@@ -1068,7 +1094,8 @@ bool block_volume::try_join_write(
                 return false;
             }
             // Existing map arenas reserve COW paths for 32 independent keys.
-            if (count > io_blocks && address != lba + i)
+            contiguous = contiguous && address == lba + i;
+            if (count > io_blocks && !contiguous)
             {
                 return false;
             }
@@ -1090,7 +1117,19 @@ bool block_volume::try_join_write(
     }
     try
     {
-        append_records(zone, lba, bytes, count, false, addresses);
+        // Scattered 4 KiB writes can fill a large physical append. Preserve
+        // admission for their logical addresses even at the 32-record limit.
+        bool populate;
+        if (contiguous)
+        {
+            populate = admit_record(next_write_, lba, count);
+        }
+        else
+        {
+            next_write_.reset();
+            populate = static_cast<bool>(cache_);
+        }
+        append_records(zone, lba, bytes, count, false, populate, addresses);
         finish_zone(zone);
     }
     catch (...)

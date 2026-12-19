@@ -96,8 +96,13 @@ public:
     void cancel_gc();
     void flush() const;
     void scrub() const;
+    enum class cache_admission
+    {
+        all,
+        random // Skip contiguous transfers >= 128 KiB and forward stream continuations.
+    };
     // Each attachment starts cold. Detach needs no draining: HDD is authoritative.
-    void set_cache(std::shared_ptr<record_cache> cache);
+    void set_cache(std::shared_ptr<record_cache> cache, cache_admission policy = cache_admission::all);
     bool writable() const;
     std::optional<stripe_rebuild> rebuild_status() const;
     bool step_rebuild(std::size_t max_bytes = 1_MiB);
@@ -129,6 +134,10 @@ private:
     std::string id_;
     std::shared_ptr<record_cache> cache_;
     std::string cache_owner_, cache_attachment_;
+    cache_admission admission_ = cache_admission::all;
+    mutable std::optional<std::uint64_t> next_read_;
+    std::optional<std::uint64_t> next_write_;
+    bool admit_record(std::optional<std::uint64_t>& next, std::uint64_t lba, std::uint32_t count) const;
     std::optional<byte_buffer> cached(std::uint64_t lba, const block_map_entry& entry) const;
     void cache_copy(std::uint64_t lba, const block_map_entry& entry, std::span<const std::uint8_t> data) const;
     std::shared_ptr<void> lease_;
@@ -203,6 +212,7 @@ private:
         std::span<const std::uint8_t> data,
         std::uint32_t count,
         bool discarded,
+        bool populate,
         std::span<const std::uint64_t> addresses = {}
     );
     bool try_mutate(std::uint64_t lba, std::span<const std::uint8_t> data, std::uint32_t count, bool discarded);
