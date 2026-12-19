@@ -37,3 +37,19 @@ class Activity(unittest.TestCase):
         self.after["zoned"].pop()
         with self.assertRaises(ValueError):
             dm_activity(self.before, self.after, "raid10")
+
+    def test_uncached_requires_md_only(self):
+        snap = copy.deepcopy(self.before)
+        snap.pop("cache")
+        snap["linear"] = dict(target="linear", sectors=125829120, offset=0, dependencies=["md"])
+        self.assertEqual(dm_activity(snap, snap, "raid10", cached=False), [""] * 7 + [4, 0, 0])
+        for field, value in (("target", "cache"), ("dependencies", ["md", "ssd"]), ("offset", 4096)):
+            bad = copy.deepcopy(snap)
+            bad["linear"][field] = value
+            with self.assertRaises(ValueError):
+                dm_activity(snap, bad, "raid10", cached=False)
+        for sector in (2, 6):
+            bad = copy.deepcopy(snap)
+            bad["nv"][sector] = 64
+            with self.assertRaises(ValueError):
+                dm_activity(snap, bad, "raid10", cached=False)

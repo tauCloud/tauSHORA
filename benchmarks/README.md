@@ -9,6 +9,8 @@ The [retest](../docs/hc620-raw-retest.md) adds [per-job memory and disk activity
 The [filesystem measurements](../docs/hc620-filesystems.md) include
 [per-job throughput, latency and disk counters](results/s15-hc620-fs.csv) and the
 [full short matrix](results/s15-hc620-short.csv) for all four layouts.
+The [dm-zoned follow-up](../docs/hc620-dm-controls.md) compares sequential
+I/O with and without dm-cache and includes [cached random IOPS and latency](results/s15-hc620-dm-summary.csv).
 
 # Reclaiming conventional-volume workload
 

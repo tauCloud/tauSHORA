@@ -2,11 +2,11 @@
 import hashlib
 import json
 import os
-from pathlib import Path
 import subprocess
 import time
 
 import acceptance as a
+import dmrandom
 from media import counters, require, save
 from raw import errors
 
@@ -34,10 +34,11 @@ def check_queue(layout, stack, attrs):
     require(all(attrs.get(k) == v for k, v in expected.items()), f"unexpected native queue: {attrs}")
 
 
-def measure_pair(root, members, layout, stack, rep, mount, log, snapshot):
+def measure_pair(root, members, layout, stack, rep, mount, log, snapshot, *, cached_random=False):
     """Use only on a fresh, exclusively held test filesystem. Never reuse a file."""
     require(stack in a.STACKS and stack != "raw" and layout in a.LAYOUTS and rep in a.ROUNDS,
             "invalid filesystem case")
+    require(not cached_random or stack in ("dm-ext4", "dm-xfs"), "random overwrite requires dm controls")
     require(len(set(members)) == len(members) == 4, "expected four distinct members")
     require(mount.is_mount() and not mount.is_symlink() and mount.resolve() == mount,
             "expected a dedicated absolute mount")
@@ -47,16 +48,15 @@ def measure_pair(root, members, layout, stack, rep, mount, log, snapshot):
         stream.truncate(a.SIZE)
         ident = os.fstat(stream.fileno())
         require(ident.st_blocks == 0, "expected a fresh sparse file")
-    for op in ("write", "read"):
-        name = f"{layout}-{stack}-{rep}-{op}"
-        opts, targets = a.job(layout, stack, op)
-        job = a.template(name, opts, targets)
+
+    def run_file(name, opts):
+        job = a.template(name, opts, ["FILE"])
         with (root / f"{name}.fio.in").open("x") as template:
             template.write(job)
         output = root / "results" / f"{name}.json"
         require(not os.path.lexists(output), "refusing to overwrite a result")
         command = ["fio", "--eta=never", "--output-format=json", f"--output={output}"]
-        if op == "read":
+        if opts["rw"] in ("read", "randread"):
             command.append("--readonly")
         snapshot(name, "before")
         require(mount.is_mount() and os.path.samestat(ident, target.lstat()), "lost test file")
@@ -74,7 +74,18 @@ def measure_pair(root, members, layout, stack, rep, mount, log, snapshot):
                                                errors_before=err, errors_after=end_err))
         proc.check_returncode()
         require(end_err == err, "member error or timeout counter changed")
-        rate, p99 = a.sample(json.loads(output.read_text()), name, layout, stack, op)
         snapshot(name, "after")
+        return json.loads(output.read_text())
+
+    prefix = f"{layout}-{stack}-{rep}"
+    for op in ("write", "read"):
+        name = f"{prefix}-{op}"
+        opts, _ = a.job(layout, stack, op)
+        rate, p99 = a.sample(run_file(name, opts), name, layout, stack, op)
         log("PASS", name, round(rate, 3), "MiB/s", round(p99, 3), "ms p99")
+    if cached_random:
+        for name, depth, rw in dmrandom.cases(prefix):
+            result = run_file(name, dmrandom.options(depth, rw))
+            metrics = dmrandom.sample(result, name, depth, rw)
+            log("PASS", name, round(metrics["iops"], 2), "IOPS", round(metrics["p99_ms"], 3), "ms p99")
     return fingerprint(target)

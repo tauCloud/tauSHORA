@@ -89,10 +89,13 @@ member latency distributions alongside the existing volume p99 and p99.9.
 On 2026-12-19, all 48 [filesystem write/read pairs](hc620-filesystems.md)
 passed the sampled reassembly check. Native medians beat the faster matching
 dm-zoned control by 32.5%–180.9% in the [short matrix](../benchmarks/results/s15-hc620-short.csv).
-The controls filled dm-cache during reads while dm-zoned still had ample
-conventional buffers. Add an uncached control and repeat after saturation.
-Investigate RAID0 and RAID10 write p99, mirror read distribution and Btrfs
-export memory before drawing sustained performance conclusions.
+The [follow-up controls](hc620-dm-controls.md) cover both filesystems with
+and without dm-cache plus cached 4 KiB random I/O at QD1 and QD32. Comparing
+the previous native results against the faster uncached control gives 14/16.
+Both RAID10 reads trail the 502.65 MiB/s reference by about 8.5%. Prioritise
+mirror read distribution, RAID0/10 write tails and sustained runs after
+dm-zoned buffer saturation. Track Btrfs memory over time against the NAS
+memory budget. Report random cache effects only after a matched uncached run.
 
 Use the [run sheet and fio templates](../benchmarks/hc620/README.md) for the
 short sequential matrix. The preflight and sparse-file layout checks do not

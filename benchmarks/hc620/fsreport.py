@@ -25,27 +25,42 @@ def healthy_md(info, layout):
         require(info["degraded"] == "0" and info["sync_action"] == "idle", "md degraded or busy")
 
 
-def check_dm(root, prefix, layout):
+def check_linear(info):
+    require(info == dict(target="linear", sectors=125829120, offset=0, dependencies=["md"]),
+            "expected a 60 GiB linear slice of md alone")
+
+
+def check_dm(root, prefix, layout, *, cached=True):
     fresh = read(root, prefix + ".fresh")
     require(len(fresh) == 4 and all(z["free_random"] == 520 and z["free_sequential"] == 51616
                                    for z in fresh), "expected four fresh dm-zoned targets")
-    cache = read(root, prefix + ".cache")
-    check_new_cache(cache)
+    if cached:
+        check_new_cache(read(root, prefix + ".cache"))
     for suffix in ("", "-verify"):
         healthy_md(read(root, prefix + suffix + ".md"), layout)
+        if not cached:
+            check_linear(read(root, prefix + suffix + ".linear"))
 
 
-def dm_activity(before, after, layout):
+def dm_activity(before, after, layout, *, cached=True):
     for snap in (before, after):
         healthy_md(snap["md"], layout)
-        require(snap["cache"]["dirty"] == 0, "dirty writethrough cache")
+        if cached:
+            require(snap["cache"]["dirty"] == 0 and "linear" not in snap, "unexpected cache status")
+        else:
+            require("cache" not in snap, "unexpected cache")
+            check_linear(snap["linear"])
         require(len(snap["zoned"]) == 4 and all(0 <= z["free_random"] <= 520 and
                 0 <= z["free_sequential"] <= 51616 for z in snap["zoned"]), "invalid zone counters")
+    free = min(z["free_random"] for z in after["zoned"])
+    nv = [after["nv"][i] - before["nv"][i] for i in (2, 6)]
+    if not cached:
+        require(nv == [0, 0], "Optane activity during uncached job")
+        return [""] * 7 + [free, *nv]
     keys = ("read_hits", "read_misses", "write_hits", "write_misses", "promotions", "demotions")
     deltas = [after["cache"][k] - before["cache"][k] for k in keys]
-    nv = [after["nv"][i] - before["nv"][i] for i in (2, 6)]
     require(min(*deltas, *nv) >= 0, "counter reset during measurement")
-    return [*deltas, after["cache"]["used"], min(z["free_random"] for z in after["zoned"]), *nv]
+    return [*deltas, after["cache"]["used"], free, *nv]
 
 
 def rows(root, *, native_only=False):

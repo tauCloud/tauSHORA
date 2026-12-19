@@ -219,6 +219,22 @@ member error counters, reassembly evidence, queue limits and baseline state.
 Use `--native-only` to check just XFS and Btrfs before the control runs.
 Only `acceptance.py report` scores the full matrix against both baselines.
 
+### Additional dm-zoned controls
+
+The [follow-up report](../../docs/hc620-dm-controls.md) includes the replay
+commands for 48 fresh filesystems and 192 fio runs. Keep the original short
+score separate. The uncached mode uses a 60 GiB linear slice of md and
+requires no Optane I/O during the measured jobs. For the cached mode the
+supervisor checks the writethrough target before passing `cached_random=True`
+to `measure_pair`. This **overwrites the populated test file** in four timed
+passes after the sequential pair, read then write at QD1 and again at QD32.
+Use only the conventional dm controls for this workload.
+
+`dmreport.py` checks each run and its telemetry, including remount evidence.
+Its `--summary` output groups by layout, filesystem, cache mode, direction
+and depth. Latency columns use total fio latency in ms. Cache counters and
+disk activity include the 10 s ramp. Timed fio statistics exclude it.
+
 ## Remaining evidence
 
 The CSV cannot validate physical identity, placement, data integrity, cache
