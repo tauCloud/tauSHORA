@@ -403,6 +403,8 @@ inline bool advance_native_rebuild(stripe_array& array)
 
 struct native_io_counts
 {
+    std::size_t queued_write_bytes = 2_MiB;
+    std::size_t large_runs = 0;
     std::function<void()> before_write;
     std::function<void()> before_read;
     std::function<void(std::uint32_t, zone_op)> before_manage;
@@ -427,6 +429,20 @@ public:
         : device_(std::move(device))
         , counts_(std::move(counts))
     {
+    }
+
+    std::size_t queued_write_bytes() const noexcept override
+    {
+        return counts_->queued_write_bytes;
+    }
+
+    void write_run(std::uint64_t offset, std::span<const std::uint8_t> bytes, bool durable) override
+    {
+        if (bytes.size() > 2_MiB)
+        {
+            ++counts_->large_runs;
+        }
+        zoned_device::write_run(offset, bytes, durable);
     }
 
     const std::string& identity() const override

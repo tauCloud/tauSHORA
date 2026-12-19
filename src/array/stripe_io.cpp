@@ -925,10 +925,21 @@ void stripe_array::issue(write_ticket& t)
     const auto full = t.sums.size();
     const auto members = devices_.size();
     const auto run = full * unit_;
-    // Each member's run in pieces of at most member_transfer, the adapter limit. A batch takes the zone's
-    // band when it is written, not when staged.
+    // Same-band writes are serialized until completion. Let the kernel split a
+    // contiguous run on capable members instead of inserting a userspace wait
+    // every 2 MiB. Admission still charges one slot per 2 MiB. Use one common
+    // size for the ticket so progress() can identify the member of each piece.
+    auto transfer = member_transfer;
+    if (run > transfer)
+    {
+        transfer = run;
+        for (const auto& device : devices_)
+        {
+            transfer = std::min(transfer, device->queued_write_bytes());
+        }
+    }
     const auto band = zones_[t.zone].current.band;
-    const auto pieces = (run + member_transfer - 1) / member_transfer;
+    const auto pieces = (run + transfer - 1) / transfer;
     band_pin pin;
     std::vector<io::request> requests;
     std::vector<io::queue*> queues;
@@ -977,11 +988,11 @@ void stripe_array::issue(write_ticket& t)
     for (std::size_t j = 0; j < t.requests.size(); ++j)
     {
         const auto m = j / pieces;
-        const auto at = j % pieces * member_transfer;
+        const auto at = j % pieces * transfer;
         auto& q = t.requests[j];
         q.op = io::opcode::write;
         q.offset = offset + at;
-        q.data = t.runs[m].span().subspan(at, std::min(member_transfer, run - at));
+        q.data = t.runs[m].span().subspan(at, std::min(transfer, run - at));
         q.done = &write_ticket::written;
         q.context = &t;
         queues[m]->submit(q);

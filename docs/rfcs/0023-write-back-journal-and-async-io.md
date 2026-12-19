@@ -1137,6 +1137,17 @@ As delivered in S1-12b (staging; the second contract change of 2.7):
 - **Reclaim** remembers the band and generation it last found finished on every member and does not report
   them again, so a zone switch no longer reports every full zone (a timing-model cost of S1-12a).
 
+- **HC620 retest (S1.5-C).** The Linux zoned adapter advertises 16 MiB queued writes within one
+  zone. Each ticket splits its member runs at the smallest current member limit. A regular adapter
+  still limits the entire set to 2 MiB. The ring accepts one contiguous descriptor write at a time
+  per band. A synchronous fallback uses `write_run` for the larger pieces. A partial failure still
+  poisons the array without retry. The 2 MiB admission charge above stays in force even for a
+  combined request. Reads and the ordinary single-command write API keep their original limits.
+  At assembly, when all adapters support larger runs, the default logical batch is the data width
+  times the minimum of 16 MiB, the shared member limit and one quarter of the write-back budget
+  divided by the physical member count. If that minimum is at most 2 MiB the original default
+  applies. An explicit batch size still takes precedence. No on-disk field changes.
+
 - **Lab** (part b). `lab::native_write_buffer` is removed: native and XFS exports write through array
   staging, `--native-batch-mib` sets `zone_batch_bytes`, the lab's maintenance loop drives `tick()`, and a
   FLUSH or FUA on the paired metadata export flushes the whole array, realtime data included.
@@ -1468,7 +1479,7 @@ As delivered in S1-10 (deviations to revisit):
 | `queue_depth` | 32 per member | ring size; from S1-12a the tickets in flight per array, so member writes per member (an admission limit). `io::queue::depth()` reports what a backend has in progress at once: 1 for inline and thread queues, the ring size, and for simulated queues the reorder window of each submitter's oldest pending requests (only zone order makes one thread wait for another's request) |
 | `zone_write_depth` | 1 | in-flight writes per member band |
 | `writeback_bytes` | 256 MiB (0 disables staging) | staging plus in-flight write buffers |
-| `zone_batch_bytes` | min(8 MiB × data members, writeback / 16) | per-zone staging; at most 1,024 stripes (S1-12b) |
+| `zone_batch_bytes` | min(8 MiB × data members, writeback / 16) or up to 16 MiB per data member on Linux zoned drives (5.2) | per-zone staging, at most 1,024 stripes (S1-12b) |
 | `staging` (S1-12b) | true | false keeps S1-12a's write-through tickets; the pipeline tests use it |
 | `staging_interval` (S1-12b) | 50 ms | a staged batch nothing closes is written after it (commit thread, or `tick()`) |
 | `read_inflight_bytes` | 64 MiB | read-ahead in flight: a window beyond it is dropped (S1-15). Demand reads are charged but never wait; their buffers are bounded by the request size |

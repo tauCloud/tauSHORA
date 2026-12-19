@@ -48,7 +48,7 @@ scope, tests and acceptance; the "as delivered" notes in its sections 4–8 reco
 |---|---|---|
 | S1-17 | Journal entries for job progress, so rebuild, maintenance and balance stop publishing checkpoints | Optional; not done |
 | S1-18 | Stripe intents, so recovery can adopt verified stripes instead of remapping them | Optional; not done |
-| S1-20 | Four-drive HC620 acceptance, tracked under [S1.5-C](#s1-20-hc620-acceptance) | Pending |
+| S1-20 | Four-drive HC620 acceptance, tracked under [S1.5-C](#s1-20-hc620-acceptance) | In progress |
 
 The S1-10 and S1-16 VM acceptance runs passed on 2026-12-12 under QEMU (TCG): `linux-zoned.py
 --require-uring` on null_blk, and `ublk-async.sh` on zoned Btrfs and zoned XFS with fsx, fsstress and
@@ -61,7 +61,7 @@ the killed daemon, plus the regression scripts. Logs and the environment are in
 |---|---|---|
 | S1.5-A · Capacity and recovery | Every admitted redundant layout retains space for replacement after growth or index changes. Frontends honour persisted resource limits. Both orders of a FLUSH racing replacement preserve the completed data. | v8 budget, read-only `native-inspect` preflight, in-flight index reservations, native and pool export checks and isolated drain tests implemented. [Boundary tests](../tests/array/band_test.cpp), [replacement tests](../tests/array/concurrency_test.cpp), [export tests](../tests/array/ublk_tags_test.cpp), [Linux VM](vm-validation.md#s15-zone-limits-and-recovery). |
 | S1.5-B · Four-drive rehearsal | Run raw zoned I/O, zoned Btrfs and zoned XFS on four members in each of RAID0, RAID10, RAID5 and RAID6. Verify reported length, writable capacity and the unwritable tail of three-data-shard RAID5. Use same-array metadata for XFS with the layout's protection. | [Device limits](../tests/integration/native-zone-limits.py) and the [12-case VM matrix](vm-validation.md#s15-four-drive-matrix) passed, including eight filesystem restarts after SIGKILL and six online replacements. [Pool migration, balance, translated GC and external-cache loss](vm-validation.md#s15-pool-and-block-recovery) passed with write-back enabled. [Small Btrfs volumes](vm-validation.md#btrfs-small-volume-retest) passed with DUP on Debian 6.12 and with opt-in finite limits on Backports 7.3.4. Default Backports RAID5 still stalls. Keep the loop-backed XFS control separate. |
-| S1.5-C · S1-20 | Publish the matched hardware runs below with environment, inputs, raw output and repeatability. | [Physical media ceiling](hc620-media-ceiling.md) measured on the four HC620s. Native, filesystem and dm-zoned runs are pending separate approval for media preparation. |
+| S1.5-C · S1-20 | Publish the matched hardware runs below with environment, inputs, raw output and repeatability. | [Media](hc620-media-ceiling.md) and [native raw](hc620-raw.md) short runs complete. All four median write rates met the targets on [retest](hc620-raw-retest.md). Filesystem, dm-zoned and sustained runs remain open. |
 | S1.5-D · Recovery and scale | Record a real power interruption on a designated disposable array. Design and simulate the full-drive metadata layout before freezing the shoraFS format. | Pending. Preserve the S1-20 evidence before reusing media. Both results are required before S3. |
 
 The [v8 cross-version regression](evidence/s15-v8-upgrade.log) passed on seven arrays
@@ -79,8 +79,12 @@ physical runs to decide on S1-17 and S1-18. The guest uses software emulation an
 On 2026-12-18 the [three-pass media measurements](hc620-media-ceiling.md)
 gave median sequential writes / reads of **227.29 / 227.62 MiB/s** on one
 member and **915.19 / 916.74 MiB/s** on four in parallel. These are raw
-member rates over the selected empty zones. The RAID targets below remain
-open. Retain per-member read p99.9 alongside p99 in the next phase.
+member rates over the selected empty zones. The [native raw measurements](hc620-raw.md)
+used the same drives and three 32 GiB write/read pairs per layout. The table
+shows medians from the [larger member write retest](hc620-raw-retest.md).
+One RAID10 write fell just below 400 MiB/s. Track sustained writes, RAID0
+read throughput, RAID6 read p99 and process memory over longer runs. Collect
+member latency distributions alongside the existing volume p99 and p99.9.
 
 Use the [run sheet and fio templates](../benchmarks/hc620/README.md) for the
 short sequential matrix. The preflight and sparse-file layout checks do not
@@ -90,12 +94,12 @@ Use the same four drives for the member ceiling, tauSHORA and dm-zoned runs. Mea
 then four in parallel, then each layout. Report efficiency against the same run's media ceiling
 alongside the original absolute targets.
 
-| Four-member layout | Raw sequential write target (MiB/s) | Current HC620 result |
-|---|---:|---|
-| RAID0 | ≥ 800 | Pending |
-| RAID10 | ≥ 400 | Pending |
-| RAID5 | ≥ 550 | Pending |
-| RAID6 | ≥ 400 | Pending |
+| Layout | Write target (MiB/s) | Write (MiB/s) | Read (MiB/s) | Write target met |
+|---|---:|---:|---:|---|
+| RAID0 | ≥ 800 | 834.407 | 856.635 | Yes |
+| RAID10 | ≥ 400 | 408.793 | 457.922 | Yes |
+| RAID5 | ≥ 550 | 630.311 | 666.802 | Yes |
+| RAID6 | ≥ 400 | 413.831 | 460.218 | Yes |
 
 1. Run at least three repetitions per case. The short filesystem test uses a 32 GiB file,
    1 MiB direct I/O at QD16 and a final fsync. Compare each zoned filesystem's sequential read

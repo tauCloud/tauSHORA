@@ -42,6 +42,11 @@ public:
         return true;
     }
 
+    std::size_t queued_write_bytes() const noexcept override
+    {
+        return 16_MiB;
+    }
+
     bool write_enabled() const override;
     byte_buffer read(std::uint64_t offset, std::size_t count) const override;
     void write(std::uint64_t offset, std::span<const std::uint8_t> bytes) override;

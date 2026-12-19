@@ -107,7 +107,9 @@ struct array_options
     // Staging (5.2 step 3, S1-12b): a write that is not FUA and changes no index completes once its stripes
     // are appended to its zone's open batch in RAM. A batch is written when it reaches this size, when a
     // FLUSH or FUA forces it, when its zone fills or drains, or under writeback_bytes pressure. 0 picks
-    // min(8 MiB x data members, writeback_bytes / 16). `staging` false, writeback_bytes 0 and the D8 build
+    // up to 16 MiB per data member when all adapters support larger queued runs (one quarter of the
+    // physical write-back budget), otherwise min(8 MiB x data members, writeback_bytes / 16).
+    // `staging` false, writeback_bytes 0 and the D8 build
     // disable it: every write then completes once its member writes have (S1-12a tickets).
     std::uint64_t zone_batch_bytes = 0;
     bool staging = true;

@@ -40,11 +40,12 @@
 | B 四盘虚拟机演练 | [裸卷、同阵列元数据 XFS、Btrfs 共 12 组](vm-validation.md#s15-four-drive-matrix)通过。8 组文件系统均通过强杀导出进程后的恢复，6 组冗余布局通过在线重建。已记录读写吞吐、p99、重开耗时、成员队列及 FLUSH/FUA 等待。[确定性模型](../benchmarks/README.md#s15-b-publication-and-durability-accounting)分开计数完整检查点、日志事务与日志组。 |
 | B Btrfs 小卷 | [16 区和 32 区复测](vm-validation.md#btrfs-small-volume-retest)覆盖上述四种布局。Debian 6.12 默认通过。Backports 7.3.4 的四盘 RAID5 在首次同步时仍会卡住。独立原生卷每次导出都加 `--finite-zone-limits` 后，四种布局均保留默认 DUP 元数据并通过强杀恢复。 |
 | B 池与块卷恢复 | [四盘组复测](vm-validation.md#s15-pool-and-block-recovery)通过 12 组独立进程测试和 28 组 ublk 测试。覆盖迁移期间的写入与 FLUSH 顺序、暂停和完成均衡后的重启、GC 后整卷覆盖与读回，以及移除外置记录缓存后仅靠成员文件恢复。 |
-| C 真盘性能 | S1-20 [验收工具](../benchmarks/hc620/README.md)已就绪。[HC620 真盘介质测试](hc620-media-ceiling.md)完成，单盘顺写/顺读中位数 227.29/227.62 MiB/s，四盘并行 915.19/916.74 MiB/s。阵列与 dm-zoned 同条件复测待做。每组至少三次，文件系统短测用 32 GiB、1 MiB 直接 I/O、QD16 和末尾 fsync。单列缓存饱和、90%–95% 占用、GC 与重建时的吞吐、p99、写放大、内存和恢复时间。 |
+| C 真盘性能 | S1-20 [验收工具](../benchmarks/hc620/README.md)已就绪。[HC620 真盘介质测试](hc620-media-ceiling.md)完成，单盘顺写/顺读中位数 227.29/227.62 MiB/s，四盘并行 915.19/916.74 MiB/s。[原生裸卷首测](hc620-raw.md)后优化了成员连续写，[四盘复测](hc620-raw-retest.md)的顺写中位数均达标。文件系统与 dm-zoned 同条件复测待做。每组至少三次，文件系统短测用 32 GiB、1 MiB 直接 I/O、QD16 和末尾 fsync。单列缓存饱和、90%–95% 占用、GC 与重建时的吞吐、p99、写放大、内存和恢复时间。 |
 | D 掉电和规模 | 进入 S3 前，在指定的可丢弃阵列验证真机掉电、最后完成的 FLUSH/FUA、部分条带及重新组装。整盘元数据 RFC 和模拟器按每盘 51,632 个顺序区验证，明确分页、总内存和恢复时间预算。 |
 
 S1-20 裸卷顺写目标按 RAID0、RAID10、RAID5、RAID6 的顺序分别为 **800、400、550、400 MiB/s**。
-本版真盘结果待测。文件系统顺读、顺写以同一轮基线为准。当前 v8 单阵列代码上限为 1,024 个
+本版实测中位数依次为 **834.407、408.793、630.311、413.831 MiB/s**。
+文件系统顺读、顺写以同一轮基线为准。当前 v8 单阵列代码上限为 1,024 个
 逻辑区，192 KiB 检查点还会进一步限制容量。小卷接近满盘的结果只适用于被测规模。
 
 已有阵列可用 `shora native-inspect MEMBER...` 只读预检。`checkpoint_budget.required_bytes`

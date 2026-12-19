@@ -136,7 +136,7 @@ def media_offsets(directory):
     return windows
 
 
-def report(directory, stream, *, media_only=False):
+def report(directory, stream, *, media_only=False, raw_only=False):
     windows = media_offsets(directory)
     if windows:
         checks = json.loads((directory / "completed.json").read_text())
@@ -146,6 +146,8 @@ def report(directory, stream, *, media_only=False):
     versions = set()
     for name, layout, stack, rep, op in matrix():
         if media_only and layout != "media":
+            continue
+        if raw_only and layout != "media" and stack != "raw":
             continue
         path = directory / "results" / f"{name}.json"
         try:
@@ -188,13 +190,14 @@ def report(directory, stream, *, media_only=False):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=["plan", "media", "report"])
+    parser.add_argument("command", choices=["plan", "media", "raw", "report"])
     parser.add_argument("directory", type=Path)
     args = parser.parse_args()
     try:
         if args.command == "plan":
             plan(args.directory)
-        elif not report(args.directory, sys.stdout, media_only=args.command == "media"):
+        elif not report(args.directory, sys.stdout, media_only=args.command == "media",
+                        raw_only=args.command == "raw"):
             return 1
     except (OSError, ValueError) as exc:
         parser.error(str(exc))

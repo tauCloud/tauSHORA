@@ -4,7 +4,9 @@ The [S1.5-C run sheet](hc620/README.md) covers read-only disk inspection,
 sparse-file layout checks, generation of unbound fio jobs and scoring the
 three-repetition short matrix. [Single and four-drive media rates](../docs/hc620-media-ceiling.md)
 are available with [per-job results](results/s15-hc620-media.csv).
-Physical layout comparisons are pending.
+The [four native raw layouts](../docs/hc620-raw.md) have [24 measured jobs](results/s15-hc620-raw.csv).
+The [retest](../docs/hc620-raw-retest.md) adds [per-job memory and disk activity](results/s15-hc620-raw-retest.csv).
+Filesystem and dm-zoned comparisons are pending.
 
 # Reclaiming conventional-volume workload
 

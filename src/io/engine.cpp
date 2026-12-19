@@ -53,6 +53,11 @@ status execute(storage_device& device, zoned_device* zoned, request& r)
                 {
                     device.write_fua(r.offset, r.data);
                 }
+                else if (zoned && bytes > 2_MiB && bytes <= zoned->queued_write_bytes())
+                {
+                    // Match the descriptor path on inline, thread and unaligned fallback writes.
+                    zoned->write_run(r.offset, r.data, false);
+                }
                 else
                 {
                     device.write(r.offset, r.data);

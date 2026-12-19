@@ -41,6 +41,85 @@ std::unique_ptr<stripe_array> reopen(native_rig& rig, bool writable = true)
 }
 } // namespace
 
+void native_queued_runs()
+{
+    if constexpr (per_request_durability)
+    {
+        return;
+    }
+    for (const bool mixed : {false, true})
+    {
+        native_rig rig({raid_layout::stripe, 2});
+        for (auto& media : rig.media)
+        {
+            media = std::make_shared<zoned_media_image>(
+                media->data->identity,
+                physical_geometry{4096, 2048, 2048, 0, 0},
+                4
+            );
+        }
+        rig.restart();
+        std::array<native_io_counts*, 2> counts{};
+        for (std::size_t i = 0; i < counts.size(); ++i)
+        {
+            auto counter = std::make_shared<native_io_counts>();
+            counter->queued_write_bytes = mixed && i == 1 ? 2_MiB : 4_MiB;
+            counts[i] = counter.get();
+            rig.devices[i] = std::make_shared<counted_zoned_device>(rig.devices[i], counter);
+        }
+        stripe_array array(rig.metadata.create(), rig.devices, 2, 64_KiB);
+        auto view = array.open_view();
+        byte_buffer expected;
+        for (unsigned i = 0; i < 9; ++i)
+        {
+            byte_buffer data(1_MiB, static_cast<std::uint8_t>(i + 1));
+            volume_request write;
+            write.op = volume_op::append;
+            write.data = data;
+            check(static_cast<bool>(view->run(write)), "stage a sequential request");
+            expected.insert(expected.end(), data.begin(), data.end());
+        }
+        check(array.concurrency_stats().batches == (mixed ? 0 : 1), "choose a common staging size");
+        volume_request flush;
+        flush.op = volume_op::flush;
+        check(static_cast<bool>(view->run(flush)), "flush the short final run");
+        for (const auto* counter : counts)
+        {
+            check(counter->large_runs == (mixed ? 0 : 1), "only coalesce when every adapter permits it");
+            check(counter->written == expected.size() / 2, "transfer each shard exactly once");
+        }
+        auto crashed = rig.fork(power_cut_policy::drop_all);
+        auto recovered = reopen(crashed, false);
+        const auto blocks = 1_MiB / recovered->block_size();
+        for (std::size_t pos = 0; pos < expected.size(); pos += 1_MiB)
+        {
+            auto read = recovered->read(pos / recovered->block_size(), blocks);
+            check(
+                std::ranges::equal(read, std::span(expected).subspan(pos, 1_MiB)),
+                "flushed runs survive volatile-cache loss"
+            );
+        }
+        if (!mixed)
+        {
+            // The fallback adapter can fail after the first 2 MiB of a larger
+            // run reached the disk. Never retry at the old write pointer.
+            view.reset();
+            unsigned writes = 0;
+            counts[0]->before_write = [&]
+            {
+                if (++writes == 2)
+                {
+                    throw error(errc::io, "partial member run");
+                }
+            };
+            array.append(1, byte_buffer(6_MiB, 17));
+            rejects_with(errc::io, [&] { array.flush(); }, "a partial member run fails FLUSH");
+            check(array.poisoned() && writes == 2, "a partial member run poisons without retry");
+            counts[0]->before_write = {};
+        }
+    }
+}
+
 void native_writeback_contract()
 {
     if constexpr (per_request_durability)

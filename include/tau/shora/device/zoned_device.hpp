@@ -26,6 +26,14 @@ struct physical_geometry
 class zoned_device : public storage_device
 {
 public:
+    // Largest contiguous write to queue within a single zone. A larger value opts
+    // both write_run() and descriptor writes into runs beyond the normal 2 MiB.
+    // A power of two, at least 2 MiB. Ordinary write() keeps its original limit.
+    virtual std::size_t queued_write_bytes() const noexcept
+    {
+        return 2_MiB;
+    }
+
     // Contiguous member data for one zone. Verification precedes publication
     // of the new array root, including when a barrier is shared with metadata.
     virtual void write_run(std::uint64_t offset, std::span<const std::uint8_t> bytes, bool durable);

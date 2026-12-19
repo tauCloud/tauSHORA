@@ -237,6 +237,7 @@ int main(int argc, char** argv)
             {"native concurrency replacement", native_concurrency_replacement},
             {"native concurrency replacement drain", native_replacement_drain},
             {"native staging timer", native_staging_timer},
+            {"native queued runs", native_queued_runs},
             {"native pipeline regression staging timer behind a ticket", [] { native_pipeline_regression(8); }},
             {"file zoned concurrency", file_zoned_concurrency_tests},
             {"native recovery remap mirror", [] { native_recovery_remap(0); }},

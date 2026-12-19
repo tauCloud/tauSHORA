@@ -1,11 +1,15 @@
 # S1.5-C · Four HC620 drives
 
 This directory prepares the [S1-20 measurements](../../docs/roadmap.md#s1-20-hc620-acceptance).
-**Only `media.py --write-empty-zones` runs a physical workload. It writes raw disks.**
+**`media.py --write-empty-zones` writes raw disks. The `raw.py` library writes
+and resets zones on a dedicated native test export when called by a supervisor.**
 Permission to inspect a disk does not authorise writing it. The
 [preparation record](../../docs/evidence/s15-hc620-preflight.log) describes
 the state before the first media test. See the [measured media ceiling](../../docs/hc620-media-ceiling.md)
-and [per-job CSV](../results/s15-hc620-media.csv).
+and [per-job CSV](../results/s15-hc620-media.csv). The [four raw layouts](../../docs/hc620-raw.md)
+have a separate [per-job CSV](../results/s15-hc620-raw.csv) and replay archive.
+See the [write retest](../../docs/hc620-raw-retest.md) for current results and
+[updated measurements](../results/s15-hc620-raw-retest.csv).
 
 ## Before reserving the disks
 
@@ -98,6 +102,41 @@ The media report needs all 12 results. For the combined short report, keep
 layout runs. A missing final check, overlapping offsets or wrong job options
 invalidates a rotated run. The fixed templates below are an alternative only
 on freshly prepared disks.
+
+## Native raw volume
+
+`raw.py` has no command-line entry point. Its `exercise` function requires a
+site supervisor that owns the four reserved members and the entire lifecycle
+of the standalone ublk export at ID 28. Do not pass an existing export. Keep
+device selection, disk erasure, privilege and marker handling local to the site.
+When handing off a whole disk after closing a writable descriptor, wait for
+udev to settle and verify all four locks are available together. Retain the
+native exclusive-open and flock checks even after a successful preflight.
+
+For each layout, create a 152-zone array and a single 130-zone data volume.
+Verify the checkpoint budget, absence of pending maintenance, 4 KiB sectors
+and zone geometry. Hold the reservation through all three write/read pairs.
+On each reopen check every zone and compare SHA-256 of the first and last
+4 KiB of payload. Only then reset the previously written logical zones for
+the next pair. Reopen a fourth time to verify the last pair. Keep the queue
+attributes, daemon counters, placement and member disk statistics with the
+fio output. The digest samples the edges and does not cover the entire payload.
+Sample the export's `status` and `smaps_rollup` in procfs after each timed job.
+The numeric `*.memory.json` fields include current RSS and the high-water mark
+in KiB. The latter spans the process lifetime, including a preceding reset
+and write when measured after the read. Each pair gets a fresh process.
+Keep the `native_staging` line with each process's batch count, admission
+waits and peak outstanding member writes.
+
+Score the 12 media and 24 raw jobs together, using one `results` directory
+and the media run's `windows.json` and `completed.json`.
+
+```sh
+python3 benchmarks/hc620/acceptance.py raw local/s1-20
+```
+
+This subset scores only the four raw write targets. The full `report` command
+still requires the complete filesystem and dm-zoned matrix.
 
 ## Short run sheet
 

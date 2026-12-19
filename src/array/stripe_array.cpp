@@ -144,6 +144,22 @@ void stripe_array::attach(std::vector<std::shared_ptr<zoned_device>> devices)
     // Members change: nothing cached survives (S1-15). Reads are drained here, or none exists yet.
     if (!reads_)
     {
+        // Choose the default once, before admitting I/O. A logical batch
+        // consumes one run per physical member, including mirrors and parity.
+        // Leave room for at least four batches within the write-back budget.
+        if (!options_.zone_batch_bytes && !all_devices_.empty())
+        {
+            const auto members = store_.config().members;
+            auto run = std::min<std::uint64_t>(16_MiB, options_.writeback_bytes / (4 * members));
+            for (const auto& d : all_devices_)
+            {
+                run = std::min<std::uint64_t>(run, d->queued_write_bytes());
+            }
+            if (run > member_transfer)
+            {
+                options_.zone_batch_bytes = run * store_.config().data_members();
+            }
+        }
         reads_ = std::make_shared<read_state>(options_, unit_, store_.config().members);
     }
     reads_->clear();

@@ -116,6 +116,7 @@ void native_volatile_cache_faults(std::size_t layout);
 void native_volatile_cache_pipeline();
 void native_volatile_cache_staging(std::size_t layout);
 void native_staging_timer();
+void native_queued_runs();
 void pool_cross_group_commit();
 void timed_device_tests();
 void native_model_smoke();

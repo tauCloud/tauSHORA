@@ -253,7 +253,8 @@ public:
                   << " fua_waits=" << stats.fua_waits.count << " fua_wait_ns=" << stats.fua_waits.total_ns
                   << " fua_max_ns=" << stats.fua_waits.max_ns << '\n';
         std::cout << "native_staging requests=" << stats.staged << " batches=" << stats.batches
-                  << " forced=" << stats.forced << " timed=" << stats.timed << '\n';
+                  << " forced=" << stats.forced << " timed=" << stats.timed << " budget_waits=" << stats.budget_waits
+                  << " peak_member_writes=" << stats.peak_member_writes << '\n';
         std::cout << "native_read batches=" << read_batches_ << " coalesced_tags=" << read_tags_
                   << " parallel_random_tags=" << random_tags_ << '\n';
     }
