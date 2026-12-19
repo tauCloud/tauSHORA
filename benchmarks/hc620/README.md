@@ -10,6 +10,8 @@ and [per-job CSV](../results/s15-hc620-media.csv). The [four raw layouts](../../
 have a separate [per-job CSV](../results/s15-hc620-raw.csv) and replay archive.
 See the [write retest](../../docs/hc620-raw-retest.md) for current results and
 [updated measurements](../results/s15-hc620-raw-retest.csv).
+The [filesystem report](../../docs/hc620-filesystems.md) links the archive and
+[per-job CSV](../results/s15-hc620-fs.csv).
 
 ## Before reserving the disks
 
@@ -202,6 +204,20 @@ median efficiency against the matching repetition's four-member ceiling
 scaled by data width / 4. Use median raw write rates against 800/400/550/400
 MiB/s in layout order. For each filesystem and direction require a strict
 improvement over the faster of the two matching dm baseline medians.
+
+### Filesystem evidence
+
+`fsbench.measure_pair` **writes a new file on a dedicated mount**. The host
+supervisor owns the mount, verifies its source, provisions the array and saves
+the telemetry. It must check the returned digest against `fingerprint` after
+unmount, reassembly and remount. The digest samples 33 blocks of 4 KiB.
+`dmstats.py` parses the expected four-drive dm-zoned and dm-cache status
+formats. Keep device selection, credentials and destructive setup private.
+
+`fsreport.py DIRECTORY` replays individual filesystem jobs, checking fio,
+member error counters, reassembly evidence, queue limits and baseline state.
+Use `--native-only` to check just XFS and Btrfs before the control runs.
+Only `acceptance.py report` scores the full matrix against both baselines.
 
 ## Remaining evidence
 

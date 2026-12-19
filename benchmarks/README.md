@@ -6,7 +6,9 @@ three-repetition short matrix. [Single and four-drive media rates](../docs/hc620
 are available with [per-job results](results/s15-hc620-media.csv).
 The [four native raw layouts](../docs/hc620-raw.md) have [24 measured jobs](results/s15-hc620-raw.csv).
 The [retest](../docs/hc620-raw-retest.md) adds [per-job memory and disk activity](results/s15-hc620-raw-retest.csv).
-Filesystem and dm-zoned comparisons are pending.
+The [filesystem measurements](../docs/hc620-filesystems.md) include
+[per-job throughput, latency and disk counters](results/s15-hc620-fs.csv) and the
+[full short matrix](results/s15-hc620-short.csv) for all four layouts.
 
 # Reclaiming conventional-volume workload
 

@@ -61,7 +61,7 @@ the killed daemon, plus the regression scripts. Logs and the environment are in
 |---|---|---|
 | S1.5-A · Capacity and recovery | Every admitted redundant layout retains space for replacement after growth or index changes. Frontends honour persisted resource limits. Both orders of a FLUSH racing replacement preserve the completed data. | v8 budget, read-only `native-inspect` preflight, in-flight index reservations, native and pool export checks and isolated drain tests implemented. [Boundary tests](../tests/array/band_test.cpp), [replacement tests](../tests/array/concurrency_test.cpp), [export tests](../tests/array/ublk_tags_test.cpp), [Linux VM](vm-validation.md#s15-zone-limits-and-recovery). |
 | S1.5-B · Four-drive rehearsal | Run raw zoned I/O, zoned Btrfs and zoned XFS on four members in each of RAID0, RAID10, RAID5 and RAID6. Verify reported length, writable capacity and the unwritable tail of three-data-shard RAID5. Use same-array metadata for XFS with the layout's protection. | [Device limits](../tests/integration/native-zone-limits.py) and the [12-case VM matrix](vm-validation.md#s15-four-drive-matrix) passed, including eight filesystem restarts after SIGKILL and six online replacements. [Pool migration, balance, translated GC and external-cache loss](vm-validation.md#s15-pool-and-block-recovery) passed with write-back enabled. [Small Btrfs volumes](vm-validation.md#btrfs-small-volume-retest) passed with DUP on Debian 6.12 and with opt-in finite limits on Backports 7.3.4. Default Backports RAID5 still stalls. Keep the loop-backed XFS control separate. |
-| S1.5-C · S1-20 | Publish the matched hardware runs below with environment, inputs, raw output and repeatability. | [Media](hc620-media-ceiling.md) and [native raw](hc620-raw.md) short runs complete. All four median write rates met the targets on [retest](hc620-raw-retest.md). Filesystem, dm-zoned and sustained runs remain open. |
+| S1.5-C · S1-20 | Publish the matched hardware runs below with environment, inputs, raw output and repeatability. | [Media](hc620-media-ceiling.md) and [native raw](hc620-raw.md) short runs complete. All four median write rates met the targets on [retest](hc620-raw-retest.md). [XFS, Btrfs and dm-zoned controls](hc620-filesystems.md) complete. All 16 filesystem rate comparisons passed. Sustained and recovery measurements remain open. |
 | S1.5-D · Recovery and scale | Record a real power interruption on a designated disposable array. Design and simulate the full-drive metadata layout before freezing the shoraFS format. | Pending. Preserve the S1-20 evidence before reusing media. Both results are required before S3. |
 
 The [v8 cross-version regression](evidence/s15-v8-upgrade.log) passed on seven arrays
@@ -85,6 +85,14 @@ shows medians from the [larger member write retest](hc620-raw-retest.md).
 One RAID10 write fell just below 400 MiB/s. Track sustained writes, RAID0
 read throughput, RAID6 read p99 and process memory over longer runs. Collect
 member latency distributions alongside the existing volume p99 and p99.9.
+
+On 2026-12-19, all 48 [filesystem write/read pairs](hc620-filesystems.md)
+passed the sampled reassembly check. Native medians beat the faster matching
+dm-zoned control by 32.5%–180.9% in the [short matrix](../benchmarks/results/s15-hc620-short.csv).
+The controls filled dm-cache during reads while dm-zoned still had ample
+conventional buffers. Add an uncached control and repeat after saturation.
+Investigate RAID0 and RAID10 write p99, mirror read distribution and Btrfs
+export memory before drawing sustained performance conclusions.
 
 Use the [run sheet and fio templates](../benchmarks/hc620/README.md) for the
 short sequential matrix. The preflight and sparse-file layout checks do not
