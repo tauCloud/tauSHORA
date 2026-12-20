@@ -154,6 +154,8 @@ struct durability_wait_stats
 struct stripe_concurrency_stats
 {
     std::uint64_t full_checkpoints = 0;
+    std::uint64_t checkpoint_ns = 0, last_checkpoint_ns = 0, max_checkpoint_ns = 0;
+    std::uint64_t last_checkpoint_runs = 0, max_checkpoint_runs = 0;
     std::uint64_t journal_transactions = 0;
     std::uint64_t journal_groups = 0; // logical groups, independent of replica count
     // Successful waits for a durability target. Clean FLUSHes and zone management do not wait here.

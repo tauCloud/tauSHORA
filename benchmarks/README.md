@@ -17,6 +17,9 @@ The [translated RAID10 experiment](../docs/hc620-steady.md) compares cache
 admission and volatile batching under random overwrite, including
 [per-job counters](results/s15-hc620-steady.csv) and
 [latency and rate summaries](results/s15-hc620-steady-summary.csv).
+The [HC620 stall retest](../docs/hc620-stalls.md) covers both GC and non-GC writes.
+Compare [whole write windows](results/s15-hc620-stalls-windows.csv),
+[per-job timing](results/s15-hc620-stalls.csv) and [phase summaries](results/s15-hc620-stalls-summary.csv).
 
 # Reclaiming conventional-volume workload
 

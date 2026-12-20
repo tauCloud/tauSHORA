@@ -1,11 +1,52 @@
 """Offline checks for the matched workloads, cache telemetry and GC accounting."""
 import unittest
 
+import stallwindows
 import steady
 import steadyreport as report
 
 
 class Workload(unittest.TestCase):
+    def test_full_stall_windows(self):
+        for jobs, mib in ((steady.small(), 624), (steady.large(), 15360)):
+            group = stallwindows.window(jobs)
+            self.assertEqual(len(group), 4)
+            self.assertEqual(sum(j.length for j in group), mib)
+            self.assertTrue(all(j.depth == 32 and j.rw == "randwrite" for j in group))
+        fast = ["1, 1000000, 1, 4096, 0"] * 99
+        slow = ["2, 1000001, 1, 4096, 0"]
+        bins = dict(stallwindows.histogram(fast + slow))
+        self.assertEqual(bins, {1: 99, 2: 1})
+        self.assertEqual(stallwindows.percentile(bins, 990), 1)
+        self.assertEqual(stallwindows.percentile(bins, 999), 2)
+        with self.assertRaises(ValueError):
+            stallwindows.histogram(["1, 1000000, 0, 4096, 0"])
+
+    def test_stall_control_matches_large_run(self):
+        runs = list(report.stall_cases())
+        self.assertEqual(len(runs), 11)
+        self.assertEqual(runs[3][0], "control-1")
+        self.assertEqual(runs[3][1:], runs[-1][1:])
+        self.assertEqual(runs[:3] + runs[4:], list(steady.cases()))
+
+    def test_checkpoint_measurements(self):
+        start = dict(checkpoints=2, checkpoint_ns=1000, max_ns=750, max_runs=4)
+        end = dict(checkpoints=5, checkpoint_ns=2000003000, max_ns=2000000000, max_runs=108)
+        data = dict(before=start, after=end, checkpoints=[[4, 3000, 1200, 12],
+                                                         [5, 2000003000, 2000000000, 108]])
+        lines = ["other telemetry", "block_sample checkpoints=2",
+                 "block_sample checkpoints=4 checkpoint_ns=3000 last_ns=1200 last_runs=12",
+                 "block_sample checkpoints=4",
+                 "block_sample checkpoints=5 checkpoint_ns=2000003000 last_ns=2000000000 last_runs=108",
+                 "block_sample checkpoints=6"]
+        self.assertEqual(report.checkpoint_samples(lines, start, end), data["checkpoints"])
+        self.assertEqual(report.checkpoint_stats(data),
+                         dict(checkpoints=3, samples=2, checkpoint_ms=2000.002, sampled_max_ms=2000,
+                              sampled_max_runs=108, sampled_over_1500ms=1))
+        for samples in (data["checkpoints"][:-1], data["checkpoints"][::-1], [[5, 1200, 1000, 1]]):
+            with self.assertRaises(ValueError):
+                report.checkpoint_stats(data | {"checkpoints": samples})
+
     def test_matrix_and_occupancy(self):
         runs = list(steady.cases())
         self.assertEqual(len(runs), 10)

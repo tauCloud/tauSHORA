@@ -277,6 +277,34 @@ includes the wait from job start to the first completion in each direction.
 For mixed I/O the two rows share job-level counters, memory and fsync time.
 Count those once. Member and Optane traffic is in 512-byte sectors.
 
+For the stall retest use `--stalls` with the same replay command. The extra
+`control-1` case repeats the 16 GiB workload with checkpoint timing alone.
+`large-1` uses the fixes. The three small rounds use the fixed build, with
+the same mode rotation. Compare GC counters across the entire sequence. A
+phase named `gc-stale` does not guarantee that reclamation occurred there.
+
+`checkpoints` and `checkpoint_ms` use cumulative differences. Each snapshot
+also reports the duration and extent count of the most recent publication.
+When the count advances by more than one, `samples` is smaller than
+`checkpoints`. The sampled peak and count over 1,500 ms are lower bounds.
+`gaps_over_1500ms` counts completion gaps strictly exceeding 1,500 ms
+using the per-second maxima. At most one such gap ends in any second.
+The summary sums counts and checkpoint time across repetitions and takes
+the largest observed maxima. For mixed jobs only the gaps are per direction.
+
+For the [full-window comparison](../../docs/hc620-stalls.md#离线复算), extract
+both archives and run `python3 benchmarks/hc620/stallwindows.py STEADY STALLS`
+on the two directories. Pool the four 4 KiB overwrite phases from `gc-live`
+through `gc-stale` or the four disjoint 64 KiB fills. Each row is one run.
+Use the sum of fio runtimes for throughput and the sum of process times
+plus final syncs for the inclusive rate. Exclude inter-job pauses and probes.
+The script reads private latency logs if present, otherwise the retest's
+`hist/{steady,stalls}` extracts. Each histogram records the inclusive upper
+bound in milliseconds and the number of writes. Check counts and maxima
+against the validated jobs, then pool counts before taking nearest ranks.
+The baseline large run is historical. Use the retest's `control-1` and
+`large-1` for the instrumented comparison.
+
 ### Longer follow-up
 
 The matched series uses short bulk controls and retains state across depths.

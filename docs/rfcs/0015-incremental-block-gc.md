@@ -69,6 +69,14 @@ all earlier retained requests in observed fetch order. Requests after that flush
 cannot bypass it. This does not claim a kernel replay/identity protocol or order
 requests across independent exported devices.
 
+The standalone ublk queue keeps advancing an active victim after foreground
+admission resumes. It also observes a victim opened by a volatile batch
+falling back to individual appends. Each queue poll scans at most 4,096 keys
+and moves at most eight records. After reset it stops until allocation starts
+another collection. The pool queue retains its deferred-request policy and
+256-key, one-record budget. The blocking write API and explicit step budgets
+are unchanged.
+
 The scheduling helper is shared by the actual worker and a deterministic test
 that retains a write, permits a disjoint read, holds an overlapping read and
 flush, resumes them in order, and fails every owned request during shutdown.

@@ -103,10 +103,14 @@ The [translated RAID10 series](hc620-steady.md) covers three rotated rounds
 with and without Optane and [volatile write batching](durability.md#experimental-ublk-cache-policy).
 At 93.75% occupancy, batching improved QD1 short writes but sustained QD32
 writes reached 417 IOPS against 433 uncached. All ten HDD-only sample checks
-passed. The 16 GiB capacity sweep is a single run. Next, bound foreground
-GC pauses, trace multi-second stalls outside GC and restore concurrent reads
-on cache misses. Repeat the larger sweep with matched controls and retain
-per-member latency, checkpoint and map timings.
+passed. In the [HC620 stall retest](hc620-stalls.md), the longest completion
+gap across nine small GC windows fell from 10.257 s to 0.666 s. The timed
+16 GiB pair saw no GC. Queued checkpoints reduced the worst fill gap from
+11.783 s to 3.418 s, with 18 of the 21 gaps over 1.5 s in the last quarter.
+The subsequent 4 KiB overwrite gap grew from 2.277 s to 3.155 s. Repeat
+both workloads across cache modes, align foreground and checkpoint timestamps,
+and measure map updates, per-member I/O and publication stages. Restore
+concurrent cache misses and recheck hot reads.
 
 Use the [run sheet and fio templates](../benchmarks/hc620/README.md) for the
 short sequential matrix. The preflight and sparse-file layout checks do not

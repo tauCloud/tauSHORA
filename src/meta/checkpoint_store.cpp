@@ -11,6 +11,106 @@ namespace tau::shora
 {
 namespace
 {
+using page_run = checkpoint_store::auxiliary_page;
+
+// COW reuse can leave thousands of small, non-adjacent extents in a capture.
+// Only reorder disjoint, aligned runs. Keep the original path for short lists
+// and for callers of write_verified_pages with arbitrary byte ranges.
+bool queue_runs(std::span<const page_run> runs)
+{
+    if (runs.size() < 16)
+    {
+        return false;
+    }
+    std::uint64_t end = 0;
+    for (const auto& run : runs)
+    {
+        if (run.offset < end || run.offset % io::buffer::alignment || run.bytes.empty()
+            || run.bytes.size() % io::buffer::alignment || run.bytes.size() > 1_MiB)
+        {
+            return false;
+        }
+        end = run.offset + run.bytes.size();
+    }
+    return true;
+}
+
+// Each member has at most 1 MiB and 32 operations in flight. The flush
+// separates *all* writes from readback. No certificate can be submitted
+// until every member has returned every byte and passed verification.
+void transfer_runs(
+    io::engine& engine,
+    const std::vector<std::shared_ptr<storage_device>>& devices,
+    std::span<const page_run> runs
+)
+{
+    std::vector<io::buffer> buffers;
+    for (std::size_t i = 0; i < devices.size(); ++i)
+    {
+        buffers.emplace_back(1_MiB);
+    }
+    for (bool verify : {false, true})
+    {
+        for (auto left = runs; !left.empty();)
+        {
+            std::size_t bytes = 0, count = 0;
+            while (count < left.size() && count < 32 && bytes + left[count].bytes.size() <= 1_MiB)
+            {
+                bytes += left[count++].bytes.size();
+            }
+            auto window = left.first(count);
+            io::batch batch(engine);
+            for (std::size_t i = 0; i < devices.size(); ++i)
+            {
+                auto& queue = engine.queue_for(devices[i]);
+                auto space = buffers[i].span();
+                for (auto run : window)
+                {
+                    auto target = space.first(run.bytes.size());
+                    const auto offset = checkpoint_store::media_size + run.offset;
+                    if (verify)
+                    {
+                        batch.add_read(queue, offset, target);
+                    }
+                    else
+                    {
+                        std::ranges::copy(run.bytes, target.begin());
+                        batch.add_write(queue, offset, target, false);
+                    }
+                    space = space.subspan(target.size());
+                }
+            }
+            batch.run();
+            if (verify)
+            {
+                for (const auto& buffer : buffers)
+                {
+                    auto space = buffer.span();
+                    for (auto run : window)
+                    {
+                        require(
+                            std::ranges::equal(space.first(run.bytes.size()), run.bytes),
+                            errc::io,
+                            "checkpoint page write verification failed"
+                        );
+                        space = space.subspan(run.bytes.size());
+                    }
+                }
+            }
+            left = left.subspan(count);
+        }
+        if (!verify)
+        {
+            io::batch barrier(engine);
+            for (const auto& device : devices)
+            {
+                barrier.add(engine.queue_for(device), io::opcode::flush);
+            }
+            barrier.run();
+        }
+    }
+}
+
 struct store_descriptor
 {
     std::string pool;
@@ -547,6 +647,7 @@ void checkpoint_store::commit(std::span<const std::uint8_t> payload)
         {
             member_phase(devices, [&](storage_device& dev, std::size_t) { dev.write_durable(offset, invalid); });
         }
+        const bool queued = queue_runs(runs);
         member_phase(
             devices,
             [&](storage_device& dev, std::size_t slot)
@@ -554,6 +655,10 @@ void checkpoint_store::commit(std::span<const std::uint8_t> payload)
                 if (!d.inline_payload)
                 {
                     dev.write(offset + page_size, prepared[slot]);
+                }
+                if (queued)
+                {
+                    return;
                 }
                 for (const auto& page : runs)
                 {
@@ -570,6 +675,10 @@ void checkpoint_store::commit(std::span<const std::uint8_t> payload)
                 }
             }
         );
+        if (queued)
+        {
+            transfer_runs(io(), devices, runs);
+        }
         member_phase(devices, [&](storage_device& dev, std::size_t) { dev.write_durable(offset, cert); });
     }
     catch (...)
@@ -578,6 +687,7 @@ void checkpoint_store::commit(std::span<const std::uint8_t> payload)
         throw;
     }
     sequence_ = d.sequence;
+    last_page_runs_ = runs.size();
     descriptor_ = std::move(descriptor);
     payload_.assign(payload.begin(), payload.end());
 }
@@ -870,6 +980,11 @@ void checkpoint_store::write_verified_pages(std::span<const auxiliary_page> page
     }
     try
     {
+        if (queue_runs(pages))
+        {
+            transfer_runs(io(), current_devices(), pages);
+            return;
+        }
         member_phase(
             current_devices(),
             [&](storage_device& dev, std::size_t)

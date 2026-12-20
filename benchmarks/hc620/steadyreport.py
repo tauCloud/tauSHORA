@@ -138,15 +138,65 @@ def between(previous, start, slots):
     return hits, fills
 
 
-def rows(root):
+def stall_cases():
+    cases = list(steady.cases())
+    yield from cases[:3]
+    yield "control-1", *cases[-1][1:]
+    yield from cases[3:]
+
+
+def checkpoint_samples(lines, before, after):
+    """Select only the first observation of each new publication during this job."""
+    previous = before["checkpoints"]
+    samples = []
+    for line in lines:
+        if not line.startswith("block_sample "):
+            continue
+        state = dict(item.split("=", 1) for item in line.split()[1:])
+        count = int(state["checkpoints"])
+        if previous < count <= after["checkpoints"]:
+            samples.append([count, int(state["checkpoint_ns"]), int(state["last_ns"]), int(state["last_runs"])])
+            previous = count
+    return samples
+
+
+def checkpoint_stats(stat):
+    """Count publications, distinguishing the sampled last duration from an exact maximum."""
+    before, after = stat["before"], stat["after"]
+    count, total = before["checkpoints"], before["checkpoint_ns"]
+    peak, runs, longest = 0, 0, 0
+    for current, elapsed, duration, extents in stat["checkpoints"]:
+        require(current > count and elapsed - total >= duration > 0 and extents >= 0,
+                "invalid checkpoint sample")
+        if current == count + 1:
+            require(elapsed - total == duration, "inconsistent checkpoint duration")
+        count, total = current, elapsed
+        peak = max(peak, duration)
+        runs = max(runs, extents)
+        longest += duration > 1_500_000_000
+    require((count, total) == (after["checkpoints"], after["checkpoint_ns"]) and
+            after["max_ns"] >= max(peak, before["max_ns"]) and
+            after["max_runs"] >= max(runs, before["max_runs"]), "missing checkpoint samples")
+    return dict(checkpoints=count - before["checkpoints"], samples=len(stat["checkpoints"]),
+                checkpoint_ms=(total - before["checkpoint_ns"]) / 1e6,
+                sampled_max_ms=peak / 1e6, sampled_max_runs=runs, sampled_over_1500ms=longest)
+
+
+def rows(root, stalls=False):
     baseline = read(root, "before")
     require(len(baseline) == 4 and baseline == read(root, "after") and
             all(min(d["ioerr_cnt"], d["iotmo_cnt"]) >= 0 for d in baseline), "member errors")
-    for case, mode, slots, mib, jobs in steady.cases():
+    builds = {}
+    for case, mode, slots, mib, jobs in (stall_cases() if stalls else steady.cases()):
         stop = read(root, case + ".stop")["elapsed_ns"]
         require(stop > 0 and read(root, case + "-verify.stop")["elapsed_ns"] > 0, "invalid close time")
         for suffix in ("", "-verify"):
             info = read(root, case + suffix + ".open")
+            if stalls:
+                role = "control" if case == "control-1" else "fixed"
+                build = info["sha256"]
+                require(len(build) == 64 and builds.setdefault(role, build) == build,
+                        "inconsistent benchmark binary")
             q = info["queue"]
             require(info["mib"] == mib and info["slots"] == (0 if suffix else slots)
                     and info["mode"] == ("off" if suffix else mode) and info["elapsed_ns"] > 0,
@@ -191,6 +241,7 @@ def rows(root):
             require(sync_wr <= wr, "sync traffic exceeds total writes")
             job, = result["jobs"]
             samples = seconds(root, name, work)
+            checkpoints = checkpoint_stats(stat) if stalls else {}
             require({s[1] for s in samples} == set(steady.directions(work)), "wrong latency directions")
             for op in steady.directions(work):
                 io = job[op]
@@ -203,19 +254,26 @@ def rows(root):
                           *inter_job, *delta.values(), stat["nv"][2], stat["nv"][6], rd, wr, sync_wr,
                           wr * 512 / io["io_bytes"] if op == "write" else "", end["VmRSS"], end["VmHWM"],
                           stop / 1e6, info["elapsed_ns"] / 1e6, verified["elapsed_ns"] / 1e6]
-                yield dict(zip(HEADER, values, strict=True))
+                row = dict(zip(HEADER, values, strict=True))
+                if stalls:
+                    # Two gaps this long cannot end within the same second.
+                    row.update(checkpoints, gaps_over_1500ms=sum(s[1] == op and s[5] > 1500 for s in samples))
+                yield row
         if slots:
             require(previous["touched"] >= slots * .95, "insufficient cache pressure")
         if mib == 512:
             require(previous["reclaimed"] >= 2 and previous["copies"] == 4096, "missing GC evidence")
         if mode == "early":
             require(previous["staged"] and previous["drains"], "no active batching observed")
+    if stalls:
+        require(len(set(builds.values())) == 2, "missing distinct control build")
 
 
 def summary(records):
     groups = {}
     for r in records:
-        key = ("large" if r["case"].startswith("large") else "small", r["mode"], r["phase"], r["op"])
+        scale = r["case"].split("-")[0] if r["case"] in ("large-1", "control-1") else "small"
+        key = (scale, r["mode"], r["phase"], r["op"])
         groups.setdefault(key, []).append(r)
     for key, group in groups.items():
         row = dict(zip(("scale", "mode", "phase", "op"), key))
@@ -228,6 +286,11 @@ def summary(records):
         row["worst_gap_ms"] = max(r["max_gap_ms"] for r in group)
         row["min_iops"] = min(r["iops"] for r in group)
         row["max_iops"] = max(r["iops"] for r in group)
+        if "checkpoints" in group[0]:
+            for field in ("checkpoints", "samples", "checkpoint_ms", "sampled_over_1500ms", "gaps_over_1500ms"):
+                row[field] = sum(r[field] for r in group)
+            for field in ("sampled_max_ms", "sampled_max_runs"):
+                row[field] = max(r[field] for r in group)
         yield row
 
 
@@ -235,9 +298,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--summary", action="store_true")
+    parser.add_argument("--stalls", action="store_true", help="include the timed checkpoint control and retest")
     args = parser.parse_args()
     try:
-        records = list(rows(args.directory))
+        records = list(rows(args.directory, args.stalls))
         if args.summary:
             records = list(summary(records))
     except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:

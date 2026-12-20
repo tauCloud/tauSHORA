@@ -298,7 +298,12 @@ Tests that damage media between reads disable the cache (`stripe_cache_bytes = 0
 Writes are not read back by default (`stripe_verification::on_read`); a bad write is found by the
 first read or by scrub. Journal groups are not read back either: a member that silently drops a FUA
 write leaves that transaction on fewer replicas until the next checkpoint folds it in. Checkpoint
-pages are verified before their certificate.
+pages are verified before their certificate. When a checkpoint has at least 16
+non-overlapping aligned runs of up to 1 MiB in increasing offset order, each
+member queue takes at most 32 runs and 1 MiB at a time. All writes complete
+before the flush phase, all flushes complete before verification, and every
+replica is compared byte for byte before publishing. No gaps between runs are
+written. An I/O failure or mismatch poisons the store.
 
 **Scrub** (`stripe_array::scrub`, or the restartable maintenance scrub of RFC 0009) commits first, so
 it checks durable state only, and bypasses the stripe cache. It checks:

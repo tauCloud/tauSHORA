@@ -229,6 +229,40 @@ Expect 12 file and 28 ublk PASS lines. Omit `--four-drive` for the original
 9 file and 21 ublk cases. The [recorded runs](../../docs/vm-validation.md#s15-pool-and-block-recovery)
 include both profiles, the observed GC work and cache fault counters.
 
+### RAID10 stall probes
+
+Use the same disposable guest and a write-back build. The GC probe needs
+unused ublk ID 30 and the Python helper `pool_matrix.py`. It creates four
+new file members per case. Pass `--control PATH` to run an additional
+instrumented pre-fix lab binary first. The fixed build must reclaim the
+first victim before the second reserve boundary, then pass a full readback
+and scrub with the cache removed.
+
+```sh
+python3 tests/integration/raid10-gc-progress.py ./shora ./shora_ublk_lab
+```
+
+Build the checkpoint probe against the matching Release library with
+io_uring enabled. Substitute the actual build output directory as needed.
+
+```sh
+clang++ -std=c++20 -O2 -Iinclude -DTAU_SHORA_URING=1 \
+    tests/integration/fragmented-checkpoint.cpp build/linux/x86_64/release/libtau_shora.a \
+    -luring -pthread -o fragmented-checkpoint
+```
+
+Run only in a marked disposable QEMU guest with configfs mounted and devtmpfs
+available. The probe creates four memory-backed zoned devices and takes no
+device arguments. Check that all 768 leaves match after reassembly, scrub
+passes and the cumulative ring write count increases on fragmented rounds.
+The kernel's four-millisecond completion delay is synthetic. See the
+[paired measurements](../../docs/hc620-stalls.md) for the control build.
+
+```sh
+modprobe null_blk nr_devices=0
+./fragmented-checkpoint
+```
+
 ## Multi-group core and CLI acceptance
 
 The pool tests currently exercise the in-memory simulator and persistent member

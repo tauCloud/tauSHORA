@@ -1,0 +1,101 @@
+S1.5-C, 2026-12-20 UTC, disposable QEMU TCG, four vCPUs, 3584 MiB, no network or host drives
+QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)
+Ubuntu clang version 18.1.3 (1ubuntu1)
+SHA-256
+b9bf9d1463a63a53512e473f3589e66097eb6d40981d6059af231b6ef251a3b9  vmlinuz-7.0.0-44-generic
+570388bd7d9c961c59d9757ea8b01462be3f2c0c49f8ffbef2ea1acb726a7564  control
+ba45d111db4abd0ff28f019b031b22623a4c2567441e8c63c98fe1ddbcc4b557  shora_ublk_lab
+d38731011e87abae4cc9bfa89b1a02068c8f4266e9c6bfa5e71716c975cce216  before
+f749e9ff390f1d146cb4c1284c4c0c3b484516422de6c67085427972d1b4084d  fixed
+c80c60a7f74506f5c305199ac1a1e9dd9a40cf5b51a5a0bc772448467802c9e3  shora
+
+incremental-gc-ublk.py --four-drive --layout raid10
+  raid10 native: steps=58 copies=426 reclaimed=4 deferrals=13 concurrent_reads=87
+PASS raid10 native block: saturated GC, disjoint direct reads, 640 blocks checked after clean restart and overwrite/FLUSH/SIGKILL, owned-write shutdown and strict scrub
+  raid10 pool: steps=335 copies=331 reclaimed=3 deferrals=335 concurrent_reads=422
+PASS raid10 paired pool: saturated GC, disjoint direct reads, 640 blocks checked after clean restart and overwrite/FLUSH/SIGKILL, owned-write shutdown and strict scrub
+VM integration exit=0
+
+raid10-gc-progress.py run 1
+control early=0
+copies=1->128 reclaimed=0->2 first_sync_ms=131.91 middle_max_ms=8.60 final_sync_ms=530.15
+PASS full 2048-page comparison and scrub
+control early=1
+copies=1->128 reclaimed=0->2 first_sync_ms=22.25 middle_max_ms=13.55 final_sync_ms=302.50
+PASS full 2048-page comparison and scrub
+fixed early=0
+copies=128->128 reclaimed=1->2 first_sync_ms=150.22 middle_max_ms=8.73 final_sync_ms=103.54
+PASS full 2048-page comparison and scrub
+fixed early=1
+copies=128->128 reclaimed=1->2 first_sync_ms=23.38 middle_max_ms=11.36 final_sync_ms=2.53
+PASS full 2048-page comparison and scrub
+VM integration exit=0
+
+raid10-gc-progress.py run 2
+control early=0
+copies=1->128 reclaimed=0->2 first_sync_ms=131.56 middle_max_ms=8.77 final_sync_ms=521.34
+PASS full 2048-page comparison and scrub
+control early=1
+copies=1->128 reclaimed=0->2 first_sync_ms=22.45 middle_max_ms=9.14 final_sync_ms=276.04
+PASS full 2048-page comparison and scrub
+fixed early=0
+copies=128->128 reclaimed=1->2 first_sync_ms=151.95 middle_max_ms=7.89 final_sync_ms=103.76
+PASS full 2048-page comparison and scrub
+fixed early=1
+copies=128->128 reclaimed=1->2 first_sync_ms=23.47 middle_max_ms=10.97 final_sync_ms=2.41
+PASS full 2048-page comparison and scrub
+VM integration exit=0
+
+raid10-gc-progress.py run 3
+control early=0
+copies=1->128 reclaimed=0->2 first_sync_ms=132.02 middle_max_ms=8.44 final_sync_ms=520.48
+PASS full 2048-page comparison and scrub
+control early=1
+copies=1->128 reclaimed=0->2 first_sync_ms=22.95 middle_max_ms=12.44 final_sync_ms=277.70
+PASS full 2048-page comparison and scrub
+fixed early=0
+copies=128->128 reclaimed=1->2 first_sync_ms=150.75 middle_max_ms=8.28 final_sync_ms=103.01
+PASS full 2048-page comparison and scrub
+fixed early=1
+copies=128->128 reclaimed=1->2 first_sync_ms=22.17 middle_max_ms=11.06 final_sync_ms=2.70
+PASS full 2048-page comparison and scrub
+VM integration exit=0
+
+fragmented-checkpoint.cpp, null_blk, irqmode=2, completion_nsec=4000000
+before
+round=0 runs=4 checkpoint_ms=362.855 ring_writes=0
+round=1 runs=2 checkpoint_ms=92.8758 ring_writes=0
+round=2 runs=296 checkpoint_ms=3111.17 ring_writes=0
+round=3 runs=195 checkpoint_ms=1936.23 ring_writes=0
+PASS 768 leaves and scrub
+fixed
+round=0 runs=4 checkpoint_ms=180.377 ring_writes=0
+round=1 runs=2 checkpoint_ms=86.1125 ring_writes=0
+round=2 runs=296 checkpoint_ms=200.585 ring_writes=1184
+round=3 runs=195 checkpoint_ms=137.766 ring_writes=1964
+PASS 768 leaves and scrub
+fixed
+round=0 runs=4 checkpoint_ms=159.468 ring_writes=0
+round=1 runs=2 checkpoint_ms=76.281 ring_writes=0
+round=2 runs=296 checkpoint_ms=170.581 ring_writes=1184
+round=3 runs=195 checkpoint_ms=132.531 ring_writes=1964
+PASS 768 leaves and scrub
+before
+round=0 runs=4 checkpoint_ms=160.117 ring_writes=0
+round=1 runs=2 checkpoint_ms=78.0927 ring_writes=0
+round=2 runs=296 checkpoint_ms=2693.97 ring_writes=0
+round=3 runs=195 checkpoint_ms=1819 ring_writes=0
+PASS 768 leaves and scrub
+before
+round=0 runs=4 checkpoint_ms=169.698 ring_writes=0
+round=1 runs=2 checkpoint_ms=77.1586 ring_writes=0
+round=2 runs=296 checkpoint_ms=2664 ring_writes=0
+round=3 runs=195 checkpoint_ms=1768.95 ring_writes=0
+PASS 768 leaves and scrub
+fixed
+round=0 runs=4 checkpoint_ms=174.105 ring_writes=0
+round=1 runs=2 checkpoint_ms=79.567 ring_writes=0
+round=2 runs=296 checkpoint_ms=182.962 ring_writes=1184
+round=3 runs=195 checkpoint_ms=132.293 ring_writes=1964
+PASS 768 leaves and scrub
+VM integration exit=0

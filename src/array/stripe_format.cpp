@@ -627,6 +627,7 @@ stripe_journal_layout stripe_array::journal_layout() const
 // pending when a request stages a change (S1-7e, S1-11).
 void stripe_array::publish()
 {
+    const auto started = std::chrono::steady_clock::now();
     require(can_write(), errc::read_only, "native array is read-only");
     validate();
     // The checkpoint captures the installed state: completions up to the cut, below any staged or
@@ -743,7 +744,14 @@ void stripe_array::publish()
     indexes_committed();
     {
         const std::scoped_lock lock(sync_->pending);
-        ++sync_->stats.full_checkpoints;
+        auto& stats = sync_->stats;
+        ++stats.full_checkpoints;
+        const auto elapsed = std::chrono::steady_clock::now() - started;
+        stats.last_checkpoint_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+        stats.checkpoint_ns += stats.last_checkpoint_ns;
+        stats.max_checkpoint_ns = std::max(stats.max_checkpoint_ns, stats.last_checkpoint_ns);
+        stats.last_checkpoint_runs = store_.last_page_runs_;
+        stats.max_checkpoint_runs = std::max(stats.max_checkpoint_runs, stats.last_checkpoint_runs);
         sync_->dirty_zones.clear();
         sync_->journal_bytes = 0;
         sync_->durable = std::max(sync_->durable, cut);

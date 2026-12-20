@@ -174,6 +174,7 @@ private:
     bool shares_flush_domain(std::size_t slot, const storage_device& data) const;
     void publish_with_pages(std::span<const auxiliary_page> pages, const std::function<void()>& publish);
     std::vector<auxiliary_page> checkpoint_pages_;
+    std::size_t last_page_runs_ = 0; // contiguous extents in the last successful commit
     std::vector<std::shared_ptr<storage_device>> devices_;
     raid_config config_;
     std::string pool_;

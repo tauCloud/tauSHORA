@@ -11,6 +11,67 @@
 namespace tau::shora::test
 {
 #ifdef TAU_SHORA_TEST_UBLK_LAB
+// Two old segments each retain a live range. Opening the spare allows
+// foreground writes again but does not discharge the rest of the victim.
+static void check_gc_progress(bool buffered)
+{
+    native_rig rig({raid_layout::raid10, 4}, 4096, 6);
+    for (auto& m : rig.media)
+    {
+        m = std::make_shared<zoned_media_image>(m->data->identity, physical_geometry{4096, 256, 256, 0, 0}, 6);
+    }
+    rig.restart();
+    {
+        block_volume block(block_array(rig, true), "block", 256, true);
+        for (unsigned i = 0; i < 48; ++i)
+        {
+            const auto lba = i < 8 ? i * 32 : i / 16 * 32;
+            block.write(lba, byte_buffer(128_KiB, i + 1));
+        }
+        block.flush();
+    }
+    rig.restart();
+    temp_directory directory;
+    auto fd = ::open((directory.path / "queue").c_str(), O_RDWR | O_CREAT | O_EXCL | O_CLOEXEC, 0600);
+    check(fd >= 0, "temporary queue");
+    {
+        lab::block_export_backend backend("block", block_array(rig));
+        cache_rig cache(16);
+        if (buffered)
+        {
+            backend.set_cache(cache.cache, true);
+        }
+        byte_buffer page(4096, 99);
+        check(lab::copy_to_request(fd, page.data(), page.size(), lab::ublk_position(0)) == 4096, "page");
+        ublksrv_io_desc io{};
+        io.op_flags = UBLK_IO_OP_WRITE;
+        io.nr_sectors = 8;
+        std::uint64_t append = 0;
+        auto result = backend.process(fd, 0, io, append);
+        if (!buffered)
+        {
+            check(result == lab::export_backend::deferred && backend.poll(), "first GC quantum");
+            result = backend.process(fd, 0, io, append);
+        }
+        check(result == 4096, "resume foreground before reclamation");
+        backend.finish();
+        unsigned turns = 0;
+        while (backend.poll())
+        {
+            check(++turns <= 6, "finish the same victim without starting another");
+        }
+        check(turns >= 2 && !backend.failed(), "bounded progress continues without a new deferral");
+        backend.close();
+    }
+    ::close(fd);
+    rig.restart();
+    block_volume reopened(block_array(rig), "block");
+    check(
+        reopened.read(0, 1) == byte_buffer(4096, 99) && reopened.read(32, 32) == byte_buffer(128_KiB, 32),
+        "foreground and relocated records survive a reopen"
+    );
+}
+
 // Exercise actual barrier dispatch with a sparse file for the ublk user-copy window.
 static void check_writeback_export(native_rig& rig, const byte_buffer& page)
 {
@@ -169,6 +230,8 @@ void random_cache_raid10()
     }
 #ifdef TAU_SHORA_TEST_UBLK_LAB
     check_writeback_export(rig, page);
+    check_gc_progress(false);
+    check_gc_progress(true);
     rig.restart();
 #endif
     {

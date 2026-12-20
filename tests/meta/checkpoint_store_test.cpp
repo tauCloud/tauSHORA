@@ -3,8 +3,107 @@
 
 namespace tau::shora::test
 {
+static void fragmented_checkpoint_pages()
+{
+    test_rig rig({raid_layout::mirror, 2}, checkpoint_store::media_size + 512_KiB);
+    auto store = rig.create();
+    auto engine = std::make_shared<io::engine>(io::backend::simulated, 71);
+    store.set_io(engine);
+    std::vector<byte_buffer> payloads;
+    std::vector<checkpoint_store::auxiliary_page> runs;
+    for (unsigned i = 0; i < 41; ++i)
+    {
+        payloads.emplace_back(4_KiB, i + 1);
+        runs.push_back({i * 8_KiB, payloads.back()});
+    }
+    store.write_verified_pages(runs);
+    unsigned writes = 0, flushes = 0, reads = 0;
+    for (const auto& e : engine->trace())
+    {
+        if (e.completion)
+        {
+            writes += e.op == io::opcode::write;
+            flushes += e.op == io::opcode::flush;
+            reads += e.op == io::opcode::read;
+        }
+        else if (e.op == io::opcode::flush)
+        {
+            check(writes == 82, "all queued checkpoint writes complete before the barrier");
+        }
+        else if (e.op == io::opcode::read)
+        {
+            check(flushes == 2, "verify only after both flushes");
+        }
+    }
+    check(reads == 82, "verify even the short final batch on every member");
+    for (const auto& disk : rig.media)
+    {
+        for (const auto& run : runs)
+        {
+            auto at = checkpoint_store::media_size + run.offset;
+            check(std::ranges::equal(std::span(disk->bytes).subspan(at, 4_KiB), run.bytes), "durable run");
+            check(disk->bytes[at + 4_KiB] == 0, "untouched gap between pages");
+        }
+    }
+    rig.scheduler->plan = fault_plan{rig.scheduler->events + 65, fault_kind::io_error, 0};
+    rejects([&] { store.write_verified_pages(runs); });
+    check(!store.writable(), "a late queued I/O failure poisons publication");
+}
+
+// Reuse alternating old leaf slots, so the real checkpoint publisher has to
+// persist a fragmented COW capture. No translated segment is ever allocated.
+static void fragmented_publication()
+{
+    native_rig rig({raid_layout::raid10, 4}, 4096, 6);
+    constexpr unsigned leaves = 384;
+    std::vector<paged_index::index_payload> expected(leaves);
+    {
+        array_options options;
+        options.io = std::make_shared<io::engine>(io::backend::simulated, 53);
+        stripe_array array(rig.metadata.create(), rig.devices, 5, 4096, false, options);
+        array.create_volume("volume", 1);
+        auto lease = array.acquire_volume("volume");
+        array.create_index("volume", "sparse", leaves * 64, 640, lease);
+        for (unsigned round = 0; round < 4; ++round)
+        {
+            std::vector<paged_index::index_change> changes;
+            for (unsigned i = 0; i < leaves; ++i)
+            {
+                if (!round || (i + round) % 2 == 0)
+                {
+                    expected[i].fill(round + 1);
+                    changes.push_back({i * 64, expected[i]});
+                }
+            }
+            for (auto left = std::span(changes); !left.empty();)
+            {
+                auto n = std::min<std::size_t>(left.size(), 32);
+                array.index_apply("volume", "sparse", left.first(n), {}, lease);
+                left = left.subspan(n);
+            }
+            array.checkpoint();
+        }
+        const auto stats = array.concurrency_stats();
+        check(stats.max_checkpoint_runs >= 32, "reuse fragments the checkpoint");
+        check(stats.checkpoint_ns >= stats.max_checkpoint_ns, "checkpoint accounting");
+        const auto trace = options.io->trace();
+        const auto queued =
+            std::ranges::count_if(trace, [](const auto& e) { return e.completion && e.op == io::opcode::read; });
+        check(queued >= 4 * 32, "fragmented publication verifies via the member queues");
+    }
+    rig.restart();
+    stripe_array reopened(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
+    for (unsigned i = 0; i < leaves; ++i)
+    {
+        check(reopened.index_get("sparse", i * 64) == expected[i], "recover latest sparse leaf");
+    }
+    reopened.scrub();
+}
+
 void store_faults()
 {
+    fragmented_checkpoint_pages();
+    fragmented_publication();
     std::size_t scenarios = 0;
     for (auto config : layouts)
     {

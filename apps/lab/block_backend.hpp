@@ -52,13 +52,17 @@ private:
         }
         next_sample_ = now + std::chrono::seconds(1);
         const auto c = measured_cache_ ? measured_cache_->stats() : record_cache::statistics{};
+        const auto a = array_->concurrency_stats();
         const auto w = totals();
         std::cout << "block_sample hits=" << c.hits << " misses=" << c.misses << " writes=" << c.writes
                   << " errors=" << c.errors << " corrupt=" << c.corrupt << " slots=" << c.slots
                   << " touched=" << (measured_file_ ? measured_file_->touched() : 0) << " staged=" << w.staged
                   << " drains=" << w.drains << " timed=" << w.timed << " full=" << w.full << " fallback=" << w.fallback
                   << " joined=" << joined_writes_ << " steps=" << w.gc_steps << " copies=" << w.gc_copies
-                  << " reclaimed=" << w.gc_reclaimed << " deferrals=" << deferred_requests_ << '\n';
+                  << " reclaimed=" << w.gc_reclaimed << " deferrals=" << deferred_requests_
+                  << " checkpoints=" << a.full_checkpoints << " checkpoint_ns=" << a.checkpoint_ns
+                  << " last_ns=" << a.last_checkpoint_ns << " max_ns=" << a.max_checkpoint_ns
+                  << " last_runs=" << a.last_checkpoint_runs << " max_runs=" << a.max_checkpoint_runs << '\n';
     }
 
 public:
@@ -281,14 +285,22 @@ public:
         {
             administration = std::unique_lock(pool_session_->administration);
         }
-        if (!deferred_ || failed_ || read_only_ || (pool_session_ && (pool_session_->failed || !block_->writable())))
+        if (failed_ || read_only_ || (pool_session_ && (!deferred_ || pool_session_->failed || !block_->writable())))
+        {
+            return false;
+        }
+        // A first copy opens the reserve. The next foreground append can
+        // then succeed even with thousands of live pages left. Keep paying
+        // down that same victim between batches, including when a buffered
+        // drain started GC without returning deferred to the queue.
+        if (!deferred_ && !block_->gc_status())
         {
             return false;
         }
         deferred_ = false;
         try
         {
-            auto step = block_->step_gc(256, 1);
+            auto step = pool_session_ ? block_->step_gc(256, 1) : block_->step_gc(4096, 8);
             ++gc_steps_;
             gc_copies_ += step.copied;
             gc_reclaimed_ += step.reclaimed;
