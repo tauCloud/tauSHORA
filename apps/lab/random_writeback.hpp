@@ -21,6 +21,21 @@ class random_writeback
     bool failed_ = false;
 
 public:
+    struct counters
+    {
+        std::uint64_t staged = 0, drains = 0, timed = 0, full = 0, fallback = 0;
+        std::uint64_t gc_steps = 0, gc_copies = 0, gc_reclaimed = 0;
+    };
+
+private:
+    counters counts_;
+
+public:
+    counters stats() const
+    {
+        return counts_;
+    }
+
     explicit random_writeback(block_volume& block)
         : block_(block)
     {
@@ -51,12 +66,20 @@ public:
         failed_ = true;
         if (!block_.try_join_write(addresses_.front(), data_, addresses_))
         {
+            ++counts_.fallback;
             // A zone boundary or GC can prevent an atomic joined append.
             for (std::size_t i = 0; i < addresses_.size(); ++i)
             {
-                block_.write(addresses_[i], std::span(data_).subspan(i * page, page));
+                while (!block_.try_write(addresses_[i], std::span(data_).subspan(i * page, page)))
+                {
+                    const auto step = block_.step_gc();
+                    ++counts_.gc_steps;
+                    counts_.gc_copies += step.copied;
+                    counts_.gc_reclaimed += step.reclaimed;
+                }
             }
         }
+        ++counts_.drains;
         addresses_.clear();
         data_.clear();
         failed_ = false;
@@ -66,6 +89,7 @@ public:
     {
         if (pending() && now >= deadline_)
         {
+            ++counts_.timed;
             drain();
         }
     }
@@ -84,8 +108,17 @@ public:
         }
         addresses_.push_back(lba);
         data_.insert(data_.end(), bytes.begin(), bytes.end());
+        ++counts_.staged;
         if (addresses_.size() == capacity || now >= deadline_)
         {
+            if (addresses_.size() == capacity)
+            {
+                ++counts_.full;
+            }
+            else
+            {
+                ++counts_.timed;
+            }
             drain();
         }
     }

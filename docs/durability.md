@@ -148,6 +148,15 @@ at any time. No recovery reads it. The option is unavailable for pool, paired
 XFS and per-request-durability exports. A missing cache at startup falls back to
 ordinary uncached I/O. This experiment is separate from the dm-cache controls.
 
+The [HC620 measurements](hc620-steady.md) use three standalone lab switches.
+`--no-stripe-cache` disables the array's stripe cache and associated read-ahead.
+`--cache-direct` uses aligned direct I/O on the leased cache file after bootstrap.
+`--block-metrics` requires any requested cache to attach successfully and emits
+queue snapshots at most once a second, subject to queue progress. With direct I/O,
+`touched` counts distinct slot headers written in this attachment, including
+subsequently superseded records. It does not count dirty pages. None of these
+switches changes the HDD persistence requirement.
+
 ### Pools
 
 A pool commits each group separately. Catalog commits flush the catalog, so pool administration

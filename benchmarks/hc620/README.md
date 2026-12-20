@@ -246,11 +246,41 @@ on both rows. Preserve the original four-layout matrix separately.
 
 ## Follow-up on cache admission
 
-Use a conventional translated RAID10 volume for the lab experiment. Compare
-the same export without a cache, with `--cache-file PATH`, and with
-`--cache-file PATH --random-writeback` before `--block`. Use a disposable
-cache file on a dedicated filesystem. Keep the kernel dm-cache runs in
-their own series. See the [ordering contract](../../docs/durability.md#experimental-ublk-cache-policy).
+The [translated RAID10 results](../../docs/hc620-steady.md) use the fixed
+sequence in [steady.py](steady.py). The templates contain no device paths.
+Use `--block-metrics --no-stripe-cache` before `--block` in every group.
+The `off` group has no cache. Add `--cache-file PATH --cache-direct` for
+`cache` and also `--random-writeback` for `early`. Use a new preallocated
+cache file on a dedicated filesystem for every cached group. Keep kernel
+dm-cache results separate. See the [ordering contract](../../docs/durability.md#experimental-ublk-cache-policy).
+
+1. Recreate the packed volume and rotate mode order across three repetitions.
+   Run each sequence on one attachment. For each job record counters before
+   fio and after any explicit sync. Hold the export open across jobs. Record
+   elapsed process time separately from fsync on the open descriptor.
+2. Capture total latency logs with `--write_lat_log` and JSON output. Repeat
+   the same random read permutation on each probe range. Check changes in
+   touched slots, hits, staged pages, drain triggers and GC progress. Use
+   actual copy and reclaim counts to locate GC across phase boundaries.
+3. Close, remove the disposable cache, reopen from the members and check
+   sampled 4 KiB pages against the pattern history. Include the unwritten tail.
+   Repeat the capacity sweep separately on the larger volume.
+
+Run `python3 benchmarks/hc620/steadyreport.py DIRECTORY` on the extracted
+`steady` directory, optionally with `--summary`. The report checks the job
+matrix, device counters, verification fingerprints and completion counts and
+maxima. It reads per-job `.seconds.csv` extracts or reduces private fio logs
+in `lat/` with the same `timeline()` function. Each second begins at the
+integer second of elapsed time. An empty second has zero completions and
+zero placeholders for latency. The last second can be partial. The gap
+includes the wait from job start to the first completion in each direction.
+For mixed I/O the two rows share job-level counters, memory and fsync time.
+Count those once. Member and Optane traffic is in 512-byte sectors.
+
+### Longer follow-up
+
+The matched series uses short bulk controls and retains state across depths.
+For a separate long run with fully independent starting states:
 
 1. Start each repetition with the same volume occupancy and a fresh attachment.
    Count **usable** cache bytes as slots × 4096. Record file size separately.

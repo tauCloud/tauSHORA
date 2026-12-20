@@ -15,6 +15,25 @@ namespace tau::shora::test
 static void check_writeback_export(native_rig& rig, const byte_buffer& page)
 {
     temp_directory directory;
+    const auto path = (directory.path / "cache").string();
+    record_cache::create_empty(file_device::create(path, record_cache::media_size(1)), 1);
+    {
+        auto file = std::make_shared<lab::direct_cache_file>(path);
+        auto cache = record_cache::open(file);
+        record_cache::cache_key key{"owner", "attachment", 8, 1, crc32c(page)};
+        check(!file->touched() && !cache->get(key), "empty direct cache");
+        cache->put(key, page);
+        check(cache->get(key) == page && file->touched() == 1, "direct cache round trip");
+        ++key.version;
+        cache->put(key, page);
+        check(
+            cache->get(key) == page && file->touched() == 1 && cache->stats().writes == 2,
+            "replacement reuses a slot"
+        );
+        rejects([&] { file->write(0, page); });
+        rejects([&] { file->read(file->size(), 4096); });
+        rejects([&] { file->read(1, 4096); });
+    }
     auto fd = ::open((directory.path / "queue").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
     check(fd >= 0, "fake ublk window");
     {
@@ -108,6 +127,7 @@ void random_cache_raid10()
         buffer.poll(start + 1ms);
         check(buffer.pending(), "small writes share the same batch");
         buffer.poll(start + 2ms);
+        check(buffer.stats().timed == 1 && buffer.stats().staged == 2, "count timer driven drains");
         check(!buffer.pending() && block.read(7, 1) == page && block.read(15, 1) == page, "timer appends before FLUSH");
         const auto writes = cache.cache->stats().writes;
         for (std::uint64_t i = 0; i < 32; ++i)
@@ -123,6 +143,7 @@ void random_cache_raid10()
             buffer.stage(192 + i, page, start);
         }
         check(cache.cache->stats().writes == writes + 32, "a joined large sequential write bypasses cache");
+        check(buffer.stats().full == 2 && buffer.stats().drains == 3, "count full and timed drains separately");
         buffer.stage(128, page, start);
         buffer.stage(128, replacement, start);
         check(buffer.pending() && block.read(128, 1) == page, "a duplicate starts a new ordered batch");
@@ -132,6 +153,20 @@ void random_cache_raid10()
         block.flush();
     }
     rig.restart();
+    {
+        native_rig copy(rig);
+        block_volume block(block_array(copy), "block");
+        lab::random_writeback buffer(block);
+        const auto start = std::chrono::steady_clock::now();
+        for (unsigned i = 0; i < 2048; ++i)
+        {
+            buffer.stage(i % 32, page, start);
+        }
+        buffer.drain();
+        const auto stats = buffer.stats();
+        check(stats.fallback && stats.gc_steps && stats.gc_reclaimed, "count GC inside a failed join fallback");
+        check(block.read(128, 1) == replacement && block.read(31, 1) == page, "GC preserves old and new records");
+    }
 #ifdef TAU_SHORA_TEST_UBLK_LAB
     check_writeback_export(rig, page);
     rig.restart();

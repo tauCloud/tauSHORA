@@ -1,5 +1,6 @@
 #pragma once
 // Conventional export of a translated block volume.
+#include "direct_cache.hpp"
 #include "pool_backend.hpp"
 #include "random_writeback.hpp"
 
@@ -11,12 +12,54 @@ class block_export_backend final : public export_backend
 {
     std::unique_ptr<tau::shora::block_volume> block_;
     std::optional<random_writeback> writeback_;
+    bool measure_ = false;
+    std::shared_ptr<record_cache> measured_cache_;
+    std::shared_ptr<direct_cache_file> measured_file_;
+    std::chrono::steady_clock::time_point next_sample_{};
     bool read_only_;
     bool deferred_ = false, failed_ = false;
     std::uint64_t gc_steps_ = 0, gc_copies_ = 0, gc_reclaimed_ = 0, deferred_requests_ = 0;
     std::shared_ptr<pool_session> pool_session_;
     std::optional<unsigned> read_depth_;
     std::shared_ptr<tau::shora::stripe_array> array_; // the single-array export's array
+
+public:
+    // The standalone queue is the only writer. Parallel reads have joined
+    // before poll() runs, so each line is one consistent queue snapshot.
+    void measure(std::shared_ptr<record_cache> cache, std::shared_ptr<direct_cache_file> file)
+    {
+        measure_ = true;
+        measured_cache_ = std::move(cache);
+        measured_file_ = std::move(file);
+    }
+
+private:
+    random_writeback::counters totals() const
+    {
+        auto result = writeback_ ? writeback_->stats() : random_writeback::counters{};
+        result.gc_steps += gc_steps_;
+        result.gc_copies += gc_copies_;
+        result.gc_reclaimed += gc_reclaimed_;
+        return result;
+    }
+
+    void sample()
+    {
+        const auto now = std::chrono::steady_clock::now();
+        if (now < next_sample_)
+        {
+            return;
+        }
+        next_sample_ = now + std::chrono::seconds(1);
+        const auto c = measured_cache_ ? measured_cache_->stats() : record_cache::statistics{};
+        const auto w = totals();
+        std::cout << "block_sample hits=" << c.hits << " misses=" << c.misses << " writes=" << c.writes
+                  << " errors=" << c.errors << " corrupt=" << c.corrupt << " slots=" << c.slots
+                  << " touched=" << (measured_file_ ? measured_file_->touched() : 0) << " staged=" << w.staged
+                  << " drains=" << w.drains << " timed=" << w.timed << " full=" << w.full << " fallback=" << w.fallback
+                  << " joined=" << joined_writes_ << " steps=" << w.gc_steps << " copies=" << w.gc_copies
+                  << " reclaimed=" << w.gc_reclaimed << " deferrals=" << deferred_requests_ << '\n';
+    }
 
 public:
     block_export_backend(
@@ -201,8 +244,9 @@ public:
 
     ~block_export_backend() override
     {
+        const auto w = totals();
         std::cout << "block_batch joined_writes=" << joined_writes_ << " parallel_reads=" << parallel_reads_ << '\n';
-        std::cout << "block_gc steps=" << gc_steps_ << " copies=" << gc_copies_ << " reclaimed=" << gc_reclaimed_
+        std::cout << "block_gc steps=" << w.gc_steps << " copies=" << w.gc_copies << " reclaimed=" << w.gc_reclaimed
                   << " deferrals=" << deferred_requests_ << '\n';
     }
 
@@ -227,6 +271,10 @@ public:
         if (buffered() && !writeback_->failed())
         {
             writeback_->poll();
+        }
+        if (measure_)
+        {
+            sample();
         }
         std::unique_lock<std::mutex> administration;
         if (pool_session_)

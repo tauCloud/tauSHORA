@@ -13,7 +13,9 @@ int main(int argc, char** argv)
     {
         ensure(
             argc >= 3 && std::string(argv[1]) == "--disposable-vm",
-            "usage: shora_ublk_lab --disposable-vm DEVICE_ID [--cache-file PATH] [--random-writeback] [--control "
+            "usage: shora_ublk_lab --disposable-vm DEVICE_ID [--cache-file PATH] [--cache-direct] [--block-metrics] "
+            "[--no-stripe-cache] "
+            "[--random-writeback] [--control "
             "SOCKET] [--range FIRST "
             "COUNT] [--read-depth 1..32] [--native-batch-mib 1..256] [--finite-zone-limits] "
             "[--probe-grow | --delete-dead | --pool VOLUME GROUPS | --pool-read-only VOLUME GROUPS | --pool-block "
@@ -28,6 +30,7 @@ int main(int argc, char** argv)
         std::optional<unsigned> batch_mib;
         bool finite_zone_limits = false;
         bool random_writeback = false;
+        bool cache_direct = false, block_metrics = false, no_stripe_cache = false;
         while (argc > 3)
         {
             std::string option = argv[3];
@@ -39,6 +42,19 @@ int main(int argc, char** argv)
                 ensure(path.empty(), "duplicate export option");
                 path = argv[4];
                 consumed = 2;
+            }
+            else if (option == "--no-stripe-cache")
+            {
+                ensure(!no_stripe_cache, "duplicate --no-stripe-cache");
+                no_stripe_cache = true;
+                consumed = 1;
+            }
+            else if (option == "--cache-direct" || option == "--block-metrics")
+            {
+                auto& flag = option == "--cache-direct" ? cache_direct : block_metrics;
+                ensure(!flag, "duplicate block experiment option");
+                flag = true;
+                consumed = 1;
             }
             else if (option == "--random-writeback")
             {
@@ -103,6 +119,9 @@ int main(int argc, char** argv)
         ensure(!read_depth || pool_block || block, "--read-depth requires a conventional block export");
         ensure(!range || (pool_mode && !pool_block), "range requires a zoned pool export");
         ensure(cache_path.empty() || block || paired || pool_block, "cache requires a conventional block export");
+        ensure(!cache_direct || (block && !cache_path.empty()), "--cache-direct requires --block and --cache-file");
+        ensure(!block_metrics || block, "--block-metrics requires --block");
+        ensure(!no_stripe_cache || block, "--no-stripe-cache requires --block");
         ensure(
             !random_writeback || (block && !cache_path.empty() && !tau::shora::per_request_durability),
             "--random-writeback requires --block, --cache-file and volatile write-back support"
@@ -203,7 +222,7 @@ int main(int argc, char** argv)
             {
                 paths.emplace_back(argv[i]);
             }
-            auto session = open_native(paths, read_only, batch_mib.value_or(0));
+            auto session = open_native(paths, read_only, batch_mib.value_or(0), no_stripe_cache);
             if (block)
             {
                 backends.push_back(std::make_unique<block_export_backend>(argv[4], session.array, false, read_depth));
@@ -238,11 +257,20 @@ int main(int argc, char** argv)
             backends.push_back(std::make_unique<volatile_backend>());
         }
         std::shared_ptr<tau::shora::record_cache> cache;
+        std::shared_ptr<direct_cache_file> direct_file;
         if (!cache_path.empty())
         {
             try
             {
-                cache = tau::shora::record_cache::open(tau::shora::file_device::open(cache_path, true));
+                if (cache_direct)
+                {
+                    direct_file = std::make_shared<direct_cache_file>(cache_path);
+                    cache = tau::shora::record_cache::open(direct_file);
+                }
+                else
+                {
+                    cache = tau::shora::record_cache::open(tau::shora::file_device::open(cache_path, true));
+                }
                 for (auto& backend : backends)
                 {
                     if (auto* block_backend = dynamic_cast<block_export_backend*>(backend.get()))
@@ -251,7 +279,8 @@ int main(int argc, char** argv)
                     }
                 }
                 std::cout << "cache_mode=disposable-write-through cache_slots=" << cache->stats().slots
-                          << " admission=random ram_writeback=" << random_writeback << '\n';
+                          << " admission=random ram_writeback=" << random_writeback << " direct=" << cache_direct
+                          << '\n';
             }
             catch (const tau::shora::error& error)
             {
@@ -270,6 +299,11 @@ int main(int argc, char** argv)
             "feature negotiation failed"
         );
         std::cout << "negotiated_features=" << features << '\n';
+        if (block_metrics)
+        {
+            ensure(cache_path.empty() || cache, "measurement requires the requested cache");
+            dynamic_cast<block_export_backend&>(*backends.front()).measure(cache, direct_file);
+        }
         std::signal(SIGTERM, signal_stop);
         std::signal(SIGINT, signal_stop);
         std::signal(SIGUSR1, signal_grow);

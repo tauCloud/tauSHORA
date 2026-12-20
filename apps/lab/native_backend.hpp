@@ -13,7 +13,12 @@ struct native_session
 };
 
 // `batch_mib`: the array's zone_batch_bytes in MiB, 0 for its default (RFC 0023 5.2, 7.3).
-inline native_session open_native(const std::vector<std::string>& paths, bool read_only = false, unsigned batch_mib = 0)
+inline native_session open_native(
+    const std::vector<std::string>& paths,
+    bool read_only = false,
+    unsigned batch_mib = 0,
+    bool no_stripe_cache = false
+)
 {
     using namespace tau::shora;
     auto members = open_zoned_members(paths, !read_only);
@@ -37,6 +42,10 @@ inline native_session open_native(const std::vector<std::string>& paths, bool re
         options.stripe_cache_bytes = 1024_MiB;
         options.read_inflight_bytes = 256_MiB;
         options.readahead_window = 8_MiB;
+    }
+    if (no_stripe_cache)
+    {
+        options.stripe_cache_bytes = 0;
     }
     auto array = std::make_shared<stripe_array>(std::move(store), members.data, options);
     // Index reconstruction is part of metadata assembly before exposing writes.

@@ -61,7 +61,7 @@ the killed daemon, plus the regression scripts. Logs and the environment are in
 |---|---|---|
 | S1.5-A · Capacity and recovery | Every admitted redundant layout retains space for replacement after growth or index changes. Frontends honour persisted resource limits. Both orders of a FLUSH racing replacement preserve the completed data. | v8 budget, read-only `native-inspect` preflight, in-flight index reservations, native and pool export checks and isolated drain tests implemented. [Boundary tests](../tests/array/band_test.cpp), [replacement tests](../tests/array/concurrency_test.cpp), [export tests](../tests/array/ublk_tags_test.cpp), [Linux VM](vm-validation.md#s15-zone-limits-and-recovery). |
 | S1.5-B · Four-drive rehearsal | Run raw zoned I/O, zoned Btrfs and zoned XFS on four members in each of RAID0, RAID10, RAID5 and RAID6. Verify reported length, writable capacity and the unwritable tail of three-data-shard RAID5. Use same-array metadata for XFS with the layout's protection. | [Device limits](../tests/integration/native-zone-limits.py) and the [12-case VM matrix](vm-validation.md#s15-four-drive-matrix) passed, including eight filesystem restarts after SIGKILL and six online replacements. [Pool migration, balance, translated GC and external-cache loss](vm-validation.md#s15-pool-and-block-recovery) passed with write-back enabled. [Small Btrfs volumes](vm-validation.md#btrfs-small-volume-retest) passed with DUP on Debian 6.12 and with opt-in finite limits on Backports 7.3.4. Default Backports RAID5 still stalls. Keep the loop-backed XFS control separate. |
-| S1.5-C · S1-20 | Publish the matched hardware runs below with environment, inputs, raw output and repeatability. | [Media](hc620-media-ceiling.md) and [native raw](hc620-raw.md) short runs complete. All four median write rates met the targets on [retest](hc620-raw-retest.md). [XFS, Btrfs and dm-zoned controls](hc620-filesystems.md) complete. All 16 filesystem rate comparisons passed. Sustained and recovery measurements remain open. |
+| S1.5-C · S1-20 | Publish the matched hardware runs below with environment, inputs, raw output and repeatability. | [Media](hc620-media-ceiling.md) and [native raw](hc620-raw.md) short runs complete. All four median write rates met the targets on [retest](hc620-raw-retest.md). [XFS, Btrfs and dm-zoned controls](hc620-filesystems.md) complete. All 16 filesystem rate comparisons passed. [Translated RAID10 cache and GC](hc620-steady.md) measured. Larger matched runs and foreground latency during rebuild remain open. |
 | S1.5-D · Recovery and scale | Record a real power interruption on a designated disposable array. Design and simulate the full-drive metadata layout before freezing the shoraFS format. | Pending. Preserve the S1-20 evidence before reusing media. Both results are required before S3. |
 
 The [v8 cross-version regression](evidence/s15-v8-upgrade.log) passed on seven arrays
@@ -99,11 +99,14 @@ beat that reference. The table below preserves the earlier four-layout run.
 Track higher raw and Btrfs read p99, RAID0/10 write tails, sustained runs
 after dm-zoned buffer saturation and Btrfs RSS under long loads.
 
-The [experimental translated cache policy](durability.md#experimental-ublk-cache-policy)
-now bypasses bulk scans and optionally batches small writes in volatile RAM.
-Next, measure cold and warm random I/O against the same uncached export,
-including the final sync, GC and HDD-only recovery. Keep those results separate
-from the kernel dm-cache controls.
+The [translated RAID10 series](hc620-steady.md) covers three rotated rounds
+with and without Optane and [volatile write batching](durability.md#experimental-ublk-cache-policy).
+At 93.75% occupancy, batching improved QD1 short writes but sustained QD32
+writes reached 417 IOPS against 433 uncached. All ten HDD-only sample checks
+passed. The 16 GiB capacity sweep is a single run. Next, bound foreground
+GC pauses, trace multi-second stalls outside GC and restore concurrent reads
+on cache misses. Repeat the larger sweep with matched controls and retain
+per-member latency, checkpoint and map timings.
 
 Use the [run sheet and fio templates](../benchmarks/hc620/README.md) for the
 short sequential matrix. The preflight and sparse-file layout checks do not

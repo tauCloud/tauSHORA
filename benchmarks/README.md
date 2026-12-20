@@ -13,6 +13,10 @@ The [dm-zoned follow-up](../docs/hc620-dm-controls.md) compares sequential
 I/O with and without dm-cache and includes [cached random IOPS and latency](results/s15-hc620-dm-summary.csv).
 The [RAID10 retest](../docs/hc620-raid10.md) records [per-member traffic and latency](results/s15-hc620-raid10.csv)
 for three new raw, XFS and Btrfs rounds. The original matrix remains intact.
+The [translated RAID10 experiment](../docs/hc620-steady.md) compares cache
+admission and volatile batching under random overwrite, including
+[per-job counters](results/s15-hc620-steady.csv) and
+[latency and rate summaries](results/s15-hc620-steady-summary.csv).
 
 # Reclaiming conventional-volume workload
 
