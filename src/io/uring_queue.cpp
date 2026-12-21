@@ -192,7 +192,8 @@ private:
         std::uint64_t generation = 0;
         std::uint64_t position = 0; // file offset from begin_*
         std::uint64_t token = 0;    // from begin_flush
-        bool begun = false;         // the device accepted it; end_* follows
+        std::chrono::steady_clock::time_point start{};
+        bool begun = false; // the device accepted it; end_* follows
     };
 
     enum class path : std::uint8_t
@@ -446,6 +447,10 @@ private:
                 break;
         }
         io_uring_sqe_set_data64(sqe, index);
+        if (state_.observer)
+        {
+            s.start = std::chrono::steady_clock::now();
+        }
         return true;
     }
 
@@ -453,6 +458,12 @@ private:
     void complete(std::uint32_t index, int result) noexcept
     {
         const request& r = *slots_[index].r;
+        if (state_.observer)
+        {
+            const auto elapsed = std::chrono::steady_clock::now() - slots_[index].start;
+            state_.observer
+                ->sample(*device_, r.op, std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count());
+        }
         if (result < 0)
         {
             finish(index, fail(errc::io, failure_message(r)), 0);

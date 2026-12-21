@@ -190,10 +190,11 @@ bool stripe_array::overlay_due() const
 {
     return std::ranges::any_of(
         indexes_,
-        [](const auto& entry)
+        [&](const auto& entry)
         {
             const auto& tree = entry.second.tree;
-            return tree && tree->publication() == index_publication::deferred && tree->checkpoint_due();
+            return tree && tree->publication() == index_publication::deferred
+                   && tree->checkpoint_due(options_.checkpoint_run_target);
         }
     );
 }

@@ -62,7 +62,13 @@ private:
                   << " reclaimed=" << w.gc_reclaimed << " deferrals=" << deferred_requests_
                   << " checkpoints=" << a.full_checkpoints << " checkpoint_ns=" << a.checkpoint_ns
                   << " last_ns=" << a.last_checkpoint_ns << " max_ns=" << a.max_checkpoint_ns
-                  << " last_runs=" << a.last_checkpoint_runs << " max_runs=" << a.max_checkpoint_runs << '\n';
+                  << " last_runs=" << a.last_checkpoint_runs << " max_runs=" << a.max_checkpoint_runs
+                  << " publish_unix_ns=" << a.last_publish_unix_ns << " capture_ns=" << a.last_capture_ns
+                  << " barrier_ns=" << a.last_barrier_ns << " encode_ns=" << a.last_commit.encode_ns
+                  << " invalidate_ns=" << a.last_commit.invalidate_ns << " prepare_ns=" << a.last_commit.prepare_ns
+                  << " write_ns=" << a.last_commit.write_ns << " flush_ns=" << a.last_commit.flush_ns
+                  << " verify_ns=" << a.last_commit.verify_ns << " certificate_ns=" << a.last_commit.certificate_ns
+                  << " page_bytes=" << a.last_commit.page_bytes << " span_bytes=" << a.last_commit.span_bytes << '\n';
     }
 
 public:

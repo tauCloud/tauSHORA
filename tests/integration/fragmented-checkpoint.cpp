@@ -83,7 +83,7 @@ struct scratch
 };
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 try
 {
     require(
@@ -108,6 +108,11 @@ try
         auto engine = std::make_shared<io::engine>();
         array_options options;
         options.io = engine;
+        const bool paced = argc == 2 && std::string_view(argv[1]) == "--paced";
+        require(paced || argc == 1, errc::invalid, "usage: fragmented-checkpoint [--paced]");
+        options.checkpoint_run_target = paced ? 64 : 0;
+        options.commit_interval = std::chrono::hours(1);
+        unsigned early = 0;
         stripe_array array(
             checkpoint_store::create(metadata, {raid_layout::raid10, 4}, "test"),
             data,
@@ -136,6 +141,27 @@ try
                 auto n = std::min<std::size_t>(32, left.size());
                 array.index_apply("v", "sparse", left.first(n), {}, lease);
                 left = left.subspan(n);
+                const auto before = array.concurrency_stats().full_checkpoints;
+                array.tick();
+                if (array.concurrency_stats().full_checkpoints != before)
+                {
+                    throw std::runtime_error("run target bypassed the commit timer");
+                }
+                // Exercise the run target below the normal half-free watermark.
+                // Build the initial fragmented bitmap with full captures.
+                if ((!round && changes.size() - left.size() <= 256)
+                    || (round == 2 && changes.size() - left.size() <= 192))
+                {
+                    array.flush();
+                }
+                const auto after = array.concurrency_stats();
+                if (before != after.full_checkpoints)
+                {
+                    require(paced && round >= 2, errc::invalid, "unexpected early publication");
+                    ++early;
+                    std::cout << "early runs=" << after.last_checkpoint_runs
+                              << " checkpoint_ms=" << after.last_checkpoint_ns / 1e6 << std::endl;
+                }
             }
             const auto start = std::chrono::steady_clock::now();
             array.checkpoint();
@@ -145,7 +171,8 @@ try
                       << " checkpoint_ms=" << std::chrono::duration<double, std::milli>(elapsed).count()
                       << " ring_writes=" << engine->paths().ring_writes << std::endl;
         }
-        require(array.concurrency_stats().max_checkpoint_runs >= 100, errc::invalid, "insufficient fragmentation");
+        const auto peak = array.concurrency_stats().max_checkpoint_runs;
+        require(paced ? early && peak >= 64 && peak < 104 : peak >= 100, errc::invalid, "unexpected fragmentation");
     }
     auto members = open_zoned_members(disks.members, true);
     stripe_array recovered(checkpoint_store::assemble(members.metadata), members.data);

@@ -437,7 +437,7 @@ std::function<byte_buffer()> block_volume::prepare_read(std::uint64_t lba) const
     std::scoped_lock lock(mutex_);
     bounds(lba, 1);
     const auto entry = map_entry(lba);
-    if (!cache_ && entry.sequence && !entry.discarded)
+    if (entry.sequence && !entry.discarded)
     {
         require(
             entry.sequence <= sequence_ && entry.zone > 0 && entry.zone < used_.size()
@@ -445,19 +445,33 @@ std::function<byte_buffer()> block_volume::prepare_read(std::uint64_t lba) const
             errc::corrupt,
             "block entry exceeds committed log"
         );
+        const auto use_cache = admit_record(next_read_, lba, 1);
+        auto hit = use_cache ? cached(lba, entry) : std::optional<byte_buffer>{};
         const auto pos = zones_[entry.zone].start + static_cast<std::uint64_t>(entry.slot) * record_sectors_;
-        auto fetch =
-            pool_ ? pool_->record_read(id_, pos, record_sectors_) : array_->record_read(id_, pos, record_sectors_);
-        if (fetch)
+        std::function<byte_buffer()> fetch;
+        if (!hit)
         {
-            return [this, lba, entry, fetch = std::move(fetch)]
+            fetch =
+                pool_ ? pool_->record_read(id_, pos, record_sectors_) : array_->record_read(id_, pos, record_sectors_);
+        }
+        // Classify and probe once, in submission order. Workers may now
+        // fetch distinct HDD misses without holding the volume lock.
+        return [this,
+                lba,
+                entry,
+                hit = std::move(hit),
+                fetch = std::move(fetch),
+                attachment = use_cache ? cache_attachment_ : std::string{}]
+        {
+            std::optional<byte_buffer> data;
+            if (fetch)
             {
                 try
                 {
                     auto record = decode_mapped(fetch(), lba, entry);
                     if (record.sequence == entry.sequence && record.lba == lba && !record.discarded)
                     {
-                        return std::move(record.data);
+                        data = std::move(record.data);
                     }
                 }
                 catch (const error& e)
@@ -467,9 +481,26 @@ std::function<byte_buffer()> block_volume::prepare_read(std::uint64_t lba) const
                         throw;
                     }
                 }
-                return read(lba, 1);
-            };
-        }
+            }
+            const std::scoped_lock guard(mutex_);
+            if (map_entry(lba) != entry)
+            {
+                return read_locked(lba, 1, false);
+            }
+            if (hit)
+            {
+                return *hit;
+            }
+            if (!data)
+            {
+                data = read_locked(lba, 1, false);
+            }
+            if (!attachment.empty() && attachment == cache_attachment_)
+            {
+                cache_copy(lba, entry, *data);
+            }
+            return std::move(*data);
+        };
     }
     return [this, lba] { return read(lba, 1); };
 }
@@ -478,7 +509,11 @@ byte_buffer block_volume::read(std::uint64_t lba, std::uint32_t count) const
 {
     std::scoped_lock lock(mutex_);
     bounds(lba, count);
-    const auto use_cache = admit_record(next_read_, lba, count);
+    return read_locked(lba, count, admit_record(next_read_, lba, count));
+}
+
+byte_buffer block_volume::read_locked(std::uint64_t lba, std::uint32_t count, bool use_cache) const
+{
     byte_buffer out(static_cast<std::size_t>(count) * block_size);
     std::vector<block_map_entry> entries(count);
     for (std::uint32_t i = 0; i < count; ++i)

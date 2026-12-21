@@ -1,4 +1,6 @@
 #include <tau/shora/cache/file_cache.hpp>
+#include <tau/shora/cache/record_cache.hpp>
+#include <tau/shora/device/file_device.hpp>
 
 #include <algorithm>
 #include <list>
@@ -91,13 +93,17 @@ struct file_cache::implementation
     std::mutex mutex;
     const std::size_t slots;
     const bool automatic;
+    const std::shared_ptr<record_cache> tier;
+    std::string attachment;
     std::map<std::uint64_t, std::shared_ptr<generation>> files;
     queue history, lru, pins;
     statistics counters;
 
-    implementation(std::size_t bytes, bool admit)
+    implementation(std::size_t bytes, bool admit, std::shared_ptr<record_cache> external)
         : slots(bytes / page_size)
         , automatic(admit)
+        , tier(std::move(external))
+        , attachment(tier ? random_uuid() : std::string{})
     {
     }
 
@@ -259,6 +265,71 @@ struct file_cache::implementation
         require(range.end - range.first <= available, errc::no_space, "file selection exceeds unpinned cache space");
     }
 
+    // Neither the checksum provider nor a storage device runs under mutex.
+    // On demand, only promote a second touch. A scan can probe the tier but
+    // cannot evict a hot record by writing a first-touch copy.
+    void load(
+        const file& source,
+        const std::shared_ptr<generation>& token,
+        std::uint64_t first,
+        std::span<page_data> pages,
+        bool manual
+    )
+    {
+        if (!tier || !source.page_checksum || !token || !tier->stats().enabled)
+        {
+            fill(source, first, pages);
+            return;
+        }
+        const auto owner = "file/" + std::to_string(source.id) + "/" + std::to_string(source.version) + "/"
+                           + std::to_string(source.size);
+        std::string epoch;
+        std::vector<bool> admit(pages.size(), manual);
+        {
+            const std::scoped_lock lock(mutex);
+            if (token->current)
+            {
+                epoch = attachment;
+                for (std::size_t i = 0; automatic && i < pages.size(); ++i)
+                {
+                    admit[i] = manual || token->pages.contains(first + i);
+                }
+            }
+        }
+        if (epoch.empty())
+        {
+            fill(source, first, pages);
+            return;
+        }
+        std::vector<record_cache::cache_key> promote;
+        for (std::size_t i = 0; i < pages.size(); ++i)
+        {
+            if (pages[i])
+            {
+                continue;
+            }
+            record_cache::cache_key key{owner, epoch, first + i, 1, source.page_checksum(first + i)};
+            if (auto data = tier->get(key))
+            {
+                data->resize(std::min<std::uint64_t>(page_size, source.size - (first + i) * page_size));
+                pages[i] = std::make_shared<const byte_buffer>(std::move(*data));
+            }
+            else if (admit[i])
+            {
+                promote.push_back(std::move(key));
+            }
+        }
+        fill(source, first, pages);
+        for (const auto& key : promote)
+        {
+            const auto& page = *pages[key.lba - first];
+            std::array<std::uint8_t, page_size> padded{};
+            std::copy(page.begin(), page.end(), padded.begin());
+            require(crc32c(padded) == key.checksum, errc::corrupt, "snapshot checksum mismatch on promotion");
+            tier->put(key, padded);
+        }
+    }
+
     void warm(const file& source, selection range, admission mode)
     {
         const access use(*this, source);
@@ -279,7 +350,7 @@ struct file_cache::implementation
                 pages[it->first - range.first] = it->second.data;
             }
         }
-        fill(source, range.first, pages);
+        load(source, use.token, range.first, pages, true);
         const std::scoped_lock lock(mutex);
         require(g.current, errc::unavailable, "file invalidated during cache fill");
         check_room(g, range);
@@ -299,8 +370,8 @@ struct file_cache::implementation
     }
 };
 
-file_cache::file_cache(std::size_t capacity_bytes, bool automatic)
-    : impl_(std::make_unique<implementation>(capacity_bytes, automatic))
+file_cache::file_cache(std::size_t capacity_bytes, bool automatic, std::shared_ptr<record_cache> tier)
+    : impl_(std::make_unique<implementation>(capacity_bytes, automatic, std::move(tier)))
 {
 }
 
@@ -336,7 +407,7 @@ byte_buffer file_cache::read(const file& source, std::uint64_t offset, std::size
             cache.counters.hits += hits;
             cache.counters.misses += count - hits;
         }
-        fill(source, first, pages);
+        cache.load(source, use.token, first, pages, false);
         for (std::size_t i = 0; i < count; ++i)
         {
             const auto start = (first + i) * page_size;
@@ -395,12 +466,20 @@ void file_cache::unpin(const file& source, std::uint64_t offset, std::optional<s
 void file_cache::invalidate(std::uint64_t id)
 {
     const std::scoped_lock lock(impl_->mutex);
+    if (impl_->tier)
+    {
+        impl_->attachment = random_uuid();
+    }
     impl_->drop(id);
 }
 
 void file_cache::clear()
 {
     const std::scoped_lock lock(impl_->mutex);
+    if (impl_->tier)
+    {
+        impl_->attachment = random_uuid();
+    }
     while (!impl_->files.empty())
     {
         impl_->drop(impl_->files.begin()->first);

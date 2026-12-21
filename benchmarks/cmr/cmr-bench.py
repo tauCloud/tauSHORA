@@ -879,6 +879,8 @@ def build_plan(args, devices):
     zb = hdd0.zone_bytes
     n_hdd = len(args.hdd)
     experiments = selected_experiments(args, n_hdd, "optane" in devices)
+    if args.protected_mix and not {"C4", "C5"}.issubset(experiments):
+        raise PlanError("--protected-mix requires both C4 and C5")
     steps, ranges, notes = [], [], []
     spans = resolve_spans(args.spans, hdd0.conventional_bytes, zb, "HDD")
     log_size = args.log_size
@@ -936,6 +938,7 @@ def build_plan(args, devices):
                           jobs=list(jobs), log=log))
 
     def random_runs(prefix, role, zone, wce, span_list, rw, label, extra=None):
+        offset = args.optane_offset if role == "optane" else 0
         for bs in args.c1_bs if rw == "randwrite" else [4 * KiB]:
             for qd in args.qd:
                 for fua in (args.fua if rw == "randwrite" else [0]):
@@ -946,15 +949,16 @@ def build_plan(args, devices):
                         params = {"wce": wce, "role": role, "bs": bs, "qd": qd, "span": span,
                                   "fua": fua, **(extra or {})}
                         opts = (("sync", "dsync"),) if fua else ()
-                        run(label, rid, params, [FioJob(label.lower(), role, rw, bs, qd, 0, span,
+                        run(label, rid, params, [FioJob(label.lower(), role, rw, bs, qd, offset, span,
                                                         zone, opts)])
 
     def log_runs(prefix, role, zone, wce, label, extra=None):
+        offset = args.optane_offset if role == "optane" else 0
         for m in args.log_modes:
             for kib in args.log_kib:
                 rid = f"{prefix}-{m}-n{size_label(kib * KiB)}"
                 params = {"wce": wce, "role": role, "mode": m, "commit": kib * KiB, **(extra or {})}
-                run(label, rid, params, log=LogSpec([role], kib * KiB, m, 0, log_size, zone))
+                run(label, rid, params, log=LogSpec([role], kib * KiB, m, offset, log_size, zone))
 
     for wce in args.wce:
         w = f"wce{wce}"
@@ -988,14 +992,27 @@ def build_plan(args, devices):
                     {"wce": wce, "ways": k, "commit": commit, "mode": mode, "roles": roles},
                     log=LogSpec(roles, commit, mode, 0, log_size, "conventional"))
 
+                if args.protected_mix:
+                    ref = steps[-1].run_id
+                    for s, c in args.c4_mixes:
+                        steps.append(Step("zone-reset", role="hdd0", start=smr_start, end=smr_end))
+                        run("C4", f"c4-{w}-ways{k}-mix{s}-{c}",
+                            base | {"kind": "mix", "ways": k, "roles": roles,
+                                    "mix": [s, c], "rate_ref": ref},
+                            [smr()], LogSpec(roles, commit, mode, 0, log_size, "conventional", ref, c))
+
     if "C6" in experiments:
         opt = devices["optane"]
-        ospans = resolve_spans(args.optane_spans, opt.size, MiB, "Optane")
-        if log_size > opt.size:
+        origin = args.optane_offset
+        limit = args.optane_length if args.optane_length is not None else opt.size - origin
+        if origin % max(opt.logical_block, 4096) or limit <= 0 or origin + limit > opt.size:
+            raise PlanError("invalid Optane extent")
+        ospans = resolve_spans(args.optane_spans, limit, MiB, "Optane")
+        if log_size > limit:
             raise PlanError("--log-size exceeds the Optane capacity")
         if any(s % max(opt.logical_block, 4096) for s in ospans):
             raise PlanError("Optane spans must be aligned to the logical block size")
-        ranges.append(Range("optane", 0, max(ospans + [log_size]), "any", "C6 Optane region"))
+        ranges.append(Range("optane", origin, origin + max(ospans + [log_size]), "any", "C6 Optane region"))
         random_runs("c6-c1", "optane", "any", None, ospans, "randwrite", "C6", {"test": "C1"})
         log_runs("c6-c2", "optane", "any", None, "C6", {"test": "C2"})
     return Plan(steps, ranges, wce_roles, notes)
@@ -1297,11 +1314,25 @@ class Executor:
         r = self.system.query(["sdparm", "--get=WCE", self.devices[role].path])
         return parse_sdparm_wce(r.stdout)[0] if r.returncode == 0 else None
 
+    def scsi(self):
+        """Optional Linux SCSI counters, separated by operation and device."""
+        result = {}
+        for role, dev in self.devices.items():
+            if dev.kind != "hdd":
+                continue
+            values = [self.system.read_text(f"/sys/block/{dev.name}/device/{key}")
+                      for key in ("ioerr_cnt", "iotmo_cnt")]
+            if all(v is not None for v in values):
+                result[role] = [int(v, 0) for v in values]
+        return result
+
     def kernel_cache(self, role):
         """Make the kernel re-read the caching mode page, then return queue/write_cache."""
         dev = self.devices[role]
         self.note(f"echo 1 > {rescan_path(dev)}")
+        before = self.scsi()
         self.system.write_sysfs(rescan_path(dev), "1")
+        self.wce.setdefault("rescans", []).append(dict(role=role, before=before, after=self.scsi()))
         return (self.system.read_text(f"/sys/block/{dev.name}/queue/write_cache") or "").strip()
 
     def set_wce(self, role, value):
@@ -1328,7 +1359,7 @@ class Executor:
                 rc, got, kernel = str(e), None, None
             self.wce["restored"][role] = {"value": value, "status": rc, "read_back": got,
                                           "kernel": kernel}
-            if got != value or kernel != kernel_cache_name(value):
+            if rc != 0 or got != value or kernel != kernel_cache_name(value):
                 failed.append(role)
         with contextlib.suppress(OSError):
             write_json(self.results / "wce.json", self.wce)
@@ -1358,6 +1389,7 @@ class Executor:
                                "after reset")
 
     def run_step(self, step):
+        before_scsi = self.scsi()
         rate = ref_rate = None
         if step.log and step.log.rate_ref:
             ref = load_json(self.runs / f"{step.log.rate_ref}.commit.json")
@@ -1388,6 +1420,10 @@ class Executor:
         rcs = [p.wait() for p in self.children]
         self.children = []
         meta.update({"status": 0 if not any(rcs) else f"exit status {rcs}", "end": now()})
+        meta["scsi_before"] = before_scsi
+        meta["scsi_after"] = self.scsi()
+        if before_scsi != meta["scsi_after"]:
+            meta["status"] = "SCSI counters changed during measured I/O"
         if not any(rcs):
             try:
                 if step.jobs:
@@ -1656,7 +1692,7 @@ def c4_mixes(runs, max_share_error):
     """SMR-only baselines per WCE state and one record per C4 mix run."""
     base = {}
     for r in runs:
-        if r.experiment == "C4" and r.params.get("kind") == "smr-only" and r.job("smr"):
+        if r.experiment == "C4" and r.params.get("kind") == "smr-only" and r.ok and r.job("smr"):
             base[r.params["wce"]] = dir_stats(r.job("smr"), "write")["bw"]
     mixes = []
     for r in runs:
@@ -1701,7 +1737,7 @@ def evaluate(runs, commit, mode, max_p99_ms, max_loss_pct, max_share_error):
             loss_ok = False
         else:
             loss_ok = True if valid and not invalid else None
-        timed = [m for m in valid if m["mode"] == mode and m["log"] and m["log"][99.0] is not None]
+        timed = [m for m in valid if m["mode"] == mode and m["run"].params.get("commit") == commit and m["log"] and m["log"][99.0] is not None]
         log_p99 = max((ms(m["log"][99.0]) for m in timed), default=None)
         if any(ms(m["log"][99.0]) > max_p99_ms for m in timed):
             log_ok = False
@@ -1718,6 +1754,36 @@ def evaluate(runs, commit, mode, max_p99_ms, max_loss_pct, max_share_error):
     else:
         verdict = "INCONCLUSIVE"
     return verdict, rows
+
+
+def protected_complete(runs, wce, commit, mode, widths, mixes, threshold):
+    """Require every planned reference and mix, including the single-head control."""
+    matching = [r for r in runs if r.ok and r.params.get("wce") == wce
+                and r.params.get("commit") == commit and r.params.get("mode") == mode]
+    if not widths or not mixes:
+        return False
+    for width in [1, *widths]:
+        refs = [r for r in matching if r.experiment == ("C2" if width == 1 else "C5")
+                and r.params.get("ways", 1) == width]
+        if len(refs) != 1:
+            return False
+        ref, = refs
+        stats = commit_stats(ref)
+        if not stats or not stats["n"] or stats[99.0] is None or ms(stats[99.0]) > threshold:
+            return False
+        if width > 1 and len(ref.commit.get("members", [])) != width:
+            return False
+        for mix in mixes:
+            cases = [r for r in matching if r.experiment == "C4" and r.params.get("kind") == "mix"
+                     and r.params.get("ways", 1) == width and list(r.params["mix"]) == list(mix)]
+            if len(cases) != 1:
+                return False
+            r, = cases
+            if (not r.job("smr") or not r.commit or r.params.get("rate_ref") != ref.run_id
+                    or r.meta.get("ref_rate") != stats["rate"]
+                    or (width > 1 and len(r.commit.get("members", [])) != width)):
+                return False
+    return True
 
 
 def report(args, out=sys.stdout):
@@ -1787,7 +1853,7 @@ def report(args, out=sys.stdout):
         rows.append([wce_label(wce), "SMR only", b / 1e6, 0.0] + ["-"] * 7)
         for m in sorted((m for m in mixes if m["wce"] == wce), key=lambda m: m["mix"], reverse=True):
             log = m["log"]
-            rows.append([wce_label(wce), f"{m['mix'][0]}/{m['mix'][1]}",
+            rows.append([wce_label(wce), f"{m['mix'][0]}/{m['mix'][1]} x{m['run'].params.get('ways', 1)}",
                          None if m["smr_bw"] is None else m["smr_bw"] / 1e6, m["loss"],
                          m["ref"], m["target_rate"], log and log["rate"],
                          None if m["share"] is None else f"{m['share']:.1f}/{m['target']}",
@@ -1860,8 +1926,14 @@ def report(args, out=sys.stdout):
           + {True: "rule holds", False: "rule fails", None: "inconclusive"}[row["holds"]])
     if verdict == "ENABLE":
         states = ", ".join(f"wce={wce_label(r['wce'])}" for r in rows if r["holds"])
-        p(f"VERDICT: enable CMR as the durable small-write staging tier (T2) without an NV cache "
-          f"(rule holds with {states}).")
+        config = info.get("args", {})
+        qualified = [row["wce"] for row in rows if row["holds"] and config.get("protected_mix")
+                     and protected_complete(runs, row["wce"], commit, args.decision_mode,
+                                            config.get("c5_ways"), config.get("c4_mixes"), thr)]
+        if qualified:
+            p(f"VERDICT: staging candidate after protected commits with WCE {qualified}.")
+        else:
+            p(f"VERDICT: retain minimal WAL pending protected commits (rule holds with {states}).")
     elif verdict == "RESTRICT":
         p("VERDICT: without T1, CMR holds only metadata and a minimal WAL; durable small writes "
           "go directly to open SMR zones and are repacked by GC.")
@@ -1933,6 +2005,10 @@ def build_parser():
     run.add_argument("--smr-qd", type=int, default=1, help="C4 SMR stream queue depth")
     run.add_argument("--c5-ways", type=lambda s: csv_list(s, int), default="2,3",
                      help="C5 mirror widths")
+    run.add_argument("--protected-mix", action="store_true",
+                     help="repeat C4 with each C5 mirror at the matching standalone rate")
+    run.add_argument("--optane-offset", type=parse_size, default=0, help="start of the C6 byte range")
+    run.add_argument("--optane-length", type=parse_size, help="maximum permitted C6 length")
     run.add_argument("--optane-spans", type=lambda s: csv_list(s, parse_span), default="1G,16G",
                      help="C6 random-write spans on the Optane")
     run.add_argument("--ioengine", default="libaio", help="fio ioengine")

@@ -5,16 +5,18 @@
 tauSHORA is an experimental C++20 storage system for host-managed shingled magnetic
 recording (HM-SMR) disks, built with xmake and targeting Debian 13 first.
 
-**Current work is [S1.5](docs/roadmap.md#s15-correctness-and-hardware-acceptance).**
-The write-back engine is implemented. Four-drive HC620 performance acceptance
-and physical power-loss qualification remain open. Use disposable media for experiments.
+**[Four-drive HC620 measurements](docs/hc620-batch.md) and [S2 experiments](docs/hc620-cmr.md)
+are recorded.** The write-back engine is implemented. High-occupancy fill stalls
+remain under investigation. [Attended physical power-loss testing](docs/hc620-power.md)
+is still pending. Use disposable media for experiments.
 
 1. **Native zoned RAID** is the main storage interface. The VM lab exercises
    zoned Btrfs and XFS, including paired HDD-backed XFS metadata.
 2. **Translated block volumes** support random overwrites and remain in maintenance.
 3. **shoraFS** is planned as a copy-on-write filesystem on native RAID, with
    a FUSE prototype first. The [file cache API](docs/file-cache.md) can already
-   cache hot pages or pin selected files and ranges in RAM. Mounted integration,
+   cache hot pages or pin selected files and ranges in RAM. An optional SSD
+   tier stores verified clean copies. Mounted integration,
    network export and the object/extent API remain future work.
 
 Ordinary writes can complete in volatile memory. A successful FLUSH or FUA

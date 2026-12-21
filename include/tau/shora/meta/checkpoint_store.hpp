@@ -13,6 +13,15 @@ namespace tau::shora
 class checkpoint_store
 {
 public:
+    // Non-overlapping wall times for the last successful commit. The short
+    // synchronous path includes page I/O in prepare_ns (member-local ordering).
+    struct commit_times
+    {
+        std::uint64_t encode_ns = 0, invalidate_ns = 0, prepare_ns = 0;
+        std::uint64_t write_ns = 0, flush_ns = 0, verify_ns = 0, certificate_ns = 0;
+        std::uint64_t page_bytes = 0, span_bytes = 0;
+    };
+
     static constexpr std::size_t page_size = 4096;
     static constexpr std::size_t bank_size = 256_KiB;
     static constexpr std::size_t maintenance_page_size = 16_KiB;
@@ -174,6 +183,7 @@ private:
     bool shares_flush_domain(std::size_t slot, const storage_device& data) const;
     void publish_with_pages(std::span<const auxiliary_page> pages, const std::function<void()>& publish);
     std::vector<auxiliary_page> checkpoint_pages_;
+    commit_times last_commit_;
     std::size_t last_page_runs_ = 0; // contiguous extents in the last successful commit
     std::vector<std::shared_ptr<storage_device>> devices_;
     raid_config config_;

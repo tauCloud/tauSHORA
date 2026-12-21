@@ -177,7 +177,9 @@ public:
     // Overlay nodes, plus one while the context differs from the durable one.
     std::size_t dirty_pages() const;
     // dirty_pages() is non-zero and at least min(dirty page limit, free arena pages / 2) (4.5).
-    bool checkpoint_due() const;
+    // With a nonzero run target a fragmented pending capture can also
+    // request a checkpoint at this commit, without changing admission.
+    bool checkpoint_due(std::uint32_t run_target = 0) const;
 
 private:
     struct page_ref
@@ -302,6 +304,7 @@ private:
     void mark(std::uint32_t slot, bool used);
     bool marked(std::uint32_t slot) const;
     std::uint32_t allocate(index_transaction& tx);
+    std::uint64_t free_word(const std::vector<std::uint64_t>& bits, std::size_t word) const;
     std::uint32_t next_free(const std::vector<std::uint64_t>& bits) const;
 
     struct staged_node
@@ -338,6 +341,7 @@ private:
         std::span<const index_change> changes,
         index_transaction& tx
     );
+    std::uint64_t recover_leaves(std::span<page_visit> leaves) const;
     std::uint64_t visit_page(std::vector<page_visit>& pending, bool strict, std::vector<std::uint64_t>& seen) const;
     std::uint64_t walk(bool strict, std::vector<std::uint64_t>& seen) const;
 

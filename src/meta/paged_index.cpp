@@ -400,6 +400,16 @@ void paged_index::mark(std::uint32_t slot, bool used)
     }
 }
 
+std::uint64_t paged_index::free_word(const std::vector<std::uint64_t>& bits, std::size_t word) const
+{
+    auto available = ~bits[word];
+    if (word + 1 == bits.size() && pages_ % 64)
+    {
+        available &= (1ULL << (pages_ % 64)) - 1;
+    }
+    return available;
+}
+
 // The first clear bit of `bits` at or after the allocation cursor's word, wrapping; UINT32_MAX if none.
 std::uint32_t paged_index::next_free(const std::vector<std::uint64_t>& bits) const
 {
@@ -407,11 +417,7 @@ std::uint32_t paged_index::next_free(const std::vector<std::uint64_t>& bits) con
     for (std::size_t scanned = 0; scanned < bits.size(); ++scanned)
     {
         auto word = (first + scanned) % bits.size();
-        auto available = ~bits[word];
-        if (word == bits.size() - 1 && pages_ % 64)
-        {
-            available &= (1ULL << (pages_ % 64)) - 1;
-        }
+        auto available = free_word(bits, word);
         if (available)
         {
             return static_cast<std::uint32_t>(word * 64 + std::countr_zero(available));
@@ -697,9 +703,91 @@ std::uint64_t paged_index::walk(bool strict, std::vector<std::uint64_t>& seen) c
         pending.push_back({root_, height_, 0});
     }
     std::uint64_t count = 0;
+    // Internal pages discover the paths. Read leaves in physical order
+    // within a bounded window even when COW has shuffled all logical keys.
+    // Keep strict scrubs on the all-replica walker.
+    std::vector<page_visit> leaves;
+    constexpr std::size_t window = 65536;
     while (!pending.empty())
     {
-        count = checked_add(count, visit_page(pending, strict, seen));
+        if (strict || pending.back().level)
+        {
+            count = checked_add(count, visit_page(pending, strict, seen));
+        }
+        else
+        {
+            const auto slot = pending.back().ref.slot;
+            const auto bit = 1ULL << (slot % 64);
+            auto& word = seen[slot / 64];
+            require(!(word & bit), errc::corrupt, "index page is referenced more than once");
+            word |= bit;
+            leaves.push_back(pending.back());
+            pending.pop_back();
+        }
+        if (leaves.size() == window || (pending.empty() && !leaves.empty()))
+        {
+            count = checked_add(count, recover_leaves(leaves));
+            leaves.clear();
+        }
+    }
+    return count;
+}
+
+std::uint64_t paged_index::recover_leaves(std::span<page_visit> leaves) const
+{
+    std::sort(leaves.begin(), leaves.end(), [](const auto& a, const auto& b) { return a.ref.slot < b.ref.slot; });
+    std::uint64_t count = 0;
+    while (!leaves.empty())
+    {
+        const auto first = leaves.front().ref.slot;
+        std::size_t n = 1;
+        // Bound read amplification to 2x and each transfer to 1 MiB.
+        while (n < leaves.size() && leaves[n].ref.slot - first < std::min<std::size_t>(2 * (n + 1), 1_MiB / page_size))
+        {
+            ++n;
+        }
+        byte_buffer bytes;
+        if (n > 1)
+        {
+            try
+            {
+                const auto pages = leaves[n - 1].ref.slot - first + 1;
+                bytes = store_.read_auxiliary(
+                    (first / (1_MiB / page_size)) % store_.config().members,
+                    offset_ + static_cast<std::uint64_t>(first) * page_size,
+                    pages * page_size
+                );
+                reads_ += pages;
+                if (bytes.size() != pages * page_size)
+                {
+                    bytes.clear();
+                }
+            }
+            catch (const error&)
+            {
+                // A missing member or failed extent falls back to per-page replica reads.
+            }
+        }
+        for (const auto& [ref, level, prefix] : leaves.first(n))
+        {
+            if (!bytes.empty())
+            {
+                try
+                {
+                    const auto node =
+                        decode(std::span(bytes).subspan((ref.slot - first) * page_size, page_size), ref, level, prefix);
+                    remember(ref, node);
+                    count += std::popcount(node.mask);
+                    continue;
+                }
+                catch (const error&)
+                {
+                    // A corrupt page must still have a valid copy on a member.
+                }
+            }
+            count += std::popcount(load(ref, level, prefix).mask);
+        }
+        leaves = leaves.subspan(n);
     }
     return count;
 }
@@ -930,11 +1018,51 @@ std::size_t paged_index::dirty_pages() const
     return dirty_count();
 }
 
-bool paged_index::checkpoint_due() const
+// Preview the same free slots capture() takes, starting at the cursor's
+// word and wrapping once. Count holes, not the 1 MiB transfer splits of a
+// contiguous run. Read only the bitmap: no reservation or cursor advance.
+bool paged_index::checkpoint_due(std::uint32_t target) const
 {
     std::scoped_lock lock(mutex_);
     const auto dirty = dirty_count();
-    return dirty && dirty >= std::min<std::size_t>(dirty_limit_, (pages_ - used_) / 2);
+    if (dirty && dirty >= std::min<std::size_t>(dirty_limit_, (pages_ - used_) / 2))
+    {
+        return true;
+    }
+    auto remaining = overlay_pages_;
+    if (!target || remaining < target || pending_ || publication_ != index_publication::deferred)
+    {
+        return false;
+    }
+    // Keep a compact overwrite window in the journal. Even a dense update
+    // of this entire leaf range leaves half the normal budget for other
+    // paths. The hard watermark above always wins.
+    const auto end = overlay_.lower_bound({1, 0});
+    if (end != overlay_.begin()
+        && std::prev(end)->first.second - overlay_.begin()->first.second
+               < std::min(dirty_limit_, (pages_ - used_) / 2) / 2)
+    {
+        return false;
+    }
+    const auto first = cursor_ / 64;
+    std::uint32_t previous = UINT32_MAX;
+    for (std::size_t n = 0; n < bitmap_.size() && remaining; ++n)
+    {
+        const auto word = (first + n) % bitmap_.size();
+        auto available = free_word(bitmap_, word);
+        while (available && remaining)
+        {
+            const auto slot = static_cast<std::uint32_t>(word * 64 + std::countr_zero(available));
+            if ((previous == UINT32_MAX || slot != previous + 1) && --target == 0)
+            {
+                return true;
+            }
+            previous = slot;
+            available &= available - 1;
+            --remaining;
+        }
+    }
+    return false;
 }
 
 void paged_index::count_overlay(const overlay_node& node, bool add)

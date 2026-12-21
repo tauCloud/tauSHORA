@@ -407,6 +407,25 @@ class PlanTests(unittest.TestCase):
     def runs(self, plan):
         return {s.run_id: s for s in plan.steps if s.kind == "run"}
 
+    def test_protected_extent(self):
+        args, devices, plan = self.plan("--protected-mix", "--optane-offset", "1088M",
+                                        "--optane-length", "8G", "--optane-spans", "1G,all")
+        self.assertEqual(self.count(plan)["C4"], 14)
+        for step in self.runs(plan).values():
+            cb.check_step_ranges(step, plan)
+            if step.experiment == "C6":
+                for _, start, end, _ in step.regions():
+                    self.assertEqual(start, 1088 * MiB)
+                    self.assertLessEqual(end, start + 8 * GiB)
+            if step.experiment == "C4" and step.params.get("ways"):
+                ref = self.runs(plan)[step.log.rate_ref]
+                self.assertEqual(ref.experiment, "C5")
+                self.assertEqual(ref.log.roles, step.log.roles)
+        for flags in [("--optane-length", "8G"), ("--optane-offset", "1"),
+                      ("--protected-mix", "--experiments", "C4")]:
+            with self.assertRaises(cb.PlanError):
+                self.plan(*flags)
+
     def test_full_matrix(self):
         args, devices, plan = self.plan()
         # C1: 3 bs x 2 qd x 2 fua x 3 spans x 2 WCE; C2: 5 N x 2 modes x 2 WCE; C3: 2 qd x 3 spans
@@ -626,6 +645,30 @@ class ExecuteTests(unittest.TestCase):
         self.assertIn("ioctl(BLKRESETZONE", text)
         self.assertNotIn("FAKE0000", text)  # serial numbers stay in the results directory
 
+    def test_protected_report_requires_complete_matrix(self):
+        args, system, devices, plan = self.setup_run("--protected-mix", "--wce", "on")
+        ex, out = self.execute(args, system, devices, plan)
+        self.assertEqual(ex.run(), 0, out.getvalue())
+        res = self.root / "res"
+        rep = io.StringIO()
+        cb.main(["report", str(res)], rep)
+        self.assertIn("staging candidate", rep.getvalue())
+        (res / "runs/c4-wce1-ways2-mix70-30.meta.json").unlink()
+        rep = io.StringIO()
+        cb.main(["report", str(res)], rep)
+        self.assertIn("retain minimal WAL", rep.getvalue())
+
+    def test_scsi_data_error_stops_and_restores(self):
+        args, system, devices, plan = self.setup_run("--experiments","C2","--wce","off")
+        ex, out = self.execute(args, system, devices, plan)
+        ex.scsi = lambda: {"hdd0": [len(system.driver_hook.calls), 0]}
+        with self.assertRaisesRegex(cb.HarnessError, "SCSI counters changed"):
+            ex.run()
+        self.assertEqual(system.devices[HDD[0]]["wce"], 1)
+        status = json.loads((self.root/"res/wce.json").read_text())
+        self.assertEqual(len(status["rescans"]), 2)
+        self.assertEqual(status["rescans"][0]["before"], {"hdd0":[0,0]})
+
     def test_successful_run_and_report(self):
         args, system, devices, plan = self.setup_run()
         ex, out = self.execute(args, system, devices, plan)
@@ -655,7 +698,7 @@ class ExecuteTests(unittest.TestCase):
         text = rep.getvalue()
         self.assertEqual(rc, 0, text)
         self.assertIn("FAKE DATA", text)
-        self.assertIn("VERDICT: enable CMR", text)
+        self.assertIn("VERDICT: retain minimal WAL", text)
         self.assertNotIn("FAKE0000", text)
         self.assertNotIn("by-id", text)
         for title in ("C1 random write", "C2 log append", "C3 4 KiB random read", "C4 far SMR",
@@ -904,7 +947,7 @@ class ReportTests(unittest.TestCase):
     def test_thresholds_are_options(self):
         self.scenario(c2_p99=(25.0, 40.0), log_p99=(25.0, 25.0))
         rc, text = self.report("--max-commit-p99-ms", "30")
-        self.assertIn("VERDICT: enable CMR", text)
+        self.assertIn("VERDICT: retain minimal WAL", text)
         rc, text = self.report("--max-commit-p99-ms", "30", "--max-smr-loss-pct", "10")
         self.assertIn("VERDICT: without T1", text)
 

@@ -3,6 +3,7 @@
 #include <tau/shora/meta/checkpoint_store.hpp>
 
 #include <algorithm>
+#include <chrono>
 #include <ranges>
 #include <set>
 #include <utility>
@@ -12,6 +13,18 @@ namespace tau::shora
 namespace
 {
 using page_run = checkpoint_store::auxiliary_page;
+
+struct stage_timer
+{
+    using clock = std::chrono::steady_clock;
+    clock::time_point start = clock::now();
+
+    std::uint64_t lap()
+    {
+        auto now = clock::now();
+        return std::chrono::duration_cast<std::chrono::nanoseconds>(now - std::exchange(start, now)).count();
+    }
+};
 
 // COW reuse can leave thousands of small, non-adjacent extents in a capture.
 // Only reorder disjoint, aligned runs. Keep the original path for short lists
@@ -41,9 +54,11 @@ bool queue_runs(std::span<const page_run> runs)
 void transfer_runs(
     io::engine& engine,
     const std::vector<std::shared_ptr<storage_device>>& devices,
-    std::span<const page_run> runs
+    std::span<const page_run> runs,
+    checkpoint_store::commit_times& times
 )
 {
+    stage_timer timer;
     std::vector<io::buffer> buffers;
     for (std::size_t i = 0; i < devices.size(); ++i)
     {
@@ -101,14 +116,17 @@ void transfer_runs(
         }
         if (!verify)
         {
+            times.write_ns = timer.lap();
             io::batch barrier(engine);
             for (const auto& device : devices)
             {
                 barrier.add(engine.queue_for(device), io::opcode::flush);
             }
             barrier.run();
+            times.flush_ns = timer.lap();
         }
     }
+    times.verify_ns = timer.lap();
 }
 
 struct store_descriptor
@@ -566,6 +584,8 @@ bool checkpoint_store::shares_flush_domain(std::size_t slot, const storage_devic
 void checkpoint_store::commit(std::span<const std::uint8_t> payload)
 {
     require(writable(), errc::read_only, "store requires healthy exclusive assembly before writes");
+    stage_timer timer;
+    commit_times times;
     require(payload.size() <= max_payload, errc::no_space, "experimental checkpoint budget exhausted");
     store_descriptor d;
     if (sequence_)
@@ -640,13 +660,23 @@ void checkpoint_store::commit(std::span<const std::uint8_t> payload)
             runs.push_back({pages[start].offset, buf});
         }
     }
+    for (auto run : runs)
+    {
+        times.page_bytes += run.bytes.size();
+    }
+    if (!runs.empty())
+    {
+        times.span_bytes = runs.back().offset - runs.front().offset + runs.back().bytes.size();
+    }
     const byte_buffer invalid(page_size);
+    times.encode_ns = timer.lap();
     try
     {
         if (!d.inline_payload)
         {
             member_phase(devices, [&](storage_device& dev, std::size_t) { dev.write_durable(offset, invalid); });
         }
+        times.invalidate_ns = timer.lap();
         const bool queued = queue_runs(runs);
         member_phase(
             devices,
@@ -675,11 +705,14 @@ void checkpoint_store::commit(std::span<const std::uint8_t> payload)
                 }
             }
         );
+        times.prepare_ns = timer.lap();
         if (queued)
         {
-            transfer_runs(io(), devices, runs);
+            transfer_runs(io(), devices, runs, times);
+            timer.lap();
         }
         member_phase(devices, [&](storage_device& dev, std::size_t) { dev.write_durable(offset, cert); });
+        times.certificate_ns = timer.lap();
     }
     catch (...)
     {
@@ -687,6 +720,7 @@ void checkpoint_store::commit(std::span<const std::uint8_t> payload)
         throw;
     }
     sequence_ = d.sequence;
+    last_commit_ = times;
     last_page_runs_ = runs.size();
     descriptor_ = std::move(descriptor);
     payload_.assign(payload.begin(), payload.end());
@@ -982,7 +1016,8 @@ void checkpoint_store::write_verified_pages(std::span<const auxiliary_page> page
     {
         if (queue_runs(pages))
         {
-            transfer_runs(io(), current_devices(), pages);
+            commit_times unused;
+            transfer_runs(io(), current_devices(), pages, unused);
             return;
         }
         member_phase(

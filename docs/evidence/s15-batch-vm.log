@@ -1,0 +1,17 @@
+QEMU
+Standard PC (i440FX + PIIX, 1996)
+check
+round=0 runs=4 checkpoint_ms=165.185 ring_writes=16
+round=1 runs=2 checkpoint_ms=75.7802 ring_writes=16
+round=2 runs=296 checkpoint_ms=156.358 ring_writes=1212
+round=3 runs=195 checkpoint_ms=133.582 ring_writes=1992
+PASS 768 leaves and scrub
+paced
+round=0 runs=4 checkpoint_ms=164.216 ring_writes=16
+round=1 runs=2 checkpoint_ms=75.7195 ring_writes=16
+early runs=65 checkpoint_ms=57.3613
+round=2 runs=41 checkpoint_ms=54.5773 ring_writes=450
+round=3 runs=10 checkpoint_ms=142.248 ring_writes=450
+PASS 768 leaves and scrub
+VM integration exit=0
+[   46.493929] reboot: Power down

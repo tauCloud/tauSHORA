@@ -1,8 +1,9 @@
 # Development roadmap
 
-**2026-12-18 · S1.5 is in progress.** The next milestone is a reproducible four-drive array that
-can recover committed data, replace failed members within its redundancy budget and sustain a
-measured workload. S1-20 on HC620 is still open. All numeric thresholds below are targets.
+**2026-12-21 · Four-drive measurements and S2 experiments complete.**
+All four raw layouts met their write targets in the extended runs. High-occupancy
+fill latency remains a performance issue. S1.5-D requires a separate attended
+power interruption before S3. The scale prototype does not change the v8 format.
 [Implementation history](implementation.md) and [VM results](vm-validation.md) identify the versions
 and environments behind earlier results.
 
@@ -48,7 +49,7 @@ scope, tests and acceptance; the "as delivered" notes in its sections 4–8 reco
 |---|---|---|
 | S1-17 | Journal entries for job progress, so rebuild, maintenance and balance stop publishing checkpoints | Optional; not done |
 | S1-18 | Stripe intents, so recovery can adopt verified stripes instead of remapping them | Optional; not done |
-| S1-20 | Four-drive HC620 acceptance, tracked under [S1.5-C](#s1-20-hc620-acceptance) | In progress |
+| S1-20 | Four-drive HC620 acceptance, tracked under [S1.5-C](#s1-20-hc620-acceptance) | Measurements complete, fill stalls remain |
 
 The S1-10 and S1-16 VM acceptance runs passed on 2026-12-12 under QEMU (TCG): `linux-zoned.py
 --require-uring` on null_blk, and `ublk-async.sh` on zoned Btrfs and zoned XFS with fsx, fsstress and
@@ -61,8 +62,8 @@ the killed daemon, plus the regression scripts. Logs and the environment are in
 |---|---|---|
 | S1.5-A · Capacity and recovery | Every admitted redundant layout retains space for replacement after growth or index changes. Frontends honour persisted resource limits. Both orders of a FLUSH racing replacement preserve the completed data. | v8 budget, read-only `native-inspect` preflight, in-flight index reservations, native and pool export checks and isolated drain tests implemented. [Boundary tests](../tests/array/band_test.cpp), [replacement tests](../tests/array/concurrency_test.cpp), [export tests](../tests/array/ublk_tags_test.cpp), [Linux VM](vm-validation.md#s15-zone-limits-and-recovery). |
 | S1.5-B · Four-drive rehearsal | Run raw zoned I/O, zoned Btrfs and zoned XFS on four members in each of RAID0, RAID10, RAID5 and RAID6. Verify reported length, writable capacity and the unwritable tail of three-data-shard RAID5. Use same-array metadata for XFS with the layout's protection. | [Device limits](../tests/integration/native-zone-limits.py) and the [12-case VM matrix](vm-validation.md#s15-four-drive-matrix) passed, including eight filesystem restarts after SIGKILL and six online replacements. [Pool migration, balance, translated GC and external-cache loss](vm-validation.md#s15-pool-and-block-recovery) passed with write-back enabled. [Small Btrfs volumes](vm-validation.md#btrfs-small-volume-retest) passed with DUP on Debian 6.12 and with opt-in finite limits on Backports 7.3.4. Default Backports RAID5 still stalls. Keep the loop-backed XFS control separate. |
-| S1.5-C · S1-20 | Publish the matched hardware runs below with environment, inputs, raw output and repeatability. | [Media](hc620-media-ceiling.md) and [native raw](hc620-raw.md) short runs complete. All four median write rates met the targets on [retest](hc620-raw-retest.md). [XFS, Btrfs and dm-zoned controls](hc620-filesystems.md) complete. All 16 filesystem rate comparisons passed. [Translated RAID10 cache and GC](hc620-steady.md) measured. Larger matched runs and foreground latency during rebuild remain open. |
-| S1.5-D · Recovery and scale | Record a real power interruption on a designated disposable array. Design and simulate the full-drive metadata layout before freezing the shoraFS format. | Pending. Preserve the S1-20 evidence before reusing media. Both results are required before S3. |
+| S1.5-C · S1-20 | Publish the matched hardware runs below with environment, inputs, raw output and repeatability. | [Media](hc620-media-ceiling.md) and [native raw](hc620-raw.md) short runs complete. All four median write rates met the targets on [retest](hc620-raw-retest.md). [XFS, Btrfs and dm-zoned controls](hc620-filesystems.md) complete. All 16 filesystem rate comparisons passed. [Translated RAID10 cache and GC](hc620-steady.md) measured. [Extended runs](hc620-batch.md) cover four raw layouts, Btrfs, three modes at two sizes, member latency and three online rebuilds. |
+| S1.5-D · Recovery and scale | Record a real power interruption on a designated disposable array. Design and simulate the full-drive metadata layout before freezing the shoraFS format. | [RFC 0024](rfcs/0024-hc620-paged-recovery.md) and the [51,632-zone simulator](../benchmarks/hc620/fullscale.py) cover capacity, progress and recovery budgets. The [attended power test](hc620-power.md) remains open before S3. |
 
 The [v8 cross-version regression](evidence/s15-v8-upgrade.log) passed on seven arrays
 created by `0959f6a`. The candidate completed replacement and recovered the original bytes
@@ -82,9 +83,12 @@ member and **915.19 / 916.74 MiB/s** on four in parallel. These are raw
 member rates over the selected empty zones. The [native raw measurements](hc620-raw.md)
 used the same drives and three 32 GiB write/read pairs per layout. The table
 shows medians from the [larger member write retest](hc620-raw-retest.md).
-One RAID10 write fell just below 400 MiB/s. Track sustained writes, RAID0
-read throughput, RAID6 read p99 and process memory over longer runs. Collect
-member latency distributions alongside the existing volume p99 and p99.9.
+One RAID10 write fell just below 400 MiB/s. On December 21, all twelve
+[64 GiB writes](hc620-batch.md) met their targets. Medians were 820.05,
+413.31, 626.45 and 411.85 MiB/s in table order. The 48 GiB RAID10 Btrfs
+runs reached 392.16 MiB/s write and 678.82 MiB/s read. Peak export RSS
+was 1.76 GiB. The longer runs used the same drives without a new parallel
+media reference.
 
 On 2026-12-19, all 48 [filesystem write/read pairs](hc620-filesystems.md)
 passed the sampled reassembly check. Native medians beat the faster matching
@@ -107,10 +111,22 @@ passed. In the [HC620 stall retest](hc620-stalls.md), the longest completion
 gap across nine small GC windows fell from 10.257 s to 0.666 s. The timed
 16 GiB pair saw no GC. Queued checkpoints reduced the worst fill gap from
 11.783 s to 3.418 s, with 18 of the 21 gaps over 1.5 s in the last quarter.
-The subsequent 4 KiB overwrite gap grew from 2.277 s to 3.155 s. Repeat
-both workloads across cache modes, align foreground and checkpoint timestamps,
-and measure map updates, per-member I/O and publication stages. Restore
-concurrent cache misses and recheck hot reads.
+The subsequent 4 KiB overwrite gap grew from 2.277 s to 3.155 s.
+[Checkpoint timing](hc620-checkpoints.md) traced all 30 baseline gaps over
+one second to overlapping publications. Readback and page writes dominated
+the last fill. Checking fragmentation at commit boundaries reduced the longest
+fill gap from 3.599 s to 0.997 s in one run. The subsequent 4 KiB overwrite
+had six gaps over one second and reached 1,111 IOPS versus 2,063 at baseline.
+The [combined validation](hc620-batch.md) kept compact overwrites in the
+journal, read leaf pages in bounded physical order on reopen and dispatched
+cache misses concurrently. In three rotated rounds, the active batching mode
+reached 2,043 IOPS for 4 KiB overwrites, with a worst gap of 661 ms and a
+median HDD-only reopen of 14.00 s. The previous single run took 111.37 s
+to reopen. All nine GC windows stayed below one second between completions.
+The last quarter of the 64 KiB fills still had 23 gaps over one second.
+Investigate waits outside checkpoint publication and the RAID0 read outlier.
+Three online rebuilds on reinitialised members recorded foreground read p99
+of 114–117 ms. Physical removal and power loss remain separate.
 
 Use the [run sheet and fio templates](../benchmarks/hc620/README.md) for the
 short sequential matrix. The preflight and sparse-file layout checks do not
@@ -179,12 +195,17 @@ and the code does not implement, and the CLI flag for `accept_journal_loss`, whi
   shared-head interference and redundant writes. Repeat protected commits under mixed load.
   Consider CMR small-write staging only with commit p99 ≤ 20 ms and SMR throughput loss ≤ 15%.
   Otherwise keep CMR for metadata and the necessary journal. C1, C3 and C6 provide controls.
-  Real-device experiments remain pending.
+  The harness now gates the decision on [protected mixed commits](../benchmarks/cmr/README.md)
+  at each selected width. [Three HC620 rounds](hc620-cmr.md) covered 486
+  runs with verified WCE restoration. None of the protected mixes reached
+  the prescribed rate. Keep metadata and essential logging only.
 - **Clean reads.** The [C++ file cache](file-cache.md) already supports automatic second-touch
   promotion, explicit whole-file and range prefetch, pin and unpin in RAM. Measure cold scans,
   repeated hot sets, manual selection and a mixed workload with and without it. Track page hits,
-  backing bytes, eviction, memory and p99. Evaluate an optional SSD/Optane tier with version and
-  checksum validation. The HDD members remain the sole durable authority.
+  backing bytes, eviction, memory and p99. The [optional SSD/Optane tier](file-cache.md#optional-clean-tier)
+  checks file identity, version and a trusted snapshot checksum. [Three file-cache rounds](hc620-file-cache.md)
+  reduced hot-set backing reads by 55.3% with the optional tier versus
+  automatic RAM alone. Hot p99 rose from 240 to 268 µs. Keep the tier opt-in. The HDD members remain the sole durable authority.
 
 ## S3 to S8
 

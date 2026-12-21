@@ -548,6 +548,23 @@ void joined_block_checkpoints()
                 "bad packed sector falls back to verified native shard"
             );
             counters->corrupt_subrange_bytes = 0;
+            cache_rig tier(128);
+            block.set_cache(tier.cache);
+            counters->read = 0;
+            auto a = block.prepare_read(37);
+            auto b = block.prepare_read(38);
+            check(!counters->read && tier.cache->stats().misses == 2, "cache misses prepare without HDD reads");
+            check(
+                a() == byte_buffer(4096, 37) && b() == byte_buffer(4096, 38) && counters->read == 8192,
+                "packed cache misses keep the single-sector path"
+            );
+            const auto reads = counters->read;
+            check(
+                block.prepare_read(38)() == byte_buffer(4096, 38) && counters->read == reads,
+                "worker populated cache"
+            );
+            auto stale = block.prepare_read(35);
+            block.set_cache({});
             const auto zones = array->report_volume("block");
             check(
                 std::any_of(zones.begin() + 1, zones.end(), [](auto z) { return z.wp - z.start == 480; }),
@@ -567,6 +584,7 @@ void joined_block_checkpoints()
             );
             block.discard(29, 1);
             block.write(35, byte_buffer(4096, 211));
+            check(stale() == byte_buffer(4096, 211), "remapped worker never returns or reinstalls old data");
             block.flush();
             block.scrub();
         }

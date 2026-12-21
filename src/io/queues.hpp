@@ -147,6 +147,7 @@ public:
 // executed, the seeded order and the trace.
 struct engine::shared_state
 {
+    std::shared_ptr<ring_observer> observer;
     mutable std::mutex cut_mutex;
     std::exception_ptr cut; // the first exception a backend met that is not a device error
 

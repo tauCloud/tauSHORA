@@ -52,7 +52,7 @@ static void fragmented_checkpoint_pages()
 
 // Reuse alternating old leaf slots, so the real checkpoint publisher has to
 // persist a fragmented COW capture. No translated segment is ever allocated.
-static void fragmented_publication()
+static void fragmented_publication(std::uint32_t target)
 {
     native_rig rig({raid_layout::raid10, 4}, 4096, 6);
     constexpr unsigned leaves = 384;
@@ -60,10 +60,13 @@ static void fragmented_publication()
     {
         array_options options;
         options.io = std::make_shared<io::engine>(io::backend::simulated, 53);
+        options.commit_interval = std::chrono::hours(1);
+        options.checkpoint_run_target = target;
+        unsigned early = 0;
         stripe_array array(rig.metadata.create(), rig.devices, 5, 4096, false, options);
         array.create_volume("volume", 1);
         auto lease = array.acquire_volume("volume");
-        array.create_index("volume", "sparse", leaves * 64, 640, lease);
+        array.create_index("volume", "sparse", leaves * 64, 639, lease);
         for (unsigned round = 0; round < 4; ++round)
         {
             std::vector<paged_index::index_change> changes;
@@ -80,9 +83,61 @@ static void fragmented_publication()
                 auto n = std::min<std::size_t>(left.size(), 32);
                 array.index_apply("volume", "sparse", left.first(n), {}, lease);
                 left = left.subspan(n);
+                const auto before = array.concurrency_stats().full_checkpoints;
+                array.tick();
+                if (array.concurrency_stats().full_checkpoints != before)
+                {
+                    throw std::runtime_error("run target bypassed the commit timer");
+                }
+                // Exercise the run target below the normal half-free watermark.
+                // Build the initial fragmented bitmap with full captures.
+                if ((!round && changes.size() - left.size() <= 256)
+                    || (round == 2 && changes.size() - left.size() <= 96))
+                {
+                    array.flush();
+                }
+                const auto after = array.concurrency_stats();
+                if (after.full_checkpoints != before)
+                {
+                    ++early;
+                    check(target && round >= 2, "a contiguous capture stays on the normal timer");
+                    check(after.last_checkpoint_runs >= target, "fragmented overlay checkpointed early");
+                    check(after.last_checkpoint_runs < target + 40, "overshoot limited to one test batch");
+                    array.tick();
+                    check(array.concurrency_stats().full_checkpoints == after.full_checkpoints, "clean tick is idle");
+                }
             }
             array.checkpoint();
+            const auto measured = array.concurrency_stats();
+            const auto& t = measured.last_commit;
+            const auto stages = measured.last_capture_ns + measured.last_barrier_ns + t.encode_ns + t.invalidate_ns
+                                + t.prepare_ns + t.write_ns + t.flush_ns + t.verify_ns + t.certificate_ns;
+            check(stages <= measured.last_checkpoint_ns && measured.last_publish_unix_ns, "publication time breakdown");
+            check(t.span_bytes >= t.page_bytes, "fragmented page span");
+            if (measured.last_checkpoint_runs >= 16)
+            {
+                check(t.write_ns && t.flush_ns && t.verify_ns, "time each queued page phase");
+            }
+            else
+            {
+                check(!t.write_ns && !t.flush_ns && !t.verify_ns, "short commit clears old queued timings");
+            }
         }
+        const auto previous = array.concurrency_stats().full_checkpoints;
+        for (unsigned repeat = 0; repeat < 3; ++repeat)
+        {
+            std::vector<paged_index::index_change> hot;
+            for (unsigned i = 0; i < 60; ++i)
+            {
+                expected[i].fill(10 + repeat);
+                hot.push_back({i * 64, expected[i]});
+            }
+            array.index_apply("volume", "sparse", hot, {}, lease);
+            array.flush();
+            check(array.concurrency_stats().full_checkpoints == previous, "compact overwrites stay in journal");
+        }
+        array.checkpoint();
+        check((early > 0) == (target > 0), "early publication is opt in");
         const auto stats = array.concurrency_stats();
         check(stats.max_checkpoint_runs >= 32, "reuse fragments the checkpoint");
         check(stats.checkpoint_ns >= stats.max_checkpoint_ns, "checkpoint accounting");
@@ -103,7 +158,8 @@ static void fragmented_publication()
 void store_faults()
 {
     fragmented_checkpoint_pages();
-    fragmented_publication();
+    fragmented_publication(0);
+    fragmented_publication(32);
     std::size_t scenarios = 0;
     for (auto config : layouts)
     {

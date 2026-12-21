@@ -31,10 +31,13 @@ def cases():
             yield layout, stack
 
 
-def job(layout, stack, op):
+def job(layout, stack, op, *, size=SIZE):
     """Return fio options and unbound targets. Size bounds the LBA range, io_size the payload."""
+    if size <= 0 or size % (1 << 30):
+        raise ValueError("expected a whole number of GiB")
+    payload = f"{size >> 30}G"
     opts = dict(ioengine="libaio", direct="1", iodepth="16", numjobs="1", bs="1M",
-                rw=op, size="32G", io_size="32G", randrepeat="1", randseed="47011",
+                rw=op, size=payload, io_size=payload, randrepeat="1", randseed="47011",
                 lat_percentiles="1", percentile_list="50:95:99:99.9",
                 allow_file_create="0", fallocate="none")
     if op == "write":
@@ -50,7 +53,7 @@ def job(layout, stack, op):
             width = LAYOUTS[layout][0]
             capacity = width * ZONE_MIB
             length = (1 << (width - 1).bit_length()) * ZONE_MIB
-            count = math.ceil(SIZE / (capacity * MIB))
+            count = math.ceil(size / (capacity * MIB))
             opts["size"] = f"{count * length}M"
     return opts, targets
 
@@ -91,8 +94,8 @@ def number(value, label):
     return value
 
 
-def sample(raw, name, layout, stack, op, *, first_zone=FIRST_SEQUENTIAL):
-    opts, targets = job(layout, stack, op)
+def sample(raw, name, layout, stack, op, *, first_zone=FIRST_SEQUENTIAL, size=SIZE):
+    opts, targets = job(layout, stack, op, size=size)
     if layout == "media":
         opts["offset"] = f"{first_zone * ZONE_MIB}M"
     jobs = raw["jobs"]
@@ -107,7 +110,7 @@ def sample(raw, name, layout, stack, op, *, first_zone=FIRST_SEQUENTIAL):
         if actual != opts:
             raise ValueError("unexpected fio options")
         stat = row[op]
-        if stat["io_bytes"] != SIZE or stat["total_ios"] != SIZE // MIB:
+        if stat["io_bytes"] != size or stat["total_ios"] != size // MIB:
             raise ValueError("incomplete payload")
         starts.append(number(row["job_start"], "job_start"))
         ends.append(starts[-1] + number(stat["runtime"], "runtime"))
@@ -115,7 +118,7 @@ def sample(raw, name, layout, stack, op, *, first_zone=FIRST_SEQUENTIAL):
     if max(starts) >= min(ends):
         raise ValueError("member jobs did not overlap")
     # Use the elapsed window across the four jobs, including the slowest member.
-    rate = len(jobs) * (SIZE / MIB) * 1000 / (max(ends) - min(starts))
+    rate = len(jobs) * (size / MIB) * 1000 / (max(ends) - min(starts))
     return rate, max(p99) / 1e6
 
 

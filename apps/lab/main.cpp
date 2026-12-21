@@ -14,7 +14,7 @@ int main(int argc, char** argv)
         ensure(
             argc >= 3 && std::string(argv[1]) == "--disposable-vm",
             "usage: shora_ublk_lab --disposable-vm DEVICE_ID [--cache-file PATH] [--cache-direct] [--block-metrics] "
-            "[--no-stripe-cache] "
+            "[--no-stripe-cache] [--member-metrics] "
             "[--random-writeback] [--control "
             "SOCKET] [--range FIRST "
             "COUNT] [--read-depth 1..32] [--native-batch-mib 1..256] [--finite-zone-limits] "
@@ -28,6 +28,7 @@ int main(int argc, char** argv)
         std::optional<std::pair<std::uint32_t, std::uint32_t>> range;
         std::optional<unsigned> read_depth;
         std::optional<unsigned> batch_mib;
+        std::shared_ptr<member_metrics> metrics;
         bool finite_zone_limits = false;
         bool random_writeback = false;
         bool cache_direct = false, block_metrics = false, no_stripe_cache = false;
@@ -42,6 +43,12 @@ int main(int argc, char** argv)
                 ensure(path.empty(), "duplicate export option");
                 path = argv[4];
                 consumed = 2;
+            }
+            else if (option == "--member-metrics")
+            {
+                ensure(!metrics, "duplicate --member-metrics");
+                metrics = std::make_shared<member_metrics>();
+                consumed = 1;
             }
             else if (option == "--no-stripe-cache")
             {
@@ -120,6 +127,7 @@ int main(int argc, char** argv)
         ensure(!range || (pool_mode && !pool_block), "range requires a zoned pool export");
         ensure(cache_path.empty() || block || paired || pool_block, "cache requires a conventional block export");
         ensure(!cache_direct || (block && !cache_path.empty()), "--cache-direct requires --block and --cache-file");
+        ensure(!metrics || (persistent && !pool_mode), "member metrics require a standalone array");
         ensure(!block_metrics || block, "--block-metrics requires --block");
         ensure(!no_stripe_cache || block, "--no-stripe-cache requires --block");
         ensure(
@@ -222,7 +230,10 @@ int main(int argc, char** argv)
             {
                 paths.emplace_back(argv[i]);
             }
-            auto session = open_native(paths, read_only, batch_mib.value_or(0), no_stripe_cache);
+            // Keep sparse map checkpoints short on standalone translated
+            // exports. Contiguous captures still use the normal page budget.
+            auto session =
+                open_native(paths, read_only, batch_mib.value_or(0), no_stripe_cache, block ? 320 : 0, metrics);
             if (block)
             {
                 backends.push_back(std::make_unique<block_export_backend>(argv[4], session.array, false, read_depth));
@@ -445,6 +456,10 @@ int main(int argc, char** argv)
         for (const auto& device : exports)
         {
             ensure(!device->failed(), "ublk worker terminated unexpectedly");
+        }
+        if (metrics)
+        {
+            metrics->print();
         }
         if (cache)
         {

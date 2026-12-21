@@ -128,6 +128,14 @@ struct uring_paths
     std::uint64_t ring_fua = 0, helper_fua = 0;
 };
 
+// Optional issuer-side measurement of SQE preparation to CQE consumption.
+// Called concurrently by different queues. Never block or call into the engine.
+struct ring_observer
+{
+    virtual ~ring_observer() = default;
+    virtual void sample(const storage_device& device, opcode op, std::uint64_t nanoseconds) noexcept = 0;
+};
+
 // Queue creations after backend selection and fallback, including queues since released.
 struct queue_counts
 {
@@ -151,7 +159,12 @@ class engine
 public:
     // `depth` is what a simulated queue reports and the number of requests an io_uring queue keeps in the
     // ring; the inline and thread backends execute one request at a time.
-    explicit engine(backend kind = backend::automatic, std::uint64_t seed = 0, std::uint32_t depth = 32);
+    explicit engine(
+        backend kind = backend::automatic,
+        std::uint64_t seed = 0,
+        std::uint32_t depth = 32,
+        std::shared_ptr<ring_observer> observer = {}
+    );
     engine(const engine&) = delete;
     engine& operator=(const engine&) = delete;
     engine(engine&&) = delete;

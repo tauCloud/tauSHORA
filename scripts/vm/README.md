@@ -258,9 +258,16 @@ passes and the cumulative ring write count increases on fragmented rounds.
 The kernel's four-millisecond completion delay is synthetic. See the
 [paired measurements](../../docs/hc620-stalls.md) for the control build.
 
+Run the probe again with `--paced` to enable a 64-extent target on the
+small test arena. Both modes issue the same explicit flushes. Early ticks
+must leave the long commit timer alone. In the paced run, a flush on the
+fragmented overlay must publish a smaller checkpoint, and the recovered
+tree must still pass the full comparison and scrub.
+
 ```sh
 modprobe null_blk nr_devices=0
 ./fragmented-checkpoint
+./fragmented-checkpoint --paced
 ```
 
 ## Multi-group core and CLI acceptance

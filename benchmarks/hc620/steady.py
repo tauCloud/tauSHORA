@@ -111,3 +111,14 @@ def validate(result, name, work):
         require(s["runtime"] > 0 and math.isclose(s["iops"], 1000 * s["total_ios"] / s["runtime"],
                                                    abs_tol=0.00001), "invalid rate")
     require(size == work.length * MIB, "short job")
+
+
+def acceptance_cases():
+    """Three matched rounds per mode at both sizes. Keep historical IDs separate."""
+    for rep in range(3):
+        for large_volume in (False, True):
+            for mode in MODES[rep:] + MODES[:rep]:
+                scale = "large" if large_volume else "small"
+                slots = LARGE_SLOTS if large_volume else SLOTS
+                yield (f"{scale}-{mode}-{rep+1}", mode, slots if mode != "off" else 0,
+                       16384 if large_volume else 512, list(large() if large_volume else small()))

@@ -1,6 +1,7 @@
 #pragma once
 // Native zoned array export over file or Linux members.
 #include "export_backend.hpp"
+#include "member_metrics.hpp"
 
 #include <utility>
 
@@ -17,7 +18,9 @@ inline native_session open_native(
     const std::vector<std::string>& paths,
     bool read_only = false,
     unsigned batch_mib = 0,
-    bool no_stripe_cache = false
+    bool no_stripe_cache = false,
+    std::uint32_t checkpoint_run_target = 0,
+    std::shared_ptr<member_metrics> metrics = {}
 )
 {
     using namespace tau::shora;
@@ -35,6 +38,15 @@ inline native_session open_native(
         }
     }
     array_options options;
+    if (metrics)
+    {
+        for (const auto& device : members.data)
+        {
+            metrics->add(device.get());
+        }
+        options.io = std::make_shared<io::engine>(io::backend::automatic, 0, 32, metrics);
+    }
+    options.checkpoint_run_target = checkpoint_run_target;
     options.zone_batch_bytes = static_cast<std::uint64_t>(batch_mib) << 20;
     if (store.config().layout == raid_layout::raid10)
     {

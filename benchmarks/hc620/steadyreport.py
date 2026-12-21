@@ -182,17 +182,23 @@ def checkpoint_stats(stat):
                 sampled_max_ms=peak / 1e6, sampled_max_runs=runs, sampled_over_1500ms=longest)
 
 
-def rows(root, stalls=False):
+def rows(root, stalls=False, *, only_case=None, acceptance=False):
     baseline = read(root, "before")
-    require(len(baseline) == 4 and baseline == read(root, "after") and
+    # A single verified case can be inspected while later cases are still running.
+    # Full acceptance always requires the final counter snapshot.
+    interim = acceptance and only_case is not None and not (root / "after.json").exists()
+    require(len(baseline) == 4 and (interim or baseline == read(root, "after")) and
             all(min(d["ioerr_cnt"], d["iotmo_cnt"]) >= 0 for d in baseline), "member errors")
     builds = {}
-    for case, mode, slots, mib, jobs in (stall_cases() if stalls else steady.cases()):
+    cases = steady.acceptance_cases() if acceptance else stall_cases() if stalls else steady.cases()
+    for case, mode, slots, mib, jobs in cases:
+        if only_case is not None and case != only_case:
+            continue
         stop = read(root, case + ".stop")["elapsed_ns"]
         require(stop > 0 and read(root, case + "-verify.stop")["elapsed_ns"] > 0, "invalid close time")
         for suffix in ("", "-verify"):
             info = read(root, case + suffix + ".open")
-            if stalls:
+            if stalls or acceptance:
                 role = "control" if case == "control-1" else "fixed"
                 build = info["sha256"]
                 require(len(build) == 64 and builds.setdefault(role, build) == build,
@@ -241,7 +247,7 @@ def rows(root, stalls=False):
             require(sync_wr <= wr, "sync traffic exceeds total writes")
             job, = result["jobs"]
             samples = seconds(root, name, work)
-            checkpoints = checkpoint_stats(stat) if stalls else {}
+            checkpoints = checkpoint_stats(stat) if stalls or acceptance else {}
             require({s[1] for s in samples} == set(steady.directions(work)), "wrong latency directions")
             for op in steady.directions(work):
                 io = job[op]
@@ -255,9 +261,11 @@ def rows(root, stalls=False):
                           wr * 512 / io["io_bytes"] if op == "write" else "", end["VmRSS"], end["VmHWM"],
                           stop / 1e6, info["elapsed_ns"] / 1e6, verified["elapsed_ns"] / 1e6]
                 row = dict(zip(HEADER, values, strict=True))
-                if stalls:
+                if stalls or acceptance:
                     # Two gaps this long cannot end within the same second.
                     row.update(checkpoints, gaps_over_1500ms=sum(s[1] == op and s[5] > 1500 for s in samples))
+                if acceptance:
+                    row["gaps_over_1s"] = sum(s[1] == op and s[5] > 1000 for s in samples)
                 yield row
         if slots:
             require(previous["touched"] >= slots * .95, "insufficient cache pressure")
@@ -265,14 +273,16 @@ def rows(root, stalls=False):
             require(previous["reclaimed"] >= 2 and previous["copies"] == 4096, "missing GC evidence")
         if mode == "early":
             require(previous["staged"] and previous["drains"], "no active batching observed")
-    if stalls:
-        require(len(set(builds.values())) == 2, "missing distinct control build")
+    if acceptance:
+        require(len(set(builds.values())) == 1, "missing or different acceptance build")
+    elif stalls:
+        require(len(set(builds.values())) == (1 if only_case else 2), "missing distinct benchmark build")
 
 
-def summary(records):
+def summary(records, *, acceptance=False):
     groups = {}
     for r in records:
-        scale = r["case"].split("-")[0] if r["case"] in ("large-1", "control-1") else "small"
+        scale = r["case"].split("-")[0] if r["case"].startswith(("large-", "control-")) else "small"
         key = (scale, r["mode"], r["phase"], r["op"])
         groups.setdefault(key, []).append(r)
     for key, group in groups.items():
@@ -282,6 +292,10 @@ def summary(records):
                       "touched_pct", "hit_pct", "hdd_amp", "copies", "reclaimed", "staged", "drains"):
             values = [r[field] for r in group if r[field] != ""]
             row[field] = median(values) if values else ""
+        if acceptance:
+            row["reopen_ms"] = median(r["reopen_ms"] for r in group)
+            row["peak_kib"] = max(r["peak_kib"] for r in group)
+            row["gaps_over_1s"] = sum(r["gaps_over_1s"] for r in group)
         row["worst_max_ms"] = max(r["max_ms"] for r in group)
         row["worst_gap_ms"] = max(r["max_gap_ms"] for r in group)
         row["min_iops"] = min(r["iops"] for r in group)
@@ -298,12 +312,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
     parser.add_argument("--summary", action="store_true")
-    parser.add_argument("--stalls", action="store_true", help="include the timed checkpoint control and retest")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--acceptance", action="store_true")
+    mode.add_argument("--stalls", action="store_true", help="include the timed checkpoint control and retest")
     args = parser.parse_args()
     try:
-        records = list(rows(args.directory, args.stalls))
+        records = list(rows(args.directory, args.stalls, acceptance=args.acceptance))
         if args.summary:
-            records = list(summary(records))
+            records = list(summary(records, acceptance=args.acceptance))
     except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
         parser.error(str(exc))
     writer = csv.DictWriter(sys.stdout, fieldnames=list(records[0]), lineterminator="\n")

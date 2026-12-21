@@ -248,7 +248,22 @@ void uring_file_queue()
         io::engine automatic;
         check(automatic.queue_for(file).depth() == 1, "automatic keeps file devices inline");
     }
-    io::engine engine(io::backend::uring, 0, 8);
+
+    struct counter final : io::ring_observer
+    {
+        std::atomic<unsigned> writes{0};
+
+        void sample(const storage_device&, io::opcode op, std::uint64_t) noexcept override
+        {
+            if (op == io::opcode::write)
+            {
+                ++writes;
+            }
+        }
+    };
+
+    auto observed = std::make_shared<counter>();
+    io::engine engine(io::backend::uring, 0, 8, observed);
     auto& q = engine.queue_for(file);
     if (unavailable("uring file queue"))
     {
@@ -276,6 +291,7 @@ void uring_file_queue()
     {
         check(r.result.has_value() && r.transferred == 4096, "every write completed once, in full");
     }
+    check(observed->writes == requests.size(), "one timing sample per ring write");
     const auto flushes = file->flush_count();
     io::batch flush(engine);
     flush.add(q, io::opcode::flush);

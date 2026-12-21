@@ -8,9 +8,8 @@ Ultrastar HC620 disks (4Kn, 256 MiB zones, zones 0–523 conventional = 131 GiB,
 rest sequential-write-required, 128 open zones) and, for comparison, one Intel
 Optane P4801X.
 
-The harness has not yet been run on real disks. Everything in this directory was
-developed and tested against fake devices. Only the commit driver has run, and only
-against regular files in the unit tests.
+Local tests use fake devices and regular files. Hardware runs require explicit
+device selection and a separate destructive invocation.
 
 Requirements: Python 3.11+ (standard library only), `fio` with `zonemode=zbd`
 support, `sdparm`, and util-linux (`blkzone`, `wipefs`, `lsblk`). `--execute` must
@@ -41,8 +40,16 @@ python3 benchmarks/cmr/cmr-bench.py run --fake-sysfs /tmp/fake.json --hdd /dev/d
     --hdd /dev/disk/by-id/wwn-B --hdd /dev/disk/by-id/wwn-C --optane /dev/disk/by-id/nvme-D
 ```
 
-The first `--hdd` is `hdd0`. It runs C1–C4. C5 uses `hdd0`…`hdd2`. Extra HDDs are
-inspected but never written. `run --help` lists every knob: write-cache states,
+The first `--hdd` is `hdd0`. It runs C1–C4. C5 uses the first two and three
+members by default. With `--protected-mix --c5-ways 2,3,4` each width runs
+C4 again against the corresponding C5 commit rate. Only hdd0 runs the far
+SMR stream. All selected mirrors receive the same log record in lockstep.
+Unused members are inspected.
+
+C6 defaults to offset zero. Supply both `--optane-offset 1088M` and
+`--optane-length 8G` with `--optane-spans 1G,8G` for the dedicated data
+slice. Both the commit driver and fio use the offset. An oversized span
+or log is refused before any device mutation. `run --help` lists every knob: write-cache states,
 runtime and ramp, spans, block sizes, queue depths, commit sizes and mode, C4 mixes
 and zone count, C5 widths and Optane spans. With the defaults (60 s runtime + 10 s
 ramp, three HDDs and an Optane) the plan has 148 runs and takes about 3 hours.
@@ -219,6 +226,16 @@ run that reaches the cap stops early and is flagged `truncated`.
 - **Zone mode.** fio HDD jobs use `zonemode=zbd`. Conventional zones accept random
   writes, and all ranges are zone-aligned, so fio does not round them.
 
+### SCSI counter attribution
+
+When Linux exposes both `ioerr_cnt` and `iotmo_cnt`, each measured step
+records them before submission and after completion on every HDD. A
+change stops the run and enters WCE restoration. Each device rescan
+has separate before and after counters in `wce.json`. A rescan can
+increment `ioerr_cnt` even with idle media. Establish this with isolated
+per-device controls and inspect the kernel log before attributing such
+a delta. Never subtract a fixed allowance from data I/O counters.
+
 ## Results directory
 
 | File | Content |
@@ -256,9 +273,10 @@ nothing fails but data is missing or a mix is invalid.
 
 Verdicts:
 
-- **Enable CMR as the durable small-write staging tier (T2) without an NV cache** if
-  the rule holds for at least one write-cache state. The report names the
-  qualifying states.
+- **Consider staging** only when the same WCE state passes all three gates
+  and every planned C5 width and its protected C4 mixes have complete,
+  passing measurements. Missing protected evidence keeps the minimal WAL.
+  No benchmark changes the storage policy automatically.
 - **CMR holds only metadata and a minimal WAL** if the rule fails for every state.
   Without T1, durable small writes go directly to open SMR zones and GC repacks them.
 - **Inconclusive** otherwise. `report` then exits with status 2.

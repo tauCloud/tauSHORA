@@ -141,6 +141,9 @@ struct array_options
     // value matters only at "commit.fits".
     // "read.issued" (zone; a read took its snapshot and pinned its band, no lock held, before its member I/O).
     std::function<bool(const char* point, std::uint64_t value)> test_hook;
+    // Optional per-index target for disjoint COW extents at an existing
+    // commit boundary. Zero keeps the page and journal limits alone.
+    std::uint32_t checkpoint_run_target = 0;
 };
 
 struct durability_wait_stats
@@ -155,6 +158,8 @@ struct stripe_concurrency_stats
 {
     std::uint64_t full_checkpoints = 0;
     std::uint64_t checkpoint_ns = 0, last_checkpoint_ns = 0, max_checkpoint_ns = 0;
+    checkpoint_store::commit_times last_commit;
+    std::uint64_t last_capture_ns = 0, last_barrier_ns = 0, last_publish_unix_ns = 0;
     std::uint64_t last_checkpoint_runs = 0, max_checkpoint_runs = 0;
     std::uint64_t journal_transactions = 0;
     std::uint64_t journal_groups = 0; // logical groups, independent of replica count

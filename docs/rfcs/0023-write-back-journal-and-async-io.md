@@ -632,6 +632,15 @@ time (the commit lock). The invariants that the single mutex used to give for fr
 
 - some ring is at least 50 % full, or the next transaction does not fit;
 - the overlay holds at least `min(dirty_page_limit, free_arena_pages / 2)` dirty pages;
+- at a commit boundary, a deferred index reaches its optional
+  `array_options::checkpoint_run_target` (S1.5-C). Preview the current
+  overlay's nonempty nodes in allocation order, starting at the cursor's
+  bitmap word and wrapping once. Count disjoint free extents without
+  reserving slots or moving the cursor. A contiguous transfer split at
+  1 MiB still counts as one extent. Skip this optional trigger when the
+  inclusive logical leaf span fits in half the dirty watermark. All
+  mandatory triggers take precedence. Zero disables this policy. The target
+  is a hint, since a single batch can cross it before the next commit;
 - 30 s have elapsed with commits;
 - an administrative operation, job publication, membership change or `close()` asks for one;
 - a writable assembly needs its first one (J4).

@@ -305,6 +305,18 @@ against the validated jobs, then pool counts before taking nearest ranks.
 The baseline large run is historical. Use the retest's `control-1` and
 `large-1` for the instrumented comparison.
 
+For the [checkpoint breakdown](../../docs/hc620-checkpoints.md#验证和复算), run
+`checkpointreport.py` on the extracted `checkpoints` directory. Use the
+`build` column to identify the implementation. Each build has an independent
+16 GiB volume, the same four fills and the same subsequent probes. Each
+`stages` row describes the last publication observed when the counter changed.
+The report requires full coverage during fills. Short probes can have fewer
+samples than publications. On the short synchronous path, `prepare_ms`
+includes member-local writes, flushes and verification. For queued pages
+these stages have separate columns. For pure writes, `gap_ms` identifies the
+completion gap over one second with the largest overlap, or zero if none
+overlaps. Use `windows` to count gaps once and `jobs` for individual probes.
+
 ### Longer follow-up
 
 The matched series uses short bulk controls and retains state across depths.
@@ -339,3 +351,42 @@ p99, physical write bytes / payload bytes, peak RSS, recovery time and foregroun
 latency during rebuild. A replacement requires separately designated media.
 Keep random overwrite on conventional layers. The 130-zone export does not
 establish full-drive behaviour. Physical power interruption belongs to S1.5-D.
+
+## Combined S1.5 and S2 validation
+
+`steady.acceptance_cases()` specifies 18 independent RAID10 runs. Each
+mode appears once in each position at each size. The 512 MiB series
+includes live and stale reclamation. The 16 GiB series measures a 15 GiB
+fill, reads at QD1 and QD32, overwrites and 70/30 mixed traffic. Record
+HDD-only readback, stage timings, raw latency logs, WCE and errors on
+each run. Replay with `python3 steadyreport.py DIRECTORY --acceptance`
+and add `--summary` for medians. Keep the historical `--stalls` input
+separate. Use `longrun.members` to decode the sparse per-member
+histograms emitted on clean exit by `shora_ublk_lab --member-metrics`.
+They measure SQE preparation through CQE consumption for data-device
+rings across one export. They exclude helper calls, metadata and
+synchronous requests. Percentiles are inclusive bucket upper bounds.
+
+The extended profiles use three 64 GiB raw pairs per layout and three
+48 GiB RAID10 Btrfs pairs. Keep QD16, 1 MiB and end fsync. Recalculate
+the exported LBA span for short RAID5 zones. Check the written WP and
+reopen before reset. For replacement use a new member identity, pause
+after enrollment and resume while measuring verified direct 4 KiB reads.
+Record sample count, p99, max, RSS, duration and restored redundancy.
+
+See [CMR controls](../cmr/README.md), [file-cache traces](../../docs/file-cache.md),
+[full-scale simulator](../../docs/rfcs/0024-hc620-paged-recovery.md) and
+[attended power test](../../docs/hc620-power.md). No offline helper here
+can initiate a power cut.
+
+Run `python3 batchreport.py DIRECTORY` on a complete copy of the
+combined batch. The CMR summaries keep per-step SCSI counters,
+individual WCE probes, latencies and fio direction totals. Remove
+device paths, serials, hostnames and command lines before publication.
+A state qualifies only if it meets the gates in all three rounds.
+
+The [combined report](../../docs/hc620-batch.md) includes archive extraction
+and replay commands. Use `--table summary`, `windows`, `gaps`, `long` or
+`members` to reproduce one CSV. For a new sequential profile, pass the same
+byte count to `acceptance.job(..., size=...)` and `acceptance.sample(..., size=...)`.
+The default remains 32 GiB.

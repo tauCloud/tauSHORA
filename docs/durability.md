@@ -103,6 +103,14 @@ FLUSH forces every batch holding a request completed before it, in every zone of
 those writes, then commits; it repeats until its target is durable, at most two rounds per zone
 (RFC 0023 4.4). A FLUSH with nothing pending issues no I/O. A commit becomes a checkpoint instead when
 a ring is half full, the transaction does not fit, or an index overlay is due.
+For standalone translated ublk exports, an overlay is also due if its
+next allocation would span at least 320 separate free extents, unless
+the logical leaf range fits in half the normal dirty watermark. Repeated
+updates to a compact range can then coalesce across journal commits.
+The ordinary dirty and space limits still trigger checkpoints. The array
+checks this at an existing commit boundary. It leaves the commit timer,
+admission limits, replay and on-disk metadata unchanged. The library default
+is zero, which disables this extra trigger.
 
 Starting a member replacement, rebuild or maintenance step, and `close()`, write every staged batch
 first. `close()` is the clean shutdown: it commits and checkpoints. Destroying an array, pool or block

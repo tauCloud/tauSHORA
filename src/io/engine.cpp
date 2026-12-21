@@ -346,11 +346,12 @@ private:
 };
 } // namespace
 
-engine::engine(backend kind, std::uint64_t seed, std::uint32_t depth)
+engine::engine(backend kind, std::uint64_t seed, std::uint32_t depth, std::shared_ptr<ring_observer> observer)
     : kind_(kind)
     , state_(std::make_unique<shared_state>())
 {
     require(depth > 0 && depth <= 4096, errc::invalid, "a queue depth is between 1 and 4096");
+    state_->observer = std::move(observer);
     state_->random = seed;
     state_->depth = depth;
 }

@@ -120,6 +120,7 @@ private:
         std::uint32_t zone = 0, slot = 0;
         bool discarded = false;
         std::uint32_t checksum = 0;
+        bool operator==(const block_map_entry&) const = default;
     };
 
     struct version_record
@@ -137,6 +138,7 @@ private:
     cache_admission admission_ = cache_admission::all;
     mutable std::optional<std::uint64_t> next_read_;
     std::optional<std::uint64_t> next_write_;
+    byte_buffer read_locked(std::uint64_t lba, std::uint32_t count, bool use_cache) const;
     bool admit_record(std::optional<std::uint64_t>& next, std::uint64_t lba, std::uint32_t count) const;
     std::optional<byte_buffer> cached(std::uint64_t lba, const block_map_entry& entry) const;
     void cache_copy(std::uint64_t lba, const block_map_entry& entry, std::span<const std::uint8_t> data) const;

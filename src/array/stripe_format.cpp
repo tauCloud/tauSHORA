@@ -711,11 +711,14 @@ void stripe_array::publish()
         abandon();
         throw;
     }
+    const auto captured_at = std::chrono::steady_clock::now();
+    std::chrono::steady_clock::time_point drained_at;
     try
     {
         // 4.5 step 3: data in a member's metadata flush domain is drained by the checkpoint's own
         // flush before its certificate; every other written data domain is flushed here first.
         data_barrier(true);
+        drained_at = std::chrono::steady_clock::now();
         if (!pages.empty())
         {
             store_.publish_with_pages(pages, [&] { store_.commit(payload); });
@@ -750,6 +753,13 @@ void stripe_array::publish()
         stats.last_checkpoint_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
         stats.checkpoint_ns += stats.last_checkpoint_ns;
         stats.max_checkpoint_ns = std::max(stats.max_checkpoint_ns, stats.last_checkpoint_ns);
+        stats.last_commit = store_.last_commit_;
+        stats.last_capture_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(captured_at - started).count();
+        stats.last_barrier_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(drained_at - captured_at).count();
+        // Bracket the monotonic interval on fio's job_start wall clock.
+        stats.last_publish_unix_ns =
+            std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch())
+                .count();
         stats.last_checkpoint_runs = store_.last_page_runs_;
         stats.max_checkpoint_runs = std::max(stats.max_checkpoint_runs, stats.last_checkpoint_runs);
         sync_->dirty_zones.clear();

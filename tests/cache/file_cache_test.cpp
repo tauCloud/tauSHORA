@@ -78,6 +78,46 @@ void file_cache_hot_reads()
         "zero capacity reads through"
     );
     rejects([&] { off.pin(f); });
+
+    cache_rig rig(1);
+    file_cache two(page, true, rig.cache);
+    auto snapshot = f;
+    snapshot.size = page + 13;
+    snapshot.page_checksum = [](auto number)
+    {
+        auto data = pattern(number * page, number ? 13 : page);
+        data.resize(page);
+        return crc32c(data);
+    };
+    two.read(snapshot, page, 13);
+    check(!rig.cache->stats().writes, "cold scan does not fill SSD");
+    two.read(snapshot, page, 13);
+    two.pin({71, 1, page, pattern});
+    const auto before_hit = reads;
+    check(
+        two.read(snapshot, page, 13) == pattern(page, 13) && reads == before_hit && rig.cache->stats().hits == 1,
+        "trusted short page survives RAM eviction"
+    );
+    rig.device->flush();
+    rig.media->bytes[record_cache::header_size + record_cache::page_size + 7] ^= 1;
+    check(
+        two.read(snapshot, page, 13) == pattern(page, 13) && rig.cache->stats().corrupt == 1,
+        "SSD corruption reads through"
+    );
+    two.unpin({71, 1, page, pattern});
+    ++snapshot.version;
+    two.read(snapshot, page, 13);
+    check(rig.cache->stats().hits == 1, "new version cannot use old SSD record");
+    two.prefetch(snapshot, page, 13);
+    two.invalidate(snapshot.id);
+    const auto before_invalidation = reads;
+    two.read(snapshot, page, 13);
+    check(reads == before_invalidation + 1, "invalidate retires SSD identities");
+    rig.media->online = false;
+    check(
+        two.read(snapshot, page, 13) == pattern(page, 13) && !rig.cache->stats().enabled,
+        "missing SSD reads through"
+    );
 }
 
 void file_cache_manual()

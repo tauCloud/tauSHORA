@@ -6,6 +6,8 @@
 
 namespace tau::shora
 {
+class record_cache;
+
 // Clean, process-local copies of verified file data. Use one cache per file-ID namespace.
 // Callers bind each operation to an immutable snapshot, including its backing reader.
 class file_cache
@@ -16,6 +18,9 @@ public:
         std::uint64_t id = 0, version = 0, size = 0;
         // Return exactly the requested bytes or throw. Called synchronously without the cache lock.
         std::function<byte_buffer(std::uint64_t offset, std::size_t length)> read_at;
+        // Optional trusted CRC32C per page number, zero-padding the final page to 4 KiB.
+        // Without a snapshot checksum the external tier is bypassed.
+        std::function<std::uint32_t(std::uint64_t)> page_checksum = {};
     };
 
     struct statistics
@@ -27,7 +32,7 @@ public:
     static constexpr std::size_t page_size = 4_KiB;
     // Round down to whole pages. With automatic admission, a second touch of a recently missed
     // page promotes it. The history holds at most as many keys as there are data slots.
-    explicit file_cache(std::size_t capacity_bytes, bool automatic = true);
+    explicit file_cache(std::size_t capacity_bytes, bool automatic = true, std::shared_ptr<record_cache> tier = {});
     ~file_cache();
     file_cache(const file_cache&) = delete;
     file_cache& operator=(const file_cache&) = delete;

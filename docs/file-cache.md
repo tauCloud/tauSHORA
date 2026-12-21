@@ -114,5 +114,37 @@ The operating system and storage layers may cache or combine reads independently
 
 The native stripe cache and the [translated-record cache](rfcs/0014-disposable-block-record-cache.md)
 operate below file identity. A ublk export does not see the paths of XFS or Btrfs files. Mounted
-shoraFS integration and a possible SSD tier are tracked in the [roadmap](roadmap.md).
+shoraFS integration remains on the [roadmap](roadmap.md).
 [Tests](../tests/cache/file_cache_test.cpp) cover regular files, native reads, pressure and invalidation.
+
+## Optional clean tier
+
+The third constructor argument is an optional `std::shared_ptr<record_cache>`.
+Use a dedicated, disposable device or scratch file. The owner supplies a
+trusted CRC32C for each immutable page, zero-padded to 4 KiB at EOF.
+
+```cpp
+file_cache cache(64_MiB, true, tier);
+selected.page_checksum = [&](std::uint64_t number) { return manifest.at(number); };
+cache.prefetch(selected, 0, 8192);
+auto bytes = cache.read(selected, 0, 4096);
+```
+
+Missing checksums bypass the tier. The key includes file ID, version, size,
+page number, checksum and a fresh attachment. The snapshot reader remains
+responsible for returning verified data. A second touch or explicit warm
+can populate the tier. A first-touch scan may probe it but writes no
+copies. Read errors or invalid records fall through to the reader. A
+device I/O failure disables the tier. Pinning reserves RAM only.
+Invalidation or clear rotates the attachment for the entire external
+tier, so unrelated files may miss there while retaining their RAM pages.
+
+Build `shora_file_cache` with benchmarks enabled. Pass a new scratch
+directory and optionally a stable readable snapshot with at least 2 MiB.
+The second argument enables direct reads from the snapshot and direct
+access to the scratch tier. Without it the reader is synthetic and the
+scratch file uses buffered I/O. The benchmark constructs the manifest
+before timing. It checks every page and reports 48 CSV rows covering
+three rotated rounds of scans, a 96-page hot set, a 32-page selection
+and a mixed trace. Warm-up bytes and time are separate. Resident and
+pinned bytes count page data, excluding allocator and history overhead.

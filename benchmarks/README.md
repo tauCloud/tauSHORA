@@ -20,6 +20,13 @@ admission and volatile batching under random overwrite, including
 The [HC620 stall retest](../docs/hc620-stalls.md) covers both GC and non-GC writes.
 Compare [whole write windows](results/s15-hc620-stalls-windows.csv),
 [per-job timing](results/s15-hc620-stalls.csv) and [phase summaries](results/s15-hc620-stalls-summary.csv).
+The [non-GC investigation](../docs/hc620-checkpoints.md) aligns write gaps with
+[checkpoint stages](results/s15-hc620-checkpoints-stages.csv) and compares
+[capacity sweeps](results/s15-hc620-checkpoints-windows.csv) and [short probes](results/s15-hc620-checkpoints-jobs.csv).
+
+The [combined batch](../docs/hc620-batch.md) records extended sequential jobs,
+foreground reads during replacement and three matched cache rounds per size.
+See the [CMR decision](../docs/hc620-cmr.md) and [file cache comparison](../docs/hc620-file-cache.md).
 
 # Reclaiming conventional-volume workload
 
@@ -392,3 +399,14 @@ RAID10 reads each shard of a stream from one copy (the other copies serve other 
 two members' worth of data, like RAID6×4 with the same two data members. RAID5/6 members skip their parity
 units, so each member's runs are not contiguous and pay the model's 8 ms seek. These are model trends only. `shora_tmpfs_sequential` now reads its whole run back the same way: 2.7–3.1 GiB/s for
 RAID0×4 on tmpfs (4 GiB, thread queues), beside 3.9 GiB/s for the writes.
+
+## Combined offline validation
+
+Build `shora`, `shora_tests`, `shora_file_cache` and `shora_ublk_lab`
+with tests, benchmarks, uring and ublk_lab enabled. Run
+`python3 scripts/verify_s15_s2.py BIN_DIRECTORY --output NEW_DIRECTORY`
+from the project root. The suite needs temporary Unix sockets. Append
+`--hardware COPIED_BATCH` to check the complete HC620 evidence, including
+restored WCE, CMR gates, file traces, workload counts, per-member timing
+and HDD-only recovery. This command opens no block devices. Physical
+power interruption remains a separate attended procedure.
