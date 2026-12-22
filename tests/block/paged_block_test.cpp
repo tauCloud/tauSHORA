@@ -88,6 +88,24 @@ void offline_translated_growth()
 
 void paged_block_tests()
 {
+    {
+        pool_rig rig({layouts.front()});
+        auto array = rig.create(0);
+        array->create_volume("spare", 4);
+        rejects([&] { block_volume huge(array, "spare", 4, true, UINT32_MAX); });
+        check(!array->has_index("block/spare"), "oversized map reserve refused before index creation");
+        {
+            block_volume block(array, "spare", 4, true, 1);
+            check(array->index_stats("block/spare").total_pages == 34 + 256, "one extra MiB of free index slots");
+            block.write(2, byte_buffer(4096, 0x41));
+            block.flush();
+        }
+        array.reset();
+        rig.restart();
+        block_volume reopened(rig.open(0), "spare");
+        check(reopened.read(2, 1) == byte_buffer(4096, 0x41), "reserved map reopens without format options");
+    }
+
     for (auto config : layouts)
     {
         for (auto sector : {512U, 4096U})

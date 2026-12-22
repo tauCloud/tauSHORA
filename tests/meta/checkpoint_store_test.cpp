@@ -17,7 +17,9 @@ static void fragmented_checkpoint_pages()
         runs.push_back({i * 8_KiB, payloads.back()});
     }
     store.write_verified_pages(runs);
-    unsigned writes = 0, flushes = 0, reads = 0;
+    unsigned writes = 0;
+    unsigned flushes = 0;
+    unsigned reads = 0;
     for (const auto& e : engine->trace())
     {
         if (e.completion)
@@ -66,7 +68,7 @@ static void fragmented_publication(std::uint32_t target)
         stripe_array array(rig.metadata.create(), rig.devices, 5, 4096, false, options);
         array.create_volume("volume", 1);
         auto lease = array.acquire_volume("volume");
-        array.create_index("volume", "sparse", leaves * 64, 639, lease);
+        array.create_index("volume", "sparse", leaves * 64ULL, 639, lease);
         for (unsigned round = 0; round < 4; ++round)
         {
             std::vector<paged_index::index_change> changes;
@@ -75,7 +77,7 @@ static void fragmented_publication(std::uint32_t target)
                 if (!round || (i + round) % 2 == 0)
                 {
                     expected[i].fill(round + 1);
-                    changes.push_back({i * 64, expected[i]});
+                    changes.push_back({i * 64ULL, expected[i]});
                 }
             }
             for (auto left = std::span(changes); !left.empty();)
@@ -117,10 +119,22 @@ static void fragmented_publication(std::uint32_t target)
             if (measured.last_checkpoint_runs >= 16)
             {
                 check(t.write_ns && t.flush_ns && t.verify_ns, "time each queued page phase");
+                check(
+                    t.write_submit_ns + t.write_wait_ns <= t.write_ns
+                        && t.verify_submit_ns + t.verify_wait_ns <= t.verify_ns
+                        && t.flush_submit_ns + t.flush_wait_ns <= t.flush_ns && t.max_window_ns
+                        && t.max_window_ns <= std::max(t.write_ns, t.verify_ns),
+                    "submission and completion waits stay inside their respective phases"
+                );
             }
             else
             {
-                check(!t.write_ns && !t.flush_ns && !t.verify_ns, "short commit clears old queued timings");
+                check(
+                    !t.write_ns && !t.flush_ns && !t.verify_ns && !t.max_window_ns && !t.write_submit_ns
+                        && !t.write_wait_ns && !t.verify_submit_ns && !t.verify_wait_ns && !t.flush_submit_ns
+                        && !t.flush_wait_ns,
+                    "short commit clears old queued timings"
+                );
             }
         }
         const auto previous = array.concurrency_stats().full_checkpoints;
@@ -130,7 +144,7 @@ static void fragmented_publication(std::uint32_t target)
             for (unsigned i = 0; i < 60; ++i)
             {
                 expected[i].fill(10 + repeat);
-                hot.push_back({i * 64, expected[i]});
+                hot.push_back({i * 64ULL, expected[i]});
             }
             array.index_apply("volume", "sparse", hot, {}, lease);
             array.flush();
@@ -144,13 +158,13 @@ static void fragmented_publication(std::uint32_t target)
         const auto trace = options.io->trace();
         const auto queued =
             std::ranges::count_if(trace, [](const auto& e) { return e.completion && e.op == io::opcode::read; });
-        check(queued >= 4 * 32, "fragmented publication verifies via the member queues");
+        check(queued >= 128, "fragmented publication verifies via the member queues");
     }
     rig.restart();
     stripe_array reopened(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
     for (unsigned i = 0; i < leaves; ++i)
     {
-        check(reopened.index_get("sparse", i * 64) == expected[i], "recover latest sparse leaf");
+        check(reopened.index_get("sparse", i * 64ULL) == expected[i], "recover latest sparse leaf");
     }
     reopened.scrub();
 }

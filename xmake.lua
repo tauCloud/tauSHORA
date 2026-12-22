@@ -7,6 +7,13 @@ set_warnings("all", "extra", "error")
 option("tests")
     set_default(true)
 option_end()
+option("shorafs")
+    set_default(false)
+    set_description("Build the experimental shoraFS low-level FUSE frontend (libfuse3)")
+option_end()
+if has_config("shorafs") then
+    add_requires("pkgconfig::fuse3", {system = true})
+end
 option("benchmarks")
     set_default(false)
     set_description("Build the steady-state translation and native timing-model benchmarks")
@@ -56,7 +63,20 @@ target("shora")
     set_kind("binary")
     add_files("apps/shora/*.cpp")
     add_deps("tau_shora")
+if has_config("shorafs") then
+    target("shorafs")
+        set_kind("binary")
+        add_files("apps/shorafs/*.cpp")
+        add_deps("tau_shora")
+        add_packages("pkgconfig::fuse3")
+        add_links("pthread")
+end
 if has_config("benchmarks") then
+    target("shora_checkpoint_placement")
+        set_kind("binary")
+        add_files("benchmarks/checkpoint-placement.cpp")
+        add_deps("tau_shora")
+        add_links("pthread")
     target("shora_file_cache")
         set_kind("binary")
         add_files("benchmarks/file-cache.cpp")
@@ -98,7 +118,7 @@ if has_config("tests") then
     target("shora_tests")
         set_kind("binary")
         add_files("tests/main.cpp")
-        for _, module in ipairs({"base", "raid", "device", "io", "meta", "array", "pool", "block", "cache", "control"}) do
+        for _, module in ipairs({"base", "raid", "device", "io", "meta", "array", "pool", "block", "cache", "control", "fs"}) do
             add_files("tests/" .. module .. "/*.cpp")
         end
         add_deps("tau_shora")

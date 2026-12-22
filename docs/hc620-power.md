@@ -1,4 +1,44 @@
-# S1.5-D physical interruption run sheet
+# S1.5-D recovery after an interruption
+
+## Software fault injection
+
+On 2026-12-21 the [four-member regression](../tests/array/power_cut_test.cpp)
+passed in Release builds with write-back and per-request durability.
+Each build ran the following cases on simulated HDD images. The counts
+refer to crash images, including multiple images at the same fault site.
+
+| Layout | Recoveries | Last acknowledgement was FUA | Of those, pointer ahead |
+|---|---:|---:|---:|
+| RAID0 | 1,120 | 544 | 444 |
+| RAID10 | 1,216 | 576 | 444 |
+| RAID5 | 1,216 | 576 | 444 |
+| RAID6 | 1,312 | 608 | 452 |
+| Total per build | 4,864 | 2,304 | 1,784 |
+
+Use `shora_tests "four-member software cuts"` with each build.
+[Results](evidence/s15-software-cuts.log) include assertion counts and
+the number of assemblies that scheduled a remap. The images have 4 KiB
+sectors, 64 KiB stripe units and four 512 KiB zones per member. Issuing
+writes directly to the simulated devices exposes their volatile caches.
+The sequence uses the frontend to append a full stripe, FLUSH, append
+one block with FUA, append a further stripe and FLUSH. A separate memory
+buffer tracks bytes and the acknowledged frontier.
+
+At each persistence event the simulator injects a cut before or after
+the operation, a torn update or a dropped update. It tests both write
+pointer models and four cache outcomes (drop, persist, prefix and a
+seeded subset). Cold read-only assembly checks every visible byte against
+the independent buffer, requires a complete prefix covering the last
+acknowledgement and reads a zero block just beyond that prefix. Writable
+assembly completes necessary repairs and remapping, appends a new
+stripe, flushes, compares the contents and scrubs. Recovery disables the
+stripe cache and uses the four simulated members alone.
+
+This exercise cannot measure physical controller or drive behaviour
+under power loss. The physical witness checker continues to reject
+simulator output. No hot removal or power interruption was performed.
+
+## Physical interruption run sheet
 
 Status is pending an attended session. No command in the batch switches power.
 Use a disposable native array and a witness host outside the affected power

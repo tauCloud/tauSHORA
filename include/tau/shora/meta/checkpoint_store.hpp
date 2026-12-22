@@ -20,6 +20,9 @@ public:
         std::uint64_t encode_ns = 0, invalidate_ns = 0, prepare_ns = 0;
         std::uint64_t write_ns = 0, flush_ns = 0, verify_ns = 0, certificate_ns = 0;
         std::uint64_t page_bytes = 0, span_bytes = 0;
+        // Subsets of write, flush and verify time, never additive to them.
+        std::uint64_t write_submit_ns = 0, write_wait_ns = 0, flush_submit_ns = 0, flush_wait_ns = 0;
+        std::uint64_t verify_submit_ns = 0, verify_wait_ns = 0, max_window_ns = 0;
     };
 
     static constexpr std::size_t page_size = 4096;

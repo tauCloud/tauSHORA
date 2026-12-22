@@ -300,6 +300,40 @@ void deferred_slot_retirement()
     );
 }
 
+void deferred_extent_choice()
+{
+    deferred_rig r({raid_layout::mirror, 2}, 320ULL * 64, 512, 400);
+    auto update = [&](unsigned count, unsigned step, unsigned value)
+    {
+        std::vector<paged_index::index_change> changes;
+        changes.reserve(count);
+        for (unsigned i = 0; i < count; ++i)
+        {
+            changes.push_back({64ULL * i * step, index_value(value)});
+        }
+        r.index->apply_deferred(changes);
+    };
+    update(320, 1, 1);
+    r.checkpoint();
+    update(96, 2, 2);
+    r.checkpoint();
+    r.reopen(); // cursor starts before 96 isolated holes and a contiguous tail
+    update(40, 6, 3);
+    check(!r.index->checkpoint_due(16), "skip fragmented holes when a contiguous COW extent fits");
+    auto captured = r.capture();
+    auto slots = slots_of(captured);
+    check(slots.size() == 45 && slots.back() - slots.front() == 44, "one extent for 40 leaves and five parents");
+    r.write_pages(captured);
+    r.commit(captured);
+    r.reopen();
+    for (unsigned i = 0; i < 320; ++i)
+    {
+        const auto value = i < 240 && !(i % 6) ? 3 : i < 192 && !(i % 2) ? 2 : 1;
+        check(r.index->get(i * 64ULL) == index_value(value), "extent selection preserves live pages");
+    }
+    r.index->scrub();
+}
+
 void deferred_dirty_limit()
 {
     {
@@ -690,6 +724,7 @@ void paged_index_deferred_tests()
     deferred_api_rules();
     deferred_capture_endings();
     deferred_slot_retirement();
+    deferred_extent_choice();
     deferred_dirty_limit();
     deferred_replay_beyond_limit();
 }

@@ -1,0 +1,14 @@
+Release write-back, io_uring build
+RUN four-member software cuts
+  simulated raid0 cases=1120 after_fua=544 ahead_after_fua=444 remaps=444
+  simulated raid10 cases=1216 after_fua=576 ahead_after_fua=444 remaps=444
+  simulated raid5 cases=1216 after_fua=576 ahead_after_fua=444 remaps=444
+  simulated raid6 cases=1312 after_fua=608 ahead_after_fua=452 remaps=452
+PASS 38365 assertions
+Release per-request durability, inline build
+RUN four-member software cuts
+  simulated raid0 cases=1120 after_fua=544 ahead_after_fua=444 remaps=444
+  simulated raid10 cases=1216 after_fua=576 ahead_after_fua=444 remaps=444
+  simulated raid5 cases=1216 after_fua=576 ahead_after_fua=444 remaps=444
+  simulated raid6 cases=1312 after_fua=608 ahead_after_fua=452 remaps=452
+PASS 37981 assertions

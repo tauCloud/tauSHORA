@@ -1,6 +1,6 @@
 # tauSHORA storage architecture
 
-This page covers branch `s1` through the initial S1.5 changes of 2026-12-16.
+This page covers branch `s1` through the S3 prototype of 2026-12-22.
 The on-disk format and the API are not frozen. [RFC 0023](rfcs/0023-write-back-journal-and-async-io.md)
 holds the detailed design of the write path, journal, locks and I/O engine; this document is the
 overview. The durability contract is in [durability.md](durability.md), and the stage plan in
@@ -16,6 +16,8 @@ What exists today:
 
 - **Native zoned volumes**: logical zones striped over the members of one redundancy group
   (`stripe_array`), with sequential writes, zone append, open, close, finish and reset.
+- **[shoraFS](shorafs.md)** runs as a single-threaded FUSE prototype on an exclusively leased
+  native volume. Payloads append in zones and file block mappings share the array journal.
 - **Pools**: several groups behind one catalog, with whole-zone volume extents, growth, cross-group
   zone moves and capacity-weighted balance (`storage_pool`).
 - **Translated block volumes**: random 4 KiB writes turned into append-only records in native zones,
@@ -30,7 +32,7 @@ Layouts are single, RAID0 (`stripe`), mirror, RAID5, RAID6 and RAID10. Protectio
 `parity()` is the number of members a group can lose.
 
 Not implemented: the native object and extent API, network export (planned to use PACE for
-tauSHORA-owned network code), a daemon, packaging, and shoraFS. See the roadmap.
+tauSHORA-owned network code), a production daemon, packaging and the kernel port. See the roadmap.
 
 Principles that every part keeps:
 
@@ -63,10 +65,11 @@ module that is not strictly below it, which also rules out include cycles. CI ru
 | 4 | `array` | `stripe_array`, `band_allocator`, the translated-volume contract |
 | 5 | `pool` | `storage_pool` and its catalog interface |
 | 6 | `block` | `block_volume`, block maps, block recovery, the pool catalog implementation |
+| 6 | `fs` | Experimental shoraFS directory, inode and block transactions on native volumes |
 | 7 | `frontend` | Dispatch of Linux sector requests to native and pool volumes |
 | 7 | `control` | The same-UID local administration socket |
 
-Modules of one layer do not include each other. The applications in `apps/` (`shora`, the ublk lab
+Modules of one layer do not include each other. The applications in `apps/` (`shora`, `shorafs`, the ublk lab
 and shared helpers) sit above all of them.
 
 A subset of `base`, `io` and `meta` is the **freestanding core** (decision D11, RFC 0023 section 9):
@@ -271,7 +274,7 @@ Translated volumes keep a decoded map-page cache (4,096 pages per volume in the 
 `file_cache` across its reads. It keeps clean 4 KiB pages, a bounded history for second-touch
 admission and a separate set of pins within the same capacity. An invalidated generation
 cannot publish an in-flight fill. A block export has no file identities. Integration with
-shoraFS follows its transaction design.
+shoraFS is scheduled for S4.
 
 ## Jobs
 

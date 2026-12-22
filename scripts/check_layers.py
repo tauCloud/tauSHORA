@@ -29,6 +29,7 @@ LAYERS = {
     "array": 4,
     "pool": 5,
     "block": 6,
+    "fs": 6,
     "frontend": 7,
     "control": 7,
 }

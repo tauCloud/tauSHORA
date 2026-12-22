@@ -107,9 +107,14 @@ bool drain_pending(
     Ready ready,
     Conflict conflict,
     Execute execute,
-    Complete complete
+    Complete complete,
+    bool* replan = nullptr
 )
 {
+    if (replan)
+    {
+        *replan = false;
+    }
     bool submitted = false;
     std::vector<unsigned> deferred;
     for (auto it = pending.begin(); it != pending.end();)
@@ -136,9 +141,19 @@ bool drain_pending(
             ++it;
             continue;
         }
+        // A scatter batch can straddle a packed segment. Return the head
+        // write promptly and let the next prefix try joining again. Never
+        // split a pass with deferred predecessors, or the stop drain.
+        const bool split = replan && !stopping && !submitted && deferred.empty() && pending.size() > 1
+                           && (io.op_flags & 0xff) == UBLK_IO_OP_WRITE && io.nr_sectors >= 128;
         complete(tag, io, result);
         submitted = true;
         it = pending.erase(it);
+        if (split)
+        {
+            *replan = true;
+            break;
+        }
     }
     return submitted;
 }

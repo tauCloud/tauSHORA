@@ -1,9 +1,9 @@
 # Development roadmap
 
-**2026-12-21 · Four-drive measurements and S2 experiments complete.**
+**2026-12-22 · Experimental shoraFS mounts on file-backed native RAID.**
 All four raw layouts met their write targets in the extended runs. High-occupancy
 fill latency remains a performance issue. S1.5-D requires a separate attended
-power interruption before S3. The scale prototype does not change the v8 format.
+power interruption before hardware qualification. The scale prototype does not change the v8 format.
 [Implementation history](implementation.md) and [VM results](vm-validation.md) identify the versions
 and environments behind earlier results.
 
@@ -63,7 +63,7 @@ the killed daemon, plus the regression scripts. Logs and the environment are in
 | S1.5-A · Capacity and recovery | Every admitted redundant layout retains space for replacement after growth or index changes. Frontends honour persisted resource limits. Both orders of a FLUSH racing replacement preserve the completed data. | v8 budget, read-only `native-inspect` preflight, in-flight index reservations, native and pool export checks and isolated drain tests implemented. [Boundary tests](../tests/array/band_test.cpp), [replacement tests](../tests/array/concurrency_test.cpp), [export tests](../tests/array/ublk_tags_test.cpp), [Linux VM](vm-validation.md#s15-zone-limits-and-recovery). |
 | S1.5-B · Four-drive rehearsal | Run raw zoned I/O, zoned Btrfs and zoned XFS on four members in each of RAID0, RAID10, RAID5 and RAID6. Verify reported length, writable capacity and the unwritable tail of three-data-shard RAID5. Use same-array metadata for XFS with the layout's protection. | [Device limits](../tests/integration/native-zone-limits.py) and the [12-case VM matrix](vm-validation.md#s15-four-drive-matrix) passed, including eight filesystem restarts after SIGKILL and six online replacements. [Pool migration, balance, translated GC and external-cache loss](vm-validation.md#s15-pool-and-block-recovery) passed with write-back enabled. [Small Btrfs volumes](vm-validation.md#btrfs-small-volume-retest) passed with DUP on Debian 6.12 and with opt-in finite limits on Backports 7.3.4. Default Backports RAID5 still stalls. Keep the loop-backed XFS control separate. |
 | S1.5-C · S1-20 | Publish the matched hardware runs below with environment, inputs, raw output and repeatability. | [Media](hc620-media-ceiling.md) and [native raw](hc620-raw.md) short runs complete. All four median write rates met the targets on [retest](hc620-raw-retest.md). [XFS, Btrfs and dm-zoned controls](hc620-filesystems.md) complete. All 16 filesystem rate comparisons passed. [Translated RAID10 cache and GC](hc620-steady.md) measured. [Extended runs](hc620-batch.md) cover four raw layouts, Btrfs, three modes at two sizes, member latency and three online rebuilds. |
-| S1.5-D · Recovery and scale | Record a real power interruption on a designated disposable array. Design and simulate the full-drive metadata layout before freezing the shoraFS format. | [RFC 0024](rfcs/0024-hc620-paged-recovery.md) and the [51,632-zone simulator](../benchmarks/hc620/fullscale.py) cover capacity, progress and recovery budgets. The [attended power test](hc620-power.md) remains open before S3. |
+| S1.5-D · Recovery and scale | Record a real power interruption on a designated disposable array. Design and simulate the full-drive metadata layout before freezing the shoraFS format. | [RFC 0024](rfcs/0024-hc620-paged-recovery.md) and the [51,632-zone simulator](../benchmarks/hc620/fullscale.py) cover capacity, progress and recovery budgets. The [software rehearsal](hc620-power.md#software-fault-injection) passed 4,864 cases per build, including 1,784 advanced-pointer cases after FUA. The [attended power test](hc620-power.md#physical-interruption-run-sheet) remains open. S3 prototyping proceeds on emulators. |
 
 The [v8 cross-version regression](evidence/s15-v8-upgrade.log) passed on seven arrays
 created by `0959f6a`. The candidate completed replacement and recovered the original bytes
@@ -124,7 +124,16 @@ reached 2,043 IOPS for 4 KiB overwrites, with a worst gap of 661 ms and a
 median HDD-only reopen of 14.00 s. The previous single run took 111.37 s
 to reopen. All nine GC windows stayed below one second between completions.
 The last quarter of the 64 KiB fills still had 23 gaps over one second.
-Investigate waits outside checkpoint publication and the RAID0 read outlier.
+The [queue retest](hc620-queue.md) returned a completed head write before
+retrying the remaining batch and triggered fragmented checkpoints earlier.
+Nine fills had one gap over a second, down from 23. It lasted 1.118 s at
+the final fio drain. The longest streaming gap was 690 ms. Throughput fell
+1.4–1.7% and per-write p99 remained above one second. Flush completion
+accounted for half the measured checkpoint I/O waits in the last quarter.
+The [index placement replay](../benchmarks/README.md#checkpoint-placement) reduced
+hot overwrite fragmentation. New standalone maps can opt into extra page
+space. Confirm HC620 flush waits and 4 KiB outliers with and without the
+reserve, and repeat the RAID0 read outlier before tuning that path.
 Three online rebuilds on reinitialised members recorded foreground read p99
 of 114–117 ms. Physical removal and power loss remain separate.
 
@@ -158,7 +167,7 @@ alongside the original absolute targets.
 
 ### Recovery and full-drive design
 
-Before S3, verify the last completed FLUSH and FUA, an advanced device write pointer, partial
+Before qualifying shoraFS on hardware, verify the last completed FLUSH and FUA, an advanced device write pointer, partial
 stripes and HDD-only reassembly after a physical power cut. Keep process-kill and simulated cuts
 as separate evidence. S7 extends this experiment across GC, rebuild and checkpoint rotation.
 
@@ -208,6 +217,13 @@ and the code does not implement, and the CLI flag for `accept_journal_loss`, whi
   automatic RAM alone. Hot p99 rose from 240 to 268 µs. Keep the tier opt-in. The HDD members remain the sole durable authority.
 
 ## S3 to S8
+
+The [S3 prototype](shorafs.md) implements [RFC 0025](rfcs/0025-shorafs-prototype.md).
+Four layouts passed the FUSE crash and remount test. The mirror simulator
+also verified directory sync through an interrupted checkpoint and member
+loss. The format remains experimental. The first mount has one directory
+and bounded files. Physical power testing, broader POSIX coverage, large
+file extents and reclamation remain open.
 
 | Stage | First deliverable and acceptance |
 |---|---|

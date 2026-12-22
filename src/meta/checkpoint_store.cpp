@@ -60,6 +60,7 @@ void transfer_runs(
 {
     stage_timer timer;
     std::vector<io::buffer> buffers;
+    buffers.reserve(devices.size());
     for (std::size_t i = 0; i < devices.size(); ++i)
     {
         buffers.emplace_back(1_MiB);
@@ -68,7 +69,8 @@ void transfer_runs(
     {
         for (auto left = runs; !left.empty();)
         {
-            std::size_t bytes = 0, count = 0;
+            std::size_t bytes = 0;
+            std::size_t count = 0;
             while (count < left.size() && count < 32 && bytes + left[count].bytes.size() <= 1_MiB)
             {
                 bytes += left[count++].bytes.size();
@@ -95,7 +97,11 @@ void transfer_runs(
                     space = space.subspan(target.size());
                 }
             }
-            batch.run();
+            io::batch::timing elapsed;
+            batch.run(&elapsed);
+            (verify ? times.verify_submit_ns : times.write_submit_ns) += elapsed.submit_ns;
+            (verify ? times.verify_wait_ns : times.write_wait_ns) += elapsed.wait_ns;
+            times.max_window_ns = std::max(times.max_window_ns, elapsed.submit_ns + elapsed.wait_ns);
             if (verify)
             {
                 for (const auto& buffer : buffers)
@@ -122,7 +128,10 @@ void transfer_runs(
             {
                 barrier.add(engine.queue_for(device), io::opcode::flush);
             }
-            barrier.run();
+            io::batch::timing elapsed;
+            barrier.run(&elapsed);
+            times.flush_submit_ns = elapsed.submit_ns;
+            times.flush_wait_ns = elapsed.wait_ns;
             times.flush_ns = timer.lap();
         }
     }

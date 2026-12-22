@@ -241,7 +241,15 @@ public:
     void add_write(queue& q, std::uint64_t offset, std::span<const std::uint8_t> bytes, bool fua);
     // A read into `bytes`, which must stay valid until the batch has run.
     void add_read(queue& q, std::uint64_t offset, std::span<std::uint8_t> bytes);
-    void run();
+
+    // Submission includes nonblocking reaps (and inline device execution).
+    // Wait measures the remaining completion tail after all submissions.
+    struct timing
+    {
+        std::uint64_t submit_ns = 0, wait_ns = 0;
+    };
+
+    void run(timing* elapsed = nullptr);
     // Like run(), but submits every request whatever fails and throws only for a cut: each request's
     // outcome is result(i), in the order added (S1-15: a read falls back per shard).
     void run_each();
@@ -266,7 +274,7 @@ private:
     };
 
     static void complete(request& r) noexcept;
-    void wait();
+    void wait(timing* elapsed);
     void rethrow_cut();
     engine& engine_;
     std::vector<entry> entries_;

@@ -2,6 +2,7 @@
 #include "queues.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <new>
 #include <utility>
 
@@ -573,8 +574,10 @@ void batch::rethrow_cut()
     }
 }
 
-void batch::wait()
+void batch::wait(timing* elapsed)
 {
+    using clock = std::chrono::steady_clock;
+    const auto begin = elapsed ? clock::now() : clock::time_point{};
     // Once a completion reports a failure, the rest is not submitted: the batch fails anyway. Inline
     // queues complete on submit, so they stop at the first failure as the synchronous member phases did.
     bool failed = false;
@@ -592,6 +595,7 @@ void batch::wait()
         // Only completed requests are read: a backend may still be writing the others' results.
         failed = failed_ && !each_;
     }
+    const auto submitted = elapsed ? clock::now() : clock::time_point{};
     while (outstanding_ > 0)
     {
         std::size_t progress = 0;
@@ -605,9 +609,14 @@ void batch::wait()
         }
         require(progress > 0, errc::io, "an I/O queue stopped with requests in flight");
     }
+    if (elapsed)
+    {
+        elapsed->submit_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(submitted - begin).count();
+        elapsed->wait_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - submitted).count();
+    }
 }
 
-void batch::run()
+void batch::run(timing* elapsed)
 {
     require(!ran_, errc::invalid, "a batch runs once");
     ran_ = true;
@@ -620,7 +629,7 @@ void batch::run()
     }
     try
     {
-        wait();
+        wait(elapsed);
     }
     catch (...)
     {

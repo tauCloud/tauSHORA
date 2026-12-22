@@ -6,17 +6,18 @@ tauSHORA is an experimental C++20 storage system for host-managed shingled magne
 recording (HM-SMR) disks, built with xmake and targeting Debian 13 first.
 
 **[Four-drive HC620 measurements](docs/hc620-batch.md) and [S2 experiments](docs/hc620-cmr.md)
-are recorded.** The write-back engine is implemented. High-occupancy fill stalls
-remain under investigation. [Attended physical power-loss testing](docs/hc620-power.md)
-is still pending. Use disposable media for experiments.
+are recorded.** The write-back engine is implemented. The [completion queue
+retest](docs/hc620-queue.md) reduced gaps over one second from 23 to one across
+nine fills. Per-write p99 still exceeded a second. [Software fault injection](docs/hc620-power.md)
+passed. Physical power-loss testing is still pending. Use disposable media for experiments.
 
 1. **Native zoned RAID** is the main storage interface. The VM lab exercises
    zoned Btrfs and XFS, including paired HDD-backed XFS metadata.
 2. **Translated block volumes** support random overwrites and remain in maintenance.
-3. **shoraFS** is planned as a copy-on-write filesystem on native RAID, with
-   a FUSE prototype first. The [file cache API](docs/file-cache.md) can already
+3. **[shoraFS](docs/shorafs.md)** has an experimental low-level FUSE mount on
+   native RAID with regular-file members, CoW writes and a read-only checker. The [file cache API](docs/file-cache.md) can already
    cache hot pages or pin selected files and ranges in RAM. An optional SSD
-   tier stores verified clean copies. Mounted integration,
+   tier stores verified clean copies. Mounted file-cache integration,
    network export and the object/extent API remain future work.
 
 Ordinary writes can complete in volatile memory. A successful FLUSH or FUA

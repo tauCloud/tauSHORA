@@ -65,7 +65,7 @@ public:
     byte_buffer read(std::uint64_t offset, std::size_t count) const override
     {
         check(offset, count);
-        alignas(page) std::array<std::uint8_t, slot> buffer;
+        alignas(page) std::array<std::uint8_t, slot> buffer{};
         ssize_t n;
         do
         {
@@ -85,7 +85,7 @@ public:
         require(write_enabled(), errc::read_only, "inherited cache file");
         check(offset, data.size());
         require(offset >= record_cache::header_size && data.size() == page, errc::bounds, "expected a cache page");
-        alignas(page) std::array<std::uint8_t, page> buffer;
+        alignas(page) std::array<std::uint8_t, page> buffer{};
         std::ranges::copy(data, buffer.begin());
         ssize_t n;
         do

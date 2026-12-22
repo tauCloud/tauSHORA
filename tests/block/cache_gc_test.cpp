@@ -474,8 +474,28 @@ void deferred_io_tests()
     pending = {0, 1, 2, 3, 4};
     completed.clear();
     release = false;
+    io[0].nr_sectors = 128;
+    bool replan = true;
+    drain_pending(pending, io, stop, ready, conflicts, execute, complete, &replan);
+    check(!replan && pending.front() == 0, "a deferred 64 KiB head does not spin or skip the flush");
+    pending = {0, 4, 1, 2, 3};
+    completed.clear();
+    release = true;
+    drain_pending(pending, io, stop, ready, conflicts, execute, complete, &replan);
+    check(
+        replan && completed == std::vector<unsigned>{0} && pending == std::vector<unsigned>({4, 1, 2, 3}),
+        "complete a segment-ending bulk write before processing the ready suffix"
+    );
+    drain_pending(pending, io, stop, ready, conflicts, execute, complete, &replan);
+    check(
+        !replan && pending.empty() && completed == std::vector<unsigned>({0, 4, 1, 2, 3}),
+        "the retained suffix still observes the flush"
+    );
+    pending = {0, 1, 2, 3, 4};
+    completed.clear();
     stopped = true;
-    drain_pending(pending, io, stop, ready, conflicts, execute, complete);
+    drain_pending(pending, io, stop, ready, conflicts, execute, complete, &replan);
+    check(!replan, "stop never splits an owned prefix");
     check(pending.empty() && completed.size() == 5, "shutdown fails every owned request without waiting for GC");
 }
 

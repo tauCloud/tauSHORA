@@ -31,10 +31,10 @@ jobs:
           package-cache: true
           package-cache-key: tidy
       - name: Install optional target dependencies
-        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y liburing-dev
+        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y liburing-dev libfuse3-dev
       - name: Configure every optional target and export compile commands
         run: |
-          xmake f -c -m debug --tests=y --benchmarks=y --ublk_lab=y --uring=y -y
+          xmake f -c -m debug --tests=y --benchmarks=y --ublk_lab=y --uring=y --shorafs=y -y
           xmake project -k compile_commands build/cdb
       - name: Run clang-tidy on every translation unit
         run: |
@@ -43,7 +43,8 @@ jobs:
             echo "::error::clang-tidy reported problems"
             exit 1
           fi
-      - name: Run the io_uring backend tests (RFC 0023 S1-10)
+      - name: Build the FUSE prototype and run the io_uring backend tests
         run: |
+          xmake -j4 shorafs
           xmake -j4 shora_tests
           TAU_SHORA_REQUIRE_URING=1 xmake run shora_tests "io uring"

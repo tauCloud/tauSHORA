@@ -28,10 +28,11 @@ def main():
                 run("native-member-create", member, 1, 6)
             run("native-array-create", layout, "block-test", 5, *members)
             run("native-volume-create", "block", 5, *members)
-            run("block-create", "block", 64, *members)
+            run("block-create", "block", 64, "--map-reserve-mib", 1, *members)
             info = json.loads(run("block-inspect", "block", *members))
             assert info["block_size"] == 4096 and info["blocks"] == 64
             assert info.get("paged_mapping") is True
+            assert info["mapping_total_pages"] == 34 + 256
             assert info["checkpointed_recovery"] is True
             if info["checkpointed_recovery"]:
                 assert info["recovery_records_read"] == 0

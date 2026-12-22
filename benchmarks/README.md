@@ -26,7 +26,53 @@ The [non-GC investigation](../docs/hc620-checkpoints.md) aligns write gaps with
 
 The [combined batch](../docs/hc620-batch.md) records extended sequential jobs,
 foreground reads during replacement and three matched cache rounds per size.
+The [completion queue retest](../docs/hc620-queue.md) separates ublk result
+submission, checkpoint I/O waits and fio's final drain.
 See the [CMR decision](../docs/hc620-cmr.md) and [file cache comparison](../docs/hc620-file-cache.md).
+
+## Checkpoint placement
+
+A new standalone translated volume accepts an optional
+`--map-reserve-mib N` after its block count in either `block-create` or
+`block-create-packed`. The default is zero. Each MiB reserves 256 extra
+4 KiB index pages **per member** from conventional metadata space. Provision
+at format time only. This consumes room otherwise available to other indexes
+and increases minimum replacement geometry. Inspect `mapping_total_pages` with `block-inspect`. It does not expand an existing
+volume, change its logical capacity or extend the journal.
+
+With `--benchmarks=y`, build `xmake shora_checkpoint_placement`. Run
+`shora_checkpoint_placement EXTRA_MIB SEED` with 0 or 256 and seeds 47011,
+47012 and 47013. The [results](results/s3-checkpoint-placement.csv) compare
+the previous first-fit library (the queue retest build) and the current
+library. Both run the same benchmark, including the same arena size within
+each pair. There is no hardware I/O. The test uses the deferred index on
+two simulated metadata members, writes and verifies each capture and
+scrubs the resulting tree.
+
+For the 16 GiB logical map the minimum arena is 66,709 pages. In each of
+the first four phases, 61,440 shuffled 64 KiB writes populate another
+3,840 MiB. Phase 5 overwrites 256 MiB with shuffled 4 KiB writes.
+Check for publication every 256 bulk or 8,192 small writes, on exhaustion
+and at every phase end. The run target is 192. `extents` counts disjoint
+ranges before splitting at 1 MiB. `max_writes` models the largest split
+request count per member in a capture. Medians across the three seeds are
+shown below.
+
+| Policy | Extra MiB per member | Publications in phases 1–4 | Phase 4 extents | Phase 5 extents |
+|---|---:|---:|---:|---:|
+| First fit | 0 | 379 | 70,986 | 769 |
+| Current | 0 | 379 | 70,986 | 349 |
+| First fit | 256 | 97 | 6,667 | 123 |
+| Current | 256 | 66 | 2,895 | 19 |
+
+A longest-free-range trial exhausted contiguous space early in tight maps.
+At seed 47011 it raised phase 4 extents from 70,986 to 79,256. The current
+policy keeps first fit for scattered updates in those arenas. The extra
+space accounts for most of the publication reduction. At a fixed 256 MiB
+reserve the placement change alone reduced the median from 97 to 66.
+This replay isolates metadata work. It omits SMR payload I/O, journal
+occupancy, elapsed-time commits, queue contention and physical flush
+latency. Repeat the hardware runs before drawing latency conclusions.
 
 # Reclaiming conventional-volume workload
 

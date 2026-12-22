@@ -215,6 +215,7 @@ inline void inspect_block(const block_volume& block)
     {
         std::cout << R"(,"paged_mapping":true,"mapping_cached_pages":)" << stats->cached_pages
                   << ",\"mapping_used_pages\":" << stats->used_pages
+                  << ",\"mapping_total_pages\":" << stats->total_pages
                   << ",\"mapping_allocator_bytes\":" << stats->allocator_bytes;
     }
     std::cout << "}\n";

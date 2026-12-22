@@ -390,3 +390,26 @@ and replay commands. Use `--table summary`, `windows`, `gaps`, `long` or
 `members` to reproduce one CSV. For a new sequential profile, pass the same
 byte count to `acceptance.job(..., size=...)` and `acceptance.sample(..., size=...)`.
 The default remains 32 GiB.
+
+## Completion queue and device waits
+
+Use [the queue report](../../docs/hc620-queue.md) to replay a single instrumented
+control and three rotated rounds of the large RAID10 cases. Run
+`python3 queuereport.py DIRECTORY windows` on the extracted evidence. The
+other views are `jobs`, `stages` and `gaps`. No device access is required.
+
+Keep the block metrics log for each export. A `block_queue` record spans
+polling and dispatch through submission of results to ublk. For a joined
+batch it has no individual hold measurement. The single-request fallback
+records the time from the first result to submission. The log covers
+dispatches of 100 ms or longer and fallback passes with multiple ready
+tags. It excludes idle fetch waits. Member submission and completion
+waits are nested within each checkpoint phase. Do not add them twice.
+
+Preserve the final second of each fill's fio total-latency log with
+`queuereport.tail` as headerless millisecond and count pairs in
+`NAME.tail.csv`. Replay checks the counts, endpoints and maximum gap
+against the per-second summary. The full gap and latency statistics
+include every request. A second view separates a final group of exactly
+31 writes sharing one timestamp at QD32. Ambiguous groups stay in the
+stream measurement.

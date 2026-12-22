@@ -31,7 +31,9 @@ int main(int argc, char** argv)
         std::shared_ptr<member_metrics> metrics;
         bool finite_zone_limits = false;
         bool random_writeback = false;
-        bool cache_direct = false, block_metrics = false, no_stripe_cache = false;
+        bool cache_direct = false;
+        bool block_metrics = false;
+        bool no_stripe_cache = false;
         while (argc > 3)
         {
             std::string option = argv[3];
@@ -231,9 +233,10 @@ int main(int argc, char** argv)
                 paths.emplace_back(argv[i]);
             }
             // Keep sparse map checkpoints short on standalone translated
-            // exports. Contiguous captures still use the normal page budget.
+            // exports. Leave room for another commit interval of scatter
+            // before overshoot. Contiguous captures keep the page budget.
             auto session =
-                open_native(paths, read_only, batch_mib.value_or(0), no_stripe_cache, block ? 320 : 0, metrics);
+                open_native(paths, read_only, batch_mib.value_or(0), no_stripe_cache, block ? 192 : 0, metrics);
             if (block)
             {
                 backends.push_back(std::make_unique<block_export_backend>(argv[4], session.array, false, read_depth));
@@ -330,7 +333,8 @@ int main(int argc, char** argv)
                         control.fd,
                         static_cast<unsigned>(id + exports.size()),
                         persistent,
-                        std::move(backend)
+                        std::move(backend),
+                        block_metrics
                     )
                 );
                 exports.back()->start(features, probe_grow);

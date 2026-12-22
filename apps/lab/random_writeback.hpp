@@ -41,7 +41,7 @@ public:
     {
         require(!per_request_durability, errc::unsupported, "volatile write-back disabled in durable builds");
         addresses_.reserve(capacity);
-        data_.reserve(capacity * page);
+        data_.reserve(static_cast<std::size_t>(capacity) * page);
     }
 
     bool pending() const

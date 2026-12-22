@@ -108,12 +108,18 @@ byte_buffer block_volume::header(std::uint64_t blocks) const
     return bytes;
 }
 
-block_volume::block_volume(std::shared_ptr<stripe_array> array, std::string id, std::uint64_t blocks, bool packed)
+block_volume::block_volume(
+    std::shared_ptr<stripe_array> array,
+    std::string id,
+    std::uint64_t blocks,
+    bool packed,
+    std::uint32_t reserve_mib
+)
     : array_(std::move(array))
     , id_(std::move(id))
     , packed_(packed)
 {
-    initialize(blocks);
+    initialize(blocks, reserve_mib);
 }
 
 block_volume::block_volume(std::shared_ptr<stripe_array> array, std::string id)
@@ -171,7 +177,7 @@ bool block_volume::native_writable() const
     return pool_ ? pool_->volume_writable(id_) : array_->writable();
 }
 
-void block_volume::initialize(std::optional<std::uint64_t> count)
+void block_volume::initialize(std::optional<std::uint64_t> count, std::uint32_t reserve_mib)
 {
     auto transaction = pool_ ? pool_->lock_block_transaction() : std::unique_lock<std::mutex>{};
     require(
@@ -202,7 +208,8 @@ void block_volume::initialize(std::optional<std::uint64_t> count)
         );
     }
     blocks_ = blocks;
-    create_map(blocks);
+    require(!array_ || !array_->has_index("fs/" + id_), errc::invalid, "volume reserved for shoraFS");
+    create_map(blocks, reserve_mib);
     // Reserve the full, fixed-size summary in the protected native checkpoint
     // before any block-volume data exists. Later appends cannot enlarge it.
     map_apply({}, 0);

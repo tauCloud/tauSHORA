@@ -3,6 +3,9 @@
 #include "block_backend.hpp"
 #include "volatile_backend.hpp"
 
+#include <chrono>
+#include <syncstream>
+
 namespace tau::shora::lab
 {
 inline bool confirmed_dead(const ublksrv_ctrl_dev_info& prior)
@@ -18,6 +21,7 @@ class ublk_export
     io_ring& control_ring_;
     int control_fd_;
     unsigned id_;
+    bool measure_;
     bool persistent_, added_ = false;
     file_descriptor character_;
     std::atomic<bool> stop_{false}, failed_{false};
@@ -26,10 +30,18 @@ class ublk_export
     std::unique_ptr<export_backend> backend_;
 
 public:
-    ublk_export(io_ring& ring, int fd, unsigned id, bool persistent, std::unique_ptr<export_backend> backend)
+    ublk_export(
+        io_ring& ring,
+        int fd,
+        unsigned id,
+        bool persistent,
+        std::unique_ptr<export_backend> backend,
+        bool measure = false
+    )
         : control_ring_(ring)
         , control_fd_(fd)
         , id_(id)
+        , measure_(measure)
         , persistent_(persistent)
         , backend_(std::move(backend))
     {
@@ -135,6 +147,7 @@ public:
                     initialized = true;
                     std::vector<unsigned> pending;
                     const bool async = backend_->asynchronous();
+                    const bool translated = dynamic_cast<block_export_backend*>(backend_.get()) != nullptr;
                     auto report = [&](unsigned tag, int result)
                     {
                         if (result < 0)
@@ -145,10 +158,44 @@ public:
                                       << " result=" << result << '\n';
                         }
                     };
+                    // Measure one synchronous completion submission at a time. Include polling
+                    // and a declined batch in the first dispatch. Exclude idle fetch waits.
+                    using clock = std::chrono::steady_clock;
+                    auto begin = clock::time_point{};
+                    auto first = begin;
+                    std::size_t ready = 0;
+                    std::size_t count = 0;
+                    auto dispatched = [&](bool batch)
+                    {
+                        if (!measure_)
+                        {
+                            return;
+                        }
+                        const auto end = clock::now();
+                        if (end - begin >= std::chrono::milliseconds(100) || (!batch && ready > 1))
+                        {
+                            using namespace std::chrono;
+                            const auto ns = duration_cast<nanoseconds>(system_clock::now().time_since_epoch()).count();
+                            std::osyncstream(std::cout)
+                                << "block_queue end_unix_ns=" << ns
+                                << " elapsed_ns=" << duration_cast<nanoseconds>(end - begin).count()
+                                << " held_ns=" << (batch ? 0 : duration_cast<nanoseconds>(end - first).count())
+                                << " ready=" << ready << " completed=" << count << " batch=" << batch << '\n';
+                        }
+                        begin = clock::now();
+                        ready = pending.size();
+                        count = 0;
+                    };
                     // Keep serving owned tags during STOP_DEV: the kernel waits
                     // for them before it cancels outstanding fetches.
                     while (true)
                     {
+                        if (measure_)
+                        {
+                            begin = clock::now();
+                            ready = pending.size();
+                            count = 0;
+                        }
                         bool progress = !async && !stop_ && backend_->poll();
                         while (!stop_ && pending.size() >= 2)
                         {
@@ -163,9 +210,12 @@ public:
                             }
                             pending.erase(pending.begin(), pending.begin() + results.size());
                             ensure(io_uring_submit(&queue.ring) >= 0, "batch completion submission failed");
+                            count = results.size();
+                            dispatched(true);
                         }
                         bool submitted = false;
                         bool busy = false;
+                        bool replan = false;
                         if (async)
                         {
                             // One request per tag (RFC 0023 S1-16): started in fetch order, committed from
@@ -209,14 +259,23 @@ public:
                                 },
                                 [&](unsigned tag, const auto&, const auto& out)
                                 {
+                                    if (measure_ && count++ == 0)
+                                    {
+                                        first = clock::now();
+                                    }
                                     report(tag, out.result);
                                     submit(queue, character_.fd, tag, true, out.result, out.append);
-                                }
+                                },
+                                translated ? &replan : nullptr
                             );
                         }
                         if (submitted)
                         {
                             ensure(io_uring_submit(&queue.ring) >= 0, "completion submission failed");
+                            if (!async)
+                            {
+                                dispatched(false);
+                            }
                         }
                         // A poisoned array fails the device (RFC 0023 2.7): its requests already fail with
                         // EIO; the main thread now stops every export, and Linux removes the disk.
@@ -225,6 +284,12 @@ public:
                             std::cerr << "/dev/ublkb" << id_
                                       << ": array poisoned or a completion failed; failing the device" << '\n';
                             failed_ = true;
+                        }
+                        // The suffix is already owned. Do not wait for a new
+                        // fetch before retrying it (the client may be idle).
+                        if (replan)
+                        {
+                            continue;
                         }
                         // Requests in flight are delivered only by polling the array on this thread, which
                         // nothing wakes: every 100 us while any is in flight (RFC 0023 7.5).

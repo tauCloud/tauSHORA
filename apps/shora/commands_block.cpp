@@ -92,9 +92,12 @@ void add_block_commands(std::vector<command>& commands)
         [](const invocation& in)
         {
             [[maybe_unused]] const auto& [command, argc, argv] = in;
-            auto members = native_files(4, argc, argv, true);
+            const bool reserve = std::string_view(argv[4]) == "--map-reserve-mib";
+            require(!reserve || argc >= 7, errc::invalid, "--map-reserve-mib requires a size and members");
+            const auto mib = reserve ? small_number(argv[5]) : 0;
+            auto members = native_files(reserve ? 6 : 4, argc, argv, true);
             auto array = std::make_shared<stripe_array>(checkpoint_store::assemble(members.metadata), members.data);
-            block_volume block(array, argv[2], number(argv[3]), command == "block-create-packed");
+            block_volume block(array, argv[2], number(argv[3]), command == "block-create-packed", mib);
             array->close();
         },
     });

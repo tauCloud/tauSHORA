@@ -68,7 +68,14 @@ private:
                   << " invalidate_ns=" << a.last_commit.invalidate_ns << " prepare_ns=" << a.last_commit.prepare_ns
                   << " write_ns=" << a.last_commit.write_ns << " flush_ns=" << a.last_commit.flush_ns
                   << " verify_ns=" << a.last_commit.verify_ns << " certificate_ns=" << a.last_commit.certificate_ns
-                  << " page_bytes=" << a.last_commit.page_bytes << " span_bytes=" << a.last_commit.span_bytes << '\n';
+                  << " write_submit_ns=" << a.last_commit.write_submit_ns
+                  << " write_wait_ns=" << a.last_commit.write_wait_ns
+                  << " flush_submit_ns=" << a.last_commit.flush_submit_ns
+                  << " flush_wait_ns=" << a.last_commit.flush_wait_ns
+                  << " verify_submit_ns=" << a.last_commit.verify_submit_ns
+                  << " verify_wait_ns=" << a.last_commit.verify_wait_ns
+                  << " max_window_ns=" << a.last_commit.max_window_ns << " page_bytes=" << a.last_commit.page_bytes
+                  << " span_bytes=" << a.last_commit.span_bytes << '\n';
     }
 
 public:
@@ -278,7 +285,7 @@ public:
 
     bool poll() override
     {
-        if (buffered() && !writeback_->failed())
+        if (writeback_ && writeback_->pending() && !writeback_->failed())
         {
             writeback_->poll();
         }

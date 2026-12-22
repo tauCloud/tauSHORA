@@ -103,8 +103,13 @@ FLUSH forces every batch holding a request completed before it, in every zone of
 those writes, then commits; it repeats until its target is durable, at most two rounds per zone
 (RFC 0023 4.4). A FLUSH with nothing pending issues no I/O. A commit becomes a checkpoint instead when
 a ring is half full, the transaction does not fit, or an index overlay is due.
+Deferred page capture uses a bounded search for contiguous free extents when
+the arena has at least 25% more slots than dense leaf coverage or the changes
+are compact. A near-full dense map otherwise keeps first fit. Selection
+never includes pages the pending transaction would retire. A standalone
+block map can reserve more COW slots [at format time](../benchmarks/README.md#checkpoint-placement).
 For standalone translated ublk exports, an overlay is also due if its
-next allocation would span at least 320 separate free extents, unless
+next allocation would span at least 192 separate free extents, unless
 the logical leaf range fits in half the normal dirty watermark. Repeated
 updates to a compact range can then coalesce across journal commits.
 The ordinary dirty and space limits still trigger checkpoints. The array

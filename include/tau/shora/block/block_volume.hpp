@@ -50,7 +50,13 @@ public:
     // into a single 1 MiB native transaction even on this largest geometry.
     static constexpr unsigned max_joined_blocks = 128;
     static constexpr unsigned max_scattered_blocks = 32;
-    block_volume(std::shared_ptr<stripe_array> array, std::string id, std::uint64_t blocks, bool packed = false);
+    block_volume(
+        std::shared_ptr<stripe_array> array,
+        std::string id,
+        std::uint64_t blocks,
+        bool packed = false,
+        std::uint32_t map_reserve_mib = 0
+    );
     block_volume(std::shared_ptr<stripe_array> array, std::string id);
     block_volume(std::shared_ptr<storage_pool> pool, std::string id, std::uint64_t blocks, bool packed = false);
     block_volume(std::shared_ptr<storage_pool> pool, std::string id);
@@ -174,12 +180,12 @@ private:
     ) const;
     bool map_writable() const;
     byte_buffer map_context() const;
-    void create_map(std::uint64_t blocks);
+    void create_map(std::uint64_t blocks, std::uint32_t reserve_mib);
     std::uint32_t sector_ = 0, record_sectors_ = 0, slots_ = 0;
     std::uint64_t sequence_ = 0;
     bool poisoned_ = false;
     mutable std::mutex mutex_;
-    void initialize(std::optional<std::uint64_t> count);
+    void initialize(std::optional<std::uint64_t> count, std::uint32_t reserve_mib = 0);
     std::vector<stripe_zone_report> native_report() const;
     byte_buffer native_read(std::uint64_t lba, std::uint32_t blocks) const;
     std::uint64_t native_append(std::uint32_t zone, std::span<const std::uint8_t> bytes);

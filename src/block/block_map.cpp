@@ -83,21 +83,8 @@ void block_volume::map_apply(
     }
 }
 
-void block_volume::create_map(std::uint64_t blocks)
+void block_volume::create_map(std::uint64_t blocks, std::uint32_t reserve_mib)
 {
-    if (pool_ ? pool_->has_index(id_) : array_->has_index("block/" + id_))
-    {
-        auto limit = pool_ ? pool_->index_limit(id_) : array_->index_limit("block/" + id_);
-        auto stats = pool_ ? pool_->index_stats(id_) : array_->index_stats("block/" + id_);
-        auto context = map_context();
-        bool format_context = context.empty() || context == recovery_checkpoint(0, used_, live_);
-        require(
-            limit == blocks && !stats.entries && format_context && map_writable(),
-            errc::invalid,
-            "existing block index is not an empty format intent"
-        );
-        return;
-    }
     // Provision every possible leaf plus a full 32-key COW path budget, so a
     // native append cannot run out of map space after its data is durable.
     std::uint64_t nodes = (blocks + 63) / 64;
@@ -110,7 +97,22 @@ void block_volume::create_map(std::uint64_t blocks)
         ++levels;
     }
     total = checked_add(total, 33ULL * levels);
+    total = checked_add(total, checked_mul(reserve_mib, 1_MiB / paged_index::page_size));
     require(total <= paged_index::max_pages, errc::no_space, "block map exceeds paged arena limit");
+    if (pool_ ? pool_->has_index(id_) : array_->has_index("block/" + id_))
+    {
+        auto limit = pool_ ? pool_->index_limit(id_) : array_->index_limit("block/" + id_);
+        auto stats = pool_ ? pool_->index_stats(id_) : array_->index_stats("block/" + id_);
+        auto context = map_context();
+        bool format_context = context.empty() || context == recovery_checkpoint(0, used_, live_);
+        require(
+            limit == blocks && (!reserve_mib || total == stats.total_pages) && !stats.entries && format_context
+                && map_writable(),
+            errc::invalid,
+            "existing block index is not an empty format intent"
+        );
+        return;
+    }
     if (pool_)
     {
         pool_->create_index(id_, blocks, static_cast<std::uint32_t>(total), lease_);

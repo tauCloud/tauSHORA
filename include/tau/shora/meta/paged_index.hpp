@@ -305,6 +305,8 @@ private:
     bool marked(std::uint32_t slot) const;
     std::uint32_t allocate(index_transaction& tx);
     std::uint64_t free_word(const std::vector<std::uint64_t>& bits, std::size_t word) const;
+    bool compact_overlay() const;
+    std::vector<std::uint32_t> capture_slots() const;
     std::uint32_t next_free(const std::vector<std::uint64_t>& bits) const;
 
     struct staged_node

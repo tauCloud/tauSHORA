@@ -20,7 +20,7 @@ class member_metrics final : public io::ring_observer
 
     struct member
     {
-        const storage_device* device;
+        const storage_device* device = nullptr;
         std::array<histogram, 3> hist{};
     };
 
@@ -40,7 +40,7 @@ public:
             if (m->device == &device)
             {
                 const auto shift = std::bit_width(ns | 8ULL) - 4;
-                const auto bin = shift * 8 + (ns >> shift);
+                const auto bin = shift * 8ULL + (ns >> shift);
                 auto& h = m->hist[op == io::opcode::read ? 0 : op == io::opcode::write ? 1 : 2];
                 h.bins[bin].fetch_add(1, std::memory_order_relaxed);
                 return;

@@ -751,7 +751,7 @@ std::uint64_t paged_index::recover_leaves(std::span<page_visit> leaves) const
         {
             try
             {
-                const auto pages = leaves[n - 1].ref.slot - first + 1;
+                const std::size_t pages = leaves[n - 1].ref.slot - first + 1;
                 bytes = store_.read_auxiliary(
                     (first / (1_MiB / page_size)) % store_.config().members,
                     offset_ + static_cast<std::uint64_t>(first) * page_size,
@@ -766,23 +766,30 @@ std::uint64_t paged_index::recover_leaves(std::span<page_visit> leaves) const
             catch (const error&)
             {
                 // A missing member or failed extent falls back to per-page replica reads.
+                bytes.clear();
             }
         }
         for (const auto& [ref, level, prefix] : leaves.first(n))
         {
             if (!bytes.empty())
             {
-                try
+                // A corrupt page falls through to a verified replica.
+                const auto node = try_or_none(
+                    [&]
+                    {
+                        return decode(
+                            std::span(bytes).subspan(static_cast<std::size_t>(ref.slot - first) * page_size, page_size),
+                            ref,
+                            level,
+                            prefix
+                        );
+                    }
+                );
+                if (node)
                 {
-                    const auto node =
-                        decode(std::span(bytes).subspan((ref.slot - first) * page_size, page_size), ref, level, prefix);
-                    remember(ref, node);
-                    count += std::popcount(node.mask);
+                    remember(ref, *node);
+                    count += std::popcount(node->mask);
                     continue;
-                }
-                catch (const error&)
-                {
-                    // A corrupt page must still have a valid copy on a member.
                 }
             }
             count += std::popcount(load(ref, level, prefix).mask);
@@ -1018,49 +1025,117 @@ std::size_t paged_index::dirty_pages() const
     return dirty_count();
 }
 
-// Preview the same free slots capture() takes, starting at the cursor's
-// word and wrapping once. Count holes, not the 1 MiB transfer splits of a
-// contiguous run. Read only the bitmap: no reservation or cursor advance.
+// Preview and capture must agree about fragmentation. Look past isolated
+// holes for longer free extents, never borrowing a page retired by this
+// capture. Bound the extra search on large arenas. If free space is scarce,
+// keep scanning until the request fits, just like first fit.
+std::vector<std::uint32_t> paged_index::capture_slots() const
+{
+    std::vector<std::uint32_t> slots;
+    const auto count = overlay_pages_;
+    if (!count)
+    {
+        return slots;
+    }
+
+    struct extent
+    {
+        std::uint32_t start, length;
+    };
+
+    std::vector<extent> ranges;
+    // Draining the longest free ranges too early starves a nearly full
+    // arena in later fills. Keep first fit unless we have room above dense
+    // leaf coverage, or a compact overwrite will reuse the same paths.
+    const auto leaves = (key_limit_ - 1) / 64 + 1;
+    const bool prefer = count >= 16 && (pages_ >= leaves + (leaves + 3) / 4 || compact_overlay());
+    const auto first = cursor_ / 64;
+    std::size_t available = 0;
+    const auto lookahead = std::min<std::size_t>(2048, std::max<std::size_t>(64, count));
+    for (std::size_t n = 0; n < bitmap_.size(); ++n)
+    {
+        const auto word = (first + n) % bitmap_.size();
+        auto bits = free_word(bitmap_, word);
+        while (bits)
+        {
+            const auto bit = std::countr_zero(bits);
+            const auto length = static_cast<std::uint32_t>(std::countr_one(bits >> bit));
+            const auto start = static_cast<std::uint32_t>(word * 64 + bit);
+            if (!ranges.empty() && ranges.back().start + ranges.back().length == start)
+            {
+                ranges.back().length += length;
+            }
+            else
+            {
+                ranges.push_back({start, length});
+            }
+            available += length;
+            bits &= bits + (std::uint64_t{1} << bit);
+        }
+        if (available >= count
+            && (!prefer || ranges.back().length >= count || n + 1 >= lookahead || available >= 4ULL * count))
+        {
+            break;
+        }
+    }
+    if (prefer)
+    {
+        std::stable_sort(ranges.begin(), ranges.end(), [](auto a, auto b) { return a.length > b.length; });
+    }
+    slots.reserve(count);
+    for (auto range : ranges)
+    {
+        for (std::uint32_t i = 0; i < range.length && slots.size() < count; ++i)
+        {
+            slots.push_back(range.start + i);
+        }
+        if (slots.size() == count)
+        {
+            break;
+        }
+    }
+    // Match the publisher's physical order when counting adjacent pages.
+    if (prefer)
+    {
+        std::ranges::sort(slots);
+    }
+    return slots;
+}
+
+bool paged_index::compact_overlay() const
+{
+    const auto end = overlay_.lower_bound({1, 0});
+    return end != overlay_.begin()
+           && std::prev(end)->first.second - overlay_.begin()->first.second
+                  < std::min(dirty_limit_, (pages_ - used_) / 2) / 2;
+}
+
 bool paged_index::checkpoint_due(std::uint32_t target) const
 {
     std::scoped_lock lock(mutex_);
     const auto dirty = dirty_count();
-    if (dirty && dirty >= std::min<std::size_t>(dirty_limit_, (pages_ - used_) / 2))
+    const auto watermark = std::min(dirty_limit_, (pages_ - used_) / 2);
+    if (dirty && dirty >= watermark)
     {
         return true;
     }
-    auto remaining = overlay_pages_;
-    if (!target || remaining < target || pending_ || publication_ != index_publication::deferred)
+    if (!target || overlay_pages_ < target || pending_ || publication_ != index_publication::deferred)
     {
         return false;
     }
-    // Keep a compact overwrite window in the journal. Even a dense update
-    // of this entire leaf range leaves half the normal budget for other
-    // paths. The hard watermark above always wins.
-    const auto end = overlay_.lower_bound({1, 0});
-    if (end != overlay_.begin()
-        && std::prev(end)->first.second - overlay_.begin()->first.second
-               < std::min(dirty_limit_, (pages_ - used_) / 2) / 2)
+    // Compact overwrites can coalesce until the ordinary hard watermark.
+    if (compact_overlay())
     {
         return false;
     }
-    const auto first = cursor_ / 64;
     std::uint32_t previous = UINT32_MAX;
-    for (std::size_t n = 0; n < bitmap_.size() && remaining; ++n)
+    for (auto slot : capture_slots())
     {
-        const auto word = (first + n) % bitmap_.size();
-        auto available = free_word(bitmap_, word);
-        while (available && remaining)
+        if ((previous == UINT32_MAX || slot != previous + 1) && --target == 0)
         {
-            const auto slot = static_cast<std::uint32_t>(word * 64 + std::countr_zero(available));
-            if ((previous == UINT32_MAX || slot != previous + 1) && --target == 0)
-            {
-                return true;
-            }
-            previous = slot;
-            available &= available - 1;
-            --remaining;
+            return true;
         }
+        previous = slot;
     }
     return false;
 }
@@ -1368,7 +1443,7 @@ result<paged_index::index_capture> paged_index::capture(std::uint64_t next_seque
     index_capture out;
     out.sequence = next_sequence;
     out.id = next.id;
-    auto taken = bitmap_;
+    const auto slots = capture_slots();
     // Children first: (level, prefix) order visits every level before its parents'.
     for (auto& [key, e] : overlay_)
     {
@@ -1407,13 +1482,12 @@ result<paged_index::index_capture> paged_index::capture(std::uint64_t next_seque
         }
         if (e.node.mask)
         {
-            auto slot = next_free(taken);
-            if (slot == UINT32_MAX)
+            if (next.allocated.size() >= slots.size())
             {
                 poisoned_ = true;
                 return fail(errc::corrupt, "index allocation bitmap disagrees with count");
             }
-            taken[slot / 64] |= 1ULL << (slot % 64);
+            const auto slot = slots[next.allocated.size()];
             cursor_ = slot;
             page_ref ref{slot, next_sequence, 0};
             auto bytes = encode(e.node, ref);
