@@ -2,8 +2,8 @@
 
 The shoraFS prototype runs on one leased native RAID volume backed by regular-file
 zoned emulators. It provides a low-level FUSE 3 frontend, a formatter and a
-read-only checker. It uses [foreground collection](rfcs/0027-shorafs-gc.md)
-to recover append space. Keep the only copy of every important file elsewhere.
+read-only checker. It uses [batch GC](rfcs/0028-shorafs-batch-gc.md) to
+recover space during idle periods and under write pressure. Keep the only copy of every important file elsewhere.
 
 ## Build and run
 
@@ -74,9 +74,11 @@ existing volume.
   as four full runs. Fragmentation can require more. Metadata slots are
   reusable after unlink, replacement or truncate.
 - A deleted or overwritten extent releases its append space when GC resets
-  its zone. The allocator separates overwrites from new data when possible.
-  On volumes with at least four zones it reserves one full zone for copying
-  survivors. Keep additional free space for the largest pending append.
+  its zone. The allocator separates recently rewritten regions from cold data.
+  On volumes with at least four zones the evacuation target varies from one
+  to four zones. With at least 20 zones the allocator may lend up to half
+  the last zone if a full victim still fits in one contiguous tail.
+  Keep additional free space for the largest pending append.
   A large write can still fail with ENOSPC. The three-zone example above
   has no protected reserve.
 
@@ -115,9 +117,11 @@ not survive remount.
 Each command returns JSON with mount-wide cache capacity, resident and
 pinned bytes, demand hits, misses and promotions, volume capacity, live,
 written and reserved bytes, and cumulative resets, relocated and reclaimed
-bytes. GC attempts one victim anywhere in the volume. An unchanged reset
-count means there was no eligible victim. GC also runs on write pressure.
-Both collection and cache warming run synchronously in the request loop.
+bytes. Manual GC attempts up to four victims on the volume. An unchanged
+reset count means there was no eligible victim. A background worker checks
+for low space after 25 ms of inactivity. On sustained writes, allocation
+can still collect synchronously. Requests may wait for an ongoing batch.
+The maintenance worker never runs on read-only mounts.
 
 Applications can use the [versioned ioctl](../include/tau/shora/fs/control.hpp)
 or call the [C++ filesystem](../include/tau/shora/fs/shora_fs.hpp) directly.
@@ -132,7 +136,10 @@ bool reclaimed = fs.collect();
 auto space = fs.stats();
 ```
 
-See [file cache semantics](file-cache.md) and the [95% occupancy results](shorafs-steady.md).
+For group reclamation use `fs.collect_batch(4)`. A serialized service can
+call `fs.maintain()` between requests or use the [worker](../include/tau/shora/fs/maintenance.hpp)
+and hold its `acquire()` guard for every access to the filesystem.
+See [cache semantics](file-cache.md) and the [95% retest](shorafs-gc.md).
 
 ## Limits and durability
 
@@ -149,6 +156,10 @@ See [file cache semantics](file-cache.md) and the [95% occupancy results](shoraf
   filesystem interface. The separate ublk lab exports block devices.
 
 ## Verification
+
+The [batch GC tests](shorafs-gc.md) extend this coverage to the idle
+worker, grouped release, reserve lending and power interruption during
+reclamation. The results below describe the initial S4 build.
 
 The [S4 VM run](evidence/s4-shorafs-vm.log) repeats the mounted tests below
 with automatic promotion, range controls, manual GC, forced process exit,

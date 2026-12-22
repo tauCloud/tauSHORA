@@ -161,6 +161,14 @@ void shora_fs::replace(
     updated.info.allocated = allocated;
     tx.put_inode(updated, next_slot(ino), link);
     tx.publish(plan);
+    for (auto it = begin; it != after; ++it)
+    {
+        account(it->second, false);
+    }
+    for (const auto& run : added | std::views::values)
+    {
+        account(run, true);
+    }
     item.data.erase(begin, after);
     item.data.merge(added);
     item.info = std::move(updated.info);
@@ -179,6 +187,17 @@ void shora_fs::truncate(std::uint64_t ino, std::uint64_t size)
         // explicit visible length is readable, even after a sparse extension.
         replace(item, size, UINT64_MAX, size, {});
     }
+}
+
+std::size_t shora_fs::bucket(std::uint64_t ino, std::uint64_t region) const
+{
+    return (ino * 0x9e3779b97f4a7c15ULL + region) % history_.size();
+}
+
+bool shora_fs::recent(std::uint64_t ino, std::uint64_t region) const
+{
+    const auto& h = history_[bucket(ino, region)];
+    return h.ino == ino && h.region == region && clock_ - h.stamp <= (h.repeated ? 512U : 128U);
 }
 
 void shora_fs::write(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes)
@@ -205,14 +224,31 @@ void shora_fs::write(std::uint64_t ino, std::uint64_t offset, std::span<const st
         std::ranges::copy(suffix, std::span(aligned).subspan(last - first).begin());
         bytes = aligned;
     }
-    // A write touching any already allocated page is an overwrite. New
-    // sparse regions and ordinary forward appends share the cold stream.
+    // A single overwrite of long-idle data is a weak signal. Look for
+    // recent writes to the same inode and logical 64 KiB region.
     auto it = item.data.lower_bound(first);
-    bool hot =
+    bool overwrite =
         (it != item.data.end() && it->first < end) || (it != item.data.begin() && std::prev(it)->second.end() > first);
+    const auto last_region = (end - 1) / region_size;
+    const auto start_region =
+        std::max(first / region_size, last_region + 1 - std::min<std::uint64_t>(history_.size(), last_region + 1));
+    bool hot = false;
+    for (auto i = start_region; overwrite && i <= last_region && !hot; ++i)
+    {
+        hot = recent(ino, i);
+    }
     const auto kind = hot ? stream::hot : stream::cold;
     auto plan = place(bytes, kind);
     replace(item, first, end, std::max(item.info.size, last), plan);
+    for (auto i = start_region; i <= last_region; ++i)
+    {
+        history_[bucket(ino, i)] = {ino, i, clock_ + 1, overwrite && recent(ino, i)};
+    }
+    ++clock_;
+    if (overwrite && !hot)
+    {
+        counters_.cooled_bytes += bytes.size();
+    }
     for (const auto& part : plan)
     {
         auto& current = streams_.at(part.lba / zone_length_);

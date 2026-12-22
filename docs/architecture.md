@@ -16,11 +16,13 @@ What exists today:
 
 - **Native zoned volumes**: logical zones striped over the members of one redundancy group
   (`stripe_array`), with sequential writes, zone append, open, close, finish and reset.
-- **[shoraFS](shorafs.md)** runs as a single-threaded FUSE prototype on an exclusively leased
+- **[shoraFS](shorafs.md)** runs as a serialized FUSE prototype on an exclusively leased
   native volume. Payloads append in zones. Inodes, parent links and extents share the
   [format 2](rfcs/0026-shorafs-extents.md) index and array journal.
-  [Filesystem GC](rfcs/0027-shorafs-gc.md) relocates live extents and
-  flushes their mappings before resetting a zone.
+  [Filesystem GC](rfcs/0028-shorafs-batch-gc.md) can pack extents from
+  up to four zones and publish the logical releases with the mapping
+  changes. Durable band ownership protects physical data until commit.
+  An idle worker shares the single request lock with the FUSE loop.
 - **Pools**: several groups behind one catalog, with whole-zone volume extents, growth, cross-group
   zone moves and capacity-weighted balance (`storage_pool`).
 - **Translated block volumes**: random 4 KiB writes turned into append-only records in native zones,

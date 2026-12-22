@@ -1,5 +1,8 @@
 # 0027 · shoraFS reclamation, placement and clean reads
 
+[RFC 0028](0028-shorafs-batch-gc.md) supersedes the placement, scheduling
+and single-zone collection policy below. The cache contract still applies.
+
 Experimental, implemented for [format 2](0026-shorafs-extents.md). The on-disk
 encoding stays unchanged. The single filesystem owner holds the volume lease
 and serializes reads, mutations, manual controls and reclamation. Format 1

@@ -64,11 +64,13 @@ public:
     void write(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes);
     void sync();
 
-    // Synchronous, single-writer maintenance. One victim per collect().
+    // The same serialization as user requests applies to maintenance.
     struct statistics
     {
         std::uint64_t capacity = 0, live = 0, written = 0, reserve = 0;
         std::uint64_t hot_bytes = 0, cold_bytes = 0, mixed_bytes = 0;
+        std::uint64_t loans = 0, borrowed_bytes = 0;
+        std::uint64_t batches = 0, proactive = 0, proactive_resets = 0, cooled_bytes = 0;
         std::uint64_t move_us = 0, barrier_us = 0, reset_us = 0;
         std::uint64_t resets = 0, relocated = 0, reclaimed = 0, packed_writes = 0, pressure = 0, refused = 0;
     };
@@ -80,7 +82,9 @@ public:
         return counters_.resets;
     }
 
-    bool collect();
+    bool collect(); // Explicit collection of one victim.
+    bool collect_batch(std::size_t limit = 4);
+    bool maintain(); // One proactive pass when append headroom runs low.
 
     enum class selection
     {
@@ -100,6 +104,7 @@ public:
     void clear_cache();
 
 private:
+    friend class fs_maintenance;
     static constexpr std::uint32_t none = UINT32_MAX;
     static constexpr std::uint64_t page = 4096, run_bytes = 1_MiB;
 
@@ -171,7 +176,28 @@ private:
         hot
     };
     std::vector<stream> streams_;
+    std::vector<std::uint64_t> live_;
+    void account(const extent& run, bool add);
+    void forget_inode(std::uint64_t ino);
     statistics counters_;
+
+    struct touch
+    {
+        std::uint64_t ino = 0, region = 0, stamp = 0;
+        bool repeated = false;
+    };
+
+    static constexpr std::uint64_t region_size = 64_KiB;
+    std::vector<touch> history_;
+    std::uint64_t clock_ = 0;
+    std::size_t bucket(std::uint64_t ino, std::uint64_t region) const;
+    bool recent(std::uint64_t ino, std::uint64_t region) const;
+    std::size_t reserve_zones(std::uint64_t free, std::uint64_t zone) const;
+    std::optional<append> borrow(
+        std::span<const std::uint8_t> bytes,
+        const std::vector<stripe_zone_report>& zones
+    ) const;
+    bool evacuate(std::size_t limit, bool proactive);
     std::unique_ptr<file_cache> cache_;
     file_cache::file snapshot(std::uint64_t ino) const;
     byte_buffer uncached(std::uint64_t ino, std::uint64_t offset, std::size_t length) const;

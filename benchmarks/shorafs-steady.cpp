@@ -1,6 +1,6 @@
 // S4. Four regular-file members, never a block device. Each row is a
 // 64 MiB window, including the time spent on reads, GC and sync barriers.
-#include <tau/shora/fs/shora_fs.hpp>
+#include <tau/shora/fs/maintenance.hpp>
 #include "../tests/support/fixtures.hpp"
 
 #include <charconv>
@@ -32,7 +32,7 @@ double quantile(samples values, unsigned percent)
 
 struct window
 {
-    samples writes, reads, syncs, gc, normal;
+    samples writes, reads, syncs, gc, normal, waits;
     double us = 0;
     shora_fs::statistics before, after;
     file_cache::statistics cache;
@@ -82,29 +82,38 @@ void run(std::string_view workload, std::string_view mode, unsigned seed)
         {
             fs.cache_file(control, shora_fs::selection::pin);
         }
+        fs_maintenance maintenance(fs);
+        auto guard = maintenance.acquire();
         byte_buffer data(64_KiB);
         for (auto& sample : windows)
         {
             sample.before = fs.stats();
             auto hits = fs.cache_stats().hits;
             auto started = timer::now();
+            guard.unlock();
             for (unsigned i = 0; i < 1024; ++i)
             {
                 const auto offset =
                     (rng() % ((workload == "hot" ? 4_MiB : expected.size()) / data.size())) * data.size();
                 auto value = static_cast<std::uint8_t>(rng());
                 std::ranges::fill(data, value);
-                auto prior = fs.collections();
                 auto t = timer::now();
+                guard = maintenance.acquire();
+                auto waited = elapsed(t);
+                auto prior = fs.collections();
                 fs.write(target, offset, data);
                 double us = elapsed(t);
                 sample.writes.push_back(us);
+                sample.waits.push_back(waited);
                 (fs.collections() == prior ? sample.normal : sample.gc).push_back(us);
+                guard.unlock();
                 std::ranges::copy(data, std::span(expected).subspan(offset).begin());
                 const auto page = rng() % (hot.size() / 4096);
                 t = timer::now();
+                guard = maintenance.acquire();
                 auto read = fs.read(control, page * 4096, 4096);
                 sample.reads.push_back(elapsed(t));
+                guard.unlock();
                 require(
                     read.size() == 4096 && std::ranges::all_of(read, [](auto b) { return b == 0xac; }),
                     errc::corrupt,
@@ -113,8 +122,13 @@ void run(std::string_view workload, std::string_view mode, unsigned seed)
                 if ((i + 1) % 64 == 0)
                 {
                     t = timer::now();
+                    guard = maintenance.acquire();
                     fs.sync();
                     sample.syncs.push_back(elapsed(t));
+                    if (i != 1023)
+                    {
+                        guard.unlock();
+                    }
                 }
             }
             sample.us = elapsed(started);
@@ -156,7 +170,12 @@ void run(std::string_view workload, std::string_view mode, unsigned seed)
                   << 1.0 + static_cast<double>(copied) / 64_MiB << ',' << w.after.reclaimed - w.before.reclaimed << ','
                   << w.after.packed_writes - w.before.packed_writes << ',' << recovery / 1000 << ',' << usage.ru_maxrss
                   << ',' << w.after.move_us - w.before.move_us << ',' << w.after.barrier_us - w.before.barrier_us << ','
-                  << w.after.reset_us - w.before.reset_us << '\n';
+                  << w.after.reset_us - w.before.reset_us << ',' << w.after.batches - w.before.batches << ','
+                  << w.after.proactive - w.before.proactive << ','
+                  << w.after.proactive_resets - w.before.proactive_resets << ',' << w.after.loans - w.before.loans
+                  << ',' << w.after.borrowed_bytes - w.before.borrowed_bytes << ','
+                  << w.after.cooled_bytes - w.before.cooled_bytes << ',' << w.after.reserve << ','
+                  << quantile(w.waits, 99) << ',' << quantile(w.waits, 100) << ',' << quantile(w.reads, 100) << '\n';
     }
 }
 } // namespace
@@ -181,7 +200,9 @@ int main(int argc, char** argv)
         }
         std::cout << "workload,cache,seed,window,live,capacity,written,seconds,write_mib_s,p50_us,p99_us,max_us,normal_"
                      "p99_us,gc_calls,gc_p99_us,read_p99_us,hits,sync_max_us,resets,copied,logical_wa,reclaimed,packs,"
-                     "reopen_ms,peak_kib,gc_move_us,gc_flush_us,gc_reset_us\n";
+                     "reopen_ms,peak_kib,gc_move_us,gc_flush_us,gc_reset_us,"
+                     "batches,proactive,proactive_resets,loans,borrowed_bytes,cooled_bytes,reserve,wait_p99_us,wait_"
+                     "max_us,read_max_us\n";
         run(workload, mode, seed);
     }
     catch (const std::exception& e)

@@ -422,6 +422,13 @@ public:
         zone_op operation,
         const std::shared_ptr<void>& lease = {}
     );
+    // Drain, publish all releases with any pending index changes, then reclaim.
+    // Returns time spent in the shared durability barrier (excluding reclamation).
+    std::chrono::microseconds reset_volume_zones(
+        const std::string& id,
+        std::span<const std::uint32_t> indexes,
+        const std::shared_ptr<void>& lease
+    );
     // CMR index arenas share the native checkpoint and its writer lease.
     void create_index(
         const std::string& owner,
@@ -986,6 +993,7 @@ private:
     stripe_zone_report volume_zone_report(const std::vector<std::uint32_t>& extents, std::size_t zone) const;
     void manage_zone_op(std::uint32_t index, zone_op kind, const std::shared_ptr<void>& lease = {});
     // manage_zone_op once; false, with nothing done, when the zone waits for its remap.
+    void reset_mapping(std::uint32_t index);
     bool try_manage_zone_op(std::uint32_t index, zone_op kind, const std::shared_ptr<void>& lease);
     const std::vector<std::uint32_t>& volume(const std::string& id) const;
     std::vector<std::uint32_t> allocate(std::uint32_t count) const;

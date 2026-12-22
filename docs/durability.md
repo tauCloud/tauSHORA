@@ -27,9 +27,11 @@ power-cut tests have not been run (see "Limits of the evidence").
 7. The optional [file cache](file-cache.md) holds clean copies in RAM and optionally on SSD.
    Pinning controls eviction only. It never acknowledges writes or satisfies a persistence barrier.
    Dropping every page and pin requires no recovery step.
-8. [shoraFS GC](rfcs/0027-shorafs-gc.md) verifies live extents, publishes
-   each new mapping with its append, flushes and rechecks reachability
-   before reset. A reset of a wholly dead zone also requires this barrier.
+8. [shoraFS GC](rfcs/0028-shorafs-batch-gc.md) verifies live data and
+   publishes each new mapping with its append. After a zero-reference
+   check, a group of logical releases can share a durable commit with the
+   pending mapping changes. Physical reclamation follows that commit.
+   This ordering also covers unlinks and wholly dead zones.
 
 ## Terms
 

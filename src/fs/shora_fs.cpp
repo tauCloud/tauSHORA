@@ -127,6 +127,20 @@ void shora_fs::detach(edit& tx, std::uint64_t ino, inode* moving)
     }
 }
 
+void shora_fs::forget_inode(std::uint64_t ino)
+{
+    const auto& item = nodes_.at(ino);
+    for (const auto& entry : item.data)
+    {
+        account(entry.second, false);
+    }
+    nodes_.erase(ino);
+    if (cache_)
+    {
+        cache_->retire(ino);
+    }
+}
+
 void shora_fs::remove(const std::string& name, std::uint64_t parent, bool is_dir)
 {
     edit tx(*this);
@@ -136,11 +150,7 @@ void shora_fs::remove(const std::string& name, std::uint64_t parent, bool is_dir
     detach(tx, f.ino, nullptr);
     tx.publish();
     names_.erase(it);
-    nodes_.erase(f.ino);
-    if (cache_)
-    {
-        cache_->retire(f.ino);
-    }
+    forget_inode(f.ino);
 }
 
 void shora_fs::unlink(const std::string& name, std::uint64_t parent)
@@ -195,11 +205,7 @@ void shora_fs::rename(const std::string& from, const std::string& to, std::uint6
     if (victim)
     {
         names_.erase(target);
-        nodes_.erase(victim->ino);
-        if (cache_)
-        {
-            cache_->retire(victim->ino);
-        }
+        forget_inode(victim->ino);
     }
     names_.erase(old);
     names_.merge(renamed);

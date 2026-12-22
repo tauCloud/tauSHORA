@@ -226,13 +226,17 @@ multi-zone writes, subtree moves, truncation, slot reuse and subsequent member
 loss. The format remains experimental. Physical power testing, bounded mount
 memory and broader POSIX coverage remain open.
 
-[S4](rfcs/0027-shorafs-gc.md) adds pressure-driven evacuation, hot and cold
-placement, and per-file and range cache controls. All four emulated layouts
+[S4](rfcs/0027-shorafs-gc.md) adds per-file and range cache controls.
+[Batch GC](rfcs/0028-shorafs-batch-gc.md) adds shared publication,
+idle maintenance, adaptive reserves and region-based write history. All four emulated layouts
 passed the mounted cache-loss test and 95% occupancy regression. The
-[RAID10 sustained runs](shorafs-steady.md) maintained 95% live data and
-recovered every byte. Uniform overwrites still cause high write amplification
-and long foreground stalls. Next, reduce synchronous collection cost and
-repeat on larger, isolated volumes before hardware qualification.
+[RAID10 retest](shorafs-gc.md) measures 95% live data with the same
+seeds on both builds. With other tests stopped, hot and uniform throughput
+improved by 38% and 21%. Uniform overwrites still incurred 12.66× logical
+amplification and a maximum 1.16 s write stall.
+Next measure larger volumes with more than two zones of free capacity,
+isolate foreground waits during physical reset and repeat before hardware
+qualification.
 
 | Stage | First deliverable and acceptance |
 |---|---|

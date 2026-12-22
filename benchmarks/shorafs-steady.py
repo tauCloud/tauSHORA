@@ -21,9 +21,30 @@ def jobs(backend):
                 yield workload, mode, seed
 
 
+def check_batch(row, key, end, resets):
+    batches = int(row["batches"])
+    proactive = int(row["proactive"])
+    bg_resets = int(row["proactive_resets"])
+    if not (0 < batches <= resets <= 4 * batches and proactive <= bg_resets <= 4 * proactive):
+        raise ValueError(f"bad batch counts {key}")
+    if not (int(row["gc_calls"]) <= batches - proactive <= resets - bg_resets <= 4 * (batches - proactive)):
+        raise ValueError(f"bad foreground counts {key}")
+    if int(row["reserve"]) != min(80 * MIB - end, 2 * MIB):
+        raise ValueError(f"invalid reserve {key}")
+    if int(row["loans"]) > 1024 or int(row["borrowed_bytes"]) != int(row["loans"]) * 65536:
+        raise ValueError(f"bad loan accounting {key}")
+    if int(row["cooled_bytes"]) > 64 * MIB or int(row["cooled_bytes"]) % 65536:
+        raise ValueError(f"bad heat accounting {key}")
+    if not float(row["wait_p99_us"]) <= float(row["wait_max_us"]) <= float(row["max_us"]):
+        raise ValueError(f"bad lock timing {key}")
+    if float(row["read_max_us"]) < float(row["read_p99_us"]):
+        raise ValueError(f"bad read timing {key}")
+
+
 def check(rows, backend):
     expected = {(work, mode, seed, window) for work, mode, seed in jobs(backend)
                 for window in range(1, 5)}
+    batch = bool(rows and "batches" in rows[0])
     written = {}
     controls = {}
     recovery = {}
@@ -39,13 +60,18 @@ def check(rows, backend):
                 raise ValueError(f"invalid metric {key} {k}")
         if int(row["capacity"]) != 80 * MIB or int(row["live"]) != 76 * MIB:
             raise ValueError(f"wrong occupancy {key}")
+        if ("batches" in row) != batch or window != written.get(key[:3], (0, 0))[0] + 1:
+            raise ValueError(f"mixed formats or out-of-order window {key}")
         end = int(row["written"])
-        start = written.get(key[:3], 76 * MIB)
-        if end != start + 64 * MIB - int(row["reclaimed"]) or not 76 * MIB <= end <= 78 * MIB:
+        _, start = written.get(key[:3], (0, 76 * MIB))
+        upper_bound = 79 if batch else 78
+        if end != start + 64 * MIB - int(row["reclaimed"]) or not 76 * MIB <= end <= upper_bound * MIB:
             raise ValueError(f"space accounting mismatch {key}")
-        written[key[:3]] = end
+        written[key[:3]] = (window, end)
         resets, copied = int(row["resets"]), int(row["copied"])
-        if not 0 < int(row["gc_calls"]) <= min(1024, resets):
+        if batch:
+            check_batch(row, key, end, resets)
+        if not (0 if batch else 1) <= int(row["gc_calls"]) <= min(1024, resets):
             raise ValueError(f"missing GC work {key}")
         if copied + int(row["reclaimed"]) > resets * 2 * MIB or copied > int(row["packs"]) * MIB:
             raise ValueError(f"impossible relocation count {key}")
@@ -65,7 +91,9 @@ def check(rows, backend):
         if not 0 <= hits <= 1024 or (mode == "off" and hits) or (mode == "pin" and hits != 1024):
             raise ValueError(f"bad cache count {key}")
         counts = tuple(row[k] for k in ("resets", "gc_calls", "copied", "reclaimed", "packs"))
-        if controls.setdefault((work, seed, window), counts) != counts:
+        # The background worker runs on wall time, so the exact victim
+        # sequence can legitimately differ across cache modes.
+        if not batch and controls.setdefault((work, seed, window), counts) != counts:
             raise ValueError(f"GC work changed between controls {key}")
     if expected:
         raise ValueError(f"missing {len(expected)} windows")
@@ -90,6 +118,19 @@ def summary(rows):
               f"GC move/flush/reset fractions "
               + "/".join(f"{total(k)/1e6/total('seconds'):.2%}" for k in ("gc_move_us", "gc_flush_us", "gc_reset_us")))
 
+        if "batches" in measured[0]:
+            print(f"  batches {total('batches'):.0f}, proactive resets {total('proactive_resets'):.0f}, "
+                  f"borrowed {total('borrowed_bytes') / MIB:.2f} MiB, "
+                  f"write lock p99 {mid('wait_p99_us') / 1000:.3f} ms, "
+                  f"worst lock wait {max(float(r['wait_max_us']) for r in measured) / 1000:.2f} ms")
+
+
+def paired(rows, before):
+    def trace(data):
+        return {(r["workload"], r["seed"], r["window"]): r["hits"] for r in data}
+    if trace(rows) != trace(before) or "batches" not in rows[0] or "batches" in before[0]:
+        raise ValueError("expected matching old and new disk runs")
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
@@ -97,26 +138,45 @@ def main():
     parser.add_argument("csv", type=Path)
     parser.add_argument("--run", type=Path, help="benchmark executable, creates a new CSV")
     parser.add_argument("--scratch", type=Path, help="temporary files directory for --run")
+    parser.add_argument("--baseline", type=Path, help="previous executable for paired disk runs")
+    parser.add_argument("--before", type=Path, help="previous disk CSV to write or verify")
     args = parser.parse_args()
+    if args.before and args.backend != "disk":
+        parser.error("paired runs require disk mode")
+    if bool(args.baseline) != bool(args.run and args.before):
+        parser.error("paired runs require --run, --baseline and --before together")
+    paths = [args.csv] + ([args.before] if args.before else [])
     if args.run:
-        if not args.scratch or not args.scratch.is_dir() or args.csv.exists():
-            parser.error("provide an existing scratch directory and a new CSV path")
+        if (not args.scratch or not args.scratch.is_dir() or any(p.exists() for p in paths)
+                or len({p.resolve() for p in paths}) != len(paths)):
+            parser.error("provide an existing scratch directory and distinct new output paths")
         env = dict(os.environ, TMPDIR=str(args.scratch.resolve()))
-        rows = []
-        for work, mode, seed in jobs(args.backend):
-            print("Running", work, mode, seed, flush=True)
-            data = subprocess.check_output([args.run.resolve(), work, mode, str(seed)], env=env, text=True)
-            rows.extend(csv.DictReader(io.StringIO(data)))
-        check(rows, args.backend)
-        with args.csv.open("x") as out:
-            writer = csv.DictWriter(out, fieldnames=rows[0], lineterminator="\n")
-            writer.writeheader()
-            writer.writerows(rows)
+        binaries = [args.run, args.baseline]
+        results = [[] for _ in paths]
+        for i, (work, mode, seed) in enumerate(jobs(args.backend)):
+            order = range(len(paths))
+            for j in (order if i % 2 else reversed(order)):
+                print("Running", binaries[j], work, mode, seed, flush=True)
+                cmd = [binaries[j].resolve(), work, mode, str(seed)]
+                data = subprocess.check_output(cmd, env=env, text=True)
+                results[j].extend(csv.DictReader(io.StringIO(data)))
     else:
-        with args.csv.open() as source:
-            rows = list(csv.DictReader(source))
+        results = []
+        for path in paths:
+            with path.open() as source:
+                results.append(list(csv.DictReader(source)))
+    for rows in results:
         check(rows, args.backend)
-    summary(rows)
+    if args.before:
+        paired(*results)
+    for rows, path in zip(results, paths):
+        if args.run:
+            with path.open("x") as out:
+                writer = csv.DictWriter(out, fieldnames=rows[0], lineterminator="\n")
+                writer.writeheader()
+                writer.writerows(rows)
+        print(path)
+        summary(rows)
 
 
 if __name__ == "__main__":

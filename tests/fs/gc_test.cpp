@@ -1,4 +1,4 @@
-#include <tau/shora/fs/shora_fs.hpp>
+#include <tau/shora/fs/maintenance.hpp>
 #include "../support/cases.hpp"
 #include "../support/fixtures.hpp"
 
@@ -169,30 +169,167 @@ void steady(raid_layout layout)
     rejects([&] { fs.collect(); });
 }
 
-// The first zone contains two live pieces and one stale piece. All other
-// foreground space is consumed. Interrupt both relocation packs, the barrier,
-// the reset and a checkpoint after reuse. No cache accompanies the survivors.
-void gc_cuts()
+void batch_and_worker()
 {
-    native_rig base({raid_layout::mirror, 2}, 4096, 7);
+    native_rig rig({raid_layout::mirror, 2}, 4096, 8);
+    stripe_array array(rig.metadata.create(), rig.devices, 4, 4096);
+    array.create_volume("files", 4);
+    const auto zone = array.report_volume("files").front().capacity * 4096;
+    {
+        auto lease = array.acquire_volume("files");
+        const std::array<std::uint32_t, 2> duplicate{0, 0};
+        const std::array<std::uint32_t, 2> outside{0, 4};
+        const std::array<std::uint32_t, 2> valid{0, 1};
+        auto before = array.report_volume_zone("files", 0);
+        rejects([&] { array.reset_volume_zones("files", duplicate, lease); });
+        rejects([&] { array.reset_volume_zones("files", outside, lease); });
+        rejects([&] { array.reset_volume_zones("files", valid, {}); });
+        check(
+            array.report_volume_zone("files", 0).generation == before.generation,
+            "validate whole batch before reset"
+        );
+    }
+    shora_fs fs(array, "files", mode::format);
+    rejects([&] { fs.collect_batch(0); });
+    rejects([&] { fs.collect_batch(5); });
+    auto file = fs.create("batch").ino;
+    byte_buffer expected(zone * 2, 17);
+    fs.write(file, 0, expected);
+    check(!fs.maintain(), "no collection with headroom");
+    for (auto offset : {std::uint64_t{0}, zone})
+    {
+        auto bytes = std::span(expected).subspan(offset, zone / 2);
+        std::ranges::fill(bytes, 41);
+        fs.write(file, offset, bytes);
+    }
+    fs.cache_file(file, select::pin);
+    {
+        fs_maintenance worker(fs);
+        auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(100));
+            const auto hold = worker.acquire();
+            if (fs.collections())
+            {
+                break;
+            }
+        }
+    }
+    auto s = fs.stats();
+    check(s.batches == 1 && s.proactive == 1 && s.proactive_resets == 2 && s.resets == 2, "one idle batch");
+    check(s.relocated == zone && s.packed_writes == 1 && s.reclaimed == zone, "two victims share a pack");
+    check(fs.cache_stats().pinned_bytes == expected.size(), "background collection preserves pins");
+    fs.clear_cache();
+    check(fs.read(file, 0, expected.size()) == expected && !fs.maintain(), "worker stops above low water");
+    fs.unlink("batch");
+    check(fs.collect_batch() && !fs.stats().written && fs.stats().resets == 4, "group dead releases after unlink");
+}
+
+void temperature()
+{
+    native_rig rig({raid_layout::mirror, 2}, 4096, 44);
+    stripe_array array(rig.metadata.create(), rig.devices, 40, 4096);
+    array.create_volume("files", 40);
+    shora_fs fs(array, "files", mode::format);
+    const auto zone = fs.stats().capacity / 40;
+    check(fs.stats().reserve == 4 * zone, "roomy volume reserves four zones");
+    auto f = fs.create("age").ino;
+    const byte_buffer page(4096, 77);
+    fs.write(f, 0, page);
+    for (unsigned i = 1; i <= 129; ++i)
+    {
+        fs.write(f, i * 64_KiB, page);
+    }
+    fs.write(f, 0, page);
+    check(fs.stats().cooled_bytes == page.size() && !fs.stats().hot_bytes, "isolated overwrite cools");
+    fs.write(f, 0, page);
+    check(fs.stats().hot_bytes == page.size(), "recent repeat reheats");
+    fs.unlink("age");
+    while (fs.collect_batch())
+    {
+    }
+    auto fresh = fs.create("dense").ino;
+    for (unsigned i = 0; i < 38; ++i)
+    {
+        fs.write(fresh, i * zone, byte_buffer(zone, 22));
+    }
+    check(fs.stats().reserve == zone, "high occupancy reduces reserve");
+    // At 95% the two half-live sources still fit in one destination.
+    auto prior = fs.stats();
+    fs.write(fresh, 0, byte_buffer(zone / 2, 13));
+    fs.write(fresh, zone, byte_buffer(zone / 2, 14));
+    check(fs.maintain(), "proactive pressure at 95 percent");
+    auto compacted = fs.stats();
+    check(
+        compacted.resets == prior.resets + 2 && compacted.batches == prior.batches + 1
+            && compacted.live == compacted.written && compacted.live * 100 == compacted.capacity * 95,
+        "two-victim batch at 95 percent"
+    );
+    byte_buffer expected(zone, 22);
+    std::ranges::fill(std::span(expected).subspan(zone / 2), 14);
+    check(fs.read(fresh, zone / 2, zone) == expected, "live boundary after batch");
+    fs.write(fresh, 3 * zone, byte_buffer(zone, 33));
+    fs.write(fresh, 4 * zone, byte_buffer(zone / 2, 44));
+    auto before = fs.stats();
+    check(before.loans && before.reserve == zone / 2, "lend only reclaimable tail");
+    check(fs.maintain() && fs.stats().reserve == zone, "loan returned");
+    fs.truncate_zero(fresh);
+    while (fs.collect_batch())
+    {
+    }
+    check(fs.stats().reserve == 4 * zone && !fs.stats().written, "reserve recovers with free space");
+}
+
+enum class scenario
+{
+    packs,
+    batch,
+    loan
+};
+
+// Interrupt a multi-pack move, a shared two-victim publication, and
+// evacuation with half of the last empty zone borrowed by the writer.
+void gc_cuts(scenario which)
+{
+    const bool small = which != scenario::packs;
+    const bool loan = which == scenario::loan;
+    const unsigned count = loan ? 20 : 4;
+    const unsigned sectors = small ? 32 : 512;
+    native_rig base({raid_layout::mirror, 2}, 4096, count + 3);
     for (auto& m : base.media)
     {
-        m = std::make_shared<zoned_media_image>(m->data->identity, physical_geometry{4096, 512, 512, 0, 0}, 7);
+        m = std::make_shared<zoned_media_image>(
+            m->data->identity,
+            physical_geometry{4096, sectors, sectors, 0, 0},
+            count + 3
+        );
     }
     base.restart();
     const byte_buffer old(64_KiB, 0x31);
     const byte_buffer hot(64_KiB, 0x55);
-    const byte_buffer cold(2_MiB - 64_KiB, 0xa7);
-    const byte_buffer filler(2_MiB, 0x7e);
+    const byte_buffer cold(std::size_t{sectors} * 4096 - 64_KiB, 0xa7);
+    byte_buffer filler((std::size_t{count} - 3) * sectors * 4096, 0x7e);
     const byte_buffer again(64_KiB, 0x1f);
     {
-        stripe_array array(base.metadata.create(), base.devices, 4, 64_KiB);
-        array.create_volume("files", 4);
+        stripe_array array(base.metadata.create(), base.devices, count, 64_KiB);
+        array.create_volume("files", count);
         shora_fs fs(array, "files", mode::format);
         fs.write(fs.create("hot").ino, 0, old);
         fs.write(fs.create("cold").ino, 0, cold);
         fs.write(fs.create("filler").ino, 0, filler);
         fs.write(2, 0, hot);
+        if (small)
+        {
+            fs.write(4, 0, hot);
+            std::ranges::copy(hot, filler.begin());
+        }
+        if (loan)
+        {
+            fs.write(4, filler.size() - hot.size(), hot);
+            std::ranges::copy(hot, filler.end() - hot.size());
+            check(fs.stats().loans == 1 && fs.stats().reserve == 64_KiB, "cut base borrowed reserve");
+        }
         fs.sync();
         array.close();
     }
@@ -211,7 +348,14 @@ void gc_cuts()
             plan->event += start;
             scheduler.plan = plan;
         }
-        check(fs.collect() && fs.stats().packed_writes == 2, "multi-pack collection");
+        if (small)
+        {
+            check(fs.maintain() && fs.stats().proactive_resets == (loan ? 1U : 2U), "proactive evacuation");
+        }
+        else
+        {
+            check(fs.collect() && fs.stats().packed_writes == 2, "multi-pack collection");
+        }
         ack = 1;
         fs.write(2, 0, again);
         fs.sync();
@@ -287,7 +431,11 @@ void gc_cuts()
         }
     }
     check(resumes > 0 && cases == events * 16, "GC replay coverage");
-    std::cout << "  shoraFS GC recovery cases=" << cases << " degraded=" << degraded << " resumes=" << resumes
+    std::cout << "  shoraFS GC "
+              << (loan    ? "loan"
+                  : small ? "batch"
+                          : "packs")
+              << " recovery cases=" << cases << " degraded=" << degraded << " resumes=" << resumes
               << " sites=" << events << '\n';
 }
 } // namespace
@@ -296,7 +444,11 @@ void shorafs_gc_tests()
 {
     cache_lifecycle();
     packing();
-    gc_cuts();
+    batch_and_worker();
+    temperature();
+    gc_cuts(scenario::batch);
+    gc_cuts(scenario::loan);
+    gc_cuts(scenario::packs);
     for (auto layout : {raid_layout::stripe, raid_layout::raid10, raid_layout::raid5, raid_layout::raid6})
     {
         steady(layout);

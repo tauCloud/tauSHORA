@@ -178,6 +178,51 @@ def run(directory, layout):
     print(f"PASS {layout} FUSE cache ioctl, GC, tier loss, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink")
 
 
+def idle_collection(directory):
+    """Leave two half-dead zones and wait without a manual GC request."""
+    cli, fs = directory / "shora", directory / "shorafs"
+    with tempfile.TemporaryDirectory(prefix="shorafs-idle-") as work:
+        root = Path(work)
+        point = root / "mount"
+        point.mkdir()
+        members = [root / f"disk-{i}" for i in range(4)]
+        for m in members:
+            subprocess.run([cli, "native-member-create", m, "1", "8", "16"], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([cli, "native-array-create", "raid10", "idle", "5", *members], check=True)
+        subprocess.run([cli, "native-volume-create", "files", "4", *members], check=True)
+        subprocess.run([fs, "mkfs", "files", *members], check=True)
+        target = point / "data"
+        with mounted(fs, members, point):
+            def stats():
+                return json.loads(subprocess.check_output([fs, "cache", "stats", target]))
+
+            target.touch()
+            zone = stats()["volume"] // 4
+            # Release both half-zones in one unlink. Separate overwrites
+            # can let the worker run in the middle of building the fixture.
+            other = point / "retired"
+            expected = b"a" * (2 * zone)
+            data = b"a" * 65536
+            with target.open("wb", buffering=0) as keep, other.open("wb", buffering=0) as stale:
+                for f in (keep, stale, keep, stale, keep, keep):
+                    for _ in range(zone // 2 // len(data)):
+                        require(f.write(data) == len(data), "short write filling idle fixture")
+                os.fsync(keep.fileno())
+            initial = stats()
+            require(initial["live"] == initial["written"] == 3 * zone, f"bad initial fill {initial}")
+            other.unlink()
+            for _ in range(50):
+                time.sleep(.1)
+                report = stats()
+                if report["resets"] >= 2:
+                    break
+            require(report["resets"] == 2 and report["reclaimed"] == zone, f"idle reclamation stalled {report}")
+            require(report["written"] == report["live"] == len(expected), "bad post-GC space counts")
+            require(target.read_bytes() == expected, "idle collection changed file")
+        subprocess.run([fs, "check", "files", *members], check=True)
+        print("PASS RAID10 idle collection without manual GC, readback and check")
+
+
 def legacy_readonly(directory, old):
     cli, fs = directory / "shora", directory / "shorafs"
     with tempfile.TemporaryDirectory(prefix="shorafs-v1-") as work:
@@ -223,5 +268,6 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.legacy:
         legacy_readonly(args.bin.resolve(strict=True), args.legacy.resolve(strict=True))
+    idle_collection(args.bin.resolve(strict=True))
     for layout in ("raid0", "raid10", "raid5", "raid6"):
         run(args.bin.resolve(strict=True), layout)

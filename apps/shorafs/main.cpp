@@ -4,7 +4,7 @@
 #include <tau/shora/device/file_device.hpp>
 #include <tau/shora/device/file_zoned.hpp>
 #include <tau/shora/fs/control.hpp>
-#include <tau/shora/fs/shora_fs.hpp>
+#include <tau/shora/fs/maintenance.hpp>
 
 #include <array>
 #include <cerrno>
@@ -26,6 +26,7 @@ using namespace tau::shora;
 struct mount_state
 {
     shora_fs& fs;
+    fs_maintenance maintenance;
     std::map<fuse_ino_t, unsigned> open;
     std::map<std::uint64_t, std::vector<shora_fs::file>> listings;
     std::uint64_t handle = 0;
@@ -36,7 +37,9 @@ void request(fuse_req_t req, F fn) noexcept
 {
     try
     {
-        fn(*static_cast<mount_state*>(fuse_req_userdata(req)));
+        auto& state = *static_cast<mount_state*>(fuse_req_userdata(req));
+        const auto hold = state.maintenance.acquire();
+        fn(state);
     }
     catch (const error& e)
     {
@@ -92,20 +95,15 @@ fuse_entry_param entry(const shora_fs::file& f)
     return e;
 }
 
-void getattr(fuse_req_t req, fuse_ino_t ino, fuse_file_info*)
+void reply_attributes(mount_state& state, fuse_req_t req, fuse_ino_t ino)
 {
-    request(
-        req,
-        [&](mount_state& state)
-        {
-            if (auto file = state.fs.stat(ino))
-            {
-                auto st = attributes(*file);
-                return fuse_reply_attr(req, &st, 0);
-            }
-            return fuse_reply_err(req, ENOENT);
-        }
-    );
+    if (auto file = state.fs.stat(ino))
+    {
+        auto st = attributes(*file);
+        fuse_reply_attr(req, &st, 0);
+        return;
+    }
+    fuse_reply_err(req, ENOENT);
 }
 
 void release(mount_state& state, fuse_ino_t ino)
@@ -149,7 +147,7 @@ fs_control control(shora_fs& fs, fuse_ino_t ino, const fs_control& in)
             fs.cache_file(ino, action::drop);
             break;
         case op::collect:
-            fs.collect();
+            fs.collect_batch();
             break;
         default:
             throw error(errc::invalid, "unknown filesystem operation");
@@ -293,8 +291,9 @@ fuse_lowlevel_ops operations()
             }
         );
     };
-    ops.getattr = getattr;
-    ops.setattr = [](fuse_req_t req, fuse_ino_t ino, struct stat* st, int flags, fuse_file_info* info)
+    ops.getattr = [](fuse_req_t req, fuse_ino_t ino, fuse_file_info*)
+    { request(req, [&](mount_state& state) { reply_attributes(state, req, ino); }); };
+    ops.setattr = [](fuse_req_t req, fuse_ino_t ino, struct stat* st, int flags, fuse_file_info*)
     {
         request(
             req,
@@ -307,7 +306,7 @@ fuse_lowlevel_ops operations()
                     return;
                 }
                 state.fs.truncate(ino, st->st_size);
-                getattr(req, ino, info);
+                reply_attributes(state, req, ino);
             }
         );
     };
@@ -606,7 +605,7 @@ fuse_lowlevel_ops operations()
 
 void serve(shora_fs& fs, const char* directory)
 {
-    mount_state state{fs, {}, {}};
+    mount_state state{fs, fs_maintenance(fs), {}, {}};
     auto ops = operations();
     char name[] = "shorafs";
     char opt[] = "-odefault_permissions";

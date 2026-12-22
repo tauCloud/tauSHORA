@@ -1,5 +1,8 @@
 # shoraFS at 95% live occupancy
 
+The [paired retest](shorafs-gc.md) covers subsequent GC changes. The
+numbers below are the original baseline at commit `597f27f`.
+
 2026-12-22 · S4 software experiment on WSL2, Linux
 6.18.40.1-microsoft-standard-WSL2. The [filesystem](shorafs.md) runs
 directly on four disposable zoned member files. The timed loop calls the

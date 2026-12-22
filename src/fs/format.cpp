@@ -83,12 +83,15 @@ shora_fs::shora_fs(stripe_array& array, std::string volume, mode access, std::ui
         );
     }
     load();
+    live_ = live_sectors();
     for (auto& entry : nodes_)
     {
+        counters_.live += entry.second.info.allocated;
         entry.second.version = transaction_;
     }
     if (access != mode::check)
     {
+        history_.resize(8192);
         configure_cache(16_MiB);
     }
     require(!writable_ || array.index_writable(index_), errc::read_only, "filesystem requires a writable array");

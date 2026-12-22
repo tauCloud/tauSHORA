@@ -1824,6 +1824,76 @@ byte_buffer stripe_array::read_locked(std::uint64_t lba, std::uint32_t blocks, b
     return out;
 }
 
+// Caller holds the zone lock or the drained exclusive section. The old
+// physical band remains durably owned until the releasing capture commits.
+void stripe_array::reset_mapping(std::uint32_t index)
+{
+    auto& r = zones_[index];
+    auto& z = r.current;
+    // T1: a reset starts a new generation and keeps the tail version (4.7.3).
+    z.generation = checked_add(z.generation, 1);
+    z.sealed = 0;
+    z.tail.clear();
+    r.change_tail();
+    r.pending_sums.clear();
+    r.completed_tail(0, true, 0);
+    unmark_remap(index);
+    reads_->forget(index); // the new generation misses them anyway; this frees them now
+    if (z.band != no_band)
+    {
+        // Released live; reclaimed only once the reset is durable (B1).
+        value_or_throw(bands_.transfer(z.band, index, band_allocator::no_owner));
+        z.band = no_band;
+    }
+}
+
+std::chrono::microseconds stripe_array::reset_volume_zones(
+    const std::string& id,
+    std::span<const std::uint32_t> indexes,
+    const std::shared_ptr<void>& lease
+)
+{
+    require(lease && !indexes.empty(), errc::invalid, "batch reset requires a volume lease and zones");
+    exclusive_section section(*this);
+    require_mutable();
+    require(can_write() && checksum_ready(), errc::read_only, "native array is read-only");
+    const auto& extents = volume(id);
+    std::set<std::uint32_t> targets;
+    for (auto i : indexes)
+    {
+        require(i < extents.size(), errc::bounds, "batch reset outside volume");
+        auto index = extents[i];
+        authorize_zone(index, lease);
+        require(targets.insert(index).second, errc::invalid, "duplicate reset zone");
+        require(!zones_[index].busy, errc::resource, "zone remap in progress");
+        require(zones_[index].current.generation != UINT64_MAX, errc::bounds, "zone generation exhausted");
+    }
+    try
+    {
+        for (auto index : targets)
+        {
+            auto& z = zones_[index].current;
+            admit_state(z.state, zone_state::empty);
+            reset_mapping(index);
+            z.state = zone_state::empty;
+            mark_dirty(index);
+        }
+        // J1/J3: new payloads precede the durable journal group containing
+        // their index edits and these logical releases. B1 still protects
+        // all source bands if that group or its checkpoint is interrupted.
+        auto start = std::chrono::steady_clock::now();
+        commit_captured(section.state, true);
+        auto elapsed = std::chrono::steady_clock::now() - start;
+        reclaim();
+        return std::chrono::duration_cast<std::chrono::microseconds>(elapsed);
+    }
+    catch (...)
+    {
+        poison();
+        throw;
+    }
+}
+
 void stripe_array::manage(std::uint32_t index, zone_op operation)
 {
     manage_zone_op(index, operation);
@@ -1928,21 +1998,7 @@ bool stripe_array::try_manage_zone_op(std::uint32_t index, zone_op kind, const s
     {
         if (kind == zone_op::reset)
         {
-            // T1: a reset starts a new generation and keeps the tail version (4.7.3).
-            z.generation = checked_add(z.generation, 1);
-            z.sealed = 0;
-            z.tail.clear();
-            r.change_tail();
-            r.pending_sums.clear();
-            r.completed_tail(0, true, 0);
-            unmark_remap(index);
-            reads_->forget(index); // the new generation misses them anyway; this frees them now
-            if (z.band != no_band)
-            {
-                // Released live; reclaimed only once the reset is durable (B1).
-                value_or_throw(bands_.transfer(z.band, index, band_allocator::no_owner));
-                z.band = no_band;
-            }
+            reset_mapping(index);
         }
         if (kind == zone_op::finish)
         {

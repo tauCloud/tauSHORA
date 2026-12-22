@@ -1,0 +1,22 @@
+Release write-back, io_uring build
+RUN shoraFS transactions
+RUN shoraFS cuts
+  shoraFS single-zone recovery cases=352 degraded=320 sites=22
+  shoraFS cross-zone recovery cases=448 degraded=320 sites=28
+  shoraFS tree recovery cases=416 degraded=384 sites=26
+RUN shoraFS GC and cache
+  shoraFS GC batch recovery cases=576 degraded=1152 resumes=64 sites=36
+  shoraFS GC loan recovery cases=512 degraded=1024 resumes=48 sites=32
+  shoraFS GC packs recovery cases=608 degraded=1216 resumes=72 sites=38
+PASS 17554 assertions
+Release per-request durability, inline build
+RUN shoraFS transactions
+RUN shoraFS cuts
+  shoraFS single-zone recovery cases=352 degraded=320 sites=22
+  shoraFS cross-zone recovery cases=512 degraded=320 sites=32
+  shoraFS tree recovery cases=448 degraded=384 sites=28
+RUN shoraFS GC and cache
+  shoraFS GC batch recovery cases=608 degraded=1216 resumes=72 sites=38
+  shoraFS GC loan recovery cases=544 degraded=1088 resumes=56 sites=34
+  shoraFS GC packs recovery cases=704 degraded=1408 resumes=96 sites=44
+PASS 18922 assertions

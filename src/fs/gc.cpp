@@ -18,6 +18,24 @@ std::uint64_t available(const stripe_zone_report& zone)
 }
 } // namespace
 
+// Update only after index publication. Rebuild on mount and verify the
+// entire graph independently before every destructive operation.
+void shora_fs::account(const extent& run, bool add)
+{
+    auto& sectors = live_.at(run.lba / zone_length_);
+    auto bytes = run.physical();
+    if (add)
+    {
+        sectors += bytes / array_.block_size();
+        counters_.live += bytes;
+    }
+    else
+    {
+        sectors -= bytes / array_.block_size();
+        counters_.live -= bytes;
+    }
+}
+
 std::vector<std::uint64_t> shora_fs::live_sectors() const
 {
     std::vector<std::uint64_t> live(streams_.size());
@@ -32,6 +50,17 @@ std::vector<std::uint64_t> shora_fs::live_sectors() const
     return live;
 }
 
+std::size_t shora_fs::reserve_zones(std::uint64_t free, std::uint64_t zone) const
+{
+    // Leave at least half the unallocated space for ordinary appends.
+    // The last evacuation zone is protected even at high occupancy.
+    if (streams_.size() < 4)
+    {
+        return 0;
+    }
+    return std::max<std::uint64_t>(1, std::min<std::uint64_t>({4, streams_.size() / 10, free / zone / 2}));
+}
+
 shora_fs::statistics shora_fs::stats() const
 {
     auto result = counters_;
@@ -41,25 +70,60 @@ shora_fs::statistics shora_fs::stats() const
         result.capacity += z.capacity * array_.block_size();
         result.written += used(z) * array_.block_size();
     }
-    for (const auto& entry : nodes_)
-    {
-        result.live += entry.second.info.allocated;
-    }
     if (zones.size() >= 4)
     {
-        result.reserve = zones.front().capacity * array_.block_size();
+        auto zone = zones.front().capacity * array_.block_size();
+        result.reserve =
+            std::min(result.capacity - result.written, zone * reserve_zones(result.capacity - result.live, zone));
     }
     return result;
+}
+
+// A full victim cannot receive writes. Its live count can only shrink
+// until collection, so reserving that many sectors in one tail suffices
+// even if the new append fails to publish. Never lend more than half a
+// zone, split the loan, or rely on garbage created by the incoming edit.
+std::optional<shora_fs::append> shora_fs::borrow(
+    std::span<const std::uint8_t> bytes,
+    const std::vector<stripe_zone_report>& zones
+) const
+{
+    if (zones.size() < 20 || bytes.size() > run_bytes)
+    {
+        return {};
+    }
+    auto dest = std::ranges::max_element(zones, {}, available);
+    auto sectors = bytes.size() / array_.block_size();
+    if (sectors + dest->capacity / 2 > available(*dest))
+    {
+        return {};
+    }
+    const auto& live = live_;
+    for (std::size_t i = 0; i < zones.size(); ++i)
+    {
+        if (!available(zones[i]) && live[i] + sectors <= available(*dest))
+        {
+            return append{dest->wp, bytes};
+        }
+    }
+    return {};
 }
 
 std::vector<shora_fs::append> shora_fs::place(std::span<const std::uint8_t> bytes, stream kind)
 {
     const auto limits = array_.journal_layout();
-    const auto keep = streams_.size() >= 4 ? 1U : 0U;
+    const auto floor = streams_.size() >= 4 ? 1U : 0U;
+    std::size_t keep = floor;
     const auto active_limit = std::min(limits.logical_max_open, limits.logical_max_active);
     for (std::size_t attempt = 0; attempt <= streams_.size(); ++attempt)
     {
         auto zones = array_.report_volume(volume_);
+        if (!attempt && streams_.size() >= 20)
+        {
+            auto zone = zones.front().capacity * array_.block_size();
+            auto free = zone * zones.size() - counters_.live;
+            keep = reserve_zones(free - std::min<std::uint64_t>(bytes.size(), free), zone);
+        }
         std::vector<std::size_t> same;
         std::vector<std::size_t> other;
         std::vector<std::size_t> empty;
@@ -90,7 +154,7 @@ std::vector<shora_fs::append> shora_fs::place(std::span<const std::uint8_t> byte
             std::vector<append> plan;
             for (auto i : same)
             {
-                auto& zone = zones[i];
+                auto zone = zones[i];
                 while (!left.empty() && available(zone))
                 {
                     auto n = std::min<std::uint64_t>({left.size(), run_bytes, available(zone) * array_.block_size()});
@@ -108,16 +172,33 @@ std::vector<shora_fs::append> shora_fs::place(std::span<const std::uint8_t> byte
         {
             ++counters_.pressure;
             auto space = stats();
-            if (bytes.size() > space.capacity - space.reserve
-                || space.live > space.capacity - space.reserve - bytes.size())
+            const auto budget = space.capacity - floor * (space.capacity / streams_.size());
+            if (bytes.size() > budget || space.live > budget - bytes.size())
             {
                 break;
             }
         }
-        if (attempt == streams_.size() || !collect())
+        if (keep == floor)
+        {
+            if (auto extra = borrow(bytes, zones))
+            {
+                ++counters_.loans;
+                counters_.borrowed_bytes += bytes.size();
+                return {*extra};
+            }
+        }
+        if (attempt == streams_.size())
         {
             break;
         }
+        // Try one pass for the soft target. Retry with only the hard
+        // reserve if no victim fits or pressure persists.
+        const bool collected = collect_batch();
+        if (!collected && keep == floor)
+        {
+            break;
+        }
+        keep = floor;
     }
     ++counters_.refused;
     throw error(errc::no_space, "insufficient append space after collection");
@@ -125,66 +206,128 @@ std::vector<shora_fs::append> shora_fs::place(std::span<const std::uint8_t> byte
 
 bool shora_fs::collect()
 {
-    require(writable_, errc::read_only, "read-only filesystem");
-    const auto zones = array_.report_volume(volume_);
-    const auto live = live_sectors();
-    const auto n = zones.size();
-    std::size_t victim = n;
-    std::size_t dest = n;
-    std::uint64_t gain = 0;
-    // A partially evacuated zone is eligible again after replay. Its
-    // remaining records always fit in the original destination's tail.
-    for (std::size_t i = 0; i < n; ++i)
-    {
-        require(live[i] <= used(zones[i]), errc::corrupt, "live extent beyond write pointer");
-        auto dead = used(zones[i]) - live[i];
-        if (!dead)
-        {
-            continue;
-        }
-        if (!live[i])
-        {
-            victim = i;
-            dest = n;
-            gain = dead;
-            break;
-        }
-        if (dead <= gain)
-        {
-            continue;
-        }
-        auto target = n;
-        for (std::size_t j = 0; j < n; ++j)
-        {
-            if (j == i || available(zones[j]) < live[i])
-            {
-                continue;
-            }
-            if (target == n || available(zones[j]) < available(zones[target]))
-            {
-                target = j;
-            }
-        }
-        if (target != n)
-        {
-            victim = i;
-            dest = target;
-            gain = dead;
-        }
-    }
-    if (victim == n)
+    return collect_batch(1);
+}
+
+bool shora_fs::collect_batch(std::size_t limit)
+{
+    require(limit && limit <= 4, errc::invalid, "invalid collection budget");
+    return evacuate(limit, false);
+}
+
+bool shora_fs::maintain()
+{
+    if (!writable_ || streams_.size() < 4)
     {
         return false;
     }
+    const auto space = stats();
+    auto zone = space.capacity / streams_.size();
+    if (space.live >= space.written || space.capacity - space.written > space.reserve + zone / 4)
+    {
+        return false;
+    }
+    return evacuate(4, true);
+}
 
+bool shora_fs::evacuate(std::size_t limit, bool proactive)
+{
+    require(writable_, errc::read_only, "read-only filesystem");
     using timer = std::chrono::steady_clock;
     auto start = timer::now();
+    auto zones = array_.report_volume(volume_);
+    const auto& live = live_;
+    const auto n = zones.size();
+    std::vector<std::uint32_t> candidates;
+    std::vector<std::uint32_t> victims;
+    std::vector<std::size_t> target(n, n);
+    std::vector<bool> receiving(n);
+    std::multimap<std::uint64_t, std::size_t> tails;
+    auto dead = [&](std::size_t i) { return used(zones[i]) - live[i]; };
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        require(live[i] <= used(zones[i]), errc::corrupt, "live extent beyond write pointer");
+        if (dead(i))
+        {
+            candidates.push_back(i);
+        }
+        if (available(zones[i]) && (!used(zones[i]) || live[i]))
+        {
+            tails.emplace(available(zones[i]), i);
+        }
+    }
+    // Dead first, then maximum gain. Reserve each source's whole live
+    // footprint in one tail. A destination cannot itself be a victim.
+    std::ranges::sort(
+        candidates,
+        [&](auto a, auto b)
+        {
+            if ((live[a] == 0) != (live[b] == 0))
+            {
+                return !live[a];
+            }
+            return dead(a) == dead(b) ? a < b : dead(a) > dead(b);
+        }
+    );
+    std::uint64_t gain = 0;
+    for (auto i : candidates)
+    {
+        if (receiving[i])
+        {
+            continue;
+        }
+        if (live[i])
+        {
+            auto dst = tails.lower_bound(live[i]);
+            if (dst != tails.end() && dst->second == i)
+            {
+                ++dst;
+            }
+            if (dst == tails.end())
+            {
+                continue;
+            }
+            // Avoid paying for a marginal extra victim when the best one
+            // will already return significantly more space.
+            if (!victims.empty() && dead(i) < dead(victims.front()) / 2)
+            {
+                break;
+            }
+            auto dest = dst->second;
+            receiving[dest] = true;
+            target[i] = dest;
+            auto left = dst->first - live[i];
+            tails.erase(dst);
+            if (left)
+            {
+                tails.emplace(left, dest);
+            }
+            auto [first, last] = tails.equal_range(available(zones[i]));
+            auto self = std::find_if(first, last, [&](const auto& x) { return x.second == i; });
+            if (self != last)
+            {
+                tails.erase(self);
+            }
+        }
+        victims.push_back(i);
+        gain += dead(i);
+        if (victims.size() == limit)
+        {
+            break;
+        }
+    }
+    if (victims.empty())
+    {
+        return false;
+    }
 
     struct reference
     {
         std::uint64_t owner;
         extent* run;
         std::uint32_t link;
+        std::size_t dest;
+        bool hot;
     };
 
     std::vector<reference> moves;
@@ -192,64 +335,82 @@ bool shora_fs::collect()
     {
         for (auto it = item.data.begin(); it != item.data.end(); ++it)
         {
-            if (it->second.lba / zone_length_ != victim)
+            auto dest = target[it->second.lba / zone_length_];
+            if (dest == n)
             {
                 continue;
             }
             auto next = std::next(it);
-            moves.push_back({ino, &it->second, next == item.data.end() ? none : next->second.slot});
+            moves.push_back(
+                {ino,
+                 &it->second,
+                 next == item.data.end() ? none : next->second.slot,
+                 dest,
+                 recent(ino, it->second.offset / region_size)}
+            );
         }
     }
-    // Read the source in physical order. Pack small live extents from
-    // different files into a single indexed append, keeping their slots.
-    std::ranges::sort(moves, {}, [](const reference& r) { return r.run->lba; });
-    if (!moves.empty())
+    // Pack by temperature within each target and read in physical
+    // order inside each class. Slot identities and links remain stable.
+    std::ranges::sort(moves, {}, [](const reference& r) { return std::tuple{r.dest, r.hot, r.run->lba}; });
+    for (std::size_t at = 0; at < moves.size();)
     {
-        auto pos = zones[dest].wp;
-        for (std::size_t at = 0; at < moves.size();)
+        auto dest = moves[at].dest;
+        auto& pos = zones[dest].wp;
+        edit tx(*this);
+        byte_buffer pack;
+        std::vector<extent> replacements;
+        auto begin = at;
+        while (at < moves.size() && moves[at].dest == dest && pack.size() + moves[at].run->physical() <= run_bytes)
         {
-            edit tx(*this);
-            byte_buffer pack;
-            std::vector<extent> replacements;
-            auto start = at;
-            while (at < moves.size() && pack.size() + moves[at].run->physical() <= run_bytes)
-            {
-                auto& ref = moves[at++];
-                auto next = *ref.run;
-                auto bytes = fetch(next);
-                next.lba = pos + pack.size() / array_.block_size();
-                next.generation = zones[dest].generation;
-                pack.insert(pack.end(), bytes.begin(), bytes.end());
-                tx.put_extent(ref.owner, next, ref.link);
-                replacements.push_back(next);
-            }
-            const append piece{pos, pack};
-            tx.publish(std::span(&piece, 1));
-            for (std::size_t i = 0; i < replacements.size(); ++i)
-            {
-                *moves[start + i].run = replacements[i];
-            }
-            pos += pack.size() / array_.block_size();
-            counters_.relocated += pack.size();
-            ++counters_.packed_writes;
+            auto& ref = moves[at++];
+            auto next = *ref.run;
+            auto bytes = fetch(next);
+            next.lba = pos + pack.size() / array_.block_size();
+            next.generation = zones[dest].generation;
+            pack.insert(pack.end(), bytes.begin(), bytes.end());
+            tx.put_extent(ref.owner, next, ref.link);
+            replacements.push_back(next);
         }
-        // Surviving records are colder than the latest overwritten pages.
-        streams_[dest] = stream::cold;
+        const append piece{pos, pack};
+        tx.publish(std::span(&piece, 1));
+        for (std::size_t i = 0; i < replacements.size(); ++i)
+        {
+            auto& run = *moves[begin + i].run;
+            account(run, false);
+            run = replacements[i];
+            account(run, true);
+        }
+        pos += pack.size() / array_.block_size();
+        counters_.relocated += pack.size();
+        ++counters_.packed_writes;
+        streams_[dest] = moves[at - 1].hot ? stream::hot : stream::cold;
     }
-    // Covers unlinks and truncates even when the victim had no live data.
-    // A failed barrier must never be followed by a reset.
-    auto barrier = timer::now();
-    sync();
-    auto reset = timer::now();
-    require(live_sectors()[victim] == 0, errc::corrupt, "collection left a live reference");
-    array_.manage_volume(volume_, static_cast<std::uint32_t>(victim), zone_op::reset, lease_);
-    auto done = timer::now();
-    counters_.move_us += std::chrono::duration_cast<std::chrono::microseconds>(barrier - start).count();
-    counters_.barrier_us += std::chrono::duration_cast<std::chrono::microseconds>(reset - barrier).count();
-    counters_.reset_us += std::chrono::duration_cast<std::chrono::microseconds>(done - reset).count();
-    streams_[victim] = stream::unknown;
-    ++counters_.resets;
+
+    const auto moved = timer::now();
+    const auto remaining = live_sectors();
+    require(remaining == live_, errc::corrupt, "incorrect live sector accounting");
+    for (auto i : victims)
+    {
+        require(!remaining[i], errc::corrupt, "collection left a live reference");
+    }
+    const auto barrier = array_.reset_volume_zones(volume_, victims, lease_);
+    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(timer::now() - moved);
+    counters_.move_us += std::chrono::duration_cast<std::chrono::microseconds>(moved - start).count();
+    counters_.barrier_us += barrier.count();
+    counters_.reset_us += (elapsed - barrier).count();
+    for (auto i : victims)
+    {
+        streams_[i] = stream::unknown;
+    }
+    ++counters_.batches;
+    counters_.resets += victims.size();
     counters_.reclaimed += gain * array_.block_size();
+    if (proactive)
+    {
+        ++counters_.proactive;
+        counters_.proactive_resets += victims.size();
+    }
     return true;
 }
 } // namespace tau::shora

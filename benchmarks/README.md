@@ -463,3 +463,7 @@ The [S4 95% run sheet](../docs/shorafs-steady.md) describes the
 [benchmark](shorafs-steady.cpp), [runner and verifier](shorafs-steady.py),
 [ext4 results](results/s4-shorafs-disk.csv) and [tmpfs controls](results/s4-shorafs-ram.csv).
 It creates disposable file-backed members and needs no hardware access.
+
+The [batch GC retest](../docs/shorafs-gc.md) adds alternating old/new
+binary runs on identical traces. The verifier also checks adaptive
+reserve accounting, foreground and background batch counts and lock waits.
