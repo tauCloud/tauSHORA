@@ -115,6 +115,7 @@ void native_power_cut_policies();
 void four_member_power_cuts();
 void shorafs_tests();
 void shorafs_cut_tests();
+void shorafs_gc_tests();
 void native_writeback_contract();
 void native_volatile_cache_faults(std::size_t layout);
 void native_volatile_cache_pipeline();

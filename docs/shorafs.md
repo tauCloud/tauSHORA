@@ -1,9 +1,9 @@
 # shoraFS experimental mount
 
-The S3 prototype runs on one leased native RAID volume backed by regular-file
+The shoraFS prototype runs on one leased native RAID volume backed by regular-file
 zoned emulators. It provides a low-level FUSE 3 frontend, a formatter and a
-read-only checker. It is experimental and can fill its append space even when
-the directory looks empty. Keep the only copy of every important file elsewhere.
+read-only checker. It uses [foreground collection](rfcs/0027-shorafs-gc.md)
+to recover append space. Keep the only copy of every important file elsewhere.
 
 ## Build and run
 
@@ -72,8 +72,67 @@ existing volume.
 - For example, a 384-page arena has 9,216 slots. A 255-byte name takes six
   slots. A dense 4 MiB file with a short name takes five slots if written
   as four full runs. Fragmentation can require more. Metadata slots are
-  reusable after unlink, replacement or truncate. Payload zones still
-  require S4 GC. Removing a file does not restore append capacity.
+  reusable after unlink, replacement or truncate.
+- A deleted or overwritten extent releases its append space when GC resets
+  its zone. The allocator separates overwrites from new data when possible.
+  On volumes with at least four zones it reserves one full zone for copying
+  survivors. Keep additional free space for the largest pending append.
+  A large write can still fail with ENOSPC. The three-zone example above
+  has no protected reserve.
+
+## Cache and collection
+
+The foreground mount enables a 16 MiB clean read cache. Recently repeated
+reads admit 4 KiB pages. Use `--cache-bytes N` for another RAM budget
+in bytes, `--cache-bytes 0` to disable caching, or `--manual-only` to
+disable automatic admission. Put mount options before the member paths.
+To add a disposable clean tier, first create a dedicated regular file
+outside the mount with `shora cache-file-create NEW_PATH SLOTS`, then
+pass `--tier PATH`. Mount never formats the tier. An unavailable tier
+can be omitted on the next mount. Neither tier holds dirty data.
+
+Use an existing regular file on the mounted volume. In the second terminal,
+set `file` to its path and put `shorafs` on PATH. This example assumes
+at least 8 KiB of file data.
+
+```sh
+shorafs cache prefetch "$file" 0 8192
+shorafs cache pin "$file" 4096 4096
+shorafs cache stats "$file"
+shorafs cache unpin "$file"
+shorafs cache drop "$file"
+shorafs gc "$file"
+```
+
+Omit both range arguments to select the entire file. Ranges cover every
+page touched and must end within the file. Prefetch is evictable. Pin
+holds pages in the same RAM budget. An oversized selection fails. Unpin
+makes the selected pages evictable. Drop clears the file's pins and pages
+and changes the optional tier's attachment. Content changes retire that
+file's cached version. A rename or GC move preserves its pins. Pins do
+not survive remount.
+
+Each command returns JSON with mount-wide cache capacity, resident and
+pinned bytes, demand hits, misses and promotions, volume capacity, live,
+written and reserved bytes, and cumulative resets, relocated and reclaimed
+bytes. GC attempts one victim anywhere in the volume. An unchanged reset
+count means there was no eligible victim. GC also runs on write pressure.
+Both collection and cache warming run synchronously in the request loop.
+
+Applications can use the [versioned ioctl](../include/tau/shora/fs/control.hpp)
+or call the [C++ filesystem](../include/tau/shora/fs/shora_fs.hpp) directly.
+The following calls assume a serialized instance `fs` and regular file `ino`.
+
+```cpp
+using action = tau::shora::shora_fs::selection;
+fs.cache_file(ino, action::pin, 0, 4096);
+auto pages = fs.cache_stats();
+fs.cache_file(ino, action::unpin);
+bool reclaimed = fs.collect();
+auto space = fs.stats();
+```
+
+See [file cache semantics](file-cache.md) and the [95% occupancy results](shorafs-steady.md).
 
 ## Limits and durability
 
@@ -90,6 +149,32 @@ existing volume.
   filesystem interface. The separate ublk lab exports block devices.
 
 ## Verification
+
+The [S4 VM run](evidence/s4-shorafs-vm.log) repeats the mounted tests below
+with automatic promotion, range controls, manual GC, forced process exit,
+manual-only remount with a missing external tier on all four layouts.
+The expected missing-file warning confirms fallback without recreating
+the tier. Failed selections leave earlier pins intact and the legacy
+read-only mount rejects collection.
+The [S4 regressions](../tests/fs/gc_test.cpp) include 95% live occupancy
+on all four layouts, degraded reassembly where redundancy allows, stale
+pins, corrupt and unavailable cache records, stream placement, packing
+across files and reserve exhaustion.
+
+The [GC cuts](evidence/s4-shorafs-cuts.log) interrupt two relocation packs,
+the flush and reset path, subsequent reuse and checkpoint on a mirror.
+Each site uses before, after, torn and dropped operations crossed with
+four volatile cache outcomes. Each image is checked once with both members
+and again with each member absent. A subset of pre-completion cuts with
+volatile data discarded also reopens writable, retries collection, writes
+and syncs. These checks reuse the images counted in the first column.
+
+| Mode | GC images | Single-member assemblies | Writable resumes |
+|---|---:|---:|---:|
+| Write-back | 640 | 1,280 | 80 |
+| Per-request durability | 704 | 1,408 | 96 |
+
+### Earlier S3 coverage
 
 The [VM run](evidence/s3-shorafs-vm.log) used Linux 7.0.0-44-generic,
 libfuse 3.14.0 and disposable files in QEMU. RAID0, RAID10, RAID5 and RAID6

@@ -158,6 +158,7 @@ int main(int argc, char** argv)
             {"four-member software cuts", four_member_power_cuts},
             {"shoraFS transactions", shorafs_tests},
             {"shoraFS cuts", shorafs_cut_tests},
+            {"shoraFS GC and cache", shorafs_gc_tests},
             {"file zoned retire", file_zoned_retire_tests},
             {"timed device model", timed_device_tests},
             {"native timing-model smoke", native_model_smoke},

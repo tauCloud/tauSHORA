@@ -1,5 +1,6 @@
 #pragma once
 #include <tau/shora/array/stripe_array.hpp>
+#include <tau/shora/cache/file_cache.hpp>
 
 #include <map>
 
@@ -63,14 +64,49 @@ public:
     void write(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes);
     void sync();
 
+    // Synchronous, single-writer maintenance. One victim per collect().
+    struct statistics
+    {
+        std::uint64_t capacity = 0, live = 0, written = 0, reserve = 0;
+        std::uint64_t hot_bytes = 0, cold_bytes = 0, mixed_bytes = 0;
+        std::uint64_t move_us = 0, barrier_us = 0, reset_us = 0;
+        std::uint64_t resets = 0, relocated = 0, reclaimed = 0, packed_writes = 0, pressure = 0, refused = 0;
+    };
+
+    statistics stats() const;
+
+    std::uint64_t collections() const
+    {
+        return counters_.resets;
+    }
+
+    bool collect();
+
+    enum class selection
+    {
+        prefetch,
+        pin,
+        unpin,
+        drop
+    };
+    void configure_cache(std::size_t bytes, bool automatic = true, std::shared_ptr<record_cache> tier = {});
+    void cache_file(
+        std::uint64_t ino,
+        selection action,
+        std::uint64_t offset = 0,
+        std::optional<std::uint64_t> length = {}
+    );
+    file_cache::statistics cache_stats() const;
+    void clear_cache();
+
 private:
     static constexpr std::uint32_t none = UINT32_MAX;
     static constexpr std::uint64_t page = 4096, run_bytes = 1_MiB;
 
     struct extent
     {
-        std::uint64_t offset, length, lba, generation;
-        std::uint32_t crc, slot = none;
+        std::uint64_t offset = 0, length = 0, lba = 0, generation = 0;
+        std::uint32_t crc = 0, slot = none;
 
         std::uint64_t end() const
         {
@@ -91,6 +127,7 @@ private:
         std::uint32_t slot = none;
         std::vector<std::uint32_t> names;
         runs data;
+        std::uint64_t version = 0;
     };
 
     using key = std::pair<std::uint64_t, std::string>;
@@ -127,7 +164,20 @@ private:
     bool writable_;
     std::uint32_t sectors_, limit_ = 0, high_ = 0, head_ = none;
     std::uint64_t transaction_ = 0, next_ = 2, zone_length_ = 0;
-    std::size_t zone_count_ = 0, cursor_ = 0;
+    enum class stream
+    {
+        unknown,
+        cold,
+        hot
+    };
+    std::vector<stream> streams_;
+    statistics counters_;
+    std::unique_ptr<file_cache> cache_;
+    file_cache::file snapshot(std::uint64_t ino) const;
+    byte_buffer uncached(std::uint64_t ino, std::uint64_t offset, std::size_t length) const;
+    void changed(inode& item);
+    std::vector<append> place(std::span<const std::uint8_t> bytes, stream kind);
+    std::vector<std::uint64_t> live_sectors() const;
     std::vector<std::uint32_t> free_;
     std::map<std::uint64_t, inode> nodes_;
     std::map<key, std::uint64_t> names_;

@@ -81,6 +81,7 @@ shora_fs::file shora_fs::add(const std::string& name, std::uint64_t parent, bool
     // transfers ownership without allocating or invalidating other inodes.
     decltype(nodes_) nodes;
     decltype(names_) names;
+    item.version = checked_add(transaction_, 1);
     nodes.emplace(f.ino, std::move(item));
     names.emplace(key{parent, name}, f.ino);
     tx.publish();
@@ -136,6 +137,10 @@ void shora_fs::remove(const std::string& name, std::uint64_t parent, bool is_dir
     tx.publish();
     names_.erase(it);
     nodes_.erase(f.ino);
+    if (cache_)
+    {
+        cache_->retire(f.ino);
+    }
 }
 
 void shora_fs::unlink(const std::string& name, std::uint64_t parent)
@@ -191,6 +196,10 @@ void shora_fs::rename(const std::string& from, const std::string& to, std::uint6
     {
         names_.erase(target);
         nodes_.erase(victim->ino);
+        if (cache_)
+        {
+            cache_->retire(victim->ino);
+        }
     }
     names_.erase(old);
     names_.merge(renamed);

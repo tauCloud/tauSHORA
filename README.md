@@ -16,10 +16,12 @@ passed. Physical power-loss testing is still pending. Use disposable media for e
 2. **Translated block volumes** support random overwrites and remain in maintenance.
 3. **[shoraFS](docs/shorafs.md)** has an experimental low-level FUSE mount on
    native RAID with regular-file members. It supports nested directories, sparse
-   files, CoW extents and a read-only checker. The [file cache API](docs/file-cache.md) can already
-   cache hot pages or pin selected files and ranges in RAM. An optional SSD
-   tier stores verified clean copies. Mounted file-cache integration,
-   network export and the object/extent API remain future work.
+   files, CoW extents, foreground zone collection and a read-only checker.
+   The [mounted cache controls](docs/shorafs.md#cache-and-collection) let
+   callers warm and pin files or ranges alongside automatic hot-page admission.
+   An optional SSD tier stores verified clean copies. [95% occupancy runs](docs/shorafs-steady.md)
+   show high GC latency under uniform overwrites. Network export and the
+   object/extent API remain future work.
 
 Ordinary writes can complete in volatile memory. A successful FLUSH or FUA
 protects the covered data on HDD members. See the [durability contract](docs/durability.md).

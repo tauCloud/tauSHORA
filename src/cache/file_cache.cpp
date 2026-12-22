@@ -99,6 +99,16 @@ struct file_cache::implementation
     queue history, lru, pins;
     statistics counters;
 
+    // Volatile, direct-mapped proof per external slot. Collisions only miss.
+    struct proof
+    {
+        std::string owner;
+        std::uint64_t page;
+        std::uint32_t crc;
+    };
+
+    std::map<std::uint64_t, proof> proofs;
+
     implementation(std::size_t bytes, bool admit, std::shared_ptr<record_cache> external)
         : slots(bytes / page_size)
         , automatic(admit)
@@ -276,7 +286,7 @@ struct file_cache::implementation
         bool manual
     )
     {
-        if (!tier || !source.page_checksum || !token || !tier->stats().enabled)
+        if (!tier || (!source.page_checksum && !source.verified_reads) || !token || !tier->stats().enabled)
         {
             fill(source, first, pages);
             return;
@@ -301,6 +311,8 @@ struct file_cache::implementation
             fill(source, first, pages);
             return;
         }
+        const auto capacity = tier->stats().slots;
+        auto slot = [&](std::uint64_t number) { return (source.id * 0x9e3779b97f4a7c15ULL + number) % capacity; };
         std::vector<record_cache::cache_key> promote;
         for (std::size_t i = 0; i < pages.size(); ++i)
         {
@@ -308,24 +320,54 @@ struct file_cache::implementation
             {
                 continue;
             }
-            record_cache::cache_key key{owner, epoch, first + i, 1, source.page_checksum(first + i)};
-            if (auto data = tier->get(key))
+            const auto number = first + i;
+            std::optional<std::uint32_t> expected;
+            if (source.page_checksum)
             {
-                data->resize(std::min<std::uint64_t>(page_size, source.size - (first + i) * page_size));
-                pages[i] = std::make_shared<const byte_buffer>(std::move(*data));
+                expected = source.page_checksum(number);
             }
-            else if (admit[i])
+            else
+            {
+                const std::scoped_lock lock(mutex);
+                auto it = proofs.find(slot(number));
+                if (attachment == epoch && it != proofs.end() && it->second.owner == owner && it->second.page == number)
+                {
+                    expected = it->second.crc;
+                }
+            }
+            record_cache::cache_key key{owner, epoch, number, 1, expected.value_or(0)};
+            if (expected)
+            {
+                if (auto data = tier->get(key))
+                {
+                    data->resize(std::min<std::uint64_t>(page_size, source.size - number * page_size));
+                    pages[i] = std::make_shared<const byte_buffer>(std::move(*data));
+                    continue;
+                }
+            }
+            if (admit[i])
             {
                 promote.push_back(std::move(key));
             }
         }
         fill(source, first, pages);
-        for (const auto& key : promote)
+        for (auto& key : promote)
         {
             const auto& page = *pages[key.lba - first];
             std::array<std::uint8_t, page_size> padded{};
             std::copy(page.begin(), page.end(), padded.begin());
-            require(crc32c(padded) == key.checksum, errc::corrupt, "snapshot checksum mismatch on promotion");
+            auto sum = crc32c(padded);
+            if (!source.page_checksum)
+            {
+                const std::scoped_lock lock(mutex);
+                if (!token->current || epoch != attachment)
+                {
+                    continue;
+                }
+                key.checksum = sum;
+                proofs.insert_or_assign(slot(key.lba), proof{owner, key.lba, sum});
+            }
+            require(sum == key.checksum, errc::corrupt, "snapshot checksum mismatch on promotion");
             tier->put(key, padded);
         }
     }
@@ -463,12 +505,19 @@ void file_cache::unpin(const file& source, std::uint64_t offset, std::optional<s
     }
 }
 
+void file_cache::retire(std::uint64_t id)
+{
+    const std::scoped_lock lock(impl_->mutex);
+    impl_->drop(id);
+}
+
 void file_cache::invalidate(std::uint64_t id)
 {
     const std::scoped_lock lock(impl_->mutex);
     if (impl_->tier)
     {
         impl_->attachment = random_uuid();
+        impl_->proofs.clear();
     }
     impl_->drop(id);
 }
@@ -479,6 +528,7 @@ void file_cache::clear()
     if (impl_->tier)
     {
         impl_->attachment = random_uuid();
+        impl_->proofs.clear();
     }
     while (!impl_->files.empty())
     {

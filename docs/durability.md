@@ -24,9 +24,12 @@ power-cut tests have not been run (see "Limits of the evidence").
    conflicting histories.
 6. A reset or reclaim never destroys the last recoverable committed version (invariant B1). Metadata
    is protected at least as strongly as data.
-7. The optional [file cache](file-cache.md) holds clean RAM copies of a caller's file snapshot.
+7. The optional [file cache](file-cache.md) holds clean copies in RAM and optionally on SSD.
    Pinning controls eviction only. It never acknowledges writes or satisfies a persistence barrier.
    Dropping every page and pin requires no recovery step.
+8. [shoraFS GC](rfcs/0027-shorafs-gc.md) verifies live extents, publishes
+   each new mapping with its append, flushes and rechecks reachability
+   before reset. A reset of a wholly dead zone also requires this barrier.
 
 ## Terms
 

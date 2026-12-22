@@ -1,6 +1,6 @@
 # Development roadmap
 
-**2026-12-22 · Experimental shoraFS mounts on file-backed native RAID.**
+**2026-12-22 · shoraFS GC and mounted cache controls on file-backed native RAID.**
 All four raw layouts met their write targets in the extended runs. High-occupancy
 fill latency remains a performance issue. S1.5-D requires a separate attended
 power interruption before hardware qualification. The scale prototype does not change the v8 format.
@@ -224,7 +224,15 @@ coalescing, and atomic cross-directory replacement. Format 1 mounts read-only.
 Four layouts passed FUSE crash and remount tests. Simulated mirror cuts cover
 multi-zone writes, subtree moves, truncation, slot reuse and subsequent member
 loss. The format remains experimental. Physical power testing, bounded mount
-memory, broader POSIX coverage and zone reclamation remain open.
+memory and broader POSIX coverage remain open.
+
+[S4](rfcs/0027-shorafs-gc.md) adds pressure-driven evacuation, hot and cold
+placement, and per-file and range cache controls. All four emulated layouts
+passed the mounted cache-loss test and 95% occupancy regression. The
+[RAID10 sustained runs](shorafs-steady.md) maintained 95% live data and
+recovered every byte. Uniform overwrites still cause high write amplification
+and long foreground stalls. Next, reduce synchronous collection cost and
+repeat on larger, isolated volumes before hardware qualification.
 
 | Stage | First deliverable and acceptance |
 |---|---|

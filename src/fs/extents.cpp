@@ -21,7 +21,7 @@ byte_buffer shora_fs::fetch(const extent& run) const
     return bytes;
 }
 
-byte_buffer shora_fs::read(std::uint64_t ino, std::uint64_t offset, std::size_t length) const
+byte_buffer shora_fs::uncached(std::uint64_t ino, std::uint64_t offset, std::size_t length) const
 {
     require(nodes_.contains(ino) && !nodes_.at(ino).info.directory, errc::invalid, "not a regular file");
     const auto& item = nodes_.at(ino);
@@ -164,6 +164,7 @@ void shora_fs::replace(
     item.data.erase(begin, after);
     item.data.merge(added);
     item.info = std::move(updated.info);
+    changed(item);
 }
 
 void shora_fs::truncate(std::uint64_t ino, std::uint64_t size)
@@ -197,36 +198,30 @@ void shora_fs::write(std::uint64_t ino, std::uint64_t offset, std::span<const st
     if (first != offset || last != end)
     {
         aligned.resize(end - first);
-        auto prefix = read(ino, first, offset - first);
-        auto suffix = read(ino, last, end - last);
+        auto prefix = uncached(ino, first, offset - first);
+        auto suffix = uncached(ino, last, end - last);
         std::ranges::copy(prefix, aligned.begin());
         std::ranges::copy(bytes, std::span(aligned).subspan(offset - first).begin());
         std::ranges::copy(suffix, std::span(aligned).subspan(last - first).begin());
         bytes = aligned;
     }
-    // All physical placement and metadata slots are checked before appending.
-    std::vector<append> plan;
-    // Only skip zones already full on entry. Preflight may fail and a
-    // planned append must not advance this cursor until it actually lands.
-    for (auto i = cursor_; i < zone_count_ && !bytes.empty(); ++i)
-    {
-        const auto zone = array_.report_volume_zone(volume_, i);
-        if (i == cursor_ && zone.wp == zone.start + zone.capacity)
-        {
-            ++cursor_;
-        }
-        auto pos = zone.wp;
-        while (!bytes.empty() && pos < zone.start + zone.capacity)
-        {
-            const auto n = std::min<std::uint64_t>(
-                {bytes.size(), run_bytes, (zone.start + zone.capacity - pos) * array_.block_size()}
-            );
-            plan.push_back({pos, bytes.first(n)});
-            pos += n / array_.block_size();
-            bytes = bytes.subspan(n);
-        }
-    }
-    require(bytes.empty(), errc::no_space, "no free data blocks");
+    // A write touching any already allocated page is an overwrite. New
+    // sparse regions and ordinary forward appends share the cold stream.
+    auto it = item.data.lower_bound(first);
+    bool hot =
+        (it != item.data.end() && it->first < end) || (it != item.data.begin() && std::prev(it)->second.end() > first);
+    const auto kind = hot ? stream::hot : stream::cold;
+    auto plan = place(bytes, kind);
     replace(item, first, end, std::max(item.info.size, last), plan);
+    for (const auto& part : plan)
+    {
+        auto& current = streams_.at(part.lba / zone_length_);
+        if (current != stream::unknown && current != kind)
+        {
+            counters_.mixed_bytes += part.bytes.size();
+        }
+        current = kind;
+    }
+    (hot ? counters_.hot_bytes : counters_.cold_bytes) += bytes.size();
 }
 } // namespace tau::shora

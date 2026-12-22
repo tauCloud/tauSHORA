@@ -456,3 +456,10 @@ from the project root. The suite needs temporary Unix sockets. Append
 restored WCE, CMR gates, file traces, workload counts, per-member timing
 and HDD-only recovery. This command opens no block devices. Physical
 power interruption remains a separate attended procedure.
+
+## shoraFS sustained writes
+
+The [S4 95% run sheet](../docs/shorafs-steady.md) describes the
+[benchmark](shorafs-steady.cpp), [runner and verifier](shorafs-steady.py),
+[ext4 results](results/s4-shorafs-disk.csv) and [tmpfs controls](results/s4-shorafs-ram.csv).
+It creates disposable file-backed members and needs no hardware access.

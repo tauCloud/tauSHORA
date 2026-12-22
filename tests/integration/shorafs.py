@@ -2,6 +2,7 @@
 """Exercise mounted shoraFS using fresh, disposable regular-file members only."""
 import argparse
 import errno
+import json
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -17,8 +18,8 @@ def require(ok, what):
 
 
 @contextmanager
-def mounted(binary, members, point):
-    daemon = subprocess.Popen([binary, "mount", "files", point, *members])
+def mounted(binary, members, point, *options):
+    daemon = subprocess.Popen([binary, "mount", "files", point, *options, *members])
     stopped = False
     try:
         for _ in range(300):
@@ -63,7 +64,13 @@ def run(directory, layout):
     dense = bytearray(bytes(range(256)) * 16385)
     far = 2**32 + 4094
     names = [f"entry-{i:04d}" for i in range(96)]
-    with mounted(fs, members, point) as daemon:
+    tier = root / "cache"
+    subprocess.run([cli, "cache-file-create", tier, "64"], check=True, stdout=subprocess.DEVNULL)
+
+    def cache(action, *args):
+        return json.loads(subprocess.check_output([fs, "cache", action, dest, *map(str, args)]))
+
+    with mounted(fs, members, point, "--cache-bytes", "262144", "--tier", tier) as daemon:
         dest.write_bytes(b"old target")
         temp.write_bytes(expected)
         with temp.open("ab", buffering=0) as f:
@@ -80,6 +87,22 @@ def run(directory, layout):
         finally:
             os.close(fd)
         require(os.listdir(point) == ["saved"] and dest.read_bytes() == expected, "rename or data mismatch")
+        require(cache("stats")["capacity"] == 262144, "cache size option")
+        cache("drop")
+        for _ in range(3):
+            with dest.open("rb", buffering=0) as f:
+                require(f.read(4096) == expected[:4096], "hot page")
+        stats = cache("stats")
+        require(stats["hits"] and stats["promotions"], "hot-page admission")
+        require(cache("pin", 4095, 2)["pinned"] == 8192, "pin range")
+        require(cache("unpin", 0, 4096)["pinned"] == 4096, "partial unpin")
+        require(cache("pin")["pinned"] >= len(expected), "whole-file pin")
+        with dest.open("r+b", buffering=0) as f:
+            os.pwrite(f.fileno(), b"updated", 0)
+            expected[:7] = b"updated"
+        require(cache("stats")["pinned"] == 0 and dest.read_bytes() == expected, "stale pin after write")
+        require(cache("drop")["resident"] == 0, "drop cached file")
+        require(cache("prefetch", 0, 8192)["resident"] == 8192, "prefetch")
         source.mkdir(parents=True)
         archive.mkdir()
         for name in names:
@@ -100,11 +123,23 @@ def run(directory, layout):
                 os.fsync(fd)
             finally:
                 os.close(fd)
+        cache("pin", 0, 4096)
+        for selection in ([huge], [dest, str(len(expected)), "1"], [tree]):
+            failed = subprocess.run([fs, "cache", "pin", *selection], capture_output=True)
+            require(failed.returncode > 0, "accepted oversize selection, out-of-bounds range or directory")
+        require(cache("stats")["pinned"] == 4096, "failed selection displaced an existing pin")
+        gc = json.loads(subprocess.check_output([fs, "gc", dest]))
+        require(gc["resets"] > 0 and gc["relocated"] > 0 and gc["pinned"] == 4096, "live GC")
+        require(dest.read_bytes() == expected, "post-GC content")
         daemon.kill()
         require(daemon.wait(timeout=10) == -9, "daemon did not stop")
+    tier.unlink()
     subprocess.run([fs, "check", "files", *members], check=True)
-    with mounted(fs, members, point):
+    with mounted(fs, members, point, "--manual-only", "--tier", tier):
+        require(not tier.exists(), "mount silently created a replacement tier")
+        require(cache("stats")["resident"] == 0, "cache survived remount")
         require(dest.read_bytes() == expected and not temp.exists(), "remount mismatch")
+        require(dest.read_bytes() == expected and cache("stats")["resident"] == 0, "manual-only mount")
         require(not source.exists() and set(os.listdir(tree)) == {*names, huge.name}, "tree recovery")
         require(huge.stat().st_size == far + 4 and huge.stat().st_blocks * 512 < 5 * 2**20, "sparse accounting")
         with huge.open("r+b", buffering=0) as f:
@@ -140,7 +175,7 @@ def run(directory, layout):
     subprocess.run([fs, "check", "files", *members], check=True)
     require(not os.path.ismount(point), "still mounted")
     shutil.rmtree(root)
-    print(f"PASS {layout} FUSE nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink")
+    print(f"PASS {layout} FUSE cache ioctl, GC, tier loss, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink")
 
 
 def legacy_readonly(directory, old):
@@ -169,6 +204,8 @@ def legacy_readonly(directory, old):
         subprocess.run([fs, "check", "files", *members], check=True)
         with mounted(fs, members, point):
             require((point / "old").read_bytes() == expected, "v1 recovery failed")
+            failed = subprocess.run([fs, "gc", point / "old"], capture_output=True)
+            require(failed.returncode > 0, "read-only legacy mount allowed collection")
             try:
                 (point / "new").write_bytes(b"unexpected")
             except OSError as exc:

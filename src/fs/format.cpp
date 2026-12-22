@@ -38,7 +38,7 @@ shora_fs::shora_fs(stripe_array& array, std::string volume, mode access, std::ui
     const auto zones = array.report_volume(volume_);
     require(!zones.empty(), errc::invalid, "empty volume");
     zone_length_ = zones.front().length;
-    zone_count_ = zones.size();
+    streams_.resize(zones.size(), stream::unknown);
     std::uint64_t capacity = 0;
     for (const auto& z : zones)
     {
@@ -83,6 +83,14 @@ shora_fs::shora_fs(stripe_array& array, std::string volume, mode access, std::ui
         );
     }
     load();
+    for (auto& entry : nodes_)
+    {
+        entry.second.version = transaction_;
+    }
+    if (access != mode::check)
+    {
+        configure_cache(16_MiB);
+    }
     require(!writable_ || array.index_writable(index_), errc::read_only, "filesystem requires a writable array");
 }
 

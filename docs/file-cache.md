@@ -110,11 +110,14 @@ The operating system and storage layers may cache or combine reads independently
 - A newer version retires old pages and pins. An in-flight read can finish on its original
   snapshot. A retired fill cannot repopulate the cache. A manual fill invalidated during I/O
   reports `errc::unavailable`. Pinning affects eviction only. It never substitutes for FLUSH,
-  FUA or a future filesystem fsync.
+  FUA or filesystem fsync.
 
 The native stripe cache and the [translated-record cache](rfcs/0014-disposable-block-record-cache.md)
-operate below file identity. A ublk export does not see the paths of XFS or Btrfs files. Mounted
-shoraFS integration remains on the [roadmap](roadmap.md).
+operate below file identity. A ublk export does not see the paths of XFS or Btrfs files. [Mounted
+shoraFS controls](shorafs.md#cache-and-collection) use the same cache.
+The filesystem calls `retire(id)` after permanently superseding a content
+version. This preserves the external attachment for other files. Use
+`invalidate(id)` if the same version may be selected again.
 [Tests](../tests/cache/file_cache_test.cpp) cover regular files, native reads, pressure and invalidation.
 
 ## Optional clean tier
@@ -130,7 +133,11 @@ cache.prefetch(selected, 0, 8192);
 auto bytes = cache.read(selected, 0, 4096);
 ```
 
-Missing checksums bypass the tier. The key includes file ID, version, size,
+Alternatively a verified loader can opt in with `file.verified_reads`.
+shoraFS does this after checking the backing extents. Promotion records
+the expected padded page checksum in RAM, keyed by identity and page with
+at most one entry per external slot. Collisions or a new attachment can
+cause misses. Missing checksums bypass the tier. The key includes file ID, version, size,
 page number, checksum and a fresh attachment. The snapshot reader remains
 responsible for returning verified data. A second touch or explicit warm
 can populate the tier. A first-touch scan may probe it but writes no

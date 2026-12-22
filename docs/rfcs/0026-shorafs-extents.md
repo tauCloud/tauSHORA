@@ -88,8 +88,9 @@ slots within the same edit. The array journal and CoW pages keep previous
 versions reachable for recovery. Removing a file or a long suffix detaches
 the chain without a journal deletion for every extent. The mount reconstructs
 free slots as the complement of the reachable graph below the high water
-mark. Stale records there have no authority. The underlying data zones are
-never reset by this version. Metadata slot reuse does not reclaim payloads.
+mark. Stale records there have no authority. Metadata slot reuse alone does not reclaim payloads.
+The initial S3 implementation left the data zones intact. [RFC 0027](0027-shorafs-gc.md)
+adds relocation and reset without changing the format.
 
 After array replay, traverse the inode, name and extent chains iteratively.
 Validate record checksums, types, padding, ownership, slot uniqueness, count,

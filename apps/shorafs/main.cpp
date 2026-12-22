@@ -1,14 +1,20 @@
-// RFC 0026. Experimental foreground mount on regular-file members only.
+// RFC 0026 and 0027. Experimental foreground mount on regular-file members only.
 #define FUSE_USE_VERSION 35 // NOLINT(readability-identifier-naming) Required by libfuse.
+#include <tau/shora/cache/record_cache.hpp>
+#include <tau/shora/device/file_device.hpp>
 #include <tau/shora/device/file_zoned.hpp>
+#include <tau/shora/fs/control.hpp>
 #include <tau/shora/fs/shora_fs.hpp>
 
 #include <array>
 #include <cerrno>
 #include <charconv>
+#include <cstring>
 #include <iostream>
 
 #include <fcntl.h>
+#include <linux/magic.h>
+#include <sys/vfs.h>
 #include <unistd.h>
 
 #include <fuse_lowlevel.h>
@@ -111,9 +117,166 @@ void release(mount_state& state, fuse_ino_t ino)
     }
 }
 
+fs_control control(shora_fs& fs, fuse_ino_t ino, const fs_control& in)
+{
+    using op = fs_control::operation;
+    using action = shora_fs::selection;
+    auto file = fs.stat(ino);
+    require(in.version == 1 && file && !file->directory, errc::invalid, "invalid control request");
+    std::optional<std::uint64_t> length;
+    if (in.length != UINT64_MAX)
+    {
+        length = in.length;
+    }
+    if (in.action == op::stats || in.action == op::collect || in.action == op::drop)
+    {
+        require(!in.offset && !length, errc::invalid, "unexpected range");
+    }
+    switch (in.action)
+    {
+        case op::stats:
+            break;
+        case op::prefetch:
+            fs.cache_file(ino, action::prefetch, in.offset, length);
+            break;
+        case op::pin:
+            fs.cache_file(ino, action::pin, in.offset, length);
+            break;
+        case op::unpin:
+            fs.cache_file(ino, action::unpin, in.offset, length);
+            break;
+        case op::drop:
+            fs.cache_file(ino, action::drop);
+            break;
+        case op::collect:
+            fs.collect();
+            break;
+        default:
+            throw error(errc::invalid, "unknown filesystem operation");
+    }
+    auto c = fs.cache_stats();
+    auto s = fs.stats();
+    return {
+        1,
+        in.action,
+        in.offset,
+        in.length,
+        c.capacity_bytes,
+        c.resident_bytes,
+        c.pinned_bytes,
+        c.hits,
+        c.misses,
+        c.promotions,
+        s.capacity,
+        s.live,
+        s.written,
+        s.reserve,
+        s.resets,
+        s.relocated,
+        s.reclaimed
+    };
+}
+
+std::uint64_t number(std::string_view arg)
+{
+    std::uint64_t n = 0;
+    auto [ptr, ec] = std::from_chars(arg.data(), arg.data() + arg.size(), n);
+    require(ec == std::errc{} && ptr == arg.data() + arg.size(), errc::invalid, "expected unsigned decimal bytes");
+    return n;
+}
+
+int client(int argc, char** argv)
+{
+    using op = fs_control::operation;
+    bool gc = std::string_view(argv[1]) == "gc";
+    require(
+        gc ? argc == 3 : argc == 4 || argc == 6,
+        errc::invalid,
+        "usage: shorafs gc FILE or shorafs cache ACTION FILE [OFFSET LENGTH]"
+    );
+    fs_control msg;
+    if (gc)
+    {
+        msg.action = op::collect;
+    }
+    else
+    {
+        const std::map<std::string_view, op> actions{
+            {"pin", op::pin},
+            {"unpin", op::unpin},
+            {"prefetch", op::prefetch},
+            {"drop", op::drop},
+            {"stats", op::stats}
+        };
+        require(actions.contains(argv[2]), errc::invalid, "expected pin, unpin, prefetch, drop or stats");
+        msg.action = actions.at(argv[2]);
+        if (argc == 6)
+        {
+            require(msg.action != op::drop && msg.action != op::stats, errc::invalid, "unexpected range");
+            msg.offset = number(argv[4]);
+            msg.length = number(argv[5]);
+            require(msg.length != UINT64_MAX, errc::invalid, "reserved length");
+        }
+    }
+    int fd = ::open(argv[gc ? 2 : 3], O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0)
+    {
+        throw std::system_error(errno, std::generic_category(), "open mounted file");
+    }
+    struct statfs mounted{};
+    struct stat file{};
+    if (::fstatfs(fd, &mounted) || mounted.f_type != FUSE_SUPER_MAGIC || ::fstat(fd, &file) || !S_ISREG(file.st_mode))
+    {
+        ::close(fd);
+        throw error(errc::invalid, "expected regular file on a shoraFS mount");
+    }
+    int rc = ::ioctl(fd, fs_ioctl, &msg);
+    int code = errno;
+    ::close(fd);
+    if (rc < 0)
+    {
+        throw std::system_error(code, std::generic_category(), "shoraFS ioctl");
+    }
+    std::cout << R"({"capacity":)" << msg.capacity << R"(,"resident":)" << msg.resident << R"(,"pinned":)" << msg.pinned
+              << R"(,"hits":)" << msg.hits << R"(,"misses":)" << msg.misses << R"(,"promotions":)" << msg.promotions
+              << R"(,"volume":)" << msg.volume << R"(,"live":)" << msg.live << R"(,"written":)" << msg.written
+              << R"(,"reserve":)" << msg.reserve << R"(,"resets":)" << msg.resets << R"(,"relocated":)" << msg.relocated
+              << R"(,"reclaimed":)" << msg.reclaimed << "}\n";
+    return 0;
+}
+
 fuse_lowlevel_ops operations()
 {
     fuse_lowlevel_ops ops{};
+    ops.ioctl = [](fuse_req_t req,
+                   fuse_ino_t ino,
+                   unsigned cmd,
+                   void*,
+                   fuse_file_info*,
+                   unsigned flags,
+                   const void* data,
+                   size_t size,
+                   size_t out)
+    {
+        request(
+            req,
+            [&](mount_state& state)
+            {
+                if (cmd != fs_ioctl || (flags & FUSE_IOCTL_UNRESTRICTED))
+                {
+                    return fuse_reply_err(req, ENOTTY);
+                }
+                if (size != sizeof(fs_control) || out != sizeof(fs_control))
+                {
+                    return fuse_reply_err(req, EINVAL);
+                }
+                fs_control input;
+                std::memcpy(&input, data, sizeof(input));
+                auto result = control(state.fs, ino, input);
+                return fuse_reply_ioctl(req, 0, &result, sizeof(result));
+            }
+        );
+    };
     ops.lookup = [](fuse_req_t req, fuse_ino_t parent, const char* name)
     {
         request(
@@ -472,7 +635,34 @@ int main(int argc, char** argv)
     try
     {
         const std::string_view op = argc > 1 ? argv[1] : "";
+        if (op == "cache" || op == "gc")
+        {
+            return client(argc, argv);
+        }
         int first = op == "mount" ? 4 : 3;
+        std::size_t cache_bytes = 16_MiB;
+        bool automatic = true;
+        std::string tier;
+        while (op == "mount" && first < argc && std::string_view(argv[first]).starts_with("--"))
+        {
+            std::string_view option = argv[first++];
+            if (option == "--manual-only")
+            {
+                automatic = false;
+            }
+            else if (option == "--cache-bytes" && first < argc)
+            {
+                cache_bytes = number(argv[first++]);
+            }
+            else if (option == "--tier" && first < argc)
+            {
+                tier = argv[first++];
+            }
+            else
+            {
+                throw error(errc::invalid, "unknown or incomplete mount option");
+            }
+        }
         std::uint32_t pages = 0;
         if (op == "mkfs" && argc > 4 && std::string_view(argv[3]) == "--metadata-pages")
         {
@@ -522,6 +712,19 @@ int main(int argc, char** argv)
             );
             if (op == "mount")
             {
+                std::shared_ptr<record_cache> external;
+                if (!tier.empty())
+                {
+                    try
+                    {
+                        external = record_cache::open(file_device::open(tier, true));
+                    }
+                    catch (const error& e)
+                    {
+                        std::cerr << "Ignoring unavailable clean cache file: " << e.what() << '\n';
+                    }
+                }
+                fs.configure_cache(cache_bytes, automatic, std::move(external));
                 serve(fs, argv[3]);
             }
             if (fs.writable())

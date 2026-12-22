@@ -19,8 +19,11 @@ public:
         // Return exactly the requested bytes or throw. Called synchronously without the cache lock.
         std::function<byte_buffer(std::uint64_t offset, std::size_t length)> read_at;
         // Optional trusted CRC32C per page number, zero-padding the final page to 4 KiB.
-        // Without a snapshot checksum the external tier is bypassed.
+        // Without an explicit or learned checksum the external tier is bypassed.
         std::function<std::uint32_t(std::uint64_t)> page_checksum = {};
+        // Opt in only for a loader verifying every extent. Learn expected
+        // page checksums from verified fills, never from the external tier.
+        bool verified_reads = false;
     };
 
     struct statistics
@@ -49,6 +52,8 @@ public:
     void prefetch(const file& source, std::uint64_t offset = 0, std::optional<std::uint64_t> length = {});
     void pin(const file& source, std::uint64_t offset = 0, std::optional<std::uint64_t> length = {});
     void unpin(const file& source, std::uint64_t offset = 0, std::optional<std::uint64_t> length = {});
+    // The owner guarantees this version can never be used again.
+    void retire(std::uint64_t id);
     void invalidate(std::uint64_t id);
     void clear();
     statistics stats() const;

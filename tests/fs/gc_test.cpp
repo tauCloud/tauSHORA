@@ -1,0 +1,305 @@
+#include <tau/shora/fs/shora_fs.hpp>
+#include "../support/cases.hpp"
+#include "../support/fixtures.hpp"
+
+namespace tau::shora::test
+{
+namespace
+{
+using mode = shora_fs::mode;
+using select = shora_fs::selection;
+
+void cache_lifecycle()
+{
+    native_rig rig({raid_layout::mirror, 2}, 4096, 9);
+    stripe_array array(rig.metadata.create(), rig.devices, 6, 4096);
+    array.create_volume("files", 6);
+    shora_fs fs(array, "files", mode::format);
+    fs.configure_cache(8192);
+    auto ino = fs.create("hot").ino;
+    auto expected = byte_buffer(4099, 17);
+    fs.write(ino, 0, expected);
+    for (unsigned i = 0; i < 3; ++i)
+    {
+        check(fs.read(ino, 0, 8192) == expected, "hot content");
+    }
+    check(fs.cache_stats().promotions == 2 && fs.cache_stats().hits == 2, "second-touch cache admission");
+    fs.cache_file(ino, select::pin, 4095, 2);
+    fs.rename("hot", "renamed");
+    check(fs.cache_stats().pinned_bytes == 8192, "rename preserves selected pages");
+    fs.cache_file(ino, select::unpin, 0, 1);
+    check(fs.cache_stats().pinned_bytes == 4096, "unpin one touched page");
+    rejects([&] { fs.cache_file(ino, select::pin, 4099, 1); });
+    fs.write(ino, 4096, byte_buffer{9});
+    expected[4096] = 9;
+    check(!fs.cache_stats().resident_bytes && fs.read(ino, 0, 8192) == expected, "overwrite retires pinned version");
+    fs.cache_file(ino, select::pin);
+    fs.truncate(ino, 7);
+    fs.truncate(ino, 4099);
+    expected.resize(7);
+    expected.resize(4099);
+    check(
+        !fs.cache_stats().pinned_bytes && fs.read(ino, 0, 8192) == expected,
+        "truncate does not resurrect cached data"
+    );
+    fs.configure_cache(4096, false);
+    rejects([&] { fs.cache_file(ino, select::pin); });
+    fs.cache_file(ino, select::pin, 0, 4096);
+    check(fs.read(ino, 0, 8192) == expected && fs.cache_stats().pinned_bytes == 4096, "pinned pressure reads through");
+    fs.cache_file(ino, select::drop);
+    fs.cache_file(ino, select::prefetch, 0, 1);
+    check(fs.cache_stats().resident_bytes == 4096 && !fs.cache_stats().pinned_bytes, "manual prefetch");
+    fs.rename(fs.create("new").name, "renamed");
+    check(!fs.cache_stats().resident_bytes, "replacement evicts old victim");
+    rejects([&] { fs.cache_file(ino, select::pin); });
+    auto file = fs.lookup("renamed")->ino;
+    fs.write(file, 0, byte_buffer(4096, 23));
+    fs.cache_file(file, select::pin);
+    fs.unlink("renamed");
+    check(!fs.cache_stats().resident_bytes, "unlink evicts pins");
+    auto dir = fs.mkdir("dir").ino;
+    rejects([&] { fs.cache_file(dir, select::prefetch); });
+
+    cache_rig tier(1);
+    fs.configure_cache(4096, true, tier.cache);
+    ino = fs.create("verified").ino;
+    fs.write(ino, 0, byte_buffer(4100, 8));
+    // Hold the only RAM slot. Demand reads now probe a verified external page.
+    fs.cache_file(ino, select::pin, 0, 4096);
+    for (unsigned i = 0; i < 3; ++i)
+    {
+        check(fs.read(ino, 4096, 4) == byte_buffer(4, 8), "tier short page");
+    }
+    check(tier.cache->stats().hits == 1, "learned tail checksum permits tier hit");
+    tier.device->flush();
+    tier.media->bytes[record_cache::header_size + record_cache::page_size + 1] ^= 1;
+    check(fs.read(ino, 4096, 4) == byte_buffer(4, 8) && tier.cache->stats().corrupt == 1, "corrupt tier bypass");
+    tier.media->online = false;
+    check(fs.read(ino, 4096, 4) == byte_buffer(4, 8) && !tier.cache->stats().enabled, "failed tier bypass");
+    fs.write(ino, 4096, byte_buffer{19});
+    fs.clear_cache();
+    check(fs.read(ino, 4096, 4) == byte_buffer({19, 8, 8, 8}), "no stale bytes after losing all caches");
+}
+
+void packing()
+{
+    native_rig rig({raid_layout::mirror, 2}, 4096, 9);
+    for (auto& m : rig.media)
+    {
+        m = std::make_shared<zoned_media_image>(m->data->identity, physical_geometry{4096, 32, 28, 0, 0}, 9);
+    }
+    rig.restart();
+    stripe_array array(rig.metadata.create(), rig.devices, 6, 4096);
+    array.create_volume("files", 6);
+    shora_fs fs(array, "files", mode::format);
+    auto first = fs.create("a").ino;
+    auto second = fs.create("b").ino;
+    auto third = fs.create("c").ino;
+    fs.write(first, 0, byte_buffer(4096, 1));
+    fs.write(second, 0, byte_buffer(4096, 2));
+    fs.write(first, 0, byte_buffer(4096, 4));
+    fs.write(third, 0, byte_buffer(4096, 3));
+    auto zones = array.report_volume("files");
+    check(
+        zones[0].wp == 3 && zones[1].wp == zones[1].start + 1 && !fs.stats().mixed_bytes,
+        "separate overwrite stream"
+    );
+    fs.cache_file(second, select::pin);
+    check(fs.collect(), "partial zone collection");
+    auto s = fs.stats();
+    check(s.resets == 1 && s.relocated == 8192 && s.reclaimed == 4096 && s.packed_writes == 1, "cross-file pack");
+    check(fs.cache_stats().pinned_bytes == 4096 && fs.read(second, 0, 1) == byte_buffer{2}, "relocation preserves pin");
+    fs.clear_cache();
+    check(
+        fs.read(first, 0, 1) == byte_buffer{4} && fs.read(third, 0, 1) == byte_buffer{3},
+        "relocation preserves payload"
+    );
+    check(!fs.collect(), "no garbage means no reset");
+    fs.unlink("a");
+    fs.unlink("b");
+    fs.unlink("c");
+    while (fs.collect())
+    {
+    }
+    check(!fs.stats().written && !fs.stats().live, "empty zones reclaimed without copying");
+    fs.write(fs.create("full").ino, 0, byte_buffer(140 * 4_KiB, 1));
+    rejects([&] { fs.write(fs.create("extra").ino, 0, byte_buffer(4096, 1)); });
+    check(
+        fs.stats().refused == 1 && fs.stats().written == fs.stats().capacity - fs.stats().reserve,
+        "hold final reserve"
+    );
+}
+
+void steady(raid_layout layout)
+{
+    native_rig rig({layout, 4}, 4096, 44);
+    byte_buffer expected;
+    {
+        stripe_array array(rig.metadata.create(), rig.devices, 40, 4096);
+        array.create_volume("files", 40);
+        shora_fs fs(array, "files", mode::format);
+        auto f = fs.create("hot").ino;
+        auto zone = fs.stats().capacity / 40;
+        expected.resize(zone * 38, 0x43);
+        for (unsigned i = 0; i < 38; ++i)
+        {
+            fs.write(f, i * zone, std::span(expected).subspan(i * zone, zone));
+        }
+        fs.sync();
+        for (unsigned i = 0; i < 200; ++i)
+        {
+            auto offset = (i * 17ULL % 32) * 4096;
+            auto data = byte_buffer(4096, static_cast<std::uint8_t>(i));
+            fs.write(f, offset, data);
+            std::ranges::copy(data, std::span(expected).subspan(offset).begin());
+            if (i % 31 == 0)
+            {
+                fs.sync();
+            }
+        }
+        fs.sync();
+        auto s = fs.stats();
+        check(s.live * 100 == s.capacity * 95 && s.resets && s.pressure && !s.refused, "95 percent steady GC");
+        check(fs.read(f, 0, expected.size()) == expected, "whole file after collection");
+    }
+    rig.restart(layout == raid_layout::stripe ? std::set<unsigned>{} : std::set<unsigned>{0});
+    stripe_array array(checkpoint_store::assemble(rig.metadata.devices, false), rig.devices);
+    shora_fs fs(array, "files", mode::check);
+    check(fs.read(2, 0, expected.size()) == expected, "reopen with no cache after steady writes");
+    rejects([&] { fs.collect(); });
+}
+
+// The first zone contains two live pieces and one stale piece. All other
+// foreground space is consumed. Interrupt both relocation packs, the barrier,
+// the reset and a checkpoint after reuse. No cache accompanies the survivors.
+void gc_cuts()
+{
+    native_rig base({raid_layout::mirror, 2}, 4096, 7);
+    for (auto& m : base.media)
+    {
+        m = std::make_shared<zoned_media_image>(m->data->identity, physical_geometry{4096, 512, 512, 0, 0}, 7);
+    }
+    base.restart();
+    const byte_buffer old(64_KiB, 0x31);
+    const byte_buffer hot(64_KiB, 0x55);
+    const byte_buffer cold(2_MiB - 64_KiB, 0xa7);
+    const byte_buffer filler(2_MiB, 0x7e);
+    const byte_buffer again(64_KiB, 0x1f);
+    {
+        stripe_array array(base.metadata.create(), base.devices, 4, 64_KiB);
+        array.create_volume("files", 4);
+        shora_fs fs(array, "files", mode::format);
+        fs.write(fs.create("hot").ino, 0, old);
+        fs.write(fs.create("cold").ino, 0, cold);
+        fs.write(fs.create("filler").ino, 0, filler);
+        fs.write(2, 0, hot);
+        fs.sync();
+        array.close();
+    }
+    auto exercise = [&](native_rig& rig, unsigned& ack, std::optional<fault_plan> plan)
+    {
+        stripe_array array(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
+        shora_fs fs(array, "files", mode::mount);
+        cache_rig tier(8);
+        fs.configure_cache(64_KiB, true, tier.cache);
+        fs.cache_file(3, select::pin, 0, 64_KiB);
+        tier.media->online = false;
+        auto& scheduler = *rig.metadata.scheduler;
+        auto start = scheduler.events;
+        if (plan)
+        {
+            plan->event += start;
+            scheduler.plan = plan;
+        }
+        check(fs.collect() && fs.stats().packed_writes == 2, "multi-pack collection");
+        ack = 1;
+        fs.write(2, 0, again);
+        fs.sync();
+        ack = 2;
+        array.checkpoint();
+        return scheduler.events - start;
+    };
+    native_rig control(base);
+    unsigned ack = 0;
+    auto events = exercise(control, ack, {});
+    check(events && ack == 2, "GC cut control");
+    unsigned cases = 0;
+    unsigned degraded = 0;
+    unsigned resumes = 0;
+    auto verify = [&](shora_fs& fs)
+    {
+        auto actual = fs.read(2, 0, hot.size());
+        check((ack < 2 && actual == hot) || (ack >= 1 && actual == again), "GC preserves acknowledged hot version");
+        check(
+            fs.read(3, 0, cold.size()) == cold && fs.read(4, 0, filler.size()) == filler,
+            "live files survive evacuation"
+        );
+    };
+    for (auto fault : {fault_kind::crash_before, fault_kind::crash_after, fault_kind::torn, fault_kind::dropped})
+    {
+        for (std::size_t point = 0; point < events; ++point)
+        {
+            native_rig live(base);
+            ack = 0;
+            bool fired = false;
+            try
+            {
+                exercise(live, ack, fault_plan{point, fault, 1024});
+            }
+            catch (const power_cut_event&)
+            {
+                fired = true;
+            }
+            check(fired, "scheduled GC interruption fired");
+            for (auto policy :
+                 {power_cut_policy::drop_all,
+                  power_cut_policy::persist_all,
+                  power_cut_policy::prefix,
+                  power_cut_policy::random_subset})
+            {
+                auto image = live.fork(policy, point + 13);
+                {
+                    stripe_array array(checkpoint_store::assemble(image.metadata.devices, false), image.devices);
+                    shora_fs fs(array, "files", mode::check);
+                    verify(fs);
+                }
+                ++cases;
+                for (unsigned missing : {0U, 1U})
+                {
+                    image.restart({missing});
+                    stripe_array array(checkpoint_store::assemble(image.metadata.devices, false), image.devices);
+                    shora_fs fs(array, "files", mode::check);
+                    verify(fs);
+                    ++degraded;
+                }
+                if (policy == power_cut_policy::drop_all && !ack)
+                {
+                    image.restart();
+                    stripe_array array(checkpoint_store::assemble(image.metadata.devices), image.devices);
+                    shora_fs fs(array, "files", mode::mount);
+                    fs.collect();
+                    fs.write(2, 0, again);
+                    fs.sync();
+                    check(fs.read(2, 0, again.size()) == again, "resumed GC can write and sync");
+                    ++resumes;
+                }
+            }
+        }
+    }
+    check(resumes > 0 && cases == events * 16, "GC replay coverage");
+    std::cout << "  shoraFS GC recovery cases=" << cases << " degraded=" << degraded << " resumes=" << resumes
+              << " sites=" << events << '\n';
+}
+} // namespace
+
+void shorafs_gc_tests()
+{
+    cache_lifecycle();
+    packing();
+    gc_cuts();
+    for (auto layout : {raid_layout::stripe, raid_layout::raid10, raid_layout::raid5, raid_layout::raid6})
+    {
+        steady(layout);
+    }
+}
+} // namespace tau::shora::test

@@ -19,6 +19,8 @@ What exists today:
 - **[shoraFS](shorafs.md)** runs as a single-threaded FUSE prototype on an exclusively leased
   native volume. Payloads append in zones. Inodes, parent links and extents share the
   [format 2](rfcs/0026-shorafs-extents.md) index and array journal.
+  [Filesystem GC](rfcs/0027-shorafs-gc.md) relocates live extents and
+  flushes their mappings before resetting a zone.
 - **Pools**: several groups behind one catalog, with whole-zone volume extents, growth, cross-group
   zone moves and capacity-weighted balance (`storage_pool`).
 - **Translated block volumes**: random 4 KiB writes turned into append-only records in native zones,
@@ -274,8 +276,10 @@ Translated volumes keep a decoded map-page cache (4,096 pages per volume in the 
 **File reads.** A caller with a stable file ID and a versioned, verified reader can share
 `file_cache` across its reads. It keeps clean 4 KiB pages, a bounded history for second-touch
 admission and a separate set of pins within the same capacity. An invalidated generation
-cannot publish an in-flight fill. A block export has no file identities. Integration with
-shoraFS is scheduled for S4.
+cannot publish an in-flight fill. A block export has no file identities. shoraFS ties each
+snapshot to an inode and content transaction. Its mounted control API
+uses an open regular file for range selection. Recovery works with an
+empty RAM cache and no external tier.
 
 ## Jobs
 
