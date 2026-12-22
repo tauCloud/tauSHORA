@@ -756,6 +756,7 @@ void stripe_array::publish()
         stats.last_commit = store_.last_commit_;
         stats.last_capture_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(captured_at - started).count();
         stats.last_barrier_ns = std::chrono::duration_cast<std::chrono::nanoseconds>(drained_at - captured_at).count();
+        stats.checkpoint_flush_ns += stats.last_barrier_ns + stats.last_commit.flush_ns;
         // Bracket the monotonic interval on fio's job_start wall clock.
         stats.last_publish_unix_ns =
             std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::system_clock::now().time_since_epoch())

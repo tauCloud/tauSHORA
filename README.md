@@ -20,9 +20,11 @@ passed. Physical power-loss testing is still pending. Use disposable media for e
    read-only checker.
    The [mounted cache controls](docs/shorafs.md#cache-and-collection) let
    callers warm and pin files or ranges alongside automatic hot-page admission.
-   An optional SSD tier stores verified clean copies. [95% occupancy retests](docs/shorafs-gc.md)
-   show high GC latency under uniform overwrites. Network export and the
-   object/extent API remain future work.
+   An optional SSD tier stores verified clean copies. Writable mounts can
+   [defer physical reset](docs/rfcs/0029-shorafs-deferred-reset.md) after
+   durable release. [95% occupancy tests](docs/shorafs-reset.md) track
+   per-request journal, flush and reclamation costs. Network export and
+   the object/extent API remain future work.
 
 Ordinary writes can complete in volatile memory. A successful FLUSH or FUA
 protects the covered data on HDD members. See the [durability contract](docs/durability.md).

@@ -32,6 +32,9 @@ power-cut tests have not been run (see "Limits of the evidence").
    check, a group of logical releases can share a durable commit with the
    pending mapping changes. Physical reclamation follows that commit.
    This ordering also covers unlinks and wholly dead zones.
+   [Deferred reset](rfcs/0029-shorafs-deferred-reset.md) pins released
+   bands across member I/O. A worker failure requires reassembly. Flush
+   can acknowledge a new generation before its predecessor is erased.
 
 ## Terms
 

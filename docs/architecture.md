@@ -23,6 +23,8 @@ What exists today:
   up to four zones and publish the logical releases with the mapping
   changes. Durable band ownership protects physical data until commit.
   An idle worker shares the single request lock with the FUSE loop.
+  A separate [reset worker](rfcs/0029-shorafs-deferred-reset.md) holds
+  retired bands out of allocation until member resets complete.
 - **Pools**: several groups behind one catalog, with whole-zone volume extents, growth, cross-group
   zone moves and capacity-weighted balance (`storage_pool`).
 - **Translated block volumes**: random 4 KiB writes turned into append-only records in native zones,

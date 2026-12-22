@@ -5,6 +5,7 @@
 #include <tau/shora/device/file_zoned.hpp>
 #include <tau/shora/fs/control.hpp>
 #include <tau/shora/fs/maintenance.hpp>
+#include <tau/shora/io/engine.hpp>
 
 #include <array>
 #include <cerrno>
@@ -699,7 +700,13 @@ int main(int argc, char** argv)
             }
         }
         auto devices = open_zoned_files(paths, writable);
-        stripe_array array(checkpoint_store::assemble(devices.metadata, writable), devices.data);
+        array_options options;
+        if (writable && op == "mount")
+        {
+            options.deferred_reset_limit = 8;
+            options.io = std::make_shared<io::engine>(io::backend::threads);
+        }
+        stripe_array array(checkpoint_store::assemble(devices.metadata, writable), devices.data, options);
         {
             shora_fs fs(
                 array,

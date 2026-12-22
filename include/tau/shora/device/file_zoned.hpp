@@ -39,6 +39,11 @@ public:
         return geometry_;
     }
 
+    bool concurrent_reset() const noexcept override
+    {
+        return true;
+    }
+
     bool write_enabled() const override
     {
         return file_->write_enabled() && !poisoned_;

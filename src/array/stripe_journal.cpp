@@ -213,6 +213,8 @@ void stripe_array::commit_captured(std::unique_lock<ranked_shared_mutex>& state,
         publish();
         return;
     }
+    using clock = std::chrono::steady_clock;
+    const auto started = clock::now();
     // Capture (4.4): pointer swaps only, O(dirty zones + dirty indexes); nothing is encoded or hashed.
     std::vector<captured_zone> zones;
     std::vector<captured_index> indexes;
@@ -348,11 +350,27 @@ void stripe_array::commit_captured(std::unique_lock<ranked_shared_mutex>& state,
         }
         // J1: the stripes the deltas reference sit in the members' volatile caches until the barrier
         // flushes each written flush domain once. Tails live in the transaction itself.
-        journal_writer_->commit(store_, txn, [this] { data_barrier(false); });
+        clock::time_point flushing;
+        clock::time_point publishing;
+        journal_writer_->commit(
+            store_,
+            txn,
+            [&]
+            {
+                flushing = clock::now();
+                data_barrier(false);
+                publishing = clock::now();
+            }
+        );
         if (!txn.empty())
         {
+            const auto done = clock::now();
             ++journal_commits_;
             const std::scoped_lock lock(sync_->pending);
+            using ns = std::chrono::nanoseconds;
+            sync_->stats.journal_prepare_ns += std::chrono::duration_cast<ns>(flushing - started).count();
+            sync_->stats.journal_flush_ns += std::chrono::duration_cast<ns>(publishing - flushing).count();
+            sync_->stats.journal_fua_ns += std::chrono::duration_cast<ns>(done - publishing).count();
             ++sync_->stats.journal_transactions;
             sync_->stats.journal_groups += txn.groups();
         }

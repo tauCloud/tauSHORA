@@ -144,6 +144,17 @@ struct array_options
     // Optional per-index target for disjoint COW extents at an existing
     // commit boundary. Zero keeps the page and journal limits alone.
     std::uint32_t checkpoint_run_target = 0;
+    // B1 quarantine for leased batch releases on unlimited-open/active members.
+    // Zero reclaims inline. Positive bounds queued plus executing physical bands.
+    std::uint32_t deferred_reset_limit = 0;
+
+    struct reset_event
+    {
+        std::uint64_t ticket, band, queued_ns, service_ns;
+    };
+
+    // Optional diagnostic sink on the reset worker. Do not block or reenter the array.
+    std::function<void(reset_event)> reset_observer;
 };
 
 struct durability_wait_stats
@@ -161,6 +172,11 @@ struct stripe_concurrency_stats
     checkpoint_store::commit_times last_commit;
     std::uint64_t last_capture_ns = 0, last_barrier_ns = 0, last_publish_unix_ns = 0;
     std::uint64_t last_checkpoint_runs = 0, max_checkpoint_runs = 0;
+    // Disjoint journal stages. Checkpoint flush is a subset of checkpoint_ns.
+    std::uint64_t journal_prepare_ns = 0, journal_flush_ns = 0, journal_fua_ns = 0, checkpoint_flush_ns = 0;
+    std::uint64_t inline_resets = 0, inline_reset_ns = 0;
+    std::uint64_t resets_queued = 0, resets_done = 0, resets_failed = 0, reset_peak = 0;
+    std::uint64_t reset_service_ns = 0, reset_waits = 0, reset_wait_ns = 0;
     std::uint64_t journal_transactions = 0;
     std::uint64_t journal_groups = 0; // logical groups, independent of replica count
     // Successful waits for a durability target. Clean FLUSHes and zone management do not wait here.
@@ -429,6 +445,9 @@ public:
         std::span<const std::uint32_t> indexes,
         const std::shared_ptr<void>& lease
     );
+    // Wait for already queued physical releases, surfacing worker failure.
+    // Logical durability (FLUSH) never needs a successful physical reset.
+    void drain_resets();
     // CMR index arenas share the native checkpoint and its writer lease.
     void create_index(
         const std::string& owner,
@@ -815,6 +834,11 @@ private:
     // The commit thread (7.4).
     void commit_loop();
     void stop_commit_thread() noexcept;
+    void reset_loop() noexcept;
+    void stop_resets() noexcept;
+    void queue_reset(std::uint32_t band);
+    void wait_resets(std::uint64_t below);
+    std::uint32_t allocate_band(std::uint32_t index);
     // array_options::test_hook, if set.
     bool test_point(const char* point, std::uint64_t value = 0) const;
     // Any failure after admission poisons the array (2.7): sets the flag under L8 and wakes every

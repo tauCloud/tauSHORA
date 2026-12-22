@@ -26,6 +26,13 @@ struct physical_geometry
 class zoned_device : public storage_device
 {
 public:
+    // Can a dedicated reset queue operate on a quarantined zone while the
+    // primary queue performs I/O (including flush) on other zones?
+    virtual bool concurrent_reset() const noexcept
+    {
+        return false;
+    }
+
     // Largest contiguous write to queue within a single zone. A larger value opts
     // both write_run() and descriptor writes into runs beyond the normal 2 MiB.
     // A power of two, at least 2 MiB. Ordinary write() keeps its original limit.

@@ -467,3 +467,8 @@ It creates disposable file-backed members and needs no hardware access.
 The [batch GC retest](../docs/shorafs-gc.md) adds alternating old/new
 binary runs on identical traces. The verifier also checks adaptive
 reserve accounting, foreground and background batch counts and lock waits.
+
+The [deferred reset retest](../docs/shorafs-reset.md) compares depths zero
+and eight on 80 and 320 MiB volumes. The [runner](shorafs-reset.py) saves
+individual requests, checks ticket sequences, and produces window and
+tail tables. The three-argument benchmark invocation remains available.

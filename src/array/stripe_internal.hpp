@@ -8,6 +8,7 @@
 #include <atomic>
 #include <bit>
 #include <condition_variable>
+#include <deque>
 #include <list>
 #include <set>
 #include <thread>
@@ -327,6 +328,22 @@ struct stripe_array::concurrency
     bool stop = false;          // the commit thread must exit
     stripe_concurrency_stats stats;
     std::thread committer;
+
+    // L8. Single producer under jobs. The consumer never takes jobs, commit,
+    // state or zone locks, so allocation can wait for it with L4 exclusive.
+    struct reset_job
+    {
+        std::uint64_t ticket = 0;
+        std::uint32_t band = 0;
+        std::chrono::steady_clock::time_point queued;
+    };
+
+    std::deque<reset_job> resets;
+    std::condition_variable_any reset_changed;
+    std::unique_ptr<io::engine> reset_io; // stable until a drained membership change
+    std::thread resetter;
+    std::exception_ptr reset_error;
+    bool reset_stop = false;
     io::buffer_pool runs{64_MiB}; // the tickets' member write buffers (7.3)
 
     // The recovery remap job (5.4, S1-13). L3d: the zone it copies (busy, needs_remap) or no_band, the band it
@@ -468,7 +485,8 @@ public:
     {
         write,
         keep,
-        unless_paused
+        unless_paused,
+        batch_release // write staged batches, allow earlier quarantined resets to progress
     };
 
     // `bands`: the job may change members or move bands (replacement, rebuild, maintenance, repair).
@@ -487,6 +505,10 @@ public:
         {
         }
         jobs_.lock();
+        if (staged != staged_batches::batch_release && self.options_.deferred_reset_limit)
+        {
+            self.drain_resets();
+        }
         {
             std::unique_lock lock(sync_.pending);
             // Fairness: requests that waited while the previous job held admission closed enter first,
@@ -500,7 +522,8 @@ public:
             // is staged meanwhile, and the batches this thread submits are its own to complete.
             const bool paused =
                 (array.rebuild_ && array.rebuild_->paused) || (array.maintenance_ && array.maintenance_->paused);
-            const bool write = staged == staged_batches::write || (staged == staged_batches::unless_paused && !paused);
+            const bool write = staged == staged_batches::write || staged == staged_batches::batch_release
+                               || (staged == staged_batches::unless_paused && !paused);
             for (;;)
             {
                 drain(self);

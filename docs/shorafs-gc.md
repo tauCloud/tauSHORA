@@ -6,6 +6,9 @@
 · [After](../benchmarks/results/s4-gc-after.csv)
 · [tmpfs controls](../benchmarks/results/s4-gc-ram.csv)
 
+The [follow-up](shorafs-reset.md) measures asynchronous physical reset
+and per-request commit phases on two volume sizes.
+
 ## Findings
 
 Each run maintained 95% live occupancy and recovered the complete contents.

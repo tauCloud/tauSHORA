@@ -344,6 +344,7 @@ bool stripe_array::remap_start(const zone_mapping& z)
         }
         while (!spare && spare.code() == errc::no_space && bands_.claimed() != 0)
         {
+            require_live(); // A failed reset leaves its band pinned until reassembly.
             std::this_thread::yield();
             spare = bands_.allocate(band_allocator::purpose::spare, band_allocator::scratch_owner);
         }

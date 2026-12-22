@@ -5,6 +5,7 @@ import runpy
 import unittest
 
 ROOT = Path(__file__).resolve().parent
+RESET = runpy.run_path(str(ROOT / "shorafs-reset.py"))
 STEADY = runpy.run_path(str(ROOT / "shorafs-steady.py"))
 
 
@@ -14,6 +15,30 @@ def records(backend, prefix="s4-shorafs"):
 
 
 class SteadyTests(unittest.TestCase):
+    def test_physical_reset_matrix(self):
+        rows = records("windows", "s4-reset")
+        tails = records("tails", "s4-reset")
+        RESET["check"](rows, tails)
+        for field, value in (("stalls", "1025"), ("p999_us", "0"), ("queued", "1234"), ("peak", "9"),
+                             ("checkpoint_flush_ns", "999999999999"), ("gc", "0")):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                RESET["check"]([{**rows[0], field: value}, *rows[1:]], tails)
+        for broken in (tails[:-1], tails + tails[:1], [dict(tails[0], wait_ns="999999999999"), *tails[1:]]):
+            with self.assertRaises(ValueError):
+                RESET["check"](rows, broken)
+
+    def test_reset_request_accounting(self):
+        verify = RESET["verify_request"]
+        row = {k: 0 for k in RESET["TOTALS"]}
+        row.update(us=1000, lock_us=10, gc=1, queued=1, peak=1, service_ns=2000000,
+                   max_service_ns=2000000, wait_ns=500000, checkpoint_ns=490000, checkpoint_flush_ns=250000)
+        # Overlapping background service and nested flush must not be added to wall time.
+        verify(row, 8)
+        for field, value in (("inline", 1), ("queued", 0), ("wait_ns", 501000), ("us", "nan"),
+                             ("checkpoint_flush_ns", 490001), ("max_service_ns", 2000001)):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                verify({**row, field: value}, 8)
+
     def test_controls(self):
         ram, disk = records("ram"), records("disk")
         STEADY["check"](ram, "ram")

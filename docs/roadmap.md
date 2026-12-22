@@ -230,13 +230,13 @@ memory and broader POSIX coverage remain open.
 [Batch GC](rfcs/0028-shorafs-batch-gc.md) adds shared publication,
 idle maintenance, adaptive reserves and region-based write history. All four emulated layouts
 passed the mounted cache-loss test and 95% occupancy regression. The
-[RAID10 retest](shorafs-gc.md) measures 95% live data with the same
-seeds on both builds. With other tests stopped, hot and uniform throughput
-improved by 38% and 21%. Uniform overwrites still incurred 12.66× logical
-amplification and a maximum 1.16 s write stall.
-Next measure larger volumes with more than two zones of free capacity,
-isolate foreground waits during physical reset and repeat before hardware
-qualification.
+[batch GC retest](shorafs-gc.md) motivated [deferred physical reset](rfcs/0029-shorafs-deferred-reset.md).
+The [paired 80 and 320 MiB runs](shorafs-reset.md) split write, sync and
+reset costs. At 95% on the larger volume, uniform throughput improved
+35% and write p99 fell 21%. Hot write p99 regressed. A small-volume sync
+still stalled for 2.13 s. Next isolate journal FUA and checkpoint
+contention, compare physical reset batching and vary spare capacity
+before hardware qualification.
 
 | Stage | First deliverable and acceptance |
 |---|---|

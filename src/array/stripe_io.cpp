@@ -150,7 +150,15 @@ void stripe_array::manage_band(
             batch.add(store_.io().queue_for(d), code, band);
         }
     }
+    auto start = std::chrono::steady_clock::now();
     batch.run();
+    if (op == zone_op::reset && !devices.empty())
+    {
+        auto elapsed = std::chrono::steady_clock::now() - start;
+        const std::scoped_lock lock(sync_->pending);
+        ++sync_->stats.inline_resets;
+        sync_->stats.inline_reset_ns += std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+    }
 }
 
 // Resets only bands that rule B1 allows: owned by neither the live nor the durable state, and
@@ -353,7 +361,7 @@ std::uint32_t stripe_array::ensure_band(std::uint32_t index, const zone_mapping&
     const std::unique_lock state(sync_->state);
     require_live();
     reclaim();
-    const auto band = value_or_throw(bands_.allocate(band_allocator::purpose::zone, index));
+    const auto band = allocate_band(index);
     {
         const band_pin target(bands_, band);
         reset_stale(band);
@@ -1854,7 +1862,7 @@ std::chrono::microseconds stripe_array::reset_volume_zones(
 )
 {
     require(lease && !indexes.empty(), errc::invalid, "batch reset requires a volume lease and zones");
-    exclusive_section section(*this);
+    exclusive_section section(*this, false, exclusive_section::staged_batches::batch_release);
     require_mutable();
     require(can_write() && checksum_ready(), errc::read_only, "native array is read-only");
     const auto& extents = volume(id);
@@ -1868,11 +1876,20 @@ std::chrono::microseconds stripe_array::reset_volume_zones(
         require(!zones_[index].busy, errc::resource, "zone remap in progress");
         require(zones_[index].current.generation != UINT64_MAX, errc::bounds, "zone generation exhausted");
     }
+    // Limited devices may need a physical close/reset before another logical
+    // open can succeed. Keep their resource reconciliation synchronous.
+    const bool defer = options_.deferred_reset_limit && !geometry_.max_open && !geometry_.max_active;
+    std::vector<std::uint32_t> released;
+    released.reserve(targets.size());
     try
     {
         for (auto index : targets)
         {
             auto& z = zones_[index].current;
+            if (defer && z.band != no_band)
+            {
+                released.push_back(z.band);
+            }
             admit_state(z.state, zone_state::empty);
             reset_mapping(index);
             z.state = zone_state::empty;
@@ -1884,7 +1901,17 @@ std::chrono::microseconds stripe_array::reset_volume_zones(
         auto start = std::chrono::steady_clock::now();
         commit_captured(section.state, true);
         auto elapsed = std::chrono::steady_clock::now() - start;
-        reclaim();
+        if (defer)
+        {
+            for (auto band : released)
+            {
+                queue_reset(band);
+            }
+        }
+        else
+        {
+            reclaim();
+        }
         return std::chrono::duration_cast<std::chrono::microseconds>(elapsed);
     }
     catch (...)

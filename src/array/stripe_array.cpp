@@ -150,7 +150,7 @@ void stripe_array::attach(std::vector<std::shared_ptr<zoned_device>> devices)
         if (!options_.zone_batch_bytes && !all_devices_.empty())
         {
             const auto members = store_.config().members;
-            auto run = std::min<std::uint64_t>(16_MiB, options_.writeback_bytes / (4 * members));
+            auto run = std::min<std::uint64_t>(16_MiB, options_.writeback_bytes / (4ULL * members));
             for (const auto& d : all_devices_)
             {
                 run = std::min<std::uint64_t>(run, d->queued_write_bytes());
@@ -164,6 +164,15 @@ void stripe_array::attach(std::vector<std::shared_ptr<zoned_device>> devices)
     }
     reads_->clear();
     (void)store_.io(); // created now: const reads only look it up
+    sync_->reset_io.reset();
+    // Sharing a synchronous device worker would serialize unrelated I/O
+    // behind both fsyncs of a file-backed reset. Preserve simulated ordering
+    // and use separate issuers only on explicitly concurrent adapters.
+    if (options_.deferred_reset_limit && store_.io().kind() == io::backend::threads
+        && std::ranges::all_of(all_devices_, [](const auto& d) { return d->concurrent_reset(); }))
+    {
+        sync_->reset_io = std::make_unique<io::engine>(io::backend::threads);
+    }
     auto detached = std::move(devices_);
     devices_.clear();
     for (const auto& id : store_.members())
@@ -313,6 +322,7 @@ stripe_array::stripe_array(
 stripe_array::~stripe_array()
 {
     stop_commit_thread();
+    stop_resets();
     // Staged batches belong to their zones; every other ticket has ended with its thread's requests.
     for (std::uint32_t i = 0; i < zone_count_; ++i)
     {

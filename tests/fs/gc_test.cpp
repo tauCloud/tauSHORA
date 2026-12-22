@@ -2,6 +2,8 @@
 #include "../support/cases.hpp"
 #include "../support/fixtures.hpp"
 
+#include <future>
+
 namespace tau::shora::test
 {
 namespace
@@ -130,12 +132,22 @@ void packing()
     );
 }
 
-void steady(raid_layout layout)
+void steady(raid_layout layout, bool limited)
 {
     native_rig rig({layout, 4}, 4096, 44);
+    if (!limited)
+    {
+        for (auto& m : rig.media)
+        {
+            m->geometry.max_open = m->geometry.max_active = 0;
+        }
+        rig.restart();
+    }
     byte_buffer expected;
     {
-        stripe_array array(rig.metadata.create(), rig.devices, 40, 4096);
+        array_options options;
+        options.deferred_reset_limit = 3;
+        stripe_array array(rig.metadata.create(), rig.devices, 40, 4096, false, options);
         array.create_volume("files", 40);
         shora_fs fs(array, "files", mode::format);
         auto f = fs.create("hot").ino;
@@ -160,6 +172,18 @@ void steady(raid_layout layout)
         fs.sync();
         auto s = fs.stats();
         check(s.live * 100 == s.capacity * 95 && s.resets && s.pressure && !s.refused, "95 percent steady GC");
+        array.drain_resets();
+        auto timing = array.concurrency_stats();
+        check(
+            limited ? !timing.resets_queued && timing.inline_resets && timing.inline_reset_ns
+                    : timing.resets_done && timing.resets_done == timing.resets_queued && !timing.inline_resets,
+            "physical reset routing and fallback"
+        );
+        check(
+            timing.journal_transactions && timing.journal_prepare_ns && timing.journal_flush_ns && timing.journal_fua_ns
+                && timing.checkpoint_ns >= timing.checkpoint_flush_ns,
+            "journal and checkpoint phase timings"
+        );
         check(fs.read(f, 0, expected.size()) == expected, "whole file after collection");
     }
     rig.restart(layout == raid_layout::stripe ? std::set<unsigned>{} : std::set<unsigned>{0});
@@ -281,8 +305,125 @@ void temperature()
     check(fs.stats().reserve == 4 * zone && !fs.stats().written, "reserve recovers with free space");
 }
 
+// A stalled first reset must neither hold up unrelated foreground work nor
+// let a second allocation take its band. Four logical bands and two spares.
+void deferred_pressure(bool full_queue, bool fail)
+{
+    using namespace std::chrono_literals;
+    native_rig rig({raid_layout::mirror, 2}, 4096, 6);
+    for (auto& m : rig.media)
+    {
+        m->geometry.max_open = m->geometry.max_active = 0;
+    }
+    rig.restart();
+    std::promise<std::uint32_t> entered;
+    std::promise<void> release;
+    auto resume = release.get_future();
+    array_options options;
+    options.deferred_reset_limit = full_queue ? 1 : 8;
+    options.threads = 1;
+    options.test_hook = [&](std::string_view point, std::uint64_t band)
+    {
+        if (point == "reset.deferred" && resume.valid())
+        {
+            entered.set_value(static_cast<std::uint32_t>(band));
+            require(resume.wait_for(10s) == std::future_status::ready && !fail, errc::io, "injected reset failure");
+            resume.get();
+        }
+        return false;
+    };
+    const byte_buffer old(112_KiB, 1);
+    const byte_buffer fresh(112_KiB, 2);
+    {
+        stripe_array array(rig.metadata.create(), rig.devices, 4, 4096, false, options);
+        array.create_volume("v", 4);
+        auto lease = array.acquire_volume("v");
+        for (unsigned i = 0; i < 3; ++i)
+        {
+            array.append_volume("v", i, old, lease);
+        }
+        array.flush();
+        array.reset_volume_zones("v", std::array{0U}, lease);
+        auto first = entered.get_future();
+        check(first.wait_for(5s) == std::future_status::ready, "worker received first release");
+        auto held = first.get();
+        array.append_volume("v", 0, fresh, lease);
+        array.flush();
+        check(array.read_volume("v", 0, 28) == fresh, "new generation readable during physical reset");
+        check(rig.devices[0]->report_zone(held).wp == old.size(), "unrelated reclaim skips quarantine");
+        // Crash after the next generation was acknowledged but before
+        // the first command for its predecessor. Recovery must discard the
+        // queue, preserve the acknowledged band and clean the orphan.
+        {
+            auto image = [&]
+            {
+                const std::scoped_lock frozen(rig.metadata.scheduler->mutex);
+                return rig.fork(power_cut_policy::drop_all);
+            }();
+            stripe_array recovered(checkpoint_store::assemble(image.metadata.devices), image.devices);
+            auto view = recovered.acquire_volume("v");
+            recovered.append_volume("v", 3, old, view);
+            recovered.flush();
+            check(
+                recovered.read_volume("v", 0, 28) == fresh
+                    && recovered.read_volume("v", recovered.report_volume_zone("v", 3).start, 28) == old,
+                "power cut with a quarantined predecessor"
+            );
+        }
+        auto next = std::async(
+            std::launch::async,
+            [&]
+            {
+                array.reset_volume_zones("v", std::array{1U}, lease);
+                array.append_volume("v", 1, fresh, lease);
+            }
+        );
+        auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (!array.concurrency_stats().reset_waits && std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(1ms);
+        }
+        auto waiting = array.concurrency_stats();
+        release.set_value();
+        check(
+            waiting.reset_waits && !waiting.resets_done && waiting.resets_queued == (full_queue ? 1U : 2U),
+            "queue limit or reserved-spare backpressure"
+        );
+        if (fail)
+        {
+            rejects([&] { next.get(); });
+            rejects([&] { array.drain_resets(); });
+            rejects([&] { array.close(); });
+            auto stats = array.concurrency_stats();
+            check(!array.writable() && stats.resets_failed == 1 && !stats.resets_done, "failed reset poisons array");
+        }
+        else
+        {
+            next.get();
+            array.close();
+            auto stats = array.concurrency_stats();
+            check(
+                stats.resets_done == 2 && stats.reset_peak == waiting.resets_queued && stats.reset_wait_ns
+                    && stats.reset_service_ns && !stats.inline_resets,
+                "clean close drains bounded FIFO"
+            );
+        }
+    }
+    rig.restart();
+    stripe_array array(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
+    auto lease = array.acquire_volume("v");
+    check(array.read_volume("v", 0, 28) == fresh, "released worker cannot reset reused data");
+    if (fail)
+    {
+        array.append_volume("v", 1, fresh, lease);
+        array.flush();
+    }
+    check(array.read_volume("v", array.report_volume_zone("v", 1).start, 28) == fresh, "reclaimed after recovery");
+}
+
 enum class scenario
 {
+    deferred,
     packs,
     batch,
     loan
@@ -293,6 +434,7 @@ enum class scenario
 void gc_cuts(scenario which)
 {
     const bool small = which != scenario::packs;
+    const bool deferred = which == scenario::deferred;
     const bool loan = which == scenario::loan;
     const unsigned count = loan ? 20 : 4;
     const unsigned sectors = small ? 32 : 512;
@@ -335,7 +477,9 @@ void gc_cuts(scenario which)
     }
     auto exercise = [&](native_rig& rig, unsigned& ack, std::optional<fault_plan> plan)
     {
-        stripe_array array(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
+        array_options options;
+        options.deferred_reset_limit = deferred ? 2 : 0;
+        stripe_array array(checkpoint_store::assemble(rig.metadata.devices), rig.devices, options);
         shora_fs fs(array, "files", mode::mount);
         cache_rig tier(8);
         fs.configure_cache(64_KiB, true, tier.cache);
@@ -350,7 +494,16 @@ void gc_cuts(scenario which)
         }
         if (small)
         {
-            check(fs.maintain() && fs.stats().proactive_resets == (loan ? 1U : 2U), "proactive evacuation");
+            check(fs.maintain(), "proactive evacuation");
+            if (deferred)
+            {
+                // Logical acknowledgement precedes both faultable member
+                // resets. Drain before further I/O for repeatable event IDs.
+                ack = 1;
+                array.drain_resets();
+                check(array.concurrency_stats().resets_done == 2, "both releases completed");
+            }
+            check(fs.stats().proactive_resets == (loan ? 1U : 2U), "proactive reset count");
         }
         else
         {
@@ -416,7 +569,7 @@ void gc_cuts(scenario which)
                     verify(fs);
                     ++degraded;
                 }
-                if (policy == power_cut_policy::drop_all && !ack)
+                if (policy == power_cut_policy::drop_all && (!ack || (deferred && ack == 1)))
                 {
                     image.restart();
                     stripe_array array(checkpoint_store::assemble(image.metadata.devices), image.devices);
@@ -432,9 +585,10 @@ void gc_cuts(scenario which)
     }
     check(resumes > 0 && cases == events * 16, "GC replay coverage");
     std::cout << "  shoraFS GC "
-              << (loan    ? "loan"
-                  : small ? "batch"
-                          : "packs")
+              << (deferred ? "deferred"
+                  : loan   ? "loan"
+                  : small  ? "batch"
+                           : "packs")
               << " recovery cases=" << cases << " degraded=" << degraded << " resumes=" << resumes
               << " sites=" << events << '\n';
 }
@@ -446,12 +600,19 @@ void shorafs_gc_tests()
     packing();
     batch_and_worker();
     temperature();
+    for (bool full : {false, true})
+    {
+        deferred_pressure(full, false);
+        deferred_pressure(full, true);
+    }
+    gc_cuts(scenario::deferred);
     gc_cuts(scenario::batch);
     gc_cuts(scenario::loan);
     gc_cuts(scenario::packs);
     for (auto layout : {raid_layout::stripe, raid_layout::raid10, raid_layout::raid5, raid_layout::raid6})
     {
-        steady(layout);
+        steady(layout, true);
+        steady(layout, false);
     }
 }
 } // namespace tau::shora::test

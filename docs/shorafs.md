@@ -123,6 +123,12 @@ for low space after 25 ms of inactivity. On sustained writes, allocation
 can still collect synchronously. Requests may wait for an ongoing batch.
 The maintenance worker never runs on read-only mounts.
 
+The reset count tracks durable logical releases. Writable format 2 mounts
+can queue up to eight [physical resets](rfcs/0029-shorafs-deferred-reset.md)
+on arrays without open or active limits. Old physical bands stay pinned
+until every member finishes. Writes can wait for a band or a queue slot.
+Clean shutdown waits for pending jobs. A reset failure requires reassembly.
+
 Applications can use the [versioned ioctl](../include/tau/shora/fs/control.hpp)
 or call the [C++ filesystem](../include/tau/shora/fs/shora_fs.hpp) directly.
 The following calls assume a serialized instance `fs` and regular file `ino`.
@@ -139,7 +145,9 @@ auto space = fs.stats();
 For group reclamation use `fs.collect_batch(4)`. A serialized service can
 call `fs.maintain()` between requests or use the [worker](../include/tau/shora/fs/maintenance.hpp)
 and hold its `acquire()` guard for every access to the filesystem.
-See [cache semantics](file-cache.md) and the [95% retest](shorafs-gc.md).
+C++ owners can set `array_options::deferred_reset_limit` before opening
+the array and call `array.drain_resets()` to await physical completion.
+See [cache semantics](file-cache.md) and the [95% retest](shorafs-reset.md).
 
 ## Limits and durability
 
