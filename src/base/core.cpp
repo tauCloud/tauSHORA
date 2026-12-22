@@ -13,9 +13,11 @@
 namespace tau::shora
 {
 #if defined(__x86_64__)
-__attribute__((target("sse4.2"))) static std::uint32_t hardware_crc32c(std::span<const std::uint8_t> bytes)
+__attribute__((
+    target("sse4.2")
+)) static std::uint32_t hardware_crc32c(std::uint32_t previous, std::span<const std::uint8_t> bytes)
 {
-    std::uint64_t crc = UINT32_MAX;
+    std::uint64_t crc = ~previous;
     while (bytes.size() >= sizeof(std::uint64_t))
     {
         std::uint64_t word;
@@ -32,10 +34,15 @@ __attribute__((target("sse4.2"))) static std::uint32_t hardware_crc32c(std::span
 #endif
 std::uint32_t crc32c(std::span<const std::uint8_t> data)
 {
+    return extend_crc32c(0, data);
+}
+
+std::uint32_t extend_crc32c(std::uint32_t previous, std::span<const std::uint8_t> data)
+{
 #if defined(__x86_64__)
     if (__builtin_cpu_supports("sse4.2"))
     {
-        return hardware_crc32c(data);
+        return hardware_crc32c(previous, data);
     }
 #endif
     static constexpr auto table = []
@@ -52,7 +59,7 @@ std::uint32_t crc32c(std::span<const std::uint8_t> data)
         }
         return values;
     }();
-    std::uint32_t crc = ~0U;
+    std::uint32_t crc = ~previous;
     for (auto byte : data)
     {
         crc = (crc >> 8) ^ table[(crc ^ byte) & 255U];

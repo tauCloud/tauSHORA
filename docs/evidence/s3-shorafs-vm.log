@@ -1,15 +1,18 @@
 QEMU TCG, Linux 7.0.0-44-generic, libfuse3 3.14.0, x86_64
-shoraFS check passed, files=1
-shoraFS check passed, files=0
-PASS raid0 FUSE create, append, overwrite, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink
-shoraFS check passed, files=1
-shoraFS check passed, files=0
-PASS raid10 FUSE create, append, overwrite, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink
-shoraFS check passed, files=1
-shoraFS check passed, files=0
-PASS raid5 FUSE create, append, overwrite, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink
-shoraFS check passed, files=1
-shoraFS check passed, files=0
-PASS raid6 FUSE create, append, overwrite, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink
+Legacy shorafs frontend and filesystem sources from d83f815
+shoraFS check passed, entries=1
+PASS legacy v1 journal recovery, read-only mount, byte-identical members
+shoraFS check passed, entries=101
+shoraFS check passed, entries=0
+PASS raid0 FUSE nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink
+shoraFS check passed, entries=101
+shoraFS check passed, entries=0
+PASS raid10 FUSE nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink
+shoraFS check passed, entries=101
+shoraFS check passed, entries=0
+PASS raid5 FUSE nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink
+shoraFS check passed, entries=101
+shoraFS check passed, entries=0
+PASS raid6 FUSE nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink
 VM integration exit=0
-[   16.851159] reboot: Power down
+[   64.691160] reboot: Power down

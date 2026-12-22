@@ -1,6 +1,7 @@
 # 0025 · shoraFS transaction and recovery prototype
 
-Status: experimental S3 work on simulated members and regular files only.
+Status: historical format 1. [Format 2](0026-shorafs-extents.md) supersedes it.
+Current builds can check and mount this format read-only.
 No stable format, production mount or physical durability claim. The
 [attended power test](../hc620-power.md) remains a release gate. The
 [S2 decision](../hc620-cmr.md) excludes a separate CMR small-write tier.

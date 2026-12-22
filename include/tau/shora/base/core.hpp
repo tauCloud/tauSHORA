@@ -45,6 +45,8 @@ enum class errc
     io
 };
 
+// Extend a finalized CRC32C with another span. Pass zero for an empty prefix.
+std::uint32_t extend_crc32c(std::uint32_t previous, std::span<const std::uint8_t> data);
 std::uint32_t crc32c(std::span<const std::uint8_t> data);
 
 constexpr result<std::uint64_t> try_add(std::uint64_t a, std::uint64_t b) noexcept

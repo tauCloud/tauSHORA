@@ -15,7 +15,8 @@ passed. Physical power-loss testing is still pending. Use disposable media for e
    zoned Btrfs and XFS, including paired HDD-backed XFS metadata.
 2. **Translated block volumes** support random overwrites and remain in maintenance.
 3. **[shoraFS](docs/shorafs.md)** has an experimental low-level FUSE mount on
-   native RAID with regular-file members, CoW writes and a read-only checker. The [file cache API](docs/file-cache.md) can already
+   native RAID with regular-file members. It supports nested directories, sparse
+   files, CoW extents and a read-only checker. The [file cache API](docs/file-cache.md) can already
    cache hot pages or pin selected files and ranges in RAM. An optional SSD
    tier stores verified clean copies. Mounted file-cache integration,
    network export and the object/extent API remain future work.

@@ -218,16 +218,17 @@ and the code does not implement, and the CLI flag for `accept_journal_loss`, whi
 
 ## S3 to S8
 
-The [S3 prototype](shorafs.md) implements [RFC 0025](rfcs/0025-shorafs-prototype.md).
-Four layouts passed the FUSE crash and remount test. The mirror simulator
-also verified directory sync through an interrupted checkpoint and member
-loss. The format remains experimental. The first mount has one directory
-and bounded files. Physical power testing, broader POSIX coverage, large
-file extents and reclamation remain open.
+The [S3 prototype](shorafs.md) implements [format 2](rfcs/0026-shorafs-extents.md)
+with nested directories, sparse files, 64-bit offsets, extent splitting and
+coalescing, and atomic cross-directory replacement. Format 1 mounts read-only.
+Four layouts passed FUSE crash and remount tests. Simulated mirror cuts cover
+multi-zone writes, subtree moves, truncation, slot reuse and subsequent member
+loss. The format remains experimental. Physical power testing, bounded mount
+memory, broader POSIX coverage and zone reclamation remain open.
 
 | Stage | First deliverable and acceptance |
 |---|---|
-| S3 · Minimal shoraFS | Specify transaction ordering between the array journal, CoW root publication and space reuse. With FUSE, create, append and overwrite a file, fsync it, rename atomically, fsync its directory, cut power in simulation, remount and verify bytes with a read-only checker. Cover stale-data resurrection and member loss. |
+| S3 · Minimal shoraFS | Specify transaction ordering between the array journal, CoW root publication and space reuse. With FUSE, create, append and overwrite a file, fsync it, rename atomically, fsync its directory, cut power in simulation, remount and verify bytes with a read-only checker. Cover stale-data resurrection, nested moves, large and sparse files, metadata exhaustion and member loss. |
 | S4 · File caching and GC | Bind file IDs and versions to shoraFS transactions, expose selective caching to mounted clients, pack by temperature and apply backpressure. Lose the entire cache and recover from HDD. Demonstrate steady operation at 95% occupancy. |
 | S5 · Operations | Add offline checking and repair, online scrub, replacement, growth and service management with foreground traffic and recovery tests. |
 | S6 · Comparison | Repeat the four-layout, six-workload matrix across shoraFS, native XFS/Btrfs and the comparable raw workloads. Keep translated volumes in compatibility regressions. |

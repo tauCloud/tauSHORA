@@ -1,10 +1,11 @@
-// RFC 0025. Experimental foreground mount on regular-file members only.
+// RFC 0026. Experimental foreground mount on regular-file members only.
 #define FUSE_USE_VERSION 35 // NOLINT(readability-identifier-naming) Required by libfuse.
 #include <tau/shora/device/file_zoned.hpp>
 #include <tau/shora/fs/shora_fs.hpp>
 
 #include <array>
 #include <cerrno>
+#include <charconv>
 #include <iostream>
 
 #include <fcntl.h>
@@ -20,6 +21,8 @@ struct mount_state
 {
     shora_fs& fs;
     std::map<fuse_ino_t, unsigned> open;
+    std::map<std::uint64_t, std::vector<shora_fs::file>> listings;
+    std::uint64_t handle = 0;
 };
 
 template <class F>
@@ -60,17 +63,17 @@ void request(fuse_req_t req, F fn) noexcept
     }
 }
 
-struct stat attributes(fuse_ino_t ino, std::uint64_t size)
+struct stat attributes(const shora_fs::file& f)
 {
     struct stat out{};
-    out.st_ino = ino;
+    out.st_ino = f.ino;
     out.st_uid = getuid();
     out.st_gid = getgid();
-    out.st_mode = ino == FUSE_ROOT_ID ? S_IFDIR | 0700 : S_IFREG | 0600;
-    out.st_nlink = ino == FUSE_ROOT_ID ? 2 : 1;
-    out.st_size = static_cast<off_t>(size);
+    out.st_mode = f.directory ? S_IFDIR | 0700 : S_IFREG | 0600;
+    out.st_nlink = f.directory ? 2 : 1;
+    out.st_size = static_cast<off_t>(f.size);
     out.st_blksize = 4096;
-    out.st_blocks = static_cast<blkcnt_t>((size + 4095) / 4096 * 8);
+    out.st_blocks = static_cast<blkcnt_t>(f.allocated / 512);
     return out;
 }
 
@@ -79,7 +82,7 @@ fuse_entry_param entry(const shora_fs::file& f)
     fuse_entry_param e{};
     e.ino = f.ino;
     e.generation = 1;
-    e.attr = attributes(f.ino, f.size);
+    e.attr = attributes(f);
     return e;
 }
 
@@ -89,18 +92,10 @@ void getattr(fuse_req_t req, fuse_ino_t ino, fuse_file_info*)
         req,
         [&](mount_state& state)
         {
-            if (ino == FUSE_ROOT_ID)
+            if (auto file = state.fs.stat(ino))
             {
-                auto st = attributes(ino, 0);
+                auto st = attributes(*file);
                 return fuse_reply_attr(req, &st, 0);
-            }
-            for (const auto& f : state.fs.list())
-            {
-                if (f.ino == ino)
-                {
-                    auto st = attributes(ino, f.size);
-                    return fuse_reply_attr(req, &st, 0);
-                }
             }
             return fuse_reply_err(req, ENOENT);
         }
@@ -125,11 +120,7 @@ fuse_lowlevel_ops operations()
             req,
             [&](mount_state& state)
             {
-                if (parent != FUSE_ROOT_ID)
-                {
-                    return fuse_reply_err(req, ENOTDIR);
-                }
-                auto file = state.fs.lookup(name);
+                auto file = state.fs.lookup(name, parent);
                 if (!file)
                 {
                     return fuse_reply_err(req, ENOENT);
@@ -146,35 +137,113 @@ fuse_lowlevel_ops operations()
             req,
             [&](mount_state& state)
             {
-                if (!(flags & FUSE_SET_ATTR_SIZE) || st->st_size != 0
+                if (!(flags & FUSE_SET_ATTR_SIZE) || st->st_size < 0
                     || (flags & (FUSE_SET_ATTR_MODE | FUSE_SET_ATTR_UID | FUSE_SET_ATTR_GID)))
                 {
                     fuse_reply_err(req, EOPNOTSUPP);
                     return;
                 }
-                state.fs.truncate_zero(ino);
+                state.fs.truncate(ino, st->st_size);
                 getattr(req, ino, info);
             }
         );
     };
-    ops.readdir = [](fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, fuse_file_info*)
+    ops.mkdir = [](fuse_req_t req, fuse_ino_t parent, const char* name, mode_t)
     {
         request(
             req,
             [&](mount_state& state)
             {
-                if (ino != FUSE_ROOT_ID || off < 0)
+                if (state.fs.lookup(name, parent))
+                {
+                    return fuse_reply_err(req, EEXIST);
+                }
+                auto e = entry(state.fs.mkdir(name, parent));
+                return fuse_reply_entry(req, &e);
+            }
+        );
+    };
+    ops.rmdir = [](fuse_req_t req, fuse_ino_t parent, const char* name)
+    {
+        request(
+            req,
+            [&](mount_state& state)
+            {
+                auto f = state.fs.lookup(name, parent);
+                if (!f)
+                {
+                    return fuse_reply_err(req, ENOENT);
+                }
+                if (!f->directory)
+                {
+                    return fuse_reply_err(req, ENOTDIR);
+                }
+                if (!state.fs.list(f->ino).empty())
+                {
+                    return fuse_reply_err(req, ENOTEMPTY);
+                }
+                state.fs.rmdir(name, parent);
+                return fuse_reply_err(req, 0);
+            }
+        );
+    };
+    ops.opendir = [](fuse_req_t req, fuse_ino_t ino, fuse_file_info* fi)
+    {
+        request(
+            req,
+            [&](mount_state& state)
+            {
+                auto self = state.fs.stat(ino);
+                if (!self)
+                {
+                    return fuse_reply_err(req, ENOENT);
+                }
+                if (!self->directory)
+                {
+                    return fuse_reply_err(req, ENOTDIR);
+                }
+                // Per-open snapshots keep getdents offsets stable across renames.
+                auto files = state.fs.list(ino);
+                files.insert(files.begin(), {{ino, 0, ".", ino, true}, {self->parent, 0, "..", ino, true}});
+                fi->fh = ++state.handle;
+                state.listings.emplace(fi->fh, std::move(files));
+                int rc = fuse_reply_open(req, fi);
+                if (rc < 0)
+                {
+                    state.listings.erase(fi->fh);
+                }
+                return rc;
+            }
+        );
+    };
+    ops.releasedir = [](fuse_req_t req, fuse_ino_t, fuse_file_info* fi)
+    {
+        request(
+            req,
+            [&](mount_state& state)
+            {
+                state.listings.erase(fi->fh);
+                fuse_reply_err(req, 0);
+            }
+        );
+    };
+    ops.readdir = [](fuse_req_t req, fuse_ino_t, size_t size, off_t off, fuse_file_info* fi)
+    {
+        request(
+            req,
+            [&](mount_state& state)
+            {
+                if (off < 0)
                 {
                     return fuse_reply_err(req, EINVAL);
                 }
-                auto files = state.fs.list();
-                files.insert(files.begin(), {{FUSE_ROOT_ID, 0, "."}, {FUSE_ROOT_ID, 0, ".."}});
+                const auto& files = state.listings.at(fi->fh);
                 std::vector<char> buf(size);
                 std::size_t used = 0;
                 for (std::size_t i = off; i < files.size() && used < size; ++i)
                 {
                     const auto& file = files[i];
-                    auto st = attributes(file.ino, file.size);
+                    auto st = attributes(file);
                     auto n = fuse_add_direntry(req, buf.data() + used, size - used, file.name.c_str(), &st, i + 1);
                     if (n > size - used)
                     {
@@ -192,15 +261,11 @@ fuse_lowlevel_ops operations()
             req,
             [&](mount_state& state)
             {
-                if (parent != FUSE_ROOT_ID)
-                {
-                    return fuse_reply_err(req, ENOTDIR);
-                }
-                if (state.fs.lookup(name))
+                if (state.fs.lookup(name, parent))
                 {
                     return fuse_reply_err(req, EEXIST);
                 }
-                auto e = entry(state.fs.create(name));
+                auto e = entry(state.fs.create(name, parent));
                 fi->direct_io = 1;
                 ++state.open[e.ino];
                 int rc = fuse_reply_create(req, &e, fi);
@@ -218,26 +283,27 @@ fuse_lowlevel_ops operations()
             req,
             [&](mount_state& state)
             {
-                for (const auto& file : state.fs.list())
+                auto file = state.fs.stat(ino);
+                if (!file)
                 {
-                    if (file.ino != ino)
-                    {
-                        continue;
-                    }
-                    if (fi->flags & O_TRUNC)
-                    {
-                        state.fs.truncate_zero(ino);
-                    }
-                    fi->direct_io = 1;
-                    ++state.open[ino];
-                    int rc = fuse_reply_open(req, fi);
-                    if (rc < 0)
-                    {
-                        release(state, ino);
-                    }
-                    return rc;
+                    return fuse_reply_err(req, ENOENT);
                 }
-                return fuse_reply_err(req, ENOENT);
+                if (file->directory)
+                {
+                    return fuse_reply_err(req, EISDIR);
+                }
+                if (fi->flags & O_TRUNC)
+                {
+                    state.fs.truncate_zero(ino);
+                }
+                fi->direct_io = 1;
+                ++state.open[ino];
+                int rc = fuse_reply_open(req, fi);
+                if (rc < 0)
+                {
+                    release(state, ino);
+                }
+                return rc;
             }
         );
     };
@@ -279,13 +345,12 @@ fuse_lowlevel_ops operations()
                 }
                 if (fi->flags & O_APPEND)
                 {
-                    for (const auto& f : state.fs.list())
+                    auto f = state.fs.stat(ino);
+                    if (!f)
                     {
-                        if (f.ino == ino)
-                        {
-                            off = static_cast<off_t>(f.size);
-                        }
+                        return fuse_reply_err(req, ENOENT);
                     }
+                    off = static_cast<off_t>(f->size);
                 }
                 state.fs.write(ino, off, {reinterpret_cast<const std::uint8_t*>(buf), n});
                 if (fi->flags & (O_SYNC | O_DSYNC))
@@ -303,28 +368,36 @@ fuse_lowlevel_ops operations()
             req,
             [&](mount_state& state)
             {
-                if (parent != FUSE_ROOT_ID || other != parent)
-                {
-                    return fuse_reply_err(req, ENOTDIR);
-                }
                 if (flags & ~RENAME_NOREPLACE)
                 {
                     return fuse_reply_err(req, EOPNOTSUPP);
                 }
-                if (!state.fs.lookup(from))
+                auto source = state.fs.lookup(from, parent);
+                if (!source)
                 {
                     return fuse_reply_err(req, ENOENT);
                 }
-                auto victim = state.fs.lookup(to);
+                auto victim = state.fs.lookup(to, other);
                 if (victim && flags)
                 {
                     return fuse_reply_err(req, EEXIST);
                 }
-                if (victim && victim->name != from && state.open.contains(victim->ino))
+                if (victim && victim->ino != source->ino)
                 {
-                    return fuse_reply_err(req, EBUSY);
+                    if (victim->directory != source->directory)
+                    {
+                        return fuse_reply_err(req, victim->directory ? EISDIR : ENOTDIR);
+                    }
+                    if (victim->directory && !state.fs.list(victim->ino).empty())
+                    {
+                        return fuse_reply_err(req, ENOTEMPTY);
+                    }
+                    if (state.open.contains(victim->ino))
+                    {
+                        return fuse_reply_err(req, EBUSY);
+                    }
                 }
-                state.fs.rename(from, to);
+                state.fs.rename(from, to, parent, other);
                 return fuse_reply_err(req, 0);
             }
         );
@@ -335,20 +408,20 @@ fuse_lowlevel_ops operations()
             req,
             [&](mount_state& state)
             {
-                if (parent != FUSE_ROOT_ID)
-                {
-                    return fuse_reply_err(req, ENOTDIR);
-                }
-                auto file = state.fs.lookup(name);
+                auto file = state.fs.lookup(name, parent);
                 if (!file)
                 {
                     return fuse_reply_err(req, ENOENT);
+                }
+                if (file->directory)
+                {
+                    return fuse_reply_err(req, EISDIR);
                 }
                 if (state.open.contains(file->ino))
                 {
                     return fuse_reply_err(req, EBUSY);
                 }
-                state.fs.unlink(name);
+                state.fs.unlink(name, parent);
                 return fuse_reply_err(req, 0);
             }
         );
@@ -370,11 +443,12 @@ fuse_lowlevel_ops operations()
 
 void serve(shora_fs& fs, const char* directory)
 {
-    mount_state state{fs, {}};
+    mount_state state{fs, {}, {}};
     auto ops = operations();
     char name[] = "shorafs";
     char opt[] = "-odefault_permissions";
-    std::array<char*, 3> argv{name, opt, nullptr};
+    char ro[] = "-odefault_permissions,ro";
+    std::array<char*, 3> argv{name, fs.writable() ? opt : ro, nullptr};
     fuse_args args = FUSE_ARGS_INIT(2, argv.data());
     std::unique_ptr<fuse_session, decltype(&fuse_session_destroy)> session(
         fuse_session_new(&args, &ops, sizeof(ops), &state),
@@ -398,14 +472,43 @@ int main(int argc, char** argv)
     try
     {
         const std::string_view op = argc > 1 ? argv[1] : "";
-        const int first = op == "mount" ? 4 : 3;
+        int first = op == "mount" ? 4 : 3;
+        std::uint32_t pages = 0;
+        if (op == "mkfs" && argc > 4 && std::string_view(argv[3]) == "--metadata-pages")
+        {
+            std::string_view arg = argv[4];
+            auto [end, ec] = std::from_chars(arg.data(), arg.data() + arg.size(), pages);
+            require(
+                ec == std::errc{} && end == arg.data() + arg.size() && pages,
+                errc::invalid,
+                "invalid metadata page count"
+            );
+            first = 5;
+        }
         require(
             (op == "mkfs" || op == "check" || op == "mount") && argc > first,
             errc::invalid,
-            "usage: shorafs mkfs|check ID FILE... or shorafs mount ID DIRECTORY FILE..."
+            "usage: shorafs mkfs ID [--metadata-pages N] FILE... or shorafs check ID FILE... or shorafs mount ID "
+            "DIRECTORY FILE..."
         );
         const bool writable = op != "check";
         std::vector<std::string> paths(argv + first, argv + argc);
+        if (op == "mount")
+        {
+            // Discover legacy media on a read-only assembly so that even
+            // closing a volume with a pending v1 journal cannot rewrite it.
+            auto probe = open_zoned_files(paths, false);
+            stripe_array source(checkpoint_store::assemble(probe.metadata, false), probe.data);
+            auto bytes = unframe(source.index_context("fs/" + std::string(argv[2])));
+            decoder header{bytes};
+            require(header.string() == "shoraFS", errc::corrupt, "missing shoraFS header");
+            if (header.u32() == 1)
+            {
+                shora_fs legacy(source, argv[2], shora_fs::mode::check);
+                serve(legacy, argv[3]);
+                return 0;
+            }
+        }
         auto devices = open_zoned_files(paths, writable);
         stripe_array array(checkpoint_store::assemble(devices.metadata, writable), devices.data);
         {
@@ -414,19 +517,20 @@ int main(int argc, char** argv)
                 argv[2],
                 op == "mkfs" ? shora_fs::mode::format
                 : writable   ? shora_fs::mode::mount
-                             : shora_fs::mode::check
+                             : shora_fs::mode::check,
+                pages
             );
             if (op == "mount")
             {
                 serve(fs, argv[3]);
             }
-            if (writable)
+            if (fs.writable())
             {
                 fs.sync();
             }
-            else
+            else if (op == "check")
             {
-                std::cout << "shoraFS check passed, files=" << fs.list().size() << '\n';
+                std::cout << "shoraFS check passed, entries=" << fs.entry_count() << '\n';
             }
         }
         if (writable)

@@ -3,10 +3,12 @@ RUN shoraFS transactions
 RUN shoraFS cuts
   shoraFS single-zone recovery cases=352 degraded=320 sites=22
   shoraFS cross-zone recovery cases=448 degraded=320 sites=28
-PASS 3083 assertions
+  shoraFS tree recovery cases=416 degraded=384 sites=26
+PASS 6450 assertions
 Release per-request durability, inline build
 RUN shoraFS transactions
 RUN shoraFS cuts
   shoraFS single-zone recovery cases=352 degraded=320 sites=22
   shoraFS cross-zone recovery cases=512 degraded=320 sites=32
-PASS 3275 assertions
+  shoraFS tree recovery cases=448 degraded=384 sites=28
+PASS 6778 assertions

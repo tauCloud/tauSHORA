@@ -17,7 +17,8 @@ What exists today:
 - **Native zoned volumes**: logical zones striped over the members of one redundancy group
   (`stripe_array`), with sequential writes, zone append, open, close, finish and reset.
 - **[shoraFS](shorafs.md)** runs as a single-threaded FUSE prototype on an exclusively leased
-  native volume. Payloads append in zones and file block mappings share the array journal.
+  native volume. Payloads append in zones. Inodes, parent links and extents share the
+  [format 2](rfcs/0026-shorafs-extents.md) index and array journal.
 - **Pools**: several groups behind one catalog, with whole-zone volume extents, growth, cross-group
   zone moves and capacity-weighted balance (`storage_pool`).
 - **Translated block volumes**: random 4 KiB writes turned into append-only records in native zones,
@@ -65,7 +66,7 @@ module that is not strictly below it, which also rules out include cycles. CI ru
 | 4 | `array` | `stripe_array`, `band_allocator`, the translated-volume contract |
 | 5 | `pool` | `storage_pool` and its catalog interface |
 | 6 | `block` | `block_volume`, block maps, block recovery, the pool catalog implementation |
-| 6 | `fs` | Experimental shoraFS directory, inode and block transactions on native volumes |
+| 6 | `fs` | Experimental shoraFS directory, inode and extent transactions on native volumes |
 | 7 | `frontend` | Dispatch of Linux sector requests to native and pool volumes |
 | 7 | `control` | The same-UID local administration socket |
 

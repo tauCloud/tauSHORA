@@ -27,6 +27,11 @@ void base_tests()
                     crc = (crc >> 1) ^ ((crc & 1U) ? 0x82f63b78U : 0U);
                 }
             }
+            const auto split = size / 2;
+            check(
+                extend_crc32c(crc32c(input.first(split)), input.subspan(split)) == ~crc,
+                "incremental extent CRC32C matches contiguous bytes"
+            );
             check(crc32c(input) == ~crc, "CRC32C preserves the on-disk checksum across unaligned word boundaries");
         }
     }

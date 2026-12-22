@@ -1,390 +1,201 @@
 #include <tau/shora/fs/shora_fs.hpp>
 
 #include <algorithm>
-#include <set>
 
 namespace tau::shora
 {
-namespace
-{
-constexpr std::uint32_t page = 4096, per_file = shora_fs::max_bytes / page;
-constexpr auto keys = shora_fs::max_files * per_file;
-constexpr unsigned arena = 384;
-
-bool valid_name(const std::string& name)
+bool shora_fs::valid_name(const std::string& name)
 {
     return !name.empty() && name.size() <= 255 && name != "." && name != ".." && name.find('/') == std::string::npos
            && name.find('\0') == std::string::npos;
 }
 
-std::uint32_t blocks(std::uint64_t size)
+std::optional<shora_fs::file> shora_fs::stat(std::uint64_t ino) const
 {
-    return static_cast<std::uint32_t>((size + page - 1) / page);
-}
-} // namespace
-
-shora_fs::shora_fs(stripe_array& array, std::string volume, mode access)
-    : array_(array)
-    , volume_(std::move(volume))
-    , index_("fs/" + volume_)
-    , lease_(array.acquire_volume(volume_))
-    , writable_(access != mode::check)
-    , sectors_(page / array.block_size())
-{
-    require(sectors_ && sectors_ * array.block_size() == page, errc::unsupported, "incompatible sector size");
-    require(!array.has_index("block/" + volume_), errc::invalid, "translated backing volume");
-    const auto zones = array.report_volume(volume_);
-    for (const auto& z : zones)
+    if (ino == root)
     {
-        require(
-            z.capacity % sectors_ == 0 && z.length % sectors_ == 0 && z.wp % sectors_ == 0,
-            errc::unsupported,
-            "unaligned filesystem zone"
-        );
-        if (access == mode::format)
-        {
-            require(z.state == zone_state::empty && z.wp == z.start, errc::invalid, "format needs an empty volume");
-        }
+        return file{root, 0, "/", root, true};
     }
-    if (access == mode::format && !array.has_index(index_))
-    {
-        array.create_index(volume_, index_, keys, arena, lease_);
-    }
-    require(
-        array.has_index(index_) && array.index_limit(index_) == keys && array.index_stats(index_).total_pages == arena,
-        errc::invalid,
-        "missing or incompatible shoraFS index"
-    );
-    require(!writable_ || array.index_writable(index_), errc::read_only, "filesystem requires a writable array");
-    if (access == mode::format)
-    {
-        require(
-            array.index_context(index_).empty() && !array.index_stats(index_).entries,
-            errc::invalid,
-            "already formatted"
-        );
-        publish(root_);
-        sync();
-    }
-    load();
-}
-
-byte_buffer shora_fs::encode(const directory& dir) const
-{
-    encoder e;
-    e.string("shoraFS");
-    e.u32(1);
-    e.string(volume_);
-    e.u64(dir.transaction);
-    e.u64(dir.next);
-    e.u32(dir.files.size());
-    for (const auto& [i, f] : dir.files)
-    {
-        e.u32(i);
-        e.u64(f.ino);
-        e.u64(f.size);
-        e.string(f.name);
-    }
-    return frame(e.bytes);
-}
-
-void shora_fs::load()
-{
-    auto raw = array_.index_context(index_);
-    auto bytes = unframe(raw);
-    decoder d{bytes};
-    require(d.string() == "shoraFS" && d.u32() == 1 && d.string() == volume_, errc::corrupt, "wrong shoraFS root");
-    directory dir;
-    dir.transaction = d.u64();
-    dir.next = d.u64();
-    const auto count = d.u32();
-    require(dir.transaction && dir.next >= 2 && count <= max_files, errc::corrupt, "invalid directory header");
-    std::set<std::uint64_t> inodes;
-    std::set<std::uint64_t> addresses;
-    std::set<std::string> names;
-    for (unsigned n = 0; n < count; ++n)
-    {
-        const auto i = d.u32();
-        file f{d.u64(), d.u64(), d.string()};
-        require(
-            i < max_files && dir.files.emplace(i, f).second && f.ino >= 2 && f.ino < dir.next && f.size <= max_bytes
-                && valid_name(f.name) && inodes.insert(f.ino).second && names.insert(f.name).second,
-            errc::corrupt,
-            "invalid directory entry"
-        );
-    }
-    d.end();
-    require(encode(dir) == raw, errc::corrupt, "noncanonical directory");
-    root_ = std::move(dir);
-    for (const auto& [i, f] : root_.files)
-    {
-        for (unsigned j = 0; j < blocks(f.size); ++j)
-        {
-            std::uint64_t lba;
-            auto contents = block(i, j, lba);
-            require(addresses.insert(lba).second, errc::corrupt, "duplicate live data address");
-            if (j + 1 == blocks(f.size) && f.size % page)
-            {
-                require(
-                    std::ranges::all_of(std::span(contents).subspan(f.size % page), [](auto byte) { return !byte; }),
-                    errc::corrupt,
-                    "nonzero bytes beyond EOF"
-                );
-            }
-        }
-    }
-    require(addresses.size() == array_.index_stats(index_).entries, errc::corrupt, "unreachable block mapping");
-}
-
-byte_buffer shora_fs::block(std::uint32_t i, std::uint32_t number, std::uint64_t& address) const
-{
-    auto value = require_value(array_.index_get(index_, i * per_file + number), errc::corrupt, "missing file block");
-    decoder d{value};
-    address = d.u64();
-    auto generation = d.u64();
-    require(
-        d.u64() == root_.files.at(i).ino && d.u32() == number && address % sectors_ == 0,
-        errc::corrupt,
-        "misdirected file block"
-    );
-    const auto zone = array_.report_volume_zone(volume_, address / array_.report_volume_zone(volume_, 0).length);
-    require(
-        generation == zone.generation && address >= zone.start && address < zone.wp && zone.wp - address >= sectors_,
-        errc::corrupt,
-        "stale or unwritten file block"
-    );
-    auto data = array_.read_volume(volume_, address, sectors_);
-    require(data.size() == page && crc32c(data) == d.u32(), errc::corrupt, "bad file block checksum");
-    return data;
-}
-
-void shora_fs::publish(
-    directory next,
-    std::span<const change> changes,
-    std::span<const std::uint8_t> data,
-    std::uint64_t lba
-)
-{
-    require(writable_, errc::read_only, "read-only filesystem");
-    next.transaction = checked_add(root_.transaction, 1);
-    auto context = encode(next);
-    if (data.empty())
-    {
-        array_.index_apply(volume_, index_, changes, context, lease_);
-    }
-    else
-    {
-        stripe_array::index_update update{index_, changes, std::move(context)};
-        array_.write_volume(volume_, lba, data, lease_, &update);
-    }
-    root_ = std::move(next);
-}
-
-std::vector<shora_fs::file> shora_fs::list() const
-{
-    std::vector<file> files;
-    files.reserve(root_.files.size());
-    for (const auto& item : root_.files)
-    {
-        files.push_back(item.second);
-    }
-    return files;
-}
-
-std::optional<shora_fs::file> shora_fs::lookup(const std::string& name) const
-{
-    for (const auto& item : root_.files)
-    {
-        if (item.second.name == name)
-        {
-            return item.second;
-        }
-    }
-    return {};
-}
-
-std::uint32_t shora_fs::slot(std::uint64_t ino) const
-{
-    for (const auto& [i, f] : root_.files)
-    {
-        if (f.ino == ino)
-        {
-            return i;
-        }
-    }
-    throw error(errc::invalid, "unknown inode");
-}
-
-shora_fs::file shora_fs::create(const std::string& name)
-{
-    require(valid_name(name) && !lookup(name), errc::invalid, "invalid or duplicate name");
-    require(root_.files.size() < max_files, errc::no_space, "directory full");
-    auto next = root_;
-    unsigned i = 0;
-    while (next.files.contains(i))
-    {
-        ++i;
-    }
-    file out{next.next, 0, name};
-    next.next = checked_add(next.next, 1);
-    next.files.emplace(i, out);
-    publish(std::move(next));
-    return out;
-}
-
-std::vector<shora_fs::change> shora_fs::clear(std::uint32_t i) const
-{
-    std::vector<change> changes;
-    const auto count = blocks(root_.files.at(i).size);
-    changes.reserve(count);
-    for (unsigned j = 0; j < count; ++j)
-    {
-        changes.push_back({i * per_file + j, {}});
-    }
-    return changes;
-}
-
-void shora_fs::truncate_zero(std::uint64_t ino)
-{
-    auto i = slot(ino);
-    auto next = root_;
-    next.files.at(i).size = 0;
-    publish(std::move(next), clear(i));
-}
-
-void shora_fs::unlink(const std::string& name)
-{
-    const auto i = slot(require_value(lookup(name), errc::invalid, "missing file").ino);
-    auto next = root_;
-    next.files.erase(i);
-    publish(std::move(next), clear(i));
-}
-
-void shora_fs::rename(const std::string& from, const std::string& to)
-{
-    require(valid_name(to), errc::invalid, "invalid target");
-    const auto i = slot(require_value(lookup(from), errc::invalid, "missing source").ino);
-    if (from == to)
-    {
-        return;
-    }
-    auto next = root_;
-    std::vector<change> removed;
-    if (auto victim = lookup(to))
-    {
-        auto old = slot(victim->ino);
-        removed = clear(old);
-        next.files.erase(old);
-    }
-    next.files.at(i).name = to;
-    publish(std::move(next), removed);
-}
-
-byte_buffer shora_fs::read(std::uint64_t ino, std::uint64_t offset, std::size_t length) const
-{
-    const auto i = slot(ino);
-    const auto size = root_.files.at(i).size;
-    if (offset >= size || !length)
+    auto it = nodes_.find(ino);
+    if (it == nodes_.end())
     {
         return {};
     }
-    const auto end = offset + std::min<std::uint64_t>(length, size - offset);
-    byte_buffer out;
-    out.reserve(end - offset);
-    while (offset < end)
+    return it->second.info;
+}
+
+void shora_fs::directory(std::uint64_t ino) const
+{
+    require(ino == root || (nodes_.contains(ino) && nodes_.at(ino).info.directory), errc::invalid, "not a directory");
+}
+
+std::size_t shora_fs::extent_count(std::uint64_t ino) const
+{
+    return nodes_.at(ino).data.size();
+}
+
+std::vector<shora_fs::file> shora_fs::list(std::uint64_t parent) const
+{
+    directory(parent);
+    std::vector<file> out;
+    for (auto it = names_.lower_bound({parent, {}}); it != names_.end() && it->first.first == parent; ++it)
     {
-        std::uint64_t address;
-        auto bytes = block(i, offset / page, address);
-        const auto n = std::min<std::uint64_t>(page - offset % page, end - offset);
-        const auto part = std::span(bytes).subspan(offset % page, n);
-        out.insert(out.end(), part.begin(), part.end());
-        offset += n;
+        out.push_back(nodes_.at(it->second).info);
     }
     return out;
 }
 
-void shora_fs::write(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes)
+std::optional<shora_fs::file> shora_fs::lookup(const std::string& name, std::uint64_t parent) const
 {
-    require(writable_, errc::read_only, "read-only filesystem");
-    const auto i = slot(ino);
-    require(offset <= max_bytes && bytes.size() <= max_bytes - offset, errc::bounds, "file size limit");
-    if (bytes.empty())
+    directory(parent);
+    auto it = names_.find({parent, name});
+    if (it == names_.end())
+    {
+        return {};
+    }
+    return nodes_.at(it->second).info;
+}
+
+std::uint32_t shora_fs::first_run(const inode& item)
+{
+    return item.data.empty() ? none : item.data.begin()->second.slot;
+}
+
+std::uint32_t shora_fs::next_slot(std::uint64_t ino) const
+{
+    auto it = nodes_.lower_bound(ino);
+    return it == nodes_.begin() ? none : std::prev(it)->second.slot;
+}
+
+shora_fs::file shora_fs::add(const std::string& name, std::uint64_t parent, bool is_dir)
+{
+    edit tx(*this);
+    require(valid_name(name) && !lookup(name, parent), errc::invalid, "invalid or duplicate name");
+    file f{tx.next, 0, name, parent, is_dir};
+    tx.next = checked_add(tx.next, 1);
+    inode item{f, tx.allocate(), {}, {}};
+    tx.put_name(item);
+    tx.put_inode(item, head_, none);
+    tx.head = item.slot;
+    // Allocate both map nodes before the commit. Merging them afterwards
+    // transfers ownership without allocating or invalidating other inodes.
+    decltype(nodes_) nodes;
+    decltype(names_) names;
+    nodes.emplace(f.ino, std::move(item));
+    names.emplace(key{parent, name}, f.ino);
+    tx.publish();
+    nodes_.merge(nodes);
+    names_.merge(names);
+    return f;
+}
+
+shora_fs::file shora_fs::create(const std::string& name, std::uint64_t parent)
+{
+    return add(name, parent, false);
+}
+
+shora_fs::file shora_fs::mkdir(const std::string& name, std::uint64_t parent)
+{
+    return add(name, parent, true);
+}
+
+// The inode chain is ordered by descending inode number. Only its incoming
+// link needs changing, even for a file with millions of extent records.
+void shora_fs::detach(edit& tx, std::uint64_t ino, inode* moving)
+{
+    const auto& old = nodes_.at(ino);
+    if (old.info.directory)
+    {
+        auto child = names_.lower_bound({ino, {}});
+        require(child == names_.end() || child->first.first != ino, errc::invalid, "directory not empty");
+    }
+    auto before = nodes_.upper_bound(ino);
+    if (before == nodes_.end())
+    {
+        tx.head = next_slot(ino);
+    }
+    else if (!moving || before->first != moving->info.ino)
+    {
+        tx.put_inode(before->second, next_slot(ino), first_run(before->second));
+    }
+    tx.released.push_back(old.slot);
+    tx.released.insert(tx.released.end(), old.names.begin(), old.names.end());
+    for (const auto& entry : old.data)
+    {
+        tx.released.push_back(entry.second.slot);
+    }
+}
+
+void shora_fs::remove(const std::string& name, std::uint64_t parent, bool is_dir)
+{
+    edit tx(*this);
+    const auto f = require_value(lookup(name, parent), errc::invalid, "missing entry");
+    require(f.directory == is_dir, errc::invalid, "wrong entry type");
+    auto it = names_.find({parent, name});
+    detach(tx, f.ino, nullptr);
+    tx.publish();
+    names_.erase(it);
+    nodes_.erase(f.ino);
+}
+
+void shora_fs::unlink(const std::string& name, std::uint64_t parent)
+{
+    remove(name, parent, false);
+}
+
+void shora_fs::rmdir(const std::string& name, std::uint64_t parent)
+{
+    remove(name, parent, true);
+}
+
+void shora_fs::rename(const std::string& from, const std::string& to, std::uint64_t parent, std::uint64_t dest)
+{
+    edit tx(*this);
+    require(valid_name(to), errc::invalid, "invalid target");
+    const auto f = require_value(lookup(from, parent), errc::invalid, "missing source");
+    if (parent == dest && from == to)
     {
         return;
     }
-    auto next = root_;
-    auto& size = next.files.at(i).size;
-    const auto first = std::min(size, offset) / page;
-    const auto end = offset + bytes.size();
-    const auto count = blocks(end) - first;
-    byte_buffer data(count * page);
-    // Preserve the edges, never the old contents of a reused directory slot.
-    for (auto j = first; j < blocks(size) && j < first + count; ++j)
+    const auto victim = lookup(to, dest);
+    if (f.directory)
     {
-        if (j * page < offset || (j + 1) * page > end)
+        for (auto p = dest; p != root; p = nodes_.at(p).info.parent)
         {
-            std::uint64_t address;
-            auto old = block(i, j, address);
-            std::ranges::copy(old, std::span(data).subspan((j - first) * page).begin());
+            require(p != f.ino, errc::invalid, "cannot move a directory into itself");
         }
     }
-    std::ranges::copy(bytes, std::span(data).subspan(offset - first * page).begin());
-    size = std::max(size, end);
-
-    // Preflight every zone before the first append. A failed multi-zone
-    // transaction can consume space but cannot expose part of a new mapping.
-    struct piece
+    auto& item = nodes_.at(f.ino);
+    inode moved{f, item.slot, {}, {}};
+    moved.info.name = to;
+    moved.info.parent = dest;
+    auto link = next_slot(f.ino);
+    auto old = names_.find({parent, from});
+    auto target = names_.find({dest, to});
+    if (victim)
     {
-        std::uint64_t lba;
-        std::span<const std::uint8_t> bytes;
-    };
-
-    std::vector<piece> plan;
-    std::vector<change> changes;
-    changes.reserve(count);
-    auto left = std::span<const std::uint8_t>(data);
-    for (const auto& zone : array_.report_volume(volume_))
-    {
-        if (left.empty())
+        require(victim->directory == f.directory, errc::invalid, "incompatible rename");
+        if (link == nodes_.at(victim->ino).slot)
         {
-            break;
+            link = next_slot(victim->ino);
         }
-        const auto n = std::min<std::uint64_t>(left.size() / page, (zone.start + zone.capacity - zone.wp) / sectors_);
-        if (!n)
-        {
-            continue;
-        }
-        plan.push_back({zone.wp, left.first(n * page)});
-        for (std::uint64_t j = 0; j < n; ++j)
-        {
-            auto number = first + changes.size();
-            encoder e;
-            e.u64(zone.wp + j * sectors_);
-            e.u64(zone.generation);
-            e.u64(ino);
-            e.u32(number);
-            e.u32(crc32c(left.subspan(j * page, page)));
-            paged_index::index_payload payload{};
-            require(e.bytes.size() == payload.size(), errc::corrupt, "invalid block reference size");
-            std::ranges::copy(e.bytes, payload.begin());
-            changes.push_back({std::uint64_t{i} * per_file + number, payload});
-        }
-        left = left.subspan(n * page);
+        detach(tx, victim->ino, &moved);
     }
-    require(left.empty(), errc::no_space, "no free data blocks");
-    if (plan.size() == 1)
+    tx.released.insert(tx.released.end(), item.names.begin(), item.names.end());
+    tx.put_name(moved);
+    tx.put_inode(moved, link, first_run(item));
+    decltype(names_) renamed;
+    renamed.emplace(key{dest, to}, f.ino);
+    tx.publish();
+    if (victim)
     {
-        publish(std::move(next), changes, data, plan.front().lba);
+        names_.erase(target);
+        nodes_.erase(victim->ino);
     }
-    else
-    {
-        for (const auto& part : plan)
-        {
-            array_.write_volume(volume_, part.lba, part.bytes, lease_);
-        }
-        array_.flush();
-        publish(std::move(next), changes);
-    }
+    names_.erase(old);
+    names_.merge(renamed);
+    item.info = std::move(moved.info);
+    item.names = std::move(moved.names);
 }
 
 void shora_fs::sync()
