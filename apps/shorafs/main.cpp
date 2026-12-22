@@ -699,11 +699,12 @@ int main(int argc, char** argv)
                 return 0;
             }
         }
-        auto devices = open_zoned_files(paths, writable);
+        auto devices = open_zoned_files(paths, writable, op == "mount");
         array_options options;
         if (writable && op == "mount")
         {
             options.deferred_reset_limit = 8;
+            options.schedule_reclamation = true;
             options.io = std::make_shared<io::engine>(io::backend::threads);
         }
         stripe_array array(checkpoint_store::assemble(devices.metadata, writable), devices.data, options);

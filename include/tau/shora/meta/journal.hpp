@@ -117,6 +117,8 @@ public:
     bool fits(const journal_transaction& txn) const;
     // True when some ring is at least half full (4.5): the engine should checkpoint.
     bool checkpoint_due() const;
+    // Soft threshold for an opportunistic checkpoint before half-full.
+    bool checkpoint_near() const;
 
     // Commits one transaction (4.4). An empty transaction does nothing. A transaction that does not fit
     // is errc::no_space before anything happens, and the caller checkpoints instead. A store whose

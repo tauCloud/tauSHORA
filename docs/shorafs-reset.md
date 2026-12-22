@@ -4,6 +4,7 @@
 · [Window results](../benchmarks/results/s4-reset-windows.csv)
 · [Slow requests](../benchmarks/results/s4-reset-tails.csv)
 · [Earlier batch GC experiment](shorafs-gc.md)
+· [Follow-up on physical grouping and publication](shorafs-schedule.md)
 
 ## What bounded the long writes
 

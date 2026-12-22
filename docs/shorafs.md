@@ -128,6 +128,9 @@ can queue up to eight [physical resets](rfcs/0029-shorafs-deferred-reset.md)
 on arrays without open or active limits. Old physical bands stay pinned
 until every member finishes. Writes can wait for a band or a queue slot.
 Clean shutdown waits for pending jobs. A reset failure requires reassembly.
+Each durable release can group up to four physical resets per member.
+Under physical pressure GC limits new destinations to protect foreground
+writes. The allocator still enforces the persistent remap reserve.
 
 Applications can use the [versioned ioctl](../include/tau/shora/fs/control.hpp)
 or call the [C++ filesystem](../include/tau/shora/fs/shora_fs.hpp) directly.
@@ -147,7 +150,10 @@ call `fs.maintain()` between requests or use the [worker](../include/tau/shora/f
 and hold its `acquire()` guard for every access to the filesystem.
 C++ owners can set `array_options::deferred_reset_limit` before opening
 the array and call `array.drain_resets()` to await physical completion.
-See [cache semantics](file-cache.md) and the [95% retest](shorafs-reset.md).
+Enable `array_options::schedule_reclamation` and use
+`open_zoned_files(paths, true, true)` with threaded queues to match the
+[mount policy](rfcs/0030-shorafs-scheduling.md).
+See [cache semantics](file-cache.md) and the [95% retest](shorafs-schedule.md).
 
 ## Limits and durability
 

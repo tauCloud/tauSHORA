@@ -15,6 +15,35 @@ def records(backend, prefix="s4-shorafs"):
 
 
 class SteadyTests(unittest.TestCase):
+    def test_schedule_under_load(self):
+        rows = records("windows", "s4-schedule-40")
+        tails = records("tails", "s4-schedule-40")
+        RESET["check"](rows, tails, True, {40: 4})
+        with self.assertRaises(ValueError):
+            RESET["check"](rows, [r for r in tails if r["op"] != "640"], True, {40: 4})
+        with self.assertRaises(ValueError):
+            RESET["check"](rows, tails, True)
+
+    def test_schedule_matrix(self):
+        rows = records("windows", "s4-schedule")
+        tails = records("tails", "s4-schedule")
+        RESET["check"](rows, tails, True)
+        grouped = next(i for i, r in enumerate(rows) if int(r["reset_groups"]) < int(r["queued"]))
+        self.assertTrue(any(int(r["reserve_limits"]) for r in rows))
+        self.assertTrue(any(int(r["range_fua"]) for r in rows))
+        self.assertTrue(any(int(r["early_checkpoints"]) for r in rows))
+        for i, field, value in ((0, "scheduled", "1"), (0, "range_fua", "1"), (grouped, "depth", "0"),
+                                (grouped, "reset_groups", rows[grouped]["queued"]), (grouped, "fsyncs", "0"),
+                                (grouped, "range_fua", "99999"), (grouped, "early_checkpoints", "99999"),
+                                (grouped, "reset_yields", "99999"), (grouped, "reserve_limits", "-1"),
+                                (grouped, "drain_wait_ns", "999999999999")):
+            with self.subTest(field=field, value=value), self.assertRaises(ValueError):
+                changed = rows.copy()
+                changed[i] = {**rows[i], field: value}
+                RESET["check"](changed, tails, True)
+        with self.assertRaises(ValueError):
+            RESET["check"](rows, [dict(tails[0], depth="0"), *tails[1:]], True)
+
     def test_physical_reset_matrix(self):
         rows = records("windows", "s4-reset")
         tails = records("tails", "s4-reset")

@@ -32,6 +32,13 @@ public:
     byte_buffer read(std::uint64_t offset, std::size_t length) const override;
     void write(std::uint64_t offset, std::span<const std::uint8_t> data) override;
     void flush() override;
+    // Range FUA for journal replicas. Never advances a whole-file flush mark.
+    void write_data_sync(std::uint64_t offset, std::span<const std::uint8_t> bytes);
+
+    std::uint64_t range_writes() const
+    {
+        return range_writes_.load();
+    }
 
     // Buffered descriptor access; a direct flush keeps the counters below.
     int descriptor() const override
@@ -92,6 +99,7 @@ private:
     bool writable_;
     int owner_pid_;
     std::atomic<std::uint64_t> flushes_started_{0}, flushes_completed_{0}, newest_completed_{0};
+    std::atomic<std::uint64_t> range_writes_{0};
     std::atomic<bool> flush_failed_{false};
     void check(std::uint64_t offset, std::size_t length) const;
 };

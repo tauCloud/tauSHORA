@@ -35,6 +35,7 @@ struct window
 {
     samples writes, reads, syncs, gc, normal, waits;
     double us = 0;
+    std::uint64_t groups = 0, early = 0, limited = 0, yields = 0, fsyncs = 0, range_fua = 0;
     shora_fs::statistics before, after;
     file_cache::statistics cache;
 };
@@ -64,10 +65,25 @@ void emit_trace(const std::vector<request_sample>& requests, const std::vector<a
         std::uint64_t queue = 0;
         std::uint64_t service = 0;
         std::uint64_t longest = 0;
-        for (auto i = a.resets_queued; i < b.resets_queued; ++i)
+        for (auto i = a.resets_queued; i < b.resets_queued;)
         {
             const auto& job = jobs.at(i);
-            require(job.ticket == i + 1, errc::invalid, "unordered reset completion");
+            require(
+                job.first_ticket == i + 1 && job.group_size && i + job.group_size <= b.resets_queued,
+                errc::invalid,
+                "group crosses a release boundary"
+            );
+            for (std::uint64_t j = 0; j < job.group_size; ++j)
+            {
+                const auto& member = jobs.at(i + j);
+                require(
+                    member.ticket == i + j + 1 && member.first_ticket == job.first_ticket
+                        && member.service_ns == job.service_ns,
+                    errc::invalid,
+                    "unordered reset completion"
+                );
+            }
+            i += job.group_size;
             queue += job.queued_ns;
             service += job.service_ns;
             longest = std::max(longest, job.service_ns);
@@ -84,7 +100,15 @@ void emit_trace(const std::vector<request_sample>& requests, const std::vector<a
     }
 }
 
-void run(std::string_view workload, std::string_view mode, unsigned seed, bool trace, unsigned zones, unsigned depth)
+void run(
+    std::string_view workload,
+    std::string_view mode,
+    unsigned seed,
+    bool trace,
+    unsigned zones,
+    unsigned depth,
+    bool scheduled
+)
 {
     test::temp_directory scratch;
     std::vector<std::string> paths;
@@ -112,11 +136,23 @@ void run(std::string_view workload, std::string_view mode, unsigned seed, bool t
         requests.reserve(windows.size() * 1041);
         jobs.reserve(windows.size() * 1024);
         options.deferred_reset_limit = depth;
+        options.schedule_reclamation = scheduled;
         options.io = std::make_shared<io::engine>(io::backend::threads);
         options.reset_observer = [&](auto job) { jobs.push_back(job); };
     }
     {
-        auto members = open_zoned_files(paths, true);
+        auto members = open_zoned_files(paths, true, scheduled);
+        auto persistence = [&]
+        {
+            std::pair<std::uint64_t, std::uint64_t> totals{};
+            for (const auto& member : members.data)
+            {
+                const auto& file = static_cast<const file_zoned_device&>(*member);
+                totals.first += file.flush_count();
+                totals.second += file.range_writes();
+            }
+            return totals;
+        };
         stripe_array array(
             checkpoint_store::create(members.metadata, {raid_layout::raid10, 4}, "steady"),
             members.data,
@@ -165,6 +201,8 @@ void run(std::string_view workload, std::string_view mode, unsigned seed, bool t
                 }
                 return std::tuple{us, waited, gc};
             };
+            const auto initial = array.concurrency_stats();
+            const auto counts = persistence();
             sample.before = fs.stats();
             auto hits = fs.cache_stats().hits;
             auto started = timer::now();
@@ -218,6 +256,13 @@ void run(std::string_view workload, std::string_view mode, unsigned seed, bool t
                 );
             }
             sample.us = elapsed(started);
+            const auto final = array.concurrency_stats();
+            sample.groups = final.reset_groups - initial.reset_groups;
+            sample.early = final.early_checkpoints - initial.early_checkpoints;
+            sample.limited = final.reserve_limits - initial.reserve_limits;
+            sample.yields = final.reset_yields - initial.reset_yields;
+            sample.fsyncs = persistence().first - counts.first;
+            sample.range_fua = persistence().second - counts.second;
             sample.after = fs.stats();
             sample.cache = fs.cache_stats();
             sample.cache.hits -= hits;
@@ -265,7 +310,13 @@ void run(std::string_view workload, std::string_view mode, unsigned seed, bool t
                   << w.after.proactive_resets - w.before.proactive_resets << ',' << w.after.loans - w.before.loans
                   << ',' << w.after.borrowed_bytes - w.before.borrowed_bytes << ','
                   << w.after.cooled_bytes - w.before.cooled_bytes << ',' << w.after.reserve << ','
-                  << quantile(w.waits, 99) << ',' << quantile(w.waits, 100) << ',' << quantile(w.reads, 100) << '\n';
+                  << quantile(w.waits, 99) << ',' << quantile(w.waits, 100) << ',' << quantile(w.reads, 100);
+        if (trace)
+        {
+            std::cout << ',' << scheduled << ',' << w.groups << ',' << w.early << ',' << w.limited << ',' << w.yields
+                      << ',' << w.fsyncs << ',' << w.range_fua;
+        }
+        std::cout << '\n';
     }
 }
 } // namespace
@@ -274,9 +325,11 @@ int main(int argc, char** argv)
 {
     try
     {
-        if (argc != 4 && argc != 6)
+        if (argc != 4 && argc != 6 && argc != 7)
         {
-            throw std::invalid_argument("usage: shora_fs_steady hot|uniform off|auto|pin SEED [40|160 0|8]");
+            throw std::invalid_argument(
+                "usage: shora_fs_steady hot|uniform off|auto|pin SEED [40|160 0|8 [scheduled]]"
+            );
         }
         std::string_view workload = argv[1];
         std::string_view mode = argv[2];
@@ -288,10 +341,12 @@ int main(int argc, char** argv)
         {
             throw std::invalid_argument("bad benchmark arguments");
         }
-        const bool trace = argc == 6;
+        const bool trace = argc >= 6;
+        const bool scheduled = argc == 7;
         std::string_view count = trace ? argv[4] : "40";
         std::string_view depth = trace ? argv[5] : "0";
-        if ((count != "40" && count != "160") || (depth != "0" && depth != "8"))
+        if ((scheduled && (std::string_view(argv[6]) != "scheduled" || depth != "8"))
+            || (count != "40" && count != "160") || (depth != "0" && depth != "8"))
         {
             throw std::invalid_argument("bad trace geometry or depth");
         }
@@ -299,8 +354,13 @@ int main(int argc, char** argv)
                      "p99_us,gc_calls,gc_p99_us,read_p99_us,hits,sync_max_us,resets,copied,logical_wa,reclaimed,packs,"
                      "reopen_ms,peak_kib,gc_move_us,gc_flush_us,gc_reset_us,"
                      "batches,proactive,proactive_resets,loans,borrowed_bytes,cooled_bytes,reserve,wait_p99_us,wait_"
-                     "max_us,read_max_us\n";
-        run(workload, mode, seed, trace, count == "40" ? 40 : 160, depth == "0" ? 0 : 8);
+                     "max_us,read_max_us";
+        if (trace)
+        {
+            std::cout << ",scheduled,reset_groups,early_checkpoints,reserve_limits,reset_yields,fsyncs,range_fua";
+        }
+        std::cout << '\n';
+        run(workload, mode, seed, trace, count == "40" ? 40 : 160, depth == "0" ? 0 : 8, scheduled);
     }
     catch (const std::exception& e)
     {

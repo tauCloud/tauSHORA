@@ -138,7 +138,8 @@ struct array_options
     // it may be installed; no lock held), "jobs.drained" (a job or administration closed admission and
     // drained the requests; L3d held), "admission.woken" (a request waiting for admission woke; no lock
     // held), "remap.copied" (zone; the remap job wrote a quantum to its spare; only L3d held). The return
-    // value matters only at "commit.fits".
+    // value matters only at "commit.fits" and "checkpoint.near" (simulate
+    // soft ring pressure at a scheduled durability boundary).
     // "read.issued" (zone; a read took its snapshot and pinned its band, no lock held, before its member I/O).
     std::function<bool(const char* point, std::uint64_t value)> test_hook;
     // Optional per-index target for disjoint COW extents at an existing
@@ -148,9 +149,15 @@ struct array_options
     // Zero reclaims inline. Positive bounds queued plus executing physical bands.
     std::uint32_t deferred_reset_limit = 0;
 
+    // Coalesce releases and protect foreground headroom during evacuation.
+    // Prefer journal publication over starting new retirement I/O.
+    bool schedule_reclamation = false;
+
     struct reset_event
     {
-        std::uint64_t ticket, band, queued_ns, service_ns;
+        std::uint64_t ticket = 0, band = 0, queued_ns = 0, service_ns = 0;
+        // The service interval is shared by all tickets of this group.
+        std::uint64_t first_ticket = 0, group_size = 1;
     };
 
     // Optional diagnostic sink on the reset worker. Do not block or reenter the array.
@@ -176,6 +183,7 @@ struct stripe_concurrency_stats
     std::uint64_t journal_prepare_ns = 0, journal_flush_ns = 0, journal_fua_ns = 0, checkpoint_flush_ns = 0;
     std::uint64_t inline_resets = 0, inline_reset_ns = 0;
     std::uint64_t resets_queued = 0, resets_done = 0, resets_failed = 0, reset_peak = 0;
+    std::uint64_t reset_groups = 0, reset_yields = 0, reserve_limits = 0, early_checkpoints = 0;
     std::uint64_t reset_service_ns = 0, reset_waits = 0, reset_wait_ns = 0;
     std::uint64_t journal_transactions = 0;
     std::uint64_t journal_groups = 0; // logical groups, independent of replica count
@@ -448,6 +456,8 @@ public:
     // Wait for already queued physical releases, surfacing worker failure.
     // Logical durability (FLUSH) never needs a successful physical reset.
     void drain_resets();
+    // Soft budget of new physical bands for one collection pass.
+    std::size_t gc_band_budget(std::size_t limit) const;
     // CMR index arenas share the native checkpoint and its writer lease.
     void create_index(
         const std::string& owner,
@@ -836,7 +846,7 @@ private:
     void stop_commit_thread() noexcept;
     void reset_loop() noexcept;
     void stop_resets() noexcept;
-    void queue_reset(std::uint32_t band);
+    void queue_resets(std::span<const std::uint32_t> bands);
     void wait_resets(std::uint64_t below);
     std::uint32_t allocate_band(std::uint32_t index);
     // array_options::test_hook, if set.

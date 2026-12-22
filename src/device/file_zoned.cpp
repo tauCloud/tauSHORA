@@ -12,6 +12,7 @@ class metadata_slice final : public storage_device
 {
     std::shared_ptr<file_device> file_;
     std::uint64_t size_;
+    bool scheduled_;
 
     void check(std::uint64_t offset, std::size_t count) const
     {
@@ -19,9 +20,10 @@ class metadata_slice final : public storage_device
     }
 
 public:
-    metadata_slice(std::shared_ptr<file_device> file, std::uint64_t size)
+    metadata_slice(std::shared_ptr<file_device> file, std::uint64_t size, bool scheduled)
         : file_(std::move(file))
         , size_(size)
+        , scheduled_(scheduled)
     {
     }
 
@@ -50,6 +52,29 @@ public:
     {
         check(offset, bytes.size());
         file_->write(label_bytes + offset, bytes);
+    }
+
+    // Distinct member files can prepare and certify a checkpoint in
+    // parallel. A metadata fsync also drains the same file's data view.
+    bool independent_member_io() const override
+    {
+        return scheduled_;
+    }
+
+    const void* flush_domain() const override
+    {
+        return scheduled_ ? file_.get() : nullptr;
+    }
+
+    void write_fua(std::uint64_t offset, std::span<const std::uint8_t> bytes) override
+    {
+        check(offset, bytes.size());
+        if (scheduled_)
+        {
+            file_->write_data_sync(label_bytes + offset, bytes);
+            return;
+        }
+        write_durable(offset, bytes);
     }
 
     void flush() override
@@ -103,10 +128,11 @@ file_zoned_device::file_zoned_device(
     std::shared_ptr<file_device> file,
     physical_geometry geometry,
     std::uint32_t count,
-    std::uint64_t metadata_bytes
+    std::uint64_t metadata_bytes,
+    bool scheduled
 )
     : file_(std::move(file))
-    , metadata_(std::make_shared<metadata_slice>(file_, metadata_bytes))
+    , metadata_(std::make_shared<metadata_slice>(file_, metadata_bytes, scheduled))
     , geometry_(geometry)
     , zones_(count)
     , versions_(count)
@@ -146,7 +172,7 @@ std::shared_ptr<file_zoned_device> file_zoned_device::create(
     return result;
 }
 
-std::shared_ptr<file_zoned_device> file_zoned_device::open(const std::string& path, bool writable)
+std::shared_ptr<file_zoned_device> file_zoned_device::open(const std::string& path, bool writable, bool scheduled)
 {
     auto file = file_device::open(path, writable);
     std::optional<byte_buffer> selected;
@@ -177,7 +203,7 @@ std::shared_ptr<file_zoned_device> file_zoned_device::open(const std::string& pa
     validate_layout(g, count, metadata_bytes);
     require(d.u64() == data_start(count, metadata_bytes), errc::corrupt, "invalid zoned data offset");
     d.end();
-    auto result = std::shared_ptr<file_zoned_device>(new file_zoned_device(file, g, count, metadata_bytes));
+    auto result = std::shared_ptr<file_zoned_device>(new file_zoned_device(file, g, count, metadata_bytes, scheduled));
     require(
         checked_add(result->data_offset_, result->size()) == file->size(),
         errc::corrupt,
@@ -458,12 +484,48 @@ void file_zoned_device::manage_zone(std::uint32_t index, zone_op operation)
     }
 }
 
-zoned_file_set open_zoned_files(std::span<const std::string> paths, bool writable)
+// The B1 claim held by the array keeps all these bands private. One
+// data barrier precedes every pointer record and one flush covers the
+// group. Partial completion is safe: no member is reusable on failure.
+void file_zoned_device::reset_zones(std::span<const std::uint32_t> zones)
+{
+    require(write_enabled(), errc::read_only, "persistent zoned device is read-only");
+    require(!zones.empty(), errc::invalid, "empty reset batch");
+    for (auto it = zones.begin(); it != zones.end(); ++it)
+    {
+        require(*it < zones_.size(), errc::bounds, "reset outside member");
+        require(std::find(zones.begin(), it, *it) == it, errc::invalid, "duplicate physical reset");
+    }
+    try
+    {
+        file_->flush();
+        {
+            const std::scoped_lock lock(mutex_);
+            for (auto index : zones)
+            {
+                if (zones_[index].wp || zones_[index].state != zone_state::empty)
+                {
+                    publish(index, {});
+                }
+            }
+        }
+        // publish() records a flush mark for each pointer, so a later
+        // writer can determine which slot is durable without clearing it.
+        file_->flush();
+    }
+    catch (...)
+    {
+        poisoned_ = true;
+        throw;
+    }
+}
+
+zoned_file_set open_zoned_files(std::span<const std::string> paths, bool writable, bool scheduled)
 {
     zoned_file_set out;
     for (const auto& path : paths)
     {
-        auto file = file_zoned_device::open(path, writable);
+        auto file = file_zoned_device::open(path, writable, scheduled);
         out.metadata.push_back(file->metadata());
         out.data.push_back(std::move(file));
     }

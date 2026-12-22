@@ -269,6 +269,7 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive)
             return dead(a) == dead(b) ? a < b : dead(a) > dead(b);
         }
     );
+    auto new_bands = array_.gc_band_budget(limit);
     std::uint64_t gain = 0;
     for (auto i : candidates)
     {
@@ -286,6 +287,16 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive)
             if (dst == tails.end())
             {
                 continue;
+            }
+            // Reusing a partially filled target or releasing a dead zone
+            // needs no new physical allocation.
+            if (!used(zones[dst->second]) && !receiving[dst->second])
+            {
+                if (!new_bands)
+                {
+                    continue;
+                }
+                --new_bands;
             }
             // Avoid paying for a marginal extra victim when the best one
             // will already return significantly more space.

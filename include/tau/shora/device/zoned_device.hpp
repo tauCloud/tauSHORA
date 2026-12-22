@@ -51,6 +51,15 @@ public:
     // Physical zones requiring ownership/resource reconciliation, indexed by band.
     virtual std::map<std::uint32_t, physical_zone> nonempty_zones() const;
     virtual void manage_zone(std::uint32_t zone, zone_op operation) = 0;
+
+    // The caller owns every band exclusively through completion.
+    virtual void reset_zones(std::span<const std::uint32_t> zones)
+    {
+        for (auto zone : zones)
+        {
+            manage_zone(zone, zone_op::reset);
+        }
+    }
 };
 
 struct zoned_media_image

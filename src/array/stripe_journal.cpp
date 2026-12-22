@@ -208,10 +208,28 @@ void stripe_array::commit_captured(std::unique_lock<ranked_shared_mutex>& state,
     // A transaction is journaled only while no overlay is due (4.5): replay then rebuilds overlays a
     // checkpoint can always capture. The check runs here, under L4 exclusive, against exactly the state
     // the transaction captures; changes staged after the capture belong to the next one (S1-11).
+    const concurrency::publication priority(*this);
     if (!journal_writer_ || journal_writer_->checkpoint_due() || overlay_due())
     {
         publish();
         return;
+    }
+    // Fold a nearly full ring at a regular durability boundary when the
+    // physical queue has no backlog beyond the current group. GC retains the normal hard checkpoint gates.
+    if (!hold && options_.schedule_reclamation && (journal_writer_->checkpoint_near() || test_point("checkpoint.near")))
+    {
+        bool idle = false;
+        {
+            const std::scoped_lock lock(sync_->pending);
+            auto& stats = sync_->stats;
+            idle = sync_->resets.empty();
+            stats.early_checkpoints += idle;
+        }
+        if (idle)
+        {
+            publish();
+            return;
+        }
     }
     using clock = std::chrono::steady_clock;
     const auto started = clock::now();

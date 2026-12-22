@@ -472,3 +472,9 @@ The [deferred reset retest](../docs/shorafs-reset.md) compares depths zero
 and eight on 80 and 320 MiB volumes. The [runner](shorafs-reset.py) saves
 individual requests, checks ticket sequences, and produces window and
 tail tables. The three-argument benchmark invocation remains available.
+
+The [scheduling study](../docs/shorafs-schedule.md) uses `--schedule`
+to hold depth at eight and alternate the two policies. Add `--zones 40`
+or `--zones 160` for a separate single-size run. The final filename
+component in each raw pair identifies the policy, with 0 for single
+resets and 1 for grouped resets and publication scheduling.

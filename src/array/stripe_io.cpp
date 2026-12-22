@@ -1903,10 +1903,7 @@ std::chrono::microseconds stripe_array::reset_volume_zones(
         auto elapsed = std::chrono::steady_clock::now() - start;
         if (defer)
         {
-            for (auto band : released)
-            {
-                queue_reset(band);
-            }
+            queue_resets(released);
         }
         else
         {

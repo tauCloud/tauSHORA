@@ -35,6 +35,11 @@ power-cut tests have not been run (see "Limits of the evidence").
    [Deferred reset](rfcs/0029-shorafs-deferred-reset.md) pins released
    bands across member I/O. A worker failure requires reassembly. Flush
    can acknowledge a new generation before its predecessor is erased.
+   With [grouped resets](rfcs/0030-shorafs-scheduling.md) all claims
+   survive through the last member completion. Journal range FUA follows
+   the dirty data barrier and never advances a whole-file flush mark.
+   A checkpoint can share a flush with data on the same file before
+   verification and certification.
 
 ## Terms
 

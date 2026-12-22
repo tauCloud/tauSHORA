@@ -199,6 +199,12 @@ bool journal::fits(const journal_transaction& txn) const
     return true;
 }
 
+bool journal::checkpoint_near() const
+{
+    const auto soft = descriptor_.region_bytes / 16 * 7;
+    return std::ranges::any_of(tail_, [&](auto used) { return used >= soft; });
+}
+
 bool journal::checkpoint_due() const
 {
     return std::ranges::any_of(tail_, [&](auto used) { return used >= descriptor_.region_bytes - used; });

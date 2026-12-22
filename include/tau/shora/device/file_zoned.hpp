@@ -20,7 +20,11 @@ public:
         std::uint32_t count,
         std::uint64_t metadata_bytes = 64_MiB
     );
-    static std::shared_ptr<file_zoned_device> open(const std::string& path, bool writable = false);
+    static std::shared_ptr<file_zoned_device> open(
+        const std::string& path,
+        bool writable = false,
+        bool scheduled = false
+    );
 
     std::shared_ptr<storage_device> metadata() const
     {
@@ -55,6 +59,18 @@ public:
     std::vector<physical_zone> report_zones() const override;
     void manage_zone(std::uint32_t index, zone_op operation) override;
 
+    void reset_zones(std::span<const std::uint32_t> zones) override;
+
+    const void* flush_domain() const override
+    {
+        return file_.get();
+    }
+
+    std::uint64_t range_writes() const
+    {
+        return file_->range_writes();
+    }
+
     // Completed fsyncs on the backing file, data and metadata views included.
     std::uint64_t flush_count() const
     {
@@ -66,7 +82,8 @@ private:
         std::shared_ptr<file_device> file,
         physical_geometry geometry,
         std::uint32_t count,
-        std::uint64_t metadata_bytes
+        std::uint64_t metadata_bytes,
+        bool scheduled = false
     );
     std::shared_ptr<file_device> file_;
     std::shared_ptr<storage_device> metadata_;
@@ -96,5 +113,5 @@ struct zoned_file_set
     std::vector<std::shared_ptr<zoned_device>> data;
 };
 
-zoned_file_set open_zoned_files(std::span<const std::string> paths, bool writable = false);
+zoned_file_set open_zoned_files(std::span<const std::string> paths, bool writable = false, bool scheduled = false);
 } // namespace tau::shora

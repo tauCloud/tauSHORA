@@ -234,9 +234,13 @@ passed the mounted cache-loss test and 95% occupancy regression. The
 The [paired 80 and 320 MiB runs](shorafs-reset.md) split write, sync and
 reset costs. At 95% on the larger volume, uniform throughput improved
 35% and write p99 fell 21%. Hot write p99 regressed. A small-volume sync
-still stalled for 2.13 s. Next isolate journal FUA and checkpoint
-contention, compare physical reset batching and vary spare capacity
-before hardware qualification.
+still stalled for 2.13 s. The [scheduling retest](shorafs-schedule.md)
+compares grouped resets, adaptive physical headroom, range FUA and
+earlier checkpoints at the same queue depth. Large-volume uniform
+throughput improved 53% and write p99 fell 51%. Checkpoints shifted
+to sync calls. Next characterize dirty data barriers and checkpoint
+member phases under sustained competing I/O and vary physical spare
+capacity before hardware qualification.
 
 | Stage | First deliverable and acceptance |
 |---|---|

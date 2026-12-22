@@ -38,24 +38,70 @@ void stripe_array::drain_resets()
 
 // Called under the batch's exclusive section, after durable owner publication.
 // No allocation can slip between publication, the claim and queue insertion.
-void stripe_array::queue_reset(std::uint32_t band)
+void stripe_array::queue_resets(std::span<const std::uint32_t> bands)
 {
     auto& s = *sync_;
-    wait_resets(options_.deferred_reset_limit);
+    if (bands.empty())
+    {
+        return;
+    }
     if (!s.resetter.joinable())
     {
         s.resetter = std::thread([this] { reset_loop(); });
     }
-    require(bands_.claim(band), errc::corrupt, "released native band is still owned or pinned");
+    // Never merge distinct durable releases. Split a large release at the
+    // configured depth so even a one-slot queue makes progress.
+    while (!bands.empty())
     {
-        const std::scoped_lock lock(s.pending);
-        require_live();
-        auto& stats = s.stats;
-        s.resets.push_back({stats.resets_queued + 1, band, timer::now()});
-        ++stats.resets_queued;
-        stats.reset_peak = std::max(stats.reset_peak, stats.resets_queued - stats.resets_done);
+        const auto count = std::min<std::size_t>(
+            {bands.size(), options_.deferred_reset_limit, options_.schedule_reclamation ? 4U : 1U}
+        );
+        wait_resets(options_.deferred_reset_limit - count + 1);
+        auto group = bands.first(count);
+        for (auto band : group)
+        {
+            require(bands_.claim(band), errc::corrupt, "released native band is still owned or pinned");
+        }
+        {
+            const std::scoped_lock lock(s.pending);
+            require_live();
+            auto& stats = s.stats;
+            s.resets.push_back({stats.resets_queued + 1, {group.begin(), group.end()}, timer::now()});
+            stats.resets_queued += count;
+            stats.reset_peak = std::max(stats.reset_peak, stats.resets_queued - stats.resets_done);
+        }
+        s.reset_changed.notify_all();
+        bands = bands.subspan(count);
     }
-    s.reset_changed.notify_all();
+}
+
+// Keep a foreground cushion above persisted remap spares for eight
+// groups after a real allocation stall. Otherwise, with at least two
+// bands ready, allow one more target to arrive during evacuation.
+// This only steers GC. The allocator still enforces the hard reserve.
+std::size_t stripe_array::gc_band_budget(std::size_t limit) const
+{
+    if (!options_.schedule_reclamation || limit <= 1)
+    {
+        return limit;
+    }
+    const std::shared_lock state(sync_->state);
+    const auto free = bands_.free_bands();
+    const std::scoped_lock lock(sync_->pending);
+    auto& stats = sync_->stats;
+    auto pending = stats.resets_queued - stats.resets_done;
+    if (!pending)
+    {
+        return limit;
+    }
+    const auto spare = journal_.reserved_spares;
+    const auto ready = free > spare ? free - spare : 0;
+    const auto protect = std::min<std::uint64_t>(pending, 2);
+    const auto budget = stats.reset_groups < sync_->conserve_until ? (ready > protect ? ready - protect : 1)
+                                                                   : (ready >= 2 ? ready + 1 : 1);
+    const auto allowed = std::min<std::size_t>(limit, budget);
+    stats.reserve_limits += allowed < limit;
+    return allowed;
 }
 
 // First-band allocation still respects reserved spares. A quarantined band
@@ -77,6 +123,10 @@ std::uint32_t stripe_array::allocate_band(std::uint32_t index)
         {
             return value_or_throw(band);
         }
+        {
+            const std::scoped_lock lock(sync_->pending);
+            sync_->conserve_until = sync_->stats.reset_groups + 8;
+        }
         wait_resets(pending);
     }
 }
@@ -92,32 +142,62 @@ void stripe_array::reset_loop() noexcept
             {
                 std::unique_lock lock(s.pending);
                 s.reset_changed.wait(lock, [&] { return s.reset_stop || !s.resets.empty(); });
+                if (s.publications && !s.reset_stop)
+                {
+                    ++s.stats.reset_yields;
+                    // Bound priority under a stream of independent FLUSHes.
+                    s.reset_changed
+                        .wait_for(lock, std::chrono::milliseconds(2), [&] { return s.reset_stop || !s.publications; });
+                }
                 if (s.reset_stop)
                 {
                     return;
                 }
                 require_live();
-                job = s.resets.front();
+                job = std::move(s.resets.front());
                 s.resets.pop_front();
             }
-            test_point("reset.deferred", job.band);
+            test_point("reset.deferred", job.bands.front());
             auto start = timer::now();
             auto& engine = s.reset_io ? *s.reset_io : store_.io();
             io::batch batch(engine);
-            for (const auto& member : devices_)
+            if (s.reset_io && job.bands.size() > 1)
             {
-                batch.add(engine.queue_for(member), io::opcode::zone_reset, job.band);
+                for (const auto& member : devices_)
+                {
+                    batch.add_resets(engine.queue_for(member), job.bands);
+                }
+            }
+            else
+            {
+                // Preserve individual commands and simulator fault sites.
+                for (auto band : job.bands)
+                {
+                    for (const auto& member : devices_)
+                    {
+                        batch.add(engine.queue_for(member), io::opcode::zone_reset, band);
+                    }
+                }
             }
             batch.run();
             const auto service = nanos(timer::now() - start);
             if (options_.reset_observer)
             {
-                options_.reset_observer({job.ticket, job.band, nanos(start - job.queued), service});
+                for (std::size_t i = 0; i < job.bands.size(); ++i)
+                {
+                    options_.reset_observer(
+                        {job.ticket + i, job.bands[i], nanos(start - job.queued), service, job.ticket, job.bands.size()}
+                    );
+                }
             }
-            bands_.unpin(job.band);
+            for (auto band : job.bands)
+            {
+                bands_.unpin(band);
+            }
             {
                 const std::scoped_lock lock(s.pending);
-                ++s.stats.resets_done;
+                ++s.stats.reset_groups;
+                s.stats.resets_done += job.bands.size();
                 s.stats.reset_service_ns += service;
             }
             s.reset_changed.notify_all();
@@ -125,7 +205,7 @@ void stripe_array::reset_loop() noexcept
     }
     catch (...)
     {
-        // Keep this band and the remaining queue pinned. Only reassembly
+        // Keep this group and the remaining queue pinned. Only reassembly
         // may reconcile members after a partial or failed physical reset.
         poison();
         {

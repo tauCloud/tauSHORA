@@ -10,6 +10,7 @@
 #include <sys/file.h>
 #include <sys/random.h>
 #include <sys/stat.h>
+#include <sys/uio.h>
 #include <unistd.h>
 
 namespace tau::shora
@@ -258,6 +259,35 @@ void file_device::write(std::uint64_t offset, std::span<const std::uint8_t> data
     require(write_enabled(), errc::read_only, "device file is read-only or inherited across fork");
     check(offset, data.size());
     write_all(fd_, offset + data_offset, data);
+}
+
+void file_device::write_data_sync(std::uint64_t offset, std::span<const std::uint8_t> bytes)
+{
+    require(!flush_failed_, errc::io, "an earlier persistence operation failed");
+    const auto pos = begin_write(offset, bytes.size());
+#if defined(__linux__) && defined(RWF_DSYNC)
+    iovec part{const_cast<std::uint8_t*>(bytes.data()), bytes.size()};
+    ssize_t written = 0;
+    do
+    {
+        written = ::pwritev2(fd_, &part, 1, static_cast<off_t>(pos), RWF_DSYNC);
+    } while (written < 0 && errno == EINTR);
+    if (written >= 0 && static_cast<std::size_t>(written) == bytes.size())
+    {
+        ++range_writes_;
+        return;
+    }
+    // Only retry a rejected operation. A short write or media error
+    // invalidates this handle even if a later fsync would succeed.
+    if (written >= 0 || (errno != EOPNOTSUPP && errno != ENOSYS && errno != EINVAL))
+    {
+        end_write(pos, false);
+        throw error(errc::io, written < 0 ? io_error("pwritev2") : "short journal FUA write");
+    }
+#else
+    (void)pos;
+#endif
+    write_durable(offset, bytes);
 }
 
 void file_device::flush()

@@ -77,6 +77,11 @@ status execute(storage_device& device, zoned_device* zoned, request& r)
                 {
                     return fail(errc::bounds, "zone index out of range");
                 }
+                if (r.op == opcode::zone_reset && !r.reset_bands.empty())
+                {
+                    zoned->reset_zones(r.reset_bands);
+                    break;
+                }
                 zoned->manage_zone(static_cast<std::uint32_t>(r.offset), zone_operation(r.op));
                 break;
         }
@@ -540,6 +545,13 @@ void batch::add(queue& q, opcode op, std::uint64_t offset)
     e.target = &q;
     e.r.op = op;
     e.r.offset = offset;
+}
+
+void batch::add_resets(queue& q, std::span<const std::uint32_t> bands)
+{
+    require(engine_.kind() == backend::threads && !bands.empty(), errc::invalid, "expected private reset queues");
+    add(q, opcode::zone_reset, bands.front());
+    entries_.back().r.reset_bands = bands;
 }
 
 void batch::add_write(queue& q, std::uint64_t offset, std::span<const std::uint8_t> bytes, bool fua)

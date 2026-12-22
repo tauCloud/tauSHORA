@@ -237,6 +237,8 @@ public:
     ~batch() = default;
 
     void add(queue& q, opcode op, std::uint64_t offset = 0);
+    // Dedicated worker queues only. All bands stay claimed through run().
+    void add_resets(queue& q, std::span<const std::uint32_t> bands);
     // A write; the queue only reads `bytes`.
     void add_write(queue& q, std::uint64_t offset, std::span<const std::uint8_t> bytes, bool fua);
     // A read into `bytes`, which must stay valid until the batch has run.

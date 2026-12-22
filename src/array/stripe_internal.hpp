@@ -334,7 +334,7 @@ struct stripe_array::concurrency
     struct reset_job
     {
         std::uint64_t ticket = 0;
-        std::uint32_t band = 0;
+        std::vector<std::uint32_t> bands;
         std::chrono::steady_clock::time_point queued;
     };
 
@@ -344,6 +344,41 @@ struct stripe_array::concurrency
     std::thread resetter;
     std::exception_ptr reset_error;
     bool reset_stop = false;
+    unsigned publications = 0;
+    std::uint64_t conserve_until = 0; // reset group number, L8
+
+    // A new reset group yields to publication. Neither path waits for
+    // previously issued I/O from the other. May nest on checkpoint fallback.
+    struct publication
+    {
+        explicit publication(stripe_array& array)
+            : active(array.options_.schedule_reclamation ? array.sync_.get() : nullptr)
+        {
+            if (active)
+            {
+                const std::scoped_lock lock(active->pending);
+                ++active->publications;
+            }
+        }
+
+        publication(const publication&) = delete;
+        publication(publication&&) = delete;
+        publication& operator=(const publication&) = delete;
+        publication& operator=(publication&&) = delete;
+
+        ~publication()
+        {
+            if (active)
+            {
+                const std::scoped_lock lock(active->pending);
+                --active->publications;
+                active->reset_changed.notify_all();
+            }
+        }
+
+        concurrency* active;
+    };
+
     io::buffer_pool runs{64_MiB}; // the tickets' member write buffers (7.3)
 
     // The recovery remap job (5.4, S1-13). L3d: the zone it copies (busy, needs_remap) or no_band, the band it

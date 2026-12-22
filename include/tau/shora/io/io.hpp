@@ -44,15 +44,16 @@ using completion = void (*)(request&) noexcept;
 struct request
 {
     opcode op = opcode::read;
-    bool fua = false;                // write only: durable when it completes
-    std::uint64_t offset = 0;        // device bytes; the zone index for zone operations
-    std::span<std::uint8_t> data;    // caller-owned until `done`; a write only reads it
-    completion done = nullptr;       // runs on the submitting thread, in its reap()
-    void* context = nullptr;         // for the caller
-    status result{};                 // set before `done` runs
-    std::uint32_t transferred = 0;   // bytes read or written
-    request* link = nullptr;         // queue-private
-    const void* submitter = nullptr; // queue-private: the thread whose reap delivers it
+    bool fua = false;                             // write only: durable when it completes
+    std::uint64_t offset = 0;                     // device bytes; the zone index for zone operations
+    std::span<std::uint8_t> data;                 // caller-owned until `done`; a write only reads it
+    completion done = nullptr;                    // runs on the submitting thread, in its reap()
+    void* context = nullptr;                      // for the caller
+    status result{};                              // set before `done` runs
+    std::uint32_t transferred = 0;                // bytes read or written
+    request* link = nullptr;                      // queue-private
+    const void* submitter = nullptr;              // queue-private: the thread whose reap delivers it
+    std::span<const std::uint32_t> reset_bands{}; // dedicated reset queue only, caller-owned until done
 };
 
 // A FIFO of requests chained through `link`, for backends. Holds no storage of its own.
