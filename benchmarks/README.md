@@ -491,3 +491,9 @@ varies early payload writeback. The optional final argument to
 Probe modes actively wait for page writeback before each timed data
 fsync. Keep them separate from the ordinary performance comparison.
 See [measurements and reproduction](../docs/shorafs-writeback.md).
+
+The [reset pacing runner](shorafs-pacing.py) compares `demand base`
+and `demand paced` with merging enabled in two opposite orders. The
+per-slot traces include pointer lock, pointer publication, payload and
+overlap with background reset service. Choose an explicit scratch path
+on an independent filesystem. See the [NAS report](../docs/shorafs-pacing.md).

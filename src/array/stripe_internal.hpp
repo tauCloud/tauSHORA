@@ -345,6 +345,7 @@ struct stripe_array::concurrency
     std::exception_ptr reset_error;
     bool reset_stop = false;
     unsigned publications = 0;
+    unsigned reset_waiters = 0;
     std::uint64_t conserve_until = 0; // reset group number, L8
 
     // A new reset group yields to publication. Neither path waits for

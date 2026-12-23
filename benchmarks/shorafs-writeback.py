@@ -47,7 +47,7 @@ def collect(root, job, binary=None, scratch=None):
     work, rate, early, probe = job
     policy = ("early-probe" if early else "probe") if probe else ("early" if early else "demand")
 
-    def extend(summary, batch):
+    def extend(summary, batch, slow):
         if key(summary) != job:
             raise ValueError("wrong writeback policy")
         for r in batch:

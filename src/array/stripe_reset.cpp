@@ -22,7 +22,10 @@ void stripe_array::wait_resets(std::uint64_t below)
     {
         ++stats.reset_waits;
         auto start = timer::now();
+        ++s.reset_waiters;
+        s.reset_changed.notify_all();
         s.reset_changed.wait(lock, ready);
+        --s.reset_waiters;
         stats.reset_wait_ns += nanos(timer::now() - start);
     }
     if (s.reset_error)
@@ -142,7 +145,43 @@ void stripe_array::reset_loop() noexcept
             {
                 std::unique_lock lock(s.pending);
                 s.reset_changed.wait(lock, [&] { return s.reset_stop || !s.resets.empty(); });
-                if (s.publications && !s.reset_stop)
+                if (options_.pace_resets && !s.reset_stop)
+                {
+                    // Only wait on L8 state. An outstanding write can itself
+                    // need a free band. A waiter, a second release or pressure
+                    // on the reserve always takes priority over the grace.
+                    auto urgent = [&]
+                    {
+                        return s.reset_waiters || s.resets.size() > 1
+                               || s.stats.resets_queued - s.stats.resets_done >= options_.deferred_reset_limit
+                               || s.stats.reset_groups < s.conserve_until;
+                    };
+                    const auto queued = s.resets.front().queued;
+                    const auto start = timer::now();
+                    const auto grace = queued + std::chrono::microseconds(250);
+                    const auto deadline = queued + std::chrono::milliseconds(2);
+                    if (!urgent() && start < deadline)
+                    {
+                        ++s.stats.reset_graces;
+                        auto interrupt = [&] { return s.reset_stop || urgent(); };
+                        if (start < grace)
+                        {
+                            s.reset_changed.wait_until(lock, grace, interrupt);
+                        }
+                        if (!interrupt() && (s.publications || s.member_writes))
+                        {
+                            ++s.stats.reset_yields;
+                            s.reset_changed.wait_until(
+                                lock,
+                                deadline,
+                                [&] { return interrupt() || (!s.publications && !s.member_writes); }
+                            );
+                        }
+                        s.stats.reset_delay_ns += nanos(timer::now() - start);
+                    }
+                    s.stats.reset_urgent += urgent();
+                }
+                else if (s.publications && !s.reset_stop)
                 {
                     ++s.stats.reset_yields;
                     // Bound priority under a stream of independent FLUSHes.
@@ -186,7 +225,13 @@ void stripe_array::reset_loop() noexcept
                 for (std::size_t i = 0; i < job.bands.size(); ++i)
                 {
                     options_.reset_observer(
-                        {job.ticket + i, job.bands[i], nanos(start - job.queued), service, job.ticket, job.bands.size()}
+                        {job.ticket + i,
+                         job.bands[i],
+                         nanos(start - job.queued),
+                         service,
+                         job.ticket,
+                         job.bands.size(),
+                         start}
                     );
                 }
             }

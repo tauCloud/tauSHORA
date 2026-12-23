@@ -643,6 +643,7 @@ int main(int argc, char** argv)
         std::size_t cache_bytes = 16_MiB;
         bool automatic = true;
         bool merge_flushes = false;
+        bool pace_resets = false;
         file_writeback_options writeback;
         std::string tier;
         while (op == "mount" && first < argc && std::string_view(argv[first]).starts_with("--"))
@@ -651,6 +652,10 @@ int main(int argc, char** argv)
             if (option == "--manual-only")
             {
                 automatic = false;
+            }
+            else if (option == "--pace-resets")
+            {
+                pace_resets = true;
             }
             else if (option == "--early-writeback")
             {
@@ -689,7 +694,7 @@ int main(int argc, char** argv)
             (op == "mkfs" || op == "check" || op == "mount") && argc > first,
             errc::invalid,
             "usage: shorafs mkfs ID [--metadata-pages N] FILE... or shorafs check ID FILE... or shorafs mount ID "
-            "DIRECTORY [--merge-flushes] [--early-writeback] FILE..."
+            "DIRECTORY [--merge-flushes] [--early-writeback] [--pace-resets] FILE..."
         );
         const bool writable = op != "check";
         std::vector<std::string> paths(argv + first, argv + argc);
@@ -715,6 +720,7 @@ int main(int argc, char** argv)
         {
             options.deferred_reset_limit = 8;
             options.schedule_reclamation = true;
+            options.pace_resets = pace_resets;
             options.io = std::make_shared<io::engine>(io::backend::threads);
         }
         stripe_array array(checkpoint_store::assemble(devices.metadata, writable), devices.data, options);

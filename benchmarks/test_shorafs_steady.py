@@ -5,6 +5,7 @@ import runpy
 import unittest
 
 ROOT = Path(__file__).resolve().parent
+PACING = runpy.run_path(str(ROOT / "shorafs-pacing.py"))
 WRITEBACK = runpy.run_path(str(ROOT / "shorafs-writeback.py"))
 PRESSURE = runpy.run_path(str(ROOT / "shorafs-pressure.py"))
 RESET = runpy.run_path(str(ROOT / "shorafs-reset.py"))
@@ -17,6 +18,25 @@ def records(backend, prefix="s4-shorafs"):
 
 
 class SteadyTests(unittest.TestCase):
+    def test_pacing_study(self):
+        tables = [records(k, "s4-pacing") for k in ("windows", "tails", "members")]
+        PACING["check"](*tables)
+        for table, field, value in ((0, "trial", "0"), (0, "urgent", "1"), (0, "overlapping_writes", "1025"),
+                                    (0, "delay_ns", "1"), (0, "max_payload0_ns", "0"),
+                                    (1, "pointer1_ns", "999999999999"), (1, "write_overlap2_ns", "999999999999"),
+                                    (1, "overlap_ticket", "99999999"), (2, "paced", "2")):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                damaged = tables.copy()
+                first, *rest = tables[table]
+                damaged[table] = [{**first, field: value}, *rest]
+                PACING["check"](*damaged)
+        shared = next(r for r in tables[1] if int(r["write_overlap0_ns"]))
+        for field in ("writes0", "reset_overlap_ns", "overlap_groups", "overlap_ticket"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                PACING["validate"]({**shared, field: "0"})
+        with self.assertRaises(ValueError):
+            PACING["check"](tables[0][1:], tables[1], tables[2])
+
     def test_writeback_study(self):
         tables = [records(k, "s4-writeback") for k in ("windows", "tails", "members")]
         WRITEBACK["check"](*tables)

@@ -1607,6 +1607,10 @@ void stripe_array::end_tickets(write_ticket* ended) noexcept
         {
             const std::scoped_lock lock(sync_->pending);
             sync_->member_writes -= t->requests.size();
+            if (options_.pace_resets && !sync_->member_writes && !sync_->resets.empty())
+            {
+                sync_->reset_changed.notify_all();
+            }
         }
         release_budget(t->budget, t->slots);
         operation::leave(*sync_);
@@ -1876,9 +1880,28 @@ std::chrono::microseconds stripe_array::reset_volume_zones(
         require(!zones_[index].busy, errc::resource, "zone remap in progress");
         require(zones_[index].current.generation != UINT64_MAX, errc::bounds, "zone generation exhausted");
     }
-    // Limited devices may need a physical close/reset before another logical
-    // open can succeed. Keep their resource reconciliation synchronous.
-    const bool defer = options_.deferred_reset_limit && !geometry_.max_open && !geometry_.max_active;
+    // A limited member can need the released zone's open/active slot
+    // immediately. Only full physical zones on *every* member are safe
+    // to quarantine under the paced policy. A logical finish by itself
+    // is insufficient (partial stripes or a pending physical finish).
+    const bool limited = geometry_.max_open || geometry_.max_active;
+    bool defer = options_.deferred_reset_limit && (!limited || options_.pace_resets);
+    if (defer && limited)
+    {
+        for (auto index : targets)
+        {
+            const auto band = zones_[index].current.band;
+            if (band != no_band
+                && !std::ranges::all_of(
+                    devices_,
+                    [band](const auto& member) { return member && member->report_zone(band).state == zone_state::full; }
+                ))
+            {
+                defer = false;
+                break;
+            }
+        }
+    }
     std::vector<std::uint32_t> released;
     released.reserve(targets.size());
     try

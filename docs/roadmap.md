@@ -244,8 +244,20 @@ Second-scale stalls recurred even without the competing writer.
 The [writeback retest](shorafs-writeback.md) separates the merge lock,
 worker wait, kernel page writeback probes and host fsync. Early payload
 submission still left 16 second-scale writes. Keep both options off by
-default. Next correlate payload and pointer writes with background
-resets, then repeat on independent storage before hardware qualification.
+default. The [NAS simulation](shorafs-pacing.md) measures member
+pointer and payload writes against actual reset service intervals.
+[Bounded reset pacing](rfcs/0033-shorafs-reset-pacing.md) can defer
+groups of fully written bands even under finite zone limits.
+
+**S4 target hardware remains open.** In the simulation the Optane
+device stores all four emulated members. The target is four HC620
+HM-SMR members with a separate Optane T1. Connect the prototype mount
+to Linux zoned members and validate finite limits before introducing
+bounded small-write staging on T1. Send large sequential runs directly
+to HDD and drain small updates by age and occupancy. Every successful
+sync must remain recoverable without T1. Compare HDD alone, the existing
+clean tier, and staging under sustained load, cache loss and 95% fill
+before claiming hardware acceptance.
 
 | Stage | First deliverable and acceptance |
 |---|---|

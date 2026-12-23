@@ -5,6 +5,7 @@
 · [Request tails](../benchmarks/results/s4-writeback-tails.csv)
 · [Checkpoint members](../benchmarks/results/s4-writeback-members.csv)
 · [Previous study](shorafs-pressure.md)
+· [NAS reset pacing study](shorafs-pacing.md)
 
 **Second-scale stalls remain.** With early writeback, 16 uniform
 writes still took at least one second. On 12 of them a single member

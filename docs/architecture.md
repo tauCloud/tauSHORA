@@ -31,6 +31,8 @@ What exists today:
   a covering member flush. The store records checkpoint times per member.
   Optional [early payload writeback](rfcs/0032-shorafs-writeback.md)
   runs one bounded worker per writable file member.
+  [Reset pacing](rfcs/0033-shorafs-reset-pacing.md) allows a short
+  foreground interval when space is available.
 - **Pools**: several groups behind one catalog, with whole-zone volume extents, growth, cross-group
   zone moves and capacity-weighted balance (`storage_pool`).
 - **Translated block volumes**: random 4 KiB writes turned into append-only records in native zones,

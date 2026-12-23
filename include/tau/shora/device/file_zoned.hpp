@@ -3,6 +3,7 @@
 #include <tau/shora/device/zoned_device.hpp>
 
 #include <atomic>
+#include <chrono>
 #include <mutex>
 
 namespace tau::shora
@@ -61,6 +62,19 @@ public:
         return file_->write_enabled() && !poisoned_;
     }
 
+    struct write_sample
+    {
+        using clock = std::chrono::steady_clock;
+        clock::time_point begin, locked, published, written;
+    };
+
+    // Set before sharing. Runs after a successful payload write, outside
+    // the pointer lock, on the issuing thread. Do not throw or reenter.
+    void observe_writes(std::function<void(const write_sample&)> sink)
+    {
+        observe_ = std::move(sink);
+    }
+
     byte_buffer read(std::uint64_t offset, std::size_t length) const override;
     void write(std::uint64_t offset, std::span<const std::uint8_t> bytes) override;
     void flush() override;
@@ -111,6 +125,7 @@ private:
     physical_geometry geometry_;
     bool merge_;
     bool probe_ = false;
+    std::function<void(const write_sample&)> observe_;
     void flush_impl(flush_sample* sample);
     // Guards the zone pointers, their versions and flush marks: a member's writes, zone commands and
     // reports may come from several threads (the array's queues, its commit thread, a foreground reclaim).

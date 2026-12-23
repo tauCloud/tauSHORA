@@ -170,6 +170,14 @@ fails persistence on that handle. File and directory fsync remain
 necessary. See [ordering](rfcs/0032-shorafs-writeback.md) and
 [writeback measurements](shorafs-writeback.md).
 
+The optional `--pace-resets` flag gives the foreground a brief window
+before physical reset dispatch. Space pressure and drains override it.
+On a limited member a single partially written physical band keeps
+the release group synchronous. See [dispatch rules](rfcs/0033-shorafs-reset-pacing.md)
+and the [NAS simulation](shorafs-pacing.md). The current mount accepts
+regular-file emulators and its external tier holds clean pages only.
+The goal remains separate HDD authority and Optane acceleration.
+
 ## Limits and durability
 
 - One serialized request loop. No links, xattrs or persistent ownership,

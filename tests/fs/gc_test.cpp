@@ -132,7 +132,7 @@ void packing()
     );
 }
 
-void steady(raid_layout layout, bool limited)
+void steady(raid_layout layout, bool limited, bool paced = false)
 {
     native_rig rig({layout, 4}, 4096, 44);
     if (!limited)
@@ -148,9 +148,15 @@ void steady(raid_layout layout, bool limited)
         array_options options;
         options.deferred_reset_limit = 3;
         options.schedule_reclamation = true;
+        options.pace_resets = paced;
         stripe_array array(rig.metadata.create(), rig.devices, 40, 4096, false, options);
         array.create_volume("files", 40);
         shora_fs fs(array, "files", mode::format);
+        cache_rig tier(8);
+        if (paced)
+        {
+            fs.configure_cache(4096, true, tier.cache);
+        }
         auto f = fs.create("hot").ino;
         auto zone = fs.stats().capacity / 40;
         expected.resize(zone * 38, 0x43);
@@ -159,6 +165,14 @@ void steady(raid_layout layout, bool limited)
             fs.write(f, i * zone, std::span(expected).subspan(i * zone, zone));
         }
         fs.sync();
+        if (paced)
+        {
+            for (unsigned i = 0; i < 2; ++i)
+            {
+                check(fs.read(f, 0, 4096) == byte_buffer(4096, 0x43), "warm tier at 95 percent");
+            }
+            tier.media->online = false;
+        }
         for (unsigned i = 0; i < 200; ++i)
         {
             auto offset = (i * 17ULL % 32) * 4096;
@@ -176,8 +190,9 @@ void steady(raid_layout layout, bool limited)
         array.drain_resets();
         auto timing = array.concurrency_stats();
         check(
-            limited ? !timing.resets_queued && timing.inline_resets && timing.inline_reset_ns
-                    : timing.resets_done && timing.resets_done == timing.resets_queued && !timing.inline_resets,
+            limited && !paced ? !timing.resets_queued && timing.inline_resets && timing.inline_reset_ns
+                              : timing.resets_done && timing.resets_done == timing.resets_queued
+                                    && (limited || !timing.inline_resets),
             "physical reset routing and fallback"
         );
         check(
@@ -308,19 +323,21 @@ void temperature()
 
 // A stalled first reset must neither hold up unrelated foreground work nor
 // let a second allocation take its band. Four logical bands and two spares.
-void deferred_pressure(bool full_queue, bool fail)
+void deferred_pressure(bool full_queue, bool fail, bool paced)
 {
     using namespace std::chrono_literals;
     native_rig rig({raid_layout::mirror, 2}, 4096, 6);
     for (auto& m : rig.media)
     {
-        m->geometry.max_open = m->geometry.max_active = 0;
+        m->geometry.max_open = paced ? 128 : 0;
+        m->geometry.max_active = 0;
     }
     rig.restart();
     std::promise<std::uint32_t> entered;
     std::promise<void> release;
     auto resume = release.get_future();
     array_options options;
+    options.pace_resets = paced;
     options.deferred_reset_limit = full_queue ? 1 : 8;
     options.threads = 1;
     options.schedule_reclamation = true;
@@ -349,6 +366,23 @@ void deferred_pressure(bool full_queue, bool fail)
         auto first = entered.get_future();
         check(first.wait_for(5s) == std::future_status::ready, "worker received first release");
         auto held = first.get();
+        const auto initial = array.concurrency_stats();
+        if (full_queue)
+        {
+            check(
+                initial.reset_urgent == static_cast<unsigned>(paced) && !initial.reset_graces
+                    && !initial.reset_delay_ns,
+                "full queue skips the foreground grace"
+            );
+        }
+        else if (paced)
+        {
+            check(
+                !initial.reset_urgent && initial.reset_graces <= 1
+                    && (initial.reset_graces > 0) == (initial.reset_delay_ns > 0),
+                "spare capacity permits only a bounded grace"
+            );
+        }
         check(
             array.gc_band_budget(4) == 1 && array.concurrency_stats().reserve_limits == 1,
             "outstanding retirement protects physical foreground headroom"
@@ -676,7 +710,16 @@ void scheduled_devices()
             member->flush_count() == count + 1 && member->merged_flushes() == 1,
             "reopen covers pre-reset data but the new pointers still flush"
         );
+        std::vector<file_zoned_device::write_sample> samples;
+        member->observe_writes([&](auto sample) { samples.push_back(sample); });
+        rejects([&] { member->write(4096, pattern); });
         member->write(0, byte_buffer(4096, 92));
+        check(
+            samples.size() == 1 && samples[0].begin <= samples[0].locked && samples[0].locked < samples[0].published
+                && samples[0].published < samples[0].written,
+            "sample one successful pointer publication and payload"
+        );
+        member->observe_writes({});
         flush_sample timed;
         member->measure_flush(timed);
         check(
@@ -770,7 +813,33 @@ void scheduled_reserve()
     );
 }
 
-void scheduled_backlog()
+void limited_release()
+{
+    // A group containing even one partial band must free its physical
+    // resources synchronously. Full bands alone can use the paced FIFO.
+    native_rig rig({raid_layout::mirror, 2}, 4096, 8);
+    array_options options;
+    options.deferred_reset_limit = 4;
+    options.schedule_reclamation = true;
+    options.pace_resets = true;
+    stripe_array array(rig.metadata.create(), rig.devices, 4, 4096, false, options);
+    array.create_volume("v", 4);
+    auto lease = array.acquire_volume("v");
+    const byte_buffer full(112_KiB, 43);
+    array.append_volume("v", 0, full, lease);
+    array.append_volume("v", 1, byte_buffer(64_KiB, 71), lease);
+    array.reset_volume_zones("v", std::array{0U, 1U}, lease);
+    auto before = array.concurrency_stats();
+    check(!before.resets_queued && before.inline_resets >= 2, "one partial band forces the whole group inline");
+    array.append_volume("v", 0, full, lease);
+    array.reset_volume_zones("v", std::array{0U}, lease);
+    array.drain_resets();
+    auto after = array.concurrency_stats();
+    check(after.resets_done == 1 && after.resets_queued == 1, "limited full band can retire asynchronously");
+    array.close();
+}
+
+void scheduled_backlog(bool fail)
 {
     using namespace std::chrono_literals;
     native_rig rig({raid_layout::mirror, 2}, 4096, 8);
@@ -786,6 +855,9 @@ void scheduled_backlog()
     array_options options;
     options.deferred_reset_limit = 4;
     options.schedule_reclamation = true;
+    options.pace_resets = true;
+    std::vector<array_options::reset_event> events;
+    options.reset_observer = [&](auto event) { events.push_back(event); };
     options.test_hook = [&](std::string_view point, std::uint64_t)
     {
         if (point == "reset.deferred" && gate.valid())
@@ -793,6 +865,10 @@ void scheduled_backlog()
             started.set_value();
             require(gate.wait_for(10s) == std::future_status::ready, errc::io, "reset gate timed out");
             gate.get();
+        }
+        else if (point == "reset.deferred" && fail)
+        {
+            throw error(errc::io, "second retirement failed after priority handoff");
         }
         return point == "checkpoint.near" && near;
     };
@@ -811,8 +887,42 @@ void scheduled_backlog()
     near = true;
     array.append_volume("v", 0, data, lease, true);
     auto waiting = array.concurrency_stats();
+    auto drain = std::async(std::launch::async, [&] { array.drain_resets(); });
+    const auto deadline = std::chrono::steady_clock::now() + 5s;
+    while (!array.concurrency_stats().reset_waits && std::chrono::steady_clock::now() < deadline)
+    {
+        std::this_thread::sleep_for(1ms);
+    }
+    const bool blocked = array.concurrency_stats().reset_waits > 0;
     release.set_value();
-    array.drain_resets();
+    if (fail)
+    {
+        rejects([&] { drain.get(); });
+    }
+    else
+    {
+        drain.get();
+    }
+    auto completed = array.concurrency_stats();
+    check(blocked && completed.reset_urgent == 1, "waiting drain takes priority on second dispatch");
+    check(
+        events.size() == (fail ? 2U : 4U) && events[0].started != std::chrono::steady_clock::time_point{}
+            && events[0].started == events[1].started,
+        "one service interval per completed group"
+    );
+    if (fail)
+    {
+        check(
+            !array.writable() && completed.resets_done == 2 && completed.resets_failed == 1,
+            "failed second group stays quarantined"
+        );
+        rejects([&] { array.flush(); });
+        return;
+    }
+    check(
+        events[2].started >= events[0].started + std::chrono::nanoseconds(events[0].service_ns),
+        "FIFO service times do not overlap"
+    );
     check(waiting.resets_queued == 4 && !waiting.resets_done && !waiting.early_checkpoints, "backlog defers fold");
     array.append_volume("v", 1, data, lease, true);
     auto stats = array.concurrency_stats();
@@ -852,6 +962,7 @@ void scheduled_checkpoint()
 
 enum class scenario
 {
+    paced,
     scheduled,
     deferred,
     packs,
@@ -864,7 +975,8 @@ enum class scenario
 void gc_cuts(scenario which)
 {
     const bool small = which != scenario::packs;
-    const bool scheduled = which == scenario::scheduled;
+    const bool paced = which == scenario::paced;
+    const bool scheduled = paced || which == scenario::scheduled;
     const bool deferred = scheduled || which == scenario::deferred;
     const bool loan = which == scenario::loan;
     const unsigned count = loan ? 20 : 4;
@@ -909,7 +1021,8 @@ void gc_cuts(scenario which)
     auto exercise = [&](native_rig& rig, unsigned& ack, std::optional<fault_plan> plan)
     {
         array_options options;
-        options.deferred_reset_limit = deferred ? 2 : 0;
+        options.deferred_reset_limit = paced ? 8 : deferred ? 2 : 0;
+        options.pace_resets = paced;
         options.schedule_reclamation = scheduled;
         bool near = false;
         options.test_hook = [&](std::string_view point, std::uint64_t) { return point == "checkpoint.near" && near; };
@@ -1038,11 +1151,12 @@ void gc_cuts(scenario which)
     check(resumes > 0 && cases == events * 16, "GC replay coverage");
     check(!scheduled || repairs, "cut between early checkpoint certificates");
     std::cout << "  shoraFS GC "
-              << (scheduled  ? "scheduled"
-                  : deferred ? "deferred"
-                  : loan     ? "loan"
-                  : small    ? "batch"
-                             : "packs")
+              << (paced       ? "paced"
+                  : scheduled ? "scheduled"
+                  : deferred  ? "deferred"
+                  : loan      ? "loan"
+                  : small     ? "batch"
+                              : "packs")
               << " recovery cases=" << cases << " degraded=" << degraded << " resumes=" << resumes
               << " repairs=" << repairs << " sites=" << events << '\n';
 }
@@ -1056,8 +1170,11 @@ void shorafs_gc_tests()
     temperature();
     for (bool full : {false, true})
     {
-        deferred_pressure(full, false);
-        deferred_pressure(full, true);
+        for (bool paced : {false, true})
+        {
+            deferred_pressure(full, false, paced);
+            deferred_pressure(full, true, paced);
+        }
     }
     scheduled_reserve();
     adjacent_barriers();
@@ -1066,8 +1183,11 @@ void shorafs_gc_tests()
     failed_barrier(true);
     failed_barrier(false);
     scheduled_devices();
-    scheduled_backlog();
+    limited_release();
+    scheduled_backlog(false);
+    scheduled_backlog(true);
     scheduled_checkpoint();
+    gc_cuts(scenario::paced);
     gc_cuts(scenario::scheduled);
     gc_cuts(scenario::deferred);
     gc_cuts(scenario::batch);
@@ -1077,6 +1197,7 @@ void shorafs_gc_tests()
     {
         steady(layout, true);
         steady(layout, false);
+        steady(layout, true, true);
     }
 }
 } // namespace tau::shora::test

@@ -145,7 +145,8 @@ struct array_options
     // Optional per-index target for disjoint COW extents at an existing
     // commit boundary. Zero keeps the page and journal limits alone.
     std::uint32_t checkpoint_run_target = 0;
-    // B1 quarantine for leased batch releases on unlimited-open/active members.
+    // B1 quarantine for leased batch releases. Finite limits require the
+    // paced policy and physically full bands across the entire group.
     // Zero reclaims inline. Positive bounds queued plus executing physical bands.
     std::uint32_t deferred_reset_limit = 0;
 
@@ -153,11 +154,16 @@ struct array_options
     // Prefer journal publication over starting new retirement I/O.
     bool schedule_reclamation = false;
 
+    // Give the first foreground writes a bounded head start when there is
+    // spare queue capacity. A drain or allocation waiter overrides the delay.
+    bool pace_resets = false;
+
     struct reset_event
     {
         std::uint64_t ticket = 0, band = 0, queued_ns = 0, service_ns = 0;
         // The service interval is shared by all tickets of this group.
         std::uint64_t first_ticket = 0, group_size = 1;
+        std::chrono::steady_clock::time_point started{};
     };
 
     // Optional diagnostic sink on the reset worker. Do not block or reenter the array.
@@ -190,6 +196,7 @@ struct stripe_concurrency_stats
     std::uint64_t inline_resets = 0, inline_reset_ns = 0;
     std::uint64_t resets_queued = 0, resets_done = 0, resets_failed = 0, reset_peak = 0;
     std::uint64_t reset_groups = 0, reset_yields = 0, reserve_limits = 0, early_checkpoints = 0;
+    std::uint64_t reset_graces = 0, reset_urgent = 0, reset_delay_ns = 0;
     std::uint64_t reset_service_ns = 0, reset_waits = 0, reset_wait_ns = 0;
     std::uint64_t journal_transactions = 0;
     std::uint64_t journal_groups = 0; // logical groups, independent of replica count

@@ -28,6 +28,8 @@ passed. Physical power-loss testing is still pending. Use disposable media for e
    by member and evaluates optional adjacent flush merging.
    The [writeback retest](docs/shorafs-writeback.md) compares early
    payload submission with demand flushing at the same occupancy.
+   The [NAS simulation](docs/shorafs-pacing.md) measures pointer and
+   payload times and their overlap with physical reset dispatch.
    Network export and the object/extent API remain future work.
 
 Ordinary writes can complete in volatile memory. A successful FLUSH or FUA

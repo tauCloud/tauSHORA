@@ -36,12 +36,14 @@ def validate_data(r):
             raise ValueError("data barrier timing outside publication")
 
 
-def collect(root, job, binary=None, scratch=None, *, policy=None, rounds=None, labels=None, extend=None):
+def collect(root, job, binary=None, scratch=None, *, policy=None, rounds=None, labels=None, extend=None,
+            stem=None, extra=None):
     work, rate, merge = job
     mode = "merged" if merge else "scheduled"
-    name = root / f"{work}-{rate}-{policy or mode}"
+    name = root / (stem or f"{work}-{rate}-{policy or mode}")
     rounds = rounds or ROUNDS[work]
-    extra = [policy] if policy else []
+    if extra is None:
+        extra = [policy] if policy else []
     if binary:
         print(name, flush=True)
         with name.with_suffix(".csv").open("x") as out, name.with_suffix(".trace").open("x") as trace:
@@ -66,7 +68,7 @@ def collect(root, job, binary=None, scratch=None, *, policy=None, rounds=None, l
             validate_data(r)
         summary, slow, ticket = RESET["window_summary"](row, batch, 8, ticket)
         if extend:
-            extend(summary, batch)
+            extend(summary, batch, slow)
         windows.append(summary)
         tails.extend({**identity, **r} for r in slow)
     return windows, tails, members

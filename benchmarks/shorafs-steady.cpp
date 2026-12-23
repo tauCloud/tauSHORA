@@ -39,6 +39,7 @@ struct window
     std::uint64_t groups = 0, early = 0, limited = 0, yields = 0, fsyncs = 0, range_fua = 0;
     std::uint64_t merged = 0, competing = 0;
     file_device::writeback_stats wb;
+    std::uint64_t graces = 0, urgent = 0, delay_ns = 0;
     shora_fs::statistics before, after;
     file_cache::statistics cache;
 };
@@ -62,13 +63,99 @@ struct request_sample
     std::uint64_t gc;
     stripe_concurrency_stats before, after;
     barriers data;
+    timer::time_point begin, end;
+};
+
+using write_event = file_zoned_device::write_sample;
+
+// The foreground caller can return well before a reset it queued even
+// starts. Join actual service intervals after the final drain. One reset
+// worker processes the FIFO, so distinct groups never overlap each other.
+struct write_timeline
+{
+    std::array<std::vector<write_event>, 4> events;
+    std::array<std::mutex, 4> guards;
+
+    void attach(const zoned_file_set& files)
+    {
+        for (unsigned slot = 0; slot < events.size(); ++slot)
+        {
+            auto& device = static_cast<file_zoned_device&>(*files.data.at(slot));
+            device.observe_writes(
+                [this, slot](const write_event& sample)
+                {
+                    const std::scoped_lock lock(guards[slot]);
+                    events[slot].push_back(sample);
+                }
+            );
+        }
+    }
+
+    static void header()
+    {
+        std::clog << ",reset_overlap_ns,overlap_ticket,overlap_groups";
+        for (unsigned i = 0; i < 4; ++i)
+        {
+            std::clog << ",writes" << i << ",wp_lock" << i << "_ns,pointer" << i << "_ns,payload" << i
+                      << "_ns,write_overlap" << i << "_ns";
+        }
+    }
+
+    void emit(const request_sample& r, const std::vector<array_options::reset_event>& jobs) const
+    {
+        using ns = std::chrono::nanoseconds;
+        const auto finish = [](const auto& job) { return job.started + ns(job.service_ns); };
+        auto first = std::ranges::partition_point(jobs, [&](const auto& job) { return finish(job) <= r.begin; });
+        auto overlap = [&](auto begin, auto end)
+        {
+            std::uint64_t elapsed_ns = 0;
+            for (auto it = first; it != jobs.end() && it->started < end;
+                 it += static_cast<std::ptrdiff_t>(it->group_size))
+            {
+                const auto low = std::max(begin, it->started);
+                const auto high = std::min(end, finish(*it));
+                if (high > low)
+                {
+                    elapsed_ns += std::chrono::duration_cast<ns>(high - low).count();
+                }
+            }
+            return elapsed_ns;
+        };
+        std::uint64_t groups = 0;
+        for (auto it = first; it != jobs.end() && it->started < r.end;
+             it += static_cast<std::ptrdiff_t>(it->group_size))
+        {
+            ++groups;
+        }
+        std::clog << ',' << overlap(r.begin, r.end) << ',' << (groups ? first->ticket : 0) << ',' << groups;
+        for (const auto& member : events)
+        {
+            std::uint64_t writes = 0;
+            std::uint64_t lock = 0;
+            std::uint64_t pointer = 0;
+            std::uint64_t payload = 0;
+            std::uint64_t concurrent = 0;
+            auto it = std::ranges::lower_bound(member, r.begin, {}, &write_event::begin);
+            for (; it != member.end() && it->begin < r.end; ++it)
+            {
+                require(it->written <= r.end, errc::invalid, "member write crosses a request boundary");
+                ++writes;
+                lock += std::chrono::duration_cast<ns>(it->locked - it->begin).count();
+                pointer += std::chrono::duration_cast<ns>(it->published - it->locked).count();
+                payload += std::chrono::duration_cast<ns>(it->written - it->published).count();
+                concurrent += overlap(it->begin, it->written);
+            }
+            std::clog << ',' << writes << ',' << lock << ',' << pointer << ',' << payload << ',' << concurrent;
+        }
+    }
 };
 
 void emit_trace(
     const std::vector<request_sample>& requests,
     const std::vector<array_options::reset_event>& jobs,
     bool detail,
-    bool breakdown
+    bool breakdown,
+    const write_timeline* timeline
 )
 {
     std::clog.precision(12);
@@ -86,6 +173,10 @@ void emit_trace(
                           << "_ns,wb_wait" << i << "_ns,fsync" << i << "_ns,merged" << i << ",issued" << i;
             }
         }
+    }
+    if (timeline)
+    {
+        write_timeline::header();
     }
     std::clog << '\n';
     for (const auto& r : requests)
@@ -139,6 +230,10 @@ void emit_trace(
                               << ',' << member.issued;
                 }
             }
+        }
+        if (timeline)
+        {
+            timeline->emit(r, jobs);
         }
         std::clog << '\n';
     }
@@ -248,7 +343,9 @@ void run(
     unsigned rounds,
     unsigned rate,
     bool breakdown,
-    file_writeback_options wb
+    file_writeback_options wb,
+    bool track,
+    bool paced
 )
 {
     test::temp_directory scratch;
@@ -278,6 +375,7 @@ void run(
     std::vector<request_sample> requests;
     std::vector<array_options::reset_event> jobs;
     barriers data_barriers{};
+    write_timeline timeline;
     array_options options;
     if (rounds)
     {
@@ -310,6 +408,7 @@ void run(
         jobs.reserve(windows.size() * 1024);
         options.deferred_reset_limit = depth;
         options.schedule_reclamation = scheduled;
+        options.pace_resets = paced;
         options.io = std::make_shared<io::engine>(io::backend::threads);
         options.reset_observer = [&](auto job) { jobs.push_back(job); };
     }
@@ -361,6 +460,10 @@ void run(
         fs_maintenance maintenance(fs);
         auto guard = maintenance.acquire();
         byte_buffer data(64_KiB);
+        if (track)
+        {
+            timeline.attach(members);
+        }
         competitor load((scratch.path / "competitor").string(), rate);
         unsigned number = 0;
         for (auto& sample : windows)
@@ -377,12 +480,13 @@ void run(
                 }
                 data_barriers = {};
                 action();
-                double us = elapsed(t);
+                const auto end = timer::now();
+                double us = std::chrono::duration<double, std::micro>(end - t).count();
                 auto gc = fs.collections() - prior;
                 if (trace)
                 {
                     requests.push_back(
-                        {number, op, kind, us, waited, gc, before, array.concurrency_stats(), data_barriers}
+                        {number, op, kind, us, waited, gc, before, array.concurrency_stats(), data_barriers, t, end}
                     );
                 }
                 return std::tuple{us, waited, gc};
@@ -447,6 +551,9 @@ void run(
             sample.groups = final.reset_groups - initial.reset_groups;
             sample.early = final.early_checkpoints - initial.early_checkpoints;
             sample.limited = final.reserve_limits - initial.reserve_limits;
+            sample.graces = final.reset_graces - initial.reset_graces;
+            sample.urgent = final.reset_urgent - initial.reset_urgent;
+            sample.delay_ns = final.reset_delay_ns - initial.reset_delay_ns;
             sample.yields = final.reset_yields - initial.reset_yields;
             const auto end = persistence();
             sample.fsyncs = end[0] - counts[0];
@@ -480,7 +587,14 @@ void run(
     );
     if (trace)
     {
-        emit_trace(requests, jobs, rounds != 0, breakdown);
+        if (track)
+        {
+            for (auto& member : timeline.events)
+            {
+                std::ranges::sort(member, {}, &write_event::begin);
+            }
+        }
+        emit_trace(requests, jobs, rounds != 0, breakdown, track ? &timeline : nullptr);
         if (rounds)
         {
             emit_members(requests);
@@ -518,6 +632,10 @@ void run(
                 {
                     std::cout << ',' << wb.early << ',' << wb.probe << ',' << w.wb.calls << ',' << w.wb.bytes << ','
                               << w.wb.dropped << ',' << w.wb.submit_ns;
+                    if (track)
+                    {
+                        std::cout << ',' << paced << ',' << w.graces << ',' << w.urgent << ',' << w.delay_ns;
+                    }
                 }
             }
         }
@@ -530,11 +648,11 @@ int main(int argc, char** argv)
 {
     try
     {
-        if (argc != 4 && argc != 6 && argc != 7 && argc != 9 && argc != 10)
+        if (argc != 4 && argc != 6 && argc != 7 && argc != 9 && argc != 10 && argc != 11)
         {
             throw std::invalid_argument(
                 "usage: shora_fs_steady hot|uniform off|auto|pin SEED [40|160 0|8 [scheduled] | 320 8 scheduled|merged "
-                "WINDOWS COMPETING_MIB_S [demand|early|probe|early-probe]]"
+                "WINDOWS COMPETING_MIB_S [demand|early|probe|early-probe [base|paced]]]"
             );
         }
         std::string_view workload = argv[1];
@@ -550,7 +668,13 @@ int main(int argc, char** argv)
         const bool trace = argc >= 6;
         const bool scheduled = argc >= 7;
         const bool extended = argc >= 9;
-        const bool breakdown = argc == 10;
+        const bool breakdown = argc >= 10;
+        const bool track = argc == 11;
+        const bool paced = track && std::string_view(argv[10]) == "paced";
+        if (track && !paced && std::string_view(argv[10]) != "base")
+        {
+            throw std::invalid_argument("bad reset policy");
+        }
         std::string_view policy = breakdown ? argv[9] : "demand";
         file_writeback_options wb{
             policy == "early" || policy == "early-probe",
@@ -596,6 +720,10 @@ int main(int argc, char** argv)
                 if (breakdown)
                 {
                     std::cout << ",early_writeback,probe,wb_calls,wb_bytes,wb_dropped,wb_submit_ns";
+                    if (track)
+                    {
+                        std::cout << ",paced,graces,urgent,delay_ns";
+                    }
                 }
             }
         }
@@ -611,7 +739,9 @@ int main(int argc, char** argv)
             rounds,
             rate,
             breakdown,
-            wb);
+            wb,
+            track,
+            paced);
     }
     catch (const std::exception& e)
     {

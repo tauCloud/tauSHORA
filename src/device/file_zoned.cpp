@@ -366,7 +366,16 @@ void file_zoned_device::write(std::uint64_t offset, std::span<const std::uint8_t
     auto index = static_cast<std::uint32_t>(offset / zone_bytes);
     auto relative = offset % zone_bytes;
     auto capacity = checked_mul(geometry_.capacity_blocks, geometry_.block_size);
+    write_sample sample;
+    if (observe_)
+    {
+        sample.begin = write_sample::clock::now();
+    }
     std::unique_lock lock(mutex_);
+    if (observe_)
+    {
+        sample.locked = write_sample::clock::now();
+    }
     auto next = zones_[index];
     require(
         next.state != zone_state::full && relative == next.wp,
@@ -390,13 +399,25 @@ void file_zoned_device::write(std::uint64_t offset, std::span<const std::uint8_t
         // ahead of the data, which recovery tolerates (pointer_model). The data write needs no lock.
         publish(index, next);
         lock.unlock();
+        if (observe_)
+        {
+            sample.published = write_sample::clock::now();
+        }
         file_->write(data_offset_ + offset, bytes);
+        if (observe_)
+        {
+            sample.written = write_sample::clock::now();
+        }
         file_->hint_writeback(data_offset_ + offset, bytes.size());
     }
     catch (...)
     {
         poisoned_ = true;
         throw;
+    }
+    if (observe_)
+    {
+        observe_(sample);
     }
 }
 
