@@ -13,10 +13,19 @@ namespace tau::shora
 class checkpoint_store
 {
 public:
+    // Per-slot sums. Independent members and queued requests overlap.
+    // Invalidation and certification include their own durable writes.
+    struct member_times
+    {
+        std::uint64_t queue_ns = 0, invalidate_ns = 0, write_ns = 0, flush_ns = 0, verify_ns = 0, certificate_ns = 0;
+        std::uint64_t queued_ops = 0;
+    };
+
     // Non-overlapping wall times for the last successful commit. The short
     // synchronous path includes page I/O in prepare_ns (member-local ordering).
     struct commit_times
     {
+        std::shared_ptr<const std::vector<member_times>> members;
         std::uint64_t encode_ns = 0, invalidate_ns = 0, prepare_ns = 0;
         std::uint64_t write_ns = 0, flush_ns = 0, verify_ns = 0, certificate_ns = 0;
         std::uint64_t page_bytes = 0, span_bytes = 0;

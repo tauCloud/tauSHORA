@@ -95,7 +95,8 @@ def window_summary(row, requests, depth, ticket, keep_op=None):
     if summary["waiting_writes"]:
         worst.append(max(writes, key=lambda r: int(r["wait_ns"])))
     tails = [{**identity, **r} for r in requests
-             if r in worst or int(r["op"]) == keep_op or float(r["us"]) >= 1e6 or int(r["max_service_ns"]) >= 10**9]
+             if r in worst or int(r["op"]) == keep_op or ("merge" in row and int(r["checkpoints"]))
+             or float(r["us"]) >= 1e6 or int(r["max_service_ns"]) >= 10**9]
     return summary, tails, ticket
 
 
@@ -144,12 +145,41 @@ def check_schedule(row):
         raise ValueError("control unexpectedly scheduled")
     if (int(row["early_checkpoints"]) > int(row["checkpoints"]) or
             int(row["range_fua"]) > 4 * int(row["journals"]) or
-            int(row["reset_yields"]) > groups or int(row["fsyncs"]) < 8 * groups):
+            int(row["reset_yields"]) > groups or int(row["fsyncs"]) + int(row.get("merged_flushes", 0)) < 8 * groups):
         raise ValueError("impossible persistence counts")
     drain = int(row["drain_wait_ns"])
     if (drain > float(row["drain_us"]) * 1000 + 1 or
             drain + int(row["max_write_wait_ns"]) > int(row["wait_ns"])):
         raise ValueError("invalid drain wait")
+
+
+def check_window(row, slow):
+    depth = int(row["depth"])
+    if not float(row["p99_us"]) * .99999 <= float(row["p999_us"]) <= float(row["max_us"]) * 1.00001:
+        raise ValueError("invalid p99.9")
+    if (int(row["gc"]) != int(row["resets"]) or int(row["peak"]) > depth or
+            int(row["queued" if depth else "inline"]) != int(row["gc"]) or
+            int(row["inline" if depth else "queued"]) or int(row["checkpoint_flush_ns"]) > int(row["checkpoint_ns"])):
+        raise ValueError("inconsistent reset or checkpoint counts")
+    if (sum(int(row[k]) for k in PHASES) > float(row["seconds"]) * 1.00001e9 or
+            int(row["max_service_ns"]) > int(row["service_ns"]) or
+            bool(int(row["service_ns"])) != bool(int(row["queued"])) or
+            bool(int(row["inline_ns"])) != bool(int(row["inline"]))):
+        raise ValueError("inconsistent physical reset timing")
+    writes = [float(r["us"]) for r in slow if r["kind"] == "write"]
+    syncs = [float(r["us"]) for r in slow if r["kind"] == "sync"]
+    waits = [int(r["wait_ns"]) for r in slow if r["kind"] == "write"]
+    if (not waits or max(waits) != int(row["max_write_wait_ns"]) or
+            not sum(w > 0 for w in waits) <= int(row["waiting_writes"]) <= 1024 or
+            bool(int(row["waiting_writes"])) != bool(max(waits))):
+        raise ValueError("inconsistent reset backpressure")
+    if any(sum(int(r[k]) for r in slow) > int(row[k]) for k in TOTALS):
+        raise ValueError("tail totals exceed window")
+    if (not writes or not syncs or not math.isclose(max(writes), float(row["max_us"]), rel_tol=1e-5) or
+            not math.isclose(max(syncs), float(row["sync_max_us"]), rel_tol=1e-5) or
+            sum(us >= 1e6 for us in writes) != int(row["stalls"]) or
+            sum(us >= 1e6 for us in syncs) != int(row["sync_stalls"])):
+        raise ValueError("inconsistent slow request list")
 
 
 def check(windows, tails, schedule=False, sizes=SIZES):
@@ -170,20 +200,8 @@ def check(windows, tails, schedule=False, sizes=SIZES):
     paired = {}
     for row in windows:
         zones, work, seed, _, number = key(row)
-        depth = int(row["depth"])
         if schedule:
             check_schedule(row)
-        if not float(row["p99_us"]) * .99999 <= float(row["p999_us"]) <= float(row["max_us"]) * 1.00001:
-            raise ValueError("invalid p99.9")
-        if (int(row["gc"]) != int(row["resets"]) or int(row["peak"]) > depth or
-                int(row["queued" if depth else "inline"]) != int(row["gc"]) or
-                int(row["inline" if depth else "queued"]) or int(row["checkpoint_flush_ns"]) > int(row["checkpoint_ns"])):
-            raise ValueError("inconsistent reset or checkpoint counts")
-        if (sum(int(row[k]) for k in PHASES) > float(row["seconds"]) * 1.00001e9 or
-                int(row["max_service_ns"]) > int(row["service_ns"]) or
-                bool(int(row["service_ns"])) != bool(int(row["queued"])) or
-                bool(int(row["inline_ns"])) != bool(int(row["inline"]))):
-            raise ValueError("inconsistent physical reset timing")
         # A physical headroom decision may change the number of victims,
         # relocation work and release order. The read and write trace stays fixed.
         control = ("hits", "live", "capacity") if schedule else (
@@ -196,20 +214,7 @@ def check(windows, tails, schedule=False, sizes=SIZES):
         if schedule and (zones, work, seed, number) == PREVIOUS_STALL[:4]:
             if {r["kind"] for r in slow if int(r["op"]) == PREVIOUS_STALL[4]} != {"write", "sync"}:
                 raise ValueError("missing original stall comparison")
-        writes = [float(r["us"]) for r in slow if r["kind"] == "write"]
-        syncs = [float(r["us"]) for r in slow if r["kind"] == "sync"]
-        waits = [int(r["wait_ns"]) for r in slow if r["kind"] == "write"]
-        if (not waits or max(waits) != int(row["max_write_wait_ns"]) or
-                not sum(w > 0 for w in waits) <= int(row["waiting_writes"]) <= 1024 or
-                bool(int(row["waiting_writes"])) != bool(max(waits))):
-            raise ValueError("inconsistent reset backpressure")
-        if any(sum(int(r[k]) for r in slow) > int(row[k]) for k in TOTALS):
-            raise ValueError("tail totals exceed window")
-        if (not writes or not syncs or not math.isclose(max(writes), float(row["max_us"]), rel_tol=1e-5) or
-                not math.isclose(max(syncs), float(row["sync_max_us"]), rel_tol=1e-5) or
-                sum(us >= 1e6 for us in writes) != int(row["stalls"]) or
-                sum(us >= 1e6 for us in syncs) != int(row["sync_stalls"])):
-            raise ValueError("inconsistent slow request list")
+        check_window(row, slow)
     for zones, count in sizes.items():
         for variant in ((0, 1) if schedule else (0, 8)):
             subset = [r for r in windows if int(r["zones"]) == zones and key(r)[3] == variant]

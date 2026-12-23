@@ -6,6 +6,7 @@
 #include <tau/shora/device/zoned_device.hpp>
 #include <tau/shora/io/io.hpp>
 
+#include <chrono>
 #include <exception>
 #include <memory>
 #include <mutex>
@@ -14,6 +15,14 @@
 
 namespace tau::shora::io
 {
+// Queue time ends at synchronous execution or SQE preparation. Service
+// ends on return or CQE, excluding the submitter's delay before reap().
+struct request_timing
+{
+    using clock = std::chrono::steady_clock;
+    clock::time_point submitted, started, finished;
+};
+
 // Runs one request on `device` synchronously and returns its status. Zone operations need `zoned`
 // (errc::unsupported otherwise). A device error (tau::shora::error) becomes the status, with its code and
 // a fixed message naming the operation. Anything else, a simulated power cut (power_cut_event) above all,
@@ -243,6 +252,13 @@ public:
     void add_write(queue& q, std::uint64_t offset, std::span<const std::uint8_t> bytes, bool fua);
     // A read into `bytes`, which must stay valid until the batch has run.
     void add_read(queue& q, std::uint64_t offset, std::span<std::uint8_t> bytes);
+
+    // The sample is caller-owned and must survive run().
+    void time_last(request_timing& sample)
+    {
+        require(!ran_ && !entries_.empty(), errc::invalid, "expected a pending batch entry");
+        entries_.back().r.timing = &sample;
+    }
 
     // Submission includes nonblocking reaps (and inline device execution).
     // Wait measures the remaining completion tail after all submissions.

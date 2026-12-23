@@ -38,6 +38,7 @@ enum class opcode : std::uint8_t
 };
 
 struct request;
+struct request_timing;
 using completion = void (*)(request&) noexcept;
 
 // Caller-owned; owned by the queue from submit() until `done` runs.
@@ -53,6 +54,7 @@ struct request
     std::uint32_t transferred = 0;                // bytes read or written
     request* link = nullptr;                      // queue-private
     const void* submitter = nullptr;              // queue-private: the thread whose reap delivers it
+    request_timing* timing = nullptr;             // optional, owned by the submitter through completion
     std::span<const std::uint32_t> reset_bands{}; // dedicated reset queue only, caller-owned until done
 };
 

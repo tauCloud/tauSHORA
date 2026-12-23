@@ -5,6 +5,7 @@ import runpy
 import unittest
 
 ROOT = Path(__file__).resolve().parent
+PRESSURE = runpy.run_path(str(ROOT / "shorafs-pressure.py"))
 RESET = runpy.run_path(str(ROOT / "shorafs-reset.py"))
 STEADY = runpy.run_path(str(ROOT / "shorafs-steady.py"))
 
@@ -15,6 +16,23 @@ def records(backend, prefix="s4-shorafs"):
 
 
 class SteadyTests(unittest.TestCase):
+    def test_pressure_study(self):
+        tables = [records(k, "s4-pressure") for k in ("windows", "tails", "members")]
+        PRESSURE["check"](*tables)
+        self.assertTrue(any(int(r["merged_flushes"]) for r in tables[0]))
+        self.assertTrue(any(int(r["competing_mib"]) for r in tables[0]))
+        for table, name, value in ((0, "reserve", "1"), (0, "merged_flushes", "999999"),
+                                   (0, "competing_mib", "999999"), (1, "data_queue0_ns", "999999999999"),
+                                   (1, "data_service2_ns", "-1"), (2, "slot", "4"), (2, "flush_ns", "0"),
+                                   (2, "certificate_ns", "999999999999"), (2, "queued_ops", "32")):
+            with self.subTest(field=name), self.assertRaises(ValueError):
+                damaged = tables.copy()
+                first, *rest = tables[table]
+                damaged[table] = [{**first, name: value}, *rest]
+                PRESSURE["check"](*damaged)
+        with self.assertRaises(ValueError):
+            PRESSURE["check"](tables[0], tables[1], tables[2][1:])
+
     def test_schedule_under_load(self):
         rows = records("windows", "s4-schedule-40")
         tails = records("tails", "s4-schedule-40")

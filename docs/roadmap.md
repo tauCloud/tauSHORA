@@ -238,9 +238,12 @@ still stalled for 2.13 s. The [scheduling retest](shorafs-schedule.md)
 compares grouped resets, adaptive physical headroom, range FUA and
 earlier checkpoints at the same queue depth. Large-volume uniform
 throughput improved 53% and write p99 fell 51%. Checkpoints shifted
-to sync calls. Next characterize dirty data barriers and checkpoint
-member phases under sustained competing I/O and vary physical spare
-capacity before hardware qualification.
+to sync calls. The [640 MiB study](shorafs-pressure.md) adds competing
+I/O, per-member phase timing and optional adjacent flush merging.
+Second-scale stalls recurred even without the competing writer.
+Keep merging opt-in. Next time the shared barrier lock, host fsync and
+ordinary data writes separately, then repeat on independent storage
+before hardware qualification.
 
 | Stage | First deliverable and acceptance |
 |---|---|

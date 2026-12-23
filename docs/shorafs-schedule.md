@@ -3,6 +3,7 @@
 [Design](rfcs/0030-shorafs-scheduling.md) · [Previous comparison](shorafs-reset.md)
 · [Windows](../benchmarks/results/s4-schedule-windows.csv)
 · [Slow requests](../benchmarks/results/s4-schedule-tails.csv)
+· [Longer runs with competing I/O](shorafs-pressure.md)
 
 **No one-second stall recurred in either arm.** Including warm-up and
 the concurrent sample, each arm completed 86,016 writes and 1,344 syncs.

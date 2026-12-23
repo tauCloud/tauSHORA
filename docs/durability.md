@@ -40,6 +40,9 @@ power-cut tests have not been run (see "Limits of the evidence").
    the dirty data barrier and never advances a whole-file flush mark.
    A checkpoint can share a flush with data on the same file before
    verification and certification.
+   [Adjacent barrier merging](rfcs/0031-shorafs-adjacent-flush.md) requires
+   a successful whole-file flush issued after the last completed write.
+   A late completion of an earlier flush cannot cover subsequent writes.
 
 ## Terms
 

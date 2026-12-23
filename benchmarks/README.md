@@ -478,3 +478,9 @@ to hold depth at eight and alternate the two policies. Add `--zones 40`
 or `--zones 160` for a separate single-size run. The final filename
 component in each raw pair identifies the policy, with 0 for single
 resets and 1 for grouped resets and publication scheduling.
+
+The [640 MiB pressure study](../docs/shorafs-pressure.md) uses a
+[separate runner](shorafs-pressure.py) for longer paired sweeps with
+fixed seed 51003. Its optional competing writer fsyncs every 1 MiB on
+a separate disposable file. Published results include per-slot
+checkpoint times, slow requests and measured competing throughput.

@@ -24,6 +24,8 @@ passed. Physical power-loss testing is still pending. Use disposable media for e
    [defer physical reset](docs/rfcs/0029-shorafs-deferred-reset.md) after
    durable release. [95% occupancy tests](docs/shorafs-schedule.md) track
    grouped resets, physical headroom, journal FUA and checkpoint latency.
+   The [longer pressure study](docs/shorafs-pressure.md) traces stalls
+   by member and evaluates optional adjacent flush merging.
    Network export and the object/extent API remain future work.
 
 Ordinary writes can complete in volatile memory. A successful FLUSH or FUA

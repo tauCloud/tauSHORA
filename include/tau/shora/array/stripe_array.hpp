@@ -162,6 +162,10 @@ struct array_options
 
     // Optional diagnostic sink on the reset worker. Do not block or reenter the array.
     std::function<void(reset_event)> reset_observer;
+
+    // Optional data-barrier diagnostic. Called on the commit path after
+    // completion with slot, queue ns and service ns. Do not block or reenter.
+    std::function<void(std::size_t, std::uint64_t, std::uint64_t)> data_flush_observer;
 };
 
 struct durability_wait_stats

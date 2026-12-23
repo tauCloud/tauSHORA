@@ -28,6 +28,10 @@ zone_op zone_operation(opcode op)
 
 status execute(storage_device& device, zoned_device* zoned, request& r)
 {
+    if (r.timing)
+    {
+        r.timing->started = request_timing::clock::now();
+    }
     r.transferred = 0;
     if (r.data.size() > UINT32_MAX)
     {
@@ -89,6 +93,10 @@ status execute(storage_device& device, zoned_device* zoned, request& r)
     catch (const error& e)
     {
         return fail(e.code, failure_message(r));
+    }
+    if (r.timing)
+    {
+        r.timing->finished = request_timing::clock::now();
     }
     return {};
 }
@@ -600,6 +608,10 @@ void batch::wait(timing* elapsed)
             e.completed = true;
             --outstanding_;
             continue;
+        }
+        if (e.r.timing)
+        {
+            e.r.timing->submitted = clock::now();
         }
         e.target->submit(e.r);
         e.target->reap(false);

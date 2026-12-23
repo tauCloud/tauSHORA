@@ -155,6 +155,13 @@ Enable `array_options::schedule_reclamation` and use
 [mount policy](rfcs/0030-shorafs-scheduling.md).
 See [cache semantics](file-cache.md) and the [95% retest](shorafs-schedule.md).
 
+Use `shorafs mount ID DIRECTORY --merge-flushes FILE...` to try
+[adjacent data barriers](rfcs/0031-shorafs-adjacent-flush.md). A reset
+can reuse a successful whole-file flush that covers all prior writes.
+Its new pointer records still need a durable flush. This option defaults
+to off. See the [640 MiB pressure study](shorafs-pressure.md) for the
+throughput and latency trade-offs.
+
 ## Limits and durability
 
 - One serialized request loop. No links, xattrs or persistent ownership,

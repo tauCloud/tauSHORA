@@ -23,7 +23,8 @@ public:
     static std::shared_ptr<file_zoned_device> open(
         const std::string& path,
         bool writable = false,
-        bool scheduled = false
+        bool scheduled = false,
+        bool merge = false
     );
 
     std::shared_ptr<storage_device> metadata() const
@@ -71,6 +72,11 @@ public:
         return file_->range_writes();
     }
 
+    std::uint64_t merged_flushes() const
+    {
+        return file_->merged_flushes();
+    }
+
     // Completed fsyncs on the backing file, data and metadata views included.
     std::uint64_t flush_count() const
     {
@@ -83,11 +89,13 @@ private:
         physical_geometry geometry,
         std::uint32_t count,
         std::uint64_t metadata_bytes,
-        bool scheduled = false
+        bool scheduled = false,
+        bool merge = false
     );
     std::shared_ptr<file_device> file_;
     std::shared_ptr<storage_device> metadata_;
     physical_geometry geometry_;
+    bool merge_;
     // Guards the zone pointers, their versions and flush marks: a member's writes, zone commands and
     // reports may come from several threads (the array's queues, its commit thread, a foreground reclaim).
     // A leaf, held only for those fields and a pointer record's small write, never across data writes or
@@ -113,5 +121,10 @@ struct zoned_file_set
     std::vector<std::shared_ptr<zoned_device>> data;
 };
 
-zoned_file_set open_zoned_files(std::span<const std::string> paths, bool writable = false, bool scheduled = false);
+zoned_file_set open_zoned_files(
+    std::span<const std::string> paths,
+    bool writable = false,
+    bool scheduled = false,
+    bool merge = false
+);
 } // namespace tau::shora

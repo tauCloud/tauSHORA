@@ -258,7 +258,17 @@ void file_device::write(std::uint64_t offset, std::span<const std::uint8_t> data
 {
     require(write_enabled(), errc::read_only, "device file is read-only or inherited across fork");
     check(offset, data.size());
-    write_all(fd_, offset + data_offset, data);
+    try
+    {
+        write_all(fd_, offset + data_offset, data);
+    }
+    catch (...)
+    {
+        // A partial transfer may have dirtied the file despite the error.
+        end_write(offset, false);
+        throw;
+    }
+    end_write(offset, true);
 }
 
 void file_device::write_data_sync(std::uint64_t offset, std::span<const std::uint8_t> bytes)
@@ -288,6 +298,21 @@ void file_device::write_data_sync(std::uint64_t offset, std::span<const std::uin
     (void)pos;
 #endif
     write_durable(offset, bytes);
+}
+
+void file_device::flush_adjacent()
+{
+    require(write_enabled(), errc::read_only, "device file is read-only or inherited across fork");
+    // Only adjacent callers serialize here. Writes need no lock. A waiter
+    // rechecks the latest completed write after the leader returns. On a
+    // failed barrier flushed_since stays false and begin_flush fails closed.
+    const std::scoped_lock lock(barrier_);
+    if (flushed_since(dirty_mark_.load()))
+    {
+        ++merged_;
+        return;
+    }
+    flush();
 }
 
 void file_device::flush()

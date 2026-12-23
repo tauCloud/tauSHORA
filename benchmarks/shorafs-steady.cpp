@@ -7,6 +7,7 @@
 #include <charconv>
 #include <chrono>
 #include <random>
+#include <thread>
 
 #include <sys/resource.h>
 
@@ -36,6 +37,7 @@ struct window
     samples writes, reads, syncs, gc, normal, waits;
     double us = 0;
     std::uint64_t groups = 0, early = 0, limited = 0, yields = 0, fsyncs = 0, range_fua = 0;
+    std::uint64_t merged = 0, competing = 0;
     shora_fs::statistics before, after;
     file_cache::statistics cache;
 };
@@ -43,6 +45,13 @@ struct window
 // Only the foreground thread submits logical work under the maintenance
 // guard. The commit thread is disabled. Reset completions run independently
 // and carry FIFO tickets back to the submitting request, even across sync.
+struct barrier
+{
+    std::uint64_t queue = 0, service = 0;
+};
+
+using barriers = std::array<barrier, 4>;
+
 struct request_sample
 {
     unsigned window, op;
@@ -50,14 +59,27 @@ struct request_sample
     double us, lock_us;
     std::uint64_t gc;
     stripe_concurrency_stats before, after;
+    barriers data;
 };
 
-void emit_trace(const std::vector<request_sample>& requests, const std::vector<array_options::reset_event>& jobs)
+void emit_trace(
+    const std::vector<request_sample>& requests,
+    const std::vector<array_options::reset_event>& jobs,
+    bool detail
+)
 {
     std::clog.precision(12);
     std::clog
         << "window,op,kind,us,lock_us,gc,journals,prepare_ns,flush_ns,fua_ns,checkpoints,checkpoint_ns,"
-           "checkpoint_flush_ns,inline,inline_ns,wait_ns,first_ticket,queued,queue_ns,service_ns,max_service_ns,peak\n";
+           "checkpoint_flush_ns,inline,inline_ns,wait_ns,first_ticket,queued,queue_ns,service_ns,max_service_ns,peak";
+    if (detail)
+    {
+        for (unsigned i = 0; i < 4; ++i)
+        {
+            std::clog << ",data_queue" << i << "_ns,data_service" << i << "_ns";
+        }
+    }
+    std::clog << '\n';
     for (const auto& r : requests)
     {
         const auto& a = r.before;
@@ -96,7 +118,107 @@ void emit_trace(const std::vector<request_sample>& requests, const std::vector<a
                   << b.inline_resets - a.inline_resets << ',' << b.inline_reset_ns - a.inline_reset_ns << ','
                   << b.reset_wait_ns - a.reset_wait_ns << ',' << a.resets_queued + 1 << ','
                   << b.resets_queued - a.resets_queued << ',' << queue << ',' << service << ',' << longest << ','
-                  << b.reset_peak << '\n';
+                  << b.reset_peak;
+        if (detail)
+        {
+            for (auto member : r.data)
+            {
+                std::clog << ',' << member.queue << ',' << member.service;
+            }
+        }
+        std::clog << '\n';
+    }
+}
+
+// Ring on a separate disposable file in the same scratch directory.
+// One 1 MiB write and fsync per tick. A slow device never incurs a burst
+// of catch-up writes. Errors fail the run after the worker has joined.
+class competitor
+{
+    std::atomic<std::uint64_t> completed_{0};
+    std::exception_ptr failure_;
+    std::jthread worker_;
+
+public:
+    competitor(const std::string& path, unsigned rate)
+    {
+        if (!rate)
+        {
+            return;
+        }
+        auto disk = file_device::create(path, 256_MiB);
+        worker_ = std::jthread(
+            [this, disk, rate](std::stop_token stop)
+            {
+                try
+                {
+                    byte_buffer data(1_MiB);
+                    // Identical competing bytes in both arms, independent of the workload generator.
+                    // NOLINTNEXTLINE(bugprone-random-generator-seed)
+                    std::mt19937 random(181);
+                    for (auto& b : data)
+                    {
+                        b = static_cast<std::uint8_t>(random());
+                    }
+                    while (!stop.stop_requested())
+                    {
+                        auto next = timer::now() + std::chrono::nanoseconds(1000000000 / rate);
+                        const auto sequence = completed_.load();
+                        ++data[sequence % data.size()];
+                        disk->write_durable((sequence % 256) * 1_MiB, data);
+                        ++completed_;
+                        std::this_thread::sleep_until(next);
+                    }
+                }
+                catch (...)
+                {
+                    failure_ = std::current_exception();
+                }
+            }
+        );
+    }
+
+    std::uint64_t completed() const
+    {
+        return completed_.load();
+    }
+
+    void finish()
+    {
+        if (worker_.joinable())
+        {
+            worker_.request_stop();
+            worker_.join();
+        }
+        if (failure_)
+        {
+            std::rethrow_exception(failure_);
+        }
+    }
+};
+
+void emit_members(const std::vector<request_sample>& requests)
+{
+    std::clog << "window,op,kind,slot,queue_ns,invalidate_ns,write_ns,flush_ns,verify_ns,certificate_ns,queued_ops\n";
+    for (const auto& r : requests)
+    {
+        if (r.before.full_checkpoints == r.after.full_checkpoints)
+        {
+            continue;
+        }
+        const auto& members = r.after.last_commit.members;
+        require(
+            r.after.full_checkpoints == r.before.full_checkpoints + 1 && members && members->size() == 4,
+            errc::invalid,
+            "checkpoint attribution ambiguous"
+        );
+        unsigned slot = 0;
+        for (const auto& m : *members)
+        {
+            std::clog << r.window << ',' << r.op << ',' << r.kind << ',' << slot++ << ',' << m.queue_ns << ','
+                      << m.invalidate_ns << ',' << m.write_ns << ',' << m.flush_ns << ',' << m.verify_ns << ','
+                      << m.certificate_ns << ',' << m.queued_ops << '\n';
+        }
     }
 }
 
@@ -107,7 +229,10 @@ void run(
     bool trace,
     unsigned zones,
     unsigned depth,
-    bool scheduled
+    bool scheduled,
+    bool merge,
+    unsigned rounds,
+    unsigned rate
 )
 {
     test::temp_directory scratch;
@@ -115,7 +240,14 @@ void run(
     for (unsigned i = 0; i < 4; ++i)
     {
         paths.push_back(scratch.path / ("member-" + std::to_string(i)));
-        file_zoned_device::create(paths.back(), {4096, 256, 256, 0, 0}, zones + 4, zones == 40 ? 48_MiB : 128_MiB);
+        file_zoned_device::create(
+            paths.back(),
+            {4096, 256, 256, 0, 0},
+            zones + 4,
+            zones == 40    ? 48_MiB
+            : zones == 160 ? 128_MiB
+                           : 256_MiB
+        );
     }
     const auto capacity = zones * 2_MiB;
     const auto live = capacity * 95 / 100;
@@ -126,10 +258,20 @@ void run(
     {
         b = static_cast<std::uint8_t>(rng());
     }
-    std::vector<window> windows(zones == 40 ? 4 : 6);
+    std::vector<window> windows(rounds ? rounds : zones == 40 ? 4 : 6);
     std::vector<request_sample> requests;
     std::vector<array_options::reset_event> jobs;
+    barriers data_barriers{};
     array_options options;
+    if (rounds)
+    {
+        options.data_flush_observer = [&](std::size_t slot, std::uint64_t queue, std::uint64_t service)
+        {
+            auto& item = data_barriers.at(slot);
+            item.queue += queue;
+            item.service += service;
+        };
+    }
     options.stripe_cache_bytes = 0;
     if (trace)
     {
@@ -141,15 +283,16 @@ void run(
         options.reset_observer = [&](auto job) { jobs.push_back(job); };
     }
     {
-        auto members = open_zoned_files(paths, true, scheduled);
+        auto members = open_zoned_files(paths, true, scheduled, merge);
         auto persistence = [&]
         {
-            std::pair<std::uint64_t, std::uint64_t> totals{};
+            std::array<std::uint64_t, 3> totals{};
             for (const auto& member : members.data)
             {
                 const auto& file = static_cast<const file_zoned_device&>(*member);
-                totals.first += file.flush_count();
-                totals.second += file.range_writes();
+                totals[0] += file.flush_count();
+                totals[2] += file.merged_flushes();
+                totals[1] += file.range_writes();
             }
             return totals;
         };
@@ -162,7 +305,7 @@ void run(
             options
         );
         array.create_volume("files", zones);
-        shora_fs fs(array, "files", shora_fs::mode::format, zones == 40 ? 1024 : 4096);
+        shora_fs fs(array, "files", shora_fs::mode::format, zones == 40 ? 1024 : zones == 160 ? 4096 : 8192);
         fs.configure_cache(mode == "off" ? 0 : 2_MiB);
         auto target = fs.create("data").ino;
         auto control = fs.create("hot").ino;
@@ -179,6 +322,7 @@ void run(
         fs_maintenance maintenance(fs);
         auto guard = maintenance.acquire();
         byte_buffer data(64_KiB);
+        competitor load((scratch.path / "competitor").string(), rate);
         unsigned number = 0;
         for (auto& sample : windows)
         {
@@ -192,17 +336,21 @@ void run(
                 {
                     before = array.concurrency_stats();
                 }
+                data_barriers = {};
                 action();
                 double us = elapsed(t);
                 auto gc = fs.collections() - prior;
                 if (trace)
                 {
-                    requests.push_back({number, op, kind, us, waited, gc, before, array.concurrency_stats()});
+                    requests.push_back(
+                        {number, op, kind, us, waited, gc, before, array.concurrency_stats(), data_barriers}
+                    );
                 }
                 return std::tuple{us, waited, gc};
             };
             const auto initial = array.concurrency_stats();
             const auto counts = persistence();
+            const auto other = load.completed();
             sample.before = fs.stats();
             auto hits = fs.cache_stats().hits;
             auto started = timer::now();
@@ -261,8 +409,11 @@ void run(
             sample.early = final.early_checkpoints - initial.early_checkpoints;
             sample.limited = final.reserve_limits - initial.reserve_limits;
             sample.yields = final.reset_yields - initial.reset_yields;
-            sample.fsyncs = persistence().first - counts.first;
-            sample.range_fua = persistence().second - counts.second;
+            const auto end = persistence();
+            sample.fsyncs = end[0] - counts[0];
+            sample.range_fua = end[1] - counts[1];
+            sample.merged = end[2] - counts[2];
+            sample.competing = load.completed() - other;
             sample.after = fs.stats();
             sample.cache = fs.cache_stats();
             sample.cache.hits -= hits;
@@ -273,6 +424,7 @@ void run(
                 "steady window failed"
             );
         }
+        load.finish();
         fs.clear_cache();
         // Destruct after acknowledged sync, leaving the journal for replay.
     }
@@ -288,7 +440,11 @@ void run(
     );
     if (trace)
     {
-        emit_trace(requests, jobs);
+        emit_trace(requests, jobs, rounds != 0);
+        if (rounds)
+        {
+            emit_members(requests);
+        }
     }
     struct rusage usage{};
     getrusage(RUSAGE_SELF, &usage);
@@ -315,6 +471,10 @@ void run(
         {
             std::cout << ',' << scheduled << ',' << w.groups << ',' << w.early << ',' << w.limited << ',' << w.yields
                       << ',' << w.fsyncs << ',' << w.range_fua;
+            if (rounds)
+            {
+                std::cout << ',' << merge << ',' << w.merged << ',' << rate << ',' << w.competing;
+            }
         }
         std::cout << '\n';
     }
@@ -325,10 +485,11 @@ int main(int argc, char** argv)
 {
     try
     {
-        if (argc != 4 && argc != 6 && argc != 7)
+        if (argc != 4 && argc != 6 && argc != 7 && argc != 9)
         {
             throw std::invalid_argument(
-                "usage: shora_fs_steady hot|uniform off|auto|pin SEED [40|160 0|8 [scheduled]]"
+                "usage: shora_fs_steady hot|uniform off|auto|pin SEED [40|160 0|8 [scheduled] | 320 8 scheduled|merged "
+                "WINDOWS COMPETING_MIB_S]"
             );
         }
         std::string_view workload = argv[1];
@@ -342,11 +503,27 @@ int main(int argc, char** argv)
             throw std::invalid_argument("bad benchmark arguments");
         }
         const bool trace = argc >= 6;
-        const bool scheduled = argc == 7;
+        const bool scheduled = argc >= 7;
+        const bool extended = argc == 9;
+        const bool merge = extended && std::string_view(argv[6]) == "merged";
+        auto number = [](std::string_view value)
+        {
+            unsigned result = 0;
+            auto [ptr, code] = std::from_chars(value.data(), value.data() + value.size(), result);
+            if (code != std::errc{} || ptr != value.data() + value.size())
+            {
+                throw std::invalid_argument("bad load arguments");
+            }
+            return result;
+        };
+        unsigned rounds = extended ? number(argv[7]) : 0;
+        unsigned rate = extended ? number(argv[8]) : 0;
         std::string_view count = trace ? argv[4] : "40";
         std::string_view depth = trace ? argv[5] : "0";
-        if ((scheduled && (std::string_view(argv[6]) != "scheduled" || depth != "8"))
-            || (count != "40" && count != "160") || (depth != "0" && depth != "8"))
+        if ((scheduled && ((!merge && std::string_view(argv[6]) != "scheduled") || depth != "8"))
+            || (extended ? (count != "320" || rounds < 2 || rounds > 256 || rate > 256)
+                         : (count != "40" && count != "160"))
+            || (depth != "0" && depth != "8"))
         {
             throw std::invalid_argument("bad trace geometry or depth");
         }
@@ -358,9 +535,13 @@ int main(int argc, char** argv)
         if (trace)
         {
             std::cout << ",scheduled,reset_groups,early_checkpoints,reserve_limits,reset_yields,fsyncs,range_fua";
+            if (extended)
+            {
+                std::cout << ",merge,merged_flushes,competing_target,competing_mib";
+            }
         }
         std::cout << '\n';
-        run(workload, mode, seed, trace, count == "40" ? 40 : 160, depth == "0" ? 0 : 8, scheduled);
+        run(workload, mode, seed, trace, number(count), depth == "0" ? 0 : 8, scheduled, merge, rounds, rate);
     }
     catch (const std::exception& e)
     {

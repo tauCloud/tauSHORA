@@ -129,11 +129,13 @@ file_zoned_device::file_zoned_device(
     physical_geometry geometry,
     std::uint32_t count,
     std::uint64_t metadata_bytes,
-    bool scheduled
+    bool scheduled,
+    bool merge
 )
     : file_(std::move(file))
     , metadata_(std::make_shared<metadata_slice>(file_, metadata_bytes, scheduled))
     , geometry_(geometry)
+    , merge_(merge)
     , zones_(count)
     , versions_(count)
     , unflushed_(count)
@@ -172,7 +174,12 @@ std::shared_ptr<file_zoned_device> file_zoned_device::create(
     return result;
 }
 
-std::shared_ptr<file_zoned_device> file_zoned_device::open(const std::string& path, bool writable, bool scheduled)
+std::shared_ptr<file_zoned_device> file_zoned_device::open(
+    const std::string& path,
+    bool writable,
+    bool scheduled,
+    bool merge
+)
 {
     auto file = file_device::open(path, writable);
     std::optional<byte_buffer> selected;
@@ -203,7 +210,8 @@ std::shared_ptr<file_zoned_device> file_zoned_device::open(const std::string& pa
     validate_layout(g, count, metadata_bytes);
     require(d.u64() == data_start(count, metadata_bytes), errc::corrupt, "invalid zoned data offset");
     d.end();
-    auto result = std::shared_ptr<file_zoned_device>(new file_zoned_device(file, g, count, metadata_bytes, scheduled));
+    auto result =
+        std::shared_ptr<file_zoned_device>(new file_zoned_device(file, g, count, metadata_bytes, scheduled, merge));
     require(
         checked_add(result->data_offset_, result->size()) == file->size(),
         errc::corrupt,
@@ -389,7 +397,14 @@ void file_zoned_device::flush()
     require(write_enabled(), errc::read_only, "persistent zoned device is read-only");
     try
     {
-        file_->flush();
+        if (merge_)
+        {
+            file_->flush_adjacent();
+        }
+        else
+        {
+            file_->flush();
+        }
     }
     catch (...)
     {
@@ -446,7 +461,7 @@ void file_zoned_device::manage_zone(std::uint32_t index, zone_op operation)
     {
         if (retires)
         {
-            file_->flush();
+            flush();
         }
         std::uint64_t version = 0;
         {
@@ -498,7 +513,7 @@ void file_zoned_device::reset_zones(std::span<const std::uint32_t> zones)
     }
     try
     {
-        file_->flush();
+        flush();
         {
             const std::scoped_lock lock(mutex_);
             for (auto index : zones)
@@ -520,12 +535,12 @@ void file_zoned_device::reset_zones(std::span<const std::uint32_t> zones)
     }
 }
 
-zoned_file_set open_zoned_files(std::span<const std::string> paths, bool writable, bool scheduled)
+zoned_file_set open_zoned_files(std::span<const std::string> paths, bool writable, bool scheduled, bool merge)
 {
     zoned_file_set out;
     for (const auto& path : paths)
     {
-        auto file = file_zoned_device::open(path, writable, scheduled);
+        auto file = file_zoned_device::open(path, writable, scheduled, merge);
         out.metadata.push_back(file->metadata());
         out.data.push_back(std::move(file));
     }

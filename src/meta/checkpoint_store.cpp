@@ -26,6 +26,31 @@ struct stage_timer
     }
 };
 
+std::uint64_t ns(stage_timer::clock::duration duration)
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(duration).count();
+}
+
+using member_times = checkpoint_store::member_times;
+
+// Samples are private to a queue entry until the whole batch has joined.
+void account(
+    std::span<member_times> members,
+    std::span<const io::request_timing> samples,
+    std::uint64_t member_times::* phase
+)
+{
+    const auto count = samples.size() / members.size();
+    for (std::size_t i = 0; i < samples.size(); ++i)
+    {
+        auto& slot = members[i / count];
+        const auto& s = samples[i];
+        slot.queue_ns += ns(s.started - s.submitted);
+        slot.*phase += ns(s.finished - s.started);
+        ++slot.queued_ops;
+    }
+}
+
 // COW reuse can leave thousands of small, non-adjacent extents in a capture.
 // Only reorder disjoint, aligned runs. Keep the original path for short lists
 // and for callers of write_verified_pages with arbitrary byte ranges.
@@ -55,7 +80,8 @@ void transfer_runs(
     io::engine& engine,
     const std::vector<std::shared_ptr<storage_device>>& devices,
     std::span<const page_run> runs,
-    checkpoint_store::commit_times& times
+    checkpoint_store::commit_times& times,
+    std::span<member_times> members = {}
 )
 {
     stage_timer timer;
@@ -76,6 +102,7 @@ void transfer_runs(
                 bytes += left[count++].bytes.size();
             }
             auto window = left.first(count);
+            std::vector<io::request_timing> samples(members.size() * count);
             io::batch batch(engine);
             for (std::size_t i = 0; i < devices.size(); ++i)
             {
@@ -94,11 +121,19 @@ void transfer_runs(
                         std::ranges::copy(run.bytes, target.begin());
                         batch.add_write(queue, offset, target, false);
                     }
+                    if (!members.empty())
+                    {
+                        batch.time_last(samples[batch.size() - 1]);
+                    }
                     space = space.subspan(target.size());
                 }
             }
             io::batch::timing elapsed;
             batch.run(&elapsed);
+            if (!members.empty())
+            {
+                account(members, samples, verify ? &member_times::verify_ns : &member_times::write_ns);
+            }
             (verify ? times.verify_submit_ns : times.write_submit_ns) += elapsed.submit_ns;
             (verify ? times.verify_wait_ns : times.write_wait_ns) += elapsed.wait_ns;
             times.max_window_ns = std::max(times.max_window_ns, elapsed.submit_ns + elapsed.wait_ns);
@@ -123,13 +158,22 @@ void transfer_runs(
         if (!verify)
         {
             times.write_ns = timer.lap();
+            std::vector<io::request_timing> samples(members.size());
             io::batch barrier(engine);
             for (const auto& device : devices)
             {
                 barrier.add(engine.queue_for(device), io::opcode::flush);
+                if (!members.empty())
+                {
+                    barrier.time_last(samples[barrier.size() - 1]);
+                }
             }
             io::batch::timing elapsed;
             barrier.run(&elapsed);
+            if (!members.empty())
+            {
+                account(members, samples, &member_times::flush_ns);
+            }
             times.flush_submit_ns = elapsed.submit_ns;
             times.flush_wait_ns = elapsed.wait_ns;
             times.flush_ns = timer.lap();
@@ -678,18 +722,41 @@ void checkpoint_store::commit(std::span<const std::uint8_t> payload)
         times.span_bytes = runs.back().offset - runs.front().offset + runs.back().bytes.size();
     }
     const byte_buffer invalid(page_size);
+    auto members = std::make_shared<std::vector<member_times>>(devices.size());
+    times.members = members;
+    // Synchronous phases start at dispatch. Include worker launch or
+    // earlier serial slots in queue time, never in device service.
+    auto phase = [&](auto operation)
+    {
+        const auto ready = stage_timer::clock::now();
+        member_phase(
+            devices,
+            [&](storage_device& dev, std::size_t i)
+            {
+                auto& sample = (*members)[i];
+                stage_timer service;
+                sample.queue_ns += ns(service.start - ready);
+                operation(dev, i, sample, service);
+            }
+        );
+    };
     times.encode_ns = timer.lap();
     try
     {
         if (!d.inline_payload)
         {
-            member_phase(devices, [&](storage_device& dev, std::size_t) { dev.write_durable(offset, invalid); });
+            phase(
+                [&](storage_device& dev, std::size_t, member_times& sample, stage_timer& service)
+                {
+                    dev.write_durable(offset, invalid);
+                    sample.invalidate_ns = service.lap();
+                }
+            );
         }
         times.invalidate_ns = timer.lap();
         const bool queued = queue_runs(runs);
-        member_phase(
-            devices,
-            [&](storage_device& dev, std::size_t slot)
+        phase(
+            [&](storage_device& dev, std::size_t slot, member_times& sample, stage_timer& service)
             {
                 if (!d.inline_payload)
                 {
@@ -697,13 +764,22 @@ void checkpoint_store::commit(std::span<const std::uint8_t> payload)
                 }
                 if (queued)
                 {
+                    if (!d.inline_payload)
+                    {
+                        sample.write_ns = service.lap();
+                    }
                     return;
                 }
                 for (const auto& page : runs)
                 {
                     dev.write(media_size + page.offset, page.bytes);
                 }
+                if (!d.inline_payload || !runs.empty())
+                {
+                    sample.write_ns = service.lap();
+                }
                 dev.flush();
+                sample.flush_ns = service.lap();
                 for (auto& page : std::views::reverse(runs))
                 {
                     require(
@@ -712,15 +788,25 @@ void checkpoint_store::commit(std::span<const std::uint8_t> payload)
                         "checkpoint page write verification failed"
                     );
                 }
+                if (!runs.empty())
+                {
+                    sample.verify_ns = service.lap();
+                }
             }
         );
         times.prepare_ns = timer.lap();
         if (queued)
         {
-            transfer_runs(io(), devices, runs, times);
+            transfer_runs(io(), devices, runs, times, *members);
             timer.lap();
         }
-        member_phase(devices, [&](storage_device& dev, std::size_t) { dev.write_durable(offset, cert); });
+        phase(
+            [&](storage_device& dev, std::size_t, member_times& sample, stage_timer& service)
+            {
+                dev.write_durable(offset, cert);
+                sample.certificate_ns = service.lap();
+            }
+        );
         times.certificate_ns = timer.lap();
     }
     catch (...)

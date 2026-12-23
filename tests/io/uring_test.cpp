@@ -293,9 +293,15 @@ void uring_file_queue()
     }
     check(observed->writes == requests.size(), "one timing sample per ring write");
     const auto flushes = file->flush_count();
+    io::request_timing sample;
     io::batch flush(engine);
     flush.add(q, io::opcode::flush);
+    flush.time_last(sample);
     flush.run();
+    check(
+        sample.submitted <= sample.started && sample.started < sample.finished,
+        "time the queue before SQE preparation and service through CQE"
+    );
     check(file->flush_count() == flushes + 1, "a ring flush keeps the device's flush counters");
     check(file->read(63ULL * 4096, 4096) == buffers[63], "the data reached the file");
 

@@ -1,0 +1,11 @@
+Pilot before adding per-slot data barrier timing. Excluded from the paired sweep.
+shora_fs_steady uniform auto 51003 320 8 merged 4 32
+workload,cache,seed,window,live,capacity,written,seconds,write_mib_s,p50_us,p99_us,max_us,normal_p99_us,gc_calls,gc_p99_us,read_p99_us,hits,sync_max_us,resets,copied,logical_wa,reclaimed,packs,reopen_ms,peak_kib,gc_move_us,gc_flush_us,gc_reset_us,batches,proactive,proactive_resets,loans,borrowed_bytes,cooled_bytes,reserve,wait_p99_us,wait_max_us,read_max_us,scheduled,reset_groups,early_checkpoints,reserve_limits,reset_yields,fsyncs,range_fua,merge,merged_flushes,competing_target,competing_mib
+uniform,auto,51003,1,637534208,671088640,662372352,4.90421,13.05,1218.36,57190.9,170910,5368.2,51,170910,2109.49,276,52149.6,193,362479616,6.40137,42270720,390,574.087,1319796,747488,1748146,10182,51,0,0,0,0,65470464,8388608,0.54,15.661,6499.57,1,51,0,7,0,483,134,1,193,32,146
+uniform,auto,51003,2,637534208,671088640,662568960,6.04294,10.5909,806.693,78998.2,119455,6346.81,81,119455,1429.31,799,74719.2,309,581107712,9.65918,66912256,650,574.087,1319796,1370169,2935093,23087,81,0,0,0,0,66125824,8388608,12.252,571.593,4934.52,1,81,0,13,0,712,194,1,324,32,188
+uniform,auto,51003,3,637534208,671088640,662372352,6.93083,9.2341,559.054,69089.6,1.18673e+06,3967.22,93,1.18673e+06,709.105,985,66125.6,307,576520192,9.59082,67305472,654,574.087,1319796,1561538,4020366,35968,93,0,0,0,0,65798144,8388608,0.451,13.783,2929.65,1,93,1,33,0,831,216,1,353,32,207
+uniform,auto,51003,4,637534208,671088640,662175744,4.79559,13.3456,452.028,54407.5,126585,4664.54,93,126585,127.864,1014,60552,309,580714496,9.65332,67305472,664,574.087,1319796,1622328,2081777,45731,93,0,0,0,0,66191360,8388608,0.264,81.614,1999.5,1,93,0,35,0,837,218,1,335,32,150
+
+Request excerpt for every stall >= 1 s
+window,op,kind,us,lock_us,gc,journals,prepare_ns,flush_ns,fua_ns,checkpoints,checkpoint_ns,checkpoint_flush_ns,inline,inline_ns,wait_ns,first_ticket,queued,queue_ns,service_ns,max_service_ns,peak
+3,196,write,1186726.4,0.06,4,1,190649,1162484792,4552893,0,0,0,0,0,0,563,4,44597,2881305,2881305,4

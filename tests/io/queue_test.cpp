@@ -515,6 +515,31 @@ void io_queue_tests()
 // stop, and a power cut in the worker.
 void io_thread_queue_tests()
 {
+    {
+        auto slow = std::make_shared<scripted_device>(
+            memory("timing", std::make_shared<simulation_scheduler>()),
+            scripted_device::mode::slow
+        );
+        io::engine engine(io::backend::threads);
+        auto& queue = engine.queue_for(slow);
+        io::request_timing write;
+        io::request_timing flush;
+        io::batch batch(engine);
+        const byte_buffer bytes(512, 1);
+        rejects([&] { batch.time_last(write); });
+        batch.add_write(queue, 0, bytes, false);
+        batch.time_last(write);
+        batch.add(queue, io::opcode::flush);
+        batch.time_last(flush);
+        batch.run();
+        rejects([&] { batch.time_last(flush); });
+        check(
+            write.submitted <= write.started && write.finished - write.started >= std::chrono::milliseconds(50)
+                && flush.started >= write.finished && flush.started >= flush.submitted
+                && flush.finished >= flush.started,
+            "separate slow worker service from queue delay and completion delivery"
+        );
+    }
     auto scheduler = std::make_shared<simulation_scheduler>();
     auto device = std::make_shared<recording_device>(memory("m0", scheduler));
     io::engine engine(io::backend::threads);

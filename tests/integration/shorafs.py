@@ -70,7 +70,7 @@ def run(directory, layout):
     def cache(action, *args):
         return json.loads(subprocess.check_output([fs, "cache", action, dest, *map(str, args)]))
 
-    with mounted(fs, members, point, "--cache-bytes", "262144", "--tier", tier) as daemon:
+    with mounted(fs, members, point, "--merge-flushes", "--cache-bytes", "262144", "--tier", tier) as daemon:
         dest.write_bytes(b"old target")
         temp.write_bytes(expected)
         with temp.open("ab", buffering=0) as f:

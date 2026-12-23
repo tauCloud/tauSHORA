@@ -428,6 +428,52 @@ void deferred_pressure(bool full_queue, bool fail)
     check(array.read_volume("v", array.report_volume_zone("v", 1).start, 28) == fresh, "reclaimed after recovery");
 }
 
+void adjacent_barriers()
+{
+    temp_directory dir;
+    auto path = (dir.path / "barrier").string();
+    auto file = file_device::create(path, 64_KiB);
+    const byte_buffer pattern(4096, 81);
+    file->write(0, pattern);
+    const auto initial = file->flush_count();
+    std::vector<std::future<void>> callers;
+    callers.reserve(8);
+    for (unsigned i = 0; i < 8; ++i)
+    {
+        callers.push_back(std::async(std::launch::async, [&] { file->flush_adjacent(); }));
+    }
+    for (auto& caller : callers)
+    {
+        caller.get();
+    }
+    check(file->flush_count() == initial + 1 && file->merged_flushes() == 7, "one fsync covers adjacent callers");
+
+    // Deliver an old completion *after* another write. Its issue mark
+    // precedes that write, so another fsync remains mandatory.
+    auto old = file->begin_flush();
+    check(::fsync(file->descriptor()) == 0, "delayed flush fixture");
+    file->write(4096, pattern);
+    file->end_flush(old, true);
+    file->flush_adjacent();
+    check(file->flush_count() == initial + 3 && file->merged_flushes() == 7, "late completion cannot hide new data");
+    file->write(8192, pattern);
+    file->write_data_sync(12288, pattern);
+    file->flush_adjacent();
+    check(file->flush_count() == initial + 4, "range FUA cannot certify earlier writes");
+
+    // Even a newer success cannot undo an injected writeback failure.
+    file->write(16384, pattern);
+    auto failed = file->begin_flush();
+    file->flush();
+    file->end_flush(failed, false);
+    rejects([&] { file->flush_adjacent(); });
+    rejects([&] { file->flush(); });
+    file.reset();
+    auto reopened = file_device::open(path, true);
+    reopened->flush_adjacent();
+    check(reopened->merged_flushes() == 0 && reopened->read(4096, 4096) == pattern, "reopen forgets coverage");
+}
+
 void scheduled_devices()
 {
     temp_directory scratch;
@@ -488,14 +534,24 @@ void scheduled_devices()
     // Model a crash with only two of three new pointer records durable.
     file_device::open(path, true)->write_durable(pointer, prior);
     {
-        auto member = file_zoned_device::open(path, true);
+        auto member = file_zoned_device::open(path, true, true, true);
         check(
             member->report_zone(0).wp == 4096 && !member->report_zone(3).wp && !member->report_zone(2).wp,
             "partial physical group after pointer loss"
         );
+        auto count = member->flush_count();
         member->reset_zones(group);
+        check(
+            member->flush_count() == count + 1 && member->merged_flushes() == 1,
+            "reopen covers pre-reset data but the new pointers still flush"
+        );
         member->write(0, byte_buffer(4096, 92));
         member->flush();
+        member->flush();
+        check(
+            member->flush_count() == count + 2 && member->merged_flushes() == 2,
+            "new generation needs a fresh data barrier"
+        );
     }
     auto recovered = file_zoned_device::open(path);
     check(
@@ -638,15 +694,22 @@ void scheduled_checkpoint()
     array_options options;
     options.schedule_reclamation = true;
     options.journal_bytes = 4_MiB;
+    std::array<std::uint64_t, 2> data_ns{};
+    options.data_flush_observer = [&](std::size_t slot, std::uint64_t queued, std::uint64_t service)
+    { data_ns.at(slot) += queued + service; };
     stripe_array array(rig.metadata.create(), rig.devices, 4, 64_KiB, false, options);
     array.create_volume("v", 4);
     auto lease = array.acquire_volume("v");
+    // A full stripe exercises both data queues. The following partial
+    // stripes fill the replicated tail journal.
+    array.append_volume("v", 1, byte_buffer(64_KiB, 27), lease, true);
     for (unsigned i = 0; i < 48 && !array.concurrency_stats().early_checkpoints; ++i)
     {
         array.append_volume("v", 0, byte_buffer(60_KiB, 42), lease, true);
         array.reset_volume_zones("v", std::array{0U}, lease);
     }
     check(array.concurrency_stats().early_checkpoints == 1, "ordinary commit folded a near-full ring");
+    check(data_ns[0] && data_ns[1], "data barrier traces both written members");
     array.close();
 }
 
@@ -860,6 +923,7 @@ void shorafs_gc_tests()
         deferred_pressure(full, true);
     }
     scheduled_reserve();
+    adjacent_barriers();
     scheduled_devices();
     scheduled_backlog();
     scheduled_checkpoint();

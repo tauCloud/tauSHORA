@@ -27,6 +27,8 @@ What exists today:
   retired bands out of allocation until member resets complete.
   [Publication scheduling](rfcs/0030-shorafs-scheduling.md) groups up to
   four released bands and limits GC destinations under physical pressure.
+  [Adjacent data barriers](rfcs/0031-shorafs-adjacent-flush.md) can reuse
+  a covering member flush. The store records checkpoint times per member.
 - **Pools**: several groups behind one catalog, with whole-zone volume extents, growth, cross-group
   zone moves and capacity-weighted balance (`storage_pool`).
 - **Translated block volumes**: random 4 KiB writes turned into append-only records in native zones,

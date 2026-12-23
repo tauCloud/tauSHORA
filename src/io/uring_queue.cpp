@@ -392,6 +392,10 @@ private:
             finish(index, fail(errc::io, failure_message(r)), 0); // never reaches the device
             return false;
         }
+        if (r.timing)
+        {
+            r.timing->started = request_timing::clock::now();
+        }
         const auto length = static_cast<unsigned>(r.data.size());
         try
         {
@@ -458,6 +462,10 @@ private:
     void complete(std::uint32_t index, int result) noexcept
     {
         const request& r = *slots_[index].r;
+        if (r.timing)
+        {
+            r.timing->finished = request_timing::clock::now();
+        }
         if (state_.observer)
         {
             const auto elapsed = std::chrono::steady_clock::now() - slots_[index].start;

@@ -116,6 +116,19 @@ static void fragmented_publication(std::uint32_t target)
                                 + t.prepare_ns + t.write_ns + t.flush_ns + t.verify_ns + t.certificate_ns;
             check(stages <= measured.last_checkpoint_ns && measured.last_publish_unix_ns, "publication time breakdown");
             check(t.span_bytes >= t.page_bytes, "fragmented page span");
+            check(t.members && t.members->size() == 4, "one checkpoint sample per RAID10 slot");
+            for (const auto& member : *t.members)
+            {
+                check(
+                    member.flush_ns && member.certificate_ns && member.certificate_ns <= t.certificate_ns
+                        && member.invalidate_ns <= t.invalidate_ns && member.flush_ns <= t.prepare_ns + t.flush_ns,
+                    "member service stays in its publication phase"
+                );
+                const auto runs = measured.last_checkpoint_runs;
+                check(!runs || (member.write_ns && member.verify_ns), "every member reports write and readback");
+                check(member.queued_ops == (runs >= 16 ? 2 * runs + 1 : 0), "queued writes, barrier and reads");
+                check(!member.queued_ops || member.queue_ns, "include time spent waiting for a queue");
+            }
             if (measured.last_checkpoint_runs >= 16)
             {
                 check(t.write_ns && t.flush_ns && t.verify_ns, "time each queued page phase");

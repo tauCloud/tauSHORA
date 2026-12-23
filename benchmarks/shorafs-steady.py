@@ -29,7 +29,8 @@ def check_batch(row, key, end, resets):
         raise ValueError(f"bad batch counts {key}")
     if not (int(row["gc_calls"]) <= batches - proactive <= resets - bg_resets <= 4 * (batches - proactive)):
         raise ValueError(f"bad foreground counts {key}")
-    if int(row["reserve"]) != min(int(row["capacity"]) - end, int(row["capacity"]) // 40):
+    # At 95% live, reserve half of the slack up to four 2 MiB zones.
+    if int(row["reserve"]) != min(int(row["capacity"]) - end, int(row["capacity"]) // 40, 8 * MIB):
         raise ValueError(f"invalid reserve {key}")
     if int(row["loans"]) > 1024 or int(row["borrowed_bytes"]) != int(row["loans"]) * 65536:
         raise ValueError(f"bad loan accounting {key}")
@@ -41,10 +42,10 @@ def check_batch(row, key, end, resets):
         raise ValueError(f"bad read timing {key}")
 
 
-def check(rows, backend, zones=40, windows=4):
+def check(rows, backend, zones=40, windows=4, cases=None):
     capacity = 2 * zones * MIB
     live = capacity * 95 // 100
-    expected = {(work, mode, seed, window) for work, mode, seed in jobs(backend)
+    expected = {(work, mode, seed, window) for work, mode, seed in (jobs(backend) if cases is None else cases)
                 for window in range(1, windows + 1)}
     batch = bool(rows and "batches" in rows[0])
     written = {}

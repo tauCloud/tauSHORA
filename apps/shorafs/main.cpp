@@ -642,6 +642,7 @@ int main(int argc, char** argv)
         int first = op == "mount" ? 4 : 3;
         std::size_t cache_bytes = 16_MiB;
         bool automatic = true;
+        bool merge_flushes = false;
         std::string tier;
         while (op == "mount" && first < argc && std::string_view(argv[first]).starts_with("--"))
         {
@@ -649,6 +650,10 @@ int main(int argc, char** argv)
             if (option == "--manual-only")
             {
                 automatic = false;
+            }
+            else if (option == "--merge-flushes")
+            {
+                merge_flushes = true;
             }
             else if (option == "--cache-bytes" && first < argc)
             {
@@ -679,7 +684,7 @@ int main(int argc, char** argv)
             (op == "mkfs" || op == "check" || op == "mount") && argc > first,
             errc::invalid,
             "usage: shorafs mkfs ID [--metadata-pages N] FILE... or shorafs check ID FILE... or shorafs mount ID "
-            "DIRECTORY FILE..."
+            "DIRECTORY [--merge-flushes] FILE..."
         );
         const bool writable = op != "check";
         std::vector<std::string> paths(argv + first, argv + argc);
@@ -699,7 +704,7 @@ int main(int argc, char** argv)
                 return 0;
             }
         }
-        auto devices = open_zoned_files(paths, writable, op == "mount");
+        auto devices = open_zoned_files(paths, writable, op == "mount", merge_flushes);
         array_options options;
         if (writable && op == "mount")
         {
