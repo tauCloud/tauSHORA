@@ -35,6 +35,18 @@ public:
     void flush() override;
     // For managed writes only. All descriptor writes must report end_write.
     void flush_adjacent();
+    void flush_data(bool merge, bool probe, flush_sample* sample);
+
+    struct writeback_stats
+    {
+        std::uint64_t calls = 0, bytes = 0, dropped = 0, submit_ns = 0;
+    };
+
+    // Configure before sharing a writable file. The hook is for deterministic
+    // tests immediately before the worker submits a dirty range.
+    void start_writeback(std::function<void()> before_issue = {});
+    void hint_writeback(std::uint64_t offset, std::size_t length);
+    writeback_stats writeback_counters() const;
 
     std::uint64_t merged_flushes() const
     {
@@ -117,6 +129,8 @@ private:
     int owner_pid_;
     std::atomic<std::uint64_t> flushes_started_{0}, flushes_completed_{0}, newest_completed_{0};
     std::atomic<std::uint64_t> range_writes_{0};
+    struct writeback_worker;
+    std::unique_ptr<writeback_worker> worker_;
     std::mutex barrier_;
     std::atomic<std::uint64_t> dirty_mark_{0}, merged_{0};
     std::atomic<bool> flush_failed_{false};

@@ -474,6 +474,136 @@ void adjacent_barriers()
     check(reopened->merged_flushes() == 0 && reopened->read(4096, 4096) == pattern, "reopen forgets coverage");
 }
 
+// Hold the first submission in the worker. While it is stalled we can
+// deterministically fill the bounded queue and park two barrier callers.
+void early_writeback(bool fail)
+{
+    using namespace std::chrono_literals;
+    temp_directory dir;
+    const auto path = (dir.path / "early").string();
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto resume = release.get_future();
+    auto file = file_device::create(path, 2_MiB);
+    file->start_writeback(
+        [&]
+        {
+            if (resume.valid())
+            {
+                entered.set_value();
+                require(resume.wait_for(10s) == std::future_status::ready, errc::io, "writeback timeout");
+                resume.get();
+                require(!fail, errc::io, "injected writeback submission failure");
+            }
+        }
+    );
+    rejects([&] { file->start_writeback(); });
+    rejects([&] { file->hint_writeback(2_MiB, 4096); });
+    const byte_buffer data(256_KiB, 0xdd);
+    const byte_buffer page(4096, 0xee);
+    auto mark = file->flush_mark();
+    file->write(0, data);
+    file->hint_writeback(0, data.size());
+    check(entered.get_future().wait_for(10s) == std::future_status::ready, "payload starts before any barrier");
+    for (unsigned i = 0; i < 33; ++i)
+    {
+        const auto offset = 1_MiB + i * 16_KiB;
+        file->write(offset, page);
+        file->hint_writeback(offset, page.size());
+        if (i == 0)
+        {
+            file->write(offset + 4096, page);
+            file->hint_writeback(offset + 4096, page.size());
+        }
+    }
+    check(file->writeback_counters().dropped == 1, "adjacent hints coalesce before overflow");
+    std::array<flush_sample, 2> samples{};
+    auto submit = [&](unsigned slot)
+    { return std::async(std::launch::async, [&, slot] { file->flush_data(true, true, &samples[slot]); }); };
+    auto first = submit(0);
+    auto second = submit(1);
+    const auto blocked =
+        first.wait_for(10ms) == std::future_status::timeout && second.wait_for(10ms) == std::future_status::timeout;
+    const auto before = file->flush_mark();
+    release.set_value();
+    check(blocked && before == mark, "a pending hint cannot issue a persistence ticket");
+    if (fail)
+    {
+        rejects([&] { first.get(); });
+        rejects([&] { second.get(); });
+        rejects([&] { file->flush(); });
+        rejects([&] { file->write_data_sync(0, page); });
+        rejects([&] { file->hint_writeback(0, page.size()); });
+        check(file->flush_count() == 0 && !file->flushed_since(mark), "failed worker fences both callers");
+        file.reset();
+        auto fresh = file_device::open(path, true);
+        fresh->flush_adjacent();
+        check(fresh->flush_count() == 1, "new handle cannot reuse failed barrier");
+        return;
+    }
+    first.get();
+    second.get();
+    const auto stats = file->writeback_counters();
+    check(
+        stats.calls == 33 && stats.bytes == data.size() + 33 * page.size() && stats.submit_ns,
+        "accepted ranges drained once"
+    );
+    const auto& leader = samples[samples.front().merged ? 1 : 0];
+    const auto& follower = samples[samples.front().merged ? 0 : 1];
+    check(
+        !leader.merged && leader.worker_ns && leader.prior_ns && leader.submit_ns && leader.wait_ns && leader.fsync_ns,
+        "separate submission, writeback and fsync"
+    );
+    check(
+        follower.merged && follower.lock_ns && !follower.worker_ns && !follower.prior_ns && !follower.submit_ns
+            && !follower.wait_ns && !follower.fsync_ns,
+        "follower only waits for coverage"
+    );
+    check(file->flush_count() == 1 && file->flushed_since(mark), "only fsync certifies hints");
+    mark = file->flush_mark();
+    file->write(0, page);
+    file->hint_writeback(0, page.size());
+    file->flush_data(false, false, &samples.front());
+    const auto& plain = samples.front();
+    check(
+        !plain.merged && !plain.lock_ns && !plain.prior_ns && !plain.submit_ns && !plain.wait_ns && plain.fsync_ns
+            && file->flushed_since(mark),
+        "unmerged flush clears prior sample and skips probe"
+    );
+    file.reset();
+    auto reader = file_device::open(path);
+    rejects([&] { reader->start_writeback(); });
+    check(
+        reader->read(1_MiB + 32 * 16_KiB, page.size()) == page && reader->read(0, page.size()) == page,
+        "overflow and later overwrite survive reopen"
+    );
+}
+
+// Replace the disposable descriptor with a pipe. Linux refuses both
+// sync_file_range and fsync. Restore the file and check the sticky error before close.
+void failed_barrier(bool probe)
+{
+    temp_directory dir;
+    auto file = file_device::create((dir.path / "probe").string(), 64_KiB);
+    file->write(0, byte_buffer(4096, 1));
+    const int fd = file->descriptor();
+    const int saved = ::dup(fd);
+    int ends[2]{};
+    check(saved >= 0 && ::pipe(ends) == 0 && ::dup2(ends[1], fd) == fd, "probe failure fixture");
+    ::close(ends[0]);
+    ::close(ends[1]);
+    flush_sample sample;
+    rejects([&] { file->flush_data(true, probe, &sample); });
+    check(::dup2(saved, fd) == fd, "restore descriptor");
+    ::close(saved);
+    check(
+        !sample.fsync_ns && !file->flush_count() && !file->flushed_since(0),
+        "failed probe or fsync cannot certify data"
+    );
+    rejects([&] { file->flush_adjacent(); });
+    rejects([&] { file->flush(); });
+}
+
 void scheduled_devices()
 {
     temp_directory scratch;
@@ -534,7 +664,8 @@ void scheduled_devices()
     // Model a crash with only two of three new pointer records durable.
     file_device::open(path, true)->write_durable(pointer, prior);
     {
-        auto member = file_zoned_device::open(path, true, true, true);
+        rejects([&] { file_zoned_device::open(path, false, false, false, {.early = true}); });
+        auto member = file_zoned_device::open(path, true, true, true, {.early = true, .probe = true});
         check(
             member->report_zone(0).wp == 4096 && !member->report_zone(3).wp && !member->report_zone(2).wp,
             "partial physical group after pointer loss"
@@ -546,8 +677,14 @@ void scheduled_devices()
             "reopen covers pre-reset data but the new pointers still flush"
         );
         member->write(0, byte_buffer(4096, 92));
-        member->flush();
-        member->flush();
+        flush_sample timed;
+        member->measure_flush(timed);
+        check(
+            timed.fsync_ns && timed.submit_ns && member->writeback_counters().bytes == 4096,
+            "only payload hinted on pointer retry"
+        );
+        member->measure_flush(timed);
+        check(timed.merged && !timed.fsync_ns, "no probe after covering flush");
         check(
             member->flush_count() == count + 2 && member->merged_flushes() == 2,
             "new generation needs a fresh data barrier"
@@ -924,6 +1061,10 @@ void shorafs_gc_tests()
     }
     scheduled_reserve();
     adjacent_barriers();
+    early_writeback(false);
+    early_writeback(true);
+    failed_barrier(true);
+    failed_barrier(false);
     scheduled_devices();
     scheduled_backlog();
     scheduled_checkpoint();

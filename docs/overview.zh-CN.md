@@ -102,7 +102,7 @@ QD32 持续写从 433 降至 417 IOPS。[四盘停顿复测](hc620-stalls.md)中
 |---|---|
 | S2 | [C1–C6 三轮共 486 项](hc620-cmr.md)完成。受保护混合日志未达到目标负载，保留元数据和必要日志。提交 p99 ≤ 20 ms 且 SMR 降速 ≤ 15% 才考虑 CMR 小写暂存。[文件缓存三轮对照](hc620-file-cache.md)完成。外置层减少热点回源量 55.3%，p99 未改善，保留为可选项。 |
 | S3 | [格式 2](rfcs/0026-shorafs-extents.md) 和 [FUSE 原型](shorafs.md)支持跨目录原子替换、64 位文件偏移、稀疏扩展和 extent 拆分与合并。文件数量由元数据空间决定。旧格式只读。四布局通过强制退出后的检查和重挂，镜像故障注入覆盖跨区写、目录移动、截断、槽位复用和丢盘。 |
-| S4 | [文件缓存](file-cache.md)和[批量 GC](rfcs/0028-shorafs-batch-gc.md)已实现，支持空闲回收、冷热识别、[批量物理重置与动态预留](rfcs/0030-shorafs-scheduling.md)。四种布局通过模拟卷 95% 占用回归和 FUSE 缓存丢失恢复。[320 MiB 配对复测](shorafs-schedule.md)中全卷随机写吞吐提高 53%。[640 MiB 持续写入](shorafs-pressure.md)再次复现秒级停顿，已增加逐盘排队、刷盘及检查点计时。合并相邻刷盘可减少 fsync，但吞吐不稳定，默认关闭。 |
+| S4 | [文件缓存](file-cache.md)和[批量 GC](rfcs/0028-shorafs-batch-gc.md)已实现，支持空闲回收、冷热识别、[批量物理重置与动态预留](rfcs/0030-shorafs-scheduling.md)。四种布局通过模拟卷 95% 占用回归和 FUSE 缓存丢失恢复。[320 MiB 配对复测](shorafs-schedule.md)中全卷随机写吞吐提高 53%。[640 MiB 持续写入](shorafs-pressure.md)再次复现秒级停顿，已增加逐盘排队、刷盘及检查点计时。[提前异步写回复测](shorafs-writeback.md)拆分了合并锁、后台提交、内核写回和 fsync 耗时。全卷随机写仍有 16 次秒级停顿，合并刷盘和提前写回均默认关闭。 |
 | S5 | 离线检查修复、在线巡检、重建、扩容和运维工具。 |
 | S6 | 四布局、六种负载，对照 shoraFS、原生 XFS/Btrfs 和语义相同的裸卷请求。块转换卷保留兼容性回归。 |
 | S7 | 完整掉电矩阵覆盖日志、回收、重建和检查点轮换，补齐 Debian 打包、运维手册和 xfstests。 |

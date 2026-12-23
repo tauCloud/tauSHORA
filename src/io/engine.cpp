@@ -70,7 +70,14 @@ status execute(storage_device& device, zoned_device* zoned, request& r)
                 r.transferred = bytes;
                 break;
             case opcode::flush:
-                device.flush();
+                if (r.timing)
+                {
+                    device.measure_flush(r.timing->flush);
+                }
+                else
+                {
+                    device.flush();
+                }
                 break;
             default:
                 if (zoned == nullptr)

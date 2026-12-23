@@ -484,3 +484,10 @@ The [640 MiB pressure study](../docs/shorafs-pressure.md) uses a
 fixed seed 51003. Its optional competing writer fsyncs every 1 MiB on
 a separate disposable file. Published results include per-slot
 checkpoint times, slow requests and measured competing throughput.
+
+The [writeback runner](shorafs-writeback.py) holds merging on and
+varies early payload writeback. The optional final argument to
+`shora_fs_steady` selects `demand`, `early`, `probe` or `early-probe`.
+Probe modes actively wait for page writeback before each timed data
+fsync. Keep them separate from the ordinary performance comparison.
+See [measurements and reproduction](../docs/shorafs-writeback.md).

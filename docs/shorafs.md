@@ -162,6 +162,14 @@ Its new pointer records still need a durable flush. This option defaults
 to off. See the [640 MiB pressure study](shorafs-pressure.md) for the
 throughput and latency trade-offs.
 
+On writable Linux file members, add `--early-writeback` to ask a worker
+per member to submit dirty payload ranges ahead of the next data barrier.
+It can be used alone or with `--merge-flushes`. This experimental option
+defaults to off and requires range writeback support. A worker error
+fails persistence on that handle. File and directory fsync remain
+necessary. See [ordering](rfcs/0032-shorafs-writeback.md) and
+[writeback measurements](shorafs-writeback.md).
+
 ## Limits and durability
 
 - One serialized request loop. No links, xattrs or persistent ownership,

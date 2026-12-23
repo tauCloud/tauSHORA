@@ -21,6 +21,7 @@ struct request_timing
 {
     using clock = std::chrono::steady_clock;
     clock::time_point submitted, started, finished;
+    flush_sample flush;
 };
 
 // Runs one request on `device` synchronously and returns its status. Zone operations need `zoned`
@@ -257,6 +258,9 @@ public:
     void time_last(request_timing& sample)
     {
         require(!ran_ && !entries_.empty(), errc::invalid, "expected a pending batch entry");
+        // Reusing a record for an uninstrumented device or a direct SQE
+        // must not carry over file-specific flush timings.
+        sample = {};
         entries_.back().r.timing = &sample;
     }
 

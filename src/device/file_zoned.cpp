@@ -178,9 +178,11 @@ std::shared_ptr<file_zoned_device> file_zoned_device::open(
     const std::string& path,
     bool writable,
     bool scheduled,
-    bool merge
+    bool merge,
+    file_writeback_options writeback
 )
 {
+    require(writable || (!writeback.early && !writeback.probe), errc::read_only, "writeback requires writable members");
     auto file = file_device::open(path, writable);
     std::optional<byte_buffer> selected;
     for (std::uint64_t offset : {std::uint64_t{0}, page})
@@ -218,11 +220,16 @@ std::shared_ptr<file_zoned_device> file_zoned_device::open(
         "zoned file length mismatch"
     );
     result->load_pointers();
+    result->probe_ = writeback.probe;
     if (writable)
     {
         // A previous process may have left unflushed pointer records in the page
         // cache. Make the loaded state durable before the slot rule relies on it.
         file->flush();
+        if (writeback.early)
+        {
+            file->start_writeback();
+        }
     }
     return result;
 }
@@ -384,6 +391,7 @@ void file_zoned_device::write(std::uint64_t offset, std::span<const std::uint8_t
         publish(index, next);
         lock.unlock();
         file_->write(data_offset_ + offset, bytes);
+        file_->hint_writeback(data_offset_ + offset, bytes.size());
     }
     catch (...)
     {
@@ -394,17 +402,20 @@ void file_zoned_device::write(std::uint64_t offset, std::span<const std::uint8_t
 
 void file_zoned_device::flush()
 {
+    flush_impl(nullptr);
+}
+
+void file_zoned_device::measure_flush(flush_sample& sample)
+{
+    flush_impl(&sample);
+}
+
+void file_zoned_device::flush_impl(flush_sample* sample)
+{
     require(write_enabled(), errc::read_only, "persistent zoned device is read-only");
     try
     {
-        if (merge_)
-        {
-            file_->flush_adjacent();
-        }
-        else
-        {
-            file_->flush();
-        }
+        file_->flush_data(merge_, probe_ && sample, sample);
     }
     catch (...)
     {
@@ -535,12 +546,18 @@ void file_zoned_device::reset_zones(std::span<const std::uint32_t> zones)
     }
 }
 
-zoned_file_set open_zoned_files(std::span<const std::string> paths, bool writable, bool scheduled, bool merge)
+zoned_file_set open_zoned_files(
+    std::span<const std::string> paths,
+    bool writable,
+    bool scheduled,
+    bool merge,
+    file_writeback_options writeback
+)
 {
     zoned_file_set out;
     for (const auto& path : paths)
     {
-        auto file = file_zoned_device::open(path, writable, scheduled, merge);
+        auto file = file_zoned_device::open(path, writable, scheduled, merge, writeback);
         out.metadata.push_back(file->metadata());
         out.data.push_back(std::move(file));
     }

@@ -1,0 +1,67 @@
+Release, write-back
+RUN shoraFS transactions
+RUN shoraFS cuts
+  shoraFS single-zone recovery cases=352 degraded=320 sites=22
+  shoraFS cross-zone recovery cases=448 degraded=320 sites=28
+  shoraFS tree recovery cases=416 degraded=384 sites=26
+RUN shoraFS GC and cache
+  shoraFS GC scheduled recovery cases=736 degraded=1472 resumes=136 repairs=8 sites=46
+  shoraFS GC deferred recovery cases=576 degraded=1152 resumes=104 repairs=0 sites=36
+  shoraFS GC batch recovery cases=576 degraded=1152 resumes=64 repairs=0 sites=36
+  shoraFS GC loan recovery cases=512 degraded=1024 resumes=48 repairs=0 sites=32
+  shoraFS GC packs recovery cases=608 degraded=1216 resumes=72 repairs=0 sites=38
+PASS 27273 assertions
+Release, per-request durability
+RUN shoraFS transactions
+RUN shoraFS cuts
+  shoraFS single-zone recovery cases=352 degraded=320 sites=22
+  shoraFS cross-zone recovery cases=512 degraded=320 sites=32
+  shoraFS tree recovery cases=448 degraded=384 sites=28
+RUN shoraFS GC and cache
+  shoraFS GC scheduled recovery cases=768 degraded=1536 resumes=144 repairs=8 sites=48
+  shoraFS GC deferred recovery cases=608 degraded=1216 resumes=112 repairs=0 sites=38
+  shoraFS GC batch recovery cases=608 degraded=1216 resumes=72 repairs=0 sites=38
+  shoraFS GC loan recovery cases=544 degraded=1088 resumes=56 repairs=0 sites=34
+  shoraFS GC packs recovery cases=704 degraded=1408 resumes=96 repairs=0 sites=44
+PASS 29057 assertions
+Checkpoint store
+RUN store faults
+  1950 crash/member-loss recovery scenarios
+PASS 7098 assertions
+Zoned files
+RUN file zoned
+RUN file zoned flushes
+RUN file zoned retire
+RUN file zoned concurrency
+PASS 1467 assertions
+ASan and UBSan, leak detection enabled
+RUN shoraFS transactions
+RUN shoraFS cuts
+  shoraFS single-zone recovery cases=352 degraded=320 sites=22
+  shoraFS cross-zone recovery cases=448 degraded=320 sites=28
+  shoraFS tree recovery cases=416 degraded=384 sites=26
+RUN shoraFS GC and cache
+  shoraFS GC scheduled recovery cases=736 degraded=1472 resumes=136 repairs=8 sites=46
+  shoraFS GC deferred recovery cases=576 degraded=1152 resumes=104 repairs=0 sites=36
+  shoraFS GC batch recovery cases=576 degraded=1152 resumes=64 repairs=0 sites=36
+  shoraFS GC loan recovery cases=512 degraded=1024 resumes=48 repairs=0 sites=32
+  shoraFS GC packs recovery cases=608 degraded=1216 resumes=72 repairs=0 sites=38
+PASS 27273 assertions
+Release suite
+218 test names match the sorted --list output
+Shard 0 PASS 1371866 assertions
+Shard 1 PASS 1118482 assertions
+Shard 2 PASS 2048015 assertions
+Shard 3 PASS 1573906 assertions
+Shard 4 PASS 539587 assertions
+Shard 5 PASS 367655 assertions
+Shard 6 PASS 201299 assertions
+Shard 7 PASS 184675 assertions
+Shard 8 PASS 294597 assertions
+Shard 9 PASS 242483 assertions
+Shard 10 PASS 143812 assertions
+Shard 11 PASS 17724598 assertions
+Shard 12 PASS 3769587 assertions
+Shard 13 PASS 208506 assertions
+Shard 14 PASS 394943 assertions
+Shard 15 PASS 742343 assertions

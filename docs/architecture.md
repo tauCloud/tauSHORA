@@ -29,6 +29,8 @@ What exists today:
   four released bands and limits GC destinations under physical pressure.
   [Adjacent data barriers](rfcs/0031-shorafs-adjacent-flush.md) can reuse
   a covering member flush. The store records checkpoint times per member.
+  Optional [early payload writeback](rfcs/0032-shorafs-writeback.md)
+  runs one bounded worker per writable file member.
 - **Pools**: several groups behind one catalog, with whole-zone volume extents, growth, cross-group
   zone moves and capacity-weighted balance (`storage_pool`).
 - **Translated block volumes**: random 4 KiB writes turned into append-only records in native zones,

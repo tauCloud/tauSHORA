@@ -70,7 +70,8 @@ def run(directory, layout):
     def cache(action, *args):
         return json.loads(subprocess.check_output([fs, "cache", action, dest, *map(str, args)]))
 
-    with mounted(fs, members, point, "--merge-flushes", "--cache-bytes", "262144", "--tier", tier) as daemon:
+    with mounted(fs, members, point, "--merge-flushes", "--early-writeback",
+                 "--cache-bytes", "262144", "--tier", tier) as daemon:
         dest.write_bytes(b"old target")
         temp.write_bytes(expected)
         with temp.open("ab", buffering=0) as f:
@@ -175,7 +176,7 @@ def run(directory, layout):
     subprocess.run([fs, "check", "files", *members], check=True)
     require(not os.path.ismount(point), "still mounted")
     shutil.rmtree(root)
-    print(f"PASS {layout} FUSE cache ioctl, GC, tier loss, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink")
+    print(f"PASS {layout} FUSE early writeback, cache ioctl, GC, tier loss, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink")
 
 
 def idle_collection(directory):

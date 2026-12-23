@@ -7,6 +7,12 @@
 
 namespace tau::shora
 {
+struct file_writeback_options
+{
+    bool early = false;
+    bool probe = false; // active diagnostic only
+};
+
 // Persistent, regular-file-backed physical-zone emulator. One file contains
 // member identity, conventional metadata/log space, pointer journals and data.
 // Writes and explicit open/close issue no fsync: their pointer records become
@@ -24,7 +30,8 @@ public:
         const std::string& path,
         bool writable = false,
         bool scheduled = false,
-        bool merge = false
+        bool merge = false,
+        file_writeback_options writeback = {}
     );
 
     std::shared_ptr<storage_device> metadata() const
@@ -57,6 +64,13 @@ public:
     byte_buffer read(std::uint64_t offset, std::size_t length) const override;
     void write(std::uint64_t offset, std::span<const std::uint8_t> bytes) override;
     void flush() override;
+    void measure_flush(flush_sample& sample) override;
+
+    file_device::writeback_stats writeback_counters() const
+    {
+        return file_->writeback_counters();
+    }
+
     std::vector<physical_zone> report_zones() const override;
     void manage_zone(std::uint32_t index, zone_op operation) override;
 
@@ -96,6 +110,8 @@ private:
     std::shared_ptr<storage_device> metadata_;
     physical_geometry geometry_;
     bool merge_;
+    bool probe_ = false;
+    void flush_impl(flush_sample* sample);
     // Guards the zone pointers, their versions and flush marks: a member's writes, zone commands and
     // reports may come from several threads (the array's queues, its commit thread, a foreground reclaim).
     // A leaf, held only for those fields and a pointer record's small write, never across data writes or
@@ -125,6 +141,7 @@ zoned_file_set open_zoned_files(
     std::span<const std::string> paths,
     bool writable = false,
     bool scheduled = false,
-    bool merge = false
+    bool merge = false,
+    file_writeback_options writeback = {}
 );
 } // namespace tau::shora

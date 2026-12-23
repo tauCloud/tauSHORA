@@ -12,6 +12,15 @@ namespace tau::shora
 // device. Device adapters reject metadata reservations smaller than this.
 inline constexpr std::size_t checkpoint_reservation_bytes = 2 * 256_KiB + 2 * 16_KiB;
 
+// Non-overlapping intervals inside one measured regular-file data flush.
+// An ordinary fsync can include writeback. Only an explicit diagnostic
+// probe requests separate kernel page submission and waits.
+struct flush_sample
+{
+    std::uint64_t lock_ns = 0, worker_ns = 0, prior_ns = 0, submit_ns = 0, wait_ns = 0, fsync_ns = 0;
+    bool merged = false;
+};
+
 // All offsets here are bytes. Linux sector conversion belongs in the frontend.
 class storage_device
 {
@@ -25,6 +34,11 @@ public:
     virtual byte_buffer read(std::uint64_t offset, std::size_t length) const = 0;
     virtual void write(std::uint64_t offset, std::span<const std::uint8_t> data) = 0;
     virtual void flush() = 0;
+
+    virtual void measure_flush(flush_sample& /*sample*/)
+    {
+        flush();
+    }
 
     virtual void write_durable(std::uint64_t offset, std::span<const std::uint8_t> bytes)
     {

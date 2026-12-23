@@ -36,15 +36,16 @@ def validate_data(r):
             raise ValueError("data barrier timing outside publication")
 
 
-def collect(root, job, binary=None, scratch=None):
+def collect(root, job, binary=None, scratch=None, *, policy=None, rounds=None, labels=None, extend=None):
     work, rate, merge = job
     mode = "merged" if merge else "scheduled"
-    name = root / f"{work}-{rate}-{mode}"
-    rounds = ROUNDS[work]
+    name = root / f"{work}-{rate}-{policy or mode}"
+    rounds = rounds or ROUNDS[work]
+    extra = [policy] if policy else []
     if binary:
         print(name, flush=True)
         with name.with_suffix(".csv").open("x") as out, name.with_suffix(".trace").open("x") as trace:
-            subprocess.run([binary, work, "auto", str(SEED), "320", "8", mode, str(rounds), str(rate)],
+            subprocess.run([binary, work, "auto", str(SEED), "320", "8", mode, str(rounds), str(rate), *extra],
                            env=dict(os.environ, TMPDIR=str(scratch)), check=True, stdout=out, stderr=trace)
     rows = RESET["read"](name.with_suffix(".csv"))
     lines = name.with_suffix(".trace").read_text().splitlines()
@@ -53,6 +54,7 @@ def collect(root, job, binary=None, scratch=None):
         raise ValueError(f"incomplete run {name}")
     requests = list(csv.DictReader(lines[:boundary]))
     identity = dict(workload=work, competing_target=rate, merge=merge, seed=SEED)
+    identity.update(labels or {})
     members = [{**identity, **r} for r in csv.DictReader(lines[boundary:])]
     windows, tails = [], []
     ticket = 1
@@ -63,21 +65,24 @@ def collect(root, job, binary=None, scratch=None):
         for r in batch:
             validate_data(r)
         summary, slow, ticket = RESET["window_summary"](row, batch, 8, ticket)
+        if extend:
+            extend(summary, batch)
         windows.append(summary)
         tails.extend({**identity, **r} for r in slow)
     return windows, tails, members
 
 
-def check_job(job, windows, tails, members):
+def check_job(job, windows, tails, members, *, rounds=None):
     work, rate, merge = job
+    rounds = rounds or ROUNDS[work]
     if any(key(r) != job or int(r["seed"]) != SEED for table in (windows, tails, members) for r in table):
         raise ValueError("mislabeled pressure measurement")
-    RESET["STEADY"]["check"](windows, "disk", 320, ROUNDS[work], [(work, "auto", SEED)])
+    RESET["STEADY"]["check"](windows, "disk", 320, rounds, [(work, "auto", SEED)])
     checkpoints = {}
     seen = set()
     for r in tails:
         window, kind, op = call(r)
-        if (call(r) in seen or not 1 <= window <= ROUNDS[work] or not 1 <= op <= 1024
+        if (call(r) in seen or not 1 <= window <= rounds or not 1 <= op <= 1024
                 or kind not in ("write", "sync", "drain") or (kind == "sync" and op % 64)
                 or (kind == "drain" and op != 1024) or int(r["depth"]) != 8 or int(r["zones"]) != 320):
             raise ValueError("unexpected tail")

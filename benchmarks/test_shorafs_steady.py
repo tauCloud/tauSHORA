@@ -5,6 +5,7 @@ import runpy
 import unittest
 
 ROOT = Path(__file__).resolve().parent
+WRITEBACK = runpy.run_path(str(ROOT / "shorafs-writeback.py"))
 PRESSURE = runpy.run_path(str(ROOT / "shorafs-pressure.py"))
 RESET = runpy.run_path(str(ROOT / "shorafs-reset.py"))
 STEADY = runpy.run_path(str(ROOT / "shorafs-steady.py"))
@@ -16,6 +17,26 @@ def records(backend, prefix="s4-shorafs"):
 
 
 class SteadyTests(unittest.TestCase):
+    def test_writeback_study(self):
+        tables = [records(k, "s4-writeback") for k in ("windows", "tails", "members")]
+        WRITEBACK["check"](*tables)
+        for table, field, value in ((0, "early_writeback", "2"), (0, "wb_bytes", "4096"),
+                                    (0, "wb_dropped", "1"), (0, "max_fsync1_ns", "0"),
+                                    (1, "prior0_ns", "1"), (1, "lock1_ns", "999999999999"),
+                                    (1, "worker2_ns", "1"), (2, "probe", "2")):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                damaged = tables.copy()
+                first, *rest = tables[table]
+                damaged[table] = [{**first, field: value}, *rest]
+                WRITEBACK["check"](*damaged)
+        sample = next(r for r in tables[1] if r["early_writeback"] == "1" and r["probe"] == "1"
+                      and int(r["issued0"]))
+        for field in ("worker0_ns", "prior0_ns", "wb_submit0_ns", "wb_wait0_ns", "fsync0_ns", "issued0"):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                WRITEBACK["validate"]({**sample, field: "0"}, 1, 1)
+        with self.assertRaises(ValueError):
+            WRITEBACK["check"](tables[0], tables[1], tables[2][1:])
+
     def test_pressure_study(self):
         tables = [records(k, "s4-pressure") for k in ("windows", "tails", "members")]
         PRESSURE["check"](*tables)

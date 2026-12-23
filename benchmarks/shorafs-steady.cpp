@@ -38,6 +38,7 @@ struct window
     double us = 0;
     std::uint64_t groups = 0, early = 0, limited = 0, yields = 0, fsyncs = 0, range_fua = 0;
     std::uint64_t merged = 0, competing = 0;
+    file_device::writeback_stats wb;
     shora_fs::statistics before, after;
     file_cache::statistics cache;
 };
@@ -48,6 +49,7 @@ struct window
 struct barrier
 {
     std::uint64_t queue = 0, service = 0;
+    std::uint64_t lock = 0, worker = 0, prior = 0, submit = 0, wait = 0, fsync = 0, merged = 0, issued = 0;
 };
 
 using barriers = std::array<barrier, 4>;
@@ -65,7 +67,8 @@ struct request_sample
 void emit_trace(
     const std::vector<request_sample>& requests,
     const std::vector<array_options::reset_event>& jobs,
-    bool detail
+    bool detail,
+    bool breakdown
 )
 {
     std::clog.precision(12);
@@ -77,6 +80,11 @@ void emit_trace(
         for (unsigned i = 0; i < 4; ++i)
         {
             std::clog << ",data_queue" << i << "_ns,data_service" << i << "_ns";
+            if (breakdown)
+            {
+                std::clog << ",lock" << i << "_ns,worker" << i << "_ns,prior" << i << "_ns,wb_submit" << i
+                          << "_ns,wb_wait" << i << "_ns,fsync" << i << "_ns,merged" << i << ",issued" << i;
+            }
         }
     }
     std::clog << '\n';
@@ -124,6 +132,12 @@ void emit_trace(
             for (auto member : r.data)
             {
                 std::clog << ',' << member.queue << ',' << member.service;
+                if (breakdown)
+                {
+                    std::clog << ',' << member.lock << ',' << member.worker << ',' << member.prior << ','
+                              << member.submit << ',' << member.wait << ',' << member.fsync << ',' << member.merged
+                              << ',' << member.issued;
+                }
             }
         }
         std::clog << '\n';
@@ -232,7 +246,9 @@ void run(
     bool scheduled,
     bool merge,
     unsigned rounds,
-    unsigned rate
+    unsigned rate,
+    bool breakdown,
+    file_writeback_options wb
 )
 {
     test::temp_directory scratch;
@@ -272,6 +288,21 @@ void run(
             item.service += service;
         };
     }
+    if (breakdown)
+    {
+        options.data_flush_phases = [&](std::size_t slot, const flush_sample& sample)
+        {
+            auto& item = data_barriers.at(slot);
+            item.lock += sample.lock_ns;
+            item.worker += sample.worker_ns;
+            item.prior += sample.prior_ns;
+            item.submit += sample.submit_ns;
+            item.wait += sample.wait_ns;
+            item.fsync += sample.fsync_ns;
+            item.merged += sample.merged;
+            item.issued += !sample.merged;
+        };
+    }
     options.stripe_cache_bytes = 0;
     if (trace)
     {
@@ -283,16 +314,24 @@ void run(
         options.reset_observer = [&](auto job) { jobs.push_back(job); };
     }
     {
-        auto members = open_zoned_files(paths, true, scheduled, merge);
+        auto members = open_zoned_files(paths, true, scheduled, merge, wb);
         auto persistence = [&]
         {
-            std::array<std::uint64_t, 3> totals{};
+            std::array<std::uint64_t, 7> totals{};
             for (const auto& member : members.data)
             {
                 const auto& file = static_cast<const file_zoned_device&>(*member);
                 totals[0] += file.flush_count();
                 totals[2] += file.merged_flushes();
                 totals[1] += file.range_writes();
+                if (wb.early)
+                {
+                    auto stats = file.writeback_counters();
+                    totals[3] += stats.calls;
+                    totals[4] += stats.bytes;
+                    totals[5] += stats.dropped;
+                    totals[6] += stats.submit_ns;
+                }
             }
             return totals;
         };
@@ -413,6 +452,7 @@ void run(
             sample.fsyncs = end[0] - counts[0];
             sample.range_fua = end[1] - counts[1];
             sample.merged = end[2] - counts[2];
+            sample.wb = {end[3] - counts[3], end[4] - counts[4], end[5] - counts[5], end[6] - counts[6]};
             sample.competing = load.completed() - other;
             sample.after = fs.stats();
             sample.cache = fs.cache_stats();
@@ -440,7 +480,7 @@ void run(
     );
     if (trace)
     {
-        emit_trace(requests, jobs, rounds != 0);
+        emit_trace(requests, jobs, rounds != 0, breakdown);
         if (rounds)
         {
             emit_members(requests);
@@ -474,6 +514,11 @@ void run(
             if (rounds)
             {
                 std::cout << ',' << merge << ',' << w.merged << ',' << rate << ',' << w.competing;
+                if (breakdown)
+                {
+                    std::cout << ',' << wb.early << ',' << wb.probe << ',' << w.wb.calls << ',' << w.wb.bytes << ','
+                              << w.wb.dropped << ',' << w.wb.submit_ns;
+                }
             }
         }
         std::cout << '\n';
@@ -485,11 +530,11 @@ int main(int argc, char** argv)
 {
     try
     {
-        if (argc != 4 && argc != 6 && argc != 7 && argc != 9)
+        if (argc != 4 && argc != 6 && argc != 7 && argc != 9 && argc != 10)
         {
             throw std::invalid_argument(
                 "usage: shora_fs_steady hot|uniform off|auto|pin SEED [40|160 0|8 [scheduled] | 320 8 scheduled|merged "
-                "WINDOWS COMPETING_MIB_S]"
+                "WINDOWS COMPETING_MIB_S [demand|early|probe|early-probe]]"
             );
         }
         std::string_view workload = argv[1];
@@ -504,7 +549,17 @@ int main(int argc, char** argv)
         }
         const bool trace = argc >= 6;
         const bool scheduled = argc >= 7;
-        const bool extended = argc == 9;
+        const bool extended = argc >= 9;
+        const bool breakdown = argc == 10;
+        std::string_view policy = breakdown ? argv[9] : "demand";
+        file_writeback_options wb{
+            policy == "early" || policy == "early-probe",
+            policy == "probe" || policy == "early-probe"
+        };
+        if (!wb.early && !wb.probe && policy != "demand")
+        {
+            throw std::invalid_argument("bad writeback policy");
+        }
         const bool merge = extended && std::string_view(argv[6]) == "merged";
         auto number = [](std::string_view value)
         {
@@ -538,10 +593,25 @@ int main(int argc, char** argv)
             if (extended)
             {
                 std::cout << ",merge,merged_flushes,competing_target,competing_mib";
+                if (breakdown)
+                {
+                    std::cout << ",early_writeback,probe,wb_calls,wb_bytes,wb_dropped,wb_submit_ns";
+                }
             }
         }
         std::cout << '\n';
-        run(workload, mode, seed, trace, number(count), depth == "0" ? 0 : 8, scheduled, merge, rounds, rate);
+        run(workload,
+            mode,
+            seed,
+            trace,
+            number(count),
+            depth == "0" ? 0 : 8,
+            scheduled,
+            merge,
+            rounds,
+            rate,
+            breakdown,
+            wb);
     }
     catch (const std::exception& e)
     {

@@ -1,9 +1,13 @@
 #include <tau/shora/device/file_device.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
+#include <chrono>
+#include <condition_variable>
 #include <cstring>
 #include <filesystem>
+#include <thread>
 #include <utility>
 
 #include <fcntl.h>
@@ -222,8 +226,221 @@ std::shared_ptr<file_device> file_device::open(const std::string& path, bool wri
     return std::shared_ptr<file_device>(new file_device(file.release(), id, bytes, writable));
 }
 
+namespace
+{
+using writeback_clock = std::chrono::steady_clock;
+
+std::uint64_t duration_ns(writeback_clock::time_point start)
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(writeback_clock::now() - start).count();
+}
+
+enum class page_op
+{
+    prior,
+    submit,
+    wait
+};
+
+void page_io(int fd, std::uint64_t offset, std::uint64_t bytes, page_op op)
+{
+#if defined(__linux__) && defined(SYNC_FILE_RANGE_WRITE)
+    const unsigned flags = op == page_op::prior  ? SYNC_FILE_RANGE_WAIT_BEFORE
+                           : op == page_op::wait ? SYNC_FILE_RANGE_WAIT_AFTER
+                                                 : SYNC_FILE_RANGE_WRITE;
+    int result;
+    do
+    {
+        result = ::sync_file_range(fd, static_cast<off64_t>(offset), static_cast<off64_t>(bytes), flags);
+    } while (result < 0 && errno == EINTR);
+    if (result != 0)
+    {
+        throw error(errc::io, io_error("sync_file_range"));
+    }
+#else
+    (void)fd;
+    (void)offset;
+    (void)bytes;
+    (void)op;
+    throw error(errc::unsupported, "kernel range writeback unavailable");
+#endif
+}
+} // namespace
+
+// One bounded queue per member. Only payload writes enter here. The worker
+// never writes bytes or advances durability tickets. Hints that cannot fit
+// are left to the normal barrier. A snapshot fence waits for submission,
+// not media completion, and never waits for later generations indefinitely.
+struct file_device::writeback_worker
+{
+    struct region
+    {
+        std::uint64_t offset, size;
+    };
+
+    using batch = std::array<region, 32>;
+    file_device& file;
+    std::function<void()> before_issue;
+    mutable std::mutex mutex;
+    std::condition_variable changed;
+    batch pending{};
+    std::size_t count = 0;
+    std::uint64_t bytes = 0, accepted = 0, submitted = 0, required = 0;
+    writeback_stats stats;
+    bool stop = false;
+    std::exception_ptr failure;
+    std::thread thread;
+
+    writeback_worker(file_device& owner, std::function<void()> hook)
+        : file(owner)
+        , before_issue(std::move(hook))
+        , thread([this] { run(); })
+    {
+    }
+
+    writeback_worker(const writeback_worker&) = delete;
+    writeback_worker& operator=(const writeback_worker&) = delete;
+    writeback_worker(writeback_worker&&) = delete;
+    writeback_worker& operator=(writeback_worker&&) = delete;
+
+    ~writeback_worker()
+    {
+        {
+            const std::scoped_lock lock(mutex);
+            stop = true;
+        }
+        changed.notify_all();
+        thread.join();
+    }
+
+    void add(std::uint64_t offset, std::size_t size)
+    {
+        const std::scoped_lock lock(mutex);
+        if (failure)
+        {
+            std::rethrow_exception(failure);
+        }
+        if (count && pending[count - 1].offset + pending[count - 1].size == offset
+            && pending[count - 1].size + size <= 1_MiB)
+        {
+            pending[count - 1].size += size;
+        }
+        else if (count < pending.size())
+        {
+            pending[count++] = {offset, size};
+        }
+        else
+        {
+            ++stats.dropped;
+            return;
+        }
+        ++accepted;
+        bytes += size;
+        if (count == 1 || bytes >= 256_KiB || count == pending.size())
+        {
+            changed.notify_all();
+        }
+    }
+
+    void fence()
+    {
+        std::unique_lock lock(mutex);
+        const auto target = accepted;
+        if (submitted < target)
+        {
+            required = target;
+            changed.notify_all();
+            changed.wait(lock, [&] { return failure || submitted >= target; });
+        }
+        if (failure)
+        {
+            std::rethrow_exception(failure);
+        }
+    }
+
+    void run() noexcept
+    {
+        try
+        {
+            std::unique_lock lock(mutex);
+            for (;;)
+            {
+                changed.wait(lock, [&] { return count || stop; });
+                if (stop)
+                {
+                    return;
+                }
+                changed.wait_for(
+                    lock,
+                    std::chrono::milliseconds(1),
+                    [&] { return stop || bytes >= 256_KiB || count == pending.size() || required > submitted; }
+                );
+                if (stop)
+                {
+                    return;
+                }
+                auto local = pending;
+                auto n = std::exchange(count, 0);
+                auto volume = std::exchange(bytes, 0);
+                auto through = accepted;
+                lock.unlock();
+                auto start = writeback_clock::now();
+                if (before_issue)
+                {
+                    before_issue();
+                }
+                for (const auto& range : std::span(local).first(n))
+                {
+                    page_io(file.fd_, range.offset, range.size, page_op::submit);
+                }
+                auto elapsed = duration_ns(start);
+                lock.lock();
+                stats.submit_ns += elapsed;
+                stats.calls += n;
+                stats.bytes += volume;
+                submitted = through;
+                changed.notify_all();
+            }
+        }
+        catch (...)
+        {
+            file.flush_failed_.store(true);
+            const std::scoped_lock lock(mutex);
+            failure = std::current_exception();
+            changed.notify_all();
+        }
+    }
+};
+
+void file_device::start_writeback(std::function<void()> before_issue)
+{
+    require(write_enabled(), errc::read_only, "writeback requires a writable file");
+    require(!worker_, errc::invalid, "writeback already started");
+    worker_ = std::make_unique<writeback_worker>(*this, std::move(before_issue));
+}
+
+void file_device::hint_writeback(std::uint64_t offset, std::size_t length)
+{
+    if (worker_ && length)
+    {
+        const auto position = begin_write(offset, length);
+        worker_->add(position, length);
+    }
+}
+
+file_device::writeback_stats file_device::writeback_counters() const
+{
+    if (!worker_)
+    {
+        return {};
+    }
+    const std::scoped_lock lock(worker_->mutex);
+    return worker_->stats;
+}
+
 file_device::~file_device()
 {
+    worker_.reset();
     ::close(fd_);
 }
 
@@ -302,25 +519,79 @@ void file_device::write_data_sync(std::uint64_t offset, std::span<const std::uin
 
 void file_device::flush_adjacent()
 {
-    require(write_enabled(), errc::read_only, "device file is read-only or inherited across fork");
-    // Only adjacent callers serialize here. Writes need no lock. A waiter
-    // rechecks the latest completed write after the leader returns. On a
-    // failed barrier flushed_since stays false and begin_flush fails closed.
-    const std::scoped_lock lock(barrier_);
-    if (flushed_since(dirty_mark_.load()))
-    {
-        ++merged_;
-        return;
-    }
-    flush();
+    flush_data(true, false, nullptr);
 }
 
 void file_device::flush()
 {
+    flush_data(false, false, nullptr);
+}
+
+void file_device::flush_data(bool merge, bool probe, flush_sample* sample)
+{
+    require(write_enabled(), errc::read_only, "device file is read-only or inherited across fork");
+    auto start = sample ? writeback_clock::now() : writeback_clock::time_point{};
+    if (sample)
+    {
+        *sample = {};
+    }
+    std::unique_lock lock(barrier_, std::defer_lock);
+    if (merge)
+    {
+        lock.lock();
+        if (sample)
+        {
+            sample->lock_ns = duration_ns(start);
+        }
+        if (flushed_since(dirty_mark_.load()))
+        {
+            ++merged_;
+            if (sample)
+            {
+                sample->merged = true;
+            }
+            return;
+        }
+    }
+    if (worker_)
+    {
+        if (sample)
+        {
+            start = writeback_clock::now();
+        }
+        worker_->fence();
+        if (sample)
+        {
+            sample->worker_ns = duration_ns(start);
+        }
+    }
     const auto ticket = begin_flush();
     try
     {
+        // Diagnostic mode moves Linux page writeback ahead of fsync.
+        // Neither range submission nor either wait proves durability.
+        if (probe && sample)
+        {
+            start = writeback_clock::now();
+            page_io(fd_, 0, 0, page_op::prior);
+            sample->prior_ns = duration_ns(start);
+            start = writeback_clock::now();
+            page_io(fd_, 0, 0, page_op::submit);
+            sample->submit_ns = duration_ns(start);
+            start = writeback_clock::now();
+            page_io(fd_, 0, 0, page_op::wait);
+            sample->wait_ns = duration_ns(start);
+        }
+        if (sample)
+        {
+            start = writeback_clock::now();
+        }
         persist(fd_);
+        if (sample)
+        {
+            sample->fsync_ns = duration_ns(start);
+        }
+        require(!flush_failed_.load(), errc::io, "concurrent persistence operation failed");
     }
     catch (...)
     {

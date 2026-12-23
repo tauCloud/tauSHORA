@@ -5,6 +5,7 @@
 · [Request tails](../benchmarks/results/s4-pressure-tails.csv)
 · [Checkpoint members](../benchmarks/results/s4-pressure-members.csv)
 · [Previous study](shorafs-schedule.md)
+· [Early writeback retest](shorafs-writeback.md)
 
 **Second-scale stalls recurred.** The eight runs completed 180,224 writes,
 180,224 verified reads and 2,816 explicit syncs. There were 49 writes and

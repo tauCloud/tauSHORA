@@ -524,6 +524,8 @@ void io_thread_queue_tests()
         auto& queue = engine.queue_for(slow);
         io::request_timing write;
         io::request_timing flush;
+        flush.flush.fsync_ns = 9;
+        flush.flush.merged = true;
         io::batch batch(engine);
         const byte_buffer bytes(512, 1);
         rejects([&] { batch.time_last(write); });
@@ -533,6 +535,7 @@ void io_thread_queue_tests()
         batch.time_last(flush);
         batch.run();
         rejects([&] { batch.time_last(flush); });
+        check(!flush.flush.fsync_ns && !flush.flush.merged, "no stale file timing on simulated media");
         check(
             write.submitted <= write.started && write.finished - write.started >= std::chrono::milliseconds(50)
                 && flush.started >= write.finished && flush.started >= flush.submitted

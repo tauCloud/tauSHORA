@@ -43,6 +43,9 @@ power-cut tests have not been run (see "Limits of the evidence").
    [Adjacent barrier merging](rfcs/0031-shorafs-adjacent-flush.md) requires
    a successful whole-file flush issued after the last completed write.
    A late completion of an earlier flush cannot cover subsequent writes.
+   [Early writeback](rfcs/0032-shorafs-writeback.md) may start payload
+   I/O sooner. It grants no flush coverage. Submission failure fences
+   the handle and a full hint queue leaves the bytes for fsync.
 
 ## Terms
 

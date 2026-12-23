@@ -241,9 +241,11 @@ throughput improved 53% and write p99 fell 51%. Checkpoints shifted
 to sync calls. The [640 MiB study](shorafs-pressure.md) adds competing
 I/O, per-member phase timing and optional adjacent flush merging.
 Second-scale stalls recurred even without the competing writer.
-Keep merging opt-in. Next time the shared barrier lock, host fsync and
-ordinary data writes separately, then repeat on independent storage
-before hardware qualification.
+The [writeback retest](shorafs-writeback.md) separates the merge lock,
+worker wait, kernel page writeback probes and host fsync. Early payload
+submission still left 16 second-scale writes. Keep both options off by
+default. Next correlate payload and pointer writes with background
+resets, then repeat on independent storage before hardware qualification.
 
 | Stage | First deliverable and acceptance |
 |---|---|

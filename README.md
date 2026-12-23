@@ -26,6 +26,8 @@ passed. Physical power-loss testing is still pending. Use disposable media for e
    grouped resets, physical headroom, journal FUA and checkpoint latency.
    The [longer pressure study](docs/shorafs-pressure.md) traces stalls
    by member and evaluates optional adjacent flush merging.
+   The [writeback retest](docs/shorafs-writeback.md) compares early
+   payload submission with demand flushing at the same occupancy.
    Network export and the object/extent API remain future work.
 
 Ordinary writes can complete in volatile memory. A successful FLUSH or FUA

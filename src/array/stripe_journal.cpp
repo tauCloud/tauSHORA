@@ -93,7 +93,9 @@ void stripe_array::data_barrier(bool skip_metadata)
             }
         }
     }
-    std::vector<io::request_timing> samples(options_.data_flush_observer ? devices_.size() : 0);
+    std::vector<io::request_timing> samples(
+        options_.data_flush_observer || options_.data_flush_phases ? devices_.size() : 0
+    );
     io::batch flushes(store_.io());
     std::vector<const void*> domains;
     for (std::size_t i = 0; i < devices_.size(); ++i)
@@ -121,11 +123,18 @@ void stripe_array::data_barrier(bool skip_metadata)
         if (s.finished != io::request_timing::clock::time_point{})
         {
             using ns = std::chrono::nanoseconds;
-            options_.data_flush_observer(
-                i,
-                std::chrono::duration_cast<ns>(s.started - s.submitted).count(),
-                std::chrono::duration_cast<ns>(s.finished - s.started).count()
-            );
+            if (options_.data_flush_phases)
+            {
+                options_.data_flush_phases(i, s.flush);
+            }
+            if (options_.data_flush_observer)
+            {
+                options_.data_flush_observer(
+                    i,
+                    std::chrono::duration_cast<ns>(s.started - s.submitted).count(),
+                    std::chrono::duration_cast<ns>(s.finished - s.started).count()
+                );
+            }
         }
     }
     test_point("barrier.flushed");

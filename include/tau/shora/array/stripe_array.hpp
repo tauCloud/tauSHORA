@@ -166,6 +166,8 @@ struct array_options
     // Optional data-barrier diagnostic. Called on the commit path after
     // completion with slot, queue ns and service ns. Do not block or reenter.
     std::function<void(std::size_t, std::uint64_t, std::uint64_t)> data_flush_observer;
+    // Same constraints. Only adapters with phase instrumentation populate the fields.
+    std::function<void(std::size_t, const flush_sample&)> data_flush_phases;
 };
 
 struct durability_wait_stats
