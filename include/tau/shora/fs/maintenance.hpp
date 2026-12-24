@@ -29,7 +29,7 @@ public:
         {
             std::rethrow_exception(failure_);
         }
-        if (fs_.staging_busy())
+        if (fs_.staging_busy() || (fs_.incremental_gc() && checked_ != fs_.transaction_))
         {
             wake_.notify_one();
         }
@@ -39,7 +39,7 @@ public:
 
 private:
     shora_fs& fs_;
-    std::uint64_t activity_ = 0;
+    std::uint64_t activity_ = 0, checked_ = 0;
     std::mutex mutex_;
     std::condition_variable_any wake_;
     std::exception_ptr failure_;
@@ -48,15 +48,26 @@ private:
     void run(shora_fs& fs, std::stop_token stop)
     {
         std::unique_lock lock(mutex_);
-        std::uint64_t checked = 0;
+        bool more = false;
+        bool gc_turn = false;
         while (!stop.stop_requested())
         {
-            // A pass can wait for durable media. Give foreground work
-            // priority until an entire sampling interval passes idle.
-            auto before = activity_;
-            const auto busy = fs.staging_busy();
+            // Always drop the guard between publications, including
+            // consecutive slices of the same victim.
+            const auto before = activity_;
+            const bool busy = fs.staging_busy() || more;
             auto interval = std::chrono::milliseconds(busy ? 1 : 25);
-            wake_.wait_for(lock, stop, interval, [&] { return !busy && fs.staging_busy(); });
+            wake_.wait_for(
+                lock,
+                stop,
+                interval,
+                [&]
+                {
+                    return !busy
+                           && (fs.staging_busy()
+                               || (fs.incremental_gc() && checked_ != fs.transaction_ && before != activity_));
+                }
+            );
             if (stop.stop_requested())
             {
                 return;
@@ -65,35 +76,44 @@ private:
             {
                 // Staging must make progress even during continuous foreground
                 // traffic. Never let an unsuccessful drain look like idle GC.
-                if (before == activity_)
+                if (!busy && before == activity_)
                 {
                     fs.drain_append();
                 }
-                fs.writeback_step();
+                const bool collect_first = gc_turn && fs.incremental_gc() && checked_ != fs.transaction_;
+                if (!collect_first && fs.writeback_step())
+                {
+                    gc_turn = true;
+                    continue;
+                }
             }
             catch (...)
             {
                 failure_ = std::current_exception();
                 return;
             }
-            if (before != activity_ || checked == fs.transaction_ || fs.staging_busy())
+            more = false;
+            gc_turn = false;
+            if (checked_ == fs.transaction_ || (!fs.incremental_gc() && (before != activity_ || fs.staging_busy())))
             {
                 continue;
             }
             try
             {
-                // Check once per mutation burst, then one bounded batch
-                // per tick until above the low-water mark.
-                if (!fs.maintain())
+                // Pipelined mounts can service one bounded publication
+                // under load. Legacy mounts still require an idle interval.
+                const auto progress = fs.maintain();
+                more = progress && fs.incremental_gc();
+                if (!progress)
                 {
-                    checked = fs.transaction_;
+                    checked_ = fs.transaction_;
                 }
             }
             catch (const error& e)
             {
                 if (e.code == errc::resource || e.code == errc::no_space)
                 {
-                    checked = fs.transaction_;
+                    checked_ = fs.transaction_;
                     continue;
                 }
                 failure_ = std::current_exception();

@@ -19,13 +19,32 @@ shora_fs::staging::staging(std::shared_ptr<storage_device> scratch)
     // Bound the amount of work left for a sync independently of the hard
     // capacity. Small hot-set syncs do not predict the cost of a full queue.
     ceiling = std::min<std::uint64_t>({ceiling, 64_MiB, 16_MiB + stats.capacity / 32});
-    stats.threshold = ceiling;
+    stats.threshold = paced() ? 8_MiB : ceiling;
     free_slots = stats.capacity / page;
     available.reserve(free_slots);
     for (std::uint64_t slot = 0; slot < stats.capacity; slot += page)
     {
         available.push_back(slot);
     }
+}
+
+void shora_fs::staging::observe(std::uint64_t bytes, clock::duration elapsed)
+{
+    if (!paced() || bytes < 512_KiB)
+    {
+        return;
+    }
+    // Target about 100 ms of publication work. One slow seek or GC
+    // must not permanently collapse the coalescing window.
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+    const auto sample = std::clamp<std::uint64_t>(
+        std::min<std::uint64_t>(ns, 10'000'000'000ULL) * 1_MiB / bytes,
+        1'000'000,
+        100'000'000
+    );
+    auto& cost = stats.cost_ns_per_mib;
+    cost = cost ? (cost * 7 + sample) / 8 : sample;
+    stats.threshold = std::clamp<std::uint64_t>(100'000'000ULL * 1_MiB / cost / page * page, 4_MiB, 8_MiB);
 }
 
 void shora_fs::enable_append_batching(bool pipeline)
@@ -320,8 +339,10 @@ bool shora_fs::staging::pack(shora_fs& fs, pages::iterator first, std::size_t li
 void shora_fs::staging::destage(shora_fs& fs, pages::iterator first, std::size_t limit)
 {
     auto start = clock::now();
+    const auto backlog = stats.dirty;
     if (fs.append_limit_ > run_bytes && stats.capacity >= 1_MiB && pack(fs, first, limit))
     {
+        observe(backlog - stats.dirty, clock::now() - start);
         return;
     }
     auto [ino, offset] = first->first;
@@ -373,7 +394,9 @@ void shora_fs::staging::destage(shora_fs& fs, pages::iterator first, std::size_t
     ++stats.runs;
     stats.drained += count * page;
     stats.filled += span - count * page;
-    slow = clock::now() - start >= std::chrono::milliseconds(10);
+    const auto elapsed = clock::now() - start;
+    observe(backlog - stats.dirty, elapsed);
+    slow = elapsed >= std::chrono::milliseconds(10);
 }
 
 void shora_fs::drain_staged(std::uint64_t ino)
@@ -435,6 +458,10 @@ bool shora_fs::writeback_step()
     // passes after a slow publication, except at the high-water mark.
     const bool urgent = s.stats.dirty >= s.stats.capacity - s.stats.capacity / 4;
     auto limit = urgent || s.stats.capacity >= 1_MiB ? run_bytes : staging_busy() && !s.slow ? 256_KiB : 64_KiB;
+    if (s.paced() && append_limit_ > run_bytes && staging_busy())
+    {
+        limit = 2_MiB;
+    }
     // Include adjacent predecessors of the oldest page in the same pass.
     while (it != s.dirty.begin() && std::prev(it)->first.first == it->first.first
            && std::prev(it)->first.second + page == it->first.second
@@ -587,6 +614,14 @@ void shora_fs::write(std::uint64_t ino, std::uint64_t offset, std::span<const st
             s.stats.bypass_overwrites += bytes.size();
         }
         return;
+    }
+    // A stream can outrun the worker between wakeups. Apply a single
+    // bounded drain before accepting more pages rather than leaving
+    // the entire burst for the next fsync.
+    if (s.paced() && s.stats.dirty >= s.stats.threshold + 2_MiB)
+    {
+        s.destage(*this, s.dirty.find(s.order.front()), run_bytes);
+        ++s.stats.paced;
     }
     while (s.free_slots < count)
     {

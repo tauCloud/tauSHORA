@@ -232,7 +232,7 @@ void shora_fs::sync()
     const std::uint64_t barrier = std::chrono::duration_cast<std::chrono::nanoseconds>(done - drained).count();
     // Back off after a costly drain. Only grow after a cheap drain that
     // exercised the watermark. Neither changes the hard slot capacity.
-    if (backlog && stage_->stats.capacity >= 1_MiB)
+    if (backlog && !stage_->paced() && stage_->stats.capacity >= 1_MiB)
     {
         auto& s = stage_->stats;
         const auto ceiling = stage_->ceiling;

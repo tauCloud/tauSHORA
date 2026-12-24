@@ -534,3 +534,36 @@ for policy in initial revised; do
 done
 python3 -m unittest discover -s benchmarks -p 'test_shorafs*.py'
 ```
+
+### HC620 long overwrite and burst test
+
+The [soak workload](shorafs-soak.py) **overwrites the first 384 MiB**
+of the existing 19 GiB test file. Use only on a disposable volume
+with the verified contents of the high-fill capacity run. The size
+and occupancy checks alone cannot identify the correct file. A failed
+run may leave the hot region changed.
+
+`replay(path, stats, record)` uses the same stats callback as the
+capacity workload. Persist the `START` and each `PHASE` record as
+they arrive. After the final restore group, unmount, remove the scratch
+file and run the capacity workload's `verify(path, True)` on an HDD-only
+remount. See the [hardware report](../docs/shorafs-soak.md) for the
+mount options, sample windows and interpretation. Each gzip stream
+starts with the run metadata, initial stats, unmount counters, device
+deltas and remount hash, followed by one JSON object per phase. Times
+in the phase records are monotonic durations in nanoseconds.
+
+The CSV separates the first four passes (`first4`), the first 45
+ordinary groups including 11 bursts (`first45groups`) and the entire
+run including restoration (`all`). The middle window compares equal
+work across the two runs. For mixed throughput, divide total MiB by
+the sum of the four phase durations in seconds within one window.
+
+Recompute and check both reports offline.
+
+```sh
+for policy in sliced assisted; do
+    base=benchmarks/results/s4-hc620-soak-$policy
+    python3 benchmarks/shorafs-soak-report.py "$base.jsonl.gz" --verify "$base.csv"
+done
+```

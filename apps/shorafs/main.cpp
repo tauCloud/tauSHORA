@@ -847,17 +847,21 @@ int main(int argc, char** argv)
                           << R"(,"checkpoints":)" << io.full_checkpoints << R"(,"checkpoint_max_ns":)"
                           << io.max_checkpoint_ns << R"(,"slot_reads":)" << s.slot_reads << R"(,"slot_writes":)"
                           << s.slot_writes << R"(,"proactive_bytes":)" << s.proactive_bytes << R"(,"threshold":)"
-                          << s.threshold << R"(,"capacity":)" << s.capacity << R"(,"resets":)" << p.resets
-                          << R"(,"relocated":)" << p.relocated << R"(,"overwrite_calls":)" << p.overwrite_calls
-                          << R"(,"overwrite_batches":)" << p.overwrite_batches << R"(,"overwrite_bytes":)"
-                          << p.overwrite_bytes << R"(,"gc_move_us":)" << p.move_us << R"(,"gc_barrier_us":)"
-                          << p.barrier_us << R"(,"gc_reset_us":)" << p.reset_us << R"(,"gc_publications":)"
-                          << p.packed_writes << R"(,"append_calls":)" << p.append_calls << R"(,"append_batches":)"
-                          << p.append_batches << R"(,"append_bytes":)" << p.append_bytes << R"(,"syncs":)" << p.syncs
-                          << R"(,"drain_ns":)" << p.drain_ns << R"(,"barrier_ns":)" << p.barrier_ns
-                          << R"(,"max_drain_ns":)" << p.max_drain_ns << R"(,"max_barrier_ns":)" << p.max_barrier_ns
-                          << R"(,"tier_hits":)" << r.hits << R"(,"tier_writes":)" << r.writes << R"(,"tier_errors":)"
-                          << r.errors << R"(,"tier_corrupt":)" << r.corrupt << "}\n";
+                          << s.threshold << R"(,"cost_ns_per_mib":)" << s.cost_ns_per_mib << R"(,"paced":)" << s.paced
+                          << R"(,"gc_slices":)" << p.slices << R"(,"gc_assists":)" << p.assists << R"(,"gc_yields":)"
+                          << p.yields << R"(,"gc_slice_max_us":)" << p.slice_max_us << R"(,"gc_blocking":)"
+                          << p.blocking_gc << R"(,"gc_blocking_max_us":)" << p.blocking_max_us << R"(,"gc_read_us":)"
+                          << p.gc_read_us << R"(,"gc_publish_us":)" << p.gc_publish_us << R"(,"capacity":)"
+                          << s.capacity << R"(,"resets":)" << p.resets << R"(,"relocated":)" << p.relocated
+                          << R"(,"overwrite_calls":)" << p.overwrite_calls << R"(,"overwrite_batches":)"
+                          << p.overwrite_batches << R"(,"overwrite_bytes":)" << p.overwrite_bytes << R"(,"gc_move_us":)"
+                          << p.move_us << R"(,"gc_barrier_us":)" << p.barrier_us << R"(,"gc_reset_us":)" << p.reset_us
+                          << R"(,"gc_publications":)" << p.packed_writes << R"(,"append_calls":)" << p.append_calls
+                          << R"(,"append_batches":)" << p.append_batches << R"(,"append_bytes":)" << p.append_bytes
+                          << R"(,"syncs":)" << p.syncs << R"(,"drain_ns":)" << p.drain_ns << R"(,"barrier_ns":)"
+                          << p.barrier_ns << R"(,"max_drain_ns":)" << p.max_drain_ns << R"(,"max_barrier_ns":)"
+                          << p.max_barrier_ns << R"(,"tier_hits":)" << r.hits << R"(,"tier_writes":)" << r.writes
+                          << R"(,"tier_errors":)" << r.errors << R"(,"tier_corrupt":)" << r.corrupt << "}\n";
             }
             else if (fs.writable())
             {

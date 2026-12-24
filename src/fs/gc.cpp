@@ -90,7 +90,7 @@ std::optional<shora_fs::append> shora_fs::borrow(
     const std::vector<stripe_zone_report>& zones
 ) const
 {
-    if (zones.size() < 20 || bytes.size() > run_bytes)
+    if (zones.size() < 20 || bytes.size() > std::max(run_bytes, append_limit_))
     {
         return {};
     }
@@ -182,11 +182,29 @@ std::vector<shora_fs::append> shora_fs::place(std::span<const std::uint8_t> byte
         }
         if (keep == floor)
         {
+            // Charge at most one slice to the first placement attempt.
+            // Replan from the new write pointers before considering a loan.
+            if (!attempt && incremental_gc() && streams_.size() >= 20 && maintain())
+            {
+                ++counters_.assists;
+                continue;
+            }
             if (auto extra = borrow(bytes, zones))
             {
                 ++counters_.loans;
                 counters_.borrowed_bytes += bytes.size();
-                return {*extra};
+                // A pipeline loan still needs individual checksum extents.
+                std::vector<append> plan;
+                auto pos = extra->lba;
+                auto left = extra->bytes;
+                while (!left.empty())
+                {
+                    auto piece = left.first(std::min<std::size_t>(left.size(), run_bytes));
+                    plan.push_back({pos, piece});
+                    left = left.subspan(piece.size());
+                    pos += piece.size() / array_.block_size();
+                }
+                return plan;
             }
         }
         if (attempt == streams_.size())
@@ -195,7 +213,14 @@ std::vector<shora_fs::append> shora_fs::place(std::span<const std::uint8_t> byte
         }
         // Try one pass for the soft target. Retry with only the hard
         // reserve if no victim fits or pressure persists.
-        const bool collected = collect_batch();
+        const auto start = std::chrono::steady_clock::now();
+        const bool collected = collect_batch(incremental_gc() ? 1 : 4);
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        ++counters_.blocking_gc;
+        counters_.blocking_max_us = std::max<std::uint64_t>(
+            counters_.blocking_max_us,
+            std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()
+        );
         if (!collected && keep == floor)
         {
             break;
@@ -225,11 +250,29 @@ bool shora_fs::maintain()
     }
     const auto space = stats();
     auto zone = space.capacity / streams_.size();
-    if (space.live >= space.written || space.capacity - space.written > space.reserve + zone / 4)
+    // Where proven loans are available, allow a streaming overwrite to
+    // invalidate the rest of a victim before copying its remaining bytes.
+    const auto lead = !incremental_gc() ? zone / 4 : streams_.size() < 20 ? zone / 3 : 0;
+    if (space.live >= space.written || space.capacity - space.written > space.reserve + lead)
     {
         return false;
     }
-    return evacuate(4, true);
+    if (!incremental_gc())
+    {
+        return evacuate(4, true);
+    }
+    const auto start = std::chrono::steady_clock::now();
+    if (!evacuate(1, true))
+    {
+        return false;
+    }
+    const auto elapsed = std::chrono::steady_clock::now() - start;
+    ++counters_.slices;
+    counters_.slice_max_us = std::max<std::uint64_t>(
+        counters_.slice_max_us,
+        std::chrono::duration_cast<std::chrono::microseconds>(elapsed).count()
+    );
+    return true;
 }
 
 bool shora_fs::evacuate(std::size_t limit, bool proactive)
@@ -239,6 +282,7 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive)
     auto start = timer::now();
     auto zones = array_.report_volume(volume_);
     const auto& live = live_;
+    const bool sliced = proactive && incremental_gc();
     const auto n = zones.size();
     std::vector<std::uint32_t> candidates;
     std::vector<std::uint32_t> victims;
@@ -249,7 +293,9 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive)
     for (std::size_t i = 0; i < n; ++i)
     {
         require(live[i] <= used(zones[i]), errc::corrupt, "live extent beyond write pointer");
-        if (dead(i))
+        // Between worker turns a full source can only lose references.
+        // Leave low-gain and still writable sources to explicit collection.
+        if (dead(i) && (!sliced || !live[i] || (!available(zones[i]) && live[i] <= zones[i].capacity / 2)))
         {
             candidates.push_back(i);
         }
@@ -377,12 +423,19 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive)
         // A single destination FIFO permits the same ordered publication
         // as foreground writes. Bound metadata work for fragmented victims.
         auto budget = std::max(run_bytes, append_limit_);
+        if (sliced)
+        {
+            budget = std::clamp<std::uint64_t>(zones[dest].capacity * array_.block_size() / 16, run_bytes, budget);
+        }
         while (at < moves.size() && moves[at].dest == dest && at - begin < 256
                && pack.size() + moves[at].run->physical() <= budget)
         {
             auto& ref = moves[at++];
             auto next = *ref.run;
+            const auto reading = timer::now();
             auto bytes = fetch(next);
+            counters_.gc_read_us +=
+                std::chrono::duration_cast<std::chrono::microseconds>(timer::now() - reading).count();
             next.lba = pos + pack.size() / array_.block_size();
             next.generation = zones[dest].generation;
             pack.insert(pack.end(), bytes.begin(), bytes.end());
@@ -390,7 +443,10 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive)
             replacements.push_back(std::move(next));
         }
         const append piece{pos, pack};
+        const auto publishing = timer::now();
         tx.publish(std::span(&piece, 1));
+        counters_.gc_publish_us +=
+            std::chrono::duration_cast<std::chrono::microseconds>(timer::now() - publishing).count();
         for (std::size_t i = 0; i < replacements.size(); ++i)
         {
             auto& run = *moves[begin + i].run;
@@ -402,6 +458,14 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive)
         counters_.relocated += pack.size();
         ++counters_.packed_writes;
         streams_[dest] = moves[at - 1].hot ? stream::hot : stream::cold;
+        if (sliced && at < moves.size())
+        {
+            // Only the published index survives the turn. Drop all pointers
+            // and replan from current mappings and write pointers next time.
+            ++counters_.yields;
+            counters_.move_us += std::chrono::duration_cast<std::chrono::microseconds>(timer::now() - start).count();
+            return true;
+        }
     }
 
     const auto moved = timer::now();

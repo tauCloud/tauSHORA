@@ -297,6 +297,76 @@ void pipeline_pressure()
     );
 }
 
+void replan_after_yield()
+{
+    native_rig rig({raid_layout::raid10, 4}, 4096, 24);
+    for (auto& m : rig.media)
+    {
+        m = std::make_shared<zoned_media_image>(m->data->identity, physical_geometry{4096, 1024, 1024, 0, 0}, 24);
+    }
+    rig.restart();
+    stripe_array array(rig.metadata.create(), rig.devices, 20, 16_KiB);
+    array.create_volume("files", 20);
+    shora_fs fs(array, "files", mode::format);
+    fs.enable_append_batching(true);
+    auto f = fs.create("loan").ino;
+    const byte_buffer full(8_MiB, 1);
+    for (unsigned i = 0; i < 18; ++i)
+    {
+        fs.write(f, i * full.size(), full);
+    }
+    fs.write(f, 0, byte_buffer(5_MiB, 2));
+    fs.sync();
+    check(!fs.maintain(), "wait for ongoing overwrites while ordinary headroom remains");
+    fs.write(f, 8_MiB, byte_buffer(3_MiB, 2));
+    fs.sync();
+    check(
+        fs.maintain() && fs.stats().yields == 1 && fs.stats().relocated == 1_MiB,
+        "one published slice before foreground admission"
+    );
+    // The writer moves one more MiB before borrowing. The overwrite
+    // supersedes that MiB and the remaining unpublished suffix.
+    fs.write(f, 6_MiB, byte_buffer(2_MiB, 3));
+    fs.sync();
+    check(
+        fs.stats().loans == 1 && fs.stats().assists == 1 && !fs.stats().blocking_gc && fs.maintain(),
+        "loan preserves room to finish the victim"
+    );
+    check(
+        fs.stats().relocated == 2_MiB && fs.collections() == 1 && fs.read(f, 6_MiB, 2_MiB) == byte_buffer(2_MiB, 3),
+        "replan discards obsolete relocation work"
+    );
+    // Keep taking the foreground guard through the worker's idle interval.
+    // The next half-live source must still get four distinct publications.
+    fs.write(f, 16_MiB, byte_buffer(4_MiB, 4));
+    fs.sync();
+    const auto before = fs.stats();
+    {
+        fs_maintenance worker(fs);
+        const auto deadline = std::chrono::steady_clock::now() + std::chrono::seconds(5);
+        while (std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            const auto hold = worker.acquire();
+            check(fs.read(f, 20_MiB, 1) == byte_buffer{1}, "foreground read through worker evacuation");
+            if (fs.collections() != before.resets)
+            {
+                break;
+            }
+        }
+    }
+    const auto after = fs.stats();
+    check(
+        after.resets == before.resets + 1 && after.yields == before.yields + 3 && after.slices == before.slices + 4
+            && after.assists == before.assists,
+        "worker splits live data under continued foreground activity"
+    );
+    check(
+        fs.read(f, 16_MiB, 4_MiB) == byte_buffer(4_MiB, 4) && fs.read(f, 20_MiB, 4_MiB) == byte_buffer(4_MiB, 1),
+        "both sides of a partially relocated source"
+    );
+}
+
 void batch_and_worker()
 {
     native_rig rig({raid_layout::mirror, 2}, 4096, 8);
@@ -1054,6 +1124,8 @@ enum class scenario
     scheduled,
     deferred,
     packs,
+    sliced,
+    assisted,
     pipeline,
     batch,
     loan
@@ -1064,28 +1136,31 @@ enum class scenario
 void gc_cuts(scenario which)
 {
     const bool pipeline = which == scenario::pipeline;
-    const bool small = !pipeline && which != scenario::packs;
+    const bool sliced = which == scenario::sliced;
+    const bool assisted = which == scenario::assisted;
+    const bool small = !pipeline && !sliced && which != scenario::packs;
     const bool paced = which == scenario::paced;
     const bool scheduled = paced || which == scenario::scheduled;
     const bool deferred = scheduled || which == scenario::deferred;
     const bool loan = which == scenario::loan;
-    const unsigned count = loan ? 20 : 4;
-    const unsigned sectors = small ? 32 : 512;
+    const unsigned count = loan || assisted ? 20 : 4;
+    const unsigned sectors = small ? 32 : sliced ? 768 : 512;
     native_rig base({raid_layout::mirror, 2}, 4096, count + 3);
     for (auto& m : base.media)
     {
         m = std::make_shared<zoned_media_image>(
             m->data->identity,
-            physical_geometry{4096, sectors, sectors, 0, 0},
+            physical_geometry{4096, sliced ? 1024U : sectors, sectors, 0, 0},
             count + 3
         );
     }
     base.restart();
-    const byte_buffer old(64_KiB, 0x31);
-    const byte_buffer hot(64_KiB, 0x55);
-    const byte_buffer cold(std::size_t{sectors} * 4096 - 64_KiB, 0xa7);
-    byte_buffer filler((std::size_t{count} - 3) * sectors * 4096, 0x7e);
-    const byte_buffer again(64_KiB, 0x1f);
+    const byte_buffer old(sliced ? 1536_KiB : 64_KiB, 0x31);
+    const byte_buffer hot(old.size(), 0x55);
+    const byte_buffer cold(std::size_t{sectors} * 4096 - old.size(), 0xa7);
+    byte_buffer filler(sliced ? 4_MiB : (std::size_t{count} - 3) * sectors * 4096, 0x7e);
+    auto again = hot;
+    std::fill_n(again.begin(), 64_KiB, 0x1f);
     {
         stripe_array array(base.metadata.create(), base.devices, count, pipeline ? 16_KiB : 64_KiB);
         array.create_volume("files", count);
@@ -1129,7 +1204,11 @@ void gc_cuts(scenario which)
             plan->event += start;
             scheduler.plan = plan;
         }
-        if (small)
+        if (assisted)
+        {
+            fs.enable_append_batching(true);
+        }
+        else if (small)
         {
             check(fs.maintain(), "proactive evacuation");
             if (deferred)
@@ -1146,6 +1225,14 @@ void gc_cuts(scenario which)
             }
             check(fs.stats().proactive_resets == (loan ? 1U : 2U), "proactive reset count");
         }
+        else if (sliced)
+        {
+            fs.enable_append_batching(true);
+            check(fs.maintain() && fs.stats().yields == 1 && !fs.collections(), "yield before releasing source");
+            fs.sync();
+            check(fs.read(3, 0, cold.size()) == cold, "foreground read spans a published prefix and live source");
+            check(fs.maintain() && fs.collections() == 1 && fs.stats().slices == 2, "resume from published mappings");
+        }
         else
         {
             if (pipeline)
@@ -1157,7 +1244,8 @@ void gc_cuts(scenario which)
         }
         ack = 1;
         near = scheduled;
-        fs.write(2, 0, again);
+        fs.write(2, 0, std::span(again).first(64_KiB));
+        check(!assisted || (fs.stats().assists == 1 && !fs.stats().blocking_gc), "assisted publication before write");
         fs.sync();
         ack = 2;
         check(!scheduled || array.concurrency_stats().early_checkpoints, "scheduled checkpoint covered new data");
@@ -1218,7 +1306,7 @@ void gc_cuts(scenario which)
                     verify(fs);
                     ++degraded;
                 }
-                if (policy == power_cut_policy::drop_all && (!ack || (deferred && ack == 1)))
+                if (policy == power_cut_policy::drop_all && (!ack || ((deferred || assisted) && ack == 1)))
                 {
                     image.restart();
                     // A cut between checkpoint certificates leaves different
@@ -1235,7 +1323,7 @@ void gc_cuts(scenario which)
                     stripe_array array(std::move(store), image.devices);
                     shora_fs fs(array, "files", mode::mount);
                     fs.collect();
-                    fs.write(2, 0, again);
+                    fs.write(2, 0, std::span(again).first(64_KiB));
                     fs.sync();
                     check(fs.read(2, 0, again.size()) == again, "resumed GC can write and sync");
                     ++resumes;
@@ -1246,7 +1334,9 @@ void gc_cuts(scenario which)
     check(resumes > 0 && cases == events * 16, "GC replay coverage");
     check(!scheduled || repairs, "cut between early checkpoint certificates");
     std::cout << "  shoraFS GC "
-              << (pipeline    ? "pipeline"
+              << (assisted    ? "assisted"
+                  : sliced    ? "sliced"
+                  : pipeline  ? "pipeline"
                   : paced     ? "paced"
                   : scheduled ? "scheduled"
                   : deferred  ? "deferred"
@@ -1283,6 +1373,12 @@ void shorafs_gc_tests()
     scheduled_backlog(false);
     scheduled_backlog(true);
     scheduled_checkpoint();
+    if (!per_request_durability)
+    {
+        replan_after_yield();
+        gc_cuts(scenario::assisted);
+        gc_cuts(scenario::sliced);
+    }
     gc_cuts(scenario::paced);
     gc_cuts(scenario::scheduled);
     gc_cuts(scenario::deferred);

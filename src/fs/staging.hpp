@@ -42,6 +42,13 @@ struct shora_fs::staging
     byte_buffer load(const entry& e);
     void overlay(pages::iterator first, pages::iterator after, std::span<std::uint8_t> data);
     void store(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> aligned);
+
+    bool paced() const
+    {
+        return stats.capacity >= 16_MiB;
+    }
+
+    void observe(std::uint64_t bytes, clock::duration elapsed);
     void destage(shora_fs& fs, pages::iterator first, std::size_t limit);
 };
 } // namespace tau::shora

@@ -26,6 +26,8 @@ passed. Physical power-loss testing is still pending. Use disposable media for e
    measures opt-in append batching, page verification and sync delays.
    The [write pipeline study](docs/shorafs-capacity.md) compares three
    Optane capacities and tests sustained overwrites at 95% live space.
+   The [95% soak](docs/shorafs-soak.md) measures long writes and burst
+   syncs with incremental GC and 512 MiB of Optane staging.
    Writable mounts can
    [defer physical reset](docs/rfcs/0029-shorafs-deferred-reset.md) after
    durable release. [95% occupancy tests](docs/shorafs-schedule.md) track

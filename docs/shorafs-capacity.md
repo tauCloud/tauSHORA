@@ -154,10 +154,9 @@ completion may occur later. The longest array checkpoint was 40.47 ms.
 These totals identify evacuation as the dominant GC cost. They do not
 separate individual reads and writes or measure GC time per request.
 
-Next measure the time spent reading live extents and submitting
-replacements per victim. Test starting collection earlier and yielding
-between bounded relocation groups so a writer need not wait for an
-entire evacuation. Preserve the final live-sector recount and barrier.
+The [long soak](shorafs-soak.md) separates cumulative read and
+publication time and tests yielding between relocation groups. It
+preserves the final live-sector recount and barrier.
 
 ## Verification
 

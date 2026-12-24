@@ -262,10 +262,13 @@ timing. The [write pipeline](rfcs/0035-shorafs-pipeline.md) groups
 same-zone updates and packs scattered dirty runs. The [capacity study](shorafs-capacity.md)
 compares 64 MiB through 4 GiB of staging and exercises GC at 95% live
 space on a bounded logical volume. Keep the write modes opt-in.
-Two stream writes still took over a second during passes with large
-evacuations. Measure victim reads and writes separately, yield between
-relocation groups and schedule writeback against estimated drain time.
-Repeat with a larger dirty working set. Whole-device occupancy remains open.
+The [incremental collector](rfcs/0036-shorafs-gc-slices.md) separates
+victim reads from publication, yields between relocation groups and
+schedules writeback against estimated drain time. The [95% soak](shorafs-soak.md)
+includes repeated bursts with 512 MiB of Optane staging. Assistance
+lowered the stall count but increased the longest write to 2.45 s.
+Trace reserve decisions during sync drains and synchronous collection
+before expanding the dirty working set. Whole-device occupancy remains open.
 The [four-layout recovery tests](evidence/s4-optimized.log) include Linux
 null_blk and staged GC in simulation. Physical power testing remains open.
 

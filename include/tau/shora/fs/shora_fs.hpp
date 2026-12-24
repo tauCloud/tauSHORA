@@ -71,6 +71,7 @@ public:
         std::uint64_t filled = 0, bypass_overwrites = 0;
         std::uint64_t packed_runs = 0, packed_ranges = 0;
         std::uint64_t slot_writes = 0, slot_reads = 0, proactive_bytes = 0, threshold = 0;
+        std::uint64_t cost_ns_per_mib = 0, paced = 0;
         std::uint64_t hits = 0, drained = 0, runs = 0, proactive = 0, pressure = 0, failures = 0;
     };
 
@@ -93,6 +94,8 @@ public:
         std::uint64_t loans = 0, borrowed_bytes = 0;
         std::uint64_t batches = 0, proactive = 0, proactive_resets = 0, cooled_bytes = 0;
         std::uint64_t move_us = 0, barrier_us = 0, reset_us = 0;
+        std::uint64_t slices = 0, yields = 0, slice_max_us = 0, blocking_gc = 0, blocking_max_us = 0;
+        std::uint64_t gc_read_us = 0, gc_publish_us = 0, assists = 0;
         std::uint64_t resets = 0, relocated = 0, reclaimed = 0, packed_writes = 0, pressure = 0, refused = 0;
     };
 
@@ -232,6 +235,12 @@ private:
         std::span<const std::uint8_t> bytes,
         const std::vector<stripe_zone_report>& zones
     ) const;
+
+    bool incremental_gc() const
+    {
+        return append_limit_ > run_bytes && streams_.size() >= 4;
+    }
+
     bool evacuate(std::size_t limit, bool proactive);
     std::unique_ptr<file_cache> cache_;
     file_cache::file snapshot(std::uint64_t ino) const;

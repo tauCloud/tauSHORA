@@ -1,5 +1,8 @@
 # RFC 0035 · Indexed write pipeline and packed Optane writeback
 
+[RFC 0036](0036-shorafs-gc-slices.md) updates the relocation budget,
+reserve loans and drain scheduling for large staging areas.
+
 The [Linux and file-backed mount](../shorafs.md) keeps format 2 and the
 existing HDD-only recovery contract. The previous [T1 policy](0034-shorafs-t1.md)
 describes page ownership, clean-cache retirement, failure semantics and

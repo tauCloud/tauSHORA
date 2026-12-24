@@ -101,7 +101,11 @@ is never overwritten by `--stage`, even after a failed mount.
   the [Optane capacity comparison](shorafs-capacity.md).
 - The maintenance worker combines dirty pages under age and occupancy
   pressure. It can fill short gaps with checked data in a dense range.
-  The worker and foreground share a mutex.
+  For staging areas of at least 16 MiB, the worker starts at 8 MiB
+  dirty and adapts the trigger to 4–8 MiB using measured drain cost.
+  When the backlog exceeds the trigger by at least 2 MiB, the next
+  eligible write helps drain up to 1 MiB. This trades some write
+  latency for less work at sync. The worker and foreground share a mutex.
   An ordinary write may complete before reaching the HDDs. Check
   `fsync` for publication, capacity or device errors. A corrupt dirty
   page causes an error. Clean cache corruption can fall back to HDD.
@@ -110,6 +114,8 @@ is never overwritten by `--stage`, even after a failed mount.
   staged, replaced, bypass, dirty-hit and drained bytes, as well as
   drain counts, foreground pressure, clean-tier activity, append
   batches and separate drain and HDD barrier timing in nanoseconds.
+  [GC counters](rfcs/0036-shorafs-gc-slices.md#interpreting-unmount-counters)
+  include separate read and publication times in microseconds.
 - See [ordering and thresholds](rfcs/0034-shorafs-t1.md) and
   [measured HC620 results](shorafs-optimized.md). No physical power-loss
   qualification has been performed.
@@ -190,9 +196,13 @@ pinned bytes, demand hits, misses and promotions, volume capacity, live,
 written and reserved bytes, and cumulative resets, relocated and reclaimed
 bytes. Manual GC attempts up to four victims on the volume. An unchanged
 reset count means there was no eligible victim. A background worker checks
-for low space after 25 ms of inactivity. On sustained writes, allocation
-can still collect synchronously. Requests may wait for an ongoing batch.
-The maintenance worker never runs on read-only mounts.
+for low space after 25 ms of inactivity. With `--pipeline-writes` and
+at least four zones it can also collect during foreground traffic,
+releasing the mutex between [relocation turns](rfcs/0036-shorafs-gc-slices.md).
+On volumes with at least 20 zones, an allocation under pressure can
+help with one turn before borrowing space. If a safe loan cannot fit,
+allocation can still wait for synchronous collection. The maintenance
+worker never runs on read-only mounts.
 
 The reset count tracks durable logical releases. Writable format 2 mounts
 can queue up to eight [physical resets](rfcs/0029-shorafs-deferred-reset.md)

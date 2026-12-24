@@ -319,6 +319,65 @@ void append_limit()
     );
 }
 
+void paced_burst()
+{
+    native_rig rig({raid_layout::raid10, 4}, 4096, 8);
+    for (auto& m : rig.media)
+    {
+        m = std::make_shared<zoned_media_image>(m->data->identity, physical_geometry{4096, 1024, 1024, 0, 0}, 8);
+    }
+    rig.restart();
+    stripe_array array(rig.metadata.create(), rig.devices, 5, 64_KiB);
+    array.create_volume("files", 5);
+    shora_fs fs(array, "files", mode::format);
+    fs.enable_append_batching(true);
+    auto n = fs.create("burst").ino;
+    const byte_buffer initial(12_MiB, 1);
+    fs.write(n, 0, initial);
+    fs.sync();
+    auto scheduler = std::make_shared<simulation_scheduler>();
+    auto media = std::make_shared<media_image>("paced", 16_MiB);
+    auto device = std::make_shared<memory_device>(media, scheduler);
+    fs.enable_staging(device);
+    check(fs.staging_stats().threshold == 8_MiB, "bounded initial work for sync");
+    byte_buffer data(64_KiB, 17);
+    for (std::size_t off = 0; off < 10_MiB; off += data.size())
+    {
+        fs.write(n, off, data);
+    }
+    media->online = false;
+    rejects([&] { fs.write(n, 10_MiB, data); });
+    media->online = true;
+    check(
+        fs.staging_stats().dirty == 10_MiB && !fs.staging_stats().drained,
+        "failed pacing retains the original overlay"
+    );
+    scheduler->plan = fault_plan{scheduler->events, fault_kind::io_error};
+    rejects([&] { fs.write(n, 10_MiB, data); });
+    check(
+        fs.staging_stats().dirty == 9_MiB && fs.staging_stats().drained == 1_MiB && fs.read(n, 0, 1) == byte_buffer{17}
+            && fs.read(n, 10_MiB, 1) == byte_buffer{1},
+        "failed slot write after pacing leaves the incoming write unaccepted"
+    );
+    for (std::size_t off = 10_MiB; off < initial.size(); off += data.size())
+    {
+        fs.write(n, off, data);
+    }
+    auto stats = fs.staging_stats();
+    check(
+        stats.paced && stats.peak == 10_MiB && stats.cost_ns_per_mib && stats.threshold >= 4_MiB
+            && stats.threshold <= 8_MiB,
+        "paced drain learns publication cost and bounds burst"
+    );
+    check(fs.writeback_step() && fs.staging_stats().proactive_bytes == 2_MiB, "worker drains one bounded burst group");
+    fs.sync();
+    check(
+        !fs.staging_stats().dirty && fs.staging_stats().drained == initial.size()
+            && fs.read(n, 0, initial.size()) == byte_buffer(initial.size(), 17),
+        "burst retry and full drain"
+    );
+}
+
 void pipeline_window(bool staging)
 {
     native_rig rig({raid_layout::raid10, 4}, 4096, 5);
@@ -617,6 +676,7 @@ void shorafs_staging_tests()
         failures();
         batching();
         append_limit();
+        paced_burst();
         pipeline_window(true);
         pipeline_window(false);
         cuts(publication::packed);
