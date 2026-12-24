@@ -848,12 +848,18 @@ int main(int argc, char** argv)
                           << io.max_checkpoint_ns << R"(,"slot_reads":)" << s.slot_reads << R"(,"slot_writes":)"
                           << s.slot_writes << R"(,"proactive_bytes":)" << s.proactive_bytes << R"(,"threshold":)"
                           << s.threshold << R"(,"cost_ns_per_mib":)" << s.cost_ns_per_mib << R"(,"paced":)" << s.paced
-                          << R"(,"gc_slices":)" << p.slices << R"(,"gc_assists":)" << p.assists << R"(,"gc_yields":)"
-                          << p.yields << R"(,"gc_slice_max_us":)" << p.slice_max_us << R"(,"gc_blocking":)"
-                          << p.blocking_gc << R"(,"gc_blocking_max_us":)" << p.blocking_max_us << R"(,"gc_read_us":)"
-                          << p.gc_read_us << R"(,"gc_publish_us":)" << p.gc_publish_us << R"(,"capacity":)"
-                          << s.capacity << R"(,"resets":)" << p.resets << R"(,"relocated":)" << p.relocated
-                          << R"(,"overwrite_calls":)" << p.overwrite_calls << R"(,"overwrite_batches":)"
+                          << R"(,"gc_early_slices":)" << p.early_slices << R"(,"gc_partial_slices":)"
+                          << p.partial_slices << R"(,"gc_loans":)" << p.loans << R"(,"gc_partial_loans":)"
+                          << p.partial_loans << R"(,"gc_borrowed_bytes":)" << p.borrowed_bytes
+                          << R"(,"gc_sync_blocking":)" << p.sync_blocking << R"(,"gc_blocking_request":)"
+                          << p.blocking_request << R"(,"gc_blocking_free":)" << p.blocking_free
+                          << R"(,"gc_blocking_tail":)" << p.blocking_tail << R"(,"gc_blocking_moved":)"
+                          << p.blocking_moved << R"(,"gc_slices":)" << p.slices << R"(,"gc_assists":)" << p.assists
+                          << R"(,"gc_yields":)" << p.yields << R"(,"gc_slice_max_us":)" << p.slice_max_us
+                          << R"(,"gc_blocking":)" << p.blocking_gc << R"(,"gc_blocking_max_us":)" << p.blocking_max_us
+                          << R"(,"gc_read_us":)" << p.gc_read_us << R"(,"gc_publish_us":)" << p.gc_publish_us
+                          << R"(,"capacity":)" << s.capacity << R"(,"resets":)" << p.resets << R"(,"relocated":)"
+                          << p.relocated << R"(,"overwrite_calls":)" << p.overwrite_calls << R"(,"overwrite_batches":)"
                           << p.overwrite_batches << R"(,"overwrite_bytes":)" << p.overwrite_bytes << R"(,"gc_move_us":)"
                           << p.move_us << R"(,"gc_barrier_us":)" << p.barrier_us << R"(,"gc_reset_us":)" << p.reset_us
                           << R"(,"gc_publications":)" << p.packed_writes << R"(,"append_calls":)" << p.append_calls

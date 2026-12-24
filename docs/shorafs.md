@@ -154,7 +154,10 @@ existing volume.
   its zone. The allocator separates recently rewritten regions from cold data.
   On volumes with at least four zones the evacuation target varies from one
   to four zones. With at least 20 zones the allocator may lend up to half
-  the last zone if a full victim still fits in one contiguous tail.
+  the last zone if a different victim still fits in one contiguous
+  tail. With the pipeline enabled, a partially filled source can
+  qualify if all its live and unwritten sectors together fit in
+  half a zone.
   Keep additional free space for the largest pending append.
   A large write can still fail with ENOSPC. The three-zone example above
   has no protected reserve.
@@ -199,8 +202,11 @@ reset count means there was no eligible victim. A background worker checks
 for low space after 25 ms of inactivity. With `--pipeline-writes` and
 at least four zones it can also collect during foreground traffic,
 releasing the mutex between [relocation turns](rfcs/0036-shorafs-gc-slices.md).
-On volumes with at least 20 zones, an allocation under pressure can
-help with one turn before borrowing space. If a safe loan cannot fit,
+On pipelined volumes with at least 20 zones, the worker checks for
+garbage up to a sixteenth of a zone before the reserve, capped at
+32 MiB. An allocation under pressure can help with one turn before
+borrowing space. See [reserve rules and counters](rfcs/0037-shorafs-reserve.md).
+If a safe loan cannot fit,
 allocation can still wait for synchronous collection. The maintenance
 worker never runs on read-only mounts.
 

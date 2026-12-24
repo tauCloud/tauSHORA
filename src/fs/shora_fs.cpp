@@ -222,6 +222,7 @@ void shora_fs::sync()
     require(writable_, errc::read_only, "read-only filesystem");
     using clock = std::chrono::steady_clock;
     const auto backlog = stage_ ? stage_->stats.dirty : 0;
+    const auto blocking = counters_.blocking_gc;
     const auto start = clock::now();
     drain_append();
     drain_staged();
@@ -246,6 +247,7 @@ void shora_fs::sync()
         }
     }
     ++counters_.syncs;
+    counters_.sync_blocking += counters_.blocking_gc - blocking;
     counters_.drain_ns += drain;
     counters_.barrier_ns += barrier;
     counters_.max_drain_ns = std::max(counters_.max_drain_ns, drain);

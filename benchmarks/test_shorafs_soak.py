@@ -45,7 +45,7 @@ class Soak(unittest.TestCase):
 
 class HardwareEvidence(unittest.TestCase):
     def test_published_reports(self):
-        for policy in ("sliced", "assisted"):
+        for policy in ("sliced", "assisted", "reserve"):
             base = HERE / "results" / ("s4-hc620-soak-" + policy)
             trace, phases = REPORT["read_trace"](base.with_suffix(".jsonl.gz"))
             self.assertEqual(trace["policy"], policy)
@@ -55,6 +55,22 @@ class HardwareEvidence(unittest.TestCase):
             self.assertEqual(sum(int(r["MiB"]) for r in same_work), 78336)
             self.assertEqual(sum(int(r["writes"]) for r in same_work), 1046016)
             self.assertEqual(sum(int(r["syncs"]) for r in same_work), 2711)
+
+    def test_reserve_accounting(self):
+        trace, phases = REPORT["read_trace"](HERE / "results" / "s4-hc620-soak-reserve.jsonl.gz")
+        c = trace["counters"]
+        self.assertGreater(c["gc_partial_slices"], 0)
+        self.assertGreater(c["gc_early_slices"], 0)
+        for key, bad in (
+            ("gc_partial_slices", c["gc_slices"] + 1),
+            ("gc_early_slices", -1),
+            ("gc_partial_loans", c["gc_loans"] + 1),
+            ("gc_borrowed_bytes", c["gc_loans"] * 8 * SOAK["MIB"] + 1),
+            ("gc_sync_blocking", c["gc_blocking"] + 1),
+            ("gc_blocking_tail", c["gc_blocking_free"] + 1),
+        ):
+            with self.subTest(key=key), self.assertRaises(ValueError):
+                REPORT["validate"](dict(trace, counters={**c, key: bad}), phases)
 
     def test_reject_gaps(self):
         trace, phases = REPORT["read_trace"](HERE / "results" / "s4-hc620-soak-assisted.jsonl.gz")

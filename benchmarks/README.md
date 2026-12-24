@@ -556,13 +556,19 @@ in the phase records are monotonic durations in nanoseconds.
 The CSV separates the first four passes (`first4`), the first 45
 ordinary groups including 11 bursts (`first45groups`) and the entire
 run including restoration (`all`). The middle window compares equal
-work across the two runs. For mixed throughput, divide total MiB by
+work across the three runs. For mixed throughput, divide total MiB by
 the sum of the four phase durations in seconds within one window.
 
-Recompute and check both reports offline.
+The [reserve retest](../docs/shorafs-reserve.md) uses the same
+workload and adds unmount counters for early relocation, partial
+sources, loans and synchronous fallback. To count half-second delays,
+count entries of at least 500,000,000 ns in each phase's `calls` and
+`syncs` separately. For the equal-work comparison use `group < 45`.
+
+Recompute and check all three reports offline.
 
 ```sh
-for policy in sliced assisted; do
+for policy in sliced assisted reserve; do
     base=benchmarks/results/s4-hc620-soak-$policy
     python3 benchmarks/shorafs-soak-report.py "$base.jsonl.gz" --verify "$base.csv"
 done

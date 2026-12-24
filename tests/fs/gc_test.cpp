@@ -297,6 +297,135 @@ void pipeline_pressure()
     );
 }
 
+// A 124 KiB live source looks cheap, but its 8 KiB tail puts the
+// worst case over half a zone. Neither sliced GC nor a loan may
+// assume that the still-writable bytes stay unused.
+void loan_boundary(bool fits)
+{
+    native_rig rig({raid_layout::mirror, 2}, 4096, 43);
+    for (auto& m : rig.media)
+    {
+        m = std::make_shared<zoned_media_image>(m->data->identity, physical_geometry{4096, 64, 64, 0, 0}, 43);
+    }
+    rig.restart();
+    stripe_array array(rig.metadata.create(), rig.devices, 40, 16_KiB);
+    array.create_volume("files", 40);
+    shora_fs fs(array, "files", mode::format);
+    fs.enable_append_batching(true);
+    auto f = fs.create("boundary").ino;
+    const byte_buffer initial(256_KiB, 1);
+    for (unsigned i = 0; i < 38; ++i)
+    {
+        fs.write(f, i * initial.size(), initial);
+    }
+    fs.sync();
+    const byte_buffer hot(fits ? 120_KiB : 124_KiB, 2);
+    fs.write(f, 192_KiB, hot);
+    fs.write(f, 192_KiB, hot);
+    if (fits)
+    {
+        fs.write(f, 192_KiB, std::span(hot).first(8_KiB));
+    }
+    const auto before = fs.stats();
+    check(before.capacity - before.written == 264_KiB, "short ordinary tail before reserve");
+    check(fs.maintain() == fits, "charge the whole source tail against the half-zone limit");
+    fs.write(f, 0, byte_buffer(128_KiB, 3));
+    fs.sync();
+    const auto s = fs.stats();
+    check(!s.loans && s.resets == 1 && s.partial_slices == (fits ? 1U : 0U), "no unsafe loan against an open source");
+    check(s.blocking_gc == (fits ? 0U : 1U) && s.sync_blocking == s.blocking_gc, "attribute a forced fallback to sync");
+    if (!fits)
+    {
+        check(
+            s.blocking_request == 128_KiB && s.blocking_free == 264_KiB && s.blocking_tail == 256_KiB
+                && s.blocking_moved == hot.size(),
+            "fallback reports the pre-collection geometry"
+        );
+    }
+    check(
+        fs.read(f, 192_KiB, hot.size()) == hot && fs.read(f, 0, 128_KiB) == byte_buffer(128_KiB, 3),
+        "contents after the two boundary paths"
+    );
+}
+
+// The last ordinary tail is shorter than a pending contiguous staged
+// drain. Every full zone holds more than half a zone of live data.
+void partial_reserve(bool worker)
+{
+    native_rig rig({raid_layout::raid10, 4}, 4096, 44);
+    for (auto& m : rig.media)
+    {
+        m = std::make_shared<zoned_media_image>(m->data->identity, physical_geometry{4096, 512, 512, 0, 0}, 44);
+    }
+    rig.restart();
+    const auto tail = worker ? 64_KiB : 384_KiB;
+    const auto start = 3328_KiB;
+    byte_buffer expected(8_MiB, 1);
+    {
+        stripe_array array(rig.metadata.create(), rig.devices, 40, 16_KiB);
+        array.create_volume("files", 40);
+        shora_fs fs(array, "files", mode::format);
+        fs.enable_append_batching(true);
+        auto ino = fs.create("hot").ino;
+        for (unsigned i = 0; i < 19; ++i)
+        {
+            fs.write(ino, i * expected.size(), expected);
+        }
+        auto overwrite = [&](std::size_t bytes, std::uint8_t value)
+        {
+            fs.write(ino, start, byte_buffer(bytes, value));
+            fs.sync();
+            std::fill_n(expected.begin() + start, bytes, value);
+        };
+        overwrite(1536_KiB, 2);
+        overwrite(1536_KiB, 3);
+        overwrite(1_MiB - tail, 4);
+        const auto before = fs.stats();
+        check(
+            before.live * 100 == before.capacity * 95 && before.capacity - before.written == 4_MiB + tail,
+            "partial source just above the last reserve"
+        );
+        check(fs.maintain() == worker, "worker lead is bounded by zone size");
+        fs.enable_staging(
+            std::make_shared<memory_device>(
+                std::make_shared<media_image>("stage", 4_MiB),
+                std::make_shared<simulation_scheduler>()
+            )
+        );
+        for (unsigned i = 0; i < 16; ++i)
+        {
+            fs.write(ino, i * 64_KiB, byte_buffer(64_KiB, 5));
+        }
+        std::fill_n(expected.begin(), 1_MiB, 5);
+        check(fs.staging_stats().dirty == 1_MiB, "pending drain exceeds ordinary tail");
+        fs.sync();
+        auto s = fs.stats();
+        check(
+            !s.blocking_gc && !s.sync_blocking && s.early_slices == 1 && s.assists == 1
+                && s.partial_slices == (worker ? 2U : 1U),
+            "stage drains with bounded partial GC"
+        );
+        if (!worker)
+        {
+            check(
+                s.partial_loans == 1 && s.borrowed_bytes == 1_MiB && s.reserve >= 2_MiB,
+                "loan covers source even if the entire tail fills"
+            );
+            check(fs.maintain(), "resume partial evacuation after loan");
+        }
+        check(
+            fs.collections() == 1 && !fs.staging_stats().dirty && fs.read(ino, 0, expected.size()) == expected,
+            "staged drain preserves relocated and unmoved bytes"
+        );
+        fs.sync();
+        array.close();
+    }
+    rig.restart({1});
+    stripe_array array(checkpoint_store::assemble(rig.metadata.devices, false), rig.devices);
+    shora_fs fs(array, "files", mode::check);
+    check(fs.read(2, 0, expected.size()) == expected, "partial source recovery without staging and one mirror");
+}
+
 void replan_after_yield()
 {
     native_rig rig({raid_layout::raid10, 4}, 4096, 24);
@@ -1126,6 +1255,7 @@ enum class scenario
     packs,
     sliced,
     assisted,
+    partial,
     pipeline,
     batch,
     loan
@@ -1137,14 +1267,15 @@ void gc_cuts(scenario which)
 {
     const bool pipeline = which == scenario::pipeline;
     const bool sliced = which == scenario::sliced;
-    const bool assisted = which == scenario::assisted;
+    const bool partial = which == scenario::partial;
+    const bool assisted = which == scenario::assisted || partial;
     const bool small = !pipeline && !sliced && which != scenario::packs;
     const bool paced = which == scenario::paced;
     const bool scheduled = paced || which == scenario::scheduled;
     const bool deferred = scheduled || which == scenario::deferred;
     const bool loan = which == scenario::loan;
     const unsigned count = loan || assisted ? 20 : 4;
-    const unsigned sectors = small ? 32 : sliced ? 768 : 512;
+    const unsigned sectors = partial ? 64 : small ? 32 : sliced ? 768 : 512;
     native_rig base({raid_layout::mirror, 2}, 4096, count + 3);
     for (auto& m : base.media)
     {
@@ -1169,7 +1300,14 @@ void gc_cuts(scenario which)
         fs.write(fs.create("cold").ino, 0, cold);
         fs.write(fs.create("filler").ino, 0, filler);
         fs.write(2, 0, hot);
-        if (small)
+        if (partial)
+        {
+            // Leave a 32 KiB tail and 64 KiB live on a 256 KiB source.
+            fs.write(2, 0, hot);
+            fs.write(2, 0, hot);
+            fs.write(2, 0, std::span(hot).first(32_KiB));
+        }
+        else if (small)
         {
             fs.write(4, 0, hot);
             std::ranges::copy(hot, filler.begin());
@@ -1207,6 +1345,15 @@ void gc_cuts(scenario which)
         if (assisted)
         {
             fs.enable_append_batching(true);
+            if (partial)
+            {
+                fs.enable_staging(
+                    std::make_shared<memory_device>(
+                        std::make_shared<media_image>("stage", 1_MiB),
+                        std::make_shared<simulation_scheduler>()
+                    )
+                );
+            }
         }
         else if (small)
         {
@@ -1245,9 +1392,14 @@ void gc_cuts(scenario which)
         ack = 1;
         near = scheduled;
         fs.write(2, 0, std::span(again).first(64_KiB));
-        check(!assisted || (fs.stats().assists == 1 && !fs.stats().blocking_gc), "assisted publication before write");
+        check(!partial || fs.staging_stats().dirty == 64_KiB, "cut with a pending staged drain");
         fs.sync();
         ack = 2;
+        check(!assisted || (fs.stats().assists == 1 && !fs.stats().blocking_gc), "assisted publication before write");
+        check(
+            !partial || (fs.stats().partial_slices == 1 && fs.stats().early_slices == 1 && fs.collections() == 1),
+            "staged drain released a partial source"
+        );
         check(!scheduled || array.concurrency_stats().early_checkpoints, "scheduled checkpoint covered new data");
         array.checkpoint();
         return scheduler.events - start;
@@ -1334,7 +1486,8 @@ void gc_cuts(scenario which)
     check(resumes > 0 && cases == events * 16, "GC replay coverage");
     check(!scheduled || repairs, "cut between early checkpoint certificates");
     std::cout << "  shoraFS GC "
-              << (assisted    ? "assisted"
+              << (partial     ? "partial"
+                  : assisted  ? "assisted"
                   : sliced    ? "sliced"
                   : pipeline  ? "pipeline"
                   : paced     ? "paced"
@@ -1375,7 +1528,12 @@ void shorafs_gc_tests()
     scheduled_checkpoint();
     if (!per_request_durability)
     {
+        loan_boundary(false);
+        loan_boundary(true);
+        partial_reserve(false);
+        partial_reserve(true);
         replan_after_yield();
+        gc_cuts(scenario::partial);
         gc_cuts(scenario::assisted);
         gc_cuts(scenario::sliced);
     }

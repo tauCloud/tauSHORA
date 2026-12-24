@@ -96,6 +96,8 @@ public:
         std::uint64_t move_us = 0, barrier_us = 0, reset_us = 0;
         std::uint64_t slices = 0, yields = 0, slice_max_us = 0, blocking_gc = 0, blocking_max_us = 0;
         std::uint64_t gc_read_us = 0, gc_publish_us = 0, assists = 0;
+        std::uint64_t early_slices = 0, partial_slices = 0, partial_loans = 0, sync_blocking = 0;
+        std::uint64_t blocking_request = 0, blocking_free = 0, blocking_tail = 0, blocking_moved = 0;
         std::uint64_t resets = 0, relocated = 0, reclaimed = 0, packed_writes = 0, pressure = 0, refused = 0;
     };
 
@@ -231,10 +233,8 @@ private:
     std::size_t bucket(std::uint64_t ino, std::uint64_t region) const;
     bool recent(std::uint64_t ino, std::uint64_t region) const;
     std::size_t reserve_zones(std::uint64_t free, std::uint64_t zone) const;
-    std::optional<append> borrow(
-        std::span<const std::uint8_t> bytes,
-        const std::vector<stripe_zone_report>& zones
-    ) const;
+    std::optional<append> borrow(std::span<const std::uint8_t> bytes, const std::vector<stripe_zone_report>& zones);
+    bool maintain_for(std::uint64_t pending);
 
     bool incremental_gc() const
     {

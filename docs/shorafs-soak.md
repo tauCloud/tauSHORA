@@ -1,5 +1,8 @@
 # S4 · Long overwrites and burst syncs on four HC620 drives
 
+The [reserve retest](shorafs-reserve.md) repeats the assisted workload
+with an earlier collection trigger and support for writable source tails.
+
 ## What was measured
 
 The [capacity study](shorafs-capacity.md) ended with two stream writes

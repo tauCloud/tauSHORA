@@ -267,8 +267,11 @@ victim reads from publication, yields between relocation groups and
 schedules writeback against estimated drain time. The [95% soak](shorafs-soak.md)
 includes repeated bursts with 512 MiB of Optane staging. Assistance
 lowered the stall count but increased the longest write to 2.45 s.
-Trace reserve decisions during sync drains and synchronous collection
-before expanding the dirty working set. Whole-device occupancy remains open.
+The [reserve retest](shorafs-reserve.md) used earlier GC and a
+conservative bound on writable source tails. It recorded no synchronous
+fallback or one-second calls. Investigate the remaining long sync drains
+and small-write latency with a larger working set and multiple writers.
+Whole-device occupancy remains open.
 The [four-layout recovery tests](evidence/s4-optimized.log) include Linux
 null_blk and staged GC in simulation. Physical power testing remains open.
 

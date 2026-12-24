@@ -1,5 +1,9 @@
 # RFC 0036 · Yielding between relocations and pacing dirty data
 
+[RFC 0037](0037-shorafs-reserve.md) updates when the worker starts
+and how sources with writable tails can qualify for incremental GC
+and reserve loans.
+
 This extends [the write pipeline](0035-shorafs-pipeline.md). The file
 format, scratch ownership, physical reset policy and HDD durability of
 a successful sync are unchanged. The worker and FUSE operations still

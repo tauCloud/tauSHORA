@@ -1,0 +1,107 @@
+Release suite
+219 test names match the sorted --list output
+Shard 0 PASS 889818 assertions
+Shard 1 PASS 1274446 assertions
+Shard 2 PASS 1172584 assertions
+Shard 3 PASS 2048581 assertions
+Shard 4 PASS 1884159 assertions
+Shard 5 PASS 335479 assertions
+Shard 6 PASS 143956 assertions
+Shard 7 PASS 189772 assertions
+Shard 8 PASS 227769 assertions
+Shard 9 PASS 284855 assertions
+Shard 10 PASS 267726 assertions
+Shard 11 PASS 112903 assertions
+Shard 12 PASS 17839389 assertions
+Shard 13 PASS 3685060 assertions
+Shard 14 PASS 181506 assertions
+Shard 15 PASS 419124 assertions
+
+Release GC rerun including the writable tail boundary and staged evacuation cuts
+RUN shoraFS GC and cache
+  shoraFS GC partial recovery cases=544 degraded=1088 resumes=96 repairs=0 sites=34
+  shoraFS GC assisted recovery cases=512 degraded=1024 resumes=88 repairs=0 sites=32
+  shoraFS GC sliced recovery cases=672 degraded=1344 resumes=88 repairs=0 sites=42
+  shoraFS GC paced recovery cases=736 degraded=1472 resumes=136 repairs=8 sites=46
+  shoraFS GC scheduled recovery cases=736 degraded=1472 resumes=136 repairs=8 sites=46
+  shoraFS GC deferred recovery cases=576 degraded=1152 resumes=104 repairs=0 sites=36
+  shoraFS GC batch recovery cases=576 degraded=1152 resumes=64 repairs=0 sites=36
+  shoraFS GC loan recovery cases=512 degraded=1024 resumes=48 repairs=0 sites=32
+  shoraFS GC packs recovery cases=608 degraded=1216 resumes=72 repairs=0 sites=38
+  shoraFS GC pipeline recovery cases=576 degraded=1152 resumes=64 repairs=0 sites=36
+PASS 44158 assertions
+
+Release staging
+RUN shoraFS staging
+  packed recovery checks=1056 sites=22
+  pipeline recovery checks=1152 sites=24
+  overwrite recovery checks=1152 sites=24
+  staging recovery checks=960 sites=20
+  append recovery checks=1056 sites=22
+  dense recovery checks=960 sites=20
+PASS 7178 assertions
+
+ASan and UBSan staging with leak detection
+RUN shoraFS staging
+  packed recovery checks=1056 sites=22
+  pipeline recovery checks=1152 sites=24
+  overwrite recovery checks=1152 sites=24
+  staging recovery checks=960 sites=20
+  append recovery checks=1056 sites=22
+  dense recovery checks=960 sites=20
+PASS 7178 assertions
+
+ASan and UBSan GC with leak detection
+RUN shoraFS GC and cache
+  shoraFS GC partial recovery cases=544 degraded=1088 resumes=96 repairs=0 sites=34
+  shoraFS GC assisted recovery cases=512 degraded=1024 resumes=88 repairs=0 sites=32
+  shoraFS GC sliced recovery cases=672 degraded=1344 resumes=88 repairs=0 sites=42
+  shoraFS GC paced recovery cases=736 degraded=1472 resumes=136 repairs=8 sites=46
+  shoraFS GC scheduled recovery cases=736 degraded=1472 resumes=136 repairs=8 sites=46
+  shoraFS GC deferred recovery cases=576 degraded=1152 resumes=104 repairs=0 sites=36
+  shoraFS GC batch recovery cases=576 degraded=1152 resumes=64 repairs=0 sites=36
+  shoraFS GC loan recovery cases=512 degraded=1024 resumes=48 repairs=0 sites=32
+  shoraFS GC packs recovery cases=608 degraded=1216 resumes=72 repairs=0 sites=38
+  shoraFS GC pipeline recovery cases=576 degraded=1152 resumes=64 repairs=0 sites=36
+PASS 44147 assertions
+
+Per-request durability staging
+RUN shoraFS staging
+PASS 5 assertions
+
+QEMU 7.0.0-44-generic regular file members
+PASS legacy v1 journal recovery, read-only mount, byte-identical members
+PASS RAID10 idle collection without manual GC, readback and check
+PASS raid0 FUSE staging, paced resets, early writeback, cache ioctl, GC, tier loss, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink
+PASS raid10 FUSE staging, paced resets, early writeback, cache ioctl, GC, tier loss, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink
+PASS raid5 FUSE staging, paced resets, early writeback, cache ioctl, GC, tier loss, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink
+PASS raid6 FUSE staging, paced resets, early writeback, cache ioctl, GC, tier loss, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink
+VM integration exit=0
+
+QEMU 7.0.0-44-generic Linux HM-SMR null_blk members
+PASS raid0 Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, fsync, volatile overwrite, SIGKILL, T1 loss, check and remount
+PASS raid10 Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, fsync, volatile overwrite, SIGKILL, T1 loss, check and remount
+PASS raid5 Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, fsync, volatile overwrite, SIGKILL, T1 loss, check and remount
+PASS raid6 Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, fsync, volatile overwrite, SIGKILL, T1 loss, check and remount
+VM integration exit=0
+
+reserve on tauNAS001, Linux 7.3.4+deb13-amd64, four HC620 drives, native RAID10
+SHA-256 for binaries and workload
+bb1ebaaf7a605220121db0a955368076670df1fe40dc8968c120e381d242b718  shorafs
+109cb440eec3c32bc83ebc1fe36083d3a0eeb820ca31b98c99bedbe83e2da310  shora
+a5877ec2244fb078d6b12caffa57a770ab28a8168aff87c470cf90b7e2ef3f58  shorafs-capacity.py
+7fe53ad9d961d7e7947631c9cb66f827ca3d15536ba4607bf464459583b969f9  shorafs-soak.py
+Bounded loop verified: /dev/loop0 1073741824 8589934592
+17:30:24 VERIFIED j95 95a7de7aecf761f46ea7f6229b9c828cc263ad560496d1934841da58e59be51e
+17:30:42 COMPLETE [[23, 0], [14, 0], [14, 0], [14, 0]]
+S4 scratch detached
+Finished with result: success
+Service runtime: 25min 50.755s
+Memory peak: 146M (swap: 0B)
+Remote and local service log SHA-256
+0639d35d66acd5a3d82c54df66682d75b8ae4575bfba8776a15c57760523603e  service.log
+Published trace SHA-256
+67e57ebc52a353553c145860294a0a3d892e5229cf570b73f9f1111a330177a7  s4-hc620-soak-reserve.jsonl.gz
+Sequence [565, 568]
+759 phases, 1439744 writes, 3735 syncs
+No new member I/O errors or timeouts. WCE remained enabled. No scratch loop or test mounts left.

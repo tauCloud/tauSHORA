@@ -14,7 +14,7 @@ DIGEST = "95a7de7aecf761f46ea7f6229b9c828cc263ad560496d1934841da58e59be51e"
 
 
 def validate(trace, phases):
-    require(trace["policy"] in ("sliced", "assisted"), "unknown policy")
+    require(trace["policy"] in ("sliced", "assisted", "reserve"), "unknown policy")
     require(len(trace["sequence"]) == 2 and trace["sequence"][1] > trace["sequence"][0], "unchanged sequence")
     require(trace["volume"] == "j95" and trace["remount"] == DIGEST, "reopened payload")
     require(trace["groups"] >= 2 and len(phases) >= 12 * trace["groups"], "incomplete workload")
@@ -64,6 +64,19 @@ def validate(trace, phases):
             and c["gc_slices"] >= c["gc_yields"] > 0, "incremental collection")
     if trace["policy"] == "assisted":
         require(0 < c["gc_assists"] <= c["gc_slices"], "no foreground assistance")
+    if trace["policy"] == "reserve":
+        for key in ("gc_early_slices", "gc_partial_slices", "gc_assists"):
+            require(0 <= c[key] <= c["gc_slices"], "invalid turn count")
+        require(0 <= c["gc_partial_loans"] <= c["gc_loans"], "invalid loan count")
+        require(c["gc_loans"] * 4096 <= c["gc_borrowed_bytes"] <= c["gc_loans"] * 8 * MIB,
+                "invalid loan size")
+        require(0 <= c["gc_sync_blocking"] <= c["gc_blocking"], "invalid sync fallback count")
+        request, free, tail, moved = (c["gc_blocking_" + k] for k in ("request", "free", "tail", "moved"))
+        if c["gc_blocking"]:
+            require(0 < request <= 8 * MIB and 0 <= tail <= min(free, 512 * MIB)
+                    and 0 <= moved <= 512 * MIB, "invalid slowest fallback")
+        else:
+            require(request == free == tail == moved == 0, "unexpected fallback details")
     require(0 < c["gc_read_us"] and 0 < c["gc_publish_us"]
             and c["gc_read_us"] + c["gc_publish_us"] <= c["gc_move_us"], "relocation times")
     require(0 < c["gc_slice_max_us"] and c["gc_blocking"] >= 0
