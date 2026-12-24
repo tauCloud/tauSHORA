@@ -319,25 +319,145 @@ void append_limit()
     );
 }
 
+void pipeline_window(bool staging)
+{
+    native_rig rig({raid_layout::raid10, 4}, 4096, 5);
+    for (auto& m : rig.media)
+    {
+        m = std::make_shared<zoned_media_image>(m->data->identity, physical_geometry{4096, 1024, 1024, 0, 0}, 5);
+    }
+    rig.restart();
+    auto expected = byte_buffer(8_MiB, 11);
+    {
+        array_options options;
+        options.staging = staging;
+        stripe_array array(rig.metadata.create(), rig.devices, 3, 64_KiB, false, options);
+        array.create_volume("files", 3);
+        shora_fs fs(array, "files", mode::format);
+        fs.enable_append_batching(true);
+        const auto n = fs.create("wide").ino;
+        for (std::size_t i = 0; i < expected.size(); i += 128_KiB)
+        {
+            fs.write(n, i, std::span(expected).subspan(i, 128_KiB));
+            if (!i)
+            {
+                rejects([&] { fs.enable_append_batching(); });
+            }
+        }
+        fs.sync();
+        check(
+            fs.stats().append_batches == 1 && fs.extent_count(n) == 8 && array.concurrency_stats().pipelined,
+            "one root publishes eight extents via overlapping member requests"
+        );
+        for (std::size_t i = 128_KiB; i < 2176_KiB; i += 128_KiB)
+        {
+            auto change = byte_buffer(128_KiB, static_cast<std::uint8_t>(i / 128_KiB));
+            fs.write(n, i, change);
+            std::ranges::copy(change, std::span(expected).subspan(i).begin());
+        }
+        check(
+            fs.stat(n)->size == expected.size() && fs.read(n, 0, expected.size()) == expected,
+            "visible overwrite spans both edges without extending EOF"
+        );
+        fs.sync();
+        check(fs.stats().overwrite_batches == 1 && fs.stats().overwrite_bytes == 2_MiB, "one overwrite publication");
+        check(
+            fs.collect() && fs.stats().packed_writes == 1 && fs.stats().relocated == 6_MiB,
+            "one pipelined evacuation of surviving ranges"
+        );
+        check(fs.read(n, 0, expected.size()) == expected, "evacuated edges remain readable");
+        auto sched = std::make_shared<simulation_scheduler>();
+        auto media = std::make_shared<media_image>("slots", 2_MiB);
+        auto device = std::make_shared<memory_device>(media, sched);
+        fs.enable_staging(device);
+        for (std::size_t i = 0; i < 24; ++i)
+        {
+            fs.write(n, i * 64_KiB, byte_buffer(64_KiB, 12));
+        }
+        check(
+            fs.staging_stats().slot_writes == 24 && fs.staging_stats().dirty == 1536_KiB,
+            "one slot write for sixteen adjacent pages"
+        );
+        device->flush();
+        media->bytes[64_KiB - 1] ^= 1;
+        rejects([&] { fs.writeback_step(); });
+        check(
+            fs.staging_stats().dirty == 1536_KiB && fs.staging_stats().slot_reads == 1,
+            "bad last page in a combined read retains the dirty range"
+        );
+        media->bytes[64_KiB - 1] ^= 1;
+        check(fs.writeback_step() && fs.staging_stats().proactive_bytes == 1_MiB, "large tier proactive budget");
+        sched->plan = fault_plan{sched->events, fault_kind::io_error};
+        rejects([&] { fs.write(n, 1_MiB, byte_buffer(64_KiB, 13)); });
+        check(fs.read(n, 1_MiB, 1) == byte_buffer{12}, "failed combined rewrite preserves prior slots");
+        fs.sync();
+        std::fill_n(expected.begin(), 1536_KiB, 12);
+        check(fs.staging_stats().slot_reads == 26 && !fs.staging_stats().dirty, "combined reads and complete drain");
+        for (std::size_t i = 0; i < 8; ++i)
+        {
+            const auto off = i * 1_MiB + 64_KiB;
+            fs.write(n, off, byte_buffer(64_KiB, 15));
+            std::fill_n(expected.begin() + off, 64_KiB, 15);
+        }
+        fs.sync();
+        const auto packed = fs.staging_stats();
+        check(
+            packed.packed_runs == 1 && packed.packed_ranges == 8 && !packed.filled && packed.slot_writes < 48,
+            "disjoint overwrites across old extents retain clean gaps and contiguous slots"
+        );
+        check(fs.read(n, 0, expected.size()) == expected, "packed readback across retained gaps");
+        // Recycle the ring several times with overlapping small and wide writes.
+        for (std::size_t pass = 0; pass < 4; ++pass)
+        {
+            for (std::size_t i = 0; i < 128; ++i)
+            {
+                auto off = ((i * 47 + pass * 13) % 512) * 4096;
+                auto size = i % 4 ? 4_KiB : 64_KiB;
+                auto change = byte_buffer(size, static_cast<std::uint8_t>(i + pass));
+                fs.write(n, off, change);
+                std::ranges::copy(change, std::span(expected).subspan(off).begin());
+            }
+            fs.sync();
+            check(fs.read(n, 0, expected.size()) == expected, "disjoint splice oracle after slot reuse");
+        }
+        array.checkpoint();
+    }
+    rig.restart({1});
+    stripe_array array(checkpoint_store::assemble(rig.metadata.devices, false), rig.devices);
+    shora_fs fs(array, "files", mode::check);
+    check(fs.read(2, 0, expected.size()) == expected, "degraded pipelined reopen without T1");
+}
+
 enum class publication
 {
     staged,
+    packed,
+    pipeline,
+    overwrite,
     append,
     dense
 };
 
 void cuts(publication kind)
 {
-    const bool append = kind == publication::append;
-    const bool dense = kind == publication::dense;
+    const bool overwrite = kind == publication::overwrite;
+    const bool pipeline = overwrite || kind == publication::pipeline;
+    const bool append = !overwrite && (pipeline || kind == publication::append);
+    const bool packed = kind == publication::packed;
+    const bool dense = packed || kind == publication::dense;
     native_rig base({raid_layout::mirror, 2}, 4096, 9);
-    const auto before = byte_buffer(dense ? 128_KiB : 16_KiB, 1);
+    const auto before = byte_buffer(overwrite ? 1152_KiB : dense ? 128_KiB : 16_KiB, 1);
     auto after = byte_buffer(before.size(), 2);
-    if (append || dense)
+    if (pipeline || append || dense)
     {
+        const auto sectors = overwrite ? 1024U : pipeline ? 512U : 128U;
         for (auto& m : base.media)
         {
-            m = std::make_shared<zoned_media_image>(m->data->identity, physical_geometry{4096, 128, 128, 0, 0}, 9);
+            m = std::make_shared<zoned_media_image>(
+                m->data->identity,
+                physical_geometry{4096, sectors, sectors, 0, 0},
+                9
+            );
         }
         base.restart();
     }
@@ -351,10 +471,17 @@ void cuts(publication kind)
     if (append)
     {
         after = before;
-        after.insert(after.end(), 256_KiB, 2);
+        after.insert(after.end(), pipeline ? 1152_KiB : 256_KiB, 2);
     }
     {
-        stripe_array array(base.metadata.create(), base.devices, 6, append || dense ? 64_KiB : 4096);
+        stripe_array array(
+            base.metadata.create(),
+            base.devices,
+            6,
+            pipeline          ? 16_KiB
+            : append || dense ? 64_KiB
+                              : 4096
+        );
         array.create_volume("files", 6);
         shora_fs fs(array, "files", mode::format);
         fs.write(fs.create("test").ino, 0, before);
@@ -371,7 +498,11 @@ void cuts(publication kind)
         scratch t;
         if (dense)
         {
-            t.media = std::make_shared<media_image>("dense", 128_KiB);
+            if (packed)
+            {
+                fs.enable_append_batching(true);
+            }
+            t.media = std::make_shared<media_image>("dense", packed ? 1_MiB : 128_KiB);
             t.device = std::make_shared<memory_device>(t.media, t.scheduler);
         }
         fs.enable_staging(t.device);
@@ -382,11 +513,13 @@ void cuts(publication kind)
             plan->event += start;
             scheduler.plan = plan;
         }
-        if (append)
+        if (append || overwrite)
         {
-            fs.enable_append_batching();
-            fs.write(2, before.size(), byte_buffer(128_KiB, 2));
-            fs.write(2, before.size() + 128_KiB, byte_buffer(128_KiB, 2));
+            fs.enable_append_batching(pipeline);
+            for (auto offset = overwrite ? 0 : before.size(); offset < after.size(); offset += 128_KiB)
+            {
+                fs.write(2, offset, byte_buffer(128_KiB, 2));
+            }
         }
         else if (dense)
         {
@@ -397,7 +530,10 @@ void cuts(publication kind)
                     fs.write(2, i * 4096, byte_buffer(4096, 2));
                 }
             }
-            check(fs.writeback_step() && fs.staging_stats().filled == 32_KiB, "single dense publication");
+            if (!packed)
+            {
+                check(fs.writeback_step() && fs.staging_stats().filled == 32_KiB, "single dense publication");
+            }
         }
         else
         {
@@ -405,6 +541,14 @@ void cuts(publication kind)
             fs.writeback_step();
         }
         fs.sync();
+        if (packed)
+        {
+            check(fs.staging_stats().packed_runs == 1 && !fs.staging_stats().filled, "packed cut control");
+        }
+        if (pipeline)
+        {
+            check(array.concurrency_stats().pipelined, "cut control overlaps data and publication");
+        }
         acknowledged = true;
         fs.write(2, 0, byte_buffer(4096, 3));
         t.media->online = false;
@@ -455,7 +599,12 @@ void cuts(publication kind)
             }
         }
     }
-    const auto* label = dense ? "dense" : append ? "append" : "staging";
+    const auto* label = overwrite  ? "overwrite"
+                        : packed   ? "packed"
+                        : pipeline ? "pipeline"
+                        : dense    ? "dense"
+                        : append   ? "append"
+                                   : "staging";
     std::cout << "  " << label << " recovery checks=" << count << " sites=" << sites << '\n';
 }
 } // namespace
@@ -468,6 +617,11 @@ void shorafs_staging_tests()
         failures();
         batching();
         append_limit();
+        pipeline_window(true);
+        pipeline_window(false);
+        cuts(publication::packed);
+        cuts(publication::pipeline);
+        cuts(publication::overwrite);
         cuts(publication::staged);
         cuts(publication::append);
         cuts(publication::dense);

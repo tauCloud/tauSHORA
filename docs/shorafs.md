@@ -93,6 +93,12 @@ is never overwritten by `--stage`, even after a failed mount.
   Reads and stat include the pending tail. A full batch, a conflicting
   write, idle maintenance or sync publishes the pending bytes. Check
   sync for delayed errors even on an HDD-only mount.
+- `--pipeline-writes` enables an 8 MiB volatile window for continuous
+  aligned appends and in-file overwrites of 128 KiB to less than 8 MiB.
+  It also groups relocation writes and packs dirty ranges. It requires
+  the write-back build and takes precedence over `--batch-appends`.
+  See [publication and recovery](rfcs/0035-shorafs-pipeline.md) and
+  the [Optane capacity comparison](shorafs-capacity.md).
 - The maintenance worker combines dirty pages under age and occupancy
   pressure. It can fill short gaps with checked data in a dense range.
   The worker and foreground share a mutex.

@@ -510,3 +510,27 @@ Recompute the [summary](results/s4-hc620-tiers.csv) from the individual
 python3 benchmarks/shorafs-tier-report.py benchmarks/results/s4-hc620-tiers.jsonl --verify benchmarks/results/s4-hc620-tiers.csv
 python3 benchmarks/shorafs-tier-report.py benchmarks/results/s4-hc620-optimized.jsonl --verify benchmarks/results/s4-hc620-optimized.csv
 ```
+
+### HC620 write pipeline and Optane capacity
+
+The [capacity workload](shorafs-capacity.py) operates on an existing
+shoraFS mount. See [run conditions](../docs/shorafs-capacity.md) before
+using it. `replay` takes a fresh file path, the high-fill flag and a
+callback returning the result of `shorafs cache stats FILE`. Its
+`resume_hot=True` option **overwrites the first 384 MiB** of a verified
+test file from the previous high-fill run. Reserve this mode for the
+disposable test volume. `verify` regenerates the expected bytes and reads
+the entire file after remount without the stage. The traces include
+monotonic nanoseconds, end-of-phase space reports, unmount counters,
+reopened file hashes and device deltas in member order followed by Optane.
+Each device row holds reads, sectors read, writes and sectors written.
+
+Reproduce both tables offline without mounting any member.
+
+```sh
+for policy in initial revised; do
+    base=benchmarks/results/s4-hc620-capacity-$policy
+    python3 benchmarks/shorafs-capacity-report.py "$base.jsonl" --verify "$base.csv"
+done
+python3 -m unittest discover -s benchmarks -p 'test_shorafs*.py'
+```

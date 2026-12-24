@@ -24,6 +24,8 @@ passed. Physical power-loss testing is still pending. Use disposable media for e
    [Optane staging area](docs/rfcs/0034-shorafs-t1.md) can absorb small
    overwrites before HDD publication. The [four-HC620 retest](docs/shorafs-optimized.md)
    measures opt-in append batching, page verification and sync delays.
+   The [write pipeline study](docs/shorafs-capacity.md) compares three
+   Optane capacities and tests sustained overwrites at 95% live space.
    Writable mounts can
    [defer physical reset](docs/rfcs/0029-shorafs-deferred-reset.md) after
    durable release. [95% occupancy tests](docs/shorafs-schedule.md) track

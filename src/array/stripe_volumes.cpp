@@ -406,7 +406,50 @@ void stripe_array::write_volume(
         }
         zone = extents[index];
     }
-    write_zone(zone, lba % zone_blocks(), bytes, lease, update, verification, fua);
+    auto relative = lba % zone_blocks();
+    const auto limit = indexed_write_limit(stripe_bytes());
+    if (!update || !update->pipeline || bytes.size() <= limit)
+    {
+        write_zone(zone, relative, bytes, lease, update, verification, fua);
+        return;
+    }
+
+    // An installed prefix is unreachable until the last ticket installs
+    // the new root. Never extend this optimization across a zone FIFO.
+    require(
+        lease && !fua && !per_request_durability && bytes.size() <= 8_MiB && bytes.size() % block_size() == 0
+            && relative < capacity_blocks() && bytes.size() / block_size() <= capacity_blocks() - relative,
+        errc::invalid,
+        "invalid indexed pipeline"
+    );
+    std::array<volume_request, 8> prefix{};
+    std::size_t count = 0;
+    try
+    {
+        while (bytes.size() > limit)
+        {
+            const auto chunk = bytes.first(max_io);
+            submit_write(zone, relative, chunk, lease, nullptr, verification, false, 0, prefix.at(count++), false);
+            relative += chunk.size() / block_size();
+            bytes = bytes.subspan(chunk.size());
+        }
+        // An indexed write forces any open data batch ahead of it. Its
+        // synchronous wrapper also drains this thread's earlier tickets.
+        write_zone(zone, relative, bytes, lease, update, verification, false);
+    }
+    catch (...)
+    {
+        // Rejection before admission can leave older requests outstanding.
+        // Their owners must stay alive until progress has retired them.
+        while (progress(true))
+        {
+        }
+        throw;
+    }
+    for (const auto& request : std::span(prefix).first(count))
+    {
+        require(request.completed && request.result, errc::io, "indexed prefix failed");
+    }
 }
 
 std::uint64_t stripe_array::append_volume(

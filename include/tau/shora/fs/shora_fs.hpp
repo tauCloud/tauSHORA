@@ -69,6 +69,8 @@ public:
     {
         std::uint64_t capacity = 0, dirty = 0, peak = 0, staged = 0, replaced = 0, bypass = 0;
         std::uint64_t filled = 0, bypass_overwrites = 0;
+        std::uint64_t packed_runs = 0, packed_ranges = 0;
+        std::uint64_t slot_writes = 0, slot_reads = 0, proactive_bytes = 0, threshold = 0;
         std::uint64_t hits = 0, drained = 0, runs = 0, proactive = 0, pressure = 0, failures = 0;
     };
 
@@ -77,12 +79,13 @@ public:
     bool writeback_step(); // One bounded, age/pressure-driven pass.
 
     // The same serialization as user requests applies to maintenance.
-    // A single bounded, volatile stream of aligned appends. The owner
+    // One volatile stream of aligned appends or pipelined overwrites. The owner
     // must drain with sync() before giving up the filesystem.
-    void enable_append_batching();
+    void enable_append_batching(bool pipeline = false);
 
     struct statistics
     {
+        std::uint64_t overwrite_batches = 0, overwrite_calls = 0, overwrite_bytes = 0;
         std::uint64_t append_batches = 0, append_calls = 0, append_bytes = 0;
         std::uint64_t syncs = 0, drain_ns = 0, barrier_ns = 0, max_drain_ns = 0, max_barrier_ns = 0;
         std::uint64_t capacity = 0, live = 0, written = 0, reserve = 0;
@@ -173,6 +176,7 @@ private:
     {
         std::uint64_t lba;
         std::span<const std::uint8_t> bytes;
+        std::uint64_t logical = UINT64_MAX; // Explicit offset for packed dirty ranges.
     };
 
     // A transaction borrows free slots until publication. Retired slots are
@@ -254,11 +258,18 @@ private:
     void admit_proofs(extent& run, std::size_t& used) const;
     byte_buffer fetch(const extent& run) const;
     byte_buffer fetch_range(const extent& run, std::size_t first, std::size_t size) const;
-    bool batch_appends_ = false;
-    std::uint64_t append_ino_ = 0;
+    std::size_t append_limit_ = 0;
+    std::uint64_t append_ino_ = 0, window_offset_ = 0;
     byte_buffer appending_;
     void drain_append();
     file visible(const file& info) const;
-    void replace(inode& item, std::uint64_t first, std::uint64_t end, std::uint64_t size, std::span<const append> plan);
+    void replace(
+        inode& item,
+        std::uint64_t first,
+        std::uint64_t end,
+        std::uint64_t size,
+        std::span<const append> plan,
+        std::span<const std::uint8_t> payload
+    );
 };
 } // namespace tau::shora

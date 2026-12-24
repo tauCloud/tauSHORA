@@ -134,7 +134,8 @@ void shora_fs::replace(
     std::uint64_t first,
     std::uint64_t end,
     std::uint64_t size,
-    std::span<const append> plan
+    std::span<const append> plan,
+    std::span<const std::uint8_t> payload
 )
 {
     edit tx(*this);
@@ -155,7 +156,8 @@ void shora_fs::replace(
     if (begin != item.data.begin() && first != end)
     {
         const auto& last = std::prev(begin)->second;
-        merge = !plan.empty() && last.end() == first && last.length + plan.front().bytes.size() <= run_bytes
+        merge = !plan.empty() && plan.front().logical == UINT64_MAX && last.end() == first
+                && last.length + plan.front().bytes.size() <= run_bytes
                 && last.lba + last.physical() / array_.block_size() == plan.front().lba
                 && last.lba / zone_length_ == plan.front().lba / zone_length_;
         if (last.end() > first || merge)
@@ -210,6 +212,21 @@ void shora_fs::replace(
     auto offset = first;
     for (const auto& piece : plan)
     {
+        // A packed publication has one sequential physical range, with
+        // gaps in the logical addresses. Keep those bytes mapped in place.
+        if (piece.logical != UINT64_MAX && piece.logical != offset)
+        {
+            require(offset < piece.logical, errc::invalid, "overlapping packed ranges");
+            auto it = std::prev(item.data.upper_bound(offset));
+            while (offset < piece.logical)
+            {
+                const auto& old = it->second;
+                const auto stop = std::min(piece.logical, old.end());
+                stage(old.slice(offset - old.offset, stop - offset, sectors_));
+                offset = stop;
+                ++it;
+            }
+        }
         const auto n = std::min<std::uint64_t>(piece.bytes.size(), size - offset);
         if (merge)
         {
@@ -250,7 +267,18 @@ void shora_fs::replace(
     updated.info.size = size;
     updated.info.allocated = allocated;
     tx.put_inode(updated, next_slot(ino), link);
-    tx.publish(plan);
+    // Keep 1 MiB checksum extents, but publish an aligned window as one
+    // ordered run when place() did not have to change zones.
+    if (append_limit_ > run_bytes && plan.size() > 1 && payload.size() <= append_limit_
+        && plan.front().lba / zone_length_ == plan.back().lba / zone_length_)
+    {
+        const append combined{plan.front().lba, payload};
+        tx.publish(std::span(&combined, 1));
+    }
+    else
+    {
+        tx.publish(plan);
+    }
     for (auto it = begin; it != after; ++it)
     {
         account(it->second, false);
@@ -277,7 +305,7 @@ void shora_fs::truncate(std::uint64_t ino, std::uint64_t size)
         drain_staged(ino);
         // The clipped final page may still contain old media bytes. Only its
         // explicit visible length is readable, even after a sparse extension.
-        replace(item, size, UINT64_MAX, size, {});
+        replace(item, size, UINT64_MAX, size, {}, {});
     }
 }
 
@@ -331,7 +359,7 @@ void shora_fs::write_through(std::uint64_t ino, std::uint64_t offset, std::span<
     }
     const auto kind = hot ? stream::hot : stream::cold;
     auto plan = place(bytes, kind);
-    replace(item, first, end, std::max(item.info.size, last), plan);
+    replace(item, first, end, std::max(item.info.size, last), plan, bytes);
     for (auto i = start_region; i <= last_region; ++i)
     {
         history_[bucket(ino, i)] = {ino, i, clock_ + 1, overwrite && recent(ino, i)};

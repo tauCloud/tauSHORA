@@ -17,8 +17,8 @@ struct shora_fs::staging
 
     struct entry
     {
-        std::uint64_t slot;
-        std::uint32_t crc;
+        std::uint64_t slot = 0;
+        std::uint32_t crc = 0;
         clock::time_point since;
         fifo::iterator age;
     };
@@ -30,11 +30,17 @@ struct shora_fs::staging
     pages dirty;
     fifo order;
     std::vector<std::uint64_t> available;
+    std::size_t head = 0, free_slots = 0;
+    std::uint64_t ceiling = 0;
     bool slow = false;
 
     explicit staging(std::shared_ptr<storage_device> scratch);
+    std::uint64_t slot_at(std::size_t index) const;
+    void release_slot(std::uint64_t slot);
+    bool pack(shora_fs& fs, pages::iterator first, std::size_t limit);
     void erase(pages::iterator it);
     byte_buffer load(const entry& e);
+    void overlay(pages::iterator first, pages::iterator after, std::span<std::uint8_t> data);
     void store(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> aligned);
     void destage(shora_fs& fs, pages::iterator first, std::size_t limit);
 };

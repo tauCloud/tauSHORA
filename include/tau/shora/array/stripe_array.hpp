@@ -435,6 +435,9 @@ public:
         std::string id;
         std::span<const paged_index::index_change> changes;
         byte_buffer context;
+        // One leased, contiguous write with data-only prefix tickets.
+        // The final ticket alone publishes this update in zone FIFO order.
+        bool pipeline = false;
     };
 
     void write_volume(

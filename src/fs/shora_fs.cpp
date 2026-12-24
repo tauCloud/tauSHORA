@@ -1,4 +1,4 @@
-#include <tau/shora/fs/shora_fs.hpp>
+#include "staging.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -221,6 +221,7 @@ void shora_fs::sync()
 {
     require(writable_, errc::read_only, "read-only filesystem");
     using clock = std::chrono::steady_clock;
+    const auto backlog = stage_ ? stage_->stats.dirty : 0;
     const auto start = clock::now();
     drain_append();
     drain_staged();
@@ -229,6 +230,21 @@ void shora_fs::sync()
     const auto done = clock::now();
     const std::uint64_t drain = std::chrono::duration_cast<std::chrono::nanoseconds>(drained - start).count();
     const std::uint64_t barrier = std::chrono::duration_cast<std::chrono::nanoseconds>(done - drained).count();
+    // Back off after a costly drain. Only grow after a cheap drain that
+    // exercised the watermark. Neither changes the hard slot capacity.
+    if (backlog && stage_->stats.capacity >= 1_MiB)
+    {
+        auto& s = stage_->stats;
+        const auto ceiling = stage_->ceiling;
+        if (drain > 50'000'000 && backlog >= s.threshold / 4)
+        {
+            s.threshold = std::max(ceiling / 4, s.threshold / 2);
+        }
+        else if (drain < 10'000'000 && backlog >= s.threshold / 2)
+        {
+            s.threshold = std::min(ceiling, s.threshold + s.threshold / 4);
+        }
+    }
     ++counters_.syncs;
     counters_.drain_ns += drain;
     counters_.barrier_ns += barrier;

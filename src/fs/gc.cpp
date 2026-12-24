@@ -374,7 +374,11 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive)
         byte_buffer pack;
         std::vector<extent> replacements;
         auto begin = at;
-        while (at < moves.size() && moves[at].dest == dest && pack.size() + moves[at].run->physical() <= run_bytes)
+        // A single destination FIFO permits the same ordered publication
+        // as foreground writes. Bound metadata work for fragmented victims.
+        auto budget = std::max(run_bytes, append_limit_);
+        while (at < moves.size() && moves[at].dest == dest && at - begin < 256
+               && pack.size() + moves[at].run->physical() <= budget)
         {
             auto& ref = moves[at++];
             auto next = *ref.run;
@@ -383,7 +387,7 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive)
             next.generation = zones[dest].generation;
             pack.insert(pack.end(), bytes.begin(), bytes.end());
             tx.put_extent(ref.owner, next, ref.link);
-            replacements.push_back(next);
+            replacements.push_back(std::move(next));
         }
         const append piece{pos, pack};
         tx.publish(std::span(&piece, 1));

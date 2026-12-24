@@ -258,8 +258,14 @@ covers HDD alone, direct clean reads and added dirty staging, with
 HDD-only reassembly. The [retest](shorafs-optimized.md) adds opt-in
 append batching, bounded partial verification, dense writeback, 64 KiB
 bypass for small staging budgets and separate sync drain and barrier
-timing. Keep both write optimizations opt-in. Next test larger working
-sets and staging budgets, then sustained GC at 95% physical occupancy.
+timing. The [write pipeline](rfcs/0035-shorafs-pipeline.md) groups
+same-zone updates and packs scattered dirty runs. The [capacity study](shorafs-capacity.md)
+compares 64 MiB through 4 GiB of staging and exercises GC at 95% live
+space on a bounded logical volume. Keep the write modes opt-in.
+Two stream writes still took over a second during passes with large
+evacuations. Measure victim reads and writes separately, yield between
+relocation groups and schedule writeback against estimated drain time.
+Repeat with a larger dirty working set. Whole-device occupancy remains open.
 The [four-layout recovery tests](evidence/s4-optimized.log) include Linux
 null_blk and staged GC in simulation. Physical power testing remains open.
 

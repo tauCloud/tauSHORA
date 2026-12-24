@@ -26,7 +26,9 @@ class direct_cache_file final : public storage_device
     void check(std::uint64_t offset, std::size_t count) const
     {
         require(
-            offset % page == 0 && (count == page || count == slot) && offset <= size() && count <= size() - offset,
+            offset % page == 0
+                && (scratch_ ? count && count <= 64_KiB && count % page == 0 : count == page || count == slot)
+                && offset <= size() && count <= size() - offset,
             errc::bounds,
             "invalid direct cache I/O"
         );
@@ -90,7 +92,7 @@ public:
     byte_buffer read(std::uint64_t offset, std::size_t count) const override
     {
         check(offset, count);
-        alignas(page) std::array<std::uint8_t, slot> buffer{};
+        alignas(page) std::array<std::uint8_t, 64_KiB> buffer{};
         ssize_t n;
         do
         {
@@ -110,11 +112,11 @@ public:
         require(write_enabled(), errc::read_only, "inherited cache file");
         check(offset, data.size());
         require(
-            (scratch_ || offset >= record_cache::header_size) && data.size() == page,
+            scratch_ || (offset >= record_cache::header_size && data.size() == page),
             errc::bounds,
             "expected a cache page"
         );
-        alignas(page) std::array<std::uint8_t, page> buffer{};
+        alignas(page) std::array<std::uint8_t, 64_KiB> buffer{};
         std::ranges::copy(data, buffer.begin());
         ssize_t n;
         do
@@ -122,11 +124,11 @@ public:
             n = ::pwrite(
                 file_->descriptor(),
                 buffer.data(),
-                page,
+                data.size(),
                 static_cast<off_t>(file_device::data_offset + offset)
             );
         } while (n < 0 && errno == EINTR);
-        require(std::cmp_equal(n, page), errc::io, "short direct cache write");
+        require(std::cmp_equal(n, data.size()), errc::io, "short direct cache write");
         if (scratch_)
         {
             return;

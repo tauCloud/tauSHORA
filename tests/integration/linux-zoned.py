@@ -183,7 +183,7 @@ def main():
                 run("cache-file-create", tier, 128)
                 file = point / "data"
                 expected = bytearray(bytes(range(256)) * 2048)
-                with mounted(fs, members, point, "--linux", "--batch-appends", "--stage", stage, "262144",
+                with mounted(fs, members, point, "--linux", "--pipeline-writes", "--stage", stage, "2097152",
                              "--tier", tier, "--tier-direct", "--pace-resets") as proc:
                     file.write_bytes(expected)
                     conflict = subprocess.run([fs, "check", "files", "--linux", *members], capture_output=True)

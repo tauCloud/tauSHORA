@@ -228,6 +228,75 @@ void steady(raid_layout layout, bool limited, bool paced = false, bool stage = f
     rejects([&] { fs.collect(); });
 }
 
+// Match the 38/40-zone HC620 occupancy and 3/4-zone hot stream
+// with smaller zones. Reopen after losing the scratch and one mirror.
+void pipeline_pressure()
+{
+    native_rig rig({raid_layout::raid10, 4}, 4096, 44);
+    for (auto& m : rig.media)
+    {
+        m = std::make_shared<zoned_media_image>(m->data->identity, physical_geometry{4096, 512, 512, 0, 0}, 44);
+    }
+    rig.restart();
+    byte_buffer hot(3_MiB);
+    {
+        array_options options;
+        options.deferred_reset_limit = 8;
+        options.schedule_reclamation = true;
+        options.pace_resets = true;
+        stripe_array array(rig.metadata.create(), rig.devices, 40, 16_KiB, false, options);
+        array.create_volume("files", 40);
+        shora_fs fs(array, "files", mode::format);
+        fs.enable_append_batching(true);
+        fs.enable_staging(
+            std::make_shared<memory_device>(
+                std::make_shared<media_image>("stage", 2_MiB),
+                std::make_shared<simulation_scheduler>()
+            )
+        );
+        auto f = fs.create("stream").ino;
+        const byte_buffer initial(128_KiB, 0x33);
+        for (std::size_t i = 0; i < 152_MiB; i += initial.size())
+        {
+            fs.write(f, i, initial);
+        }
+        fs.sync();
+        for (unsigned turn = 1; turn <= 8; ++turn)
+        {
+            std::ranges::fill(hot, static_cast<std::uint8_t>(turn));
+            for (std::size_t i = 0; i < hot.size(); i += 128_KiB)
+            {
+                fs.write(f, i, std::span(hot).subspan(i, 128_KiB));
+            }
+            fs.sync();
+            for (unsigned j = 0; j < 16; ++j)
+            {
+                const auto offset = ((j * 7 + turn) % 16) * 128_KiB;
+                auto range = std::span(hot).subspan(offset, 64_KiB);
+                std::ranges::fill(range, static_cast<std::uint8_t>(turn + j));
+                fs.write(f, offset, range);
+            }
+            fs.sync();
+            check(fs.read(f, 0, hot.size()) == hot, "hot stream at 95 percent");
+            const auto s = fs.stats();
+            check(s.live * 100 == s.capacity * 95 && !s.refused, "pipeline preserves occupancy");
+        }
+        const auto s = fs.stats();
+        check(
+            s.resets && s.relocated && s.overwrite_batches == 8 && fs.staging_stats().packed_runs,
+            "pipeline evacuation with disjoint updates"
+        );
+        array.close();
+    }
+    rig.restart({1});
+    stripe_array array(checkpoint_store::assemble(rig.metadata.devices, false), rig.devices);
+    shora_fs fs(array, "files", mode::check);
+    check(
+        fs.read(2, 0, hot.size()) == hot && fs.read(2, hot.size(), 128_KiB) == byte_buffer(128_KiB, 0x33),
+        "pipeline reopens after pressure without scratch"
+    );
+}
+
 void batch_and_worker()
 {
     native_rig rig({raid_layout::mirror, 2}, 4096, 8);
@@ -985,6 +1054,7 @@ enum class scenario
     scheduled,
     deferred,
     packs,
+    pipeline,
     batch,
     loan
 };
@@ -993,7 +1063,8 @@ enum class scenario
 // evacuation with half of the last empty zone borrowed by the writer.
 void gc_cuts(scenario which)
 {
-    const bool small = which != scenario::packs;
+    const bool pipeline = which == scenario::pipeline;
+    const bool small = !pipeline && which != scenario::packs;
     const bool paced = which == scenario::paced;
     const bool scheduled = paced || which == scenario::scheduled;
     const bool deferred = scheduled || which == scenario::deferred;
@@ -1016,7 +1087,7 @@ void gc_cuts(scenario which)
     byte_buffer filler((std::size_t{count} - 3) * sectors * 4096, 0x7e);
     const byte_buffer again(64_KiB, 0x1f);
     {
-        stripe_array array(base.metadata.create(), base.devices, count, 64_KiB);
+        stripe_array array(base.metadata.create(), base.devices, count, pipeline ? 16_KiB : 64_KiB);
         array.create_volume("files", count);
         shora_fs fs(array, "files", mode::format);
         fs.write(fs.create("hot").ino, 0, old);
@@ -1077,7 +1148,12 @@ void gc_cuts(scenario which)
         }
         else
         {
-            check(fs.collect() && fs.stats().packed_writes == 2, "multi-pack collection");
+            if (pipeline)
+            {
+                fs.enable_append_batching(true);
+            }
+            check(fs.collect() && fs.stats().packed_writes == (pipeline ? 1U : 2U), "evacuation publications");
+            check(!pipeline || array.concurrency_stats().pipelined, "GC cut exercises overlapping tickets");
         }
         ack = 1;
         near = scheduled;
@@ -1170,7 +1246,8 @@ void gc_cuts(scenario which)
     check(resumes > 0 && cases == events * 16, "GC replay coverage");
     check(!scheduled || repairs, "cut between early checkpoint certificates");
     std::cout << "  shoraFS GC "
-              << (paced       ? "paced"
+              << (pipeline    ? "pipeline"
+                  : paced     ? "paced"
                   : scheduled ? "scheduled"
                   : deferred  ? "deferred"
                   : loan      ? "loan"
@@ -1212,6 +1289,11 @@ void shorafs_gc_tests()
     gc_cuts(scenario::batch);
     gc_cuts(scenario::loan);
     gc_cuts(scenario::packs);
+    if (!per_request_durability)
+    {
+        gc_cuts(scenario::pipeline);
+        pipeline_pressure();
+    }
     for (auto layout : {raid_layout::stripe, raid_layout::raid10, raid_layout::raid5, raid_layout::raid6})
     {
         steady(layout, true);

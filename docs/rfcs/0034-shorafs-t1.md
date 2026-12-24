@@ -1,5 +1,9 @@
 # RFC 0034 · shoraFS on Linux HM-SMR with optional Optane staging
 
+[The follow-up policy](0035-shorafs-pipeline.md) supersedes the large-area
+slot allocation, worker thresholds and sync feedback below. It also adds
+a separate opt-in mode for pipelined writes and relocation.
+
 ## Scope and ownership
 
 The [mount](../../apps/shorafs/main.cpp) opens either file emulators

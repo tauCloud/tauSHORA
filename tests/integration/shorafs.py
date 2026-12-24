@@ -73,7 +73,7 @@ def run(directory, layout):
 
     rejected = subprocess.run([fs, "check", "files", "--linux", *members], capture_output=True)
     require(rejected.returncode > 0, "Linux mode accepted file members")
-    with mounted(fs, members, point, "--batch-appends", "--stage", scratch, "131072", "--tier-direct", "--merge-flushes", "--early-writeback", "--pace-resets",
+    with mounted(fs, members, point, "--pipeline-writes", "--stage", scratch, "131072", "--tier-direct", "--merge-flushes", "--early-writeback", "--pace-resets",
                  "--cache-bytes", "262144", "--tier", tier) as daemon:
         dest.write_bytes(b"old target")
         temp.write_bytes(expected)
