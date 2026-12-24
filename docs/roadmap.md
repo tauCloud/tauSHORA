@@ -1,6 +1,6 @@
 # Development roadmap
 
-**2026-12-23 · shoraFS on Linux HM-SMR with optional clean and dirty Optane tiers.**
+**2026-12-24 · shoraFS append batching, page verification and Optane writeback on HC620.**
 All four raw layouts met their write targets in the extended runs. High-occupancy
 fill latency remains a performance issue. S1.5-D requires a separate attended
 power interruption before hardware qualification. The scale prototype does not change the v8 format.
@@ -255,11 +255,12 @@ absorbs small overwrites, bypasses larger writes and extensions, and
 drains dirty runs according to age, occupancy and previous publication
 time. Successful sync requires HDD durability. The [RAID10 comparison](shorafs-tiers.md)
 covers HDD alone, direct clean reads and added dirty staging, with
-HDD-only reassembly. Keep staging opt-in. Next measure larger staging
-budgets, test bypassing 64 KiB overwrites, reduce small-read amplification
-and separate sync drain time from the array barrier. Measure the FUSE
-sequential path before scaling to long-running 95% physical occupancy.
-The [four-layout recovery tests](evidence/s4-tiers.log) include Linux
+HDD-only reassembly. The [retest](shorafs-optimized.md) adds opt-in
+append batching, bounded partial verification, dense writeback, 64 KiB
+bypass for small staging budgets and separate sync drain and barrier
+timing. Keep both write optimizations opt-in. Next test larger working
+sets and staging budgets, then sustained GC at 95% physical occupancy.
+The [four-layout recovery tests](evidence/s4-optimized.log) include Linux
 null_blk and staged GC in simulation. Physical power testing remains open.
 
 | Stage | First deliverable and acceptance |

@@ -14,6 +14,7 @@ class fs_maintenance
 {
 public:
     explicit fs_maintenance(shora_fs& fs)
+        : fs_(fs)
     {
         if (fs.writable())
         {
@@ -28,11 +29,16 @@ public:
         {
             std::rethrow_exception(failure_);
         }
+        if (fs_.staging_busy())
+        {
+            wake_.notify_one();
+        }
         ++activity_;
         return lock;
     }
 
 private:
+    shora_fs& fs_;
     std::uint64_t activity_ = 0;
     std::mutex mutex_;
     std::condition_variable_any wake_;
@@ -48,8 +54,9 @@ private:
             // A pass can wait for durable media. Give foreground work
             // priority until an entire sampling interval passes idle.
             auto before = activity_;
-            auto interval = std::chrono::milliseconds(fs.staging_busy() ? 1 : 25);
-            wake_.wait_for(lock, stop, interval, [] { return false; });
+            const auto busy = fs.staging_busy();
+            auto interval = std::chrono::milliseconds(busy ? 1 : 25);
+            wake_.wait_for(lock, stop, interval, [&] { return !busy && fs.staging_busy(); });
             if (stop.stop_requested())
             {
                 return;
@@ -58,6 +65,10 @@ private:
             {
                 // Staging must make progress even during continuous foreground
                 // traffic. Never let an unsuccessful drain look like idle GC.
+                if (before == activity_)
+                {
+                    fs.drain_append();
+                }
                 fs.writeback_step();
             }
             catch (...)

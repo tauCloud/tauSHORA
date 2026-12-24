@@ -1,0 +1,87 @@
+Release suite before the additional idle, ENOSPC and dense recovery tests
+219 test names match the sorted --list output
+Shard 0 PASS 889818 assertions
+Shard 1 PASS 1274446 assertions
+Shard 2 PASS 1172561 assertions
+Shard 3 PASS 2048581 assertions
+Shard 4 PASS 1884159 assertions
+Shard 5 PASS 335479 assertions
+Shard 6 PASS 143956 assertions
+Shard 7 PASS 189697 assertions
+Shard 8 PASS 227769 assertions
+Shard 9 PASS 284855 assertions
+Shard 10 PASS 267726 assertions
+Shard 11 PASS 95764 assertions
+Shard 12 PASS 17834464 assertions
+Shard 13 PASS 3685034 assertions
+Shard 14 PASS 181506 assertions
+Shard 15 PASS 419124 assertions
+
+Release filesystem subset with idle publication and ENOSPC rollback
+RUN shoraFS transactions
+RUN shoraFS cuts
+  shoraFS single-zone recovery cases=352 degraded=320 sites=22
+  shoraFS cross-zone recovery cases=448 degraded=320 sites=28
+  shoraFS tree recovery cases=416 degraded=384 sites=26
+RUN shoraFS GC and cache
+  shoraFS GC paced recovery cases=736 degraded=1472 resumes=136 repairs=8 sites=46
+  shoraFS GC scheduled recovery cases=736 degraded=1472 resumes=136 repairs=8 sites=46
+  shoraFS GC deferred recovery cases=576 degraded=1152 resumes=104 repairs=0 sites=36
+  shoraFS GC batch recovery cases=576 degraded=1152 resumes=64 repairs=0 sites=36
+  shoraFS GC loan recovery cases=512 degraded=1024 resumes=48 repairs=0 sites=32
+  shoraFS GC packs recovery cases=608 degraded=1216 resumes=72 repairs=0 sites=38
+RUN shoraFS staging
+  staging recovery checks=960 sites=20
+  append recovery checks=1056 sites=22
+PASS 35716 assertions
+
+Final release staging with dense recovery
+RUN shoraFS staging
+  staging recovery checks=960 sites=20
+  append recovery checks=1056 sites=22
+  dense recovery checks=960 sites=20
+PASS 3356 assertions
+ASan and UBSan with leak detection
+RUN shoraFS staging
+  staging recovery checks=960 sites=20
+  append recovery checks=1056 sites=22
+  dense recovery checks=960 sites=20
+PASS 3356 assertions
+Per-request durability build
+RUN shoraFS staging
+PASS 5 assertions
+
+QEMU 7.0.0-44-generic regular file members
+PASS legacy v1 journal recovery, read-only mount, byte-identical members
+PASS RAID10 idle collection without manual GC, readback and check
+PASS raid0 FUSE staging, paced resets, early writeback, cache ioctl, GC, tier loss, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink
+PASS raid10 FUSE staging, paced resets, early writeback, cache ioctl, GC, tier loss, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink
+PASS raid5 FUSE staging, paced resets, early writeback, cache ioctl, GC, tier loss, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink
+PASS raid6 FUSE staging, paced resets, early writeback, cache ioctl, GC, tier loss, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink
+VM integration exit=0
+
+QEMU 7.0.0-44-generic Linux HM-SMR null_blk members
+PASS raid0 Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, fsync, volatile overwrite, SIGKILL, T1 loss, check and remount
+PASS raid10 Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, fsync, volatile overwrite, SIGKILL, T1 loss, check and remount
+PASS raid5 Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, fsync, volatile overwrite, SIGKILL, T1 loss, check and remount
+PASS raid6 Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, fsync, volatile overwrite, SIGKILL, T1 loss, check and remount
+VM integration exit=0
+
+Four HC620 members on tauNAS001, Linux 7.3.4+deb13-amd64, native RAID10
+SHA-256 for comparison binaries and workload
+afe547d47218fbff99c8e9c18b819d874cbe5b4380ba41c2faf9997f1f90ad63  shora
+841438ca3b6e28d626388db2859afb9d57266f6399f2850d487935b689d1a285  shorafs
+6cb91483d621370bd4636bdc605b08a136d9bf9cd7325c685e0cf3538d2a95b2  shorafs-tiers.py
+Bounded loop verified: /dev/loop0 1073741824 8589934592
+00:51:22 VERIFIED t21hdd c4ad8b558ab143d0fb0d499324b8175d17a043f5ebaa8ea72521e83c23ca20e7
+00:53:20 VERIFIED t21read c4ad8b558ab143d0fb0d499324b8175d17a043f5ebaa8ea72521e83c23ca20e7
+00:55:18 VERIFIED t21rw c4ad8b558ab143d0fb0d499324b8175d17a043f5ebaa8ea72521e83c23ca20e7
+00:57:14 VERIFIED t22rw c4ad8b558ab143d0fb0d499324b8175d17a043f5ebaa8ea72521e83c23ca20e7
+00:59:14 VERIFIED t22read c4ad8b558ab143d0fb0d499324b8175d17a043f5ebaa8ea72521e83c23ca20e7
+01:01:13 VERIFIED t22hdd c4ad8b558ab143d0fb0d499324b8175d17a043f5ebaa8ea72521e83c23ca20e7
+01:01:28 COMPLETE [[23, 0], [14, 0], [14, 0], [14, 0]]
+S4 scratch detached
+Finished with result: success
+Service runtime: 12min 28.934s
+Remote and local service log SHA-256
+f6766cc018a720482a8fa292f597187634f61aaf5a84ca3fd67a11dcc9aa2ec4  service.log

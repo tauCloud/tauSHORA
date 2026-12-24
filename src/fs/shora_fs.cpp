@@ -1,6 +1,7 @@
 #include <tau/shora/fs/shora_fs.hpp>
 
 #include <algorithm>
+#include <chrono>
 
 namespace tau::shora
 {
@@ -21,7 +22,7 @@ std::optional<shora_fs::file> shora_fs::stat(std::uint64_t ino) const
     {
         return {};
     }
-    return it->second.info;
+    return visible(it->second.info);
 }
 
 void shora_fs::directory(std::uint64_t ino) const
@@ -40,7 +41,7 @@ std::vector<shora_fs::file> shora_fs::list(std::uint64_t parent) const
     std::vector<file> out;
     for (auto it = names_.lower_bound({parent, {}}); it != names_.end() && it->first.first == parent; ++it)
     {
-        out.push_back(nodes_.at(it->second).info);
+        out.push_back(visible(nodes_.at(it->second).info));
     }
     return out;
 }
@@ -53,7 +54,7 @@ std::optional<shora_fs::file> shora_fs::lookup(const std::string& name, std::uin
     {
         return {};
     }
-    return nodes_.at(it->second).info;
+    return visible(nodes_.at(it->second).info);
 }
 
 std::uint32_t shora_fs::first_run(const inode& item)
@@ -144,6 +145,7 @@ void shora_fs::forget_inode(std::uint64_t ino)
 
 void shora_fs::remove(const std::string& name, std::uint64_t parent, bool is_dir)
 {
+    drain_append();
     edit tx(*this);
     const auto f = require_value(lookup(name, parent), errc::invalid, "missing entry");
     require(f.directory == is_dir, errc::invalid, "wrong entry type");
@@ -166,6 +168,7 @@ void shora_fs::rmdir(const std::string& name, std::uint64_t parent)
 
 void shora_fs::rename(const std::string& from, const std::string& to, std::uint64_t parent, std::uint64_t dest)
 {
+    drain_append();
     edit tx(*this);
     require(valid_name(to), errc::invalid, "invalid target");
     const auto f = require_value(lookup(from, parent), errc::invalid, "missing source");
@@ -217,7 +220,19 @@ void shora_fs::rename(const std::string& from, const std::string& to, std::uint6
 void shora_fs::sync()
 {
     require(writable_, errc::read_only, "read-only filesystem");
+    using clock = std::chrono::steady_clock;
+    const auto start = clock::now();
+    drain_append();
     drain_staged();
+    const auto drained = clock::now();
     array_.flush();
+    const auto done = clock::now();
+    const std::uint64_t drain = std::chrono::duration_cast<std::chrono::nanoseconds>(drained - start).count();
+    const std::uint64_t barrier = std::chrono::duration_cast<std::chrono::nanoseconds>(done - drained).count();
+    ++counters_.syncs;
+    counters_.drain_ns += drain;
+    counters_.barrier_ns += barrier;
+    counters_.max_drain_ns = std::max(counters_.max_drain_ns, drain);
+    counters_.max_barrier_ns = std::max(counters_.max_barrier_ns, barrier);
 }
 } // namespace tau::shora

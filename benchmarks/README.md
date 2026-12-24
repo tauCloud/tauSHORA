@@ -503,8 +503,10 @@ The [T1 comparison](../docs/shorafs-tiers.md) uses a separate
 one new file on the specified filesystem. The caller must supply an
 empty path for both data and trace and handle mounts separately.
 Recompute the [summary](results/s4-hc620-tiers.csv) from the individual
-[call times](results/s4-hc620-tiers.jsonl) with the following command.
+[call times](results/s4-hc620-tiers.jsonl) and repeat for the
+[optimized mounts](../docs/shorafs-optimized.md) with `--batch-appends`.
 
 ```sh
 python3 benchmarks/shorafs-tier-report.py benchmarks/results/s4-hc620-tiers.jsonl --verify benchmarks/results/s4-hc620-tiers.csv
+python3 benchmarks/shorafs-tier-report.py benchmarks/results/s4-hc620-optimized.jsonl --verify benchmarks/results/s4-hc620-optimized.csv
 ```

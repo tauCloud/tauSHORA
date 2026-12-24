@@ -16,6 +16,7 @@ MODES = ("hdd", "read", "rw")
 def validate(rows):
     order = [(1, m) for m in MODES] + [(2, m) for m in reversed(MODES)]
     require([(r["trial"], r["mode"]) for r in rows] == order, "missing or reordered run")
+    optimized = "append_batches" in rows[0]["counters"]
     for r in rows:
         bench["check"](r)
         require(r["remount"] == r["sha256"], "HDD-only reopen mismatch")
@@ -27,9 +28,21 @@ def validate(rows):
         require(all(d[1] and d[3] for d in r["io"][:4]), "missing HDD I/O")
         if r["mode"] != "hdd":
             require(s["tier_writes"] and r["io"][4][1] and r["io"][4][3], "missing clean tier activity")
+        require(("append_batches" in s) == optimized, "mixed policies")
+        if optimized:
+            require(s["append_calls"] == 512 and 64 <= s["append_batches"] < 512
+                    and s["append_bytes"] == 64 * MIB, "append batching")
+            sync_count = sum(len(p["syncs"]) for p in r["results"].values())
+            require(s["syncs"] == sync_count + 1, "expected one final unmount sync")
+            for kind in ("drain_ns", "barrier_ns"):
+                require(0 < s["max_" + kind] <= s[kind] <= s["syncs"] * s["max_" + kind], "sync timings")
+            require(s["bypass_overwrites"] == (32 * MIB if r["mode"] == "rw" else 0), "overwrite policy")
+            require(0 <= s["filled"] * 3 <= s["drained"] and s["filled"] % 4096 == 0, "gap budget")
         if r["mode"] == "rw":
-            require(s["staged"] == 40 * MIB == s["replaced"] + s["drained"], "staging balance")
-            require(s["bypass"] == 64 * MIB and s["proactive"] and 0 < s["peak"] <= 512 * 1024, "dispatch")
+            staged = (8 if optimized else 40) * MIB
+            require(s["staged"] == staged == s["replaced"] + s["drained"], "staging balance")
+            require(s["bypass"] == 104 * MIB - staged and 0 < s["peak"] <= 512 * 1024, "dispatch")
+            require(0 < s["proactive"] <= s["runs"] - s["pressure"], "worker runs")
         else:
             require(not any(s[k] for k in ("bypass", "staged", "peak", "drained", "runs")), "unexpected staging")
 

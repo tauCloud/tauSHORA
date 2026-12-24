@@ -83,20 +83,29 @@ is never overwritten by `--stage`, even after a failed mount.
   allows buffered I/O and can fall back to RAM.
 - `--stage` is opt-in and requires the write-back build. Use a
   multiple of 4096 bytes, at least 8192. Overwrites up to 64 KiB
-  fitting in half the configured area are eligible. Extensions,
+  fitting in half the configured area are eligible. With less than
+  1 MiB of staging, 64 KiB requests go directly to the HDDs. Extensions,
   appends and larger writes bypass dirty staging. A small sequential
   overwrite can qualify. Staging uses direct I/O and CRC32C.
-- The maintenance worker drains adjacent dirty pages under age and
-  occupancy pressure. The worker and foreground share a mutex.
+- `--batch-appends` enables a single volatile 1 MiB buffer in the
+  write-back build. It combines consecutive 4 KiB-aligned appends of
+  128 KiB to less than 1 MiB. This option works with or without Optane.
+  Reads and stat include the pending tail. A full batch, a conflicting
+  write, idle maintenance or sync publishes the pending bytes. Check
+  sync for delayed errors even on an HDD-only mount.
+- The maintenance worker combines dirty pages under age and occupancy
+  pressure. It can fill short gaps with checked data in a dense range.
+  The worker and foreground share a mutex.
   An ordinary write may complete before reaching the HDDs. Check
   `fsync` for publication, capacity or device errors. A corrupt dirty
   page causes an error. Clean cache corruption can fall back to HDD.
 - `--no-stripe-cache` disables array read caching for comparisons.
   After orderly unmount a JSON record on stderr reports dirty, peak,
   staged, replaced, bypass, dirty-hit and drained bytes, as well as
-  drain counts, foreground pressure and clean-tier activity.
+  drain counts, foreground pressure, clean-tier activity, append
+  batches and separate drain and HDD barrier timing in nanoseconds.
 - See [ordering and thresholds](rfcs/0034-shorafs-t1.md) and
-  [measured HC620 results](shorafs-tiers.md). No physical power-loss
+  [measured HC620 results](shorafs-optimized.md). No physical power-loss
   qualification has been performed.
 
 ## Files and space
@@ -113,8 +122,10 @@ existing volume.
   length hides all removed bytes, including the last partial page.
 - Runs of consecutive data use extents of up to 1 MiB each. A file can span
   many extents and zones. Split writes preserve the unmodified edges and
-  aligned contiguous appends can coalesce. A small read may verify a full
-  extent. The reported block count excludes holes.
+  aligned contiguous appends can coalesce. A writable mount retains up to
+  64 MiB of CRC32C prefix states for page-range verification. Extents
+  without them still require a full read. The reported block count
+  excludes holes.
 - Both conventional metadata and zoned append space must fit. At format time
   use `shorafs mkfs ID --metadata-pages N FILE...` to choose the number
   of 4 KiB pages per member. The default uses one page per full 8 MiB of
@@ -254,7 +265,8 @@ HDD-only recovery. The [Linux VM test](../tests/integration/linux-zoned.py)
 accepts `--shorafs-only PATH_TO_SHORAFS` alongside the existing CLI
 and adapter arguments. It requires the disposable guest and the
 [shoraFS integration helper](../tests/integration/shorafs.py) on the
-same path as the script. See [verification results](evidence/s4-tiers.log).
+same path as the script. See [verification results](evidence/s4-optimized.log)
+for both backends and the interrupted append and staging checks.
 
 The [batch GC tests](shorafs-gc.md) extend this coverage to the idle
 worker, grouped release, reserve lending and power interruption during

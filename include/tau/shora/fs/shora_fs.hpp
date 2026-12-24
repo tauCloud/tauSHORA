@@ -68,6 +68,7 @@ public:
     struct staging_statistics
     {
         std::uint64_t capacity = 0, dirty = 0, peak = 0, staged = 0, replaced = 0, bypass = 0;
+        std::uint64_t filled = 0, bypass_overwrites = 0;
         std::uint64_t hits = 0, drained = 0, runs = 0, proactive = 0, pressure = 0, failures = 0;
     };
 
@@ -76,8 +77,14 @@ public:
     bool writeback_step(); // One bounded, age/pressure-driven pass.
 
     // The same serialization as user requests applies to maintenance.
+    // A single bounded, volatile stream of aligned appends. The owner
+    // must drain with sync() before giving up the filesystem.
+    void enable_append_batching();
+
     struct statistics
     {
+        std::uint64_t append_batches = 0, append_calls = 0, append_bytes = 0;
+        std::uint64_t syncs = 0, drain_ns = 0, barrier_ns = 0, max_drain_ns = 0, max_barrier_ns = 0;
         std::uint64_t capacity = 0, live = 0, written = 0, reserve = 0;
         std::uint64_t hot_bytes = 0, cold_bytes = 0, mixed_bytes = 0;
         std::uint64_t loans = 0, borrowed_bytes = 0;
@@ -131,6 +138,11 @@ private:
     {
         std::uint64_t offset = 0, length = 0, lba = 0, generation = 0;
         std::uint32_t crc = 0, slot = none;
+        // Volatile checkpoints of the running CRC at page boundaries.
+        std::vector<std::uint32_t> prefixes{};
+
+        void extend(std::span<const std::uint8_t> bytes);
+        extent slice(std::uint64_t skip, std::uint64_t size, std::uint32_t sectors) const;
 
         std::uint64_t end() const
         {
@@ -237,7 +249,16 @@ private:
     file add(const std::string& name, std::uint64_t parent, bool is_dir);
     void remove(const std::string& name, std::uint64_t parent, bool is_dir);
     void detach(edit& tx, std::uint64_t ino, inode* moving);
+    static constexpr std::size_t proof_limit = 64_MiB;
+    std::size_t proof_bytes_ = 0;
+    void admit_proofs(extent& run, std::size_t& used) const;
     byte_buffer fetch(const extent& run) const;
+    byte_buffer fetch_range(const extent& run, std::size_t first, std::size_t size) const;
+    bool batch_appends_ = false;
+    std::uint64_t append_ino_ = 0;
+    byte_buffer appending_;
+    void drain_append();
+    file visible(const file& info) const;
     void replace(inode& item, std::uint64_t first, std::uint64_t end, std::uint64_t size, std::span<const append> plan);
 };
 } // namespace tau::shora

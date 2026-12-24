@@ -3,6 +3,9 @@
 [Call times](../benchmarks/results/s4-hc620-tiers.jsonl) · [Pooled results](../benchmarks/results/s4-hc620-tiers.csv)
 · [T1 policy](rfcs/0034-shorafs-t1.md) · [Recovery tests](evidence/s4-tiers.log)
 
+For the later append and writeback policy, see the
+[optimized retest](shorafs-optimized.md). This page records the baseline.
+
 The clean read tier improved hot 4 KiB read IOPS by **16.2×**
 over HDD alone. Adding write staging improved 4 KiB overwrite IOPS by
 **1.96×** over HDD alone, including sync time. The same

@@ -423,7 +423,7 @@ void shora_fs::validate()
         connected.insert(path.begin(), path.end());
         connected.insert(ino);
         std::uint64_t end = 0;
-        for (const auto& [off, run] : item.data)
+        for (auto& [off, run] : item.data)
         {
             require(
                 off % page == 0 && off >= end && off < f.size && run.length && run.length <= run_bytes
@@ -433,6 +433,12 @@ void shora_fs::validate()
             );
             end = run.end();
             auto data = fetch(run);
+            if (writable_ && proof_bytes_ < proof_limit)
+            {
+                // Only derive partial-read proofs after a full checked read.
+                run.extend(data);
+                admit_proofs(run, proof_bytes_);
+            }
             if (item.slot == none)
             {
                 require(

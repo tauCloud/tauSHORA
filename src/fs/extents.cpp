@@ -5,7 +5,72 @@
 
 namespace tau::shora
 {
+void shora_fs::extent::extend(std::span<const std::uint8_t> bytes)
+{
+    // A run that outgrew the proof budget can still extend its full CRC.
+    if (prefixes.empty() && bytes.size() != physical())
+    {
+        crc = extend_crc32c(crc, bytes);
+        return;
+    }
+    prefixes.reserve(physical() / page + 1);
+    if (prefixes.empty())
+    {
+        prefixes.push_back(0);
+    }
+    while (!bytes.empty())
+    {
+        prefixes.push_back(extend_crc32c(prefixes.back(), bytes.first(page)));
+        bytes = bytes.subspan(page);
+    }
+    crc = prefixes.back();
+}
+
+shora_fs::extent shora_fs::extent::slice(std::uint64_t skip, std::uint64_t size, std::uint32_t sectors) const
+{
+    extent result{offset + skip, size, lba + skip / page * sectors, generation};
+    const auto start = skip / page;
+    const auto count = result.physical() / page;
+    const auto part = std::span(prefixes).subspan(start, count + 1);
+    result.prefixes.assign(part.begin(), part.end());
+    if (part.front())
+    {
+        // A suffix starts with a nonzero prefix state. Normalize that CRC
+        // contribution at each boundary to keep the same format-2 CRCs.
+        static constexpr std::array<std::uint8_t, page> zeros{};
+        auto from = part.front();
+        std::uint32_t empty = 0;
+        result.prefixes.front() = 0;
+        for (auto& crc : std::span(result.prefixes).subspan(1))
+        {
+            from = extend_crc32c(from, zeros);
+            empty = extend_crc32c(empty, zeros);
+            crc ^= from ^ empty;
+        }
+    }
+    result.crc = result.prefixes.back();
+    return result;
+}
+
+void shora_fs::admit_proofs(extent& run, std::size_t& used) const
+{
+    const auto bytes = run.prefixes.capacity() * sizeof(std::uint32_t);
+    if (bytes > proof_limit - used)
+    {
+        std::vector<std::uint32_t>().swap(run.prefixes);
+    }
+    else
+    {
+        used += bytes;
+    }
+}
+
 byte_buffer shora_fs::fetch(const extent& run) const
+{
+    return fetch_range(run, 0, run.physical());
+}
+
+byte_buffer shora_fs::fetch_range(const extent& run, std::size_t first, std::size_t size) const
 {
     auto zone = array_.report_volume_zone(volume_, run.lba / zone_length_);
     auto sectors = static_cast<std::uint32_t>(run.physical() / array_.block_size());
@@ -16,8 +81,15 @@ byte_buffer shora_fs::fetch(const extent& run) const
         errc::corrupt,
         "invalid or stale physical extent"
     );
-    auto bytes = array_.read_volume(volume_, run.lba, sectors);
-    require(bytes.size() == run.physical() && crc32c(bytes) == run.crc, errc::corrupt, "bad extent checksum");
+    auto bytes = array_.read_volume(
+        volume_,
+        run.lba + first / array_.block_size(),
+        static_cast<std::uint32_t>(size / array_.block_size())
+    );
+    const bool full = first == 0 && size == run.physical();
+    const auto initial = full ? 0 : run.prefixes.at(first / page);
+    const auto expected = full ? run.crc : run.prefixes.at((first + size) / page);
+    require(bytes.size() == size && extend_crc32c(initial, bytes) == expected, errc::corrupt, "bad extent checksum");
     return bytes;
 }
 
@@ -43,11 +115,14 @@ byte_buffer shora_fs::uncached(std::uint64_t ino, std::uint64_t offset, std::siz
         {
             continue;
         }
-        auto bytes = fetch(run);
         const auto start = std::max(offset, run.offset);
         const auto count = std::min(end, run.end()) - start;
+        const auto first = run.prefixes.empty() ? 0 : (start - run.offset) / page * page;
+        const auto limit =
+            run.prefixes.empty() ? run.physical() : (start - run.offset + count + page - 1) / page * page;
+        auto bytes = fetch_range(run, first, limit - first);
         std::ranges::copy(
-            std::span(bytes).subspan(start - run.offset, count),
+            std::span(bytes).subspan(start - run.offset - first, count),
             std::span(out).subspan(start - offset).begin()
         );
     }
@@ -68,11 +143,13 @@ void shora_fs::replace(
     auto after = item.data.lower_bound(end);
     auto allocated = item.info.allocated;
     runs added;
+    auto budget = proof_bytes_;
     auto stage = [&](extent run)
     {
         allocated += run.physical();
         run.slot = tx.allocate();
-        added.emplace(run.offset, run);
+        admit_proofs(run, budget);
+        added.emplace(run.offset, std::move(run));
     };
     bool merge = false;
     if (begin != item.data.begin() && first != end)
@@ -96,27 +173,38 @@ void shora_fs::replace(
         const auto& left = begin->second;
         if (left.offset < first && !merge)
         {
-            auto prefix = left;
-            prefix.length = first - left.offset;
-            if (prefix.physical() != left.physical())
+            const auto size = first - left.offset;
+            if (!left.prefixes.empty())
             {
-                auto bytes = fetch(left);
-                prefix.crc = crc32c(std::span(bytes).first(prefix.physical()));
+                stage(left.slice(0, size, sectors_));
             }
-            stage(prefix);
+            else
+            {
+                auto prefix = left;
+                prefix.length = size;
+                if (prefix.physical() != left.physical())
+                {
+                    auto bytes = fetch(left);
+                    prefix.extend(std::span(bytes).first(prefix.physical()));
+                }
+                stage(std::move(prefix));
+            }
         }
         const auto& right = std::prev(after)->second;
         if (right.end() > end)
         {
-            auto bytes = fetch(right);
             const auto skip = end - right.offset;
-            stage(
-                {end,
-                 right.end() - end,
-                 right.lba + skip / array_.block_size(),
-                 right.generation,
-                 crc32c(std::span(bytes).subspan(skip))}
-            );
+            if (!right.prefixes.empty())
+            {
+                stage(right.slice(skip, right.end() - end, sectors_));
+            }
+            else
+            {
+                auto bytes = fetch(right);
+                extent suffix{end, right.end() - end, right.lba + skip / array_.block_size(), right.generation};
+                suffix.extend(std::span(bytes).subspan(skip));
+                stage(std::move(suffix));
+            }
         }
     }
     auto offset = first;
@@ -129,14 +217,16 @@ void shora_fs::replace(
             // The prefix ends on a page boundary. Extending its stored CRC
             // avoids rereading the growing run on every sequential append.
             run.length += n;
-            run.crc = extend_crc32c(run.crc, piece.bytes);
-            stage(run);
+            run.extend(piece.bytes);
+            stage(std::move(run));
             merge = false;
         }
         else
         {
             auto zone = array_.report_volume_zone(volume_, piece.lba / zone_length_);
-            stage({offset, n, piece.lba, zone.generation, crc32c(piece.bytes)});
+            extent run{offset, n, piece.lba, zone.generation};
+            run.extend(piece.bytes);
+            stage(std::move(run));
         }
         offset += piece.bytes.size();
     }
@@ -180,6 +270,7 @@ void shora_fs::truncate(std::uint64_t ino, std::uint64_t size)
     require(writable_, errc::read_only, "read-only filesystem");
     require(nodes_.contains(ino) && !nodes_.at(ino).info.directory, errc::invalid, "not a regular file");
     require(size <= INT64_MAX, errc::bounds, "file offset overflow");
+    drain_append();
     auto& item = nodes_.at(ino);
     if (size != item.info.size)
     {

@@ -56,6 +56,7 @@ void shora_fs::cache_file(
 {
     if (action == selection::pin || action == selection::prefetch)
     {
+        drain_append();
         drain_staged(ino);
     }
     auto source = snapshot(ino);

@@ -26,11 +26,13 @@ void shora_fs::account(const extent& run, bool add)
     auto bytes = run.physical();
     if (add)
     {
+        proof_bytes_ += run.prefixes.capacity() * sizeof(std::uint32_t);
         sectors += bytes / array_.block_size();
         counters_.live += bytes;
     }
     else
     {
+        proof_bytes_ -= run.prefixes.capacity() * sizeof(std::uint32_t);
         sectors -= bytes / array_.block_size();
         counters_.live -= bytes;
     }
@@ -389,7 +391,7 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive)
         {
             auto& run = *moves[begin + i].run;
             account(run, false);
-            run = replacements[i];
+            run = std::move(replacements[i]);
             account(run, true);
         }
         pos += pack.size() / array_.block_size();

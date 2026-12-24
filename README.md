@@ -22,7 +22,8 @@ passed. Physical power-loss testing is still pending. Use disposable media for e
    callers warm and pin files or ranges alongside automatic hot-page admission.
    An optional SSD tier stores verified clean copies. A separate
    [Optane staging area](docs/rfcs/0034-shorafs-t1.md) can absorb small
-   overwrites before HDD publication. See the [four-HC620 comparison](docs/shorafs-tiers.md).
+   overwrites before HDD publication. The [four-HC620 retest](docs/shorafs-optimized.md)
+   measures opt-in append batching, page verification and sync delays.
    Writable mounts can
    [defer physical reset](docs/rfcs/0029-shorafs-deferred-reset.md) after
    durable release. [95% occupancy tests](docs/shorafs-schedule.md) track

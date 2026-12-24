@@ -667,6 +667,7 @@ int main(int argc, char** argv)
         std::size_t cache_bytes = 16_MiB;
         bool automatic = true;
         bool merge_flushes = false;
+        bool batch_appends = false;
         bool pace_resets = false;
         file_writeback_options writeback;
         std::string tier;
@@ -692,6 +693,11 @@ int main(int argc, char** argv)
             else if (op != "mount")
             {
                 throw error(errc::invalid, "invalid member option");
+            }
+            else if (option == "--batch-appends")
+            {
+                require(!per_request_durability, errc::invalid, "batching requires write-back mode");
+                batch_appends = true;
             }
             else if (option == "--stage" && first + 1 < argc)
             {
@@ -745,7 +751,8 @@ int main(int argc, char** argv)
             errc::invalid,
             "usage: shorafs mkfs ID [--linux] [--metadata-pages N] MEMBERS... or shorafs check ID [--linux] MEMBERS... "
             "or shorafs mount ID "
-            "DIRECTORY [--linux] [--tier FILE] [--tier-direct] [--stage NEW_FILE BYTES] [--pace-resets] MEMBERS..."
+            "DIRECTORY [--linux] [--tier FILE] [--tier-direct] [--stage NEW_FILE BYTES] [--batch-appends] "
+            "[--pace-resets] MEMBERS..."
         );
         const bool writable = op != "check";
         std::vector<std::string> paths(argv + first, argv + argc);
@@ -817,16 +824,26 @@ int main(int argc, char** argv)
                 {
                     fs.enable_staging(direct_cache_file::create_scratch(scratch, scratch_bytes));
                 }
+                if (batch_appends)
+                {
+                    fs.enable_append_batching();
+                }
                 serve(fs, argv[3]);
                 fs.sync();
                 auto s = fs.staging_stats();
+                auto p = fs.stats();
                 auto r = external ? external->stats() : record_cache::statistics{};
                 std::cerr << R"({"dirty":)" << s.dirty << R"(,"peak":)" << s.peak << R"(,"staged":)" << s.staged
                           << R"(,"replaced":)" << s.replaced << R"(,"bypass":)" << s.bypass << R"(,"dirty_hits":)"
                           << s.hits << R"(,"drained":)" << s.drained << R"(,"runs":)" << s.runs << R"(,"proactive":)"
                           << s.proactive << R"(,"pressure":)" << s.pressure << R"(,"failures":)" << s.failures
-                          << R"(,"tier_hits":)" << r.hits << R"(,"tier_writes":)" << r.writes << R"(,"tier_errors":)"
-                          << r.errors << R"(,"tier_corrupt":)" << r.corrupt << "}\n";
+                          << R"(,"filled":)" << s.filled << R"(,"bypass_overwrites":)" << s.bypass_overwrites
+                          << R"(,"append_calls":)" << p.append_calls << R"(,"append_batches":)" << p.append_batches
+                          << R"(,"append_bytes":)" << p.append_bytes << R"(,"syncs":)" << p.syncs << R"(,"drain_ns":)"
+                          << p.drain_ns << R"(,"barrier_ns":)" << p.barrier_ns << R"(,"max_drain_ns":)"
+                          << p.max_drain_ns << R"(,"max_barrier_ns":)" << p.max_barrier_ns << R"(,"tier_hits":)"
+                          << r.hits << R"(,"tier_writes":)" << r.writes << R"(,"tier_errors":)" << r.errors
+                          << R"(,"tier_corrupt":)" << r.corrupt << "}\n";
             }
             else if (fs.writable())
             {

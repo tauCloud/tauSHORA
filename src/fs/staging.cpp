@@ -20,6 +20,38 @@ shora_fs::staging::staging(std::shared_ptr<storage_device> scratch)
     }
 }
 
+void shora_fs::enable_append_batching()
+{
+    require(writable_ && !per_request_durability, errc::unsupported, "append batching requires write-back mode");
+    appending_.reserve(run_bytes);
+    batch_appends_ = true;
+}
+
+shora_fs::file shora_fs::visible(const file& info) const
+{
+    auto result = info;
+    if (info.ino == append_ino_)
+    {
+        result.size += appending_.size();
+        result.allocated += appending_.size();
+    }
+    return result;
+}
+
+void shora_fs::drain_append()
+{
+    if (appending_.empty())
+    {
+        return;
+    }
+    // Keep the entire visible tail until its single extent edit succeeds.
+    write_through(append_ino_, nodes_.at(append_ino_).info.size, appending_);
+    ++counters_.append_batches;
+    counters_.append_bytes += appending_.size();
+    appending_.clear();
+    append_ino_ = 0;
+}
+
 void shora_fs::enable_staging(std::shared_ptr<storage_device> scratch)
 {
     require(writable_ && !per_request_durability, errc::unsupported, "staging requires write-back mode");
@@ -108,13 +140,46 @@ void shora_fs::staging::destage(shora_fs& fs, pages::iterator first, std::size_t
 {
     auto start = clock::now();
     auto [ino, offset] = first->first;
-    auto after = first;
-    byte_buffer data;
-    while (after != dirty.end() && after->first == address{ino, offset + data.size()} && data.size() < limit)
+    // Combine dense overwrites on allocated data. Only bridge small gaps
+    // with checked HDD data and never materialize holes in a sparse file.
+    const auto& info = fs.nodes_.at(ino).info;
+    bool bridge = stats.capacity >= 128_KiB && info.allocated >= info.size;
+    if (bridge)
     {
-        auto bytes = load(after->second);
-        data.insert(data.end(), bytes.begin(), bytes.end());
-        ++after;
+        const auto space = fs.stats();
+        bridge = space.capacity - space.written - space.reserve >= limit;
+    }
+    auto after = first;
+    std::size_t span = 0;
+    std::size_t count = 0;
+    std::size_t scanned = 0;
+    std::size_t previous = 0;
+    for (auto it = first; it != dirty.end() && it->first.first == ino; ++it)
+    {
+        auto end = it->first.second - offset + page;
+        if (end > limit || end - previous > (bridge ? 5 : 1) * page)
+        {
+            break;
+        }
+        ++scanned;
+        previous = end;
+        if (end == scanned * page || (end >= 8 * page && scanned * page * 4 >= end * 3))
+        {
+            span = end;
+            count = scanned;
+            after = std::next(it);
+        }
+    }
+    byte_buffer data;
+    if (span > count * page)
+    {
+        data = fs.uncached(ino, offset, span);
+    }
+    data.resize(span);
+    for (auto it = first; it != after; ++it)
+    {
+        auto bytes = load(it->second);
+        std::ranges::copy(bytes, std::span(data).subspan(it->first.second - offset).begin());
     }
     // Do not publish padding beyond EOF. GC only moves the prior HDD
     // contents. A failed HDD publication leaves the overlay intact.
@@ -125,7 +190,8 @@ void shora_fs::staging::destage(shora_fs& fs, pages::iterator first, std::size_t
         erase(first++);
     }
     ++stats.runs;
-    stats.drained += data.size();
+    stats.drained += count * page;
+    stats.filled += span - count * page;
     slow = clock::now() - start >= std::chrono::milliseconds(10);
 }
 
@@ -162,7 +228,13 @@ void shora_fs::discard_staged(std::uint64_t ino)
 
 bool shora_fs::staging_busy() const
 {
-    return stage_ && stage_->stats.dirty >= stage_->stats.capacity / 2;
+    if (!stage_)
+    {
+        return false;
+    }
+    const auto& s = stage_->stats;
+    // Give larger scratch areas time to collect a dense overwrite window.
+    return s.dirty >= (s.capacity >= 128_KiB ? s.capacity * 3 / 4 : s.capacity / 2);
 }
 
 bool shora_fs::writeback_step()
@@ -181,6 +253,13 @@ bool shora_fs::writeback_step()
     // passes after a slow publication, except at the high-water mark.
     const bool urgent = s.stats.dirty >= s.stats.capacity - s.stats.capacity / 4;
     auto limit = urgent ? run_bytes : staging_busy() && !s.slow ? 256_KiB : 64_KiB;
+    // Include adjacent predecessors of the oldest page in the same pass.
+    while (it != s.dirty.begin() && std::prev(it)->first.first == it->first.first
+           && std::prev(it)->first.second + page == it->first.second
+           && s.order.front().second - std::prev(it)->first.second < limit)
+    {
+        --it;
+    }
     s.destage(*this, it, limit);
     ++s.stats.proactive;
     return true;
@@ -188,6 +267,19 @@ bool shora_fs::writeback_step()
 
 byte_buffer shora_fs::read(std::uint64_t ino, std::uint64_t offset, std::size_t length) const
 {
+    if (ino == append_ino_ && !appending_.empty())
+    {
+        const auto base = nodes_.at(ino).info.size;
+        auto result = read_clean(ino, offset, length);
+        const auto skip = offset > base ? offset - base : 0;
+        if (skip < appending_.size() && offset + result.size() >= base)
+        {
+            auto tail = std::span(appending_).subspan(skip);
+            tail = tail.first(std::min(length - result.size(), tail.size()));
+            result.insert(result.end(), tail.begin(), tail.end());
+        }
+        return result;
+    }
     if (!stage_ || stage_->dirty.empty())
     {
         return read_clean(ino, offset, length);
@@ -225,6 +317,49 @@ byte_buffer shora_fs::read(std::uint64_t ino, std::uint64_t offset, std::size_t 
 
 void shora_fs::write(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes)
 {
+    if (batch_appends_ && !bytes.empty())
+    {
+        const auto info = require_value(stat(ino), errc::invalid, "missing inode");
+        const bool append = !info.directory && offset == info.size && offset % page == 0 && bytes.size() >= 128_KiB
+                            && bytes.size() < run_bytes && bytes.size() % page == 0
+                            && bytes.size() <= INT64_MAX - offset;
+        if (!append || append_ino_ != ino || bytes.size() > run_bytes - appending_.size())
+        {
+            drain_append();
+        }
+        if (append)
+        {
+            if (appending_.empty())
+            {
+                drain_staged(ino);
+                if (cache_)
+                {
+                    cache_->retire(ino);
+                }
+                append_ino_ = ino;
+            }
+            appending_.insert(appending_.end(), bytes.begin(), bytes.end());
+            if (appending_.size() == run_bytes)
+            {
+                try
+                {
+                    drain_append();
+                }
+                catch (...)
+                {
+                    // The last request has not been acknowledged.
+                    appending_.resize(run_bytes - bytes.size());
+                    throw;
+                }
+            }
+            ++counters_.append_calls;
+            if (stage_)
+            {
+                stage_->stats.bypass += bytes.size();
+            }
+            return;
+        }
+    }
     if (!stage_ || bytes.empty())
     {
         write_through(ino, offset, bytes);
@@ -239,11 +374,16 @@ void shora_fs::write(std::uint64_t ino, std::uint64_t offset, std::span<const st
     const auto count = (last - first) / page;
     // Size changes are metadata operations. Preserve their existing ordering,
     // and keep large requests out of T1 regardless of access pattern.
-    if (end > source.size || bytes.size() > 64_KiB || last - first > s.stats.capacity / 2)
+    const bool expensive = bytes.size() == 64_KiB && s.stats.capacity < 1_MiB;
+    if (end > source.size || bytes.size() > 64_KiB || expensive || last - first > s.stats.capacity / 2)
     {
         drain_staged(ino);
         write_through(ino, offset, bytes);
         s.stats.bypass += bytes.size();
+        if (end <= source.size)
+        {
+            s.stats.bypass_overwrites += bytes.size();
+        }
         return;
     }
     while (s.available.size() < count)
