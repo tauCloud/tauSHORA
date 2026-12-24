@@ -1,6 +1,6 @@
 # Durability contract
 
-This page describes the durability contract on branch `s1` through S1.5, 2026-12-19.
+This page describes the durability contract on branch `s1`, including the experimental shoraFS mount.
 [RFC 0023](rfcs/0023-write-back-journal-and-async-io.md) section 2 is the normative statement; this
 page restates it for users and adds what failures do. Simulation backs every claim here; real-disk
 power-cut tests have not been run (see "Limits of the evidence").
@@ -46,11 +46,18 @@ power-cut tests have not been run (see "Limits of the evidence").
    [Early writeback](rfcs/0032-shorafs-writeback.md) may start payload
    I/O sooner. It grants no flush coverage. Submission failure fences
    the handle and a full hint queue leaves the bytes for fsync.
+9. Optional [shoraFS staging](rfcs/0034-shorafs-t1.md) holds volatile
+   overwrites separately from the clean record cache. File and directory
+   fsync, O_SYNC, O_DSYNC and clean unmount drain the staging map before
+   flushing the HDD array. Failed drains cannot acknowledge durability.
+   The only index of dirty pages is in process memory. An interrupted
+   mount loses unpublished pages even if the Optane file remains intact.
 
 ## Terms
 
 - **Completed**: the request's completion has been reported with success. Its bytes are then held by
   the members (possibly in a volatile drive cache) or by tauSHORA's bounded RAM write-back state.
+  A shoraFS write can also complete into its optional bounded T1 area.
   Frontends acknowledge only completed requests.
 - **Durable**: recoverable after power loss from the HDD members alone, with up to `parity()` members
   lost.

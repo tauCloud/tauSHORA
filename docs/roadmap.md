@@ -1,6 +1,6 @@
 # Development roadmap
 
-**2026-12-22 · shoraFS GC and mounted cache controls on file-backed native RAID.**
+**2026-12-23 · shoraFS on Linux HM-SMR with optional clean and dirty Optane tiers.**
 All four raw layouts met their write targets in the extended runs. High-occupancy
 fill latency remains a performance issue. S1.5-D requires a separate attended
 power interruption before hardware qualification. The scale prototype does not change the v8 format.
@@ -249,15 +249,18 @@ pointer and payload writes against actual reset service intervals.
 [Bounded reset pacing](rfcs/0033-shorafs-reset-pacing.md) can defer
 groups of fully written bands even under finite zone limits.
 
-**S4 target hardware remains open.** In the simulation the Optane
-device stores all four emulated members. The target is four HC620
-HM-SMR members with a separate Optane T1. Connect the prototype mount
-to Linux zoned members and validate finite limits before introducing
-bounded small-write staging on T1. Send large sequential runs directly
-to HDD and drain small updates by age and occupancy. Every successful
-sync must remain recoverable without T1. Compare HDD alone, the existing
-clean tier, and staging under sustained load, cache loss and 95% fill
-before claiming hardware acceptance.
+**S4 hardware prototype.** The [Linux mount](shorafs.md#linux-hm-smr-and-optane)
+opens native HM-SMR members directly. The [staging policy](rfcs/0034-shorafs-t1.md)
+absorbs small overwrites, bypasses larger writes and extensions, and
+drains dirty runs according to age, occupancy and previous publication
+time. Successful sync requires HDD durability. The [RAID10 comparison](shorafs-tiers.md)
+covers HDD alone, direct clean reads and added dirty staging, with
+HDD-only reassembly. Keep staging opt-in. Next measure larger staging
+budgets, test bypassing 64 KiB overwrites, reduce small-read amplification
+and separate sync drain time from the array barrier. Measure the FUSE
+sequential path before scaling to long-running 95% physical occupancy.
+The [four-layout recovery tests](evidence/s4-tiers.log) include Linux
+null_blk and staged GC in simulation. Physical power testing remains open.
 
 | Stage | First deliverable and acceptance |
 |---|---|

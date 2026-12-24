@@ -33,7 +33,7 @@ void shora_fs::changed(inode& item)
     }
 }
 
-byte_buffer shora_fs::read(std::uint64_t ino, std::uint64_t offset, std::size_t length) const
+byte_buffer shora_fs::read_clean(std::uint64_t ino, std::uint64_t offset, std::size_t length) const
 {
     auto source = snapshot(ino);
     if (!length || offset >= source.size)
@@ -54,6 +54,10 @@ void shora_fs::cache_file(
     std::optional<std::uint64_t> length
 )
 {
+    if (action == selection::pin || action == selection::prefetch)
+    {
+        drain_staged(ino);
+    }
     auto source = snapshot(ino);
     require(cache_ != nullptr, errc::unsupported, "cache disabled");
     switch (action)

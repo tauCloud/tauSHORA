@@ -132,7 +132,7 @@ void packing()
     );
 }
 
-void steady(raid_layout layout, bool limited, bool paced = false)
+void steady(raid_layout layout, bool limited, bool paced = false, bool stage = false)
 {
     native_rig rig({layout, 4}, 4096, 44);
     if (!limited)
@@ -173,18 +173,37 @@ void steady(raid_layout layout, bool limited, bool paced = false)
             }
             tier.media->online = false;
         }
+        if (stage)
+        {
+            fs.enable_staging(
+                std::make_shared<memory_device>(
+                    std::make_shared<media_image>("stage", 32_KiB),
+                    std::make_shared<simulation_scheduler>()
+                )
+            );
+        }
         for (unsigned i = 0; i < 200; ++i)
         {
             auto offset = (i * 17ULL % 32) * 4096;
             auto data = byte_buffer(4096, static_cast<std::uint8_t>(i));
             fs.write(f, offset, data);
             std::ranges::copy(data, std::span(expected).subspan(offset).begin());
+            if (stage)
+            {
+                check(fs.read(f, offset, data.size()) == data, "dirty read during GC pressure");
+                fs.writeback_step();
+            }
             if (i % 31 == 0)
             {
                 fs.sync();
             }
         }
         fs.sync();
+        if (stage)
+        {
+            auto t = fs.staging_stats();
+            check(t.proactive && !t.dirty && t.drained == 200 * 4_KiB, "drain staged overwrites at 95 percent");
+        }
         auto s = fs.stats();
         check(s.live * 100 == s.capacity * 95 && s.resets && s.pressure && !s.refused, "95 percent steady GC");
         array.drain_resets();
@@ -1198,6 +1217,10 @@ void shorafs_gc_tests()
         steady(layout, true);
         steady(layout, false);
         steady(layout, true, true);
+        if (!per_request_durability)
+        {
+            steady(layout, true, true, true);
+        }
     }
 }
 } // namespace tau::shora::test

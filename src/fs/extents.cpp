@@ -183,6 +183,7 @@ void shora_fs::truncate(std::uint64_t ino, std::uint64_t size)
     auto& item = nodes_.at(ino);
     if (size != item.info.size)
     {
+        drain_staged(ino);
         // The clipped final page may still contain old media bytes. Only its
         // explicit visible length is readable, even after a sparse extension.
         replace(item, size, UINT64_MAX, size, {});
@@ -200,7 +201,7 @@ bool shora_fs::recent(std::uint64_t ino, std::uint64_t region) const
     return h.ino == ino && h.region == region && clock_ - h.stamp <= (h.repeated ? 512U : 128U);
 }
 
-void shora_fs::write(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes)
+void shora_fs::write_through(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes)
 {
     require(writable_, errc::read_only, "read-only filesystem");
     require(nodes_.contains(ino) && !nodes_.at(ino).info.directory, errc::invalid, "not a regular file");

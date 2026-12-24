@@ -326,6 +326,18 @@ g++ -std=c++20 -O2 -Wall -Wextra -Werror -Iinclude \
 sudo python3 tests/integration/linux-zoned.py ./shora ./linux-device --ublk ./ublk-lab
 ```
 
+For the separate shoraFS test, build with `--shorafs=y` and include both
+`linux-zoned.py` and `shorafs.py` in the guest. Run inside the same
+disposable QEMU environment with FUSE enabled.
+
+```sh
+sudo python3 tests/integration/linux-zoned.py ./shora ./linux-device --shorafs-only ./shorafs
+```
+
+This uses four new memory-backed zoned devices per layout. It checks
+exclusive Linux member access, direct staging, an overwrite after fsync,
+forced process exit, loss of both cache files and HDD-only reassembly.
+
 The io_uring backend (RFC 0023 S1-10) is optional. To qualify it, build the core
 with it (liburing-dev installed) and add `--require-uring`; the adapter test then
 drives ring writes, reads, flushes, the submitted write pointer and helper zone

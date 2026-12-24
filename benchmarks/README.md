@@ -497,3 +497,14 @@ and `demand paced` with merging enabled in two opposite orders. The
 per-slot traces include pointer lock, pointer publication, payload and
 overlap with background reset service. Choose an explicit scratch path
 on an independent filesystem. See the [NAS report](../docs/shorafs-pacing.md).
+
+The [T1 comparison](../docs/shorafs-tiers.md) uses a separate
+[mounted workload](shorafs-tiers.py) over real HC620 drives. It creates
+one new file on the specified filesystem. The caller must supply an
+empty path for both data and trace and handle mounts separately.
+Recompute the [summary](results/s4-hc620-tiers.csv) from the individual
+[call times](results/s4-hc620-tiers.jsonl) with the following command.
+
+```sh
+python3 benchmarks/shorafs-tier-report.py benchmarks/results/s4-hc620-tiers.jsonl --verify benchmarks/results/s4-hc620-tiers.csv
+```

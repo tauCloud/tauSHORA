@@ -1,0 +1,70 @@
+Release suite before adding the extra 95% staged GC passes
+219 test names match the sorted --list output
+Shard 0 PASS 889818 assertions
+Shard 1 PASS 1274446 assertions
+Shard 2 PASS 1174743 assertions
+Shard 3 PASS 2048581 assertions
+Shard 4 PASS 1884159 assertions
+Shard 5 PASS 335479 assertions
+Shard 6 PASS 143956 assertions
+Shard 7 PASS 189709 assertions
+Shard 8 PASS 227769 assertions
+Shard 9 PASS 284855 assertions
+Shard 10 PASS 267726 assertions
+Shard 11 PASS 94928 assertions
+Shard 12 PASS 17833290 assertions
+Shard 13 PASS 3685057 assertions
+Shard 14 PASS 181506 assertions
+Shard 15 PASS 419124 assertions
+Release shoraFS subset with four additional 95% staged GC passes
+RUN shoraFS transactions
+RUN shoraFS cuts
+  shoraFS single-zone recovery cases=352 degraded=320 sites=22
+  shoraFS cross-zone recovery cases=448 degraded=320 sites=28
+  shoraFS tree recovery cases=416 degraded=384 sites=26
+RUN shoraFS GC and cache
+  shoraFS GC paced recovery cases=736 degraded=1472 resumes=136 repairs=8 sites=46
+  shoraFS GC scheduled recovery cases=736 degraded=1472 resumes=136 repairs=8 sites=46
+  shoraFS GC deferred recovery cases=576 degraded=1152 resumes=104 repairs=0 sites=36
+  shoraFS GC batch recovery cases=576 degraded=1152 resumes=64 repairs=0 sites=36
+  shoraFS GC loan recovery cases=512 degraded=1024 resumes=48 repairs=0 sites=32
+  shoraFS GC packs recovery cases=608 degraded=1216 resumes=72 repairs=0 sites=38
+RUN shoraFS staging
+  staging recovery checks=960 sites=20
+PASS 34537 assertions
+Staging under ASan, UBSan and leak detection
+RUN shoraFS staging
+  staging recovery checks=960 sites=20
+PASS 1079 assertions
+Staging guard in per-request durability mode
+RUN shoraFS staging
+PASS 4 assertions
+QEMU 7.0.0-44-generic FUSE with emulator members
+PASS legacy v1 journal recovery, read-only mount, byte-identical members
+PASS RAID10 idle collection without manual GC, readback and check
+PASS raid0 FUSE staging, paced resets, early writeback, cache ioctl, GC, tier loss, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink
+PASS raid10 FUSE staging, paced resets, early writeback, cache ioctl, GC, tier loss, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink
+PASS raid5 FUSE staging, paced resets, early writeback, cache ioctl, GC, tier loss, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink
+PASS raid6 FUSE staging, paced resets, early writeback, cache ioctl, GC, tier loss, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink
+VM integration exit=0
+QEMU 7.0.0-44-generic FUSE with Linux null_blk members
+PASS raid0 Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, fsync, volatile overwrite, SIGKILL, T1 loss, check and remount
+PASS raid10 Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, fsync, volatile overwrite, SIGKILL, T1 loss, check and remount
+PASS raid5 Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, fsync, volatile overwrite, SIGKILL, T1 loss, check and remount
+PASS raid6 Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, fsync, volatile overwrite, SIGKILL, T1 loss, check and remount
+VM integration exit=0
+NAS static libfuse3 link, SHA-256
+598332df64ed95847f8f823c90db5df3833af19927dea02368397aac4bb67c36  shorafs
+tauNAS001 RAID10 hardware trial, HDD-only reopens, UTC
+03:40:53 VERIFIED t11hdd c4ad8b558ab143d0fb0d499324b8175d17a043f5ebaa8ea72521e83c23ca20e7
+03:42:55 VERIFIED t11read c4ad8b558ab143d0fb0d499324b8175d17a043f5ebaa8ea72521e83c23ca20e7
+03:44:58 VERIFIED t11rw c4ad8b558ab143d0fb0d499324b8175d17a043f5ebaa8ea72521e83c23ca20e7
+03:47:02 VERIFIED t12rw c4ad8b558ab143d0fb0d499324b8175d17a043f5ebaa8ea72521e83c23ca20e7
+03:49:05 VERIFIED t12read c4ad8b558ab143d0fb0d499324b8175d17a043f5ebaa8ea72521e83c23ca20e7
+03:51:10 VERIFIED t12hdd c4ad8b558ab143d0fb0d499324b8175d17a043f5ebaa8ea72521e83c23ca20e7
+03:51:25 COMPLETE [[23, 0], [14, 0], [14, 0], [14, 0]]
+S4 scratch detached
+Finished with result: success
+Service runtime: 12min 38.748s
+Remote and local service log SHA-256
+8f1372bbb371d324f2758da61e582e5388556e5966c55c6f71bbbcc1541c29f2  service2.log

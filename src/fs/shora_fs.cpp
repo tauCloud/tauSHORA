@@ -134,6 +134,7 @@ void shora_fs::forget_inode(std::uint64_t ino)
     {
         account(entry.second, false);
     }
+    discard_staged(ino);
     nodes_.erase(ino);
     if (cache_)
     {
@@ -216,6 +217,7 @@ void shora_fs::rename(const std::string& from, const std::string& to, std::uint6
 void shora_fs::sync()
 {
     require(writable_, errc::read_only, "read-only filesystem");
+    drain_staged();
     array_.flush();
 }
 } // namespace tau::shora

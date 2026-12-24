@@ -64,13 +64,16 @@ def run(directory, layout):
     dense = bytearray(bytes(range(256)) * 16385)
     far = 2**32 + 4094
     names = [f"entry-{i:04d}" for i in range(96)]
+    scratch = root / "stage"
     tier = root / "cache"
     subprocess.run([cli, "cache-file-create", tier, "64"], check=True, stdout=subprocess.DEVNULL)
 
     def cache(action, *args):
         return json.loads(subprocess.check_output([fs, "cache", action, dest, *map(str, args)]))
 
-    with mounted(fs, members, point, "--merge-flushes", "--early-writeback", "--pace-resets",
+    rejected = subprocess.run([fs, "check", "files", "--linux", *members], capture_output=True)
+    require(rejected.returncode > 0, "Linux mode accepted file members")
+    with mounted(fs, members, point, "--stage", scratch, "131072", "--tier-direct", "--merge-flushes", "--early-writeback", "--pace-resets",
                  "--cache-bytes", "262144", "--tier", tier) as daemon:
         dest.write_bytes(b"old target")
         temp.write_bytes(expected)
@@ -134,6 +137,8 @@ def run(directory, layout):
         require(dest.read_bytes() == expected, "post-GC content")
         daemon.kill()
         require(daemon.wait(timeout=10) == -9, "daemon did not stop")
+    require(scratch.stat().st_size == 131072 + 8192, "missing direct staging file")
+    scratch.unlink()
     tier.unlink()
     subprocess.run([fs, "check", "files", *members], check=True)
     with mounted(fs, members, point, "--manual-only", "--tier", tier):
@@ -176,7 +181,7 @@ def run(directory, layout):
     subprocess.run([fs, "check", "files", *members], check=True)
     require(not os.path.ismount(point), "still mounted")
     shutil.rmtree(root)
-    print(f"PASS {layout} FUSE paced resets, early writeback, cache ioctl, GC, tier loss, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink")
+    print(f"PASS {layout} FUSE staging, paced resets, early writeback, cache ioctl, GC, tier loss, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink")
 
 
 def idle_collection(directory):

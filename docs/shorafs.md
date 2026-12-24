@@ -1,7 +1,7 @@
 # shoraFS experimental mount
 
-The shoraFS prototype runs on one leased native RAID volume backed by regular-file
-zoned emulators. It provides a low-level FUSE 3 frontend, a formatter and a
+The shoraFS prototype leases one native RAID volume on Linux HM-SMR
+members or regular-file zoned emulators. It provides a low-level FUSE 3 frontend, a formatter and a
 read-only checker. It uses [batch GC](rfcs/0028-shorafs-batch-gc.md) to
 recover space during idle periods and under write pressure. Keep the only copy of every important file elsewhere.
 
@@ -44,6 +44,60 @@ close open files and run `fusermount3 -u PATH`. The first terminal will then
 check the unmounted filesystem. To remount, use the same mount command and
 member files. Do not repeat mkfs or write to the backing volume with another
 frontend. A second format on an initialized root is rejected.
+
+## Linux HM-SMR and Optane
+
+Use `--linux` only with a preassembled set of labelled whole native
+members. All members must be idle. The adapter claims the block devices
+exclusively, checks geometry and opens their metadata and zoned views.
+It does not label devices or create a RAID array. Use a dedicated
+disposable volume. Keep both cache paths outside the mount.
+
+Given an existing **empty** native volume named `files`, an array of
+member paths in `members`, a mount point in `mnt` and a writable
+filesystem on the SSD in `ssd`, run initialization once.
+
+```sh
+"$bin/shorafs" mkfs files --linux --metadata-pages 512 "${members[@]}"
+"$bin/shora" cache-file-create "$ssd/clean" 65536
+```
+
+For each read/write mount, choose a fresh scratch filename. The
+following example reserves 64 MiB of staging plus the file header.
+The directory must already exist and support direct I/O and allocation.
+
+```sh
+"$bin/shorafs" mount files "$mnt" --linux --tier "$ssd/clean" --tier-direct \
+    --stage "$ssd/new-stage" 67108864 "${members[@]}"
+```
+
+Omit `--stage NEW_PATH BYTES` to keep just the read tier. Omit both
+tier options as well for HDD-only operation. After unmount, check
+using `"$bin/shorafs" check files --linux "${members[@]}"`. Recovery
+requires no cache file. The staging file can contain user data. Use a
+private directory and retire old files after unmount. An existing path
+is never overwritten by `--stage`, even after a failed mount.
+
+- `--tier-direct` selects direct I/O on a labelled clean tier and
+  rejects missing or unusable files at startup. Ordinary `--tier`
+  allows buffered I/O and can fall back to RAM.
+- `--stage` is opt-in and requires the write-back build. Use a
+  multiple of 4096 bytes, at least 8192. Overwrites up to 64 KiB
+  fitting in half the configured area are eligible. Extensions,
+  appends and larger writes bypass dirty staging. A small sequential
+  overwrite can qualify. Staging uses direct I/O and CRC32C.
+- The maintenance worker drains adjacent dirty pages under age and
+  occupancy pressure. The worker and foreground share a mutex.
+  An ordinary write may complete before reaching the HDDs. Check
+  `fsync` for publication, capacity or device errors. A corrupt dirty
+  page causes an error. Clean cache corruption can fall back to HDD.
+- `--no-stripe-cache` disables array read caching for comparisons.
+  After orderly unmount a JSON record on stderr reports dirty, peak,
+  staged, replaced, bypass, dirty-hit and drained bytes, as well as
+  drain counts, foreground pressure and clean-tier activity.
+- See [ordering and thresholds](rfcs/0034-shorafs-t1.md) and
+  [measured HC620 results](shorafs-tiers.md). No physical power-loss
+  qualification has been performed.
 
 ## Files and space
 
@@ -91,7 +145,7 @@ disable automatic admission. Put mount options before the member paths.
 To add a disposable clean tier, first create a dedicated regular file
 outside the mount with `shora cache-file-create NEW_PATH SLOTS`, then
 pass `--tier PATH`. Mount never formats the tier. An unavailable tier
-can be omitted on the next mount. Neither tier holds dirty data.
+can be omitted on the next mount. The RAM and external read caches hold only clean data.
 
 Use an existing regular file on the mounted volume. In the second terminal,
 set `file` to its path and put `shorafs` on PATH. This example assumes
@@ -174,9 +228,8 @@ The optional `--pace-resets` flag gives the foreground a brief window
 before physical reset dispatch. Space pressure and drains override it.
 On a limited member a single partially written physical band keeps
 the release group synchronous. See [dispatch rules](rfcs/0033-shorafs-reset-pacing.md)
-and the [NAS simulation](shorafs-pacing.md). The current mount accepts
-regular-file emulators and its external tier holds clean pages only.
-The goal remains separate HDD authority and Optane acceleration.
+and the [NAS simulation](shorafs-pacing.md). Linux members reject
+`--merge-flushes` and `--early-writeback`, which operate on emulated files.
 
 ## Limits and durability
 
@@ -186,13 +239,22 @@ The goal remains separate HDD authority and Optane acceleration.
   holds a listing snapshot. Mount keeps inode and extent indexes in RAM.
 - Direct FUSE I/O bypasses the page cache. Ordinary writes may be volatile.
   Use file fsync, rename, then fsync the affected directories for durable
-  replacement. These operations flush the native array on sync. Each FUSE
-  request is a separate transaction. Mount and check read all mapped data.
+  replacement. With staging, sync drains pending updates before the native
+  barrier. Several updates can share an extent transaction. A crash can
+  preserve only parts of unsynced writes. Mount and check read all mapped data.
   The checker never repairs media.
 - The native RAID engine runs in the application. FUSE provides the kernel
   filesystem interface. The separate ublk lab exports block devices.
 
 ## Verification
+
+[Staging tests](../tests/fs/staging_test.cpp) cover partial updates,
+pressure, corruption, interrupted multi-page writes, failed drains and
+HDD-only recovery. The [Linux VM test](../tests/integration/linux-zoned.py)
+accepts `--shorafs-only PATH_TO_SHORAFS` alongside the existing CLI
+and adapter arguments. It requires the disposable guest and the
+[shoraFS integration helper](../tests/integration/shorafs.py) on the
+same path as the script. See [verification results](evidence/s4-tiers.log).
 
 The [batch GC tests](shorafs-gc.md) extend this coverage to the idle
 worker, grouped release, reserve lending and power interruption during

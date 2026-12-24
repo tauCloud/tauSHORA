@@ -1,8 +1,9 @@
-// RFC 0026 and 0027. Experimental foreground mount on regular-file members only.
+// RFC 0026 and 0027. Experimental foreground mount on file or Linux HM-SMR members.
 #define FUSE_USE_VERSION 35 // NOLINT(readability-identifier-naming) Required by libfuse.
-#include <tau/shora/cache/record_cache.hpp>
+#include <tau/shora/cache/direct_file.hpp>
 #include <tau/shora/device/file_device.hpp>
 #include <tau/shora/device/file_zoned.hpp>
+#include <tau/shora/device/linux_zoned.hpp>
 #include <tau/shora/fs/control.hpp>
 #include <tau/shora/fs/maintenance.hpp>
 #include <tau/shora/io/engine.hpp>
@@ -604,6 +605,29 @@ fuse_lowlevel_ops operations()
     return ops;
 }
 
+zoned_file_set open_members(
+    const std::vector<std::string>& paths,
+    bool physical,
+    bool writable,
+    bool scheduled = false,
+    bool merge = false,
+    file_writeback_options writeback = {}
+)
+{
+    if (!physical)
+    {
+        return open_zoned_files(paths, writable, scheduled, merge, writeback);
+    }
+    zoned_file_set result;
+    for (const auto& path : paths)
+    {
+        auto member = linux_zoned_device::open(path, writable);
+        result.metadata.push_back(member->metadata());
+        result.data.push_back(std::move(member));
+    }
+    return result;
+}
+
 void serve(shora_fs& fs, const char* directory)
 {
     mount_state state{fs, fs_maintenance(fs), {}, {}};
@@ -646,10 +670,45 @@ int main(int argc, char** argv)
         bool pace_resets = false;
         file_writeback_options writeback;
         std::string tier;
-        while (op == "mount" && first < argc && std::string_view(argv[first]).starts_with("--"))
+        std::string scratch;
+        std::uint64_t scratch_bytes = 0;
+        bool physical = false;
+        bool direct = false;
+        bool no_stripes = false;
+        std::uint32_t pages = 0;
+        while (first < argc && std::string_view(argv[first]).starts_with("--"))
         {
             std::string_view option = argv[first++];
-            if (option == "--manual-only")
+            if (option == "--linux")
+            {
+                physical = true;
+            }
+            else if (op == "mkfs" && option == "--metadata-pages" && first < argc)
+            {
+                auto value = number(argv[first++]);
+                require(value && value <= UINT32_MAX, errc::invalid, "invalid metadata page count");
+                pages = static_cast<std::uint32_t>(value);
+            }
+            else if (op != "mount")
+            {
+                throw error(errc::invalid, "invalid member option");
+            }
+            else if (option == "--stage" && first + 1 < argc)
+            {
+                require(!per_request_durability && scratch.empty(), errc::invalid, "staging requires write-back mode");
+                scratch = argv[first++];
+                scratch_bytes = number(argv[first++]);
+                require(!scratch.empty() && scratch_bytes, errc::invalid, "expected new staging path and bytes");
+            }
+            else if (option == "--tier-direct")
+            {
+                direct = true;
+            }
+            else if (option == "--no-stripe-cache")
+            {
+                no_stripes = true;
+            }
+            else if (option == "--manual-only")
             {
                 automatic = false;
             }
@@ -678,23 +737,15 @@ int main(int argc, char** argv)
                 throw error(errc::invalid, "unknown or incomplete mount option");
             }
         }
-        std::uint32_t pages = 0;
-        if (op == "mkfs" && argc > 4 && std::string_view(argv[3]) == "--metadata-pages")
-        {
-            std::string_view arg = argv[4];
-            auto [end, ec] = std::from_chars(arg.data(), arg.data() + arg.size(), pages);
-            require(
-                ec == std::errc{} && end == arg.data() + arg.size() && pages,
-                errc::invalid,
-                "invalid metadata page count"
-            );
-            first = 5;
-        }
+        require(!direct || !tier.empty(), errc::invalid, "--tier-direct requires --tier");
+        require(!physical || (!merge_flushes && !writeback.early), errc::invalid, "file-only writeback options");
+        require(scratch.empty() || scratch != tier, errc::invalid, "read and write caches need distinct files");
         require(
             (op == "mkfs" || op == "check" || op == "mount") && argc > first,
             errc::invalid,
-            "usage: shorafs mkfs ID [--metadata-pages N] FILE... or shorafs check ID FILE... or shorafs mount ID "
-            "DIRECTORY [--merge-flushes] [--early-writeback] [--pace-resets] FILE..."
+            "usage: shorafs mkfs ID [--linux] [--metadata-pages N] MEMBERS... or shorafs check ID [--linux] MEMBERS... "
+            "or shorafs mount ID "
+            "DIRECTORY [--linux] [--tier FILE] [--tier-direct] [--stage NEW_FILE BYTES] [--pace-resets] MEMBERS..."
         );
         const bool writable = op != "check";
         std::vector<std::string> paths(argv + first, argv + argc);
@@ -702,7 +753,7 @@ int main(int argc, char** argv)
         {
             // Discover legacy media on a read-only assembly so that even
             // closing a volume with a pending v1 journal cannot rewrite it.
-            auto probe = open_zoned_files(paths, false);
+            auto probe = open_members(paths, physical, false);
             stripe_array source(checkpoint_store::assemble(probe.metadata, false), probe.data);
             auto bytes = unframe(source.index_context("fs/" + std::string(argv[2])));
             decoder header{bytes};
@@ -714,16 +765,26 @@ int main(int argc, char** argv)
                 return 0;
             }
         }
-        auto devices = open_zoned_files(paths, writable, op == "mount", merge_flushes, writeback);
+        auto devices = open_members(paths, physical, writable, op == "mount", merge_flushes, writeback);
         array_options options;
         if (writable && op == "mount")
         {
+            if (no_stripes)
+            {
+                options.stripe_cache_bytes = 0;
+            }
             options.deferred_reset_limit = 8;
             options.schedule_reclamation = true;
             options.pace_resets = pace_resets;
-            options.io = std::make_shared<io::engine>(io::backend::threads);
+            options.io = std::make_shared<io::engine>(physical ? io::backend::automatic : io::backend::threads);
         }
         stripe_array array(checkpoint_store::assemble(devices.metadata, writable), devices.data, options);
+        if (physical && writable)
+        {
+            while (!array.prepare_index_step())
+            {
+            }
+        }
         {
             shora_fs fs(
                 array,
@@ -736,7 +797,11 @@ int main(int argc, char** argv)
             if (op == "mount")
             {
                 std::shared_ptr<record_cache> external;
-                if (!tier.empty())
+                if (direct)
+                {
+                    external = record_cache::open(std::make_shared<direct_cache_file>(tier));
+                }
+                else if (!tier.empty())
                 {
                     try
                     {
@@ -747,10 +812,23 @@ int main(int argc, char** argv)
                         std::cerr << "Ignoring unavailable clean cache file: " << e.what() << '\n';
                     }
                 }
-                fs.configure_cache(cache_bytes, automatic, std::move(external));
+                fs.configure_cache(cache_bytes, automatic, external);
+                if (!scratch.empty())
+                {
+                    fs.enable_staging(direct_cache_file::create_scratch(scratch, scratch_bytes));
+                }
                 serve(fs, argv[3]);
+                fs.sync();
+                auto s = fs.staging_stats();
+                auto r = external ? external->stats() : record_cache::statistics{};
+                std::cerr << R"({"dirty":)" << s.dirty << R"(,"peak":)" << s.peak << R"(,"staged":)" << s.staged
+                          << R"(,"replaced":)" << s.replaced << R"(,"bypass":)" << s.bypass << R"(,"dirty_hits":)"
+                          << s.hits << R"(,"drained":)" << s.drained << R"(,"runs":)" << s.runs << R"(,"proactive":)"
+                          << s.proactive << R"(,"pressure":)" << s.pressure << R"(,"failures":)" << s.failures
+                          << R"(,"tier_hits":)" << r.hits << R"(,"tier_writes":)" << r.writes << R"(,"tier_errors":)"
+                          << r.errors << R"(,"tier_corrupt":)" << r.corrupt << "}\n";
             }
-            if (fs.writable())
+            else if (fs.writable())
             {
                 fs.sync();
             }

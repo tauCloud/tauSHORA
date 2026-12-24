@@ -15,12 +15,15 @@ passed. Physical power-loss testing is still pending. Use disposable media for e
    zoned Btrfs and XFS, including paired HDD-backed XFS metadata.
 2. **Translated block volumes** support random overwrites and remain in maintenance.
 3. **[shoraFS](docs/shorafs.md)** has an experimental low-level FUSE mount on
-   native RAID with regular-file members. It supports nested directories, sparse
+   native RAID over Linux HM-SMR members or file emulators. It supports nested directories, sparse
    files, CoW extents, idle and pressure-driven zone collection, and a
    read-only checker.
    The [mounted cache controls](docs/shorafs.md#cache-and-collection) let
    callers warm and pin files or ranges alongside automatic hot-page admission.
-   An optional SSD tier stores verified clean copies. Writable mounts can
+   An optional SSD tier stores verified clean copies. A separate
+   [Optane staging area](docs/rfcs/0034-shorafs-t1.md) can absorb small
+   overwrites before HDD publication. See the [four-HC620 comparison](docs/shorafs-tiers.md).
+   Writable mounts can
    [defer physical reset](docs/rfcs/0029-shorafs-deferred-reset.md) after
    durable release. [95% occupancy tests](docs/shorafs-schedule.md) track
    grouped resets, physical headroom, journal FUA and checkpoint latency.

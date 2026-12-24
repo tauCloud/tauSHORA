@@ -159,6 +159,7 @@ int main(int argc, char** argv)
             {"shoraFS transactions", shorafs_tests},
             {"shoraFS cuts", shorafs_cut_tests},
             {"shoraFS GC and cache", shorafs_gc_tests},
+            {"shoraFS staging", shorafs_staging_tests},
             {"file zoned retire", file_zoned_retire_tests},
             {"timed device model", timed_device_tests},
             {"native timing-model smoke", native_model_smoke},

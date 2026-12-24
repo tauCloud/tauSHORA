@@ -48,8 +48,24 @@ private:
             // A pass can wait for durable media. Give foreground work
             // priority until an entire sampling interval passes idle.
             auto before = activity_;
-            wake_.wait_for(lock, stop, std::chrono::milliseconds(25), [] { return false; });
-            if (stop.stop_requested() || before != activity_ || checked == fs.transaction_)
+            auto interval = std::chrono::milliseconds(fs.staging_busy() ? 1 : 25);
+            wake_.wait_for(lock, stop, interval, [] { return false; });
+            if (stop.stop_requested())
+            {
+                return;
+            }
+            try
+            {
+                // Staging must make progress even during continuous foreground
+                // traffic. Never let an unsuccessful drain look like idle GC.
+                fs.writeback_step();
+            }
+            catch (...)
+            {
+                failure_ = std::current_exception();
+                return;
+            }
+            if (before != activity_ || checked == fs.transaction_ || fs.staging_busy())
             {
                 continue;
             }

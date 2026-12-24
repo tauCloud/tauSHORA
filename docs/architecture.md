@@ -22,7 +22,10 @@ What exists today:
   [Filesystem GC](rfcs/0028-shorafs-batch-gc.md) can pack extents from
   up to four zones and publish the logical releases with the mapping
   changes. Durable band ownership protects physical data until commit.
-  An idle worker shares the single request lock with the FUSE loop.
+  The maintenance thread shares the request lock with the FUSE loop.
+  It drains [optional dirty T1 pages](rfcs/0034-shorafs-t1.md) by age
+  and occupancy even under load. File and directory sync drain the
+  remainder before the native barrier. GC uses idle intervals.
   A separate [reset worker](rfcs/0029-shorafs-deferred-reset.md) holds
   retired bands out of allocation until member resets complete.
   [Publication scheduling](rfcs/0030-shorafs-scheduling.md) groups up to

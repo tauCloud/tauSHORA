@@ -19,6 +19,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("adapter_test", type=Path)
+    parser.add_argument("--shorafs-only", type=Path, help="only run the mounted Linux member and staging matrix")
     parser.add_argument("--ublk", type=Path, help="also exercise reserved export 31 through this VM daemon")
     parser.add_argument("--pool-block-budget-only", action="store_true",
                         help="exercise four-member RAID5 with the HC620 open-zone budget")
@@ -163,6 +164,51 @@ def main():
         return True
 
     from contextlib import ExitStack
+    if args.shorafs_only:
+        from shorafs import mounted, require
+        fs = args.shorafs_only.resolve(strict=True)
+        for layout in ("raid0", "raid10", "raid5", "raid6"):
+            with ExitStack() as stack, tempfile.TemporaryDirectory() as work:
+                members = [stack.enter_context(scratch(4096, 12, max_open=8, max_active=8, conventional=4))[1]
+                           for _ in range(4)]
+                for device in members:
+                    run("linux-member-create", "--confirm-empty", device)
+                run("native-array-create", layout, "fs-test", 8, "--stripe-unit-kib", 64, *members)
+                run("native-volume-create", "files", 6, *members)
+                subprocess.run([fs, "mkfs", "files", "--linux", *members], check=True)
+                point = Path(work) / "mnt"
+                point.mkdir()
+                stage = Path(work) / "dirty"
+                tier = Path(work) / "clean"
+                run("cache-file-create", tier, 128)
+                file = point / "data"
+                expected = bytearray(bytes(range(256)) * 2048)
+                with mounted(fs, members, point, "--linux", "--stage", stage, "262144",
+                             "--tier", tier, "--tier-direct", "--pace-resets") as proc:
+                    file.write_bytes(expected)
+                    conflict = subprocess.run([fs, "check", "files", "--linux", *members], capture_output=True)
+                    require(conflict.returncode > 0, "exclusive Linux member opened twice")
+                    with file.open("r+b", buffering=0) as handle:
+                        for offset, size, value in ((0, 65536, 11), (65534, 7, 12), (196608, 131072, 13),
+                                                    (131072, 4096, 14)):
+                            payload = bytes([value]) * size
+                            require(os.pwrite(handle.fileno(), payload, offset) == size, "short overwrite")
+                            expected[offset:offset + size] = payload
+                            require(os.pread(handle.fileno(), size, offset) == payload, "read after write")
+                        os.fsync(handle.fileno())
+                        require(os.pwrite(handle.fileno(), b"z" * 4096, 0) == 4096, "volatile overwrite")
+                    proc.kill()
+                    require(proc.wait(timeout=10) == -9, "daemon did not stop")
+                stage.unlink()
+                tier.unlink()
+                subprocess.run([fs, "check", "files", "--linux", *members], check=True)
+                with mounted(fs, members, point, "--linux"):
+                    data = file.read_bytes()
+                    require(data[4096:] == expected[4096:] and data[:4096] in (expected[:4096], b"z" * 4096),
+                            "committed bytes lost without T1")
+                print("PASS", layout, "Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, "
+                      "fsync, volatile overwrite, SIGKILL, T1 loss, check and remount", flush=True)
+        return
     if daemon:
         with ExitStack() as stack:
             members = [stack.enter_context(scratch(4096, 132, max_open=128, conventional=12))[1]

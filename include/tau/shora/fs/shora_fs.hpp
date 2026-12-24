@@ -28,7 +28,7 @@ public:
 
     static constexpr std::uint64_t root = 1;
     shora_fs(stripe_array& array, std::string volume, mode access, std::uint32_t metadata_pages = 0);
-    ~shora_fs() = default;
+    ~shora_fs();
     shora_fs(shora_fs&&) = delete;
     shora_fs& operator=(shora_fs&&) = delete;
     shora_fs(const shora_fs&) = delete;
@@ -63,6 +63,17 @@ public:
     byte_buffer read(std::uint64_t ino, std::uint64_t offset, std::size_t length) const;
     void write(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes);
     void sync();
+
+    // Exclusive, disposable scratch. Never replayed. Drained by sync().
+    struct staging_statistics
+    {
+        std::uint64_t capacity = 0, dirty = 0, peak = 0, staged = 0, replaced = 0, bypass = 0;
+        std::uint64_t hits = 0, drained = 0, runs = 0, proactive = 0, pressure = 0, failures = 0;
+    };
+
+    void enable_staging(std::shared_ptr<storage_device> scratch);
+    staging_statistics staging_stats() const;
+    bool writeback_step(); // One bounded, age/pressure-driven pass.
 
     // The same serialization as user requests applies to maintenance.
     struct statistics
@@ -107,6 +118,14 @@ private:
     friend class fs_maintenance;
     static constexpr std::uint32_t none = UINT32_MAX;
     static constexpr std::uint64_t page = 4096, run_bytes = 1_MiB;
+
+    struct staging;
+    std::unique_ptr<staging> stage_;
+    byte_buffer read_clean(std::uint64_t ino, std::uint64_t offset, std::size_t length) const;
+    void write_through(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes);
+    void drain_staged(std::uint64_t ino = 0);
+    void discard_staged(std::uint64_t ino);
+    bool staging_busy() const;
 
     struct extent
     {
