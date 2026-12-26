@@ -31,16 +31,16 @@ shora_fs::shora_fs(
     std::uint32_t metadata_pages,
     std::uint32_t format_version,
     std::shared_ptr<void> lease,
-    fsck_scan* scan,
-    read_index* bounded
+    fsck_scan* scan
 )
-    : scan_(scan)
+    : bounded_(access == mode::bounded_check ? std::make_unique<read_index>() : nullptr)
+    , scan_(scan)
     , version_(format_version)
     , array_(array)
     , volume_(std::move(volume))
     , index_("fs/" + volume_)
     , lease_(lease ? std::move(lease) : array.acquire_volume(volume_))
-    , writable_(access != mode::check)
+    , writable_(access != mode::check && !bounded_)
     , sectors_(page / array.block_size())
 {
     require(
@@ -103,8 +103,8 @@ shora_fs::shora_fs(
         );
     }
     live_.assign(streams_.size(), 0);
-    require(!bounded || (!writable_ && !scan_), errc::invalid, "invalid bounded read mode");
-    load(bounded);
+    require(!bounded_ || (!writable_ && !scan_), errc::invalid, "invalid bounded read mode");
+    load(bounded_.get());
     if (version_ != 3)
     {
         live_ = live_sectors();
@@ -114,7 +114,7 @@ shora_fs::shora_fs(
         counters_.live += entry.second.info.allocated;
         entry.second.version = transaction_;
     }
-    if (access != mode::check)
+    if (access != mode::check && !bounded_)
     {
         history_.resize(8192);
         configure_cache(16_MiB);
@@ -621,6 +621,10 @@ void shora_fs::load(read_index* bounded)
         if (version_ == 3)
         {
             load_tree(item, data, mark, claimed);
+            if (bounded)
+            {
+                counters_.live = checked_add(counters_.live, item.info.allocated);
+            }
             continue;
         }
         while (data != none)

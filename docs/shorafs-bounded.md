@@ -4,7 +4,8 @@ For a one-pass inventory or occasional file export, a caller can hold a
 `shora_fs::bounded_reader`. It uses the existing exclusive volume lease and
 performs a full live-data check before returning any records. No scratch
 storage, persistent index, file count limit or format change is required.
-Normal mounts, FUSE, check and repair retain their current namespace maps.
+The same reader backs the optional `shora_fs::mode::bounded_check` interface.
+Ordinary mounts, checks and repairs retain their existing namespace maps.
 
 Use [`shora fs list` and `shora fs read`](shorafs-operations.md#low-memory-inventory-and-range-export)
 to stream metadata and file ranges directly from an offline set.
@@ -27,6 +28,23 @@ Format 2. It cannot publish or repair anything.
   `bounded_reader::max_read` (16 MiB). Stream larger files in chunks.
   Discard incomplete exports on error. Archive names as data, using a
   reversible encoding for arbitrary bytes.
+
+## Paged directories
+
+In `bounded_check`, use `open_directory`, `read_directory` and
+`close_directory` in place of the whole-directory `list` call. Each open
+handle owns its position in the immutable inode chain and up to 64 child
+slot numbers. The volume shares one decoded page. Names are returned in
+descending inode order after `.` and `..`. An offset counts returned entries.
+A short reply can resume in the same page. After another handle evicts it,
+the saved slot numbers let the reader reconstruct only that page. Seeking
+back across a page boundary can require a scan from the head of the chain.
+An interrupted scan leaves the old cursor usable.
+
+The fixed-size page and sparse anchors bound the namespace retained by
+the mount. Open handles still have a per-handle cost. Avoid building a
+full list in a client that needs streaming access. The API rejects file
+cache configuration and mutations in this mode.
 
 ## Verification and working space
 

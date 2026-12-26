@@ -11,6 +11,11 @@ void shora_fs::configure_cache(
     bool recent_writes
 )
 {
+    if (bounded_)
+    {
+        require(!bytes && !tier && !recent_writes, errc::unsupported, "file caching disabled in bounded mode");
+        return;
+    }
     require(
         !recent_writes || (tier && automatic && bytes >= page && format_version() == 3),
         errc::invalid,
@@ -84,6 +89,7 @@ void shora_fs::cache_file(
     std::optional<std::uint64_t> length
 )
 {
+    require(!bounded_, errc::unsupported, "file caching disabled in bounded mode");
     if (action == selection::pin || action == selection::prefetch)
     {
         require_live();

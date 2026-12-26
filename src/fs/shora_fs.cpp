@@ -13,6 +13,10 @@ bool shora_fs::valid_name(const std::string& name)
 
 std::optional<shora_fs::file> shora_fs::stat(std::uint64_t ino) const
 {
+    if (bounded_)
+    {
+        return bounded_stat(ino);
+    }
     if (ino == root)
     {
         return root_info_;
@@ -27,11 +31,25 @@ std::optional<shora_fs::file> shora_fs::stat(std::uint64_t ino) const
 
 void shora_fs::directory(std::uint64_t ino) const
 {
+    if (bounded_)
+    {
+        const auto dir = stat(ino);
+        require(dir && dir->directory, errc::invalid, "not a directory");
+        return;
+    }
     require(ino == root || (nodes_.contains(ino) && nodes_.at(ino).info.directory), errc::invalid, "not a directory");
 }
 
 std::size_t shora_fs::extent_count(std::uint64_t ino) const
 {
+    if (bounded_)
+    {
+        require_live();
+        const auto item = require_value(cold_inode(*bounded_, ino), errc::invalid, "missing inode");
+        std::size_t result = 0;
+        walk_tree(item, [&](const extent&) { ++result; });
+        return result;
+    }
     const auto& item = nodes_.at(ino);
     auto count = item.data.size();
     if (item.tree_root != none)
@@ -43,6 +61,7 @@ std::size_t shora_fs::extent_count(std::uint64_t ino) const
 
 std::vector<shora_fs::file> shora_fs::list(std::uint64_t parent) const
 {
+    require(!bounded_, errc::unsupported, "use paged directory access in bounded mode");
     directory(parent);
     std::vector<file> out;
     for (auto it = names_.lower_bound(key{parent, {}}); it != names_.end() && it->get().parent == parent; ++it)
@@ -54,6 +73,10 @@ std::vector<shora_fs::file> shora_fs::list(std::uint64_t parent) const
 
 std::optional<shora_fs::file> shora_fs::lookup(const std::string& name, std::uint64_t parent) const
 {
+    if (bounded_)
+    {
+        return bounded_lookup(name, parent);
+    }
     directory(parent);
     auto it = names_.find(key{parent, name});
     if (it == names_.end())

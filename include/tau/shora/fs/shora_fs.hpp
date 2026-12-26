@@ -21,7 +21,10 @@ public:
     {
         format,
         mount,
-        check
+        check,
+        // Format 3 only. Full check, then on-demand lookups. Use directory
+        // handles (descending inode order) instead of materializing list().
+        bounded_check
     };
 
     // Format 3 stores numeric IDs, permission bits and signed Unix nanoseconds.
@@ -66,7 +69,7 @@ public:
 
     std::size_t entry_count() const
     {
-        return nodes_.size();
+        return bounded_ ? bounded_->count : nodes_.size();
     }
 
     // Also check before serving a frontend cache hit without calling read().
@@ -350,8 +353,28 @@ private:
         std::vector<anchor> anchors;
         std::size_t count = 0, stride = 1, passes = 0;
         void add(std::uint64_t ino, std::uint32_t slot);
+
+        // Stable under the exclusive, read-only lease. One position per
+        // handle and just one decoded name page for the entire mount.
+        struct position
+        {
+            std::uint64_t parent = root, start = UINT64_MAX, previous = 0;
+            std::uint32_t next = none, count = 0;
+            std::array<std::uint32_t, 64> slots{};
+        };
+
+        struct directory_page
+        {
+            std::uint64_t ino = 0;
+            position cursor;
+            std::vector<directory_entry> entries;
+        };
+
+        std::map<std::pair<std::uint64_t, std::uint64_t>, position> handles;
+        directory_page last;
     };
 
+    std::unique_ptr<read_index> bounded_;
     fsck_scan* scan_ = nullptr;
     shora_fs(
         stripe_array& array,
@@ -360,8 +383,7 @@ private:
         std::uint32_t metadata_pages,
         std::uint32_t format_version,
         std::shared_ptr<void> lease,
-        fsck_scan* scan,
-        read_index* bounded = nullptr
+        fsck_scan* scan
     );
     void finish_slot(decoder& d, std::uint32_t slot = none) const;
 
@@ -694,6 +716,21 @@ private:
     ) const;
     std::optional<inode> cold_inode(const read_index& index, std::uint64_t ino) const;
     void validate_bounded(read_index& index);
+    file describe(inode item) const;
+    std::optional<file> bounded_stat(std::uint64_t ino) const;
+    std::optional<file> bounded_lookup(std::string_view name, std::uint64_t parent) const;
+    byte_buffer bounded_read(std::uint64_t ino, std::uint64_t offset, std::size_t length) const;
+    void bounded_directory(
+        std::uint64_t ino,
+        std::uint64_t handle,
+        std::uint64_t offset,
+        std::vector<directory_entry>& out
+    ) const;
+    read_index::directory_page directory_page(
+        std::uint64_t ino,
+        const read_index::position& saved,
+        std::uint64_t start
+    ) const;
     std::array<std::uint8_t, 60> read_slot(std::uint32_t slot, stripe_array::pair_scan* scan = nullptr) const;
     byte_buffer context(
         std::uint32_t version,
@@ -745,9 +782,7 @@ private:
 // No writes, scratch files or mount map. Stat and lookup return owned copies.
 class shora_fs::bounded_reader
 {
-    read_index index_;
     shora_fs fs_;
-    file describe(inode item) const;
 
 public:
     static constexpr std::size_t max_read = 16_MiB; // After clipping at EOF.
@@ -755,22 +790,22 @@ public:
 
     std::size_t entry_count() const
     {
-        return index_.count;
+        return fs_.entry_count();
     }
 
     std::size_t anchors() const
     {
-        return index_.anchors.size();
+        return fs_.bounded_->anchors.size();
     }
 
     std::size_t stride() const
     {
-        return index_.stride;
+        return fs_.bounded_->stride;
     }
 
     std::size_t validation_passes() const
     {
-        return index_.passes;
+        return fs_.bounded_->passes;
     }
 
     std::optional<file> stat(std::uint64_t ino) const;

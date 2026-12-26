@@ -134,6 +134,199 @@ void exercise(unsigned format)
     fs.close_directory(empty, 7);
 }
 
+// A bounded reader follows the descending inode chain. Use the ordinary
+// checked namespace as the independent oracle and sort only in this test.
+listing descending(const shora_fs& fs, std::uint64_t ino)
+{
+    auto rows = snapshot(fs, ino);
+    std::ranges::sort(std::span(rows).subspan(2), std::greater<>(), &shora_fs::file::ino);
+    return rows;
+}
+
+void bounded_handles()
+{
+    using mode = shora_fs::mode;
+    constexpr auto index = "fs/view";
+    v9_rig rig({raid_layout::mirror, 2}, 10, 128_MiB, {4096, 512, 512, 0, 0});
+    std::uint64_t a = 0;
+    std::uint64_t b = 0;
+    std::uint64_t nested = 0;
+    std::uint64_t payload = 0;
+    const byte_buffer data(128_KiB, 0x62);
+    {
+        auto array = rig.create(8);
+        array->create_volume("view", 8);
+        shora_fs fs(*array, "view", mode::format, 512, 3);
+        a = fs.mkdir("one").ino;
+        b = fs.mkdir("two").ino;
+        nested = fs.mkdir("nested", b).ino;
+        for (unsigned i = 0; i < 192; ++i)
+        {
+            auto name = std::string(252, 'k') + std::to_string(i + 100);
+            fs.create(name, a);
+            fs.create(name, b);
+        }
+        fs.unlink(std::string(252, 'k') + "142", a);
+        payload = fs.create("data", a).ino;
+        fs.write(payload, 4096, data);
+        fs.sync();
+        array->checkpoint();
+    }
+    rig.restart();
+    auto array = rig.open(false);
+    listing root;
+    listing first;
+    listing second;
+    listing empty;
+    shora_fs::statistics usage;
+    {
+        shora_fs checked(*array, "view", mode::check);
+        root = descending(checked, shora_fs::root);
+        first = descending(checked, a);
+        second = descending(checked, b);
+        empty = descending(checked, nested);
+        usage = checked.stats();
+    }
+    const auto before = rig.metadata.scheduler->events;
+    {
+        shora_fs fs(*array, "view", mode::bounded_check);
+        const auto live = fs.stats();
+        check(
+            !fs.writable() && fs.entry_count() == 387 && fs.format_version() == 3 && live.live == data.size()
+                && live.live == usage.live && live.reserve == usage.reserve && live.capacity == usage.capacity
+                && live.written == usage.written,
+            "bounded mount statfs"
+        );
+        check(
+            !fs.cache_stats().capacity_bytes && !fs.staging_stats().capacity && !fs.maintain() && !fs.writeback_step()
+                && !fs.prepare_read_hint(payload, 4096, 4096),
+            "bounded mount must stay cold"
+        );
+        check(
+            fs.directory_empty(nested) && !fs.directory_empty(a) && !fs.directory_empty(shora_fs::root),
+            "bounded emptiness"
+        );
+        const auto saved = require_value(fs.lookup("data", a), errc::corrupt, "missing test file");
+        check(
+            saved.ino == payload && saved.allocated == data.size() && saved.attrs == first.at(2).attrs
+                && fs.extent_count(payload) == 1 && !fs.lookup("data", b),
+            "bounded metadata"
+        );
+        check(
+            fs.read(payload, 4096, data.size() + 1) == data && fs.read(payload, 4095, 2) == byte_buffer{0, 0x62},
+            "bounded read"
+        );
+        fs.touch_access(a);
+        fs.touch_access(payload);
+        check(
+            fs.stat(payload).value().attrs == saved.attrs && fs.stat(a).value().attrs == root.back().attrs,
+            "read-only calls changed atime"
+        );
+        fs.configure_cache(0);
+        fs.configure_split_cache(0);
+        fs.clear_cache();
+        rejects([&] { fs.configure_cache(4_KiB); });
+        rejects([&] { fs.configure_split_cache(4_KiB); });
+        rejects([&] { fs.cache_file(payload, shora_fs::selection::drop); });
+        rejects([&] { fs.list(a); });
+        rejects([&] { fs.sync(); });
+        rejects([&] { fs.collect(); });
+        rejects([&] { fs.grow_metadata(1024); });
+        rejects([&] { fs.enable_append_batching(); });
+        rejects([&] { fs.enable_staging({}); });
+        rejects([&] { fs.write(payload, 0, data); });
+        rejects([&] { fs.truncate(payload, 0); });
+        rejects([&] { fs.set_attributes(payload, {}); });
+        rejects([&] { fs.open_directory(payload, 0); });
+        fs.open_directory(shora_fs::root, 1);
+        fs.open_directory(a, 1);
+        fs.open_directory(a, 2);
+        fs.open_directory(b, 1);
+        fs.open_directory(nested, 1);
+        rejects([&] { fs.open_directory(a, 1); });
+        rejects([&] { fs.unlink("data", a); });
+        rejects([&] { fs.rename("data", "gone", a, b); });
+        std::vector<shora_fs::directory_entry> page;
+        fs.read_directory(a, 1, 0, page);
+        check(page.size() == 66 && page.at(2).ino == payload, "first bounded page");
+        const auto warm = array->index_stats(index);
+        for (unsigned i = 1; i < 66; ++i)
+        {
+            fs.read_directory(a, 1, i, page);
+            check(page.size() == 66 - i && page.front().ino == first.at(i).ino, "short reply advances within page");
+        }
+        const auto after = array->index_stats(index);
+        check(warm.reads == after.reads && warm.hits == after.hits, "short replies must not restart scanning");
+        // Evict a partially consumed page. Resume from saved slots after
+        // a different handle has scanned a later page or another parent.
+        for (unsigned i : {2U, 66U, 130U, 65U, 0U, 197U, 1U, 192U})
+        {
+            fs.read_directory(a, 2, i, page);
+            fs.read_directory(b, 1, i, page);
+            fs.read_directory(a, 1, 65, page);
+            check(page.size() == 1 && page.front().ino == first.at(65).ino, "interleaved bounded readers");
+        }
+        verify(fs, shora_fs::root, 1, root);
+        verify(fs, nested, 1, empty);
+        verify(fs, b, 1, second);
+        verify(fs, a, 2, first);
+        fs.close_directory(a, 2);
+        rejects([&] { fs.read_directory(a, 2, 0, page); });
+        fs.open_directory(a, 2);
+        verify(fs, a, 2, first);
+        // A leaf failure while filling a later page must never commit
+        // a partially advanced cursor. Repair the simulated page and retry.
+        paged_index::index_payload part{};
+        bool found = false;
+        for (std::uint64_t key = 0; key < array->index_stats(index).entries; key += 2)
+        {
+            part = array->index_get(index, key).value();
+            decoder d{part};
+            if (d.u8() == 1 && d.u64() == first.at(106).ino)
+            {
+                found = true;
+                break;
+            }
+        }
+        check(found, "missing directory fault target");
+        auto flip = [&]
+        {
+            for (auto& disk : rig.metadata.media)
+            {
+                bool touched = false;
+                for (auto& [key, bytes] : disk->pages)
+                {
+                    if (!std::ranges::search(*bytes, std::string_view("tauSHORA-index-page")).empty()
+                        && !std::ranges::search(*bytes, part).empty())
+                    {
+                        disk->corrupt((key + 1) * v9_media::page_size - 1);
+                        touched = true;
+                    }
+                }
+                check(touched, "missing directory leaf");
+            }
+            array->set_index_cache_pages(index, 1);
+            check(array->index_get(index, 0).has_value(), "evict metadata leaf");
+            array->set_index_cache_pages(index, 64);
+        };
+        fs.read_directory(a, 1, 0, page);
+        flip();
+        rejects([&] { fs.read_directory(a, 1, 66, page); });
+        flip();
+        fs.read_directory(a, 1, 66, page);
+        check(page.size() == 64 && page.front().ino == first.at(66).ino, "retry after metadata failure");
+        verify(fs, a, 1, first);
+        // Leave open handles during destruction to exercise unmount.
+    }
+    shora_fs reopened(*array, "view", mode::bounded_check);
+    std::vector<shora_fs::directory_entry> page;
+    rejects([&] { reopened.read_directory(a, 1, 0, page); });
+    check(
+        reopened.read(payload, 4096, data.size()) == data && before == rig.metadata.scheduler->events,
+        "read-only unmount wrote data or leaked a lease"
+    );
+}
+
 void interrupted_rename()
 {
     v9_rig source({raid_layout::raid10, 4}, 12, 128_MiB, {4096, 512, 512, 0, 0});
@@ -195,6 +388,7 @@ void shorafs_directory_tests()
 {
     exercise(2);
     exercise(3);
+    bounded_handles();
     interrupted_rename();
 }
 } // namespace tau::shora::test

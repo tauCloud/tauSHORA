@@ -79,12 +79,37 @@ struct shora_fs::directory_view
 bool shora_fs::directory_empty(std::uint64_t ino) const
 {
     directory(ino);
+    if (bounded_)
+    {
+        auto previous = next_;
+        for (auto slot = head_; slot != none;)
+        {
+            if (decode_inode(slot, previous).info.parent == ino)
+            {
+                return false;
+            }
+        }
+        return true;
+    }
     const auto first = names_.lower_bound(key{ino, {}});
     return first == names_.end() || first->get().parent != ino;
 }
 
 void shora_fs::open_directory(std::uint64_t ino, std::uint64_t handle)
 {
+    if (bounded_)
+    {
+        const auto dir = require_value(stat(ino), errc::invalid, "missing directory");
+        require(dir.directory, errc::invalid, "not a directory");
+        read_index::position cursor;
+        cursor.parent = dir.parent;
+        require(
+            bounded_->handles.emplace(std::pair{ino, handle}, cursor).second,
+            errc::invalid,
+            "duplicate directory handle"
+        );
+        return;
+    }
     directory(ino);
     const auto parent = ino == root ? root : nodes_.at(ino).info.parent;
     std::shared_ptr<directory_view> view;
@@ -118,6 +143,15 @@ void shora_fs::open_directory(std::uint64_t ino, std::uint64_t handle)
 
 void shora_fs::close_directory(std::uint64_t ino, std::uint64_t handle) noexcept
 {
+    if (bounded_)
+    {
+        bounded_->handles.erase({ino, handle});
+        if (bounded_->handles.empty())
+        {
+            bounded_->last = {};
+        }
+        return;
+    }
     views_.erase({ino, handle});
 }
 
@@ -128,6 +162,11 @@ void shora_fs::read_directory(
     std::vector<directory_entry>& out
 ) const
 {
+    if (bounded_)
+    {
+        bounded_directory(ino, handle, offset, out);
+        return;
+    }
     const auto it = views_.find({ino, handle});
     require(it != views_.end(), errc::invalid, "unknown directory handle");
     const auto& view = *it->second;
@@ -157,6 +196,103 @@ void shora_fs::read_directory(
     if (prefix)
     {
         out[prefix - 1] = {view.parent, true, ".."};
+    }
+}
+
+// Cookies are directory-local ordinals, not physical slots. A forward
+// iterator follows the checked inode chain once. A backward seek outside
+// its saved page starts again at the immutable head.
+shora_fs::read_index::directory_page shora_fs::directory_page(
+    std::uint64_t ino,
+    const read_index::position& saved,
+    std::uint64_t start
+) const
+{
+    read_index::directory_page page;
+    page.ino = ino;
+    auto& current = page.cursor;
+    page.entries.reserve(current.slots.size());
+    auto append = [&](file& info) { page.entries.push_back({info.ino, info.directory, std::move(info.name)}); };
+    if (start == saved.start)
+    {
+        // A different handle evicted this page after a short reply. Read
+        // only saved children, even for a sparsely populated directory.
+        current = saved;
+        auto previous = next_;
+        for (std::size_t i = 0; i < current.count; ++i)
+        {
+            auto slot = current.slots[i];
+            auto item = decode_inode(slot, previous);
+            require(item.info.parent == ino, errc::corrupt, "changed directory entry");
+            append(item.info);
+        }
+        return page;
+    }
+    current.parent = saved.parent;
+    current.start = start;
+    current.next = head_;
+    current.previous = next_;
+    std::uint64_t rank = 0;
+    if (start > saved.start)
+    {
+        current.next = saved.next;
+        current.previous = saved.previous;
+        rank = saved.start + saved.count;
+    }
+    while (current.next != none && current.count < current.slots.size())
+    {
+        const auto slot = current.next;
+        auto item = decode_inode(current.next, current.previous);
+        if (item.info.parent == ino)
+        {
+            if (rank >= start)
+            {
+                current.slots[current.count++] = slot;
+                append(item.info);
+            }
+            ++rank;
+        }
+    }
+    return page;
+}
+
+void shora_fs::bounded_directory(
+    std::uint64_t ino,
+    std::uint64_t handle,
+    std::uint64_t offset,
+    std::vector<directory_entry>& out
+) const
+{
+    require_live();
+    auto it = bounded_->handles.find({ino, handle});
+    require(it != bounded_->handles.end(), errc::invalid, "unknown directory handle");
+    if (offset >= bounded_->count + 2)
+    {
+        out.clear();
+        return;
+    }
+    auto& saved = it->second;
+    const auto prefix = offset < 2 ? 2 - offset : 0;
+    const auto child = offset < 2 ? 0 : offset - 2;
+    const auto skip = child % saved.slots.size();
+    const auto start = child - skip;
+    auto& last = bounded_->last;
+    if (last.ino != ino || last.cursor.start != start)
+    {
+        // Do not publish a partial scan after a failed read or allocation.
+        last = directory_page(ino, saved, start);
+    }
+    saved = last.cursor;
+    const auto entries = std::span(last.entries).subspan(std::min(skip, last.entries.size()));
+    out.resize(prefix + entries.size());
+    std::ranges::copy(entries, std::span(out).subspan(prefix).begin());
+    if (!offset)
+    {
+        out[0] = {ino, true, "."};
+    }
+    if (prefix)
+    {
+        out[prefix - 1] = {saved.parent, true, ".."};
     }
 }
 

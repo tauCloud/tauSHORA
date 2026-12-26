@@ -998,6 +998,10 @@ bool shora_fs::writeback_step()
 
 byte_buffer shora_fs::read(std::uint64_t ino, std::uint64_t offset, std::size_t length) const
 {
+    if (bounded_)
+    {
+        return bounded_read(ino, offset, length);
+    }
     require_live();
     // Classify the original request before clipping at EOF or splitting
     // it around staged pages. A single clean fragment is not a new read.

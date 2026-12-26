@@ -142,41 +142,38 @@ void shora_fs::validate_bounded(read_index& index)
 }
 
 shora_fs::bounded_reader::bounded_reader(stripe_array& array, std::string volume)
-    : fs_(array, std::move(volume), mode::check, 0, 3, {}, nullptr, &index_)
+    : fs_(array, std::move(volume), mode::bounded_check)
 {
 }
 
-shora_fs::file shora_fs::bounded_reader::describe(inode item) const
+shora_fs::file shora_fs::describe(inode item) const
 {
-    fs_.walk_tree(
-        item,
-        [&](const extent& run) { item.info.allocated = checked_add(item.info.allocated, run.physical()); }
-    );
+    walk_tree(item, [&](const extent& run) { item.info.allocated = checked_add(item.info.allocated, run.physical()); });
     return std::move(item.info);
 }
 
-std::optional<shora_fs::file> shora_fs::bounded_reader::stat(std::uint64_t ino) const
+std::optional<shora_fs::file> shora_fs::bounded_stat(std::uint64_t ino) const
 {
-    fs_.require_live();
+    require_live();
     if (ino == root)
     {
-        return fs_.root_info_;
+        return root_info_;
     }
-    if (auto item = fs_.cold_inode(index_, ino))
+    if (auto item = cold_inode(*bounded_, ino))
     {
         return describe(std::move(*item));
     }
     return {};
 }
 
-std::optional<shora_fs::file> shora_fs::bounded_reader::lookup(std::string_view name, std::uint64_t parent) const
+std::optional<shora_fs::file> shora_fs::bounded_lookup(std::string_view name, std::uint64_t parent) const
 {
     const auto directory = stat(parent);
     require(directory && directory->directory, errc::invalid, "not a directory");
-    auto previous = fs_.next_;
-    for (auto slot = fs_.head_; slot != none;)
+    auto previous = next_;
+    for (auto slot = head_; slot != none;)
     {
-        auto item = fs_.decode_inode(slot, previous);
+        auto item = decode_inode(slot, previous);
         if (item.info.parent == parent && item.info.name == name)
         {
             return describe(std::move(item));
@@ -191,21 +188,36 @@ void shora_fs::bounded_reader::visit(const std::function<void(const file&)>& fn)
     auto previous = fs_.next_;
     for (auto slot = fs_.head_; slot != none;)
     {
-        fn(describe(fs_.decode_inode(slot, previous)));
+        fn(fs_.describe(fs_.decode_inode(slot, previous)));
     }
 }
 
-byte_buffer shora_fs::bounded_reader::read(std::uint64_t ino, std::uint64_t offset, std::size_t length) const
+byte_buffer shora_fs::bounded_read(std::uint64_t ino, std::uint64_t offset, std::size_t length) const
 {
-    fs_.require_live();
-    const auto item = require_value(fs_.cold_inode(index_, ino), errc::invalid, "missing file");
+    require_live();
+    const auto item = require_value(cold_inode(*bounded_, ino), errc::invalid, "missing file");
     require(!item.info.directory, errc::invalid, "not a regular file");
     if (!length || offset >= item.info.size)
     {
         return {};
     }
     const auto bytes = std::min<std::uint64_t>(length, item.info.size - offset);
-    require(bytes <= max_read, errc::bounds, "bounded read is too large");
-    return fs_.read_tree(item, offset, offset + bytes);
+    require(bytes <= bounded_reader::max_read, errc::bounds, "bounded read is too large");
+    return read_tree(item, offset, offset + bytes);
+}
+
+std::optional<shora_fs::file> shora_fs::bounded_reader::stat(std::uint64_t ino) const
+{
+    return fs_.stat(ino);
+}
+
+std::optional<shora_fs::file> shora_fs::bounded_reader::lookup(std::string_view name, std::uint64_t parent) const
+{
+    return fs_.bounded_lookup(name, parent);
+}
+
+byte_buffer shora_fs::bounded_reader::read(std::uint64_t ino, std::uint64_t offset, std::size_t length) const
+{
+    return fs_.read(ino, offset, length);
 }
 } // namespace tau::shora
