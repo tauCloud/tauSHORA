@@ -1,0 +1,45 @@
+{
+  "fio": "fio-3.36",
+  "engine": "null",
+  "file_stacks": 4,
+  "sha256_offset_le64": [
+    "b92e66d532d9aa81152dc18054baff17ac4451fe1295bd6f660b717fcc6d5f81",
+    "566c8063e50e1afce31967cbd705b929808f99a56e984d70c2949ca7d358feef",
+    "c7343f5096099ab4f678edddf89bc76b4a0ec719b42f5851b619a2162c8805e5",
+    "d205a3046a8bbd743b7b88a7723dcdd023a3e601d8194020f5de3eb8713134c1"
+  ],
+  "equal_read_prefix": true,
+  "equal_write_prefix": true,
+  "qd1": {
+    "reads": 9251,
+    "overlap": 0,
+    "shard_reads": 9230,
+    "shard_hits": 21
+  },
+  "qd32": {
+    "reads": 122405,
+    "overlap": 116542,
+    "shard_reads": 13140,
+    "shard_hits": 109265
+  },
+  "qd32_other_seed": {
+    "reads": 122405,
+    "overlap": 1675,
+    "shard_reads": 122166,
+    "shard_hits": 239
+  },
+  "qd32_no_stripe_cache": {
+    "reads": 122405,
+    "overlap": 116542,
+    "shard_reads": 122405,
+    "shard_hits": 0
+  },
+  "qd32_no_overwrites": {
+    "reads": 122405,
+    "overlap": 0,
+    "shard_reads": 122179,
+    "shard_hits": 226
+  },
+  "qd1_tier_fills": 9204,
+  "qd32_tier_fills": 114198
+}

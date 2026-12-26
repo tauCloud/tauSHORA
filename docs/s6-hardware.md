@@ -16,7 +16,10 @@ incomplete attempts. The [historical comparison](evidence/s6-hc620/comparison.zh
 requires three verified repetitions per cell. The [traffic analysis](evidence/s6-hc620/traffic.zh-CN.md)
 and [latency phases](evidence/s6-hc620/tails.zh-CN.md) also report
 single verified runs. [SHA256SUMS](evidence/s6-hc620/SHA256SUMS)
-covers the public data and generated reports.
+covers the public data and generated reports. In the [RAID10
+random-read case study](s6-read-profile.zh-CN.md), the common fio seed
+can put previously packed pages near each other on disk. Queue depth
+and locality change together. Compare repeat-read cache hits separately.
 
 ## Hardware and software
 
