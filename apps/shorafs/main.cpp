@@ -948,6 +948,7 @@ struct frontend_options
 {
     bool trace = false;
     bool parallel_reads = false;
+    bool nearby_mirror_reads = false;
     unsigned workers = 1;
     unsigned uring_depth = 0;
     std::unique_ptr<cli::fair_requests> fair;
@@ -967,6 +968,10 @@ void begin_report(const frontend_options& frontend)
     if (frontend.parallel_reads)
     {
         out << R"(,"parallel_reads":1)";
+    }
+    if (frontend.nearby_mirror_reads)
+    {
+        out << R"(,"nearby_mirror_reads":1)";
     }
     if (frontend.fair)
     {
@@ -1242,6 +1247,11 @@ int main(int argc, char** argv)
             {
                 frontend.trace = true;
             }
+            else if (op == "mount" && option == "--nearby-mirror-reads")
+            {
+                require(!frontend.nearby_mirror_reads, errc::invalid, "duplicate --nearby-mirror-reads");
+                frontend.nearby_mirror_reads = true;
+            }
             else if (op == "mount" && option == "--parallel-reads")
             {
                 require(!frontend.parallel_reads, errc::invalid, "duplicate --parallel-reads");
@@ -1386,11 +1396,13 @@ int main(int argc, char** argv)
             "[--batch-appends|--pipeline-writes [--append-window-mib N] [--defer-band-close]] "
             "[--tier-recent-writes] "
             "[--pace-resets] [--trace-requests] [--request-stats] [--workers N] [--fuse-uring-depth N] "
-            "[--fair-requests|--adaptive-requests] [--read-ahead BYTES|--parallel-reads] MEMBERS..."
+            "[--fair-requests|--adaptive-requests] [--read-ahead BYTES|--parallel-reads] "
+            "[--nearby-mirror-reads] MEMBERS..."
         );
         const bool writable = op != "check" && !read_only;
         std::vector<std::string> paths(argv + first, argv + argc);
         array_options options;
+        options.nearby_mirror_reads = frontend.nearby_mirror_reads;
         if (index_pages)
         {
             options.index_cache_pages = index_pages;
@@ -1412,6 +1424,12 @@ int main(int argc, char** argv)
             const auto version = header.u32();
             require(version >= 1 && version <= 3, errc::unsupported, "unknown shoraFS format");
             require(!cache_edits || version == 3, errc::invalid, "--stage-tree-cache requires Format 3");
+            require(
+                !frontend.nearby_mirror_reads
+                    || (version == 3 && source.group_info().config.layout == raid_layout::raid10),
+                errc::invalid,
+                "--nearby-mirror-reads requires Format 3 on RAID10"
+            );
             require(!frontend.parallel_reads || version == 3, errc::invalid, "--parallel-reads requires Format 3");
             require(version != 1 || op == "mount", errc::read_only, "format 1 is read-only");
             require(
@@ -1440,7 +1458,7 @@ int main(int argc, char** argv)
                 shora_fs reader(source, argv[2], shora_fs::mode::check);
                 reader.configure_cache(cache_bytes, automatic);
                 serve(reader, source, argv[2], argv[3], frontend, physical);
-                if (frontend.stats)
+                if (frontend.stats || frontend.nearby_mirror_reads)
                 {
                     begin_report(frontend);
                     std::cerr << "}\n";

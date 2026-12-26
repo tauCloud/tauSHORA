@@ -162,7 +162,9 @@ test a bounded sequential read window with `--read-ahead 65536`.
 For random reads on writable Format 3, try
 [`--parallel-reads`](shorafs-parallel-reads.md) with multiple workers
 and no read-ahead. [Request statistics](shorafs-request-stats.md)
-measure the unlocked interval separately.
+measure the unlocked interval separately. On Format 3 RAID10,
+[`--nearby-mirror-reads`](native-read-choice.md) can choose between
+two idle members using their last issued read positions.
 [Frontend tests](shorafs-frontend.md) distinguish concurrent dispatch
 from serialization of filesystem transactions. On libfuse 3.18 or newer,
 [`--fuse-uring-depth 4`](shorafs-fuse-uring.md) requests an alternate

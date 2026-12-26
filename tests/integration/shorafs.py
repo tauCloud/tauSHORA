@@ -314,6 +314,7 @@ def stripe_staging(directory):
         for _ in range(2):
             subprocess.run([fs, "upgrade", "files", *members], check=True)
             check_format(3)
+        reject_recent(["--nearby-mirror-reads", "--stage", stage, "2097152"])
         for flags in (parallel[:1], [parallel[0], *parallel], ["--read-only", *parallel],
                       ["--no-stripe-cache", *parallel], ["--read-ahead", "65536", *parallel]):
             rejected = subprocess.run([fs, "mount", "files", point, *flags, *members], capture_output=True, timeout=15)
@@ -451,6 +452,49 @@ def stripe_staging(directory):
         print("PASS parallel hints, ordinary and FIFO readmission, concurrent writes and cold remount")
 
 
+def nearby_mirrors(directory):
+    cli, fs = directory / "shora", directory / "shorafs"
+    with tempfile.TemporaryDirectory(prefix="shorafs-mirrors-") as work:
+        root = Path(work)
+        point = root / "mount"
+        point.mkdir()
+        members = [root / f"disk-{i}" for i in range(4)]
+        for m in members:
+            subprocess.run([cli, "native-member-create", m, "4", "8", "64", "4096"],
+                           check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([cli, "native-array-create", "raid10", "mirrors", "5", "--format", "9",
+                        "--stripe-unit-kib", "64", *members], check=True)
+        subprocess.run([cli, "native-volume-create", "files", "4", *members], check=True)
+        subprocess.run([fs, "mkfs", "files", *members], check=True)
+        flag = "--nearby-mirror-reads"
+
+        def reject(*args):
+            result = subprocess.run([fs, *args, *members], capture_output=True, timeout=15)
+            require(result.returncode > 0 and not point.is_mount(), "invalid mirror option accepted")
+
+        reject("mount", "files", point, flag)
+        subprocess.run([fs, "upgrade", "files", *members], check=True)
+        reject("mount", "files", point, flag, flag)
+        reject("check", "files", flag)
+        expected = b"".join(bytes([i]) * 4096 for i in range(256))
+        file = point / "data"
+        for i, flags in enumerate((["--workers", "4", "--parallel-reads"], ["--read-only", "--read-ahead", "65536"])):
+            log = root / f"mirror-{i}"
+            with log.open("xb") as out, mounted(fs, members, point, flag, *flags, stats=out):
+                if not i:
+                    with file.open("wb", buffering=0) as handle:
+                        require(handle.write(expected) == len(expected), "short data file")
+                        os.fsync(handle.fileno())
+                with file.open("rb", buffering=0) as handle:
+                    for page in (0, 224, 64, 160, 48, 112, 16, 96):
+                        off = page * 4096
+                        require(os.pread(handle.fileno(), 4096, off) == expected[off:off + 4096], "mirror read")
+            require(json.loads(log.read_text().splitlines()[-1])["nearby_mirror_reads"] == 1, "missing policy")
+        with mounted(fs, list(reversed(members)), point, "--read-only"):
+            require(file.read_bytes() == expected, "ordinary remount after nearby reads")
+        print("PASS optional RAID10 copy choice and default cold remount")
+
+
 def idle_collection(directory):
     """Leave two half-dead zones and wait without a manual GC request."""
     cli, fs = directory / "shora", directory / "shorafs"
@@ -542,6 +586,7 @@ if __name__ == "__main__":
     if args.legacy:
         legacy_readonly(args.bin.resolve(strict=True), args.legacy.resolve(strict=True))
     stripe_staging(args.bin.resolve(strict=True))
+    nearby_mirrors(args.bin.resolve(strict=True))
     idle_collection(args.bin.resolve(strict=True))
     for layout in ("raid0", "raid10", "raid5", "raid6"):
         run(args.bin.resolve(strict=True), layout)

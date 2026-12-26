@@ -422,7 +422,7 @@ void native_read_cache()
 
 // Refill a long stream from both mirrors across a cached gap ahead of demand.
 // Each physical byte should be read only once.
-void native_raid10_stream()
+static void exercise_mirror_stream(bool nearby)
 {
     const raid_config config{raid_layout::raid10, 4};
     native_rig rig(config);
@@ -434,6 +434,8 @@ void native_raid10_stream()
             6
         );
     }
+    array_options policy;
+    policy.nearby_mirror_reads = nearby;
     auto data = pattern(16_MiB, 9);
     for (std::size_t i = 0; i < data.size(); i += 64_KiB)
     {
@@ -487,7 +489,7 @@ void native_raid10_stream()
         };
         if (!missing)
         {
-            stripe_array a(rig.metadata.create(), rig.devices, 4, 64_KiB);
+            stripe_array a(rig.metadata.create(), rig.devices, 4, 64_KiB, false, policy);
             for (std::size_t at = 0; at < data.size(); at += 1_MiB)
             {
                 a.append(0, std::span(data).subspan(at, 1_MiB));
@@ -498,12 +500,12 @@ void native_raid10_stream()
         }
         else
         {
-            stripe_array a(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
+            stripe_array a(checkpoint_store::assemble(rig.metadata.devices), rig.devices, policy);
             read_stream(a);
         }
     }
     rig.restart();
-    array_options options;
+    auto options = policy;
     options.read_inflight_bytes = 3_MiB;
     options.readahead_window = 2_MiB;
     stripe_array limited(checkpoint_store::assemble(rig.metadata.devices), rig.devices, options);
@@ -516,9 +518,15 @@ void native_raid10_stream()
     check(stats.prefetch_dropped && stats.prefetched, "charge the second span to the same in-flight limit");
 }
 
+void native_raid10_stream()
+{
+    exercise_mirror_stream(false);
+    exercise_mirror_stream(true);
+}
+
 // RAID10 (8): the copy with fewer reads in flight; on a tie the copy whose last read ends where this one
 // starts, else the one the stripe's parity names. A missing member or pending target is never chosen.
-void native_raid10_choice()
+static void exercise_mirror_choice(bool nearby)
 {
     const raid_config config{raid_layout::raid10, 4};
     constexpr std::size_t unit = 1024;
@@ -531,6 +539,7 @@ void native_raid10_choice()
         d = std::make_shared<counted_zoned_device>(d, counts.back());
     }
     array_options options;
+    options.nearby_mirror_reads = nearby;
     options.stripe_cache_bytes = 0; // every read reaches a member
     // A thread per member: inline queues run every member's I/O under one engine lock.
     options.io = std::make_shared<io::engine>(io::backend::threads);
@@ -557,6 +566,7 @@ void native_raid10_choice()
     check(served(1) == 2, "on a tie the stripe's parity picks the copy");
     check(served(2) == 2, "on a tie the copy whose last read ends here wins (locality)");
     check(served(4) == 0, "with no locality the stripe's parity picks the copy again");
+    check(served(7) == (nearby ? 0U : 2U), "a short idle jump uses the nearer copy only on request");
     // Load: a read held inside member 0 makes the next read of the same shard take member 2.
     std::mutex mutex;
     std::condition_variable cv;
@@ -585,6 +595,41 @@ void native_raid10_choice()
         cv.notify_all();
     }
     held.join();
+    if (nearby)
+    {
+        check(served(13) == 2, "equal distances preserve the usual tie breaker");
+        // Member 0 is now closer. A multi-shard demand must retain the
+        // usual stream placement on member 2, even with the policy on.
+        auto reads = counts[2]->reads;
+        const auto run = a.read(5 * stripe / 512, blocks(stripe));
+        check(
+            counts[2]->reads == reads + 1 && std::ranges::equal(run, std::span(data).subspan(5 * stripe, stripe)),
+            "a full stripe keeps its ordinary placement and data"
+        );
+
+        // The nearer copy of stripe 15 is member 0, despite odd parity.
+        const auto band = a.zone_bands()[0];
+        damage(rig, band, 0, 15, unit);
+        const auto before = a.read_stats().degraded;
+        const auto recovered = a.read(15 * stripe / 512, 1);
+        check(
+            a.read_stats().degraded == before + 1
+                && std::ranges::equal(recovered, std::span(data).subspan(15 * stripe, 512)),
+            "bad nearby data must use verified recovery"
+        );
+        damage(rig, band, 2, 15, unit);
+        rejects([&] { (void)a.read(15 * stripe / 512, 1); });
+        damage(rig, band, 0, 15, unit);
+        damage(rig, band, 2, 15, unit);
+
+        check(served(1) == 2, "the other copy can be closer");
+        for (unsigned i = 0; i < 32; ++i)
+        {
+            check(served(14) == 0, "stale-head refresh does not move short bursts");
+        }
+        check(served(15) == 0, "continue exact adjacency even during refresh");
+        check(served(12) == 2, "a displaced hot set refreshes the other copy");
+    }
     a.close();
     // A missing member: its copies are never chosen, so nothing is decoded.
     rig.restart({0});
@@ -592,9 +637,18 @@ void native_raid10_choice()
     {
         d = std::make_shared<counted_zoned_device>(d, std::make_shared<native_io_counts>());
     }
-    stripe_array degraded(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
+    array_options missing;
+    missing.nearby_mirror_reads = nearby;
+    stripe_array degraded(checkpoint_store::assemble(rig.metadata.devices), rig.devices, missing);
+    check(std::ranges::equal(degraded.read(0, 1), std::span(data).first(512)), "single read skips the missing member");
     check(degraded.read(0, blocks(data.size())) == data, "RAID10 reads the surviving copies");
     check(degraded.read_stats().degraded == 0, "a missing copy is skipped, not decoded");
+}
+
+void native_raid10_choice()
+{
+    exercise_mirror_choice(false);
+    exercise_mirror_choice(true);
 }
 
 // Reads hold no lock across their member I/O (6.2, S1-15): a reset, a FLUSH, staging and a replacement run

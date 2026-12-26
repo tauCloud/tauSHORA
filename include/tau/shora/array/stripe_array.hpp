@@ -214,6 +214,10 @@ struct array_options
     // configured budget. Other trees retain their 64-page default.
     std::size_t index_cache_pages = 64;
     std::string index_cache_id;
+
+    // Use the nearest last issued read end to break idle RAID10 ties on
+    // isolated sealed shards. This is volatile scheduling state only.
+    bool nearby_mirror_reads = false;
 };
 
 struct durability_wait_stats
@@ -730,7 +734,8 @@ private:
         const zone_mapping& zone,
         std::size_t stripe,
         std::uint32_t shard,
-        const stripe_read_batch* batch = nullptr
+        const stripe_read_batch* batch = nullptr,
+        bool nearby = false
     ) const;
     checkpoint_store store_;
     std::vector<std::shared_ptr<zoned_device>> devices_;

@@ -212,7 +212,8 @@ std::uint32_t stripe_array::read_copy(
     const zone_mapping& zone,
     std::size_t stripe,
     std::uint32_t shard,
-    const stripe_read_batch* batch
+    const stripe_read_batch* batch,
+    bool nearby
 ) const
 {
     const auto primary = physical_slot(stripe, shard);
@@ -231,6 +232,32 @@ std::uint32_t stripe_array::read_copy(
         checked_mul(zone.band, checked_mul(geometry_.zone_blocks, geometry_.block_size)),
         checked_mul(stripe, unit_)
     );
+    // Zero means no read has been issued to this member yet. A head
+    // position is a placement hint, never a source of bytes or identity.
+    if (nearby && !loads[0])
+    {
+        const auto first = reads_->last_end[primary].load();
+        const auto second = reads_->last_end[replica].load();
+        // Refresh a stale head after a moving hot set leaves one mirror
+        // behind. Preserve exact continuity even on a long run.
+        constexpr unsigned refresh = 32;
+        if (first != at && second != at)
+        {
+            if (reads_->mirror_runs[primary].load(std::memory_order_relaxed) >= refresh)
+            {
+                return replica;
+            }
+            if (reads_->mirror_runs[replica].load(std::memory_order_relaxed) >= refresh)
+            {
+                return primary;
+            }
+        }
+        const auto gap = [at](std::uint64_t pos) { return at < pos ? pos - at : at - pos; };
+        if (first && second && gap(first) != gap(second))
+        {
+            return gap(first) < gap(second) ? primary : replica;
+        }
+    }
     if (reads_->last_end[primary] != at && reads_->last_end[replica] == at)
     {
         return replica;
@@ -601,6 +628,8 @@ void stripe_array::read_sealed(
     };
 
     std::vector<mirror_choice> chosen(config.layout == raid_layout::raid10 ? k : 0);
+    const bool nearby = !chosen.empty() && options_.nearby_mirror_reads
+                        && (hint_bytes || (ahead == ahead_end && !out.empty() && offset / unit_ == (end - 1) / unit_));
     std::uint64_t demand = 0;
     for (auto slot = lo; slot < stop_stripe + extra; ++slot)
     {
@@ -628,7 +657,7 @@ void stripe_array::read_sealed(
                 auto& copy = chosen[d];
                 if (copy.demand == UINT32_MAX)
                 {
-                    copy.demand = read_copy(zone, s, d);
+                    copy.demand = read_copy(zone, s, d, nullptr, nearby);
                     copy.split = extra && devices_[m] && devices_[m + k] && !pending_target(zone.logical, m)
                                  && !pending_target(zone.logical, m + k) && !reads.member_reads[m]
                                  && !reads.member_reads[m + k];
@@ -706,6 +735,12 @@ void stripe_array::read_sealed(
         const auto at = band + w.stripe * unit_;
         batch.add_read(engine.queue_for(devices_[w.member]), at, r.bytes.span());
         reads.last_end[w.member] = at + r.count * unit_;
+        if (nearby)
+        {
+            const auto peer = w.member < k ? w.member + k : w.member - k;
+            reads.mirror_runs[w.member].fetch_add(1, std::memory_order_relaxed);
+            reads.mirror_runs[peer].store(0, std::memory_order_relaxed);
+        }
     }
     for (const auto& r : runs)
     {

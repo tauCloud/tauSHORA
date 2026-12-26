@@ -945,6 +945,9 @@ struct stripe_array::read_state
     // Per member slot: reads in flight, and the device byte where its last read ended (RAID10 choice).
     std::unique_ptr<std::atomic<std::uint32_t>[]> member_reads;
     std::unique_ptr<std::atomic<std::uint64_t>[]> last_end;
+    // Consecutive shard reads per copy (at most ten members). Approximate
+    // under concurrent issue, like last_end. Never controls admission.
+    std::array<std::atomic<unsigned>, 10> mirror_runs{};
     io::buffer_pool buffers;
     mutable std::atomic<std::uint64_t> member_requests{0}, hits{0}, prefetched{0}, dropped{0}, degraded{0}, retries{0};
 };
