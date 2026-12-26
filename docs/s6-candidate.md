@@ -1,11 +1,55 @@
 # S6 RAID10 candidate probes
 
+[中文结果](s6-candidate.zh-CN.md) · [48 mounts](../benchmarks/results/s6-candidate.jsonl.gz)
+· [Trial details](../benchmarks/results/s6-candidate.csv)
+· [Three-round summary](../benchmarks/results/s6-candidate-summary.csv)
+
 This is a guest-only comparison of opt-in changes on one executable build.
 The [existing dispatch matrix](s6-dispatch.md), hardware plan and production
 defaults stay unchanged. All four sparse file members, cache files and mounts
 are created on disposable QEMU tmpfs. The measurements cover guest CPU,
 FUSE, scheduling and storage software. They cannot predict HC620 or Optane
 performance, physical durability, or timings on an unloaded host.
+
+## Three-round results
+
+All 48 trials passed full-file verification after removing caches. The
+guest used Linux 7.0.0-44-generic, fio 3.36, four TCG vCPUs and 3 GiB RAM.
+The binaries came from `710370c` and the driver from `05b33c8`.
+Each row below uses medians of three independent runs except the last two
+columns, which use the highest observed values over those runs.
+
+| Cold 4 KiB QD32 | Admission | IOPS | fio P99 ms | fio max ms | Read callback max ms |
+|---|---|---:|---:|---:|---:|
+| T1 | Default | 420 | 320.86 | 1203.55 | 1145.2 |
+| T1 | FIFO | 392 | 91.75 | 109.42 | 20.3 |
+| T1 | Parallel | 820 | 54.79 | 70.79 | 25.5 |
+| T1 | FIFO + parallel | 718 | 54.26 | 79.29 | 23.9 |
+| HDD | Default | 424 | 287.31 | 1004.92 | 924.7 |
+| HDD | FIFO | 411 | 87.56 | 104.60 | 17.4 |
+| HDD | Parallel | 872 | 45.35 | 60.30 | 19.9 |
+| HDD | FIFO + parallel | 750 | 53.22 | 65.15 | 19.1 |
+
+Of 27,510 measured callbacks, one exceeded one second. The slowest
+default T1 read in round one spent 1,143.06 ms waiting and 2.17 ms
+holding the guard. In the HDD control, fio exceeded a second while the
+maximum read callback remained below it. [Parallel reads](shorafs-parallel-reads.md)
+had the best median throughput on both stacks. Adding FIFO reduced it.
+
+On T1, deferred CLOSE and a 4 MiB window raised median sequential writes
+from 42.61 to 44.44 MiB/s. The slowest write callback rose from 53.8
+to 235.9 ms. Recent-write admission served 128 of 128 first reads
+from the tier, compared with zero in the control. It raised the median
+post-write sync time from 356.59 to 394.10 ms. These options remain
+independent and opt-in.
+
+To reproduce the checked tables from the repository root, run
+
+```sh
+archive=benchmarks/results/s6-candidate.jsonl.gz
+python3 -B benchmarks/hc620/s6candidate_report.py "$archive" | cmp - benchmarks/results/s6-candidate.csv
+python3 -B benchmarks/hc620/s6candidate_report.py "$archive" --summary | cmp - benchmarks/results/s6-candidate-summary.csv
+```
 
 ## Matched trials
 
