@@ -51,7 +51,9 @@ def candidate(stack, rep, suite, mode):
     stats = dict(workers=4, read_ahead_bytes=0, dirty=0, failures=0, stripe_stage_errors=0,
                  stripe_stage_used_bytes=0, stripe_stage_corrupt=0, tier_errors=0, tier_corrupt=0,
                  staged=0, drained=0, replaced=0, capacity=budget, stripe_capacity=budget,
-                 tier_hits=0, tier_writes=0, tier_misses=0, stripe_staged_bytes=0, append_bytes=0, append_batches=0)
+                 tier_hits=0, tier_writes=0, tier_misses=0, stripe_staged_bytes=0,
+                 append_bytes=0, append_batches=0, append_calls=0,
+                 overwrite_calls=0, overwrite_bytes=0, overwrite_batches=0)
     fair = mode in ("fair", "both")
     parallel = mode in ("parallel", "both")
     if fair:
@@ -61,7 +63,7 @@ def candidate(stack, rep, suite, mode):
     if mode in ("defer", "defer4"):
         stats.update(defer_band_close=1)
     if mode == "defer4":
-        stats.update(append_window_bytes=4 << 20, append_batches=8, append_bytes=32 << 20)
+        stats.update(append_window_bytes=4 << 20, append_batches=8, append_calls=32, append_bytes=32 << 20)
     if mode == "recent":
         stats.update(tier_recent_writes=1)
     counts = {"write": (0, 32, 1), "cold": (1024, 0, 1), "recent": (256, 128, 2)}
@@ -213,6 +215,28 @@ def paired(suites=("cold",), depth=4):
 
 
 class Transport(unittest.TestCase):
+    def test_window_splits_are_explicit_and_bounded(self):
+        cases = paired(("write",))
+        trials = [c for c in cases if c["stack"] == driver.T1 and c["mode"] == "defer4"
+                  and c["transport"] == "classic"]
+        for case, batches in zip(trials, (8, 9, 10), strict=True):
+            case["stats"]["append_batches"] = batches
+        with self.assertRaisesRegex(RuntimeError, "split append window"):
+            report.audit(cases, suites=("write",), compare_transport=4)
+        rows = report.audit(cases, suites=("write",), compare_transport=4, report_split_windows=True)
+        marked = [r for r in rows if r["operation"] == "write" and r["split_window"]]
+        self.assertEqual([r["append_batches"] for r in marked], [9, 10])
+        group, = (r for r in report.summarize(rows) if r["operation"] == "write" and r["split_trials"])
+        self.assertEqual((group["min_append_batches"], group["max_append_batches"], group["split_trials"]),
+                         (8, 10, 2))
+        for field, value in (("append_batches", 7), ("append_batches", 33), ("append_bytes", 31 << 20),
+                             ("append_calls", 31), ("overwrite_calls", 1), ("overwrite_bytes", 4096),
+                             ("overwrite_batches", 1), ("request_write_count", 31)):
+            case = deepcopy(trials[1])
+            case["stats"][field] = value
+            with self.subTest(field=field, value=value), self.assertRaises(RuntimeError):
+                report.one(case, 0, report_split_windows=True)
+
     def test_unpaired_replay(self):
         root = Path(__file__).resolve().parents[1] / "results"
         cases = list(archive.records(root / "s6-candidate.jsonl.gz"))

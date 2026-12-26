@@ -79,6 +79,19 @@ append control must show eight batches covering the whole payload.
 Unwindowed 1 MiB appends take the direct path. Deferred close being enabled
 does not establish how many closes were avoided.
 
+The strict report rejects split groups. The [maintenance
+worker](../include/tau/shora/fs/maintenance.hpp) can drain a partially
+filled window during an idle turn. To inspect such runs, add
+`--report-split-windows` to the **offline** report. Each of the 32
+one-MiB writes still has to enter the window, all 32 MiB must drain
+and all overwrite counters must be zero. Only 8 through 32 batches
+are possible. The extra `split_window` column marks counts above
+eight. Summaries include the minimum and maximum batch counts and
+the number of affected trials. These are mount-level observations
+repeated on the write and sync rows. Count just the write rows.
+Retain both members of every pair. A comparison that includes a split
+describes matched options with different actual grouping.
+
 **Cold** means the file has not been read in this mount. The deterministic
 seed contains each page number plus one, repeated as a little-endian
 64-bit value. The file spans twice the default 64 MiB RAID cache. RAM

@@ -113,7 +113,7 @@ def mode_check(stats, fair, depth, cpus):
             and 1 <= peak <= plain["workers"] + depth * cpus, "invalid ring worker queue")
 
 
-def one(case, depth=None):
+def one(case, depth=None, *, report_split_windows=False):
     stack, suite, mode, rep = (case[k] for k in ("stack", "suite", "mode", "rep"))
     if depth is None:
         require("transport" not in case and "configured_cpus" not in case, "unexpected paired record")
@@ -140,8 +140,16 @@ def one(case, depth=None):
                 "unexpected external cache")
     if suite != "recent":
         require(stats["staged"] == 0, "unexpected file staging")
-    require(stats["append_batches"] == (8 if mode == "defer4" else 0)
-            and stats["append_bytes"] == (32 * MIB if mode == "defer4" else 0), "unexpected append window")
+    # An idle maintenance turn can publish a short prefix. Still require
+    # all 32 writes to have used the append window, with no overwrites.
+    window = mode == "defer4"
+    batches = stats["append_batches"]
+    calls = 32 if window else 0
+    require(stats["append_calls"] == calls and stats["append_bytes"] == calls * MIB
+            and not any(stats["overwrite_" + k] for k in ("calls", "bytes", "batches"))
+            and calls // 4 <= batches <= calls, "unexpected append window")
+    split = batches != calls // 4
+    require(not split or report_split_windows, "split append window")
     metrics = {op: {} for op in driver.OPS}
     if suite == "recent":
         metrics["read"] = probe(test, stats, mode == "recent")
@@ -164,6 +172,8 @@ def one(case, depth=None):
             row = {k: case[k] for k in KEYS[:-1]}
             row.update(operation=op, rep=rep, queue_peak=stats.get("request_queue_peak", 0),
                        append_batches=stats["append_batches"], append_bytes=stats["append_bytes"])
+            if report_split_windows:
+                row["split_window"] = int(split) if window else None
             row.update({k: metrics[op].get(k) for k in METRICS})
             row.update({k: measured[k] for k in (*prior.FIELDS, *HINT)})
             if depth is not None:
@@ -173,7 +183,8 @@ def one(case, depth=None):
     return rows
 
 
-def audit(cases, stacks=STACKS, reps=matrix.ROUNDS, suites=driver.MODES, compare_transport=None):
+def audit(cases, stacks=STACKS, reps=matrix.ROUNDS, suites=driver.MODES, compare_transport=None,
+          *, report_split_windows=False):
     for requested, allowed in ((stacks, STACKS), (reps, matrix.ROUNDS), (suites, driver.MODES)):
         require(requested and len(set(requested)) == len(requested) and set(requested) <= set(allowed),
                 "invalid selection")
@@ -205,7 +216,7 @@ def audit(cases, stacks=STACKS, reps=matrix.ROUNDS, suites=driver.MODES, compare
         image_key = case["rep"], case["suite"] == "write"
         require(images.setdefault(image_key, case["image"]) == case["image"], "different initial images")
         require(images.get((image_key[0], not image_key[1])) != case["image"], "reused empty image")
-        rows.extend(one(case, depth))
+        rows.extend(one(case, depth, report_split_windows=report_split_windows))
     require(not any(expected.values()), "missing trials")
     return rows
 
@@ -219,6 +230,10 @@ def summarize(rows):
         require(sorted(r["rep"] for r in group) == list(matrix.ROUNDS), "summary needs all three rounds")
         worst = max(group, key=lambda r: r["total_max_ns"])
         row = {k: worst[k] for k in KEYS}
+        if "split_window" in worst:
+            counts = [r["append_batches"] for r in group if r["split_window"] is not None]
+            row.update(min_append_batches=min(counts, default=None), max_append_batches=max(counts, default=None),
+                       split_trials=sum(r["split_window"] for r in group) if counts else None)
         if "transport" in worst:
             row.update(transport=worst["transport"], fuse_uring_depth=worst["fuse_uring_depth"],
                        uring=sum(r["uring"] for r in group) if worst["uring"] is not None else None,
@@ -232,8 +247,8 @@ def summarize(rows):
 
 
 def render(cases, *, stacks=STACKS, reps=matrix.ROUNDS, suites=driver.MODES, summary=False,
-           compare_transport=None):
-    rows = audit(cases, stacks, reps, suites, compare_transport)
+           compare_transport=None, report_split_windows=False):
+    rows = audit(cases, stacks, reps, suites, compare_transport, report_split_windows=report_split_windows)
     if summary:
         rows = list(summarize(rows))
     buf = io.StringIO(newline="")
@@ -250,6 +265,8 @@ def main():
     parser.add_argument("--suite", choices=driver.MODES)
     parser.add_argument("--rep", type=int, choices=matrix.ROUNDS)
     parser.add_argument("--summary", action="store_true")
+    parser.add_argument("--report-split-windows", action="store_true",
+                        help="show trials with more than eight append batches and label their counts")
     driver.add_transport_arg(parser)
     args = parser.parse_args()
     try:
@@ -257,7 +274,7 @@ def main():
         result = render(cases, stacks=[args.stack] if args.stack else STACKS,
                         reps=[args.rep] if args.rep else matrix.ROUNDS,
                         suites=[args.suite] if args.suite else driver.MODES, summary=args.summary,
-                        compare_transport=args.compare_transport)
+                        compare_transport=args.compare_transport, report_split_windows=args.report_split_windows)
     except (ValueError, RuntimeError, OSError, EOFError, KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:
         parser.error(f"invalid candidate evidence ({type(exc).__name__})")
     sys.stdout.write(result)
