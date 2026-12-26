@@ -153,3 +153,8 @@ The counts below use the single sync at the end of each 16 MiB batch.
 The hot trace still took up to 1.68 s per batch. Moving records and
 auditing ownership during uniform collection still blocked progress.
 Repeated runs are needed to estimate the timing effect under contention.
+
+The [writeback scheduling change](shorafs-writeback-gc.md) lets a worker
+move a funded part of a dense source before an ordinary drain runs out
+of space. A turn can now include GC in place of a dirty-page write.
+Measure the cost of those turns along with sync and foreground calls.

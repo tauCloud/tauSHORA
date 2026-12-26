@@ -855,6 +855,20 @@ void shora_fs::pace_admission(bool streaming)
     }
     const auto margin = largest > capacity / 2 ? largest - capacity / 2 : 0;
     gc_interval_ = admitted + (margin <= capacity / 8 ? 256_KiB : 1_MiB);
+    // Under sustained pressure, help between worker turns before the
+    // loan floor closes ordinary drains. Leave key rediscovery and
+    // the final publication with its full reference audit to the worker.
+    const auto source = gc_hints_.source;
+    const bool moving = !streaming && stats.dirty >= stats.threshold && source < reports.size()
+                        && reports[source].generation == gc_hints_.generation;
+    if (moving && (gc_hints_.pending.empty() || live_[source] * array_.block_size() <= append_limit_))
+    {
+        return;
+    }
+    if (moving && stats.dirty >= stats.threshold + staging::turn_bytes && margin <= capacity / 8)
+    {
+        gc_interval_ = admitted + 64_KiB;
+    }
     if (maintain_for(0))
     {
         ++counters_.gc_paced_turns;
@@ -885,13 +899,37 @@ bool shora_fs::writeback_step()
     {
         return false;
     }
+    // Use one age- or pressure-driven worker turn for relocation if the
+    // current backlog and one more writeback window risk exhausting
+    // the funded space. Smaller zones have no room above the loan floor
+    // for both a placement assist and a full publication.
+    if (version_ == 3 && paced_gc() && !streaming_ && zone_capacity_bytes_ / 2 > 2 * append_limit_)
+    {
+        try
+        {
+            if (maintain_for(0, gc_trigger::writeback))
+            {
+                return true;
+            }
+        }
+        catch (const error& e)
+        {
+            // The optional move competes for the same space and resources
+            // as idle maintenance. If it cannot start, still try to drain
+            // the oldest dirty range. A failed drain must reach the owner.
+            if ((e.code != errc::resource && e.code != errc::no_space) || array_.poisoned())
+            {
+                throw;
+            }
+        }
+    }
     // Increase the coalescing budget as occupancy rises. Shorten ordinary
     // passes after a slow publication, except at the high-water mark.
     const bool urgent = s.stats.dirty >= s.stats.capacity - s.stats.capacity / 4;
     auto limit = urgent || s.stats.capacity >= 1_MiB ? run_bytes : staging_busy() && !s.slow ? 256_KiB : 64_KiB;
     if (s.paced() && append_limit_ > run_bytes && staging_busy())
     {
-        limit = 2_MiB;
+        limit = staging::worker_bytes;
     }
     // Include adjacent predecessors of the oldest page in the same pass.
     while (it != s.dirty.begin() && std::prev(it)->first.first == it->first.first
@@ -1081,7 +1119,7 @@ void shora_fs::write(std::uint64_t ino, std::uint64_t offset, std::span<const st
     // A stream can outrun the worker between wakeups. Apply a single
     // bounded drain before accepting more pages rather than leaving
     // the entire burst for the next fsync.
-    if (s.paced() && s.stats.dirty >= s.stats.threshold + 2_MiB)
+    if (s.paced() && s.stats.dirty >= s.stats.threshold + staging::pressure_bytes)
     {
         s.destage(*this, s.dirty.find(s.order.front()), run_bytes);
         ++s.stats.paced;

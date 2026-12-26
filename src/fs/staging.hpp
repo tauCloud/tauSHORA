@@ -26,6 +26,10 @@ struct shora_fs::staging
     using pages = std::map<address, entry>;
     std::shared_ptr<storage_device> device;
     std::shared_ptr<void> lease;
+    static constexpr std::size_t worker_bytes = 2_MiB;
+    static constexpr std::size_t pressure_bytes = 2_MiB;
+    static constexpr std::size_t turn_bytes = 128_KiB;
+
     staging_statistics stats;
     pages dirty;
     fifo order;
@@ -43,6 +47,7 @@ struct shora_fs::staging
     std::size_t free_slots = 0;
     std::uint64_t ceiling = 0;
     bool slow = false;
+    std::uint64_t drained_at_sync = 0; // Scheduling only. Updated after a successful barrier.
 
     explicit staging(std::shared_ptr<storage_device> scratch);
     std::uint64_t take_slot(bool wide);

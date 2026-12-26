@@ -1,4 +1,4 @@
-#include <tau/shora/fs/shora_fs.hpp>
+#include "staging.hpp"
 
 #include <algorithm>
 #include <chrono>
@@ -391,10 +391,10 @@ bool shora_fs::collect_batch(std::size_t limit)
 
 bool shora_fs::maintain()
 {
-    return maintain_for(0, true);
+    return maintain_for(0, gc_trigger::idle);
 }
 
-bool shora_fs::maintain_for(std::uint64_t pending, bool idle)
+bool shora_fs::maintain_for(std::uint64_t pending, gc_trigger trigger)
 {
     if (!writable_ || enrolling_ || job_failed_ || streams_.size() < 4 || (!pending && tails_.unreserved))
     {
@@ -426,7 +426,7 @@ bool shora_fs::maintain_for(std::uint64_t pending, bool idle)
         return evacuate(4, true);
     }
     const auto start = std::chrono::steady_clock::now();
-    if (!evacuate(1, true, idle))
+    if (!evacuate(1, true, trigger))
     {
         return false;
     }
@@ -440,7 +440,7 @@ bool shora_fs::maintain_for(std::uint64_t pending, bool idle)
     return true;
 }
 
-bool shora_fs::evacuate(std::size_t limit, bool proactive, bool idle)
+bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
 {
     require_writable();
     tails_ = {}; // relocation may consume an empty zone or reset a hinted source
@@ -476,10 +476,56 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, bool idle)
             tails.emplace(available(zones[i]), i);
         }
     }
+    if (trigger == gc_trigger::writeback)
+    {
+        // Uniform overwrites can leave every sealed zone nearly live.
+        // Charge the entire best sealed source before estimating how
+        // many dirty bytes fit. The normal destination check below
+        // must still fund the whole move in one distinct tail.
+        std::uint64_t room = 0;
+        std::size_t best = n;
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            room += available(zones[i]);
+            if (!available(zones[i]) && (best == n || live[i] < live[best]))
+            {
+                best = i;
+            }
+        }
+        const auto block = array_.block_size();
+        const auto stage = staging_stats();
+        // The first drain protects a full writeback window. Further
+        // drains consume that lead instead of charging a new window on
+        // every turn. Preserve both the next worker pass and the
+        // pressure margin, so a future burst still has time to finish
+        // a move before the half-zone loan floor closes ordinary drains.
+        const auto drained = stage.drained - stage_->drained_at_sync;
+        const auto lead =
+            stage.threshold - std::min(stage.threshold, drained) + staging::worker_bytes + staging::pressure_bytes;
+        const bool active = best != n && best == gc_hints_.source && gc_hints_.generation == zones[best].generation;
+        if (best == n || room < live[best] || dead(best) * block < append_limit_
+            || (!active && live[best] && (room - live[best]) * block > stage.dirty + lead))
+        {
+            return false;
+        }
+        // Leave headroom for a replan and an independent final audit.
+        // The low watermark is two aligned 64 KiB staged writes.
+        // Yield only while a placement assist and the next drain fit.
+        if (stage.dirty > stage.threshold + staging::turn_bytes
+            && room * block > zones.front().capacity * block / 2 + append_limit_ + staging::worker_bytes
+            && (room - live[best]) * block > staging::worker_bytes)
+        {
+            return false;
+        }
+        if (candidates.empty())
+        {
+            candidates.push_back(best);
+        }
+    }
     // If the last partial tail exactly fits the best sealed victim there
     // is no legal loan left, even for one page. An idle turn can do the
     // unavoidable reset with the same one-publication bound as a slice.
-    if (idle && sliced && candidates.empty() && tails.size() == 1 && n >= 20
+    if (trigger == gc_trigger::idle && sliced && candidates.empty() && tails.size() == 1 && n >= 20
         && tails.begin()->first < zones.front().capacity && zones.front().capacity * array_.block_size() <= run_bytes)
     {
         const auto room = tails.begin()->first;
@@ -602,16 +648,21 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, bool idle)
     std::vector<reference> moves;
     std::deque<extent> tree_victims;
     const auto planning = timer::now();
-    constexpr std::size_t max_moves = 256;
+    constexpr std::size_t ordinary_moves = 256;
     constexpr std::size_t max_hints = 65536; // one MiB of logical keys
     const auto source = victims.front();
     const auto& origin = zones[source];
     const bool reusable = sliced && version_ == 3 && victims.size() == 1 && !available(origin) && live[source];
+    // A cold source can hold over 100,000 individual pages. Only a
+    // worker moving one sealed tree source may use the entire byte
+    // budget for small records. Foreground assists retain the old cap.
+    const auto max_moves = reusable && trigger == gc_trigger::writeback ? append_limit_ / page : ordinary_moves;
     auto& pending = gc_hints_.pending;
     if (!reusable || gc_hints_.source != source || gc_hints_.generation != origin.generation)
     {
         pending.clear();
     }
+    const bool revisiting = reusable && source == gc_hints_.source && origin.generation == gc_hints_.generation;
     const auto select_tree = [&](std::uint64_t ino, const extent& run)
     {
         const auto dest = target.at(run.lba / zone_length_);
@@ -655,7 +706,9 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, bool idle)
         ++counters_.gc_stale_hints;
     }
     const bool resumed = !moves.empty();
-    if (!resumed)
+    // When all victim counts reach zero, skip discovery only. The
+    // independent full live_sectors() audit still precedes every reset.
+    if (!resumed && std::ranges::any_of(victims, [&](auto i) { return live[i]; }))
     {
         pending.clear();
         for (auto& [ino, item] : nodes_)
@@ -704,6 +757,29 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, bool idle)
                && total + moves[end].run->physical() <= budget)
         {
             total += moves[end++].run->physical();
+        }
+        if (end - begin > ordinary_moves)
+        {
+            // Probe the actual destination keys and mappings before
+            // issuing any I/O. Keep the original prefix on a tight
+            // index. publish() independently checks the final edit.
+            edit probe(*this);
+            auto cursor = pos;
+            for (auto i = begin; i < end; ++i)
+            {
+                auto next = *moves[i].run;
+                next.lba = cursor;
+                next.generation = zones[dest].generation;
+                probe.put_tree(moves[i].owner, next);
+                cursor += next.physical() / array_.block_size();
+            }
+            if (!array_.index_batch_fits(index_, probe.changes))
+            {
+                while (end - begin > ordinary_moves)
+                {
+                    total -= moves[--end].run->physical();
+                }
+            }
         }
         if (reusable && end < moves.size())
         {
@@ -813,7 +889,11 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, bool idle)
         gc_turn_[dest] = ++counters_.packed_writes;
         streams_[dest] = moves[at - 1].hot ? stream::hot : stream::cold;
         counters_.gc_resumed_slices += resumed;
-        if (sliced && (at < moves.size() || (resumed && live[source])))
+        // A split can leave live bytes outside the saved keys. After
+        // rediscovery, give the final audit a separate turn.
+        if (sliced
+            && (at < moves.size() || (resumed && live[source])
+                || (revisiting && !resumed && paced_gc() && zone_capacity_bytes_ / 2 > 2 * append_limit_)))
         {
             // A retained fragment might start at a new logical offset.
             // Exhausting hints never permits a reset. Replan next turn.

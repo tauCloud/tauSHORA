@@ -489,7 +489,13 @@ private:
         const std::vector<stripe_zone_report>& zones,
         bool prefix
     );
-    bool maintain_for(std::uint64_t pending, bool idle = false);
+    enum class gc_trigger
+    {
+        foreground,
+        idle,
+        writeback
+    };
+    bool maintain_for(std::uint64_t pending, gc_trigger trigger = gc_trigger::foreground);
     bool paced_gc() const;
     void pace_admission(bool streaming);
     bool streaming_ = false;
@@ -504,7 +510,7 @@ private:
         return append_limit_ > run_bytes && streams_.size() >= 4;
     }
 
-    bool evacuate(std::size_t limit, bool proactive, bool idle = false);
+    bool evacuate(std::size_t limit, bool proactive, gc_trigger trigger = gc_trigger::foreground);
     std::unique_ptr<file_cache> cache_;
     file_cache::file snapshot(std::uint64_t ino) const;
     byte_buffer uncached(std::uint64_t ino, std::uint64_t offset, std::size_t length) const;

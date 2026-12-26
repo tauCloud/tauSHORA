@@ -274,6 +274,10 @@ void shora_fs::sync()
             s.threshold = std::min(ceiling, s.threshold + s.threshold / 4);
         }
     }
+    if (stage_)
+    {
+        stage_->drained_at_sync = stage_->stats.drained;
+    }
     ++counters_.syncs;
     counters_.sync_blocking += counters_.blocking_gc - blocking;
     counters_.drain_ns += drain;

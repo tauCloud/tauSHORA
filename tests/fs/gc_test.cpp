@@ -1020,6 +1020,222 @@ void bounded_gc_hints()
     check(!cold.lookup("stale") && cold.read(last, 0, 1_MiB) == byte_buffer(1_MiB, 5), "hint replay mismatch");
 }
 
+// Eight almost-live sources. After a fully funded drain the last
+// 64 MiB reserve must still be able to hold the full 56 MiB victim.
+// Fragment zone zero to require several independent publications.
+void dense_writeback()
+{
+    constexpr auto zone = 64_MiB;
+    constexpr auto offset = 17 * zone + 4_KiB;
+    v9_rig rig({raid_layout::raid10, 4}, 24, 512_MiB, {4096, 8192, 8192, 0, 0});
+    const byte_buffer zero(8_MiB);
+    byte_buffer segment(zero);
+    const byte_buffer patch(4_KiB, 0x42);
+    const auto scratch = []
+    {
+        return std::make_shared<memory_device>(
+            std::make_shared<media_image>("stage", 16_MiB),
+            std::make_shared<simulation_scheduler>()
+        );
+    };
+    {
+        auto a = rig.create(20, 64_KiB);
+        a->create_volume("files", 20);
+        shora_fs fs(*a, "files", mode::format, 2048, 3);
+        const auto ino = fs.create("dense").ino;
+        for (std::uint64_t pos = 0; pos < 18 * zone; pos += zero.size())
+        {
+            segment[1_MiB] = static_cast<std::uint8_t>(1 + pos / zero.size());
+            if (!pos)
+            {
+                // Keep the first live 2 MiB deliberately fragmented.
+                // Reverse logical order precludes an adjacent merge.
+                fs.write(ino, 0, std::span(segment).first(1_MiB));
+                for (auto p = 3_MiB; p > 1_MiB; p -= 4_KiB)
+                {
+                    fs.write(ino, p - 4_KiB, std::span(segment).subspan(p - 4_KiB, 4_KiB));
+                }
+                fs.write(ino, 3_MiB, std::span(segment).subspan(3_MiB));
+            }
+            else
+            {
+                fs.write(ino, pos, pos < zone ? segment : zero);
+            }
+        }
+        for (unsigned i = 0; i < 8; ++i)
+        {
+            fs.write(ino, i * 8_MiB, std::span(zero).first(1_MiB));
+        }
+        for (unsigned i = 1; i <= 5; ++i)
+        {
+            fs.write(ino, i * zone, zero);
+        }
+        fs.sync();
+        {
+            // Leave exactly 19 MiB beyond the best sealed victim
+            // (71 MiB available, 52 MiB live). A 16 MiB burst would
+            // leave room for one worker drain but lose its pressure
+            // margin. Start on the first busy turn while loans fit.
+            auto tight = rig.fork(power_cut_policy::drop_all);
+            auto array = tight.open();
+            shora_fs near(*array, "files", mode::mount);
+            near.write(ino, zone + 8_MiB, std::span(zero).first(4_MiB));
+            near.write(ino, 6 * zone, std::span(zero).first(5_MiB));
+            near.sync();
+            const auto space = near.stats();
+            check(space.capacity - space.written == 71_MiB, "wrong pressure margin");
+            near.enable_append_batching(true);
+            near.enable_staging(scratch());
+            for (unsigned pos = 0; pos < 8_MiB; pos += 64_KiB)
+            {
+                near.write(ino, 7 * zone + pos, std::span(zero).first(64_KiB));
+            }
+            check(!near.work_counters().slices, "pressure preempted worker");
+            check(near.writeback_step() && near.work_counters().slices == 1, "missing worker pressure margin");
+        }
+        // The best sealed source costs 56 MiB and we still have 80 MiB.
+        // A complete 8 MiB backlog and another window fit without GC.
+        fs.enable_append_batching(true);
+        fs.enable_staging(scratch());
+        // A late trigger used to count the bytes already drained in
+        // this burst as part of a fresh window at every worker turn.
+        // Every 64 sparse pages deterministically yield one 256 KiB pack.
+        for (unsigned page = 0; page < 4096; ++page)
+        {
+            const auto pos = (6 + page / 2048) * zone + page % 2048 * 8_KiB;
+            fs.write(ino, pos, std::span(zero).first(4_KiB));
+            if (fs.staging_stats().dirty == 8_MiB)
+            {
+                check(fs.writeback_step() && fs.staging_stats().dirty < 8_MiB, "late evacuation stole a funded drain");
+            }
+        }
+        fs.sync();
+        check(!fs.work_counters().slices, "dense GC started without pressure");
+        const auto s = fs.stats();
+        check(s.live == 18 * zone && s.capacity - s.written == zone, "wrong dense test headroom");
+    }
+    const auto stable = rig.fork(power_cut_policy::drop_all);
+    const auto verify = [&](const v9_rig& live, bool ack)
+    {
+        auto cut = live.fork(power_cut_policy::drop_all);
+        cut.restart({0});
+        array_options options;
+        options.stripe_cache_bytes = 0;
+        auto a = cut.open(false, options);
+        shora_fs fs(*a, "files", mode::check);
+        for (unsigned i = 0; i < 8; ++i)
+        {
+            segment[1_MiB] = static_cast<std::uint8_t>(1 + i);
+            check(fs.read(2, i * 8_MiB, segment.size()) == segment, "dense copy lost durable bytes");
+        }
+        const auto actual = fs.read(2, offset, 16_MiB);
+        const byte_buffer old(4_KiB);
+        for (std::size_t pos = 0; pos < actual.size(); pos += 4_KiB)
+        {
+            const auto page = std::span(actual).subspan(pos, 4_KiB);
+            const bool changed = ack && pos % 8_KiB == 0;
+            check(std::ranges::equal(page, changed ? patch : old), "dense staged write lost or exposed");
+        }
+    };
+    const auto fill_stage = [&](shora_fs& fs)
+    {
+        fs.enable_append_batching(true);
+        fs.enable_staging(scratch());
+        check(!fs.maintain(), "idle scan reclaimed a high-density victim");
+        for (unsigned pos = 0; pos < 16_MiB; pos += 8_KiB)
+        {
+            fs.write(2, offset + pos, patch);
+        }
+        check(!fs.work_counters().slices, "admission preempted the worker");
+    };
+    // Pressure on a speculative GC read must not permanently fail the
+    // mount. Hard I/O errors still stop the operation with all pages dirty.
+    for (auto code : {errc::resource, errc::no_space, errc::io})
+    {
+        v9_rig image(stable);
+        bool armed = false;
+        array_options options;
+        options.stripe_cache_bytes = 0;
+        options.test_hook = [&](const char* point, std::uint64_t)
+        {
+            if (armed && std::string_view(point) == "read.issued")
+            {
+                armed = false;
+                throw error(code, "injected GC read refusal");
+            }
+            return false;
+        };
+        auto a = image.open(true, options);
+        shora_fs fs(*a, "files", mode::mount);
+        fill_stage(fs);
+        armed = true;
+        bool failed = false;
+        try
+        {
+            check(fs.writeback_step(), "lost worker turn after GC pressure");
+        }
+        catch (const error& e)
+        {
+            check(e.code == code, "wrong GC error");
+            failed = true;
+        }
+        check(!armed && failed == (code == errc::io), "incorrect GC pressure handling");
+        check((fs.staging_stats().dirty == 8_MiB) == failed, "incorrect fallback drain");
+        fs.sync();
+        verify(image, true);
+    }
+    const auto exercise = [&](v9_rig& image, std::optional<std::size_t> site)
+    {
+        auto a = image.open();
+        shora_fs fs(*a, "files", mode::mount);
+        fill_stage(fs);
+        auto& scheduler = *image.metadata.scheduler;
+        const auto start = scheduler.events;
+        if (site)
+        {
+            scheduler.plan = fault_plan{start + *site, fault_kind::crash_after, 0};
+        }
+        for (unsigned i = 0; i < 32 && !fs.collections(); ++i)
+        {
+            const auto old = fs.work_counters();
+            check(fs.writeback_step(), "no drain progress");
+            const auto next = fs.work_counters();
+            check(next.slices - old.slices <= 1 && next.relocated - old.relocated <= 8_MiB, "unbounded worker turn");
+            check(next.slices > old.slices, "worker missed dense source");
+            check(i || next.gc_extents - old.gc_extents >= 512, "fragmented relief limited by extent count");
+        }
+        const auto count = scheduler.events - start;
+        const auto gc = fs.work_counters();
+        check(
+            gc.proactive_resets == 1 && gc.slices > 1 && gc.relocated == 56_MiB && !gc.blocking_gc,
+            "no bounded early move"
+        );
+        check(fs.staging_stats().dirty == 8_MiB, "stage drained before sync");
+        fs.sync();
+        check(!fs.staging_stats().dirty && !fs.stats().blocking_gc, "dense drain forced synchronous GC");
+        verify(image, true);
+        return count;
+    };
+    v9_rig control(stable);
+    const auto events = exercise(control, {});
+    check(events > 0, "expected persistence events");
+    for (auto site : {std::size_t{0}, events / 2, events - 1})
+    {
+        v9_rig image(stable);
+        bool interrupted = false;
+        try
+        {
+            exercise(image, site);
+        }
+        catch (const power_cut_event&)
+        {
+            interrupted = true;
+        }
+        check(interrupted, "dense GC interruption missed");
+        verify(image, false);
+    }
+}
+
 void temperature()
 {
     native_rig rig({raid_layout::mirror, 2}, 4096, 44);
@@ -2071,6 +2287,7 @@ void shorafs_gc_tests()
     if (!per_request_durability)
     {
         funded_prefix();
+        dense_writeback();
         bounded_gc_hints();
         loan_boundary(false);
         loan_boundary(true);
