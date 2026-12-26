@@ -20,7 +20,8 @@ inline native_session open_native(
     unsigned batch_mib = 0,
     bool no_stripe_cache = false,
     std::uint32_t checkpoint_run_target = 0,
-    std::shared_ptr<member_metrics> metrics = {}
+    std::shared_ptr<member_metrics> metrics = {},
+    std::optional<std::size_t> index_pages = {}
 )
 {
     using namespace tau::shora;
@@ -38,6 +39,12 @@ inline native_session open_native(
         }
     }
     array_options options;
+    if (index_pages)
+    {
+        // Set the checksum cache budget before the recovery walk populates it.
+        options.index_cache_pages = *index_pages;
+        std::cout << "native_index cache_pages=" << options.index_cache_pages << '\n';
+    }
     if (metrics)
     {
         for (const auto& device : members.data)

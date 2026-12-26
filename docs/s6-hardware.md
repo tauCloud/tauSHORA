@@ -79,6 +79,11 @@ and can change the following random read's cache state.
   for each of those limits. The RAID read-ahead window is capped at
   8 MiB. A cache budget is a ceiling. Compare measured high-water RSS
   for the serving process separately from kernel memory.
+* The campaign uses the lab's original limit of **64 decoded checksum
+  pages**. The later [native index cache experiment](native-random.md)
+  explains the additional conventional-region reads on a 32 GiB
+  working set. The lab now allows an explicit page budget. A run with
+  a different setting requires a separate comparison.
 * Both shoraFS groups mount Format 3 directly with four FUSE workers,
   pipelined writes, paced resets, a 16 MiB file cache and a 64 MiB
   [split-checksum cache](s6-split-cache.md). Allocate 393,216 metadata
