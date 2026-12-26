@@ -503,6 +503,60 @@ static void exercise_mirror_stream(bool nearby)
             stripe_array a(checkpoint_store::assemble(rig.metadata.devices), rig.devices, policy);
             read_stream(a);
         }
+        // Replay on a cold array. Every other full-stripe request arrives
+        // before its predecessor. There are no adjacent forward submissions.
+        for (bool reverse : {false, true})
+        {
+            stripe_array a(checkpoint_store::assemble(rig.metadata.devices), rig.devices, policy);
+            for (const auto& c : counts)
+            {
+                c->read = 0;
+            }
+            constexpr auto request = 128_KiB;
+            const auto n = data.size() / request;
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const auto at = (reverse ? n - 1 - i : (i ^ 1U)) * request;
+                auto bytes = a.read(blocks(at), blocks(request));
+                check(
+                    std::ranges::equal(bytes, std::span(data).subspan(at, request)),
+                    "disordered mirror stream bytes"
+                );
+            }
+            check((a.read_stats().prefetched == 0) == reverse, "only forward progress may train mirror refill");
+            for (std::size_t i = 0; i < 2; ++i)
+            {
+                const auto primary = counts[i]->read;
+                const auto replica = counts[i + 2]->read;
+                check(primary + replica == data.size() / 2, "no repeated reads of consumed shards");
+                if (!reverse && (!missing || i != 0))
+                {
+                    check(std::min(primary, replica) >= 1_MiB, "disordered forward stream shares its refills");
+                }
+            }
+        }
+        if (!missing)
+        {
+            stripe_array a(checkpoint_store::assemble(rig.metadata.devices), rig.devices, policy);
+            constexpr auto request = 128_KiB;
+            // The third forward request bridges a previously observed fragment.
+            // Reject corrupt data from both copies. The failed bridge cannot
+            // mask the gap on retry, even after the cursor has moved beyond it.
+            for (auto i : {1U, 0U, 3U, 2U, 5U})
+            {
+                (void)a.read(blocks(i * request), blocks(request));
+            }
+            counts[0]->bad_shard = true;
+            counts[2]->bad_shard = true;
+            rejects([&] { (void)a.read(blocks(4 * request), blocks(request)); });
+            counts[0]->bad_shard = false;
+            counts[2]->bad_shard = false;
+            for (std::size_t at = 4 * request; at < data.size(); at += request)
+            {
+                auto bytes = a.read(blocks(at), blocks(request));
+                check(std::ranges::equal(bytes, std::span(data).subspan(at, request)), "retry after corrupt gap");
+            }
+        }
     }
     rig.restart();
     auto options = policy;

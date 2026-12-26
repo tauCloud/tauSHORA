@@ -407,6 +407,7 @@ struct native_io_counts
     std::size_t large_runs = 0;
     std::function<void()> before_write;
     std::function<void()> before_read;
+    std::function<void(std::uint64_t, std::size_t)> trace_read;
     std::function<void(std::uint32_t, zone_op)> before_manage;
     bool subrange_reads = false, shared_flush = false, bad_shard = false;
     // Reads at or past a zone's write pointer return zeros, as a drive may after a reset, instead of
@@ -486,6 +487,10 @@ public:
         if (counts_->before_read)
         {
             counts_->before_read();
+        }
+        if (counts_->trace_read)
+        {
+            counts_->trace_read(offset, length);
         }
         ++counts_->reads;
         counts_->read += length;

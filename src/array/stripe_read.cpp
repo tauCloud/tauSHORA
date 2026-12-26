@@ -129,14 +129,65 @@ std::pair<std::uint64_t, std::uint64_t> stripe_array::read_state::advance(
         return {};
     }
     auto s = std::ranges::find(streams, start, &stream::next);
+    // Concurrent requests can reach us in a different order. Track contiguous
+    // runs of whole, sealed RAID10 stripes. A prepend fills prior history only:
+    // a reverse scan never trains a forward window.
+    const bool whole = mirrored && end - start >= stripe && start % stripe == 0 && end % stripe == 0 && end <= bound;
+    auto right = streams.end();
+    if (whole)
+    {
+        right = std::ranges::find_if(
+            streams,
+            [&](const stream& t)
+            {
+                return t.first == end && t.next <= bound && t.next - end <= window_limit
+                       && tick - t.used < streams.size();
+            }
+        );
+    }
     if (s == streams.end())
     {
+        if (right != streams.end())
+        {
+            right->first = start;
+            right->used = ++tick;
+            return {};
+        }
         s = std::ranges::min_element(streams, {}, &stream::used);
-        *s = {.ahead = end};
+        *s = {.ahead = end, .first = start};
+    }
+    if (!whole)
+    {
+        s->first = UINT64_MAX;
+    }
+    s->issued = end;
+    // Closing the exact gap absorbs the right cursor and its lookahead.
+    // This is a prediction only. A later demand still verifies its own data.
+    if (right != streams.end())
+    {
+        s->ahead = std::max(s->ahead, right->ahead);
+        s->window = std::max(s->window, right->window);
+        s->run = std::max(s->run, right->run);
+        end = right->next;
+        *right = {};
     }
     s->next = end;
     s->used = ++tick;
     if (++s->run < 3)
+    {
+        return {};
+    }
+    // Do not refill across an unresolved fragment. Its consumed cache
+    // entries may already be gone, so prefetch would read them twice.
+    if (whole
+        && std::ranges::any_of(
+            streams,
+            [&](const stream& t)
+            {
+                return t.first != UINT64_MAX && t.first >= end && t.first - end < window_limit
+                       && tick - t.used < streams.size();
+            }
+        ))
     {
         return {};
     }
@@ -151,7 +202,9 @@ std::pair<std::uint64_t, std::uint64_t> stripe_array::read_state::advance(
     const auto cap = std::min<std::uint64_t>(window_limit, limit / (2 * active));
     s->window = std::min(s->window ? s->window * 2 : 2 * stripe, cap);
     s->ahead = std::max(s->ahead, end);
-    const auto to = std::min(end + s->window, bound);
+    // Include the absorbed gap in the original checksum snapshot bound.
+    const auto room = window_limit - (end - s->issued);
+    const auto to = std::min(end + std::min(room, s->window), bound);
     // Refill once half the window is consumed, so each refill is a large member read.
     // Refill mirrors on the half-window boundary, avoiding a short trailing
     // member I/O on every refill of an aligned stream.
@@ -181,7 +234,7 @@ void stripe_array::read_state::rewind(std::uint64_t next, std::uint64_t from, st
     const std::scoped_lock lock(mutex);
     for (auto& s : streams)
     {
-        if (s.next == next && s.ahead == to)
+        if (s.issued == next && s.ahead == to)
         {
             s.ahead = from;
         }

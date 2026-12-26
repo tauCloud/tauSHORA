@@ -1,0 +1,58 @@
+# S6 · RAID10 read-ahead when adjacent requests arrive out of order
+
+[中文与硬盘基线](shorafs-read-sequence.zh-CN.md) ·
+[74 paired trace rows](../benchmarks/results/s6-read-sequence.csv) ·
+[Probe](../benchmarks/shorafs-read-sequence.cpp)
+
+A sequential QD16 job can reach the storage layer in a different order.
+For example, the ordered pairs 1, 0, 3, 2, 5, 4 never look like a long
+forward stream if the reader only checks the end of the last request.
+Independent short windows can read the same shards twice.
+
+For whole sealed stripes of a RAID10 stream, the reader now remembers
+the start of a contiguous run and the last actual demand end. Filling
+a gap can join a recent right-hand fragment. A prepend alone cannot
+train a forward stream. An unresolved nearby fragment defers refill.
+The joined range stays within the checksum snapshot window and the
+sealed bound. An I/O retry uses the actual demand end to rewind.
+The change adds two 64-bit fields per stream. It preserves the in-flight
+budget, checksum validation and reconstruction rules. The separate
+[nearby copy policy](native-read-choice.md) was disabled.
+
+## Member service
+
+The probe reads and checks a 256 MiB file on four simulated members,
+one queue thread per member. Each trace starts from a cold mount.
+The table gives arithmetic means over ten seeds for each shuffled
+case, with the previous and new policy in each cell. All requests are
+1 MiB. A gap is a discontinuity between adjacent commands on the same
+device. The byte ratio includes speculative reads.
+
+| Request order | Commands | Gaps | Requests using all four members | Member bytes / demand bytes |
+|---|---:|---:|---:|---:|
+| Ordered | 142 / 142 | 28 / 28 | 31 / 31 | 1.000 / 1.000 |
+| Shuffled within four | 502 / 195.4 | 394.8 / 50.6 | 1.8 / 31.6 | 1.086 / 1.000 |
+| Shuffled within sixteen | 510.6 / 520.8 | 475.2 / 480.2 | 0.9 / 1.2 | 1.064 / 1.0004 |
+| Reverse | 512 / 512 | 508 / 508 | 0 / 0 | 1.000 / 1.000 |
+
+Ordered and reverse traces used a single fixed order each. A wider
+shuffle reduced byte traffic with a 2% increase in commands. The
+[hardware traces](s6-hardware.md) only give aggregate counts for each
+job. They do not establish individual request order or explain the
+multi-second latencies. The probe excludes FUSE and drive timing.
+
+## Replay
+
+Build `shora_fs_read_sequence` with benchmarks enabled. The
+[original setup](shorafs-read-sequence.zh-CN.md) used GCC 13.
+The integrated Clang 18 builds using libstdc++ reproduced all 37 rows
+for each variant on the same host. The previous run used the same
+probe and fixture instrumentation linked to the `7aa353d` library.
+Other standard library implementations can generate a different
+permutation from the same seed.
+
+```sh
+xmake build shora_fs_read_sequence
+build/linux/x86_64/release/shora_fs_read_sequence > local/read-sequence.csv
+sed -n '1s/^variant,//p;s/^after,//p' benchmarks/results/s6-read-sequence.csv | cmp - local/read-sequence.csv
+```

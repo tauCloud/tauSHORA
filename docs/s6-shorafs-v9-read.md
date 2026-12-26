@@ -112,3 +112,5 @@ clang++-18 -O2 -std=c++20 -Iinclude -Itests benchmarks/shorafs-v9-read.cpp \
 MALLOC_MMAP_THRESHOLD_=33554432 MALLOC_TRIM_THRESHOLD_=1073741824 \
   ./shorafs-v9-read 1 > read.csv
 ```
+
+[RAID10 stream tracking](shorafs-read-sequence.md) measures the effect of out-of-order arrival on prefetch and mirror use.
