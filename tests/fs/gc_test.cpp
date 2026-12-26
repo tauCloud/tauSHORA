@@ -832,6 +832,156 @@ void funded_prefix()
     }
 }
 
+// The first turn can move exactly one MiB. Delete an unprocessed inode,
+// reuse its slots and clip another run between turns. Cached positions
+// must resolve through the new root before they can supply a move.
+void checked_gc_hints()
+{
+    v9_rig rig({raid_layout::raid10, 4}, 10, 128_MiB, {4096, 512, 512, 0, 0});
+    {
+        auto array = rig.create(6, 64_KiB);
+        array->create_volume("files", 6);
+        shora_fs fs(*array, "files", mode::format, 1024, 3);
+        fs.write(fs.create("trash").ino, 0, byte_buffer(2_MiB, 1));
+        fs.write(fs.create("first").ino, 0, byte_buffer(1_MiB, 2));
+        fs.write(fs.create("stale").ino, 0, byte_buffer(128_KiB, 3));
+        fs.write(fs.create("tail").ino, 0, byte_buffer(896_KiB, 4));
+        const auto pad = fs.create("pad").ino;
+        for (std::uint64_t offset = 0; offset < 15_MiB; offset += 1_MiB)
+        {
+            fs.write(pad, offset, byte_buffer(1_MiB, 5));
+        }
+        fs.unlink("trash");
+        fs.sync();
+    }
+    const auto stable = rig.fork(power_cut_policy::drop_all);
+    auto exercise = [](v9_rig& image, std::optional<std::size_t> fault)
+    {
+        auto array = image.open();
+        shora_fs fs(*array, "files", mode::mount);
+        fs.enable_append_batching(true);
+        check(fs.maintain() && fs.stats().yields == 1 && fs.stats().relocated == 1_MiB, "first slice");
+        fs.unlink("stale");
+        fs.create("stale");
+        fs.truncate(require_value(fs.lookup("tail"), errc::corrupt, "missing tail").ino, 384_KiB);
+        fs.rename("tail", "short");
+        fs.sync();
+        auto& scheduler = *image.metadata.scheduler;
+        const auto start = scheduler.events;
+        if (fault)
+        {
+            scheduler.plan = fault_plan{start + *fault, fault_kind::crash_after, 0};
+        }
+        check(fs.maintain(), "resume after a foreground edit");
+        fs.sync();
+        const auto stats = fs.work_counters();
+        check(
+            stats.gc_resumed_slices == 1 && stats.gc_stale_hints == 1 && stats.resets == 1,
+            "revalidated the live key and discarded the unlinked key"
+        );
+        check(stats.relocated == 1_MiB + 384_KiB, "moved only the surviving bytes");
+        return scheduler.events - start;
+    };
+    const auto recover = [](const v9_rig& image)
+    {
+        auto cut = image.fork(power_cut_policy::drop_all);
+        cut.restart({0});
+        auto array = cut.open(false);
+        shora_fs fs(*array, "files", mode::check);
+        auto get = [&](const char* name) { return require_value(fs.lookup(name), errc::corrupt, "missing GC file"); };
+        check(get("stale").size == 0 && !fs.lookup("tail") && !fs.lookup("trash"), "old name resurrected");
+        check(fs.read(get("first").ino, 0, 1_MiB) == byte_buffer(1_MiB, 2), "lost prior slice");
+        check(
+            get("short").size == 384_KiB && fs.read(get("short").ino, 0, 384_KiB) == byte_buffer(384_KiB, 4),
+            "lost concurrent truncate"
+        );
+        check(fs.read(get("pad").ino, 0, 15_MiB) == byte_buffer(15_MiB, 5), "changed unrelated mapping");
+    };
+    v9_rig control(stable);
+    const auto events = exercise(control, {});
+    check(events > 2, "no GC resume fault sites");
+    recover(control);
+    for (auto site : {std::size_t{0}, events / 2, events - 1})
+    {
+        v9_rig image(stable);
+        bool fired = false;
+        try
+        {
+            exercise(image, site);
+        }
+        catch (const power_cut_event&)
+        {
+            fired = true;
+        }
+        check(fired, "missed GC resume interruption");
+        recover(image);
+    }
+}
+
+// An intervening overwrite can introduce an offset absent from the
+// original plan. Never release the zone on the strength of the last key.
+void split_gc_hints()
+{
+    v9_rig rig({raid_layout::raid10, 4}, 10, 128_MiB, {4096, 512, 512, 0, 0});
+    {
+        auto array = rig.create(6, 64_KiB);
+        array->create_volume("files", 6);
+        shora_fs fs(*array, "files", mode::format, 1024, 3);
+        fs.write(fs.create("trash").ino, 0, byte_buffer(3_MiB - 256_KiB, 1));
+        fs.write(fs.create("first").ino, 0, byte_buffer(1_MiB, 2));
+        fs.write(fs.create("last").ino, 0, byte_buffer(256_KiB, 3));
+        const auto pad = fs.create("pad").ino;
+        for (std::uint64_t offset = 0; offset < 14_MiB; offset += 1_MiB)
+        {
+            fs.write(pad, offset, byte_buffer(1_MiB, 4));
+        }
+        fs.write(pad, 14_MiB, byte_buffer(768_KiB, 4));
+        fs.unlink("trash");
+        fs.sync();
+    }
+    for (auto offset : {0_KiB, 64_KiB})
+    {
+        auto image = rig.fork(power_cut_policy::drop_all);
+        byte_buffer expected(256_KiB, 3);
+        const byte_buffer patch(4_KiB, 5);
+        std::ranges::copy(patch, std::span(expected).subspan(offset).begin());
+        auto recover = [&]
+        {
+            auto cut = image.fork(power_cut_policy::drop_all);
+            cut.restart({1});
+            auto array = cut.open(false);
+            shora_fs fs(*array, "files", mode::check);
+            const auto ino = require_value(fs.lookup("last"), errc::corrupt, "missing split file").ino;
+            check(fs.read(ino, 0, expected.size()) == expected, "lost surviving fragment");
+        };
+        auto array = image.open();
+        shora_fs fs(*array, "files", mode::mount);
+        fs.enable_append_batching(true);
+        check(fs.maintain() && fs.stats().relocated == 1_MiB, "first partial evacuation");
+        const auto last = require_value(fs.lookup("last"), errc::corrupt, "missing split file").ino;
+        fs.write(last, offset, patch);
+        fs.sync();
+        check(fs.maintain(), "follow the current root after a split");
+        if (offset)
+        {
+            const auto stats = fs.work_counters();
+            check(stats.gc_resumed_slices == 1 && stats.relocated == 1_MiB + offset, "revalidate shorter prefix");
+            check(stats.resets == 0 && stats.yields == 2, "suffix still needed the source");
+            fs.sync();
+            recover();
+            check(fs.maintain(), "replan to find the surviving suffix");
+        }
+        else
+        {
+            const auto stats = fs.work_counters();
+            check(stats.gc_resumed_slices == 0 && stats.gc_stale_hints == 1, "replan when all keys are stale");
+        }
+        fs.sync();
+        check(fs.stats().relocated == 1_MiB + 252_KiB && fs.stats().resets == 1, "exactly one safe reset");
+        recover();
+    }
+}
+
 void temperature()
 {
     native_rig rig({raid_layout::mirror, 2}, 4096, 44);
@@ -1843,6 +1993,8 @@ void shorafs_tier_tests()
         {
             steady(layout, true, true, true, true);
         }
+        checked_gc_hints();
+        split_gc_hints();
         staged_capacity(raid_layout::raid10);
         staged_capacity(raid_layout::raid5);
     }

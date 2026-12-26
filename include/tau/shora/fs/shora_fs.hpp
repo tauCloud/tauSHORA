@@ -204,6 +204,7 @@ public:
         std::uint64_t move_us = 0, barrier_us = 0, reset_us = 0;
         // Subsets of move_us and reset_us, respectively.
         std::uint64_t gc_plan_us = 0, gc_audit_us = 0;
+        std::uint64_t gc_resumed_slices = 0, gc_stale_hints = 0;
         std::uint64_t slices = 0, yields = 0, slice_max_us = 0, blocking_gc = 0, blocking_max_us = 0;
         std::uint64_t gc_reads = 0, gc_extents = 0, gc_dense_turns = 0, gc_paced_turns = 0, gc_spare_writes = 0;
         std::uint64_t stream_turns = 0, gc_read_us = 0, gc_publish_us = 0, assists = 0;
@@ -408,6 +409,7 @@ private:
     void release_tree(const inode& item, edit& tx) const;
     void walk_tree(const inode& item, const std::function<void(const extent&)>& visit) const;
     bool tree_overlaps(const inode& item, std::uint64_t first, std::uint64_t end) const;
+    std::optional<extent> tree_mapping(const inode& item, std::uint64_t offset) const;
     std::uint64_t tree_end(const inode& item, std::uint64_t offset) const;
     byte_buffer read_tree(const inode& item, std::uint64_t first, std::uint64_t end) const;
     byte_buffer read_tree_blocks(std::uint64_t lba, std::size_t size) const;
@@ -440,6 +442,15 @@ private:
     std::vector<stream> streams_;
     // Volatile tie-breaker only. A remount starts with all turns equal.
     std::vector<std::uint64_t> gc_turn_;
+
+    // Positions worth looking up on the next turn. Never retain a slot,
+    // physical address, destination or permission to release the source.
+    struct evacuation_hints
+    {
+        std::size_t source = SIZE_MAX;
+        std::uint64_t generation = 0;
+        std::vector<std::pair<std::uint64_t, std::uint64_t>> pending;
+    } gc_hints_;
 
     // Only place() and GC can consume an empty zone under this volume
     // lease. A hint never supplies a write pointer or a zone generation.

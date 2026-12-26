@@ -1,0 +1,55 @@
+"""Guard the large-zone comparison against partial and inconsistent evidence."""
+
+import csv
+import tempfile
+import unittest
+from pathlib import Path
+
+import shorafs_realzone as trace
+
+
+class RealZone(unittest.TestCase):
+    base = Path(__file__).parent / "results/s6-realzone.txt"
+    resume = base.with_name("s6-realzone-resume.txt")
+
+    def test_archive(self):
+        first, _ = trace.verify(self.base)
+        hot, uniform = trace.verify(self.resume)
+        self.assertEqual(sum(r["gc_resumed_slices"] for r in hot), 121)
+        self.assertEqual(sum(r["gc_stale_hints"] for r in hot), 1049)
+        self.assertTrue(all(r["gc_resumed_slices"] == 0 for r in uniform))
+        self.assertLess(sum(r["slot_loads"] for r in hot), sum(r["slot_loads"] for r in first))
+
+    def test_invalid_samples(self):
+        with self.resume.with_name("s6-realzone-resume-hot.csv").open(newline="") as source:
+            header, *data = csv.reader(source)
+        for field, value in (("batch", "3"), ("hot", "0"), ("total_ms", "nan"), ("live", "0"),
+                             ("write_max_us", "0"), ("step_ms", "1e7"), ("drained", "1"), ("relocated", "4096"),
+                             ("written", "0"), ("gc_audit_us", "999999"), ("gc_resumed_slices", "1")):
+            with self.subTest(field=field), self.assertRaises(ValueError):
+                row = data[0].copy()
+                row[header.index(field)] = value
+                trace.parse(iter([header, row, *data[1:]]), True)
+        for rows in (data[:-1], data + data[-1:], data[:-1] + data[:1]):
+            with self.assertRaises(ValueError):
+                trace.parse(iter([header, *rows]), True)
+
+    def test_recovery_evidence(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            log = Path(tmp) / self.resume.name
+            for mode in ("hot", "uniform"):
+                path = self.resume.with_name(f"{self.resume.stem}-{mode}.csv")
+                (log.parent / path.name).write_bytes(path.read_bytes())
+            text = self.resume.read_text()
+            for key in ("GC resets=", "PASS 139264", "Exit status: 0"):
+                with self.subTest(key=key), self.assertRaises(ValueError):
+                    log.write_text(text.replace(key, "interrupted", 1))
+                    trace.verify(log)
+            log.write_text(text)
+            (log.parent / path.name).write_bytes(b"")
+            with self.assertRaisesRegex(ValueError, "digest mismatch"):
+                trace.verify(log)
+
+
+if __name__ == "__main__":
+    unittest.main()

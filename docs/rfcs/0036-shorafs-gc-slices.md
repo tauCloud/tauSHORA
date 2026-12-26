@@ -42,6 +42,28 @@ release, a complete live-sector recount must agree with cached accounting
 and find no references to the victim. The native reset barrier remains
 mandatory.
 
+## Resuming a sealed Format 3 source
+
+When the next turn selects the same sealed source and generation,
+reuse up to 65,536 pairs of inode number and logical byte offset
+from the previous sort. The hints contain no physical location, tree
+slot or reserved space. Limit a turn to 512 probes and 256 matches.
+Resolve each key from the current inode and tree root. The extent must
+still start at that offset in the selected source and generation.
+Validate its new length, bounds and checksum before publication.
+Recompute temperature, destination and available capacity on every
+turn. A change of victim or generation discards the hints.
+
+If no key survives, enumerate the tree in the same turn. A split can
+retain a prefix at a known offset and leave a suffix at a new one.
+In this case publish the prefix, yield and rediscover the suffix
+through a full walk once the hints run out. Even if the running count
+reaches zero, require the independent full reference audit before
+issuing the native reset. No recovery step depends on this state.
+The [regressions](../../tests/fs/gc_test.cpp) cover a split, a completely
+stale list, truncate, deletion and slot reuse, and a simulated cut and
+mirror loss during a resumed publication.
+
 ## When to start and when to help
 
 The first hardware variant began copying at one third of a zone above

@@ -73,7 +73,7 @@ void run(bool hot)
                      "hdd_reads,hdd_read_bytes,hdd_write_bytes,meta_reads,meta_read_bytes,meta_write_bytes,split_hits,"
                      "split_misses,slot_loads,fs_used_pages,payload_read_bytes,peak_kib,step_resets,sync_resets,"
                      "inline_resets,async_done,reset_service_ns,reset_wait_ns,stage_peak,raid_peak,live,capacity,loans,"
-                     "borrowed_bytes,proactive_resets,gc_plan_us,gc_audit_us\n";
+                     "borrowed_bytes,proactive_resets,gc_plan_us,gc_audit_us,gc_resumed_slices,gc_stale_hints\n";
         for (unsigned batch = 1; batch <= batches; ++batch)
         {
             const sample before(fs, *a, rig);
@@ -183,7 +183,8 @@ void run(bool hot)
                       << raid.stripe_stage_peak_bytes << ',' << gc.live << ',' << gc.capacity << ','
                       << gc.loans - old.loans << ',' << gc.borrowed_bytes - old.borrowed_bytes << ','
                       << gc.proactive_resets - old.proactive_resets << ',' << gc.gc_plan_us - old.gc_plan_us << ','
-                      << gc.gc_audit_us - old.gc_audit_us << '\n'
+                      << gc.gc_audit_us - old.gc_audit_us << ',' << gc.gc_resumed_slices - old.gc_resumed_slices << ','
+                      << gc.gc_stale_hints - old.gc_stale_hints << '\n'
                       << std::flush;
         }
         const auto total = fs.stats();

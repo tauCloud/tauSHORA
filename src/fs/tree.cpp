@@ -781,9 +781,14 @@ bool shora_fs::tree_overlaps(const inode& item, std::uint64_t first, std::uint64
     return extent_tree{*this, item.info.ino}.overlap(item.tree_root, first, end).has_value();
 }
 
+std::optional<shora_fs::extent> shora_fs::tree_mapping(const inode& item, std::uint64_t offset) const
+{
+    return extent_tree{*this, item.info.ino}.overlap(item.tree_root, offset, offset + 1);
+}
+
 std::uint64_t shora_fs::tree_end(const inode& item, std::uint64_t offset) const
 {
-    const auto run = extent_tree{*this, item.info.ino}.overlap(item.tree_root, offset, offset + 1);
+    const auto run = tree_mapping(item, offset);
     return run ? run->end() : 0;
 }
 

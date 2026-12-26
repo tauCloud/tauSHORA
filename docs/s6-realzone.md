@@ -50,6 +50,31 @@ plus drained bytes minus final written bytes. The hot run gained 203.46 MiB,
 the wider run 28.43 MiB. The hot run's `reclaimed` counter of 511.20 MiB
 also includes space invalidated by earlier relocation slices.
 
+## Rechecking the current mapping between slices
+
+The [collector](rfcs/0036-shorafs-gc-slices.md#resuming-a-sealed-format-3-source)
+now retains logical positions between turns. Each match is checked
+against the current tree. The [hot trace](../benchmarks/results/s6-realzone-resume-hot.csv)
+reused 121 of 123 plans and discarded 1,049 stale keys. In batch 33,
+planning fell from 12,340 to 281 ms and slot loads from 11,367,909
+to 130,007. The final reference audit remains mandatory.
+
+| Working set and version | MiB/s | Max write ms | Max step ms | Max sync ms | Max batch ms | Moved MiB |
+|---|---:|---:|---:|---:|---:|---:|
+| Hot, original | 15.26 | 226.77 | 395.41 | 6,486.41 | 13,540.13 | 308.54 |
+| Hot, resume | 23.05 | 608.42 | 461.84 | 1,003.27 | 2,760.12 | 309.00 |
+| Uniform, original | 27.93 | 0.18 | 95.34 | 2,114.75 | 2,399.38 | 995.57 |
+| Uniform, resume | 15.29 | 12.18 | 228.63 | 3,190.85 | 3,628.29 | 995.57 |
+
+The longest hot write increased. One hot sync still crossed one second.
+The [uniform run](../benchmarks/results/s6-realzone-resume-uniform.csv)
+never used a hint. It still performed two blocking collections, gaining
+28.43 MiB in total. Other regressions were running on the host.
+The wall times are single observations. Both
+[recovery checks](../benchmarks/results/s6-realzone-resume.txt) passed.
+Check the archived bytes, batch accounting and recovery records with
+`python3 benchmarks/shorafs_realzone.py benchmarks/results/s6-realzone*.txt`.
+
 ## Reproduction
 
 The [tool](../benchmarks/shorafs-realzone.cpp) used Clang 18, C++20

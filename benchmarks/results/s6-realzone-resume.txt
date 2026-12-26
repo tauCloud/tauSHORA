@@ -1,0 +1,22 @@
+d1e534b + verified GC hints
+xmake 3.1.1, clang++-18, C++20 release
+taskset -c 13-15, virtual memory limit 11300000 KiB
+SHA256
+3d4ac7ffb4f0a335794d732f07d663eeb2ad56ae426c0c76ba236476c54210d4  benchmarks/shorafs-realzone.cpp
+f8665b52121cdd9b53fb6998b9f82858fe746c99ca80914bc08b00719a925641  benchmarks/v9-scratch.hpp
+3e0eaa05e95ea99ceef50a40328fc55915ce2537b0d13f16585d1d3ff7bcc996  benchmarks/v9-writeback.hpp
+c264cf141428e1c71d7fbc7576d40e3eaa736286b6af33eba10970750fa98115  src/fs/gc.cpp
+00b5b6ce11de84a6c2907ad8d98b40d4b15da7a844389e27c56d6bf0542457f4  benchmarks/results/s6-realzone-resume-hot.csv
+hot run
+prefilled 20401094656 bytes in 25486.8 ms, peak 137340 KiB
+GC resets=1 relocated=324014080 reclaimed=535810048
+PASS 139264 updates, all 20401094656 bytes after cache loss, 41658.3 ms, peak 2875784 KiB
+Maximum resident set size (kbytes): 2875784
+Exit status: 0
+fa5d52a660481889d0723f87d6ff65b79649d8aa0aa403ae4a810b6c102b3769  benchmarks/results/s6-realzone-resume-uniform.csv
+uniform run
+prefilled 20401094656 bytes in 38425.7 ms, peak 137428 KiB
+GC resets=2 relocated=1043927040 reclaimed=29814784
+PASS 139264 updates, all 20401094656 bytes after cache loss, 65205 ms, peak 3730028 KiB
+Maximum resident set size (kbytes): 3730028
+Exit status: 0

@@ -602,38 +602,70 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, bool idle)
     std::vector<reference> moves;
     std::deque<extent> tree_victims;
     const auto planning = timer::now();
-    for (auto& [ino, item] : nodes_)
+    constexpr std::size_t max_moves = 256;
+    constexpr std::size_t max_hints = 65536; // one MiB of logical keys
+    const auto source = victims.front();
+    const auto& origin = zones[source];
+    const bool reusable = sliced && version_ == 3 && victims.size() == 1 && !available(origin) && live[source];
+    auto& pending = gc_hints_.pending;
+    if (!reusable || gc_hints_.source != source || gc_hints_.generation != origin.generation)
     {
-        if (item.tree_root != none)
+        pending.clear();
+    }
+    const auto select_tree = [&](std::uint64_t ino, const extent& run)
+    {
+        const auto dest = target.at(run.lba / zone_length_);
+        if (dest != n)
         {
-            walk_tree(
-                item,
-                [&](const extent& run)
-                {
-                    const auto dest = target.at(run.lba / zone_length_);
-                    if (dest != n)
-                    {
-                        tree_victims.push_back(run);
-                        moves.push_back({ino, &tree_victims.back(), none, dest, recent(ino, run.offset / region_size)});
-                    }
-                }
-            );
+            tree_victims.push_back(run);
+            moves.push_back({ino, &tree_victims.back(), none, dest, recent(ino, run.offset / region_size)});
         }
-        for (auto it = item.data.begin(); it != item.data.end(); ++it)
+    };
+    // A sealed source can lose references, including through a split.
+    // Resolve each key from the current root. Cap probes after a large
+    // truncate or unlink and fall back to a full walk if none survive.
+    for (std::size_t probes = 0; !pending.empty() && moves.size() < max_moves && probes < 2 * max_moves; ++probes)
+    {
+        const auto [ino, offset] = pending.back();
+        pending.pop_back();
+        if (auto it = nodes_.find(ino); it != nodes_.end())
         {
-            auto dest = target[it->second.lba / zone_length_];
-            if (dest == n)
+            auto run = tree_mapping(it->second, offset);
+            if (run && run->offset == offset && run->lba / zone_length_ == source
+                && run->generation == origin.generation)
             {
+                select_tree(ino, *run);
                 continue;
             }
-            auto next = std::next(it);
-            moves.push_back(
-                {ino,
-                 &it->second,
-                 next == item.data.end() ? none : next->second.slot,
-                 dest,
-                 recent(ino, it->second.offset / region_size)}
-            );
+        }
+        ++counters_.gc_stale_hints;
+    }
+    const bool resumed = !moves.empty();
+    if (!resumed)
+    {
+        pending.clear();
+        for (auto& [ino, item] : nodes_)
+        {
+            if (item.tree_root != none)
+            {
+                walk_tree(item, [&](const extent& run) { select_tree(ino, run); });
+            }
+            for (auto it = item.data.begin(); it != item.data.end(); ++it)
+            {
+                auto dest = target[it->second.lba / zone_length_];
+                if (dest == n)
+                {
+                    continue;
+                }
+                auto next = std::next(it);
+                moves.push_back(
+                    {ino,
+                     &it->second,
+                     next == item.data.end() ? none : next->second.slot,
+                     dest,
+                     recent(ino, it->second.offset / region_size)}
+                );
+            }
         }
     }
     // Pack by temperature within each target and read in physical
@@ -659,10 +691,24 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, bool idle)
         budget = std::max<std::uint64_t>(budget, moves[at].run->physical());
         auto end = at;
         std::size_t total = 0;
-        while (end < moves.size() && moves[end].dest == dest && end - begin < 256
+        while (end < moves.size() && moves[end].dest == dest && end - begin < max_moves
                && total + moves[end].run->physical() <= budget)
         {
             total += moves[end++].run->physical();
+        }
+        if (reusable && end < moves.size())
+        {
+            // Store only an unsubmitted suffix. If reading or publishing
+            // fails, the next full walk rediscovers any skipped live data.
+            gc_hints_.source = source;
+            gc_hints_.generation = origin.generation;
+            const auto count = std::min(max_hints - pending.size(), moves.size() - end);
+            pending.reserve(pending.size() + count);
+            for (auto i = end + count; i > end; --i)
+            {
+                const auto& r = moves[i - 1];
+                pending.emplace_back(r.owner, r.run->offset);
+            }
         }
         pack.reserve(total);
         const auto previous_reads = counters_.gc_read_us;
@@ -757,16 +803,18 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, bool idle)
         counters_.relocated += pack.size();
         gc_turn_[dest] = ++counters_.packed_writes;
         streams_[dest] = moves[at - 1].hot ? stream::hot : stream::cold;
-        if (sliced && at < moves.size())
+        counters_.gc_resumed_slices += resumed;
+        if (sliced && (at < moves.size() || (resumed && live[source])))
         {
-            // Only the published index survives the turn. Drop all pointers
-            // and replan from current mappings and write pointers next time.
+            // A retained fragment might start at a new logical offset.
+            // Exhausting hints never permits a reset. Replan next turn.
             ++counters_.yields;
             counters_.move_us += std::chrono::duration_cast<std::chrono::microseconds>(timer::now() - start).count();
             return true;
         }
     }
 
+    gc_hints_.pending.clear();
     const auto moved = timer::now();
     const auto remaining = live_sectors();
     require(remaining == live_, errc::corrupt, "incorrect live sector accounting");
