@@ -135,3 +135,31 @@ pass, sample and recovery evidence per accepted group. Only shoraFS has
 a full tree digest, ordered-read plan and separate metadata and payload
 timings. The `progress.csv` file records excluded tails and whether a
 later successful retry superseded them. It carries no private run IDs.
+
+### Check device traffic and recovery costs
+
+The [supplementary report](../benchmarks/hc620/s6effects.py) reads the
+public captures. It replays the ordinary report checks and requires
+exactly one matching `cold.csv` row per verified group. Check sample
+coverage, digest equality, elapsed times, index limits and staging
+balance. The allocated index page count can exceed the resident cache
+limit. The paper trail for the cold tree digest is the captured value.
+Recomputing it requires the corresponding HDD data.
+
+```sh
+python3 benchmarks/hc620/s6effects.py preview
+python3 benchmarks/hc620/s6effects.py final --final --output traffic.zh-CN.md
+python3 benchmarks/hc620/s6effects.py final --final --check traffic.zh-CN.md
+```
+
+Before the third run the table shows each verified repetition separately.
+Afterward it shows per-group medians and the highest serving-process
+RSS. For each direction sum the requested QD1 and QD32 random jobs
+within a group. The traffic ratio divides the directional HDD sector
+delta in bytes by the measured fio bytes, including ramp and sync
+traffic only in the numerator. Report each member's share of total
+sectors across repetitions. This cannot measure device busy time.
+Count jobs with a total latency maximum of at least one second and
+separate post-sync calls meeting that threshold. The fio maximum does
+not give the number of slow requests within a job. GC counters include
+the initial reclamation after preconditioning.
