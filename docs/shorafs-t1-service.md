@@ -28,6 +28,33 @@ each subsequent sample weight 1/8. The 100 ms target still selects a
 retries the last 4 KiB and checks the complete file after loss of T1.
 This correction is separate from the experimental watermark below.
 
+## Space for the first busy drain
+
+Reducing the dirty threshold also used to delay proactive relocation.
+At an 8 MiB threshold and exactly 8 MiB dirty, a new, busy queue could
+start a funded move with up to 20 MiB left after paying for the live
+bytes. At 4 MiB, both the backlog and its allowance shrank, leaving
+only 12 MiB. A sync could then reach the reserve floor before the
+worker had a chance to move the data.
+
+The first busy turn in a pipeline now allows two 8 MiB windows plus
+the existing 2 MiB worker and 2 MiB pressure margins. Count the
+threshold once in the backlog and subtract completed drain bytes
+from the extra allowance. A short queue that aged out keeps the
+smaller allowance. After a reset with no new writes, the worker
+protects only the remaining backlog and its next drain. The checks
+for a funded victim, minimum gain, journal budget and final live
+data audit still apply. This changes when a move may start. It does
+not increase the dirty threshold or reserve 20 MiB permanently.
+
+The [regression](../tests/fs/gc_test.cpp) delays one staged read to
+select the 4 MiB threshold. It checks the initial move, a second
+turn with no new writes and recovery after interruption with a
+member missing. The large-volume comparison uses the `lead` schedule
+in [shorafs_pairs.py](../benchmarks/shorafs_pairs.py). Check foreground
+write waits and sync waits separately, since an earlier move can
+transfer work from one to the other.
+
 ## Optional packed edit cache
 
 Use `--stage-tree-cache` with a writable Format 3 mount, `--pipeline-writes`

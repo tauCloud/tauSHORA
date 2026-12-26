@@ -9,7 +9,7 @@ import shorafs_pairs as pairs
 
 class Schedules(unittest.TestCase):
     def test_design(self):
-        for exp, size in zip(pairs.EXPERIMENTS, (32, 64, 64, 8), strict=True):
+        for exp, size in zip(pairs.EXPERIMENTS, (32, 64, 64, 8, 64), strict=True):
             with self.subTest(exp=exp):
                 schedule = pairs.schedule(exp)
                 self.assertEqual(len(schedule), size)
@@ -18,7 +18,7 @@ class Schedules(unittest.TestCase):
                                stage_tree_cache=int(cache == "on"), fair=int(profile[2] == "f"),
                                adaptive=int(profile[2] == "a"), smoke=int(exp == "small-gc"),
                                worst_request_index=1)
-                    if exp in ("pace", "small-gc"):
+                    if exp in ("pace", "small-gc", "lead"):
                         row["sync_dirty_before"] = 0
                     group = pairs.validate(exp, key, [row], schedule)
                     self.assertEqual(group, (profile, "paired" if exp == "cache" else cache, arm, i))
@@ -34,8 +34,9 @@ class Schedules(unittest.TestCase):
         for name in ("u4f-1-off", "u4f-0-on", "wrong"):
             with self.assertRaisesRegex(ValueError, "unexpected trace"):
                 pairs.validate("cache", name, [row], pairs.schedule("cache"))
-        with self.assertRaisesRegex(ValueError, "instrumentation"):
-            pairs.validate("pace", "u4f-off-0-old", [row], pairs.schedule("pace"))
+        for exp in ("pace", "lead"):
+            with self.subTest(exp=exp), self.assertRaisesRegex(ValueError, "instrumentation"):
+                pairs.validate(exp, "u4f-off-0-old", [row], pairs.schedule(exp))
         with self.assertRaisesRegex(ValueError, "request details"):
             pairs.validate("cache", "u4f-0-off", [{k: v for k, v in row.items() if k != "worst_request_index"}],
                            pairs.schedule("cache"))

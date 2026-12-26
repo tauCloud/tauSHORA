@@ -2,6 +2,7 @@
 #include "../support/cases.hpp"
 #include "../support/v9.hpp"
 
+#include <atomic>
 #include <future>
 
 namespace tau::shora::test
@@ -1185,6 +1186,88 @@ void dense_writeback()
             }
             check(!near.work_counters().slices, "pressure preempted worker");
             check(near.writeback_step() && near.work_counters().slices == 1, "missing worker pressure margin");
+        }
+        // Exercise a 4 MiB busy queue using a delayed 512 KiB sample.
+        // Interrupt the early move with 15.5 MiB beyond the 56 MiB
+        // victim (between the old 12 and full 20 MiB leads). Also
+        // complete a tighter move leaving 16 MiB beyond the next
+        // victim. An unchanged queue must drain instead of moving it.
+        for (bool interrupt : {false, true})
+        {
+            auto image = rig.fork(power_cut_policy::drop_all);
+            std::atomic<bool> delay = false;
+            array_options options;
+            options.stripe_cache_bytes = 0;
+            options.test_hook = [&](const char* point, std::uint64_t)
+            {
+                if (std::string_view(point) == "read.issued" && delay.exchange(false))
+                {
+                    // One wait guarantees a 4 MiB watermark regardless of host speed.
+                    std::this_thread::sleep_for(std::chrono::milliseconds(20));
+                }
+                return false;
+            };
+            auto array = image.open(true, options);
+            shora_fs slow(*array, "files", mode::mount);
+            slow.write(ino, 6 * zone, zero);
+            if (!interrupt)
+            {
+                slow.write(ino, 8 * zone, std::span(zero).first(7_MiB + 512_KiB));
+            }
+            slow.sync();
+            slow.enable_append_batching(true);
+            slow.enable_staging(scratch());
+            for (unsigned p = 0; p < 1_MiB; p += 8_KiB)
+            {
+                slow.write(ino, 7 * zone + p, patch);
+            }
+            delay = true;
+            slow.sync();
+            const auto space = slow.stats();
+            check(!delay && slow.staging_stats().threshold == 4_MiB, "slow packed sample missed");
+            const auto room = interrupt ? 71_MiB + 512_KiB : zone;
+            check(space.capacity - space.written == room, "wrong slow queue pressure");
+            const byte_buffer fresh(64_KiB, 0xc5);
+            for (unsigned p = 0; p < 4_MiB; p += fresh.size())
+            {
+                slow.write(ino, offset + p, fresh);
+            }
+            check(slow.writeback_step() && slow.work_counters().slices == 1, "slow drain cut the GC lead");
+            auto& scheduler = *image.metadata.scheduler;
+            if (interrupt)
+            {
+                scheduler.plan = fault_plan{scheduler.events, fault_kind::crash_after, 0};
+            }
+            bool cut = false;
+            try
+            {
+                for (unsigned i = 0; i < 32 && !slow.collections(); ++i)
+                {
+                    const auto before = slow.work_counters();
+                    check(slow.writeback_step(), "slow queue lost worker progress");
+                    const auto after = slow.work_counters();
+                    check(
+                        after.slices == before.slices + 1 && after.relocated - before.relocated <= 8_MiB,
+                        "slow queue exceeded one worker publication"
+                    );
+                }
+                check(slow.collections() == 1 && slow.staging_stats().dirty == 4_MiB, "slow queue lost its lead");
+                check(slow.writeback_step() && slow.staging_stats().dirty < 4_MiB, "unchanged queue repeated GC");
+                slow.sync();
+                check(!slow.stats().blocking_gc && !slow.staging_stats().dirty, "slow queue forced blocking GC");
+            }
+            catch (const power_cut_event&)
+            {
+                cut = true;
+            }
+            check(cut == interrupt, "slow queue GC interruption missed");
+            auto durable = image.fork(power_cut_policy::drop_all);
+            durable.restart({0});
+            auto replica = durable.open(false);
+            shora_fs cold(*replica, "files", mode::check);
+            check(cold.read(ino, 1_MiB, 1) == byte_buffer{1}, "slow queue GC lost a relocated extent");
+            check(cold.read(ino, 7 * zone, 4_KiB) == patch, "slow queue GC lost a synced patch");
+            check(cold.read(ino, offset, 4_MiB) == byte_buffer(4_MiB, cut ? 0 : 0xc5), "slow queue recovery mismatch");
         }
         // The best sealed source costs 56 MiB and we still have 80 MiB.
         // A complete 8 MiB backlog and another window fit without GC.

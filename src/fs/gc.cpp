@@ -506,7 +506,17 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
         auto lead = staging::worker_bytes;
         if (stage.staged != stage_->staged_at_reset)
         {
-            lead += stage.threshold - std::min(stage.threshold, drained) + staging::pressure_bytes;
+            // A slower device lowers both the busy queue and its next
+            // drain threshold. Keep two pipeline windows of burst cover
+            // at the first busy turn, counting the queue itself once.
+            // Spend that cover as drains complete. A short aged queue
+            // still only protects its normal writeback window.
+            auto window = stage.threshold;
+            if (stage.dirty >= stage.threshold && stage.threshold < append_limit_)
+            {
+                window = 2 * append_limit_ - stage.threshold;
+            }
+            lead += window - std::min(window, drained) + staging::pressure_bytes;
         }
         const bool active = best != n && best == gc_hints_.source && gc_hints_.generation == zones[best].generation;
         if (best == n || room < live[best])

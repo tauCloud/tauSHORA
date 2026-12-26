@@ -10,7 +10,7 @@ from pathlib import Path
 import shorafs_maintenance as trace
 
 PROFILES = ("u4f", "u4d", "u4a", "h4d", "h4f", "h4a", "u1d", "h1d")
-EXPERIMENTS = ("cache", "editor", "pace", "small-gc")
+EXPERIMENTS = ("cache", "editor", "pace", "small-gc", "lead")
 
 
 def schedule(experiment):
@@ -41,7 +41,7 @@ def validate(experiment, name, rows, expected):
                                  int(profile[2] == "a"), int(cache == "on"), int(experiment == "small-gc")),
                 f"{name} wrong workload or edit cache")
     trace.check("worst_request_index" in r, f"{name} missing request details")
-    trace.check(("sync_dirty_before" in r) == (experiment in ("pace", "small-gc")),
+    trace.check(("sync_dirty_before" in r) == (experiment in ("pace", "small-gc", "lead")),
                 f"{name} wrong stage instrumentation")
     return profile, cache if experiment != "cache" else "paired", arm, index
 
