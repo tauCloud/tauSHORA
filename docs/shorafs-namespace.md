@@ -1,0 +1,129 @@
+# Format 3 mount memory by file count
+
+**Mount memory still grows with the namespace.** With 65,536 empty files
+and one 4 KiB payload, writable mount retained 24.30 MiB of extra heap
+for short names and 59.42 MiB for 255-byte names in the reduced build.
+The latter previously needed 73.47 MiB. This experiment isolates file
+count from extent count. See the [extent study](shorafs-tree.md) for
+the cost of adding mappings to one file.
+
+## Retained heap at mount, MiB
+
+Each row has one additional regular file containing the payload. The
+directory column excludes the root. The columns compare
+[the original loader](../benchmarks/results/s4-namespace-base.csv) with
+[the reduced loader](../benchmarks/results/s4-namespace-tight.csv).
+Each value is the heap immediately after mount minus the heap before
+mount in the same process.
+
+| Layout | Empty files | Directories | RO original | RO reduced | RW original | RW reduced |
+|---|---:|---:|---:|---:|---:|---:|
+| Baseline | 0 | 0 | 0.04 | 0.04 | 0.29 | 0.29 |
+| Short | 1,024 | 0 | 0.41 | 0.41 | 0.66 | 0.66 |
+| Long | 1,024 | 0 | 1.17 | 0.96 | 1.42 | 1.21 |
+| Nested | 1,024 | 256 | 0.50 | 0.50 | 0.75 | 0.75 |
+| Short | 8,192 | 0 | 3.04 | 3.04 | 3.29 | 3.29 |
+| Long | 8,192 | 0 | 9.17 | 7.42 | 9.42 | 7.67 |
+| Nested | 8,192 | 2,048 | 3.79 | 3.79 | 4.04 | 4.04 |
+| Short | 32,768 | 0 | 12.06 | 12.05 | 12.30 | 12.30 |
+| Long | 32,768 | 0 | 36.60 | 29.59 | 36.85 | 29.84 |
+| Nested | 32,768 | 8,192 | 15.06 | 15.06 | 15.31 | 15.31 |
+| Short | 65,536 | 0 | 24.05 | 24.05 | 24.30 | 24.30 |
+| Long | 65,536 | 0 | 73.22 | 59.17 | 73.47 | 59.42 |
+| Nested | 65,536 | 16,384 | 30.08 | 30.06 | 30.34 | 30.31 |
+
+Subtracting the fixed baseline in the largest RW rows gives about
+384 bytes per short entry, including directories, and 946 bytes per
+long entry in this build. These are empirical averages on one ABI.
+RW also initializes the write history and file cache. RO uses check
+mode and verifies the payload during mount. RW verifies it on access.
+
+The [loader](../src/fs/format.cpp) retains an inode for every live record.
+The directory index duplicates the name in its parent/name key. Each
+inode owns a vector of attribute and continuation slots. The reduced
+loader reserves the name length from the one-byte field once, avoiding
+excess string capacity after decoding multiple continuation records.
+Its temporary connectivity set records only directories. A parent has
+to exist and be a directory before it can end a walk. Cycle detection,
+name uniqueness, slot ownership, padding, checksums and all extent
+checks still run. The encoding and namespace capacity are unchanged.
+
+## Reproduction and interpretation
+
+Use the [benchmark](../benchmarks/shorafs-namespace.cpp) and
+[fixture](../tests/support/fs_namespace.hpp) on Linux with glibc 2.33
+or later and procfs. The recorded pair used GCC 13.3, libstdc++, glibc
+2.39 and x86-64. Both builds used the d1de4dfa1 release library. The
+reduced build replaced its format.cpp object. The benchmark and
+replacement were compiled at -O2. Times are individual observations
+on a shared host. Use these rows for memory comparisons only.
+
+```sh
+xmake f -m release --benchmarks=y --tests=y
+xmake -b shora_fs_namespace
+xmake -b shora_tests
+xmake run shora_tests 'shoraFS extent tree'
+MALLOC_ARENA_MAX=1 build/linux/x86_64/release/shora_fs_namespace > namespace.csv
+```
+
+Each case formats four sparse v9 RAID10 members, 12 physical zones per
+member, 8 logical zones of 4 MiB, a 64 KiB stripe unit and 24,576 arena
+pages. A short file is named f followed by its decimal index. Long
+names fill 255 bytes and differ in the suffix. Nested files repeat the
+same 32 names under separate eight-directory chains. The builder syncs,
+checkpoints, closes and drops volatile adapters. Both modes start from
+the same durable state with 64 decoded index pages allowed and native
+stripe caching disabled. Every sample checks all names by listing and
+lookup, inode identity, parent, type, size, allocated bytes, ownership,
+permissions, all three timestamps and all file contents.
+
+* `media` and `assembled` bracket native assembly. A fresh child then
+  inherits that assembled array with synchronous I/O. Its `before` and
+  `mounted` samples bracket only the filesystem constructor. Separate
+  children keep the builder and assembly high-water marks out of mount.
+  The final `verified` sample includes a complete directory walk and
+  content reads. Rows are emitted only after successful verification.
+* Heap columns report glibc mallinfo2 allocated and mapped bytes.
+  Simulation event strings are released at the boundaries. The raw
+  post-mount heap and event count are also reported. In these runs the
+  constructor generated no simulator trace entries. The prior heap
+  includes the simulated media, reference manifest and assembled array.
+  The difference can include changes to native cache occupancy.
+* RSS and process high-water marks use VmRSS and VmHWM in KiB. These
+  kernel counters can be approximate. The allocator can reuse resident
+  pages, so an RSS increase can be much smaller than the allocation.
+  For 65,536 short files, RW mount raised the process peak by 27.39 MiB
+  originally and 24.58 MiB after the change. Enumerating and verifying
+  that directory raised the latter peak by another 20.92 MiB. The
+  benchmark calls the library directly. FUSE holds a separate full
+  listing for each open directory to keep offsets stable across renames.
+* The object counts include the payload file. Each non-root inode has
+  one name entry. Short names use two slots and 255-byte names use
+  seven. The payload adds a single extent. All runs used a 1 KiB
+  overlap bitmap. No physical drives or full-capacity acceptance tests
+  are involved.
+
+## A path to bounded namespace memory
+
+A future implementation could keep the current slot chain authoritative
+and build two disposable paged indexes during the existing validated
+mount walk. Map inode number to slot and parent/name to inode. Budget the
+decoded pages and dirty overlay in bytes. Store excess pages in optional
+private scratch, with checked pages and roots bound to the validated
+mount and transaction. An unavailable or untrusted index must fall back
+to scanning the committed chain, including for negative lookups. A cache
+miss alone can never establish that a name is free.
+
+First introduce cursors for lookup, predecessor and successor, directory
+iteration and GC scans. Test them against the current maps. Then replace
+resident inodes with checked slot reads and a bounded cache. Pin only
+the current edit. Prepare derived updates before publication, switch
+them after success and discard stale roots on failure. Rebuild after
+restart. Validate parent chains with bounded cycle detection and keep
+the independent final GC scan before zone reset. Preserve existing
+slot ownership and physical overlap checks.
+
+Large directory handles also need paged snapshots with stable cookies,
+including across rename and unlink. The current list API materializes
+all children. Until those paths and scratch loss are tested, neither
+the namespace nor directory enumeration has a fixed memory budget.

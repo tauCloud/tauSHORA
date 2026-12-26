@@ -1,0 +1,59 @@
+"""Replay the namespace benchmark's size and accounting invariants."""
+
+import csv
+from pathlib import Path
+import unittest
+
+ROOT = Path(__file__).resolve().parent / "results"
+COUNTS = (1024, 8192, 32768, 65536)
+
+
+def name_bytes(shape, count):
+    if shape == "long":
+        return 7 + 255 * count
+    if shape == "nested":
+        names = sum(len(f"f{i}") for i in range(32))
+        return 7 + sum(len(f"branch-{k}") + 7 * len("dir") + names for k in range(count // 32))
+    return 7 + sum(len(f"f{i}") for i in range(count))
+
+
+class Namespace(unittest.TestCase):
+    def verify(self, path):
+        schedule = [("baseline", 0), *((kind, size) for size in COUNTS for kind in ("short", "long", "nested"))]
+        result = {}
+        with path.open() as src:
+            for row in csv.DictReader(src, strict=True):
+                shape, mode = row.pop("shape"), row.pop("access")
+                data = {k: int(v) for k, v in row.items()}
+                count = data["empty_files"]
+                key = shape, count, mode
+                self.assertNotIn(key, result)
+                folders = count // 4 if shape == "nested" else 0
+                self.assertEqual(data["nonroot_dirs"], folders)
+                self.assertEqual(data["nonroot_inodes"], folders + count + 1)
+                self.assertEqual(data["name_bytes"], name_bytes(shape, count))
+                self.assertEqual(data["slots"], 3 + 2 * folders + count * (7 if shape == "long" else 2))
+                self.assertEqual(data["payload_verified_bytes"], 4096 if mode == "ro" else 0)
+                self.assertEqual(data["overlap_bytes"], 1024)
+                for when in ("before", "after"):
+                    self.assertEqual(data["cached_" + when], min(64, data["used_pages"]))
+                for stage in ("media", "assembled", "before", "mounted", "verified"):
+                    self.assertGreater(data[stage + "_rss_kib"], 0)
+                    self.assertGreaterEqual(data[stage + "_peak_kib"], data[stage + "_rss_kib"])
+                self.assertEqual(data["mounted_heap"] - data["before_heap"], data["mount_heap_delta_bytes"])
+                self.assertGreater(data["mount_heap_delta_bytes"], 0)
+                self.assertGreater(data["mount_us"], 0)
+                result[key] = data
+        self.assertEqual(list(result), [(s, n, m) for s, n in schedule for m in ("ro", "rw")])
+        return result
+
+    def test_loader_pair(self):
+        base, tight = (self.verify(ROOT / f"s4-namespace-{variant}.csv") for variant in ("base", "tight"))
+        for key in base:
+            self.assertEqual(base[key]["used_pages"], tight[key]["used_pages"])
+            if key[0] == "long":
+                self.assertLess(tight[key]["mount_heap_delta_bytes"], base[key]["mount_heap_delta_bytes"])
+
+
+if __name__ == "__main__":
+    unittest.main()

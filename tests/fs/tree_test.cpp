@@ -1,5 +1,6 @@
 #include <tau/shora/fs/shora_fs.hpp>
 #include "../support/cases.hpp"
+#include "../support/fs_namespace.hpp"
 #include "../support/v9.hpp"
 
 namespace tau::shora::test
@@ -7,6 +8,50 @@ namespace tau::shora::test
 namespace
 {
 using mode = shora_fs::mode;
+
+void namespace_recovery()
+{
+    using shape = namespace_image::shape;
+    for (const auto kind : {shape::empty, shape::long_names, shape::nested})
+    {
+        v9_rig rig({raid_layout::raid10, 4}, 12, 128_MiB, {4096, 512, 512, 0, 0});
+        const auto image = [&]
+        {
+            auto array = rig.create(8);
+            array->create_volume("ns", 8);
+            shora_fs fs(*array, "ns", mode::format, 384, 3);
+            // More slots than the local record cache. The 255-byte names
+            // share several full continuations before diverging.
+            namespace_image result(fs, kind, 321);
+            array->checkpoint();
+            return result;
+        }();
+        for (const bool writable : {false, true})
+        {
+            auto cut = rig.fork(power_cut_policy::drop_all);
+            auto array = cut.open(writable);
+            shora_fs fs(*array, "ns", writable ? mode::mount : mode::check);
+            check(fs.writable() == writable, "namespace access mode");
+            image.verify(fs);
+            if (writable)
+            {
+                fs.create("after");
+                fs.sync();
+                auto again = cut.fork(power_cut_policy::drop_all);
+                auto reopened = again.open(false);
+                shora_fs check_fs(*reopened, "ns", mode::check);
+                check(
+                    check_fs.lookup("after").has_value() && check_fs.entry_count() == image.records.size() + 1,
+                    "post-recovery namespace publication"
+                );
+            }
+            else
+            {
+                rejects([&] { fs.create("after"); });
+            }
+        }
+    }
+}
 
 // Walk twice the size of the verified-slot cache. Exercise clean paths,
 // active overlays, physical metadata failures and slot reuse.
@@ -637,6 +682,8 @@ void corruption()
         shora_fs fs(array, "vol", mode::format, 0, 3);
         fs.write(fs.create("a").ino, 0, byte_buffer(128_KiB, 1));
         fs.write(fs.create("b").ino, 0, byte_buffer(4096, 1));
+        const auto dir = fs.mkdir("dir").ino;
+        fs.mkdir("child", dir);
         fs.sync();
     }
     // Keep the entry count unchanged so the read itself must catch a
@@ -703,6 +750,10 @@ void corruption()
         lease = array.acquire_volume("vol");
         array.index_apply("vol", "fs/vol", original, {}, lease);
     };
+    corrupt(4, 17, 3);       // parent becomes earlier regular inode 2
+    corrupt(4, 38, 3);       // duplicate sibling name "b" -> "a"
+    corrupt(7, 17, 4);       // parent becomes child inode 5, forming a cycle
+    corrupt(7, 37, 252);     // length 3 -> 255 without continuation slots
     corrupt(2, 1, 1);        // owner
     corrupt(2, 53, 3);       // wrong height
     corrupt(2, 54, 1);       // proof now points to the owning node
@@ -1243,6 +1294,7 @@ void cuts(bool packed, bool cache, bool crossing = false, bool cache_edits = fal
 
 void shorafs_tree_tests()
 {
+    namespace_recovery();
     append_windows();
     four_members();
     large_extent(false);

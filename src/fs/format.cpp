@@ -539,6 +539,9 @@ void shora_fs::load()
         auto data = r.u32();
         auto link = r.u32();
         const auto len = r.u8();
+        // The on-disk length is a single byte. Avoid retaining the excess
+        // string capacity from repeatedly appending name continuations.
+        f.name.reserve(len);
         for (unsigned i = 0; i < std::min<unsigned>(len, inline_name); ++i)
         {
             f.name += static_cast<char>(r.u8());
@@ -699,7 +702,11 @@ void shora_fs::validate()
             parent = it->second.info.parent;
         }
         connected.insert(path.begin(), path.end());
-        connected.insert(ino);
+        // Only verified directories can terminate a later parent walk.
+        if (f.directory)
+        {
+            connected.insert(ino);
+        }
         std::uint64_t end = 0;
         for (auto& [off, run] : item.data)
         {
