@@ -108,6 +108,40 @@ Clang 18 at `-O3`. Only the candidate included the lead change from
 repeated from scratch were `u4a-on-1-new`, `u4d-off-0-new`,
 `h4a-on-1-old` and `h4f-off-3-new`.
 
+## Reusing clean leaves while scanning for live extents
+
+[64 traces with recovery logs](../benchmarks/results/s6-scan.zip) ·
+[Per run](../benchmarks/results/s6-scan.csv) · [Two-run medians](../benchmarks/results/s6-scan-pairs.csv) ·
+[One-second counts and peak breakdowns](../benchmarks/results/s6-scan-tails.csv) ·
+[Wait overlap per setting](../benchmarks/results/s6-scan-overlap.csv) ·
+[All batch peaks](../benchmarks/results/s6-scan-pooled.csv)
+
+At 95% occupancy the uniform series went from 28 writes at or above
+one second to one. The highest batch P99 fell from 241.934 to 163.558 ms,
+the longest write from 2,063.768 to 1,053.456 ms and the longest sync
+from 1,020.114 to 691.136 ms. Blocking collections in writers fell from
+18 to seven. Worker resets rose from 701 to 711. The ordinary four-writer
+rate changed from 8.59 to 7.73 MiB/s without cached edits and from 12.36
+to 14.20 with them. Hot writes stayed below a second in both builds,
+but their worst batch P99 rose from 92.785 to 108.481 ms and the longest
+sync from 316.139 to 441.287 ms.
+
+Take just the longest write per batch, including both regions, and
+3,072 samples remain per build. Counts in (250 ms, 1 s) fell from 483
+to 223 and those at or above a second fell from 13 to one. In batch 88
+of `u4d-off-0-new`, the writer waited 1,053.373 ms for the guard and
+held it for 0.083 ms. Gaps with GC progress overlapped 99.001% of its
+latency. The gaps can also contain scheduling delays and unrelated work.
+The overlap cannot attribute all that time to GC.
+
+Both Clang 18 release builds used `f9b6566` on CPUs 3–5, with the
+source and header changes of `5d7cf3e` reversed for the control. Both
+have earlier relocation enabled. Interrupted positions `u4a-on-2-new`,
+`h4d-on-2-old` and `h4a-off-2-new` were rerun. The second exited with
+SIGSEGV before writing its header. Separate runs of that profile under
+GDB and ASan/UBSan with leak checks completed the cold comparison.
+The cause remains unresolved. Neither diagnostic run enters the data.
+
 ## Protocol and replay
 
 Each 64-run experiment uses four simulated v9 RAID10 members with
@@ -133,8 +167,10 @@ same host. Compare only within an experiment and retain both repetitions.
 
 ```sh
 cd benchmarks/results
-e=pace  # pace, editor or lead
+e=pace  # pace, editor, lead or scan
 python3 ../shorafs_maintenance.py --csv --batches 96 "s6-$e.zip" | cmp - "s6-$e.csv"
 python3 ../shorafs_pairs.py "$e" "s6-$e.zip" | cmp - "s6-$e-pairs.csv"
 python3 ../shorafs_pairs.py "$e" "s6-$e.zip" --tails | cmp - "s6-$e-tails.csv"
+python3 ../shorafs_scan.py s6-scan.zip | cmp - s6-scan-overlap.csv
+python3 ../shorafs_scan.py s6-scan.zip --pooled | cmp - s6-scan-pooled.csv
 ```
