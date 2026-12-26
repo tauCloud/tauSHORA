@@ -950,6 +950,7 @@ struct frontend_options
     bool trace = false;
     bool parallel_reads = false;
     bool nearby_mirror_reads = false;
+    bool join_raid6_reads = false;
     unsigned workers = 1;
     unsigned uring_depth = 0;
     std::unique_ptr<cli::fair_requests> fair;
@@ -974,6 +975,10 @@ void begin_report(const frontend_options& frontend)
     if (frontend.nearby_mirror_reads)
     {
         out << R"(,"nearby_mirror_reads":1)";
+    }
+    if (frontend.join_raid6_reads)
+    {
+        out << R"(,"join_raid6_reads":1)";
     }
     if (frontend.fair)
     {
@@ -1259,6 +1264,11 @@ int main(int argc, char** argv)
                 require(!frontend.nearby_mirror_reads, errc::invalid, "duplicate --nearby-mirror-reads");
                 frontend.nearby_mirror_reads = true;
             }
+            else if (op == "mount" && option == "--join-raid6-reads")
+            {
+                require(!frontend.join_raid6_reads, errc::invalid, "duplicate --join-raid6-reads");
+                frontend.join_raid6_reads = true;
+            }
             else if (op == "mount" && option == "--parallel-reads")
             {
                 require(!frontend.parallel_reads, errc::invalid, "duplicate --parallel-reads");
@@ -1356,6 +1366,11 @@ int main(int argc, char** argv)
         );
         require(!append_window || pipeline, errc::invalid, "--append-window-mib requires --pipeline-writes");
         require(
+            !frontend.join_raid6_reads || !no_stripes,
+            errc::invalid,
+            "--join-raid6-reads requires the stripe cache"
+        );
+        require(
             !frontend.parallel_reads || (frontend.workers > 1 && !frontend.read_ahead && !no_stripes && !read_only),
             errc::invalid,
             "--parallel-reads requires a writable mount, multiple workers, stripe cache and no --read-ahead"
@@ -1411,7 +1426,7 @@ int main(int argc, char** argv)
             "[--pace-resets] [--trace-requests] [--request-stats] [--member-stats] [--workers N] [--fuse-uring-depth "
             "N] "
             "[--fair-requests|--adaptive-requests] [--read-ahead BYTES|--parallel-reads] "
-            "[--nearby-mirror-reads] MEMBERS..."
+            "[--nearby-mirror-reads|--join-raid6-reads] MEMBERS..."
         );
         const bool writable = op != "check" && !read_only;
         std::vector<std::string> paths(argv + first, argv + argc);
@@ -1420,6 +1435,7 @@ int main(int argc, char** argv)
         // before the filesystem can validate its own metadata.
         options.require_clean_history = op == "upgrade" || op == "grow" || op == "mkfs";
         options.nearby_mirror_reads = frontend.nearby_mirror_reads;
+        options.join_raid6_reads = frontend.join_raid6_reads;
         if (index_pages)
         {
             options.index_cache_pages = index_pages;
@@ -1448,6 +1464,13 @@ int main(int argc, char** argv)
                 "--nearby-mirror-reads requires Format 3 on RAID10"
             );
             require(!frontend.parallel_reads || version == 3, errc::invalid, "--parallel-reads requires Format 3");
+            require(
+                !frontend.join_raid6_reads
+                    || (version == 3 && source.format_version() == 9
+                        && source.group_info().config.layout == raid_layout::raid6),
+                errc::invalid,
+                "--join-raid6-reads requires Format 3 on native v9 RAID6"
+            );
             require(version != 1 || op == "mount", errc::read_only, "format 1 is read-only");
             require(
                 !split_bytes || (version == 3 && !read_only),
@@ -1479,7 +1502,7 @@ int main(int argc, char** argv)
                     frontend.members->start(probe.data);
                 }
                 serve(reader, source, argv[2], argv[3], frontend, physical);
-                if (frontend.stats || frontend.nearby_mirror_reads || frontend.members)
+                if (frontend.stats || frontend.nearby_mirror_reads || frontend.join_raid6_reads || frontend.members)
                 {
                     begin_report(frontend);
                     std::cerr << "}\n";

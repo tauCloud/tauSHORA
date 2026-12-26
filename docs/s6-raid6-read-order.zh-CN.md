@@ -9,6 +9,10 @@
 
 ## 实现与边界
 
+在 `shorafs mount` 中指定 `--join-raid6-reads` 启用。挂载要求使用原生 v9 RAID6、
+Format 3 和条带缓存，只读及读写挂载都支持。卸载时报告 `join_raid6_reads=1`。
+`--parallel-reads` 单独控制 4 KiB 提示路径，两者可以分别测试。
+
 `array_options::join_raid6_reads` 默认关闭。仅 native v9 RAID6 在开启后对已封闭的
 完整条带复用 RAID10 的读流表。补齐缺口时合并近期相邻区间，有未接上的前向片段时
 暂缓补充。半窗边界允许补充，避免每轮增加短尾命令。刚填补缺口时，若独立的预读

@@ -12,6 +12,12 @@ measures sensitivity to request order. It cannot explain the long wait.
 
 ## When joining helps
 
+Use `shorafs mount` with `--join-raid6-reads` for this experiment.
+The flag requires Format 3 on native v9 RAID6 with the stripe cache
+enabled. Both read-only and writable mounts report `join_raid6_reads=1`
+when selected. `--parallel-reads` controls the independent 4 KiB hint
+path and does not select this policy.
+
 The native library option `array_options::join_raid6_reads` defaults
 to false. With the option enabled, v9 RAID6 can join recent fragments
 of a stream when a later demand fills the gap between them. Each

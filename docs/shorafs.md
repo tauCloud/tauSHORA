@@ -165,6 +165,9 @@ and no read-ahead. [Request statistics](shorafs-request-stats.md)
 measure the unlocked interval separately. On Format 3 RAID10,
 [`--nearby-mirror-reads`](native-read-choice.md) can choose between
 two idle members using their last issued read positions.
+On Format 3 with native v9 RAID6 and the stripe cache enabled,
+[`--join-raid6-reads`](s6-raid6-read-order.md) can join adjacent runs
+when full stripes arrive out of order. Both layout options default to off.
 [Frontend tests](shorafs-frontend.md) distinguish concurrent dispatch
 from serialization of filesystem transactions. On libfuse 3.18 or newer,
 [`--fuse-uring-depth 4`](shorafs-fuse-uring.md) requests an alternate
