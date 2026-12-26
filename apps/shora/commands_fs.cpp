@@ -1,5 +1,6 @@
 #include <tau/shora/fs/shora_fs.hpp>
 #include "../common/fs_growth.hpp"
+#include "../common/fs_roster.hpp"
 #include "commands.hpp"
 
 namespace tau::shora::cli
@@ -67,12 +68,12 @@ void status(offline_set& members, const std::string& id)
     std::cout << std::boolalpha << R"({"volume":)" << json_quote(id) << R"(,"layout":)"
               << json_quote(group.config.name()) << R"(,"array_format":)" << array.format_version()
               << R"(,"fs_format":)" << fs.format_version() << R"(,"members":)" << group.config.members
-              << R"(,"supplied":)" << members.paths.size() << R"(,"redundancy_restored":)"
-              << array.redundancy_restored() << R"(,"rebuilding":)" << array.rebuild_status().has_value()
-              << R"(,"maintenance":)" << array.maintenance_status().has_value() << R"(,"zones":)"
-              << array.report_volume(id).size() << R"(,"capacity_bytes":)" << space.capacity << R"(,"live_bytes":)"
-              << space.live << R"(,"written_bytes":)" << space.written << R"(,"reserve_bytes":)" << space.reserve
-              << R"(,"inodes":)" << fs.entry_count() << R"(,"metadata_pages":)" << index.total_pages
+              << R"(,"roster":)" << roster_json(group) << R"(,"supplied":)" << members.paths.size()
+              << R"(,"redundancy_restored":)" << array.redundancy_restored() << R"(,"rebuilding":)"
+              << array.rebuild_status().has_value() << R"(,"maintenance":)" << array.maintenance_status().has_value()
+              << R"(,"zones":)" << array.report_volume(id).size() << R"(,"capacity_bytes":)" << space.capacity
+              << R"(,"live_bytes":)" << space.live << R"(,"written_bytes":)" << space.written << R"(,"reserve_bytes":)"
+              << space.reserve << R"(,"inodes":)" << fs.entry_count() << R"(,"metadata_pages":)" << index.total_pages
               << R"(,"used_pages":)" << index.used_pages << "}\n";
 }
 
@@ -190,6 +191,14 @@ void media(const invocation& in)
 void filesystem(const invocation& in)
 {
     const std::string_view op = in.argv[2];
+    if (op == "admin")
+    {
+        require(in.argc >= 5, errc::invalid, "missing mounted filesystem command");
+        std::vector<std::string> args{"fs"};
+        args.insert(args.end(), in.argv + 4, in.argv + in.argc);
+        std::cout << control_request(in.argv[3], args) << '\n';
+        return;
+    }
     if (op == "media")
     {
         media(in);

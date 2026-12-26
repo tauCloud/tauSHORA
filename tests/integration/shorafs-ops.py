@@ -28,14 +28,14 @@ def exercise(bindir, array_format, version):
             return contents
 
         files = ["a", "b", "c", "d"]
-        for name in files:
-            run("native-member-create", name, 1, 16, 32, 4096)
+        roster = [json.loads(run("native-member-create", name, 1, 16, 32, 4096))["member"] for name in files]
         run("native-array-create", "raid10", "offline", 8, "--format", array_format, *files)
         run("native-volume-create", "data", 6, *files)
         run("native-volume-create", "blank", 1, *files)
         run("mkfs", "data", "--format", version, "--metadata-pages", 96, *files, program="shorafs")
         before = snapshot()
         state = fs("status", "data", *reversed(files))
+        assert state["roster"] == roster
         assert state["array_format"] == array_format and state["fs_format"] == version
         assert state["layout"] == "raid10" and state["members"] == state["supplied"] == 4
         assert state["redundancy_restored"] and not state["rebuilding"] and not state["maintenance"]

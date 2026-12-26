@@ -132,10 +132,36 @@ void stripe_array::pause_rebuild(bool paused)
     publish();
 }
 
-void stripe_array::begin_replacement(const std::map<std::uint32_t, stripe_replacement>& replacements)
+std::uint32_t stripe_array::logical_zone_count() const
+{
+    const std::shared_lock state(sync_->state);
+    return zone_count_;
+}
+
+void stripe_array::begin_replacement(
+    const std::map<std::uint32_t, stripe_replacement>& replacements,
+    const std::shared_ptr<void>& sole_lease
+)
 {
     const exclusive_section section(*this, true);
     require_mutable();
+    if (sole_lease)
+    {
+        bool matched = false;
+        for (const auto& [id, weak] : volume_leases_)
+        {
+            if (auto lease = weak.lock())
+            {
+                require(
+                    lease == sole_lease && !lease.owner_before(sole_lease) && !sole_lease.owner_before(lease),
+                    errc::resource,
+                    "replacement requires exclusive ownership of all mounted volumes"
+                );
+                matched = true;
+            }
+        }
+        require(matched, errc::invalid, "mounted replacement requires a live volume lease");
+    }
     // An assembly that accepted a journal loss is read-only: maintenance publications would write.
     require(!journal_loss_, errc::read_only, "native array accepted a journal loss and is read-only");
     require(

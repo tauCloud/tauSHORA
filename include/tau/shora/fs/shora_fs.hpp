@@ -2,6 +2,7 @@
 #include <tau/shora/array/stripe_array.hpp>
 #include <tau/shora/cache/file_cache.hpp>
 
+#include <condition_variable>
 #include <functional>
 #include <map>
 
@@ -211,6 +212,12 @@ public:
 
 private:
     friend class fs_maintenance;
+    friend class fs_jobs;
+    // The mount owner serializes admission and job slices with the same lock.
+    void require_writable() const;
+    bool enrolling_ = false, job_failed_ = false, stop_waiters_ = false;
+    std::condition_variable job_change_;
+    byte_buffer enrollment_context_;
     static constexpr std::uint32_t none = UINT32_MAX;
     static constexpr std::uint64_t page = 4096, run_bytes = 1_MiB;
 

@@ -117,7 +117,13 @@ shora_fs::shora_fs(
         history_.resize(8192);
         configure_cache(16_MiB);
     }
-    require(!writable_ || array.index_writable(index_), errc::read_only, "filesystem requires a writable array");
+    // This volume's tree may have enrolled before the native checksum
+    // tree. Do not admit volatile writes in the interval between them.
+    require(
+        !writable_ || (array.writable() && array.index_writable(index_)),
+        errc::read_only,
+        "filesystem requires a writable array"
+    );
 }
 
 void shora_fs::free_slots::prepare(std::uint32_t high)
@@ -175,7 +181,7 @@ shora_fs::edit::edit(shora_fs& owner)
     , cursor(fs.free_.top)
     , remaining(fs.free_.size())
 {
-    require(fs.writable_, errc::read_only, "read-only filesystem");
+    fs.require_writable();
 }
 
 std::uint32_t shora_fs::edit::allocate()

@@ -89,3 +89,70 @@ if a later index prevents extending this one. Existing files, other volumes
 and the filesystem format are preserved. See the
 [commit protocol](rfcs/0046-shorafs-growth.md) and
 [interrupted growth cases](evidence/s5-shorafs-growth.log).
+
+## Mounted jobs
+
+Use an owned directory with mode 0700 outside the mount. The optional
+administrator socket accepts local connections with the mount owner's
+effective UID. Start the mount in the foreground.
+
+```sh
+umask 077
+control=$(mktemp -d)
+printf '%s\n' "$control/admin"
+shorafs mount data /mnt/example --admin "$control/admin" --workers 4 a b c d
+```
+
+In a second terminal set `socket` to the absolute path printed above.
+
+```sh
+shora fs admin "$socket" status
+shora fs admin "$socket" sync
+shora fs admin "$socket" scrub
+shora fs admin "$socket" pause
+shora fs admin "$socket" resume
+shora fs admin "$socket" cancel
+```
+
+Status includes the job kind, pause and enrollment state, current logical
+zone, copy progress, write admission, failure flag, dirty staging and
+capacity. Inspect status before changing a job. Only a running or paused
+scrub can be cancelled. Scrub validates the **whole array**. A normal
+mount advances any existing unpaused job even without a socket. A read-only
+mount exposes status only. The client sends a command once. After a timeout,
+inspect state before deciding whether a retry is appropriate.
+
+Mounted growth uses the same arguments and absolute targets as offline
+growth. The worker serializes the plan or publication with filesystem I/O.
+Finish other jobs first. `statvfs` reports capacity in 4 KiB units and
+subtracts the collector's current reserve from reclaimable free space.
+Reclamation, pending writes and metadata space affect immediate admission.
+
+```sh
+shora fs admin "$socket" grow --zones 128 --metadata-pages 8192
+shora fs admin "$socket" grow --zones 128 --metadata-pages 8192 --apply
+```
+
+For a planned member replacement, confirm the zero-based slot in the
+persisted `roster` array returned by `status` and provide an **unused, labelled, empty** replacement
+matching the geometry. This changes membership for all volumes. Keep the
+retiring device attached through unmount.
+
+```sh
+shora fs admin "$socket" replace 0 /absolute/path/to/spare
+shora fs admin "$socket" status
+```
+
+After enrollment, subsequent mounts must use the new roster. The job
+drains writes and gates new mutations through enrollment. A writer waiting
+more than five seconds for that transition can receive `EBUSY`. Normal
+reads and writes interleave with bounded data-copy steps. Pause persists
+across unmount. A scrub, replacement or growth command can take longer
+than a copy step. If an I/O error poisons the mount, stop it and reassemble.
+For an already missing member, first use offline `native-replace` with the
+survivors and new member. Never attempt physical hot removal as part of
+these checks. See [RFC 0045](rfcs/0045-shorafs-jobs.md) and the
+[software tests](evidence/s5c-mounted-jobs.md).
+
+The [mounted regression](shorafs-jobs.md) covers pause, restart, slot changes,
+foreground writes and capacity reporting on RAID10, RAID5 and RAID6.

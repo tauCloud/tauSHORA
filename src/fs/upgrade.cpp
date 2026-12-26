@@ -10,7 +10,7 @@ shora_fs::growth_plan shora_fs::plan_growth(std::uint32_t volume_zones, std::uin
 
 shora_fs::growth_plan shora_fs::grow(std::uint32_t volume_zones, std::uint32_t metadata_pages)
 {
-    require(writable_, errc::read_only, "read-only filesystem");
+    require_writable();
     const auto plan = plan_growth(volume_zones, metadata_pages);
     if (!plan.changed())
     {
@@ -37,7 +37,7 @@ void shora_fs::grow_metadata(std::uint32_t pages)
 
 void shora_fs::upgrade_format(std::uint32_t uid, std::uint32_t gid)
 {
-    require(writable_, errc::read_only, "read-only filesystem");
+    require_writable();
     if (version_ == 3)
     {
         return;

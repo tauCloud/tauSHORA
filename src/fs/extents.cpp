@@ -308,7 +308,7 @@ void shora_fs::replace(
 
 void shora_fs::truncate(std::uint64_t ino, std::uint64_t size)
 {
-    require(writable_, errc::read_only, "read-only filesystem");
+    require_writable();
     require(nodes_.contains(ino) && !nodes_.at(ino).info.directory, errc::invalid, "not a regular file");
     require(size <= INT64_MAX, errc::bounds, "file offset overflow");
     drain_append();
@@ -335,7 +335,7 @@ bool shora_fs::recent(std::uint64_t ino, std::uint64_t region) const
 
 void shora_fs::write_through(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes)
 {
-    require(writable_, errc::read_only, "read-only filesystem");
+    require_writable();
     require(nodes_.contains(ino) && !nodes_.at(ino).info.directory, errc::invalid, "not a regular file");
     require(offset <= INT64_MAX && bytes.size() <= INT64_MAX - offset, errc::bounds, "file offset overflow");
     if (bytes.empty())

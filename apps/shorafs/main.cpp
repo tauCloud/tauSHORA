@@ -8,6 +8,7 @@
 #include <tau/shora/fs/maintenance.hpp>
 #include <tau/shora/fs/read_ahead.hpp>
 #include <tau/shora/io/engine.hpp>
+#include "admin.hpp"
 #include "attributes.hpp"
 
 #include <array>
@@ -19,6 +20,7 @@
 
 #include <fcntl.h>
 #include <linux/magic.h>
+#include <sys/statvfs.h>
 #include <sys/vfs.h>
 #include <unistd.h>
 
@@ -75,13 +77,19 @@ struct mount_state
 };
 
 template <class F>
-void request(fuse_req_t req, F fn) noexcept
+void request(fuse_req_t req, F fn, bool writes = false) noexcept
 {
     try
     {
         auto& state = *static_cast<mount_state*>(fuse_req_userdata(req));
         const auto entered = state.trace ? monotonic_ns() : 0;
-        const auto hold = state.maintenance.acquire();
+        auto hold = state.maintenance.acquire();
+        if (writes && state.fs.writable())
+        {
+            // Enrollment can release hold. Wait before resolving a handle
+            // or taking any references into the inode graph.
+            fs_jobs(state.fs).wait_writable(hold);
+        }
         if (state.trace)
         {
             state.entered = entered;
@@ -312,7 +320,8 @@ fuse_lowlevel_ops operations()
                 }
                 auto result = control(state.fs, ino, input);
                 return fuse_reply_ioctl(req, 0, &result, sizeof(result));
-            }
+            },
+            true
         );
     };
     ops.lookup = [](fuse_req_t req, fuse_ino_t parent, const char* name)
@@ -370,7 +379,8 @@ fuse_lowlevel_ops operations()
                     state.fs.truncate(ino, st->st_size);
                 }
                 reply_attributes(state, req, ino);
-            }
+            },
+            true
         );
     };
     ops.mkdir = [](fuse_req_t req, fuse_ino_t parent, const char* name, mode_t mode)
@@ -386,7 +396,8 @@ fuse_lowlevel_ops operations()
                 auto attrs = creation_attributes(state.fs, *fuse_req_ctx(req), parent, mode, true);
                 auto e = entry(state.fs, state.fs.mkdir(name, parent, attrs));
                 return fuse_reply_entry(req, &e);
-            }
+            },
+            true
         );
     };
     ops.rmdir = [](fuse_req_t req, fuse_ino_t parent, const char* name)
@@ -410,7 +421,8 @@ fuse_lowlevel_ops operations()
                 }
                 state.fs.rmdir(name, parent);
                 return fuse_reply_err(req, 0);
-            }
+            },
+            true
         );
     };
     ops.opendir = [](fuse_req_t req, fuse_ino_t ino, fuse_file_info* fi)
@@ -506,7 +518,8 @@ fuse_lowlevel_ops operations()
                     release(state, e.ino);
                 }
                 return rc;
-            }
+            },
+            true
         );
     };
     ops.open = [](fuse_req_t req, fuse_ino_t ino, fuse_file_info* fi)
@@ -538,7 +551,8 @@ fuse_lowlevel_ops operations()
                     release(state, ino);
                 }
                 return rc;
-            }
+            },
+            (fi->flags & O_TRUNC) != 0
         );
     };
     ops.release = [](fuse_req_t req, fuse_ino_t ino, fuse_file_info*)
@@ -606,7 +620,8 @@ fuse_lowlevel_ops operations()
                 }
                 state.finish(req, 'W');
                 return fuse_reply_write(req, n);
-            }
+            },
+            true
         );
     };
     ops.rename =
@@ -647,7 +662,8 @@ fuse_lowlevel_ops operations()
                 }
                 state.fs.rename(from, to, parent, other);
                 return fuse_reply_err(req, 0);
-            }
+            },
+            true
         );
     };
     ops.unlink = [](fuse_req_t req, fuse_ino_t parent, const char* name)
@@ -671,7 +687,8 @@ fuse_lowlevel_ops operations()
                 }
                 state.fs.unlink(name, parent);
                 return fuse_reply_err(req, 0);
-            }
+            },
+            true
         );
     };
     ops.fsync = [](fuse_req_t req, fuse_ino_t, int, fuse_file_info*)
@@ -683,10 +700,31 @@ fuse_lowlevel_ops operations()
                 state.fs.sync();
                 state.finish(req, 'S');
                 fuse_reply_err(req, 0);
-            }
+            },
+            true
         );
     };
     ops.fsyncdir = ops.fsync;
+    ops.statfs = [](fuse_req_t req, fuse_ino_t)
+    {
+        request(
+            req,
+            [&](mount_state& state)
+            {
+                const auto usage = state.fs.stats();
+                // Allocation is copy-on-write. Dead extents are reclaimable
+                // and the GC reserve is not immediately available to users.
+                const auto free = usage.capacity - std::min(usage.capacity, usage.live);
+                struct statvfs stats{};
+                stats.f_bsize = stats.f_frsize = 4096;
+                stats.f_blocks = usage.capacity / stats.f_frsize;
+                stats.f_bfree = free / stats.f_frsize;
+                stats.f_bavail = (free - std::min(free, usage.reserve)) / stats.f_frsize;
+                stats.f_namemax = 255;
+                return fuse_reply_statfs(req, &stats);
+            }
+        );
+    };
     return ops;
 }
 
@@ -718,12 +756,21 @@ struct frontend_options
     bool trace = false;
     unsigned workers = 1;
     std::size_t read_ahead = 0;
+    std::string admin;
 };
 
-fs_read_ahead::statistics serve(shora_fs& fs, const char* directory, frontend_options options)
+fs_read_ahead::statistics serve(
+    shora_fs& fs,
+    stripe_array& array,
+    const std::string& volume,
+    const char* directory,
+    const frontend_options& options,
+    bool physical
+)
 {
     mount_state state{fs, fs_maintenance(fs), {}, {}, fs_read_ahead(options.read_ahead)};
     state.trace = options.trace;
+    cli::fs_admin service(fs, state.maintenance, array, volume, physical, options.admin, directory);
 #if FUSE_VERSION >= 312
     std::unique_ptr<fuse_loop_config, decltype(&fuse_loop_cfg_destroy)> pool(
         options.workers > 1 ? fuse_loop_cfg_create() : nullptr,
@@ -754,6 +801,16 @@ fs_read_ahead::statistics serve(shora_fs& fs, const char* directory, frontend_op
     int result = -1;
     if (mounted)
     {
+        try
+        {
+            service.start();
+        }
+        catch (...)
+        {
+            fuse_session_unmount(session.get());
+            fuse_remove_signal_handlers(session.get());
+            throw;
+        }
         // Only reception and dispatch overlap. Every filesystem operation,
         // trace sample and reply still runs under the maintenance guard.
 #if FUSE_VERSION >= 312
@@ -764,6 +821,7 @@ fs_read_ahead::statistics serve(shora_fs& fs, const char* directory, frontend_op
         fuse_session_unmount(session.get());
     }
     fuse_remove_signal_handlers(session.get());
+    service.finish();
     require(result == 0, errc::io, "FUSE mount or request loop failed");
     return state.window.stats();
 }
@@ -820,6 +878,15 @@ int main(int argc, char** argv)
             else if (op != "mount")
             {
                 throw error(errc::invalid, "invalid member option");
+            }
+            else if (option == "--admin" && first < argc)
+            {
+                require(
+                    frontend.admin.empty() && argv[first][0] == '/',
+                    errc::invalid,
+                    "expected one absolute admin socket"
+                );
+                frontend.admin = argv[first++];
             }
             else if (option == "--read-only")
             {
@@ -926,7 +993,8 @@ int main(int argc, char** argv)
             "or shorafs grow ID [--linux] --metadata-pages N MEMBERS... "
             "or shorafs upgrade ID [--linux] MEMBERS... or shorafs check ID [--linux] MEMBERS... "
             "or shorafs mount ID "
-            "DIRECTORY [--linux] [--read-only] [--tier FILE] [--tier-direct] [--stage NEW_FILE BYTES] [--stripe-stage "
+            "DIRECTORY [--linux] [--read-only] [--admin SOCKET] [--tier FILE] [--tier-direct] [--stage NEW_FILE BYTES] "
+            "[--stripe-stage "
             "NEW_FILE BYTES] "
             "[--batch-appends|--pipeline-writes] "
             "[--pace-resets] [--trace-requests] [--workers N] [--read-ahead BYTES] MEMBERS..."
@@ -955,7 +1023,7 @@ int main(int argc, char** argv)
                 require(stripe_scratch.empty(), errc::invalid, "RAID staging requires a writable filesystem");
                 shora_fs reader(source, argv[2], shora_fs::mode::check);
                 reader.configure_cache(cache_bytes, automatic);
-                serve(reader, argv[3], frontend);
+                serve(reader, source, argv[2], argv[3], frontend, physical);
                 return 0;
             }
         }
@@ -972,6 +1040,12 @@ int main(int argc, char** argv)
             options.io = std::make_shared<io::engine>(physical ? io::backend::automatic : io::backend::threads);
         }
         stripe_array array(checkpoint_store::assemble(devices.metadata, writable), devices.data, options);
+        if (op == "mount" && writable && array.rebuild_status())
+        {
+            while (!fs_jobs::prepare_mount_step(array, argv[2]))
+            {
+            }
+        }
         if (physical && writable)
         {
             while (!array.prepare_index_step())
@@ -1023,7 +1097,7 @@ int main(int argc, char** argv)
                 {
                     fs.enable_append_batching(pipeline);
                 }
-                const auto window = serve(fs, argv[3], frontend);
+                const auto window = serve(fs, array, argv[2], argv[3], frontend, physical);
                 fs.sync();
                 auto s = fs.staging_stats();
                 auto p = fs.stats();

@@ -339,7 +339,7 @@ bool shora_fs::maintain()
 
 bool shora_fs::maintain_for(std::uint64_t pending)
 {
-    if (!writable_ || streams_.size() < 4)
+    if (!writable_ || enrolling_ || job_failed_ || streams_.size() < 4)
     {
         return false;
     }
@@ -385,7 +385,7 @@ bool shora_fs::maintain_for(std::uint64_t pending)
 
 bool shora_fs::evacuate(std::size_t limit, bool proactive)
 {
-    require(writable_, errc::read_only, "read-only filesystem");
+    require_writable();
     using timer = std::chrono::steady_clock;
     auto start = timer::now();
     auto zones = array_.report_volume(volume_);

@@ -247,7 +247,7 @@ void shora_fs::rename(const std::string& from, const std::string& to, std::uint6
 
 void shora_fs::sync()
 {
-    require(writable_, errc::read_only, "read-only filesystem");
+    require_writable();
     using clock = std::chrono::steady_clock;
     const auto backlog = stage_ ? stage_->stats.dirty : 0;
     const auto blocking = counters_.blocking_gc;

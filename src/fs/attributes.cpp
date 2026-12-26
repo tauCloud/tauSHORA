@@ -88,7 +88,7 @@ void shora_fs::commit_attributes(std::uint64_t ino, const attributes& attrs)
 
 void shora_fs::set_attributes(std::uint64_t ino, const attribute_change& update)
 {
-    require(writable_, errc::read_only, "read-only filesystem");
+    require_writable();
     require(format_version() == 3, errc::unsupported, "persistent attributes require format 3");
     require(ino == root || nodes_.contains(ino), errc::invalid, "missing inode");
     const auto& info = ino == root ? root_info_ : nodes_.at(ino).info;
@@ -140,7 +140,7 @@ void shora_fs::apply_attributes(file& info, const attribute_change& update)
 
 void shora_fs::touch_access(std::uint64_t ino)
 {
-    if (!writable_ || format_version() != 3 || (ino != root && !nodes_.contains(ino)))
+    if (!writable_ || enrolling_ || job_failed_ || format_version() != 3 || (ino != root && !nodes_.contains(ino)))
     {
         return;
     }

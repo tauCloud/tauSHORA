@@ -72,6 +72,13 @@ private:
             {
                 return;
             }
+            if (fs.enrolling_ || fs.job_failed_)
+            {
+                // Admission drained both write windows before handing the
+                // native roster to the replacement worker.
+                more = false;
+                continue;
+            }
             try
             {
                 // Staging must make progress even during continuous foreground

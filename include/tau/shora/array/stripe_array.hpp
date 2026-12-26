@@ -585,7 +585,13 @@ public:
         return poisoned_;
     }
 
-    void begin_replacement(const std::map<std::uint32_t, stripe_replacement>& replacements);
+    // A mounted owner can require that no other view is active across
+    // roster enrollment. Offline callers need no volume token.
+    void begin_replacement(
+        const std::map<std::uint32_t, stripe_replacement>& replacements,
+        const std::shared_ptr<void>& sole_lease = {}
+    );
+    std::uint32_t logical_zone_count() const;
     // One stripe-work quantum, including incremental verification. Zoned data
     // I/O <= (members + 2) * max_bytes; tails/checkpoints have separate bounds.
     bool step_rebuild(std::size_t max_bytes = 1_MiB);

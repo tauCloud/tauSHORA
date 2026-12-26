@@ -820,6 +820,7 @@ byte_buffer shora_fs::read(std::uint64_t ino, std::uint64_t offset, std::size_t 
 
 void shora_fs::write(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes)
 {
+    require_writable();
     if (append_limit_ && !bytes.empty())
     {
         const auto info = require_value(stat(ino), errc::invalid, "missing inode");
