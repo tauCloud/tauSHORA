@@ -563,14 +563,9 @@ bool stripe_array::try_submit_write(
     bool finish
 )
 {
-    // The budgets count what the ticket holds in flight at most: its member runs, which carry parity and
-    // may seal a tail admitted before it, and its tail; and one member write slot per piece of a run (7.3).
     const auto stripe_size = stripe_bytes();
     const auto members = devices_.size();
-    const auto most = (bytes.size() + stripe_size - 1) / stripe_size * unit_; // bytes of each member run
-    const auto slots =
-        static_cast<std::uint32_t>(std::max<std::size_t>(1, (most + member_transfer - 1) / member_transfer));
-    const auto held = most * members + stripe_size;
+    const auto [most, slots, held] = ticket_budget(bytes.size(), stripe_size, unit_, members);
     // Staging (5.2 step 3): not for FUA writes or index changes (J3), nor in the D8 build.
     const auto batch = update == nullptr && !fua ? batch_bytes() : 0;
     reserve_budget(held, slots);
@@ -613,7 +608,9 @@ bool stripe_array::try_submit_write(
         require(can_write() && checksum_ready(), errc::read_only, "native array is read-only");
         require(
             !bytes.empty()
-                && bytes.size() <= (update ? indexed_write_limit(stripe_bytes()) : stripe_write_limit(verification))
+                && (update ? bytes.size() <= indexed_write_limit(stripe_bytes())
+                                 || single_append_ticket(*update, bytes.size())
+                           : bytes.size() <= stripe_write_limit(verification))
                 && bytes.size() % geometry_.block_size == 0,
             errc::invalid,
             "invalid native write size"

@@ -1139,7 +1139,8 @@ void shora_fs::replace_tree(
         && plan.front().lba / zone_length_ == plan.back().lba / zone_length_)
     {
         const append combined{plan.front().lba, payload};
-        tx.publish(std::span(&combined, 1));
+        const bool group = draining && !packed && first == item.info.size && payload.size() <= append_window_;
+        tx.publish(std::span(&combined, 1), group);
     }
     else
     {

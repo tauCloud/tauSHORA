@@ -526,6 +526,9 @@ public:
         bool pipeline = false;
         // Allow one still-open member band for contiguous, leased v9 tickets.
         bool defer_band_close = false;
+        // A preflighted extent edit for one contiguous append window.
+        // Allow a single ticket when its checksums and member runs fit.
+        bool append_group = false;
     };
 
     void write_volume(
@@ -799,6 +802,7 @@ private:
     // write buffers and commit_hard_bytes of pending journal state. Progresses the caller's own tickets
     // while it waits.
     void reserve_budget(std::uint64_t bytes, std::uint32_t slots);
+    bool single_append_ticket(const index_update& update, std::size_t size) const;
     void release_budget(std::uint64_t bytes, std::uint32_t slots) noexcept;
     // Admits a write or append (5.2), submits its member writes and returns; its completion fills `owner`
     // with result_lba = `base` + the zone-relative LBA written. `relative` is UINT64_MAX to append. With

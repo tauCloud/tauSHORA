@@ -22,18 +22,48 @@ void mark(byte_buffer& bytes, unsigned i)
     std::fill_n(bytes.begin(), 4_KiB, static_cast<std::uint8_t>(1 + i));
 }
 
-void probe(raid_layout layout, bool staged, std::size_t window, bool swaps, std::optional<bool> deferred = {})
+void probe(
+    raid_layout layout,
+    bool staged,
+    std::size_t window,
+    bool swaps,
+    std::optional<bool> deferred = {},
+    std::size_t queued = 0
+)
 {
     const raid_config config{layout, 4};
-    v9_rig rig(config, 44);
+    auto geometry = hc620_geometry;
+    if (queued)
+    {
+        geometry.max_open = 128;
+    }
+    v9_rig rig(config, 44, hc620_cmr, geometry);
+    std::vector<std::shared_ptr<native_io_counts>> counters;
     auto model = std::make_shared<timing_model>(4);
     for (unsigned i = 0; i < 4; ++i)
     {
         auto member = make_timed_member(model, i, rig.metadata.devices.at(i), rig.devices.at(i));
         rig.metadata.devices[i] = member.metadata;
         rig.devices[i] = member.data;
+        if (queued)
+        {
+            auto counts = std::make_shared<native_io_counts>();
+            counts->queued_write_bytes = queued;
+            counts->domain = member.data->flush_domain();
+            rig.devices[i] = std::make_shared<counted_zoned_device>(member.data, counts);
+            counters.push_back(counts);
+        }
     }
     array_options options;
+    std::uint64_t tickets = 0;
+    if (queued)
+    {
+        options.test_hook = [&](const char* point, std::uint64_t)
+        {
+            tickets += std::string_view(point) == "ticket.written";
+            return false;
+        };
+    }
     if (staged)
     {
         options.stripe_stage = std::make_shared<v9_scratch>("stripe", 512_MiB);
@@ -64,6 +94,8 @@ void probe(raid_layout layout, bool staged, std::size_t window, bool swaps, std:
     std::vector<std::uint64_t> calls;
     const auto start = model->sync();
     const auto before = model->totals();
+    const auto initial = a->concurrency_stats();
+    tickets = 0;
     for (const auto i : order)
     {
         mark(data, i);
@@ -72,6 +104,8 @@ void probe(raid_layout layout, bool staged, std::size_t window, bool swaps, std:
         calls.push_back(model->sync() - first);
     }
     const auto last = model->sync();
+    const auto pre = a->concurrency_stats();
+    const auto writes = model->totals() - before;
     fs.sync();
     const auto end = model->sync();
     const auto delta = model->totals() - before;
@@ -82,12 +116,39 @@ void probe(raid_layout layout, bool staged, std::size_t window, bool swaps, std:
     check(!staged || stage.bypass == count * 1_MiB, "large requests must bypass file staging");
     check(swaps || (window ? work.append_bytes == count * 1_MiB : work.append_bytes == 0), "ordered append accounting");
     auto cut = rig.fork(power_cut_policy::drop_all);
-    auto array = cut.open(false);
+    array_options recover;
+    recover.stripe_cache_bytes = 0;
+    auto array = cut.open(false, recover);
     shora_fs cold(*array, volume, shora_fs::mode::check);
+    cold.configure_cache(0);
     for (unsigned i = 0; i < count; ++i)
     {
         mark(data, i);
         check(cold.read(ino, i * 1_MiB, 1_MiB) == data, "cold readback failed");
+    }
+    if (queued)
+    {
+        // Each of these four layouts has >= 2 data members. Up to 8 MiB
+        // per group and 64 KiB units imply a maximum 4 MiB member run.
+        // Each queued run above 2 MiB yields exactly two simulated writes.
+        std::uint64_t wide = 0;
+        for (const auto& counts : counters)
+        {
+            wide += counts->large_runs;
+        }
+        check(2 * wide <= delta.data_writes, "unexpected wide member accounting");
+        std::cout << config.name() << ',' << queued / 1_MiB << ',' << swaps << ',' << deferred.value_or(false) << ','
+                  << window / 1_MiB << ',' << count << ',' << work.append_batches << ','
+                  << pre.admissions - initial.admissions << ',' << tickets << ',' << stats.peak_member_writes << ','
+                  << wide << ',' << delta.data_writes - wide << ',' << delta.zone_commands << ','
+                  << delta.drive_zone_reports << ',' << delta.data_write_bytes << ',' << writes.flushes << ','
+                  << writes.fua_writes << ',' << delta.flushes << ',' << delta.fua_writes << ','
+                  << pre.journal_transactions - initial.journal_transactions << ','
+                  << stats.journal_transactions - initial.journal_transactions << ','
+                  << stats.full_checkpoints - initial.full_checkpoints << ',' << stage.staged << ','
+                  << stats.stripe_staged_bytes - initial.stripe_staged_bytes << '\n'
+                  << std::flush;
+        return;
     }
     std::ranges::sort(calls);
     constexpr auto p99 = (count * 99 + 99) / 100 - 1;
@@ -110,7 +171,33 @@ int main(int argc, const char* const argv[])
 try
 {
     const bool compare = argc == 2 && std::string_view(argv[1]) == "--band-close";
-    require(argc == 1 || compare, errc::invalid, "expected [--band-close]");
+    if (argc == 2 && std::string_view(argv[1]) == "--queued-runs")
+    {
+        std::cout << "layout,adapter_MiB,swaps,defer,window_MiB,MiB,groups,admissions_before_sync,tickets,"
+                     "peak_member_writes,wide_runs,queued_writes,zone_commands,model_reports,data_bytes,"
+                     "pre_flush,pre_fua,total_flush,total_fua,pre_journal,total_journal,total_checkpoint,"
+                     "file_staged_bytes,stripe_staged_bytes\n";
+        for (auto kind : {raid_layout::raid10, raid_layout::raid5, raid_layout::raid6, raid_layout::stripe})
+        {
+            probe(kind, true, 0, false, false, 16_MiB);
+            for (auto limit : {16_MiB, 2_MiB})
+            {
+                for (bool swaps : {false, true})
+                {
+                    if (limit == 2_MiB && swaps)
+                    {
+                        continue;
+                    }
+                    for (auto window : {0_MiB, 3_MiB, 4_MiB, 6_MiB, 8_MiB})
+                    {
+                        probe(kind, true, window, swaps, true, limit);
+                    }
+                }
+            }
+        }
+        return 0;
+    }
+    require(argc == 1 || compare, errc::invalid, "expected [--band-close|--queued-runs]");
     if (compare)
     {
         std::cout << "deferred,zone_commands,";

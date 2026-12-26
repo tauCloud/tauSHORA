@@ -604,6 +604,112 @@ void retained_streams(io::backend backend)
     }
 }
 
+// The counted adapter accepts a single queued run but faults each
+// 2 MiB piece independently. The second piece can fail after advancing
+// a physical write pointer, before any part of the new edit is visible.
+void grouped_append_runs()
+{
+    const auto data = [](unsigned i) { return byte_buffer(1_MiB, static_cast<std::uint8_t>(i + 1)); };
+    enum class limit
+    {
+        none,
+        queue,
+        bytes
+    };
+    const auto run = [&](unsigned bad, bool mixed, limit budget)
+    {
+        const bool limited = budget != limit::none;
+        v9_rig rig({raid_layout::raid10, 4}, 12, 256_MiB, {4096, 4096, 4096, 4, 8});
+        std::array<std::shared_ptr<native_io_counts>, 4> counts;
+        for (unsigned i = 0; i < 4; ++i)
+        {
+            counts[i] = std::make_shared<native_io_counts>();
+            counts[i]->queued_write_bytes = mixed && i == 2 ? 2_MiB : 4_MiB;
+            rig.devices[i] = std::make_shared<counted_zoned_device>(rig.devices[i], counts[i]);
+        }
+        array_options opts;
+        opts.io = std::make_shared<io::engine>(io::backend::simulated, 42);
+        if (budget == limit::queue)
+        {
+            opts.queue_depth = 1;
+        }
+        if (budget == limit::bytes)
+        {
+            // The four member runs fit exactly, but the possible carry does not.
+            opts.writeback_bytes = 16_MiB;
+        }
+        auto array = rig.create(8, 64_KiB, opts);
+        array->create_volume("v", 8);
+        shora_fs fs(*array, "v", mode::format, 8192, 3);
+        fs.enable_append_batching(true, 8_MiB, true);
+        const auto ino = fs.create("group").ino;
+        const auto append = [&](unsigned first)
+        {
+            for (unsigned i = first; i < first + 8; ++i)
+            {
+                fs.write(ino, i * 1_MiB, data(i));
+            }
+        };
+        const auto before = array->concurrency_stats().admissions;
+        append(0);
+        const auto admissions = array->concurrency_stats().admissions - before;
+        check(limited ? admissions > 1 : admissions == 1, "single append respects queue budget");
+        for (const auto& c : counts)
+        {
+            check(c->large_runs == (mixed || limited ? 0U : 1U), "respect smallest member limit");
+            check(c->written == 4_MiB, "write every grouped shard exactly once");
+        }
+        fs.sync();
+        if (bad < 4)
+        {
+            unsigned pieces = 0;
+            counts[bad]->before_write = [&]
+            {
+                if (++pieces == 2)
+                {
+                    throw error(errc::io, "partial grouped run");
+                }
+            };
+            rejects([&] { append(8); });
+            counts[bad]->before_write = {};
+            check(array->poisoned() && pieces == 2, "failed append poisoned without retry");
+            rejects([&] { fs.sync(); });
+        }
+        else
+        {
+            append(8);
+            append(16);
+            fs.sync();
+            if (!limited)
+            {
+                for (const auto& c : counts)
+                {
+                    check(c->commands == 2, "only close on sync");
+                }
+            }
+        }
+        for (auto policy : {power_cut_policy::drop_all, power_cut_policy::persist_all})
+        {
+            auto cut = rig.fork(policy);
+            auto restart = cut.open(false, cold());
+            shora_fs recovered(*restart, "v", mode::check);
+            const unsigned count = bad < 4 ? 8 : 24;
+            check(recovered.stat(ino)->size == count * 1_MiB, "append publishes only complete groups");
+            for (unsigned i = 0; i < count; ++i)
+            {
+                check(recovered.read(ino, i * 1_MiB, 1_MiB) == data(i), "cold grouped content");
+            }
+        }
+    };
+    for (unsigned slot = 0; slot <= 4; ++slot)
+    {
+        run(slot, false, limit::none);
+    }
+    run(4, true, limit::none);
+    run(4, false, limit::queue);
+    run(4, false, limit::bytes);
+}
+
 void retained_cuts()
 {
     constexpr auto config = raid_config{raid_layout::raid5, 4};
@@ -686,6 +792,7 @@ void shorafs_v9_tests()
         retained_streams(io::backend::simulated);
         retained_streams(io::backend::threads);
         retained_cuts();
+        grouped_append_runs();
     }
     for (auto layout : {raid_layout::stripe, raid_layout::raid10, raid_layout::raid5, raid_layout::raid6})
     {

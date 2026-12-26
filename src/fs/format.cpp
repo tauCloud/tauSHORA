@@ -346,7 +346,7 @@ byte_buffer shora_fs::context(
     return frame(e.bytes);
 }
 
-void shora_fs::edit::publish(std::span<const append> plan)
+void shora_fs::edit::publish(std::span<const append> plan, bool append_group)
 {
     // Native completion runs after the device write. A change set that
     // cannot fit even a clean overlay must never enter that queue.
@@ -366,8 +366,14 @@ void shora_fs::edit::publish(std::span<const append> plan)
     );
     if (plan.size() == 1)
     {
-        stripe_array::index_update
-            update{fs.index_, changes, std::move(context), fs.append_limit_ > run_bytes, fs.defer_band_close_};
+        stripe_array::index_update update{
+            fs.index_,
+            changes,
+            std::move(context),
+            fs.append_limit_ > run_bytes,
+            fs.defer_band_close_,
+            append_group
+        };
         fs.array_.write_volume(fs.volume_, plan.front().lba, plan.front().bytes, fs.lease_, &update);
     }
     else

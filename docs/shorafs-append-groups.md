@@ -35,7 +35,65 @@ Four fault types and three persistence policies give 504 recovery checks.
 Before sync the file must contain the previous prefix or the entire group.
 After sync it must contain the group.
 
-## Measured member requests
+## One ticket for a large extent group
+
+A 5–8 MiB window used to exceed the 4 MiB limit for indexed writes.
+The limit allows up to 1,024 translated 4 KiB mappings. Splitting off
+data-only prefix tickets interrupted [deferred CLOSE](shorafs-band-close.md)
+between consecutive groups. A 6 MiB RAID5 group also acquired intermediate
+partial stripes even though 6 MiB is exactly 32 full 192 KiB stripes.
+
+The v9 pipeline can now issue a preflighted Format 3 EOF group as one
+ticket. The actual extent edit must fit 1,024 index changes. Checksums,
+including a possible carried tail, must fit 64 keys. Physical buffers and
+queue slots are charged at the existing limits. The normal pipeline handles
+groups that miss those bounds. The change keeps the checks for a single
+zone, a lease, read-time verification and write-back operation. No extra
+window is enabled. The ticket owns the encoded buffers and waits for
+member completion before installing the edit. Same-zone writes still
+enter each drive in order.
+
+The [8 MiB interruption test](../tests/fs/tree_test.cpp) covers 50
+events, four fault types and three volatile persistence policies for
+600 cold opens. A separate [member failure test](../tests/fs/v9_test.cpp)
+fails the second 2 MiB piece on each drive in turn. The failed mount
+refuses further syncs. Cold recovery retains the acknowledged prefix.
+The test also covers mixed adapter transfer limits and falls back to
+multiple tickets with a single queue slot or a write budget that fits
+the member runs but leaves no room for a tail.
+
+The [paired counters](../benchmarks/results/s6-append-queue.csv) use the
+same benchmark driver against f4b84a067a and the updated library.
+Each row writes 129 MiB with both staging devices enabled, then syncs
+and performs a full cold byte comparison after simulated volatile loss
+and removal of the staging devices. The ordered rows below enable
+deferred CLOSE and advertise the Linux adapter's 16 MiB queue limit.
+The four layouts matched each other on data tickets, queued writes
+and CLOSE counts at 4, 6 and 8 MiB in this ordered configuration.
+
+| Window, MiB | Data tickets | Queued member writes | CLOSE | RAID5 stripe staging, bytes |
+|---:|---:|---:|---:|---:|
+| Off | 129 | 516 | 4 (12 on RAID5) | 8,454,144 |
+| 4 | 33 | 132 | 4 | 2,162,688 |
+| 6 | 43 → 22 | 172 → 88 | 84 → 4 | 2,752,512 → 0 |
+| 8 | 33 → 17 | 132 → 68 | 64 → 4 | 2,162,688 → 1,114,112 |
+
+Of 64 pairs including swapped requests and a 2 MiB adapter control,
+24 reduced ticket and CLOSE counts, and 19 reduced queued writes.
+Data bytes, FLUSH, FUA, journal transactions and checkpoint counts
+matched in every pair. A 2 MiB adapter still needs two writes for a
+4 MiB member run. With that limit, ordered RAID10 at 8 MiB kept 132
+queued writes and reduced CLOSE from 64 to 4.
+
+Counters come from sparse simulation with no FUSE scheduling or background
+commit timer. The counted adapter executes each request over 2 MiB
+as two smaller writes, counted as one queued write. Kernel splits and
+hardware concurrency are unmeasured. The software queue peak counts
+issued requests whose completions have not been processed. It cannot
+determine device queue depth or throughput. Test 4 and 6 MiB on hardware
+before selecting a default, including per-call tail latency and final sync.
+
+## Earlier measurements before single-ticket groups
 
 The [benchmark](../benchmarks/shorafs-append-groups.cpp) sends 129 writes
 of 1 MiB followed by sync. It checks every byte again with volatile data
@@ -76,4 +134,5 @@ before selecting a default.
 xmake f -m release --benchmarks=y
 xmake build shora_fs_append_groups
 xmake run shora_fs_append_groups
+xmake run shora_fs_append_groups --queued-runs
 ```

@@ -406,7 +406,7 @@ private:
         void put_extent(std::uint64_t ino, const extent& run, std::uint32_t link);
         void put_tree(std::uint64_t ino, const extent& run);
         void put_name(inode& item);
-        void publish(std::span<const append> plan = {});
+        void publish(std::span<const append> plan = {}, bool append_group = false);
     };
 
     static encoder encode_tree(std::uint64_t ino, const extent& run);

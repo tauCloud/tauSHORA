@@ -21,6 +21,27 @@ namespace tau::shora
 inline constexpr std::size_t max_io = 1_MiB;
 inline constexpr std::size_t member_transfer = 2_MiB;
 
+// A ticket may finish an earlier partial stripe and retain a new tail.
+// Use the same upper bound for grouping and for actual admission (7.3).
+struct write_ticket_budget
+{
+    std::uint64_t run;
+    std::uint32_t slots;
+    std::uint64_t held;
+};
+
+inline write_ticket_budget ticket_budget(
+    std::size_t bytes,
+    std::uint64_t stripe,
+    std::uint64_t unit,
+    std::size_t members
+)
+{
+    const auto run = (bytes + stripe - 1) / stripe * unit;
+    const auto pieces = std::max<std::uint64_t>(1, (run + member_transfer - 1) / member_transfer);
+    return {run, static_cast<std::uint32_t>(pieces), run * members + stripe};
+}
+
 // Native checkpoint format (RFC 0023 3.1, 3.3). Feature bits replace what v6 and v7 meant by their
 // version numbers.
 inline constexpr std::uint32_t native_format_version = 8;

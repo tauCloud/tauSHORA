@@ -410,6 +410,23 @@ byte_buffer stripe_array::read_volume(const std::string& id, std::uint64_t lba, 
     return out;
 }
 
+// The normal indexed limit reserves one map entry per translated 4 KiB
+// block. A preflighted shoraFS extent edit is independent of that ratio.
+// Bound the actual edit and the worst case (including a carried tail) for
+// the checksum tree, queued pieces and physical buffers. If any budget
+// would be exceeded, keep the existing data-prefix pipeline.
+bool stripe_array::single_append_ticket(const index_update& update, std::size_t size) const
+{
+    if (!update.append_group || !update.pipeline || format_version_ != native_format_version_v9 || size > 8_MiB
+        || update.changes.size() > paged_index::max_contiguous_changes)
+    {
+        return false;
+    }
+    const auto cost = ticket_budget(size, stripe_bytes(), unit_, devices_.size());
+    return cost.run / unit_ * checksum_slots() <= paged_index::max_changes && cost.slots <= options_.queue_depth
+           && cost.held <= options_.writeback_bytes;
+}
+
 void stripe_array::write_volume(
     const std::string& id,
     std::uint64_t lba,
@@ -451,6 +468,11 @@ void stripe_array::write_volume(
         errc::invalid,
         "invalid indexed pipeline"
     );
+    if (verification == stripe_verification::on_read && single_append_ticket(*update, bytes.size()))
+    {
+        write_zone(zone, relative, bytes, lease, update, verification, false);
+        return;
+    }
     std::array<volume_request, 8> prefix{};
     std::size_t count = 0;
     try
