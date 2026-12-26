@@ -1,0 +1,222 @@
+# Native v9 allocation and reclaim, software measurements only.
+# Baseline is a457510 with the native-v9-fullmap benchmark added.
+# Compact reduces the per-pass inventory and avoids pinning bands
+# with a matching finish confirmation. Merged also gathers each
+# member directly into the same inventory. No cross-pass cache.
+# The first argument tests 51,628 owner routes with 128 sealed stripes.
+# The second sets the independent fully allocated model size, with
+# four spare physical bands. Each zone gets one full stripe in descending
+# logical order. Each except zone 0 is finished. The fill timer includes
+# array and volume creation, allocation, checkpoint and a final FUA tail.
+# Reopen first uses all members then omits member 0 on redundant layouts.
+# Both rows share the same fill. Every committed stripe and tail is read.
+# The versions ran sequentially on the same shared machine, with CPU
+# affinity restricted to 0-1. Load varied. The single larger run records
+# an observation only. Physical disk speed and timing remain unmeasured.
+# A pass still scans physical and logical zones. A complete fill still
+# has quadratic work in the number of zones.
+#
+# zones  trials   baseline_s    compact_s    merged_s   baseline/merged
+#  1025       3     0.588796     0.420349    0.177290      3.32
+#  8192       1    69.556500    17.683500    3.787460     18.36
+# Each column reports the median fill_s for that size and variant.
+# Raw runs of shora_native_v9_fullmap with the listed arguments
+a457510, native-v9-fullmap.cpp, clang++-18 -std=c++20 -O2 -Wall -Wextra -Werror -pthread
+Sat Dec 26 03:47:25 UTC 2026
+Cpus_allowed_list:	0-1
+variant=baseline trial=1 args=51628,1025,raid10
+layout=raid10
+owners=51628 verified_routes=51628 sealed=128 open_s=0.0820846 total_s=0.849246 peak_kib=184528
+map_bytes=9138521 map_pages=2285 fallback=ok all_bad=rejected
+reset_zones=51628 journal_groups=4 cut_0_generation=0 cut_3_generation=1 replay_verify_s=0.0567805 torn_retry=ok folded=ok peak_kib=184528
+allocated=1025 physical=1029 missing=0 fill_s=0.583786 open_s=0.0328856 verify_including_open_s=0.104698 peak_kib=184528
+allocated=1025 physical=1029 missing=1 fill_s=0.583786 open_s=0.0398264 verify_including_open_s=0.122413 peak_kib=184528
+wall=2.99 user=2.86 sys=0.14 rss_kib=184528 exit=0
+variant=compact trial=1 args=51628,1025,raid10
+layout=raid10
+owners=51628 verified_routes=51628 sealed=128 open_s=0.0954643 total_s=1.04513 peak_kib=184116
+map_bytes=9138521 map_pages=2285 fallback=ok all_bad=rejected
+reset_zones=51628 journal_groups=4 cut_0_generation=0 cut_3_generation=1 replay_verify_s=0.0666869 torn_retry=ok folded=ok peak_kib=184116
+allocated=1025 physical=1029 missing=0 fill_s=0.350022 open_s=0.0303305 verify_including_open_s=0.104923 peak_kib=184116
+allocated=1025 physical=1029 missing=1 fill_s=0.350022 open_s=0.0351629 verify_including_open_s=0.113318 peak_kib=184116
+wall=3.01 user=2.91 sys=0.11 rss_kib=184116 exit=0
+variant=merged trial=1 args=51628,1025,raid10
+layout=raid10
+owners=51628 verified_routes=51628 sealed=128 open_s=0.173562 total_s=2.12893 peak_kib=184372
+map_bytes=9138521 map_pages=2285 fallback=ok all_bad=rejected
+reset_zones=51628 journal_groups=4 cut_0_generation=0 cut_3_generation=1 replay_verify_s=0.621155 torn_retry=ok folded=ok peak_kib=184372
+allocated=1025 physical=1029 missing=0 fill_s=0.596542 open_s=0.143717 verify_including_open_s=0.432552 peak_kib=184372
+allocated=1025 physical=1029 missing=1 fill_s=0.596542 open_s=0.130376 verify_including_open_s=0.517009 peak_kib=184372
+wall=9.79 user=9.38 sys=0.34 rss_kib=184372 exit=0
+variant=baseline trial=2 args=51628,1025,raid10
+layout=raid10
+owners=51628 verified_routes=51628 sealed=128 open_s=0.288182 total_s=3.68994 peak_kib=184588
+map_bytes=9138521 map_pages=2285 fallback=ok all_bad=rejected
+reset_zones=51628 journal_groups=4 cut_0_generation=0 cut_3_generation=1 replay_verify_s=0.195648 torn_retry=ok folded=ok peak_kib=184588
+allocated=1025 physical=1029 missing=0 fill_s=1.15206 open_s=0.0700639 verify_including_open_s=0.142122 peak_kib=184588
+allocated=1025 physical=1029 missing=1 fill_s=1.15206 open_s=0.0316637 verify_including_open_s=0.191805 peak_kib=184588
+wall=7.83 user=7.23 sys=0.59 rss_kib=184588 exit=0
+variant=compact trial=2 args=51628,1025,raid10
+layout=raid10
+owners=51628 verified_routes=51628 sealed=128 open_s=0.252986 total_s=2.44976 peak_kib=184028
+map_bytes=9138521 map_pages=2285 fallback=ok all_bad=rejected
+reset_zones=51628 journal_groups=4 cut_0_generation=0 cut_3_generation=1 replay_verify_s=0.0988264 torn_retry=ok folded=ok peak_kib=184028
+allocated=1025 physical=1029 missing=0 fill_s=0.420349 open_s=0.0376778 verify_including_open_s=0.121309 peak_kib=184028
+allocated=1025 physical=1029 missing=1 fill_s=0.420349 open_s=0.0361951 verify_including_open_s=0.122625 peak_kib=184028
+wall=5.15 user=4.79 sys=0.36 rss_kib=184028 exit=0
+variant=merged trial=2 args=51628,1025,raid10
+layout=raid10
+owners=51628 verified_routes=51628 sealed=128 open_s=0.0904689 total_s=1.04475 peak_kib=184608
+map_bytes=9138521 map_pages=2285 fallback=ok all_bad=rejected
+reset_zones=51628 journal_groups=4 cut_0_generation=0 cut_3_generation=1 replay_verify_s=0.0650797 torn_retry=ok folded=ok peak_kib=184608
+allocated=1025 physical=1029 missing=0 fill_s=0.17729 open_s=0.0368406 verify_including_open_s=0.113663 peak_kib=184608
+allocated=1025 physical=1029 missing=1 fill_s=0.17729 open_s=0.0328177 verify_including_open_s=0.115532 peak_kib=184608
+wall=2.93 user=2.81 sys=0.12 rss_kib=184608 exit=0
+variant=baseline trial=3 args=51628,1025,raid10
+layout=raid10
+owners=51628 verified_routes=51628 sealed=128 open_s=0.0991702 total_s=1.21839 peak_kib=184592
+map_bytes=9138521 map_pages=2285 fallback=ok all_bad=rejected
+reset_zones=51628 journal_groups=4 cut_0_generation=0 cut_3_generation=1 replay_verify_s=0.0618675 torn_retry=ok folded=ok peak_kib=184592
+allocated=1025 physical=1029 missing=0 fill_s=0.588796 open_s=0.0280057 verify_including_open_s=0.10009 peak_kib=184592
+allocated=1025 physical=1029 missing=1 fill_s=0.588796 open_s=0.0307223 verify_including_open_s=0.108057 peak_kib=184592
+wall=3.48 user=3.23 sys=0.25 rss_kib=184592 exit=0
+variant=compact trial=3 args=51628,1025,raid10
+layout=raid10
+owners=51628 verified_routes=51628 sealed=128 open_s=0.0857275 total_s=0.810877 peak_kib=184124
+map_bytes=9138521 map_pages=2285 fallback=ok all_bad=rejected
+reset_zones=51628 journal_groups=4 cut_0_generation=0 cut_3_generation=1 replay_verify_s=0.072253 torn_retry=ok folded=ok peak_kib=184124
+allocated=1025 physical=1029 missing=0 fill_s=0.886038 open_s=0.0464688 verify_including_open_s=0.126866 peak_kib=184124
+allocated=1025 physical=1029 missing=1 fill_s=0.886038 open_s=0.0387669 verify_including_open_s=0.185329 peak_kib=184124
+wall=3.57 user=3.48 sys=0.10 rss_kib=184124 exit=0
+variant=merged trial=3 args=51628,1025,raid10
+layout=raid10
+owners=51628 verified_routes=51628 sealed=128 open_s=0.100004 total_s=1.09042 peak_kib=184588
+map_bytes=9138521 map_pages=2285 fallback=ok all_bad=rejected
+reset_zones=51628 journal_groups=4 cut_0_generation=0 cut_3_generation=1 replay_verify_s=0.0560488 torn_retry=ok folded=ok peak_kib=184588
+allocated=1025 physical=1029 missing=0 fill_s=0.147932 open_s=0.0320689 verify_including_open_s=0.103495 peak_kib=184588
+allocated=1025 physical=1029 missing=1 fill_s=0.147932 open_s=0.0333663 verify_including_open_s=0.106376 peak_kib=184588
+wall=2.77 user=2.60 sys=0.14 rss_kib=184588 exit=0
+variant=baseline trial=1 args=51628,8192,raid10
+layout=raid10
+owners=51628 verified_routes=51628 sealed=128 open_s=0.0866301 total_s=0.723475 peak_kib=184556
+map_bytes=9138521 map_pages=2285 fallback=ok all_bad=rejected
+reset_zones=51628 journal_groups=4 cut_0_generation=0 cut_3_generation=1 replay_verify_s=0.0578168 torn_retry=ok folded=ok peak_kib=184556
+allocated=8192 physical=8196 missing=0 fill_s=69.5565 open_s=0.642312 verify_including_open_s=3.1349 peak_kib=524896
+allocated=8192 physical=8196 missing=1 fill_s=69.5565 open_s=1.41139 verify_including_open_s=3.57976 peak_kib=524896
+wall=78.45 user=77.24 sys=1.02 rss_kib=524896 exit=0
+variant=compact trial=1 args=51628,8192,raid10
+layout=raid10
+owners=51628 verified_routes=51628 sealed=128 open_s=0.139328 total_s=2.11435 peak_kib=184056
+map_bytes=9138521 map_pages=2285 fallback=ok all_bad=rejected
+reset_zones=51628 journal_groups=4 cut_0_generation=0 cut_3_generation=1 replay_verify_s=0.0620515 torn_retry=ok folded=ok peak_kib=184056
+allocated=8192 physical=8196 missing=0 fill_s=17.6835 open_s=0.232457 verify_including_open_s=0.794391 peak_kib=523916
+allocated=8192 physical=8196 missing=1 fill_s=17.6835 open_s=0.234591 verify_including_open_s=0.822912 peak_kib=523916
+wall=23.18 user=22.79 sys=0.31 rss_kib=523916 exit=0
+variant=merged trial=1 args=51628,8192,raid10
+layout=raid10
+owners=51628 verified_routes=51628 sealed=128 open_s=0.0802233 total_s=0.834299 peak_kib=184372
+map_bytes=9138521 map_pages=2285 fallback=ok all_bad=rejected
+reset_zones=51628 journal_groups=4 cut_0_generation=0 cut_3_generation=1 replay_verify_s=0.0550371 torn_retry=ok folded=ok peak_kib=184372
+allocated=8192 physical=8196 missing=0 fill_s=3.78746 open_s=0.232045 verify_including_open_s=0.796297 peak_kib=524576
+allocated=8192 physical=8196 missing=1 fill_s=3.78746 open_s=0.234336 verify_including_open_s=0.801226 peak_kib=524576
+wall=7.53 user=7.28 sys=0.23 rss_kib=524576 exit=0
+
+# Baseline with the new repeated-pin assertion, expected failure
+reclaim repinned a confirmed band
+
+# Compact targeted regression tests, cumulative assertions
+native_v9_map_tests ...
+ passed 580
+native_concurrency_interleavings ...
+  17 commit rounds in 1000 ms at a 40 ms interval
+ passed 640
+physical_report_hot_paths ...
+ passed 651
+native_replacement_resources ...
+ passed 657
+native_v9_rebuild_tests ...
+ passed 763
+native_remap_read_race ...
+ passed 795
+native_band_release_journal ...
+ passed 808
+pointer_model_tests ...
+ passed 1326
+native_v9_recovery_tests ...
+  v9 raid0 publication cuts=138
+  v9 raid10 publication cuts=144
+  v9 raid5 publication cuts=144
+  v9 raid6 publication cuts=750
+  v9 recovery sites: publication=1176 remap=102 fsync/GC=52 growth=44 rebuild=204
+ passed 23690
+native_recovery_remap_faults ...
+ passed 23836
+native_tests ...
+ passed 23980
+native_tail_tests ...
+ passed 24022
+native_volume_tests ...
+ passed 24433
+
+# Merged targeted regression tests, cumulative assertions
+native_v9_map_tests ...
+ passed 580
+timed_device_tests ...
+ passed 606
+native_model_smoke ...
+ passed 625
+native_concurrency_interleavings ...
+  17 commit rounds in 1000 ms at a 40 ms interval
+ passed 685
+physical_report_hot_paths ...
+ passed 696
+native_replacement_resources ...
+ passed 702
+native_v9_rebuild_tests ...
+ passed 808
+native_remap_read_race ...
+ passed 840
+native_band_release_journal ...
+ passed 853
+pointer_model_tests ...
+ passed 1371
+native_v9_recovery_tests ...
+  v9 raid0 publication cuts=138
+  v9 raid10 publication cuts=144
+  v9 raid5 publication cuts=144
+  v9 raid6 publication cuts=750
+  v9 recovery sites: publication=1176 remap=102 fsync/GC=52 growth=44 rebuild=204
+ passed 23735
+native_recovery_remap_faults ...
+ passed 23881
+native_tests ...
+ passed 24025
+native_tail_tests ...
+ passed 24067
+native_volume_tests ...
+ passed 24478
+
+# Merged fullmap 51628 1025 on four layouts
+layout=raid0
+owners=51628 verified_routes=51628 sealed=128 open_s=0.0841954 total_s=1.02635 peak_kib=184336
+map_bytes=9138521 map_pages=2285 fallback=ok all_bad=rejected
+reset_zones=51628 journal_groups=4 cut_0_generation=0 cut_3_generation=0 replay_verify_s=0.0575639 torn_retry=ok folded=ok peak_kib=184336
+allocated=1025 physical=1029 missing=0 fill_s=0.151783 open_s=0.034801 verify_including_open_s=0.145437 peak_kib=184336
+layout=raid10
+owners=51628 verified_routes=51628 sealed=128 open_s=0.0875321 total_s=0.805218 peak_kib=192108
+map_bytes=9138521 map_pages=2285 fallback=ok all_bad=rejected
+reset_zones=51628 journal_groups=4 cut_0_generation=0 cut_3_generation=1 replay_verify_s=0.0560736 torn_retry=ok folded=ok peak_kib=192108
+allocated=1025 physical=1029 missing=0 fill_s=0.151071 open_s=0.0325768 verify_including_open_s=0.102715 peak_kib=192108
+allocated=1025 physical=1029 missing=1 fill_s=0.151071 open_s=0.031321 verify_including_open_s=0.105997 peak_kib=192108
+layout=raid5
+owners=51628 verified_routes=51628 sealed=128 open_s=0.0896342 total_s=0.846961 peak_kib=192108
+map_bytes=9138521 map_pages=2285 fallback=ok all_bad=rejected
+reset_zones=51628 journal_groups=4 cut_0_generation=0 cut_3_generation=1 replay_verify_s=0.0573222 torn_retry=ok folded=ok peak_kib=192108
+allocated=1025 physical=1029 missing=0 fill_s=0.157111 open_s=0.0316617 verify_including_open_s=0.123415 peak_kib=192108
+allocated=1025 physical=1029 missing=1 fill_s=0.157111 open_s=0.0346193 verify_including_open_s=0.143915 peak_kib=192108
+layout=raid6
+owners=51628 verified_routes=51628 sealed=128 open_s=0.0947839 total_s=0.944104 peak_kib=192112
+map_bytes=9138521 map_pages=2285 fallback=ok all_bad=rejected
+reset_zones=51628 journal_groups=4 cut_0_generation=0 cut_3_generation=1 replay_verify_s=0.0603035 torn_retry=ok folded=ok peak_kib=192112
+allocated=1025 physical=1029 missing=0 fill_s=0.189073 open_s=0.0388135 verify_including_open_s=0.132734 peak_kib=192112
+allocated=1025 physical=1029 missing=1 fill_s=0.189073 open_s=0.0508007 verify_including_open_s=0.177503 peak_kib=192112

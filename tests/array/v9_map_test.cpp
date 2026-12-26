@@ -199,10 +199,88 @@ void malformed(const v9_rig& base, std::uint64_t offset, std::size_t field, bool
     broken.restart();
     rejects([&] { broken.open(false); });
 }
+
+// Cover the highest legal member bit, a stale unowned open zone and
+// a failed physical FINISH after its logical journal commit.
+void reclaim_inventory()
+{
+    constexpr std::uint32_t members = 10;
+    v9_rig rig({raid_layout::stripe, members}, 9, 32_MiB, {4096, 32, 28, 0, 0});
+    const byte_buffer original(members * 4_KiB, 0x53);
+    const byte_buffer fresh(members * 4_KiB, 0x67);
+    std::uint32_t band = UINT32_MAX;
+    {
+        auto a = rig.create(5, 4096);
+        a->append(0, original, true);
+        band = a->zone_bands()[0];
+    }
+    // Member nine alone has stale resource state after a restart.
+    constexpr auto spare = 8U;
+    rig.devices.back()->manage_zone(spare, zone_op::open);
+    rig.devices.back()->manage_zone(band, zone_op::open);
+    rig.restart();
+    {
+        array_options options;
+        bool armed = false;
+        options.test_hook = [&](std::string_view point, std::uint64_t value)
+        {
+            if (point == "reclaim.finishing" && value == band && !armed)
+            {
+                auto& scheduler = *rig.metadata.scheduler;
+                const std::scoped_lock lock(scheduler.mutex);
+                scheduler.plan = fault_plan{scheduler.events, fault_kind::io_error, 0};
+                armed = true;
+            }
+            return false;
+        };
+        auto a = rig.open(true, options);
+        a->manage(1, zone_op::close);
+        check(rig.devices.back()->report_zone(spare).state == zone_state::empty, "stale last-member band not reset");
+        check(rig.devices.back()->report_zone(band).state == zone_state::closed, "open last member not closed");
+        rejects([&] { a->manage(0, zone_op::finish); });
+        check(armed && a->poisoned(), "failed physical finish was not fenced");
+    }
+    auto cold = rig.fork(power_cut_policy::drop_all);
+    {
+        unsigned finishes = 0;
+        array_options options;
+        options.test_hook = [&](std::string_view point, std::uint64_t value)
+        {
+            if (point == "reclaim.finishing" && value == band)
+            {
+                ++finishes;
+            }
+            return false;
+        };
+        auto a = cold.open(true, options);
+        check(a->report_zones().front().state == zone_state::full, "logical finish not durable");
+        a->manage(1, zone_op::close);
+        for (const auto& d : cold.devices)
+        {
+            check(d->report_zone(band).state == zone_state::full, "interrupted finish not completed");
+        }
+        check(a->read(0, members) == original, "recovery changed the finished stripe");
+        a->manage(1, zone_op::close);
+        check(finishes == 1, "reclaim repinned a confirmed band");
+        a->manage(0, zone_op::reset);
+        a->append(0, fresh, true);
+        check(a->zone_bands()[0] == band, "fixture failed to reuse the band");
+        a->manage(0, zone_op::finish);
+        check(finishes == 2, "band reuse skipped the new generation");
+        for (const auto& d : cold.devices)
+        {
+            check(d->report_zone(band).state == zone_state::full, "old generation suppressed the new finish");
+        }
+    }
+    cold.restart();
+    auto after = cold.open(false);
+    check(after->read(0, members) == fresh, "reused band lost its committed stripe");
+}
 } // namespace
 
 void native_v9_map_tests()
 {
+    reclaim_inventory();
     map_budget();
     index_recovery_cache();
     constexpr unsigned physical = 241;

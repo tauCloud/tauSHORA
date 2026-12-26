@@ -919,6 +919,21 @@ std::map<std::uint32_t, physical_zone> linux_zoned_device::nonempty_zones() cons
     return state_->nonempty;
 }
 
+void linux_zoned_device::merge_inventory(std::span<reclaim_observation> bands, std::uint16_t bit) const
+{
+    std::scoped_lock lock(state_->mutex);
+    state_->ensure_inventory();
+    require(state_->layout.zones >= bands.size(), errc::io, "short physical inventory");
+    for (const auto& [index, zone] : state_->nonempty)
+    {
+        if (index >= bands.size())
+        {
+            break;
+        }
+        bands[index].merge(zone, bit);
+    }
+}
+
 void linux_zoned_device::verify_run(std::uint64_t offset, std::span<const std::uint8_t> expected) const
 {
     bounds(offset, expected.size(), size(), max_member_run);

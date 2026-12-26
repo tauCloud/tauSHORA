@@ -13,6 +13,23 @@ struct physical_zone
     zone_state state = zone_state::empty;
 };
 
+// Transient, per-band reduction of the physical inventory. Each member
+// contributes its presence and, if open, its own bit for CLOSE.
+struct reclaim_observation
+{
+    bool present = false;
+    std::uint16_t open = 0;
+
+    void merge(physical_zone zone, std::uint16_t bit)
+    {
+        present |= zone.wp || zone.state != zone_state::empty;
+        if (zone.state == zone_state::implicit_open || zone.state == zone_state::explicit_open)
+        {
+            open |= bit;
+        }
+    }
+};
+
 struct physical_geometry
 {
     std::uint32_t block_size = 512;
@@ -50,6 +67,10 @@ public:
     virtual physical_zone report_zone(std::uint32_t index) const;
     // Physical zones requiring ownership/resource reconciliation, indexed by band.
     virtual std::map<std::uint32_t, physical_zone> nonempty_zones() const;
+    // Merge this member's current inventory into the requested physical
+    // prefix. Backends with a trusted inventory must use the same snapshot
+    // source as nonempty_zones(), including submitted writes.
+    virtual void merge_inventory(std::span<reclaim_observation> bands, std::uint16_t bit) const;
     virtual void manage_zone(std::uint32_t zone, zone_op operation) = 0;
 
     // The caller owns every band exclusively through completion.

@@ -412,6 +412,12 @@ std::map<std::uint32_t, physical_zone> timed_zoned_device::nonempty_zones() cons
     return zones;
 }
 
+void timed_zoned_device::merge_inventory(std::span<reclaim_observation> bands, std::uint16_t bit) const
+{
+    views_->data->merge_inventory(bands, bit);
+    model_->count_engine_report(member_);
+}
+
 void timed_zoned_device::manage_zone(std::uint32_t zone, zone_op operation)
 {
     // The Linux adapter observes the zone before and after the command.

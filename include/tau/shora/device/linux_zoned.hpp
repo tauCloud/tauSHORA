@@ -57,6 +57,7 @@ public:
     std::vector<physical_zone> report_zones() const override;
     physical_zone report_zone(std::uint32_t index) const override;
     std::map<std::uint32_t, physical_zone> nonempty_zones() const override;
+    void merge_inventory(std::span<reclaim_observation> bands, std::uint16_t bit) const override;
     void manage_zone(std::uint32_t index, zone_op operation) override;
 
     int descriptor() const override;

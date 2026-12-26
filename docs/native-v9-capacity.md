@@ -120,6 +120,34 @@ xmake run shora_native_v9_fullmap 51628 1025
 xmake run shora_native_v9_fullmap 51628 8192 raid10
 ```
 
+### Reclaim cost as more bands fill
+
+Reclaim now combines the inventories into one temporary vector with
+one presence flag and an open-member mask per physical band. Linux
+contributes each member's tracked state under its inventory lock.
+The vector expires after the pass. A reset still requires an exclusive
+claim and a fresh check of every member while the band is pinned.
+
+On v9 a previously confirmed FINISH can skip taking another pin when
+the band, generation and membership epoch still match under the zone
+lock. Otherwise reclaim pins and rechecks before issuing FINISH. A
+[ten-member regression](../tests/array/v9_map_test.cpp) interrupts the
+physical operation after logical commit, restarts, checks every pointer
+and reuses the band for another generation. The highest member bit also
+has to close an open zone and reset a stale unowned band.
+
+| RAID10 bands assigned | Trials per version | Original fill (s) | Combined inventory and FINISH check (s) |
+|---:|---:|---:|---:|
+| 1,025 | 3 | 0.589 | 0.177 |
+| 8,192 | 1 | 69.56 | 3.79 |
+
+The [development measurements](evidence/native-v9-reclaim.log) include
+the intermediate version, per-run timings and the failing assertion on
+the original code. Times are medians for 1,025 bands and single samples
+for 8,192 bands. The simulated members share a host. The allocator
+still scans the band table on each pass, so the cumulative work of a
+complete fill still grows quadratically with the number of bands.
+
 ## Dense checksum index
 
 A separate [file-backed experiment](../benchmarks/native-v9-checksums.cpp)

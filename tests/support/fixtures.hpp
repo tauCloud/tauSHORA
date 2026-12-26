@@ -476,6 +476,11 @@ public:
         return device_->nonempty_zones();
     }
 
+    void merge_inventory(std::span<reclaim_observation> bands, std::uint16_t bit) const override
+    {
+        device_->merge_inventory(bands, bit);
+    }
+
     byte_buffer read(std::uint64_t offset, std::size_t length) const override
     {
         if (counts_->before_read)

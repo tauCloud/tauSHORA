@@ -27,10 +27,10 @@ struct member_io_counters
     std::uint64_t fua_writes = 0;
     std::uint64_t flushes = 0, dirty_flushes = 0;
     std::uint64_t zone_commands = 0;
-    // Zone report calls the engine makes (report_zones, report_zone, nonempty_zones).
+    // Zone report calls the engine makes (report_zones, report_zone, nonempty_zones, merge_inventory).
     std::uint64_t engine_zone_report_calls = 0;
     // Zone reports the Linux adapter would send to the drive: one per report_zones,
-    // report_zone and write_run, none per nonempty_zones, two per manage_zone.
+    // report_zone and write_run, none per inventory query, two per manage_zone.
     std::uint64_t drive_zone_reports = 0;
     // Seeks of reads that read back one of the disk's last few writes, and all others.
     std::uint64_t readback_seeks = 0, other_seeks = 0;
@@ -196,6 +196,7 @@ public:
     std::vector<physical_zone> report_zones() const override;
     physical_zone report_zone(std::uint32_t index) const override;
     std::map<std::uint32_t, physical_zone> nonempty_zones() const override;
+    void merge_inventory(std::span<reclaim_observation> bands, std::uint16_t bit) const override;
     void manage_zone(std::uint32_t zone, zone_op operation) override;
 
 private:

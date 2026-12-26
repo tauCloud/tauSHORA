@@ -177,23 +177,20 @@ void stripe_array::manage_band(
 bool stripe_array::reclaim(bool one_operation, std::uint32_t keep_open)
 {
     bool changed = false;
-    std::vector<std::map<std::uint32_t, physical_zone>> nonempty(devices_.size());
-    std::set<std::uint32_t> candidates;
+    // For this pass only, keep the union of nonempty bands and the
+    // member mask needed for CLOSE. The native roster has at most ten
+    // members. A RESET still consults every member after its B1 claim.
+    std::vector<reclaim_observation> inventory(physical_zones_);
     for (std::uint32_t member = 0; member < devices_.size(); ++member)
     {
-        nonempty[member] = devices_[member]->nonempty_zones();
-        for (const auto& [band, physical] : nonempty[member])
-        {
-            (void)physical;
-            candidates.insert(band);
-        }
+        devices_[member]->merge_inventory(inventory, 1U << member);
     }
-    for (const auto band : candidates)
+    for (std::uint32_t band = 0; band < physical_zones_; ++band)
     {
         // A band is reclaimable only once the transaction releasing it is durable, that is, once
         // every replica's FUA write has completed, never merely been submitted: the durable owners
         // change only after the commit has reaped them all (B1, 7.2).
-        if (band >= physical_zones_ || !bands_.claim(band))
+        if (!inventory[band].present || !bands_.claim(band))
         {
             continue;
         }
@@ -233,9 +230,18 @@ bool stripe_array::reclaim(bool one_operation, std::uint32_t keep_open)
         std::uint64_t generation = 0;
         {
             const std::scoped_lock lock(*zones_[index].lock);
-            band = zones_[index].current.band;
-            logical = zones_[index].current.state;
-            generation = zones_[index].current.generation;
+            const auto& r = zones_[index];
+            band = r.current.band;
+            logical = r.current.state;
+            generation = r.current.generation;
+            // V9 can have tens of thousands of already finished zones.
+            // A positive match needs no pin. A miss still rechecks after
+            // pinning, including the generation and membership epoch.
+            if (format_version_ == native_format_version_v9 && logical == zone_state::full && r.finished_band == band
+                && r.finished_generation == generation && r.finished_epoch == sync_->band_epoch)
+            {
+                continue;
+            }
         }
         if (band == no_band)
         {
@@ -290,10 +296,7 @@ bool stripe_array::reclaim(bool one_operation, std::uint32_t keep_open)
         {
             for (std::uint32_t member = 0; member < devices_.size(); ++member)
             {
-                const auto found = nonempty[member].find(band);
-                if (found != nonempty[member].end()
-                    && (found->second.state == zone_state::implicit_open
-                        || found->second.state == zone_state::explicit_open))
+                if (inventory[band].open & (1U << member))
                 {
                     targets.push_back(devices_[member]);
                 }

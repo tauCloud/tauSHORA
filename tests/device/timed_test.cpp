@@ -3,6 +3,8 @@
 #include "../support/cases.hpp"
 #include "../support/fixtures.hpp"
 
+#include <array>
+
 namespace tau::shora::test
 {
 namespace
@@ -186,6 +188,9 @@ void timed_device_tests()
     (void)m0.data->report_zones();
     (void)m0.data->report_zone(1);
     (void)m0.data->nonempty_zones();
+    std::array<reclaim_observation, 2> inventory{};
+    m0.data->merge_inventory(inventory, 1U << 9);
+    check(inventory[1].present && inventory[1].open == (1U << 9), "open member in the reclaim inventory");
     const auto c = model.counters()[0];
     check(
         c.metadata_writes == 5 && c.metadata_write_bytes == 5 * 4096ULL && c.data_writes == 2
@@ -194,8 +199,8 @@ void timed_device_tests()
     );
     check(c.flushes == 5 && c.dirty_flushes == 3, "flushes and dirty flushes are counted");
     check(
-        c.zone_commands == 1 && c.engine_zone_report_calls == 3 && c.drive_zone_reports == 4,
-        "a zone command adds two drive reports and nonempty_zones none"
+        c.zone_commands == 1 && c.engine_zone_report_calls == 4 && c.drive_zone_reports == 4,
+        "a zone command adds two drive reports and inventory queries none"
     );
     check(c.commands == 17 && c.other_seeks == 3 && c.readback_seeks == 0, "commands and seeks are counted");
     check(

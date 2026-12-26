@@ -72,10 +72,20 @@ std::map<std::uint32_t, physical_zone> zoned_device::nonempty_zones() const
     {
         if (all[i].state != zone_state::empty || all[i].wp)
         {
-            result.emplace(i, all[i]);
+            result.emplace_hint(result.end(), i, all[i]);
         }
     }
     return result;
+}
+
+void zoned_device::merge_inventory(std::span<reclaim_observation> bands, std::uint16_t bit) const
+{
+    const auto zones = report_zones();
+    require(zones.size() >= bands.size(), errc::io, "short physical inventory");
+    for (std::size_t i = 0; i < bands.size(); ++i)
+    {
+        bands[i].merge(zones[i], bit);
+    }
 }
 
 void physical_geometry::validate() const

@@ -3,12 +3,14 @@
 #include <tau/shora/io/engine.hpp>
 
 #include <algorithm>
+#include <array>
 #include <cstdarg>
 #include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iostream>
 #include <string_view>
+#include <utility>
 
 #include <fcntl.h>
 #include <linux/blkzoned.h>
@@ -74,12 +76,13 @@ std::string read_text(const std::filesystem::path& p)
 
 void raw_write(const std::string& path, std::uint64_t offset, const byte_buffer& bytes)
 {
+    check(std::in_range<off_t>(offset), "raw scratch write offset");
     int fd = ::open(path.c_str(), O_RDWR | O_EXCL | O_CLOEXEC);
     check(fd >= 0, "raw scratch open");
-    auto n = ::pwrite(fd, bytes.data(), bytes.size(), offset);
+    auto n = ::pwrite(fd, bytes.data(), bytes.size(), static_cast<off_t>(offset));
     auto flushed = ::fsync(fd);
     ::close(fd);
-    check(n == static_cast<ssize_t>(bytes.size()) && flushed == 0, "raw scratch write");
+    check(std::cmp_equal(n, bytes.size()) && flushed == 0, "raw scratch write");
 }
 
 // Runs `requests` on `q` at once and waits for all of them.
@@ -226,12 +229,13 @@ bool ring_checks(std::shared_ptr<linux_zoned_device>& d, const std::string& path
 
 byte_buffer raw_read(const std::string& path, std::uint64_t offset, std::size_t count)
 {
+    check(std::in_range<off_t>(offset), "raw scratch read offset");
     int fd = ::open(path.c_str(), O_RDONLY | O_EXCL | O_CLOEXEC);
     check(fd >= 0, "raw scratch read open");
     byte_buffer b(count);
-    auto n = ::pread(fd, b.data(), b.size(), offset);
+    auto n = ::pread(fd, b.data(), b.size(), static_cast<off_t>(offset));
     ::close(fd);
-    check(n == static_cast<ssize_t>(count), "raw scratch read");
+    check(std::cmp_equal(n, count), "raw scratch read");
     return b;
 }
 } // namespace
@@ -275,20 +279,21 @@ int main(int argc, char** argv)
         check(raw_read(path, 8_MiB, 4096) == byte_buffer(4096, 19), "format refusal preserves sequential data");
         int initial = ::open(path.c_str(), O_RDWR | O_EXCL | O_CLOEXEC);
         check(initial >= 0, "scratch reset open");
-        blk_zone_range range{8 * 2048, 8 * 2048};
+        blk_zone_range range{8_MiB / 512, 8_MiB / 512};
         auto reset = ioctl(initial, BLKRESETZONE, &range);
         ::close(initial);
         check(reset == 0, "scratch initial reset");
         auto d = linux_zoned_device::create_empty(path);
         auto id = d->identity();
         auto g = d->geometry();
-        auto zone = g.zone_blocks * g.block_size, capacity = g.capacity_blocks * g.block_size;
+        auto zone = g.zone_blocks * g.block_size;
+        auto capacity = g.capacity_blocks * g.block_size;
         check(g.max_open == 2 && g.max_active == 3 && capacity < zone, "finite test geometry");
         check(d->report_zones().size() == 4, "zone count excludes conventional prefix");
         rejects([&] { linux_zoned_device::open(path, true); });
         rejects([&] { linux_zoned_device::open(path); });
         char temporary[] = "/tmp/taushora-linux-alias-XXXXXX";
-        auto directory = mkdtemp(temporary);
+        auto* directory = mkdtemp(temporary);
         check(directory, "alias directory");
         auto alias = std::string(directory) + "/device";
         struct stat st{};
@@ -314,6 +319,14 @@ int main(int argc, char** argv)
         d->write(0, data);
         d->flush();
         auto dirty = d->nonempty_zones();
+        std::array<reclaim_observation, 2> inventory{};
+        d->merge_inventory(inventory, 1U << 9);
+        const bool open =
+            dirty.at(0).state == zone_state::implicit_open || dirty.at(0).state == zone_state::explicit_open;
+        check(
+            inventory[0].present && inventory[0].open == (open ? 1U << 9 : 0U) && !inventory[1].present,
+            "cached writer inventory must preserve open state"
+        );
         check(
             dirty.size() == 1 && dirty.at(0).wp == data.size() && d->report_zone(0).state == dirty.at(0).state,
             "first write enters writer inventory"
@@ -394,7 +407,7 @@ int main(int argc, char** argv)
             d->report_zones()[0].state == zone_state::full && d->report_zones()[0].wp == capacity,
             "natural full at reduced capacity"
         );
-        rejects([&] { d->write(capacity - g.block_size, byte_buffer(g.block_size * 2)); });
+        rejects([&] { d->write(capacity - g.block_size, byte_buffer(std::size_t{g.block_size} * 2)); });
         auto child = fork();
         check(child >= 0, "fork");
         if (!child)
@@ -445,7 +458,8 @@ int main(int argc, char** argv)
         rejects([&] { d->manage_zone(0, zone_op::reset); });
         d.reset();
         rejects([&] { linux_zoned_device::create_empty(path); });
-        auto first = raw_read(path, 0, 4096), second = raw_read(path, 4096, 4096);
+        auto first = raw_read(path, 0, 4096);
+        auto second = raw_read(path, 4096, 4096);
         raw_write(path, 4096, byte_buffer(4096));
         d = linux_zoned_device::open(path);
         check(d->identity() == id, "one bootstrap loss");
