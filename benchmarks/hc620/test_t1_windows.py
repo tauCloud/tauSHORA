@@ -103,7 +103,7 @@ class Join(unittest.TestCase):
         self.assertNotIn("--join-raid6-reads", report.options("raid6"))
 
     def test_other_stream_policy_survives_redaction_and_is_rejected(self):
-        for option in ("join_raid6_reads", "align_append_window"):
+        for option in ("join_raid6_reads", "align_append_window", "retain_read_hints"):
             rec, jobs, verified = example(self.fixtures[0])
             rec["evidence"]["stats"][option] = 1
             with self.subTest(option=option), self.assertRaisesRegex(RuntimeError, option):

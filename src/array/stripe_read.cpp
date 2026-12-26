@@ -31,11 +31,11 @@ bool stripe_array::read_state::lookup(const key& k, std::uint32_t crc, std::size
     }
     auto& e = *it->second;
     std::copy_n(e.bytes.begin() + static_cast<std::ptrdiff_t>(offset), out.size(), out.begin());
-    if (!e.prefetched)
+    if (e.policy == admission::demand)
     {
         lru.splice(lru.begin(), lru, it->second);
     }
-    else if (offset + out.size() == e.bytes.size())
+    else if (e.policy == admission::once && offset + out.size() == e.bytes.size())
     {
         held -= e.bytes.size();
         lru.erase(it->second);
@@ -59,7 +59,7 @@ void stripe_array::read_state::insert(
     const key& k,
     std::uint32_t crc,
     std::span<const std::uint8_t> bytes,
-    bool prefetched
+    admission policy
 )
 {
     if (bytes.size() > limit)
@@ -67,7 +67,7 @@ void stripe_array::read_state::insert(
         return;
     }
     std::list<entry> node;
-    node.push_back({k, crc, byte_buffer(bytes.begin(), bytes.end()), prefetched});
+    node.push_back({k, crc, byte_buffer(bytes.begin(), bytes.end()), policy});
     const std::scoped_lock lock(mutex);
     // The only allocation under the lock is the hash node; when it fails nothing has changed.
     const auto [it, inserted] = index.try_emplace(k, node.begin());
@@ -878,8 +878,16 @@ void stripe_array::read_sealed(
                 // Keep short hinted reads on the ordinary partial-demand
                 // LRU. A one-use prefetch could evict the shard when the
                 // last page overtakes an earlier reader of that same shard.
-                const bool once = w.length == 0 && (!hint_bytes || hint_bytes == unit_);
-                reads.insert({zone.logical, zone.band, w.shard, zone.generation, w.stripe}, crc, shard, once);
+                using admission = read_state::admission;
+                auto policy = admission::demand;
+                if (w.length == 0 && (!hint_bytes || hint_bytes == unit_))
+                {
+                    // A 4 KiB demand can verify a whole 64 KiB interval.
+                    // Let the next page reuse it without promoting the
+                    // first demand's hit on its own speculative read.
+                    policy = hint_bytes && options_.retain_read_hints ? admission::low : admission::once;
+                }
+                reads.insert({zone.logical, zone.band, w.shard, zone.generation, w.stripe}, crc, shard, policy);
                 reads.prefetched += w.length == 0 ? 1 : 0;
             }
         }

@@ -351,7 +351,7 @@ std::function<byte_buffer()> stripe_array::record_read(
                         errc::corrupt,
                         "invalid native data shard"
                     );
-                    reads->insert(key, expected, shard, false);
+                    reads->insert(key, expected, shard);
                     std::copy_n(shard.begin() + static_cast<std::ptrdiff_t>(within), bytes, out.begin());
                 }
                 return out;

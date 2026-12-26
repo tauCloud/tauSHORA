@@ -108,3 +108,34 @@ cmp build/seeded-read.csv benchmarks/results/shorafs-seeded-read.csv
 build/linux/x86_64/release/shora_fs_seeded_read --hints > build/hints.csv
 SHORA_HINT_CSV=build/hints.csv python3 benchmarks/test_shorafs_seeded_read.py
 ```
+
+## 相邻页复用完整校验区间
+
+[复用组](../benchmarks/results/s6-hint-retained.csv) · [挂载说明](shorafs-parallel-reads.md)
+
+读 4 KiB 可能要校验整个 64 KiB 区间。默认行为在消费到末尾时丢弃预读条目。
+挂载时加 `--parallel-reads --retain-read-hints`，每次使用完整校验的点读提示后，
+把它放到原缓存的淘汰端，相邻页在下一次填充前仍可复用。这样可限制单次访问对
+热数据的干扰。默认关闭，真机基线和独立 T1 对照配置都不启用。
+
+| 同开两个外置策略，首遍 | 默认成员读取 | 保留后 | 变化 |
+|---|---:|---:|---:|
+| 同地址 | 451 | 451 | 0.00% |
+| 独立 | 7,939 | 7,887 | −0.65% |
+| 成对 | 7,220 | 4,003 | −44.56% |
+| 混合 | 6,150 | 6,109 | −0.67% |
+
+本次 48 对里，20 对成员读取下降，28 对持平。每对的文件 RAM 命中、干净层候选、
+命中、填入及文件系统读取字节数一致。主要收益来自相邻页，不能据此估算机械盘
+IOPS 或尾延迟。另在 Linux 虚拟机中对开关两态测试了普通与 FIFO 队列、
+并发改写和冷重挂。
+
+```sh
+build/linux/x86_64/release/shora_fs_seeded_read --hints --retain-read-hints > build/retained.csv
+SHORA_HINT_CSV=build/hints.csv SHORA_RETAINED_CSV=build/retained.csv python3 benchmarks/test_shorafs_seeded_read.py
+```
+
+[另一次挂载复跑](../benchmarks/results/s6-hint-collision.csv)时，仅开近期写入的成对轨迹
+在第二、三遍各多一次探测未命中，外置命中各从 124 降到 123，成员读取分别从
+2,990 增至 2,991 和从 2,988 增至 2,989。其余 46 行逐字节相同。固定输入地址仍可能遇到
+随挂载变化的二次准入过滤冲突。

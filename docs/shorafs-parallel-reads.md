@@ -5,6 +5,17 @@ mount. The default keeps one admission per read. The option requires
 two to 32 workers, the native stripe cache and no sequential read-ahead.
 It is independent of the optional FIFO queue and clean Optane tier.
 
+Add `--retain-read-hints` to try reusing verified point reads for nearby
+pages. The flag requires `--parallel-reads` and defaults off. When the
+proof interval occupies a whole shard, consuming a speculative entry
+moves it to the eviction end of the same bounded cache on every demand.
+The next page can reuse it while it survives. Small proofs, ordinary
+demand fills and sequential read-ahead keep their previous policies.
+The cache still checks its key and checksum, and the filesystem still
+validates the current file proof. The unmount report includes
+`retain_read_hints: 1` only when enabled. See the [fixed traces](s6-seeded-read.md)
+for the difference between adjacent and independent addresses.
+
 ## What can overlap
 
 For an aligned 4 KiB read, the daemon checks the current inode, extent

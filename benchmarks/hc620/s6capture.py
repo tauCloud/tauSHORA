@@ -28,7 +28,8 @@ METADATA_PAGES = 393216
 # These flags are easy to lose when normalizing the private daemon report.
 # The baseline used the standard read stream and ordinary four-worker queue.
 NON_BASELINE = ("join_raid6_reads", "nearby_mirror_reads", "parallel_reads", "read_ahead_bytes",
-                "stage_tree_cache", "tier_recent_writes", "append_window_bytes", "align_append_window", "defer_band_close",
+                "stage_tree_cache", "tier_recent_writes", "append_window_bytes", "align_append_window",
+                "retain_read_hints", "defer_band_close",
                 "fuse_uring_depth", "fair_requests", "adaptive_requests")
 COLD_FIELDS = """bytes transaction extents segments plan_bytes windows live_bytes read_bytes
 logical_jumps ordered_jumps index_cache_pages index_used_pages index_recovery_reads index_check_reads

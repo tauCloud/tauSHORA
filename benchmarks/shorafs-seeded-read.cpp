@@ -109,13 +109,15 @@ void run(
     const trace& reads,
     layout& reference,
     const char* name,
-    bool hints = false
+    bool hints = false,
+    bool retain = false
 )
 {
     v9_rig rig(source);
     array_options options;
     if (hints)
     {
+        options.retain_read_hints = retain;
         options.io = std::make_shared<io::engine>(io::backend::threads);
     }
     options.stripe_stage = std::make_shared<v9_scratch>("raid", 512_MiB);
@@ -271,8 +273,9 @@ void run(
 int main(int argc, char** argv)
 try
 {
-    const bool hints = argc == 2 && std::string_view(argv[1]) == "--hints";
-    require(argc == 1 || hints, errc::invalid, "usage: shora_fs_seeded_read [--hints]");
+    const bool retain = argc == 3 && std::string_view(argv[2]) == "--retain-read-hints";
+    const bool hints = (argc == 2 || retain) && std::string_view(argv[1]) == "--hints";
+    require(argc == 1 || hints, errc::invalid, "usage: shora_fs_seeded_read [--hints [--retain-read-hints]]");
     const auto source = initial();
     const auto writes = generate(47011);
     const auto independent = generate(47012);
@@ -311,10 +314,10 @@ try
               policy{"recent_only", true, true, false, true},
               policy{"recent", true, true, true, true}})
         {
-            run(source, p, writes, writes, reference, "written", true);
-            run(source, p, writes, independent, reference, "independent", true);
-            run(source, p, writes, pairs, reference, "pairs", true);
-            run(source, p, writes, mixed, reference, "mixed", true);
+            run(source, p, writes, writes, reference, "written", true, retain);
+            run(source, p, writes, independent, reference, "independent", true, retain);
+            run(source, p, writes, pairs, reference, "pairs", true, retain);
+            run(source, p, writes, mixed, reference, "mixed", true, retain);
         }
         return 0;
     }

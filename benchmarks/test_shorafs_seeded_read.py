@@ -125,6 +125,21 @@ class HintRead(unittest.TestCase):
         self.assertEqual((written["hint_members"], written["member_reads"], written["no_io"]),
                          (511, 512, 7680))
 
+    def test_retained_hints(self):
+        before = self.load("SHORA_HINT_CSV", "s6-hint-read.csv")
+        after = self.load("SHORA_RETAINED_CSV", "s6-hint-retained.csv")
+        self.check_io(after, dict(stripe=(512, 7992, 4117, 6636), first=(512, 7992, 4117, 6642),
+                                  recent_only=(301, 7881, 3999, 6035), recent=(451, 7887, 4003, 6109)))
+        for key, row in before.items():
+            # A filter collision in an earlier pass also affects the next two passes.
+            if key[0] == "recent_only" and any(r["probe_misses"] for table in (before, after)
+                                               for k, r in table.items() if k[:2] == key[:2]):
+                continue
+            with self.subTest(key=key):
+                for field in ("ram_hits", "eligible", "tier_hits", "fs_bytes", "fill_records"):
+                    self.assertEqual(row[field], after[key][field], field)
+                self.assertLessEqual(after[key]["member_reads"], row["member_reads"])
+
 
 if __name__ == "__main__":
     unittest.main()

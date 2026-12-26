@@ -316,7 +316,9 @@ def stripe_staging(directory):
             check_format(3)
         reject_recent(["--nearby-mirror-reads", "--stage", stage, "2097152"])
         reject_recent(["--join-raid6-reads", "--stage", stage, "2097152"])  # Format 3 on v8.
+        retain = "--retain-read-hints"
         for flags in (parallel[:1], [parallel[0], *parallel], ["--read-only", *parallel],
+                      [retain], [retain, retain, *parallel], [retain, "--read-ahead", "65536"],
                       ["--no-stripe-cache", *parallel], ["--read-ahead", "65536", *parallel]):
             rejected = subprocess.run([fs, "mount", "files", point, *flags, *members], capture_output=True, timeout=15)
             require(rejected.returncode > 0, "invalid parallel read options accepted")
@@ -421,7 +423,7 @@ def stripe_staging(directory):
             require((point / "window").read_bytes() == expected, "published writes lost without caches")
         print("PASS staged overwrite admission, clean hits and HDD-only recovery")
 
-        for index, gate in enumerate(([], ["--fair-requests"])):
+        for index, gate in enumerate(([], ["--fair-requests"], [retain], [retain, "--fair-requests"])):
             hint_log = root / f"hints-{index}.log"
             with hint_log.open("xb") as log, mounted(fs, members, point, *parallel, *gate, stats=log):
                 with (point / "window").open("r+b", buffering=0) as handle, ThreadPoolExecutor(4) as pool:
@@ -446,6 +448,7 @@ def stripe_staging(directory):
                         task.result()
                     require(os.pread(fd, 4096, len(expected)) == b"", "parallel read beyond EOF")
             stats = json.loads(hint_log.read_text().splitlines()[-1])
+            require(stats.get("retain_read_hints", 0) == int(retain in gate), "wrong hint retention setting")
             require(stats["parallel_reads"] and stats["request_read_hints"] > 0
                     and stats["request_read_hint_ns"] > 0 and not stats["request_read_errors"]
                     and stats["request_read_total_max_ns"] ==
@@ -453,7 +456,7 @@ def stripe_staging(directory):
                     "parallel read accounting")
             with mounted(fs, list(reversed(members)), point, "--read-only"):
                 require((point / "window").read_bytes() == expected, "parallel read interfered with sync")
-        print("PASS parallel hints, ordinary and FIFO readmission, concurrent writes and cold remount")
+        print("PASS parallel hints with and without retention, ordinary and FIFO readmission, racing writes and cold remount")
 
 
 def layout_reads(directory, layout):

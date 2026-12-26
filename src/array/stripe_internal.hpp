@@ -858,7 +858,7 @@ inline bool same_geometry(const physical_geometry& a, const physical_geometry& b
 // at once. Read-ahead fills only this cache, so the same rule covers prefetched shards.
 //
 // A cached shard was verified when it was read: media damage after that is not seen until the entry is
-// evicted (a demand read drops a prefetched shard it consumes to its end) or scrub, which reads through
+// evicted (a demand read drops stream read-ahead it consumes to its end) or scrub, which reads through
 // read_stripe, finds it. `held` counts shard bytes only; each entry adds about 150 bytes of list and hash
 // nodes beyond its bound (under 15% at the smallest stripe unit, 1 KiB).
 struct stripe_array::read_state
@@ -880,12 +880,19 @@ struct stripe_array::read_state
         }
     };
 
+    enum class admission
+    {
+        demand,
+        once,
+        low
+    };
+
     struct entry
     {
         key k;
         std::uint32_t crc = 0;
         byte_buffer bytes;
-        bool prefetched = false; // read ahead and not yet consumed by a demand read
+        admission policy = admission::demand;
     };
 
     // A sequential stream (8): `next` is the array byte where its next read starts, `ahead` how far its
@@ -902,12 +909,18 @@ struct stripe_array::read_state
 
     // A demand read: copies bytes [offset, offset + out.size()) of the cached shard into `out` when it is there
     // with `crc`. A prefetched shard read to its end is dropped (read-ahead is used once); one read in part is
-    // demoted to the LRU end; any other hit becomes the most recent.
+    // demoted to the LRU end. Full-checkpoint hints with opt-in reuse move
+    // to the LRU end on every demand.
     bool lookup(const key& k, std::uint32_t crc, std::size_t offset, std::span<std::uint8_t> out);
     // Read-ahead: true when the shard is cached with `crc`; changes nothing.
     bool contains(const key& k, std::uint32_t crc) const;
     // Allocates outside the lock, so a bad_alloc leaves the cache unchanged.
-    void insert(const key& k, std::uint32_t crc, std::span<const std::uint8_t> bytes, bool prefetched);
+    void insert(
+        const key& k,
+        std::uint32_t crc,
+        std::span<const std::uint8_t> bytes,
+        admission policy = admission::demand
+    );
     void forget(std::uint32_t zone);
     void clear();
     // Records a read of array bytes [start, end) and returns the array bytes to read ahead, below `bound`

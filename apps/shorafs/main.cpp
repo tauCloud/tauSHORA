@@ -959,6 +959,7 @@ struct frontend_options
 {
     bool trace = false;
     bool parallel_reads = false;
+    bool retain_read_hints = false;
     bool nearby_mirror_reads = false;
     bool join_raid6_reads = false;
     unsigned workers = 1;
@@ -981,6 +982,10 @@ void begin_report(const frontend_options& frontend)
     if (frontend.parallel_reads)
     {
         out << R"(,"parallel_reads":1)";
+    }
+    if (frontend.retain_read_hints)
+    {
+        out << R"(,"retain_read_hints":1)";
     }
     if (frontend.nearby_mirror_reads)
     {
@@ -1290,6 +1295,11 @@ int main(int argc, char** argv)
                 require(!frontend.parallel_reads, errc::invalid, "duplicate --parallel-reads");
                 frontend.parallel_reads = true;
             }
+            else if (op == "mount" && option == "--retain-read-hints")
+            {
+                require(!frontend.retain_read_hints, errc::invalid, "duplicate --retain-read-hints");
+                frontend.retain_read_hints = true;
+            }
             else if (op == "mount" && option == "--member-stats")
             {
                 require(!frontend.members, errc::invalid, "duplicate --member-stats");
@@ -1393,6 +1403,11 @@ int main(int argc, char** argv)
             "--parallel-reads requires a writable mount, multiple workers, stripe cache and no --read-ahead"
         );
         require(
+            !frontend.retain_read_hints || frontend.parallel_reads,
+            errc::invalid,
+            "--retain-read-hints requires --parallel-reads"
+        );
+        require(
             !cache_edits || (scratch_bytes >= 1_MiB && scratch_bytes % 4_KiB == 0 && pipeline),
             errc::invalid,
             "--stage-tree-cache requires --pipeline-writes and at least 1 MiB of --stage"
@@ -1442,7 +1457,7 @@ int main(int argc, char** argv)
             "[--tier-recent-writes] "
             "[--pace-resets] [--trace-requests] [--request-stats] [--member-stats] [--workers N] [--fuse-uring-depth "
             "N] "
-            "[--fair-requests|--adaptive-requests] [--read-ahead BYTES|--parallel-reads] "
+            "[--fair-requests|--adaptive-requests] [--read-ahead BYTES|--parallel-reads [--retain-read-hints]] "
             "[--nearby-mirror-reads|--join-raid6-reads] MEMBERS..."
         );
         const bool writable = op != "check" && !read_only;
@@ -1451,6 +1466,7 @@ int main(int argc, char** argv)
         // Offline changes may retire a journal during writable assembly,
         // before the filesystem can validate its own metadata.
         options.require_clean_history = op == "upgrade" || op == "grow" || op == "mkfs";
+        options.retain_read_hints = frontend.retain_read_hints;
         options.nearby_mirror_reads = frontend.nearby_mirror_reads;
         options.join_raid6_reads = frontend.join_raid6_reads;
         if (index_pages)

@@ -256,9 +256,11 @@ void damaged_shard(bool recoverable)
     }
 }
 
-void invalid_proof()
+void invalid_proof(bool retain = false)
 {
-    fixture r;
+    auto options = threaded();
+    options.retain_read_hints = retain;
+    fixture r(options);
     r.mount.reset();
     // Preserve both native data and its CRC. Modify only a file checksum
     // checkpoint, with the metadata slot's outer checksum recomputed.
@@ -386,6 +388,44 @@ void gc_race()
     check(reader.read(r.ino, 0, 512_KiB) == byte_buffer(512_KiB, 27), "GC race changed recovered payload");
 }
 
+void full_proof_reuse()
+{
+    for (bool retain : {false, true})
+    {
+        auto options = threaded();
+        options.retain_read_hints = retain;
+        fixture r(options);
+        auto& fs = *r.mount;
+        const auto before = r.array->read_stats();
+        for (auto offset : {0 * page, page})
+        {
+            if (auto fill = r.hint(offset))
+            {
+                fill();
+            }
+            check(fs.read(r.ino, offset, page) == byte_buffer(page, 13), "wrong checkpoint page");
+        }
+        const auto after = r.array->read_stats();
+        check(
+            after.member_reads - before.member_reads == (retain ? 1U : 2U) && after.cache_hits - before.cache_hits == 2
+                && fs.tree_stats().payload_read == 2 * unit,
+            "self-hit confused with a saved member read"
+        );
+        if (!retain)
+        {
+            continue;
+        }
+        // Slot zero now has a second access. One-off full-interval
+        // hints compete for the other slot and must not displace it.
+        for (std::uint64_t i = 1; i < 5; ++i)
+        {
+            r.hint(i * unit)();
+            check(fs.read(r.ino, i * unit, page) == byte_buffer(page, 13), "cold page mismatch");
+        }
+        check(!r.hint(0) && r.hint(unit), "isolated hints displaced a reused checkpoint");
+    }
+}
+
 void packed_pages()
 {
     fixture r;
@@ -416,7 +456,7 @@ enum class outcome
     stopping
 };
 
-void join(outcome result)
+void join(outcome result, bool retain = false)
 {
     std::promise<void> started;
     std::promise<void> joined;
@@ -424,6 +464,7 @@ void join(outcome result)
     auto go = release.get_future();
     std::atomic<bool> armed{};
     auto options = threaded();
+    options.retain_read_hints = retain;
     options.test_hook = [&](const char* point, auto)
     {
         if (std::string_view(point) == "read.join")
@@ -497,6 +538,15 @@ void join(outcome result)
     }
     else
     {
+        if (retain)
+        {
+            check(
+                fs.read(r.ino, at, page) == byte_buffer(page, 32)
+                    && fs.read(r.ino, at + page, page) == byte_buffer(page, 32)
+                    && r.array->read_stats().member_reads == after.member_reads,
+                "joined checkpoint readers reloaded the same verified shard"
+            );
+        }
         // The two-slot cache may evict the completed hint before the
         // follower's demand read. No user data travels with the signal.
         r.hint(0)();
@@ -515,7 +565,10 @@ void shorafs_read_hint_tests()
     faults();
     damaged_shard(true);
     damaged_shard(false);
+    full_proof_reuse();
     invalid_proof();
+    invalid_proof(true);
+    join(outcome::warm, true);
     job_changes();
     gc_race();
     packed_pages();

@@ -43,3 +43,39 @@ build/linux/x86_64/release/shora_fs_seeded_read > build/seeded-read.csv
 build/linux/x86_64/release/shora_fs_seeded_read --hints > build/hints.csv
 SHORA_SEEDED_CSV=build/seeded-read.csv SHORA_HINT_CSV=build/hints.csv python3 benchmarks/test_shorafs_seeded_read.py
 ```
+
+## Reusing a full proof interval
+
+[Paired run](../benchmarks/results/s6-hint-retained.csv) · [Mount option](shorafs-parallel-reads.md)
+
+A 4 KiB demand can consume a full 64 KiB checksum interval. By default the
+speculative entry is discarded at its end. `--retain-read-hints` keeps a
+verified point hint at the eviction end, so another page can use it until
+a newer fill displaces it. Promoting every one-off hint would also evict
+useful hot entries. The flag is opt-in, requires `--parallel-reads` on the
+mount, and is absent from both the baseline and the T1 comparison profile.
+
+| First pass, both clean-tier options | Default member reads | Retained | Change |
+|---|---:|---:|---:|
+| written | 451 | 451 | 0.00% |
+| independent | 7,939 | 7,887 | −0.65% |
+| pairs | 7,220 | 4,003 | −44.56% |
+| mixed | 6,150 | 6,109 | −0.67% |
+
+In these two captures, 20 of 48 passes issued fewer member reads, and
+28 issued the same number. RAM hits, clean-tier eligibility, hits, fills
+and filesystem payload bytes agreed in every pair. The greatest savings
+required adjacent addresses. Queueing and device latency still need a
+separate measurement. The mounted Linux test checks ordinary and FIFO
+admission, racing overwrites and cold reassembly with and without reuse.
+
+```sh
+build/linux/x86_64/release/shora_fs_seeded_read --hints --retain-read-hints > build/retained.csv
+SHORA_HINT_CSV=build/hints.csv SHORA_RETAINED_CSV=build/retained.csv python3 benchmarks/test_shorafs_seeded_read.py
+```
+
+In a [repeat on another mount](../benchmarks/results/s6-hint-collision.csv),
+`recent_only` had one extra probe miss in each of the second and third
+paired passes. Tier hits fell from 124 to 123 and member reads rose from
+2,990 to 2,991 and 2,988 to 2,989. The other 46 rows matched exactly.
+A collision changes placement even when the input addresses are fixed.
