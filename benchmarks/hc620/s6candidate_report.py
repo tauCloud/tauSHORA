@@ -196,6 +196,10 @@ def audit(cases, stacks=STACKS, reps=matrix.ROUNDS, suites=driver.MODES, compare
     require(expected and len(cases) == sum(map(len, expected.values())), "incomplete or extra records")
     images, rows = {}, []
     for index, case in enumerate(cases):
+        require(("cold_order" in case) == ("cold_order" in cases[0]), "mixed cold member orders")
+        if "cold_order" in case:
+            require(case["cold_order"] == [3, 2, 1, 0] and all(type(i) is int for i in case["cold_order"]),
+                    "invalid cold member order")
         if compare_transport is not None:
             driver.check_budget(compare_transport, case.get("configured_cpus"))
             require(case["configured_cpus"] == cases[0]["configured_cpus"], "different configured CPU counts")

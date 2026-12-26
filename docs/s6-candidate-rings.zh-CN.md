@@ -2,7 +2,7 @@
 
 [英文、全部表格和复核命令](s6-candidate-rings.md) · [A 原始数据](../benchmarks/results/s6-candidate-rings-a.jsonl.gz) · [B 原始数据](../benchmarks/results/s6-candidate-rings-b.jsonl.gz)
 
-两轮各 96 次挂载都通过移除缓存、倒序组装后的全文件核验。每轮要求走
+两轮各 96 次挂载都通过移除缓存、按原盘序只读重挂后的全文件核验。每轮要求走
 io_uring 的挂载均有 **27,510 次回调实际通过 ring**，包括 26,112 次读、
 1,344 次写和 54 次同步。经典传输的三类回调次数相同。
 

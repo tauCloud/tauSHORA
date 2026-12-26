@@ -239,6 +239,24 @@ def workload(path, out, job):
     return dict(raw=kept, wall_ms=wall_ms, final_ns=final_ns)
 
 
+def recover(binary, root, length):
+    """Verify without scratch devices and pass the same reversed order to every reader."""
+    cli, fs = binary / "shora", binary / "shorafs"
+    members = dispatch.members(root)
+    order = list(reversed(range(len(members))))
+    paths, point = [members[i] for i in order], root / "mnt"
+    require(not any(os.path.lexists(root / name) for name in dispatch.CACHE), "retained cache file")
+    require("format=3" in run(fs, "check", "files", *paths), "format check failed")
+    info = json.loads(run(cli, "native-inspect", *paths), object_pairs_hook=archive.unique)
+    require(info["layout"].lower() == dispatch.LAYOUT and info["format_version"] == 9
+            and info["volumes"] == [VOLUME] and info["redundancy_restored"]
+            and not info["metadata_pending"], "unhealthy native array")
+    with guest.mounted(fs, paths, point, ["--read-only"], None) as path:
+        require(path.stat().st_size == length, "cold size mismatch")
+        after = digest(path)
+    return after, order
+
+
 def exercise(binary, source, root, stack, rep, suite, mode, depth=None):
     cli, fs = binary / "shora", binary / "shorafs"
     image = dispatch.clone(source, root)
@@ -263,20 +281,12 @@ def exercise(binary, source, root, stack, rep, suite, mode, depth=None):
     if stack == T1:
         for name in dispatch.CACHE:
             (root / name).unlink()
-    require(not any((root / name).exists() for name in dispatch.CACHE), "retained cache file")
-    require("format=3" in run(fs, "check", "files", *paths), "format check failed")
-    info = json.loads(run(cli, "native-inspect", *paths), object_pairs_hook=archive.unique)
-    require(info["layout"].lower() == dispatch.LAYOUT and info["format_version"] == 9
-            and info["volumes"] == [VOLUME] and info["redundancy_restored"]
-            and not info["metadata_pending"], "unhealthy native array")
-    with guest.mounted(fs, paths, point, ["--read-only"], None) as path:
-        require(path.stat().st_size == length, "cold size mismatch")
-        after = digest(path)
+    after, cold_order = recover(binary, root, length)
     require(after == expected(suite), "cold verification failed")
     check_transport(stats, suite, depth)
     return dict(layout=dispatch.LAYOUT, stack=stack, rep=rep, suite=suite, mode=mode, options=flags,
                 volume=VOLUME, image=image, seed=None if suite == "write" else expected("cold"),
-                after=after, stats=stats, test=test)
+                after=after, cold_order=cold_order, stats=stats, test=test)
 
 
 def guard():

@@ -84,6 +84,37 @@ def candidate(stack, rep, suite, mode):
 
 
 class Candidate(unittest.TestCase):
+    def test_cold_order_and_scratch(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            members = driver.dispatch.members(root)[::-1]
+            path = root / "readback"
+            path.write_bytes(b"data")
+            info = dict(layout="raid10", format_version=9, volumes=[driver.VOLUME],
+                        redundancy_restored=True, metadata_pending=False)
+            with patch.object(driver, "run", side_effect=["format=3", json.dumps(info)]) as run, \
+                    patch.object(driver.guest, "mounted") as mounted:
+                mounted.return_value.__enter__.return_value = path
+                self.assertEqual(driver.recover(root, root, 4), (driver.digest(path), [3, 2, 1, 0]))
+                self.assertEqual([list(c.args[-4:]) for c in run.call_args_list], [members, members])
+                mounted.assert_called_once_with(root / "shorafs", members, root / "mnt", ["--read-only"], None)
+                (root / "stage").symlink_to("missing")
+                with self.assertRaisesRegex(RuntimeError, "retained cache"):
+                    driver.recover(root, root, 4)
+
+    def test_distinguish_legacy_order(self):
+        cases = paired()
+        for case in cases:
+            case["cold_order"] = [3, 2, 1, 0]
+        report.audit(cases, suites=("cold",), compare_transport=4)
+        for order in ([0, 1, 2, 3], [3, 2, True, 0], None):
+            cases[-1]["cold_order"] = order
+            with self.assertRaisesRegex(RuntimeError, "invalid cold"):
+                report.audit(cases, suites=("cold",), compare_transport=4)
+        del cases[-1]["cold_order"]
+        with self.assertRaisesRegex(RuntimeError, "mixed cold"):
+            report.audit(cases, suites=("cold",), compare_transport=4)
+
     def test_guest_guard(self):
         with patch("os.geteuid", return_value=1000), patch.object(driver, "run") as run:
             with self.assertRaisesRegex(RuntimeError, "disposable QEMU"):

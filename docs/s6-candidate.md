@@ -66,6 +66,10 @@ Mode order rotates each round. When both stacks run together, the runner
 also alternates which stack runs first. Every mount completes a sync,
 clean unmount, removal of all three T1 files if present, native health and
 filesystem checks, then a read-only remount and a full-file digest check.
+The archived 48 mounts and both 96-mount transport runs used the original
+member order. Current runs use reversed members for check, inspect and
+readback and record `cold_order` as `[3,2,1,0]`. Legacy captures without
+this field remain replayable in a separate report.
 
 | Suite | Workload | Variants per round |
 |---|---|---|
@@ -209,3 +213,13 @@ including its round. Separate wait, hold and hint maxima may come from
 different requests. fio and FUSE clocks bracket different work.
 
 [Two complete paired runs](s6-candidate-rings.md) report actual ring coverage, application tails and split append windows.
+
+The [reverse-order check](../benchmarks/results/s6-candidate-reverse.jsonl.gz)
+repeats the T1 recent-write suite separately with classic and ring
+transport, both with and without clean retention of recent writes.
+All four cold remounts passed in order 3, 2, 1, 0. This single round
+checks recovery only. Verify from the repository root with
+
+```sh
+python3 benchmarks/hc620/s6candidate_report.py benchmarks/results/s6-candidate-reverse.jsonl.gz --rep 1 --suite recent --compare-transport 4
+```

@@ -6,7 +6,7 @@ T1 读 P99 从 321 毫秒降到 55 毫秒。顺写合并和近期覆写缓存各
 本次用 QEMU 的四个虚拟 CPU、3 GiB 内存、Linux 7.0.0-44-generic 和 fio 3.36。
 四个模拟成员和外部缓存都在虚拟机的内存文件系统上。每轮先建立空卷，再准备
 128 MiB 已知内容。每项从空卷或相同的已写入镜像独立复制。三轮共
-[48 次挂载](../benchmarks/results/s6-candidate.jsonl.gz)，全部通过移除缓存、逆序组装和全文件核验。
+[48 次挂载](../benchmarks/results/s6-candidate.jsonl.gz)，全部通过移除缓存、按原盘序只读重挂和全文件核验。新版本驱动改用倒序组装并记录盘序。
 这些结果刻画软件开销，不能代替[四盘 HC620 实测](s6-hardware.md)。
 
 ## 随机冷读
@@ -45,3 +45,5 @@ T1 读 P99 从 321 毫秒降到 55 毫秒。顺写合并和近期覆写缓存各
 [三轮统计](../benchmarks/results/s6-candidate-summary.csv)和[复算方法](s6-candidate.md)。
 
 [两轮传输对照](s6-candidate-rings.zh-CN.md)覆盖实际 ring 回调、应用延迟和提前拆分的追加批次。
+
+[单独补跑的四次倒序核验](../benchmarks/results/s6-candidate-reverse.jsonl.gz)覆盖近期覆写留存开关和两种传输方式，全部按 3、2、1、0 重挂并核对文件。只计恢复验证，不合入原性能表。

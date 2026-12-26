@@ -7,7 +7,8 @@ Both runs delivered every measured read, write and sync on the requested
 ring mounts through FUSE over io_uring. Each run counted **27,510 ring
 callbacks**, consisting of 26,112 reads, 1,344 writes and 54 syncs.
 The classic mounts had the same operation counts. All 192 trials
-passed full file verification on reversed members after scratch removal.
+passed full file verification after scratch removal and read-only remount
+in the original member order.
 
 The most consistent gain in cold-read rate came from allowing concurrent
 verified reads. Ring delivery alone did not consistently improve rate
