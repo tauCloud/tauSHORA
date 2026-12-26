@@ -2,6 +2,9 @@
 
 [英文原文](s6-method.md) · [四盘实测设置](s6-hardware.md)
 
+[RAID10 挂载选项对照](s6-candidate.md)单独检验新选项，使用 QEMU 内存盘，
+不计入 32 GiB 真机矩阵。
+
 [矩阵工具](../benchmarks/hc620/s6matrix.py)只生成任务、核对 fio JSON 和统计结果。
 本页的实测数字均来自历史 dm-zoned 归档。QEMU 缩小验证与 HC620 实机验收分别报告。
 

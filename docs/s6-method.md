@@ -2,6 +2,10 @@
 
 [中文说明](s6-method.zh-CN.md) · [Hardware protocol](s6-hardware.md)
 
+For isolated tests of newer mount options, use the
+[RAID10 guest probes](s6-candidate.md). Keep their records separate
+from the 32 GiB hardware runs.
+
 The [matrix tool](../benchmarks/hc620/s6matrix.py) generates workloads,
 checks fio JSON and compares repeated measurements. It never opens a
 device. The numbers on this page describe the two historical dm-zoned
