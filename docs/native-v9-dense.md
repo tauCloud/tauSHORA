@@ -4,7 +4,9 @@ The [integrated benchmark](../benchmarks/native-v9-dense.cpp) exercises
 a four-member RAID10 with one volume, 4 KiB sectors, 256 MiB physical
 zones and 64 KiB units. Each logical zone holds 4,096 stripes of 128 KiB.
 At 51,628 zones this gives 211,468,288 checksum entries. The model has
-four spare bands at that size.
+four spare bands at that size. The [four-layout extension](native-v9-dense-layouts.md)
+adds independent placement checks, rotating RAID5 and dual-parity
+recovery. The results below use the original RAID10 fixture.
 
 ## What is on disk
 
@@ -78,8 +80,9 @@ The benchmark disables the volatile data cache for all sample reads.
 
 Build with `xmake f -m release --benchmarks=y` and
 `xmake shora_native_v9_dense`. Run the binary from a private scratch
-directory on a filesystem supporting sparse files. The only argument
-is a decimal zone count from 1 through 51,628. Use 3 to check every key
+directory on a filesystem supporting sparse files. The first argument
+is a decimal zone count from 1 through 51,628. Omit the optional layout
+for RAID10. Use 3 to check every key
 and 320 to cross multiple captures. The [small runs](evidence/native-v9-dense-small.log)
 include compiler, CPU limit, source hash and resource measurements.
 

@@ -1,0 +1,815 @@
+Base 3afcf1c20335fd272428b49cffa3d675de1f8419 with updated standalone benchmark
+Ubuntu clang version 18.1.3 (1ubuntu1)
+Target: x86_64-pc-linux-gnu
+clang++-18 -std=c++20 -O2 -pthread -Wall -Wextra -Werror -Iinclude
+MALLOC_ARENA_MAX=2, virtual address limit in KiB
+1700000
+Cpus_allowed_list:	0-1
+Sat Dec 26 05:08:48 UTC 2026
+bbde03dbdd5beff7162831d1f8a8a7153288f9c8d8fe110de37a5e8efa425393  benchmarks/native-v9-dense.cpp
+8963545a5698a8b9a9f3018cf567b4d0f49e742171d595ae7c03dfb48fda00bd  dense
+d20e83254fd469b05c92d8db2521bd6f1705d446321d3f541c46347ea2e93066  lib.a
+
+./dense 1 raid0
+layout=raid0 rotate=0 zones=1 physical=2 keys=4096 logical_bytes=1073741824 address_bytes=1073741824 scratch_budget=2148548608
+phase=reference
+native_reference_shards=1536 native_reference_keys=384
+ok=reference seconds=0.180097 peak_kib=132336
+phase=seed
+arena_pages=390 dirty_limit=195 map_pages=1
+checkpoint=1 entries=4095 elapsed_s=5.29587 peak_kib=5780
+ok=seed seconds=5.29607 peak_kib=5780
+phase=seal
+checkpoint_entries=4095
+epoch=3 writable=1 missing=0 open_s=1.9819 open_peak_kib=13692
+owners=1 entries=4096 used=65 read_pages=66 verified_stripes=268 exhaustive_keys=4096
+ok=seal seconds=2.52012 peak_kib=13692
+phase=bad_map
+checkpoint_entries=4095
+rejected=no valid replica for native map page map_hits=4 index_hits=0
+ok=bad_map seconds=0.19105 peak_kib=3916
+phase=bad_index
+checkpoint_entries=4095
+rejected=no valid HDD copy of index page map_hits=0 index_hits=4
+ok=bad_index seconds=0.107939 peak_kib=3936
+phase=torn
+checkpoint_entries=4095
+cut_at=1888256 prefix=512 request=8192
+rejected=interrupted recovery checkpoint map_hits=0 index_hits=0
+ok=torn seconds=0.0410121 peak_kib=13344
+phase=excess_loss
+missing=1 assembly=rejected
+ok=excess_loss seconds=0.00112378 peak_kib=3984
+phase=replay
+checkpoint_entries=4095
+epoch=4 writable=0 missing=0 open_s=0.0122618 open_peak_kib=13384
+map_hits=1 index_hits=2
+owners=1 entries=4096 used=65 read_pages=68 verified_stripes=268 exhaustive_keys=4096
+ok=replay seconds=0.0537837 peak_kib=13384
+phase=fold
+checkpoint_entries=4095
+epoch=4 writable=1 missing=0 open_s=0.645679 open_peak_kib=13344
+owners=1 entries=4096 used=65 read_pages=66 verified_stripes=268 exhaustive_keys=4096
+ok=fold seconds=1.04719 peak_kib=13344
+phase=cold
+epoch=5 writable=0 missing=0 open_s=0.565301 open_peak_kib=13344
+verified_final_shards=4 recovered_bad_data=0 rejected_bad_data=1
+owners=1 entries=4096 used=65 read_pages=69 verified_stripes=268 exhaustive_keys=4096
+checkpoint_entries=4096
+ok=cold seconds=1.08972 peak_kib=13344
+allocated_bytes=1515520
+wall_s=10.53 user_s=0.30 system_s=0.16 rss_kib=132336 exit=0
+
+./dense 1 raid5
+layout=raid5 rotate=1 zones=1 physical=2 keys=4096 logical_bytes=805306368 address_bytes=1073741824 scratch_budget=2148548608
+phase=reference
+native_reference_shards=1536 native_reference_keys=384
+ok=reference seconds=0.171862 peak_kib=121596
+phase=seed
+arena_pages=390 dirty_limit=195 map_pages=1
+checkpoint=1 entries=4095 elapsed_s=5.24184 peak_kib=5668
+ok=seed seconds=5.24207 peak_kib=5668
+phase=seal
+checkpoint_entries=4095
+epoch=3 writable=1 missing=0 open_s=0.268137 open_peak_kib=13700
+owners=1 entries=4096 used=65 read_pages=66 verified_stripes=268 exhaustive_keys=4096
+ok=seal seconds=1.51202 peak_kib=13700
+phase=bad_map
+checkpoint_entries=4095
+rejected=no valid replica for native map page map_hits=4 index_hits=0
+ok=bad_map seconds=0.594704 peak_kib=3936
+phase=bad_index
+checkpoint_entries=4095
+rejected=no valid HDD copy of index page map_hits=0 index_hits=4
+ok=bad_index seconds=0.00336515 peak_kib=4128
+phase=torn
+checkpoint_entries=4095
+cut_at=1626112 prefix=512 request=8192
+rejected=interrupted recovery checkpoint map_hits=0 index_hits=0
+ok=torn seconds=0.0459382 peak_kib=13316
+phase=excess_loss
+missing=2 assembly=rejected
+ok=excess_loss seconds=0.00168399 peak_kib=3936
+phase=degraded
+checkpoint_entries=4095
+epoch=4 writable=0 missing=1 open_s=0.152602 open_peak_kib=11396
+map_hits=1 index_hits=2
+owners=1 entries=4096 used=65 read_pages=70 verified_stripes=268 exhaustive_keys=4096
+ok=degraded seconds=0.324906 peak_kib=11396
+phase=fold
+checkpoint_entries=4095
+epoch=4 writable=1 missing=0 open_s=0.690984 open_peak_kib=13316
+owners=1 entries=4096 used=65 read_pages=66 verified_stripes=268 exhaustive_keys=4096
+ok=fold seconds=0.764479 peak_kib=13316
+phase=cold
+epoch=5 writable=0 missing=0 open_s=0.0407148 open_peak_kib=13316
+verified_final_shards=4 recovered_bad_data=1 rejected_bad_data=2
+owners=1 entries=4096 used=65 read_pages=69 verified_stripes=268 exhaustive_keys=4096
+checkpoint_entries=4096
+ok=cold seconds=0.0881983 peak_kib=13316
+allocated_bytes=1523712
+wall_s=8.75 user_s=0.28 system_s=0.16 rss_kib=121596 exit=0
+
+./dense 1 raid6
+layout=raid6 rotate=0 zones=1 physical=2 keys=4096 logical_bytes=536870912 address_bytes=536870912 scratch_budget=2148548608
+phase=reference
+native_reference_shards=1536 native_reference_keys=384
+ok=reference seconds=0.208301 peak_kib=108776
+phase=seed
+arena_pages=390 dirty_limit=195 map_pages=1
+checkpoint=1 entries=4095 elapsed_s=6.52147 peak_kib=5744
+ok=seed seconds=6.52166 peak_kib=5744
+phase=seal
+checkpoint_entries=4095
+epoch=3 writable=1 missing=0 open_s=1.12911 open_peak_kib=13844
+owners=1 entries=4096 used=65 read_pages=66 verified_stripes=268 exhaustive_keys=4096
+ok=seal seconds=2.45529 peak_kib=13844
+phase=bad_map
+checkpoint_entries=4095
+rejected=no valid replica for native map page map_hits=4 index_hits=0
+ok=bad_map seconds=0.133731 peak_kib=4016
+phase=bad_index
+checkpoint_entries=4095
+rejected=no valid HDD copy of index page map_hits=0 index_hits=4
+ok=bad_index seconds=0.125385 peak_kib=4052
+phase=torn
+checkpoint_entries=4095
+cut_at=1363968 prefix=512 request=8192
+rejected=interrupted recovery checkpoint map_hits=0 index_hits=0
+ok=torn seconds=0.124723 peak_kib=13460
+phase=excess_loss
+missing=3 assembly=rejected
+ok=excess_loss seconds=0.00065651 peak_kib=3948
+phase=degraded
+checkpoint_entries=4095
+epoch=4 writable=0 missing=2 open_s=0.00872978 open_peak_kib=9320
+map_hits=1 index_hits=2
+owners=1 entries=4096 used=65 read_pages=72 verified_stripes=268 exhaustive_keys=4096
+ok=degraded seconds=0.0504714 peak_kib=9320
+phase=fold
+checkpoint_entries=4095
+epoch=4 writable=1 missing=0 open_s=4.39945 open_peak_kib=13460
+owners=1 entries=4096 used=65 read_pages=66 verified_stripes=268 exhaustive_keys=4096
+ok=fold seconds=4.52782 peak_kib=13460
+phase=cold
+epoch=5 writable=0 missing=0 open_s=0.18502 open_peak_kib=13232
+verified_final_shards=4 recovered_bad_data=2 rejected_bad_data=3
+owners=1 entries=4096 used=65 read_pages=69 verified_stripes=268 exhaustive_keys=4096
+checkpoint_entries=4096
+ok=cold seconds=0.38338 peak_kib=13232
+allocated_bytes=1531904
+wall_s=14.54 user_s=0.26 system_s=0.17 rss_kib=108776 exit=0
+
+./dense 1 raid10
+layout=raid10 rotate=0 zones=1 physical=2 keys=4096 logical_bytes=536870912 address_bytes=536870912 scratch_budget=2148548608
+phase=reference
+native_reference_shards=1536 native_reference_keys=384
+ok=reference seconds=0.174411 peak_kib=142704
+phase=seed
+arena_pages=390 dirty_limit=195 map_pages=1
+checkpoint=1 entries=4095 elapsed_s=6.29534 peak_kib=5552
+ok=seed seconds=6.29557 peak_kib=5552
+phase=seal
+checkpoint_entries=4095
+epoch=3 writable=1 missing=0 open_s=1.80087 open_peak_kib=13604
+owners=1 entries=4096 used=65 read_pages=66 verified_stripes=268 exhaustive_keys=4096
+ok=seal seconds=2.35542 peak_kib=13604
+phase=bad_map
+checkpoint_entries=4095
+rejected=no valid replica for native map page map_hits=4 index_hits=0
+ok=bad_map seconds=0.13282 peak_kib=3848
+phase=bad_index
+checkpoint_entries=4095
+rejected=no valid HDD copy of index page map_hits=0 index_hits=4
+ok=bad_index seconds=0.108439 peak_kib=4076
+phase=torn
+checkpoint_entries=4095
+cut_at=1363968 prefix=512 request=8192
+rejected=interrupted recovery checkpoint map_hits=0 index_hits=0
+ok=torn seconds=0.0410932 peak_kib=13256
+phase=excess_loss
+missing=2 assembly=rejected
+ok=excess_loss seconds=0.000890528 peak_kib=3948
+phase=degraded
+checkpoint_entries=4095
+epoch=4 writable=0 missing=1 open_s=0.0110219 open_peak_kib=11436
+map_hits=1 index_hits=2
+owners=1 entries=4096 used=65 read_pages=70 verified_stripes=268 exhaustive_keys=4096
+ok=degraded seconds=0.0421644 peak_kib=11436
+phase=fold
+checkpoint_entries=4095
+epoch=4 writable=1 missing=0 open_s=1.50535 open_peak_kib=13256
+owners=1 entries=4096 used=65 read_pages=66 verified_stripes=268 exhaustive_keys=4096
+ok=fold seconds=1.89174 peak_kib=13256
+phase=cold
+epoch=5 writable=0 missing=0 open_s=0.0237671 open_peak_kib=13256
+verified_final_shards=4 recovered_bad_data=1 rejected_bad_data=2
+owners=1 entries=4096 used=65 read_pages=69 verified_stripes=268 exhaustive_keys=4096
+checkpoint_entries=4096
+ok=cold seconds=0.232097 peak_kib=13256
+allocated_bytes=1523712
+wall_s=11.28 user_s=0.25 system_s=0.13 rss_kib=142704 exit=0
+
+./dense 3 raid0
+layout=raid0 rotate=0 zones=3 physical=4 keys=12288 logical_bytes=3221225472 address_bytes=3221225472 scratch_budget=2150694912
+phase=reference
+native_reference_shards=1536 native_reference_keys=384
+ok=reference seconds=0.185455 peak_kib=132268
+phase=seed
+arena_pages=782 dirty_limit=391 map_pages=1
+checkpoint=1 entries=12287 elapsed_s=6.60381 peak_kib=7688
+ok=seed seconds=6.6041 peak_kib=7688
+phase=seal
+checkpoint_entries=12287
+epoch=3 writable=1 missing=0 open_s=0.909402 open_peak_kib=13396
+owners=3 entries=12288 used=196 read_pages=198 verified_stripes=268 exhaustive_keys=12288
+ok=seal seconds=4.42864 peak_kib=13396
+phase=bad_map
+checkpoint_entries=12287
+rejected=no valid replica for native map page map_hits=4 index_hits=0
+ok=bad_map seconds=0.46257 peak_kib=4084
+phase=bad_index
+checkpoint_entries=12287
+rejected=no valid HDD copy of index page map_hits=0 index_hits=4
+ok=bad_index seconds=0.0595557 peak_kib=4140
+phase=torn
+checkpoint_entries=12287
+cut_at=3489792 prefix=512 request=12288
+rejected=interrupted recovery checkpoint map_hits=0 index_hits=0
+ok=torn seconds=0.483952 peak_kib=13396
+phase=excess_loss
+missing=1 assembly=rejected
+ok=excess_loss seconds=0.0251026 peak_kib=4020
+phase=replay
+checkpoint_entries=12287
+epoch=4 writable=0 missing=0 open_s=0.17432 open_peak_kib=13516
+map_hits=1 index_hits=2
+owners=3 entries=12288 used=196 read_pages=200 verified_stripes=268 exhaustive_keys=12288
+ok=replay seconds=3.24633 peak_kib=13516
+phase=fold
+checkpoint_entries=12287
+epoch=4 writable=1 missing=0 open_s=0.879958 open_peak_kib=13396
+owners=3 entries=12288 used=196 read_pages=198 verified_stripes=268 exhaustive_keys=12288
+ok=fold seconds=1.36457 peak_kib=13396
+phase=cold
+epoch=5 writable=0 missing=0 open_s=0.0315762 open_peak_kib=13392
+verified_final_shards=4 recovered_bad_data=0 rejected_bad_data=1
+owners=3 entries=12288 used=196 read_pages=204 verified_stripes=268 exhaustive_keys=12288
+checkpoint_entries=12288
+ok=cold seconds=2.40149 peak_kib=13392
+allocated_bytes=3678208
+wall_s=19.27 user_s=0.37 system_s=0.15 rss_kib=132268 exit=0
+
+./dense 3 raid5
+layout=raid5 rotate=1 zones=3 physical=4 keys=12288 logical_bytes=2415919104 address_bytes=3221225472 scratch_budget=2150694912
+phase=reference
+native_reference_shards=1536 native_reference_keys=384
+ok=reference seconds=0.166985 peak_kib=121740
+phase=seed
+arena_pages=782 dirty_limit=391 map_pages=1
+checkpoint=1 entries=12287 elapsed_s=8.84222 peak_kib=7584
+ok=seed seconds=8.84245 peak_kib=7584
+phase=seal
+checkpoint_entries=12287
+epoch=3 writable=1 missing=0 open_s=2.05057 open_peak_kib=13484
+owners=3 entries=12288 used=196 read_pages=198 verified_stripes=268 exhaustive_keys=12288
+ok=seal seconds=5.88121 peak_kib=13484
+phase=bad_map
+checkpoint_entries=12287
+rejected=no valid replica for native map page map_hits=4 index_hits=0
+ok=bad_map seconds=2.5492 peak_kib=3984
+phase=bad_index
+checkpoint_entries=12287
+rejected=no valid HDD copy of index page map_hits=0 index_hits=4
+ok=bad_index seconds=0.95084 peak_kib=3976
+phase=torn
+checkpoint_entries=12287
+cut_at=2965504 prefix=512 request=12288
+rejected=interrupted recovery checkpoint map_hits=0 index_hits=0
+ok=torn seconds=0.404288 peak_kib=13368
+phase=excess_loss
+missing=2 assembly=rejected
+ok=excess_loss seconds=0.00916961 peak_kib=3984
+phase=degraded
+checkpoint_entries=12287
+epoch=4 writable=0 missing=1 open_s=0.220289 open_peak_kib=11372
+map_hits=1 index_hits=2
+owners=3 entries=12288 used=196 read_pages=203 verified_stripes=268 exhaustive_keys=12288
+ok=degraded seconds=0.544122 peak_kib=11372
+phase=fold
+checkpoint_entries=12287
+epoch=4 writable=1 missing=0 open_s=2.32011 open_peak_kib=13476
+owners=3 entries=12288 used=196 read_pages=198 verified_stripes=268 exhaustive_keys=12288
+ok=fold seconds=2.89694 peak_kib=13476
+phase=cold
+epoch=5 writable=0 missing=0 open_s=0.0166178 open_peak_kib=13484
+verified_final_shards=4 recovered_bad_data=1 rejected_bad_data=2
+owners=3 entries=12288 used=196 read_pages=204 verified_stripes=268 exhaustive_keys=12288
+checkpoint_entries=12288
+ok=cold seconds=0.0992659 peak_kib=13484
+allocated_bytes=3686400
+wall_s=22.35 user_s=0.34 system_s=0.13 rss_kib=121740 exit=0
+
+./dense 3 raid6
+layout=raid6 rotate=0 zones=3 physical=4 keys=12288 logical_bytes=1610612736 address_bytes=1610612736 scratch_budget=2150694912
+phase=reference
+native_reference_shards=1536 native_reference_keys=384
+ok=reference seconds=0.148717 peak_kib=108596
+phase=seed
+arena_pages=782 dirty_limit=391 map_pages=1
+checkpoint=1 entries=12287 elapsed_s=9.54906 peak_kib=7544
+ok=seed seconds=9.54924 peak_kib=7544
+phase=seal
+checkpoint_entries=12287
+epoch=3 writable=1 missing=0 open_s=0.702846 open_peak_kib=13472
+owners=3 entries=12288 used=196 read_pages=198 verified_stripes=268 exhaustive_keys=12288
+ok=seal seconds=3.98808 peak_kib=13472
+phase=bad_map
+checkpoint_entries=12287
+rejected=no valid replica for native map page map_hits=4 index_hits=0
+ok=bad_map seconds=0.317283 peak_kib=3976
+phase=bad_index
+checkpoint_entries=12287
+rejected=no valid HDD copy of index page map_hits=0 index_hits=4
+ok=bad_index seconds=0.216948 peak_kib=3976
+phase=torn
+checkpoint_entries=12287
+cut_at=2441216 prefix=512 request=12288
+rejected=interrupted recovery checkpoint map_hits=0 index_hits=0
+ok=torn seconds=0.224173 peak_kib=13452
+phase=excess_loss
+missing=3 assembly=rejected
+ok=excess_loss seconds=0.000519714 peak_kib=3852
+phase=degraded
+checkpoint_entries=12287
+epoch=4 writable=0 missing=2 open_s=0.0128245 open_peak_kib=9328
+map_hits=1 index_hits=2
+owners=3 entries=12288 used=196 read_pages=208 verified_stripes=268 exhaustive_keys=12288
+ok=degraded seconds=0.41166 peak_kib=9328
+phase=fold
+checkpoint_entries=12287
+epoch=4 writable=1 missing=0 open_s=2.33852 open_peak_kib=13512
+owners=3 entries=12288 used=196 read_pages=198 verified_stripes=268 exhaustive_keys=12288
+ok=fold seconds=3.2593 peak_kib=13512
+phase=cold
+epoch=5 writable=0 missing=0 open_s=0.0335423 open_peak_kib=13472
+verified_final_shards=4 recovered_bad_data=2 rejected_bad_data=3
+owners=3 entries=12288 used=196 read_pages=204 verified_stripes=268 exhaustive_keys=12288
+checkpoint_entries=12288
+ok=cold seconds=0.424198 peak_kib=13472
+allocated_bytes=3694592
+wall_s=18.54 user_s=0.31 system_s=0.12 rss_kib=108596 exit=0
+
+./dense 3
+layout=raid10 rotate=0 zones=3 physical=4 keys=12288 logical_bytes=1610612736 address_bytes=1610612736 scratch_budget=2150694912
+phase=reference
+native_reference_shards=1536 native_reference_keys=384
+ok=reference seconds=0.16013 peak_kib=142836
+phase=seed
+arena_pages=782 dirty_limit=391 map_pages=1
+checkpoint=1 entries=12287 elapsed_s=10.5457 peak_kib=7480
+ok=seed seconds=10.5737 peak_kib=7480
+phase=seal
+checkpoint_entries=12287
+epoch=3 writable=1 missing=0 open_s=1.17774 open_peak_kib=13448
+owners=3 entries=12288 used=196 read_pages=198 verified_stripes=268 exhaustive_keys=12288
+ok=seal seconds=4.29839 peak_kib=13448
+phase=bad_map
+checkpoint_entries=12287
+rejected=no valid replica for native map page map_hits=4 index_hits=0
+ok=bad_map seconds=0.0670832 peak_kib=3940
+phase=bad_index
+checkpoint_entries=12287
+rejected=no valid HDD copy of index page map_hits=0 index_hits=4
+ok=bad_index seconds=0.0037929 peak_kib=3920
+phase=torn
+checkpoint_entries=12287
+cut_at=2441216 prefix=512 request=12288
+rejected=interrupted recovery checkpoint map_hits=0 index_hits=0
+ok=torn seconds=0.0873173 peak_kib=13428
+phase=excess_loss
+missing=2 assembly=rejected
+ok=excess_loss seconds=0.124026 peak_kib=4004
+phase=degraded
+checkpoint_entries=12287
+epoch=4 writable=0 missing=1 open_s=0.0578933 open_peak_kib=11384
+map_hits=1 index_hits=2
+owners=3 entries=12288 used=196 read_pages=203 verified_stripes=268 exhaustive_keys=12288
+ok=degraded seconds=2.34954 peak_kib=11384
+phase=fold
+checkpoint_entries=12287
+epoch=4 writable=1 missing=0 open_s=1.26252 open_peak_kib=13448
+owners=3 entries=12288 used=196 read_pages=198 verified_stripes=268 exhaustive_keys=12288
+ok=fold seconds=3.33443 peak_kib=13448
+phase=cold
+epoch=5 writable=0 missing=0 open_s=0.213747 open_peak_kib=13236
+verified_final_shards=4 recovered_bad_data=1 rejected_bad_data=2
+owners=3 entries=12288 used=196 read_pages=204 verified_stripes=268 exhaustive_keys=12288
+checkpoint_entries=12288
+ok=cold seconds=1.33884 peak_kib=13236
+allocated_bytes=3686400
+wall_s=22.35 user_s=0.27 system_s=0.23 rss_kib=142836 exit=0
+
+./dense 64 raid0
+layout=raid0 rotate=0 zones=64 physical=65 keys=262144 logical_bytes=68719476736 address_bytes=68719476736 scratch_budget=2215657472
+phase=reference
+native_reference_shards=1536 native_reference_keys=384
+ok=reference seconds=0.186451 peak_kib=132336
+phase=seed
+arena_pages=8712 dirty_limit=4356 map_pages=1
+checkpoint=1 entries=262143 elapsed_s=8.86991 peak_kib=59908
+ok=seed seconds=8.87271 peak_kib=59908
+phase=seal
+checkpoint_entries=262143
+epoch=3 writable=1 missing=0 open_s=2.87021 open_peak_kib=13632
+owners=64 entries=262144 used=4161 read_pages=4163 verified_stripes=268 exhaustive_keys=262144
+ok=seal seconds=28.8199 peak_kib=13632
+phase=bad_map
+checkpoint_entries=262143
+rejected=no valid replica for native map page map_hits=4 index_hits=0
+ok=bad_map seconds=0.403597 peak_kib=3932
+phase=bad_index
+checkpoint_entries=262143
+rejected=no valid HDD copy of index page map_hits=0 index_hits=4
+ok=bad_index seconds=0.207927 peak_kib=3932
+phase=torn
+checkpoint_entries=262143
+cut_at=52211712 prefix=512 request=12288
+rejected=interrupted recovery checkpoint map_hits=0 index_hits=0
+ok=torn seconds=1.65526 peak_kib=13420
+phase=excess_loss
+missing=1 assembly=rejected
+ok=excess_loss seconds=0.211957 peak_kib=3940
+phase=replay
+checkpoint_entries=262143
+epoch=4 writable=0 missing=0 open_s=0.800764 open_peak_kib=13532
+map_hits=1 index_hits=2
+owners=64 entries=262144 used=4161 read_pages=4165 verified_stripes=268 exhaustive_keys=262144
+ok=replay seconds=30.2267 peak_kib=13532
+phase=fold
+checkpoint_entries=262143
+epoch=4 writable=1 missing=0 open_s=2.20888 open_peak_kib=13456
+owners=64 entries=262144 used=4161 read_pages=4163 verified_stripes=268 exhaustive_keys=262144
+ok=fold seconds=27.3165 peak_kib=13456
+phase=cold
+epoch=5 writable=0 missing=0 open_s=1.77908 open_peak_kib=13280
+verified_final_shards=4 recovered_bad_data=0 rejected_bad_data=1
+owners=64 entries=262144 used=4161 read_pages=4164 verified_stripes=268 exhaustive_keys=262144
+checkpoint_entries=262144
+ok=cold seconds=42.5147 peak_kib=13280
+allocated_bytes=68644864
+wall_s=140.43 user_s=1.35 system_s=0.41 rss_kib=132336 exit=0
+
+./dense 64 raid5
+layout=raid5 rotate=1 zones=64 physical=65 keys=262144 logical_bytes=51539607552 address_bytes=68719476736 scratch_budget=2215657472
+phase=reference
+native_reference_shards=1536 native_reference_keys=384
+ok=reference seconds=0.173958 peak_kib=121664
+phase=seed
+arena_pages=8712 dirty_limit=4356 map_pages=1
+checkpoint=1 entries=262143 elapsed_s=10.1669 peak_kib=59928
+ok=seed seconds=10.1692 peak_kib=59928
+phase=seal
+checkpoint_entries=262143
+epoch=3 writable=1 missing=0 open_s=3.30111 open_peak_kib=13584
+owners=64 entries=262144 used=4161 read_pages=4163 verified_stripes=268 exhaustive_keys=262144
+ok=seal seconds=36.499 peak_kib=13584
+phase=bad_map
+checkpoint_entries=262143
+rejected=no valid replica for native map page map_hits=4 index_hits=0
+ok=bad_map seconds=0.458257 peak_kib=3948
+phase=bad_index
+checkpoint_entries=262143
+rejected=no valid HDD copy of index page map_hits=0 index_hits=4
+ok=bad_index seconds=0.235016 peak_kib=4136
+phase=torn
+checkpoint_entries=262143
+cut_at=43692032 prefix=512 request=12288
+rejected=interrupted recovery checkpoint map_hits=0 index_hits=0
+ok=torn seconds=3.26546 peak_kib=13256
+phase=excess_loss
+missing=2 assembly=rejected
+ok=excess_loss seconds=0.0256597 peak_kib=4012
+phase=degraded
+checkpoint_entries=262143
+epoch=4 writable=0 missing=1 open_s=6.69426 open_peak_kib=11596
+map_hits=1 index_hits=2
+owners=64 entries=262144 used=4161 read_pages=4439 verified_stripes=268 exhaustive_keys=262144
+ok=degraded seconds=18.4356 peak_kib=11596
+phase=fold
+checkpoint_entries=262143
+epoch=4 writable=1 missing=0 open_s=3.33485 open_peak_kib=13396
+owners=64 entries=262144 used=4161 read_pages=4163 verified_stripes=268 exhaustive_keys=262144
+ok=fold seconds=30.2732 peak_kib=13396
+phase=cold
+epoch=5 writable=0 missing=0 open_s=2.57404 open_peak_kib=13332
+verified_final_shards=4 recovered_bad_data=1 rejected_bad_data=2
+owners=64 entries=262144 used=4161 read_pages=4164 verified_stripes=268 exhaustive_keys=262144
+checkpoint_entries=262144
+ok=cold seconds=31.0089 peak_kib=13332
+allocated_bytes=68648960
+wall_s=130.55 user_s=1.21 system_s=0.48 rss_kib=121664 exit=0
+
+./dense 64 raid6
+layout=raid6 rotate=0 zones=64 physical=65 keys=262144 logical_bytes=34359738368 address_bytes=34359738368 scratch_budget=2215657472
+phase=reference
+native_reference_shards=1536 native_reference_keys=384
+ok=reference seconds=0.152406 peak_kib=108660
+phase=seed
+arena_pages=8712 dirty_limit=4356 map_pages=1
+checkpoint=1 entries=262143 elapsed_s=6.88551 peak_kib=59976
+ok=seed seconds=6.88776 peak_kib=59976
+phase=seal
+checkpoint_entries=262143
+epoch=3 writable=1 missing=0 open_s=2.48913 open_peak_kib=13572
+owners=64 entries=262144 used=4161 read_pages=4163 verified_stripes=268 exhaustive_keys=262144
+ok=seal seconds=27.9984 peak_kib=13572
+phase=bad_map
+checkpoint_entries=262143
+rejected=no valid replica for native map page map_hits=4 index_hits=0
+ok=bad_map seconds=0.372077 peak_kib=4068
+phase=bad_index
+checkpoint_entries=262143
+rejected=no valid HDD copy of index page map_hits=0 index_hits=4
+ok=bad_index seconds=0.200302 peak_kib=3876
+phase=torn
+checkpoint_entries=262143
+cut_at=35172352 prefix=512 request=12288
+rejected=interrupted recovery checkpoint map_hits=0 index_hits=0
+ok=torn seconds=2.72281 peak_kib=13280
+phase=excess_loss
+missing=3 assembly=rejected
+ok=excess_loss seconds=0.000515016 peak_kib=4004
+phase=degraded
+checkpoint_entries=262143
+epoch=4 writable=0 missing=2 open_s=0.490282 open_peak_kib=9476
+map_hits=1 index_hits=2
+owners=64 entries=262144 used=4161 read_pages=5753 verified_stripes=268 exhaustive_keys=262144
+ok=degraded seconds=1.00559 peak_kib=9476
+phase=fold
+checkpoint_entries=262143
+epoch=4 writable=1 missing=0 open_s=2.45583 open_peak_kib=13384
+owners=64 entries=262144 used=4161 read_pages=4163 verified_stripes=268 exhaustive_keys=262144
+ok=fold seconds=28.7822 peak_kib=13384
+phase=cold
+epoch=5 writable=0 missing=0 open_s=1.68074 open_peak_kib=13396
+verified_final_shards=4 recovered_bad_data=2 rejected_bad_data=3
+owners=64 entries=262144 used=4161 read_pages=4164 verified_stripes=268 exhaustive_keys=262144
+checkpoint_entries=262144
+ok=cold seconds=37.3958 peak_kib=13396
+allocated_bytes=68657152
+wall_s=105.53 user_s=1.19 system_s=0.53 rss_kib=108660 exit=0
+
+./dense 64 raid10
+layout=raid10 rotate=0 zones=64 physical=65 keys=262144 logical_bytes=34359738368 address_bytes=34359738368 scratch_budget=2215657472
+phase=reference
+native_reference_shards=1536 native_reference_keys=384
+ok=reference seconds=0.170518 peak_kib=142772
+phase=seed
+arena_pages=8712 dirty_limit=4356 map_pages=1
+checkpoint=1 entries=262143 elapsed_s=10.0987 peak_kib=59984
+ok=seed seconds=10.1016 peak_kib=59984
+phase=seal
+checkpoint_entries=262143
+epoch=3 writable=1 missing=0 open_s=3.58824 open_peak_kib=13596
+owners=64 entries=262144 used=4161 read_pages=4163 verified_stripes=268 exhaustive_keys=262144
+ok=seal seconds=44.0537 peak_kib=13596
+phase=bad_map
+checkpoint_entries=262143
+rejected=no valid replica for native map page map_hits=4 index_hits=0
+ok=bad_map seconds=0.45953 peak_kib=3996
+phase=bad_index
+checkpoint_entries=262143
+rejected=no valid HDD copy of index page map_hits=0 index_hits=4
+ok=bad_index seconds=0.261804 peak_kib=3804
+phase=torn
+checkpoint_entries=262143
+cut_at=35172352 prefix=512 request=12288
+rejected=interrupted recovery checkpoint map_hits=0 index_hits=0
+ok=torn seconds=2.99651 peak_kib=13480
+phase=excess_loss
+missing=2 assembly=rejected
+ok=excess_loss seconds=0.000936961 peak_kib=3932
+phase=degraded
+checkpoint_entries=262143
+epoch=4 writable=0 missing=1 open_s=4.9982 open_peak_kib=11524
+map_hits=1 index_hits=2
+owners=64 entries=262144 used=4161 read_pages=4439 verified_stripes=268 exhaustive_keys=262144
+ok=degraded seconds=15.6215 peak_kib=11524
+phase=fold
+checkpoint_entries=262143
+epoch=4 writable=1 missing=0 open_s=6.64496 open_peak_kib=13568
+owners=64 entries=262144 used=4161 read_pages=4163 verified_stripes=268 exhaustive_keys=262144
+ok=fold seconds=59.7681 peak_kib=13568
+phase=cold
+epoch=5 writable=0 missing=0 open_s=3.11835 open_peak_kib=13204
+verified_final_shards=4 recovered_bad_data=1 rejected_bad_data=2
+owners=64 entries=262144 used=4161 read_pages=4164 verified_stripes=268 exhaustive_keys=262144
+checkpoint_entries=262144
+ok=cold seconds=38.3084 peak_kib=13204
+allocated_bytes=68648960
+wall_s=171.76 user_s=1.30 system_s=0.44 rss_kib=142772 exit=0
+
+./dense 320 raid0
+layout=raid0 rotate=0 zones=320 physical=321 keys=1310720 logical_bytes=343597383680 address_bytes=343597383680 scratch_budget=2488369152
+phase=reference
+native_reference_shards=1536 native_reference_keys=384
+ok=reference seconds=0.16973 peak_kib=132248
+phase=seed
+arena_pages=37450 dirty_limit=16384 map_pages=4
+checkpoint=1 entries=1028096 elapsed_s=12.3306 peak_kib=205688
+checkpoint=2 entries=1310719 elapsed_s=16.6494 peak_kib=205688
+ok=seed seconds=16.6499 peak_kib=205688
+phase=seal
+checkpoint_entries=1310719
+epoch=4 writable=1 missing=0 open_s=6.16471 open_peak_kib=13312
+owners=320 entries=1310720 used=20806 read_pages=20809 verified_stripes=268 exhaustive_keys=0
+ok=seal seconds=11.4531 peak_kib=13312
+phase=bad_map
+checkpoint_entries=1310719
+rejected=no valid replica for native map page map_hits=4 index_hits=0
+ok=bad_map seconds=0.358434 peak_kib=4084
+phase=bad_index
+checkpoint_entries=1310719
+rejected=no valid HDD copy of index page map_hits=0 index_hits=4
+ok=bad_index seconds=0.0407834 peak_kib=4332
+phase=torn
+checkpoint_entries=1310719
+cut_at=238321664 prefix=512 request=8192
+rejected=interrupted recovery checkpoint map_hits=0 index_hits=0
+ok=torn seconds=3.75234 peak_kib=13432
+phase=excess_loss
+missing=1 assembly=rejected
+ok=excess_loss seconds=0.117014 peak_kib=4020
+phase=replay
+checkpoint_entries=1310719
+epoch=5 writable=0 missing=0 open_s=4.55924 open_peak_kib=13512
+map_hits=1 index_hits=2
+owners=320 entries=1310720 used=20806 read_pages=20811 verified_stripes=268 exhaustive_keys=0
+ok=replay seconds=7.75353 peak_kib=13512
+phase=fold
+checkpoint_entries=1310719
+epoch=5 writable=1 missing=0 open_s=4.7166 open_peak_kib=13436
+owners=320 entries=1310720 used=20806 read_pages=20809 verified_stripes=268 exhaustive_keys=0
+ok=fold seconds=8.45233 peak_kib=13436
+phase=cold
+epoch=6 writable=0 missing=0 open_s=3.312 open_peak_kib=13436
+verified_final_shards=4 recovered_bad_data=0 rejected_bad_data=1
+owners=320 entries=1310720 used=20806 read_pages=20811 verified_stripes=268 exhaustive_keys=0
+checkpoint_entries=1310720
+ok=cold seconds=7.05709 peak_kib=13436
+allocated_bytes=341495808
+wall_s=55.82 user_s=2.14 system_s=0.62 rss_kib=205688 exit=0
+
+./dense 320 raid5
+layout=raid5 rotate=1 zones=320 physical=321 keys=1310720 logical_bytes=257698037760 address_bytes=343597383680 scratch_budget=2488369152
+phase=reference
+native_reference_shards=1536 native_reference_keys=384
+ok=reference seconds=0.185667 peak_kib=121700
+phase=seed
+arena_pages=37450 dirty_limit=16384 map_pages=4
+checkpoint=1 entries=1028096 elapsed_s=7.53282 peak_kib=205624
+checkpoint=2 entries=1310719 elapsed_s=10.133 peak_kib=205624
+ok=seed seconds=10.1334 peak_kib=205624
+phase=seal
+checkpoint_entries=1310719
+epoch=4 writable=1 missing=0 open_s=4.46469 open_peak_kib=13528
+owners=320 entries=1310720 used=20806 read_pages=20809 verified_stripes=268 exhaustive_keys=0
+ok=seal seconds=8.9323 peak_kib=13528
+phase=bad_map
+checkpoint_entries=1310719
+rejected=no valid replica for native map page map_hits=4 index_hits=0
+ok=bad_map seconds=0.170057 peak_kib=4028
+phase=bad_index
+checkpoint_entries=1310719
+rejected=no valid HDD copy of index page map_hits=0 index_hits=4
+ok=bad_index seconds=0.0391443 peak_kib=4256
+phase=torn
+checkpoint_entries=1310719
+cut_at=196247552 prefix=512 request=8192
+rejected=interrupted recovery checkpoint map_hits=0 index_hits=0
+ok=torn seconds=3.15061 peak_kib=13556
+phase=excess_loss
+missing=2 assembly=rejected
+ok=excess_loss seconds=0.0475674 peak_kib=3964
+phase=degraded
+checkpoint_entries=1310719
+epoch=5 writable=0 missing=1 open_s=10.3569 open_peak_kib=11600
+map_hits=1 index_hits=2
+owners=320 entries=1310720 used=20806 read_pages=22174 verified_stripes=268 exhaustive_keys=0
+ok=degraded seconds=12.687 peak_kib=11600
+phase=fold
+checkpoint_entries=1310719
+epoch=5 writable=1 missing=0 open_s=4.8086 open_peak_kib=13608
+owners=320 entries=1310720 used=20806 read_pages=20809 verified_stripes=268 exhaustive_keys=0
+ok=fold seconds=8.61277 peak_kib=13608
+phase=cold
+epoch=6 writable=0 missing=0 open_s=3.37527 open_peak_kib=13356
+verified_final_shards=4 recovered_bad_data=1 rejected_bad_data=2
+owners=320 entries=1310720 used=20806 read_pages=20811 verified_stripes=268 exhaustive_keys=0
+checkpoint_entries=1310720
+ok=cold seconds=7.85619 peak_kib=13356
+allocated_bytes=341499904
+wall_s=51.83 user_s=2.18 system_s=0.66 rss_kib=205624 exit=0
+
+./dense 320 raid6
+layout=raid6 rotate=0 zones=320 physical=321 keys=1310720 logical_bytes=171798691840 address_bytes=171798691840 scratch_budget=2488369152
+phase=reference
+native_reference_shards=1536 native_reference_keys=384
+ok=reference seconds=0.145737 peak_kib=108604
+phase=seed
+arena_pages=37450 dirty_limit=16384 map_pages=4
+checkpoint=1 entries=1028096 elapsed_s=6.14199 peak_kib=205556
+checkpoint=2 entries=1310719 elapsed_s=8.12672 peak_kib=205556
+ok=seed seconds=8.12711 peak_kib=205556
+phase=seal
+checkpoint_entries=1310719
+epoch=4 writable=1 missing=0 open_s=5.02397 open_peak_kib=13520
+owners=320 entries=1310720 used=20806 read_pages=20809 verified_stripes=268 exhaustive_keys=0
+ok=seal seconds=11.903 peak_kib=13520
+phase=bad_map
+checkpoint_entries=1310719
+rejected=no valid replica for native map page map_hits=4 index_hits=0
+ok=bad_map seconds=0.41094 peak_kib=3952
+phase=bad_index
+checkpoint_entries=1310719
+rejected=no valid HDD copy of index page map_hits=0 index_hits=4
+ok=bad_index seconds=0.678348 peak_kib=4144
+phase=torn
+checkpoint_entries=1310719
+cut_at=154173440 prefix=512 request=8192
+rejected=interrupted recovery checkpoint map_hits=0 index_hits=0
+ok=torn seconds=3.93146 peak_kib=13516
+phase=excess_loss
+missing=3 assembly=rejected
+ok=excess_loss seconds=0.024731 peak_kib=3960
+phase=degraded
+checkpoint_entries=1310719
+epoch=5 writable=0 missing=2 open_s=2.96028 open_peak_kib=9428
+map_hits=1 index_hits=2
+owners=320 entries=1310720 used=20806 read_pages=28690 verified_stripes=268 exhaustive_keys=0
+ok=degraded seconds=3.16963 peak_kib=9428
+phase=fold
+checkpoint_entries=1310719
+epoch=5 writable=1 missing=0 open_s=4.09923 open_peak_kib=13652
+owners=320 entries=1310720 used=20806 read_pages=20809 verified_stripes=268 exhaustive_keys=0
+ok=fold seconds=8.38034 peak_kib=13652
+phase=cold
+epoch=6 writable=0 missing=0 open_s=3.0944 open_peak_kib=13512
+verified_final_shards=4 recovered_bad_data=2 rejected_bad_data=3
+owners=320 entries=1310720 used=20806 read_pages=20811 verified_stripes=268 exhaustive_keys=0
+checkpoint_entries=1310720
+ok=cold seconds=6.73341 peak_kib=13512
+allocated_bytes=341504000
+wall_s=43.52 user_s=2.08 system_s=0.59 rss_kib=205556 exit=0
+
+./dense 320 raid10
+layout=raid10 rotate=0 zones=320 physical=321 keys=1310720 logical_bytes=171798691840 address_bytes=171798691840 scratch_budget=2488369152
+phase=reference
+native_reference_shards=1536 native_reference_keys=384
+ok=reference seconds=0.159462 peak_kib=142704
+phase=seed
+arena_pages=37450 dirty_limit=16384 map_pages=4
+checkpoint=1 entries=1028096 elapsed_s=6.0551 peak_kib=205320
+checkpoint=2 entries=1310719 elapsed_s=7.92501 peak_kib=205320
+ok=seed seconds=7.92554 peak_kib=205320
+phase=seal
+checkpoint_entries=1310719
+epoch=4 writable=1 missing=0 open_s=3.33428 open_peak_kib=13356
+owners=320 entries=1310720 used=20806 read_pages=20809 verified_stripes=268 exhaustive_keys=0
+ok=seal seconds=7.02953 peak_kib=13356
+phase=bad_map
+checkpoint_entries=1310719
+rejected=no valid replica for native map page map_hits=4 index_hits=0
+ok=bad_map seconds=0.248996 peak_kib=3900
+phase=bad_index
+checkpoint_entries=1310719
+rejected=no valid HDD copy of index page map_hits=0 index_hits=4
+ok=bad_index seconds=0.155015 peak_kib=4296
+phase=torn
+checkpoint_entries=1310719
+cut_at=154173440 prefix=512 request=8192
+rejected=interrupted recovery checkpoint map_hits=0 index_hits=0
+ok=torn seconds=3.14077 peak_kib=13396
+phase=excess_loss
+missing=2 assembly=rejected
+ok=excess_loss seconds=0.00124845 peak_kib=3912
+phase=degraded
+checkpoint_entries=1310719
+epoch=5 writable=0 missing=1 open_s=10.4259 open_peak_kib=11536
+map_hits=1 index_hits=2
+owners=320 entries=1310720 used=20806 read_pages=22174 verified_stripes=268 exhaustive_keys=0
+ok=degraded seconds=12.0433 peak_kib=11536
+phase=fold
+checkpoint_entries=1310719
+epoch=5 writable=1 missing=0 open_s=4.21884 open_peak_kib=13448
+owners=320 entries=1310720 used=20806 read_pages=20809 verified_stripes=268 exhaustive_keys=0
+ok=fold seconds=12.5417 peak_kib=13448
+phase=cold
+epoch=6 writable=0 missing=0 open_s=4.50131 open_peak_kib=13436
+verified_final_shards=4 recovered_bad_data=1 rejected_bad_data=2
+owners=320 entries=1310720 used=20806 read_pages=20811 verified_stripes=268 exhaustive_keys=0
+checkpoint_entries=1310720
+ok=cold seconds=8.45514 peak_kib=13436
+allocated_bytes=341499904
+wall_s=51.71 user_s=2.11 system_s=0.63 rss_kib=205320 exit=0

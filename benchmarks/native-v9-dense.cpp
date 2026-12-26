@@ -3,6 +3,8 @@
 // independently addressable representation on the simulated members.
 #include "../tests/support/dense_index.hpp"
 
+#include <bit>
+
 #include <sys/resource.h>
 #include <sys/wait.h>
 #include <unistd.h>
@@ -15,9 +17,7 @@ namespace
 {
 using timer = std::chrono::steady_clock;
 constexpr auto unit = dense::unit;
-constexpr auto stripe = 2 * unit;
 constexpr auto members = dense::layout.members;
-constexpr std::uint64_t blocks = stripe / hc620_geometry.block_size;
 constexpr std::uint64_t page = paged_index::page_size;
 constexpr auto sector = hc620_geometry.block_size;
 constexpr auto index_id = "native/checksums";
@@ -34,25 +34,124 @@ long peak_kib()
     return usage.ru_maxrss;
 }
 
+// Each simulated member unit is a four-byte prefix followed by a single
+// repeated fill byte. A five-byte description suffices for both data and
+// parity. Keep the original RAID10 fixture byte-for-byte.
+using pattern = std::array<std::uint8_t, 5>;
+using row_patterns = std::array<pattern, members>;
+
+void unit_bytes(std::span<std::uint8_t> out, const pattern& shard)
+{
+    std::ranges::copy(std::span(shard).first(4), out.begin());
+    std::ranges::fill(out.subspan(4), shard.back());
+}
+
+struct layout_model
+{
+    raid_config config;
+    unsigned lanes;
+    bool rotate;
+    std::uint64_t stripe, blocks;
+
+    explicit layout_model(raid_layout layout)
+        : config{layout, members}
+        , lanes(config.data_members())
+        , rotate(layout == raid_layout::raid5)
+        , stripe(std::uint64_t{unit} * lanes)
+        , blocks(stripe / sector)
+    {
+    }
+
+    // RAID5 carries 768 MiB in each 1 GiB logical address range.
+    // Its checksum key space skips the non-writable padding.
+    std::uint64_t lba(std::uint64_t key, std::uint64_t per_zone = dense::stripes) const
+    {
+        return key / per_zone * std::bit_ceil(blocks * per_zone) + key % per_zone * blocks;
+    }
+
+    pattern data(std::uint32_t key, unsigned lane) const
+    {
+        const auto tag = config.layout == raid_layout::raid10 ? 2 * key + lane
+                                                              : std::rotl(4 * key + lane, static_cast<int>(lane * 8));
+        pattern p{};
+        for (unsigned i = 0; i < 4; ++i)
+        {
+            p[i] = static_cast<std::uint8_t>(tag >> (8 * i));
+        }
+        p.back() = 0x5d;
+        return p;
+    }
+
+    byte_buffer record(std::uint32_t key) const
+    {
+        byte_buffer logical(stripe);
+        for (unsigned i = 0; i < lanes; ++i)
+        {
+            unit_bytes(std::span(logical).subspan(std::size_t{i} * unit, unit), data(key, i));
+        }
+        return logical;
+    }
+
+    // Independent of the production encoder. For four-disk RAID6 the
+    // coefficients are 1 and 2. Reduce the shifted byte modulo 0x11d.
+    row_patterns physical(std::uint32_t key) const
+    {
+        row_patterns out{};
+        for (unsigned lane = 0; lane < lanes; ++lane)
+        {
+            out[lane] = data(key, lane);
+        }
+        if (config.layout == raid_layout::raid10)
+        {
+            out[2] = out[0];
+            out[3] = out[1];
+        }
+        if (config.layout == raid_layout::raid6)
+        {
+            for (unsigned i = 0; i < out.front().size(); ++i)
+            {
+                const auto x = out[1][i];
+                const auto twice = static_cast<std::uint8_t>((x << 1) ^ ((x & 128U) ? 0x11dU : 0U));
+                out[2][i] = out[0][i] ^ x;
+                out[3][i] = out[0][i] ^ twice;
+            }
+        }
+        if (rotate)
+        {
+            for (unsigned i = 0; i < out.front().size(); ++i)
+            {
+                out[3][i] = out[0][i] ^ out[1][i] ^ out[2][i];
+            }
+            // Both 128-stripe calibration and 4096-stripe production
+            // zones restart the four-position cycle at slot zero.
+            std::rotate(out.rbegin(), out.rbegin() + key % members, out.rend());
+        }
+        return out;
+    }
+};
+
 // No device, file or parent pathname arguments. Run from a scratch directory.
 // file_device exclusively creates regular files and uses O_NOFOLLOW on reopen.
 struct scratch
 {
     std::string path = "./shora-v9-XXXXXX";
+    layout_model model;
     std::uint32_t zones;
     std::uint32_t physical;
     std::uint64_t keys;
 
-    explicit scratch(std::uint32_t count)
-        : zones(count)
+    scratch(std::uint32_t count, raid_layout layout)
+        : model(layout)
+        , zones(count)
         , physical(count + (count >= 1024 ? 4 : 1))
         , keys(count * dense::stripes)
     {
         const auto budget = members * (page * dense::dense_pages(keys) + 512_MiB);
         require(std::filesystem::space(".").available > budget, errc::no_space, "insufficient scratch space");
         check(mkdtemp(path.data()) != nullptr, "mkdtemp failed");
-        std::cout << "zones=" << zones << " physical=" << physical << " keys=" << keys
-                  << " logical_bytes=" << keys * stripe << " scratch_budget=" << budget << '\n'
+        std::cout << "layout=" << model.config.name() << " rotate=" << model.rotate << " zones=" << zones
+                  << " physical=" << physical << " keys=" << keys << " logical_bytes=" << keys * model.stripe
+                  << " address_bytes=" << model.lba(keys) * sector << " scratch_budget=" << budget << '\n'
                   << std::flush;
     }
 
@@ -106,78 +205,85 @@ void phase(const char* label, Work run)
     check(WIFEXITED(status) && WEXITSTATUS(status) == 0, "benchmark phase failed");
 }
 
-// The first four bytes of each unit hold (2*key + mirror pair), in LE.
-// All other bytes are 0x5d. CRC32C differences on fixed length messages
-// compose with XOR. Precompute one table for each of the four tag bytes.
-void unit_bytes(std::span<std::uint8_t> out, std::uint32_t tag)
-{
-    std::ranges::fill(out, 0x5d);
-    for (unsigned i = 0; i < 4; ++i)
-    {
-        out[i] = static_cast<std::uint8_t>(tag >> (8 * i));
-    }
-}
-
-byte_buffer record(std::uint32_t key)
-{
-    byte_buffer data(stripe);
-    unit_bytes(std::span(data).first(unit), 2 * key);
-    unit_bytes(std::span(data).last(unit), 2 * key + 1);
-    return data;
-}
-
+// CRC32C differences on fixed-length messages compose with XOR. The fifth
+// table column accounts for all the repeated bytes of a shard together.
 struct codes
 {
-    std::array<std::array<std::uint32_t, 256>, 4> delta{};
+    std::array<std::array<std::uint32_t, 256>, 5> delta{};
     std::uint32_t zero;
+    layout_model model;
 
-    codes()
+    explicit codes(layout_model layout)
+        : zero(crc32c(byte_buffer(unit)))
+        , model(layout)
     {
-        byte_buffer data(unit);
-        unit_bytes(data, 0);
-        zero = crc32c(data);
-        for (unsigned i = 0; i < 4; ++i)
+        byte_buffer bytes(unit);
+        for (unsigned i = 0; i < delta.size(); ++i)
         {
             for (unsigned b = 1; b < 256; ++b)
             {
-                data[i] = static_cast<std::uint8_t>(b);
-                delta[i][b] = crc32c(data) ^ zero;
+                pattern shard{};
+                shard[i] = static_cast<std::uint8_t>(b);
+                unit_bytes(bytes, shard);
+                delta[i][b] = crc32c(bytes) ^ zero;
             }
-            data[i] = 0;
         }
     }
 
     paged_index::index_payload operator()(std::uint32_t key) const
     {
         paged_index::index_payload value{};
-        for (unsigned lane = 0; lane < 2; ++lane)
+        const auto patterns = model.physical(key);
+        for (unsigned slot = 0; slot < members; ++slot)
         {
-            const auto tag = 2 * key + lane;
             auto sum = zero;
-            for (unsigned i = 0; i < 4; ++i)
+            for (unsigned i = 0; i < delta.size(); ++i)
             {
-                sum ^= delta[i][(tag >> (8 * i)) & 255];
+                sum ^= delta[i][patterns[slot][i]];
             }
             for (unsigned i = 0; i < 4; ++i)
             {
-                value[4 * lane + i] = value[8 + 4 * lane + i] = static_cast<std::uint8_t>(sum >> (8 * i));
+                value[4 * slot + i] = static_cast<std::uint8_t>(sum >> (8 * i));
             }
         }
         return value;
     }
+
+    // Compute the full production encoder output, then place it by slot.
+    // Check the synthetic data and checksum in every physical position.
+    std::vector<byte_buffer> reference(std::uint32_t key) const
+    {
+        auto shards = encode_shards(model.config, model.record(key));
+        const auto patterns = model.physical(key);
+        const auto crc = (*this)(key);
+        decoder d{crc};
+        std::vector<byte_buffer> out(members);
+        byte_buffer bytes(unit);
+        for (unsigned slot = 0; slot < members; ++slot)
+        {
+            const auto logical = model.rotate ? (slot + members - key % members) % members : slot;
+            out[slot] = std::move(shards[logical]);
+            unit_bytes(bytes, patterns[slot]);
+            check(bytes == out[slot] && d.u32() == crc32c(out[slot]), "physical shard or CRC mismatch");
+        }
+        return out;
+    }
 };
 
 // Independently compare the wire model with ordinary RAID writes. Each
-// 128-stripe zone crosses a leaf boundary. Leave the last unit pair free,
+// 128-stripe zone crosses a leaf boundary. Leave the last stripe free,
 // cold open, then seal it exactly like the large fixture.
-void calibrate()
+void calibrate(const layout_model& model)
 {
     constexpr unsigned per_zone = 128;
     constexpr unsigned zones = 3;
     constexpr std::uint64_t capacity = unit * per_zone / sector;
-    v9_rig rig(dense::layout, zones + 1, 32_MiB, {sector, capacity, capacity, 0, 0});
-    codes expected;
-    auto a = rig.create(zones, unit);
+    const auto blocks = model.blocks;
+    v9_rig rig(model.config, zones + 1, 32_MiB, {sector, capacity, capacity, 0, 0});
+    const codes expected(model);
+    array_options opts;
+    opts.format_version = 9;
+    auto a = std::make_unique<stripe_array>(rig.metadata.create(), rig.devices, zones, unit, model.rotate, opts);
     a->create_volume("all", zones);
     for (unsigned key = 0; key < zones * per_zone; ++key)
     {
@@ -189,28 +295,45 @@ void calibrate()
             a = rig.open(true);
         }
         const auto z = key / per_zone;
-        check(a->append_volume("all", z, record(key), {}, true) == key * blocks, "calibration append offset");
+        check(
+            a->append_volume("all", z, model.record(key), {}, true) == model.lba(key, per_zone),
+            "calibration append offset"
+        );
         const auto r = a->report_volume_zone("all", z);
         check(
-            !r.generation && r.wp == (key + 1) * blocks && (r.state == zone_state::full) == ((key + 1) % per_zone == 0),
+            !r.generation && r.wp == model.lba(key, per_zone) + blocks
+                && (r.state == zone_state::full) == ((key + 1) % per_zone == 0),
             "calibration boundary"
         );
     }
     a.reset();
     rig.restart();
     a = rig.open(false);
+    const auto bands = a->zone_bands();
     for (unsigned key = 0; key < zones * per_zone; ++key)
     {
         check(
-            a->index_get(index_id, key) == expected(key) && a->read_volume("all", key * blocks, blocks) == record(key),
+            a->index_get(index_id, key) == expected(key)
+                && a->read_volume("all", model.lba(key, per_zone), blocks) == model.record(key),
             "calibration checksum/data"
         );
+        const auto shards = expected.reference(key);
+        const auto offset = (std::uint64_t{bands[key / per_zone]} * per_zone + key % per_zone) * unit;
+        for (unsigned i = 0; i < members; ++i)
+        {
+            check(rig.devices[i]->read(offset, unit) == shards[i], "production member placement");
+        }
     }
     for (const auto& r : a->report_volume("all"))
     {
-        check(r.state == zone_state::full && !r.generation && r.wp == r.start + 2 * capacity, "calibration full zone");
+        check(
+            r.state == zone_state::full && !r.generation && r.wp == r.start + model.lanes * capacity,
+            "calibration full zone"
+        );
     }
-    std::cout << "native_reference_keys=" << zones * per_zone << '\n' << std::flush;
+    std::cout << "native_reference_shards=" << zones * per_zone * members
+              << " native_reference_keys=" << zones * per_zone << '\n'
+              << std::flush;
 }
 
 array_options options()
@@ -317,7 +440,7 @@ public:
             else
             {
                 const auto key = (f_.zones - 1 - band) * dense::stripes + within / unit;
-                unit_bytes(out, 2 * key + member_ % 2);
+                unit_bytes(out, f_.model.physical(key)[member_]);
                 if (bad_first_unit && !key)
                 {
                     out.back() ^= 0x40;
@@ -398,7 +521,7 @@ struct seed_map
         d.end();
         decoder m{image};
         check(m.string() == "tauSHORA-native" && m.u32() == 9, "map magic");
-        (void)m.u32();
+        check(static_cast<bool>(m.u32() & 2U) == (store.config().layout == raid_layout::raid5), "rotation flag");
         check(
             m.u32() == sector && m.u64() == hc620_geometry.zone_blocks && m.u64() == hc620_geometry.capacity_blocks
                 && !m.u32() && !m.u32() && m.u32() == physical && m.u32() == unit,
@@ -420,7 +543,7 @@ struct seed_map
         root = m.blob();
         check(m.string() == "tauSHORA-journal" && m.u32() == 1, "journal descriptor");
         const auto journal_start = m.u64();
-        check(journal_start + m.u64() == offset && m.u8() == 2, "journal ring");
+        check(journal_start + m.u64() == offset && m.u8() == 1 + store.config().parity(), "journal ring");
         epoch_pos = m.pos;
         check(m.u64() == store.sequence(), "journal sequence");
         (void)m.u64();
@@ -526,11 +649,11 @@ void build(const scratch& f)
     }
     {
         stripe_array a(
-            checkpoint_store::create(files, dense::layout, "dense-v9"),
+            checkpoint_store::create(files, f.model.config, "dense-v9"),
             std::move(disks),
             f.zones,
             unit,
-            false,
+            f.model.rotate,
             options()
         );
         a.create_volume("all", f.zones);
@@ -548,7 +671,7 @@ void build(const scratch& f)
     std::cout << "arena_pages=" << tree.stats().total_pages << " dirty_limit=" << image.dirty
               << " map_pages=" << image.refs.size() << '\n'
               << std::flush;
-    const codes checksum;
+    const codes checksum(f.model);
     std::uint64_t done = 0;
     std::uint64_t first = 0;
     unsigned checkpoints = 0;
@@ -691,6 +814,7 @@ public:
 
 void verify(stripe_array& a, const scratch& f)
 {
+    const auto blocks = f.model.blocks;
     check(!a.journal_loss(), "journal loss");
     const auto stats = require_value(a.checksum_stats(), errc::corrupt, "missing checksum index");
     check(
@@ -703,26 +827,23 @@ void verify(stripe_array& a, const scratch& f)
     for (unsigned z = 0; z < f.zones; ++z)
     {
         const auto& r = reports[z];
-        const auto length = dense::stripes * blocks;
+        const auto capacity = dense::stripes * blocks;
+        const auto length = std::bit_ceil(capacity);
         check(
-            r.start == z * length && r.length == length && r.capacity == length && r.wp == r.start + length
+            r.start == z * length && r.length == length && r.capacity == capacity && r.wp == r.start + capacity
                 && r.state == zone_state::full && !r.generation && bands[z] == f.zones - 1 - z,
             "zone map mismatch"
         );
     }
-    const codes expected;
+    const codes expected(f.model);
     unsigned samples = 0;
     const auto probe = [&](std::uint64_t key)
     {
-        const auto bytes = record(key);
+        const auto bytes = f.model.record(key);
         const auto crc = expected(key);
-        decoder d{crc};
-        check(
-            d.u32() == crc32c(std::span(bytes).first(unit)) && d.u32() == crc32c(std::span(bytes).last(unit)),
-            "CRC table mismatch"
-        );
+        (void)expected.reference(key);
         check(a.index_get(index_id, key) == crc, "checksum mismatch");
-        check(a.read_volume("all", key * blocks, blocks) == bytes, "read sample mismatch");
+        check(a.read_volume("all", f.model.lba(key), blocks) == bytes, "read sample mismatch");
         ++samples;
     };
     for (unsigned i : {0U, 1U, 63U, 64U, 4094U, 4095U})
@@ -748,10 +869,88 @@ void verify(stripe_array& a, const scratch& f)
               << std::flush;
 }
 
+// At stripe zero, data occupy the first slots even under RAID5 rotation.
+// Lose the two copies of one RAID10 lane, or parity()+1 other members.
+unsigned failed_slot(const layout_model& model, unsigned index)
+{
+    return model.config.layout == raid_layout::raid10 ? 2 * index : index;
+}
+
+void reject_missing(const scratch& f)
+{
+    const auto count = f.model.config.parity() + 1;
+    metadata files;
+    for (unsigned i = 0; i < members; ++i)
+    {
+        bool omit = false;
+        for (unsigned j = 0; j < count; ++j)
+        {
+            omit |= i == failed_slot(f.model, j);
+        }
+        if (!omit)
+        {
+            files.push_back(file_device::open(f.file(i)));
+        }
+    }
+    try
+    {
+        (void)checkpoint_store::assemble(files, false);
+    }
+    catch (const error& e)
+    {
+        check(e.code == errc::unavailable, "wrong error for missing members");
+        std::cout << "missing=" << count << " assembly=rejected\n" << std::flush;
+        return;
+    }
+    throw std::runtime_error("assembled beyond tolerated member loss");
+}
+
+void data_faults(stripe_array& a, const scratch& f, const std::vector<std::shared_ptr<generated>>& sources)
+{
+    const auto blocks = f.model.blocks;
+    const auto budget = f.model.config.parity();
+    const auto final = codes(f.model).reference(f.keys - 1);
+    for (unsigned i = 0; i < members; ++i)
+    {
+        check(sources[i]->read((dense::stripes - 1) * unit, unit) == final[i], "wrong persisted final shard");
+    }
+    for (unsigned j = 0; j < budget; ++j)
+    {
+        const auto slot = failed_slot(f.model, j);
+        sources[slot]->bad_first_unit = true;
+        const auto before = a.read_stats().degraded;
+        check(
+            a.read_volume("all", 0, blocks) == f.model.record(0) && sources[slot]->injected
+                && a.read_stats().degraded > before,
+            "data reconstruction failed"
+        );
+    }
+    const auto fatal = failed_slot(f.model, budget);
+    sources[fatal]->bad_first_unit = true;
+    bool refused = false;
+    try
+    {
+        (void)a.read_volume("all", 0, blocks);
+    }
+    catch (const error& e)
+    {
+        refused = e.code == errc::unavailable || e.code == errc::corrupt;
+    }
+    check(refused && sources[fatal]->injected, "excess data corruption accepted");
+    for (const auto& source : sources)
+    {
+        source->bad_first_unit = false;
+    }
+    std::cout << "verified_final_shards=" << members << " recovered_bad_data=" << budget
+              << " rejected_bad_data=" << budget + 1 << '\n'
+              << std::flush;
+}
+
 void open_phase(const scratch& f, scenario mode)
 {
     const bool writable = mode == scenario::seal || mode == scenario::torn || mode == scenario::fold;
     const bool degraded = mode == scenario::degraded;
+    const auto missing = degraded ? f.model.config.parity() : 0U;
     const bool reject = mode == scenario::bad_index || mode == scenario::bad_map || mode == scenario::torn;
     injection inj{mode};
     std::vector<std::shared_ptr<generated>> sources;
@@ -759,7 +958,7 @@ void open_phase(const scratch& f, scenario mode)
     devices disks;
     for (unsigned i = 0; i < members; ++i)
     {
-        if (degraded && i == 1)
+        if (i && i <= missing)
         {
             continue;
         }
@@ -825,8 +1024,8 @@ void open_phase(const scratch& f, scenario mode)
         a->writable() == writable && !a->journal_loss() && a->journal_layout().epoch == epoch + writable,
         "unexpected recovery mode"
     );
-    std::cout << "epoch=" << epoch << " writable=" << writable << " missing=" << (degraded ? 1 : 0)
-              << " open_s=" << elapsed(start) << " open_peak_kib=" << peak_kib() << '\n'
+    std::cout << "epoch=" << epoch << " writable=" << writable << " missing=" << missing << " open_s=" << elapsed(start)
+              << " open_peak_kib=" << peak_kib() << '\n'
               << std::flush;
     if (degraded)
     {
@@ -838,11 +1037,14 @@ void open_phase(const scratch& f, scenario mode)
         const auto z = f.zones - 1;
         const auto r = a->report_volume_zone("all", z);
         check(
-            r.state == zone_state::closed && r.wp == (f.keys - 1) * blocks && !a->index_get(index_id, f.keys - 1),
+            r.state == zone_state::closed && r.wp == f.model.lba(f.keys - 1) && !a->index_get(index_id, f.keys - 1),
             "unexpected last zone"
         );
         const auto before = a->journal_layout().epoch;
-        check(a->append_volume("all", z, record(f.keys - 1), {}, true) == (f.keys - 1) * blocks, "final stripe offset");
+        check(
+            a->append_volume("all", z, f.model.record(f.keys - 1), {}, true) == f.model.lba(f.keys - 1),
+            "final stripe offset"
+        );
         check(
             a->journal_layout().epoch == before && a->concurrency_stats().journal_groups > 0,
             "last stripe missing from journal"
@@ -851,18 +1053,7 @@ void open_phase(const scratch& f, scenario mode)
     if (mode == scenario::cold)
     {
         check(a->offline_volume_bands("all") == a->zone_bands(), "cold volume routing");
-        // The first even stripe starts on member zero. The next read
-        // must not reuse the verified bytes, so disable the data cache.
-        sources[0]->bad_first_unit = true;
-        check(
-            a->read_volume("all", 0, blocks) == record(0) && sources[0]->injected && a->read_stats().degraded,
-            "single-copy data fallback"
-        );
-        sources[2]->bad_first_unit = true;
-        rejects([&] { (void)a->read_volume("all", 0, blocks); });
-        check(sources[2]->injected, "missed second mirror");
-        sources[0]->bad_first_unit = sources[2]->bad_first_unit = false;
-        std::cout << "one_bad_data=verified both_bad_data=rejected" << '\n' << std::flush;
+        data_faults(*a, f, sources);
     }
     verify(*a, f);
     if (mode == scenario::cold)
@@ -878,9 +1069,9 @@ void open_phase(const scratch& f, scenario mode)
 int main(int argc, char** argv)
 try
 {
-    if (argc != 2)
+    if (argc != 2 && argc != 3)
     {
-        std::cerr << "usage: shora_native_v9_dense LOGICAL_ZONES(1..51628)\n";
+        std::cerr << "usage: shora_native_v9_dense LOGICAL_ZONES(1..51628) [raid0|raid10|raid5|raid6]\n";
         return 2;
     }
     std::uint32_t count = 0;
@@ -891,14 +1082,20 @@ try
         errc::invalid,
         "bad zone count"
     );
-    scratch files(count);
-    phase("reference", calibrate);
+    const std::string_view name = argc == 3 ? argv[2] : "raid10";
+    const std::array layouts{raid_layout::stripe, raid_layout::raid10, raid_layout::raid5, raid_layout::raid6};
+    const auto* const found =
+        std::ranges::find_if(layouts, [&](raid_layout layout) { return name == raid_config{layout, members}.name(); });
+    require(found != layouts.end(), errc::invalid, "unsupported four-member layout");
+    scratch files(count, *found);
+    phase("reference", [&] { calibrate(files.model); });
     phase("seed", [&] { build(files); });
     phase("seal", [&] { open_phase(files, scenario::seal); });
     phase("bad_map", [&] { open_phase(files, scenario::bad_map); });
     phase("bad_index", [&] { open_phase(files, scenario::bad_index); });
     phase("torn", [&] { open_phase(files, scenario::torn); });
-    phase("degraded", [&] { open_phase(files, scenario::degraded); });
+    phase("excess_loss", [&] { reject_missing(files); });
+    phase(files.model.config.parity() ? "degraded" : "replay", [&] { open_phase(files, scenario::degraded); });
     phase("fold", [&] { open_phase(files, scenario::fold); });
     phase("cold", [&] { open_phase(files, scenario::cold); });
     std::uint64_t allocated = 0;
