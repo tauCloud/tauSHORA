@@ -3,6 +3,7 @@
 import csv
 from pathlib import Path
 import unittest
+import zipfile
 
 ROOT = Path(__file__).resolve().parent / "results"
 COUNTS = (1024, 8192, 32768, 65536)
@@ -67,6 +68,18 @@ class Namespace(unittest.TestCase):
             self.assertEqual(shared[key]["used_pages"], slots[key]["used_pages"])
             if key[1]:
                 self.assertLess(slots[key]["mount_heap_delta_bytes"], shared[key]["mount_heap_delta_bytes"])
+
+    def test_parent_walk(self):
+        control = self.verify(ROOT / "s4-namespace-slots.csv")
+        order = ("old", "new", "new", "old", "new", "old", "old", "new")
+        with zipfile.ZipFile(ROOT / "s4-namespace-parents.zip") as archive:
+            expected = [f"{trial}/{i}-{variant}.csv" for trial in ("paired", "replicate")
+                        for i, variant in enumerate(order, 1)]
+            self.assertCountEqual(archive.namelist(), expected)
+            for name in expected:
+                sample = self.verify(zipfile.Path(archive, name))
+                for key, row in sample.items():
+                    self.assertEqual(row["used_pages"], control[key]["used_pages"])
 
 
 if __name__ == "__main__":

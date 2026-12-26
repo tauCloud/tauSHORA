@@ -380,6 +380,13 @@ private:
         }
     };
 
+    enum class path_state : std::uint8_t
+    {
+        unseen,
+        visiting,
+        connected
+    };
+
     struct inode
     {
         file info;
@@ -388,6 +395,7 @@ private:
         runs data;
         std::uint64_t version = 0;
         std::uint32_t tree_root = none;
+        path_state path = path_state::unseen; // Used only during initial validation.
     };
 
     // The inode map owns the file objects for their entire indexed
@@ -630,6 +638,7 @@ private:
     ) const;
     void load_legacy(decoder& d);
     void validate();
+    void validate_path(inode& item);
     void directory(std::uint64_t ino) const;
     static void encode_attributes(encoder& e, const file& f);
     static void decode_attributes(decoder& d, file& f);

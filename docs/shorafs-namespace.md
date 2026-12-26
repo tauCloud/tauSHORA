@@ -100,6 +100,41 @@ tests exercise both sides of every continuation boundary, replacement
 and reuse under a fixed metadata budget. Cut tests interrupt the
 upgrade with a 255-byte name and check recovery and retry.
 
+## Checking parent chains
+
+The current loader marks each inode as unseen, visiting or connected
+during validation. It follows parents iteratively until it finds the
+root or a connected directory. A second walk marks just that prefix as
+connected. Each newly visited edge is checked for directory type before
+reusing a suffix. A visiting node on the same chain means a cycle.
+Validation needs constant additional stack space and one state byte
+per resident inode. It no longer builds a separate set of connected
+directories or a vector as deep as the current path. No marks go to disk.
+
+The [16 runs](../benchmarks/results/s4-namespace-parents.zip) use the
+previous GCC build with inline addresses as the control and rebuild the
+filesystem with the new walk. In each series, logical CPU 19 ran the
+control and new programs in ABBA BAAB order. Each cell below is the
+median of four processes with 65,536 empty files under 16,384 directories.
+RSS growth is the difference between the readings just before and just
+after mount. It depends on allocator reuse. Retained heap changed by at
+most 1,088 bytes across all shapes and sizes. The 416 cases kept their
+expected slots, used pages, payload verification and access mode.
+
+| Series | Access | RSS growth, KiB, control → new | Wall time, ms, control → new |
+|---|---|---:|---:|
+| paired | RO | 11,500 → 10,946 | 114.68 → 127.74 |
+| paired | RW | 11,760 → 11,242 | 110.56 → 119.76 |
+| replicate | RO | 11,422 → 10,948 | 110.90 → 96.72 |
+| replicate | RW | 11,746 → 11,248 | 106.11 → 99.60 |
+
+Other processes used CPU and swap on this host. The two series disagree
+on the direction of the timing change. The reason for the new walk is
+its space bound. A regression moves two early files under a newer chain
+of 2,048 directories and checks both cold access modes. Faults with
+valid record checksums cover a missing parent, a regular file used as a
+parent and cycles of different lengths.
+
 ## Reproduction and interpretation
 
 Use the [benchmark](../benchmarks/shorafs-namespace.cpp) and
@@ -171,7 +206,7 @@ iteration and GC scans. Test them against the current maps. Then replace
 resident inodes with checked slot reads and a bounded cache. Pin only
 the current edit. Prepare derived updates before publication, switch
 them after success and discard stale roots on failure. Rebuild after
-restart. Validate parent chains with bounded cycle detection and keep
+restart. Preserve bounded parent-chain validation and keep
 the independent final GC scan before zone reset. Preserve existing
 slot ownership and physical overlap checks.
 

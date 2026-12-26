@@ -97,6 +97,47 @@ void namespace_keys(unsigned version)
     check(again != right && fs.list(again).empty(), "recreated directory has no stale entries");
 }
 
+void deep_parent_walk()
+{
+    v9_rig rig({raid_layout::raid10, 4}, 12, 128_MiB, {4096, 512, 512, 0, 0});
+    constexpr auto depth = 2048U;
+    {
+        auto array = rig.create(8);
+        array->create_volume("ns", 8);
+        shora_fs fs(*array, "ns", mode::format, 384, 3);
+        fs.create("leaf");
+        fs.create("sibling");
+        auto dest = shora_fs::root;
+        for (unsigned i = 0; i < depth; ++i)
+        {
+            dest = fs.mkdir("d", dest).ino;
+        }
+        fs.rename("leaf", "leaf", shora_fs::root, dest);
+        fs.rename("sibling", "sibling", shora_fs::root, dest);
+        fs.sync();
+        array->checkpoint();
+    }
+    for (const bool writable : {false, true})
+    {
+        auto cut = rig.fork(power_cut_policy::drop_all);
+        auto array = cut.open(writable);
+        shora_fs fs(*array, "ns", writable ? mode::mount : mode::check);
+        auto parent = shora_fs::root;
+        for (unsigned i = 0; i < depth; ++i)
+        {
+            const auto child = fs.lookup("d", parent);
+            check(child && child->directory, "every directory in a deep chain survives");
+            parent = child->ino;
+        }
+        const auto first = fs.lookup("leaf", parent);
+        const auto second = fs.lookup("sibling", parent);
+        check(
+            first && second && first->ino == 2 && second->ino == 3,
+            "early inodes traverse a shared chain of newer parents"
+        );
+    }
+}
+
 void namespace_recovery()
 {
     using shape = namespace_image::shape;
@@ -771,7 +812,11 @@ void corruption()
         fs.write(fs.create("a").ino, 0, byte_buffer(128_KiB, 1));
         fs.write(fs.create("b").ino, 0, byte_buffer(4096, 1));
         const auto dir = fs.mkdir("dir").ino;
-        fs.mkdir("child", dir);
+        auto child = fs.mkdir("child", dir).ino;
+        for (unsigned i = 0; i < 120; ++i)
+        {
+            child = fs.mkdir("next", child).ino;
+        }
         fs.sync();
     }
     // Keep the entry count unchanged so the read itself must catch a
@@ -841,6 +886,8 @@ void corruption()
     corrupt(4, 17, 3);       // parent becomes earlier regular inode 2
     corrupt(4, 38, 3);       // duplicate sibling name "b" -> "a"
     corrupt(7, 17, 4);       // parent becomes child inode 5, forming a cycle
+    corrupt(7, 17, 1 ^ 125); // parent becomes the last descendant
+    corrupt(7, 17, 1 ^ 254); // parent does not exist
     corrupt(7, 37, 252);     // length 3 -> 255 without continuation slots
     corrupt(2, 1, 1);        // owner
     corrupt(2, 53, 3);       // wrong height
@@ -1384,6 +1431,7 @@ void shorafs_tree_tests()
 {
     namespace_keys(2);
     namespace_keys(3);
+    deep_parent_walk();
     namespace_recovery();
     append_windows();
     four_members();

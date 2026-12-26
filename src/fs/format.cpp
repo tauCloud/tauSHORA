@@ -2,7 +2,6 @@
 
 #include <algorithm>
 #include <bit>
-#include <set>
 
 #include <unistd.h>
 
@@ -686,6 +685,40 @@ void shora_fs::load_legacy(decoder& d)
     require(stats.entries == blocks, errc::corrupt, "unreachable v1 block");
 }
 
+void shora_fs::validate_path(inode& item)
+{
+    // A rename can put a low-numbered inode below many newer directories.
+    // Mark this chain until it reaches the root or a verified suffix.
+    if (item.path == path_state::connected)
+    {
+        return;
+    }
+    auto* last = &item;
+    for (;;)
+    {
+        require(last->path != path_state::visiting, errc::corrupt, "directory cycle");
+        last->path = path_state::visiting;
+        if (last->info.parent == root)
+        {
+            break;
+        }
+        const auto it = nodes_.find(last->info.parent);
+        require(it != nodes_.end() && it->second.info.directory, errc::corrupt, "missing directory");
+        if (it->second.path == path_state::connected)
+        {
+            break;
+        }
+        last = &it->second;
+    }
+    // Parent edges are immutable during validation. Follow them a
+    // second time instead of keeping a stack proportional to the depth.
+    for (auto* current = &item; current != last; current = &nodes_.at(current->info.parent))
+    {
+        current->path = path_state::connected;
+    }
+    last->path = path_state::connected;
+}
+
 void shora_fs::validate()
 {
     if (version_ == 3)
@@ -693,7 +726,6 @@ void shora_fs::validate()
         validate_trees();
     }
     std::map<std::uint64_t, std::uint64_t> ranges;
-    std::set<std::uint64_t> connected{root};
     for (auto& [ino, item] : nodes_)
     {
         if (scan_)
@@ -708,26 +740,7 @@ void shora_fs::validate()
             errc::corrupt,
             "bad or duplicate file"
         );
-        std::vector<std::uint64_t> path;
-        auto parent = f.parent;
-        while (parent != root)
-        {
-            auto it = nodes_.find(parent);
-            require(it != nodes_.end() && it->second.info.directory, errc::corrupt, "missing directory");
-            if (connected.contains(parent))
-            {
-                break;
-            }
-            require(path.size() < nodes_.size(), errc::corrupt, "directory cycle");
-            path.push_back(parent);
-            parent = it->second.info.parent;
-        }
-        connected.insert(path.begin(), path.end());
-        // Only verified directories can terminate a later parent walk.
-        if (f.directory)
-        {
-            connected.insert(ino);
-        }
+        validate_path(item);
         std::uint64_t end = 0;
         for (auto& [off, run] : item.data)
         {
