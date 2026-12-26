@@ -158,3 +158,39 @@ The [writeback scheduling change](shorafs-writeback-gc.md) lets a worker
 move a funded part of a dense source before an ordinary drain runs out
 of space. A turn can now include GC in place of a dirty-page write.
 Measure the cost of those turns along with sync and foreground calls.
+
+### Alternating the writeback policy
+
+The same 19 GiB file at 95% live occupancy ran in
+[A1](../benchmarks/results/s6-longgc-paireda1.txt),
+[B1](../benchmarks/results/s6-longgc-pairedb1.txt),
+[B2](../benchmarks/results/s6-longgc-pairedb2.txt),
+[A2](../benchmarks/results/s6-longgc-paireda2.txt) order, uniform then
+hot in each pair. A uses `e28fb3d`. B uses `72641b8`. Each of the eight
+runs verified all 19 GiB from the surviving HDD images after dropping
+both caches. The 45 non-timing, non-memory fields matched between
+repetitions of each policy and workload in all 96 batches. The host was
+shared. The figures below give two observations per policy.
+
+| Trace | Policy | MiB/s | Highest batch write P99 (µs) | Max write (ms) | Max worker turn (ms) | Max sync (ms) | Blocking GC |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Uniform | A1 | 7.03 | 47.8 | 5.5 | 3,765 | 6,262 | 43 |
+| Uniform | B1 | 10.23 | 88.2 | 131.8 | 931 | 490 | 0 |
+| Uniform | B2 | 10.27 | 134.3 | 131.6 | 959 | 511 | 0 |
+| Uniform | A2 | 10.02 | 52.7 | 7.6 | 3,455 | 5,562 | 43 |
+| Hot | A1 | 30.13 | 76.1 | 382.6 | 630 | 914 | 4 |
+| Hot | B1 | 32.35 | 30.4 | 269.4 | 316 | 338 | 0 |
+| Hot | B2 | 33.33 | 30.5 | 221.1 | 318 | 288 | 0 |
+| Hot | A2 | 27.61 | 95.3 | 423.6 | 684 | 1,043 | 4 |
+
+In the two uniform B runs, earlier work removed all 27 syncs at or
+above one second per run. The policy moved 22,014 MiB per run, up
+from 21,014 MiB. Simulated member data and metadata writes per logical
+byte increased from 41.83 to 43.18 including replication, excluding
+prefill and cache writes. The highest write P99 increased too. Both B
+runs still had 45 whole batches over one second. Hot B moved 1,443 MiB
+versus 1,352 MiB and took up to 3.29 seconds per batch.
+
+Here one thread supplies a fixed opportunity for maintenance after
+every 16 writes under pressure. The [real worker](shorafs-maintenance.md)
+has to win the guard, which can change where latency appears.

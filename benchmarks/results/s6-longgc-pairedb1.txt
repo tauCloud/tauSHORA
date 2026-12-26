@@ -1,0 +1,24 @@
+72641b8
+xmake 3.1.1, clang++-18, C++20 release
+taskset -c 13-15, virtual memory limit 11300000 KiB, batches 96
+SHA256
+476078ca5a6bd92487afdb7b5c826e9db124d582704bce2e0dc02fcebcda5b82  benchmarks/shorafs-realzone.cpp
+f8665b52121cdd9b53fb6998b9f82858fe746c99ca80914bc08b00719a925641  benchmarks/v9-scratch.hpp
+3e0eaa05e95ea99ceef50a40328fc55915ce2537b0d13f16585d1d3ff7bcc996  benchmarks/v9-writeback.hpp
+9088cc86d932d9db80e66797c65e9e61e8b9cf8c9d057eb83deea3eda9c104af  src/fs/gc.cpp
+040c8267d6fb8a94dc5ecf044882eb4cbf9ba74d9f35336c63f08a2b66caff18  src/fs/staging.cpp
+0ee6041bd3023f1facd2fcd1f066895cfa24baa9dc8c93497f5e2672df84b241  src/fs/tree.cpp
+adb07fcd9b29b440e34bc2cd2e3fbf5e430343784c82628f1dd5f50020a6122e  benchmarks/results/s6-longgc-pairedb1-hot.csv
+hot run
+prefilled 20401094656 bytes in 20491.1 ms, peak 137432 KiB
+GC resets=5 relocated=1512996864 reclaimed=2683125760
+PASS 393216 updates, all 20401094656 bytes after cache loss, 28649.5 ms, peak 5611184 KiB
+Maximum resident set size (kbytes): 5611184
+Exit status: 0
+0c1bf96d22f321e48e74c1eab0d22d9daf5f18b1b5186777bb8a57285b3b42c8  benchmarks/results/s6-longgc-pairedb1-uniform.csv
+uniform run
+prefilled 20401094656 bytes in 20797.5 ms, peak 137292 KiB
+GC resets=45 relocated=23082962944 reclaimed=24041680896
+PASS 393216 updates, all 20401094656 bytes after cache loss, 79719.5 ms, peak 6737848 KiB
+Maximum resident set size (kbytes): 6737848
+Exit status: 0
