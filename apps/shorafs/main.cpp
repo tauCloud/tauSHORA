@@ -1416,6 +1416,9 @@ int main(int argc, char** argv)
         const bool writable = op != "check" && !read_only;
         std::vector<std::string> paths(argv + first, argv + argc);
         array_options options;
+        // Offline changes may retire a journal during writable assembly,
+        // before the filesystem can validate its own metadata.
+        options.require_clean_history = op == "upgrade" || op == "grow" || op == "mkfs";
         options.nearby_mirror_reads = frontend.nearby_mirror_reads;
         if (index_pages)
         {

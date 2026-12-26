@@ -15,8 +15,10 @@ struct offline_set
     std::vector<std::string> paths;
     std::string incarnation;
     std::uint64_t sequence = 0;
+    bool require_clean_history;
 
-    explicit offline_set(const invocation& in, int first)
+    explicit offline_set(const invocation& in, int first, bool strict = false)
+        : require_clean_history(strict)
     {
         for (int i = first; i < in.argc; ++i)
         {
@@ -45,7 +47,11 @@ struct offline_set
             incarnation = store.incarnation();
             sequence = store.sequence();
         }
-        return {std::move(store), std::move(devices.data)};
+        // Run the same history checks in preflight, after obtaining the
+        // writer leases and on the independent post-publication read.
+        array_options options;
+        options.require_clean_history = writable || require_clean_history;
+        return {std::move(store), std::move(devices.data), options};
     }
 };
 
@@ -135,7 +141,7 @@ void grow(const invocation& in, const std::string& id)
     }
     const std::vector<std::string> options(in.argv + 4, in.argv + first);
     const growth_request request(options);
-    offline_set members(in, first);
+    offline_set members(in, first, true);
     shora_fs::growth_plan plan;
     {
         auto array = members.open();
@@ -212,7 +218,7 @@ void filesystem(const invocation& in)
         return;
     }
     const bool repair = op == "fsck" && std::string_view(in.argv[4]) == "--repair";
-    offline_set members(in, repair ? 5 : 4);
+    offline_set members(in, repair ? 5 : 4, repair);
     if (op == "status")
     {
         status(members, id);

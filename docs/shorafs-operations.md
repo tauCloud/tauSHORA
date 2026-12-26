@@ -33,6 +33,17 @@ took place. See [RFC 0043](rfcs/0043-native-repair.md) and the
 
 ## Offline status and filesystem check
 
+Before an offline filesystem change, the native opener checks checkpoint
+history, expected journal copies and residual headers at the first unused
+log positions. This applies to `shora fs grow` including its plan,
+`shora fs fsck --repair`, and standalone `shorafs mkfs`, `grow` and
+`upgrade`. The writable open repeats the checks under exclusive leases
+before recovery can fold any transaction into a checkpoint. A damaged
+replica or uncertain suffix stops the operation. Use `shora fs media`
+to diagnose it. Ordinary status and read-only filesystem checks can
+still examine a degraded set. A clean filesystem report alone does
+not establish a clean media history.
+
 ```sh
 shora fs status data a b c d
 shora fs fsck data a b c d
@@ -67,6 +78,17 @@ The [process regression](../tests/integration/shorafs-ops.py) verifies
 reordered and degraded read-only assembly, lock exclusion, argument handling
 and byte-identical no-op checks. The [fault tests](../tests/fs/fsck_test.cpp)
 exercise damaged records, journal loss and interrupted publication.
+
+With FUSE available, run the [history regression](../tests/integration/shorafs-history.py)
+against disposable file members. It stops a writer after fsync, checks
+valid replay, then damages one and both copies of the last RAID5 group.
+It compares all four members after the refusals. After restoring one
+known-good copy in the fixture, it verifies explicit media repair,
+growth and a reverse-order, read-only remount.
+
+```sh
+python3 tests/integration/shorafs-history.py "$bin"
+```
 
 ## Growing a volume
 
