@@ -39,6 +39,37 @@ pre-existing arrays, external cache or network are required.
    repairs. The physical report's `verified` flag stays false on a clean
    scan because it describes verification after a repair.
 
+## Observing RAID reads during a job
+
+On a mount with an admin socket, run
+`shora fs admin /absolute/path/to/socket stripe-reads` before and
+after the work of interest. The same query works on a read-only mount
+and on simulated members. There is no reset operation.
+
+Subtract successive values of `member_reads` (requests issued on the
+RAID read path, including read-ahead), `cache_hits` (shards served by
+the RAID cache), `prefetched` (shards), `prefetch_dropped` (windows),
+`degraded` (stripes decoded using redundancy) and `retries` (reads
+restarted after a mapping change). `cached_bytes` is a gauge and can
+fall, for example when a replacement clears the cache. Counters
+start with each array instance. Take the first sample after mounting
+to exclude work done while opening it.
+
+`begin_ns` and `end_ns` bracket collection on the mount's monotonic
+clock. The counters are sampled independently. For a controlled test,
+collect each sample after the previous workload has finished and
+before submitting more work. A concurrent job may still contribute.
+Keep these counts separate from FUSE callbacks, file and Optane hits
+and the Linux `member-io` totals. An issued request can span multiple
+shards and the device layer also sees metadata and maintenance work.
+
+On December 26, 2026 the four-member QEMU test checked nondecreasing
+totals across a replacement and observed fresh member reads after
+restarting on RAID10, RAID5 and RAID6. It also bracketed two
+read-only RAID10 request windows and rejected attempts to reset the
+stripe counters. The three runs verified 53, 40 and 40 foreground
+syncs respectively. The count depends on scheduling.
+
 ## QEMU result
 
 Linux 7.0.0-44-generic, x86-64 QEMU TCG, four virtual CPUs, 1536 MiB RAM,

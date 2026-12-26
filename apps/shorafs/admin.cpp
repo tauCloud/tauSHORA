@@ -106,6 +106,21 @@ std::string fs_admin::command(const std::vector<std::string>& args)
 {
     require(args.size() >= 2 && args[0] == "fs", errc::invalid, "expected a filesystem command");
     const auto& op = args[1];
+    if (op == "stripe-reads")
+    {
+        require(args.size() == 2, errc::invalid, "expected stripe-reads without arguments");
+        // The lifetime counters and cache gauge are sampled independently.
+        // This path takes only the read cache's own short lock.
+        const auto begin = monotonic_ns();
+        const auto r = array_.read_stats();
+        const auto end = monotonic_ns();
+        std::ostringstream out;
+        out << R"({"begin_ns":)" << begin << R"(,"end_ns":)" << end << R"(,"member_reads":)" << r.member_reads
+            << R"(,"cache_hits":)" << r.cache_hits << R"(,"prefetched":)" << r.prefetched << R"(,"prefetch_dropped":)"
+            << r.prefetch_dropped << R"(,"degraded":)" << r.degraded << R"(,"retries":)" << r.retries
+            << R"(,"cached_bytes":)" << r.cached_bytes << '}';
+        return out.str();
+    }
     if (op == "member-io")
     {
         require(args.size() == 2, errc::invalid, "expected member-io without arguments");

@@ -61,7 +61,7 @@ def managed(cli, fs, members, point, endpoint, *, timing=False):
         if reject:
             return
         result = json.loads(response)
-        if args[0] not in ("grow", "requests"):
+        if args[0] not in ("grow", "requests", "stripe-reads"):
             require(result["volume"] == "files" and result["fs_format"] == 3 and not result["failed"],
                     f"invalid online state {result}")
         return result
@@ -87,6 +87,18 @@ def capacity(point):
     return stats.f_frsize * stats.f_blocks
 
 
+def stripe_reads(cli, endpoint, prior=None):
+    row = json.loads(run(cli, "fs", "admin", endpoint, "stripe-reads"))
+    totals = {"member_reads", "cache_hits", "prefetched", "prefetch_dropped", "degraded", "retries"}
+    require(row.keys() == totals | {"begin_ns", "end_ns", "cached_bytes"}
+            and all(type(v) is int and v >= 0 for v in row.values())
+            and 0 < row["begin_ns"] <= row["end_ns"], "invalid stripe read sample")
+    if prior is not None:
+        require(prior["end_ns"] <= row["begin_ns"] and all(row[k] >= prior[k] for k in totals),
+                "stripe read counters regressed")
+    return row
+
+
 def request_windows(cli, fs, members, point, endpoint, seed):
     def observe(*args, reject=False):
         text = run(cli, "fs", "admin", endpoint, "requests", *args, reject=reject)
@@ -100,6 +112,8 @@ def request_windows(cli, fs, members, point, endpoint, seed):
             require(observe()["window"] == 0, "missing lifetime view")
             observe("begin", "extra", reject=True)
             observe("clear", reject=True)
+            run(cli, "fs", "admin", endpoint, "stripe-reads", "begin", reject=True)
+            before = stripe_reads(cli, endpoint)
             count = 0
             for window in (1, 2):
                 opening = observe("begin")
@@ -113,6 +127,12 @@ def request_windows(cli, fs, members, point, endpoint, seed):
                         and not row["request_write_count"] and row["request_read_count"] > 0,
                         "misattributed read interval")
                 count += row["request_read_count"]
+                after = stripe_reads(cli, endpoint, before)
+                require(before["end_ns"] <= opening["started_ns"] <= row["sampled_ns"] <= after["begin_ns"],
+                        "stripe samples did not enclose request window")
+                if window == 1:
+                    require(after["member_reads"] > before["member_reads"], "missing fresh member reads")
+                before = after
                 require(observe()["request_read_count"] == row["request_read_count"], "destructive inspection")
         log.seek(0)
         stats, = [json.loads(line) for line in log if line.startswith(b"{")]
@@ -203,6 +223,8 @@ def exercise(binary, root, layout):
     with managed(cli, fs, original, point, root / "one") as (daemon, admin):
         admin("requests", reject=True)
         admin("member-io", reject=True)
+        admin("stripe-reads", "reset", reject=True)
+        stripe_reads(cli, root / "one")
         require(admin("status")["job"] == "idle", "new volume has work")
         require(admin("status")["roster"] == roster[:4], "incorrect slot list")
         old.write_bytes(seed)
@@ -219,7 +241,10 @@ def exercise(binary, root, layout):
 
     with managed(cli, fs, original, point, root / "two") as (_, admin):
         require(paused(admin, "scrub") == position, "lost scrub checkpoint")
+        before = stripe_reads(cli, root / "two")
         require(old.read_bytes() == seed, "lost synced seed")
+        after = stripe_reads(cli, root / "two", before)
+        require(after["member_reads"] > before["member_reads"], "missing reads after daemon restart")
         require(admin("cancel")["job"] == "idle", "scrub did not cancel")
         admin("scrub")
         finish(admin, "scrub")
@@ -233,6 +258,7 @@ def exercise(binary, root, layout):
     members = [spare, *original[1:]]
     with managed(cli, fs, members, point, root / "three", timing=True) as (_, admin):
         require(paused(admin, "rebuild") == position, "lost rebuild checkpoint")
+        reads = stripe_reads(cli, root / "three")
         opening = admin("requests", "begin")
         require(new.read_bytes() == b"".join(committed), "lost synced foreground writes")
         admin("resume")
@@ -246,6 +272,7 @@ def exercise(binary, root, layout):
                 and all(timing[f"request_{op}_count"] > 0 and not timing[f"request_{op}_errors"]
                         for op in ("read", "write", "sync")), "missing foreground work during replacement")
         finish(admin, "rebuild")
+        stripe_reads(cli, root / "three", reads)
         state = admin("status")
         require(state["roster"] == [roster[4], *roster[1:4]], "unexpected roster after replacement")
         before = capacity(point)
