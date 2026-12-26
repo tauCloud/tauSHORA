@@ -7,6 +7,54 @@ unchanged. All members and cache files live on guest tmpfs. Results describe
 software behavior under this guest and host load. They cannot predict
 HC620 or Optane latency, or establish a production scheduling policy.
 
+## Three-round results
+
+All [114 trials](../benchmarks/results/s6-dispatch.jsonl.gz) passed
+cache-free readback. The [174 detail rows](../benchmarks/results/s6-dispatch.csv)
+and [58 summaries](../benchmarks/results/s6-dispatch-summary.csv) include
+64,266 measured callbacks in the reported operation classes. Of these,
+one callback took more than one second. In round three of T1 QD32 random
+reads with default admission, it spent 1,055.05 ms waiting for the guard
+and 2.15 ms holding it. fio recorded a maximum of 1,119.40 ms. The other
+fio run exceeding one second was the default T1 sequential write in the
+same round. Its fio maximum was 1,276.90 ms, while the longest write
+callback lasted only 130.60 ms.
+
+Each cell reports **default / FIFO / adaptive**. Rates and fio P99 are
+medians of the three runs. The callback maximum takes the single slowest
+call across all three runs.
+
+| Stack and workload | IOPS | fio P99 (ms) | Callback max (ms) |
+|---|---:|---:|---:|
+| T1, QD32 random read | 332 / 261 / 190 | 342 / 158 / 223 | 1,057 / 57 / 117 |
+| T1, QD32 random write | 371 / 335 / 401 | 246 / 234 / 300 | 480 / 256 / 326 |
+| HDD, QD32 random read | 300 / 367 / 401 | 300 / 96 / 103 | 418 / 30 / 37 |
+| HDD, QD32 random write | 193 / 166 / 144 | 625 / 251 / 279 | 865 / 80 / 66 |
+
+Strict FIFO reduced the QD32 callback maximum in every row. Both T1
+random workloads and HDD random writes lost throughput. With the
+optional 4 MiB window all six sequential write trials issued eight
+append batches covering exactly 32 MiB each trial. The longest write
+callback rose from 131 to 216 ms on T1 and from 80 to 222 ms on HDD.
+These tradeoffs support keeping the options off by default.
+
+The guest ran Linux 7.0.0-44-generic and fio 3.36 with four emulated CPUs
+and 2 GiB of RAM. It used TCG on a shared host with concurrent builds and
+other simulations. Each round ran T1 then HDD. The driver came from
+`e5dade7` and the executables from the `09b01bf` source tree. Their SHA-256
+digests follow.
+
+```text
+6b52f66aa7df808d02aad0b164881b0129b8358dbf2cdda82e79cb9fc58b05fd  shora
+a2a350ed963a152675a79c4b0a34e7eb3bb04cd07f4ba5e311c979e7702044b6  shorafs
+6dc650e993fa28767a316e9a2ea40331941d57c2a8f9534650aa9d223b296308  fio
+```
+
+The archive interleaves the two stacks. Recompute either CSV by passing
+`../results/s6-dispatch.jsonl.gz --stack shorafs-t1 shorafs-hdd --window4`
+to `s6dispatch_report.py` in `benchmarks/hc620`. Add `--summary` for the
+second table. See the [Chinese results](s6-dispatch.zh-CN.md).
+
 ## Design
 
 Each round creates four disposable file members with 4 MiB zones, a v9

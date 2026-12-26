@@ -1,4 +1,4 @@
-"""Synthetic request timings and fio results. Never mount a filesystem."""
+"""Offline checks using synthetic and archived fio results."""
 
 from contextlib import contextmanager
 from copy import deepcopy
@@ -213,6 +213,18 @@ class Dispatch(unittest.TestCase):
             with gzip.open(archive, "wt") as out:
                 print('{"mode":"fair","mode":"default"}', file=out)
             self.assertNotEqual(subprocess.run(command, capture_output=True).returncode, 0)
+
+
+class RecordedDispatch(unittest.TestCase):
+    def test_two_stack_replay(self):
+        root = Path(__file__).resolve().parents[1] / "results"
+        path = root / "s6-dispatch.jsonl.gz"
+        cases = list(s6archive.records(path))
+        self.assertEqual(len(cases), 114)
+        for summary, suffix in ((False, ""), (True, "-summary")):
+            expected = (root / f"s6-dispatch{suffix}.csv").read_bytes()
+            actual = report.render(cases, stacks=driver.guest.STACKS, window4=True, summary=summary)
+            self.assertEqual(actual.encode(), expected)
 
 
 if __name__ == "__main__":
