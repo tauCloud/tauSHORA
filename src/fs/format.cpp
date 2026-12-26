@@ -372,7 +372,8 @@ void shora_fs::edit::publish(std::span<const append> plan, bool append_group)
             std::move(context),
             fs.append_limit_ > run_bytes,
             fs.defer_band_close_,
-            append_group
+            append_group,
+            packed_writeback
         };
         fs.array_.write_volume(fs.volume_, plan.front().lba, plan.front().bytes, fs.lease_, &update);
     }

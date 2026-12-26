@@ -393,6 +393,7 @@ private:
         std::uint64_t next;
         std::uint32_t high, head, version, cursor;
         std::size_t remaining, reserved;
+        bool packed_writeback = false;
         std::optional<attributes> root_attributes;
         std::map<std::uint32_t, std::size_t> modified;
         std::vector<std::uint32_t> released;

@@ -534,6 +534,9 @@ public:
         // A preflighted extent edit for one contiguous append window.
         // Allow a single ticket when its checksums and member runs fit.
         bool append_group = false;
+        // One preflighted Format 3 staging pack, never an ordinary small write.
+        // Relax only the minimum payload for an otherwise eligible deferred CLOSE.
+        bool packed_writeback = false;
     };
 
     void write_volume(

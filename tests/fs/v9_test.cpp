@@ -710,6 +710,174 @@ void grouped_append_runs()
     run(4, false, limit::bytes);
 }
 
+byte_buffer stage_pages(shora_fs& fs, std::uint64_t ino, byte_buffer expected, unsigned pages, bool scattered)
+{
+    for (unsigned i = 0; i < pages; ++i)
+    {
+        const auto offset = i * (scattered ? 8_KiB : 4_KiB);
+        auto data = std::span(expected).subspan(offset, 4_KiB);
+        std::ranges::fill(data, static_cast<std::uint8_t>(i + 1));
+        fs.write(ino, offset, data);
+    }
+    return expected;
+}
+
+// No RESET, OPEN or FINISH commands in these small, partially filled bands.
+std::size_t pack_closes(const v9_rig& rig, std::size_t first)
+{
+    return std::ranges::count_if(
+        std::span(rig.metadata.scheduler->trace).subspan(first),
+        [](const auto& s) { return s.ends_with(":zone-management"); }
+    );
+}
+
+// One worker turn followed by a sync drain. Drop both staging devices
+// at the return from sync, without closing the array or checkpointing.
+void packed_band()
+{
+    const byte_buffer seed(1536_KiB, 0xf0);
+    auto run = [&](raid_layout layout, bool defer, bool scattered, unsigned pages, std::size_t closes)
+    {
+        const raid_config config{layout, 4};
+        v9_rig rig(config, 12, 256_MiB, {4096, 1024, 1024, 4, 8});
+        array_options options;
+        options.stripe_stage = scratch("stripe");
+        auto array = rig.create(8, 64_KiB, options);
+        array->create_volume("v", 8);
+        shora_fs fs(*array, "v", mode::format, 8192, 3);
+        fs.enable_append_batching(true, 0, defer);
+        fs.enable_staging(scratch("file"), true);
+        const auto ino = fs.create("probe").ino;
+        fs.write(ino, 0, seed);
+        fs.sync();
+        array->checkpoint();
+
+        const auto first = rig.metadata.scheduler->events;
+        const auto expected = stage_pages(fs, ino, seed, pages, scattered);
+        if (pages == 192)
+        {
+            check(fs.writeback_step(), "first proactive drain");
+            check(fs.staging_stats().packed_runs == (scattered ? 1U : 0U), "only scattered ranges are packed");
+            check(pack_closes(rig, first) == (scattered && defer ? 0U : 4U), "worker CLOSE policy");
+        }
+        fs.sync();
+        auto cut = rig.fork(power_cut_policy::drop_all);
+        check(pack_closes(rig, first) == 4 * closes, "CLOSE count after drain");
+        const auto stats = fs.staging_stats();
+        check(!stats.dirty && stats.packed_ranges == (scattered ? pages : 0), "complete packed drain");
+        for (const auto& missing : checksum_losses(config))
+        {
+            if (!missing.empty() && layout == raid_layout::stripe)
+            {
+                continue;
+            }
+            cut.restart(missing);
+            auto restart = cut.open(false, cold());
+            shora_fs recovered(*restart, "v", mode::check);
+            check(recovered.read(ino, 0, expected.size()) == expected, "packed data after staging and member loss");
+        }
+    };
+    for (auto layout : {raid_layout::stripe, raid_layout::raid10, raid_layout::raid5, raid_layout::raid6})
+    {
+        run(layout, false, true, 192, 3);
+        run(layout, true, true, 192, 1);
+    }
+    run(raid_layout::raid10, true, false, 192, 1);
+    // 256 + 256 + 64 KiB. A 128 KiB RAID5 carry rounds the last short
+    // pack up to a stripe, but the pack itself must not retain the slot.
+    run(raid_layout::raid5, true, true, 144, 2);
+}
+
+// Each successive RAID5 pack leaves 64, 128 and 0 KiB staged. Cut
+// either remaining pack or the sync after the first worker turn.
+void packed_cuts()
+{
+    v9_rig base({raid_layout::raid5, 4}, 12, 256_MiB, {4096, 1024, 1024, 4, 8});
+    const byte_buffer seed(1536_KiB, 0xf0);
+    byte_buffer expected;
+    std::uint64_t ino = 0;
+    {
+        auto array = base.create(8);
+        array->create_volume("v", 8);
+        shora_fs fs(*array, "v", mode::format, 8192, 3);
+        ino = fs.create("probe").ino;
+        fs.write(ino, 0, seed);
+        fs.sync();
+        array->checkpoint();
+    }
+    const auto exercise = [&](v9_rig& rig, std::optional<fault_plan> fault)
+    {
+        array_options options;
+        options.stripe_stage = scratch("stripe");
+        auto array = rig.open(true, options);
+        shora_fs fs(*array, "v", mode::mount);
+        fs.enable_append_batching(true, 0, true);
+        fs.enable_staging(scratch("file"), true);
+        expected = stage_pages(fs, ino, seed, 192, true);
+        check(fs.writeback_step() && fs.staging_stats().dirty == 512_KiB, "first pack handed off");
+        auto& scheduler = *rig.metadata.scheduler;
+        const auto first = scheduler.events;
+        if (fault)
+        {
+            fault->event += first;
+            scheduler.plan = fault;
+        }
+        try
+        {
+            fs.sync();
+        }
+        catch (const error& e)
+        {
+            check(fault && fault->fault == fault_kind::io_error && e.code == errc::io, "packed sync device error");
+            if (scheduler.trace.at(fault->event).ends_with(":zone-management"))
+            {
+                check(array->poisoned() && !fs.staging_stats().dirty, "deferred CLOSE poisons after drain");
+                rejects([&] { array->flush(); });
+            }
+            return std::size_t{};
+        }
+        catch (const power_cut_event&)
+        {
+            check(fault && fault->fault != fault_kind::io_error, "unexpected cut");
+            return std::size_t{};
+        }
+        check(!fault, "packed fault did not fire");
+        check(pack_closes(rig, first) == 4, "one deferred CLOSE per drive");
+        return scheduler.events - first;
+    };
+    v9_rig control(base);
+    const auto sites = exercise(control, {});
+    check(sites > 4, "missing packed fault sites");
+    const auto trace = std::span(control.metadata.scheduler->trace).last(sites);
+    for (auto kind :
+         {fault_kind::io_error,
+          fault_kind::crash_before,
+          fault_kind::crash_after,
+          fault_kind::torn,
+          fault_kind::dropped})
+    {
+        for (std::size_t i = 0; i < sites; ++i)
+        {
+            v9_rig rig(base);
+            check(!exercise(rig, fault_plan{i, kind, 512}), "failed packed sync");
+            for (auto policy :
+                 {power_cut_policy::drop_all,
+                  power_cut_policy::persist_all,
+                  power_cut_policy::prefix,
+                  power_cut_policy::random_subset})
+            {
+                auto cut = rig.fork(policy, i + 17);
+                auto restart = cut.open(false, cold());
+                shora_fs recovered(*restart, "v", mode::check);
+                const auto actual = recovered.read(ino, 0, seed.size());
+                const auto closing = trace[i].ends_with(":zone-management");
+                check(actual == seed || (!closing && actual == expected), "packed cut exposed partial data");
+            }
+        }
+    }
+    std::cout << "  RAID5 packed sync fault sites=" << sites << '\n';
+}
+
 void retained_cuts()
 {
     constexpr auto config = raid_config{raid_layout::raid5, 4};
@@ -792,6 +960,8 @@ void shorafs_v9_tests()
         retained_streams(io::backend::simulated);
         retained_streams(io::backend::threads);
         retained_cuts();
+        packed_band();
+        packed_cuts();
         grouped_append_runs();
     }
     for (auto layout : {raid_layout::stripe, raid_layout::raid10, raid_layout::raid5, raid_layout::raid6})

@@ -619,17 +619,20 @@ bool stripe_array::try_submit_write(
         authorize_zone(index, lease);
         // Implicit open and active slots are already charged at admission.
         // Keep the recovery margin on devices with finite physical budgets.
+        // Only the submitted bytes count toward the minimum. A tail
+        // from a previous ticket cannot qualify a short staging pack.
+        const bool packed_stripe = update && update->packed_writeback && bytes.size() >= stripe_size;
         t->defer_close =
             update && update->defer_band_close && update->pipeline && lease && !fua
             && verification == stripe_verification::on_read && !per_request_durability
-            && format_version_ == native_format_version_v9 && bytes.size() >= max_io && !rebuild_ && !maintenance_
+            && format_version_ == native_format_version_v9 && (bytes.size() >= max_io || packed_stripe) && !rebuild_
+            && !maintenance_
             && std::ranges::count_if(volume_leases_, [](const auto& entry) { return !entry.second.expired(); }) == 1
             && (!geometry_.max_open || journal_.logical_max_open < geometry_.max_open)
             && (!geometry_.max_active || journal_.logical_max_active < geometry_.max_active);
         std::unique_lock handoff(sync_->retention, std::defer_lock);
         auto& r = zones_[index];
         zone = std::unique_lock(*r.lock);
-        const auto stripe_size = stripe_bytes();
         for (;;)
         {
             // Admission (5.2) waits while the zone is busy, then validates against the state every
@@ -755,7 +758,8 @@ bool stripe_array::try_submit_write(
         const auto& config = store_.config();
         const auto k = config.data_members();
         const bool mirror = config.layout == raid_layout::mirror || config.layout == raid_layout::raid10;
-        const bool overlap = batch == 0 && t->defer_close && full && config.layout != raid_layout::stripe;
+        const bool overlap =
+            batch == 0 && t->defer_close && bytes.size() >= max_io && full && config.layout != raid_layout::stripe;
         // The shards of `full` stripes into `runs` from stripe `at` of the runs on, their CRCs into `sums`.
         auto encode = [&](std::vector<io::buffer>& runs, std::size_t at, std::vector<std::vector<std::uint32_t>>& sums)
         {

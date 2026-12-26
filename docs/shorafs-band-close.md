@@ -23,8 +23,13 @@ the target system is needed to attribute a real throughput gap.
 
 ## Hand-off and recovery
 
-* Only indexed pipeline tickets of at least 1 MiB with one live volume
-  lease can retain a band. FUA, per-request durability, readback
+* An indexed pipeline ticket with one live volume lease can retain a
+  band at 1 MiB or larger. A smaller ticket qualifies only for a
+  preflighted, multi-range Format 3 staging pack in one logical zone
+  with at least one full stripe of new payload. A carried partial
+  stripe does not count toward this threshold. Ordinary small writes,
+  GC and source checksum overlap keep their existing thresholds.
+* FUA, per-request durability, readback
   verification, maintenance and rebuild keep the existing path. A
   finite open or active budget must exceed its logical admission limit.
   Logical admission still charges every open and active zone.
@@ -91,3 +96,34 @@ measured here. See [append grouping](shorafs-append-groups.md) for the
 separate experiment that changes how much data each ticket carries.
 
 [Source checksum overlap](s6-append-overlap.md) measures a later change to eligible deferred tickets.
+
+## Packed overwrites
+
+Run `xmake run shora_fs_append_groups --packed-close` for the
+[paired counts](../benchmarks/results/s6-packed-close.csv). The probe
+overwrites a checkpointed 3 MiB file in 4 KiB pages. Each arm uses
+64 KiB stripe units, 512 MiB each of file and RAID staging, a 64 MiB
+split cache, the staging tree cache and a zero append window.
+One sync drains the burst. The probe drops volatile writes, removes
+both scratch devices and compares all file bytes on cold reopen.
+
+| Workload | Packs | Member CLOSE, off → on | Modelled REPORTs, off → on |
+|---|---:|---:|---:|
+| 384 distinct, non-adjacent pages | 6 × 256 KiB | 24 → 4 | 52 → 12 |
+| 512 random writes with replacement | 3 packs, 376 unique pages | 12 → 4 | 28 → 12 |
+
+Counts are totals across four members per arm. RAID0, RAID10, RAID5
+and RAID6 agree on these counts. The probe counts CLOSE at the member
+adapter and the model charges two REPORTs per CLOSE. Within each pair
+the data bytes and write commands, metadata writes, flushes, FUA,
+journal commits and checkpoint counts match. With more frequent syncs
+or a different target band, the slot can drain sooner. These command
+counts do not estimate hardware latency.
+
+The regression also runs one proactive writeback turn before sync.
+After a successful sync it checks all single-member losses on RAID10,
+RAID5 and RAID6 and all two-member losses on RAID6. A separate RAID5
+case cuts the remaining packs and sync at 26 device events under five
+fault types and four persistence policies. A failed deferred CLOSE
+must leave the previous file visible and an I/O error must poison the
+live array.

@@ -1149,6 +1149,9 @@ void shora_fs::replace_tree(
     {
         const append combined{plan.front().lba, payload};
         const bool group = draining && !packed && first == item.info.size && payload.size() <= append_window_;
+        // Only a multi-range staging publication carries this hint. A
+        // short prefix trimmed to one range takes the usual path below.
+        tx.packed_writeback = packed && draining;
         tx.publish(std::span(&combined, 1), group);
     }
     else

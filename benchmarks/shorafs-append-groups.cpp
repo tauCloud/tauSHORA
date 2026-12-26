@@ -8,6 +8,7 @@
 #include <iomanip>
 #include <iostream>
 #include <numeric>
+#include <random>
 
 using namespace tau::shora;
 using namespace tau::shora::test;
@@ -165,11 +166,95 @@ void probe(
               << ',' << ms(calls[p99]) << ',' << ms(calls.back()) << ',' << ms(end - last) << '\n'
               << std::flush;
 }
+
+// Count CLOSE directly. The model charges two REPORTs per zone command.
+void packed(raid_layout layout, bool random, bool defer)
+{
+    const raid_config config{layout, 4};
+    v9_rig rig(config, 44, hc620_cmr, {4096, 65536, 65536, 128, 0});
+    auto model = std::make_shared<timing_model>(4);
+    std::array<unsigned, 4> closes{};
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        auto member = make_timed_member(model, i, rig.metadata.devices.at(i), rig.devices.at(i));
+        auto counter = std::make_shared<native_io_counts>();
+        counter->domain = member.data->flush_domain();
+        counter->before_manage = [&, i](std::uint32_t, zone_op op) { closes[i] += op == zone_op::close; };
+        rig.metadata.devices[i] = member.metadata;
+        rig.devices[i] = std::make_shared<counted_zoned_device>(member.data, counter);
+    }
+    array_options options;
+    options.stripe_stage = std::make_shared<v9_scratch>("stripe", 512_MiB);
+    auto a = rig.create(40, 64_KiB, options);
+    a->create_volume(volume, 40);
+    shora_fs fs(*a, volume, shora_fs::mode::format, 131072, 3);
+    fs.configure_split_cache(64_MiB);
+    fs.enable_append_batching(true, 0, defer);
+    fs.enable_staging(std::make_shared<v9_scratch>("file", 512_MiB), true);
+    const auto ino = fs.create("probe").ino;
+    byte_buffer expected(3_MiB, 7);
+    fs.write(ino, 0, expected);
+    fs.sync();
+    a->checkpoint();
+
+    const auto before = model->totals();
+    const auto initial = a->concurrency_stats();
+    closes.fill(0);
+    std::mt19937 rng(47011); // NOLINT(bugprone-random-generator-seed) Reproducible workload.
+    const auto writes = random ? 512U : 384U;
+    for (unsigned i = 0; i < writes; ++i)
+    {
+        const auto slot = random ? static_cast<unsigned>(rng() % 768) : (139 * i % 384) * 2;
+        const auto offset = slot * 4_KiB;
+        const auto data = std::span(expected).subspan(offset, 4_KiB);
+        std::ranges::fill(data, static_cast<std::uint8_t>(i % 233 + 9));
+        fs.write(ino, offset, data);
+    }
+    fs.sync();
+    const auto delta = model->totals() - before;
+    const auto stats = a->concurrency_stats();
+    const auto stage = fs.staging_stats();
+    check(!stage.dirty && !stats.stripe_stage_used_bytes && !stage.failures, "unexpected dirty pack");
+    check(stage.staged == writes * 4_KiB && stage.staged == stage.replaced + stage.drained, "staging mismatch");
+    check(random || (stage.packed_runs == 6 && stage.packed_ranges == 384), "incomplete packs");
+    check(std::ranges::all_of(closes, [&](auto n) { return n == closes[0]; }), "unbalanced member CLOSE");
+    auto cut = rig.fork(power_cut_policy::drop_all);
+    array_options recover;
+    recover.stripe_cache_bytes = 0;
+    auto array = cut.open(false, recover);
+    shora_fs cold(*array, volume, shora_fs::mode::check);
+    cold.configure_cache(0);
+    check(cold.read(ino, 0, expected.size()) == expected, "cold packed readback failed");
+    std::cout << config.name() << ',' << random << ',' << defer << ',' << writes << ',' << stage.drained << ','
+              << stage.packed_runs << ',' << stage.packed_ranges << ',' << delta.data_writes << ','
+              << delta.data_write_bytes << ',' << 4 * closes[0] << ',' << delta.zone_commands << ','
+              << delta.drive_zone_reports << ',' << delta.metadata_writes << ',' << delta.fua_writes << ','
+              << delta.flushes << ',' << stats.journal_transactions - initial.journal_transactions << ','
+              << stats.full_checkpoints - initial.full_checkpoints << ','
+              << stats.stripe_staged_bytes - initial.stripe_staged_bytes << ',' << expected.size() << '\n';
+}
 } // namespace
 
 int main(int argc, const char* const argv[])
 try
 {
+    if (argc == 2 && std::string_view(argv[1]) == "--packed-close")
+    {
+        std::cout << "layout,random,defer,writes,drained,packed_runs,packed_ranges,member_writes,data_bytes,closes,"
+                     "zone_commands,model_reports,metadata_writes,fua,flushes,journal,checkpoints,"
+                     "stripe_stage,cold_bytes\n";
+        for (auto layout : {raid_layout::stripe, raid_layout::raid10, raid_layout::raid5, raid_layout::raid6})
+        {
+            for (bool random : {false, true})
+            {
+                for (bool defer : {false, true})
+                {
+                    packed(layout, random, defer);
+                }
+            }
+        }
+        return 0;
+    }
     const bool compare = argc == 2 && std::string_view(argv[1]) == "--band-close";
     if (argc == 2 && std::string_view(argv[1]) == "--queued-runs")
     {
@@ -197,7 +282,7 @@ try
         }
         return 0;
     }
-    require(argc == 1 || compare, errc::invalid, "expected [--band-close|--queued-runs]");
+    require(argc == 1 || compare, errc::invalid, "expected [--band-close|--queued-runs|--packed-close]");
     if (compare)
     {
         std::cout << "deferred,zone_commands,";
