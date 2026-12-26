@@ -853,6 +853,7 @@ int main(int argc, char** argv)
         bool physical = false;
         bool read_only = false;
         bool direct = false;
+        bool random_fills = false;
         bool no_stripes = false;
         std::uint32_t pages = 0;
         std::uint32_t format = 2;
@@ -921,6 +922,10 @@ int main(int argc, char** argv)
             {
                 direct = true;
             }
+            else if (op == "mount" && option == "--tier-random")
+            {
+                random_fills = true;
+            }
             else if (option == "--no-stripe-cache")
             {
                 no_stripes = true;
@@ -972,6 +977,11 @@ int main(int argc, char** argv)
         }
         require(!direct || !tier.empty(), errc::invalid, "--tier-direct requires --tier");
         require(
+            !random_fills || (automatic && !tier.empty() && cache_bytes >= 4_KiB),
+            errc::invalid,
+            "--tier-random requires --tier and automatic caching with at least one RAM page"
+        );
+        require(
             !read_only
                 || (stripe_scratch.empty() && scratch.empty() && tier.empty() && !batch_appends && !merge_flushes
                     && !writeback.early && !pace_resets),
@@ -993,7 +1003,8 @@ int main(int argc, char** argv)
             "or shorafs grow ID [--linux] --metadata-pages N MEMBERS... "
             "or shorafs upgrade ID [--linux] MEMBERS... or shorafs check ID [--linux] MEMBERS... "
             "or shorafs mount ID "
-            "DIRECTORY [--linux] [--read-only] [--admin SOCKET] [--tier FILE] [--tier-direct] [--stage NEW_FILE BYTES] "
+            "DIRECTORY [--linux] [--read-only] [--admin SOCKET] [--tier FILE] [--tier-direct] [--tier-random] "
+            "[--stage NEW_FILE BYTES] "
             "[--stripe-stage "
             "NEW_FILE BYTES] "
             "[--batch-appends|--pipeline-writes] "
@@ -1020,7 +1031,11 @@ int main(int argc, char** argv)
             require(version != 1 || op == "mount", errc::read_only, "format 1 is read-only");
             if (version == 1 || read_only)
             {
-                require(stripe_scratch.empty(), errc::invalid, "RAID staging requires a writable filesystem");
+                require(
+                    stripe_scratch.empty() && !random_fills,
+                    errc::invalid,
+                    "cache options require a writable filesystem"
+                );
                 shora_fs reader(source, argv[2], shora_fs::mode::check);
                 reader.configure_cache(cache_bytes, automatic);
                 serve(reader, source, argv[2], argv[3], frontend, physical);
@@ -1077,6 +1092,10 @@ int main(int argc, char** argv)
                 {
                     external = record_cache::open(std::make_shared<direct_cache_file>(tier));
                 }
+                else if (random_fills)
+                {
+                    external = record_cache::open(file_device::open(tier, true));
+                }
                 else if (!tier.empty())
                 {
                     try
@@ -1087,6 +1106,10 @@ int main(int argc, char** argv)
                     {
                         std::cerr << "Ignoring unavailable clean cache file: " << e.what() << '\n';
                     }
+                }
+                if (random_fills)
+                {
+                    external->enable_random_fills();
                 }
                 fs.configure_cache(cache_bytes, automatic, external);
                 if (!scratch.empty())
@@ -1148,8 +1171,9 @@ int main(int argc, char** argv)
                           << R"(,"append_batches":)" << p.append_batches << R"(,"append_bytes":)" << p.append_bytes
                           << R"(,"syncs":)" << p.syncs << R"(,"drain_ns":)" << p.drain_ns << R"(,"barrier_ns":)"
                           << p.barrier_ns << R"(,"max_drain_ns":)" << p.max_drain_ns << R"(,"max_barrier_ns":)"
-                          << p.max_barrier_ns << R"(,"tier_hits":)" << r.hits << R"(,"tier_writes":)" << r.writes
-                          << R"(,"tier_errors":)" << r.errors << R"(,"tier_corrupt":)" << r.corrupt << "}\n";
+                          << p.max_barrier_ns << R"(,"tier_hits":)" << r.hits << R"(,"tier_misses":)" << r.misses
+                          << R"(,"tier_writes":)" << r.writes << R"(,"tier_errors":)" << r.errors
+                          << R"(,"tier_corrupt":)" << r.corrupt << "}\n";
             }
             else if (fs.writable())
             {

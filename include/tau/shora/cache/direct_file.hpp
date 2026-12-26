@@ -114,7 +114,9 @@ public:
         require(write_enabled(), errc::read_only, "inherited cache file");
         check(offset, data.size());
         require(
-            scratch_ || (offset >= record_cache::header_size && data.size() == page),
+            scratch_
+                || (offset >= record_cache::header_size
+                    && (data.size() == page || (data.size() == slot && offset % slot == 0))),
             errc::bounds,
             "expected a cache page"
         );

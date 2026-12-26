@@ -6,6 +6,7 @@
 #include <list>
 #include <map>
 #include <mutex>
+#include <unordered_map>
 
 namespace tau::shora
 {
@@ -102,12 +103,37 @@ struct file_cache::implementation
     // Volatile, direct-mapped proof per external slot. Collisions only miss.
     struct proof
     {
-        std::string owner;
-        std::uint64_t page;
+        std::uint64_t id, version, size, page;
         std::uint32_t crc;
+
+        bool matches(const file& source) const
+        {
+            return id == source.id && version == source.version && size == source.size;
+        }
     };
 
-    std::map<std::uint64_t, proof> proofs;
+    std::unordered_map<std::uint64_t, proof> proofs;
+
+    // Keep the last few addresses across interleaved readers. A run of
+    // single-page calls in either direction can fill at most its first page.
+    std::array<address, 16> recent{};
+    std::size_t seen = 0;
+
+    bool adjacent(std::uint64_t id, std::uint64_t page)
+    {
+        bool scan = false;
+        for (std::size_t i = 0; i < std::min(seen, recent.size()); ++i)
+        {
+            const auto& before = recent[i];
+            if (before.id == id && (before.page + 1 == page || page + 1 == before.page))
+            {
+                scan = true;
+                break;
+            }
+        }
+        recent[seen++ % recent.size()] = {id, page};
+        return scan;
+    }
 
     implementation(std::size_t bytes, bool admit, std::shared_ptr<record_cache> external)
         : slots(bytes / page_size)
@@ -276,17 +302,25 @@ struct file_cache::implementation
     }
 
     // Neither the checksum provider nor a storage device runs under mutex.
-    // On demand, only promote a second touch. A scan can probe the tier but
-    // cannot evict a hot record by writing a first-touch copy.
+    // Default to second-touch admission. The opt-in verified file policy
+    // can also learn an isolated small miss from the authoritative loader.
     void load(
         const file& source,
         const std::shared_ptr<generation>& token,
         std::uint64_t first,
         std::span<page_data> pages,
-        bool manual
+        bool manual,
+        bool single = false
     )
     {
-        if (!tier || (!source.page_checksum && !source.verified_reads) || !token || !tier->stats().enabled)
+        if (!tier || (!source.page_checksum && !source.verified_reads) || !token)
+        {
+            fill(source, first, pages);
+            return;
+        }
+        const auto state = tier->stats();
+        const bool random = automatic && state.random_fills && !source.page_checksum;
+        if (!state.enabled || (random && !manual && !single))
         {
             fill(source, first, pages);
             return;
@@ -294,12 +328,14 @@ struct file_cache::implementation
         const auto owner = "file/" + std::to_string(source.id) + "/" + std::to_string(source.version) + "/"
                            + std::to_string(source.size);
         std::string epoch;
+        bool stream = false;
         std::vector<bool> admit(pages.size(), manual);
         {
             const std::scoped_lock lock(mutex);
             if (token->current)
             {
                 epoch = attachment;
+                stream = random && !manual && adjacent(source.id, first);
                 for (std::size_t i = 0; automatic && i < pages.size(); ++i)
                 {
                     admit[i] = manual || token->pages.contains(first + i);
@@ -311,7 +347,7 @@ struct file_cache::implementation
             fill(source, first, pages);
             return;
         }
-        const auto capacity = tier->stats().slots;
+        const auto capacity = state.slots;
         auto slot = [&](std::uint64_t number) { return (source.id * 0x9e3779b97f4a7c15ULL + number) % capacity; };
         std::vector<record_cache::cache_key> promote;
         for (std::size_t i = 0; i < pages.size(); ++i)
@@ -330,12 +366,27 @@ struct file_cache::implementation
             {
                 const std::scoped_lock lock(mutex);
                 auto it = proofs.find(slot(number));
-                if (attachment == epoch && it != proofs.end() && it->second.owner == owner && it->second.page == number)
+                const bool same = attachment == epoch && it != proofs.end() && it->second.matches(source);
+                if (same && it->second.page == number)
                 {
                     expected = it->second.crc;
                 }
+                if (random && !manual)
+                {
+                    // A cold page can occupy an empty or retired slot. A
+                    // conflict within this snapshot requires another touch
+                    // in RAM history. Replaying a permutation larger than
+                    // the tier cannot evict its entire preceding pass.
+                    admit[i] = !stream && (admit[i] || !same || expected);
+                }
             }
             record_cache::cache_key key{owner, epoch, number, 1, expected.value_or(0)};
+            if (random)
+            {
+                // One replacement decision for both the trusted proof and
+                // its record. Independent hashes waste a second slot.
+                key.slot = slot(number);
+            }
             if (expected)
             {
                 if (auto data = tier->get(key))
@@ -365,7 +416,7 @@ struct file_cache::implementation
                     continue;
                 }
                 key.checksum = sum;
-                proofs.insert_or_assign(slot(key.lba), proof{owner, key.lba, sum});
+                proofs.insert_or_assign(slot(key.lba), proof{source.id, source.version, source.size, key.lba, sum});
             }
             require(sum == key.checksum, errc::corrupt, "snapshot checksum mismatch on promotion");
             tier->put(key, padded);
@@ -449,7 +500,7 @@ byte_buffer file_cache::read(const file& source, std::uint64_t offset, std::size
             cache.counters.hits += hits;
             cache.counters.misses += count - hits;
         }
-        cache.load(source, use.token, first, pages, false);
+        cache.load(source, use.token, first, pages, false, range.end - range.first == 1);
         for (std::size_t i = 0; i < count; ++i)
         {
             const auto start = (first + i) * page_size;
@@ -518,6 +569,7 @@ void file_cache::invalidate(std::uint64_t id)
     {
         impl_->attachment = random_uuid();
         impl_->proofs.clear();
+        impl_->seen = 0;
     }
     impl_->drop(id);
 }
@@ -529,6 +581,7 @@ void file_cache::clear()
     {
         impl_->attachment = random_uuid();
         impl_->proofs.clear();
+        impl_->seen = 0;
     }
     while (!impl_->files.empty())
     {

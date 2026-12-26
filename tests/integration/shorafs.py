@@ -73,6 +73,11 @@ def run(directory, layout):
 
     rejected = subprocess.run([fs, "check", "files", "--linux", *members], capture_output=True)
     require(rejected.returncode > 0, "Linux mode accepted file members")
+    for bad in ([], ["--tier", tier, "--manual-only"], ["--tier", tier, "--cache-bytes", "0"],
+                ["--tier", tier, "--read-only"], ["--tier", root / "absent"]):
+        rejected = subprocess.run([fs, "mount", "files", point, "--tier-random", *bad, *members],
+                                  capture_output=True, timeout=30)
+        require(rejected.returncode > 0 and not point.is_mount(), "invalid random tier accepted")
     with mounted(fs, members, point, "--pipeline-writes", "--stage", scratch, "131072", "--tier-direct", "--merge-flushes", "--early-writeback", "--pace-resets",
                  "--cache-bytes", "262144", "--tier", tier) as daemon:
         dest.write_bytes(b"old target")
@@ -139,6 +144,16 @@ def run(directory, layout):
         require(daemon.wait(timeout=10) == -9, "daemon did not stop")
     require(scratch.stat().st_size == 131072 + 8192, "missing direct staging file")
     scratch.unlink()
+    results = root / "random-tier"
+    with results.open("xb") as stats, mounted(fs, members, point, "--tier", tier, "--tier-direct",
+                                              "--tier-random", "--cache-bytes", "4096", stats=stats):
+        with dest.open("rb", buffering=0) as f:
+            for offset in (0, 32768, 0):
+                require(os.pread(f.fileno(), 4096, offset) == expected[offset:offset + 4096], "random tier data")
+    counters = json.loads(results.read_text().splitlines()[-1])
+    require(counters["tier_hits"] > 0 and counters["tier_writes"] >= 2
+            and counters["tier_misses"] == counters["tier_corrupt"] == counters["tier_errors"] == 0,
+            "cold random admission or verified replay failed")
     tier.unlink()
     subprocess.run([fs, "check", "files", *members], check=True)
     timing = root / "requests"

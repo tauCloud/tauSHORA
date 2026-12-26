@@ -111,8 +111,13 @@ std::shared_ptr<record_cache> record_cache::open(std::shared_ptr<storage_device>
     return c;
 }
 
-std::uint64_t record_cache::offset(std::span<const std::uint8_t> key) const
+std::uint64_t record_cache::offset(std::span<const std::uint8_t> key, std::uint64_t slot) const
 {
+    if (slot != UINT64_MAX)
+    {
+        require(slot < stats_.slots, errc::bounds, "invalid record cache slot");
+        return header_size + slot * slot_size;
+    }
     std::uint64_t hash = 14695981039346656037ULL;
     for (auto b : key)
     {
@@ -136,7 +141,7 @@ std::optional<byte_buffer> record_cache::get(const cache_key& key)
         byte_buffer bytes;
         try
         {
-            bytes = device_->read(offset(encoded), slot_size);
+            bytes = device_->read(offset(encoded, key.slot), slot_size);
         }
         catch (const error&)
         {
@@ -188,13 +193,24 @@ void record_cache::put(const cache_key& key, std::span<const std::uint8_t> data)
     {
         require(data.size() == page_size && crc32c(data) == key.checksum, errc::invalid, "invalid cache payload");
         auto encoded = key_bytes(key);
-        auto at = offset(encoded);
+        auto at = offset(encoded, key.slot);
         auto bytes = frame(encoded);
+        bytes.reserve(key.slot == UINT64_MAX ? page_size : slot_size);
         bytes.resize(page_size);
         // A torn or reordered overwrite is a miss: key and trusted HDD checksum
         // must both match. Never flush this optional copy for HDD durability.
-        device_->write(at + page_size, data);
-        device_->write(at, bytes);
+        if (key.slot != UINT64_MAX)
+        {
+            // One aligned request for a random file fill. A torn new
+            // header with an old payload still fails the trusted CRC.
+            bytes.insert(bytes.end(), data.begin(), data.end());
+            device_->write(at, bytes);
+        }
+        else
+        {
+            device_->write(at + page_size, data);
+            device_->write(at, bytes);
+        }
         ++stats_.writes;
     }
     catch (const error&)
@@ -207,6 +223,12 @@ void record_cache::put(const cache_key& key, std::span<const std::uint8_t> data)
         ++stats_.errors;
         stats_.enabled = false;
     }
+}
+
+void record_cache::enable_random_fills()
+{
+    const std::scoped_lock lock(mutex_);
+    stats_.random_fills = true;
 }
 
 record_cache::statistics record_cache::stats() const

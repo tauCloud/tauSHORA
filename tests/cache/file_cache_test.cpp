@@ -1,4 +1,5 @@
 #include <tau/shora/cache/file_cache.hpp>
+#include <tau/shora/fs/shora_fs.hpp>
 #include "../support/cases.hpp"
 #include "../support/fixtures.hpp"
 
@@ -19,10 +20,167 @@ byte_buffer pattern(std::uint64_t offset, std::size_t length)
     }
     return data;
 }
+
+void random_file_policy()
+{
+    // Same payload ratio as 3 GiB of verified pages over a 32 GiB file.
+    cache_rig tier(96);
+    tier.cache->enable_random_fills();
+    file_cache cache(4 * page, true, tier.cache);
+    file_cache::file f{11, 7, 1024 * page, pattern, {}, true};
+    auto pass = [&]
+    {
+        for (std::uint64_t i = 0; i < 1024; ++i)
+        {
+            const auto at = (i * 257 % 1024) * page;
+            check(cache.read(f, at, page) == pattern(at, page), "verified permutation read");
+        }
+    };
+    pass();
+    const auto cold = tier.cache->stats();
+    check(!cold.hits && cold.writes == 96, "bounded random first-touch fills");
+    tier.device->flush();
+    pass();
+    check(
+        tier.cache->stats().hits == 96 && tier.cache->stats().writes == cold.writes,
+        "same-order replay retains every physical slot without rewriting cold pages"
+    );
+    cache.clear();
+    const auto before = tier.cache->stats();
+    cache.read(f, 0, 1_MiB + page);
+    check(tier.cache->stats().writes == before.writes, "the last page of a large read stays on the scan path");
+    for (std::uint64_t i = 0; i < 1024; ++i)
+    {
+        cache.read(f, i * page, page);
+    }
+    check(tier.cache->stats().writes == before.writes + 1, "forward sequential calls fill only the first page");
+    cache.clear();
+    for (std::uint64_t i = 1024; i; --i)
+    {
+        cache.read(f, (i - 1) * page, page);
+    }
+    check(tier.cache->stats().writes == before.writes + 2, "reverse sequential calls fill only the first page");
+    cache_rig tiny(1);
+    tiny.cache->enable_random_fills();
+    file_cache hot(page, true, tiny.cache);
+    hot.read(f, 0, page);
+    hot.read(f, 3 * page, page);
+    check(tiny.cache->stats().writes == 1, "one cold collision cannot evict a verified page");
+    hot.read(f, 3 * page, page);
+    check(tiny.cache->stats().writes == 2, "a repeated hot page can displace a cold entry");
+
+    file_cache manual(page, false, tier.cache);
+    manual.read(f, 0, page);
+    manual.read(f, 0, page);
+    check(tier.cache->stats().writes == before.writes + 2, "manual-only cache never enables automatic fills");
+    manual.prefetch(f, 0, page);
+    check(tier.cache->stats().writes == before.writes + 3, "manual prefetch still works");
+}
+
+void random_file_faults()
+{
+    cache_rig tier(1);
+    tier.cache->enable_random_fills();
+    unsigned reads = 0;
+    file_cache::file source{
+        11,
+        3,
+        73,
+        [&](auto at, auto length)
+        {
+            ++reads;
+            return pattern(at, length);
+        },
+        {},
+        true
+    };
+    {
+        file_cache cache(0, true, tier.cache);
+        const auto start = tier.scheduler->events;
+        cache.read(source, 0, 1);
+        check(tier.scheduler->events == start + 1, "one external write per optional random fill");
+        check(cache.read(source, 0, 73) == pattern(0, 73) && reads == 1, "RAM-free short page hits external tier");
+        tier.device->flush();
+        tier.media->bytes[record_cache::header_size + page + 5] ^= 1;
+        check(
+            cache.read(source, 0, 73) == pattern(0, 73) && reads == 2 && tier.cache->stats().corrupt == 1,
+            "corrupt external data falls back to the verified loader"
+        );
+        cache.invalidate(source.id);
+        cache.read(source, 0, 73);
+        check(reads == 3, "invalidation starts a new attachment");
+        tier.device->flush();
+    }
+    // The authority may have rolled back to an identically numbered inode
+    // and transaction. No previous attachment can supply a checksum.
+    file_cache remount(0, true, tier.cache);
+    source.read_at = [](auto, auto length) { return byte_buffer(length, 42); };
+    check(remount.read(source, 0, 73) == byte_buffer(73, 42), "rolled back snapshot cannot reuse prior attachment");
+    tier.device->flush();
+    ++source.version;
+    source.read_at = [](auto, auto length) { return byte_buffer(length, 23); };
+    tier.scheduler->plan = fault_plan{tier.scheduler->events, fault_kind::torn, page};
+    bool cut = false;
+    try
+    {
+        remount.read(source, 0, 73);
+    }
+    catch (const power_cut_event&)
+    {
+        cut = true;
+    }
+    check(
+        cut && remount.read(source, 0, 73) == byte_buffer(73, 23) && tier.cache->stats().corrupt == 2,
+        "torn 8 KiB overwrite rejects old payload behind new header"
+    );
+    tier.media->online = false;
+    check(
+        remount.read(source, 0, 73) == byte_buffer(73, 23) && !tier.cache->stats().enabled,
+        "missing random tier disables further external I/O"
+    );
+}
+
+void random_file_overlay()
+{
+    native_rig rig({raid_layout::mirror, 2}, 4096, 9);
+    stripe_array array(rig.metadata.create(), rig.devices, 6, 4096);
+    array.create_volume("files", 6);
+    shora_fs fs(array, "files", shora_fs::mode::format, 0, 3);
+    const auto ino = fs.create("hot").ino;
+    fs.write(ino, 0, byte_buffer(4 * page, 1));
+    cache_rig tier(8);
+    tier.cache->enable_random_fills();
+    fs.configure_cache(0, true, tier.cache);
+    if (!per_request_durability)
+    {
+        fs.enable_staging(
+            std::make_shared<memory_device>(
+                std::make_shared<media_image>("dirty", 1_MiB),
+                std::make_shared<simulation_scheduler>()
+            )
+        );
+    }
+    fs.read(ino, 0, page);
+    fs.read(ino, 0, page);
+    check(tier.cache->stats().hits == 1, "verified shoraFS random read hits external cache");
+    fs.write(ino, 0, byte_buffer(page, 2));
+    check(fs.read(ino, 0, page) == byte_buffer(page, 2), "dirty overlay supersedes a clean hit");
+    fs.sync();
+    check(fs.read(ino, 0, page) == byte_buffer(page, 2), "destage advances the clean file version");
+    fs.truncate(ino, 7);
+    fs.truncate(ino, page);
+    auto expected = byte_buffer(page);
+    std::fill_n(expected.begin(), 7, 2);
+    check(fs.read(ino, 0, page) == expected, "truncation and regrowth cannot resurrect a cached suffix");
+}
+
 } // namespace
 
 void file_cache_hot_reads()
 {
+    random_file_policy();
+    random_file_faults();
+    random_file_overlay();
     std::size_t reads = 0;
     const file_cache::file f{
         17,

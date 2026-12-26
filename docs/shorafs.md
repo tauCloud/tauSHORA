@@ -241,6 +241,16 @@ outside the mount with `shora cache-file-create NEW_PATH SLOTS`, then
 pass `--tier PATH`. Mount never formats the tier. An unavailable tier
 can be omitted on the next mount. The RAM and external read caches hold only clean data.
 
+The default policy promotes a verified page on a repeat access. With
+`--tier-random`, an isolated single-page read can fill an unused or
+retired slot on its first access. Multi-page reads bypass this policy.
+It requires automatic admission, at least one RAM page and a working
+`--tier` at mount. The option can be combined with `--tier-direct`.
+Removing the tier after unmount never invalidates the HDD copy.
+The daemon reports `tier_hits` and `tier_misses` for actual external
+lookups. A cold page with no trusted proof bypasses that lookup, so the
+sum is smaller than the number of file reads in a cold run.
+
 Use an existing regular file on the mounted volume. In the second terminal,
 set `file` to its path and put `shorafs` on PATH. This example assumes
 at least 8 KiB of file data.
