@@ -38,6 +38,17 @@ inline void require(bool condition, errc c, const std::string& message)
     }
 }
 
+// Successful checks on long literals should not allocate a temporary
+// string. Keep the same error construction and dynamic-string overload.
+template <std::size_t length>
+inline void require(bool condition, errc c, const char (&message)[length])
+{
+    if (!condition)
+    {
+        throw error(c, message);
+    }
+}
+
 // Converts a core result at the boundary of code that still throws: returns the value, or throws
 // error(code, message) for a failure.
 template <class T>

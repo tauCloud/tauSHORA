@@ -1,3 +1,4 @@
+#include <tau/shora/base/byte_io.hpp>
 #include "staging.hpp"
 
 #include <algorithm>
@@ -28,10 +29,10 @@ void claim_pages(std::span<std::uint64_t> bits, std::uint64_t start, std::uint64
     }
 }
 
-void padding(decoder& d)
+void padding(std::span<const std::uint8_t> bytes)
 {
     require(
-        std::ranges::all_of(d.bytes.subspan(d.pos), [](auto b) { return b == 0; }),
+        std::ranges::all_of(bytes, [](auto b) { return b == 0; }),
         errc::corrupt,
         "invalid extent metadata padding"
     );
@@ -97,16 +98,29 @@ struct shora_fs::extent_tree
                 return it->second;
             }
         }
-        auto raw = fs.tree_slot(slot);
-        decoder d{raw};
+        const auto raw = fs.tree_slot(slot);
+        // Inline checked little-endian reads from this fixed-size slot.
+        // The ordinary bridge preserves the hosted error code and message.
+        byte_reader d(raw);
         ++fs.tree_stats_.nodes_read;
-        require(d.u8() == mapping && d.u64() == ino, errc::corrupt, "invalid extent tree owner");
-        extent run{d.u64(), d.u64(), d.u64(), d.u64(), d.u32(), slot};
-        run.left = d.u32();
-        run.right = d.u32();
-        run.height = d.u8();
-        run.proof = d.u32();
-        padding(d);
+        require(
+            value_or_throw(d.u8()) == mapping && value_or_throw(d.u64()) == ino,
+            errc::corrupt,
+            "invalid extent tree owner"
+        );
+        extent run{
+            value_or_throw(d.u64()),
+            value_or_throw(d.u64()),
+            value_or_throw(d.u64()),
+            value_or_throw(d.u64()),
+            value_or_throw(d.u32()),
+            slot
+        };
+        run.left = value_or_throw(d.u32());
+        run.right = value_or_throw(d.u32());
+        run.height = value_or_throw(d.u8());
+        run.proof = value_or_throw(d.u32());
+        padding(std::span(raw).subspan(d.position()));
         require(
             (fs.scan_ || (run.height && run.height <= max_height)) && run.offset % page == 0 && run.offset <= INT64_MAX
                 && run.length && run.length <= max_run && run.length <= INT64_MAX - run.offset
@@ -172,7 +186,7 @@ struct shora_fs::extent_tree
                 cuts.push_back(d.u32());
             }
             left -= count;
-            padding(d);
+            padding(d.bytes.subspan(d.pos));
             if (left && through < cuts.size())
             {
                 // Mount and edits validate the complete chain. A point read

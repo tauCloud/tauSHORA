@@ -129,6 +129,40 @@ process CPU time (31.4% lower). The wall medians were 63.955 and
 This comparison measures a warm in-process traversal on a shared host.
 Keep it separate from the earlier GCC run and physical device measurements.
 
+### Reducing work per visited node
+
+The [warm walk comparison](../benchmarks/results/s6-audit-walk.csv)
+starts from `eb4aa4a` and uses the same 2 GiB benchmark. Each warm walk
+read all 61,794 mapping slots, recorded 247,176 radix-cache hits and
+required zero radix page reads. GCC 13.3 built each variant with
+`-std=c++20 -O2` and libstdc++ on x86-64 Linux. Six independent processes
+ran on one pinned CPU in A, B, C, C, B, A order with one allocator arena.
+Times are medians of 36 walks per variant.
+
+| Variant | CPU ms | Wall ms | Scalar allocations per walk |
+|---|---:|---:|---:|
+| A. Baseline | 53.186 | 53.073 | 4,819,932 |
+| B. Construct literal diagnostics on failure | 18.738 | 18.811 | 0 |
+| C. B plus inline checked mapping reads | 14.891 | 14.938 | 0 |
+
+The separate allocation measurement counted calls to scalar `operator new`
+on the calling thread using GNU ld's `--wrap=_Znwm`. It reset the counters
+immediately before each `extent_count` and sampled them immediately afterward.
+All 18 walks per variant agreed. The baseline requested 92,938,176 bytes
+per walk in short-lived allocations, including the diagnostic for every
+checked byte. The timing builds omitted the wrapper.
+
+B keeps the dynamic-string overload of `require`. A character-array
+overload constructs the same exception on failure without allocating a
+string on success. C decodes the fixed-size mapping with the existing
+little-endian `byte_reader` and propagates errors through `value_or_throw`.
+Slot CRC, owner, padding, field bounds, traversal depth and the original
+transaction boundary still apply. GC discovery and the final live-sector
+audit traverse the tree independently before a reset. The 72.0% decrease
+in CPU time measures traversal with resident radix pages. Device waits,
+GC copy costs and foreground stalls under sustained writes need separate
+measurements.
+
 ## Recovery coverage
 
 [Tree tests](../tests/fs/tree_test.cpp) check large extent GC, sparse

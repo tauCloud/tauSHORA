@@ -157,6 +157,22 @@ static_assert(encoded_constant == std::array<std::uint8_t, 6>{1, 2, 3, 4, 5, 6})
 
 void bridge_tests()
 {
+    auto verify = [](const auto& message)
+    {
+        require(true, errc::corrupt, message);
+        bool caught = false;
+        try
+        {
+            require(false, errc::corrupt, message);
+        }
+        catch (const error& failure)
+        {
+            caught = failure.code == errc::corrupt && std::string(failure.what()) == message;
+        }
+        check(caught, "literal and dynamic errors preserve the exact code and message");
+    };
+    verify("invalid or stale physical extent");
+    verify(std::string("bad address of slot ") + std::to_string(42));
     check(value_or_throw(result<int>(5)) == 5, "value_or_throw returns the value");
     value_or_throw(status{});
     bool thrown = false;
