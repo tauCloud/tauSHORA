@@ -182,9 +182,53 @@ void unwind()
     check(!head && !hold.owns_lock(), "canceled request entered lock wait");
 }
 
+void observed_intervals()
+{
+    request_stats stats;
+    check(!stats.snapshot(true, 0), "started an interval without observation");
+    stats.enable_observation();
+    stats.record(request_op::write, {1, 2, 4, 7, 11});
+    const auto lifetime = stats.snapshot(false, 0).value();
+    check(lifetime.starts_with(R"({"window":0,"started_ns":0,)"), "expected lifetime counts");
+    expect(lifetime, "write_count", 1);
+    const auto first = stats.snapshot(true, 4).value();
+    check(first.starts_with(R"({"window":1,)"), "missing window number");
+    expect(first, "write_count", 0);
+    {
+        const auto start = cli::monotonic_ns();
+        request_timer timer{&stats, request_op::read, {start, start, start, start, start + 47}};
+        timer.sample.uring = true;
+        check(!stats.snapshot(true, 4), "lost active callback across window change");
+        const auto busy = stats.snapshot(false, 4).value();
+        check(busy.find(R"("in_flight":1,)") != std::string::npos, "missing in-flight callback");
+        expect(busy, "read_count", 0);
+    }
+    const auto observed = stats.snapshot(false, 4).value();
+    check(
+        observed.find(R"("in_flight":0,"crossed":0,"fuse_uring_depth":4,)") != std::string::npos,
+        "bad interval state"
+    );
+    expect(observed, "read_count", 1);
+    expect(observed, "read_uring", 1);
+    expect(observed, "read_worst_hold_ns", 47);
+    expect(stats.snapshot(false, 4).value(), "read_count", 1);
+    const auto second = stats.snapshot(true, 4).value();
+    check(second.starts_with(R"({"window":2,)"), "reset skipped an interval");
+    expect(second, "read_count", 0);
+    // Simulate a callback preempted between its timestamp and timer registration.
+    stats.record(request_op::read, {1, 2, 4, 7, 11});
+    check(stats.snapshot(false, 4)->find(R"("crossed":1,)") != std::string::npos, "unreported interval overlap");
+    const auto all = summary(stats);
+    expect(all, "read_count", 2);
+    expect(all, "write_count", 1);
+    expect(all, "read_total_max_ns", 47);
+}
+
 void concurrent_recording()
 {
     request_stats stats;
+    stats.enable_observation();
+    check(stats.snapshot(true, 0).has_value(), "initial timing interval");
     {
         std::vector<std::jthread> workers;
         workers.reserve(4);
@@ -195,12 +239,17 @@ void concurrent_recording()
                 {
                     for (int n = 0; n < 1000; ++n)
                     {
-                        stats.record(request_op::write, {1, 2, 4, 7, 11});
+                        request_timer timer{&stats, request_op::write, {1, 2, 4, 7, 11}};
                     }
                 }
             );
         }
+        for (int n = 0; n < 64; ++n)
+        {
+            expect(stats.snapshot(false, 0).value(), "read_count", 0);
+        }
     }
+    expect(stats.snapshot(false, 0).value(), "write_count", 4000);
     const auto result = summary(stats);
     expect(result, "write_count", 4000);
     expect(result, "write_wait_ns", 24000);
@@ -216,6 +265,7 @@ void shorafs_request_stats_tests()
     two_read_admissions();
     failed_admission();
     unwind();
+    observed_intervals();
     concurrent_recording();
 }
 } // namespace tau::shora::test

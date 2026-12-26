@@ -1002,7 +1002,17 @@ fs_read_ahead::statistics serve(
     state.fair = options.fair.get();
     state.stats = options.stats.get();
     state.parallel_reads = options.parallel_reads;
-    cli::fs_admin service(fs, state.maintenance, array, volume, physical, options.admin, directory);
+    cli::fs_admin service(
+        fs,
+        state.maintenance,
+        array,
+        volume,
+        physical,
+        options.admin,
+        directory,
+        state.stats,
+        options.uring_depth
+    );
 #if FUSE_VERSION >= 312
     std::unique_ptr<fuse_loop_config, decltype(&fuse_loop_cfg_destroy)> pool(
         options.workers > 1 ? fuse_loop_cfg_create() : nullptr,

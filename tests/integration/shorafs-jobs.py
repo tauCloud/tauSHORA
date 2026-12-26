@@ -55,21 +55,22 @@ def verify_socket_conflicts(fs, point, members, endpoint):
 
 
 @contextmanager
-def managed(cli, fs, members, point, endpoint):
+def managed(cli, fs, members, point, endpoint, *, timing=False):
     def admin(*args, reject=False):
         response = run(cli, "fs", "admin", endpoint, *args, reject=reject)
         if reject:
             return
         result = json.loads(response)
-        if args[0] != "grow":
+        if args[0] not in ("grow", "requests"):
             require(result["volume"] == "files" and result["fs_format"] == 3 and not result["failed"],
                     f"invalid online state {result}")
         return result
 
     with tempfile.TemporaryFile() as log:
         try:
+            flags = ("--request-stats",) if timing else ()
             with mounted(fs, members, point, "--admin", endpoint, "--workers", "4",
-                         "--pipeline-writes", stats=log) as daemon:
+                         "--pipeline-writes", *flags, stats=log) as daemon:
                 wait_for(endpoint.is_socket, bool, "admin socket not created")
                 yield daemon, admin
             if daemon.returncode == 0:
@@ -84,6 +85,39 @@ def capacity(point):
     stats = os.statvfs(point)
     require(0 <= stats.f_bavail <= stats.f_bfree <= stats.f_blocks, "invalid statfs free space")
     return stats.f_frsize * stats.f_blocks
+
+
+def request_windows(cli, fs, members, point, endpoint, seed):
+    def observe(*args, reject=False):
+        text = run(cli, "fs", "admin", endpoint, "requests", *args, reject=reject)
+        if not reject:
+            return json.loads(text)
+
+    with tempfile.TemporaryFile() as log:
+        with mounted(fs, members, point, "--read-only", "--admin", endpoint, "--request-stats",
+                     "--workers", "4", "--fair-requests", stats=log):
+            wait_for(endpoint.is_socket, bool, "timing socket not created")
+            require(observe()["window"] == 0, "missing lifetime view")
+            observe("begin", "extra", reject=True)
+            observe("clear", reject=True)
+            count = 0
+            for window in (1, 2):
+                opening = observe("begin")
+                require(opening["window"] == window and opening["request_read_count"] == 0
+                        and opening["started_ns"] == opening["sampled_ns"], "interval did not reset")
+                require((point / "seed").read_bytes() == seed, "live request data mismatch")
+                row = wait_for(observe, lambda s: s["in_flight"] == 0, "unfinished reads")
+                require(row["window"] == window and row["started_ns"] == opening["started_ns"]
+                        and row["sampled_ns"] >= row["request_read_worst_entered_ns"] >= row["started_ns"]
+                        and not row["crossed"] and not row["request_read_errors"]
+                        and not row["request_write_count"] and row["request_read_count"] > 0,
+                        "misattributed read interval")
+                count += row["request_read_count"]
+                require(observe()["request_read_count"] == row["request_read_count"], "destructive inspection")
+        log.seek(0)
+        stats, = [json.loads(line) for line in log if line.startswith(b"{")]
+        require(stats["request_read_count"] == count, "lifetime counters lost at window boundary")
+    print("PASS two read-only FUSE timing windows and lifetime reconciliation", flush=True)
 
 
 def paused(admin, job):
@@ -167,6 +201,7 @@ def exercise(binary, root, layout):
     seed = b"".join(bytes([index + 1]) * (128 << 10) for index in range(96))
     old, new, extra = point / "seed", point / "log", point / "grown"
     with managed(cli, fs, original, point, root / "one") as (daemon, admin):
+        admin("requests", reject=True)
         require(admin("status")["job"] == "idle", "new volume has work")
         require(admin("status")["roster"] == roster[:4], "incorrect slot list")
         old.write_bytes(seed)
@@ -195,8 +230,9 @@ def exercise(binary, root, layout):
 
     original[0].unlink()
     members = [spare, *original[1:]]
-    with managed(cli, fs, members, point, root / "three") as (_, admin):
+    with managed(cli, fs, members, point, root / "three", timing=True) as (_, admin):
         require(paused(admin, "rebuild") == position, "lost rebuild checkpoint")
+        opening = admin("requests", "begin")
         require(new.read_bytes() == b"".join(committed), "lost synced foreground writes")
         admin("resume")
         with new.open("ab", buffering=0) as f:
@@ -204,6 +240,10 @@ def exercise(binary, root, layout):
             require(f.write(data) == len(data), "short write after resume")
             os.fsync(f.fileno())
             committed.append(data)
+        timing = wait_for(lambda: admin("requests"), lambda s: not s["in_flight"], "unfinished callbacks")
+        require(timing["window"] == opening["window"] == 1 and not timing["crossed"]
+                and all(timing[f"request_{op}_count"] > 0 and not timing[f"request_{op}_errors"]
+                        for op in ("read", "write", "sync")), "missing foreground work during replacement")
         finish(admin, "rebuild")
         state = admin("status")
         require(state["roster"] == [roster[4], *roster[1:4]], "unexpected roster after replacement")
@@ -225,6 +265,8 @@ def exercise(binary, root, layout):
         extra.write_bytes(b"after growth")
         admin("sync")
 
+    if layout == "raid10":
+        request_windows(cli, fs, members, point, root / "timings", seed)
     with mounted(fs, list(reversed(members)), point, "--read-only"):
         require(capacity(point) == plan["target_capacity_bytes"], "lost statfs capacity after remount")
         require(old.read_bytes() == seed and new.read_bytes() == b"".join(committed)

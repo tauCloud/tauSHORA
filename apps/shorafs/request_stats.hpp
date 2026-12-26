@@ -2,11 +2,15 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <chrono>
 #include <cstdint>
 #include <mutex>
+#include <optional>
 #include <ostream>
+#include <sstream>
+#include <string>
 #include <string_view>
 
 namespace tau::shora::cli
@@ -171,26 +175,96 @@ class request_stats
         }
     };
 
+    using series = std::array<totals, 3>;
     std::mutex mutex_;
-    std::array<totals, 3> by_op_{};
+    series by_op_{};
+
+    // The admin socket can inspect one interval while the lifetime
+    // counters continue unchanged. Never retain individual requests.
+    friend struct request_timer;
+    bool observed_ = false;
+    std::atomic<unsigned> active_{};
+    std::uint64_t generation_ = 0, started_ = 0, crossed_ = 0;
+    series interval_{};
+
+    static void fields(std::ostream& out, const series& data, bool transport)
+    {
+        data[0].append(out, "read", transport);
+        data[1].append(out, "write", transport);
+        data[2].append(out, "sync", transport);
+    }
 
 public:
+    // Set once, before the admin thread and FUSE workers start.
+    void enable_observation()
+    {
+        observed_ = true;
+    }
+
     // Only after releasing the maintenance guard, including on unwind.
     void record(request_op op, const request_sample& sample)
     {
         if (op != request_op::other)
         {
             const std::scoped_lock lock(mutex_);
-            by_op_[static_cast<std::size_t>(op)].add(sample);
+            const auto index = static_cast<std::size_t>(op);
+            by_op_[index].add(sample);
+            if (generation_)
+            {
+                interval_[index].add(sample);
+                // A worker could have taken its timestamp just before a
+                // new interval but registered the timer just after it.
+                crossed_ += sample.entered < started_;
+            }
         }
+    }
+
+    // Sample only the statistics lock. In particular an ongoing slow
+    // request must not block the observer on the filesystem guard.
+    std::optional<std::string> snapshot(bool begin, unsigned uring_depth)
+    {
+        series data;
+        std::uint64_t generation;
+        std::uint64_t started;
+        std::uint64_t crossed;
+        std::uint64_t now;
+        unsigned active;
+        {
+            const std::scoped_lock lock(mutex_);
+            active = active_.load();
+            if (!observed_ || (begin && active))
+            {
+                return std::nullopt;
+            }
+            now = monotonic_ns();
+            if (begin)
+            {
+                ++generation_;
+                started_ = now;
+                crossed_ = 0;
+                interval_ = {};
+            }
+            generation = generation_;
+            started = started_;
+            crossed = crossed_;
+            data = generation ? interval_ : by_op_;
+        }
+        std::ostringstream out;
+        out << R"({"window":)" << generation << R"(,"started_ns":)" << started << R"(,"sampled_ns":)" << now
+            << R"(,"in_flight":)" << active << R"(,"crossed":)" << crossed;
+        if (uring_depth)
+        {
+            out << R"(,"fuse_uring_depth":)" << uring_depth;
+        }
+        fields(out, data, uring_depth != 0);
+        out << '}';
+        return out.str();
     }
 
     // Called after the FUSE loop has joined all workers.
     void append(std::ostream& out, bool transport = false) const
     {
-        by_op_[0].append(out, "read", transport);
-        by_op_[1].append(out, "write", transport);
-        by_op_[2].append(out, "sync", transport);
+        fields(out, by_op_, transport);
     }
 };
 
@@ -205,6 +279,10 @@ struct request_timer
         , op(operation)
         , sample(initial)
     {
+        if (stats && stats->observed_)
+        {
+            ++stats->active_;
+        }
     }
 
     request_timer(const request_timer&) = delete;
@@ -215,6 +293,10 @@ struct request_timer
         if (stats)
         {
             stats->record(op, sample);
+            if (stats->observed_)
+            {
+                --stats->active_;
+            }
         }
     }
 

@@ -3,6 +3,7 @@
 #include <tau/shora/device/linux_zoned.hpp>
 #include "../common/fs_growth.hpp"
 #include "../common/fs_roster.hpp"
+#include "request_stats.hpp"
 
 #include <filesystem>
 
@@ -27,7 +28,9 @@ fs_admin::fs_admin(
     std::string volume,
     bool physical,
     const std::string& socket,
-    const char* directory
+    const char* directory,
+    request_stats* requests,
+    unsigned uring_depth
 )
     : fs_(fs)
     , jobs_(fs)
@@ -35,6 +38,8 @@ fs_admin::fs_admin(
     , array_(array)
     , volume_(std::move(volume))
     , physical_(physical)
+    , requests_(requests)
+    , uring_depth_(uring_depth)
 {
     if (!socket.empty())
     {
@@ -43,6 +48,10 @@ fs_admin::fs_admin(
         const auto relative = parent.lexically_relative(path::canonical(directory));
         require(!relative.empty() && *relative.begin() == "..", errc::invalid, "keep admin socket outside mount");
         server_ = std::make_unique<control_server>(socket, [this](const auto& args) { return command(args); });
+        if (requests_)
+        {
+            requests_->enable_observation();
+        }
     }
     if (fs_.writable())
     {
@@ -94,6 +103,18 @@ std::string fs_admin::command(const std::vector<std::string>& args)
 {
     require(args.size() >= 2 && args[0] == "fs", errc::invalid, "expected a filesystem command");
     const auto& op = args[1];
+    if (op == "requests")
+    {
+        const bool begin = args.size() == 3 && args[2] == "begin";
+        require(args.size() == 2 || begin, errc::invalid, "expected requests [begin]");
+        require(requests_ != nullptr, errc::unsupported, "mount with --request-stats to observe requests");
+        auto report = requests_->snapshot(begin, uring_depth_);
+        if (!report)
+        {
+            throw error(errc::resource, "cannot start a window while callbacks are active");
+        }
+        return std::move(*report);
+    }
     const bool replace = op == "replace";
     require(replace ? args.size() == 4 : op == "grow" || args.size() == 2, errc::invalid, "invalid argument count");
     require(op == "status" || fs_.writable(), errc::read_only, "read-only filesystem");

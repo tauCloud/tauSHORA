@@ -5,6 +5,8 @@
 
 namespace tau::shora::cli
 {
+class request_stats;
+
 // One thread owns the control socket and the native job cursor. It never
 // waits for clients with the foreground lock held. The filesystem and
 // maintenance guard outlive this owner.
@@ -18,7 +20,9 @@ public:
         std::string volume,
         bool physical,
         const std::string& socket,
-        const char* directory
+        const char* directory,
+        request_stats* requests,
+        unsigned uring_depth
     );
     void start();
     void finish();
@@ -30,6 +34,8 @@ private:
     stripe_array& array_;
     std::string volume_;
     bool physical_;
+    request_stats* requests_;
+    unsigned uring_depth_;
     std::unique_ptr<control_server> server_;
     std::exception_ptr failure_;
     bool active_ = false;

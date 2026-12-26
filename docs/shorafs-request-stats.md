@@ -3,7 +3,8 @@
 Add `--request-stats` to `shorafs mount` for a bounded summary on a
 clean exit. For example, use `--workers 4 --fair-requests --request-stats`
 for a FIFO run, then drop `--fair-requests` for a control run. Each report
-covers the whole mount. Mount separately per workload for phase comparisons.
+covers the whole mount. Use separate mounts for independent cold trials or
+the live windows below to retain cache state between workloads.
 
 The writable mount extends its existing single stderr JSON object.
 Opted-in read-only mounts emit a single object containing worker, optional
@@ -13,6 +14,36 @@ There is one stack sample per active callback, a fixed aggregate and one
 slowest sample per operation. A short statistics mutex protects updates
 after releasing the filesystem guard. No callback touches the statistics
 mutex or reads a timing clock for this option when it is disabled.
+
+## Measure one workload on a live mount
+
+Mount with both `--admin SOCKET` and `--request-stats`. Use the same
+private socket as for [mounted maintenance](shorafs-jobs.md). Read-only
+mounts support timing windows too. Only the statistics lock is needed
+to copy a snapshot. Formatting the response and sending it to the
+client happen after that lock is released.
+
+```sh
+shora fs admin "$socket" requests begin
+# Run one workload, wait for completion and finish its durability checks.
+shora fs admin "$socket" requests
+```
+
+Before the first `begin`, window zero shows the lifetime totals.
+`begin` starts an empty window and returns its new number and monotonic
+`started_ns`. A busy callback prevents rotation. Leave the workload idle
+and retry after completion. Each `requests` reads the same window without
+consuming it. Keep the result before starting another window. Rotation
+has no effect on the lifetime counters emitted at unmount.
+
+Use one controller. Require matching window numbers and start times,
+`in_flight=0` and `crossed=0` on the final sample. An active callback
+may still be completing its reply or recording statistics. The latter
+counter detects callbacks whose entry timestamp preceded the boundary
+but whose registration raced with rotation. `sampled_ns` is the snapshot
+time. Windows cover callbacks registered by the daemon. The observer
+cannot see requests still in kernel queues or force a filesystem sync.
+Finish issuing I/O and wait for the workload before sampling.
 
 ## Reading the report
 
