@@ -1,0 +1,57 @@
+QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)
+7abcef4d78b68dca97daab95e38554bbd4f63cfa5710499947761cc8028057fb  bin/shora
+68049f52a37690deb7964ec5c171b87838c7496a73b00d0c3c2af4e615812dc7  bin/shora_ublk_lab
+6dc650e993fa28767a316e9a2ea40331941d57c2a8f9534650aa9d223b296308  bin/fio
+85180ad8940720aefbca45e7b78851c3aa935bc18a480a5f8a3ca35262065f96  nas/bin/mkfs.xfs
+aeb4a7a99af6540eb8818ccf8cd1238cda0e4122aeb49d39ce3b8429a12f0c5b  nas/usr/sbin/mkfs.btrfs
+5f1c30dcbb639899b270ea48d4597910cc5a42e0b924ad384aeafe918aa38628  tests/integration/s6-native.py
+acd04d396096be3836386fa49ac5863f747157c2a2f4b887a51c207627a8328c  tests/integration/native-four-drive.py
+1d065ef9d13a87d7effb478b7aae74100d26fe0ea6f0cd590e767935bcad0123  benchmarks/hc620/s6matrix.py
+
+raid0
+S6 VM exit=0
+             fio-124     [000] .....     9.668854: sys_fsync -> 0x0
+             fio-180     [000] .....    29.351310: sys_fsync -> 0x0
+      python3.12-104     [001] .....    40.711376: sys_fdatasync -> 0x0
+      python3.12-104     [001] .....    49.238763: sys_fdatasync -> 0x0
+      python3.12-104     [001] .....    58.188382: sys_fdatasync -> 0x0
+             fio-252     [001] .....    70.667978: sys_fsync -> 0x0
+      python3.12-104     [001] .....    80.317628: sys_fdatasync -> 0x0
+      python3.12-104     [001] .....    87.812359: sys_fdatasync -> 0x0
+      python3.12-104     [000] .....    91.716922: sys_fdatasync -> 0x0
+
+raid10
+S6 VM exit=0
+             fio-124     [000] .....    10.627553: sys_fsync -> 0x0
+             fio-180     [001] .....    33.013468: sys_fsync -> 0x0
+      python3.12-104     [000] .....    45.725333: sys_fdatasync -> 0x0
+      python3.12-104     [000] .....    54.001239: sys_fdatasync -> 0x0
+      python3.12-104     [001] .....    62.230335: sys_fdatasync -> 0x0
+             fio-252     [000] .....    73.928975: sys_fsync -> 0x0
+      python3.12-104     [001] .....    83.888939: sys_fdatasync -> 0x0
+      python3.12-104     [000] .....    91.190430: sys_fdatasync -> 0x0
+      python3.12-104     [001] .....    94.956451: sys_fdatasync -> 0x0
+
+raid5
+S6 VM exit=0
+             fio-124     [001] .....     8.977490: sys_fsync -> 0x0
+             fio-181     [001] .....    24.580960: sys_fsync -> 0x0
+      python3.12-104     [001] .....    33.094322: sys_fdatasync -> 0x0
+      python3.12-104     [000] .....    40.631077: sys_fdatasync -> 0x0
+      python3.12-104     [001] .....    49.150802: sys_fdatasync -> 0x0
+             fio-252     [000] .....    67.443668: sys_fsync -> 0x0
+      python3.12-104     [000] .....    79.802221: sys_fdatasync -> 0x0
+      python3.12-104     [000] .....    87.636496: sys_fdatasync -> 0x0
+      python3.12-104     [001] .....    91.539902: sys_fdatasync -> 0x0
+
+raid6
+S6 VM exit=0
+             fio-124     [000] .....    10.508071: sys_fsync -> 0x0
+             fio-180     [000] .....    33.625008: sys_fsync -> 0x0
+      python3.12-104     [001] .....    46.910353: sys_fdatasync -> 0x0
+      python3.12-104     [000] .....    55.383606: sys_fdatasync -> 0x0
+      python3.12-104     [001] .....    62.411301: sys_fdatasync -> 0x0
+             fio-252     [000] .....    75.393004: sys_fsync -> 0x0
+      python3.12-104     [001] .....    85.442570: sys_fdatasync -> 0x0
+      python3.12-104     [001] .....    92.747945: sys_fdatasync -> 0x0
+      python3.12-104     [001] .....    96.504772: sys_fdatasync -> 0x0
