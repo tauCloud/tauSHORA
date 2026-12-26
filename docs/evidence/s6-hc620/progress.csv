@@ -1,0 +1,3 @@
+layout,stack,rep,observed,awaiting,status
+raid10,shorafs-t1,1,0,START,superseded
+raid10,shorafs-hdd,1,0,RESULT,pending

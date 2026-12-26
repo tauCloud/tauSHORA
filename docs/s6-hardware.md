@@ -6,6 +6,18 @@ prepared and verified groups. A complete archive needs 336 timed jobs.
 Completion, historical performance targets and media qualification have
 separate acceptance criteria.
 
+## Archived results
+
+The [progress table](evidence/s6-hc620/report.md) identifies the current
+coverage. See [measured jobs](evidence/s6-hc620/jobs.csv) for each
+repetition, [reverse assembly](evidence/s6-hc620/cold.csv) for cold
+readback and [excluded tails](evidence/s6-hc620/progress.csv) for
+incomplete attempts. The [historical comparison](evidence/s6-hc620/comparison.zh-CN.md)
+requires three verified repetitions per cell. The [traffic analysis](evidence/s6-hc620/traffic.zh-CN.md)
+and [latency phases](evidence/s6-hc620/tails.zh-CN.md) also report
+single verified runs. [SHA256SUMS](evidence/s6-hc620/SHA256SUMS)
+covers the public data and generated reports.
+
 ## Hardware and software
 
 | Component | Configuration |
