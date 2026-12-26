@@ -17,7 +17,7 @@ and cache state. Do not remount between jobs.
 
 | Stack | Role | Jobs per group |
 |---|---|---:|
-| shorafs-t1 | Primary comparison. The 8 GiB Optane budget allows a 6 GiB clean file and two 512 MiB areas for file and RAID staging, plus overhead. | 6 |
+| shorafs-t1 | Primary comparison. The 8 GiB Optane budget allows 6 GiB of clean record media and two 512 MiB areas for file and RAID staging, plus overhead. | 6 |
 | shorafs-hdd | Same file path without the external tiers | 6 |
 | xfs, btrfs | Native zoned exports. Compare sequential rates to the controls and report random I/O separately. | 6 each |
 | raw | Native zoned export, with no random writes | 4 |
@@ -220,8 +220,10 @@ T1 rates and p99 by their respective HDD medians. Count each historical
 control separately. The smallest rate ratio and largest p99 ratio identify
 the furthest misses. Report post-sync delays separately.
 
-The 6 GiB clean file uses 8 KiB records. After its header it holds
-786,431 pages of 4 KiB, about 3 GiB of payload. Use total hits divided
+The 6 GiB record area includes its own 8 KiB header and 786,431
+records of 8 KiB. Each holds a 4 KiB page, about 3 GiB of payload in
+total. The backing file adds two 4 KiB device headers for a length of
+6,442,459,136 bytes. Use total hits divided
 by total lookups over the three mounts for the query hit ratio. Leave
 it undefined without queries. For each random read job sample
 `shorafs cache tier FILE` before and after. Deltas of `eligible` and

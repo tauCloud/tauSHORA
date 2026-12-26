@@ -8,7 +8,8 @@ void print_help()
 {
     std::cout
         << "tauSHORA experimental storage laboratory\n"
-           "  cache-file-create PATH SLOTS  Create a new disposable 4096-byte-record cache file\n"
+           "  cache-file-plan SLOTS         Report cache payload, media and file sizes without creating a file\n"
+           "  cache-file-create PATH SLOTS  Create a new disposable cache file with 4096-byte payloads\n"
            "  pool-block-create-packed ID BLOCKS GROUPS  Format with packed 4 KiB payloads and checkpointed "
            "record headers\n"
            "  pool-block-create ID BLOCKS GROUPS  Format a pool volume for 4096-byte translation\n"

@@ -87,11 +87,19 @@ and can change the following random read's cache state.
   under the filesystem lock.
 * T1 adds a direct clean tier with [random admission](shorafs-tier-random.md),
   786,431 slots of 4 KiB payload and 512 MiB each for file and RAID
-  staging. Keep the physical file size of 6 GiB distinct from the
-  approximately 3 GiB clean payload. HDD-only uses no external tier.
+  staging. The clean tier has 6 GiB of record media, approximately
+  3 GiB of payload and a file length of 6,442,459,136 bytes. That
+  length includes two extra 4 KiB device headers. Each staging file
+  is 536,879,104 bytes. HDD-only uses no external tier.
   Check tier activity, bypass counters, error counts, drain accounting
   and zero outstanding dirty data at shutdown. Record phase-specific
   eligible read hits separately from whole-mount query hits.
+
+The first RAID10 T1 attempt stopped before mounting because the
+operator's size check omitted the 8 KiB device header area. No fio
+job ran for that attempt. Subsequent attempts use the corrected file
+length with the same slot count and binaries. On newer builds,
+`shora cache-file-plan 786431` reports all three clean cache sizes.
 
 ## Recovery and evidence
 

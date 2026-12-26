@@ -50,19 +50,24 @@ void add_device_commands(std::vector<command>& commands)
         },
     });
     commands.push_back({
-        {"cache-file-create"},
+        {"cache-file-create", "cache-file-plan"},
         [](const invocation& in)
         {
             [[maybe_unused]] const auto& [command, argc, argv] = in;
-            return command == "cache-file-create" && argc == 4;
+            return (command == "cache-file-create" && argc == 4) || (command == "cache-file-plan" && argc == 3);
         },
         [](const invocation& in)
         {
             [[maybe_unused]] const auto& [command, argc, argv] = in;
-            auto slots = number(argv[3]);
-            auto size = record_cache::media_size(slots);
-            auto cache = record_cache::create_empty(file_device::create(argv[2], size), slots);
-            std::cout << R"({"mode":"disposable-write-through","slots":)" << cache->stats().slots << "}\n";
+            const auto slots = number(argv[argc - 1]);
+            const auto size = record_cache::media_size(slots);
+            if (command == "cache-file-create")
+            {
+                record_cache::create_empty(file_device::create(argv[2], size), slots);
+            }
+            std::cout << R"({"mode":"disposable-write-through","slots":)" << slots << R"(,"payload_bytes":)"
+                      << slots * record_cache::page_size << R"(,"media_bytes":)" << size << R"(,"file_bytes":)"
+                      << size + file_device::data_offset << "}\n";
         },
     });
     commands.push_back({

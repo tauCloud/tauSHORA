@@ -145,8 +145,10 @@ python3 "$tool" compare --input "$input" --s15 --csv benchmarks/results/s15-hc62
 [11 月汇总表](../benchmarks/results/s6-dm-november.csv)保留 48 个历史单元中用于计算门槛的指标。
 它来自原始 fio JSON 和 performance.csv 的逐项核对，保留未按展示精度舍入的值。
 [归档器](../benchmarks/hc620/s6archive.py)读取此表和仓库中的 12 月对照，分别取较高的速率和较低的 P99。
-读写缓存组的 6 GiB 读缓存文件使用 8 KiB 记录，扣除文件头，可存 786,431 个 4 KiB 页。
-整组有效负载约 3 GiB。命中百分比仅针对实际发给该层的查询，未进入查询的冷缺失另计。
+读写缓存组的 6 GiB 记录区包括 8 KiB 缓存头和 786,431 条 8 KiB 记录。
+每条存一个 4 KiB 页，合计约 3 GiB 有效负载。再加两个 4 KiB 设备头，文件总长度为
+6,442,459,136 字节。可用 `shora cache-file-plan 786431` 预先核对三项容量。
+命中百分比仅针对实际发给该层的查询，未进入查询的冷缺失另计。
 
 每个任务保存 `job`、原始 fio 对象 `raw`、`session`、`wall_ms`、`post_sync_ms`、
 `io_before` 和 `io_after`。快照为五行，前四行是机械盘，第五行是傲腾。

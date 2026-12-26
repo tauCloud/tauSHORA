@@ -21,6 +21,26 @@ def main():
 
     with tempfile.TemporaryDirectory(prefix="shora-raid-stage-") as tmp:
         root = Path(tmp)
+        for slots in (1, 64, 786431, (1 << 27) - 1):
+            plan = json.loads(run("cache-file-plan", slots))
+            assert plan == {
+                "mode": "disposable-write-through", "slots": slots,
+                "payload_bytes": 4096 * slots, "media_bytes": 8192 * (slots + 1),
+                "file_bytes": 8192 * (slots + 2),
+            }
+            if slots <= 64:
+                path = root / f"tier-{slots}"
+                assert json.loads(run("cache-file-create", path, slots)) == plan
+                assert path.stat().st_size == plan["file_bytes"]
+                before = path.read_bytes()
+                run("cache-file-create", path, slots, reject=True)
+                assert path.read_bytes() == before
+        unused = root / "invalid"
+        for slots in (0, -1, "1x", 1 << 27, (1 << 64) - 1):
+            run("cache-file-plan", slots, reject=True)
+            run("cache-file-create", unused, slots, reject=True)
+        run("cache-file-plan", unused, 8, reject=True)
+        assert not unused.exists()
         for layout, width in (("raid0", 4), ("raid10", 2), ("raid5", 3), ("raid6", 2)):
             members = [root / f"{layout}-{i}" for i in range(4)]
             for member in members:
@@ -33,6 +53,7 @@ def main():
             source.write_bytes(payload)
             args = ("--stripe-stage", stage, 524288, *members)
             stats = json.loads(run("native-write", "data", 0, source, *args))
+            assert stage.stat().st_size == 524288 + 8192
             assert stats["stripe_staged_bytes"] == len(payload)
             assert stats["stripe_stage_errors"] == stats["stripe_stage_corrupt"] == 0
             assert stats["stripe_stage_writes"] == stats["stripe_stage_reads"] == stripe // 65536

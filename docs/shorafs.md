@@ -236,10 +236,18 @@ The foreground mount enables a 16 MiB clean read cache. Recently repeated
 reads admit 4 KiB pages. Use `--cache-bytes N` for another RAM budget
 in bytes, `--cache-bytes 0` to disable caching, or `--manual-only` to
 disable automatic admission. Put mount options before the member paths.
-To add a disposable clean tier, first create a dedicated regular file
+To add a disposable clean tier, check the byte counts with
+`shora cache-file-plan SLOTS`. Create a dedicated regular file
 outside the mount with `shora cache-file-create NEW_PATH SLOTS`, then
 pass `--tier PATH`. Mount never formats the tier. An unavailable tier
 can be omitted on the next mount. The RAM and external read caches hold only clean data.
+
+Both commands report `payload_bytes` for usable cache data, `media_bytes`
+for the record cache including its own headers and `file_bytes` for the
+regular file including the two device headers. Compare `stat` length
+with `file_bytes`. Sparse allocation can initially consume less disk
+space. Each staging file has only the two device headers in addition
+to its requested capacity.
 
 The default policy promotes a verified page on a repeat access. With
 [`--tier-random`](shorafs-tier-random.md), an isolated single-page read can fill an unused or
