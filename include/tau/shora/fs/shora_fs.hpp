@@ -2,6 +2,7 @@
 #include <tau/shora/array/stripe_array.hpp>
 #include <tau/shora/cache/file_cache.hpp>
 
+#include <array>
 #include <condition_variable>
 #include <functional>
 #include <map>
@@ -106,6 +107,7 @@ public:
     struct tree_statistics
     {
         std::uint64_t nodes_read = 0, proofs_read = 0, payload_read = 0;
+        std::uint64_t slot_hits = 0, slot_loads = 0;
         std::uint32_t max_height = 0;
         std::size_t overlap_bitmap_bytes = 0;
     };
@@ -165,6 +167,7 @@ public:
         std::uint64_t capacity = 0, live = 0, written = 0, reserve = 0;
         std::uint64_t hot_bytes = 0, cold_bytes = 0, mixed_bytes = 0;
         std::uint64_t loans = 0, borrowed_bytes = 0;
+        std::uint64_t placement_scans = 0, tail_hits = 0;
         std::uint64_t batches = 0, proactive = 0, proactive_resets = 0, cooled_bytes = 0;
         std::uint64_t move_us = 0, barrier_us = 0, reset_us = 0;
         std::uint64_t slices = 0, yields = 0, slice_max_us = 0, blocking_gc = 0, blocking_max_us = 0;
@@ -325,6 +328,16 @@ private:
     static encoder encode_tree(std::uint64_t ino, const extent& run);
     struct extent_tree;
     mutable tree_statistics tree_stats_;
+
+    struct verified_slot
+    {
+        std::uint64_t transaction = 0;
+        std::uint32_t slot = none;
+        std::array<std::uint8_t, 60> bytes{};
+    };
+
+    mutable std::vector<verified_slot> tree_cache_;
+    std::array<std::uint8_t, 60> tree_slot(std::uint32_t slot) const;
     void load_tree(
         inode& item,
         std::uint32_t slot,
@@ -365,6 +378,15 @@ private:
         hot
     };
     std::vector<stream> streams_;
+
+    // Only place() and GC can consume an empty zone under this volume
+    // lease. A hint never supplies a write pointer or a zone generation.
+    struct placement
+    {
+        std::size_t cold = SIZE_MAX, hot = SIZE_MAX;
+        std::uint64_t unreserved = 0;
+    } tails_;
+
     std::vector<std::uint64_t> live_;
     void account(const extent& run, bool add);
     void forget_inode(std::uint64_t ino);

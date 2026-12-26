@@ -518,11 +518,14 @@ bool shora_fs::staging::pack(shora_fs& fs, pages::iterator first, std::size_t li
     // With reserve loans, place() can assist GC and replan under the
     // guard. It relocates existing extents without editing their logical
     // ranges. Still require one physical zone for the entire splice.
-    const auto space = fs.stats();
-    if (space.capacity - space.written - space.reserve < bytes
-        && (fs.streams_.size() < 20 || space.capacity - space.live < space.capacity / fs.streams_.size() + bytes))
+    if (fs.tails_.unreserved < bytes)
     {
-        return false;
+        const auto space = fs.stats();
+        if (space.capacity - space.written - space.reserve < bytes
+            && (fs.streams_.size() < 20 || space.capacity - space.live < space.capacity / fs.streams_.size() + bytes))
+        {
+            return false;
+        }
     }
     // A tree splice also needs space for the checksums of new pieces
     // and both retained edges, including migrated single-CRC extents.
@@ -599,7 +602,7 @@ void shora_fs::staging::destage(shora_fs& fs, pages::iterator first, std::size_t
     // with checked HDD data and never materialize holes in a sparse file.
     const auto& info = fs.nodes_.at(ino).info;
     bool bridge = stats.capacity >= 128_KiB && info.allocated >= info.size;
-    if (bridge)
+    if (bridge && fs.tails_.unreserved < limit)
     {
         const auto space = fs.stats();
         bridge = space.capacity - space.written - space.reserve >= limit;
@@ -701,6 +704,13 @@ void shora_fs::pace_admission(bool streaming)
         return;
     }
     streaming_ = streaming;
+    if (tails_.unreserved)
+    {
+        // At least one entire zone is available beyond the maximum
+        // reserve. A paced pass would stop at the admission threshold.
+        gc_interval_ = admitted + 1_MiB;
+        return;
+    }
     const auto reports = array_.report_volume(volume_);
     const auto capacity = reports.front().capacity;
     std::uint64_t largest = 0;
@@ -827,8 +837,11 @@ void shora_fs::write(std::uint64_t ino, std::uint64_t offset, std::span<const st
         const bool append = offset == info.size;
         const bool overwrite = append_limit_ > run_bytes && info.allocated >= info.size && offset < info.size
                                && bytes.size() <= info.size - offset;
-        const bool eligible = !info.directory && (append || overwrite) && offset % page == 0 && bytes.size() >= 128_KiB
-                              && bytes.size() < append_limit_ && bytes.size() % page == 0
+        // A complete device-sized append can extend the format 3 extent
+        // directly. Do not copy it into the volatile aggregation window.
+        const bool direct = append && format_version() == 3 && bytes.size() >= run_bytes;
+        const bool eligible = !direct && !info.directory && (append || overwrite) && offset % page == 0
+                              && bytes.size() >= 128_KiB && bytes.size() < append_limit_ && bytes.size() % page == 0
                               && bytes.size() <= INT64_MAX - offset;
         // An overwrite window cannot grow past the original EOF. Publish
         // it before an append, random update or any change of stream.

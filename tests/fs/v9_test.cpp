@@ -161,11 +161,20 @@ void full_geometry(raid_config config)
         check(prefix.start > UINT32_MAX && prefix.wp == prefix.start + array->stripe_bytes() / 4096, "high tail LBA");
         shora_fs fs(*array, "files", mode::mount);
         check(fs.stats().capacity == capacity, "full logical capacity");
+        if (!per_request_durability)
+        {
+            fs.enable_append_batching(true);
+        }
         const auto dir = fs.mkdir("dir").ino;
         const auto file = fs.create("dense", dir).ino;
         sparse_ino = fs.create("sparse", dir).ino;
-        fs.write(file, 0, dense);
+        for (std::size_t offset = 0; offset < dense.size(); offset += 1_MiB)
+        {
+            fs.write(file, offset, std::span(dense).subspan(offset, 1_MiB));
+        }
         fs.write(sparse_ino, far, marker);
+        const auto placement = fs.work_counters();
+        check(placement.placement_scans == 1 && placement.tail_hits == 8, "one full report for nine high-LBA writes");
         fs.set_attributes(file, {1001, 1002, 0640, -11, -22});
         fs.set_attributes(dir, {2001, 2002, 0750, 33, 44});
         owner = fs.stat(file)->attrs;
@@ -215,7 +224,15 @@ void full_geometry(raid_config config)
             !fs.tree_stats().payload_read && fs.tree_stats().overlap_bitmap_bytes == 8_MiB,
             "metadata-only mount with bounded overlap validation"
         );
-        verify(fs);
+        const auto file = verify(fs);
+        const auto before = fs.tree_stats();
+        check(fs.read(file, 7_MiB, 1) == byte_buffer{dense[7_MiB]}, "cached proof preserves content");
+        const auto after = fs.tree_stats();
+        check(
+            after.slot_hits > before.slot_hits && after.slot_loads == before.slot_loads
+                && after.payload_read == before.payload_read + 64_KiB,
+            "reuse verified metadata but verify the payload"
+        );
         array->checkpoint();
     }
     reject_alias(rig, sparse_ino, prefix.wp);
@@ -298,11 +315,19 @@ void sync_faults(raid_config config)
         }
         auto array = rig.open(true, options);
         shora_fs fs(*array, "files", mode::mount);
+        // Prime an append hint and the old tree before the failure. The
+        // acknowledged neighbor must never be overwritten by a stale hint.
+        const auto guard = fs.create("guard").ino;
+        fs.write(guard, 0, byte_buffer(stripe, 0x53));
+        fs.sync();
+        check(fs.read(2, 0, before.size()) == before, "prime prior extent and proofs");
         current.reset();
         auto write = [&]
         {
             fs.write(2, 60_KiB, patch);
             current = fs.stat(2)->attrs;
+            check(fs.work_counters().tail_hits == 1, "sync fault must exercise an active tail");
+            check(fs.read(2, 0, after.size()) == after, "publication invalidates stale tree and proof slots");
         };
         if (!per_request_durability)
         {
@@ -329,6 +354,10 @@ void sync_faults(raid_config config)
     {
         auto array = rig.open(false, cold());
         shora_fs fs(*array, "files", mode::check);
+        check(
+            fs.read(fs.lookup("guard").value().ino, 0, stripe) == byte_buffer(stripe, 0x53),
+            "failed update preserves adjacent durable stripe"
+        );
         auto actual = fs.read(2, 0, after.size());
         const auto attrs = fs.stat(2)->attrs;
         // FUA may have committed without returning the generated timestamp.

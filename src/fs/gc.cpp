@@ -180,12 +180,40 @@ std::optional<shora_fs::append> shora_fs::borrow(
 
 std::vector<shora_fs::append> shora_fs::place(std::span<const std::uint8_t> bytes, stream kind)
 {
+    std::vector<append> plan;
+    auto left = bytes;
+    const auto take = [&](stripe_zone_report zone)
+    {
+        while (!left.empty() && available(zone))
+        {
+            auto n = std::min<std::uint64_t>({left.size(), run_bytes, available(zone) * array_.block_size()});
+            plan.push_back({zone.wp, left.first(n)});
+            zone.wp += n / array_.block_size();
+            left = left.subspan(n);
+        }
+    };
+
+    // Reuse only an existing stream with room for this entire request.
+    // A failed publication may have advanced some write pointers.
+    auto& hint = kind == stream::hot ? tails_.hot : tails_.cold;
+    if (hint != SIZE_MAX && streams_[hint] == kind)
+    {
+        auto zone = array_.report_volume_zone(volume_, hint);
+        if (used(zone) && available(zone) * array_.block_size() >= bytes.size())
+        {
+            take(zone);
+            ++counters_.tail_hits;
+            return plan;
+        }
+    }
+
     const auto limits = array_.journal_layout();
     const auto floor = streams_.size() >= 4 ? 1U : 0U;
     std::size_t keep = floor;
     const auto active_limit = std::min(limits.logical_max_open, limits.logical_max_active);
     for (std::size_t attempt = 0; attempt <= streams_.size(); ++attempt)
     {
+        ++counters_.placement_scans;
         auto zones = array_.report_volume(volume_);
         if (!attempt && streams_.size() >= 20)
         {
@@ -219,24 +247,31 @@ std::vector<shora_fs::append> shora_fs::place(std::span<const std::uint8_t> byte
             }
             same.insert(same.end(), empty.begin(), empty.end());
             same.insert(same.end(), other.begin(), other.end());
-            auto left = bytes;
-            std::vector<append> plan;
+            auto remaining = empty.size() + keep;
             for (auto i : same)
             {
-                auto zone = zones[i];
-                while (!left.empty() && available(zone))
-                {
-                    auto n = std::min<std::uint64_t>({left.size(), run_bytes, available(zone) * array_.block_size()});
-                    plan.push_back({zone.wp, left.first(n)});
-                    zone.wp += n / array_.block_size();
-                    left = left.subspan(n);
-                }
+                remaining -= !used(zones[i]);
+                take(zones[i]);
                 if (left.empty())
                 {
+                    // Count every planned empty zone as consumed, even on
+                    // failure. Leave the maximum dynamic reserve untouched.
+                    if (remaining > 4)
+                    {
+                        hint = i;
+                        tails_.unreserved = (remaining - 4) * zones[i].capacity * array_.block_size();
+                    }
+                    else
+                    {
+                        tails_ = {};
+                    }
                     return plan;
                 }
             }
+            left = bytes;
+            plan.clear();
         }
+        tails_ = {};
         if (!attempt)
         {
             ++counters_.pressure;
@@ -339,7 +374,7 @@ bool shora_fs::maintain()
 
 bool shora_fs::maintain_for(std::uint64_t pending)
 {
-    if (!writable_ || enrolling_ || job_failed_ || streams_.size() < 4)
+    if (!writable_ || enrolling_ || job_failed_ || streams_.size() < 4 || (!pending && tails_.unreserved))
     {
         return false;
     }
@@ -386,6 +421,7 @@ bool shora_fs::maintain_for(std::uint64_t pending)
 bool shora_fs::evacuate(std::size_t limit, bool proactive)
 {
     require_writable();
+    tails_ = {}; // relocation may consume an empty zone or reset a hinted source
     using timer = std::chrono::steady_clock;
     auto start = timer::now();
     auto zones = array_.report_volume(volume_);

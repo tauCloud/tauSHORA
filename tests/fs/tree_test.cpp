@@ -134,6 +134,38 @@ void large_extent()
     );
 }
 
+// Cutting one page at each possible position in a 64 KiB checksum
+// interval exercises every suffix shift, including a full interval.
+void split_steps()
+{
+    native_rig rig({raid_layout::mirror, 2}, 4096);
+    resize_zones(rig, 512);
+    byte_buffer expected(2_MiB);
+    for (std::size_t i = 0; i < expected.size(); ++i)
+    {
+        expected[i] = static_cast<std::uint8_t>((i % 4096 + i / 4096 * 31) % 251);
+    }
+    {
+        stripe_array array(rig.metadata.create(), rig.devices, 5, 64_KiB);
+        array.create_volume("vol", 5);
+        shora_fs fs(array, "vol", mode::format, 0, 3);
+        const auto ino = fs.create("split").ino;
+        fs.write(ino, 0, expected);
+        for (unsigned i = 0; i < 16; ++i)
+        {
+            const auto offset = i * (128_KiB + 4_KiB);
+            byte_buffer patch(4_KiB, static_cast<std::uint8_t>(i + 1));
+            fs.write(ino, offset, patch);
+            std::ranges::copy(patch, std::span(expected).subspan(offset).begin());
+        }
+        fs.sync();
+    }
+    rig.restart();
+    stripe_array array(checkpoint_store::assemble(rig.metadata.devices, false), rig.devices);
+    shora_fs fs(array, "vol", mode::check);
+    check(fs.read(2, 0, expected.size()) == expected, "rebased suffix proofs after all page-aligned splits");
+}
+
 void sparse_tree()
 {
     native_rig rig({raid_layout::mirror, 2}, 4096);
@@ -304,6 +336,44 @@ void corruption()
     corrupt(6, 25, 32);      // physical alias with identical content across inodes
     shora_fs restored(array, "vol", mode::check);
     check(restored.stats().live == 132_KiB, "restore tree after fault injection");
+}
+
+void direct_after_tier_loss()
+{
+    native_rig rig({raid_layout::mirror, 2}, 4096);
+    resize_zones(rig, 1024);
+    byte_buffer expected(128_KiB + 1_MiB, 7);
+    std::fill_n(expected.begin(), 128_KiB, 3);
+    {
+        stripe_array array(rig.metadata.create(), rig.devices, 5, 64_KiB);
+        array.create_volume("vol", 5);
+        shora_fs fs(array, "vol", mode::format, 0, 3);
+        fs.enable_append_batching(true);
+        auto media = std::make_shared<media_image>("tier", 1_MiB);
+        fs.enable_staging(std::make_shared<memory_device>(media, std::make_shared<simulation_scheduler>()));
+        const auto ino = fs.create("file").ino;
+        fs.write(ino, 0, std::span(expected).first(128_KiB));
+        check(!fs.stats().written, "small prefix stays buffered");
+        fs.write(ino, 128_KiB, std::span(expected).subspan(128_KiB));
+        check(
+            fs.stats().written == expected.size() && fs.extent_count(ino) == 1,
+            "direct append drains prefix before extending the extent"
+        );
+        fs.sync();
+        fs.write(ino, 4_KiB, byte_buffer(4_KiB, 11));
+        check(fs.staging_stats().dirty == 4_KiB, "dirty overwrite before tier loss");
+        media->online = false;
+        rejects([&] { fs.write(ino, expected.size(), byte_buffer(1_MiB, 9)); });
+        rejects([&] { fs.sync(); });
+        check(
+            fs.stat(ino)->size == expected.size() && fs.stats().written == expected.size(),
+            "failed staged drain cannot expose the following direct append"
+        );
+    }
+    rig.restart();
+    stripe_array array(checkpoint_store::assemble(rig.metadata.devices, false), rig.devices);
+    shora_fs fs(array, "vol", mode::check);
+    check(fs.read(2, 0, 3_MiB) == expected, "cacheless recovery keeps the acknowledged prefix and append");
 }
 
 void packed_splice()
@@ -490,11 +560,13 @@ void shorafs_tree_tests()
 {
     four_members();
     large_extent();
+    split_steps();
     sparse_tree();
     exhausted_split();
     corruption();
     if (!per_request_durability)
     {
+        direct_after_tier_loss();
         packed_splice();
         cuts(false);
         cuts(true);

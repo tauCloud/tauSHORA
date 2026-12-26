@@ -1,6 +1,7 @@
 #include <tau/shora/fs/shora_fs.hpp>
 
 #include <algorithm>
+#include <bit>
 #include <ranges>
 
 namespace tau::shora
@@ -73,7 +74,7 @@ struct shora_fs::extent_tree
         {
             return it->second;
         }
-        auto raw = fs.read_slot(slot);
+        auto raw = fs.tree_slot(slot);
         decoder d{raw};
         ++fs.tree_stats_.nodes_read;
         require(d.u8() == mapping && d.u64() == ino, errc::corrupt, "invalid extent tree owner");
@@ -132,7 +133,7 @@ struct shora_fs::extent_tree
             {
                 mark(slot);
             }
-            auto raw = fs.read_slot(slot);
+            auto raw = fs.tree_slot(slot);
             decoder d{raw};
             ++fs.tree_stats_.proofs_read;
             require(d.u8() == checkpoints && d.u32() == run.slot, errc::corrupt, "invalid checkpoint owner");
@@ -283,24 +284,53 @@ struct shora_fs::extent_tree
         return extend_crc32c(source.cuts.at(i), std::span(source.data).subspan(start - source.start, pos - start));
     }
 
+    // Rebase a cumulative CRC on a suffix. Appending the same bytes
+    // to two CRCs advances their XOR linearly, independent of those bytes.
+    // Cache the 32 basis vectors for each possible page-aligned step.
+    // Replaying zeroes through every retained byte would make a 4 KiB
+    // replacement near the start of an 8 MiB extent scan almost 16 MiB.
+    static std::uint32_t advance(std::uint32_t delta, std::size_t bytes)
+    {
+        static const auto shifts = []
+        {
+            constexpr std::array<std::uint8_t, page> zeros{};
+            std::array<std::array<std::uint32_t, 32>, region_size / page + 1> steps{};
+            const auto base = crc32c(zeros);
+            for (unsigned bit = 0; bit < 32; ++bit)
+            {
+                steps[0][bit] = 1U << bit;
+                for (std::size_t i = 1; i < steps.size(); ++i)
+                {
+                    steps[i][bit] = extend_crc32c(steps[i - 1][bit], zeros) ^ base;
+                }
+            }
+            return steps;
+        }();
+        require(bytes <= region_size && bytes % page == 0, errc::corrupt, "invalid checksum step");
+        const auto& step = shifts[bytes / page];
+        std::uint32_t value = 0;
+        while (delta)
+        {
+            value ^= step[std::countr_zero(delta)];
+            delta &= delta - 1;
+        }
+        return value;
+    }
+
     states slice(const extent& run, split_source& source, const extent& kept) const
     {
         states result{0};
         auto previous = kept.offset;
         auto seed = prefix(run, source, previous);
-        std::uint32_t empty = 0;
-        static constexpr std::array<std::uint8_t, region_size> zeros{};
         for (std::size_t i = 1; previous < kept.offset + kept.physical(); ++i)
         {
             const auto at = boundary(kept, i);
             if (kept.offset != run.offset)
             {
                 // Remove the discarded prefix contribution from each state.
-                const auto part = std::span(zeros).first(at - previous);
-                seed = extend_crc32c(seed, part);
-                empty = extend_crc32c(empty, part);
+                seed = advance(seed, at - previous);
             }
-            result.push_back(prefix(run, source, at) ^ seed ^ empty);
+            result.push_back(prefix(run, source, at) ^ seed);
             previous = at;
         }
         return result;
@@ -478,6 +508,29 @@ struct shora_fs::extent_tree
         return balance(run);
     }
 };
+
+// The volume lease serializes all slot mutations through the filesystem.
+// Every publication advances transaction_, including GC, migration and
+// reuse of retired slots. Never reuse verified bytes across that boundary.
+std::array<std::uint8_t, 60> shora_fs::tree_slot(std::uint32_t slot) const
+{
+    if (tree_cache_.empty())
+    {
+        tree_cache_.resize(512);
+    }
+    auto& entry = tree_cache_[slot % tree_cache_.size()];
+    if (entry.slot == slot && entry.transaction == transaction_ && !array_.poisoned())
+    {
+        ++tree_stats_.slot_hits;
+        return entry.bytes;
+    }
+    auto raw = read_slot(slot);
+    ++tree_stats_.slot_loads;
+    std::ranges::copy(raw, entry.bytes.begin());
+    entry.slot = slot;
+    entry.transaction = transaction_;
+    return entry.bytes;
+}
 
 void shora_fs::load_tree(
     inode& item,
