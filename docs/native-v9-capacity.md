@@ -95,22 +95,36 @@ the simulator and previous phases. These are single software trials.
    fail the test. After acknowledgement every zone must advance exactly once,
    release its band and expose no old data. The test interrupts the recovery
    checkpoint, retries and verifies the folded map after another cold open.
-3. **Every usable band assigned in a smaller array.** With 1,029 physical
-   zones per member the allocator assigned 1,025 distinct bands, retaining
-   four empty spares. A second RAID10 run used 8,196 physical zones and
-   8,192 assigned bands. Each zone receives one complete tagged stripe.
-   FINISH advances all but one zone to the end without filling its remaining
-   sectors. The last active zone receives a 4 KiB FUA tail after checkpoint.
-   Recovery checks every stripe, tail and member pointer. Redundant layouts
-   repeat the checks with member zero absent.
+3. **All 51,628 bands assigned.** On each of four full-size sparse
+   geometries the allocator used 51,628 distinct bands and left four
+   empty spares. Each zone receives one complete tagged stripe. FINISH
+   advances all but zone zero to the end without filling the remaining
+   sectors. Zone zero receives a 4 KiB FUA tail after checkpoint. Recovery
+   checks every stripe, the journal tail, the band map, all member pointers
+   and the empty spares. Redundant layouts repeat the checks with member
+   zero absent.
 
-The full-domain trials leave most physical bands free. The smaller trials
-exercise all usable bands at low byte occupancy. A single cold open with
-51,628 assigned bands and a fully populated checksum tree remains open.
+The [full-domain runs](evidence/native-v9-fullbands.log) used `bc46d05`
+on one pinned CPU. Each pair below shows healthy assembly followed by
+assembly without member zero. Verification time includes assembly.
+
+| Layout | Assign and seal (s) | Cold open (s) | Verify (s) | Peak process KiB |
+|---|---:|---:|---:|---:|
+| RAID0 | 352.81 | 1.63 | 6.27 | 2,732,740 |
+| RAID10 | 355.08 | 2.03 / 1.94 | 6.18 / 5.98 | 2,747,716 |
+| RAID5 | 311.86 | 10.80 / 2.44 | 21.47 / 7.83 | 2,420,840 |
+| RAID6 | 380.74 | 1.58 / 1.60 | 4.67 / 6.20 | 2,756,324 |
+
+Other processes shared the host, including during the slower healthy
+RAID5 open. Each condition has one observation. These times do not
+establish a performance difference between healthy and degraded modes.
+The test uses 51,628 sealed stripe checksums. The separate dense test
+below exercises 211,468,288 checksums. Physical byte occupancy stays low
+in the band test.
 
 Build with `xmake f -m release --benchmarks=y` and
 `xmake shora_native_v9_fullmap`. The two counts independently select the
-map domain and the smaller allocation domain. Both add four physical zones.
+map domain and allocation domain. Both add four physical zones.
 The allocation trial repeatedly scans the band table during reclamation.
 Increasing the second count substantially increases runtime and memory.
 
@@ -118,6 +132,7 @@ Increasing the second count substantially increases runtime and memory.
 xmake run shora_native_v9_fullmap 37 13
 xmake run shora_native_v9_fullmap 51628 1025
 xmake run shora_native_v9_fullmap 51628 8192 raid10
+xmake run shora_native_v9_fullmap 51628 51628 raid6
 ```
 
 ### Reclaim cost as more bands fill

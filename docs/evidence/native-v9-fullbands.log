@@ -1,0 +1,44 @@
+2026-12-26  native v9 simulated full-geometry allocation, bc46d05
+Linux x86-64, release, taskset -c 7, single trials, shared host.
+SHA-256 of executable and source
+1b2854f6fac7374c97786d6f3c4d34ef92265813eee1aa851900013e5e1439c7  shora_native_v9_fullmap
+213c5dad48b74cbe92f0414793a4f05b8d29c576a31a35c6a26432562ab8e9d7  benchmarks/native-v9-fullmap.cpp
+
+shora_native_v9_fullmap 51628 51628 raid10
+layout=raid10
+owners=51628 verified_routes=51628 sealed=128 open_s=0.0715866 total_s=0.587173 peak_kib=184228
+map_bytes=9138521 map_pages=2285 fallback=ok all_bad=rejected
+reset_zones=51628 journal_groups=4 cut_0_generation=0 cut_3_generation=1 replay_verify_s=0.0456366 torn_retry=ok folded=ok peak_kib=184228
+allocated=51628 physical=51632 missing=0 fill_s=355.075 open_s=2.03223 verify_including_open_s=6.17643 peak_kib=2747716
+allocated=51628 physical=51632 missing=1 fill_s=355.075 open_s=1.9446 verify_including_open_s=5.98416 peak_kib=2747716
+Maximum resident set size (kbytes): 2747716
+Exit status: 0
+
+shora_native_v9_fullmap 51628 51628 raid5
+layout=raid5
+owners=51628 verified_routes=51628 sealed=128 open_s=0.113528 total_s=1.24299 peak_kib=183540
+map_bytes=9138521 map_pages=2285 fallback=ok all_bad=rejected
+reset_zones=51628 journal_groups=4 cut_0_generation=0 cut_3_generation=1 replay_verify_s=0.0523205 torn_retry=ok folded=ok peak_kib=183540
+allocated=51628 physical=51632 missing=0 fill_s=311.856 open_s=10.7983 verify_including_open_s=21.469 peak_kib=2420840
+allocated=51628 physical=51632 missing=1 fill_s=311.856 open_s=2.44229 verify_including_open_s=7.82997 peak_kib=2420840
+Maximum resident set size (kbytes): 2700252
+Exit status: 0
+
+shora_native_v9_fullmap 51628 51628 raid6
+layout=raid6
+owners=51628 verified_routes=51628 sealed=128 open_s=0.071405 total_s=0.78588 peak_kib=184188
+map_bytes=9138521 map_pages=2285 fallback=ok all_bad=rejected
+reset_zones=51628 journal_groups=4 cut_0_generation=0 cut_3_generation=1 replay_verify_s=0.0521809 torn_retry=ok folded=ok peak_kib=184188
+allocated=51628 physical=51632 missing=0 fill_s=380.742 open_s=1.58233 verify_including_open_s=4.67302 peak_kib=2756324
+allocated=51628 physical=51632 missing=1 fill_s=380.742 open_s=1.60027 verify_including_open_s=6.19829 peak_kib=2756324
+Maximum resident set size (kbytes): 2756324
+Exit status: 0
+
+shora_native_v9_fullmap 51628 51628 raid0
+layout=raid0
+owners=51628 verified_routes=51628 sealed=128 open_s=0.0739686 total_s=0.649797 peak_kib=183908
+map_bytes=9138521 map_pages=2285 fallback=ok all_bad=rejected
+reset_zones=51628 journal_groups=4 cut_0_generation=0 cut_3_generation=0 replay_verify_s=0.0511965 torn_retry=ok folded=ok peak_kib=183908
+allocated=51628 physical=51632 missing=0 fill_s=352.814 open_s=1.63218 verify_including_open_s=6.26985 peak_kib=2732740
+Maximum resident set size (kbytes): 2732740
+Exit status: 0

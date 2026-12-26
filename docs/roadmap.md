@@ -2,7 +2,9 @@
 
 **Highest priority — [native RAID v9 full-drive support](#native-raid-v9).**
 [Native v9 and shoraFS format 3](native-v9.md) reached the last logical
-zone on all four sparse HC620 geometries. A separate
+zone on all four sparse HC620 geometries. All four also recovered
+[51,628 simultaneously assigned bands](native-v9-capacity.md#complete-ownership-and-reset-replay).
+A separate
 [dense checksum test](native-v9-capacity.md#dense-checksum-index) reopened
 and checked all 211,468,288 entries. Keep complete dense volume recovery and physical
 drive qualification open.
