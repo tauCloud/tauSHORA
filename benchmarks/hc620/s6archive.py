@@ -226,11 +226,16 @@ def measurement(record, job):
             and type(record["job"]["qd"]) is int, "unexpected job specification")
     wall = number(record["wall_ms"], positive=True)
     sync = record["post_sync_ms"]
-    if job["op"] == "randwrite" or sync is not None:
+    require((sync is not None) == (job["op"] == "randwrite"), "unexpected post-sync coverage")
+    if sync is not None:
         number(sync)
     before = snapshot(record["io_before"])
     after = snapshot(record["io_after"])
     result = s.parse(job, record["raw"], wall_ms=wall, post_sync_ms=sync)
+    # The process interval covers the ramp and the measured interval. fio
+    # reports directional runtime rounded to whole milliseconds.
+    ramp_ms = 1000 * int(job["options"].get("ramp_time", 0))
+    require(wall + 1 >= result["runtime_ms"] + ramp_ms, "fio time exceeds process interval")
     kept = retain(record["raw"], job)
     require(s.parse(job, kept, wall_ms=wall, post_sync_ms=sync) == result, "redaction changed result")
     result.update(zip(COUNTERS, delta(before, after)))
@@ -266,6 +271,9 @@ def verification(record, key):
             require((eligible is None and hits is None) or
                     (eligible is not None and hits is not None and hits <= eligible),
                     "inconsistent phase counters")
+        if "tier_hits" in known:
+            require(sum(known.get(f"tier_qd{qd}_hits", 0) for qd in (1, 32)) <= known["tier_hits"],
+                    "random-read hits exceed mount total")
         if stack == "shorafs-t1":
             # A fully aligned workload can bypass an enabled stripe stage throughout.
             # Older daemons attest to actual traffic without reporting the configured limit.
@@ -322,6 +330,14 @@ def ingest(jobs, checks, *, final=False):
             raise ValueError(f"{phase} near line {n or 1}: {reason}") from exc
     require(len({row["fio_version"] for row in rows.values()}) <= 1, "mixed fio versions")
     completed = {key for key in verified if all(j["name"] in rows for j in s.jobs(*key))}
+    for key in completed:
+        # Each job finishes, including a separate fdatasync where requested,
+        # before the next job or the final readback starts.
+        check = verified[key]
+        measured = [rows[j["name"]] for j in s.jobs(*key)]
+        phases = sum(check["metrics"].get(k, 0) for k in ("open_ms", "warm_ms", "verify_ms"))
+        phases += sum(r["wall_ms"] + (r["post_sync_ms"] or 0) for r in measured)
+        require(phases <= check["elapsed_s"] * 1000 + 1, "phases exceed elapsed group time")
     if final:
         require(len(rows) == len(JOBS) and len(completed) == len(GROUPS),
                 f"incomplete final report ({len(rows)}/336 jobs, {len(completed)}/60 verified groups)")

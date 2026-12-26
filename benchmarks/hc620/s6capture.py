@@ -154,7 +154,7 @@ def tier(reader, stack, phase, evidence=None):
     before, after = snapshots
     eligible = after["eligible"] - before["eligible"]
     hits = after["eligible_hits"] - before["eligible_hits"]
-    require(0 <= hits <= eligible)
+    require(0 <= hits <= eligible and hits <= after["hits"] - before["hits"])
     if evidence is not None:
         archive.retain_space({"tier_writes": after["writes"] - before["writes"]}, evidence)
     return {phase + "_eligible": eligible, phase + "_hits": hits}
@@ -183,7 +183,8 @@ def cold_tree(reader, sample):
             # Allocation is independent of the resident cache limit.
             and 0 < data["index_used_pages"] <= METADATA_PAGES
             and data["bytes"] == data["live_bytes"] == SIZE <= data["read_bytes"]
-            and data["segments"] and data["windows"] and data["elapsed_ms"] >= data["payload_ms"] > 0)
+            and data["segments"] and data["windows"] and data["payload_ms"] > 0
+            and data["assembly_ms"] + data["metadata_ms"] + data["payload_ms"] <= data["elapsed_ms"])
     return dict(algorithm=audit["algorithm"], sha256_tree=audit["sha256_tree"], **data)
 
 
@@ -213,8 +214,7 @@ def collect(reader, key, *, instrumented=False):
         require(reader.session_field("START") == job["name"])
         record = reader.document("S6J")
         parsed, evidence = archive.measurement(record, job)
-        require(parsed["fio_version"] == "fio-3.39"
-                and (parsed["post_sync_ms"] is not None) == (job["op"] == "randwrite"))
+        require(parsed["fio_version"] == "fio-3.39")
         archive.delta(previous, evidence["io_before"])
         previous = evidence["io_after"]
         result(reader, job["name"], parsed)
@@ -245,6 +245,7 @@ def collect(reader, key, *, instrumented=False):
     require(all(metrics[k] == v for k, v in counters.items())
             and metrics["verify_ms"] > 0 and metrics["peak_rss_kib"] > 0)
     if fs:
+        require(tree["elapsed_ms"] <= metrics["verify_ms"])
         require(all(metrics[k] == v for k, v in fuse.items() if k in archive.FUSE or k == "tier_misses"))
         require(metrics["workers"] == 4 and 0 < metrics["split_cache_bytes"] <= 64 << 20
                 and metrics["split_cache_rejects"] == 0

@@ -23,7 +23,7 @@ def build():
             raw["jobs"][0]["private"] = "private-field"
             after = [[r[0] + 10, r[1] + 80, r[2] + 2, r[3] + (1 << 24)] for r in ticks]
             jobs.append(dict(job=job, raw=raw, io_before=ticks, io_after=after, session=key,
-                             wall_ms=72000, post_sync_ms=10.5 if job["op"] == "randwrite" else None))
+                             wall_ms=74000, post_sync_ms=10.5 if job["op"] == "randwrite" else None))
             ticks = after
         metrics = dict(verify_ms=20.7, host="private-name", path="/private-directory")
         if stack.startswith("shorafs-"):
@@ -32,7 +32,7 @@ def build():
             metrics.update(capacity=100, stripe_capacity=100, stripe_staged_bytes=30)
             metrics.update(tier_hits=40, tier_misses=60, staged=77, tier_payload_bytes=80)
         checks.append(dict(layout=layout, stack=stack, rep=rep, sha256="a"*64, verified=True,
-                           elapsed_s=500, session=key, metrics=metrics))
+                           elapsed_s=1000, session=key, metrics=metrics))
     return jobs, checks
 
 
@@ -129,11 +129,30 @@ class Archive(unittest.TestCase):
         with self.assertRaises(ValueError):
             a.verification(dict(hdd, metrics=dict(hdd["metrics"], stripe_capacity=131072)), a.group(hdd))
 
+    def test_nonoverlapping_group_phases(self):
+        jobs, checks = build()
+        check = checks[0]
+        # Six 74 s processes, two additional 10.5 ms syncs and 20.7 ms readback.
+        dump(self.jobs, jobs[:6])
+        dump(self.checks, [dict(check, elapsed_s=444.042)])
+        a.ingest(self.jobs, self.checks)
+        for shortfall in (10, 20):
+            dump(self.checks, [dict(check, elapsed_s=444.042 - shortfall / 1000)])
+            with self.assertRaisesRegex(ValueError, "elapsed group time"):
+                a.ingest(self.jobs, self.checks)
+        dump(self.checks, [dict(check, elapsed_s=444.042, metrics=dict(check["metrics"], warm_ms=10))])
+        with self.assertRaisesRegex(ValueError, "elapsed group time"):
+            a.ingest(self.jobs, self.checks)
+
     def test_bad_inputs(self):
         jobs, checks = build()
         first = jobs[0]
         check = checks[0]
         invalid = [
+            ([dict(first, post_sync_ms=0)], []), ([dict(first, wall_ms=60998)], []),
+            ([dict(jobs[2], wall_ms=70998)], []),
+            ([first], [dict(check, metrics=dict(check["metrics"], tier_qd1_hits=19, tier_qd1_eligible=20,
+                                                 tier_qd32_hits=22, tier_qd32_eligible=25))]),
             ([first, first], []), (jobs[:1], [check, check]), (jobs[1::-1], []),
             ([dict(first, session="other")], [check]), ([first, dict(jobs[6], session=first["session"])], []),
             ([dict(jobs[3], post_sync_ms=None)], []), ([dict(first, wall_ms=float("nan"))], []),

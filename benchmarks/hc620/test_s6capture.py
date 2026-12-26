@@ -72,7 +72,8 @@ def stream(jobs, check):
             prefix = "tier_qd" + str(job["qd"])
             hits = 20 if t1 else 0
             eligible = 100 if t1 else 0
-            after = dict(tier, eligible=tier["eligible"]+eligible, eligible_hits=tier["eligible_hits"]+hits)
+            after = dict(tier, hits=tier["hits"]+hits, eligible=tier["eligible"]+eligible,
+                         eligible_hits=tier["eligible_hits"]+hits)
             log("TIER", session, prefix, tier, after)
             tier = after
             metrics[prefix + "_eligible"] = eligible
@@ -186,20 +187,33 @@ class Capture(unittest.TestCase):
         self.assertEqual(capture.capture([self.path(log)], self.out), (6, 1))
         self.assertEqual(read(self.out / "cold.csv")[0]["index_used_pages"], "70000")
 
+    def test_cache_removed_only_between_shutdown_and_cold_read(self):
+        lines = self.groups[0].splitlines(keepends=True)
+        mark, = [n for n, line in enumerate(lines) if " REMOVED " in line]
+        self.assertIn(" FUSE ", lines[mark - 1])
+        self.assertIn(" COLD ", lines[mark + 1])
+        for offset in (-1, 1):
+            swapped = lines.copy()
+            swapped[mark], swapped[mark + offset] = swapped[mark + offset], swapped[mark]
+            with self.subTest(offset=offset), self.assertRaises(capture.CaptureError):
+                capture.capture([self.path("".join(swapped))], self.out)
+            self.assertFalse(self.out.exists())
+
     def test_reject_phase_config_and_cold_mismatch(self):
         text = self.groups[0]
         changes = [
             ("'--format', '9'", "'--format', '8'"), ("'--format', '3'", "'--format', '2'"),
             ("'warm_bytes': 34359738368", "'warm_bytes': 1048576"),
             ("'written': 0", "'written': 1"), ("'enabled': True", "'enabled': False"),
-            ("'eligible_hits': 20", "'eligible_hits': 10"),
+            ("'eligible_hits': 20", "'eligible_hits': 10"), ("'hits': 20", "'hits': 19"),
+            ("elapsed_ms=9000", "elapsed_ms=8001"), ("elapsed_ms=9000", "elapsed_ms=10001"),
             ("post_ms 10.5", "post_ms 20"), ("P99_ms 3.0", "P99_ms 3.1"),
             ("fio-3.39", "fio-3.36"), ("sha256_tree=b", "sha256_tree=X"),
             ("sample_sha256=a", "sample_sha256=b"), ("live_bytes=34359738368", "live_bytes=4096"),
             ("index_cache_pages=65536", "index_cache_pages=2"), ("result=computed", "result=mismatch"),
             ("index_used_pages=1", "index_used_pages=393217"), ("INSPECT raid0 1", "INSPECT raid0 -1"),
             ("REMOVED", "KEEP"), ("COLD", "SKIP"), ("SAMPLE", "SKIP"),
-            ("verify_ms 10000", "verify_ms 5"), ("elapsed_s 500", "elapsed_s 10"),
+            ("verify_ms 10000", "verify_ms 5"), ("elapsed_s 1000", "elapsed_s 10"),
         ]
         for before, after in changes:
             with self.subTest(before=before):
