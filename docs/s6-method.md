@@ -165,3 +165,25 @@ python3 benchmarks/hc620/s6archive.py --jobs partial/evidence.jsonl.gz \
 只有通过重挂核验的整轮才参与汇总。缺失数据的单元保留空值。
 指定 `--final` 会拒绝少于 336 个任务或 60 次重挂验证的输入。
 输出目录必须尚未存在。随仓库的合成测试覆盖归档、拒绝条件和逐字节复算。
+
+## 从公开归档生成中文报告
+
+[报告工具](../benchmarks/hc620/s6report.py)使用归档目录中的 `evidence.jsonl.gz` 和
+`checks.jsonl.gz` 重算三轮统计及两套历史门槛，并逐行核对 `jobs.csv`、`checks.csv` 和
+`cells.csv`。仅接受归档器输出的脱敏字段与任务顺序。预览筛选只影响展示，其他布局中的
+数据不一致也会令核对失败。
+
+```sh
+python3 benchmarks/hc620/s6report.py partial --layout raid10 --stack shorafs-t1 --stack shorafs-hdd
+python3 benchmarks/hc620/s6report.py complete --final --output summary.md
+python3 benchmarks/hc620/s6report.py complete --final --check summary.md
+```
+
+默认预览报告列出全矩阵进度和所选范围内的完成度。未集齐三个完整重挂组的单元不进入对比。
+终版只接受 `s6archive.py --final` 生成的完整归档，不能筛选。输出文件必须尚未存在。
+`--check` 按字节核对已发布的 Markdown。
+
+速率和 P99 各取三轮中位数再计算 T1/HDD 比值。两套 dm-zoned 对照的达标数分别计算。
+速率短板按实测与门槛之比从小到大选取，P99 短板取该比值最大者。
+额外同步按随机写任务单列。三轮的读缓存查询命中率用累计命中数除以累计查询数，
+缺计数或无查询时留出说明。整轮数据无法区分热点文件、某个读阶段或未发起查询的冷缺失。
