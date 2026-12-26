@@ -22,6 +22,10 @@ FIELDS += """capacity live written staged replaced stage_peak stage_paced raid_s
 gc_audit_us drain_ns barrier_ns checkpoint_ns member_data_bytes member_meta_bytes peak_kib""".split()
 QUEUE = """fair adaptive grace_ms pending_peak passes sync_gate_us peers_p99 peers_ge_writers
 gate_p99_us gate_max_us guard_p99_us guard_max_us""".split()
+SYNC = """stage_tree_cache edit_hits edit_misses sync_drain_ns sync_barrier_ns sync_checkpoint_ns
+sync_gc_plan_us sync_gc_audit_us sync_cpu_ns""".split()
+REQUEST = ["worst_request_" + x for x in """index writer peers gate_us guard_us wait_us
+hold_us write_us gap_gc gap_drain own_gc""".split()]
 
 
 def check(ok, reason):
@@ -30,7 +34,7 @@ def check(ok, reason):
 
 
 def number(key, value):
-    floating = key in ("total_ms", "MiB_s") or key.endswith("_us")
+    floating = key in ("total_ms", "MiB_s") or (key.endswith("_us") and key not in SYNC)
     if not floating:
         check(re.fullmatch("[0-9]+", value), "expected integer " + key)
     x = float(value) if floating else int(value)
@@ -104,9 +108,49 @@ def work(r, written, zone):
           "incorrect space accounting")
 
 
+def sync_detail(r):
+    check(r["stage_tree_cache"] <= 1 and (r["stage_tree_cache"] or not (r["edit_hits"] or r["edit_misses"])),
+          "edit counts without cache")
+    # Only drain + barrier are disjoint. Checkpoints and GC can overlap
+    # either phase, and concurrent helpers add to process CPU time.
+    for k in ("drain_ns", "barrier_ns", "checkpoint_ns", "gc_plan_us", "gc_audit_us"):
+        check(r["sync_" + k] <= r[k], "sync exceeds batch " + k)
+    check(0 < r["sync_drain_ns"] + r["sync_barrier_ns"] <= 1000 * r["sync_us"] + 10,
+          "invalid sync wall time")
+    check(r["sync_cpu_ns"] > 0, "missing process CPU time")
+    check(r["sync_gc_plan_us"] + r["sync_gc_audit_us"] <= r["sync_gc_us"] <= r["sync_us"] + 0.01,
+          "invalid sync GC time")
+    check(not r["sync_gc_audit_us"] or r["sync_resets"], "sync audit without reset")
+
+
+def worst_request(r):
+    def get(name):
+        return r["worst_request_" + name]
+
+    def same(a, b):
+        return math.isclose(a, b, rel_tol=2e-9, abs_tol=0.01)
+
+    check(get("index") < CALLS and get("writer") < r["writers"]
+          and get("peers") <= min(get("index"), r["max_peers"]), "invalid slowest writer")
+    check(same(get("gate_us") + get("guard_us"), get("wait_us"))
+          and same(get("wait_us") + get("hold_us"), r["request_max_us"])
+          and 0 < get("write_us") <= get("hold_us"), "mixed request timing")
+    for part in ("gate", "guard", "wait", "hold", "write"):
+        check(get(part + "_us") <= r[part + "_max_us"], "invalid slow request " + part)
+    gap, drain, own = get("gap_gc"), get("gap_drain"), get("own_gc")
+    check(gap <= min(1, r["gap_gc"]) and own <= min(1, r["write_gc"])
+          and drain <= 1 and (gap or drain <= r["gap_drain"]), "invalid slow request attribution")
+    # A mixed gap uses the GC class in the aggregate distribution.
+    kind = "gc" if gap else "drain" if drain else "other"
+    check(get("wait_us") <= r["wait_" + kind + "_max_us"]
+          and get("write_us") <= r["write_gc_max_us" if own else "write_other_max_us"],
+          "invalid slow request class")
+
+
 def parse(reader, batches=None):
     fields = next(reader, [])
-    check(fields in (FIELDS, FIELDS + QUEUE), "unexpected trace columns")
+    check(fields in (FIELDS, FIELDS + QUEUE, FIELDS + QUEUE + SYNC, FIELDS + QUEUE + SYNC + REQUEST),
+          "unexpected trace columns")
     rows = []
     for i, data in enumerate(reader, 1):
         check(i <= 256, "too many rows")
@@ -114,7 +158,8 @@ def parse(reader, batches=None):
         check(r["smoke"] <= 1 and r["hot"] <= 1 and r["writers"] in (1, 2, 4, 8), "invalid workload")
         check(r["batch"] == i and r["calls"] == CALLS, "unexpected batch")
         if rows:
-            check(all(r.get(k) == rows[0].get(k) for k in ("smoke", "hot", "writers", "fair", "adaptive")),
+            check(all(r.get(k) == rows[0].get(k) for k in
+                      ("smoke", "hot", "writers", "fair", "adaptive", "stage_tree_cache")),
                   "mixed workloads")
         quota = CALLS // r["writers"]
         check(r["max_peers"] <= CALLS - quota and 1 <= r["writer_streak"] <= quota
@@ -123,6 +168,10 @@ def parse(reader, batches=None):
         if "fair" in r:
             queue(r, rows[-1]["pending_peak"] if rows else 0)
         work(r, rows[-1]["written"] if rows else r["live"], (64 if r["smoke"] else 512) * MIB)
+        if "stage_tree_cache" in r:
+            sync_detail(r)
+        if "worst_request_index" in r:
+            worst_request(r)
         rows.append(r)
     check(rows and (batches is None or len(rows) == batches), "wrong batch count")
     check(6 <= len(rows) <= 16 if rows[0]["smoke"] else 34 <= len(rows) <= 256, "invalid trace length")
@@ -192,6 +241,25 @@ def metrics(rows):
         for metric in ("resets", "blocking", "moved", "drained"):
             key = f"{actor}_{metric}"
             result[key] = total(key)
+    # Anchor every stage to the same end-to-end sync. A different batch
+    # can have the slowest pure service, drain, checkpoint or CPU time.
+    slow = rows[sync.index(max(sync))]
+    result.update(stage_tree_cache=first.get("stage_tree_cache", ""),
+                  edit_hits=total("edit_hits") if "edit_hits" in first else "",
+                  edit_misses=total("edit_misses") if "edit_misses" in first else "",
+                  worst_sync_batch=slow["batch"], worst_sync_wait_ms=ms(slow["sync_wait_us"]),
+                  worst_sync_hold_ms=ms(slow["sync_hold_us"]), worst_sync_service_ms=ms(slow["sync_us"]))
+    for field in SYNC[3:]:
+        value = slow.get(field)
+        result["worst_" + field[:-2] + "ms"] = (
+            "" if value is None else ms(value) if field.endswith("_us") else round(value / 1e6, 6))
+    request = max(rows, key=lambda r: r["request_max_us"])
+    result["worst_request_batch"] = request["batch"]
+    for field in REQUEST:
+        if field.endswith("_us"):
+            result[field[:-2] + "ms"] = ms(request[field]) if field in request else ""
+        else:
+            result[field] = request.get(field, "")
     return result
 
 

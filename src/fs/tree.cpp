@@ -97,6 +97,7 @@ struct shora_fs::extent_tree
                 ++fs.tree_stats_.edit_hits;
                 return it->second;
             }
+            ++fs.tree_stats_.edit_misses;
         }
         const auto raw = fs.tree_slot(slot);
         // Inline checked little-endian reads from this fixed-size slot.

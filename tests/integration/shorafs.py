@@ -375,7 +375,7 @@ def stripe_staging(directory):
                         expected[offset:offset + len(data)] = data
                     os.fsync(handle.fileno())
         counts = json.loads(edit_log.read_text().splitlines()[-1])
-        require(counts["stage_tree_cache"] and counts["edit_hits"] and counts["packed_runs"] >= 2
+        require(counts["stage_tree_cache"] and counts["edit_hits"] and counts["edit_misses"] and counts["packed_runs"] >= 2
                 and not counts["dirty"], "no checked path reuse during packed writes")
         stage.unlink()
         with mounted(fs, list(reversed(members)), point, "--read-only"):

@@ -15,6 +15,7 @@ class Maintenance(unittest.TestCase):
         self.csv = Path(self.tmp.name) / "smoke.csv"
         self.log = self.csv.with_suffix(".log")
         mib = trace.MIB
+        self.fields = trace.FIELDS + trace.QUEUE
         self.rows = []
         for i in range(1, 7):
             row = dict.fromkeys(trace.FIELDS + trace.QUEUE, 0)
@@ -40,7 +41,7 @@ class Maintenance(unittest.TestCase):
 
     def write(self, fields=None):
         with self.csv.open("w", newline="") as fp:
-            out = csv.DictWriter(fp, fields or trace.FIELDS + trace.QUEUE, extrasaction="ignore")
+            out = csv.DictWriter(fp, fields or self.fields, extrasaction="ignore")
             out.writeheader()
             out.writerows(self.rows)
 
@@ -95,6 +96,81 @@ class Maintenance(unittest.TestCase):
             self.invalid(**{key: value})
         self.invalid(worker_drained=0, writer_drained=4*trace.MIB)
         self.invalid(sync_drained=15*trace.MIB, writer_drained=0)
+
+    def phases(self):
+        self.fields += trace.SYNC
+        for r in self.rows:
+            r.update(stage_tree_cache=1, edit_hits=8, edit_misses=2,
+                     drain_ns=45_000_000, barrier_ns=4_000_000, checkpoint_ns=25_000_000,
+                     sync_drain_ns=44_000_000, sync_barrier_ns=4_000_000, sync_checkpoint_ns=20_000_000,
+                     sync_gc_plan_us=r["gc_plan_us"], sync_gc_audit_us=r["gc_audit_us"],
+                     sync_cpu_ns=65_000_000)
+        self.write()
+
+    def test_sync_phases(self):
+        # Worker CPU can exceed wall time. Checkpoints and GC can overlap a drain.
+        self.phases()
+        self.assertEqual(trace.verify(self.csv)[0]["sync_cpu_ns"], 65_000_000)
+        for key, value in (("stage_tree_cache", 2), ("stage_tree_cache", 0), ("edit_hits", -1),
+                           ("edit_misses", "NaN"), ("sync_cpu_ns", 0), ("sync_gc_plan_us", 1),
+                           ("sync_gc_audit_us", 1), ("sync_checkpoint_ns", 25_000_001),
+                           ("sync_barrier_ns", 4_000_001), ("sync_drain_ns", 45_000_001)):
+            self.invalid(**{key: value})
+        self.invalid(sync_drain_ns=47_000_000, drain_ns=47_000_000)
+        self.invalid(sync_drain_ns=0, sync_barrier_ns=0)
+        self.invalid(stage_tree_cache=0, edit_hits=0, edit_misses=0)
+        self.write(self.fields[:-1])
+        with self.assertRaises(ValueError):
+            trace.verify(self.csv)
+        for r in self.rows:
+            r.update(stage_tree_cache=0, edit_hits=0)
+        self.write()
+        with self.assertRaises(ValueError):
+            trace.verify(self.csv)
+        for r in self.rows:
+            r.update(edit_misses=0)
+        self.write()
+        self.assertEqual(trace.metrics(trace.verify(self.csv))["edit_hits"], 0)
+
+    def test_slowest_sync_uses_one_row(self):
+        legacy = trace.metrics(trace.verify(self.csv))
+        self.assertEqual(legacy["worst_sync_drain_ms"], "")
+        self.phases()
+        self.rows[4].update(sync_wait_us=12_000, sync_cpu_ns=43_000_000, sync_checkpoint_ns=5_000_000)
+        self.rows[2].update(sync_us=55_000, sync_hold_us=55_001)
+        self.write()
+        result = trace.metrics(trace.verify(self.csv))
+        self.assertEqual(list(legacy), list(result))
+        self.assertEqual((result["edit_hits"], result["edit_misses"]), (48, 12))
+        self.assertEqual(result["sync_service_max_ms"], 55)
+        self.assertEqual(result["worst_sync_batch"], 5)
+        self.assertEqual(result["worst_sync_service_ms"], 50)
+        self.assertEqual(result["worst_sync_checkpoint_ms"], 5)
+        self.assertEqual(result["worst_sync_cpu_ms"], 43)
+        self.assertEqual(result["worst_sync_gc_plan_ms"], 0.5)
+
+    def test_one_slowest_request(self):
+        legacy = trace.metrics(trace.verify(self.csv))
+        self.phases()
+        self.fields += trace.REQUEST
+        for r in self.rows:
+            r.update(worst_request_index=11, worst_request_writer=2, worst_request_peers=1,
+                     worst_request_gate_us=40, worst_request_guard_us=60, worst_request_wait_us=100,
+                     worst_request_hold_us=60, worst_request_write_us=55,
+                     worst_request_gap_gc=0, worst_request_gap_drain=1, worst_request_own_gc=0)
+        self.rows[1].update(request_max_us=170, worst_request_hold_us=70, worst_request_index=33)
+        self.rows[2].update(wait_max_us=120, wait_drain_max_us=120, gate_max_us=90)
+        self.write()
+        result = trace.metrics(trace.verify(self.csv))
+        self.assertEqual(list(legacy), list(result))
+        self.assertEqual(legacy["worst_request_gate_ms"], "")
+        self.assertEqual((result["worst_request_batch"], result["worst_request_index"]), (2, 33))
+        self.assertEqual((result["wait_max_ms"], result["worst_request_wait_ms"]), (0.12, 0.1))
+        self.assertEqual((result["hold_max_ms"], result["worst_request_hold_ms"]), (0.08, 0.07))
+        for k, v in (("index", 4096), ("writer", 4), ("peers", 7), ("gate_us", 21),
+                     ("guard_us", 62), ("wait_us", 99), ("hold_us", 80), ("write_us", 61),
+                     ("gap_gc", 1), ("gap_drain", 0), ("own_gc", 1)):
+            self.invalid(**{"worst_request_" + k: v})
 
     def test_queue(self):
         for key, value in (("fair", 1), ("grace_ms", 21), ("passes", 5000), ("pending_peak", 5),

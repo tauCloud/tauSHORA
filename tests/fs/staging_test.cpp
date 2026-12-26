@@ -496,6 +496,7 @@ void packed_tree_cache()
         rejects([&] { fs.enable_staging(t.device, true); });
         t.media = std::make_shared<media_image>("cached", 16_MiB);
         t.device = std::make_shared<memory_device>(t.media, t.scheduler);
+        check(!fs.tree_stats().edit_hits && !fs.tree_stats().edit_misses, "no edit cache before staging");
         fs.enable_staging(t.device, true);
         check(fs.staging_stats().cache_edits && fs.staging_stats().threshold == 8_MiB, "original staging watermark");
         for (unsigned pass = 0; pass < 2; ++pass)
@@ -531,6 +532,7 @@ void packed_tree_cache()
             fs.sync();
             check(
                 !fs.staging_stats().dirty && fs.tree_stats().edit_hits > before.edit_hits
+                    && fs.tree_stats().edit_misses > before.edit_misses
                     && fs.tree_stats().unchanged_nodes > before.unchanged_nodes,
                 "verified decoded paths and unchanged ancestors reused during packed writeback"
             );

@@ -53,3 +53,38 @@ The trace does not contain a pooled request P99. `sync_max_ms` and
 sync. `sync_service_max_ms` and `sync_service_ge_s` use the filesystem
 call alone. Request wait and hold exceedances can overlap. Moved and
 drained totals are bytes and GC planning and audit times are cumulative.
+
+### Comparing edit cache and sync phases
+
+Pass `--stage-tree-cache` to enable reuse of verified nodes within
+a packed Format 3 edit. The default remains off. Keep the writer count,
+queue policy, batch count and geometry fixed when comparing runs.
+`edit_hits` and `edit_misses` are batch deltas for these lookups only.
+A read of an already modified node in the transaction bypasses this
+cache. Both counters remain zero when this option is off.
+
+The sync sample starts after foreground admission and the final worker
+gap. `sync_us` measures wall time around the call, including the two
+process CPU clock reads. `sync_cpu_ns` includes helper threads and can
+exceed wall time. `sync_drain_ns` and `sync_barrier_ns` measure successive
+phases inside the call. `sync_checkpoint_ns`, `sync_gc_plan_us` and
+`sync_gc_audit_us` count work during the same sync and may overlap these
+phases. Never add them to drain and barrier time. The fields without
+the sync prefix still cover the entire batch.
+
+The `--csv` comparison also accepts old traces, leaving missing fields
+blank. The `worst_sync_*` fields describe the first batch attaining
+`sync_max_ms` (wait plus hold), even when a different sync had the
+highest service time.
+
+For each batch the `worst_request_*` columns retain one write with the
+largest wait plus hold, taking the first in lock order on a tie. Both
+`index` (within the batch) and `writer` are zero-based. Gate plus guard
+gives its wait. Write service is part of its hold. Both gap flags may be
+set for the same worker gap. The aggregate wait distribution assigns
+such gaps to GC. These flags describe only the immediately preceding
+gap, even when an earlier operation contributed to the wait.
+
+The comparison takes the matching fields from the first batch attaining
+`request_max_ms`, independently of the slowest sync. It converts the
+request times to milliseconds.

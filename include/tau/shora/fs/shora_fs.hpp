@@ -143,6 +143,7 @@ public:
         std::uint32_t max_height = 0;
         std::size_t overlap_bitmap_bytes = 0;
         std::uint64_t split_cache_hits = 0, split_cache_misses = 0, split_cache_rejects = 0, split_cache_bytes = 0;
+        std::uint64_t edit_misses = 0;
     };
 
     tree_statistics tree_stats() const

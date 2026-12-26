@@ -8,6 +8,7 @@
 #include <charconv>
 #include <chrono>
 #include <climits>
+#include <ctime>
 #include <future>
 #include <iomanip>
 #include <iostream>
@@ -26,13 +27,21 @@ constexpr unsigned calls = 4096, zones = 40;
 
 struct config
 {
-    bool smoke = false, hot = false, fair = false, adaptive = false;
+    bool smoke = false, hot = false, fair = false, adaptive = false, cache_edits = false;
     unsigned batches = 0, writers = 1;
 };
 
 double us(timer::time_point first, timer::time_point last)
 {
     return std::chrono::duration<double, std::micro>(last - first).count();
+}
+
+// Process time includes helper threads. It need not fit inside wall time.
+std::uint64_t process_cpu_ns()
+{
+    timespec t{};
+    check(!clock_gettime(CLOCK_PROCESS_CPUTIME_ID, &t), "process CPU clock");
+    return static_cast<std::uint64_t>(t.tv_sec) * 1'000'000'000 + t.tv_nsec;
 }
 
 struct work
@@ -167,7 +176,8 @@ struct interval
         }
     }
 
-    void emit() const
+    // Keep the first slowest request in actual lock acquisition order.
+    std::size_t emit() const
     {
         std::vector<double> times;
         times.reserve(calls);
@@ -188,6 +198,7 @@ struct interval
         double max_write_gc = 0;
         double max_write_other = 0;
         double max_request = 0;
+        std::size_t worst = 0;
         unsigned gap_gc = 0;
         unsigned gap_drain = 0;
         unsigned direct_gc = 0;
@@ -206,8 +217,12 @@ struct interval
             gap_drain += !e.gap_gc && e.gap_drain;
             direct_gc += e.own_gc;
             const auto elapsed = e.wait + e.hold;
+            if (elapsed > max_request)
+            {
+                max_request = elapsed;
+                worst = times.size();
+            }
             times.push_back(elapsed);
-            max_request = std::max(max_request, elapsed);
             slow += elapsed >= 1e6;
             streak = e.writer == last ? streak + 1 : 1;
             last = e.writer;
@@ -218,6 +233,7 @@ struct interval
                   << ',' << max_peers << ',' << max_busy_run << ',' << gap_gc << ',' << gap_drain << ',' << direct_gc
                   << ',' << max_wait_gc << ',' << max_wait_drain << ',' << max_wait_other << ',' << max_write_gc << ','
                   << max_write_other;
+        return worst;
     }
 };
 
@@ -250,7 +266,7 @@ void run(config c)
         fs.enable_append_batching(true);
         a->set_index_cache_pages(index_id, 65536);
         a->set_index_cache_pages("native/checksums", 8192);
-        fs.enable_staging(std::make_shared<v9_scratch>("file", 512_MiB));
+        fs.enable_staging(std::make_shared<v9_scratch>("file", 512_MiB), c.cache_edits);
         const auto ino = fs.create("large").ino;
         byte_buffer zeros(1_MiB);
         for (std::uint64_t offset = 0; offset < length; offset += zeros.size())
@@ -277,7 +293,12 @@ void run(config c)
         std::cout << ",capacity,live,written,staged,replaced,stage_peak,stage_paced,raid_staged,gc_plan_us,gc_audit_us,"
                      "drain_ns,barrier_ns,checkpoint_ns,member_data_bytes,member_meta_bytes,peak_kib,"
                      "fair,adaptive,grace_ms,pending_peak,passes,sync_gate_us,peers_p99,peers_ge_writers,"
-                     "gate_p99_us,gate_max_us,guard_p99_us,guard_max_us\n";
+                     "gate_p99_us,gate_max_us,guard_p99_us,guard_max_us,"
+                     "stage_tree_cache,edit_hits,edit_misses,sync_drain_ns,sync_barrier_ns,sync_checkpoint_ns,"
+                     "sync_gc_plan_us,sync_gc_audit_us,sync_cpu_ns,"
+                     "worst_request_index,worst_request_writer,worst_request_peers,worst_request_gate_us,"
+                     "worst_request_guard_us,worst_request_wait_us,worst_request_hold_us,worst_request_write_us,"
+                     "worst_request_gap_gc,worst_request_gap_drain,worst_request_own_gc\n";
         sample previous(fs, *a, rig);
         work last(fs);
         auto start = timer::now();
@@ -368,7 +389,28 @@ void run(config c)
             const auto arrival = timer::now();
             auto admitted = arrival;
             auto guard = acquire(admitted);
-            const auto sync = row.measure(fs, last, row.sync, arrival, timer::now(), [] {}, [&] { fs.sync(); });
+            const auto locked = timer::now();
+            // Exclude the last worker gap from sync. Sample the array only
+            // here, never on the per-write path. sync_us remains wall time.
+            const auto prior = fs.work_counters();
+            const auto checkpoint = a->concurrency_stats().checkpoint_ns;
+            std::uint64_t cpu = 0;
+            const auto sync = row.measure(
+                fs,
+                last,
+                row.sync,
+                arrival,
+                locked,
+                [] {},
+                [&]
+                {
+                    const auto begin = process_cpu_ns();
+                    fs.sync();
+                    cpu = process_cpu_ns() - begin;
+                }
+            );
+            const auto done = fs.work_counters();
+            const auto checkpoints = a->concurrency_stats().checkpoint_ns - checkpoint;
             const auto elapsed = us(start, timer::now()) / 1000;
             if (batch + 1 == c.batches)
             {
@@ -401,7 +443,7 @@ void run(config c)
             check(!getrusage(RUSAGE_SELF, &usage), "getrusage");
             std::cout << c.smoke << ',' << c.hot << ',' << c.writers << ',' << batch + 1 << ',' << calls << ','
                       << elapsed << ',' << calls * page * 1000.0 / elapsed / 1_MiB;
-            row.emit();
+            const auto worst = row.emit();
             std::cout << ',' << sync.wait << ',' << sync.hold << ',' << sync.service << ',' << sync.gap_gc << ','
                       << sync.gap_drain << ',' << sync.own_gc;
             row.worker.emit();
@@ -419,7 +461,17 @@ void run(config c)
             std::cout << ',' << c.fair << ',' << c.adaptive << ',' << gate.grace().count() << ',' << gate.peak() << ','
                       << passes - previous_passes << ',' << us(arrival, admitted);
             row.emit_gate(c.writers);
-            std::cout << '\n' << std::flush;
+            check(t.cache_edits == c.cache_edits && done.syncs == prior.syncs + 1, "invalid sync sample");
+            std::cout << ',' << t.cache_edits << ',' << after.tree.edit_hits - previous.tree.edit_hits << ','
+                      << after.tree.edit_misses - previous.tree.edit_misses << ',' << done.drain_ns - prior.drain_ns
+                      << ',' << done.barrier_ns - prior.barrier_ns << ',' << checkpoints << ','
+                      << done.gc_plan_us - prior.gc_plan_us << ',' << done.gc_audit_us - prior.gc_audit_us << ','
+                      << cpu;
+            const auto& e = row.writes[worst];
+            std::cout << ',' << worst << ',' << e.writer << ',' << e.peers << ',' << e.gate_us << ',' << e.guard_us
+                      << ',' << e.wait << ',' << e.hold << ',' << e.service << ',' << e.gap_gc << ',' << e.gap_drain
+                      << ',' << e.own_gc << '\n'
+                      << std::flush;
             previous_passes = passes;
             previous = after;
         }
@@ -435,8 +487,8 @@ void run(config c)
 int main(int argc, char** argv)
 try
 {
-    constexpr auto usage =
-        "usage: shora_fs_maintenance [--smoke] [--hot] [--writers 1|2|4|8] [--fair|--adaptive] [--batches N]\n";
+    constexpr auto usage = "usage: shora_fs_maintenance [--smoke] [--hot] [--writers 1|2|4|8] [--fair|--adaptive] "
+                           "[--stage-tree-cache] [--batches N]\n";
     config c;
     bool set = false;
     for (int i = 1; i < argc; ++i)
@@ -457,6 +509,10 @@ try
         else if (option == "--smoke" && !c.smoke)
         {
             c.smoke = true;
+        }
+        else if (option == "--stage-tree-cache" && !c.cache_edits)
+        {
+            c.cache_edits = true;
         }
         else if (option == "--hot" && !c.hot)
         {

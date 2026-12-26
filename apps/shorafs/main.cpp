@@ -1385,6 +1385,10 @@ int main(int argc, char** argv)
                 {
                     std::cerr << R"(,"tier_recent_writes":1)";
                 }
+                if (s.cache_edits)
+                {
+                    std::cerr << R"(,"edit_misses":)" << tree.edit_misses;
+                }
                 std::cerr << R"(,"read_ahead_bytes":)" << frontend.read_ahead << R"(,"split_cache_bytes":)"
                           << tree.split_cache_bytes << R"(,"split_cache_hits":)" << tree.split_cache_hits
                           << R"(,"split_cache_misses":)" << tree.split_cache_misses << R"(,"split_cache_rejects":)"
