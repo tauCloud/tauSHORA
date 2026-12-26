@@ -125,6 +125,9 @@ bool ring_checks(std::shared_ptr<linux_zoned_device>& d, const std::string& path
     io::engine engine; // automatic: Linux members get io_uring
     auto& data = engine.queue_for(d);
     check(data.depth() == 32, "automatic gives a Linux member an io_uring queue");
+    // The queue already exists. Enabling the member must cover future
+    // physical attempts from both queues and their synchronous helpers.
+    d->io_timing().enable();
     const auto& g = d->geometry();
     const std::size_t block = g.block_size;
     const auto zone = g.zone_blocks * block;
@@ -213,6 +216,29 @@ bool ring_checks(std::shared_ptr<linux_zoned_device>& d, const std::string& path
     check(
         doomed[0].result.code() == errc::io && doomed[1].result.code() == errc::read_only && !d->write_enabled(),
         "a kernel write failure stops the band's queued writes"
+    );
+    const auto counters = d->io_timing().snapshot();
+    const auto attempts = [&](member_io_op op) { return counters[static_cast<std::size_t>(op)]; };
+    const auto writes_done = attempts(member_io_op::data_write);
+    check(
+        writes_done.calls == 9 && writes_done.failures == 1 && writes_done.failed_bytes == block
+            && writes_done.bytes == 15 * block && writes_done.total_ns >= writes_done.max_ns && writes_done.max_ns,
+        "count the kernel failure once and exclude both preflight refusals"
+    );
+    check(
+        attempts(member_io_op::data_fua).calls == 3 && attempts(member_io_op::data_fua).bytes == 3 * block
+            && attempts(member_io_op::data_read).calls == 2 && attempts(member_io_op::data_read).bytes == 16 * block,
+        "aligned ring reads and durable writes"
+    );
+    check(
+        attempts(member_io_op::metadata_fua).bytes == 2 * block && attempts(member_io_op::metadata_write).bytes == block
+            && attempts(member_io_op::metadata_read).bytes == 10 * block,
+        "shared timing includes the helper's aligned metadata RMW exactly once"
+    );
+    check(
+        attempts(member_io_op::flush).calls == 1 && attempts(member_io_op::zone_reset).calls == 1
+            && attempts(member_io_op::zone_finish).calls == 1 && attempts(member_io_op::zone_report).calls,
+        "ring flush and zone commands through the helper"
     );
     engine.release(d.get());
     engine.release(d->metadata().get());
@@ -311,6 +337,9 @@ int main(int argc, char** argv)
         std::fill(expected.begin() + 509, expected.begin() + 4612, 91);
         check(meta->read(0, 8192) == expected, "unaligned metadata preserves both neighboring sectors");
         check(d->nonempty_zones().empty(), "empty inventory after format");
+        const auto disabled = d->io_timing().snapshot();
+        check(std::ranges::none_of(disabled, [](const auto& op) { return op.calls; }), "member timing defaults off");
+        d->io_timing().enable();
         rejects([&] { d->report_zone(4); });
 #ifdef TAUSHORA_TEST_REPORT_BUDGET
         batch_reports = 0;
@@ -376,6 +405,20 @@ int main(int argc, char** argv)
         d->manage_zone(0, zone_op::reset);
         check(d->report_zones()[0].wp == 0 && d->report_zones()[0].state == zone_state::empty, "reset state");
         check(!d->nonempty_zones().contains(0), "reset removes the physical band from inventory");
+        for (auto op :
+             {member_io_op::data_read,
+              member_io_op::data_write,
+              member_io_op::flush,
+              member_io_op::zone_report,
+              member_io_op::zone_open,
+              member_io_op::zone_close,
+              member_io_op::zone_finish,
+              member_io_op::zone_reset})
+        {
+            const auto stat = d->io_timing().snapshot()[static_cast<std::size_t>(op)];
+            check(stat.calls && stat.total_ns >= stat.max_ns && stat.max_ns, "missing synchronous member attempt");
+        }
+        d->io_timing().enable(false);
         byte_buffer run(capacity, 113);
         run.back() = 114;
         rejects([&] { d->write(0, run); }); // Single-command API retains its 2 MiB limit.

@@ -109,17 +109,19 @@ void bounds(std::uint64_t offset, std::size_t count, std::uint64_t size, std::si
     );
 }
 
-void direct_read(int fd, std::uint64_t offset, void* buffer, std::size_t length)
+void direct_read(int fd, std::uint64_t offset, void* buffer, std::size_t length, member_io_view view)
 {
+    member_io_timer timer(view.timing);
     ssize_t n;
     do
     {
         n = ::pread(fd, buffer, length, static_cast<off_t>(offset));
     } while (n < 0 && errno == EINTR);
+    timer.finish(view.read(), length, n);
     require(std::cmp_equal(n, length), errc::io, n < 0 ? failure("direct pread") : "short direct read");
 }
 
-byte_buffer read_bytes(int fd, std::uint64_t offset, std::size_t count, std::uint32_t sector)
+byte_buffer read_bytes(int fd, std::uint64_t offset, std::size_t count, std::uint32_t sector, member_io_view view = {})
 {
     if (!count)
     {
@@ -130,19 +132,20 @@ byte_buffer read_bytes(int fd, std::uint64_t offset, std::size_t count, std::uin
     end = checked_add(end, sector - 1) / sector * sector;
     auto length = static_cast<std::size_t>(end - begin);
     aligned_buffer buffer(length);
-    direct_read(fd, begin, buffer.pointer, length);
+    direct_read(fd, begin, buffer.pointer, length, view);
     auto* p = static_cast<std::uint8_t*>(buffer.pointer) + offset - begin;
     return {p, p + count};
 }
 
-void persist(int fd);
+void persist(int fd, member_io_timing* timing = nullptr);
 
 void write_bytes(
     int fd,
     std::uint64_t offset,
     std::span<const std::uint8_t> bytes,
     std::uint32_t sector,
-    bool durable = false
+    bool durable = false,
+    member_io_view view = {}
 )
 {
     if (bytes.empty())
@@ -156,7 +159,7 @@ void write_bytes(
     aligned_buffer buffer(length);
     if (begin != offset || length != bytes.size())
     {
-        auto old = read_bytes(fd, begin, length, sector);
+        auto old = read_bytes(fd, begin, length, sector, view);
         std::memcpy(buffer.pointer, old.data(), length);
     }
     std::memcpy(static_cast<std::uint8_t*>(buffer.pointer) + offset - begin, bytes.data(), bytes.size());
@@ -165,7 +168,9 @@ void write_bytes(
     if (durable)
     {
         iovec vec{buffer.pointer, length};
+        member_io_timer timer(view.timing);
         const auto n = ::pwritev2(fd, &vec, 1, static_cast<off_t>(begin), RWF_DSYNC);
+        timer.finish(view.write(true), length, n);
         if (std::cmp_equal(n, length))
         {
             return;
@@ -176,36 +181,42 @@ void write_bytes(
             n < 0 ? failure("durable direct write") : "short durable direct write"
         );
     }
+    member_io_timer timer(view.timing);
     auto n = ::pwrite(fd, buffer.pointer, length, static_cast<off_t>(begin));
+    timer.finish(view.write(false), length, n);
     require(std::cmp_equal(n, length), errc::io, n < 0 ? failure("direct pwrite") : "short direct write");
     if (durable)
     {
-        persist(fd);
+        persist(fd, view.timing);
     }
 }
 
-void persist(int fd)
+void persist(int fd, member_io_timing* timing)
 {
+    member_io_timer timer(timing);
     int n;
     do
     {
         n = ::fsync(fd);
     } while (n < 0 && errno == EINTR);
+    timer.finish(member_io_op::flush, 0, n);
     require(n == 0, errc::io, failure("block-device fsync"));
 }
 
-std::vector<blk_zone> report(int fd, std::uint64_t sector, std::uint32_t count)
+std::vector<blk_zone> report(int fd, std::uint64_t sector, std::uint32_t count, member_io_timing* timing = nullptr)
 {
     require(count && count <= 64, errc::bounds, "invalid Linux report batch");
     std::vector<std::uint64_t> bytes((sizeof(blk_zone_report) + count * sizeof(blk_zone) + 7) / 8);
     auto* r = reinterpret_cast<blk_zone_report*>(bytes.data());
     r->sector = sector;
     r->nr_zones = count;
+    member_io_timer timer(timing);
     int n;
     do
     {
         n = ioctl(fd, BLKREPORTZONE, r);
     } while (n < 0 && errno == EINTR);
+    timer.finish(member_io_op::zone_report, 0, n);
     require(n == 0, errc::io, failure("BLKREPORTZONE"));
     require(
         r->nr_zones && r->nr_zones <= count && (r->flags & BLK_ZONE_REP_CAPACITY),
@@ -343,6 +354,7 @@ struct linux_zoned_device::state_data
     std::string id;
     linux_layout layout;
     mutable std::mutex mutex;
+    mutable member_io_timing timing;
     // Only the exclusive writer may reuse this inventory. Reopen starts cold.
     std::map<std::uint32_t, physical_zone> nonempty;
     bool inventory_valid = false;
@@ -419,8 +431,12 @@ struct linux_zoned_device::state_data
         while (result.size() < count)
         {
             auto start = (layout.conventional_bytes + (first + result.size()) * zone_bytes()) / 512;
-            auto batch =
-                report(fd, start, static_cast<std::uint32_t>(std::min<std::size_t>(64, count - result.size())));
+            auto batch = report(
+                fd,
+                start,
+                static_cast<std::uint32_t>(std::min<std::size_t>(64, count - result.size())),
+                &timing
+            );
             for (const auto& z : batch)
             {
                 require(
@@ -650,6 +666,7 @@ struct linux_zoned_device::state_data
 class linux_zoned_device::metadata_impl final
     : public storage_device
     , public direct_access
+    , public member_io_source
 {
     std::shared_ptr<state_data> state_;
 
@@ -657,6 +674,11 @@ public:
     explicit metadata_impl(std::shared_ptr<state_data> state)
         : state_(std::move(state))
     {
+    }
+
+    member_io_timing& io_timing() const noexcept override
+    {
+        return state_->timing;
     }
 
     const std::string& identity() const override
@@ -686,7 +708,14 @@ public:
         bounds(offset, bytes.size(), size());
         try
         {
-            write_bytes(state_->fd, labels_size + offset, bytes, state_->layout.geometry.block_size, true);
+            write_bytes(
+                state_->fd,
+                labels_size + offset,
+                bytes,
+                state_->layout.geometry.block_size,
+                true,
+                {&state_->timing, true}
+            );
         }
         catch (...)
         {
@@ -705,7 +734,13 @@ public:
     {
         std::scoped_lock lock(state_->mutex);
         bounds(offset, count, size());
-        return read_bytes(state_->fd, labels_size + offset, count, state_->layout.geometry.block_size);
+        return read_bytes(
+            state_->fd,
+            labels_size + offset,
+            count,
+            state_->layout.geometry.block_size,
+            {&state_->timing, true}
+        );
     }
 
     void write(std::uint64_t offset, std::span<const std::uint8_t> bytes) override
@@ -715,7 +750,14 @@ public:
         bounds(offset, bytes.size(), size());
         try
         {
-            write_bytes(state_->fd, labels_size + offset, bytes, state_->layout.geometry.block_size);
+            write_bytes(
+                state_->fd,
+                labels_size + offset,
+                bytes,
+                state_->layout.geometry.block_size,
+                false,
+                {&state_->timing, true}
+            );
         }
         catch (...)
         {
@@ -730,7 +772,7 @@ public:
         require(state_->can_write(), errc::read_only, "Linux metadata is read-only or needs recovery");
         try
         {
-            persist(state_->fd);
+            persist(state_->fd, &state_->timing);
         }
         catch (...)
         {
@@ -872,6 +914,11 @@ std::shared_ptr<linux_zoned_device> linux_zoned_device::open(const std::string& 
     return std::shared_ptr<linux_zoned_device>(new linux_zoned_device(std::move(state)));
 }
 
+member_io_timing& linux_zoned_device::io_timing() const noexcept
+{
+    return state_->timing;
+}
+
 const std::string& linux_zoned_device::identity() const
 {
     return state_->id;
@@ -897,7 +944,13 @@ byte_buffer linux_zoned_device::read(std::uint64_t offset, std::size_t count) co
 {
     // Geometry and fd are immutable for the lifetime of this pinned adapter.
     bounds(offset, count, size());
-    return read_bytes(state_->fd, state_->layout.conventional_bytes + offset, count, geometry().block_size);
+    return read_bytes(
+        state_->fd,
+        state_->layout.conventional_bytes + offset,
+        count,
+        geometry().block_size,
+        {&state_->timing}
+    );
 }
 
 std::vector<physical_zone> linux_zoned_device::report_zones() const
@@ -951,7 +1004,13 @@ void linux_zoned_device::verify_run(std::uint64_t offset, std::span<const std::u
         "verification outside Linux zone capacity"
     );
     aligned_buffer buffer(expected.size());
-    direct_read(state_->fd, state_->layout.conventional_bytes + offset, buffer.pointer, expected.size());
+    direct_read(
+        state_->fd,
+        state_->layout.conventional_bytes + offset,
+        buffer.pointer,
+        expected.size(),
+        {&state_->timing}
+    );
     require(
         std::memcmp(buffer.pointer, expected.data(), expected.size()) == 0,
         errc::corrupt,
@@ -977,7 +1036,14 @@ void linux_zoned_device::write_run(std::uint64_t offset, std::span<const std::ui
     const auto index = state_->reserve(offset, bytes.size());
     try
     {
-        write_bytes(state_->fd, state_->layout.conventional_bytes + offset, bytes, geometry().block_size, durable);
+        write_bytes(
+            state_->fd,
+            state_->layout.conventional_bytes + offset,
+            bytes,
+            geometry().block_size,
+            durable,
+            {&state_->timing}
+        );
     }
     catch (...)
     {
@@ -993,7 +1059,7 @@ void linux_zoned_device::flush()
     require(state_->can_write(), errc::read_only, "Linux device is read-only or needs recovery");
     try
     {
-        persist(state_->fd);
+        persist(state_->fd, &state_->timing);
     }
     catch (...)
     {
@@ -1009,12 +1075,14 @@ void linux_zoned_device::manage_zone(std::uint32_t index, zone_op operation)
     auto before = state_->observe(index);
     auto next = before;
     unsigned long command = 0;
+    member_io_op op;
     switch (operation)
     {
         case zone_op::open:
             require(before.state != zone_state::full, errc::invalid, "cannot open full Linux zone");
             next.state = zone_state::explicit_open;
             command = BLKOPENZONE;
+            op = member_io_op::zone_open;
             break;
         case zone_op::close:
             if (before.state != zone_state::implicit_open && before.state != zone_state::explicit_open)
@@ -1023,15 +1091,18 @@ void linux_zoned_device::manage_zone(std::uint32_t index, zone_op operation)
             }
             next.state = next.wp ? zone_state::closed : zone_state::empty;
             command = BLKCLOSEZONE;
+            op = member_io_op::zone_close;
             break;
         case zone_op::finish:
             next.state = zone_state::full;
             next.wp = geometry().capacity_blocks * geometry().block_size;
             command = BLKFINISHZONE;
+            op = member_io_op::zone_finish;
             break;
         case zone_op::reset:
             next = {};
             command = BLKRESETZONE;
+            op = member_io_op::zone_reset;
             break;
         default:
             throw error(errc::unsupported, "unknown Linux zone operation");
@@ -1043,7 +1114,10 @@ void linux_zoned_device::manage_zone(std::uint32_t index, zone_op operation)
     };
     try
     {
-        require(ioctl(state_->fd, command, &range) == 0, errc::io, failure("Linux zone management"));
+        member_io_timer timer(&state_->timing);
+        const auto status = ioctl(state_->fd, command, &range);
+        timer.finish(op, 0, status);
+        require(status == 0, errc::io, failure("Linux zone management"));
         if (state_->inventory_valid)
         {
             state_->observe(index);

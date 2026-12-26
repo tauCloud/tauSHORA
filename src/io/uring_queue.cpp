@@ -10,6 +10,7 @@
 // every request it was given: their buffers stay in use until then.
 //
 // Without the xmake option `uring`, make_uring_queue returns null and the engine falls back.
+#include <tau/shora/device/member_timing.hpp>
 #include "queues.hpp"
 
 #if defined(TAU_SHORA_URING)
@@ -49,6 +50,10 @@ public:
         , direct_(direct)
         , slots_(depth)
     {
+        if (auto* source = dynamic_cast<member_io_source*>(device_.get()))
+        {
+            timing_ = {&source->io_timing(), zoned_ == nullptr};
+        }
         free_.reserve(depth);
         for (std::uint32_t i = depth; i-- > 0;)
         {
@@ -193,6 +198,7 @@ private:
         std::uint64_t position = 0; // file offset from begin_*
         std::uint64_t token = 0;    // from begin_flush
         std::chrono::steady_clock::time_point start{};
+        member_io_timer timer{};
         bool begun = false; // the device accepted it; end_* follows
     };
 
@@ -451,6 +457,7 @@ private:
                 break;
         }
         io_uring_sqe_set_data64(sqe, index);
+        s.timer = member_io_timer(timing_.timing);
         if (state_.observer)
         {
             s.start = std::chrono::steady_clock::now();
@@ -466,6 +473,12 @@ private:
         {
             r.timing->finished = request_timing::clock::now();
         }
+        // Synchronous helpers instrument their adapter directly. Only
+        // a prepared descriptor request with a CQE reaches this path.
+        const auto op = r.op == opcode::read    ? timing_.read()
+                        : r.op == opcode::write ? timing_.write(r.fua)
+                                                : member_io_op::flush;
+        slots_[index].timer.finish(op, r.op == opcode::flush ? 0 : r.data.size(), result);
         if (state_.observer)
         {
             const auto elapsed = std::chrono::steady_clock::now() - slots_[index].start;
@@ -691,6 +704,7 @@ private:
     std::shared_ptr<storage_device> device_;
     zoned_device* zoned_;
     direct_access& direct_;
+    member_io_view timing_;
     int wake_fd_ = -1;
     std::uint64_t wake_value_ = 0; // the armed eventfd read's buffer
     bool armed_ = false;           // issuer only: the wake read is in the ring

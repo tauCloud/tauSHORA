@@ -1,0 +1,23 @@
+2026-12-26 Linux 7.0.0-44-generic QEMU TCG with isolated memory-backed null_blk devices
+TAU_SHORA_REQUIRE_URING=1 shora_tests "io uring queue"
+RUN io uring queue
+  journal FUA writes: 16 on the ring, 0 on the helper
+PASS 225 assertions
+PASS four-member RAID5 --pool-block: max_open=128 per member, max_active=0, 4Kn, direct 4K write/fsync and independent reopen
+PASS native ublk: physical 8/8, sysfs 6/6, last open, refusal, reset and reuse
+PASS native ublk: closed sibling leaves 5/5, data survives export reset
+PASS Linux adapter 512-byte sectors: 123 assertions; direct I/O, metadata RMW, exclusive open, budgets, full/reset, fork, bootstrap recovery; io_uring queue
+PASS Linux 512 mirror: process reopen, stripes/tails, translated overwrite, all 1-member loss combinations, absent-member replacement/pause/mutation/resume, stale member, reset/reuse; ublk=True
+PASS Linux 512 raid5: process reopen, stripes/tails, translated overwrite, all 1-member loss combinations, absent-member replacement/pause/mutation/resume, stale member, reset/reuse; ublk=True
+PASS Linux 512 raid6: process reopen, stripes/tails, translated overwrite, all 2-member loss combinations, absent-member replacement/pause/mutation/resume, stale member, reset/reuse; ublk=True
+PASS Linux pool 512 mirror: add group, stable growth, paused cross-group move, unrelated write, resume/readback, 4 independent maximum-loss combinations; ublk=True
+PASS Linux pool 512 raid5: add group, stable growth, paused cross-group move, unrelated write, resume/readback, 9 independent maximum-loss combinations; ublk=True
+PASS Linux pool 512 raid6: add group, stable growth, paused cross-group move, unrelated write, resume/readback, 36 independent maximum-loss combinations; ublk=True
+PASS Linux adapter 4096-byte sectors: 123 assertions; direct I/O, metadata RMW, exclusive open, budgets, full/reset, fork, bootstrap recovery; io_uring queue
+PASS Linux 4096 mirror: process reopen, stripes/tails, translated overwrite, all 1-member loss combinations, absent-member replacement/pause/mutation/resume, stale member, reset/reuse; ublk=True
+PASS Linux 4096 raid5: process reopen, stripes/tails, translated overwrite, all 1-member loss combinations, absent-member replacement/pause/mutation/resume, stale member, reset/reuse; ublk=True
+PASS Linux 4096 raid6: process reopen, stripes/tails, translated overwrite, all 2-member loss combinations, absent-member replacement/pause/mutation/resume, stale member, reset/reuse; ublk=True
+PASS Linux pool 4096 mirror: add group, stable growth, paused cross-group move, unrelated write, resume/readback, 4 independent maximum-loss combinations; ublk=True
+PASS Linux pool 4096 raid5: add group, stable growth, paused cross-group move, unrelated write, resume/readback, 9 independent maximum-loss combinations; ublk=True
+PASS Linux pool 4096 raid6: add group, stable growth, paused cross-group move, unrelated write, resume/readback, 36 independent maximum-loss combinations; ublk=True
+VM integration exit=0

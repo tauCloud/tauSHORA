@@ -1,5 +1,6 @@
 #pragma once
 #include <tau/shora/device/file_zoned.hpp>
+#include <tau/shora/device/member_timing.hpp>
 
 namespace tau::shora
 {
@@ -13,6 +14,7 @@ namespace tau::shora
 class linux_zoned_device final
     : public zoned_device
     , public direct_access
+    , public member_io_source
 {
 public:
     static std::shared_ptr<linux_zoned_device> create_empty(const std::string& path);
@@ -23,6 +25,8 @@ public:
         return metadata_;
     }
 
+    // Optional per-member counters shared by the metadata and data views.
+    member_io_timing& io_timing() const noexcept override;
     const std::string& identity() const override;
     std::uint64_t size() const override;
     const physical_geometry& geometry() const override;

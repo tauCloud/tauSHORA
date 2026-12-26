@@ -1,7 +1,12 @@
+#include <tau/shora/device/member_timing.hpp>
 #include "../support/cases.hpp"
 #include "../support/fixtures.hpp"
 
+#include <atomic>
+#include <cerrno>
+#include <chrono>
 #include <ranges>
+#include <thread>
 
 namespace tau::shora::test
 {
@@ -178,8 +183,92 @@ void physical_zone_tests()
     }
 }
 
+namespace
+{
+void member_timing_tests()
+{
+    using enum member_io_op;
+    member_io_timing timing;
+    const member_io_view metadata{&timing, true};
+    const member_io_view data{&timing};
+    auto stats = [&](member_io_op op) { return timing.snapshot()[static_cast<std::size_t>(op)]; };
+    check(!timing.enabled(), "member timings start disabled");
+    member_io_timer disabled(&timing);
+    timing.enable();
+    disabled.finish(data.read(), 4096, 4096);
+    check(stats(data_read).calls == 0, "enabling does not time a previous request");
+    member_io_timer in_flight(&timing);
+    timing.enable(false);
+    std::this_thread::sleep_for(std::chrono::microseconds(100));
+    errno = EOPNOTSUPP;
+    in_flight.finish(metadata.write(true), 4096, -1);
+    check(errno == EOPNOTSUPP, "measuring a failed durable write preserves fallback errno");
+    in_flight.finish(metadata.write(true), 4096, 4096);
+    auto failed = stats(metadata_fua);
+    check(
+        failed.calls == 1 && failed.failures == 1 && failed.failed_bytes == 4096 && failed.bytes == 0
+            && failed.max_ns > 0 && failed.max_ns == failed.total_ns,
+        "in-flight samples recorded exactly once regardless of subsequent switch changes"
+    );
+    timing.enable();
+    member_io_timer(&timing).finish(metadata.read(), 8192, 4096);
+    member_io_timer(&timing).finish(metadata.write(false), 4096, 4096);
+    member_io_timer(&timing).finish(data.write(true), 8192, 8192);
+    const auto short_read = stats(metadata_read);
+    check(
+        short_read.failures == 1 && short_read.bytes == 0 && short_read.failed_bytes == 8192
+            && stats(metadata_write).bytes == 4096 && stats(data_fua).bytes == 8192,
+        "short transfers report the full failed request and member views use independent counters"
+    );
+    for (auto op : {flush, zone_report, zone_open, zone_close, zone_finish, zone_reset})
+    {
+        member_io_timer(&timing).finish(op, 0, 0);
+        member_io_timer(&timing).finish(op, 0, -1);
+        const auto result = stats(op);
+        check(
+            result.calls == 2 && result.failures == 1 && result.bytes == 0 && result.failed_bytes == 0,
+            "command samples never count transfer bytes"
+        );
+    }
+
+    constexpr std::size_t writers = 4;
+    constexpr std::size_t attempts = 1024;
+    std::atomic<std::size_t> active{writers};
+    std::vector<std::jthread> threads;
+    threads.reserve(writers);
+    for (std::size_t i = 0; i < writers; ++i)
+    {
+        threads.emplace_back(
+            [&]
+            {
+                for (std::size_t n = 0; n < attempts; ++n)
+                {
+                    member_io_timer(&timing).finish(data.write(false), 4096, n % 2 == 0 ? 4096 : -1);
+                }
+                --active;
+            }
+        );
+    }
+    bool coherent = true;
+    do
+    {
+        const auto sample = stats(data_write);
+        coherent = coherent && sample.failures <= sample.calls && sample.failed_bytes == sample.failures * 4096
+                   && sample.bytes == (sample.calls - sample.failures) * 4096 && sample.max_ns <= sample.total_ns;
+        std::this_thread::yield();
+    } while (active.load() != 0);
+    const auto writes = stats(data_write);
+    check(
+        coherent && writes.calls == writers * attempts && writes.failures == writers * attempts / 2
+            && stats(metadata_fua).calls == 1,
+        "concurrent snapshots preserve counts, byte partitions and lifetime peaks"
+    );
+}
+} // namespace
+
 void linux_guard_tests()
 {
+    member_timing_tests();
     temp_directory dir;
     auto path = (dir.path / "regular").string();
     auto file = file_device::create(path, checkpoint_store::media_size);

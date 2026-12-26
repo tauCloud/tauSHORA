@@ -1,6 +1,7 @@
 // RFC 0023 S1-10: the io_uring backend on regular files. Without the backend (the xmake option `uring`)
 // or when the kernel refuses io_uring, the cases check the fallback and say so.
 #include <tau/shora/device/file_device.hpp>
+#include <tau/shora/device/member_timing.hpp>
 #include <tau/shora/io/engine.hpp>
 #include "../support/cases.hpp"
 #include "../support/fixtures.hpp"
@@ -72,8 +73,16 @@ bool unavailable(const char* name)
 class banded_file final
     : public zoned_device
     , public direct_access
+    , public member_io_source
 {
+    mutable member_io_timing timing_;
+
 public:
+    member_io_timing& io_timing() const noexcept override
+    {
+        return timing_;
+    }
+
     static constexpr std::uint64_t band_bytes = 64_KiB;
     static constexpr std::uint64_t zone_mark = UINT64_MAX;
 
@@ -410,6 +419,8 @@ void uring_band_order()
     {
         return;
     }
+    auto& timing = device->io_timing();
+    timing.enable();
     constexpr std::size_t bands = 4;
     constexpr std::size_t per_band = 8;
     // Buffers 512-byte aligned for the ring, except every third, which the helper writes synchronously.
@@ -430,6 +441,16 @@ void uring_band_order()
     }
     drain(q, t, requests.size());
     check(device->max_per_band == 1, "one write in progress per band");
+    const auto stats = [&](member_io_op op) { return timing.snapshot()[static_cast<std::size_t>(op)]; };
+    const auto ordinary = stats(member_io_op::data_write);
+    const auto durable = stats(member_io_op::data_fua);
+    const auto paths = engine.paths();
+    check(
+        ordinary.calls + durable.calls == paths.ring_writes && durable.calls == paths.ring_fua
+            && ordinary.bytes == 4096 * ordinary.calls && durable.bytes == 4096 * durable.calls,
+        "only aligned ring writes are measured here, not helper dispatches"
+    );
+
     for (const auto& [band, offsets] : device->order)
     {
         check(offsets.size() == per_band && std::ranges::is_sorted(offsets), "each band in submission order");
@@ -476,6 +497,7 @@ void uring_band_order()
     // refused by the device and never reaches the kernel.
     {
         device->broken_fd = true;
+        const auto before_write = stats(member_io_op::data_write);
         const std::span<std::uint8_t> aligned(base, 4096);
         auto failing = make(io::opcode::write, 5 * banded_file::band_bytes, aligned, t, true);
         auto next = make(io::opcode::write, 5 * banded_file::band_bytes + 4096, aligned, t);
@@ -489,6 +511,12 @@ void uring_band_order()
             "a kernel write failure stops the band's queued writes"
         );
         check(device->read(next.offset, 4096) == byte_buffer(4096), "the refused write never reached the file");
+        const auto fua = stats(member_io_op::data_fua);
+        check(
+            fua.failures == 1 && fua.failed_bytes == 4096
+                && stats(member_io_op::data_write).calls == before_write.calls,
+            "kernel errors are measured and pre-submission refusals are excluded"
+        );
     }
     byte_buffer bytes(4096, 9);
 
@@ -512,6 +540,7 @@ void uring_band_order()
     after.add_write(q, 2 * banded_file::band_bytes + 4096, bytes, false);
     after.add(q, io::opcode::flush);
     after.run();
+    check(stats(member_io_op::flush).calls == 1, "ring flush measured once");
     check(device->read(2 * banded_file::band_bytes + 4096, 4096) == bytes, "the engine serves new batches");
 }
 
@@ -532,8 +561,16 @@ void failed_ring_write_sticks()
 class sector_file final
     : public storage_device
     , public direct_access
+    , public member_io_source
 {
+    mutable member_io_timing timing_;
+
 public:
+    member_io_timing& io_timing() const noexcept override
+    {
+        return timing_;
+    }
+
     explicit sector_file(std::shared_ptr<file_device> file)
         : file_(std::move(file))
     {
@@ -613,6 +650,36 @@ private:
     std::shared_ptr<file_device> file_;
 };
 
+void uring_member_short_read()
+{
+    if (unavailable("uring member short read"))
+    {
+        return;
+    }
+    temp_directory dir;
+    const auto file = file_device::create((dir.path / "member").string(), 8192);
+    auto device = std::make_shared<sector_file>(file);
+    io::engine engine(io::backend::uring);
+    auto& q = engine.queue_for(device);
+    device->io_timing().enable();
+    alignas(4096) std::array<std::uint8_t, 8192> bytes{};
+    tally t;
+    auto request = make(io::opcode::read, 0, bytes, t);
+    q.submit(request);
+    drain(q, t, 1);
+    check(request.result.has_value(), "metadata read succeeds before truncation");
+    check(::ftruncate(file->descriptor(), file_device::data_offset + 4096) == 0, "truncate regular test file");
+    request = make(io::opcode::read, 0, bytes, t);
+    q.submit(request);
+    drain(q, t, 2);
+    const auto stats = device->io_timing().snapshot()[static_cast<std::size_t>(member_io_op::metadata_read)];
+    check(
+        request.result.code() == errc::io && stats.calls == 2 && stats.failures == 1 && stats.bytes == 8192
+            && stats.failed_bytes == 8192,
+        "a short ring read is a failed physical request"
+    );
+}
+
 // S1-12a: journal groups are encoded into sector-aligned pool buffers (7.3), so members that submit through
 // io_uring take the journal's FUA writes on their rings, not on their helper threads.
 void uring_journal_writes()
@@ -651,6 +718,10 @@ void uring_journal_writes()
     options.io = engine;
     stripe_array
         array(checkpoint_store::create(metadata, {raid_layout::raid5, 3}, "uring"), data, 2, 1024, false, options);
+    for (const auto& member : metadata)
+    {
+        dynamic_cast<member_io_source&>(*member).io_timing().enable();
+    }
     const auto before = engine->paths();
     for (int i = 0; i < 8; ++i)
     {
@@ -662,6 +733,16 @@ void uring_journal_writes()
     const auto helper = after.helper_fua - before.helper_fua;
     std::cout << "  journal FUA writes: " << ring << " on the ring, " << helper << " on the helper\n";
     check(ring >= 16 && helper == 0, "journal FUA writes take the ring");
+    std::uint64_t calls = 0;
+    for (const auto& member : metadata)
+    {
+        const auto stats = dynamic_cast<member_io_source&>(*member)
+                               .io_timing()
+                               .snapshot()[static_cast<std::size_t>(member_io_op::metadata_fua)];
+        check(stats.calls > 0 && stats.failures == 0 && stats.bytes > 0, "journal FUA reaches each metadata view");
+        calls += stats.calls;
+    }
+    check(calls == ring, "journal FUA per-member samples agree with engine ring paths");
 }
 } // namespace
 
@@ -670,6 +751,7 @@ void io_uring_tests()
     failed_ring_write_sticks();
     uring_file_queue();
     uring_band_order();
+    uring_member_short_read();
     uring_journal_writes();
 }
 } // namespace tau::shora::test
