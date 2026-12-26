@@ -112,6 +112,8 @@ is never overwritten by `--stage`, even after a failed mount.
   pressure. It can fill short gaps with checked data in a dense range.
   For staging areas of at least 16 MiB, the worker starts at 8 MiB
   dirty and adapts the trigger to 4–8 MiB using measured drain cost.
+  Small packed writes contribute to a [512 KiB sample](shorafs-t1-service.md)
+  across successful publications, excluding idle time and failed attempts.
   When the backlog exceeds the trigger by at least 2 MiB, the next
   eligible write helps drain up to 1 MiB. This trades some write
   latency for less work at sync. The worker and foreground share a mutex.

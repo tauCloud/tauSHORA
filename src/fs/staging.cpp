@@ -115,18 +115,25 @@ shora_fs::staging::staging(std::shared_ptr<storage_device> scratch)
 
 void shora_fs::staging::observe(std::uint64_t bytes, clock::duration elapsed)
 {
-    if (!paced() || bytes < 512_KiB)
+    if (!paced() || !bytes)
+    {
+        return;
+    }
+    // A full pack of 64 isolated pages is only 256 KiB. Accumulate
+    // successful publications across worker and sync calls, excluding
+    // the idle time between them. Bound the numerator before scaling.
+    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
+    sample_bytes += bytes;
+    sample_ns = std::min<std::uint64_t>(10'000'000'000ULL, sample_ns + ns);
+    if (sample_bytes < 512_KiB)
     {
         return;
     }
     // Target about 100 ms of publication work. One slow seek or GC
     // must not permanently collapse the coalescing window.
-    const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(elapsed).count();
-    const auto sample = std::clamp<std::uint64_t>(
-        std::min<std::uint64_t>(ns, 10'000'000'000ULL) * 1_MiB / bytes,
-        1'000'000,
-        100'000'000
-    );
+    const auto sample = std::clamp<std::uint64_t>(sample_ns * 1_MiB / sample_bytes, 1'000'000, 100'000'000);
+    sample_bytes = 0;
+    sample_ns = 0;
     auto& cost = stats.cost_ns_per_mib;
     cost = cost ? (cost * 7 + sample) / 8 : sample;
     stats.threshold = std::clamp<std::uint64_t>(100'000'000ULL * 1_MiB / cost / page * page, 4_MiB, 8_MiB);

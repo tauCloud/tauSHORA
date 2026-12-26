@@ -48,6 +48,7 @@ struct shora_fs::staging
     std::vector<std::size_t> whole, partial;
     std::size_t free_slots = 0;
     std::uint64_t ceiling = 0;
+    std::uint64_t sample_bytes = 0, sample_ns = 0;
     bool slow = false;
     std::uint64_t staged_at_reset = 0; // Suppress a fresh lead for an unchanged queue.
     std::uint64_t drained_at_sync = 0; // Scheduling only. Updated after a successful barrier.

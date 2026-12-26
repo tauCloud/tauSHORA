@@ -472,6 +472,70 @@ void paced_burst()
     );
 }
 
+void small_publications()
+{
+    native_rig rig({raid_layout::raid10, 4}, 4096, 8);
+    for (auto& member : rig.media)
+    {
+        member =
+            std::make_shared<zoned_media_image>(member->data->identity, physical_geometry{4096, 1024, 1024, 0, 0}, 8);
+    }
+    rig.restart();
+    stripe_array array(rig.metadata.create(), rig.devices, 5, 64_KiB);
+    array.create_volume("files", 5);
+    shora_fs fs(array, "files", mode::format, 1024, 3);
+    fs.enable_append_batching(true);
+    const auto ino = fs.create("samples").ino;
+    byte_buffer expected(8_MiB, 0x29);
+    fs.write(ino, 0, expected);
+    fs.sync();
+    auto media = std::make_shared<media_image>("paced", 16_MiB);
+    fs.enable_staging(std::make_shared<memory_device>(media, std::make_shared<simulation_scheduler>()));
+    const auto change = [&](unsigned page)
+    {
+        const auto offset = page * 8_KiB;
+        const auto value = static_cast<std::uint8_t>(0x50 + page);
+        fs.write(ino, offset, byte_buffer(4_KiB, value));
+        std::fill_n(expected.begin() + offset, 4_KiB, value);
+    };
+    for (unsigned page = 0; page < 127; ++page)
+    {
+        change(page);
+    }
+    fs.sync();
+    auto sample = fs.staging_stats();
+    check(
+        sample.drained == 508_KiB && sample.packed_runs >= 2 && sample.packed_ranges == 127 && !sample.cost_ns_per_mib
+            && sample.threshold == 8_MiB,
+        "do not extrapolate from less than one sample"
+    );
+    change(127);
+    media->online = false;
+    rejects([&] { fs.sync(); });
+    sample = fs.staging_stats();
+    check(
+        !sample.cost_ns_per_mib && sample.dirty == 4_KiB && sample.drained == 508_KiB,
+        "failed writeback cannot complete a sample"
+    );
+    media->online = true;
+    fs.sync();
+    sample = fs.staging_stats();
+    check(
+        sample.drained == 512_KiB && !sample.dirty && sample.cost_ns_per_mib >= 1'000'000
+            && sample.cost_ns_per_mib <= 100'000'000,
+        "small packed publications must teach the pacing controller"
+    );
+    const auto target = 100'000'000ULL * 1_MiB / sample.cost_ns_per_mib / 4_KiB * 4_KiB;
+    check(sample.threshold == std::clamp<std::uint64_t>(target, 4_MiB, 8_MiB), "unaligned pacing threshold");
+    change(128);
+    fs.sync();
+    check(fs.staging_stats().cost_ns_per_mib == sample.cost_ns_per_mib, "reused a completed sample");
+    auto cut = rig.fork(power_cut_policy::drop_all);
+    stripe_array recovered(checkpoint_store::assemble(cut.metadata.devices, false), cut.devices);
+    shora_fs cold(recovered, "files", mode::check);
+    check(cold.read(ino, 0, expected.size()) == expected, "small publications need no scratch for recovery");
+}
+
 void packed_tree_cache()
 {
     // Split the initial 8 MiB extent, then reuse old slots at a second
@@ -928,6 +992,7 @@ void shorafs_staging_tests()
         append_limit();
         grouped_slots();
         wide_splice();
+        small_publications();
         packed_tree_cache();
         paced_burst();
         pipeline_window(true);

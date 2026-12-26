@@ -13,10 +13,20 @@ assists. The run reported matching 240,721
 file-stage slot reads and writes, no hard-capacity pressure and no
 staging failures. The independent 512 MiB RAID stage peaked at 156 KiB.
 A scattered publication contains at most 64
-ranges, typically 256 KiB for isolated 4 KiB writes. The default cost
-estimator ignores publications below 512 KiB. The observed estimate
+ranges, typically 256 KiB for isolated 4 KiB writes. The estimator
+in the original hardware run (`66b758c`) ignored publications below
+512 KiB. The observed estimate
 remained zero and the longest sync spent 1518.6 ms draining data.
 Increasing the backlog can leave more work for that final sync.
+
+The current estimator adds the bytes and active time of successful
+publications until they cover at least 512 KiB. It excludes idle time
+and failed attempts and starts a fresh sample after each update.
+It caps sample time at 10 s, bounds cost to 1–100 ms/MiB and gives
+each subsequent sample weight 1/8. The 100 ms target still selects a
+4–8 MiB trigger. The staging regression interrupts a 508 KiB sequence,
+retries the last 4 KiB and checks the complete file after loss of T1.
+This correction is separate from the experimental watermark below.
 
 ## Optional packed edit cache
 
