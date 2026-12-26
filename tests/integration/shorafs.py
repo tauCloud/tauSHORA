@@ -73,6 +73,10 @@ def run(directory, layout):
 
     rejected = subprocess.run([fs, "check", "files", "--linux", *members], capture_output=True)
     require(rejected.returncode > 0, "Linux mode accepted file members")
+    for flags in (["0"], ["65537"], ["1", "--index-cache-pages", "2"]):
+        rejected = subprocess.run([fs, "check", "files", "--index-cache-pages", *flags, *members],
+                                  capture_output=True)
+        require(rejected.returncode > 0, "invalid index cache accepted")
     for bad in ([], ["--tier", tier, "--manual-only"], ["--tier", tier, "--cache-bytes", "0"],
                 ["--tier", tier, "--read-only"], ["--tier", root / "absent"]):
         rejected = subprocess.run([fs, "mount", "files", point, "--tier-random", *bad, *members],
@@ -146,7 +150,8 @@ def run(directory, layout):
     scratch.unlink()
     results = root / "random-tier"
     with results.open("xb") as stats, mounted(fs, members, point, "--tier", tier, "--tier-direct",
-                                              "--tier-random", "--cache-bytes", "4096", stats=stats):
+                                              "--tier-random", "--cache-bytes", "4096",
+                                              "--index-cache-pages", "8192", stats=stats):
         with dest.open("rb", buffering=0) as f:
             for offset in (0, 32768, 0):
                 require(os.pread(f.fileno(), 4096, offset) == expected[offset:offset + 4096], "random tier data")
@@ -155,7 +160,7 @@ def run(directory, layout):
             and counters["tier_misses"] == counters["tier_corrupt"] == counters["tier_errors"] == 0,
             "cold random admission or verified replay failed")
     tier.unlink()
-    subprocess.run([fs, "check", "files", *members], check=True)
+    subprocess.run([fs, "check", "files", "--index-cache-pages", "65536", *members], check=True)
     timing = root / "requests"
     with timing.open("xb") as trace, mounted(fs, members, point, "--manual-only", "--tier", tier,
                                               "--trace-requests", trace=trace):

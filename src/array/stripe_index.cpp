@@ -36,6 +36,11 @@ stripe_array::root_reservation::~root_reservation()
     }
 }
 
+std::size_t stripe_array::index_cache_limit(const std::string& id) const
+{
+    return id == checksum_index || id == options_.index_cache_id ? options_.index_cache_pages : 64;
+}
+
 const stripe_array::index_state& stripe_array::index(const std::string& id) const
 {
     auto it = indexes_.find(id);
@@ -122,7 +127,7 @@ void stripe_array::create_index(
         }
         it->second.tree = std::make_unique<paged_index>(
             store_,
-            paged_index::page_arena{offset, limit, pages, 64},
+            paged_index::page_arena{offset, limit, pages, index_cache_limit(id)},
             index_publisher(id)
         );
     }

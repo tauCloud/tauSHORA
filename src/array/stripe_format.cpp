@@ -312,7 +312,8 @@ void stripe_array::decode()
     validate();
     for (auto& [id, item] : indexes_)
     {
-        item.tree = std::make_unique<paged_index>(store_, item.offset, item.root, index_publisher(id));
+        item.tree =
+            std::make_unique<paged_index>(store_, item.offset, item.root, index_publisher(id), index_cache_limit(id));
         item.tree->cache_publications_ = id == checksum_index && store_.config().layout == raid_layout::stripe;
         require(item.tree->stats().total_pages == item.pages, errc::corrupt, "native index arena size mismatch");
         if (id == checksum_index)

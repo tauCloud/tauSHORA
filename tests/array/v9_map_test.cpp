@@ -53,6 +53,83 @@ void patch32(byte_buffer& bytes, std::size_t at, std::uint32_t value)
     }
 }
 
+// Populate one leaf per write in the checksum tree and each of two
+// identically shaped user trees. Recovery gets exactly one selected ID.
+void index_recovery_cache()
+{
+    v9_rig rig({raid_layout::mirror, 2}, 90, 128_MiB, {4096, 128, 128, 0, 0});
+    array_options options;
+    options.index_cache_id = "fs/data";
+    options.index_cache_pages = paged_index::max_array_cache_pages;
+    std::uint64_t first{};
+    {
+        auto array = rig.create(80, 4_KiB, options);
+        array->create_volume("v", 80);
+        auto lease = array->acquire_volume("v");
+        std::vector<paged_index::index_change> changes;
+        for (unsigned i = 0; i < 80; ++i)
+        {
+            changes.push_back({i * 64ULL, paged_index::index_payload{}});
+            array->append_volume("v", i, byte_buffer(4_KiB, 0x17), lease);
+        }
+        first = array->metadata_bytes();
+        for (const auto* id : {"fs/data", "fs/data2"})
+        {
+            array->create_index("v", id, 8192, 256, lease);
+            array->index_apply("v", id, changes, {}, lease);
+        }
+        array->checkpoint();
+        check(
+            array->index_stats("fs/data").cached_pages > 64 && array->checksum_stats()->cached_pages > 64,
+            "creation retains certified pages for the selected trees"
+        );
+        check(array->index_stats("fs/data2").cached_pages == 64, "another index retains its default budget");
+        array->close();
+    }
+    rig.restart();
+    {
+        auto defaults = rig.open(false);
+        check(
+            defaults->index_stats("fs/data").cached_pages == 64 && defaults->checksum_stats()->cached_pages == 64,
+            "cache budgets are volatile"
+        );
+    }
+    for (auto limit : {std::size_t{1}, std::size_t{4096}, paged_index::max_array_cache_pages})
+    {
+        options.index_cache_pages = limit;
+        auto a = rig.open(false, options);
+        const auto f = a->index_stats("fs/data");
+        const auto c = *a->checksum_stats();
+        check(
+            f.cached_pages == std::min<std::size_t>(f.used_pages, limit)
+                && c.cached_pages == std::min<std::size_t>(c.used_pages, limit)
+                && a->index_stats("fs/data2").cached_pages == 64,
+            "assembly retains checked pages only for the exact selected trees"
+        );
+        for (unsigned i = 0; i < 80; ++i)
+        {
+            check(a->index_get("fs/data", i * 64ULL).has_value(), "cached index lookup");
+            check(a->read_volume("v", i * 128ULL, 1) == byte_buffer(4_KiB, 0x17), "checked sparse stripe");
+        }
+        check(
+            (a->index_stats("fs/data").reads == f.reads) == (limit > 1)
+                && (a->checksum_stats()->reads == c.reads) == (limit > 1),
+            "no second metadata pass when both trees fit"
+        );
+    }
+    for (auto limit : {std::size_t{0}, paged_index::max_array_cache_pages + 1})
+    {
+        options.index_cache_pages = limit;
+        rejects([&] { rig.open(false, options); });
+    }
+    // A strict scrub must still inspect every replica, even after the
+    // assembler cached a checked copy of every reachable page.
+    options.index_cache_pages = 4096;
+    auto warm = rig.open(false, options);
+    rig.metadata.media.front()->corrupt(first + 128);
+    rejects([&] { warm->scrub(); });
+}
+
 void map_budget()
 {
     v9_rig rig({raid_layout::mirror, 2}, 6, 16_MiB, {4096, 32, 28, 0, 0});
@@ -127,6 +204,7 @@ void malformed(const v9_rig& base, std::uint64_t offset, std::size_t field, bool
 void native_v9_map_tests()
 {
     map_budget();
+    index_recovery_cache();
     constexpr unsigned physical = 241;
     v9_rig rig({raid_layout::mirror, 2}, physical, 32_MiB, {4096, 32, 28, 0, 0});
     std::uint64_t offset = 0;

@@ -251,6 +251,12 @@ The daemon reports `tier_hits` and `tier_misses` for actual external
 lookups. A cold page with no trusted proof bypasses that lookup, so the
 sum is smaller than the number of file reads in a cold run.
 
+Both `mount` and `check` accept [`--index-cache-pages N`](shorafs-v9-index-cache.md).
+The limit applies independently to the filesystem metadata tree and the
+native checksum tree from the first recovery read. Each defaults to 64
+decoded pages. Values from 1 through 65,536 are accepted. This RAM
+budget is independent of file pages, stripe read-ahead and Optane.
+
 Use an existing regular file on the mounted volume. In the second terminal,
 set `file` to its path and put `shorafs` on PATH. This example assumes
 at least 8 KiB of file data.

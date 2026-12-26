@@ -74,7 +74,7 @@ void stripe_array::create_checksum_index()
     (void)inserted;
     it->second.tree = std::make_unique<paged_index>(
         store_,
-        paged_index::page_arena{it->second.offset, limit, it->second.pages, 64},
+        paged_index::page_arena{it->second.offset, limit, it->second.pages, options_.index_cache_pages},
         index_publisher(checksum_index)
     );
     it->second.tree->cache_publications_ = store_.config().layout == raid_layout::stripe;

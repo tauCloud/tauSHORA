@@ -98,6 +98,9 @@ public:
     statistics stats() const;
     // Volatile decoded metadata only. Changing the bound never publishes media.
     static constexpr std::size_t max_cache_pages = 4096;
+    // Embedded arrays may opt in to a larger recovery working set without
+    // changing the existing standalone index or block export defaults.
+    static constexpr std::size_t max_array_cache_pages = 65536;
     void set_cache_pages(std::size_t pages);
 
     // --- Deferred publication (RFC 0023 4.7.2) ---------------------------------------------------
@@ -257,6 +260,12 @@ private:
     std::uint8_t height_ = 0;
     page_ref root_;
     std::size_t cache_limit_;
+
+    std::size_t cache_ceiling() const
+    {
+        return publisher_ ? max_array_cache_pages : max_cache_pages;
+    }
+
     std::vector<std::uint64_t> bitmap_;
     mutable std::list<cached_node> cache_;
     mutable std::map<page_ref, std::list<cached_node>::iterator> cache_index_;

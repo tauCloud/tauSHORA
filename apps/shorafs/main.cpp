@@ -838,6 +838,7 @@ int main(int argc, char** argv)
         }
         int first = op == "mount" ? 4 : 3;
         std::size_t cache_bytes = 16_MiB;
+        std::size_t index_pages = 0;
         bool automatic = true;
         bool merge_flushes = false;
         bool batch_appends = false;
@@ -875,6 +876,16 @@ int main(int argc, char** argv)
                 auto value = number(argv[first++]);
                 require(value && value <= UINT32_MAX, errc::invalid, "invalid metadata page count");
                 pages = static_cast<std::uint32_t>(value);
+            }
+            else if ((op == "mount" || op == "check") && option == "--index-cache-pages" && first < argc)
+            {
+                const auto value = number(argv[first++]);
+                require(
+                    !index_pages && value && value <= paged_index::max_array_cache_pages,
+                    errc::invalid,
+                    "expected one --index-cache-pages in [1,65536]"
+                );
+                index_pages = static_cast<std::size_t>(value);
             }
             else if (op != "mount")
             {
@@ -1001,10 +1012,11 @@ int main(int argc, char** argv)
             errc::invalid,
             "usage: shorafs mkfs ID [--linux] [--format 2|3] [--metadata-pages N] MEMBERS... "
             "or shorafs grow ID [--linux] --metadata-pages N MEMBERS... "
-            "or shorafs upgrade ID [--linux] MEMBERS... or shorafs check ID [--linux] MEMBERS... "
+            "or shorafs upgrade ID [--linux] MEMBERS... or shorafs check ID [--linux] [--index-cache-pages N] "
+            "MEMBERS... "
             "or shorafs mount ID "
             "DIRECTORY [--linux] [--read-only] [--admin SOCKET] [--tier FILE] [--tier-direct] [--tier-random] "
-            "[--stage NEW_FILE BYTES] "
+            "[--index-cache-pages N] [--stage NEW_FILE BYTES] "
             "[--stripe-stage "
             "NEW_FILE BYTES] "
             "[--batch-appends|--pipeline-writes] "
@@ -1013,6 +1025,11 @@ int main(int argc, char** argv)
         const bool writable = op != "check" && !read_only;
         std::vector<std::string> paths(argv + first, argv + argc);
         array_options options;
+        if (index_pages)
+        {
+            options.index_cache_pages = index_pages;
+            options.index_cache_id = "fs/" + std::string(argv[2]);
+        }
         if (no_stripes)
         {
             options.stripe_cache_bytes = 0;

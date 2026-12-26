@@ -198,6 +198,12 @@ struct array_options
 
     // Creation only. Assembly always reads the certified version from the members.
     std::uint32_t format_version = 8;
+
+    // Volatile decoded pages per tree, starting with the recovery walk. Only
+    // the native checksum tree and this exact optional user index get the
+    // configured budget. Other trees retain their 64-page default.
+    std::size_t index_cache_pages = 64;
+    std::string index_cache_id;
 };
 
 struct durability_wait_stats
@@ -1034,6 +1040,7 @@ private:
         std::span<const std::uint32_t> sums
     ) const;
     paged_index::root_publisher index_publisher(const std::string& id);
+    std::size_t index_cache_limit(const std::string& id) const;
     const index_state& index(const std::string& id) const;
     void check_index_growth(const index_state& item, std::uint64_t limit, std::uint32_t pages) const;
     stripe_volume_growth grow_leased(

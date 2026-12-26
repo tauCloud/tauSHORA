@@ -42,7 +42,7 @@ static std::uint8_t radix_height(std::uint64_t limit)
 void paged_index::geometry()
 {
     require(
-        key_limit_ && pages_ && pages_ <= max_pages && cache_limit_ && cache_limit_ <= max_cache_pages,
+        key_limit_ && pages_ && pages_ <= max_pages && cache_limit_ && cache_limit_ <= cache_ceiling(),
         errc::bounds,
         "invalid paged index geometry/cache budget"
     );
@@ -381,7 +381,7 @@ paged_index::index_node paged_index::decode(
 void paged_index::set_cache_pages(std::size_t pages)
 {
     std::scoped_lock lock(mutex_);
-    require(pages && pages <= max_cache_pages, errc::bounds, "invalid index cache limit");
+    require(pages && pages <= cache_ceiling(), errc::bounds, "invalid index cache limit");
     cache_limit_ = pages;
     while (cache_.size() > cache_limit_)
     {
