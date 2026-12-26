@@ -29,6 +29,16 @@ public:
         {
             std::rethrow_exception(failure_);
         }
+        // A burst can consume the whole pressure margin before the
+        // 1 ms worker timeout. Offer a turn per 64 KiB of newly staged
+        // updates while a dense collection can compete with drains.
+        // Do this before returning the guard to the caller, while it
+        // has no filesystem references to invalidate by unlocking.
+        if (fs_.staging_busy() && !fs_.tails_.unreserved && !fs_.enrolling_ && !fs_.job_failed_
+            && fs_.staged_collection())
+        {
+            offer_turn(lock);
+        }
         if (fs_.staging_busy() || (fs_.incremental_gc() && checked_ != fs_.transaction_))
         {
             wake_.notify_one();
@@ -42,8 +52,41 @@ private:
     std::uint64_t activity_ = 0, checked_ = 0;
     std::mutex mutex_;
     std::condition_variable_any wake_;
+    std::condition_variable advanced_;
+    std::uint64_t scheduled_ = 0;
+    bool handoff_ = false;
     std::exception_ptr failure_;
     std::jthread worker_;
+
+    void offer_turn(std::unique_lock<std::mutex>& lock)
+    {
+        auto& counts = fs_.counters_;
+        if (!handoff_)
+        {
+            const auto staged = fs_.staging_stats().staged;
+            if (staged - scheduled_ < 64_KiB)
+            {
+                return;
+            }
+            scheduled_ = staged;
+            handoff_ = true;
+            ++counts.handoff_requests;
+            wake_.notify_one();
+        }
+        // Several callers may join one turn. They wait for its generation
+        // even if a new turn is already pending when they regain the lock.
+        // The timeout only bounds waiting for the worker to start. A
+        // publication already holding the guard has to finish normally.
+        const auto prior = counts.handoff_turns;
+        if (!advanced_.wait_for(lock, std::chrono::milliseconds(2), [&] { return counts.handoff_turns != prior; }))
+        {
+            ++counts.handoff_timeouts;
+        }
+        if (failure_)
+        {
+            std::rethrow_exception(failure_);
+        }
+    }
 
     void run(shora_fs& fs, std::stop_token stop)
     {
@@ -63,14 +106,22 @@ private:
                 interval,
                 [&]
                 {
-                    return !busy
-                           && (fs.staging_busy()
-                               || (fs.incremental_gc() && checked_ != fs.transaction_ && before != activity_));
+                    return handoff_
+                           || (!busy
+                               && (fs.staging_busy()
+                                   || (fs.incremental_gc() && checked_ != fs.transaction_ && before != activity_)));
                 }
             );
             if (stop.stop_requested())
             {
                 return;
+            }
+            const bool handoff = handoff_;
+            if (handoff)
+            {
+                handoff_ = false;
+                ++fs.counters_.handoff_turns;
+                advanced_.notify_all();
             }
             if (fs.enrolling_ || fs.job_failed_)
             {
@@ -87,7 +138,7 @@ private:
                 {
                     fs.drain_append();
                 }
-                const bool collect_first = gc_turn && fs.incremental_gc() && checked_ != fs.transaction_;
+                const bool collect_first = !handoff && gc_turn && fs.incremental_gc() && checked_ != fs.transaction_;
                 if (!collect_first && fs.writeback_step())
                 {
                     gc_turn = true;

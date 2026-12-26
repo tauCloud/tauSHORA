@@ -1184,9 +1184,9 @@ void dense_writeback()
         fs.sync();
         verify(image, true);
     }
-    // The real worker alternates between the writeback and idle GC
-    // paths. Keep acquiring the guard during its work. A transient
-    // refusal must yield a drain. A hard read fault must remain sticky.
+    // Race several guard acquisitions with the first requested turn.
+    // A transient refusal must yield a drain. A hard read fault must
+    // reach callers returning from the handoff and remain sticky.
     for (auto code : std::array<std::optional<errc>, 4>{{{}, errc::resource, errc::no_space, errc::io}})
     {
         using namespace std::chrono_literals;
@@ -1212,6 +1212,33 @@ void dense_writeback()
         {
             fs_maintenance owner(fs);
             const auto until = std::chrono::steady_clock::now() + 120s;
+            std::array<std::future<bool>, 3> waiters;
+            for (auto& call : waiters)
+            {
+                call = std::async(
+                    std::launch::async,
+                    [&]
+                    {
+                        try
+                        {
+                            const auto guard = owner.acquire();
+                            const auto work = fs.work_counters();
+                            // A previously started worker may have won
+                            // the guard before any of the requests.
+                            return (work.handoff_requests || work.slices || fs.staging_stats().drained)
+                                   && (work.handoff_turns || work.handoff_timeouts || !work.handoff_requests);
+                        }
+                        catch (const error& e)
+                        {
+                            return e.code == errc::io && code == errc::io;
+                        }
+                    }
+                );
+            }
+            for (auto& call : waiters)
+            {
+                check(call.get(), "dense pressure skipped the worker or lost a waiting caller");
+            }
             while (!drained && errors < 2 && std::chrono::steady_clock::now() < until)
             {
                 std::this_thread::sleep_for(1ms);
@@ -1232,6 +1259,8 @@ void dense_writeback()
             }
         }
         check(!armed && (code == errc::io ? errors == 2 : drained), "stalled worker or swallowed error");
+        const auto requests = fs.work_counters().handoff_requests;
+        check(requests <= 1 && fs.work_counters().handoff_turns == requests, "unchanged queue requested extra turns");
         if (!code)
         {
             const auto gc = fs.work_counters();

@@ -886,6 +886,11 @@ bool shora_fs::staging_busy() const
     return s.dirty >= s.threshold;
 }
 
+bool shora_fs::staged_collection() const
+{
+    return version_ == 3 && paced_gc() && !streaming_ && zone_capacity_bytes_ / 2 > 2 * append_limit_;
+}
+
 bool shora_fs::writeback_step()
 {
     if (!stage_ || stage_->order.empty())
@@ -903,7 +908,7 @@ bool shora_fs::writeback_step()
     // current backlog and one more writeback window risk exhausting
     // the funded space. Smaller zones have no room above the loan floor
     // for both a placement assist and a full publication.
-    if (version_ == 3 && paced_gc() && !streaming_ && zone_capacity_bytes_ / 2 > 2 * append_limit_)
+    if (staged_collection())
     {
         try
         {

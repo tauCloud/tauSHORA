@@ -212,6 +212,7 @@ public:
         std::uint64_t gc_resumed_slices = 0, gc_stale_hints = 0;
         std::uint64_t slices = 0, yields = 0, slice_max_us = 0, blocking_gc = 0, blocking_max_us = 0;
         std::uint64_t gc_reads = 0, gc_extents = 0, gc_dense_turns = 0, gc_paced_turns = 0, gc_spare_writes = 0;
+        std::uint64_t handoff_requests = 0, handoff_turns = 0, handoff_timeouts = 0;
         std::uint64_t stream_turns = 0, gc_read_us = 0, gc_publish_us = 0, assists = 0;
         std::uint64_t early_slices = 0, partial_slices = 0, partial_loans = 0, sync_blocking = 0;
         std::uint64_t blocking_request = 0, blocking_free = 0, blocking_tail = 0, blocking_moved = 0;
@@ -317,6 +318,7 @@ private:
     void drain_staged(std::uint64_t ino = 0);
     void discard_staged(std::uint64_t ino);
     bool staging_busy() const;
+    bool staged_collection() const;
 
     struct extent
     {

@@ -45,6 +45,39 @@ can encounter temporary resource pressure or insufficient space for its
 optional move. On a healthy array it still attempts the ordinary drain.
 An actual drain failure, an I/O error or a poisoned array still propagates.
 
+## Giving the worker a turn
+
+The fixed-schedule benchmark gives the filesystem a writeback opportunity
+after every 16 small writes under pressure. With an actual background
+thread, a fast foreground writer can retake the guard hundreds of times
+during the worker's 1 ms wait. A sync arriving at that point can inherit
+the entire evacuation.
+
+On a busy, paced Format 3 mount eligible for dense collection, the
+[maintenance owner](../include/tau/shora/fs/maintenance.hpp) offers
+the worker one turn after a further 64 KiB of staging. This accounts
+for replacements even when the number of dirty pages stays constant.
+A known surplus of empty zones, streaming writes, enrollment or a failed
+job suppresses these offers. The offer happens before returning the
+foreground guard. A caller has no inode or handle reference to retain
+across this wait.
+
+Several arrivals can join the same request. They wait for its turn
+counter to advance. The worker takes the guard, acknowledges the turn,
+and prioritizes the ordinary writeback path over idle collection. It
+still runs the existing placement and durability checks. The 2 ms wait
+allows the caller to retry acquisition if the worker has yet to run.
+The elapsed time to regain the guard can include the entire publication.
+All returning callers check for worker failure under the guard.
+
+The mount summary counts `handoff_requests` once per new offer,
+`handoff_turns` once per offer accepted by the worker and
+`handoff_timeouts` once per waiter whose timed wait ended before
+acceptance. Several waiters can time out on the same offer. A turn
+can find that the queue has already been drained. With
+[`--request-stats`](shorafs-request-stats.md), waiting for these turns
+is part of the reported guard acquisition time.
+
 ## Regression coverage
 
 The [dense writeback case](../tests/fs/gc_test.cpp) uses four simulated
@@ -60,6 +93,9 @@ oldest range drain. The hard error must surface with the dirty pages
 intact. After retry and sync the degraded cold image must match.
 
 The threaded version checks an 8 MiB queue with no subsequent writes.
+Three concurrent callers must see worker progress, a requested turn
+or the injected failure. Leaving the backlog unchanged can request
+at most one turn.
 The worker used to relocate two 56 MiB sources before draining it.
 The first reset now leaves enough room to drain the same queue.
 The test also reopens the full image without either scratch tier or
