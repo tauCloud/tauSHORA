@@ -4,6 +4,8 @@ A writable Format 3 mount can use `--pipeline-writes --append-window-mib 4`.
 Choose a whole number from 2 through 8. Without the new option complete
 1 MiB appends still go straight to the filesystem. A window trades extra
 copying and deferred work for larger requests to the member disks.
+The [member encoding comparison](s6-direct-write.md) measures the
+per-call CPU cost with the window disabled.
 The [hardware campaign](s6-hardware.md) runs an earlier binary with no
 such window. Its first RAID10 T1 pass recorded no file staging writes
 during the two sequential passes and no grouped appends.

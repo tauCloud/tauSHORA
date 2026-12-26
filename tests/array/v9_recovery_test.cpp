@@ -134,6 +134,59 @@ struct witness
     }
 };
 
+// Check every durable shard against the independent layout encoder.
+// Overwrite the caller's buffer between appends, including while a
+// staged batch owns both complete stripes and a partial suffix.
+void member_runs(raid_config config, bool staging, bool rotate = false)
+{
+    const auto unit = config.data_members() > 8 ? 32_KiB : 64_KiB;
+    constexpr physical_geometry geometry{sector, 1024, 1024, 0, 0};
+    v9_rig rig(config, 6, 32_MiB, geometry);
+    auto o = options();
+    o.staging = staging;
+    o.zone_batch_bytes = 4_MiB;
+    stripe_array a(rig.metadata.create(), rig.devices, 2, unit, rotate, o);
+    byte_buffer expected;
+    byte_buffer input(1_MiB);
+    for (const auto n : {4_KiB, 4_KiB, 1_MiB, 1_MiB, 64_KiB})
+    {
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            const auto at = expected.size() + i;
+            input[i] = static_cast<std::uint8_t>(at ^ (at / sector) ^ (at / unit * 37));
+        }
+        auto bytes = std::span(input).first(n);
+        a.append(0, bytes);
+        expected.insert(expected.end(), bytes.begin(), bytes.end());
+        std::ranges::fill(input, 0);
+    }
+    check(
+        (a.concurrency_stats().staged != 0) == (staging && !per_request_durability),
+        "unexpected member encoding path"
+    );
+    a.flush();
+    const auto stripe = a.stripe_bytes();
+    const auto band = a.zone_bands().front() * geometry.zone_blocks * sector;
+    for (std::size_t i = 0; i < expected.size() / stripe; ++i)
+    {
+        const auto shards = encode_shards(config, std::span(expected).subspan(i * stripe, stripe));
+        for (std::uint32_t j = 0; j < config.members; ++j)
+        {
+            const auto physical = rotate ? (j + i) % config.members : j;
+            check(rig.media.at(physical)->read(band + i * unit, unit) == shards.at(j), "member run changed layout");
+        }
+    }
+    a.scrub();
+    auto cut = rig.fork(power_cut_policy::drop_all);
+    auto cold = cut.open(false);
+    for (std::size_t i = 0; i < expected.size(); i += 1_MiB)
+    {
+        const auto count = std::min<std::size_t>(1_MiB, expected.size() - i);
+        const auto bytes = cold->read(i / sector, static_cast<std::uint32_t>(count / sector));
+        check(std::ranges::equal(bytes, std::span(expected).subspan(i, count)), "wrong recovered member run");
+    }
+}
+
 void workload(stripe_array& a, witness& model)
 {
     const auto stripe = a.stripe_bytes();
@@ -141,6 +194,9 @@ void workload(stripe_array& a, witness& model)
     a.flush();
     model.barrier();
     model.append(a, 0, stripe, 31);
+    // Consume a pending tail, encode several whole stripes from the
+    // request, then preserve its suffix across every publication cut.
+    model.append(a, 0, 3 * stripe, 41);
     model.append(a, 1, sector, 51, true);
     a.checkpoint();
     model.reset(a, 0);
@@ -625,6 +681,16 @@ std::size_t replacement_cuts()
 
 void native_v9_recovery_tests()
 {
+    for (bool staging : {false, true})
+    {
+        member_runs({raid_layout::stripe, 4}, staging);
+        member_runs({raid_layout::mirror, 2}, staging);
+        member_runs({raid_layout::raid10, 10}, staging);
+        member_runs({raid_layout::raid5, 4}, staging);
+        member_runs({raid_layout::raid5, 10}, staging, true);
+        member_runs({raid_layout::raid6, 4}, staging);
+        member_runs({raid_layout::raid6, 10}, staging);
+    }
     std::size_t cuts = 0;
     for (const auto layout : {raid_layout::stripe, raid_layout::raid10, raid_layout::raid5, raid_layout::raid6})
     {

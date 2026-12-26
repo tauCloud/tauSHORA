@@ -4,6 +4,7 @@
 #include "stripe_internal.hpp"
 
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <set>
 
@@ -672,20 +673,32 @@ bool stripe_array::try_submit_write(
         }
         // Encoded under the zone's lock, from the tail every admitted write leaves.
         const auto& tail = r.last ? r.last->tail : r.current.tail();
+        const auto carried = tail.size();
+        const auto total = carried + bytes.size();
+        const auto full = total / stripe_size;
+        // Only the first stripe can cross the boundary between a prior
+        // tail and this request. Keep that fragment independent of r.last.
         byte_buffer joined;
-        auto buffered = bytes;
-        if (!tail.empty())
+        if (carried)
         {
-            joined.reserve(tail.size() + bytes.size());
+            const auto prefix = bytes.first(std::min<std::size_t>(stripe_size - carried, bytes.size()));
+            joined.reserve(carried + prefix.size());
             joined.insert(joined.end(), tail.begin(), tail.end());
-            joined.insert(joined.end(), bytes.begin(), bytes.end());
-            buffered = joined;
+            joined.insert(joined.end(), prefix.begin(), prefix.end());
         }
-        const auto full = buffered.size() / stripe_size;
+        const auto stripe_at = [&](std::size_t index) -> std::span<const std::uint8_t>
+        {
+            if (!index && carried)
+            {
+                return joined;
+            }
+            return bytes.subspan(index * stripe_size - carried, stripe_size);
+        };
+        const auto suffix = !full && carried ? std::span<const std::uint8_t>(joined) : bytes.last(total % stripe_size);
         if (spool_ && full)
         {
             const std::scoped_lock lock(sync_->pending);
-            sync_->stats.stripe_bypass_bytes += full * stripe_size - tail.size();
+            sync_->stats.stripe_bypass_bytes += full * stripe_size - carried;
         }
         // The shards of `full` stripes into `runs` from stripe `at` of the runs on, their CRCs into `sums`.
         auto encode = [&](std::vector<io::buffer>& runs, std::size_t at, std::vector<std::vector<std::uint32_t>>& sums)
@@ -702,7 +715,7 @@ bool stripe_array::try_submit_write(
                 {
                     for (std::size_t i = 0; i < full; ++i)
                     {
-                        auto shard = buffered.subspan(i * stripe_size + member * unit_, unit_);
+                        auto shard = stripe_at(i).subspan(member * unit_, unit_);
                         sums[first + i][member] = crc32c(shard);
                         std::ranges::copy(
                             shard,
@@ -710,7 +723,7 @@ bool stripe_array::try_submit_write(
                         );
                     }
                 };
-                if (buffered.size() >= 8_MiB)
+                if (total >= 8_MiB)
                 {
                     member_phase(devices_, gather);
                 }
@@ -723,17 +736,42 @@ bool stripe_array::try_submit_write(
                 }
                 return;
             }
+            // Encode into the reserved member buffers. Only the synchronous
+            // encoder borrows the input. The ticket still owns all I/O bytes.
+            const auto& config = store_.config();
+            const auto k = config.data_members();
+            const bool mirror = config.layout == raid_layout::mirror || config.layout == raid_layout::raid10;
+            std::array<std::span<const std::uint8_t>, 10> data{};
             for (std::size_t i = 0; i < full; ++i)
             {
-                auto shards = physical_shards(t->first + i, buffered.subspan(i * stripe_size, stripe_size));
-                auto& crcs = sums.emplace_back();
-                for (std::size_t member = 0; member < shards.size(); ++member)
+                const auto stripe = stripe_at(i);
+                auto& crcs = sums.emplace_back(members);
+                auto output = [&](std::uint32_t member)
+                { return runs[member].span().subspan((at + i) * unit_, unit_); };
+                for (std::uint32_t j = 0; j < k; ++j)
                 {
-                    crcs.push_back(crc32c(shards[member]));
-                    std::ranges::copy(
-                        shards[member],
-                        runs[member].span().begin() + static_cast<std::ptrdiff_t>((at + i) * unit_)
-                    );
+                    data[j] = stripe.subspan(std::size_t{j} * unit_, unit_);
+                    const auto member = physical_slot(t->first + i, j);
+                    crcs[member] = crc32c(data[j]);
+                    std::ranges::copy(data[j], output(member).begin());
+                    if (mirror)
+                    {
+                        const auto copy = physical_slot(t->first + i, j + k);
+                        crcs[copy] = crcs[member];
+                        std::ranges::copy(data[j], output(copy).begin());
+                    }
+                }
+                if (!mirror)
+                {
+                    const auto p = physical_slot(t->first + i, k);
+                    const bool dual = config.layout == raid_layout::raid6;
+                    const auto q = dual ? physical_slot(t->first + i, k + 1) : p;
+                    gf_parity(std::span(data).first(k), output(p), dual ? output(q) : std::span<std::uint8_t>{});
+                    crcs[p] = crc32c(output(p));
+                    if (dual)
+                    {
+                        crcs[q] = crc32c(output(q));
+                    }
                 }
             }
         };
@@ -756,7 +794,7 @@ bool stripe_array::try_submit_write(
             if (b == nullptr && r.first == nullptr && full == 0)
             {
                 t->first = r.current.sealed;
-                t->tail.assign(buffered.begin(), buffered.end());
+                t->tail.assign(suffix.begin(), suffix.end());
                 (void)install(*t, deferred_source::resident, transfer);
                 completion = t->completion;
             }
@@ -839,7 +877,7 @@ bool stripe_array::try_submit_write(
                         b->slots += lent;
                     }
                 }
-                b->tail.assign(buffered.begin() + static_cast<std::ptrdiff_t>(full * stripe_size), buffered.end());
+                b->tail.assign(suffix.begin(), suffix.end());
                 b->state_after = t->state_after;
                 if (verification == stripe_verification::on_commit)
                 {
@@ -863,7 +901,7 @@ bool stripe_array::try_submit_write(
                     submit_batch(*b);
                 }
             }
-            if (!buffered.subspan(full * stripe_size).empty())
+            if (!suffix.empty())
             {
                 r.tail_oldest = std::min(r.tail_oldest, completion);
             }
@@ -886,7 +924,7 @@ bool stripe_array::try_submit_write(
                 submit_batch(*b);
             }
             encode(t->runs, 0, t->sums);
-            t->tail.assign(buffered.begin() + static_cast<std::ptrdiff_t>(full * stripe_size), buffered.end());
+            t->tail.assign(suffix.begin(), suffix.end());
             if (full != 0)
             {
                 r.tail_oldest = UINT64_MAX; // the tail it sealed is in its stripes; its own completes at install
