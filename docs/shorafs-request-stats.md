@@ -1,0 +1,72 @@
+# shoraFS foreground request timing
+
+Add `--request-stats` to `shorafs mount` for a bounded summary on a
+clean exit. For example, use `--workers 4 --fair-requests --request-stats`
+for a FIFO run, then drop `--fair-requests` for a control run. Each report
+covers the whole mount. Mount separately per workload for phase comparisons.
+
+The writable mount extends its existing single stderr JSON object.
+Opted-in read-only mounts emit a single object containing worker, optional
+FIFO and request fields. Defaults preserve the old output, including
+silence on read-only mounts. The option makes no per-request log entries.
+There is one stack sample per active callback, a fixed aggregate and one
+slowest sample per operation. A short statistics mutex protects updates
+after releasing the filesystem guard. No callback touches the statistics
+mutex or reads a timing clock for this option when it is disabled.
+
+## Reading the report
+
+All fields are integers. Prefix the suffixes below with `request_read_`,
+`request_write_` or `request_sync_`. The sync class covers fsync, fdatasync
+and directory fsync. A synchronous write stays in the write class and
+includes its internal durability work. Metadata calls, release, background
+maintenance and the final unmount sync have no independent samples here.
+
+| Suffix | Meaning |
+| --- | --- |
+| `count` | FUSE callbacks including failures and cancellations |
+| `errors`, `interrupted` | Replies with an errno, with EINTR counted as a subset |
+| `reply_errors` | Negative libfuse reply returns, independent of the requested errno |
+| `queue_ns` | Time through FIFO admission, zero with FIFO disabled |
+| `lock_ns` | Time acquiring the maintenance guard, including departure from the FIFO |
+| `enroll_ns` | Write admission check including any unlock and reacquisition while waiting for native enrollment |
+| `wait_ns` | Sum of queue, lock and enrollment times |
+| `hold_ns` | Time under the guard after admission through the instant before unlock |
+| `wait_max_ns`, `hold_max_ns` | Independent phase maxima, potentially from different callbacks |
+| `wait_1s`, `hold_1s`, `total_1s` | Counts at or above one second for each phase and their sum |
+| `total_max_ns` | Maximum observed wait plus hold for **one** callback |
+| `worst_entered_ns` | Its monotonic callback entry timestamp |
+| `worst_wait_ns`, `worst_hold_ns` | Its paired phases, whose sum equals `total_max_ns` |
+| `worst_queue_ns`, `worst_lock_ns`, `worst_enroll_ns` | Its admission breakdown |
+| `worst_errno`, `worst_reply` | Its requested errno and libfuse reply return |
+
+All times ending in `_ns` are nanoseconds. A class with no calls has
+zeroes throughout. Admission failures charge the interrupted phase with
+the remaining elapsed time and have zero service time. Service includes
+liveness checks, post-admission cancellation, internal I/O, and any reply
+sent while holding the guard. An exception stops service measurement during
+stack unwind, before releasing the guard and sending the error reply.
+The error and reply outcome are still counted.
+
+The measurement starts in the userspace callback. Kernel queues, waiting
+for a libfuse worker, application scheduling and the cost of aggregating
+the sample lie outside it. One application I/O may span several callbacks.
+If the slowest read spent 28 seconds waiting and milliseconds holding the
+guard, inspect the queue and lock split and look for lengthy service in
+other classes. A short callback maximum alongside a long fio latency also
+warrants inspecting time before dispatch.
+
+`--trace-requests` remains independent. Its original stdout W/S lines
+sample successful writes and syncs just before reply. Combined use shares
+the entry timestamp. Hold time then also includes trace formatting and
+possible stdout blocking. Use only `--request-stats` for low-overhead runs.
+
+## Checks
+
+The `shoraFS request stats` unit case uses deterministic timestamps with
+distinct worst wait, hold and total samples, failure injection, FIFO
+cancellation, exception unwinding and concurrent aggregation.
+`tests/integration/shorafs-fair.py --bin DIR` exercises real callbacks on
+temporary file members with and without FIFO, timer, trace and read-only
+mode. Add `--prepare-only` on hosts without FUSE to check CLI rejection
+and array and filesystem preparation only.

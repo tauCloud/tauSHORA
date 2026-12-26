@@ -1,0 +1,164 @@
+#include "../../apps/shorafs/fair_requests.hpp"
+#include "../../apps/shorafs/request_stats.hpp"
+#include "../support/cases.hpp"
+#include "../support/harness.hpp"
+
+#include <sstream>
+#include <thread>
+#include <vector>
+
+namespace tau::shora::test
+{
+namespace
+{
+using cli::request_op;
+using cli::request_stats;
+using cli::request_timer;
+
+std::string summary(const request_stats& stats)
+{
+    std::ostringstream out;
+    stats.append(out);
+    return out.str() + ",";
+}
+
+void expect(const std::string& json, const std::string& key, std::int64_t value)
+{
+    const auto pair = ",\"request_" + key + "\":" + std::to_string(value) + ",";
+    check(json.find(pair) != std::string::npos, "incorrect request metric");
+}
+
+void paired_maxima()
+{
+    request_stats stats;
+    constexpr std::uint64_t second = 1'000'000'000;
+    // Longest wait, longest hold and longest callback are distinct.
+    stats.record(request_op::read, {10, 12, 10 + 6 * second, 10 + 6 * second, 11 + 6 * second});
+    stats.record(request_op::read, {20, 20, 21, 21, 21 + 5 * second});
+    stats.record(request_op::read, {30, 40, 30 + 4 * second, 30 + 4 * second, 30 + 7 * second, EIO, -ENOENT});
+    stats.record(request_op::write, {40, 40, 42, 49, 49 + second});
+    stats.record(request_op::other, {50, 50, 51, 51, 52});
+    const auto result = summary(stats);
+    expect(result, "read_count", 3);
+    expect(result, "read_wait_ns", 10 * second + 1);
+    expect(result, "read_hold_ns", 8 * second + 1);
+    expect(result, "read_wait_max_ns", 6 * second);
+    expect(result, "read_hold_max_ns", 5 * second);
+    expect(result, "read_total_max_ns", 7 * second);
+    expect(result, "read_worst_entered_ns", 30);
+    expect(result, "read_worst_wait_ns", 4 * second);
+    expect(result, "read_worst_queue_ns", 10);
+    expect(result, "read_worst_lock_ns", 4 * second - 10);
+    expect(result, "read_worst_hold_ns", 3 * second);
+    expect(result, "read_worst_errno", EIO);
+    expect(result, "read_worst_reply", -ENOENT);
+    expect(result, "read_errors", 1);
+    expect(result, "read_reply_errors", 1);
+    expect(result, "read_wait_1s", 2);
+    expect(result, "read_hold_1s", 2);
+    expect(result, "read_total_1s", 3);
+    expect(result, "write_count", 1);
+    expect(result, "write_hold_1s", 1);
+    expect(result, "write_queue_ns", 0);
+    expect(result, "write_enroll_ns", 7);
+    expect(result, "sync_count", 0);
+    expect(result, "sync_total_max_ns", 0);
+}
+
+void failed_admission()
+{
+    request_stats stats;
+    stats.record(request_op::read, {100, 0, 0, 0, 110, EINTR});
+    stats.record(request_op::read, {120, 121, 0, 0, 132, EIO});
+    stats.record(request_op::write, {140, 140, 141, 0, 160, EBUSY});
+    stats.record(request_op::sync, {200, 200, 210, 210, 212, 0, -ENOENT});
+    const auto result = summary(stats);
+    expect(result, "read_queue_ns", 11);
+    expect(result, "read_lock_ns", 11);
+    expect(result, "read_wait_ns", 22);
+    expect(result, "read_hold_ns", 0);
+    expect(result, "read_errors", 2);
+    expect(result, "read_interrupted", 1);
+    expect(result, "write_enroll_ns", 19);
+    expect(result, "write_hold_ns", 0);
+    expect(result, "sync_errors", 0);
+    expect(result, "sync_reply_errors", 1);
+}
+
+void unwind()
+{
+    request_stats stats;
+    cli::fair_requests queue;
+
+    struct owner
+    {
+        std::mutex mutex;
+
+        std::unique_lock<std::mutex> acquire()
+        {
+            return std::unique_lock(mutex);
+        }
+    } guard;
+
+    {
+        const auto start = cli::monotonic_ns();
+        request_timer timer{&stats, request_op::sync, {start}};
+        try
+        {
+            auto hold = queue.acquire(guard, [] { return false; }, [&] { timer.sample.head = cli::monotonic_ns(); });
+            const request_timer::scope timing{timer};
+            timer.sample.locked = timer.sample.ready = cli::monotonic_ns();
+            throw std::runtime_error("simulated sync failure");
+        }
+        catch (const std::runtime_error&)
+        {
+            const auto stopped = timer.sample.end;
+            timer.stop();
+            check(stopped && stopped == timer.sample.end, "error reply moved service boundary past unlock");
+            timer.sample.code = EIO;
+        }
+    }
+    const auto result = summary(stats);
+    expect(result, "sync_count", 1);
+    expect(result, "sync_errors", 1);
+    expect(result, "sync_worst_errno", EIO);
+    bool head = false;
+    auto hold = queue.acquire(guard, [] { return true; }, [&] { head = true; });
+    check(!head && !hold.owns_lock(), "canceled request entered lock wait");
+}
+
+void concurrent_recording()
+{
+    request_stats stats;
+    {
+        std::vector<std::jthread> workers;
+        workers.reserve(4);
+        for (unsigned i = 0; i < 4; ++i)
+        {
+            workers.emplace_back(
+                [&]
+                {
+                    for (int n = 0; n < 1000; ++n)
+                    {
+                        stats.record(request_op::write, {1, 2, 4, 7, 11});
+                    }
+                }
+            );
+        }
+    }
+    const auto result = summary(stats);
+    expect(result, "write_count", 4000);
+    expect(result, "write_wait_ns", 24000);
+    expect(result, "write_hold_ns", 16000);
+    expect(result, "write_total_max_ns", 10);
+}
+} // namespace
+
+void shorafs_request_stats_tests()
+{
+    paired_maxima();
+    failed_admission();
+    unwind();
+    concurrent_recording();
+}
+} // namespace tau::shora::test

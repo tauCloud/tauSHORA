@@ -11,6 +11,7 @@
 #include "admin.hpp"
 #include "attributes.hpp"
 #include "fair_requests.hpp"
+#include "request_stats.hpp"
 
 #include <array>
 #include <cerrno>
@@ -18,6 +19,7 @@
 #include <cstdio>
 #include <cstring>
 #include <iostream>
+#include <sstream>
 
 #include <fcntl.h>
 #include <linux/magic.h>
@@ -31,11 +33,7 @@ namespace
 {
 using namespace tau::shora;
 
-std::uint64_t monotonic_ns()
-{
-    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
-        .count();
-}
+using cli::monotonic_ns;
 
 struct mount_state
 {
@@ -45,6 +43,7 @@ struct mount_state
     std::map<std::uint64_t, std::vector<shora_fs::file>> listings;
     fs_read_ahead window;
     cli::fair_requests* fair = nullptr;
+    cli::request_stats* stats = nullptr;
     std::uint64_t handle = 0;
     bool trace = false;
 
@@ -84,32 +83,60 @@ enum class interruption
     finish_close
 };
 
-template <class F>
+template <cli::request_op op = cli::request_op::other, class F>
 void request(fuse_req_t req, F fn, bool writes = false, interruption policy = interruption::allowed) noexcept
 {
+    auto& state = *static_cast<mount_state*>(fuse_req_userdata(req));
+    auto* stats = op == cli::request_op::other ? nullptr : state.stats;
+    const auto entered = state.trace || stats ? monotonic_ns() : 0;
+    cli::request_timer timer{stats, op, {entered, state.fair ? 0 : entered}};
+    auto& sample = timer.sample;
+    const auto reject = [&](int code)
+    {
+        sample.code = code;
+        sample.reply = fuse_reply_err(req, code);
+        return sample.reply;
+    };
     try
     {
-        auto& state = *static_cast<mount_state*>(fuse_req_userdata(req));
-        const auto entered = state.trace ? monotonic_ns() : 0;
         const auto interrupted = [&] { return policy == interruption::allowed && fuse_req_interrupted(req); };
-        auto hold = state.fair ? state.fair->acquire(state.maintenance, interrupted) : state.maintenance.acquire();
+        const auto head = [&]
+        {
+            if (stats)
+            {
+                sample.head = monotonic_ns();
+            }
+        };
+        auto hold =
+            state.fair ? state.fair->acquire(state.maintenance, interrupted, head) : state.maintenance.acquire();
         if (!hold.owns_lock())
         {
-            fuse_reply_err(req, EINTR);
+            timer.stop();
+            reject(EINTR);
             return;
+        }
+        const cli::request_timer::scope timing{timer};
+        if (stats)
+        {
+            sample.locked = sample.ready = monotonic_ns();
         }
         if (writes && state.fs.writable())
         {
             // Enrollment can release hold. Wait before resolving a handle
             // or taking any references into the inode graph.
+            sample.ready = 0;
             fs_jobs(state.fs).wait_writable(hold);
+            if (stats)
+            {
+                sample.ready = monotonic_ns();
+            }
         }
         state.fs.require_live();
         // An interrupt can arrive while acquiring the maintenance guard
         // or waiting for enrollment. Never cancel after mutation begins.
         if (state.fair && interrupted())
         {
-            fuse_reply_err(req, EINTR);
+            reject(EINTR);
             return;
         }
         if (state.trace)
@@ -118,7 +145,14 @@ void request(fuse_req_t req, F fn, bool writes = false, interruption policy = in
             state.acquired = monotonic_ns();
             state.before = state.fs.work_counters();
         }
-        fn(state);
+        if constexpr (op == cli::request_op::other)
+        {
+            fn(state);
+        }
+        else
+        {
+            sample.reply = fn(state, reject);
+        }
     }
     catch (const error& e)
     {
@@ -143,11 +177,13 @@ void request(fuse_req_t req, F fn, bool writes = false, interruption policy = in
             default:
                 break;
         }
-        fuse_reply_err(req, code);
+        timer.stop();
+        reject(code);
     }
     catch (...)
     {
-        fuse_reply_err(req, EIO);
+        timer.stop();
+        reject(EIO);
     }
 }
 
@@ -640,13 +676,13 @@ fuse_lowlevel_ops operations()
     };
     ops.read = [](fuse_req_t req, fuse_ino_t ino, size_t n, off_t off, fuse_file_info* fi)
     {
-        request(
+        request<cli::request_op::read>(
             req,
-            [&](mount_state& state)
+            [&](mount_state& state, auto reject)
             {
                 if (off < 0)
                 {
-                    return fuse_reply_err(req, EINVAL);
+                    return reject(EINVAL);
                 }
                 int result = 0;
                 state.window.read(
@@ -667,20 +703,20 @@ fuse_lowlevel_ops operations()
     };
     ops.write = [](fuse_req_t req, fuse_ino_t ino, const char* buf, size_t n, off_t off, fuse_file_info* fi)
     {
-        request(
+        request<cli::request_op::write>(
             req,
-            [&](mount_state& state)
+            [&](mount_state& state, auto reject)
             {
                 if (off < 0)
                 {
-                    return fuse_reply_err(req, EINVAL);
+                    return reject(EINVAL);
                 }
                 if (fi->flags & O_APPEND)
                 {
                     auto f = state.fs.stat(ino);
                     if (!f)
                     {
-                        return fuse_reply_err(req, ENOENT);
+                        return reject(ENOENT);
                     }
                     off = static_cast<off_t>(f->size);
                 }
@@ -765,13 +801,13 @@ fuse_lowlevel_ops operations()
     };
     ops.fsync = [](fuse_req_t req, fuse_ino_t, int, fuse_file_info*)
     {
-        request(
+        request<cli::request_op::sync>(
             req,
-            [&](mount_state& state)
+            [&](mount_state& state, auto)
             {
                 state.fs.sync();
                 state.finish(req, 'S');
-                fuse_reply_err(req, 0);
+                return fuse_reply_err(req, 0);
             },
             true
         );
@@ -828,9 +864,25 @@ struct frontend_options
     bool trace = false;
     unsigned workers = 1;
     std::unique_ptr<cli::fair_requests> fair;
+    std::unique_ptr<cli::request_stats> stats;
     std::size_t read_ahead = 0;
     std::string admin;
 };
+
+void begin_report(const frontend_options& frontend)
+{
+    std::ostringstream out;
+    out << R"({"workers":)" << frontend.workers;
+    if (frontend.fair)
+    {
+        out << R"(,"fair_requests":1,"request_queue_peak":)" << frontend.fair->peak();
+    }
+    if (frontend.stats)
+    {
+        frontend.stats->append(out);
+    }
+    std::cerr << out.str();
+}
 
 fs_read_ahead::statistics serve(
     shora_fs& fs,
@@ -844,6 +896,7 @@ fs_read_ahead::statistics serve(
     mount_state state{fs, fs_maintenance(fs), {}, {}, fs_read_ahead(options.read_ahead)};
     state.trace = options.trace;
     state.fair = options.fair.get();
+    state.stats = options.stats.get();
     cli::fs_admin service(fs, state.maintenance, array, volume, physical, options.admin, directory);
 #if FUSE_VERSION >= 312
     std::unique_ptr<fuse_loop_config, decltype(&fuse_loop_cfg_destroy)> pool(
@@ -1051,6 +1104,11 @@ int main(int argc, char** argv)
             {
                 frontend.trace = true;
             }
+            else if (op == "mount" && option == "--request-stats")
+            {
+                require(!frontend.stats, errc::invalid, "duplicate --request-stats");
+                frontend.stats = std::make_unique<cli::request_stats>();
+            }
             else if (op == "mount" && option == "--fair-requests")
             {
                 require(!frontend.fair, errc::invalid, "duplicate --fair-requests");
@@ -1134,7 +1192,8 @@ int main(int argc, char** argv)
             "[--stripe-stage "
             "NEW_FILE BYTES] "
             "[--batch-appends|--pipeline-writes [--append-window-mib N]] "
-            "[--pace-resets] [--trace-requests] [--workers N] [--fair-requests] [--read-ahead BYTES] MEMBERS..."
+            "[--pace-resets] [--trace-requests] [--request-stats] [--workers N] "
+            "[--fair-requests] [--read-ahead BYTES] MEMBERS..."
         );
         const bool writable = op != "check" && !read_only;
         std::vector<std::string> paths(argv + first, argv + argc);
@@ -1177,6 +1236,11 @@ int main(int argc, char** argv)
                 shora_fs reader(source, argv[2], shora_fs::mode::check);
                 reader.configure_cache(cache_bytes, automatic);
                 serve(reader, source, argv[2], argv[3], frontend, physical);
+                if (frontend.stats)
+                {
+                    begin_report(frontend);
+                    std::cerr << "}\n";
+                }
                 return 0;
             }
         }
@@ -1266,11 +1330,7 @@ int main(int argc, char** argv)
                 const auto io = array.concurrency_stats();
                 const auto tree = fs.tree_stats();
                 auto r = external ? external->stats() : record_cache::statistics{};
-                std::cerr << R"({"workers":)" << frontend.workers;
-                if (frontend.fair)
-                {
-                    std::cerr << R"(,"fair_requests":1,"request_queue_peak":)" << frontend.fair->peak();
-                }
+                begin_report(frontend);
                 std::cerr << R"(,"read_ahead_bytes":)" << frontend.read_ahead << R"(,"split_cache_bytes":)"
                           << tree.split_cache_bytes << R"(,"split_cache_hits":)" << tree.split_cache_hits
                           << R"(,"split_cache_misses":)" << tree.split_cache_misses << R"(,"split_cache_rejects":)"

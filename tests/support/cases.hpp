@@ -29,6 +29,7 @@ void native_v9_rebuild_tests();
 void v9_tail_tests();
 void shorafs_v9_tests();
 void shorafs_job_tests();
+void shorafs_request_stats_tests();
 void native_replacement_tests();
 void native_journal_tests();
 void native_journal_checkpoint_faults();

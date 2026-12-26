@@ -61,6 +61,30 @@ with open(sys.argv[1], 'rb', buffering=0) as f:
         p.stdout.close()
 
 
+def validate_stats(stats, kind, fair):
+    def metric(name):
+        return stats[f"request_{kind}_{name}"]
+
+    for key in ("", "worst_"):
+        require(metric(key + "wait_ns") == sum(metric(key + part + "_ns")
+                                               for part in ("queue", "lock", "enroll")),
+                f"{kind} admission breakdown is inconsistent")
+    require(metric("total_max_ns") == metric("worst_wait_ns") + metric("worst_hold_ns"),
+            f"{kind} worst callback mixes samples")
+    for part in ("wait", "hold"):
+        require(metric(part + "_ns") >= metric(part + "_max_ns") >= metric("worst_" + part + "_ns"),
+                f"invalid {kind} maximum {part}")
+        require(metric("count") >= metric("total_1s") >= metric(part + "_1s"),
+                f"invalid {kind} slow count")
+    require(metric("count") >= metric("errors") >= metric("interrupted"),
+            f"invalid {kind} errors")
+    require(metric("reply_errors") <= metric("count"), f"invalid {kind} reply errors")
+    if not fair:
+        require(metric("queue_ns") == 0, "FIFO time recorded without FIFO")
+    if kind == "read":
+        require(metric("enroll_ns") == 0, "read waited for write enrollment")
+
+
 def run(directory, prepare_only):
     cli = directory / "shora"
     fs = directory / "shorafs"
@@ -85,6 +109,10 @@ def run(directory, prepare_only):
                                     capture_output=True, timeout=15)
             require(result.returncode == 1 and fair.encode() in result.stderr and not point.is_mount(),
                     "invalid fair admission option accepted")
+        metrics = "--request-stats"
+        for args in (["mount", "files", point, metrics, metrics], ["check", "files", metrics]):
+            result = subprocess.run([fs, *args, *members], capture_output=True, timeout=15)
+            require(result.returncode == 1 and not point.is_mount(), "invalid request stats option accepted")
         call(fs, "check", "files", *members)
         if prepare_only:
             print("PASS fair admission CLI and fresh v9 / Format 3 preparation")
@@ -93,13 +121,15 @@ def run(directory, prepare_only):
         mib = 1 << 20
         blocks = [bytes([i]) * mib for i in range(8)]
         path = point / "data"
-        for phase, args in enumerate(([fair, "--workers", "4", "--pipeline-writes"],
+        for phase, args in enumerate(([fair, "--workers", "4", "--pipeline-writes", metrics, "--trace-requests"],
                                       ["--workers", "4"],
-                                      ["--workers", "4", fair, "--read-only"])):
+                                      ["--workers", "4", fair, "--read-only", metrics],
+                                      ["--workers", "4", metrics])):
             log = root / f"log-{phase}"
-            with log.open("xb") as err:
+            trace = root / f"trace-{phase}"
+            with log.open("xb") as err, trace.open("xb") as out:
                 daemon = subprocess.Popen([fs, "mount", "files", point, *args, *members],
-                                          stderr=err)
+                                          stderr=err, stdout=out)
                 try:
                     for _ in range(600):
                         if point.is_mount():
@@ -139,16 +169,37 @@ def run(directory, prepare_only):
                         daemon.wait(timeout=30)
                     if point.is_mount():
                         unmount(point, lazy=True)
-            if phase != 2:
-                stats = json.loads(log.read_text().splitlines()[-1])
-                require(stats["workers"] == 4, "wrong worker count")
+            require(len(log.read_text().splitlines()) == 1, "expected one JSON report")
+            stats = json.loads(log.read_text())
+            require(stats["workers"] == 4, "wrong worker count")
+            if fair in args:
+                require(stats["fair_requests"] == 1 and 1 <= stats["request_queue_peak"] <= 4,
+                        "FIFO queue inactive or exceeded worker count")
+            else:
+                require("fair_requests" not in stats, "fair admission enabled by default")
+            if metrics in args:
+                for kind in ("read", "write", "sync"):
+                    validate_stats(stats, kind, fair in args)
+                require(stats["request_read_count"] >= 32, "missing direct reads")
+                require(stats["request_read_hold_ns"] > 0, "missing read service time")
                 if phase == 0:
-                    require(stats["fair_requests"] == 1 and 1 <= stats["request_queue_peak"] <= 4,
-                            "FIFO queue inactive or exceeded worker count")
+                    require(stats["request_write_count"] >= 8 and stats["request_sync_count"] >= 1,
+                            "missing write or fsync callbacks")
                 else:
-                    require("fair_requests" not in stats, "fair admission enabled by default")
+                    require(stats["request_write_count"] == 0, "phantom writes")
+            else:
+                require("request_read_count" not in stats, "request stats enabled by default")
+            rows = [line.split() for line in trace.read_text().splitlines()]
+            if "--trace-requests" in args:
+                require(rows and all(len(row) == 11 and row[0] == "IO" and row[2] in ("W", "S") for row in rows),
+                        "legacy trace format changed")
+                for letter, kind in (("W", "write"), ("S", "sync")):
+                    require(sum(row[2] == letter for row in rows) == stats[f"request_{kind}_count"],
+                            "successful trace and callback counts diverged")
+            else:
+                require(not rows, "unexpected request logging")
             call(fs, "check", "files", *members)
-        print("PASS four FUSE workers, fair and default, interrupted reader, busy detach, cold checks")
+        print("PASS four FUSE workers, fair and default, request stats, legacy trace, interrupt, busy detach, cold checks")
 
 
 if __name__ == "__main__":

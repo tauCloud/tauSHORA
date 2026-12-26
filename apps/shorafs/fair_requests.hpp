@@ -71,8 +71,8 @@ class fair_requests
     };
 
 public:
-    template <class Owner, class Interrupted>
-    std::unique_lock<std::mutex> acquire(Owner& owner, Interrupted interrupted)
+    template <class Owner, class Interrupted, class Head = decltype([] {})>
+    std::unique_lock<std::mutex> acquire(Owner& owner, Interrupted interrupted, Head head = {})
     {
         waiter turn(*this);
         if (!turn.wait(interrupted) || interrupted())
@@ -81,6 +81,7 @@ public:
         }
         // Never wait for maintenance with the queue mutex held. Drop the
         // turn on return, before enrollment can release and retake the guard.
+        head();
         return owner.acquire();
     }
 
