@@ -5,8 +5,13 @@
 zone on all four sparse HC620 geometries. Keep physical drive qualification
 and recovery with densely populated indexes open.
 
-**2026-12-26 · S4 software recovery tests, shoraFS format 3 and HC620 sustained writes.**
-All four raw layouts met their write targets in the extended runs. High-occupancy
+**2026-12-26 · S5 software operations and S6 comparison.**
+[Offline checks, repairs and growth](shorafs-operations.md) and
+[mounted jobs](shorafs-jobs.md) passed software tests. The
+[four-drive campaign](s6-hardware.md) follows the [S6 matrix](s6-method.md).
+Track verified groups, three-run performance and hardware qualification separately.
+
+The earlier S1.5 raw layouts met their write targets in the extended runs. High-occupancy
 fill latency remains a performance issue. S1.5-D requires a separate attended
 power interruption before hardware qualification. The scale prototype does not change the v8 format.
 [Implementation history](implementation.md) and [VM results](vm-validation.md) identify the versions

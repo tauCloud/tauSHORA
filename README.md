@@ -5,6 +5,13 @@
 tauSHORA is an experimental C++20 storage system for host-managed shingled magnetic
 recording (HM-SMR) disks, built with xmake and targeting Debian 13 first.
 
+**S5 and S6** · [Offline checks, repair and growth](docs/shorafs-operations.md)
+and [mounted maintenance](docs/shorafs-jobs.md) have passed software tests.
+The [S6 comparison](docs/s6-method.md) covers shoraFS with and without
+Optane, XFS, Btrfs and raw native RAID across four layouts. See the
+[physical test protocol](docs/s6-hardware.md) for geometry, conditioning,
+synchronization and recovery checks.
+
 **[Four-drive HC620 measurements](docs/hc620-batch.md) and [S2 experiments](docs/hc620-cmr.md)
 are recorded.** The write-back engine is implemented. The [completion queue
 retest](docs/hc620-queue.md) reduced gaps over one second from 23 to one across
@@ -82,9 +89,9 @@ ordinary metadata through one pool session. Its VM zoned export defers
 writes to a migrating source while other zones can continue. Mirror, RAID5 and
 RAID6 have passed Btrfs growth onto an added group with offline enrollment;
 all three layouts have also passed the corresponding protected paired-device
-XFS growth test. Broader filesystem qualification, live member replacement controls, scalable
-metadata and physical
-hardware/production qualification remain outstanding.
+XFS growth test. Mounted shoraFS supports planned member replacement on
+a healthy array. An unexpected loss still requires reassembly. Broader
+filesystem and physical hardware qualification remain open.
 See the [build guide](docs/implementation.md#build-and-run) and the
 [roadmap](docs/roadmap.md) for commands and release gates. M0–M5 identify earlier experiments.
 The native-array/pool block path now also supports an optional

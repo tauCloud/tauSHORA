@@ -1,0 +1,112 @@
+# S6-D · Four-drive HC620 test protocol
+
+The hardware campaign started on December 26, 2026 UTC with the binaries
+from `66b758c`. The [matrix](s6-method.md) defines 60 independently
+prepared and verified groups. A complete archive needs 336 timed jobs.
+Completion, historical performance targets and media qualification have
+separate acceptance criteria.
+
+## Hardware and software
+
+| Component | Configuration |
+|---|---|
+| Test environment | QEMU guest on the NAS with access to the four physical host-managed drives and one Optane device. Linux 7.3.4+deb13-amd64, 16 logical CPUs, Xeon E5-2683 v4 reported at 2.10 GHz, 32,864,284 KiB visible memory |
+| Members | Four SAS HSH721414AL42M0, A10B, 4 KiB sectors, mq-deadline, WCE on throughout |
+| Per drive | 52,156 zones of 256 MiB each, 524 conventional then 51,632 sequential, 128 open and no separate hardware active-zone cap |
+| External storage | Intel SSDPEL1K375GA, 8 GiB length-limited scratch mapping at a 1 GiB offset, 4 KiB sectors, direct loop I/O, temporary ext4 filesystem |
+| Tools | fio 3.39, xfsprogs 7.2.0 with zoned realtime support, btrfs-progs 6.14 |
+| Native | v9, 64 KiB stripe units, four spare bands, certified limit of 51,628 logical zones, 130 logical zones assigned to data |
+
+The guest uses real drive service times. Keep the earlier file-backed
+QEMU rehearsals and sparse full-geometry simulations in separate tables.
+The 130 data zones reserve 32.5 GiB of sequential capacity per drive.
+XFS reserves another 22 zones per drive for the conventional metadata
+volume. Historical dm-zoned controls had a 40 GiB budget per member.
+The test volumes do not exercise the full-drive capacity limit.
+
+| Layout | Address span per logical zone | Usable per zone | Data volume capacity | Zones touched by the raw 32 GiB pass |
+|---|---:|---:|---:|---:|
+| RAID0 | 1 GiB | 1 GiB | 130 GiB | 32 |
+| RAID10 | 512 MiB | 512 MiB | 65 GiB | 64 |
+| RAID5 | 1 GiB | 768 MiB | 97.5 GiB | 43 |
+| RAID6 | 512 MiB | 512 MiB | 65 GiB | 64 |
+
+## Preparation and ordering
+
+Before each group the lab checks the member identities, protected
+labels, previous array identity and sequence, write counters, error
+and timeout counts, WCE, holders and geometry. All four exclusive
+opens and full zone reports must succeed before any reset. The site
+runner preserves the two 4 KiB member labels, clears the rest of the
+first 16 GiB of conventional space and resets used sequential zones.
+It creates fresh volumes, then inspects layout, metadata fit, spares,
+volume capacities, outstanding work and redundancy. A namespace isolates
+the lab mounts. The service uses a pinned manifest. The site-specific
+identifiers and privileged launcher stay private.
+
+| Repetition | Layout order | Stack order for each layout |
+|---|---|---|
+| 1 | 10, 5, 6, 0 | raw, XFS, Btrfs, T1, HDD |
+| 2 | 6, 0, 10, 5 | HDD, T1, Btrfs, XFS, raw |
+| 3 | 5, 10, 0, 6 | XFS, T1, raw, HDD, Btrfs |
+
+Each group starts with a separate 32 GiB sequential pass with final
+sync. Reset the dedicated logical raw range or truncate and sync the
+regular file. On shoraFS collect dead zones until both live and written
+bytes reach zero. On the other filesystems sync the mount. Check free
+space and wait for an idle sample of member and SSD traffic before
+starting measurement. Keep the export open throughout. One pass and
+an idle sample do not demonstrate stable writeback, full caches or
+sustained reclamation at 95% occupancy.
+
+The measured [job order](s6-method.md#job-order) is fixed. Both random
+write jobs receive an additional timed `fdatasync` after the fio process
+exits, before the next job or verification. Include its physical traffic
+in the interval counters. This differs from the historical comparisons
+and can change the following random read's cache state.
+
+## Stack configuration
+
+* Raw, zoned XFS and zoned Btrfs use the lab ublk transport. Check
+  reported capacities and write pointers for raw. XFS uses a paired
+  512 MiB metadata device backed by the same HDD array. Check the
+  realtime flag on the payload. Btrfs requires DUP metadata and system
+  profiles. Both filesystems mount with `noatime,nodev,nosuid,noexec`.
+  Neither uses an external cache.
+* The [lab backend](../apps/lab/native_backend.hpp) gives RAID10 a
+  1 GiB verified stripe cache and a 256 MiB read-ahead in-flight
+  allowance. Other lab layouts and both shoraFS variants use 64 MiB
+  for each of those limits. The RAID read-ahead window is capped at
+  8 MiB. A cache budget is a ceiling. Compare measured high-water RSS
+  for the serving process separately from kernel memory.
+* Both shoraFS groups mount Format 3 directly with four FUSE workers,
+  pipelined writes, paced resets, a 16 MiB file cache and a 64 MiB
+  [split-checksum cache](s6-split-cache.md). Allocate 393,216 metadata
+  pages. Set [index cache limits](shorafs-v9-index-cache.md) of 65,536
+  pages per tree. fio queue depth does not measure parallel execution
+  under the filesystem lock.
+* T1 adds a direct clean tier with [random admission](shorafs-tier-random.md),
+  786,431 slots of 4 KiB payload and 512 MiB each for file and RAID
+  staging. Keep the physical file size of 6 GiB distinct from the
+  approximately 3 GiB clean payload. HDD-only uses no external tier.
+  Check tier activity, bypass counters, error counts, drain accounting
+  and zero outstanding dirty data at shutdown. Record phase-specific
+  eligible read hits separately from whole-mount query hits.
+
+## Recovery and evidence
+
+After measurement take 256 evenly spaced 4 KiB samples across the 32 GiB
+payload, including the first and last pages. Raw samples skip RAID5
+padding. Reassemble members in reverse order. Compare the sample digest
+on the new raw export or remounted filesystem. For shoraFS close the
+mount, remove all external cache files and use the [read-only
+verifier](shorafs-verify.md) on the HDDs. It reads and checks every live
+extent, computes a full tree digest and reproduces the earlier sample
+digest. Only the **sample** has an independently retained pre-close
+value. The whole-file digest is a cold-read result.
+
+Inspect the final array and check device error counters before accepting
+a group. Retain incomplete jobs for diagnostics only. Check each
+historical rate and p99 target independently after three verified
+repetitions. An orderly stop and reversed assembly cannot certify
+power-loss behavior, physical transfer between hosts or hot removal.
