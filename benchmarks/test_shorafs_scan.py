@@ -103,12 +103,13 @@ class Scan(unittest.TestCase):
         self.assertEqual(mid["gate_other_gap_pct"], 0)
 
     def test_planning_counts(self):
-        for name, extra in (("fragments", []), ("forecast", trace.PREDICTIONS)):
+        for name, extra in (("fragments", []), ("forecast", trace.PREDICTIONS),
+                            ("fragments256", trace.PREDICTIONS)):
             fields = FIELDS + trace.PLANS + extra
             self.pack((k, fixture(v, fields, {"gc_full_plans": 1, "gc_plan_us": 25,
                                               "sync_gc_plan_us": 25, "sync_gc_us": 50}), PROOF)
-                      for k, v in self.plan.items())
-            with self.assertRaisesRegex(ValueError, "instrumentation"):
+                      for k, v in pairs.schedule(name).items())
+            with self.assertRaisesRegex(ValueError, "unexpected trace" if name == "fragments256" else "instrumentation"):
                 scan.collect(self.path)
             self.assertEqual(len(scan.collect(self.path, name)), 6144)
             for pooled in (False, True):

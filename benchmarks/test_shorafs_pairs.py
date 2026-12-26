@@ -38,7 +38,7 @@ class Schedules(unittest.TestCase):
                 pairs.compare("lead", Path("missing"), by_region=True)
 
     def test_design(self):
-        for exp, size in zip(pairs.EXPERIMENTS, (32, 64, 64, 8, 64, 64, 64, 64), strict=True):
+        for exp, size in zip(pairs.EXPERIMENTS, (32, 64, 64, 8, 64, 64, 64, 64, 64), strict=True):
             with self.subTest(exp=exp):
                 schedule = pairs.schedule(exp)
                 self.assertEqual(len(schedule), size)
@@ -47,13 +47,13 @@ class Schedules(unittest.TestCase):
                                stage_tree_cache=int(cache == "on"), fair=int(profile[2] == "f"),
                                adaptive=int(profile[2] == "a"), smoke=int(exp == "small-gc"),
                                worst_request_index=1)
-                    if exp in ("pace", "small-gc", "lead", "scan", "fragments", "forecast"):
+                    if exp in ("pace", "small-gc", "lead", "scan", "fragments", "forecast", "fragments256"):
                         row["sync_dirty_before"] = 0
-                    if exp in ("scan", "fragments", "forecast"):
+                    if exp in ("scan", "fragments", "forecast", "fragments256"):
                         row.update(dict.fromkeys(pairs.trace.OVERLAP, 0))
-                    if exp in ("fragments", "forecast"):
+                    if exp in ("fragments", "forecast", "fragments256"):
                         row.update(dict.fromkeys(pairs.trace.PLANS, 0))
-                    if exp == "forecast":
+                    if exp in ("forecast", "fragments256"):
                         row.update(dict.fromkeys(pairs.trace.PREDICTIONS, 0))
                     group = pairs.validate(exp, key, [row], schedule)
                     self.assertEqual(group, (profile, "paired" if exp == "cache" else cache, arm, i))
@@ -76,6 +76,14 @@ class Schedules(unittest.TestCase):
         overlap = dict(stage, **dict.fromkeys(pairs.trace.OVERLAP, 0))
         plans = dict(overlap, **dict.fromkeys(pairs.trace.PLANS, 0))
         predicted = dict(plans, **dict.fromkeys(pairs.trace.PREDICTIONS, 0))
+        for exp, key in (("forecast", "f256-u4f-off-0-old"), ("fragments256", "u4f-off-0-old")):
+            with self.assertRaisesRegex(ValueError, "unexpected trace"):
+                pairs.validate(exp, key, [predicted], pairs.schedule(exp))
+        with self.assertRaisesRegex(ValueError, "instrumentation"):
+            pairs.validate("fragments256", "f256-u4f-off-0-old", [plans], pairs.schedule("fragments256"))
+        group = pairs.validate("fragments256", "f256-u4f-off-0-old", [dict(predicted, gc_predictions=3)],
+                               pairs.schedule("fragments256"))
+        self.assertEqual(group, ("u4f", "off", "old", 0))
         for exp, bad in (("scan", plans), ("fragments", overlap), ("fragments", predicted), ("forecast", plans)):
             with self.subTest(exp=exp), self.assertRaisesRegex(ValueError, "instrumentation"):
                 pairs.validate(exp, "u4f-off-0-old", [bad], pairs.schedule(exp))

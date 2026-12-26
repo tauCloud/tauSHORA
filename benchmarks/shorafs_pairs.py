@@ -10,7 +10,9 @@ from pathlib import Path
 import shorafs_maintenance as trace
 
 PROFILES = ("u4f", "u4d", "u4a", "h4d", "h4f", "h4a", "u1d", "h1d")
-SCANS = ("scan", "fragments", "forecast")
+PREDICTED = ("forecast", "fragments256")
+PLANNED = ("fragments", *PREDICTED)
+SCANS = ("scan", *PLANNED)
 EXPERIMENTS = ("cache", "editor", "pace", "small-gc", "lead", *SCANS)
 
 
@@ -28,6 +30,10 @@ def schedule(experiment):
         order = ("off", "on") if profile in ("u4f", "h4a", "h4d") else ("on", "off")
         for cache, arms in zip(order, (("old", "new"), ("new", "old")), strict=True):
             prefix = cache if experiment == "small-gc" else f"{profile}-{cache}"
+            # Both arms report prediction counters in the larger fragment
+            # trial. Keep them distinct from the earlier forecast trial.
+            if experiment == "fragments256":
+                prefix = "f256-" + prefix
             for i, arm in enumerate((*arms, *reversed(arms))):
                 result[f"{prefix}-{i}-{arm}"] = profile, cache, arm, i
     return result
@@ -46,9 +52,9 @@ def validate(experiment, name, rows, expected):
                 f"{name} wrong stage instrumentation")
     trace.check((trace.OVERLAP[0] in r) == (experiment in SCANS),
                 f"{name} wrong admission instrumentation")
-    trace.check((trace.PLANS[0] in r) == (experiment in ("fragments", "forecast")),
+    trace.check((trace.PLANS[0] in r) == (experiment in PLANNED),
                 f"{name} wrong discovery instrumentation")
-    trace.check((trace.PREDICTIONS[0] in r) == (experiment == "forecast"),
+    trace.check((trace.PREDICTIONS[0] in r) == (experiment in PREDICTED),
                 f"{name} wrong prediction instrumentation")
     if experiment in ("fragments", "forecast") and arm == "old":
         inactive = trace.PLANS[1:] if experiment == "fragments" else trace.PREDICTIONS
