@@ -70,7 +70,7 @@ def _scratch(config, device):
     return device
 
 
-def capture(cli, fs, scratch, layout, stack, mode, round_text):
+def capture(cli, fs, scratch, layout, stack, mode, round_text, *, stripe_reads=False):
     """Entry from the guarded Linux integration runner. No member paths accepted."""
     candidate.guard()
     binary = cli.parent
@@ -89,9 +89,17 @@ def capture(cli, fs, scratch, layout, stack, mode, round_text):
             "--stripe-unit-kib", "64", *paths)
         run(cli, "native-volume-create", "files", str(ZONES), *paths)
         run(fs, "mkfs", "files", "--linux", "--format", "3", *paths)
-        windows = MemberWindows(cli, root / sequence.SOCKET)
+        if stripe_reads:
+            from stripe_windows import StripeWindows
+            windows = StripeWindows(cli, root / sequence.SOCKET, sequence.NAMES)
+        else:
+            windows = MemberWindows(cli, root / sequence.SOCKET)
         data = sequence.measure(binary, root, layout, stack, rep, paths, flags, windows)
-        samples = windows.record(data.pop("stats"), sequence.NAMES)
+        if stripe_reads:
+            counters = windows.record(data.pop("stats"))
+            samples = dict(counters["evidence"], reads=counters["reads"])
+        else:
+            samples = windows.record(data.pop("stats"), sequence.NAMES)
         require(not any(os.path.lexists(root / k) for k in dispatch.CACHE), "scratch survived cleanup")
         cold_order = list(reversed(range(len(paths))))
         cold = [paths[i] for i in cold_order]
@@ -106,4 +114,4 @@ def capture(cli, fs, scratch, layout, stack, mode, round_text):
         record = dict(layout=layout, stack=stack, mode=mode, rep=rep, options=flags, volume=volume(layout),
                       builds=builds, kernel=os.uname().release, fio_version=run("fio", "--version").strip(),
                       cold_order=cold_order, after=after, **data, **samples)
-    print("S6L", json.dumps(record, separators=(",", ":"), allow_nan=False), flush=True)
+    print("S6R" if stripe_reads else "S6L", json.dumps(record, separators=(",", ":"), allow_nan=False), flush=True)

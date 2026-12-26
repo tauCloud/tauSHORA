@@ -1,6 +1,7 @@
 # S6 · Linux zoned member sequences
 
-[Three-round results](s6-zoned-results.md) · [中文实测](s6-zoned-results.zh-CN.md)
+[Three-round results](s6-zoned-results.md) · [中文实测](s6-zoned-results.zh-CN.md) ·
+[FUSE, stripe and device reads](s6-stripe-reads.md)
 
 The [guest driver](../benchmarks/hc620/s6zoned.py) runs the
 [file sequence](s6-sequence.md) through the Linux zoned adapter on

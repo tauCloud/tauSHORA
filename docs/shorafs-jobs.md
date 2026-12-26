@@ -69,6 +69,8 @@ restarting on RAID10, RAID5 and RAID6. It also bracketed two
 read-only RAID10 request windows and rejected attempts to reset the
 stripe counters. The three runs verified 53, 40 and 40 foreground
 syncs respectively. The count depends on scheduling.
+The [S6 read study](s6-stripe-reads.md) joins these samples with
+request windows and Linux member traffic for RAID10 and RAID6.
 
 ## QEMU result
 

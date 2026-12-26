@@ -64,7 +64,7 @@ def events(stream):
             # A live log may end in an in-flight write. Never publish that line.
             return
         line = line.rstrip(b"\r\n")
-        if line.startswith((b"S6J ", b"S6V ")):
+        if line.startswith((b"S6J ", b"S6V ", b"S6T ")):
             yield n, line[:3].decode(), line[4:].decode()
         elif (match := STAMP.fullmatch(line)) and (kind := match[1].decode()) in EVENTS:
             if kind == "FUSE" and not match[2].startswith(b"{"):
@@ -105,14 +105,17 @@ class Reader:
         return record
 
 
-def configuration(reader, key):
+def configuration(reader, key, *, instrumented=False):
     layout, stack, rep = key
     require(reader.take("FORMAT").split() == [layout, stack, str(rep)])
     args = literal(reader.take("CREATING"))
     pool = args[2]
+    extra = ("--checksum-dirty-pages", "8192") if instrumented else ()
+    if instrumented:
+        require(layout in ("raid10", "raid6") and stack == "shorafs-t1")
     require(type(pool) is str and pool and args == (
         "native-array-create", layout, pool, "152" if stack == "xfs" else "130",
-        "--format", "9", "--stripe-unit-kib", "64"))
+        "--format", "9", "--stripe-unit-kib", "64", *extra))
     require(reader.take("READY") == "native-array-create")
     commands = [("native-volume-create", "data", "130")]
     if stack == "xfs":
@@ -184,11 +187,11 @@ def cold_tree(reader, sample):
     return dict(algorithm=audit["algorithm"], sha256_tree=audit["sha256_tree"], **data)
 
 
-def collect(reader, key):
+def collect(reader, key, *, instrumented=False):
     layout, stack, rep = key
     fs = stack.startswith("shorafs-")
     t1 = stack == "shorafs-t1"
-    pool = configuration(reader, key)
+    pool = configuration(reader, key, instrumented=instrumented)
     initial = inspect(reader, layout, stack)
     require(reader.session_field("START") == "warm")
     warm = result(reader, "warm")
@@ -247,6 +250,11 @@ def collect(reader, key):
                 and metrics["split_cache_rejects"] == 0
                 and metrics["staged"] == metrics["drained"] + metrics["replaced"]
                 and metrics["capacity"] == metrics["stripe_capacity"] == (STAGE if t1 else 0))
+    if instrumented:
+        trial = reader.document("S6T")
+        del trial["session"]
+        require(archive.group(trial) == key and trial["sample_sha256"] == sample
+                and trial["evidence"]["stats"] == fuse)
     end = reader.session_field("VERIFIED").split(" ", 5)
     require(end[::2] == ["elapsed_s", "verify_ms", "state"]
             and float(end[1]) == clean["elapsed_s"] and float(end[3]) == metrics["verify_ms"])
@@ -258,10 +266,12 @@ def collect(reader, key):
     details = dict(layout=layout, stack=stack, rep=rep, **warm, warm_bytes=SIZE,
                    sample_pages=256, sample_page_bytes=4096, sample_sha256=sample,
                    cold_method="tree+sample" if fs else "sample", verify_ms=metrics["verify_ms"], **tree)
+    if instrumented:
+        return retained, clean, details, trial
     return retained, clean, details
 
 
-def read_log(path, ordinal, groups, progress):
+def read_log(path, ordinal, groups, progress, *, instrumented=False):
     reader = None
     completed = 0
     try:
@@ -286,7 +296,7 @@ def read_log(path, ordinal, groups, progress):
                 reader.session = data
                 reader.count = 0
                 try:
-                    result = collect(reader, key)
+                    result = collect(reader, key, instrumented=instrumented)
                 except Tail:
                     progress.append((key, reader.count, reader.stage))
                     break

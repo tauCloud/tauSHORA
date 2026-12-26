@@ -59,6 +59,20 @@ def audit(cases, expected):
     return phases, devices
 
 
+def native_reads(cases, expected):
+    """Check the normal Linux sequence before joining the additional counter windows."""
+    from stripe_windows import read_rows
+    plain = [{k: v for k, v in case.items() if k != "reads"} for case in cases]
+    _, devices = audit(plain, expected)
+    result = []
+    for case in cases:
+        identity = {k: case[k] for k in ("layout", "stack", "mode", "rep")}
+        related = [d for d in devices if all(d[k] == v for k, v in identity.items())]
+        rows = read_rows(case["reads"], case, related, sequence.NAMES)
+        result.extend(dict(identity, **r) for r in rows)
+    return result
+
+
 def summary(phases):
     result = []
     for layout in dict.fromkeys(row["layout"] for row in phases):
@@ -77,10 +91,16 @@ def main():
     outputs = parser.add_mutually_exclusive_group()
     outputs.add_argument("--summary", action="store_true")
     outputs.add_argument("--devices", action="store_true")
+    outputs.add_argument("--reads", action="store_true",
+                         help="expect S6R records with per-phase native read counters")
     args = parser.parse_args()
     try:
-        phases, devices = audit(list(archive.records(args.input)), selected(args))
-        rows = devices if args.devices else summary(phases) if args.summary else phases
+        cases = list(archive.records(args.input))
+        if args.reads:
+            rows = native_reads(cases, selected(args))
+        else:
+            phases, devices = audit(cases, selected(args))
+            rows = devices if args.devices else summary(phases) if args.summary else phases
     except (OSError, KeyError, IndexError, TypeError, ValueError, RuntimeError, OverflowError, AttributeError) as exc:
         parser.error(f"invalid Linux sequence ({type(exc).__name__})")
     writer = csv.DictWriter(sys.stdout, fieldnames=list(rows[0]), lineterminator="\n")
