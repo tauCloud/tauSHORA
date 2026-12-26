@@ -621,10 +621,23 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, bool idle)
             moves.push_back({ino, &tree_victims.back(), none, dest, recent(ino, run.offset / region_size)});
         }
     };
+    const auto budget_for = [&](std::size_t dest)
+    {
+        const auto ceiling = std::max(run_bytes, append_limit_);
+        return sliced ? std::clamp<std::uint64_t>(zones[dest].capacity * array_.block_size() / 16, run_bytes, ceiling)
+                      : ceiling;
+    };
+    // Hints all have one destination. Once one publication is full,
+    // leave later keys for their actual turn. This avoids repeated
+    // lookups of most of a 256-extent prefix.
+    const auto hint_budget = reusable ? budget_for(target[source]) : 0;
+    std::uint64_t hinted = 0;
     // A sealed source can lose references, including through a split.
     // Resolve each key from the current root. Cap probes after a large
     // truncate or unlink and fall back to a full walk if none survive.
-    for (std::size_t probes = 0; !pending.empty() && moves.size() < max_moves && probes < 2 * max_moves; ++probes)
+    for (std::size_t probes = 0;
+         !pending.empty() && hinted < hint_budget && moves.size() < max_moves && probes < 2 * max_moves;
+         ++probes)
     {
         const auto [ino, offset] = pending.back();
         pending.pop_back();
@@ -635,6 +648,7 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, bool idle)
                 && run->generation == origin.generation)
             {
                 select_tree(ino, *run);
+                hinted += run->physical();
                 continue;
             }
         }
@@ -682,13 +696,8 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, bool idle)
         auto begin = at;
         // A single destination FIFO permits the same ordered publication
         // as foreground writes. Bound metadata work for fragmented victims.
-        auto budget = std::max(run_bytes, append_limit_);
-        if (sliced)
-        {
-            budget = std::clamp<std::uint64_t>(zones[dest].capacity * array_.block_size() / 16, run_bytes, budget);
-        }
         // A tree mapping can span several device requests. Relocate it atomically.
-        budget = std::max<std::uint64_t>(budget, moves[at].run->physical());
+        const auto budget = std::max<std::uint64_t>(budget_for(dest), moves[at].run->physical());
         auto end = at;
         std::size_t total = 0;
         while (end < moves.size() && moves[end].dest == dest && end - begin < max_moves

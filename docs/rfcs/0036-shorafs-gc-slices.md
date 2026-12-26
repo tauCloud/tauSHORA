@@ -48,6 +48,10 @@ When the next turn selects the same sealed source and generation,
 reuse up to 65,536 pairs of inode number and logical byte offset
 from the previous sort. The hints contain no physical location, tree
 slot or reserved space. Limit a turn to 512 probes and 256 matches.
+Stop resolving keys when their physical bytes reach the destination's
+publication budget. A mapping that straddles this limit stays atomic.
+Leave later keys for the turn that might actually move them. An unlink
+in the meantime must still invalidate the corresponding hint.
 Resolve each key from the current inode and tree root. The extent must
 still start at that offset in the selected source and generation.
 Validate its new length, bounds and checksum before publication.

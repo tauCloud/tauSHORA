@@ -119,3 +119,11 @@ For a 1.5 GiB trace, run both modes with `--batches 96`. Supply the
 same option to `benchmarks/shorafs_realzone.py` when checking its paired
 manifest. Without this option the checker continues to require 34
 batches, including the original checks on space and recovery.
+
+The [96-batch baseline](../benchmarks/results/s6-longgc-before.txt)
+uses `aff7c81`. With the 1 GiB hot set, five resets moved 1,352 MiB and
+the maximum sync lasted 1.05 s. Uniform overwrites required 43 blocking
+collections and moved 21,014 MiB to regain 1,002 MiB. Peak sync reached
+8.43 s. Every batch preserved 19 GiB live and both 393,216-update traces
+passed cache-free readback. The two workloads ran in sequence on a
+shared host. The time measurements include scheduling delays.

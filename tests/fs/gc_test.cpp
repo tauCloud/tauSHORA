@@ -982,6 +982,44 @@ void split_gc_hints()
     }
 }
 
+// One full publication is followed by a key that a foreground unlink
+// invalidates. Recheck it only when its turn arrives, once, before reset.
+void bounded_gc_hints()
+{
+    v9_rig rig({raid_layout::raid10, 4}, 10, 128_MiB, {4096, 1024, 1024, 0, 0});
+    auto a = rig.create(6, 64_KiB);
+    a->create_volume("files", 6);
+    shora_fs fs(*a, "files", mode::format, 1024, 3);
+    fs.write(fs.create("trash").ino, 0, byte_buffer(4_MiB, 1));
+    fs.write(fs.create("first").ino, 0, byte_buffer(1_MiB, 2));
+    fs.write(fs.create("second").ino, 0, byte_buffer(1_MiB, 3));
+    fs.write(fs.create("stale").ino, 0, byte_buffer(1_MiB, 4));
+    const auto last = fs.create("last").ino;
+    fs.write(last, 0, byte_buffer(1_MiB, 5));
+    const auto pad = fs.create("pad").ino;
+    const byte_buffer zero(1_MiB);
+    for (std::uint64_t pos = 0; pos < 31_MiB; pos += zero.size())
+    {
+        fs.write(pad, pos, zero);
+    }
+    fs.unlink("trash");
+    fs.sync();
+    fs.enable_append_batching(true);
+    check(fs.maintain() && fs.work_counters().relocated == 1_MiB, "first hint window");
+    fs.unlink("stale");
+    check(fs.maintain() && fs.work_counters().relocated == 2_MiB, "second hint window");
+    check(!fs.work_counters().gc_stale_hints, "probed beyond the publication budget");
+    check(fs.maintain() && fs.collections() == 1, "complete a bounded hint sequence");
+    const auto gc = fs.work_counters();
+    check(gc.gc_resumed_slices == 2 && gc.gc_stale_hints == 1 && gc.relocated == 3_MiB, "deferred stale hint");
+    fs.sync();
+    auto cut = rig.fork(power_cut_policy::drop_all);
+    cut.restart({0});
+    auto recovered = cut.open(false);
+    shora_fs cold(*recovered, "files", mode::check);
+    check(!cold.lookup("stale") && cold.read(last, 0, 1_MiB) == byte_buffer(1_MiB, 5), "hint replay mismatch");
+}
+
 void temperature()
 {
     native_rig rig({raid_layout::mirror, 2}, 4096, 44);
@@ -2033,6 +2071,7 @@ void shorafs_gc_tests()
     if (!per_request_durability)
     {
         funded_prefix();
+        bounded_gc_hints();
         loan_boundary(false);
         loan_boundary(true);
         partial_reserve(false);

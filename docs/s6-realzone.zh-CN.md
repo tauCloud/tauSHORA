@@ -101,3 +101,9 @@ bin=local/realzone/out/linux/x86_64/release/shora_fs_realzone
 两种负载都加上 `--batches 96` 即可分别改写 1.5 GiB。核对成对日志时也应给
 `benchmarks/shorafs_realzone.py` 传相同参数。默认仍要求 34 批，保留原有的
 空间和恢复校验。
+
+[96 批基准记录](../benchmarks/results/s6-longgc-before.txt)来自 `aff7c81`。
+1 GiB 热点组重置 5 次，搬迁 1,352 MiB，最长同步 1.05 秒。均匀组有 43 次
+阻塞回收，搬迁 21,014 MiB 才净腾出 1,002 MiB，最长同步 8.43 秒。两组分别
+执行 393,216 次改写，全程保持 19 GiB 存活数据，均通过丢缓存后的全量重读。
+两组在共享主机先后运行，耗时包含调度等待。
