@@ -771,7 +771,7 @@ void shora_fs::load_tree(
 
 // Physical overlap has to be checked across inodes too. A bitmap per
 // 256 GiB window caps this scratch space at 8 MiB even for sparse volumes.
-void shora_fs::validate_trees() const
+void shora_fs::validate_trees(bool bounded) const
 {
     const auto zone_pages = zone_length_ / sectors_;
     const auto pages = checked_mul(streams_.size(), zone_pages);
@@ -787,12 +787,25 @@ void shora_fs::validate_trees() const
             continue;
         }
         std::vector<std::uint64_t> bits((stop - start + 63) / 64);
-        for (const auto& item : nodes_ | std::views::values)
+        const auto verify = [&](const inode& item)
         {
             walk_tree(
                 item,
                 [&](const extent& run) { claim_pages(bits, start, run.lba / sectors_, run.physical() / page); }
             );
+        };
+        if (bounded)
+        {
+            auto previous = next_;
+            for (auto slot = head_; slot != none;)
+            {
+                verify(decode_inode(slot, previous));
+            }
+            continue;
+        }
+        for (const auto& item : nodes_ | std::views::values)
+        {
+            verify(item);
         }
     }
 }

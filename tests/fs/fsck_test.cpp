@@ -51,6 +51,103 @@ void damage(stripe_array& array, std::uint32_t slot, unsigned at, std::uint8_t d
     array.index_apply(volume, index_id, changes, {}, array.acquire_volume(volume));
 }
 
+void bounded_windows()
+{
+    v9_rig rig({raid_layout::mirror, 2}, 12, 128_MiB, {4096, 512, 512, 0, 0});
+    auto array = rig.create(8);
+    array->create_volume(volume, 8);
+    using reader = shora_fs::bounded_reader;
+    static_assert(!std::is_copy_constructible_v<reader> && !std::is_move_constructible_v<reader>);
+    {
+        shora_fs fs(*array, volume, mode::format, 2048, 3);
+    }
+    {
+        reader empty(*array, volume);
+        check(!empty.entry_count() && !empty.stat(2) && !empty.lookup("missing"), "empty bounded reader");
+        rejects([&] { empty.read(2, 0, 0); });
+        rejects([&] { reader busy(*array, volume); });
+    }
+    const byte_buffer marker(1, 0xa2);
+    {
+        shora_fs fs(*array, volume, mode::mount);
+        const auto sparse = fs.create("z7").ino;
+        fs.create("z8");
+        for (unsigned i = 0; i < 8191; ++i)
+        {
+            fs.create("a" + std::to_string(i));
+        }
+        fs.unlink("a1");
+        fs.unlink("a110");
+        const auto hole = fs.create("b").ino;
+        fs.truncate(hole, reader::max_read + 1);
+        fs.create("c");
+        fs.write(sparse, 8_KiB, marker);
+        fs.sync();
+        array->checkpoint();
+    }
+    for (const std::size_t smaller : {8191U, 8192U})
+    {
+        if (smaller == 8192)
+        {
+            shora_fs fs(*array, volume, mode::mount);
+            fs.create("d");
+            fs.sync();
+        }
+        // Rank 8192 straddles the window edge. Also force both equal
+        // keys to be skipped during the first complete scan.
+        check(raw_slot(*array, 2).at(39) == '8', "fixture slot moved");
+        damage(*array, 2, 39, '7' ^ '8');
+        rejects([&] { reader bad(*array, volume); });
+        rejects([&] { shora_fs bad(*array, volume, mode::check); });
+        damage(*array, 2, 39, '7' ^ '8');
+        reader restored(*array, volume);
+        check(
+            restored.validation_passes() == 2 && restored.entry_count() == smaller + 2 && restored.anchors() <= 4096
+                && restored.stride() > 1,
+            "bounded validation windows"
+        );
+        check(
+            !restored.stat(5) && !restored.stat(114) && !restored.stat(UINT64_MAX) && !restored.lookup("a1"),
+            "deleted inode numbers and names"
+        );
+        std::size_t count = 0;
+        restored.visit(
+            [&](const shora_fs::file& f)
+            {
+                const auto actual = restored.stat(f.ino);
+                check(actual && actual->name == f.name && actual->attrs == f.attrs, "sparse inode lookup");
+                ++count;
+            }
+        );
+        check(count == smaller + 2, "complete bounded visit");
+        check(
+            restored.read(2, 0, 0).empty() && restored.read(2, UINT64_MAX, 1).empty()
+                && restored.read(2, 8_KiB, 1) == marker && restored.read(2, 8_KiB - 1, 3) == byte_buffer{0, 0xa2}
+                && restored.read(2, 8_KiB + 1, 1).empty() && restored.read(3, 0, 1).empty(),
+            "hole and clipped read"
+        );
+        const auto hole = require_value(restored.lookup("b"), errc::corrupt, "missing sparse file");
+        rejects([&] { restored.read(hole.ino, 0, reader::max_read + 1); });
+        check(restored.read(hole.ino, reader::max_read, SIZE_MAX) == byte_buffer{0}, "clip before read budget");
+        rejects([&] { restored.read(shora_fs::root, 0, 0); });
+        rejects([&] { restored.lookup("missing", 2); });
+    }
+    shora_fs::file retained;
+    {
+        reader view(*array, volume);
+        retained = require_value(view.lookup("z7"), errc::corrupt, "missing saved entry");
+        rejects([&] { view.visit([](const auto&) { throw error(errc::io, "cancelled traversal"); }); });
+        check(view.read(retained.ino, 8_KiB, 1) == marker, "reader survives interrupted callback");
+    }
+    shora_fs writable(*array, volume, mode::mount);
+    writable.unlink(retained.name);
+    const auto replacement = writable.create("z7");
+    check(
+        retained.name == replacement.name && retained.ino != replacement.ino && retained.size == 8_KiB + 1,
+        "owned metadata after reader destruction and name reuse"
+    );
+}
+
 void context_damage(stripe_array& array, std::size_t field, std::uint32_t value, bool seal = true)
 {
     auto raw = unframe(array.index_context(index_id));
@@ -118,6 +215,8 @@ void repair_derived(std::uint32_t version)
     if (version == 2)
     {
         stripe_array array(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
+        rejects([&] { shora_fs::bounded_reader reader(array, volume); });
+        verify(array, 2);
         damage(array, 1, 59);
         context_damage(array, 1, 4);
         array.checkpoint();
@@ -420,6 +519,7 @@ void cuts()
 
 void shorafs_fsck_tests()
 {
+    bounded_windows();
     repair_derived(2);
     repair_derived(3);
     repair_admission();

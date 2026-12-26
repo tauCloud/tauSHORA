@@ -16,6 +16,7 @@ namespace tau::shora
 class shora_fs
 {
 public:
+    class bounded_reader;
     enum class mode
     {
         format,
@@ -338,6 +339,19 @@ private:
         void fix(std::uint32_t target, encoder payload, const char* reason);
     };
 
+    struct read_index
+    {
+        struct anchor
+        {
+            std::uint64_t ino;
+            std::uint32_t slot;
+        };
+
+        std::vector<anchor> anchors;
+        std::size_t count = 0, stride = 1, passes = 0;
+        void add(std::uint64_t ino, std::uint32_t slot);
+    };
+
     fsck_scan* scan_ = nullptr;
     shora_fs(
         stripe_array& array,
@@ -346,7 +360,8 @@ private:
         std::uint32_t metadata_pages,
         std::uint32_t format_version,
         std::shared_ptr<void> lease,
-        fsck_scan* scan
+        fsck_scan* scan,
+        read_index* bounded = nullptr
     );
     void finish_slot(decoder& d, std::uint32_t slot = none) const;
 
@@ -513,7 +528,7 @@ private:
         const std::function<void(std::uint32_t)>& mark,
         std::vector<std::uint64_t>& claimed
     );
-    void validate_trees() const;
+    void validate_trees(bool bounded = false) const;
     std::uint32_t migrate_tree(const inode& item, edit& tx, const std::function<void()>& flush_batch);
     void release_tree(const inode& item, edit& tx) const;
     void walk_tree(const inode& item, const std::function<void(const extent&)>& visit) const;
@@ -671,7 +686,14 @@ private:
     static bool valid_name(const std::string& name);
     static std::uint32_t first_run(const inode& item);
     std::uint32_t next_slot(std::uint64_t ino) const;
-    void load();
+    void load(read_index* bounded);
+    inode decode_inode(
+        std::uint32_t& slot,
+        std::uint64_t& previous,
+        const std::function<void(std::uint32_t)>& mark = {}
+    ) const;
+    std::optional<inode> cold_inode(const read_index& index, std::uint64_t ino) const;
+    void validate_bounded(read_index& index);
     std::array<std::uint8_t, 60> read_slot(std::uint32_t slot, stripe_array::pair_scan* scan = nullptr) const;
     byte_buffer context(
         std::uint32_t version,
@@ -716,5 +738,45 @@ private:
         std::span<const std::uint8_t> payload,
         std::size_t draining = 0
     );
+};
+
+// Optional exclusive Format 3 reader, serialized by the owner. Validates
+// the entire live volume on open. Keep the array alive until destruction.
+// No writes, scratch files or mount map. Stat and lookup return owned copies.
+class shora_fs::bounded_reader
+{
+    read_index index_;
+    shora_fs fs_;
+    file describe(inode item) const;
+
+public:
+    static constexpr std::size_t max_read = 16_MiB; // After clipping at EOF.
+    bounded_reader(stripe_array& array, std::string volume);
+
+    std::size_t entry_count() const
+    {
+        return index_.count;
+    }
+
+    std::size_t anchors() const
+    {
+        return index_.anchors.size();
+    }
+
+    std::size_t stride() const
+    {
+        return index_.stride;
+    }
+
+    std::size_t validation_passes() const
+    {
+        return index_.passes;
+    }
+
+    std::optional<file> stat(std::uint64_t ino) const;
+    std::optional<file> lookup(std::string_view name, std::uint64_t parent = root) const;
+    // Descending inode number, excluding the root. Borrowed for one callback.
+    void visit(const std::function<void(const file&)>& fn) const;
+    byte_buffer read(std::uint64_t ino, std::uint64_t offset, std::size_t length) const;
 };
 } // namespace tau::shora

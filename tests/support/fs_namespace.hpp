@@ -76,6 +76,41 @@ struct namespace_image
         fs.sync();
     }
 
+    void verify(const shora_fs::bounded_reader& fs) const
+    {
+        check(fs.entry_count() == records.size(), "reader inode count");
+        const auto root = fs.stat(shora_fs::root);
+        check(root && root->directory && root->attrs == root_attrs, "reader root");
+        std::size_t remaining = records.size();
+        fs.visit(
+            [&](const shora_fs::file& actual)
+            {
+                const auto& expected = records.at(--remaining);
+                check(
+                    actual.ino == expected.ino && actual.name == expected.name && actual.parent == expected.parent
+                        && actual.directory == expected.directory && actual.size == expected.size
+                        && actual.allocated == expected.allocated && actual.attrs == expected.attrs,
+                    "reader entry"
+                );
+            }
+        );
+        check(!remaining, "reader omitted entries");
+        for (const auto* expected : {&records.front(), &records.at(records.size() / 2), &records.back()})
+        {
+            const auto by_name = fs.lookup(expected->name, expected->parent);
+            const auto by_id = fs.stat(expected->ino);
+            check(
+                by_name && by_name->ino == expected->ino && by_id && by_id->name == expected->name
+                    && by_id->parent == expected->parent && by_id->attrs == expected->attrs,
+                "reader lookup"
+            );
+            if (!expected->directory)
+            {
+                check(fs.read(expected->ino, 0, 4_KiB + 1) == byte_buffer(expected->size, 0x57), "reader data");
+            }
+        }
+    }
+
     void verify(const shora_fs& fs) const
     {
         check(fs.format_version() == 3 && fs.entry_count() == records.size(), "recovered inode count");

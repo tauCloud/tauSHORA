@@ -51,6 +51,7 @@ static void legacy_format()
         array.flush();
     }
     auto before = rig.metadata.scheduler->events;
+    rejects([&] { shora_fs::bounded_reader old(array, "vol"); });
     shora_fs fs(array, "vol", access_mode::mount);
     check(!fs.writable() && fs.read(fs.lookup("old")->ino, 0, 2) == byte_buffer{123}, "read legacy file");
     rejects([&] { fs.mkdir("dir"); });

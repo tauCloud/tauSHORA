@@ -93,6 +93,16 @@ void reject_alias(const v9_rig& healthy, std::uint64_t sparse, std::uint64_t lba
             }
             check(rejected, "must detect overlap beyond first validation window");
         }
+        bool rejected = false;
+        try
+        {
+            shora_fs::bounded_reader reader(*array, "files");
+        }
+        catch (const error& e)
+        {
+            rejected = e.code == errc::corrupt && std::string_view(e.what()) == "overlapping physical tree extents";
+        }
+        check(rejected, "bounded reader detects overlap beyond first validation window");
         return;
     }
     throw std::runtime_error("missing high-LBA mapping for alias test");
@@ -239,6 +249,18 @@ void full_geometry(raid_config config)
         array->checkpoint();
     }
     reject_alias(rig, sparse_ino, prefix.wp);
+    rig.restart();
+    {
+        auto array = rig.open(false, cold());
+        shora_fs::bounded_reader reader(*array, "files");
+        const auto dir = reader.lookup("dir").value();
+        const auto file = reader.lookup("dense", dir.ino).value();
+        check(
+            reader.read(file.ino, 0, dense.size()) == dense && reader.read(sparse_ino, far, 8_KiB) == marker,
+            "bounded high-LBA data"
+        );
+        check(!rig.metadata.scheduler->events, "bounded reader issued writes");
+    }
     rig.restart();
     {
         auto array = rig.open(false, cold());

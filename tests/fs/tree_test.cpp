@@ -117,6 +117,16 @@ void deep_parent_walk()
         fs.sync();
         array->checkpoint();
     }
+    {
+        auto cut = rig.fork(power_cut_policy::drop_all);
+        auto array = cut.open(false);
+        shora_fs::bounded_reader reader(*array, "ns");
+        const auto leaf = reader.stat(2).value();
+        check(
+            leaf.parent == depth + 3 && reader.lookup("leaf", leaf.parent)->ino == leaf.ino,
+            "bounded reader walks the full deep path"
+        );
+    }
     for (const bool writable : {false, true})
     {
         auto cut = rig.fork(power_cut_policy::drop_all);
@@ -155,6 +165,13 @@ void namespace_recovery()
             array->checkpoint();
             return result;
         }();
+        {
+            auto cut = rig.fork(power_cut_policy::drop_all);
+            auto array = cut.open(false);
+            shora_fs::bounded_reader reader(*array, "ns");
+            image.verify(reader);
+            check(!reader.lookup("absent"), "reader negative lookup");
+        }
         for (const bool writable : {false, true})
         {
             auto cut = rig.fork(power_cut_policy::drop_all);
@@ -285,9 +302,18 @@ void walk_reuse()
             check(array->index_get(id, 0).has_value(), "evict the damaged page");
             array->set_index_cache_pages(id, 256);
         };
+        const auto bounded = [&]
+        {
+            auto cut = rig.fork(power_cut_policy::drop_all);
+            auto reopened = cut.open(false);
+            shora_fs::bounded_reader reader(*reopened, "vol");
+            check(reader.stat(ino)->allocated == count * 4_KiB, "cold sparse file allocation");
+        };
         damage(0);
+        bounded();
         check(fs.extent_count(ino) == count, "single damaged leaf copy has a healthy peer");
         damage(1);
+        rejects(bounded);
         const auto resets = fs.work_counters().resets;
         const auto start = fs.tree_stats().nodes_read;
         rejects([&] { fs.collect(); });
@@ -835,10 +861,12 @@ void corruption()
         };
         modify({}, true);
         rejects([&] { shora_fs fs(array, "vol", mode::mount); });
+        rejects([&] { shora_fs::bounded_reader reader(array, "vol"); });
         auto bad = half;
         bad.front() ^= 1;
         modify(bad, false);
         rejects([&] { shora_fs fs(array, "vol", mode::mount); });
+        rejects([&] { shora_fs::bounded_reader reader(array, "vol"); });
         modify(half, false);
     }
     auto corrupt = [&](std::uint32_t slot, std::size_t offset, std::uint8_t delta, bool proof = false)
@@ -880,9 +908,14 @@ void corruption()
             rejects([&] { shora_fs fs(array, "vol", mode::mount); });
         }
         rejects([&] { shora_fs fs(array, "vol", mode::check); });
+        rejects([&] { shora_fs::bounded_reader reader(array, "vol"); });
         lease = array.acquire_volume("vol");
         array.index_apply("vol", "fs/vol", original, {}, lease);
     };
+    corrupt(4, 1, 3);        // duplicate inode number
+    corrupt(4, 25, 4);       // inode chain points back to slot 4
+    corrupt(4, 29, 4);       // extent slot 6 -> 2
+    corrupt(4, 33, 4);       // attribute slot 5 -> 1
     corrupt(4, 17, 3);       // parent becomes earlier regular inode 2
     corrupt(4, 38, 3);       // duplicate sibling name "b" -> "a"
     corrupt(7, 17, 4);       // parent becomes child inode 5, forming a cycle

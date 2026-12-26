@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <utility>
 
 #include <unistd.h>
 
@@ -30,7 +31,8 @@ shora_fs::shora_fs(
     std::uint32_t metadata_pages,
     std::uint32_t format_version,
     std::shared_ptr<void> lease,
-    fsck_scan* scan
+    fsck_scan* scan,
+    read_index* bounded
 )
     : scan_(scan)
     , version_(format_version)
@@ -101,7 +103,8 @@ shora_fs::shora_fs(
         );
     }
     live_.assign(streams_.size(), 0);
-    load();
+    require(!bounded || (!writable_ && !scan_), errc::invalid, "invalid bounded read mode");
+    load(bounded);
     if (version_ != 3)
     {
         live_ = live_sectors();
@@ -457,7 +460,79 @@ std::array<std::uint8_t, 60> shora_fs::read_slot(std::uint32_t slot, stripe_arra
     return body;
 }
 
-void shora_fs::load()
+shora_fs::inode shora_fs::decode_inode(
+    std::uint32_t& slot,
+    std::uint64_t& previous,
+    const std::function<void(std::uint32_t)>& mark
+) const
+{
+    std::array<std::uint8_t, 60> scratch{};
+    auto record = [&](std::uint32_t slot)
+    {
+        if (mark)
+        {
+            mark(slot);
+        }
+        scratch = read_slot(slot);
+        return decoder{scratch};
+    };
+    if (scan_)
+    {
+        scan_->ino = 0;
+    }
+    auto r = record(slot);
+    const auto kind = r.u8();
+    file f{r.u64(), r.u64(), {}, r.u64(), kind == folder};
+    require((kind == regular || kind == folder) && f.ino > root && f.ino < previous, errc::corrupt, "bad inode chain");
+    previous = f.ino;
+    if (scan_)
+    {
+        scan_->ino = f.ino;
+        ++scan_->report.inodes;
+    }
+    inode item;
+    item.slot = slot;
+    slot = r.u32();
+    auto data = r.u32();
+    auto link = r.u32();
+    const auto len = r.u8();
+    // The on-disk length is a single byte. Avoid retaining the excess
+    // string capacity from repeatedly appending name continuations.
+    f.name.reserve(len);
+    for (unsigned i = 0; i < std::min<unsigned>(len, inline_name); ++i)
+    {
+        f.name += static_cast<char>(r.u8());
+    }
+    finish_slot(r);
+    if (version_ == 3)
+    {
+        item.names.attrs = link;
+        auto attrs = record(link);
+        require(attrs.u8() == attribute && attrs.u64() == f.ino, errc::corrupt, "misdirected attributes");
+        link = attrs.u32();
+        decode_attributes(attrs, f);
+        finish_slot(attrs, item.names.attrs);
+    }
+    std::size_t part_index = 0;
+    while (f.name.size() < len)
+    {
+        item.names.parts.at(part_index++) = link;
+        auto part = record(link);
+        require(part.u8() == continuation && part.u64() == f.ino, errc::corrupt, "misdirected name");
+        link = part.u32();
+        for (unsigned j = 0; j < more_name && f.name.size() < len; ++j)
+        {
+            f.name += static_cast<char>(part.u8());
+        }
+        finish_slot(part);
+    }
+    require(link == none, errc::corrupt, "overlong name");
+    item.info = std::move(f);
+    item.tree_root = data;
+    return item;
+}
+
+void shora_fs::load(read_index* bounded)
 {
     auto encoded = array_.index_context(index_);
     auto raw = unframe(encoded);
@@ -465,6 +540,7 @@ void shora_fs::load()
     decoder d{raw};
     require(d.string() == "shoraFS", errc::corrupt, "wrong filesystem");
     version_ = d.u32();
+    require(!bounded || version_ == 3, errc::unsupported, "bounded reader requires Format 3");
     require(!scan_ || !scan_->ordered || version_ == 3, errc::unsupported, "ordered verification requires Format 3");
     require(d.string() == volume_, errc::corrupt, "wrong volume");
     transaction_ = d.u64();
@@ -534,62 +610,14 @@ void shora_fs::load()
     auto previous = next_;
     for (auto slot = head_; slot != none;)
     {
-        if (scan_)
+        auto parsed = decode_inode(slot, previous, mark);
+        auto data = std::exchange(parsed.tree_root, none);
+        const auto ino = parsed.info.ino;
+        auto& item = bounded ? parsed : nodes_.try_emplace(ino, std::move(parsed)).first->second;
+        if (bounded)
         {
-            scan_->ino = 0;
+            bounded->add(ino, item.slot);
         }
-        auto r = record(slot);
-        const auto kind = r.u8();
-        file f{r.u64(), r.u64(), {}, r.u64(), kind == folder};
-        require(
-            (kind == regular || kind == folder) && f.ino > root && f.ino < previous,
-            errc::corrupt,
-            "bad inode chain"
-        );
-        previous = f.ino;
-        if (scan_)
-        {
-            scan_->ino = f.ino;
-            ++scan_->report.inodes;
-        }
-        auto& item = nodes_[f.ino];
-        item.slot = slot;
-        slot = r.u32();
-        auto data = r.u32();
-        auto link = r.u32();
-        const auto len = r.u8();
-        // The on-disk length is a single byte. Avoid retaining the excess
-        // string capacity from repeatedly appending name continuations.
-        f.name.reserve(len);
-        for (unsigned i = 0; i < std::min<unsigned>(len, inline_name); ++i)
-        {
-            f.name += static_cast<char>(r.u8());
-        }
-        finish_slot(r);
-        if (version_ == 3)
-        {
-            item.names.attrs = link;
-            auto attrs = record(link);
-            require(attrs.u8() == attribute && attrs.u64() == f.ino, errc::corrupt, "misdirected attributes");
-            link = attrs.u32();
-            decode_attributes(attrs, f);
-            finish_slot(attrs, item.names.attrs);
-        }
-        std::size_t part_index = 0;
-        while (f.name.size() < len)
-        {
-            item.names.parts.at(part_index++) = link;
-            auto part = record(link);
-            require(part.u8() == continuation && part.u64() == f.ino, errc::corrupt, "misdirected name");
-            link = part.u32();
-            for (unsigned j = 0; j < more_name && f.name.size() < len; ++j)
-            {
-                f.name += static_cast<char>(part.u8());
-            }
-            finish_slot(part);
-        }
-        require(link == none, errc::corrupt, "overlong name");
-        item.info = std::move(f);
         if (version_ == 3)
         {
             load_tree(item, data, mark, claimed);
@@ -637,6 +665,11 @@ void shora_fs::load()
         scan_->report.live_slots = high_ - free_.size();
     }
     require(high_ - free_.size() == live, errc::corrupt, "live slot count mismatch or orphaned metadata");
+    if (bounded)
+    {
+        validate_bounded(*bounded);
+        return;
+    }
     validate();
 }
 
