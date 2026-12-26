@@ -561,9 +561,10 @@ private:
         static constexpr std::size_t limit = 65536; // one MiB of logical keys
         using key = std::pair<std::uint64_t, std::uint64_t>;
         std::vector<key> pending;
-        // One packed edit can leave up to 64 new islands. Only consult
-        // these after exhausting the original physical-order plan.
-        std::array<key, 64> fragments;
+        // Several packed edits can split one sealed source before its
+        // last slice. Allocate this small extra buffer only on demand.
+        static constexpr std::size_t fragment_limit = 256;
+        std::vector<key> fragments;
         std::size_t retained = 0;
     } gc_hints_;
 

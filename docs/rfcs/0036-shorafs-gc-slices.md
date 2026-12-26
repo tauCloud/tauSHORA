@@ -61,14 +61,17 @@ Recompute temperature, destination and available capacity on every
 turn. A change of victim or generation discards the hints.
 
 Staged writeback can leave a prefix at a known offset and new fragments
-elsewhere in the same sealed source. Record up to 64 distinct new logical
-starts within the same 65,536-key budget. Make them visible only after a
-successful edit. Keep the original plan first. If no original key resolves
-on a later turn, look up those extra starts within the remaining probe
-budget. Use the results only when their total physical bytes exactly
-match the remaining live count. Otherwise enumerate the tree in the same
-turn. Missing, stale or excess keys can force discovery even on a small
-edit. On the admin socket, `gc_fragment_plans` counts exact plans,
+elsewhere in the same sealed source. Multiple edits can split a source
+before relocation ends. Record up to 256 new logical starts across those
+edits within the same 65,536-key budget. Allocate the extra 4 KiB only
+when needed. Make the starts visible only after a successful edit. Keep
+the original plan first. If no original key resolves on a later turn and
+the retained count fits the remaining probe budget, sort and deduplicate
+the extra starts once, then look up each unique mapping. Use the results
+only when their total physical bytes exactly match the remaining live
+count. Otherwise enumerate the tree in the same turn. Missing, stale or
+excess keys can force discovery even on a small edit. On the admin
+socket, `gc_fragment_plans` counts exact plans,
 `gc_fragment_fallbacks` counts failed attempts, and `gc_full_plans`
 counts all full discovery walks including those fallbacks.
 
@@ -77,8 +80,8 @@ reference audit before issuing the native reset. No recovery step depends
 on this state.
 The [regressions](../../tests/fs/gc_test.cpp) cover a split, a completely
 stale list, truncate, deletion and slot reuse, and a simulated cut and
-mirror loss during a resumed publication. They also cover 64 and 65
-new starts, an interrupted final audit and cold recovery without staging.
+mirror loss during a resumed publication. They also cover 64, 65, 256 and
+257 new starts, an interrupted final audit and cold recovery without staging.
 
 ## Reusing the final audit for the next worker turn
 

@@ -813,7 +813,12 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
         // stale. A dropped live key leaves a shortfall in the byte check.
         if (probes + count <= 2 * max_moves)
         {
-            for (const auto& key : std::span(gc_hints_.fragments).first(count))
+            // Sort once when the plan is exhausted. Inserting each key
+            // on the write path no longer scans all previous fragments.
+            auto keys = std::span(gc_hints_.fragments).first(count);
+            std::ranges::sort(keys);
+            const auto end = std::ranges::unique(keys).begin();
+            for (const auto& key : std::ranges::subrange(keys.begin(), end))
             {
                 hinted += resolve(key);
             }
@@ -1046,6 +1051,7 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
             }
         }
         next.pending.swap(gc_hints_.pending);
+        next.fragments.swap(gc_hints_.fragments);
     }
     const auto remaining = live_sectors(&next);
     require(remaining == live_, errc::corrupt, "incorrect live sector accounting");

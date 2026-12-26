@@ -990,7 +990,7 @@ void staged_gc_fragments()
 {
     constexpr auto zone = 64_MiB;
     v9_rig rig({raid_layout::raid10, 4}, 24, 512_MiB, {4096, 8192, 8192, 0, 0});
-    const byte_buffer original(10_MiB, 0x47);
+    const byte_buffer original(12_MiB, 0x47);
     std::uint64_t target = 0;
     {
         auto array = rig.create(20);
@@ -998,9 +998,9 @@ void staged_gc_fragments()
         shora_fs fs(*array, "files", mode::format, 2048, 3);
         const byte_buffer zero(8_MiB);
         const auto trash = fs.create("trash").ino;
-        for (auto i = 0_MiB; i < 54_MiB; i += 8_MiB)
+        for (auto i = 0_MiB; i < 52_MiB; i += 8_MiB)
         {
-            fs.write(trash, i, std::span(zero).first(std::min(8_MiB, 54_MiB - i)));
+            fs.write(trash, i, std::span(zero).first(std::min(8_MiB, 52_MiB - i)));
         }
         target = fs.create("target").ino;
         fs.write(target, 0, std::span(original).first(8_MiB));
@@ -1013,7 +1013,7 @@ void staged_gc_fragments()
         fs.unlink("trash");
         fs.sync();
     }
-    for (unsigned edits : {1U, 2U, 64U, 65U})
+    for (unsigned edits : {1U, 2U, 64U, 65U, 255U, 256U, 257U})
     {
         auto image = rig.fork(power_cut_policy::drop_all);
         std::atomic<bool> fail = false;
@@ -1053,7 +1053,7 @@ void staged_gc_fragments()
             fs.sync();
         }
         check(fs.maintain() && fs.work_counters().relocated == 9_MiB && !fs.collections(), "move original prefix");
-        const bool interrupt = edits == 1;
+        const bool interrupt = edits == 1 || edits == 255;
         if (interrupt)
         {
             auto& scheduler = *image.metadata.scheduler;
@@ -1067,14 +1067,17 @@ void staged_gc_fragments()
             check(fs.maintain() && !fs.collections(), "yield after moving retained keys");
             const auto reads = fs.tree_stats().nodes_read - before;
             const auto after = fs.work_counters();
-            const bool overflow = edits > 64;
+            const bool overflow = edits > 256;
             check(after.gc_full_plans == counters.gc_full_plans + overflow, "full discovery only on fragment overflow");
             check(after.gc_fragment_plans == counters.gc_fragment_plans + !overflow, "lost exact fragment plan");
             check(after.gc_fragment_fallbacks == counters.gc_fragment_fallbacks + overflow, "missed fragment fallback");
             // This counts path lookups and the CoW publication as well
             // as discovery. The two-edit case retired one candidate.
-            check(overflow ? reads >= 140 : reads <= 6 * edits + 12, "bounded fragment probes");
-            check(fs.work_counters().relocated == expected.size() - edits * patch.size(), "moved stale fragment");
+            check(overflow ? reads >= 140 : reads <= (edits <= 65 ? 6 : 8) * edits + 12, "bounded fragment probes");
+            // The foreground publication limit is 256 moves. A full
+            // walk cannot pack the 257th fragment into the same turn.
+            const auto bytes = expected.size() - edits * patch.size();
+            check(overflow ? after.relocated < bytes : after.relocated == bytes, "fragment publication budget");
             if (edits == 2)
             {
                 check(fs.work_counters().gc_stale_hints == 1, "missed retired fragment");
@@ -1085,6 +1088,7 @@ void staged_gc_fragments()
             const auto moved = fs.tree_stats().nodes_read;
             check(fs.maintain() && fs.collections() == 1, "reset after rediscovery");
             check(fs.tree_stats().nodes_read >= moved + 140, "skipped independent final audit");
+            check(fs.work_counters().relocated == bytes, "moved stale fragment");
             fs.sync();
         }
         catch (const power_cut_event&)

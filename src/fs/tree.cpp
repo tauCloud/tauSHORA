@@ -1020,17 +1020,25 @@ void shora_fs::replace_tree(
     auto retained = hints.retained;
     const auto remember = [&](const extent& part)
     {
-        if (retained == hints.fragments.size() || hints.pending.size() + retained == evacuation_hints::limit
+        if (retained == evacuation_hints::fragment_limit || hints.pending.size() + retained == evacuation_hints::limit
             || part.lba / zone_length_ != hints.source || part.generation != hints.generation)
         {
             return;
         }
-        const evacuation_hints::key key{ino, part.offset};
-        auto keys = std::span(hints.fragments).first(retained);
-        if (std::ranges::find(keys, key) == keys.end())
+        if (hints.fragments.empty())
         {
-            hints.fragments[retained++] = key;
+            try
+            {
+                hints.fragments.resize(evacuation_hints::fragment_limit);
+            }
+            catch (const std::bad_alloc&)
+            {
+                // A missing key only costs discovery. Never fail a
+                // write to allocate an optional planning hint.
+                return;
+            }
         }
+        hints.fragments[retained++] = {ino, part.offset};
     };
     const bool tracking = draining && hints.source != SIZE_MAX && staged_collection();
     const auto count_ranges = packed ? plan.size() : 1;
