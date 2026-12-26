@@ -968,7 +968,21 @@ void stripe_array::replay_journal(native_media_audit* report)
     const auto descriptor = journal_descriptor();
     journal_reader reader(store_, descriptor, journal_.region_offset, options_.journal_cache_bytes);
     const auto found = reader.recover();
-    if (report)
+    if (options_.require_clean_history)
+    {
+        // A missing final group need not leave a gap in the merged LSNs.
+        // Check residual headers and checkpoint banks before replay can
+        // turn a shorter prefix into the new authoritative history.
+        store_.audit_history();
+        native_media_audit history;
+        audit_journal(history, found);
+        require(
+            !history.journal_errors && !history.uncorrectable,
+            errc::corrupt,
+            "uncertain or damaged native journal, inspect with shora fs media"
+        );
+    }
+    else if (report)
     {
         audit_journal(*report, found);
     }

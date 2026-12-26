@@ -219,6 +219,10 @@ struct array_options
     // Use the nearest last issued read end to break idle RAID10 ties on
     // isolated sealed shards. This is volatile scheduling state only.
     bool nearby_mirror_reads = false;
+
+    // Check checkpoint history and journal copies before the first
+    // replay, including before writable recovery can retire a group.
+    bool require_clean_history = false;
 };
 
 struct durability_wait_stats

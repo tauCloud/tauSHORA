@@ -313,6 +313,12 @@ reset or reused, the zone's reads fail with `errc::corrupt` or `errc::unavailabl
 another zone's bytes. The flag is available to programs that assemble arrays through the library; the
 `shora` CLI has no option for it yet.
 
+For [offline migration](native-migrate-v9.md),
+`array_options::require_clean_history` adds the checkpoint history and
+journal checks used by the offline media audit before replay. Even an
+incomplete set of journal replicas or a suspected missing suffix stops
+that operation. The default assembly policy above is unchanged.
+
 ### Device assumptions
 
 - A completed member flush persists every write that completed before it was issued, and a completed

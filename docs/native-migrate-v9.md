@@ -44,6 +44,15 @@ block volumes and shoraFS volumes. A filesystem keeps its existing format.
 
 ## What is transferred
 
+Both source inspection and destination verification check checkpoint
+history, journal coverage and the expected replica counts before
+replay. An intact final group can be replayed after an unclean exit.
+A damaged last group can leave no later transaction to expose a gap.
+Migration checks for a residual header at the first unused position
+of each expected journal member. It stops on an ambiguous suffix or
+a damaged copy, even if a surviving copy could satisfy normal reads.
+This check reuses the journal scan and needs no extra data scrub.
+
 The source is opened using shared read-only file locks. The tool scrubs
 the recovered native array and validates recognized filesystem and block
 indexes through their respective readers. It creates new member IDs and
@@ -71,6 +80,14 @@ locked source. The report counts valid logical bytes and application
 entries. Empty space and generated RAID checksums are excluded.
 
 ## Failure and retry
+
+If the history check fails, keep the set offline and run the read-only
+[media check](shorafs-operations.md) on the original members. Migrate
+only after resolving the damage and verifying a clean report. A lost
+final group may be impossible to reconstruct. Completely erased
+records with no surviving evidence can be indistinguishable from unused
+space. Keep an independent record of acknowledged data when testing
+media loss.
 
 A private directory called `.shora-v9-<uuid>` holds the in-progress
 members. The tool syncs that directory after verification, publishes it
@@ -105,6 +122,12 @@ destination and v9 input, plus an interrupted private file creation
 and damaged sealed shard on RAID10 followed by a successful retry.
 The mounted pass also checks a sparse file past 4 GiB, a nested
 directory, inode attributes, a subsequent write and a read-only remount.
+The [journal regression](../tests/array/v9_migration_test.cpp) leaves
+a 1,536-byte RAID5 FUA append outside the checkpoint. It verifies a
+healthy replay, damages one and then both final-group headers, checks
+that rejection preserves the evidence and creates no destination files,
+and retries after restoring one good copy and explicitly repairing the set.
+
 The capacity case migrates an eight-zone RAID10 volume on four sparse
 1,032-zone members. It grows to 1,028 logical zones, retains four spare
 bands, rejects one more zone and checks distinct payloads in zones 0

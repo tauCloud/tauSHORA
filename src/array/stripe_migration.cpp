@@ -23,6 +23,7 @@ class native_migration
         );
         array_options options;
         options.stripe_cache_bytes = 0;
+        options.require_clean_history = true;
         auto array = std::make_shared<stripe_array>(std::move(store), members.data, options);
         require(array->format_version() == version, errc::unsupported, "unexpected migration array version");
         require(
