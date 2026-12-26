@@ -1,0 +1,5 @@
+profile,edit_cache,variant,first_MiB_s,second_MiB_s,median_MiB_s,updates,syncs,worst_batch_p99_ms,request_max_ms,request_ge_s,request_trace,request_batch,sync_max_ms,sync_ge_s,sync_trace,sync_batch,sync_blocking,worker_resets,cost_before_batches,minimum_trigger_bytes,peak_dirty_bytes
+u4f,off,new,23.2393,22.471,22.85515,131072,32,31.212642,58.489979,0,off-2-new,12,184.977143,0,off-1-new,5,5,123,32,8388608,8548352
+u4f,off,old,22.8676,22.109,22.4883,131072,32,2.184435,206.420872,0,off-3-old,12,461.111981,0,off-3-old,15,46,74,32,4194304,8294400
+u4f,on,new,20.0954,21.9297,21.01255,131072,32,30.17263,116.097075,0,on-0-new,10,303.680751,0,on-0-new,14,8,121,32,8388608,8908800
+u4f,on,old,22.3222,22.8599,22.59105,131072,32,2.202445,203.414583,0,on-2-old,12,418.957885,0,on-2-old,15,46,74,32,4194304,8323072

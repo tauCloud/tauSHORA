@@ -509,8 +509,26 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
             lead += stage.threshold - std::min(stage.threshold, drained) + staging::pressure_bytes;
         }
         const bool active = best != n && best == gc_hints_.source && gc_hints_.generation == zones[best].generation;
-        if (best == n || room < live[best] || dead(best) * block < append_limit_
-            || (!active && live[best] && (room - live[best]) * block > stage.dirty + lead))
+        if (best == n || room < live[best])
+        {
+            return false;
+        }
+        // With uniform churn on small zones, even the best sealed
+        // victim may return less than one pipeline window. Only start
+        // these expensive moves within a small lead of the actual queue.
+        // Require at least 1/64 of the zone back (at most 63 bytes
+        // relocated per byte gained). Keep the full evacuation charge.
+        const auto gain = dead(best) * block;
+        if (gain < append_limit_)
+        {
+            const auto minimum = zone_capacity_bytes_ / 64;
+            if (gain < minimum)
+            {
+                return false;
+            }
+            lead = std::min<std::uint64_t>(lead, minimum);
+        }
+        if (!active && live[best] && (room - live[best]) * block > stage.dirty + lead)
         {
             return false;
         }

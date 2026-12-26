@@ -1020,6 +1020,99 @@ void bounded_gc_hints()
     check(!cold.lookup("stale") && cold.read(last, 0, 1_MiB) == byte_buffer(1_MiB, 5), "hint replay mismatch");
 }
 
+// At 95% live, 32 sealed sources can have only 2 MiB of garbage
+// apiece. A worker must still be able to fund a bounded move and
+// make progress before the next foreground sync.
+void small_zone_writeback()
+{
+    constexpr auto zone = 64_MiB;
+    constexpr auto offset = 37 * zone;
+    v9_rig initial({raid_layout::raid10, 4}, 44, 1_GiB, {4096, 8192, 8192, 0, 0});
+    const byte_buffer zero(8_MiB);
+    const byte_buffer patch(64_KiB, 0x86);
+    const byte_buffer guard(64_KiB, 0x53);
+    std::uint64_t ino = 0;
+    {
+        auto array = initial.create(40);
+        array->create_volume("files", 40);
+        shora_fs fs(*array, "files", mode::format, 16384, 3);
+        ino = fs.create("dense").ino;
+        for (std::uint64_t pos = 0; pos < 38 * zone; pos += zero.size())
+        {
+            if (!pos)
+            {
+                auto first = zero;
+                std::ranges::copy(guard, first.begin() + 2_MiB);
+                fs.write(ino, pos, first);
+            }
+            else
+            {
+                fs.write(ino, pos, zero);
+            }
+        }
+        for (unsigned i = 0; i < 32; ++i)
+        {
+            fs.write(ino, i * zone, std::span(zero).first(2_MiB));
+        }
+        fs.sync();
+        const auto stats = fs.stats();
+        check(stats.live == 38 * zone && stats.written == 39 * zone && stats.reserve == zone, "small-zone prefill");
+    }
+    for (bool interrupt : {false, true})
+    {
+        auto live = initial.fork(power_cut_policy::drop_all);
+        auto array = live.open();
+        shora_fs fs(*array, "files", mode::mount);
+        fs.enable_append_batching(true);
+        fs.enable_staging(
+            std::make_shared<memory_device>(
+                std::make_shared<media_image>("stage", 16_MiB),
+                std::make_shared<simulation_scheduler>()
+            )
+        );
+        for (std::size_t pos = 0; pos < 8_MiB; pos += patch.size())
+        {
+            fs.write(ino, offset + pos, patch);
+        }
+        auto& scheduler = *live.metadata.scheduler;
+        if (interrupt)
+        {
+            scheduler.plan = fault_plan{scheduler.events, fault_kind::crash_after, 0};
+        }
+        bool cut = false;
+        try
+        {
+            for (unsigned i = 0; i < 128 && fs.work_counters().resets < 4; ++i)
+            {
+                const auto before = fs.work_counters();
+                check(fs.writeback_step(), "small-zone turn missed");
+                const auto after = fs.work_counters();
+                check(
+                    after.slices == before.slices + 1 && after.relocated - before.relocated <= 8_MiB,
+                    "small-zone collection exceeded one publication"
+                );
+            }
+            check(
+                fs.work_counters().resets == 4 && fs.staging_stats().dirty == 8_MiB,
+                "relocation preempted the drain"
+            );
+            fs.sync();
+            check(!fs.stats().blocking_gc && !fs.staging_stats().dirty, "small-zone sync required blocking GC");
+        }
+        catch (const power_cut_event&)
+        {
+            cut = true;
+        }
+        check(cut == interrupt, "small-zone relocation interruption missed");
+        auto durable = live.fork(power_cut_policy::drop_all);
+        durable.restart({0});
+        auto replica = durable.open(false);
+        shora_fs cold(*replica, "files", mode::check);
+        check(cold.read(ino, 2_MiB, guard.size()) == guard, "small-zone GC lost a retained extent");
+        check(cold.read(ino, offset, 8_MiB) == byte_buffer(8_MiB, cut ? 0 : 0x86), "small-zone recovery mismatch");
+    }
+}
+
 // Eight almost-live sources. After a fully funded drain the last
 // 64 MiB reserve must still be able to hold the full 56 MiB victim.
 // Fragment zone zero to require several independent publications.
@@ -2399,6 +2492,7 @@ void shorafs_gc_tests()
     if (!per_request_durability)
     {
         funded_prefix();
+        small_zone_writeback();
         dense_writeback();
         bounded_gc_hints();
         loan_boundary(false);

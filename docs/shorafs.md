@@ -114,6 +114,9 @@ is never overwritten by `--stage`, even after a failed mount.
   dirty and adapts the trigger to 4–8 MiB using measured drain cost.
   Small packed writes contribute to a [512 KiB sample](shorafs-t1-service.md)
   across successful publications, excluding idle time and failed attempts.
+  Under pressure, [smaller zones](evidence/s6-gc-small/README.md) can
+  start a fully funded evacuation with less than 8 MiB to reclaim. This
+  can shorten sync at the cost of more frequent foreground waits.
   When the backlog exceeds the trigger by at least 2 MiB, the next
   eligible write helps drain up to 1 MiB. This trades some write
   latency for less work at sync. The worker and foreground share a mutex.
