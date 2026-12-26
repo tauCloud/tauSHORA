@@ -1,6 +1,9 @@
 """Reject incomplete or misattributed fs_maintenance measurements."""
 
 import csv
+import io
+import subprocess
+import sys
 import tempfile
 import unittest
 import zipfile
@@ -150,8 +153,7 @@ class Maintenance(unittest.TestCase):
         self.assertEqual(result["worst_sync_cpu_ms"], 43)
         self.assertEqual(result["worst_sync_gc_plan_ms"], 0.5)
 
-    def test_one_slowest_request(self):
-        legacy = trace.metrics(trace.verify(self.csv))
+    def requests(self):
         self.phases()
         self.fields += trace.REQUEST
         for r in self.rows:
@@ -159,6 +161,10 @@ class Maintenance(unittest.TestCase):
                      worst_request_gate_us=40, worst_request_guard_us=60, worst_request_wait_us=100,
                      worst_request_hold_us=60, worst_request_write_us=55,
                      worst_request_gap_gc=0, worst_request_gap_drain=1, worst_request_own_gc=0)
+
+    def test_one_slowest_request(self):
+        legacy = trace.metrics(trace.verify(self.csv))
+        self.requests()
         self.rows[1].update(request_max_us=170, worst_request_hold_us=70, worst_request_index=33)
         self.rows[2].update(wait_max_us=120, wait_drain_max_us=120, gate_max_us=90)
         self.write()
@@ -172,6 +178,97 @@ class Maintenance(unittest.TestCase):
                      ("guard_us", 62), ("wait_us", 99), ("hold_us", 80), ("write_us", 61),
                      ("gap_gc", 1), ("gap_drain", 0), ("own_gc", 1)):
             self.invalid(**{"worst_request_" + k: v})
+
+    def staging(self):
+        self.requests()
+        self.fields += trace.STAGE
+        for r in self.rows:
+            # Each packed publication has 64 disjoint 4 KiB ranges.
+            r.update(stage_peak=8 * trace.MIB, writer_drained=7 * trace.MIB, sync_drained=8 * trace.MIB,
+                     sync_dirty_before=8 * trace.MIB, sync_threshold_before=8 * trace.MIB,
+                     sync_threshold_after=8 * trace.MIB, sync_cost_ns_per_mib_before=0,
+                     sync_cost_ns_per_mib_after=0, sync_runs=32, sync_packed_runs=32, sync_packed_ranges=2048)
+        self.write()
+
+    def test_unlearned_and_bounded_cost(self):
+        self.staging()
+        # Tiny disjoint runs on the control build may never update cost.
+        result = trace.metrics(trace.verify(self.csv))
+        self.assertEqual(result["sync_nonzero_cost_after_batches"], 0)
+        self.assertEqual(result["worst_sync_packed_ranges"], 2048)
+        # Learned cost can change during foreground or worker drains,
+        # before the sync. Use different worst wait and service batches.
+        self.rows[-2].update(sync_wait_us=20_000, sync_threshold_before=6_164_480,
+                             sync_cost_ns_per_mib_before=17_000_000, sync_cost_ns_per_mib_after=100_000_000,
+                             sync_threshold_after=4 * trace.MIB)
+        self.rows[-1].update(sync_cost_ns_per_mib_before=1_000_000, sync_cost_ns_per_mib_after=12_500_000,
+                             sync_hold_us=55_001, sync_us=55_000)
+        self.write()
+        result = trace.metrics(trace.verify(self.csv))
+        self.assertEqual(result["worst_sync_batch"], 5)
+        self.assertEqual(result["worst_sync_cost_ns_per_mib_before"], 17_000_000)
+        self.assertEqual(result["worst_sync_threshold_after"], 4 * trace.MIB)
+        self.assertEqual(result["min_sync_threshold_before"], 6_164_480)
+        self.assertEqual(result["sync_nonzero_cost_after_batches"], 2)
+        self.invalid(sync_cost_ns_per_mib_before=0)
+        self.invalid(sync_cost_ns_per_mib_after=0)
+        self.invalid(sync_cost_ns_per_mib_after=100_000_001, sync_threshold_after=4 * trace.MIB)
+
+    def test_backlog_and_publications(self):
+        self.staging()
+        for k, v in (("sync_cost_ns_per_mib_before", 999_999), ("sync_cost_ns_per_mib_after", "1.5"),
+                     ("sync_threshold_before", 8 * trace.MIB - 4096), ("sync_threshold_after", 8 * trace.MIB + 1),
+                     ("sync_dirty_before", 0), ("stage_peak", 8 * trace.MIB - 4096),
+                     ("stage_peak", 10 * trace.MIB + 4096), ("stage_peak", 8 * trace.MIB + 1),
+                     ("sync_runs", 0), ("sync_runs", 33), ("sync_packed_runs", 31),
+                     ("sync_packed_ranges", 2049), ("sync_packed_ranges", 31)):
+            self.invalid(**{k: v})
+        self.invalid(sync_runs=0, sync_packed_runs=0, sync_packed_ranges=0)
+        self.invalid(sync_runs=1, sync_packed_runs=1, sync_packed_ranges=64)
+        self.invalid(sync_cost_ns_per_mib_after=17_000_000, sync_threshold_after=6_168_576)
+        self.write(self.fields[:-1])
+        with self.assertRaises(ValueError):
+            trace.verify(self.csv)
+        # One short zone prefix at the end can have one packed range.
+        self.rows[-1].update(sync_runs=33, sync_packed_runs=33, sync_packed_ranges=2048)
+        self.write()
+        trace.verify(self.csv)
+
+    def test_no_sync_work(self):
+        self.staging()
+        self.rows[-1].update(writer_drained=15 * trace.MIB, sync_drained=0, sync_dirty_before=0,
+                             sync_runs=0, sync_packed_runs=0, sync_packed_ranges=0)
+        self.write()
+        trace.verify(self.csv)
+        self.invalid(sync_runs=1)
+        self.invalid(sync_cost_ns_per_mib_after=5_000_000)
+        # A worker or writer would have had to publish data between
+        # samples for the pre-sync cost to change.
+        prior = self.rows[0]
+        before = dict(prior, worker_drained=0, writer_drained=0, sync_cost_ns_per_mib_before=10_000_000,
+                      sync_cost_ns_per_mib_after=10_000_000)
+        with self.assertRaisesRegex(ValueError, "unexplained staging cost"):
+            trace.sync_stage(before, prior)
+
+    def test_stage_zip_and_legacy_headers(self):
+        legacy = self.csv.read_bytes()
+        command = [sys.executable, "-B", trace.__file__, "--csv"]
+        path = self.csv.with_suffix(".zip")
+        self.staging()
+        modern = self.csv.read_bytes()
+        for rows in ((legacy,), (modern, legacy), (legacy, modern)):
+            with zipfile.ZipFile(path, "w") as bundle:
+                for i, data in enumerate(rows):
+                    bundle.writestr(f"trace-{i}.csv", data)
+                    bundle.writestr(f"trace-{i}.log", self.proof)
+            result = subprocess.run(command + [str(path)], check=True, capture_output=True, text=True)
+            summary = list(csv.DictReader(io.StringIO(result.stdout)))
+            self.assertEqual(len(summary), len(rows))
+            for record, data in zip(summary, rows):
+                if len(rows) == 1:
+                    self.assertNotIn("worst_sync_runs", record)
+                else:
+                    self.assertEqual(record["worst_sync_runs"], "32" if data == modern else "")
 
     def test_queue(self):
         for key, value in (("fair", 1), ("grace_ms", 21), ("passes", 5000), ("pending_peak", 5),

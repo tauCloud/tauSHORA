@@ -94,6 +94,22 @@ phases inside the call. `sync_checkpoint_ns`, `sync_gc_plan_us` and
 phases. Never add them to drain and barrier time. The fields without
 the sync prefix still cover the entire batch.
 
+The latest rows sample `sync_dirty_before` under the foreground guard.
+It is the byte count the sync still needs to drain, after any worker
+turn. The two `sync_threshold_*` values give the before and after dirty
+watermarks in bytes. The matching `sync_cost_ns_per_mib_*` estimates use
+nanoseconds per MiB. Zero means there has been no qualifying sample.
+`sync_runs`, `sync_packed_runs` and `sync_packed_ranges` count publications,
+packed publications and their ranges inside the sync. One publication
+need not produce one timing sample. Reading the counters adds a small
+cost to guard hold time outside the sync service clocks.
+
+The verifier reconciles the backlog with the measured drain and checks
+the watermark against each cost estimate, including page rounding.
+Summaries keep the values paired with the slowest sync, plus the
+maximum backlog, minimum thresholds and counts of nonzero samples at
+each boundary. Older rows leave these fields blank in mixed reports.
+
 The `--csv` comparison also accepts old traces, leaving missing fields
 blank. The `worst_sync_*` fields describe the first batch attaining
 `sync_max_ms` (wait plus hold), even when a different sync had the

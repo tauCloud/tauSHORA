@@ -298,7 +298,9 @@ void run(config c)
                      "sync_gc_plan_us,sync_gc_audit_us,sync_cpu_ns,"
                      "worst_request_index,worst_request_writer,worst_request_peers,worst_request_gate_us,"
                      "worst_request_guard_us,worst_request_wait_us,worst_request_hold_us,worst_request_write_us,"
-                     "worst_request_gap_gc,worst_request_gap_drain,worst_request_own_gc\n";
+                     "worst_request_gap_gc,worst_request_gap_drain,worst_request_own_gc,"
+                     "sync_dirty_before,sync_threshold_before,sync_threshold_after,sync_cost_ns_per_mib_before,"
+                     "sync_cost_ns_per_mib_after,sync_runs,sync_packed_runs,sync_packed_ranges\n";
         sample previous(fs, *a, rig);
         work last(fs);
         auto start = timer::now();
@@ -390,8 +392,10 @@ void run(config c)
             auto admitted = arrival;
             auto guard = acquire(admitted);
             const auto locked = timer::now();
-            // Exclude the last worker gap from sync. Sample the array only
-            // here, never on the per-write path. sync_us remains wall time.
+            // The worker may have drained pages since the final write.
+            // Sample under the guard, before both service clocks. Keep
+            // the array sample here and off the per-write path.
+            const auto before = fs.staging_stats();
             const auto prior = fs.work_counters();
             const auto checkpoint = a->concurrency_stats().checkpoint_ns;
             std::uint64_t cpu = 0;
@@ -431,6 +435,12 @@ void run(config c)
             );
             check(gc.capacity == zones * zone && gc.live == length && !gc.refused, "lost 95 percent occupancy");
             check(t.staged == t.drained + t.replaced && t.staged - s.staged == calls * page, "staging accounting");
+            check(t.cache_edits == c.cache_edits && done.syncs == prior.syncs + 1, "invalid sync sample");
+            check(
+                before.dirty == row.sync.drained && before.drained + before.dirty == t.drained
+                    && before.staged == t.staged && before.replaced == t.replaced,
+                "sync backlog mismatch"
+            );
             work total{};
             work classified{};
             total.add(work(g, s), last);
@@ -461,7 +471,6 @@ void run(config c)
             std::cout << ',' << c.fair << ',' << c.adaptive << ',' << gate.grace().count() << ',' << gate.peak() << ','
                       << passes - previous_passes << ',' << us(arrival, admitted);
             row.emit_gate(c.writers);
-            check(t.cache_edits == c.cache_edits && done.syncs == prior.syncs + 1, "invalid sync sample");
             std::cout << ',' << t.cache_edits << ',' << after.tree.edit_hits - previous.tree.edit_hits << ','
                       << after.tree.edit_misses - previous.tree.edit_misses << ',' << done.drain_ns - prior.drain_ns
                       << ',' << done.barrier_ns - prior.barrier_ns << ',' << checkpoints << ','
@@ -470,7 +479,9 @@ void run(config c)
             const auto& e = row.writes[worst];
             std::cout << ',' << worst << ',' << e.writer << ',' << e.peers << ',' << e.gate_us << ',' << e.guard_us
                       << ',' << e.wait << ',' << e.hold << ',' << e.service << ',' << e.gap_gc << ',' << e.gap_drain
-                      << ',' << e.own_gc << '\n'
+                      << ',' << e.own_gc << ',' << before.dirty << ',' << before.threshold << ',' << t.threshold << ','
+                      << before.cost_ns_per_mib << ',' << t.cost_ns_per_mib << ',' << t.runs - before.runs << ','
+                      << t.packed_runs - before.packed_runs << ',' << t.packed_ranges - before.packed_ranges << '\n'
                       << std::flush;
             previous_passes = passes;
             previous = after;

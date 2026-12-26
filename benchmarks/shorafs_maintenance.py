@@ -28,6 +28,8 @@ SYNC = """stage_tree_cache edit_hits edit_misses sync_drain_ns sync_barrier_ns s
 sync_gc_plan_us sync_gc_audit_us sync_cpu_ns""".split()
 REQUEST = ["worst_request_" + x for x in """index writer peers gate_us guard_us wait_us
 hold_us write_us gap_gc gap_drain own_gc""".split()]
+STAGE = """sync_dirty_before sync_threshold_before sync_threshold_after sync_cost_ns_per_mib_before
+sync_cost_ns_per_mib_after sync_runs sync_packed_runs sync_packed_ranges""".split()
 
 
 def check(ok, reason):
@@ -149,9 +151,38 @@ def worst_request(r):
           "invalid slow request class")
 
 
+def sync_stage(r, previous):
+    # Both observations are inside the guard. Only the final sync sees
+    # the dirty bytes left after any worker and writer publications.
+    dirty = r["sync_dirty_before"]
+    # At the largest threshold (8 MiB) plus 2 MiB of pressure,
+    # admission drains at least one page before adding the next page.
+    check(dirty == r["sync_drained"] and dirty <= r["stage_peak"] <= 10 * MIB
+          and r["stage_peak"] >= (previous["stage_peak"] if previous else 4096)
+          and not r["stage_peak"] % 4096, "invalid sync backlog")
+    runs, packed, ranges = r["sync_runs"], r["sync_packed_runs"], r["sync_packed_ranges"]
+    # A short zone tail can truncate a packed publication to one range.
+    # A publication is not necessarily a new cost observation.
+    check(bool(dirty) == bool(runs) and packed <= runs and packed <= ranges <= 64 * packed
+          and runs - packed + ranges <= dirty // 4096
+          and dirty <= (4 * packed + 8 * (runs - packed)) * MIB, "invalid sync publication counts")
+    prior = previous["sync_cost_ns_per_mib_after"] if previous else 0
+    for side, drained in (("before", r["worker_drained"] + r["writer_drained"]), ("after", dirty)):
+        cost = r["sync_cost_ns_per_mib_" + side]
+        check(cost == 0 or 1_000_000 <= cost <= 100_000_000, "invalid staging cost")
+        check((not prior or cost) and (drained or prior == cost), "unexplained staging cost change")
+        # Match staging::observe integer rounding. Cost zero is the initial
+        # state even when scattered draining never supplied a large sample.
+        target = 100_000_000 * MIB // cost // 4096 * 4096 if cost else 8 * MIB
+        check(r["sync_threshold_" + side] == min(8 * MIB, max(4 * MIB, target)),
+              "threshold disagrees with staging cost")
+        prior = cost
+
+
 def parse(reader, batches=None):
     fields = next(reader, [])
-    check(fields in (FIELDS, FIELDS + QUEUE, FIELDS + QUEUE + SYNC, FIELDS + QUEUE + SYNC + REQUEST),
+    full = FIELDS + QUEUE + SYNC + REQUEST
+    check(fields in (FIELDS, FIELDS + QUEUE, FIELDS + QUEUE + SYNC, full, full + STAGE),
           "unexpected trace columns")
     rows = []
     for i, data in enumerate(reader, 1):
@@ -174,6 +205,8 @@ def parse(reader, batches=None):
             sync_detail(r)
         if "worst_request_index" in r:
             worst_request(r)
+        if "sync_dirty_before" in r:
+            sync_stage(r, rows[-1] if rows else None)
         rows.append(r)
     check(rows and (batches is None or len(rows) == batches), "wrong batch count")
     check(6 <= len(rows) <= 16 if rows[0]["smoke"] else 34 <= len(rows) <= 256, "invalid trace length")
@@ -285,6 +318,13 @@ def metrics(rows):
             result[field[:-2] + "ms"] = ms(request[field]) if field in request else ""
         else:
             result[field] = request.get(field, "")
+    if "sync_dirty_before" in first:
+        result.update({"worst_" + k: slow[k] for k in STAGE})
+        result["max_sync_dirty_before"] = peak("sync_dirty_before")
+        for side in ("before", "after"):
+            result["min_sync_threshold_" + side] = min(r["sync_threshold_" + side] for r in rows)
+            result[f"sync_nonzero_cost_{side}_batches"] = sum(
+                r["sync_cost_ns_per_mib_" + side] > 0 for r in rows)
     return result
 
 
@@ -305,6 +345,9 @@ if __name__ == "__main__":
         except (ValueError, OSError, OverflowError, csv.Error, zipfile.BadZipFile, RuntimeError) as exc:
             parser.error(f"{path.name} {exc}")
     if args.csv:
-        writer = csv.DictWriter(sys.stdout, fieldnames=list(records[0]), lineterminator="\n")
+        # Keep legacy-only CSV byte stable. Mixed runs leave the new
+        # measurements blank on older rows even if an old trace came first.
+        fields = list(dict.fromkeys(k for record in records for k in record))
+        writer = csv.DictWriter(sys.stdout, fieldnames=fields, lineterminator="\n")
         writer.writeheader()
         writer.writerows(records)
