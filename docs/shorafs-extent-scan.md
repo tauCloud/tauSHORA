@@ -12,9 +12,12 @@ The independent pre-reset check starts a fresh walk.
   edits and strict media scrub retain their normal paths.
 * The first lookup of a leaf follows the authenticated route from the
   current root. A subsequent access can use a weak reference to that
-  immutable page. An evicted page is released immediately. A saved
-  overlay position is looked up again while holding the index lock.
-  If the overlay has been retired, traversal starts from the root.
+  immutable page. An evicted page is released immediately. An [overlay leaf](evidence/s6-overlay-scan/README.md)
+  can use a weak alias to a token owned by the index. The index mutex
+  protects promotion and every use of the leaf. Changing the overlay
+  or retiring it after a checkpoint invalidates these aliases before
+  replacing or erasing entries. An expired alias restarts traversal
+  from the root.
 * The array and index still check readiness, key bounds, both halves
   of a paired record and the expected page identity. The filesystem
   verifies slot checksums, inode ownership, extent order and shape.

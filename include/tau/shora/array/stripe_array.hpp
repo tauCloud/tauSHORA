@@ -167,6 +167,7 @@ struct array_options
     // soft ring pressure at a scheduled durability boundary).
     // "read.issued" (zone; a read took its snapshot and pinned its band, no lock held, before its member I/O).
     // "read.join" (zone; a hint joins a leader before native admission, with no locks held).
+    // "index.scan_pair" (first key; before a full tree scan probes a pair, no array or index locks held).
     std::function<bool(const char* point, std::uint64_t value)> test_hook;
     // Optional per-index target for disjoint COW extents at an existing
     // commit boundary. Zero keeps the page and journal limits alone.

@@ -258,6 +258,10 @@ std::optional<paged_index::index_pair> stripe_array::scan_index_pair(
     pair_scan& scan
 ) const
 {
+    if (options_.test_hook)
+    {
+        test_point("index.scan_pair", first);
+    }
     const std::shared_lock state(sync_->state);
     require_live();
     return index(id).tree->read_pair(first, &scan);

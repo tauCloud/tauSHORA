@@ -17,7 +17,17 @@ void walk_reuse()
     constexpr unsigned count = 1024;
     constexpr auto stride = 8_KiB;
     {
-        auto array = rig.create(8);
+        std::function<void(std::uint64_t)> probe;
+        array_options options;
+        options.test_hook = [&](const char* point, std::uint64_t key)
+        {
+            if (std::string_view(point) == "index.scan_pair" && probe)
+            {
+                probe(key);
+            }
+            return false;
+        };
+        auto array = rig.create(8, 64_KiB, options);
         array->create_volume("vol", 8);
         shora_fs fs(*array, "vol", mode::format, 512, 3);
         array->set_index_cache_pages(id, 256);
@@ -26,6 +36,44 @@ void walk_reuse()
         {
             fs.write(ino, i * stride, byte_buffer(4_KiB, 7));
         }
+        // Retire an active leaf between two nearby probes after
+        // warmup. Evict the new clean page as well. The second probe
+        // must refetch it through the authenticated root.
+        unsigned probes = 0;
+        std::uint64_t previous = UINT64_MAX;
+        std::optional<std::uint64_t> reads;
+        bool retired = false;
+        probe = [&](std::uint64_t first)
+        {
+            if (retired)
+            {
+                return;
+            }
+            if (reads)
+            {
+                check(array->index_stats(id).reads > *reads, "stale overlay shortcut survived checkpoint");
+                retired = true;
+                return;
+            }
+            if (++probes > 256 && first / 64 == previous / 64 && first >= 64)
+            {
+                const auto before = array->index_stats(id);
+                check(array->index_get_pair(id, first).has_value(), "missing scan pair");
+                const auto now = array->index_stats(id);
+                if (before.hits == now.hits && before.reads == now.reads)
+                {
+                    array->checkpoint();
+                    array->set_index_cache_pages(id, 1);
+                    check(array->index_get(id, 0).has_value(), "evict retired overlay");
+                    array->set_index_cache_pages(id, 256);
+                    reads = array->index_stats(id).reads;
+                }
+            }
+            previous = first;
+        };
+        check(fs.extent_count(ino) == count && retired, "missed an overlay during the scan");
+        probe = {};
+        check(fs.extent_count(ino) == count, "rewarm all leaves after mid-walk eviction");
         fs.write(fs.create("dead").ino, 0, byte_buffer(2_MiB, 5));
         fs.unlink("dead");
         fs.sync();

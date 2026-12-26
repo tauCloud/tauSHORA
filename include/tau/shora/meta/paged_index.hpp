@@ -286,6 +286,9 @@ private:
     index_publication publication_ = index_publication::immediate;
     std::uint32_t dirty_limit_ = default_dirty_page_limit;
     std::map<node_key, overlay_node> overlay_;
+    // Only the index owns this token. A scan can borrow a leaf under
+    // mutex_ through a weak alias until the next overlay mutation.
+    mutable std::shared_ptr<const void> overlay_lifetime_;
     // Overlay nodes with entries (each needs a page at capture) and with a durable base.
     std::uint32_t overlay_pages_ = 0, overlay_bases_ = 0;
     // While a capture is in flight: overlay nodes changed since it, and those of them with entries.

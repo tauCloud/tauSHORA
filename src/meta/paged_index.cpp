@@ -721,18 +721,10 @@ std::optional<paged_index::index_payload> paged_index::lookup(
     auto* entry = scan ? scan_slot(*scan, wanted) : nullptr;
     if (entry)
     {
-        if (entry->overlay)
-        {
-            // A concurrent checkpoint may have retired this overlay.
-            if (auto it = overlay_.find({0, wanted}); it != overlay_.end())
-            {
-                return extract(it->second.node);
-            }
-        }
-        else if (auto page = entry->page.lock())
+        if (auto page = entry->page.lock())
         {
             require(!page->level && page->prefix == wanted, errc::corrupt, "cached index path mismatch");
-            ++hits_;
+            hits_ += !entry->overlay;
             return extract(*page);
         }
     }
@@ -748,7 +740,21 @@ std::optional<paged_index::index_payload> paged_index::lookup(
             n = &it->second.node;
             if (!level && entry)
             {
-                entry->overlay = true;
+                // No strong alias escapes this critical section. Retire
+                // all aliases before any overlay node changes or leaves.
+                try
+                {
+                    if (!overlay_lifetime_)
+                    {
+                        overlay_lifetime_ = std::make_shared<std::byte>();
+                    }
+                    entry->page = std::shared_ptr<const index_node>(overlay_lifetime_, n);
+                    entry->overlay = true;
+                }
+                catch (const std::bad_alloc&)
+                {
+                    scan->limit = 0;
+                }
             }
         }
         else if (ref.present())
@@ -1672,6 +1678,7 @@ bool paged_index::apply_deferred(
             "index overlay would exceed its dirty page limit or COW reserve"
         );
     }
+    overlay_lifetime_.reset();
     try
     {
         for (auto& [key, staged] : batch.nodes)
@@ -1855,6 +1862,7 @@ void paged_index::checkpoint_durable(const index_capture& captured)
     context_ = std::move(done.context);
     // Nodes changed after the capture stay dirty against the new durable tree; the rest leave the
     // overlay. A node that entered the overlay after the capture was clean in it, so its base holds.
+    overlay_lifetime_.reset();
     for (auto it = overlay_.begin(); it != overlay_.end();)
     {
         auto& e = it->second;
