@@ -43,3 +43,5 @@ T1 读 P99 从 321 毫秒降到 55 毫秒。顺写合并和近期覆写缓存各
 
 查看[逐次记录](../benchmarks/results/s6-candidate.csv)、
 [三轮统计](../benchmarks/results/s6-candidate-summary.csv)和[复算方法](s6-candidate.md)。
+
+[两轮传输对照](s6-candidate-rings.zh-CN.md)覆盖实际 ring 回调、应用延迟和提前拆分的追加批次。

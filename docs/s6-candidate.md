@@ -207,3 +207,5 @@ Summary output sums callback counts, takes medians of per-run metrics and
 preserves all paired fields from the single slowest callback per group,
 including its round. Separate wait, hold and hint maxima may come from
 different requests. fio and FUSE clocks bracket different work.
+
+[Two complete paired runs](s6-candidate-rings.md) report actual ring coverage, application tails and split append windows.
