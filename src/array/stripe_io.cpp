@@ -30,7 +30,8 @@ byte_buffer stripe_array::read_stripe(
     bool require_all,
     std::uint32_t exclude,
     std::span<const std::uint32_t> sums,
-    std::span<byte_buffer> have
+    std::span<byte_buffer> have,
+    stripe_probe* probe
 ) const
 {
     require(stripe < stripe_count(zone), errc::bounds, "native stripe index out of bounds");
@@ -72,7 +73,8 @@ byte_buffer stripe_array::read_stripe(
     std::vector<io::buffer> bytes(devices_.size());
     for (std::uint32_t i = 0; i < devices_.size(); ++i)
     {
-        if (!shards[i] && devices_[i] && i != exclude && (require_all || !pending_target(index, i)))
+        if (!shards[i] && devices_[i] && i != exclude && (require_all || !pending_target(index, i))
+            && (!probe || probe->pointers[i] >= checked_mul(stripe + 1, unit_)))
         {
             bytes[i] = io::buffer(unit_);
             batch.add_read(engine.queue_for(devices_[i]), offset, bytes[i].span());
@@ -92,6 +94,11 @@ byte_buffer stripe_array::read_stripe(
         {
             shards[slots[j]].emplace(shard.begin(), shard.end());
         }
+    }
+    if (probe)
+    {
+        probe->bad =
+            static_cast<std::uint32_t>(std::ranges::count_if(shards, [](const auto& shard) { return !shard; }));
     }
     if (require_all)
     {

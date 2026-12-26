@@ -16,6 +16,7 @@ void print_help()
            "  pool-block-write ID LBA INPUT GROUPS\n"
            "  pool-block-discard ID LBA BLOCKS GROUPS\n"
            "  pool-block-inspect|pool-block-gc|pool-block-scrub ID GROUPS\n"
+           "  fs media [--repair] MEMBERS...   Check or repair native replicas and data shards offline\n"
            "  fs status ID MEMBERS...   Inspect a shoraFS volume offline (JSON)\n"
            "  fs grow ID [--zones N] [--metadata-pages N] [--apply] MEMBERS...   Preview or commit absolute targets\n"
            "  fs fsck ID [--repair] MEMBERS...   Check offline, optionally repair derived metadata\n"

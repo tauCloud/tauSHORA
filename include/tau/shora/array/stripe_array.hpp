@@ -379,6 +379,24 @@ struct stripe_checkpoint_budget
     }
 };
 
+// S5 offline physical audit (RFC 0043). Errors count the initial pass. A
+// successful repair preserves those counts and sets verified after reassembly.
+struct native_media_audit
+{
+    std::uint64_t zones = 0, stripes = 0, map_pages = 0, index_pages = 0, tails = 0;
+    std::uint64_t checkpoint_errors = 0, journal_errors = 0, replica_errors = 0, shard_errors = 0;
+    std::uint64_t pointer_errors = 0, missing_members = 0, uncorrectable = 0;
+    std::uint64_t repaired_replicas = 0, repaired_zones = 0;
+    bool complete = false, verified = false;
+
+    bool clean() const
+    {
+        return complete && !uncorrectable && !missing_members
+               && (verified
+                   || (!checkpoint_errors && !journal_errors && !replica_errors && !shard_errors && !pointer_errors));
+    }
+};
+
 // Physical full stripes plus replicated HDD partial tails. RFCs 0003/0004; native format v8 (RFC 0023 3).
 //
 // Durability (RFC 0023 2.1, 2.2, docs/durability.md): a write or append completes once its stripes are
@@ -391,6 +409,14 @@ struct stripe_checkpoint_budget
 class stripe_array
 {
 public:
+    // Assemble without ordinary writable recovery. No repair write before
+    // preflight. An invalid root, journal loss or unavailable source can throw.
+    static native_media_audit audit_media(
+        checkpoint_store store,
+        std::vector<std::shared_ptr<zoned_device>> devices,
+        bool repair = false
+    );
+
     stripe_array(
         checkpoint_store store,
         std::vector<std::shared_ptr<zoned_device>> devices,
@@ -967,7 +993,7 @@ private:
     void indexes_committed();
     static void add_index_deltas(journal_transaction& txn, std::vector<captured_index>& indexes);
     // 4.6 steps 2-5 into RAM; writes nothing (J8).
-    void replay_journal();
+    void replay_journal(native_media_audit* report = nullptr);
     // J4: the checkpoint that starts a new epoch before a writable assembly accepts anything.
     void recovery_checkpoint();
     // Decode and replay again on a live object (J5c); refuses unrepresented completions (4.7.1).
@@ -1025,7 +1051,26 @@ private:
     void require_live() const;
     // Administration and jobs: EIO after a poison (2.7), and nothing after close().
     void require_mutable() const;
-    void attach(std::vector<std::shared_ptr<zoned_device>> devices);
+
+    // A read beyond the physical pointer can return zeros or stale media.
+    // Do not trust those bytes as reconstruction evidence.
+    struct stripe_probe
+    {
+        std::vector<std::uint64_t> pointers;
+        std::uint32_t bad = 0;
+    };
+
+    struct audit_tag
+    {
+        native_media_audit& report;
+        bool repair;
+    };
+
+    stripe_array(audit_tag request, checkpoint_store store, std::vector<std::shared_ptr<zoned_device>> devices);
+    void audit_replicas(native_media_audit& report, bool restore);
+    std::vector<std::uint32_t> audit_stripes(native_media_audit& report) const;
+    void audit_journal(native_media_audit& report, const journal_recovery& found) const;
+    void attach(std::vector<std::shared_ptr<zoned_device>> devices, bool require_leases = false);
     byte_buffer encode() const;
     static constexpr std::uint32_t map_chunk = 4000;
 
@@ -1071,7 +1116,8 @@ private:
         bool require_all = false,
         std::uint32_t exclude = UINT32_MAX,
         std::span<const std::uint32_t> sums = {},
-        std::span<byte_buffer> have = {}
+        std::span<byte_buffer> have = {},
+        stripe_probe* probe = nullptr
     ) const;
     // Member zone operations go through the io queues (S1-11).
     void manage_band(const std::vector<std::shared_ptr<zoned_device>>& devices, std::uint32_t band, zone_op op);

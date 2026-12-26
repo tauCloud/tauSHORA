@@ -191,6 +191,7 @@ public:
 private:
     friend class paged_index;
     friend class stripe_array;
+    void audit_history() const;
 
     // True when a flush of metadata member `slot` also drains `data`'s earlier writes.
     bool shares_flush_domain(std::size_t slot, const storage_device& data) const;

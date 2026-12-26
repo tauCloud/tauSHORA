@@ -123,7 +123,7 @@ stripe_group_info stripe_array::group_info() const
     return {store_.config(), std::move(members)};
 }
 
-void stripe_array::attach(std::vector<std::shared_ptr<zoned_device>> devices)
+void stripe_array::attach(std::vector<std::shared_ptr<zoned_device>> devices, bool require_leases)
 {
     if (options_.stripe_stage)
     {
@@ -208,7 +208,7 @@ void stripe_array::attach(std::vector<std::shared_ptr<zoned_device>> devices)
         const std::scoped_lock lock(sync_->pending);
         sync_->data_dirty.assign(devices_.size(), false);
     }
-    if (store_.writable() || store_.maintenance_writable())
+    if (require_leases || store_.writable() || store_.maintenance_writable())
     {
         auto needed = store_.proposed_members();
         for (const auto& id : needed)

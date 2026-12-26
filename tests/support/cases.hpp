@@ -24,6 +24,7 @@ void native_v9_overlay_tests();
 void test_v9_migration();
 void native_v9_map_tests();
 void native_v9_recovery_tests();
+void native_audit_tests();
 void native_v9_rebuild_tests();
 void v9_tail_tests();
 void shorafs_v9_tests();

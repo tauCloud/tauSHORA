@@ -77,6 +77,35 @@ def exercise(bindir, array_format, version):
         again = fs(*target, "--apply", *reversed(files))
         assert not again["changed"] and not again["applied"] and snapshot() == before
         assert fs("grow", "data", "--zones", 0, "--metadata-pages", 128, *files) == again
+        # Seal full native stripes on the neighbouring volume, then damage
+        # one physical copy. The filesystem itself must remain unchanged.
+        payload = bytes(range(256)) * 4096
+        (Path(root) / "input").write_bytes(payload)
+        run("native-write", "blank", 0, "input", *files)
+        before = snapshot()
+        report = fs("media", *reversed(files))
+        assert report["clean"] and report["complete"] and report["stripes"]
+        assert fs("media", "--repair", *files) == report
+        assert not fs("media", *files[1:], ok=False)["clean"]
+        run("fs", "media", "--repair", *files[1:], ok=False)
+        assert snapshot() == before
+        with (Path(root) / files[0]).open("rb+") as member:
+            # Locate the repeated payload inside the emulator's 16 data
+            # zones without depending on the initial choice of band.
+            pos = member.seek(-(16 << 20), 2)
+            offset = member.read().index(payload[:4096])
+            member.seek(pos + offset)
+            member.write(b"X")
+        damaged = snapshot()
+        report = fs("media", *files, ok=False)
+        assert not report["clean"] and report["shard_errors"] == 1 and not report["uncorrectable"]
+        assert snapshot() == damaged
+        repaired = fs("media", "--repair", *reversed(files))
+        assert repaired["verified"] and repaired["clean"] and repaired["repaired_zones"] == 1
+        assert fs("media", *files)["clean"]
+        assert run("native-read", "blank", 0, 256, *files) == payload
+        assert fs("fsck", "data", *files) == clean
+        print(f"PASS RAID10 v{array_format} offline media audit, single-shard repair and second cold check")
         print(f"PASS RAID10 v{array_format} Format {version} atomic growth, invalid targets and idempotent retry")
         print(f"PASS RAID10 v{array_format} Format {version} offline status, fsck, busy owner and no-op repair")
 

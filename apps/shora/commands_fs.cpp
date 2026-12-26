@@ -165,9 +165,37 @@ void grow(const invocation& in, const std::string& id)
     std::cout << request.json(plan) << '\n';
 }
 
+// A physical pass covers the array, independent of how many shoraFS
+// volumes it contains. Never open it through the writable recovery path.
+void media(const invocation& in)
+{
+    const bool repair = std::string_view(in.argv[3]) == "--repair";
+    offline_set members(in, repair ? 4 : 3);
+    auto devices = open_zoned_members(members.paths, repair);
+    auto store = checkpoint_store::assemble(devices.metadata, repair);
+    require(!repair || store.members().size() == members.paths.size(), errc::invalid, "expected the exact member set");
+    const auto result = stripe_array::audit_media(std::move(store), std::move(devices.data), repair);
+    std::cout << std::boolalpha << R"({"complete":)" << result.complete << R"(,"clean":)" << result.clean()
+              << R"(,"verified":)" << result.verified << R"(,"zones":)" << result.zones << R"(,"stripes":)"
+              << result.stripes << R"(,"map_pages":)" << result.map_pages << R"(,"index_pages":)" << result.index_pages
+              << R"(,"tails":)" << result.tails << R"(,"checkpoint_errors":)" << result.checkpoint_errors
+              << R"(,"journal_errors":)" << result.journal_errors << R"(,"replica_errors":)" << result.replica_errors
+              << R"(,"shard_errors":)" << result.shard_errors << R"(,"pointer_errors":)" << result.pointer_errors
+              << R"(,"missing_members":)" << result.missing_members << R"(,"uncorrectable":)" << result.uncorrectable
+              << R"(,"repaired_replicas":)" << result.repaired_replicas << R"(,"repaired_zones":)"
+              << result.repaired_zones << "}\n";
+    require(result.clean(), errc::corrupt, "unresolved native media errors");
+}
+
 void filesystem(const invocation& in)
 {
     const std::string_view op = in.argv[2];
+    if (op == "media")
+    {
+        media(in);
+        return;
+    }
+    require(in.argc >= 5, errc::invalid, "expected a filesystem command and member list");
     const std::string id = in.argv[3];
     if (op == "grow")
     {
@@ -188,6 +216,6 @@ void filesystem(const invocation& in)
 
 void add_fs_commands(std::vector<command>& commands)
 {
-    commands.push_back({{"fs"}, [](const invocation& in) { return in.command == "fs" && in.argc >= 5; }, filesystem});
+    commands.push_back({{"fs"}, [](const invocation& in) { return in.command == "fs" && in.argc >= 4; }, filesystem});
 }
 } // namespace tau::shora::cli

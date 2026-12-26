@@ -7,6 +7,30 @@ are never members. Stop mounts and exports before using offline operations.
 The member adapters take shared locks for inspection and exclusive locks
 for changes.
 
+## Physical media first
+
+```sh
+shora fs media a b c d
+shora fs media --repair a b c d
+```
+
+This pass covers the whole native array, including other volumes on it.
+It checks certificates, journal coverage, reachable map and index pages,
+tail replicas, write pointers and sealed data and parity shards. It can
+read every occupied band. Review the read-only results before using
+`--repair`. All members are required for repair. An ambiguous history or a
+stripe beyond the redundancy budget blocks writes. Repairs can copy entire
+zones. A failure during publication may leave some repairs committed.
+Reassemble and inspect the array again before continuing.
+
+A successful repair reports the original error counts, repaired zones and
+replicas, with `verified` and `clean` both true. A clean no-op reports
+`verified: false`. Do not resume writable use with unresolved errors.
+After the physical pass, check each filesystem separately. Recovery cannot
+distinguish destruction of every trace of a commit from a commit that never
+took place. See [RFC 0043](rfcs/0043-native-repair.md) and the
+[media fault tests](../tests/array/native_audit_test.cpp).
+
 ## Offline status and filesystem check
 
 ```sh

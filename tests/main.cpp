@@ -117,6 +117,7 @@ int main(int argc, char** argv)
             {"native v9 migration", test_v9_migration},
             {"native v9 map", native_v9_map_tests},
             {"native v9 recovery", native_v9_recovery_tests},
+            {"native offline media audit", native_audit_tests},
             {"native v9 rebuild", native_v9_rebuild_tests},
             {"native v9 tails", v9_tail_tests},
             {"shoraFS v9", shorafs_v9_tests},

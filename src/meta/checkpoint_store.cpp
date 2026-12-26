@@ -1035,6 +1035,30 @@ checkpoint_store checkpoint_store::assemble(std::vector<std::shared_ptr<storage_
     return s;
 }
 
+// An invalid, nonblank certificate in every other bank could be a
+// newer generation with all its certificates damaged. Refuse to seal a
+// rollback even if the surviving generation is individually consistent.
+void checkpoint_store::audit_history() const
+{
+    const auto bank = (sequence_ + 1) % 2;
+    bool damaged = false;
+    for (const auto& dev : current_devices())
+    {
+        if (!dev)
+        {
+            continue;
+        }
+        if (read_certificate(*dev, bank))
+        {
+            return;
+        }
+        damaged |= !all_zero(dev->read(bank * bank_size, page_size));
+    }
+    // A mixture of erased and damaged headers is just as ambiguous as
+    // an entirely corrupt bank. A single blank cannot attest to history.
+    require(!damaged, errc::corrupt, "native audit cannot rule out a newer damaged checkpoint");
+}
+
 void checkpoint_store::scrub() const
 {
     auto verified = assemble(devices_, false);
