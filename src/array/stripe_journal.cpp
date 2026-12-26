@@ -79,6 +79,7 @@ struct stripe_array::captured_index
 
 void stripe_array::data_barrier(bool skip_metadata)
 {
+    close_retained_band();
     // Taken before the flushes: a write that completes later marks its slot again for the next barrier
     // (J1). The flushes go out together and the barrier ends when all have completed (7.1); the
     // journal's FUA writes are submitted only after that.

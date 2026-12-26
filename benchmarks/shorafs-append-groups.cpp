@@ -22,7 +22,7 @@ void mark(byte_buffer& bytes, unsigned i)
     std::fill_n(bytes.begin(), 4_KiB, static_cast<std::uint8_t>(1 + i));
 }
 
-void probe(raid_layout layout, bool staged, std::size_t window, bool swaps)
+void probe(raid_layout layout, bool staged, std::size_t window, bool swaps, std::optional<bool> deferred = {})
 {
     const raid_config config{layout, 4};
     v9_rig rig(config, 44);
@@ -42,7 +42,7 @@ void probe(raid_layout layout, bool staged, std::size_t window, bool swaps)
     a->create_volume(volume, 40);
     shora_fs fs(*a, volume, shora_fs::mode::format, 131072, 3);
     fs.configure_split_cache(64_MiB);
-    fs.enable_append_batching(true, window);
+    fs.enable_append_batching(true, window, deferred.value_or(false));
     if (staged)
     {
         fs.enable_staging(std::make_shared<v9_scratch>("file", 512_MiB));
@@ -92,6 +92,10 @@ void probe(raid_layout layout, bool staged, std::size_t window, bool swaps)
     std::ranges::sort(calls);
     constexpr auto p99 = (count * 99 + 99) / 100 - 1;
     const auto ms = [](std::uint64_t ns) { return static_cast<double>(ns) / 1e6; };
+    if (deferred)
+    {
+        std::cout << *deferred << ',' << delta.zone_commands << ',';
+    }
     std::cout << config.name() << ',' << staged << ',' << swaps << ',' << window / 1_MiB << ',' << count << ','
               << work.append_batches << ',' << work.append_bytes << ',' << work.overwrite_batches << ',' << stage.staged
               << ',' << stage.bypass << ',' << stats.stripe_staged_bytes << ',' << delta.commands << ','
@@ -102,9 +106,15 @@ void probe(raid_layout layout, bool staged, std::size_t window, bool swaps)
 }
 } // namespace
 
-int main()
+int main(int argc, const char* const argv[])
 try
 {
+    const bool compare = argc == 2 && std::string_view(argv[1]) == "--band-close";
+    require(argc == 1 || compare, errc::invalid, "expected [--band-close]");
+    if (compare)
+    {
+        std::cout << "deferred,zone_commands,";
+    }
     std::cout << std::fixed << std::setprecision(3)
               << "layout,staged,swaps,window_MiB,MiB,append_batches,append_bytes,overwrite_batches,staged_bytes,bypass_"
                  "bytes,stripe_staged_bytes,commands,data_writes,data_bytes,metadata_writes,fua,flushes,reports,model_"
@@ -113,6 +123,14 @@ try
     {
         for (bool staged : {false, true})
         {
+            if (compare)
+            {
+                for (bool deferred : {false, true})
+                {
+                    probe(kind, staged, 0, false, deferred);
+                }
+                continue;
+            }
             for (bool swaps : {false, true})
             {
                 for (const auto window : {0_MiB, 2_MiB, 3_MiB, 4_MiB, 5_MiB, 6_MiB, 7_MiB, 8_MiB})

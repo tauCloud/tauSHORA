@@ -980,6 +980,7 @@ int main(int argc, char** argv)
         bool merge_flushes = false;
         bool batch_appends = false;
         bool pipeline = false;
+        bool defer_band_close = false;
         std::size_t append_window = 0;
         bool pace_resets = false;
         frontend_options frontend;
@@ -1059,6 +1060,11 @@ int main(int argc, char** argv)
                 require(!per_request_durability, errc::invalid, "batching requires write-back mode");
                 batch_appends = true;
                 pipeline = pipeline || option == "--pipeline-writes";
+            }
+            else if (op == "mount" && option == "--defer-band-close")
+            {
+                require(!defer_band_close, errc::invalid, "duplicate --defer-band-close");
+                defer_band_close = true;
             }
             else if (option == "--append-window-mib" && first < argc)
             {
@@ -1173,6 +1179,11 @@ int main(int argc, char** argv)
             errc::invalid,
             "both --fair-requests and --adaptive-requests require --workers 2..32"
         );
+        require(
+            !defer_band_close || (pipeline && !read_only),
+            errc::invalid,
+            "--defer-band-close requires writable --pipeline-writes"
+        );
         require(!append_window || pipeline, errc::invalid, "--append-window-mib requires --pipeline-writes");
         require(
             !cache_edits || (scratch_bytes >= 1_MiB && scratch_bytes % 4_KiB == 0 && pipeline),
@@ -1219,7 +1230,7 @@ int main(int argc, char** argv)
             "[--index-cache-pages N] [--split-cache-bytes N] [--stage NEW_FILE BYTES] [--stage-tree-cache] "
             "[--stripe-stage "
             "NEW_FILE BYTES] "
-            "[--batch-appends|--pipeline-writes [--append-window-mib N]] "
+            "[--batch-appends|--pipeline-writes [--append-window-mib N] [--defer-band-close]] "
             "[--tier-recent-writes] "
             "[--pace-resets] [--trace-requests] [--request-stats] [--workers N] "
             "[--fair-requests|--adaptive-requests] [--read-ahead BYTES] MEMBERS..."
@@ -1258,6 +1269,11 @@ int main(int argc, char** argv)
                 !recent_writes || (version == 3 && !read_only),
                 errc::invalid,
                 "--tier-recent-writes requires writable Format 3"
+            );
+            require(
+                !defer_band_close || (version == 3 && source.format_version() == 9),
+                errc::invalid,
+                "--defer-band-close requires Format 3 on native v9"
             );
             require(!append_window || version == 3, errc::invalid, "--append-window-mib requires writable Format 3");
             if (version == 1 || read_only)
@@ -1355,7 +1371,7 @@ int main(int argc, char** argv)
                 }
                 if (batch_appends)
                 {
-                    fs.enable_append_batching(pipeline, append_window);
+                    fs.enable_append_batching(pipeline, append_window, defer_band_close);
                 }
                 const auto window = serve(fs, array, argv[2], argv[3], frontend, physical);
                 fs.sync();

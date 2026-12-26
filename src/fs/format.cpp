@@ -366,7 +366,8 @@ void shora_fs::edit::publish(std::span<const append> plan)
     );
     if (plan.size() == 1)
     {
-        stripe_array::index_update update{fs.index_, changes, std::move(context), fs.append_limit_ > run_bytes};
+        stripe_array::index_update
+            update{fs.index_, changes, std::move(context), fs.append_limit_ > run_bytes, fs.defer_band_close_};
         fs.array_.write_volume(fs.volume_, plan.front().lba, plan.front().bytes, fs.lease_, &update);
     }
     else

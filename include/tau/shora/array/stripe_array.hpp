@@ -523,6 +523,8 @@ public:
         // One leased, contiguous write with data-only prefix tickets.
         // The final ticket alone publishes this update in zone FIFO order.
         bool pipeline = false;
+        // Allow one still-open member band for contiguous, leased v9 tickets.
+        bool defer_band_close = false;
     };
 
     void write_volume(
@@ -1153,6 +1155,7 @@ private:
         std::span<byte_buffer> have = {},
         stripe_probe* probe = nullptr
     ) const;
+    void close_retained_band();
     // Member zone operations go through the io queues (S1-11).
     void manage_band(const std::vector<std::shared_ptr<zoned_device>>& devices, std::uint32_t band, zone_op op);
     // A durable write flushes each member; otherwise the caller marks the members for the next barrier

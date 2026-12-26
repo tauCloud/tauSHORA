@@ -6,6 +6,8 @@ Choose a whole number from 2 through 8. Without the new option complete
 copying and deferred work for larger requests to the member disks.
 The [member encoding comparison](s6-direct-write.md) measures the
 per-call CPU cost with the window disabled.
+The [deferred CLOSE experiment](shorafs-band-close.md) keeps the same
+request sizes and reduces physical zone commands on consecutive writes.
 The [hardware campaign](s6-hardware.md) runs an earlier binary with no
 such window. Its first RAID10 T1 pass recorded no file staging writes
 during the two sequential passes and no grouped appends.

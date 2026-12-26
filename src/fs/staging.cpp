@@ -132,7 +132,7 @@ void shora_fs::staging::observe(std::uint64_t bytes, clock::duration elapsed)
     stats.threshold = std::clamp<std::uint64_t>(100'000'000ULL * 1_MiB / cost / page * page, 4_MiB, 8_MiB);
 }
 
-void shora_fs::enable_append_batching(bool pipeline, std::size_t append_window)
+void shora_fs::enable_append_batching(bool pipeline, std::size_t append_window, bool defer_band_close)
 {
     require(writable_ && !per_request_durability, errc::unsupported, "append batching requires write-back mode");
     require(appending_.empty(), errc::resource, "append stream busy");
@@ -144,7 +144,13 @@ void shora_fs::enable_append_batching(bool pipeline, std::size_t append_window)
         errc::invalid,
         "a 2..8 MiB append window requires a Format 3 write pipeline"
     );
+    require(
+        !defer_band_close || (pipeline && format_version() == 3 && array_.format_version() == 9),
+        errc::invalid,
+        "deferred band close requires a Format 3 write pipeline on native v9"
+    );
     appending_.reserve(limit);
+    defer_band_close_ = defer_band_close;
     append_window_ = append_window;
     append_limit_ = limit;
 }

@@ -1,6 +1,9 @@
 #include <tau/shora/fs/shora_fs.hpp>
+#include <tau/shora/io/engine.hpp>
 #include "../support/cases.hpp"
 #include "../support/v9.hpp"
+
+#include <future>
 
 namespace tau::shora::test
 {
@@ -415,10 +418,275 @@ void sync_faults(raid_config config)
     std::cout << "  format 3 on v9 " << config.name() << (per_request_durability ? " FUA" : " sync")
               << " recovery checks=" << cases << " sites=" << events << '\n';
 }
+
+// A single open slot, charged to the logical zone. No stream can
+// bypass max_open, max_active, a lease check or a durability barrier.
+void retained_band()
+{
+    const byte_buffer bytes(1_MiB, 0xd3);
+    auto opened = [](const v9_rig& rig, std::size_t expected)
+    {
+        for (const auto& image : rig.media)
+        {
+            const auto n = std::ranges::count_if(
+                image->zones,
+                [](const auto& zone)
+                { return zone.state == zone_state::implicit_open || zone.state == zone_state::explicit_open; }
+            );
+            check(std::cmp_equal(n, expected), "wrong physical band retention");
+        }
+    };
+    for (std::uint32_t limit : {2, 4})
+    {
+        v9_rig rig({raid_layout::raid10, 4}, 12, 256_MiB, {4096, 512, 512, limit, 5});
+        auto array = rig.create(8);
+        array->create_volume("v", 6);
+        array->create_volume("other", 2);
+        auto lease = array->acquire_volume("v");
+        array->create_index("v", "user", 16, 16, lease);
+        stripe_array::index_update edit{"user", {}, byte_buffer(8, 1), true, true};
+        const auto write = [&](unsigned index, bool fua = false)
+        {
+            auto z = array->report_volume_zone("v", index);
+            array->write_volume("v", z.wp, bytes, lease, &edit, default_stripe_verification, fua);
+        };
+        write(0);
+        opened(rig, limit == 4);
+        rejects([&] { array->write_volume("v", 0, bytes, {}, &edit); });
+        rejects([&] { array->write_volume("v", 0, bytes, lease, &edit); });
+        write(0);
+        opened(rig, limit == 4);
+        write(1);
+        opened(rig, limit == 4);
+        if (limit == 2)
+        {
+            rejects([&] { write(2); });
+            array->flush();
+            continue;
+        }
+        write(2);
+        rejects([&] { write(3); });
+        array->manage_volume("v", 0, zone_op::close, lease);
+        write(3);
+        opened(rig, 1);
+        array->manage_volume("v", 3, zone_op::close, lease);
+        opened(rig, 0);
+        rejects([&] { write(4); });
+        write(3);
+        array->manage_volume("v", 3, zone_op::reset, lease);
+        opened(rig, 0);
+        write(4);
+        opened(rig, 1);
+        write(4, true);
+        opened(rig, 0);
+        write(4);
+        opened(rig, 1);
+        write(4);
+        opened(rig, 0);
+        write(2);
+        opened(rig, 1);
+        {
+            auto other = array->acquire_volume("other");
+            opened(rig, 0);
+            write(2);
+            opened(rig, 0);
+        }
+        write(1);
+        opened(rig, 1);
+        array->checkpoint();
+        opened(rig, 0);
+        write(1);
+        array->begin_maintenance(stripe_maintenance_kind::rebalance);
+        opened(rig, 0);
+        write(1);
+        array->close();
+        opened(rig, 0);
+    }
+}
+
+// Interleave FLUSH with the next physical completion before that
+// ticket installs. The barrier owes the caller only the earlier edit.
+void retained_overlap(io::backend backend)
+{
+    v9_rig rig({raid_layout::raid10, 4}, 12, 256_MiB, {4096, 1024, 1024, 4, 5});
+    array_options opts;
+    opts.io = std::make_shared<io::engine>(backend, 4217);
+    opts.threads = 1;
+    opts.commit_interval = std::chrono::hours(1);
+    std::unique_ptr<stripe_array> array;
+    unsigned seen = 0;
+    opts.test_hook = [&](const char* point, std::uint64_t)
+    {
+        if (std::string_view(point) == "ticket.written" && ++seen == 2)
+        {
+            std::async(std::launch::async, [&] { array->flush(); }).get();
+        }
+        return false;
+    };
+    array = rig.create(8, 64_KiB, opts);
+    array->create_volume("v", 6);
+    auto lease = array->acquire_volume("v");
+    array->create_index("v", "user", 16, 16, lease);
+    const stripe_array::index_update edit{"user", {}, byte_buffer(8, 1), true, true};
+    const byte_buffer data(1_MiB, 0xda);
+    for (unsigned i = 0; i < 3; ++i)
+    {
+        array->write_volume("v", i * data.size() / 4096, data, lease, &edit);
+    }
+    check(seen == 3, "overlapping write completed");
+    check(
+        rig.media.front()->zones.at(array->zone_bands().front()).state == zone_state::implicit_open,
+        "stream reopened after flush"
+    );
+    array->close();
+    auto cut = rig.fork(power_cut_policy::drop_all);
+    check(
+        std::ranges::none_of(
+            cut.media.front()->zones,
+            [](const auto& z) { return z.state == zone_state::implicit_open; }
+        ),
+        "clean shutdown closed stream"
+    );
+    auto restart = cut.open(false);
+    for (unsigned i = 0; i < 3; ++i)
+    {
+        check(
+            restart->read_volume("v", i * data.size() / 4096, data.size() / 4096) == data,
+            "shutdown persisted every ticket"
+        );
+    }
+}
+
+// Three simultaneous zones compete for a single physical CLOSE slot.
+// A timed commit and an explicit flush can drain the slot between any
+// two writes. Discard every volatile device buffer after clean shutdown.
+void retained_streams(io::backend backend)
+{
+    v9_rig rig({raid_layout::raid5, 4}, 10, 256_MiB, {4096, 4096, 4096, 7, 8});
+    array_options opts;
+    opts.io = std::make_shared<io::engine>(backend, 17);
+    opts.threads = 1;
+    opts.commit_interval = std::chrono::milliseconds(3);
+    auto array = rig.create(6, 64_KiB, opts);
+    array->create_volume("v", 6);
+    auto lease = array->acquire_volume("v");
+    array->create_index("v", "user", 16, 16, lease);
+    const stripe_array::index_update edit{"user", {}, byte_buffer(8, 1), true, true};
+    constexpr std::uint64_t stride = 1_MiB / 4096;
+    auto data = [](unsigned zone, unsigned block) { return byte_buffer(1_MiB, zone * 8 + block + 1); };
+    auto write = [&](unsigned zone)
+    {
+        const auto start = array->report_volume_zone("v", zone).start;
+        for (unsigned i = 0; i < 8; ++i)
+        {
+            array->write_volume("v", start + i * stride, data(zone, i), lease, &edit);
+            if (i % 4 == 3)
+            {
+                array->flush();
+            }
+        }
+    };
+    auto a = std::async(std::launch::async, write, 0);
+    auto b = std::async(std::launch::async, write, 1);
+    write(2);
+    a.get();
+    b.get();
+    array->close();
+    auto cut = rig.fork(power_cut_policy::drop_all);
+    auto restart = cut.open(false);
+    for (unsigned zone = 0; zone < 3; ++zone)
+    {
+        const auto start = restart->report_volume_zone("v", zone).start;
+        for (unsigned i = 0; i < 8; ++i)
+        {
+            check(restart->read_volume("v", start + i * stride, stride) == data(zone, i), "lost concurrent stream");
+        }
+    }
+}
+
+void retained_cuts()
+{
+    constexpr auto config = raid_config{raid_layout::raid5, 4};
+    const byte_buffer prefix(1_MiB, 0x28);
+    const byte_buffer suffix(1_MiB, 0xf6);
+    v9_rig base(config, 16, 512_MiB, {4096, 4096, 4096, 4, 8});
+    std::uint64_t ino = 0;
+    {
+        auto array = base.create(12);
+        array->create_volume("files", 12);
+        shora_fs fs(*array, "files", mode::format, 0, 3);
+        rejects([&] { fs.enable_append_batching(false, 0, true); });
+        fs.enable_append_batching(true, 0, true);
+        ino = fs.create("probe").ino;
+        fs.write(ino, 0, prefix);
+        fs.sync();
+        array->checkpoint();
+    }
+    for (int fault = -1; fault < 6; ++fault)
+    {
+        v9_rig live(base);
+        auto array = live.open(true);
+        shora_fs fs(*array, "files", mode::mount);
+        fs.enable_append_batching(true, 0, true);
+        fs.write(ino, 1_MiB, suffix);
+        auto& scheduler = *live.metadata.scheduler;
+        const auto first = scheduler.events;
+        if (fault < 0)
+        {
+            auto cut = live.fork(power_cut_policy::persist_all);
+            auto restart = cut.open(true);
+            shora_fs writer(*restart, "files", mode::mount);
+            writer.enable_append_batching(true, 0, true);
+            check(writer.stat(ino)->size == 1_MiB, "uncommitted stream stayed hidden");
+            writer.write(ino, 1_MiB, suffix);
+            writer.sync();
+            check(writer.read(ino, 1_MiB, 1_MiB) == suffix, "restart reconciled physical drift");
+            fs.sync();
+        }
+        else
+        {
+            scheduler.plan = fault_plan{first + static_cast<unsigned>(fault) % 4, fault_kind::io_error, 0};
+            if (fault == 4)
+            {
+                rejects([&] { array->close(); });
+            }
+            else if (fault == 5)
+            {
+                // A smaller ticket must end the stream before issuing new data.
+                rejects([&] { fs.write(ino, 2_MiB, byte_buffer(64_KiB, 0x8a)); });
+            }
+            else
+            {
+                rejects([&] { fs.sync(); });
+            }
+            check(array->poisoned(), "failed deferred close poisons array");
+            rejects([&] { array->flush(); });
+        }
+        check(scheduler.trace.at(first).ends_with(":zone-management"), "deferred close precedes flush");
+        auto cut = live.fork(power_cut_policy::drop_all);
+        auto restart = cut.open(false);
+        shora_fs recovered(*restart, "files", mode::check);
+        check(recovered.read(ino, 0, 1_MiB) == prefix, "old extent survives failed CLOSE");
+        check(recovered.stat(ino)->size == (fault < 0 ? 2_MiB : 1_MiB), "only durable stream published");
+        if (fault < 0)
+        {
+            check(recovered.read(ino, 1_MiB, 1_MiB) == suffix, "completed deferred stream survives cut");
+        }
+    }
+}
 } // namespace
 
 void shorafs_v9_tests()
 {
+    if (!per_request_durability)
+    {
+        retained_band();
+        retained_overlap(io::backend::simulated);
+        retained_overlap(io::backend::threads);
+        retained_streams(io::backend::simulated);
+        retained_streams(io::backend::threads);
+        retained_cuts();
+    }
     for (auto layout : {raid_layout::stripe, raid_layout::raid10, raid_layout::raid5, raid_layout::raid6})
     {
         sync_faults({layout, 4});

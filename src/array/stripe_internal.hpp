@@ -306,6 +306,7 @@ struct stripe_array::write_ticket
     const index_update* update = nullptr; // borrowed until the ticket finishes
     stripe_verification verification = default_stripe_verification;
     bool fua = false, finish = false;
+    bool defer_close = false;
     bool batch = false;
     // A batch: the lowest completion number of a request whose bytes it holds, the tail bytes it sealed
     // included (5.2 step 3); FLUSH forces every batch tagged at or below its target (4.4).
@@ -378,6 +379,11 @@ struct stripe_array::concurrency
     ranked_mutex jobs{lock_rank::array_jobs};          // L3d: administration and jobs, across I/O
     ranked_mutex commit{lock_rank::array_commit};      // L3e: the one commit or checkpoint in flight
     ranked_shared_mutex state{lock_rank::array_state}; // L4: zone table shape, captures (state_lock_)
+
+    // At most one physical CLOSE can be handed to a later ticket. Under L5
+    // use try_lock only. The closing owner holds this mutex across member I/O.
+    std::mutex retention;
+    std::atomic<std::uint32_t> retained{no_band};
 
     // L8 (journal_pending) and what it guards.
     ranked_mutex pending{lock_rank::journal_pending};
@@ -698,6 +704,12 @@ public:
                     while (self.progress(true))
                     {
                     }
+                }
+                // No request remains to adopt a pending close. Finish it before
+                // changing membership, ownership or admitting a new lease.
+                if (!array.poisoned_)
+                {
+                    self.close_retained_band();
                 }
                 commit_ = std::unique_lock(sync_.commit);
                 state = std::unique_lock(sync_.state);

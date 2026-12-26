@@ -140,6 +140,30 @@ void stripe_array::write_stripe(
     );
 }
 
+void stripe_array::close_retained_band()
+{
+    if (sync_->retained == no_band)
+    {
+        return;
+    }
+    const std::scoped_lock lock(sync_->retention);
+    require_live();
+    const auto band = sync_->retained.load();
+    if (band != no_band)
+    {
+        try
+        {
+            manage_band(devices_, band, zone_op::close);
+            sync_->retained = no_band;
+        }
+        catch (...)
+        {
+            poison();
+            throw;
+        }
+    }
+}
+
 void stripe_array::manage_band(
     const std::vector<std::shared_ptr<zoned_device>>& devices,
     std::uint32_t band,
@@ -596,6 +620,16 @@ bool stripe_array::try_submit_write(
         );
         require(index < zone_count_, errc::bounds, "native write out of bounds");
         authorize_zone(index, lease);
+        // Implicit open and active slots are already charged at admission.
+        // Keep the recovery margin on devices with finite physical budgets.
+        t->defer_close =
+            update && update->defer_band_close && update->pipeline && lease && !fua
+            && verification == stripe_verification::on_read && !per_request_durability
+            && format_version_ == native_format_version_v9 && bytes.size() >= max_io && !rebuild_ && !maintenance_
+            && std::ranges::count_if(volume_leases_, [](const auto& entry) { return !entry.second.expired(); }) == 1
+            && (!geometry_.max_open || journal_.logical_max_open < geometry_.max_open)
+            && (!geometry_.max_active || journal_.logical_max_active < geometry_.max_active);
+        std::unique_lock handoff(sync_->retention, std::defer_lock);
         auto& r = zones_[index];
         zone = std::unique_lock(*r.lock);
         const auto stripe_size = stripe_bytes();
@@ -630,6 +664,27 @@ bool stripe_array::try_submit_write(
                 "native write exceeds zone capacity"
             );
             const auto full = (tail.size() + bytes.size()) / stripe_size;
+            // A prior ticket can only retain this band under this same
+            // zone lock. Hand its CLOSE to a contiguous physical write,
+            // or release both locks before waiting and then revalidate.
+            if (sync_->retained != no_band)
+            {
+                if (!t->defer_close || !full || r.current.band == no_band || r.ready_band != r.current.band
+                    || r.ready_epoch != sync_->band_epoch || !handoff.try_lock() || sync_->retained != r.current.band)
+                {
+                    if (handoff.owns_lock())
+                    {
+                        handoff.unlock();
+                    }
+                    zone.unlock();
+                    state.unlock();
+                    close_retained_band();
+                    state.lock();
+                    zone.lock();
+                    require_live();
+                    continue;
+                }
+            }
             if (full != 0
                 && (r.current.band == no_band || r.ready_band != r.current.band || r.ready_epoch != sync_->band_epoch))
             {
@@ -936,6 +991,11 @@ bool stripe_array::try_submit_write(
             // Issued first: it changes nothing when it fails. Queued: from here on a failure poisons the
             // array (5.1).
             issue(*t);
+            if (handoff.owns_lock())
+            {
+                sync_->retained = no_band;
+                handoff.unlock();
+            }
             (r.last ? r.last->next : r.first) = t.get();
             r.last = t.get();
             queued = true;
@@ -1307,6 +1367,15 @@ void stripe_array::handle_written(write_ticket& ticket)
     {
         const std::scoped_lock lock(*r.lock);
         last = r.last == t;
+        if (ok && last && t->defer_close && !r.busy && t->state_after != zone_state::full)
+        {
+            const std::unique_lock handoff(sync_->retention, std::try_to_lock);
+            if (handoff && sync_->retained == no_band)
+            {
+                sync_->retained = t->band;
+                last = false;
+            }
+        }
     }
     if (ok && last && t->state_after != zone_state::full)
     {
@@ -2119,6 +2188,16 @@ bool stripe_array::try_manage_zone_op(std::uint32_t index, zone_op kind, const s
     auto& r = zones_[index];
     std::unique_lock zone(*r.lock);
     wait_idle(state, zone, index);
+    while (r.current.band != no_band && sync_->retained == r.current.band)
+    {
+        zone.unlock();
+        state.unlock();
+        close_retained_band();
+        state.lock();
+        zone.lock();
+        require_live();
+        wait_idle(state, zone, index);
+    }
     // A zone waiting for its remap (5.4, S1-13). Reset and finish need no copy: they drop the mark (the job
     // abandons its copy first when it holds the zone) and release or finish the band as usual. Open and close
     // change no band: they go ahead and keep the mark, and fail like a write once the job failed the zone.

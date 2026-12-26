@@ -184,11 +184,32 @@ def main():
                 stage = Path(work) / "dirty"
                 tier = Path(work) / "clean"
                 run("cache-file-create", tier, 128)
+                close = ["--defer-band-close"]
+                pipeline = ["--pipeline-writes"]
+                invalid = [close, close * 2 + pipeline, close + pipeline + ["--read-only"]]
+                if version == 8:
+                    invalid.append(close + pipeline)
+                for flags in invalid:
+                    rejected = subprocess.run([fs, "mount", "files", point, "--linux", *flags, *members],
+                                              capture_output=True, timeout=15)
+                    require(rejected.returncode == 1 and b"--defer-band-close" in rejected.stderr
+                            and not point.is_mount(), "invalid deferred CLOSE accepted")
+                if version == 9:
+                    pipeline += close
                 file = point / "data"
                 expected = bytearray(bytes(range(256)) * 2048)
-                with mounted(fs, members, point, "--linux", "--pipeline-writes", "--stage", stage, "2097152",
+                with mounted(fs, members, point, "--linux", *pipeline, "--stage", stage, "2097152",
                              "--tier", tier, "--tier-direct", "--pace-resets", *staging) as proc:
-                    file.write_bytes(expected)
+                    if version == 9:
+                        expected.clear()
+                        with file.open("wb", buffering=0) as output, mmap.mmap(-1, 1048576) as buf:
+                            for i in range(3):
+                                buf[:] = bytes([51 + i]) * len(buf)
+                                require(output.write(buf) == len(buf), "short deferred-CLOSE append")
+                                expected.extend(buf[:])
+                            os.fsync(output.fileno())
+                    else:
+                        file.write_bytes(expected)
                     conflict = subprocess.run([fs, "check", "files", "--linux", *members], capture_output=True)
                     require(conflict.returncode > 0, "exclusive Linux member opened twice")
                     with file.open("r+b", buffering=0) as handle:
