@@ -15,6 +15,9 @@ batches keep staging well below saturation. Evaluate full-drive
 occupancy, cache saturation and physical power failure separately
 from this trace and the [32 GiB hardware comparison](s6-hardware.md).
 
+The [256 MiB zone trace](s6-realzone.md) repeats the 95% test with a
+19 GiB file on RAID10. It reproduced multi-second stalls.
+
 ## Reproduce
 
 The archived run used the engine at `66b758c`, GCC 13.3, xmake 3.1.1

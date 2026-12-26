@@ -1,0 +1,85 @@
+# S6 · RAID10 at 95% occupancy with 256 MiB physical zones
+
+[中文说明](s6-realzone.zh-CN.md) · [1 GiB hot set](../benchmarks/results/s6-realzone-hot.csv) · [19 GiB uniform](../benchmarks/results/s6-realzone-uniform.csv)
+
+**Both traces exposed multi-second syncs.** The 1 GiB trace spent 6.49 s
+in sync in batch 33, though that batch's write P99 was only 15.3 µs.
+The wider trace reached 2.11 s. Each trace wrote 544 MiB and passed
+full 19 GiB readback after cache loss.
+
+These are single runs on a shared host with sparse v9 memory devices.
+The model uses the target zone size. No physical drive, Optane
+latency, FUSE scheduling or power interruption is modeled.
+
+## Last four batches
+
+Times are wall time in ms except nearest-rank write P99 in µs. Write max
+covers one file API call. Steps sum explicit writeback calls. The batch
+includes writes, steps and sync. GC and checkpoint work can occur within
+these calls. Do not sum nested timings.
+
+| Set GiB | Batch | Total | Write P99 µs | Write max | Steps | Sync | GC slices | Resets | Moved MiB | Slot loads |
+|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 31 | 1585 | 9.5 | 197.959 | 233 | 234 | 6 | 0 | 16.95 | 1,049,464 |
+| 1 | 32 | 3636 | 10.7 | 226.767 | 245 | 157 | 16 | 0 | 43.21 | 2,708,274 |
+| 1 | 33 | 13540 | 15.3 | 201.123 | 4022 | 6486 | 67 | 0 | 169.45 | 11,367,909 |
+| 1 | 34 | 7285 | 32.6 | 212.376 | 606 | 161 | 34 | 1 | 78.95 | 6,028,035 |
+| 19 | 31 | 651 | 7.9 | 0.021 | 281 | 360 | 0 | 0 | 0.00 | 97,533 |
+| 19 | 32 | 636 | 8.2 | 0.038 | 274 | 353 | 0 | 0 | 0.00 | 98,597 |
+| 19 | 33 | 2399 | 9.5 | 0.126 | 275 | 2115 | 0 | 1 | 497.93 | 627,446 |
+| 19 | 34 | 2371 | 9.9 | 0.109 | 256 | 2105 | 0 | 1 | 497.63 | 642,446 |
+
+The wider trace ran two blocking collections during sync. Each moved
+about 498 MiB to gain about 14 MiB. The final barriers took 0.56 ms
+and 2.12 ms. The async reset service took less than 10 µs each time.
+The `gc_audit_us` portion of `reset_us` measures the full reference
+check before release. This check took 317 and 334 ms.
+
+The hot trace reclaimed one zone in 123 slices. In batch 33, 67
+slices loaded 11.37 million tree slots. Of 12.95 s in `move_us`,
+12.34 s went to walking the mappings, collecting references and
+sorting the plan (`gc_plan_us`), 0.15 s to reading and 0.41 s to
+publishing. No reset occurred in that batch. The [collector](../src/fs/gc.cpp)
+repeated the full planning walk for each slice. Measuring that walk
+separately identifies where to start optimizing while retaining the
+independent reference check before a zone reset.
+
+Count net space over the whole trace. In these runs closed zones were
+full. Reset capacity minus bytes relocated matches initial written bytes
+plus drained bytes minus final written bytes. The hot run gained 203.46 MiB,
+the wider run 28.43 MiB. The hot run's `reclaimed` counter of 511.20 MiB
+also includes space invalidated by earlier relocation slices.
+
+## Reproduction
+
+The [tool](../benchmarks/shorafs-realzone.cpp) used Clang 18, C++20
+release mode and the engine at `00c15c1` with GC timing counters. The [run log](../benchmarks/results/s6-realzone.txt)
+includes source digests, peak RSS and verification results. The following
+commands build the same test with the local release toolchain.
+
+```sh
+mkdir -p local/realzone
+export XMAKE_CONFIGDIR="$PWD/local/realzone/config"
+xmake f -P "$PWD" -o "$PWD/local/realzone/out" -m release --tests=n --benchmarks=y --ccache=n
+xmake -P "$PWD" -j2 shora_fs_realzone
+bin=local/realzone/out/linux/x86_64/release/shora_fs_realzone
+"$bin" --hot >local/realzone/hot.csv
+"$bin" >local/realzone/uniform.csv
+```
+
+Each run uses four sparse simulated members with 44 sequential 256 MiB
+zones each, 4 KiB sectors, a 64 KiB stripe unit and four spare bands.
+Format 3 has 131,072 metadata pages. File and partial-stripe stages get
+512 MiB each. Split hints get 64 MiB. The clean file cache is disabled.
+
+A sequential zero fill occupies 38 of 40 logical 512 MiB zones. Each
+run resets MT19937 to seed 47011 and takes its output modulo the page
+count of the chosen working set. Each batch submits 4,096 marked 4 KiB
+overwrites, tries one writeback step every 16 calls if at least 8 MiB is
+dirty and ends with sync. Occupancy is checked after every batch.
+
+Check exit status and stderr as well as the 34 CSV rows. The final sync
+is followed immediately by a snapshot dropping all volatile member writes.
+A read-only assembly of that snapshot uses no external stage, file cache,
+clean stripe cache or split hints. The verifier compares every byte with
+the last serial written at each position, including zero-filled gaps.

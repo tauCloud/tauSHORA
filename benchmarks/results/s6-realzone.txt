@@ -1,0 +1,22 @@
+00c15c1 + shora_fs_realzone and GC timing counters
+xmake 3.1.1, clang++-18, C++20 release
+taskset -c 13-15, virtual memory limit 11300000 KiB
+SHA256
+df6f8b06f6d27d6fb3d0048c5e8a6854b42204bebeb0416d7d969e2af77b5923  benchmarks/shorafs-realzone.cpp
+f8665b52121cdd9b53fb6998b9f82858fe746c99ca80914bc08b00719a925641  benchmarks/v9-scratch.hpp
+3e0eaa05e95ea99ceef50a40328fc55915ce2537b0d13f16585d1d3ff7bcc996  benchmarks/v9-writeback.hpp
+b44ba200a4156c724530fb4d6bde9c5adbe7e646bf26f112a92f161787756d29  src/fs/gc.cpp
+144202837865a403f03040237d14b198e5ab3a3dbf0ffe8372b532940130bffa  benchmarks/results/s6-realzone-hot.csv
+hot run
+prefilled 20401094656 bytes in 21625.4 ms, peak 137328 KiB
+GC resets=1 relocated=323530752 reclaimed=536035328
+PASS 139264 updates, all 20401094656 bytes after cache loss, 31763 ms, peak 2878988 KiB
+Maximum resident set size (kbytes): 2878988
+Exit status: 0
+57eeec48a413fd390e9dda36b36ad1e242b23b13b3f10bc9754ab6e4a9b06c5c  benchmarks/results/s6-realzone-uniform.csv
+uniform run
+prefilled 20401094656 bytes in 20863.7 ms, peak 137236 KiB
+GC resets=2 relocated=1043927040 reclaimed=29814784
+PASS 139264 updates, all 20401094656 bytes after cache loss, 42162.2 ms, peak 3731156 KiB
+Maximum resident set size (kbytes): 3731156
+Exit status: 0

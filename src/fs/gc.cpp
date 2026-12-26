@@ -549,6 +549,7 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive)
 
     std::vector<reference> moves;
     std::deque<extent> tree_victims;
+    const auto planning = timer::now();
     for (auto& [ino, item] : nodes_)
     {
         if (item.tree_root != none)
@@ -586,6 +587,7 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive)
     // Pack by temperature within each target and read in physical
     // order inside each class. Slot identities and links remain stable.
     std::ranges::sort(moves, {}, [](const reference& r) { return std::tuple{r.dest, r.hot, r.run->lba}; });
+    counters_.gc_plan_us += std::chrono::duration_cast<std::chrono::microseconds>(timer::now() - planning).count();
     for (std::size_t at = 0; at < moves.size();)
     {
         auto dest = moves[at].dest;
@@ -720,6 +722,7 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive)
     {
         require(!remaining[i], errc::corrupt, "collection left a live reference");
     }
+    counters_.gc_audit_us += std::chrono::duration_cast<std::chrono::microseconds>(timer::now() - moved).count();
     const auto barrier = array_.reset_volume_zones(volume_, victims, lease_);
     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(timer::now() - moved);
     counters_.move_us += std::chrono::duration_cast<std::chrono::microseconds>(moved - start).count();

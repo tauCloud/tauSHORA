@@ -202,6 +202,8 @@ public:
         std::uint64_t placement_scans = 0, tail_hits = 0;
         std::uint64_t batches = 0, proactive = 0, proactive_resets = 0, cooled_bytes = 0;
         std::uint64_t move_us = 0, barrier_us = 0, reset_us = 0;
+        // Subsets of move_us and reset_us, respectively.
+        std::uint64_t gc_plan_us = 0, gc_audit_us = 0;
         std::uint64_t slices = 0, yields = 0, slice_max_us = 0, blocking_gc = 0, blocking_max_us = 0;
         std::uint64_t gc_reads = 0, gc_extents = 0, gc_dense_turns = 0, gc_paced_turns = 0, gc_spare_writes = 0;
         std::uint64_t stream_turns = 0, gc_read_us = 0, gc_publish_us = 0, assists = 0;

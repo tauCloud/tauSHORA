@@ -7,6 +7,9 @@ Format 3 和文件系统 GC 路径。[逐窗结果](../benchmarks/results/s6-pre
 
 [英文原文](s6-pressure.md) · [四盘真机对照方法](s6-method.zh-CN.md)
 
+[256 MiB 区尺寸复测](s6-realzone.zh-CN.md)在 RAID10 上使用 19 GiB 文件，
+同样为 95% 占用，复现了小卷测试未观察到的秒级停顿。
+
 ## 复现
 
 本轮使用 66b758c 加本程序，GCC 13.3、xmake 3.1.1、C++20 release。以下命令从项目
