@@ -110,3 +110,28 @@ a group. Retain incomplete jobs for diagnostics only. Check each
 historical rate and p99 target independently after three verified
 repetitions. An orderly stop and reversed assembly cannot certify
 power-loss behavior, physical transfer between hosts or hot removal.
+
+### Import an operator log
+
+Use the [offline capture tool](../benchmarks/hc620/s6capture.py) on
+the data disk. Preserve each source log privately. Supply separate
+attempts in chronological order. A text or gzip file can end with one
+incomplete group. A later attempt may repeat that group. The importer
+rejects a second attempt at an already verified group, missing interior
+stages, changed geometry or options, mismatched samples and inconsistent
+counters. The last incomplete line of a live file is ignored.
+
+```sh
+python3 benchmarks/hc620/s6capture.py "$first" "$retry" --output preview
+python3 benchmarks/hc620/s6report.py preview --layout raid10
+python3 benchmarks/hc620/s6capture.py "$first" "$retry" --output final --final
+python3 benchmarks/hc620/s6report.py final --final --output report.zh-CN.md
+```
+
+Omit the retry argument for a single run. Each output directory must be
+new. The six [archive outputs](s6-method.md#publish-and-replay) contain
+verified groups only. The additional `cold.csv` lists the conditioning
+pass, sample and recovery evidence per accepted group. Only shoraFS has
+a full tree digest, ordered-read plan and separate metadata and payload
+timings. The `progress.csv` file records excluded tails and whether a
+later successful retry superseded them. It carries no private run IDs.
