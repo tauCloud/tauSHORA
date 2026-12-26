@@ -120,6 +120,7 @@ std::pair<std::uint64_t, std::uint64_t> stripe_array::read_state::advance(
     std::uint64_t bound,
     std::uint64_t stripe,
     bool mirrored,
+    bool join_raid6,
     std::uint64_t& mirror_span
 )
 {
@@ -130,9 +131,10 @@ std::pair<std::uint64_t, std::uint64_t> stripe_array::read_state::advance(
     }
     auto s = std::ranges::find(streams, start, &stream::next);
     // Concurrent requests can reach us in a different order. Track contiguous
-    // runs of whole, sealed RAID10 stripes. A prepend fills prior history only:
+    // runs of whole, sealed stripes. A prepend fills prior history only:
     // a reverse scan never trains a forward window.
-    const bool whole = mirrored && end - start >= stripe && start % stripe == 0 && end % stripe == 0 && end <= bound;
+    const bool whole =
+        (mirrored || join_raid6) && end - start >= stripe && start % stripe == 0 && end % stripe == 0 && end <= bound;
     auto right = streams.end();
     if (whole)
     {
@@ -206,14 +208,21 @@ std::pair<std::uint64_t, std::uint64_t> stripe_array::read_state::advance(
     const auto room = window_limit - (end - s->issued);
     const auto to = std::min(end + std::min(room, s->window), bound);
     // Refill once half the window is consumed, so each refill is a large member read.
-    // Refill mirrors on the half-window boundary, avoiding a short trailing
-    // member I/O on every refill of an aligned stream.
+    // Refill mirrors and joined RAID6 runs on the half-window boundary,
+    // avoiding a short trailing member I/O on each aligned refill.
     const auto remaining = s->ahead - end;
-    if (to <= s->ahead || (mirrored ? remaining > s->window / 2 : remaining >= s->window / 2))
+    if (to <= s->ahead || (mirrored || whole ? remaining > s->window / 2 : remaining >= s->window / 2))
     {
         return {};
     }
     const auto bytes = to - s->ahead;
+    // A hole just closed. A small speculative read beyond the joined
+    // interval would cost an extra command per member. Wait for a refill
+    // at least as large as this demand before crossing that gap.
+    if (join_raid6 && s->issued < end && bytes < s->issued - start)
+    {
+        return {};
+    }
     if (inflight.fetch_add(bytes) + bytes > inflight_limit)
     {
         inflight -= bytes;
@@ -395,6 +404,8 @@ void stripe_array::read_segment(std::uint32_t index, std::uint64_t start, std::s
                     base + sealed,
                     stripe_size,
                     store_.config().layout == raid_layout::raid10,
+                    options_.join_raid6_reads && format_version_ == native_format_version_v9
+                        && store_.config().layout == raid_layout::raid6,
                     span
                 );
                 release.charged = to - from;

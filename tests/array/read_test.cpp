@@ -3,7 +3,7 @@
 // racing a reset, staging, a FLUSH and a replacement while they hold no lock across their member I/O.
 #include <tau/shora/io/engine.hpp>
 #include "../support/cases.hpp"
-#include "../support/fixtures.hpp"
+#include "../support/v9.hpp"
 
 #include <array>
 #include <chrono>
@@ -256,10 +256,109 @@ void native_read_oracles(unsigned layout)
     }
 }
 
+// No mirror run is involved. A pairwise permutation should form one
+// forward RAID6 stream only with the explicit opt-in.
+static void raid6_reordered_reads()
+{
+    constexpr auto request = 128_KiB;
+    v9_rig rig({raid_layout::raid6, 4}, 12, 256_MiB, {4096, 2048, 2048, 4, 8});
+    auto expected = pattern(16_MiB, 9);
+    for (std::size_t i = 0; i < expected.size(); i += 64_KiB)
+    {
+        expected[i] = static_cast<std::uint8_t>(i / 64_KiB);
+    }
+    {
+        auto array = rig.create(8);
+        for (std::size_t at = 0; at < expected.size(); at += 1_MiB)
+        {
+            array->append(0, std::span(expected).subspan(at, 1_MiB));
+        }
+        array->close();
+    }
+    constexpr auto n = 16_MiB / request;
+    const auto read = [&](stripe_array& a, std::size_t i)
+    {
+        const auto bytes = a.read(i * request / 4096, request / 4096);
+        check(std::ranges::equal(bytes, std::span(expected).subspan(i * request, request)), "RAID6 ordered data");
+    };
+    for (bool join : {false, true})
+    {
+        array_options options;
+        options.join_raid6_reads = join;
+        for (bool reverse : {false, true})
+        {
+            rig.restart();
+            auto a = rig.open(false, options);
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                read(*a, reverse ? n - 1 - i : (i ^ 1U));
+            }
+            const auto stats = a->read_stats();
+            check((stats.prefetched > 0) == (join && !reverse), "only join forward RAID6 fragments on request");
+            check(stats.cached_bytes <= options.stripe_cache_bytes, "RAID6 read-ahead budget");
+            for (const auto& drive : rig.simulated)
+            {
+                check(drive->data.read_bytes <= expected.size() / 2, "no duplicate RAID6 reads");
+            }
+        }
+    }
+    array_options joined;
+    joined.join_raid6_reads = true;
+    rig.restart();
+    std::array<std::shared_ptr<native_io_counts>, 3> counters;
+    for (unsigned i = 0; i < counters.size(); ++i)
+    {
+        counters[i] = std::make_shared<native_io_counts>();
+        rig.devices[i] = std::make_shared<counted_zoned_device>(rig.devices[i], counters[i]);
+    }
+    {
+        auto a = rig.open(false, joined);
+        for (auto i : {1U, 0U, 3U, 2U, 5U})
+        {
+            read(*a, i);
+        }
+        // The actual gap-filling read still needs valid data, even if
+        // lookahead succeeds beyond the already consumed fragment.
+        for (const auto& counter : counters)
+        {
+            counter->bad_shard = true;
+        }
+        rejects([&] { read(*a, 4); });
+        for (const auto& counter : counters)
+        {
+            counter->bad_shard = false;
+        }
+        for (std::size_t i = 4; i < n; ++i)
+        {
+            read(*a, i);
+        }
+    }
+    rig.restart();
+    auto limited = joined;
+    limited.read_inflight_bytes = request;
+    {
+        auto a = rig.open(false, limited);
+        for (std::size_t i = 0; i < 16; ++i)
+        {
+            read(*a, i ^ 1U);
+        }
+        const auto stats = a->read_stats();
+        check(stats.prefetch_dropped && !stats.prefetched, "over-budget RAID6 lookahead drops only speculation");
+    }
+    rig.restart({0, 1});
+    auto degraded = rig.open(false, joined);
+    for (std::size_t i = 0; i < 8; ++i)
+    {
+        read(*degraded, i ^ 1U);
+    }
+    check(degraded->read_stats().degraded > 0, "RAID6 joined stream must reconstruct missing data");
+}
+
 // The stripe cache: bounded, served only with the reading snapshot's generation, band and CRC, freed at a
 // reset or band change, never holding staged bytes; read-ahead is dropped over its budget.
 void native_read_cache()
 {
+    raid6_reordered_reads();
     // The third 1 MiB demand and the first speculative stripes share a
     // member buffer. Damage in a speculative shard must neither fail this
     // demand nor put the bad bytes in the cache for a later demand.

@@ -223,6 +223,10 @@ struct array_options
     // Check checkpoint history and journal copies before the first
     // replay, including before writable recovery can retire a group.
     bool require_clean_history = false;
+
+    // Opt-in native v9 RAID6 tracking of reordered whole-stripe reads.
+    // Uses the existing stream table and read-ahead budgets.
+    bool join_raid6_reads = false;
 };
 
 struct durability_wait_stats

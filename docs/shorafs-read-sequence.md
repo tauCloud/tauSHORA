@@ -2,7 +2,8 @@
 
 [中文与硬盘基线](shorafs-read-sequence.zh-CN.md) ·
 [74 paired trace rows](../benchmarks/results/s6-read-sequence.csv) ·
-[Probe](../benchmarks/shorafs-read-sequence.cpp)
+[Probe](../benchmarks/shorafs-read-sequence.cpp) ·
+[RAID6 experiment](s6-raid6-read-order.md)
 
 A sequential QD16 job can reach the storage layer in a different order.
 For example, the ordered pairs 1, 0, 3, 2, 5, 4 never look like a long

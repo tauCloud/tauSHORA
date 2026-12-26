@@ -889,7 +889,7 @@ struct stripe_array::read_state
     };
 
     // A sequential stream (8): `next` is the array byte where its next read starts, `ahead` how far its
-    // read-ahead reached, `window` its current window. For eligible mirror fragments
+    // read-ahead reached, `window` its current window. For eligible sealed fragments
     // [first, next) tracks contiguous demand. `issued` is the actual demand end for
     // rewind, which may precede `next` when filling a gap.
     struct stream
@@ -920,6 +920,7 @@ struct stripe_array::read_state
         std::uint64_t bound,
         std::uint64_t stripe,
         bool mirrored,
+        bool join_raid6,
         std::uint64_t& mirror_span
     );
     // The read-ahead [from, to) of the stream now at `next` was discarded (a retry or an error): it is read
