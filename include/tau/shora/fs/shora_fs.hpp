@@ -438,6 +438,8 @@ private:
         hot
     };
     std::vector<stream> streams_;
+    // Volatile tie-breaker only. A remount starts with all turns equal.
+    std::vector<std::uint64_t> gc_turn_;
 
     // Only place() and GC can consume an empty zone under this volume
     // lease. A hint never supplies a write pointer or a zone generation.
@@ -464,8 +466,12 @@ private:
     std::size_t bucket(std::uint64_t ino, std::uint64_t region) const;
     bool recent(std::uint64_t ino, std::uint64_t region) const;
     std::size_t reserve_zones(std::uint64_t free, std::uint64_t zone) const;
-    std::optional<append> borrow(std::span<const std::uint8_t> bytes, const std::vector<stripe_zone_report>& zones);
-    bool maintain_for(std::uint64_t pending);
+    std::optional<append> borrow(
+        std::span<const std::uint8_t> bytes,
+        const std::vector<stripe_zone_report>& zones,
+        bool prefix
+    );
+    bool maintain_for(std::uint64_t pending, bool idle = false);
     bool paced_gc() const;
     void pace_admission(bool streaming);
     bool streaming_ = false;
@@ -480,12 +486,13 @@ private:
         return append_limit_ > run_bytes && streams_.size() >= 4;
     }
 
-    bool evacuate(std::size_t limit, bool proactive);
+    bool evacuate(std::size_t limit, bool proactive, bool idle = false);
     std::unique_ptr<file_cache> cache_;
     file_cache::file snapshot(std::uint64_t ino) const;
     byte_buffer uncached(std::uint64_t ino, std::uint64_t offset, std::size_t length) const;
     void changed(inode& item);
-    std::vector<append> place(std::span<const std::uint8_t> bytes, stream kind);
+    // Only a tree staging pack can publish a shorter, single-zone prefix.
+    std::vector<append> place(std::span<const std::uint8_t> bytes, stream kind, bool prefix = false);
     std::vector<std::uint64_t> live_sectors() const;
 
     // The same bitmap checks duplicate references on mount and tracks

@@ -117,3 +117,28 @@ alongside write latency.
   48 windows with hints, payload reads fell from 3,237.5 to 2,929.5 MiB,
   equal to the relocated bytes in each window. The hint cache covered
   the whole volume. Larger working sets can collide and evict entries.
+
+## Short packs and maintenance
+
+The [baseline](../benchmarks/results/s6-pressure-baseline.csv) at
+`20579fd` and [retest](../benchmarks/results/s6-pressure-prefix.csv)
+use the same stamped workload, after the write admission changes.
+Each includes 96 successful cache-free checks. The
+[placement rules](rfcs/0039-shorafs-admission.md#short-packs-and-exact-fits)
+let a staged pack use a smaller, independently funded prefix.
+
+| Work over 384 MiB of overwrites | Baseline | Retest |
+|---|---:|---:|
+| Relocated MiB | 5,874.70 | 5,513.21 |
+| Logical resets | 19,662 | 18,462 |
+| Blocking collections without staging | 9,490 | 8,186 |
+| Blocking collections with staging | 10,172 | 7,924 |
+| Collections completed by maintenance | 0 | 2,352 |
+
+Relocation fell by 6.15% and blocking collections by 18.07%. Repeating
+the runs in reverse order reproduced the work counts. Timing varied.
+In the linked runs the worst window sync p99 fell from 16.710 to
+10.788 ms and the longest batch from 28.298 to 13.944 ms, while the
+longest maintenance call rose from 0.946 to 6.200 ms. The exact-fit
+maintenance rule only applies to small zones. The
+[256 MiB device-zone trace](s6-realzone.md) measures the larger case.

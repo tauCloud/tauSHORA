@@ -59,6 +59,24 @@ The estimate resets on remount.
   The final live reference scan, durable release and reset protocol
   are unchanged.
 
+## Short packs and exact fits
+
+A Format 3 pack of disjoint staged pages can publish the page-aligned
+prefix fitting the first zone. The unpublished suffix keeps its slots,
+age and admission credit. A sealed source with L live sectors can fund
+at most T − max(C/2, L) sectors in another zone. Round down to whole
+pages and decline a nonpositive result. Never count space that the
+pending publication might invalidate. An open source cannot finance a
+short loan. The all-or-nothing paths retain their original checks.
+
+At equal reclaimable bytes, prefer the destination least recently
+compacted. The tie-breaker is volatile. When a pipelined volume has
+at least 20 zones of at most 1 MiB each, an explicit maintenance turn
+may clean a sealed victim exactly filling the only partial tail if
+there is no smaller candidate. This leaves the usual proactive limits
+in place for larger zones and for foreground admission. See the
+[paired pressure tests](../s6-pressure.md#short-packs-and-maintenance).
+
 ## Reading fragmented victims
 
 Within one publication, physically adjacent extents of the same source

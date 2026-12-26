@@ -141,7 +141,8 @@ std::optional<shora_fs::append> shora_fs::spare_tail(
 // destination and fit even if the edit fails to publish.
 std::optional<shora_fs::append> shora_fs::borrow(
     std::span<const std::uint8_t> bytes,
-    const std::vector<stripe_zone_report>& zones
+    const std::vector<stripe_zone_report>& zones,
+    bool prefix
 )
 {
     if (zones.size() < 20 || bytes.size() > std::max(run_bytes, append_limit_))
@@ -149,11 +150,14 @@ std::optional<shora_fs::append> shora_fs::borrow(
         return {};
     }
     auto dest = std::ranges::max_element(zones, {}, available);
-    auto sectors = bytes.size() / array_.block_size();
-    if (sectors + dest->capacity / 2 > available(*dest))
+    const auto sectors = bytes.size() / array_.block_size();
+    const auto room = available(*dest);
+    const auto floor = dest->capacity / 2;
+    if (room <= floor || (!prefix && sectors > room - floor))
     {
         return {};
     }
+    std::uint64_t funded = 0;
     for (std::size_t i = 0; i < zones.size(); ++i)
     {
         const auto& source = zones[i];
@@ -163,22 +167,40 @@ std::optional<shora_fs::append> shora_fs::borrow(
         }
         if (available(source))
         {
-            if (!incremental_gc() || !half_dead(source, live_[i]))
+            if (sectors > room - floor || !incremental_gc() || !half_dead(source, live_[i]))
             {
                 continue;
             }
             ++counters_.partial_loans;
         }
-        else if (live_[i] > available(*dest) - sectors)
+        else
         {
-            continue;
+            // A sealed source cannot gain live data. Keep its full
+            // footprint available even if this publication fails.
+            const auto keep = std::max(floor, live_[i]);
+            if (room <= keep)
+            {
+                continue;
+            }
+            if (room - keep < sectors)
+            {
+                funded = std::max(funded, room - keep);
+                continue;
+            }
         }
         return append{dest->wp, bytes};
+    }
+    // A disjoint tree pack can publish a funded prefix on its own.
+    // Other callers require their entire request to fit.
+    const auto count = funded * array_.block_size() / page * page;
+    if (prefix && count)
+    {
+        return append{dest->wp, bytes.first(count)};
     }
     return {};
 }
 
-std::vector<shora_fs::append> shora_fs::place(std::span<const std::uint8_t> bytes, stream kind)
+std::vector<shora_fs::append> shora_fs::place(std::span<const std::uint8_t> bytes, stream kind, bool prefix)
 {
     std::vector<append> plan;
     auto left = bytes;
@@ -252,7 +274,7 @@ std::vector<shora_fs::append> shora_fs::place(std::span<const std::uint8_t> byte
             {
                 remaining -= !used(zones[i]);
                 take(zones[i]);
-                if (left.empty())
+                if (left.empty() || (prefix && !plan.empty()))
                 {
                     // Count every planned empty zone as consumed, even on
                     // failure. Leave the maximum dynamic reserve untouched.
@@ -298,11 +320,11 @@ std::vector<shora_fs::append> shora_fs::place(std::span<const std::uint8_t> byte
                     ++counters_.assists;
                     continue;
                 }
-                extra = borrow(bytes, zones);
+                extra = borrow(bytes, zones, prefix);
                 if (extra)
                 {
                     ++counters_.loans;
-                    counters_.borrowed_bytes += bytes.size();
+                    counters_.borrowed_bytes += extra->bytes.size();
                 }
             }
             if (extra)
@@ -369,10 +391,10 @@ bool shora_fs::collect_batch(std::size_t limit)
 
 bool shora_fs::maintain()
 {
-    return maintain_for(0);
+    return maintain_for(0, true);
 }
 
-bool shora_fs::maintain_for(std::uint64_t pending)
+bool shora_fs::maintain_for(std::uint64_t pending, bool idle)
 {
     if (!writable_ || enrolling_ || job_failed_ || streams_.size() < 4 || (!pending && tails_.unreserved))
     {
@@ -404,7 +426,7 @@ bool shora_fs::maintain_for(std::uint64_t pending)
         return evacuate(4, true);
     }
     const auto start = std::chrono::steady_clock::now();
-    if (!evacuate(1, true))
+    if (!evacuate(1, true, idle))
     {
         return false;
     }
@@ -418,7 +440,7 @@ bool shora_fs::maintain_for(std::uint64_t pending)
     return true;
 }
 
-bool shora_fs::evacuate(std::size_t limit, bool proactive)
+bool shora_fs::evacuate(std::size_t limit, bool proactive, bool idle)
 {
     require_writable();
     tails_ = {}; // relocation may consume an empty zone or reset a hinted source
@@ -454,6 +476,30 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive)
             tails.emplace(available(zones[i]), i);
         }
     }
+    // If the last partial tail exactly fits the best sealed victim there
+    // is no legal loan left, even for one page. An idle turn can do the
+    // unavoidable reset with the same one-publication bound as a slice.
+    if (idle && sliced && candidates.empty() && tails.size() == 1 && n >= 20
+        && tails.begin()->first < zones.front().capacity && zones.front().capacity * array_.block_size() <= run_bytes)
+    {
+        const auto room = tails.begin()->first;
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            if (!available(zones[i]) && live[i] <= room)
+            {
+                if (live[i] < room)
+                {
+                    candidates.clear();
+                    break;
+                }
+                candidates.push_back(i);
+            }
+        }
+    }
+    if (gc_turn_.size() < n)
+    {
+        gc_turn_.resize(n);
+    }
     // Dead first, then maximum gain. Reserve each source's whole live
     // footprint in one tail. A destination cannot itself be a victim.
     std::ranges::sort(
@@ -464,7 +510,13 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive)
             {
                 return !live[a];
             }
-            return dead(a) == dead(b) ? a < b : dead(a) > dead(b);
+            if (dead(a) != dead(b))
+            {
+                return dead(a) > dead(b);
+            }
+            // A recently compacted target that already has as much garbage
+            // as an older one is turning over faster. Give it time to age.
+            return std::tie(gc_turn_[a], a) < std::tie(gc_turn_[b], b);
         }
     );
     auto new_bands = array_.gc_band_budget(limit);
@@ -703,7 +755,7 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive)
         }
         pos += pack.size() / array_.block_size();
         counters_.relocated += pack.size();
-        ++counters_.packed_writes;
+        gc_turn_[dest] = ++counters_.packed_writes;
         streams_[dest] = moves[at - 1].hot ? stream::hot : stream::cold;
         if (sliced && at < moves.size())
         {
@@ -731,6 +783,7 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive)
     for (auto i : victims)
     {
         streams_[i] = stream::unknown;
+        gc_turn_[i] = 0;
     }
     ++counters_.batches;
     counters_.resets += victims.size();

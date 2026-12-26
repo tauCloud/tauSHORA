@@ -1,6 +1,6 @@
 #include <tau/shora/fs/maintenance.hpp>
 #include "../support/cases.hpp"
-#include "../support/fixtures.hpp"
+#include "../support/v9.hpp"
 
 #include <future>
 
@@ -728,6 +728,108 @@ void batch_and_worker()
     check(fs.read(file, 0, expected.size()) == expected && !fs.maintain(), "worker stops above low water");
     fs.unlink("batch");
     check(fs.collect_batch() && !fs.stats().written && fs.stats().resets == 4, "group dead releases after unlink");
+}
+
+// Fill one ordinary tail and leave two pages of garbage in each of
+// 32 sealed zones. The last evacuation target can safely lend two
+// pages, but the six staged updates need three distinct publications.
+void funded_prefix()
+{
+    constexpr auto page = 4_KiB;
+    constexpr auto zone = 64 * page;
+    v9_rig rig({raid_layout::raid10, 4}, 44, 128_MiB, {4096, 32, 32, 0, 0});
+    auto array = rig.create(40, 64_KiB);
+    array->create_volume("files", 40);
+    shora_fs fs(*array, "files", mode::format, 1024, 3);
+    fs.enable_append_batching(true);
+    auto ino = fs.create("prefix").ino;
+    byte_buffer expected(38 * zone, 41);
+    for (unsigned i = 0; i < 38; ++i)
+    {
+        fs.write(ino, i * zone, std::span(expected).subspan(i * zone, zone));
+    }
+    fs.sync();
+    auto put = [&](std::uint64_t pos, std::uint8_t value)
+    {
+        auto body = std::span(expected).subspan(pos, page);
+        std::ranges::fill(body, value);
+        fs.write(ino, pos, body);
+    };
+    for (unsigned i = 0; i < 64; ++i)
+    {
+        put(i % 32 * zone + i / 32 * page, i + 1);
+    }
+    fs.sync();
+    check(!fs.stats().resets && fs.stats().reserve == zone, "one protected tail before the loan");
+    fs.enable_staging(
+        std::make_shared<memory_device>(
+            std::make_shared<media_image>("stage", 1_MiB),
+            std::make_shared<simulation_scheduler>()
+        )
+    );
+    for (unsigned i = 32; i < 38; ++i)
+    {
+        put(i * zone, 100 + i);
+    }
+    fs.sync();
+    const auto s = fs.stats();
+    check(
+        s.loans == 3 && s.borrowed_bytes == 6 * page && s.blocking_gc == 2 && s.resets == 2
+            && s.relocated == 2 * (zone - 2 * page) && s.reserve == zone - 2 * page,
+        "only collect for the prefix that must be published"
+    );
+    check(fs.staging_stats().packed_runs == 3 && !fs.staging_stats().dirty, "each loan drains one pack");
+    auto check_recovery = [&](const v9_rig& live)
+    {
+        auto cut = live.fork(power_cut_policy::drop_all);
+        cut.restart({0});
+        auto reopened = cut.open(false);
+        shora_fs verify(*reopened, "files", mode::check);
+        check(verify.read(ino, 0, expected.size()) == expected, "funded prefix recovery without a mirror or stage");
+    };
+    check_recovery(rig);
+    auto stable = rig.fork(power_cut_policy::drop_all);
+    check(
+        fs.maintain() && fs.stats().proactive_resets == 1 && !fs.maintain(),
+        "one funded idle reset once no further loan fits"
+    );
+    fs.sync();
+    check_recovery(rig);
+
+    // A cut during the funded move must preserve all three acknowledged
+    // packs even without the stage and one redundant member.
+    auto idle = [](v9_rig& image, std::optional<std::size_t> site)
+    {
+        auto active = image.open();
+        shora_fs mounted(*active, "files", mode::mount);
+        mounted.enable_append_batching(true);
+        auto& scheduler = *image.metadata.scheduler;
+        const auto first = scheduler.events;
+        if (site)
+        {
+            scheduler.plan = fault_plan{first + *site, fault_kind::crash_after, 0};
+        }
+        check(mounted.maintain(), "resume funded move after reopen");
+        return scheduler.events - first;
+    };
+    v9_rig control(stable);
+    const auto events = idle(control, {});
+    check(events > 0, "no persistence events during idle collection");
+    for (auto site : {std::size_t{0}, events / 2, events - 1})
+    {
+        v9_rig image(stable);
+        bool cut = false;
+        try
+        {
+            idle(image, site);
+        }
+        catch (const power_cut_event&)
+        {
+            cut = true;
+        }
+        check(cut, "idle GC interruption was missed");
+        check_recovery(image);
+    }
 }
 
 void temperature()
@@ -1778,6 +1880,7 @@ void shorafs_gc_tests()
     scheduled_checkpoint();
     if (!per_request_durability)
     {
+        funded_prefix();
         loan_boundary(false);
         loan_boundary(true);
         partial_reserve(false);
