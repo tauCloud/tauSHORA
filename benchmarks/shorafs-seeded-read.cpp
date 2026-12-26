@@ -1,12 +1,14 @@
 // Fixed-count, single-caller demand reads on the production Format 3
 // path. No FUSE dispatch, timing model, warmup exclusion or QD inference.
 #include <tau/shora/cache/record_cache.hpp>
+#include <tau/shora/io/engine.hpp>
 #include "v9-writeback.hpp"
 
 #include <iostream>
 #include <map>
 #include <random>
 #include <stdexcept>
+#include <string_view>
 #include <vector>
 
 namespace
@@ -100,10 +102,22 @@ struct counters
     }
 };
 
-void run(const v9_rig& source, const policy& p, const trace& writes, const trace& reads, layout& reference)
+void run(
+    const v9_rig& source,
+    const policy& p,
+    const trace& writes,
+    const trace& reads,
+    layout& reference,
+    const char* name,
+    bool hints = false
+)
 {
     v9_rig rig(source);
     array_options options;
+    if (hints)
+    {
+        options.io = std::make_shared<io::engine>(io::backend::threads);
+    }
     options.stripe_stage = std::make_shared<v9_scratch>("raid", 512_MiB);
     options.index_cache_pages = 65536;
     options.index_cache_id = index_id;
@@ -158,12 +172,22 @@ void run(const v9_rig& source, const policy& p, const trace& writes, const trace
     );
     check(p.recent == (admissions > 0), "unexpected write admission");
     const auto overlap = std::ranges::count_if(reads, [&](auto pos) { return serial.contains(pos); });
-    const auto* name = reads == writes ? "written" : "independent";
     // Run on a distinct fork. Do not prime this mount's cache before pass 1.
     verify(std::move(cut), length, writes, arena);
     for (unsigned pass = 1; pass <= 3; ++pass)
     {
         const counters before(fs, *a, rig);
+        // Single caller and a fixed mapping. Measure each demand together
+        // with its own hint. Cross-check the summed RAID calls against the
+        // member adapters below, never equate a shard hit to one saved I/O.
+        std::uint64_t plans = 0;
+        std::uint64_t hint_calls = 0;
+        std::uint64_t own_hits = 0;
+        std::uint64_t double_reads = 0;
+        std::uint64_t no_io = 0;
+        std::uint64_t t1_with_io = 0;
+        auto tally = before.raid;
+        auto prior_hits = before.tier.eligible_hits;
         for (auto pos : reads)
         {
             if (auto it = serial.find(pos); it != serial.end())
@@ -174,7 +198,35 @@ void run(const v9_rig& source, const policy& p, const trace& writes, const trace
             {
                 std::ranges::fill(data, 0);
             }
+            auto warmed = tally;
+            if (hints)
+            {
+                if (auto hint = fs.prepare_read_hint(ino, pos * page, page))
+                {
+                    ++plans;
+                    hint();
+                    warmed = a->read_stats();
+                }
+            }
             check(fs.read(ino, pos * page, page) == data, "wrong demand data");
+            if (hints)
+            {
+                const auto demand = a->read_stats();
+                const auto served = fs.tier_stats().eligible_hits;
+                check(warmed.member_reads - tally.member_reads <= 1, "too many hint reads");
+                const bool issued = warmed.member_reads != tally.member_reads;
+                check(
+                    !issued || demand.cache_hits - warmed.cache_hits == 1,
+                    "single demand did not consume point hint"
+                );
+                hint_calls += issued;
+                own_hits += issued ? demand.cache_hits - warmed.cache_hits : 0;
+                double_reads += issued && demand.member_reads != warmed.member_reads;
+                no_io += demand.member_reads == tally.member_reads;
+                t1_with_io += (served != prior_hits) && (demand.member_reads != tally.member_reads);
+                tally = demand;
+                prior_hits = served;
+            }
         }
         const counters after(fs, *a, rig);
         const auto hits = after.ram.hits - before.ram.hits;
@@ -193,6 +245,17 @@ void run(const v9_rig& source, const policy& p, const trace& writes, const trace
             after.io.writes == before.io.writes && after.io.meta_writes == before.io.meta_writes,
             "read issued write"
         );
+        if (hints)
+        {
+            check(
+                hint_calls == own_hits && hint_calls == after.raid.prefetched - before.raid.prefetched && !double_reads
+                    && !t1_with_io,
+                "unexpected hint or tier I/O"
+            );
+            std::cout << plans << ',' << hint_calls << ',' << own_hits << ','
+                      << after.raid.cache_hits - before.raid.cache_hits - own_hits << ',' << double_reads << ','
+                      << no_io << ',' << t1_with_io << ',';
+        }
         std::cout << p.name << ',' << name << ',' << pass << ',' << calls << ',' << overlap << ','
                   << (pass == 1 ? stage.packed_runs : 0) << ',' << (pass == 1 ? admissions : 0) << ',' << hits << ','
                   << eligible << ',' << served << ',' << after.tier.misses - before.tier.misses << ','
@@ -205,18 +268,56 @@ void run(const v9_rig& source, const policy& p, const trace& writes, const trace
 }
 } // namespace
 
-int main(int argc, char**)
+int main(int argc, char** argv)
 try
 {
-    require(argc == 1, errc::invalid, "usage: shora_fs_seeded_read");
+    const bool hints = argc == 2 && std::string_view(argv[1]) == "--hints";
+    require(argc == 1 || hints, errc::invalid, "usage: shora_fs_seeded_read [--hints]");
     const auto source = initial();
     const auto writes = generate(47011);
     const auto independent = generate(47012);
     check(writes != independent, "identical control addresses");
     layout reference;
+    if (hints)
+    {
+        std::cout << "plans,hint_members,self_hits,other_hits,double_reads,no_io,t1_with_io,";
+    }
     std::cout
         << "policy,addresses,pass,calls,overlap,packs,write_records,ram_hits,eligible,tier_hits,"
            "probe_misses,fill_records,raid_hits,prefetched,fs_bytes,member_reads,member_bytes,meta_reads,meta_bytes\n";
+    if (hints)
+    {
+        trace pairs;
+        trace mixed;
+        for (std::size_t i = 0; i < calls / 2; ++i)
+        {
+            pairs.push_back(independent[i]);
+            pairs.push_back(independent[i] ^ 1U);
+        }
+        for (std::size_t i = 0; i < 4; ++i)
+        {
+            // Alternate fan-out over packed addresses with isolated
+            // reads that can exceed the entire 1,024-shard LRU.
+            for (std::size_t k = i; k < calls; k += 16)
+            {
+                mixed.push_back(writes[k]);
+            }
+            const auto first = independent.begin() + static_cast<std::ptrdiff_t>(1536 * i);
+            mixed.insert(mixed.end(), first, first + 1536);
+        }
+        for (const auto& p :
+             {policy{"stripe", true, false, false, false},
+              policy{"first", true, true, true, false},
+              policy{"recent_only", true, true, false, true},
+              policy{"recent", true, true, true, true}})
+        {
+            run(source, p, writes, writes, reference, "written", true);
+            run(source, p, writes, independent, reference, "independent", true);
+            run(source, p, writes, pairs, reference, "pairs", true);
+            run(source, p, writes, mixed, reference, "mixed", true);
+        }
+        return 0;
+    }
     for (const auto& p :
          {policy{"no_stripe", false, false, false, false},
           policy{"stripe", true, false, false, false},
@@ -225,8 +326,8 @@ try
           policy{"recent", true, true, true, true},
           policy{"fit", true, true, false, false, 32_MiB}})
     {
-        run(source, p, writes, writes, reference);
-        run(source, p, writes, independent, reference);
+        run(source, p, writes, writes, reference, "written");
+        run(source, p, writes, independent, reference, "independent");
     }
 }
 catch (const std::exception& e)

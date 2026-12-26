@@ -43,7 +43,7 @@ that lookup. Counting every hit as a saved read would overstate the
 benefit. No eligible Optane hits were recorded at QD1. At QD32 there
 were 155 on RAID10 and 166 on RAID6. The shared fio seed, packing
 of the preceding writes, access order and queue depth change the
-opportunities for reuse. See the [fixed-address control](s6-seeded-read.zh-CN.md).
+opportunities for reuse. See the [fixed-address control](s6-seeded-read.md).
 
 None of the 54 windows reported a degraded read, retry or dropped
 read-ahead window. These are software measurements on memory-backed

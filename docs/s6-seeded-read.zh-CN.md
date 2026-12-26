@@ -81,3 +81,30 @@ build/linux/x86_64/release/shora_fs_seeded_read > build/seeded-read.csv
 SHORA_SEEDED_CSV=build/seeded-read.csv python3 benchmarks/test_shorafs_seeded_read.py
 cmp build/seeded-read.csv benchmarks/results/shorafs-seeded-read.csv
 ```
+
+## 从同一次请求的命中中分出真正省下的读取
+
+[`--hints` 的 48 组计数](../benchmarks/results/s6-hint-read.csv)在同一线程中先执行
+生产点读提示，再发出对应的 4 KiB 需求读。轴包括上文的同地址和独立轨迹，以及
+两种局部性。成对轨迹取前 4,096 个独立页，每页后接页号异或 1 的邻页。混合轨迹
+分四段，每段先以步长 16 访问 512 个打包页，再访问 1,536 个独立页。
+`stripe` 仅启用条带缓存，`first` 加上随机首触，`recent_only` 仅加近期写入，
+`recent` 同时加两项。每次重放都核对落盘位置，并在另一份副本上丢弃缓存和未持久化写入后校验。
+
+| 首遍，每组 8,192 次 | RAID 命中 | 同请求刚预读 | 成员读取 | 无成员读取的请求 |
+|---|---:|---:|---:|---:|
+| stripe 同地址 | 8,193 | 511 | 512 | 7,680 |
+| stripe 独立 | 8,192 | 8,039 | 8,039 | 153 |
+| recent 独立 | 8,088 | 7,939 | 7,939 | 253 |
+
+`no_io` 覆盖提示和需求两个阶段。单次请求可跨分片，RAID 命中会超过请求数。
+独立首遍的 8,192 次 RAID 命中里只有 153 个请求完全没读成员盘。启用近期写入和
+随机首触后有 104 次外置命中，成员读取减少 100 次。全部 393,216 次请求中，
+没有在提示已读成员后再次读成员，也没有外置命中同时读成员的情况。
+这组串行内存模拟用于定位读取来源，不含并发调度或硬盘耗时。
+二次准入过滤的哈希随挂载变化，若发生探测冲突应另查 `probe_misses`。
+
+```sh
+build/linux/x86_64/release/shora_fs_seeded_read --hints > build/hints.csv
+SHORA_HINT_CSV=build/hints.csv python3 benchmarks/test_shorafs_seeded_read.py
+```

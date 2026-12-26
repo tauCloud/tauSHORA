@@ -69,5 +69,62 @@ class SeededRead(unittest.TestCase):
         self.assertEqual(self.runs["recent", "written", 1]["member_reads"], 451)
 
 
+class HintRead(unittest.TestCase):
+    coverage = dict(written=8192, independent=118, pairs=132, mixed=2139)
+    policies = ("stripe", "first", "recent_only", "recent")
+    fields = (
+        "plans,hint_members,self_hits,other_hits,double_reads,no_io,t1_with_io,"
+        "policy,addresses,pass,calls,overlap,packs,write_records,ram_hits,eligible,"
+        "tier_hits,probe_misses,fill_records,raid_hits,prefetched,fs_bytes,member_reads,"
+        "member_bytes,meta_reads,meta_bytes"
+    ).split(",")
+
+    def load(self, env, filename):
+        runs = {}
+        default = Path(__file__).with_name("results") / filename
+        with Path(os.getenv(env, default)).open(newline="", encoding="ascii") as stream:
+            data = csv.DictReader(stream)
+            self.assertEqual(data.fieldnames, self.fields)
+            for key, row in zip(product(self.policies, self.coverage, (1, 2, 3)), data, strict=True):
+                self.assertEqual((row.pop("policy"), row.pop("addresses"), int(row.pop("pass"))), key)
+                runs[key] = {k: int(v) for k, v in row.items()}
+        return runs
+
+    def check_io(self, runs, counts):
+        for (policy, addresses, n), r in runs.items():
+            with self.subTest(policy=policy, addresses=addresses, n=n):
+                self.assertGreaterEqual(min(r.values()), 0)
+                self.assertEqual((r["calls"], r["overlap"]), (8192, self.coverage[addresses]))
+                self.assertEqual(r["packs"], 128 if n == 1 else 0)
+                self.assertEqual(r["write_records"], 8192 if n == 1 and policy.startswith("recent") else 0)
+                self.assertEqual(r["plans"], r["hint_members"])
+                self.assertEqual(r["prefetched"], r["hint_members"])
+                self.assertEqual(r["self_hits"], r["hint_members"])
+                self.assertEqual(r["self_hits"] + r["other_hits"], r["raid_hits"])
+                self.assertEqual((r["t1_with_io"], r["double_reads"], r["meta_reads"], r["meta_bytes"]),
+                                 (0, 0, 0, 0))
+                self.assertEqual(r["member_bytes"], r["member_reads"] * 65536)
+                self.assertEqual(r["eligible"], 0 if policy == "stripe" else 8192 - r["ram_hits"])
+                self.assertLessEqual(r["tier_hits"] + r["probe_misses"], r["eligible"])
+                self.assertLessEqual(r["tier_hits"] + r["ram_hits"], r["no_io"])
+                self.assertLessEqual(r["hint_members"], 8192 - r["no_io"])
+                self.assertLessEqual(8192 - r["no_io"], r["member_reads"])
+                # The second-touch filter can collide on a per-mount hash.
+                if n == 1 and not (policy == "recent_only" and r["probe_misses"]):
+                    self.assertEqual(r["member_reads"], counts[policy][list(self.coverage).index(addresses)])
+
+    def test_point_hints(self):
+        runs = self.load("SHORA_HINT_CSV", "s6-hint-read.csv")
+        self.check_io(runs, dict(stripe=(512, 8039, 7345, 6653), first=(512, 8039, 7331, 6659),
+                                 recent_only=(301, 7933, 7231, 6076), recent=(451, 7939, 7220, 6150)))
+        independent = runs["stripe", "independent", 1]
+        self.assertEqual((independent["raid_hits"], independent["self_hits"], independent["no_io"]),
+                         (8192, 8039, 153))
+        self.assertEqual(runs["recent", "independent", 1]["tier_hits"], 104)
+        written = runs["stripe", "written", 1]
+        self.assertEqual((written["hint_members"], written["member_reads"], written["no_io"]),
+                         (511, 512, 7680))
+
+
 if __name__ == "__main__":
     unittest.main()
