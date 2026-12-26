@@ -15,6 +15,8 @@ void print_help()
                  "  pool-block-write ID LBA INPUT GROUPS\n"
                  "  pool-block-discard ID LBA BLOCKS GROUPS\n"
                  "  pool-block-inspect|pool-block-gc|pool-block-scrub ID GROUPS\n"
+                 "  fs status ID MEMBERS...   Inspect a shoraFS volume offline (JSON)\n"
+                 "  fs fsck ID [--repair] MEMBERS...   Check offline, optionally repair derived metadata\n"
                  "  inventory                 Read-only sysfs inventory (JSON)\n"
                  "  admin SOCKET COMMAND ...  Manage an active pool export\n"
                  "  pool-balance-plan|pool-balance-status GROUPS\n"
@@ -73,6 +75,7 @@ std::vector<tau::shora::cli::command> all_commands()
 {
     std::vector<tau::shora::cli::command> commands;
     tau::shora::cli::add_device_commands(commands);
+    tau::shora::cli::add_fs_commands(commands);
     tau::shora::cli::add_array_commands(commands);
     tau::shora::cli::add_migration_commands(commands);
     tau::shora::cli::add_pool_commands(commands);

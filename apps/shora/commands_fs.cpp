@@ -1,0 +1,143 @@
+#include <tau/shora/fs/shora_fs.hpp>
+#include "commands.hpp"
+
+namespace tau::shora::cli
+{
+namespace
+{
+// Opening member files for mutation can itself publish native recovery.
+// Inspect on a read-only assembly first, then check that the exclusive
+// assembly identifies the same incarnation and checkpoint before replay.
+struct offline_set
+{
+    std::vector<std::string> paths;
+    std::string incarnation;
+    std::uint64_t sequence = 0;
+
+    explicit offline_set(const invocation& in, int first)
+    {
+        for (int i = first; i < in.argc; ++i)
+        {
+            require(!std::string_view(in.argv[i]).starts_with("--"), errc::invalid, "unknown filesystem option");
+            paths.emplace_back(in.argv[i]);
+        }
+        require(!paths.empty(), errc::invalid, "expected at least one native member");
+    }
+
+    stripe_array open(bool writable = false)
+    {
+        auto devices = open_zoned_members(paths, writable);
+        auto store = checkpoint_store::assemble(devices.metadata, writable);
+        if (writable)
+        {
+            require(
+                store.incarnation() == incarnation && store.sequence() == sequence && store.healthy()
+                    && !store.maintenance() && store.members().size() == paths.size(),
+                errc::resource,
+                "array changed or incomplete since read-only inspection"
+            );
+        }
+        else
+        {
+            require(incarnation.empty() || incarnation == store.incarnation(), errc::resource, "array has changed");
+            incarnation = store.incarnation();
+            sequence = store.sequence();
+        }
+        return {std::move(store), std::move(devices.data)};
+    }
+};
+
+void require_idle(const stripe_array& array)
+{
+    require(
+        array.redundancy_restored() && !array.maintenance_status() && !array.rebuild_status(),
+        errc::resource,
+        "offline changes require all replicas and no active jobs"
+    );
+}
+
+void status(offline_set& members, const std::string& id)
+{
+    auto array = members.open();
+    const shora_fs fs(array, id, shora_fs::mode::check);
+    const auto space = fs.stats();
+    const auto index = array.index_stats("fs/" + id);
+    const auto group = array.group_info();
+    std::cout << std::boolalpha << R"({"volume":)" << json_quote(id) << R"(,"layout":)"
+              << json_quote(group.config.name()) << R"(,"array_format":)" << array.format_version()
+              << R"(,"fs_format":)" << fs.format_version() << R"(,"members":)" << group.config.members
+              << R"(,"supplied":)" << members.paths.size() << R"(,"redundancy_restored":)"
+              << array.redundancy_restored() << R"(,"rebuilding":)" << array.rebuild_status().has_value()
+              << R"(,"maintenance":)" << array.maintenance_status().has_value() << R"(,"zones":)"
+              << array.report_volume(id).size() << R"(,"capacity_bytes":)" << space.capacity << R"(,"live_bytes":)"
+              << space.live << R"(,"written_bytes":)" << space.written << R"(,"reserve_bytes":)" << space.reserve
+              << R"(,"inodes":)" << fs.entry_count() << R"(,"metadata_pages":)" << index.total_pages
+              << R"(,"used_pages":)" << index.used_pages << "}\n";
+}
+
+void check(offline_set& members, const std::string& id, bool repair)
+{
+    shora_fs::fsck_report report;
+    {
+        auto array = members.open();
+        report = shora_fs::fsck(array, id);
+        if (repair && report.complete && report.planned)
+        {
+            require_idle(array);
+        }
+    }
+    if (repair && report.complete && report.planned)
+    {
+        {
+            auto array = members.open(true);
+            require_idle(array);
+            report = shora_fs::fsck(array, id, true);
+        }
+        if (report.clean())
+        {
+            auto reopened = members.open();
+            const auto verify = shora_fs::fsck(reopened, id);
+            require(
+                verify.clean() && verify.transaction == report.transaction,
+                errc::corrupt,
+                "repair did not persist"
+            );
+        }
+    }
+    std::cout << std::boolalpha << R"({"volume":)" << json_quote(id) << R"(,"complete":)" << report.complete
+              << R"(,"clean":)" << report.clean() << R"(,"fs_format":)" << report.format_version << R"(,"transaction":)"
+              << report.transaction << R"(,"inodes":)" << report.inodes << R"(,"extents":)" << report.extents
+              << R"(,"data_bytes":)" << report.data_bytes << R"(,"live_slots":)" << report.live_slots
+              << R"(,"free_slots":)" << report.free_slots << R"(,"planned":)" << report.planned << R"(,"repaired":)"
+              << report.repaired << R"(,"findings":[)";
+    bool first = true;
+    for (const auto& finding : report.findings)
+    {
+        std::cout << (first ? "" : ",") << json_quote(finding);
+        first = false;
+    }
+    std::cout << "]}\n";
+    require(report.clean(), errc::corrupt, "filesystem has unresolved findings");
+}
+
+void filesystem(const invocation& in)
+{
+    const std::string_view op = in.argv[2];
+    const std::string id = in.argv[3];
+    const bool repair = op == "fsck" && std::string_view(in.argv[4]) == "--repair";
+    offline_set members(in, repair ? 5 : 4);
+    if (op == "status")
+    {
+        status(members, id);
+        return;
+    }
+    require(op == "fsck", errc::invalid, "unknown filesystem command");
+    check(members, id, repair);
+}
+} // namespace
+
+void add_fs_commands(std::vector<command>& commands)
+{
+    commands.push_back({{"fs"}, [](const invocation& in) { return in.command == "fs" && in.argc >= 5; }, filesystem});
+}
+} // namespace tau::shora::cli

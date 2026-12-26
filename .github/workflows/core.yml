@@ -48,6 +48,7 @@ jobs:
           python3 -m unittest discover -s benchmarks/hc620
           python3 -m unittest discover -s benchmarks -p 'test_shorafs*.py'
           python3 tests/integration/native-v9.py build/release/linux/x86_64/release
+          python3 tests/integration/shorafs-ops.py build/release/linux/x86_64/release
           python3 tests/integration/native-migrate-v9.py build/release/linux/x86_64/release --capacity
           python3 benchmarks/hc620/rehearse.py build/release/linux/x86_64/release/shora
       - name: Reassemble four-member pool groups after migration, balance and GC

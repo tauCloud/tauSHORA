@@ -36,7 +36,7 @@ void padding(decoder& d)
 }
 } // namespace
 
-void shora_fs::edit::put_tree(std::uint64_t ino, const extent& run)
+encoder shora_fs::encode_tree(std::uint64_t ino, const extent& run)
 {
     encoder e;
     e.u8(mapping);
@@ -50,7 +50,12 @@ void shora_fs::edit::put_tree(std::uint64_t ino, const extent& run)
     e.u32(run.right);
     e.u8(run.height);
     e.u32(run.proof);
-    put(run.slot, std::move(e));
+    return e;
+}
+
+void shora_fs::edit::put_tree(std::uint64_t ino, const extent& run)
+{
+    put(run.slot, encode_tree(ino, run));
 }
 
 // The paged index owns the CoW pages and publishes a single new root. Logical
@@ -79,8 +84,8 @@ struct shora_fs::extent_tree
         run.proof = d.u32();
         padding(d);
         require(
-            run.height && run.height <= max_height && run.offset % page == 0 && run.offset <= INT64_MAX && run.length
-                && run.length <= max_run && run.length <= INT64_MAX - run.offset
+            (fs.scan_ || (run.height && run.height <= max_height)) && run.offset % page == 0 && run.offset <= INT64_MAX
+                && run.length && run.length <= max_run && run.length <= INT64_MAX - run.offset
                 && run.lba / fs.zone_length_ < fs.streams_.size(),
             errc::corrupt,
             "invalid tree extent"
@@ -152,6 +157,20 @@ struct shora_fs::extent_tree
         return cuts;
     }
 
+    static encoder checkpoint(std::uint32_t owner, std::uint32_t next, std::span<const std::uint32_t> values)
+    {
+        encoder e;
+        e.u8(checkpoints);
+        e.u32(owner);
+        e.u32(next);
+        e.u8(static_cast<std::uint8_t>(values.size()));
+        for (auto value : values)
+        {
+            e.u32(value);
+        }
+        return e;
+    }
+
     static void store(edit& tx, extent& run, const states& cuts)
     {
         run.crc = cuts.back();
@@ -161,15 +180,7 @@ struct shora_fs::extent_tree
         for (std::size_t end = cuts.size() - 2; end;)
         {
             const auto first = (end - 1) / per_slot * per_slot;
-            encoder e;
-            e.u8(checkpoints);
-            e.u32(run.slot);
-            e.u32(run.proof);
-            e.u8(static_cast<std::uint8_t>(end - first));
-            for (auto i = first; i < end; ++i)
-            {
-                e.u32(cuts[i + 1]);
-            }
+            auto e = checkpoint(run.slot, run.proof, std::span(cuts).subspan(first + 1, end - first));
             run.proof = tx.allocate();
             tx.put(run.proof, std::move(e));
             end = first;
@@ -210,6 +221,36 @@ struct shora_fs::extent_tree
             cuts.push_back(crc);
             logical += count;
             bytes = bytes.subspan(count);
+        }
+    }
+
+    void audit(const extent& run, const states& cuts, std::span<const std::uint32_t> slots) const
+    {
+        auto& scan = *fs.scan_;
+        scan.slot = run.slot;
+        auto data = fs.read_tree_blocks(run.lba, run.physical());
+        states actual{0};
+        extend(actual, run.offset, data);
+        // Never bless a new whole-extent CRC. Only the intermediate cuts
+        // are derived, and only for a valid, fully linked checkpoint chain.
+        require(actual.back() == run.crc, errc::corrupt, "bad tree extent checksum");
+        ++scan.report.extents;
+        scan.report.data_bytes += data.size();
+        if (slots.empty())
+        {
+            return; // A migrated Format 2 extent may have no internal cuts.
+        }
+        require(actual.size() == cuts.size(), errc::corrupt, "invalid checkpoint layout");
+        for (std::size_t i = 0; i < slots.size(); ++i)
+        {
+            const auto first = i * per_slot + 1;
+            const auto count = std::min(per_slot, actual.size() - 1 - first);
+            auto values = std::span(actual).subspan(first, count);
+            if (!std::ranges::equal(values, std::span(cuts).subspan(first, count)))
+            {
+                const auto next = i + 1 < slots.size() ? slots[i + 1] : none;
+                scan.fix(slots[i], checkpoint(run.slot, next, values), "rebuild partial checksums");
+            }
         }
     }
 
@@ -461,26 +502,45 @@ void shora_fs::load_tree(
         }
         require(depth < max_height && !item.info.directory, errc::corrupt, "invalid extent tree");
         mark(current);
-        const auto run = tree.get(current);
+        auto run = tree.get(current);
         const auto left = self(self, run.left, depth + 1);
         require(run.offset >= end && run.end() <= item.info.size, errc::corrupt, "invalid logical tree extent");
         end = run.end();
         validate_extent(run, array_.report_volume_zone(volume_, run.lba / zone_length_));
         claim_pages(claimed, 0, run.lba / sectors_, run.physical() / page);
         live_.at(run.lba / zone_length_) += run.physical() / array_.block_size();
-        auto cuts = tree.proofs(run, mark);
-        if (!writable_)
+        if (scan_)
         {
-            tree.checked(run, cuts, 0, cuts.size() - 1);
+            std::vector<std::uint32_t> slots;
+            auto cuts = tree.proofs(
+                run,
+                [&](auto proof)
+                {
+                    mark(proof);
+                    slots.push_back(proof);
+                }
+            );
+            tree.audit(run, cuts, slots);
+        }
+        else
+        {
+            auto cuts = tree.proofs(run, mark);
+            if (!writable_)
+            {
+                tree.checked(run, cuts, 0, cuts.size() - 1);
+            }
         }
         item.info.allocated = checked_add(item.info.allocated, run.physical());
         const auto right = self(self, run.right, depth + 1);
-        require(
-            left <= right + 1 && right <= left + 1 && run.height == 1 + std::max(left, right),
-            errc::corrupt,
-            "unbalanced extent tree"
-        );
-        return run.height;
+        require(left <= right + 1 && right <= left + 1, errc::corrupt, "unbalanced extent tree");
+        const auto height = 1 + std::max(left, right);
+        if (run.height != height)
+        {
+            require(scan_, errc::corrupt, "invalid extent tree height");
+            run.height = static_cast<std::uint8_t>(height);
+            scan_->fix(current, encode_tree(item.info.ino, run), "restore AVL height");
+        }
+        return height;
     };
     load(load, slot, 0);
     item.tree_root = slot;

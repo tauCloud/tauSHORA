@@ -129,6 +129,7 @@ void fs_read_ahead_tests();
 void filesystem_attributes();
 void shorafs_format3_tests();
 void shorafs_tree_tests();
+void shorafs_fsck_tests();
 void shorafs_tier_tests();
 void native_raid_staging_tests();
 void native_writeback_contract();

@@ -172,6 +172,7 @@ int main(int argc, char** argv)
             {"shoraFS attributes", filesystem_attributes},
             {"shoraFS Format 3", shorafs_format3_tests},
             {"shoraFS extent tree", shorafs_tree_tests},
+            {"shoraFS fsck", shorafs_fsck_tests},
             {"shoraFS tiers at 95 percent", shorafs_tier_tests},
             {"native-raid-staging", native_raid_staging_tests},
             {"file zoned retire", file_zoned_retire_tests},

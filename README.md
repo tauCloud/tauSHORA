@@ -19,7 +19,8 @@ passed. Physical power-loss testing is still pending. Use disposable media for e
 3. **[shoraFS](docs/shorafs.md)** has an experimental low-level FUSE mount on
    native RAID over Linux HM-SMR members or file emulators. It supports nested directories, sparse
    files, CoW extents, idle and pressure-driven zone collection, and a
-   read-only checker. [Format 3](docs/rfcs/0041-shorafs-format3.md) adds
+   read-only checker with [explicit offline repair](docs/shorafs-operations.md).
+   [Format 3](docs/rfcs/0041-shorafs-format3.md) adds
    an on-disk extent tree, [persistent attributes](docs/shorafs-attributes.md)
    and explicit upgrade from format 2. See [moving a member set](docs/whole-array-portability.md)
    and [FUSE concurrency and read-ahead](docs/shorafs-frontend.md).

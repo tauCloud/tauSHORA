@@ -73,6 +73,24 @@ public:
         return version_;
     }
 
+    // Offline, exclusive-volume audit. A repair repeats the full plan under
+    // the same lease, publishes only uniquely derived fields and rechecks.
+    struct fsck_report
+    {
+        bool complete = false;
+        std::uint32_t format_version = 0;
+        std::uint64_t transaction = 0, inodes = 0, extents = 0, data_bytes = 0;
+        std::uint64_t live_slots = 0, free_slots = 0, planned = 0, repaired = 0;
+        std::vector<std::string> findings;
+
+        bool clean() const
+        {
+            return complete && planned == repaired;
+        }
+    };
+
+    static fsck_report fsck(stripe_array& array, const std::string& volume, bool repair = false);
+
     void grow_metadata(std::uint32_t pages);
     void upgrade_format(std::uint32_t uid = 0, std::uint32_t gid = 0);
 
@@ -191,6 +209,28 @@ private:
     static constexpr std::uint32_t none = UINT32_MAX;
     static constexpr std::uint64_t page = 4096, run_bytes = 1_MiB;
 
+    struct fsck_scan
+    {
+        fsck_report report;
+        std::uint64_t ino = 0;
+        std::uint32_t slot = none;
+        std::map<std::uint32_t, encoder> changes;
+        void plan(std::string action);
+        void fix(std::uint32_t target, encoder payload, const char* reason);
+    };
+
+    fsck_scan* scan_ = nullptr;
+    shora_fs(
+        stripe_array& array,
+        std::string volume,
+        mode access,
+        std::uint32_t metadata_pages,
+        std::uint32_t format_version,
+        std::shared_ptr<void> lease,
+        fsck_scan* scan
+    );
+    void finish_slot(decoder& d, std::uint32_t slot = none) const;
+
     struct staging;
     std::unique_ptr<staging> stage_;
     byte_buffer read_clean(std::uint64_t ino, std::uint64_t offset, std::size_t length) const;
@@ -270,6 +310,7 @@ private:
         void publish(std::span<const append> plan = {});
     };
 
+    static encoder encode_tree(std::uint64_t ino, const extent& run);
     struct extent_tree;
     mutable tree_statistics tree_stats_;
     void load_tree(

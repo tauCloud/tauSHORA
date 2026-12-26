@@ -39,6 +39,7 @@ struct command
 };
 
 void add_device_commands(std::vector<command>& commands);
+void add_fs_commands(std::vector<command>& commands);
 void add_migration_commands(std::vector<command>& commands);
 void add_array_commands(std::vector<command>& commands);
 void add_pool_commands(std::vector<command>& commands);
