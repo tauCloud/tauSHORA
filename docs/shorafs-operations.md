@@ -31,6 +31,42 @@ distinguish destruction of every trace of a commit from a commit that never
 took place. See [RFC 0043](rfcs/0043-native-repair.md) and the
 [media fault tests](../tests/array/native_audit_test.cpp).
 
+## Low-memory inventory and range export
+
+For Format 3, `fs list` and `fs read` use the
+[bounded reader](shorafs-bounded.md) on an offline, read-only assembly.
+They validate the live filesystem before producing output. They use the
+member paths directly, bypass mounted permission checks and require the
+same member access as other offline administration. Leave the set offline
+and unchanged between listing and export. An inode number identifies a
+file within that filesystem. Never substitute another volume or history.
+
+```sh
+shora fs list data a b c d
+shora fs read data 42 0 1048576 a b c d > export.part
+```
+
+The first command emits one JSON object per line, beginning with inode 1
+(the root), followed by non-root inodes in descending order. Use `parent`
+to rebuild the hierarchy. Names may contain non-UTF-8 bytes or newlines,
+so `name_hex` encodes the exact bytes. For example, Python's
+`bytes.fromhex(row["name_hex"])` recovers the name. Do not interpret names
+as host paths. `size` and `allocated` are bytes. The numeric `mode` carries
+permission bits, `directory` gives the type and timestamps are Unix
+nanoseconds. Reading this inventory leaves access times unchanged.
+
+The second command writes exactly the requested number of bytes starting
+at the given offset of a regular file, here 1 MiB from inode 42. It fills
+holes with zeroes and rejects ranges beyond EOF before streaming in chunks
+of at most 1 MiB. A zero-length request at EOF is valid. Check the exit
+status before using output. A late I/O failure can leave a partial stream.
+Use a new output path on separate storage. Redirection truncates an existing
+file before the program runs.
+
+These operations require no disk-format change. The validator makes
+additional passes and an indexed name lookup is unavailable. For frequent
+queries and writes, ordinary mounts still keep the namespace in memory.
+
 ## Offline status and filesystem check
 
 Before an offline filesystem change, the native opener checks checkpoint

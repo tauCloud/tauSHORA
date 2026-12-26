@@ -2,6 +2,7 @@
 """Format 3 permission and timestamp checks with disposable file members."""
 import argparse
 import errno
+import json
 import os
 from pathlib import Path
 import stat
@@ -146,6 +147,55 @@ def exercise(point):
     return {p: snapshot(p) for p in (point, folder, target, final)}
 
 
+def bounded_export(cli, fs, members, point):
+    folder = point / "export"
+    name = b'recover-"\n-\xff'
+    target = folder / os.fsdecode(name)
+    high = (1 << 32) + 73
+    data = bytes(range(256)) * 4100
+    tail = b"high\0payload"
+    with mounted(fs, members, point):
+        folder.mkdir()
+        with target.open("xb", buffering=0) as f:
+            require(f.write(data) == len(data), "short export fixture")
+            require(os.pwrite(f.fileno(), tail, high) == len(tail), "short sparse tail")
+            os.fchmod(f.fileno(), 0o640)
+            os.fsync(f.fileno())
+        expected = snapshot(target)
+
+    def offline(*args, paths=members, ok=True, stdout=subprocess.PIPE):
+        result = subprocess.run([cli, "fs", *map(str, args), *paths[::-1]], stdout=stdout,
+                                stderr=subprocess.PIPE, timeout=60)
+        require(result.returncode == (0 if ok else 1), f"offline {args}: {result.stderr!r}")
+        if not ok and stdout == subprocess.PIPE:
+            require(not result.stdout, "output for an invalid range")
+        return result.stdout
+
+    raw = offline("list", "files")
+    entries = [json.loads(line) for line in raw.splitlines()]
+    require(entries[0]["ino"] == 1 and entries[0]["directory"], "missing format 3 root")
+    parent, = (row for row in entries if row["name_hex"] == b"export".hex())
+    entry, = (row for row in entries if row["name_hex"] == name.hex())
+    require(parent["directory"] and not entry["directory"] and entry["parent"] == parent["ino"]
+            and entry["size"] == high + len(tail), "wrong parent, size or type")
+    fields = ("uid", "gid", "mode", "atime_ns", "mtime_ns", "ctime_ns")
+    require(tuple(entry[k] for k in fields) == expected, "export changed the file attributes")
+    ino = entry["ino"]
+    require(offline("read", "files", ino, 0, len(data) + 13) == data + bytes(13), "chunk or hole mismatch")
+    require(offline("read", "files", ino, high - 9, 9 + len(tail), paths=members[1:]) == bytes(9) + tail,
+            "degraded read at a high offset")
+    require(offline("read", "files", ino, entry["size"], 0) == b"", "zero byte read at EOF")
+    for args in ((parent["ino"], 0, 0), (1, 0, 0), (0, 0, 0), (ino, high, len(tail) + 1),
+                 (ino, entry["size"] + 1, 0), (ino, (1 << 64) - 1, 2), (ino, 1, (1 << 64) - 1)):
+        offline("read", "files", *args, ok=False)
+    if Path("/dev/full").is_char_device():
+        with open("/dev/full", "wb", buffering=0) as sink:
+            offline("read", "files", ino, 0, 1, ok=False, stdout=sink)
+            offline("list", "files", ok=False, stdout=sink)
+    require(offline("list", "files") == raw, "offline reads changed metadata")
+    print("PASS streaming Format 3 metadata and exact sparse ranges without caches")
+
+
 def run(directory):
     cli, fs = directory / "shora", directory / "shorafs"
     with tempfile.TemporaryDirectory(prefix="shorafs-attrs-") as tmp:
@@ -181,6 +231,7 @@ def run(directory):
             require(snapshot(final) == expected[final], "metadata changed after read-only mount")
             require(final.read_bytes() == b"payl", "read-write remount content")
         pending_write(fs, root, members, point)
+        bounded_export(cli, fs, members, point)
     print("shoraFS Format 3 FUSE attributes passed")
 
 

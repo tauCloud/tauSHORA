@@ -34,6 +34,16 @@ def exercise(bindir, array_format, version):
         run("native-volume-create", "blank", 1, *files)
         run("mkfs", "data", "--format", version, "--metadata-pages", 96, *files, program="shorafs")
         before = snapshot()
+        if version == 3:
+            root_info = fs("list", "data", *reversed(files))
+            assert root_info["ino"] == 1 and root_info["directory"]
+            assert root_info == fs("list", "data", *files[1:])
+        else:
+            run("fs", "list", "data", *files, ok=False)
+        for args in (("read", "data", 1, 0, 0, *files), ("read", "data", 1, 0, 0),
+                     ("read", "data", -2, 0, 1, *files), ("list", "data", "--repair", *files),
+                     ("read", "data", 5, 0, 1, "--repair", *files), ("list", "blank", *files)):
+            assert not run("fs", *args, ok=False)
         state = fs("status", "data", *reversed(files))
         assert state["roster"] == roster
         assert state["array_format"] == array_format and state["fs_format"] == version
@@ -55,6 +65,7 @@ def exercise(bindir, array_format, version):
         with (Path(root) / "b").open("rb+") as owner:
             fcntl.flock(owner, fcntl.LOCK_EX)
             run("fs", "fsck", "data", "--repair", *files, ok=False)
+            run("fs", "list", "data", *files, ok=False)
         assert snapshot() == before, "offline probes or no-op repair altered a member"
         target = ["grow", "data", "--metadata-pages", 128, "--zones", 9]
         plan = fs(*target, *files)

@@ -6,6 +6,9 @@ performs a full live-data check before returning any records. No scratch
 storage, persistent index, file count limit or format change is required.
 Normal mounts, FUSE, check and repair retain their current namespace maps.
 
+Use [`shora fs list` and `shora fs read`](shorafs-operations.md#low-memory-inventory-and-range-export)
+to stream metadata and file ranges directly from an offline set.
+
 ## Reader contract
 
 Keep the native array alive until destruction and serialize all operations.

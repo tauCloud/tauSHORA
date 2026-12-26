@@ -22,6 +22,8 @@ void print_help()
            "  fs admin SOCKET member-io          Read per-device operation times on Linux\n"
            "  fs admin SOCKET stripe-reads       Read RAID cache, prefetch and recovery counters\n"
            "  fs media [--repair] MEMBERS...   Check or repair native replicas and data shards offline\n"
+           "  fs list ID MEMBERS...   List Format 3 metadata with bounded namespace memory (JSON Lines)\n"
+           "  fs read ID INO OFFSET BYTES MEMBERS...   Read an exact Format 3 range to standard output\n"
            "  fs status ID MEMBERS...   Inspect a shoraFS volume offline (JSON)\n"
            "  fs grow ID [--zones N] [--metadata-pages N] [--apply] MEMBERS...   Preview or commit absolute targets\n"
            "  fs fsck ID [--repair] MEMBERS...   Check offline, optionally repair derived metadata\n"

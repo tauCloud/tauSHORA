@@ -83,6 +83,60 @@ void status(offline_set& members, const std::string& id)
               << R"(,"used_pages":)" << index.used_pages << "}\n";
 }
 
+void list_entry(const shora_fs::file& file)
+{
+    // Names can contain arbitrary bytes, including non-UTF-8 sequences.
+    constexpr auto digits = "0123456789abcdef";
+    std::string hex;
+    hex.reserve(file.name.size() * 2);
+    for (unsigned char ch : file.name)
+    {
+        hex += digits[ch >> 4];
+        hex += digits[ch & 15];
+    }
+    const auto& a = file.attrs;
+    std::cout << std::boolalpha << R"({"ino":)" << file.ino << R"(,"parent":)" << file.parent << R"(,"name_hex":")"
+              << hex << R"(","directory":)" << file.directory << R"(,"size":)" << file.size << R"(,"allocated":)"
+              << file.allocated << R"(,"uid":)" << a.uid << R"(,"gid":)" << a.gid << R"(,"mode":)" << a.mode
+              << R"(,"atime_ns":)" << a.atime_ns << R"(,"mtime_ns":)" << a.mtime_ns << R"(,"ctime_ns":)" << a.ctime_ns
+              << "}\n";
+    require(static_cast<bool>(std::cout), errc::io, "filesystem listing output failed");
+}
+
+void bounded_output(const invocation& in, const std::string& id, bool list)
+{
+    require(list || in.argc >= 8, errc::invalid, "expected inode, byte offset, length and members");
+    const auto ino = list ? 0 : number(in.argv[4]);
+    auto offset = list ? 0 : number(in.argv[5]);
+    auto remaining = list ? 0 : number(in.argv[6]);
+    offline_set members(in, list ? 4 : 7);
+    auto array = members.open();
+    const shora_fs::bounded_reader fs(array, id);
+    if (list)
+    {
+        list_entry(require_value(fs.stat(shora_fs::root), errc::corrupt, "missing root directory"));
+        fs.visit(list_entry);
+    }
+    else
+    {
+        const auto entry = require_value(fs.stat(ino), errc::invalid, "unknown inode");
+        require(!entry.directory, errc::invalid, "expected a regular file");
+        require(offset <= entry.size && remaining <= entry.size - offset, errc::bounds, "range exceeds file size");
+        while (remaining)
+        {
+            const auto count = std::min<std::uint64_t>(1_MiB, remaining);
+            const auto bytes = fs.read(ino, offset, static_cast<std::size_t>(count));
+            require(bytes.size() == count, errc::io, "short filesystem read");
+            std::cout.write(reinterpret_cast<const char*>(bytes.data()), static_cast<std::streamsize>(bytes.size()));
+            require(static_cast<bool>(std::cout), errc::io, "filesystem read output failed");
+            offset += count;
+            remaining -= count;
+        }
+    }
+    std::cout.flush();
+    require(static_cast<bool>(std::cout), errc::io, "filesystem output flush failed");
+}
+
 void check(offline_set& members, const std::string& id, bool repair)
 {
     shora_fs::fsck_report report;
@@ -212,6 +266,11 @@ void filesystem(const invocation& in)
     }
     require(in.argc >= 5, errc::invalid, "expected a filesystem command and member list");
     const std::string id = in.argv[3];
+    if (op == "list" || op == "read")
+    {
+        bounded_output(in, id, op == "list");
+        return;
+    }
     if (op == "grow")
     {
         grow(in, id);
