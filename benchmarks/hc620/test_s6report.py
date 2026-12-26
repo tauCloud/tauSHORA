@@ -70,6 +70,36 @@ class Report(unittest.TestCase):
         with self.assertRaises(report.ReportError):
             report.render(self.data, final=True, layouts=["raid0"])
 
+    def test_requirement_scopes_and_tail_range(self):
+        # All three sequential reads pass on rate. Two p99 misses affect only T1.
+        for r in self.jobs:
+            j = r["job"]
+            if j["layout"] != "raid0" or j["workload"] != "seq-read":
+                continue
+            n = j["rep"] - 1
+            lat = r["raw"]["jobs"][0]["read"]["lat_ns"]
+            lat["percentile"]["99.000000"] = lat["percentile"]["99.900000"] = (3, 490, 500)[n] * 10**6
+            lat["max"] = (4, 600, 1050)[n] * 10**6
+        self.publish(final=True)
+        lines = (self.data / "report.md").read_text().splitlines()
+        for stack, expected in ((report.T1, "1/6"), ("xfs", "1/2"), ("btrfs", "1/2"),
+                                (report.HDD, "—"), ("raw", "—")):
+            line, = [r for r in lines if r.startswith(f"| raid0 | {stack} |")]
+            self.assertTrue(line.endswith(f"| {expected} | {expected} |"), line)
+        text = report.render(self.data, final=True)
+        for item in ("XFS 顺序速率 | 7/8 | 7/8", "Btrfs 顺序速率 | 7/8 | 7/8",
+                     "T1 随写至少十倍 | 0/8 | 0/8", "固定顺序读写进阶目标的有 3/8",
+                     "最慢一次 I/O 为 1050.00 ms"):
+            self.assertIn(item, text)
+        _, _, cells = report.load(self.data, final=True)
+        cell = cells[1]
+        self.assertEqual([cell[k + "_p99_ms"] for k in ("min", "median", "max")], [3, 490, 500])
+        self.assertEqual([cell[k + "_max_ms"] for k in ("min", "median", "max")], [4, 600, 1050])
+        preview = report.render(self.data, stacks=["xfs"], layouts=["raid0"])
+        self.assertIn("XFS 顺序速率 | 1/2 | 1/2", preview)
+        self.assertNotIn("| T1 随写", preview)
+        self.assertNotIn("| Btrfs", preview)
+
     def test_partial_groups_and_no_assumed_zeros(self):
         # One complete stack and one group pending a remount.
         self.publish(self.jobs[:24], self.checks[:3])

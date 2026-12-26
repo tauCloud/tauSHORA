@@ -193,6 +193,10 @@ python3 benchmarks/hc620/s6report.py complete --final --check summary.md
 
 速率和 P99 各取三轮中位数再计算 T1/HDD 比值。两套 dm-zoned 对照的达标数分别计算。
 速率短板按实测与门槛之比从小到大选取，P99 短板取该比值最大者。
+归档简表最后两列按布局计数。T1 的六项分别要求速率、P99 同时达标。
+XFS 和 Btrfs 各考核两项顺序吞吐。HDD 的 24 格、裸卷的 16 格及 XFS 和 Btrfs 的
+32 格随机项仅供参考。T1 的进阶目标另计。逐项数值比较及速率与 P99 的三轮最小值、
+中位数和最大值保留在 `cells.csv`。最慢请求取各轮 fio 总延迟最大值中的最大者。
 额外同步按随机写任务单列。三轮的读缓存查询命中率用累计命中数除以累计查询数，
 缺计数或无查询时留出说明。另在两个随机读阶段前后调用 `shorafs cache tier FILE`，
 将 `eligible` 和 `eligible_hits` 的增量分别存为 `tier_qd1_eligible` / `tier_qd1_hits`

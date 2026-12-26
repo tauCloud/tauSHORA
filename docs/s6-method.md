@@ -226,6 +226,15 @@ T1 rates and p99 by their respective HDD medians. Count each historical
 control separately. The smallest rate ratio and largest p99 ratio identify
 the furthest misses. Report post-sync delays separately.
 
+For each control, the last columns in the archive summary count up to
+six T1 workloads per layout that meet both the rate and p99 criteria.
+For each of XFS and Btrfs the denominator is two sequential rates.
+The 24 HDD cells, 16 raw cells and 32 random XFS/Btrfs cells provide
+context. Keep their numeric comparisons in `cells.csv` without counting
+them toward acceptance. T1 stretch goals are a separate tally. Read each
+cell's minimum, median and maximum for both rate and p99 in `cells.csv`.
+The maximum of the three per-run maxima records the slowest fio request.
+
 The 6 GiB record area includes its own 8 KiB header and 786,431
 records of 8 KiB. Each holds a 4 KiB page, about 3 GiB of payload in
 total. The backing file adds two 4 KiB device headers for a length of

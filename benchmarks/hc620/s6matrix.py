@@ -360,6 +360,14 @@ def reference_cells(controls):
     return result
 
 
+def comparison_scope(stack, workload):
+    if stack == "shorafs-t1":
+        return "primary"
+    if stack in ("xfs", "btrfs") and workload.startswith("seq-"):
+        return "filesystem"
+    return "context"
+
+
 def compare(summary, controls):
     """Report per-cell differences. Hardware and preconditioning need separate evidence."""
     refs = {(r["layout"], r["workload"]): r for r in reference_cells(controls)}
@@ -376,7 +384,7 @@ def compare(summary, controls):
         p99 = _number(item["median_p99_ms"], "p99")
         t1 = stack == "shorafs-t1"
         seq = workload.startswith("seq-")
-        scope = "primary" if t1 else "filesystem" if seq and stack in ("xfs", "btrfs") else "context"
+        scope = comparison_scope(stack, workload)
         rate_ok = rate >= ref["reference_rate"] if workload == "randread-qd1" else rate > ref["reference_rate"]
         p99_ok = p99 <= ref["reference_p99_ms"]
         target = None

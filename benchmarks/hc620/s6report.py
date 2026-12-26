@@ -126,6 +126,28 @@ def _targets(lines, cells, pairs):
     _table(lines, ["dm-zoned", "速率达标", "P99 达标", "同时达标", "速率差距", "P99 差距"], rows)
 
 
+def _additional_targets(lines, cells):
+    """Keep filesystem requirements and T1 stretch goals out of the primary count."""
+    rows = []
+    for stack, prefix, title in (("xfs", "seq-", "XFS 顺序速率"), ("btrfs", "seq-", "Btrfs 顺序速率"),
+                                 (T1, "randwrite", "T1 随写至少十倍")):
+        subset = [r for r in cells if r["stack"] == stack and r["workload"].startswith(prefix)]
+        if subset:
+            field = "_aspirational_met" if stack == T1 else "_rate_ok"
+            rows.append([title, *(f"{sum(r[label + field] for r in subset)}/{len(subset)}"
+                                  for label in ("original", "s15"))])
+    if not rows:
+        return
+    lines.extend(["## 顺序吞吐门槛与 T1 进阶目标", "",
+                  "XFS、Btrfs 只考核顺序速率，须超过对应对照。T1 随机写进阶目标为各对照的十倍 IOPS。"])
+    _table(lines, ["项目", "11 月单轮", "S1.5 三轮"], rows)
+    fixed = [r for r in cells if r["stack"] == T1 and r["workload"].startswith("seq-")]
+    if fixed:
+        passed = sum(r["original_aspirational_met"] for r in fixed)
+        lines.extend([f"T1 达到各布局固定顺序读写进阶目标的有 {passed}/{len(fixed)} 项。"
+                      "进阶目标不计入历史对照达标数。", ""])
+
+
 def _hit_ratio(checks):
     if len(checks) != 3:
         return "待齐"
@@ -225,8 +247,10 @@ def render(directory, *, final=False, layouts=None, stacks=None, root=ROOT):
         pairs = [(v, available[l, HDD, w]) for (l, k, w), v in available.items()
                  if k == T1 and (l, HDD, w) in available]
         _targets(lines, [v for v in available.values() if v["stack"] == T1], pairs)
+    _additional_targets(lines, available.values())
     lines.extend(["## 各布局速率与尾延迟", "",
                   "各栈列出三轮的速率中位数 / 总延迟 P99 中位数（ms）。顺序速率用 MiB/s，随机用 IOPS。"
+                  "每格三轮速率、P99 和单次最大值的范围见归档 cells.csv。"
                   "横杠表示不执行，待齐表示未集齐三轮。"])
     header = ["布局", "负载", *(LABEL[x] for x in stacks)]
     if paired:

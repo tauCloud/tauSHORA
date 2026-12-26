@@ -429,7 +429,8 @@ def markdown(mode, samples, checks, cells):
     lines = ["# 四盘 S6 " + ("三轮复测" if final else "临时进度（未完成验收）"), "",
              f"已收到 {total}/336 项任务，{groups}/60 组已完成重挂核验，{count}/112 格具备三轮统计。",
              "下表列三轮中位数。顺序项单位为 MiB/s，随机项为 IOPS。空白表示未集齐三轮，"
-             "横杠表示该栈不执行此项。最后两列是同时满足速率和 P99 门槛的格数。", "",
+             "横杠表示不适用。最后两列列出各栈的达标项数。T1 须同时达到速率与 P99 门槛，"
+             "XFS、Btrfs 只考核顺序速率。HDD 和裸卷仅作参考。", "",
              "| 布局 | 栈 | 顺写 | 顺读 | 随读 1 | 随写 1 | 随读 32 | 随写 32 | 11 月 | S1.5 |",
              "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for layout in s.LAYOUTS:
@@ -443,13 +444,17 @@ def markdown(mode, samples, checks, cells):
                     rate = part[workload]["median_rate"]
                     fields.append(f"{rate:.2f}" if rate is not None else "")
             for label in ("original", "s15"):
-                valid = [r for r in part.values() if r[label + "_rate_ok"] is not None]
-                hit = sum(r[label + "_rate_ok"] and r[label + "_p99_ok"] for r in valid)
-                fields.append(f"{hit}/{len(valid)}" if valid else "")
+                valid = [r for w, r in part.items() if s.comparison_scope(stack, w) != "context"
+                         and r[label + "_rate_ok"] is not None]
+                if valid:
+                    hit = sum(r[label + "_rate_ok"] and (stack != "shorafs-t1" or r[label + "_p99_ok"])
+                              for r in valid)
+                    fields.append(f"{hit}/{len(valid)}")
+                else:
+                    fields.append("—" if stack in ("raw", "shorafs-hdd") else "")
             lines.append("| " + " | ".join(fields) + " |")
     lines += ["", "11 月原始单轮与 S1.5 三轮分别对照。每格取 ext4、XFS 中速率较高者和 P99 "
-              "较低者。QD1 随机读速率允许相等，其他速率须更高，P99 须不高于对照。"
-              "主组是 shorafs-t1，XFS、Btrfs 关注顺序项，其余仅作参考。", "",
+              "较低者。QD1 随机读速率允许相等，其他速率须更高。T1 的 P99 须不高于对照。", "",
               "[逐格数据](cells.csv)含速率范围、总延迟分位数与最慢请求、实测队深、门槛与命中。"
               "[逐任务数据](jobs.csv)中的区间写入比用机械盘或傲腾写扇区增量乘 512 "
               "除以 fio 计量写入字节，分子覆盖启停、预热和额外同步。读任务不计算该比率。"
