@@ -143,6 +143,37 @@ SIGSEGV before writing its header. Separate runs of that profile under
 GDB and ASan/UBSan with leak checks completed the cold comparison.
 The cause remains unresolved. Neither diagnostic run enters the data.
 
+## Reusing dirty leaves during the same walk
+
+[64 traces with recovery logs](../benchmarks/results/s6-dirty.zip) ·
+[Per run](../benchmarks/results/s6-dirty.csv) · [Two-run medians](../benchmarks/results/s6-dirty-pairs.csv) ·
+[One-second counts and peak breakdowns](../benchmarks/results/s6-dirty-tails.csv) ·
+[Overlap by profile](../benchmarks/results/s6-dirty-overlap.csv) ·
+[Pooled overlap](../benchmarks/results/s6-dirty-pooled.csv)
+
+A faster repeated [metadata walk](shorafs-tree.md) did not predict faster
+end-to-end writes. The candidate improved median throughput in two of
+eight uniform settings and two of eight hot settings. In the uniform
+runs the total time in final audits rose from 85.36 to 88.46 seconds,
+with 709 and 711 worker resets. Discovery time rose from 167.23 to 173.38
+seconds. Hot audits fell from 4.38 to 4.04 seconds.
+
+| Workload | Build | Worst batch P99 ms | Longest write ms | Writes ≥1 s | Longest sync ms | Foreground blocking collections |
+|---|---|---:|---:|---:|---:|---:|
+| Uniform | Control | 91.60 | 934.58 | 0 | 579.34 | 7 |
+| Uniform | Dirty leaves | 123.27 | 1,221.55 | 3 | 670.51 | 9 |
+| Hot | Control | 99.16 | 555.40 | 0 | 471.99 | 0 |
+| Hot | Dirty leaves | 122.56 | 397.24 | 0 | 370.69 | 0 |
+
+The three slow requests all occurred in batch 88 of `u4d-off-0-new`.
+The worst spent 608.51 ms behind other writers and 598.00 ms in gaps
+that included GC. No sync took a second in either arm. These runs used
+Clang 18 on CPUs 12–14, with `664791e` in both arms. The control reverted
+only the source and header changes for dirty-leaf reuse in `9f384ab`.
+A weak alias remains valid only until its overlay changes. Checkpoint
+retirement, eviction, probe interruption and media damage are tested
+separately.
+
 ## Protocol and replay
 
 Each 64-run experiment uses four simulated v9 RAID10 members with
@@ -168,10 +199,15 @@ same host. Compare only within an experiment and retain both repetitions.
 
 ```sh
 cd benchmarks/results
-e=pace  # pace, editor, lead or scan
+e=dirty  # pace, editor, lead, scan or dirty
+experiment=$e
+if [ "$e" = dirty ]; then experiment=scan; fi
 python3 ../shorafs_maintenance.py --csv --batches 96 "s6-$e.zip" | cmp - "s6-$e.csv"
-python3 ../shorafs_pairs.py "$e" "s6-$e.zip" | cmp - "s6-$e-pairs.csv"
-python3 ../shorafs_pairs.py "$e" "s6-$e.zip" --tails | cmp - "s6-$e-tails.csv"
-python3 ../shorafs_scan.py s6-scan.zip | cmp - s6-scan-overlap.csv
-python3 ../shorafs_scan.py s6-scan.zip --pooled | cmp - s6-scan-pooled.csv
+python3 ../shorafs_pairs.py "$experiment" "s6-$e.zip" | cmp - "s6-$e-pairs.csv"
+python3 ../shorafs_pairs.py "$experiment" "s6-$e.zip" --tails | cmp - "s6-$e-tails.csv"
+case "$experiment" in
+  scan|fragments|forecast|fragments256)
+    python3 ../shorafs_scan.py "s6-$e.zip" --experiment "$experiment" | cmp - "s6-$e-overlap.csv"
+    python3 ../shorafs_scan.py "s6-$e.zip" --experiment "$experiment" --pooled | cmp - "s6-$e-pooled.csv" ;;
+esac
 ```
