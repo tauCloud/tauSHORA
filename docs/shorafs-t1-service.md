@@ -134,3 +134,24 @@ phase by phase on tree slot loads, decoded path hits, skipped nodes,
 metadata bytes, data bytes and checkpoints. Timing varied on the shared
 host. Keep the option explicit pending target-system QD1, QD32 and
 high-occupancy tests.
+
+### Integrated replay
+
+A [second comparison](../benchmarks/results/s6-t1-service-replay.csv)
+used the Clang 18 release build at `410375d` on the shared host. The
+4 GiB and 32 GiB traces passed full readback after losing both tiers.
+The request counts, scratch reads, packed runs, range counts, HDD data
+bytes, edit hits, skipped records and checkpoint counts agreed with
+the previous comparison in all 24 phases.
+
+| File | Path reuse | IOPS | Sync median ms | Sync max ms | Slot loads | Metadata MiB |
+|---|---|---:|---:|---:|---:|---:|
+| 32 GiB | Off | 8,874 | 341.5 | 449.5 | 513,871 | 111.09 |
+| 32 GiB | On | 10,085 | 266.8 | 384.4 | 410,484 | 107.92 |
+| 4 GiB | Off | 14,590 | 143.8 | 231.2 | 581,564 | 69.41 |
+| 4 GiB | On | 30,395 | 76.2 | 92.0 | 492,244 | 62.45 |
+
+In the second 32 GiB control run the worker completed one additional
+publication before sync. Its slot loads and metadata bytes also changed
+slightly. The two comparisons agree on fewer tree loads. The magnitude
+of the elapsed-time change varied substantially.
