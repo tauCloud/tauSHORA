@@ -1,0 +1,5 @@
+name,workers,explicit,joined,timed_out,multi,multiple_handoffs,max_guards,later_ms,max_later_ms,max_join_ms,peak_delayed,longest_turn_ms,gap_lt_2ms,min_gap_ns
+minimal,652,604,1228,0,63,52,12,547.9972,140.4316,154.4143,3,57.8612,61,53001
+small,650,614,1410,8,1,1,2,7.7533,7.7533,53.6636,0,53.4844,0,8075725
+observed,7065,6616,17146,160,1386,1054,8,30787.5829,544.175,907.2519,25,562.2035,1301,22561
+guarded,6831,6649,19235,167,15,13,4,102.9569,22.9791,437.9291,2,437.4393,0,2267636

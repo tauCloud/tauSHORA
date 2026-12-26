@@ -1,7 +1,8 @@
 # S6 · Matched 95% occupancy tests of staged writes
 
 [中文](s6-staged-pairs.zh-CN.md) · [Writeback controller](shorafs-t1-service.md) ·
-[Earlier sync analysis](s6-sync-pairs.md)
+[Earlier sync analysis](s6-sync-pairs.md) ·
+[Worker handoff experiment](s6-guard-turns.md)
 
 ## Cost sampling on small publications
 

@@ -1,6 +1,7 @@
 # S6 · 95% 占用率下的回写对照
 
-[English](s6-staged-pairs.md) · [回写调度](shorafs-t1-service.md) · [前一组同步分析](s6-sync-pairs.zh-CN.md)
+[English](s6-staged-pairs.md) · [回写调度](shorafs-t1-service.md) · [前一组同步分析](s6-sync-pairs.zh-CN.md) ·
+[后台让行对照](s6-guard-turns.md#中文摘要)
 
 ## 小批次成本估算
 
