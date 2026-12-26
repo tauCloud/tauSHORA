@@ -60,6 +60,14 @@ drained totals are bytes and GC planning and audit times are cumulative.
 
 ### Comparing edit cache and sync phases
 
+For a series of runs, pass a flat ZIP of matching CSV and log files to
+the same verifier. For example, `python3 benchmarks/shorafs_maintenance.py
+--csv --batches 96 trials.zip` checks each pair in memory and emits one
+row per run, sorted by name. Use distinct stems made of letters, digits,
+underscores and hyphens. Do not include a summary or directories in the
+archive. Duplicate names, missing partners and mismatched recovery logs
+fail verification. Check the list of expected runs separately.
+
 Pass `--stage-tree-cache` to enable reuse of verified nodes within
 a packed Format 3 edit. The default remains off. Keep the writer count,
 queue policy, batch count and geometry fixed when comparing runs.

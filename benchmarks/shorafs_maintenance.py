@@ -1,11 +1,13 @@
-"""Verify fs_maintenance benchmark CSV files and their matching stderr logs."""
+"""Verify fs_maintenance CSV and stderr log pairs, loose or in a flat ZIP."""
 
 import argparse
 import csv
+import io
 import math
 import re
 import statistics
 import sys
+import zipfile
 from pathlib import Path
 
 MIB = 1 << 20
@@ -179,10 +181,13 @@ def parse(reader, batches=None):
 
 
 def verify(path, batches=None):
-    check(path.read_bytes().endswith(b"\n"), "incomplete final row")
-    with path.open(newline="", encoding="utf8") as stream:
-        rows = parse(csv.reader(stream, strict=True), batches)
-    proof = path.with_suffix(".log").read_text(encoding="utf8")
+    return verify_pair(path.read_bytes(), path.with_suffix(".log").read_bytes(), batches)
+
+
+def verify_pair(data, log, batches=None):
+    check(data.endswith(b"\n"), "incomplete final row")
+    rows = parse(csv.reader(io.StringIO(data.decode("utf8"), newline=""), strict=True), batches)
+    proof = log.decode("utf8")
     lines = proof.splitlines()
     check(proof.endswith("\n") and len(lines) >= 2, "incomplete recovery log")
     resets, moved, blocked = (sum(r[a + "_" + k] for r in rows for a in ACTORS)
@@ -198,6 +203,26 @@ def verify(path, batches=None):
         check(lines[2].lstrip().startswith("Command being timed:") and lines[-1].strip() == "Exit status: 0"
               and all(x.startswith("\t") for x in lines[2:]), "bad timing report")
     return rows
+
+
+def traces(path, batches=None):
+    if path.suffix != ".zip":
+        yield path.as_posix(), verify(path, batches)
+        return
+    with zipfile.ZipFile(path) as bundle:
+        entries = bundle.infolist()
+        names = {info.filename for info in entries}
+        check(names and len(names) == len(entries), "empty archive or duplicate member")
+        check(all(re.fullmatch(r"[a-zA-Z0-9_-]+\.(csv|log)", n) for n in names), "invalid trace name")
+        stems = sorted(n[:-4] for n in names if n.endswith(".csv"))
+        check(names == {s + ext for s in stems for ext in (".csv", ".log")},
+              "unpaired archive member")
+        for stem in stems:
+            try:
+                data, log = (bundle.read(stem + ext) for ext in (".csv", ".log"))
+                yield f"{path.as_posix()}/{stem}.csv", verify_pair(data, log, batches)
+            except ValueError as exc:
+                raise ValueError(f"{stem}: {exc}") from exc
 
 
 def summarize(rows):
@@ -272,12 +297,12 @@ if __name__ == "__main__":
     records = []
     for path in args.traces:
         try:
-            verified = verify(path, args.batches)
-            if args.csv:
-                records.append(dict(trace=path.as_posix(), **metrics(verified)))
-            else:
-                print(path.name, summarize(verified))
-        except (ValueError, OSError, OverflowError, csv.Error) as exc:
+            for name, verified in traces(path, args.batches):
+                if args.csv:
+                    records.append(dict(trace=name, **metrics(verified)))
+                else:
+                    print(Path(name).name, summarize(verified))
+        except (ValueError, OSError, OverflowError, csv.Error, zipfile.BadZipFile, RuntimeError) as exc:
             parser.error(f"{path.name} {exc}")
     if args.csv:
         writer = csv.DictWriter(sys.stdout, fieldnames=list(records[0]), lineterminator="\n")

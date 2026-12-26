@@ -3,6 +3,7 @@
 import csv
 import tempfile
 import unittest
+import zipfile
 from pathlib import Path
 
 import shorafs_maintenance as trace
@@ -178,6 +179,39 @@ class Maintenance(unittest.TestCase):
                            ("gate_p99_us", 90), ("gate_max_us", 120), ("guard_max_us", 20),
                            ("sync_gate_us", 5), ("gate_max_us", "NaN")):
             self.invalid(**{key: value})
+
+    def test_packed_traces(self):
+        path = self.csv.with_suffix(".zip")
+        with zipfile.ZipFile(path, "w", zipfile.ZIP_DEFLATED) as bundle:
+            for stem in ("b-1", "a_2"):
+                bundle.write(self.csv, stem + ".csv")
+                bundle.write(self.log, stem + ".log")
+        expected = trace.verify(self.csv)
+        self.assertEqual(list(trace.traces(path, 6)),
+                         [(f"{path.as_posix()}/{s}.csv", expected) for s in ("a_2", "b-1")])
+        self.assertEqual(list(trace.traces(self.csv)), [(self.csv.as_posix(), expected)])
+        with self.assertRaisesRegex(ValueError, "a_2: wrong batch count"):
+            list(trace.traces(path, 7))
+
+    def test_reject_partial_or_ambiguous_archive(self):
+        path = self.csv.with_suffix(".zip")
+        pair = [("a.csv", self.csv.read_bytes()), ("a.log", self.log.read_bytes())]
+        for entries in ([], pair[:1], pair[1:], pair + [("extra.log", b"")],
+                        pair + [("other", b"")], pair + [("dir/a.csv", b"")],
+                        [pair[0], ("a.log", b"incomplete")]):
+            with self.subTest(names=[n for n, _ in entries]):
+                with zipfile.ZipFile(path, "w") as bundle:
+                    for name, data in entries:
+                        bundle.writestr(name, data)
+                with self.assertRaises(ValueError):
+                    list(trace.traces(path))
+        with zipfile.ZipFile(path, "w") as bundle:
+            for name, data in pair:
+                bundle.writestr(name, data)
+            with self.assertWarns(UserWarning):
+                bundle.writestr(*pair[1])
+        with self.assertRaisesRegex(ValueError, "duplicate"):
+            list(trace.traces(path))
 
     def test_incomplete_or_mismatched_proof(self):
         raw = self.csv.read_bytes()
