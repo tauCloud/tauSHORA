@@ -130,8 +130,111 @@ void parallel_checkpoint_fault()
     );
 }
 
+static void parallel_zero_checks()
+{
+    constexpr auto start = checkpoint_store::media_size;
+    constexpr auto bytes = 1_MiB + 8_KiB;
+    for (auto fault : std::array<std::optional<errc>, 3>{std::nullopt, errc::invalid, errc::io})
+    {
+        test_rig rig({raid_layout::raid6, 4}, start + bytes);
+        std::mutex mutex;
+        std::condition_variable ready;
+        unsigned started = 0;
+        std::array<std::size_t, 4> scanned{};
+        std::atomic<bool> published{false};
+        for (std::size_t i = 0; i < rig.devices.size(); ++i)
+        {
+            auto dev = std::make_shared<parallel_metadata_device>(rig.media[i]);
+            dev->on_first_write = [&] { published = true; };
+            dev->on_auxiliary_read = [&, i](std::uint64_t pos, std::size_t len)
+            {
+                std::unique_lock lock(mutex);
+                require(pos == start + scanned[i], errc::bounds, "noncontiguous zero check");
+                if (!scanned[i])
+                {
+                    ++started;
+                    ready.notify_all();
+                    require(
+                        ready.wait_for(lock, std::chrono::seconds(5), [&] { return started == rig.config.members; }),
+                        errc::resource,
+                        "independent zero checks did not overlap"
+                    );
+                }
+                scanned[i] += len;
+                if (fault == errc::io && i == 1 && scanned[i] == bytes)
+                {
+                    throw error(errc::io, "injected auxiliary read failure");
+                }
+            };
+            rig.devices[i] = std::move(dev);
+        }
+        if (fault == errc::invalid)
+        {
+            // Standalone format also checks the bytes beyond its own page arena.
+            rig.media.back()->bytes.back() = 1;
+        }
+        try
+        {
+            paged_index index(rig.create(), 4096, 64);
+            check(!fault, "format accepted a bad replica");
+        }
+        catch (const error& e)
+        {
+            check(e.code == fault, "parallel zero check returned the wrong error");
+        }
+        check(published == !fault, "format wrote before the zero check passed");
+        for (auto n : scanned)
+        {
+            check(n == bytes, "format failed to join a full member scan");
+        }
+    }
+
+    test_rig degraded({raid_layout::mirror, 2}, start + 4_KiB);
+    degraded.create().commit(byte_buffer{1});
+    degraded.restart({1});
+    const auto detached = checkpoint_store::assemble(degraded.devices, false);
+    rejects([&] { detached.require_zero_auxiliary(0, 4_KiB, "missing replica"); });
+
+    // One ordinary simulated adapter keeps the entire phase in member order.
+    // A failing member must still stop the serial scan at the original point.
+    for (unsigned members : {1U, 4U})
+    {
+        test_rig rig({raid_layout::stripe, members}, start + 12_KiB);
+        const auto owner = std::this_thread::get_id();
+        std::atomic<unsigned> seen{0};
+        for (unsigned i = 0; i < members; ++i)
+        {
+            if (i == 2)
+            {
+                rig.media[i]->bytes[start + 8_KiB - 1] = 1;
+                continue;
+            }
+            auto dev = std::make_shared<parallel_metadata_device>(rig.media[i]);
+            dev->on_auxiliary_read = [&, i](std::uint64_t pos, std::size_t len)
+            {
+                require(std::this_thread::get_id() == owner && seen++ == i, errc::io, "serial scan order");
+                require(pos == start + 4_KiB && len == 4_KiB, errc::io, "wrong embedded arena range");
+            };
+            rig.devices[i] = std::move(dev);
+        }
+        auto store = rig.create();
+        try
+        {
+            store.require_zero_auxiliary(4_KiB, 4_KiB, "nonzero embedded arena");
+            check(members == 1, "mixed scan missed nonzero bytes");
+        }
+        catch (const error& e)
+        {
+            check(members == 4 && e.code == errc::invalid, "unexpected serial scan failure");
+        }
+        check(seen == (members == 1 ? 1U : 2U), "serial scan ran past the failing replica");
+        rejects([&] { store.require_zero_auxiliary(4_KiB, UINT64_MAX, "overflowing range"); });
+    }
+}
+
 void paged_index_tests()
 {
+    parallel_zero_checks();
     for (auto config : layouts)
     {
         test_rig rig(config, checkpoint_store::media_size + std::size_t{256} * paged_index::page_size);

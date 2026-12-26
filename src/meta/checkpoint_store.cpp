@@ -14,6 +14,15 @@ namespace
 {
 using page_run = checkpoint_store::auxiliary_page;
 
+bool zero_range(const storage_device& dev, std::uint64_t offset, std::uint64_t length)
+{
+    const auto size = dev.size();
+    require(size >= checkpoint_store::media_size, errc::bounds, "auxiliary member too small");
+    const auto capacity = size - checkpoint_store::media_size;
+    require(offset <= capacity && length <= capacity - offset, errc::bounds, "auxiliary zero check out of bounds");
+    return dev.is_zero(checkpoint_store::media_size + offset, length);
+}
+
 struct stage_timer
 {
     using clock = std::chrono::steady_clock;
@@ -1084,9 +1093,28 @@ bool checkpoint_store::auxiliary_is_zero(std::uint32_t member, std::uint64_t off
     require(member < members_.size(), errc::bounds, "auxiliary member out of bounds");
     auto dev = find_device(members_[member]);
     require(static_cast<bool>(dev), errc::unavailable, "auxiliary member missing");
-    const auto capacity = dev->size() - media_size;
-    require(offset <= capacity && length <= capacity - offset, errc::bounds, "auxiliary zero check out of bounds");
-    return dev->is_zero(media_size + offset, length);
+    return zero_range(*dev, offset, length);
+}
+
+void checkpoint_store::require_zero_auxiliary(
+    std::uint64_t offset,
+    std::uint64_t length,
+    const std::string& message
+) const
+{
+    const auto devices = current_devices();
+    require(
+        !devices.empty() && std::ranges::all_of(devices, [](const auto& dev) { return dev != nullptr; }),
+        errc::unavailable,
+        "auxiliary member missing"
+    );
+    // Keep the rejection inside the phase so serial fault models stop on
+    // the same member. Parallel workers finish before the caller can publish.
+    member_phase(
+        devices,
+        [&](const storage_device& dev, std::size_t)
+        { require(zero_range(dev, offset, length), errc::invalid, message); }
+    );
 }
 
 byte_buffer checkpoint_store::read_auxiliary(std::uint32_t member, std::uint64_t offset, std::size_t length) const

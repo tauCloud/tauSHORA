@@ -71,6 +71,7 @@ void add_array_commands(std::vector<command>& commands)
             auto members = native_files(2, argc, argv, false);
             auto store = checkpoint_store::assemble(members.metadata, false);
             auto pool = store.pool();
+            const auto* const layout_name = store.config().name();
             auto sequence = store.sequence();
             auto epoch = store.membership_epoch();
             bool pending = store.maintenance().has_value();
@@ -78,8 +79,9 @@ void add_array_commands(std::vector<command>& commands)
             std::cout << "{\"pool\":" << json_quote(pool) << ",\"sequence\":" << sequence
                       << ",\"membership_epoch\":" << epoch << ",\"metadata_pending\":" << (pending ? "true" : "false")
                       << ",\"block_size\":" << array.block_size();
-            std::cout << R"(,"format_version":)" << array.format_version() << R"(,"metadata_bytes":)"
-                      << array.metadata_bytes() << R"(,"logical_zone_limit":)" << array.logical_zone_limit();
+            std::cout << R"(,"layout":)" << json_quote(layout_name) << R"(,"format_version":)" << array.format_version()
+                      << R"(,"metadata_bytes":)" << array.metadata_bytes() << R"(,"logical_zone_limit":)"
+                      << array.logical_zone_limit();
             const auto layout = array.journal_layout();
             const auto budget = array.checkpoint_budget();
             std::cout << ",\"logical_max_open\":" << layout.logical_max_open

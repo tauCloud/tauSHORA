@@ -233,14 +233,7 @@ void paged_index::format(bool whole)
     // a specified disjoint arena and must preserve other native auxiliary data.
     auto begin = whole ? 0 : offset_;
     auto end = whole ? store_.auxiliary_size() : offset_ + static_cast<std::uint64_t>(pages_) * page_size;
-    for (std::uint32_t member = 0; member < store_.config().members; ++member)
-    {
-        require(
-            store_.auxiliary_is_zero(member, begin, end - begin),
-            errc::invalid,
-            "index format needs zero arena bytes"
-        );
-    }
+    store_.require_zero_auxiliary(begin, end - begin, "index format needs zero arena bytes");
     publish(checkpoint(root_, 0, context_));
 }
 

@@ -157,14 +157,7 @@ void stripe_array::check_index_growth(const index_state& item, std::uint64_t lim
     item.tree->check_growth(limit, pages);
     const auto next = checked_add(item.offset, checked_mul(pages, paged_index::page_size));
     require(next <= store_.auxiliary_size(), errc::no_space, "insufficient conventional metadata space");
-    for (std::uint32_t member = 0; member < store_.config().members; ++member)
-    {
-        require(
-            store_.auxiliary_is_zero(member, end, next - end),
-            errc::invalid,
-            "index growth requires a zero extension"
-        );
-    }
+    store_.require_zero_auxiliary(end, next - end, "index growth requires a zero extension");
 }
 
 void stripe_array::grow_index(

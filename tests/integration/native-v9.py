@@ -66,6 +66,7 @@ def exercise(binary, layout, width, full, previous):
             old = subprocess.run([previous, "native-inspect", *files], cwd=root, capture_output=True)
             assert old.returncode == 1 and b"unsupported native checkpoint version" in old.stderr, old.stderr
         info = inspect()
+        assert info["layout"] == layout
         assert info["format_version"] == 9 and info["reserved_spares"] == 4
         assert info["logical_zone_limit"] == logical and info["block_size"] == 4096
         assert info["metadata_bytes"] <= cmr * 2**20

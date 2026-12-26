@@ -618,14 +618,7 @@ void stripe_array::create_journal_layout()
     journal_.region_bytes = bytes;
     if (reserved)
     {
-        for (std::uint32_t member = 0; member < store_.config().members; ++member)
-        {
-            require(
-                store_.auxiliary_is_zero(member, map_region_offset(), reserved),
-                errc::invalid,
-                "native map format needs zero arena bytes"
-            );
-        }
+        store_.require_zero_auxiliary(map_region_offset(), reserved, "native map format needs zero arena bytes");
     }
     journal_.replicas = static_cast<std::uint8_t>(journal_replicas(store_.config()).replicas);
     journal_.next_lsn = 1;

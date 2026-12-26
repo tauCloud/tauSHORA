@@ -828,6 +828,7 @@ public:
         return dev.size();
     }
 
+    std::function<void(std::uint64_t, std::size_t)> on_auxiliary_read;
     mutable std::atomic<unsigned> auxiliary_reads{0};
 
     byte_buffer read(std::uint64_t pos, std::size_t len) const override
@@ -835,6 +836,10 @@ public:
         if (pos >= checkpoint_store::media_size)
         {
             ++auxiliary_reads;
+            if (on_auxiliary_read)
+            {
+                on_auxiliary_read(pos, len);
+            }
         }
         return dev.read(pos, len);
     }
