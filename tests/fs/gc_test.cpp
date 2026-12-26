@@ -257,6 +257,59 @@ void steady(raid_layout layout, bool limited, bool paced = false, bool stage = f
     rejects([&] { fs.collect(); });
 }
 
+// At 95% occupancy one zone is the evacuation floor and only one
+// more is available for deferred writes. Scratch is larger than both.
+void staged_capacity(raid_layout layout)
+{
+    native_rig rig({layout, 4}, 4096, 44);
+    for (auto& disk : rig.media)
+    {
+        disk = std::make_shared<zoned_media_image>(disk->data->identity, physical_geometry{4096, 32, 32, 0, 0}, 44);
+    }
+    rig.restart();
+    byte_buffer expected;
+    {
+        stripe_array array(rig.metadata.create(), rig.devices, 40, 4096);
+        array.create_volume("files", 40);
+        shora_fs fs(array, "files", mode::format, 384, 3);
+        const auto ino = fs.create("hot").ino;
+        const auto zone = fs.stats().capacity / 40;
+        const auto report = array.report_volume_zone("files", 0);
+        check((report.length > report.capacity) == (layout == raid_layout::raid5), "exercise padded zone stride");
+        expected.assign(38 * zone, 0x31);
+        fs.write(ino, 0, expected);
+        fs.sync();
+        fs.enable_append_batching(true);
+        fs.enable_staging(
+            std::make_shared<memory_device>(
+                std::make_shared<media_image>("scratch", 1_MiB),
+                std::make_shared<simulation_scheduler>()
+            )
+        );
+
+        // Each two-byte update spans two fresh pages. Scatter the pairs
+        // across the file so reclamation must move surviving extents.
+        for (std::size_t i = 0; i < 100; ++i)
+        {
+            const auto offset = (149 * i % (expected.size() / 16_KiB)) * 16_KiB + 4095;
+            const byte_buffer data{static_cast<std::uint8_t>(i), 0x81};
+            fs.write(ino, offset, data);
+            std::ranges::copy(data, std::span(expected).subspan(offset).begin());
+        }
+        fs.sync();
+        const auto s = fs.stats();
+        const auto staged = fs.staging_stats();
+        check(staged.peak == zone && !staged.dirty && staged.packed_runs, "dirty limit uses one writable zone");
+        check(s.live * 100 == s.capacity * 95 && s.resets && s.relocated && !s.refused, "95 percent writeback GC");
+        check(fs.read(ino, 0, expected.size()) == expected, "misaligned write lost data across GC");
+        array.close();
+    }
+    rig.restart({1});
+    stripe_array array(checkpoint_store::assemble(rig.metadata.devices, false), rig.devices);
+    shora_fs fs(array, "files", mode::check);
+    check(fs.read(2, 0, expected.size()) == expected, "staged capacity recovery without scratch and one member");
+}
+
 // Match the 38/40-zone HC620 occupancy and 3/4-zone hot stream
 // with smaller zones. Reopen after losing the scratch and one mirror.
 void pipeline_pressure()
@@ -1688,6 +1741,8 @@ void shorafs_tier_tests()
         {
             steady(layout, true, true, true, true);
         }
+        staged_capacity(raid_layout::raid10);
+        staged_capacity(raid_layout::raid5);
     }
     else
     {

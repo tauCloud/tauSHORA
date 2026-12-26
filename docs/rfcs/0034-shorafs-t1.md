@@ -129,10 +129,19 @@ window and its credit for retry.
 If another deferred update would exceed the available slot count,
 drain prior updates and recheck. If it still does not fit, use the
 ordinary synchronous edit so that actual allocation and recycling
-determine whether to report ENOSPC. This reservation covers logical
-record slots. Physical zone capacity, transient CoW page requirements
-and media errors are separate constraints. The on-disk encoding and
-the meaning of a successful sync are unchanged.
+determine whether to report ENOSPC.
+
+Format 3 checks data headroom separately. With at least four zones,
+leave one usable zone for evacuation and charge live data, the append
+tail, dirty T1 pages and the incoming page range against the remainder.
+Use zone capacity in bytes, excluding any padding between RAID5 zones.
+On smaller volumes count already written bytes at the write pointers
+and fund any clean gaps copied during packing from the remaining space.
+If the request would exceed the budget, settle older writes first,
+even for a direct write to another inode. Retry synchronously if the
+request still cannot be buffered. These checks do not guarantee that
+the eventual edit can allocate its CoW pages or survive device errors.
+The on-disk encoding and the meaning of a successful sync are unchanged.
 
 ## Failure contract
 

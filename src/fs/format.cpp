@@ -52,6 +52,7 @@ shora_fs::shora_fs(
     const auto zones = array.report_volume(volume_);
     require(!zones.empty(), errc::invalid, "empty volume");
     zone_length_ = zones.front().length;
+    zone_capacity_bytes_ = checked_mul(zones.front().capacity, array.block_size());
     streams_.resize(zones.size(), stream::unknown);
     std::uint64_t capacity = 0;
     for (const auto& z : zones)

@@ -299,6 +299,7 @@ private:
     byte_buffer read_clean(std::uint64_t ino, std::uint64_t offset, std::size_t length, bool demand) const;
     std::size_t reserved_slots() const;
     bool can_defer(std::size_t extra) const;
+    bool can_defer_bytes(std::uint64_t bytes) const;
     void write_through(
         std::uint64_t ino,
         std::uint64_t offset,
@@ -427,7 +428,7 @@ private:
     std::shared_ptr<void> lease_;
     bool writable_;
     std::uint32_t sectors_, limit_ = 0, high_ = 0, head_ = none;
-    std::uint64_t transaction_ = 0, next_ = 2, zone_length_ = 0;
+    std::uint64_t transaction_ = 0, next_ = 2, zone_length_ = 0, zone_capacity_bytes_ = 0;
     enum class stream
     {
         unknown,

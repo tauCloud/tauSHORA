@@ -37,6 +37,24 @@ bool shora_fs::can_defer(std::size_t extra) const
     return version_ != 3 || reserved_slots() + extra <= free_.size() + (limit_ - high_);
 }
 
+// Match the hard evacuation floor in place(). An overwrite needs
+// fresh space until its mapping is published. With a reserved zone GC
+// can reclaim dead extents, even at high occupancy. Smaller volumes
+// must fund buffered writes from their current writable tails.
+bool shora_fs::can_defer_bytes(std::uint64_t bytes) const
+{
+    if (version_ != 3)
+    {
+        return true;
+    }
+    const auto zones = streams_.size();
+    const auto budget = (zones - (zones >= 4 ? 1 : 0)) * zone_capacity_bytes_;
+    const auto pending = appending_.size() + (stage_ ? stage_->stats.dirty : 0);
+    const auto occupied = zones >= 4 ? counters_.live : stats().written;
+    const auto free = budget - std::min(budget, occupied);
+    return pending <= free && bytes <= free - pending;
+}
+
 shora_fs::~shora_fs() = default;
 
 shora_fs::staging::staging(std::shared_ptr<storage_device> scratch)
@@ -659,6 +677,11 @@ void shora_fs::staging::destage(shora_fs& fs, pages::iterator first, std::size_t
     // with checked HDD data and never materialize holes in a sparse file.
     const auto& info = fs.nodes_.at(ino).info;
     bool bridge = stats.capacity >= 128_KiB && info.allocated >= info.size;
+    if (bridge && fs.streams_.size() < 4)
+    {
+        // Filling clean gaps can consume up to a quarter of this pass.
+        bridge = fs.can_defer_bytes(limit / 4);
+    }
     if (bridge && fs.tails_.unreserved < limit)
     {
         const auto space = fs.stats();
@@ -919,11 +942,11 @@ void shora_fs::write(std::uint64_t ino, std::uint64_t offset, std::span<const st
             drain_append();
         }
         const auto extra = bytes.size() / page + (appending_.empty() ? edge_slots : 0);
-        if (eligible && !can_defer(extra))
+        if (eligible && (!can_defer(extra) || !can_defer_bytes(bytes.size())))
         {
             drain_append();
             drain_staged();
-            eligible = can_defer(window_slots(bytes.size() / page));
+            eligible = can_defer(window_slots(bytes.size() / page)) && can_defer_bytes(bytes.size());
         }
         if (eligible)
         {
@@ -983,12 +1006,12 @@ void shora_fs::write(std::uint64_t ino, std::uint64_t offset, std::span<const st
     // and keep large requests out of T1 regardless of access pattern.
     const bool expensive = bytes.size() == 64_KiB && s.stats.capacity < 1_MiB;
     bool bypass = end > source.size || bytes.size() > 64_KiB || expensive || last - first > s.stats.capacity / 2;
-    if (!bypass && !can_defer(count * staged_slots))
+    if ((!bypass && !can_defer(count * staged_slots)) || !can_defer_bytes(last - first))
     {
-        // Near a full arena, settle older writes first. With fewer than
-        // the worst-case slots left, let the actual edit decide ENOSPC.
+        // Direct writes to a different inode must also leave enough
+        // append space for earlier staged pages, including partial pages.
         drain_staged();
-        bypass = !can_defer(count * staged_slots);
+        bypass = bypass || !can_defer(count * staged_slots) || !can_defer_bytes(last - first);
     }
     if (bypass)
     {

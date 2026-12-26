@@ -290,6 +290,84 @@ void exhausted_split(bool cache)
     );
 }
 
+void writeback_capacity()
+{
+    // Four usable 256 KiB zones and an evacuation target. Nominal zone
+    // length is twice its capacity, so the address stride cannot fund data.
+    native_rig rig({raid_layout::mirror, 2}, 4096);
+    for (auto& disk : rig.media)
+    {
+        disk = std::make_shared<zoned_media_image>(disk->data->identity, physical_geometry{4096, 128, 64, 0, 0}, 7);
+    }
+    rig.restart();
+    const auto full = [](auto operation)
+    {
+        try
+        {
+            operation();
+        }
+        catch (const error& e)
+        {
+            check(e.code == errc::no_space, "append capacity must report ENOSPC");
+            return;
+        }
+        check(false, "deferred write exceeded append capacity");
+    };
+    const byte_buffer original(1_MiB - 4_KiB, 0x41);
+    const byte_buffer append(128_KiB, 0x53);
+    {
+        native_rig tiny({raid_layout::mirror, 2}, 4096);
+        resize_zones(tiny, 64);
+        stripe_array array(tiny.metadata.create(), tiny.devices, 5, 4096);
+        array.create_volume("single", 1);
+        shora_fs fs(array, "single", mode::format, 64, 3);
+        const auto ino = fs.create("file").ino;
+        fs.write(ino, 0, append);
+        fs.write(ino, 0, append);
+        fs.sync();
+        auto media = std::make_shared<media_image>("scratch", 1_MiB);
+        fs.enable_staging(std::make_shared<memory_device>(media, std::make_shared<simulation_scheduler>()));
+        full([&] { fs.write(ino, 0, byte_buffer{7}); });
+        fs.sync();
+        check(fs.read(ino, 0, append.size()) == append, "dead bytes cannot fund a single-zone overwrite");
+    }
+    {
+        stripe_array array(rig.metadata.create(), rig.devices, 5, 4096);
+        array.create_volume("vol", 5);
+        shora_fs fs(array, "vol", mode::format, 64, 3);
+        const auto file = fs.create("data").ino;
+        const auto hole = fs.create("sparse").ino;
+        fs.write(file, 0, original);
+        fs.truncate(hole, 4_KiB);
+        fs.sync();
+        fs.enable_append_batching(true);
+        auto media = std::make_shared<media_image>("scratch", 1_MiB);
+        fs.enable_staging(std::make_shared<memory_device>(media, std::make_shared<simulation_scheduler>()));
+        full([&] { fs.write(file, 4095, byte_buffer{2, 3}); });
+        // One staged byte in an existing hole consumes the final page.
+        // An immediate bypass on another inode must honour that promise.
+        fs.write(hole, 2, byte_buffer{7});
+        check(fs.staging_stats().dirty == 4_KiB, "last usable page stages");
+        full([&] { fs.write(file, original.size(), byte_buffer{3}); });
+        check(!fs.staging_stats().dirty && fs.stats().live == 1_MiB, "direct append displaced a dirty page");
+        full([&] { fs.write(file, 0, byte_buffer(4_KiB, 6)); });
+        full([&] { fs.write(file, original.size(), append); });
+        fs.sync();
+        fs.sync();
+        check(fs.read(file, 0, 1_MiB) == original && fs.read(hole, 2, 1) == byte_buffer{7}, "failed writes leaked");
+
+        fs.grow(6, 0);
+        fs.write(file, original.size(), append);
+        check(fs.work_counters().append_calls == 1, "growth failed to restore the append window");
+        fs.sync();
+        array.close();
+    }
+    rig.restart({1});
+    stripe_array array(checkpoint_store::assemble(rig.metadata.devices, false), rig.devices);
+    shora_fs fs(array, "vol", mode::check);
+    check(fs.read(2, original.size(), append.size()) == append && fs.read(3, 2, 1) == byte_buffer{7}, "lost retry");
+}
+
 void writeback_reservations()
 {
     native_rig rig({raid_layout::mirror, 2}, 4096);
@@ -704,6 +782,7 @@ void shorafs_tree_tests()
     corruption();
     if (!per_request_durability)
     {
+        writeback_capacity();
         writeback_reservations();
         direct_after_tier_loss();
         packed_splice();
