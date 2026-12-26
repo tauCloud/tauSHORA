@@ -181,3 +181,18 @@ The [concurrent command](../benchmarks/README.md#concurrent-hc620-overwrites)
 checks the [client trace](../benchmarks/results/s4-hc620-concurrent.jsonl.gz),
 regenerates the expected changed-data hash and reproduces the
 [concurrent CSV](../benchmarks/results/s4-hc620-concurrent.csv).
+
+The offline verifier keeps one slot per 4 KiB page of the 1 GiB
+overwrite range. It can reuse up to eight reference digests for the
+fixed seed and plan in one process. Every call still validates the
+supplied phase records and compares the complete readback, including
+when requesting only a prefix or a detail table. The on-disk workload
+generator and restoration code are unchanged.
+
+In a local three-run Python 3.12.13 comparison, the 60-group test with
+a 32-group prefix, full report, stall table and invalid inputs took 1.06 s
+at the median, down from 2.81 s. Peak RSS fell from 76,876 to
+61,588 KiB. All ten published concurrent tables replayed byte for byte.
+Some larger Python test runs on the same WSL host terminated with
+SIGSEGV, including runs with the original verifier. The cause is
+unresolved. The timing comparison covers completed runs only.

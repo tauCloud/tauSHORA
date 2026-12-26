@@ -104,6 +104,11 @@ class Concurrent(unittest.TestCase):
             del phases
 
     def test_published(self):
+        # The prefix and full report authenticate the same complete
+        # replay. A changed readback must still fail after both calls.
+        reference = REPORT["digest"]
+        reference.cache_clear()
+        self.addCleanup(reference.cache_clear)
         base = HERE / "results" / "s4-hc620-concurrent"
         trace, phases = REPORT["common"]["read_trace"](base.with_suffix(".jsonl.gz"))
         for groups in (0, -2, 3, trace["groups"] + 2):
@@ -135,6 +140,8 @@ class Concurrent(unittest.TestCase):
             validate(trace, phases[:-1])
         with self.assertRaisesRegex(ValueError, "concurrent HDD readback"):
             validate(dict(trace, readback="0" * 64), phases)
+        self.assertEqual(reference.cache_info().misses, 1)
+        self.assertEqual(reference.cache_info().hits, 2)
 
 
 if __name__ == "__main__":

@@ -3,6 +3,7 @@
 import argparse
 from collections import defaultdict, deque
 import csv
+from functools import lru_cache
 import hashlib
 import io
 from pathlib import Path
@@ -14,8 +15,24 @@ common = runpy.run_path(str(HERE / "shorafs-soak-report.py"))
 require, plan, lanes = bench["require"], bench["PLAN"], bench["LANES"]
 
 
+class _Versions(list):
+    """Dense page serials with the same missing-page fallback used by blocks()."""
+
+    def get(self, page, default):
+        serial = self[page]
+        return default if serial is None else serial
+
+
+# The seeded plan and lane assignment fix the expected bytes for a
+# given group count. Retain only the short reference digest. Validate
+# every input trace, including every readback comparison, on every call.
+@lru_cache(maxsize=8, typed=True)
 def digest(groups):
-    _, pages = bench["work"]["expected"](True)
+    # This replay touches only the first GiB and eventually overwrites
+    # nearly every page in it. Do not retain a dictionary key per page.
+    pages = _Versions([None] * (bench["WIDTH"] // bench["PAGE"]))
+    for page, serial in bench["work"]["expected"](True)[1].items():
+        pages[page] = serial
     for group in range(groups):
         for index, (_, size, _, _) in enumerate(plan):
             jobs = (bench["requests"](group, index, lane) for lane in range(lanes[group % len(lanes)]))
@@ -252,15 +269,15 @@ if __name__ == "__main__":
     output.add_argument("--stalls", action="store_true", help="print phases with one-second calls")
     args = parser.parse_args()
     data = common["read_trace"](args.trace)
-    result = summary(*data, groups=args.first_groups)
-    if args.timings or args.outliers:
-        require("timings" in data[1][0]["clients"][0], "trace lacks callback timings")
-    if args.outliers:
-        result = outliers(data[1])
-    if args.stalls:
-        result = stalls(*data)
-    if args.timings:
-        result = timings(data[1])
+    if args.outliers or args.stalls or args.timings:
+        validate(*data)
+        if args.stalls:
+            result = stalls(*data)
+        else:
+            require("timings" in data[1][0]["clients"][0], "trace lacks callback timings")
+            result = outliers(data[1]) if args.outliers else timings(data[1])
+    else:
+        result = summary(*data, groups=args.first_groups)
     if args.verify:
         require(result == args.verify.read_text(), "report mismatch")
     print(result, end="")
