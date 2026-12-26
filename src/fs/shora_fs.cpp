@@ -7,8 +7,8 @@ namespace tau::shora
 {
 bool shora_fs::valid_name(const std::string& name)
 {
-    return !name.empty() && name.size() <= 255 && name != "." && name != ".." && name.find('/') == std::string::npos
-           && name.find('\0') == std::string::npos;
+    return !name.empty() && name.size() <= max_name && name != "." && name != ".."
+           && name.find('/') == std::string::npos && name.find('\0') == std::string::npos;
 }
 
 std::optional<shora_fs::file> shora_fs::stat(std::uint64_t ino) const
@@ -141,7 +141,7 @@ void shora_fs::detach(edit& tx, std::uint64_t ino, inode* moving)
         tx.put_inode(before->second, next_slot(ino), first_run(before->second));
     }
     tx.released.push_back(old.slot);
-    tx.released.insert(tx.released.end(), old.names.begin(), old.names.end());
+    tx.release_name(old.names);
     if (old.tree_root != none)
     {
         release_tree(old, tx);
@@ -230,7 +230,7 @@ void shora_fs::rename(const std::string& from, const std::string& to, std::uint6
         }
         detach(tx, victim->ino, &moved);
     }
-    tx.released.insert(tx.released.end(), item.names.begin(), item.names.end());
+    tx.release_name(item.names);
     tx.put_name(moved);
     tx.put_inode(moved, link, first_run(item));
     publish_namespace(tx, parent, dest);
@@ -243,7 +243,7 @@ void shora_fs::rename(const std::string& from, const std::string& to, std::uint6
     // node so that the committed move cannot require an allocation.
     auto renamed = names_.extract(old);
     item.info = std::move(moved.info);
-    item.names = std::move(moved.names);
+    item.names = moved.names;
     names_.insert(std::move(renamed));
 }
 

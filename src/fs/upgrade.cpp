@@ -128,13 +128,12 @@ void shora_fs::upgrade_format(std::uint32_t uid, std::uint32_t gid)
     for (auto& [ino, old] : nodes_)
     {
         (void)ino;
-        old.names.reserve(old.names.size() + 1);
         const auto tree = migrate_tree(old, tx, flush_batch);
         inode item{old.info, tx.allocate(), old.names, {}};
         item.info.attrs = {uid, gid, item.info.directory ? 0700U : 0600U};
-        item.names.insert(item.names.begin(), tx.allocate());
+        item.names.attrs = tx.allocate();
         tx.put_inode(item, tx.head, tree);
-        roots.push_back({item.slot, item.names.front(), tree});
+        roots.push_back({item.slot, item.names.attrs, tree});
         tx.head = item.slot;
         if (tx.changes.size() >= 64)
         {
@@ -160,7 +159,7 @@ void shora_fs::upgrade_format(std::uint32_t uid, std::uint32_t gid)
     {
         (void)ino;
         item.slot = current->inode_slot;
-        item.names.insert(item.names.begin(), current->attrs);
+        item.names.attrs = current->attrs;
         item.tree_root = current->tree;
         item.info.attrs = {uid, gid, item.info.directory ? 0700U : 0600U};
         item.data.clear();

@@ -61,6 +61,13 @@ class Namespace(unittest.TestCase):
             if key[1]:
                 self.assertLess(shared[key]["mount_heap_delta_bytes"], tight[key]["mount_heap_delta_bytes"])
 
+    def test_inline_slot_addresses(self):
+        shared, slots = (self.verify(ROOT / f"s4-namespace-{variant}.csv") for variant in ("shared", "slots"))
+        for key in slots:
+            self.assertEqual(shared[key]["used_pages"], slots[key]["used_pages"])
+            if key[1]:
+                self.assertLess(slots[key]["mount_heap_delta_bytes"], shared[key]["mount_heap_delta_bytes"])
+
 
 if __name__ == "__main__":
     unittest.main()

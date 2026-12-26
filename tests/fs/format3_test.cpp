@@ -8,6 +8,70 @@ namespace
 {
 using mode = shora_fs::mode;
 
+void name_records()
+{
+    native_rig rig({raid_layout::mirror, 2}, 4096, 6);
+    // Last byte in each record and the first byte in its successor.
+    constexpr unsigned lengths[]{1, 22, 23, 69, 70, 116, 117, 163, 164, 210, 211, 255};
+    const auto name = [](unsigned n, char c) { return std::string(n, c); };
+    {
+        stripe_array array(rig.metadata.create(), rig.devices, 4, 4096);
+        array.create_volume("vol", 3);
+        shora_fs fs(array, "vol", mode::format, 32);
+        for (auto n : lengths)
+        {
+            fs.create(name(n, 'a'));
+        }
+        rejects([&] { fs.create(name(256, 'x')); });
+        fs.sync();
+        array.close();
+    }
+    rig.restart();
+    {
+        stripe_array array(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
+        shora_fs fs(array, "vol", mode::mount);
+        for (auto n : lengths)
+        {
+            check(fs.lookup(name(n, 'a')).has_value(), "format 2 follows each continuation boundary");
+        }
+        fs.upgrade_format(71, 72);
+        fs.sync();
+        array.close();
+    }
+    rig.restart();
+    {
+        stripe_array array(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
+        shora_fs fs(array, "vol", mode::mount);
+        rejects([&] { fs.rename("a", name(256, 'x')); });
+        for (auto n : lengths)
+        {
+            const auto before = fs.lookup(name(n, 'a'));
+            check(before && before->attrs.uid == 71, "migration preserves all continuations after the new attribute");
+            fs.create(name(n, 'b'));
+            fs.rename(name(n, 'a'), name(n, 'b'));
+            check(fs.lookup(name(n, 'b'))->ino == before->ino, "rename replaces a matching length");
+        }
+        // Reuse more continuation slots than the arena can hold at once.
+        for (unsigned i = 0; i < 160; ++i)
+        {
+            fs.rename("b", name(255, 'c'));
+            fs.rename(name(255, 'c'), "b");
+        }
+        fs.sync();
+        array.close();
+    }
+    rig.restart();
+    stripe_array array(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
+    shora_fs fs(array, "vol", mode::mount);
+    for (auto n : lengths)
+    {
+        const auto current = fs.lookup(name(n, 'b'));
+        check(current && current->attrs.gid == 72 && !fs.lookup(name(n, 'a')), "only the renamed inode survives");
+        fs.unlink(name(n, 'b'));
+    }
+    check(!fs.entry_count(), "all attribute and continuation slots can be released");
+}
+
 void migration_capacity()
 {
     native_rig rig({raid_layout::mirror, 2}, 4096, 6);
@@ -187,7 +251,7 @@ void growth_boundaries()
 void migration_cuts()
 {
     native_rig base({raid_layout::mirror, 2}, 4096, 6);
-    const std::string name(82, 'a');
+    const std::string name(255, 'a');
     const byte_buffer data(8191, 0x49);
     {
         stripe_array array(base.metadata.create(), base.devices, 4, 4096);
@@ -306,6 +370,7 @@ void migration_cuts()
 
 void shorafs_format3_tests()
 {
+    name_records();
     migration_capacity();
     migration_tree_batches();
     fragmented_arena();

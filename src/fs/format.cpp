@@ -10,7 +10,6 @@ namespace tau::shora
 {
 namespace
 {
-constexpr unsigned inline_name = 22, more_name = 47;
 constexpr std::uint8_t regular = 1, folder = 2, continuation = 3, mapping = 4, attribute = 7;
 } // namespace
 
@@ -246,7 +245,7 @@ void shora_fs::edit::put_inode(const inode& item, std::uint32_t link, std::uint3
     e.u64(f.parent);
     e.u32(link);
     e.u32(first);
-    e.u32(item.names.empty() ? none : item.names.front());
+    e.u32(version == 3 ? item.names.attrs : item.names.parts.front());
     e.u8(static_cast<std::uint8_t>(f.name.size()));
     for (char ch : std::string_view(f.name).substr(0, inline_name))
     {
@@ -261,13 +260,17 @@ void shora_fs::edit::put_inode(const inode& item, std::uint32_t link, std::uint3
 
 void shora_fs::edit::put_attributes(const inode& item, const file& updated)
 {
-    require(version == 3 && !item.names.empty() && item.info.ino == updated.ino, errc::corrupt, "bad attribute target");
+    require(
+        version == 3 && item.names.attrs != none && item.info.ino == updated.ino,
+        errc::corrupt,
+        "bad attribute target"
+    );
     encoder e;
     e.u8(attribute);
     e.u64(updated.ino);
-    e.u32(item.names.size() > 1 ? item.names[1] : none);
+    e.u32(item.names.parts.front());
     encode_attributes(e, updated);
-    put(item.names.front(), std::move(e));
+    put(item.names.attrs, std::move(e));
 }
 
 void shora_fs::edit::put_root(const file& updated)
@@ -281,24 +284,41 @@ void shora_fs::edit::put_name(inode& item)
     const auto& name = item.info.name;
     if (version == 3)
     {
-        item.names.push_back(allocate());
+        item.names.attrs = allocate();
     }
-    const auto first = item.names.size();
+    auto& parts = item.names.parts;
+    std::size_t count = 0;
     for (std::size_t i = inline_name; i < name.size(); i += more_name)
     {
-        item.names.push_back(allocate());
+        parts.at(count++) = allocate();
     }
-    for (std::size_t i = first; i < item.names.size(); ++i)
+    for (std::size_t i = 0; i < count; ++i)
     {
         encoder e;
         e.u8(continuation);
         e.u64(item.info.ino);
-        e.u32(i + 1 == item.names.size() ? none : item.names[i + 1]);
-        for (char ch : std::string_view(name).substr(inline_name + (i - first) * more_name, more_name))
+        e.u32(i + 1 == count ? none : parts[i + 1]);
+        for (char ch : std::string_view(name).substr(inline_name + i * more_name, more_name))
         {
             e.u8(ch);
         }
-        put(item.names[i], std::move(e));
+        put(parts[i], std::move(e));
+    }
+}
+
+void shora_fs::edit::release_name(const name_slots& names)
+{
+    if (names.attrs != none)
+    {
+        released.push_back(names.attrs);
+    }
+    for (auto slot : names.parts)
+    {
+        if (slot == none)
+        {
+            break;
+        }
+        released.push_back(slot);
     }
 }
 
@@ -549,16 +569,17 @@ void shora_fs::load()
         finish_slot(r);
         if (version_ == 3)
         {
-            item.names.push_back(link);
+            item.names.attrs = link;
             auto attrs = record(link);
             require(attrs.u8() == attribute && attrs.u64() == f.ino, errc::corrupt, "misdirected attributes");
             link = attrs.u32();
             decode_attributes(attrs, f);
-            finish_slot(attrs, item.names.front());
+            finish_slot(attrs, item.names.attrs);
         }
+        std::size_t part_index = 0;
         while (f.name.size() < len)
         {
-            item.names.push_back(link);
+            item.names.parts.at(part_index++) = link;
             auto part = record(link);
             require(part.u8() == continuation && part.u64() == f.ino, errc::corrupt, "misdirected name");
             link = part.u32();

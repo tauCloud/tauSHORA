@@ -1,9 +1,9 @@
 # Format 3 mount memory by file count
 
 **Mount memory still grows with the namespace.** With 65,536 empty files
-and one 4 KiB payload, writable mount retained 21.34 MiB of extra heap
-for short names and 39.51 MiB for 255-byte names in the
-[shared index build](#one-name-per-inode). The latter originally needed
+and one 4 KiB payload, writable mount retained 19.32 MiB of extra heap
+for short names and 36.49 MiB for 255-byte names in the
+[inline address build](#inline-name-record-addresses). The latter originally needed
 73.47 MiB. This experiment isolates file
 count from extent count. See the [extent study](shorafs-tree.md) for
 the cost of adding mappings to one file.
@@ -76,6 +76,29 @@ The same GCC procedure recompiled all filesystem objects with the new
 private index type. All 26 combinations retained their on-disk slot
 and page counts. Run the [archive checks](../benchmarks/test_shorafs_namespace.py)
 with `python3 -m unittest discover -s benchmarks -p test_shorafs_namespace.py`.
+
+## Inline name record addresses
+
+The [fourth run](../benchmarks/results/s4-namespace-slots.csv) moves
+the addresses of the attribute and continuation records into the
+inode. There are 22 name bytes in the base record, up to 47 more in
+each continuation, and a one-byte total length. Five addresses cover
+the maximum 255 bytes. A sixth address holds the Format 3 attribute
+record. Older formats keep this field empty. Upgrading now sets this
+address without shifting the continuations or allocating a new vector.
+
+| Shape at 65,536 empty files | RO MiB | RW MiB | RW savings from shared index | RW savings from original |
+|---|---:|---:|---:|---:|
+| Short | 19.07 | 19.32 | 9.47% | 20.52% |
+| Long | 36.24 | 36.49 | 7.65% | 50.34% |
+| Nested | 23.90 | 24.15 | 9.33% | 20.40% |
+
+The same GCC rebuild retained the page and slot counts in all 26
+cases. Each of the 24 populated cases used less heap. The two
+payload-only baselines differed by at most 96 bytes. The migration
+tests exercise both sides of every continuation boundary, replacement
+and reuse under a fixed metadata budget. Cut tests interrupt the
+upgrade with a 255-byte name and check recovery and retry.
 
 ## Reproduction and interpretation
 

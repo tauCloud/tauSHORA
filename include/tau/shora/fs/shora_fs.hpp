@@ -282,6 +282,7 @@ private:
     std::condition_variable job_change_;
     byte_buffer enrollment_context_;
     static constexpr std::uint32_t none = UINT32_MAX;
+    static constexpr unsigned max_name = UINT8_MAX, inline_name = 22, more_name = 47;
     static constexpr std::uint64_t page = 4096, run_bytes = 1_MiB;
 
     struct ordered_reads
@@ -366,11 +367,24 @@ private:
 
     using runs = std::map<std::uint64_t, extent>;
 
+    // One byte of length permits at most five continuation records. Keep
+    // their addresses inline even when Format 3 adds its attribute link.
+    struct name_slots
+    {
+        std::uint32_t attrs = none;
+        std::array<std::uint32_t, (max_name - inline_name + more_name - 1) / more_name> parts{};
+
+        name_slots()
+        {
+            parts.fill(none);
+        }
+    };
+
     struct inode
     {
         file info;
         std::uint32_t slot = none;
-        std::vector<std::uint32_t> names;
+        name_slots names;
         runs data;
         std::uint64_t version = 0;
         std::uint32_t tree_root = none;
@@ -438,6 +452,7 @@ private:
         void put_extent(std::uint64_t ino, const extent& run, std::uint32_t link);
         void put_tree(std::uint64_t ino, const extent& run);
         void put_name(inode& item);
+        void release_name(const name_slots& names);
         void publish(std::span<const append> plan = {}, bool append_group = false);
     };
 
