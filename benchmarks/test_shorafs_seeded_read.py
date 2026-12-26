@@ -1,0 +1,73 @@
+"""Check the paired read probes on their own and against their controls."""
+
+import csv
+from itertools import product
+import os
+from pathlib import Path
+import unittest
+
+
+class SeededRead(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        default = Path(__file__).with_name("results") / "shorafs-seeded-read.csv"
+        with Path(os.getenv("SHORA_SEEDED_CSV", default)).open(newline="", encoding="ascii") as stream:
+            cls.rows = list(csv.DictReader(stream))
+
+    def setUp(self):
+        keys = product(("no_stripe", "stripe", "second", "first", "recent", "fit"),
+                       ("written", "independent"), (1, 2, 3))
+        self.runs = {}
+        for row, key in zip(self.rows, keys, strict=True):
+            self.assertEqual((row["policy"], row["addresses"], int(row["pass"])), key)
+            self.runs[key] = {k: int(v) for k, v in row.items() if k not in ("policy", "addresses")}
+            self.assertGreaterEqual(min(self.runs[key].values()), 0)
+
+    def test_accounting(self):
+        for (policy, addresses, n), r in self.runs.items():
+            with self.subTest(policy=policy, addresses=addresses, n=n):
+                self.assertEqual(r["calls"], 8192)
+                self.assertEqual(r["overlap"], 8192 if addresses == "written" else 118)
+                self.assertEqual(r["packs"], 128 if n == 1 else 0)
+                self.assertEqual(r["write_records"], 8192 if n == 1 and policy == "recent" else 0)
+                self.assertEqual(r["ram_hits"], 8192 if n == 3 and policy == "fit" else 0)
+                expected = 0 if policy in ("no_stripe", "stripe") else 8192 - r["ram_hits"]
+                self.assertEqual(r["eligible"], expected)
+                self.assertLessEqual(r["tier_hits"] + r["fill_records"], r["eligible"])
+                self.assertEqual(r["probe_misses"], 0)
+                self.assertEqual(r["prefetched"], 0)
+                self.assertEqual(r["member_bytes"], r["member_reads"] * 65536)
+                self.assertGreaterEqual(r["fs_bytes"], (8192 - r["tier_hits"] - r["ram_hits"]) * 4096)
+                self.assertEqual((r["meta_reads"], r["meta_bytes"]), (0, 0))
+
+    def test_packed_locality(self):
+        for addresses, count in (("written", 512), ("independent", 8039)):
+            base = self.runs["no_stripe", addresses, 1]
+            stripe = self.runs["stripe", addresses, 1]
+            self.assertEqual(base["raid_hits"], 0)
+            self.assertEqual(stripe["member_reads"], count)
+            self.assertEqual(base["member_reads"], count + stripe["raid_hits"])
+            self.assertEqual(base["fs_bytes"], stripe["fs_bytes"])
+            for n in (1, 2, 3):
+                second = self.runs["second", addresses, n]
+                self.assertEqual(second["member_reads"], self.runs["stripe", addresses, n]["member_reads"])
+            self.assertEqual(self.runs["fit", addresses, 3]["member_reads"], 0)
+
+    def test_admission_and_replay(self):
+        for addresses, fills, recent in (("written", 7623, 7110), ("independent", 7580, 104)):
+            for n in (1, 2, 3):
+                first = self.runs["first", addresses, n]
+                second = self.runs["second", addresses, n]
+                self.assertEqual(first["fill_records"], fills if n == 1 else 0)
+                self.assertEqual(first["tier_hits"], 0 if n == 1 else fills)
+                self.assertEqual(second["fill_records"] + second["tier_hits"], 0)
+                self.assertEqual(self.runs["fit", addresses, n]["fill_records"], 8192 if n == 2 else 0)
+            self.assertEqual(self.runs["recent", addresses, 1]["tier_hits"], recent)
+        self.assertEqual(self.runs["first", "independent", 2]["member_reads"], 502)
+        self.assertEqual(self.runs["stripe", "written", 2]["member_reads"], 0)
+        self.assertEqual(self.runs["recent", "independent", 1]["member_reads"], 7939)
+        self.assertEqual(self.runs["recent", "written", 1]["member_reads"], 451)
+
+
+if __name__ == "__main__":
+    unittest.main()
