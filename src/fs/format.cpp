@@ -411,12 +411,16 @@ void shora_fs::edit::publish(std::span<const append> plan, bool append_group)
     }
 }
 
-std::array<std::uint8_t, 60> shora_fs::read_slot(std::uint32_t slot) const
+std::array<std::uint8_t, 60> shora_fs::read_slot(std::uint32_t slot, stripe_array::pair_scan* scan) const
 {
     require(slot < high_, errc::corrupt, "out of range slot");
     // Every slot starts on an even key, so both halves share one radix leaf.
-    const auto record =
-        require_value(array_.index_get_pair(index_, std::uint64_t{slot} * 2), errc::corrupt, "missing slot");
+    const auto key = std::uint64_t{slot} * 2;
+    const auto record = require_value(
+        scan ? array_.scan_index_pair(index_, key, *scan) : array_.index_get_pair(index_, key),
+        errc::corrupt,
+        "missing slot"
+    );
     std::array<std::uint8_t, 64> scratch{};
     static_assert(sizeof(record) == scratch.size());
     std::ranges::copy(record[0], scratch.begin());

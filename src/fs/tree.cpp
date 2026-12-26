@@ -85,6 +85,8 @@ struct shora_fs::extent_tree
     // in this edit, after any placement-time GC has completed.
     mutable std::optional<std::unordered_map<std::uint32_t, extent>> original{};
 
+    stripe_array::pair_scan* scan = nullptr;
+
     // Read the height without copying an entire resident node on every
     // AVL ascent. Callers consume the pointer before mutating the overlay.
     const extent* resident(std::uint32_t slot) const
@@ -116,7 +118,7 @@ struct shora_fs::extent_tree
 
     extent load(std::uint32_t slot) const
     {
-        const auto raw = fs.tree_slot(slot);
+        const auto raw = fs.tree_slot(slot, scan);
         // Inline checked little-endian reads from this fixed-size slot.
         // The ordinary bridge preserves the hosted error code and message.
         byte_reader d(raw);
@@ -653,8 +655,9 @@ struct shora_fs::extent_tree
 // The volume lease serializes all slot mutations through the filesystem.
 // Every publication advances transaction_, including GC, migration and
 // reuse of retired slots. Never reuse verified bytes across that boundary.
-std::array<std::uint8_t, 60> shora_fs::tree_slot(std::uint32_t slot) const
+std::array<std::uint8_t, 60> shora_fs::tree_slot(std::uint32_t slot, stripe_array::pair_scan* scan) const
 {
+    require(!scan || scan->transaction == transaction_, errc::corrupt, "mutation during tree walk");
     if (tree_cache_.empty())
     {
         tree_cache_.resize(512);
@@ -665,7 +668,7 @@ std::array<std::uint8_t, 60> shora_fs::tree_slot(std::uint32_t slot) const
         ++tree_stats_.slot_hits;
         return entry.bytes;
     }
-    entry.bytes = read_slot(slot);
+    entry.bytes = read_slot(slot, scan);
     ++tree_stats_.slot_loads;
     entry.slot = slot;
     entry.transaction = transaction_;
@@ -830,7 +833,13 @@ void shora_fs::release_tree(const inode& item, edit& tx) const
 
 void shora_fs::walk_tree(const inode& item, const std::function<void(const extent&)>& visit) const
 {
-    extent_tree{*this, item.info.ino}.visit(item.tree_root, 0, UINT64_MAX, visit);
+    // Under the volume lease, a full walk invokes only read-only visitors.
+    // No shortcut survives a visitor failure, the next inode, a GC move,
+    // or the independent live-sector walk before reset.
+    extent_tree tree{*this, item.info.ino};
+    stripe_array::pair_scan scan{transaction_, (high_ + 31ULL) / 32};
+    tree.scan = &scan;
+    tree.visit(item.tree_root, 0, UINT64_MAX, visit);
 }
 
 bool shora_fs::tree_overlaps(const inode& item, std::uint64_t first, std::uint64_t end) const

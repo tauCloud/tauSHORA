@@ -8,6 +8,106 @@ namespace
 {
 using mode = shora_fs::mode;
 
+// Walk twice the size of the verified-slot cache. Exercise clean paths,
+// active overlays, physical metadata failures and slot reuse.
+void walk_reuse()
+{
+    v9_rig rig({raid_layout::mirror, 2}, 10, 1_GiB, physical_geometry{4096, 512, 512, 0, 0});
+    constexpr auto id = "fs/vol";
+    constexpr unsigned count = 1024;
+    constexpr auto stride = 8_KiB;
+    {
+        auto array = rig.create(8);
+        array->create_volume("vol", 8);
+        shora_fs fs(*array, "vol", mode::format, 512, 3);
+        array->set_index_cache_pages(id, 256);
+        auto ino = fs.create("sparse").ino;
+        for (unsigned i = 0; i < count; ++i)
+        {
+            fs.write(ino, i * stride, byte_buffer(4_KiB, 7));
+        }
+        fs.write(fs.create("dead").ino, 0, byte_buffer(2_MiB, 5));
+        fs.unlink("dead");
+        fs.sync();
+        array->checkpoint();
+        const auto old = fs.tree_stats();
+        const auto before = array->index_stats(id);
+        check(fs.extent_count(ino) == count, "walk fragmented tree");
+        const auto after = array->index_stats(id);
+        const auto warm = fs.tree_stats();
+        check(
+            warm.nodes_read - old.nodes_read == count && warm.slot_loads - old.slot_loads >= count / 2
+                && after.reads == before.reads
+                && after.hits - before.hits < (warm.slot_loads - old.slot_loads) * (before.height + 1),
+            "warm full walk verifies all extents with fewer radix lookups"
+        );
+
+        // Locate an extent leaf in the second half of the walk, well
+        // past the first few paths. Evict before each media fault.
+        const auto part = array->index_get(id, (2 + 7 * count / 8) * 2ULL).value();
+        auto damage = [&](std::size_t member)
+        {
+            auto& disk = *rig.metadata.media[member];
+            bool found = false;
+            for (auto& [key, page] : disk.pages)
+            {
+                if (!std::ranges::search(*page, std::string_view("tauSHORA-index-page")).empty()
+                    && !std::ranges::search(*page, part).empty())
+                {
+                    disk.corrupt((key + 1) * v9_media::page_size - 1);
+                    found = true;
+                }
+            }
+            check(found, "failed to find simulated extent leaf");
+            array->set_index_cache_pages(id, 1);
+            check(array->index_get(id, 0).has_value(), "evict the damaged page");
+            array->set_index_cache_pages(id, 256);
+        };
+        damage(0);
+        check(fs.extent_count(ino) == count, "single damaged leaf copy has a healthy peer");
+        damage(1);
+        const auto resets = fs.work_counters().resets;
+        const auto start = fs.tree_stats().nodes_read;
+        rejects([&] { fs.collect(); });
+        check(
+            fs.tree_stats().nodes_read > start + count / 2 && fs.work_counters().resets == resets,
+            "a failed independent audit must block even a dead source reset"
+        );
+        damage(1);
+        damage(0);
+        check(fs.collect() && fs.work_counters().resets == resets + 1, "retry from a fresh root after read failure");
+        array->set_index_cache_pages(id, 1);
+        const auto cold = array->index_stats(id);
+        check(
+            fs.extent_count(ino) == count && array->index_stats(id).reads - cold.reads >= count / 2,
+            "a tiny radix cache falls back to regular reads"
+        );
+        array->set_index_cache_pages(id, 256);
+        fs.truncate(ino, count / 2 * stride);
+        const auto other = fs.create("reuse").ino;
+        for (unsigned i = 0; i < count / 2; ++i)
+        {
+            fs.write(other, i * stride, byte_buffer(4_KiB, 9));
+        }
+        check(
+            fs.extent_count(ino) == count / 2 && fs.extent_count(other) == count / 2,
+            "overlay and reused slots belong to current roots only"
+        );
+        fs.sync();
+    }
+    rig.restart({0});
+    auto array = rig.open(false);
+    shora_fs fs(*array, "vol", mode::check);
+    const auto sparse = fs.lookup("sparse").value();
+    const auto other = fs.lookup("reuse").value();
+    check(
+        fs.extent_count(sparse.ino) == count / 2 && fs.extent_count(other.ino) == count / 2
+            && fs.read(sparse.ino, (count / 2 - 1) * stride, 4_KiB) == byte_buffer(4_KiB, 7)
+            && fs.read(other.ino, (count / 2 - 1) * stride, 4_KiB) == byte_buffer(4_KiB, 9),
+        "cacheless degraded restart after slot reuse"
+    );
+}
+
 void resize_zones(native_rig& rig, std::uint32_t blocks)
 {
     for (auto& m : rig.media)
@@ -1101,6 +1201,7 @@ void shorafs_tree_tests()
     large_extent(true);
     split_steps();
     sparse_tree();
+    walk_reuse();
     exhausted_split(false);
     exhausted_split(true);
     corruption();

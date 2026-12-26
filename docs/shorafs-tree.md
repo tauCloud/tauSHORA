@@ -184,3 +184,5 @@ software recovery checks, interrupted publications exposed an old or
 new complete file. After sync only the new contents were accepted.
 The packed case reopened without its staging device. Physical power loss
 and hardware performance are separate acceptance tests.
+
+[Per-walk leaf reuse](shorafs-extent-scan.md) reduces repeated radix lookups and measures both GC discovery and the pre-reset audit.

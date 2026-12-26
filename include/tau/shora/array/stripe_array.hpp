@@ -685,6 +685,12 @@ private:
     friend class storage_pool;
     friend class block_volume;
     friend class volume_view;
+    using pair_scan = paged_index::pair_scan;
+    std::optional<paged_index::index_pair> scan_index_pair(
+        const std::string& id,
+        std::uint64_t first,
+        pair_scan& scan
+    ) const;
     // Format 3 supplies unique, in-range keys under its index lease.
     // Test only space after a hypothetical checkpoint. Nothing is held.
     bool index_batch_fits(const std::string& id, std::span<const paged_index::index_change> changes) const;

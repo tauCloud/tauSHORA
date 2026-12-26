@@ -422,7 +422,7 @@ private:
     };
 
     mutable std::vector<verified_slot> tree_cache_;
-    std::array<std::uint8_t, 60> tree_slot(std::uint32_t slot) const;
+    std::array<std::uint8_t, 60> tree_slot(std::uint32_t slot, stripe_array::pair_scan* scan = nullptr) const;
     void load_tree(
         inode& item,
         std::uint32_t slot,
@@ -572,7 +572,7 @@ private:
     static std::uint32_t first_run(const inode& item);
     std::uint32_t next_slot(std::uint64_t ino) const;
     void load();
-    std::array<std::uint8_t, 60> read_slot(std::uint32_t slot) const;
+    std::array<std::uint8_t, 60> read_slot(std::uint32_t slot, stripe_array::pair_scan* scan = nullptr) const;
     byte_buffer context(
         std::uint32_t version,
         std::uint64_t next,

@@ -235,7 +235,7 @@ private:
     struct cached_node
     {
         page_ref ref;
-        index_node node;
+        std::shared_ptr<const index_node> node;
     };
 
     struct pending_write
@@ -295,7 +295,29 @@ private:
     std::optional<pending_capture> pending_;
     bool poisoned_ = false, cache_publications_ = false;
     mutable ranked_mutex mutex_{lock_rank::index};
-    std::optional<index_payload> lookup(std::uint64_t key, index_payload* next) const;
+
+    // One read-only shoraFS walk under a volume lease. A first descent
+    // always authenticates the full route from the current root.
+    struct pair_scan
+    {
+        std::uint64_t transaction;
+        std::size_t limit;
+        unsigned warmup = 128;
+
+        struct shortcut
+        {
+            std::weak_ptr<const index_node> page{};
+            bool overlay = false;
+        };
+
+        static constexpr std::size_t per_block = 256;
+        using block = std::array<shortcut, per_block>;
+        std::vector<std::unique_ptr<block>> blocks{};
+    };
+
+    std::optional<index_pair> read_pair(std::uint64_t first, pair_scan* scan) const;
+    pair_scan::shortcut* scan_slot(pair_scan& scan, std::uint64_t prefix) const;
+    std::optional<index_payload> lookup(std::uint64_t key, index_payload* next, pair_scan* scan = nullptr) const;
     void geometry();
     void check_growth(std::uint64_t limit, std::uint32_t pages) const;
     void grow_arena(std::uint64_t limit, std::uint32_t pages);
@@ -318,7 +340,11 @@ private:
     index_node read_node(const page_ref& ref, std::uint8_t level, std::uint64_t prefix, bool strict) const;
     // A reference is valid under mutex_ only until the next cache access.
     // A recursive operation must take a copy before visiting its child.
-    const index_node& cached(const page_ref& ref, std::uint8_t level, std::uint64_t prefix) const;
+    const std::shared_ptr<const index_node>& cached(
+        const page_ref& ref,
+        std::uint8_t level,
+        std::uint64_t prefix
+    ) const;
     index_node load(const page_ref& ref, std::uint8_t level, std::uint64_t prefix, bool strict = false) const;
     static void put_ref(encoder& e, const page_ref& ref);
     page_ref get_ref(decoder& d) const;

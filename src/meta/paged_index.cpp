@@ -392,7 +392,9 @@ void paged_index::set_cache_pages(std::size_t pages)
 
 void paged_index::remember(const page_ref& ref, const index_node& node) const
 {
-    cache_.push_front({ref, node});
+    // Allocate the page separately from the control block. A walk's
+    // weak references must not keep evicted page storage alive.
+    cache_.push_front({ref, std::make_unique<const index_node>(node)});
     try
     {
         cache_index_.emplace(ref, cache_.begin());
@@ -417,15 +419,19 @@ paged_index::index_node paged_index::load(
 ) const
 {
     // Scrub always rereads every physical copy, even for a warm tree.
-    return strict ? read_node(r, level, prefix, true) : cached(r, level, prefix);
+    return strict ? read_node(r, level, prefix, true) : *cached(r, level, prefix);
 }
 
-const paged_index::index_node& paged_index::cached(const page_ref& r, std::uint8_t level, std::uint64_t prefix) const
+const std::shared_ptr<const paged_index::index_node>& paged_index::cached(
+    const page_ref& r,
+    std::uint8_t level,
+    std::uint64_t prefix
+) const
 {
     if (auto it = cache_index_.find(r); it != cache_index_.end())
     {
         const auto& n = it->second->node;
-        require(n.level == level && n.prefix == prefix, errc::corrupt, "cached index path mismatch");
+        require(n->level == level && n->prefix == prefix, errc::corrupt, "cached index path mismatch");
         cache_.splice(cache_.begin(), cache_, it->second);
         ++hits_;
         return n;
@@ -628,8 +634,13 @@ std::optional<paged_index::index_payload> paged_index::get(std::uint64_t key) co
 
 std::optional<paged_index::index_pair> paged_index::get_pair(std::uint64_t first) const
 {
+    return read_pair(first, nullptr);
+}
+
+std::optional<paged_index::index_pair> paged_index::read_pair(std::uint64_t first, pair_scan* scan) const
+{
     index_payload second{};
-    auto value = lookup(first, &second);
+    auto value = lookup(first, &second, scan);
     if (!value)
     {
         return {};
@@ -637,7 +648,46 @@ std::optional<paged_index::index_pair> paged_index::get_pair(std::uint64_t first
     return index_pair{*value, second};
 }
 
-std::optional<paged_index::index_payload> paged_index::lookup(std::uint64_t key, index_payload* next) const
+paged_index::pair_scan::shortcut* paged_index::scan_slot(pair_scan& scan, std::uint64_t prefix) const
+{
+    // Only shortcut a tree that fits the decoded index budget, including
+    // its ancestors. Allocate on demand after the first small paths.
+    if (prefix >= scan.limit || scan.limit > cache_limit_ || used_ + overlay_pages_ > cache_limit_)
+    {
+        return nullptr;
+    }
+    if (scan.warmup)
+    {
+        --scan.warmup;
+        return nullptr;
+    }
+    constexpr auto width = pair_scan::per_block;
+    try
+    {
+        if (scan.blocks.empty())
+        {
+            scan.blocks.resize((scan.limit + width - 1) / width);
+        }
+        auto& block = scan.blocks[prefix / width];
+        if (!block)
+        {
+            block = std::make_unique<pair_scan::block>();
+        }
+        return &(*block)[prefix % width];
+    }
+    catch (const std::bad_alloc&)
+    {
+        scan.blocks.clear();
+        scan.limit = 0;
+        return nullptr;
+    }
+}
+
+std::optional<paged_index::index_payload> paged_index::lookup(
+    std::uint64_t key,
+    index_payload* next,
+    pair_scan* scan
+) const
 {
     std::scoped_lock lock(mutex_);
     require(!poisoned_, errc::unavailable, "index needs reassembly after interrupted publication");
@@ -646,6 +696,45 @@ std::optional<paged_index::index_payload> paged_index::lookup(std::uint64_t key,
     {
         require(key + 1 < key_limit_, errc::bounds, "second index key out of range");
         require((key & 63) != 63, errc::invalid, "index pair crosses a leaf");
+    }
+    const auto extract = [&](const index_node& leaf) -> std::optional<index_payload>
+    {
+        auto slot = static_cast<unsigned>(key & 63);
+        if (!(leaf.mask & (1ULL << slot)))
+        {
+            return {};
+        }
+        if (next)
+        {
+            if (!(leaf.mask & (1ULL << (slot + 1))))
+            {
+                return {};
+            }
+            *next = leaf.values[slot + 1];
+        }
+        return leaf.values[slot];
+    };
+    // The caller excludes logical mutations for this walk. The index
+    // lock covers each probe. A weak handle never pins a page or names
+    // its physical slot after eviction or a CoW generation change.
+    const auto wanted = key >> 6;
+    auto* entry = scan ? scan_slot(*scan, wanted) : nullptr;
+    if (entry)
+    {
+        if (entry->overlay)
+        {
+            // A concurrent checkpoint may have retired this overlay.
+            if (auto it = overlay_.find({0, wanted}); it != overlay_.end())
+            {
+                return extract(it->second.node);
+            }
+        }
+        else if (auto page = entry->page.lock())
+        {
+            require(!page->level && page->prefix == wanted, errc::corrupt, "cached index path mismatch");
+            ++hits_;
+            return extract(*page);
+        }
     }
     // The overlay holds a node and all its ancestors, so a lookup that leaves it never returns to it.
     auto ref = root_;
@@ -657,33 +746,35 @@ std::optional<paged_index::index_payload> paged_index::lookup(std::uint64_t key,
         if (auto it = overlay_.find({at, prefix}); it != overlay_.end())
         {
             n = &it->second.node;
+            if (!level && entry)
+            {
+                entry->overlay = true;
+            }
         }
         else if (ref.present())
         {
             // Copy only the selected child reference or payload before
             // the next iteration could evict this node.
-            n = &cached(ref, at, prefix);
+            const auto& page = cached(ref, at, prefix);
+            n = page.get();
+            if (!level && entry)
+            {
+                entry->overlay = false;
+                entry->page = page;
+            }
         }
         else
         {
             return {};
         }
+        if (!level)
+        {
+            return extract(*n);
+        }
         auto slot = static_cast<unsigned>((key >> (level * 6)) & 63);
         if (!(n->mask & (1ULL << slot)))
         {
             return {};
-        }
-        if (!level)
-        {
-            if (next)
-            {
-                if (!(n->mask & (1ULL << (slot + 1))))
-                {
-                    return {};
-                }
-                *next = n->values[slot + 1];
-            }
-            return n->values[slot];
         }
         ref = n->children[slot];
         prefix = (prefix << 6) | slot;
