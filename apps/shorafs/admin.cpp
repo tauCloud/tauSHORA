@@ -3,6 +3,7 @@
 #include <tau/shora/device/linux_zoned.hpp>
 #include "../common/fs_growth.hpp"
 #include "../common/fs_roster.hpp"
+#include "member_stats.hpp"
 #include "request_stats.hpp"
 
 #include <filesystem>
@@ -30,6 +31,7 @@ fs_admin::fs_admin(
     const std::string& socket,
     const char* directory,
     request_stats* requests,
+    const member_stats* members,
     unsigned uring_depth
 )
     : fs_(fs)
@@ -39,6 +41,7 @@ fs_admin::fs_admin(
     , volume_(std::move(volume))
     , physical_(physical)
     , requests_(requests)
+    , members_(members)
     , uring_depth_(uring_depth)
 {
     if (!socket.empty())
@@ -103,6 +106,12 @@ std::string fs_admin::command(const std::vector<std::string>& args)
 {
     require(args.size() >= 2 && args[0] == "fs", errc::invalid, "expected a filesystem command");
     const auto& op = args[1];
+    if (op == "member-io")
+    {
+        require(args.size() == 2, errc::invalid, "expected member-io without arguments");
+        require(members_ != nullptr, errc::unsupported, "mount with --member-stats to observe device I/O");
+        return members_->json();
+    }
     if (op == "requests")
     {
         const bool begin = args.size() == 3 && args[2] == "begin";

@@ -10,6 +10,8 @@ The writable mount extends its existing single stderr JSON object.
 Opted-in read-only mounts emit a single object containing worker, optional
 queue and request fields. Defaults preserve the old output, including
 silence on read-only mounts. The option makes no per-request log entries.
+For device-side timing on Linux, [member counters](linux-member-timing.md)
+can bracket these callback windows on the same mount.
 There is one stack sample per active callback, a fixed aggregate and one
 slowest sample per operation. A short statistics mutex protects updates
 after releasing the filesystem guard. No callback touches the statistics

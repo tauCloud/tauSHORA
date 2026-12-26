@@ -11,6 +11,7 @@
 #include "admin.hpp"
 #include "attributes.hpp"
 #include "fair_requests.hpp"
+#include "member_stats.hpp"
 #include "request_stats.hpp"
 
 #include <array>
@@ -953,6 +954,7 @@ struct frontend_options
     unsigned uring_depth = 0;
     std::unique_ptr<cli::fair_requests> fair;
     std::unique_ptr<cli::request_stats> stats;
+    std::unique_ptr<cli::member_stats> members;
     std::size_t read_ahead = 0;
     std::string admin;
 };
@@ -990,6 +992,10 @@ void begin_report(const frontend_options& frontend)
     {
         frontend.stats->append(out, frontend.uring_depth != 0);
     }
+    if (frontend.members)
+    {
+        out << R"(,"member_io":)" << frontend.members->json();
+    }
     std::cerr << out.str();
 }
 
@@ -1016,6 +1022,7 @@ fs_read_ahead::statistics serve(
         options.admin,
         directory,
         state.stats,
+        options.members.get(),
         options.uring_depth
     );
 #if FUSE_VERSION >= 312
@@ -1257,6 +1264,11 @@ int main(int argc, char** argv)
                 require(!frontend.parallel_reads, errc::invalid, "duplicate --parallel-reads");
                 frontend.parallel_reads = true;
             }
+            else if (op == "mount" && option == "--member-stats")
+            {
+                require(!frontend.members, errc::invalid, "duplicate --member-stats");
+                frontend.members = std::make_unique<cli::member_stats>();
+            }
             else if (op == "mount" && option == "--request-stats")
             {
                 require(!frontend.stats, errc::invalid, "duplicate --request-stats");
@@ -1374,6 +1386,7 @@ int main(int argc, char** argv)
             "read-only mount does not accept external caches or write scheduling"
         );
         require(!physical || (!merge_flushes && !writeback.early), errc::invalid, "file-only writeback options");
+        require(!frontend.members || physical, errc::invalid, "--member-stats requires --linux");
         require(
             (scratch.empty() || scratch != tier)
                 && (stripe_scratch.empty() || (stripe_scratch != scratch && stripe_scratch != tier)),
@@ -1395,7 +1408,8 @@ int main(int argc, char** argv)
             "NEW_FILE BYTES] "
             "[--batch-appends|--pipeline-writes [--append-window-mib N] [--defer-band-close]] "
             "[--tier-recent-writes] "
-            "[--pace-resets] [--trace-requests] [--request-stats] [--workers N] [--fuse-uring-depth N] "
+            "[--pace-resets] [--trace-requests] [--request-stats] [--member-stats] [--workers N] [--fuse-uring-depth "
+            "N] "
             "[--fair-requests|--adaptive-requests] [--read-ahead BYTES|--parallel-reads] "
             "[--nearby-mirror-reads] MEMBERS..."
         );
@@ -1457,8 +1471,12 @@ int main(int argc, char** argv)
                 );
                 shora_fs reader(source, argv[2], shora_fs::mode::check);
                 reader.configure_cache(cache_bytes, automatic);
+                if (frontend.members)
+                {
+                    frontend.members->start(probe.data);
+                }
                 serve(reader, source, argv[2], argv[3], frontend, physical);
-                if (frontend.stats || frontend.nearby_mirror_reads)
+                if (frontend.stats || frontend.nearby_mirror_reads || frontend.members)
                 {
                     begin_report(frontend);
                     std::cerr << "}\n";
@@ -1544,6 +1562,10 @@ int main(int argc, char** argv)
                 if (batch_appends)
                 {
                     fs.enable_append_batching(pipeline, append_window, defer_band_close);
+                }
+                if (frontend.members)
+                {
+                    frontend.members->start(devices.data);
                 }
                 const auto window = serve(fs, array, argv[2], argv[3], frontend, physical);
                 fs.sync();

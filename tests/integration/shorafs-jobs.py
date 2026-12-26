@@ -202,6 +202,7 @@ def exercise(binary, root, layout):
     old, new, extra = point / "seed", point / "log", point / "grown"
     with managed(cli, fs, original, point, root / "one") as (daemon, admin):
         admin("requests", reject=True)
+        admin("member-io", reject=True)
         require(admin("status")["job"] == "idle", "new volume has work")
         require(admin("status")["roster"] == roster[:4], "incorrect slot list")
         old.write_bytes(seed)

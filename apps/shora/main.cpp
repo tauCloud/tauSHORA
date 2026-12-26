@@ -19,6 +19,7 @@ void print_help()
            "  pool-block-inspect|pool-block-gc|pool-block-scrub ID GROUPS\n"
            "  fs admin SOCKET status|sync|scrub|pause|resume|cancel|replace SLOT PATH|grow OPTIONS\n"
            "  fs admin SOCKET requests [begin]   Inspect a live request timing window or start a new one\n"
+           "  fs admin SOCKET member-io          Read per-device operation times on Linux\n"
            "  fs media [--repair] MEMBERS...   Check or repair native replicas and data shards offline\n"
            "  fs status ID MEMBERS...   Inspect a shoraFS volume offline (JSON)\n"
            "  fs grow ID [--zones N] [--metadata-pages N] [--apply] MEMBERS...   Preview or commit absolute targets\n"

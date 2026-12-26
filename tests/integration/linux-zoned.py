@@ -168,6 +168,27 @@ def main():
         from concurrent.futures import ThreadPoolExecutor
         from shorafs import mounted, require
         fs = args.shorafs_only.resolve(strict=True)
+
+        def device_sample(sample, previous=None):
+            require(set(sample) == {"begin_ns", "inputs", "end_ns"} and
+                    0 < sample["begin_ns"] <= sample["end_ns"] and len(sample["inputs"]) == 4,
+                    "invalid member timing snapshot")
+            if previous:
+                require(sample["begin_ns"] >= previous["end_ns"], "member time moved backwards")
+            for index, device in enumerate(sample["inputs"]):
+                require(set(device) == {"data_read", "data_write", "data_fua", "metadata_read", "metadata_write",
+                                        "metadata_fua", "flush", "zone_report", "zone_open", "zone_close",
+                                        "zone_finish", "zone_reset"}, "missing Linux operation")
+                for name, op in device.items():
+                    require(set(op) == {"calls", "failures", "bytes", "failed_bytes", "total_ns", "max_ns"}
+                            and all(type(n) is int and n >= 0 for n in op.values()), "invalid operation counters")
+                    require(not op["failures"] and not op["failed_bytes"] and op["total_ns"] >= op["max_ns"]
+                            and (op["calls"] or not any(op.values())), "failed or inconsistent Linux operation")
+                    if previous:
+                        old = previous["inputs"][index][name]
+                        require(all(n >= old[k] for k, n in op.items()), "member counters moved backwards")
+            return sample
+
         for layout, (version, fmt) in itertools.product(("raid0", "raid10", "raid5", "raid6"), ((8, 2), (9, 3))):
             with ExitStack() as stack, tempfile.TemporaryDirectory() as work:
                 members = [stack.enter_context(scratch(4096, 12, max_open=8, max_active=8, conventional=4))[1]
@@ -197,10 +218,24 @@ def main():
                             and not point.is_mount(), "invalid deferred CLOSE accepted")
                 if version == 9:
                     pipeline += close
+                for flags in (["--member-stats"], ["--linux", "--member-stats", "--member-stats"]):
+                    bad = subprocess.run([fs, "mount", "files", point, *flags, *members],
+                                         capture_output=True, timeout=15)
+                    require(bad.returncode == 1 and b"--member-stats" in bad.stderr and
+                            not point.is_mount(), "invalid member timing accepted")
+                endpoint = Path(work) / "members"
+                timing = ["--member-stats", "--admin", endpoint]
                 file = point / "data"
                 expected = bytearray(bytes(range(256)) * 2048)
                 with mounted(fs, members, point, "--linux", *pipeline, "--stage", stage, "2097152",
-                             "--tier", tier, "--tier-direct", "--pace-resets", *staging) as proc:
+                             "--tier", tier, "--tier-direct", "--pace-resets", *staging, *timing) as proc:
+                    def snapshot():
+                        return json.loads(run("fs", "admin", endpoint, "member-io"))
+
+                    opening = device_sample(snapshot())
+                    bad = subprocess.run([binary, "fs", "admin", endpoint, "member-io", "begin"],
+                                         capture_output=True, timeout=15)
+                    require(bad.returncode > 0 and b"member-io" in bad.stderr, "member reset accepted")
                     if version == 9:
                         expected.clear()
                         with file.open("wb", buffering=0) as output, mmap.mmap(-1, 1048576) as buf:
@@ -221,6 +256,13 @@ def main():
                             expected[offset:offset + size] = payload
                             require(os.pread(handle.fileno(), size, offset) == payload, "read after write")
                         os.fsync(handle.fileno())
+                        done = device_sample(snapshot(), opening)
+                        for ops in done["inputs"]:
+                            require(ops["flush"]["calls"] and ops["flush"]["total_ns"]
+                                    and (ops["data_write"]["bytes"] or ops["data_fua"]["bytes"]),
+                                    "missing Linux write or flush")
+                        require(any(m["metadata_write"]["bytes"] + m["metadata_fua"]["bytes"]
+                                    for m in done["inputs"]), "missing shared metadata timing")
                         require(os.pwrite(handle.fileno(), b"z" * 4096, 0) == 4096, "volatile overwrite")
                     proc.kill()
                     require(proc.wait(timeout=10) == -9, "daemon did not stop")
@@ -232,7 +274,8 @@ def main():
                 subprocess.run([fs, "check", "files", "--linux", *members], check=True)
                 parallel = [*pipeline, "--workers", "4", "--parallel-reads", "--request-stats"] if version == 9 else []
                 report = Path(work) / "read.log"
-                with report.open("xb") as log, mounted(fs, members, point, "--linux", *parallel, stats=log):
+                with report.open("xb") as log, mounted(fs, members, point, "--linux", "--member-stats",
+                                                       *parallel, stats=log):
                     if parallel:
                         with file.open("rb", buffering=0) as src, ThreadPoolExecutor(4) as pool:
                             offsets = range(1048576, 3 * 1048576, 65536)
@@ -242,12 +285,24 @@ def main():
                     data = file.read_bytes()
                     require(data[4096:] == expected[4096:] and data[:4096] in (expected[:4096], b"z" * 4096),
                             "committed bytes lost without T1")
+                counts = json.loads(report.read_text().splitlines()[-1])
+                reads = device_sample(counts["member_io"])
+                require(any(m["data_read"]["bytes"] for m in reads["inputs"]), "no Linux reads measured")
                 if parallel:
-                    counts = json.loads(report.read_text().splitlines()[-1])
                     require(counts["defer_band_close"] == 1 and "append_window_bytes" not in counts,
                             "wrong deferred CLOSE settings")
                     require(counts["request_read_hints"] > 0 and counts["request_read_errors"] == 0,
                             "no successful Linux hint path")
+                if version == 9 and layout == "raid10":
+                    readonly = Path(work) / "ro.log"
+                    with readonly.open("xb") as log, mounted(fs, members, point, "--linux", "--read-only",
+                                                            "--member-stats", stats=log):
+                        require(file.read_bytes() == data, "changed member timing readback")
+                    ro = device_sample(json.loads(readonly.read_text().splitlines()[-1])["member_io"])
+                    require(any(m["data_read"]["bytes"] for m in ro["inputs"]) and
+                            all(not m[op]["calls"] for m in ro["inputs"] for op in
+                                ("metadata_write", "metadata_fua", "data_write", "data_fua", "zone_reset")),
+                            "incorrect read-only timing")
                 print("PASS", layout, f"v{version}/F{fmt} Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, "
                       "fsync, volatile overwrite, SIGKILL, T1 loss, check and remount", flush=True)
         return

@@ -45,6 +45,28 @@ measurement. There is no change to write order, persistence or recovery.
 
 ## Reading counters
 
+On a physical Linux FUSE mount add `--member-stats` to the existing
+`--linux` options. A read-only mount accepts the flag too. Sampling
+starts after assembly and filesystem initialization, just before
+starting maintenance and the FUSE loop. The final stderr object
+contains `member_io`, including final filesystem sync on a writable
+mount. The default output is unchanged.
+
+With an admin socket outside the mount, read the current counters
+without acquiring the foreground filesystem guard.
+
+```sh
+shora fs admin "$socket" member-io
+```
+
+The response contains `begin_ns`, `inputs` and `end_ns`. The timestamps
+bracket collection on the daemon's monotonic clock. Array entries
+follow the input path order at mount, which can differ from logical
+slot order. Each entry contains the twelve operation buckets. A
+replacement opened later does not inherit the input's counters.
+Use fresh mounts to compare different member sets. The response has
+no device identifiers and there is no reset command.
+
 The snapshot lock is private to one member and protects only numeric
 updates and copies. Nothing holds it across an I/O. Counters include
 attempts that completed before the snapshot. A request spanning two
@@ -52,6 +74,45 @@ samples contributes its entire duration to the second interval.
 Subtract cumulative counts, byte totals and total time. Never subtract
 maxima. An increased peak identifies the interval maximum. An unchanged
 peak is an upper bound.
+
+## Matching request windows
+
+Also enable `--request-stats` for the [S6 sampler](../benchmarks/hc620/s6member.py).
+Use a single controller for all measured work on a four-member mount.
+The controller takes a member snapshot before starting a callback
+window, then another after checking the window has drained. Pass
+the full daemon report after clean unmount. The verifier checks all
+callback counts against lifetime totals, the clock boundaries,
+monotonicity between windows and the final member sample.
+
+```python
+from s6member import MemberWindows
+
+capture = MemberWindows(cli, socket)
+with capture.phase("write"):
+    write_and_sync()
+with capture.phase("read"):
+    verify_file()
+# After unmount, stats is the daemon's final JSON object.
+record = capture.record(stats, ["write", "read"])
+```
+
+Store one record per line. To reproduce per-input results in
+nanoseconds from an archive with these phases, run
+
+```sh
+python3 benchmarks/hc620/s6member.py samples.jsonl.gz write read
+```
+
+Each row identifies the mount by file order and the input by its
+zero-based position. Equal `peak_min_ns` and `peak_max_ns` indicate
+an exact result. Otherwise the lower bound is the rounded-up mean
+and the upper bound is the smaller of the interval total and
+lifetime peak. Background I/O can occur outside the measured phases.
+The tool checks these gaps for consistent counters and excludes their
+work from both adjacent phases.
+
+## Guest checks
 
 The [member tests](../tests/device/device_test.cpp) check errors,
 short operations, enable transitions and concurrent sampling. The
@@ -68,3 +129,11 @@ assertions with the ring required. All 16 journal FUA writes used
 the ring. The adapter passed 123 checks at each sector size, 512
 and 4096 bytes. The same boot exercised ublk and pool recovery.
 The host's fallback-only queue run is excluded from those counts.
+
+The [mounted Linux tests](../tests/integration/linux-zoned.py) also
+passed on RAID0, RAID10, RAID5 and RAID6 with v8/Format 2 and
+v9/Format 3. The tests query real Linux member counters before and
+after sync, kill the daemon after a further volatile overwrite,
+discard the caches and check the file after reverse assembly. They
+also check final counters on a read-only RAID10 mount and reject a
+member snapshot reset. The backing devices in that VM are volatile.
