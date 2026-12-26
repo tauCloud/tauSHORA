@@ -97,3 +97,5 @@ count and the last letter selects default, FIFO or adaptive. To repeat
 the experiment use the named builds with the corresponding
 `--writers`, `--hot`, `--fair` or `--adaptive` options. Omit
 `--stage-tree-cache`. The clean tier and file read cache are disabled.
+
+[32 further runs](s6-sync-pairs.md) separate foreground lock waits from sync drains and checkpoints.
