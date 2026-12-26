@@ -53,7 +53,18 @@ shora_fs::fsck_report shora_fs::fsck(stripe_array& array, const std::string& vol
         report.complete = true;
         if (repair && report.planned)
         {
-            require(array.index_writable(checked.index_), errc::read_only, "fsck requires a writable index");
+            // This tree can finish enrollment before native/checksums.
+            // Match offline CLI admission even for direct library callers.
+            require(
+                array.redundancy_restored() && !array.maintenance_status() && !array.rebuild_status(),
+                errc::resource,
+                "finish native jobs before filesystem repair"
+            );
+            require(
+                array.writable() && array.index_writable(checked.index_),
+                errc::read_only,
+                "fsck repair requires a writable array and index"
+            );
             checked.writable_ = true;
             edit tx(checked);
             for (auto& [slot, payload] : scan.changes)

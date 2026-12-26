@@ -1,6 +1,7 @@
 #include <tau/shora/fs/shora_fs.hpp>
 #include "../support/cases.hpp"
 #include "../support/fixtures.hpp"
+#include "../support/v9.hpp"
 
 namespace tau::shora::test
 {
@@ -160,6 +161,68 @@ void repair_derived(std::uint32_t version)
     stripe_array array(checkpoint_store::assemble(rig.metadata.devices, false), rig.devices);
     check(shora_fs::fsck(array, volume).clean(), "repair survives missing mirror");
     verify(array, version);
+}
+
+void repair_admission()
+{
+    v9_rig rig({raid_layout::raid10, 4}, 12, 64_MiB, {4096, 32, 28, 0, 0});
+    array_options options;
+    options.index_cache_id = index_id;
+    options.index_cache_pages = 8192;
+    auto array = rig.create(5, 4096, options);
+    array->create_volume(volume, 4);
+    const byte_buffer bytes(128_KiB, 0x22);
+    {
+        shora_fs fs(*array, volume, mode::format, 32, 3);
+        fs.write(fs.create("a").ino, 0, bytes);
+        fs.sync();
+    }
+    damage(*array, 1, 59);
+    array->checkpoint();
+    const auto before = shora_fs::fsck(*array, volume);
+    check(before.complete && before.planned == 1, "missing derived repair");
+    const auto blocked = [&]
+    {
+        const auto events = rig.metadata.scheduler->events;
+        rejects([&] { shora_fs::fsck(*array, volume, true); });
+        const auto plan = shora_fs::fsck(*array, volume);
+        check(
+            plan.complete && plan.planned == 1 && plan.transaction == before.transaction
+                && events == rig.metadata.scheduler->events,
+            "refused repair modified a busy array"
+        );
+    };
+    rig.add_replacement(0);
+    array->begin_replacement(rig.replacements);
+    for (unsigned i = 0; !array->index_writable(index_id); ++i)
+    {
+        require(i < 128, errc::resource, "index enrollment stalled");
+        array->step_rebuild(64_KiB);
+    }
+    check(!array->writable(), "fixture skipped the checksum enrollment window");
+    blocked();
+    for (unsigned i = 0; !array->writable(); ++i)
+    {
+        require(i < 128, errc::resource, "checksum enrollment stalled");
+        array->step_rebuild(64_KiB);
+    }
+    array->pause_rebuild(true);
+    blocked();
+    array->pause_rebuild(false);
+    for (unsigned i = 0; !array->step_rebuild(64_KiB); ++i)
+    {
+        require(i < 128, errc::resource, "rebuild stalled");
+    }
+    array->begin_maintenance(stripe_maintenance_kind::scrub);
+    blocked();
+    array->cancel_maintenance();
+    const auto result = shora_fs::fsck(*array, volume, true);
+    check(result.clean() && result.repaired == 1 && result.transaction == before.transaction + 1, "repair after jobs");
+    auto cold = rig.fork(power_cut_policy::drop_all);
+    auto recovered = cold.open(false, options);
+    check(shora_fs::fsck(*recovered, volume).clean(), "accepted repair did not persist");
+    shora_fs fs(*recovered, volume, mode::check);
+    check(fs.read(2, 0, bytes.size()) == bytes, "repair following rebuild changed data");
 }
 
 void proof_chain()
@@ -359,6 +422,7 @@ void shorafs_fsck_tests()
 {
     repair_derived(2);
     repair_derived(3);
+    repair_admission();
     context_only();
     proof_chain();
     reject_unproven();

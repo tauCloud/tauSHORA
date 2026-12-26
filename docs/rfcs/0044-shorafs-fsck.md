@@ -70,7 +70,11 @@ the plan and sets `planned` to zero. Counts on incomplete scans can be partial.
 
 `shora_fs::fsck(array, volume, true)` recomputes the complete plan under its
 own lease. It accepts no external plan. If there are no changes it submits
-nothing. Otherwise the checker requires a writable index, publishes all
+nothing. Otherwise the checker requires an idle array with restored
+redundancy and writable checksum and filesystem indexes. In particular,
+a replacement may have enrolled the filesystem index before the checksum
+index. Inspection can still report the plan during that interval. Finish
+rebuild or maintenance before publishing a repair. The checker publishes all
 corrected pairs and the incremented context in one standard filesystem edit,
 flushes the array, discards the diagnostic view and runs a strict read-only
 check under the same lease. It allocates no new data or metadata slots,
