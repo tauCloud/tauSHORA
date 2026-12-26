@@ -270,6 +270,90 @@ class Maintenance(unittest.TestCase):
                 else:
                     self.assertEqual(record["worst_sync_runs"], "32" if data == modern else "")
 
+    def coverage(self):
+        self.staging()
+        self.fields += trace.OVERLAP
+        for r in self.rows:
+            # Admission splits the peer hold, between two distinct gaps.
+            r.update(dict.fromkeys(trace.OVERLAP, 0))
+            r.update(worst_request_gate_peer_ns=20_000, worst_request_guard_peer_ns=25_000,
+                     worst_request_peer_count=1, worst_request_peer_max_ns=45_000,
+                     worst_request_gate_other_gap_ns=20_000, worst_request_other_gap_count=1,
+                     worst_request_other_gap_max_ns=20_000, worst_request_guard_drain_gap_ns=35_000,
+                     worst_request_drain_gap_count=1, worst_request_drain_gap_max_ns=35_000)
+        self.write()
+
+    def test_wait_coverage(self):
+        self.coverage()
+        result = trace.metrics(trace.verify(self.csv))
+        self.assertEqual(result["worst_request_peer_max_ms"], .045)
+        self.assertEqual(result["worst_request_guard_drain_gap_ms"], .035)
+        # The worst request in the run waited in a single drain gap.
+        r = self.rows[1]
+        r.update(dict.fromkeys(trace.OVERLAP, 0))
+        r.update(request_max_us=170, worst_request_hold_us=70, worst_request_peers=0,
+                 worst_request_gate_drain_gap_ns=40_000, worst_request_guard_drain_gap_ns=60_000,
+                 worst_request_drain_gap_count=1, worst_request_drain_gap_max_ns=100_000)
+        self.write()
+        result = trace.metrics(trace.verify(self.csv))
+        self.assertEqual(result["worst_request_batch"], 2)
+        self.assertEqual(result["worst_request_peer_count"], 0)
+        self.assertEqual(result["worst_request_drain_gap_count"], 1)
+        self.assertEqual(result["worst_request_drain_gap_max_ms"], .1)
+
+    def test_coverage_boundaries(self):
+        self.coverage()
+        r = dict(self.rows[0])
+        r.update(dict.fromkeys(trace.OVERLAP, 0))
+        r.update(worst_request_peers=0, worst_request_gate_us=0, worst_request_guard_us=0,
+                 worst_request_wait_us=0)
+        trace.overlap(r)
+        # GC takes precedence over a simultaneous drain. Long durations
+        # are checked against the ten significant digits in the trace.
+        r.update(gap_gc=1, worst_request_gap_gc=1, worst_request_guard_gc_gap_ns=12_345_678_901,
+                 worst_request_gc_gap_max_ns=12_345_678_901, worst_request_gc_gap_count=1,
+                 worst_request_guard_us=12_345_678.90, worst_request_wait_us=12_345_678.90)
+        trace.overlap(r)
+        with self.assertRaisesRegex(ValueError, "missing final gap"):
+            trace.overlap(dict(r, worst_request_gap_gc=0))
+        with self.assertRaisesRegex(ValueError, "coverage guard"):
+            trace.overlap(dict(r, worst_request_guard_us=12_345_678.91))
+
+    def test_bad_coverage(self):
+        self.coverage()
+        for k, v in (("gate_peer_ns", 20_001), ("guard_peer_ns", -1), ("gate_other_gap_ns", "1.0"),
+                     ("peer_count", 0), ("peer_count", 2), ("peer_max_ns", 44_999),
+                     ("guard_gc_gap_ns", 1), ("drain_gap_count", 2), ("gc_gap_max_ns", 10)):
+            self.invalid(**{"worst_request_" + k: v})
+        # Correct totals cannot justify multiple pieces crossing admission.
+        self.invalid(worst_request_gate_drain_gap_ns=5_000, worst_request_guard_drain_gap_ns=30_000,
+                     worst_request_gate_other_gap_ns=15_000, worst_request_guard_other_gap_ns=5_000)
+        self.invalid(worst_request_other_gap_count=2, worst_request_other_gap_max_ns=10_000)
+        self.invalid(worst_request_gate_peer_ns=40_000, worst_request_guard_peer_ns=60_000,
+                     worst_request_peer_max_ns=100_000, worst_request_gate_other_gap_ns=0,
+                     worst_request_other_gap_count=0, worst_request_other_gap_max_ns=0,
+                     worst_request_guard_drain_gap_ns=0, worst_request_drain_gap_count=0,
+                     worst_request_drain_gap_max_ns=0)
+        self.write(self.fields[:-1])
+        with self.assertRaises(ValueError):
+            trace.verify(self.csv)
+
+    def test_coverage_legacy_zip(self):
+        self.coverage()
+        current = self.csv.read_bytes()
+        self.write(self.fields[:-len(trace.OVERLAP)])
+        self.assertNotIn("worst_request_peer_count", trace.metrics(trace.verify(self.csv)))
+        path = self.csv.with_suffix(".zip")
+        with zipfile.ZipFile(path, "w") as bundle:
+            for name, data in (("a", self.csv.read_bytes()), ("b", current)):
+                bundle.writestr(name + ".csv", data)
+                bundle.writestr(name + ".log", self.proof)
+        result = subprocess.run([sys.executable, "-B", trace.__file__, "--csv", str(path)],
+                                check=True, capture_output=True, text=True)
+        old, new = csv.DictReader(io.StringIO(result.stdout))
+        self.assertEqual(old["worst_request_guard_peer_ms"], "")
+        self.assertEqual(new["worst_request_guard_peer_ms"], "0.025")
+
     def test_queue(self):
         for key, value in (("fair", 1), ("grace_ms", 21), ("passes", 5000), ("pending_peak", 5),
                            ("pending_peak", 2), ("max_peers", 4096), ("peers_p99", 4),

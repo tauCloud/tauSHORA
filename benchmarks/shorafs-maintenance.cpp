@@ -4,6 +4,7 @@
 #include "../apps/shorafs/fair_requests.hpp"
 #include "v9-writeback.hpp"
 
+#include <array>
 #include <atomic>
 #include <charconv>
 #include <chrono>
@@ -13,6 +14,7 @@
 #include <iomanip>
 #include <iostream>
 #include <random>
+#include <span>
 
 #include <sys/resource.h>
 
@@ -97,8 +99,90 @@ struct event
     bool gap_gc = false, gap_drain = false, own_gc = false;
     unsigned writer = 0;
     unsigned peers = 0;
-    double gate_us = 0, guard_us = 0;
+    timer::time_point arrival{}, admitted{}, locked{}, held_until{};
+
+    double gate_us() const
+    {
+        return us(arrival, admitted);
+    }
+
+    double guard_us() const
+    {
+        return us(admitted, locked);
+    }
 };
+
+struct coverage
+{
+    std::uint64_t gate_ns = 0, guard_ns = 0, count = 0, max_ns = 0;
+
+    constexpr void add(timer::time_point first, timer::time_point last, const event& target)
+    {
+        first = std::max(first, target.arrival);
+        last = std::min(last, target.locked);
+        if (first >= last)
+        {
+            return;
+        }
+        const auto split = std::clamp(target.admitted, first, last);
+        const std::uint64_t gate = std::chrono::duration_cast<std::chrono::nanoseconds>(split - first).count();
+        const std::uint64_t guard = std::chrono::duration_cast<std::chrono::nanoseconds>(last - split).count();
+        gate_ns += gate;
+        guard_ns += guard;
+        ++count;
+        max_ns = std::max(max_ns, gate + guard);
+    }
+
+    bool operator==(const coverage&) const = default;
+};
+
+constexpr std::array labels{"peer", "gc_gap", "drain_gap", "other_gap"};
+using partition = std::array<coverage, labels.size()>;
+
+// The prefix is in guard acquisition order and ends with the target.
+// A gap belongs to the following acquisition. Its counters describe
+// progress anywhere in the gap, not necessarily in the clipped piece.
+constexpr partition overlap(std::span<const event> prefix)
+{
+    const auto& target = prefix.back();
+    partition result{};
+    auto prior = target.arrival;
+    for (const auto& e : prefix)
+    {
+        result[e.gap_gc ? 1 : e.gap_drain ? 2 : 3].add(prior, e.locked, target);
+        result[0].add(e.locked, e.held_until, target);
+        prior = e.held_until;
+    }
+    return result;
+}
+
+// Deterministic nanosecond fixtures. One wait starts inside a peer
+// hold and splits the next one. A mixed gap belongs to GC only.
+static_assert(
+    []
+    {
+        auto at = [](int n) { return timer::time_point{std::chrono::nanoseconds{n}}; };
+        std::array<event, 4> writes{
+            {{.locked = at(10), .held_until = at(20)},
+             {.gap_gc = true, .gap_drain = true, .locked = at(25), .held_until = at(40)},
+             {.gap_drain = true, .locked = at(48), .held_until = at(57)},
+             {.held_until = at(70)}}
+        };
+        const auto test = [&](int first, int split, int last)
+        {
+            auto& target = writes.back();
+            target.arrival = at(first);
+            target.admitted = at(split);
+            target.locked = at(last);
+            return overlap(writes);
+        };
+        return test(15, 31, 63) == partition{{{11, 18, 3, 15}, {5, 0, 1, 5}, {0, 8, 1, 8}, {0, 6, 1, 6}}}
+               && test(22, 24, 63)[1] == coverage{2, 1, 1, 3} && test(5, 5, 63)[3] == coverage{0, 11, 2, 6}
+               && test(50, 53, 57) == partition{{{3, 4, 1, 7}, {}, {}, {}}}
+               && test(57, 60, 63) == partition{{{}, {}, {}, {3, 3, 1, 6}}}
+               && test(57, 63, 63) == partition{{{}, {}, {}, {6, 0, 1, 6}}} && test(63, 63, 63) == partition{};
+    }()
+);
 
 struct interval
 {
@@ -116,6 +200,7 @@ struct interval
         work& previous,
         work& group,
         timer::time_point start,
+        timer::time_point admitted,
         timer::time_point locked,
         auto prepare,
         auto operation
@@ -140,14 +225,19 @@ struct interval
         work current{};
         current.add(before, previous);
         group.add(before, previous);
+        const auto wait = us(start, locked);
+        const auto held_until = timer::now();
         return {
-            us(start, locked),
-            us(locked, timer::now()),
-            us(begin, end),
-            gap.gc(),
-            gap.drained != 0,
-            current.gc(),
-            0
+            .wait = wait,
+            .hold = us(locked, held_until),
+            .service = us(begin, end),
+            .gap_gc = gap.gc(),
+            .gap_drain = gap.drained != 0,
+            .own_gc = current.gc(),
+            .arrival = start,
+            .admitted = admitted,
+            .locked = locked,
+            .held_until = held_until
         };
     }
 
@@ -169,7 +259,7 @@ struct interval
             times.clear();
             for (const auto& e : writes)
             {
-                times.push_back(e.*get);
+                times.push_back((e.*get)());
             }
             std::ranges::sort(times);
             std::cout << ',' << times[(calls * 99 + 99) / 100 - 1] << ',' << times.back();
@@ -300,7 +390,13 @@ void run(config c)
                      "worst_request_guard_us,worst_request_wait_us,worst_request_hold_us,worst_request_write_us,"
                      "worst_request_gap_gc,worst_request_gap_drain,worst_request_own_gc,"
                      "sync_dirty_before,sync_threshold_before,sync_threshold_after,sync_cost_ns_per_mib_before,"
-                     "sync_cost_ns_per_mib_after,sync_runs,sync_packed_runs,sync_packed_ranges\n";
+                     "sync_cost_ns_per_mib_after,sync_runs,sync_packed_runs,sync_packed_ranges";
+        for (const auto* name : labels)
+        {
+            std::cout << ",worst_request_gate_" << name << "_ns,worst_request_guard_" << name << "_ns,worst_request_"
+                      << name << "_count,worst_request_" << name << "_max_ns";
+        }
+        std::cout << '\n';
         sample previous(fs, *a, rig);
         work last(fs);
         auto start = timer::now();
@@ -343,14 +439,13 @@ void run(config c)
                         last,
                         row.foreground,
                         arrival,
+                        admitted,
                         locked,
                         [&] { stamp(update, serial + 1); },
                         [&] { fs.write(ino, offset, update); }
                     );
                     event.writer = id;
                     event.peers = index - seen;
-                    event.gate_us = us(arrival, admitted);
-                    event.guard_us = us(admitted, locked);
                     row.count.store(index + 1, std::memory_order_relaxed);
                 }
             };
@@ -404,6 +499,7 @@ void run(config c)
                 last,
                 row.sync,
                 arrival,
+                admitted,
                 locked,
                 [] {},
                 [&]
@@ -477,12 +573,16 @@ void run(config c)
                       << done.gc_plan_us - prior.gc_plan_us << ',' << done.gc_audit_us - prior.gc_audit_us << ','
                       << cpu;
             const auto& e = row.writes[worst];
-            std::cout << ',' << worst << ',' << e.writer << ',' << e.peers << ',' << e.gate_us << ',' << e.guard_us
+            std::cout << ',' << worst << ',' << e.writer << ',' << e.peers << ',' << e.gate_us() << ',' << e.guard_us()
                       << ',' << e.wait << ',' << e.hold << ',' << e.service << ',' << e.gap_gc << ',' << e.gap_drain
                       << ',' << e.own_gc << ',' << before.dirty << ',' << before.threshold << ',' << t.threshold << ','
                       << before.cost_ns_per_mib << ',' << t.cost_ns_per_mib << ',' << t.runs - before.runs << ','
-                      << t.packed_runs - before.packed_runs << ',' << t.packed_ranges - before.packed_ranges << '\n'
-                      << std::flush;
+                      << t.packed_runs - before.packed_runs << ',' << t.packed_ranges - before.packed_ranges;
+            for (const auto& part : overlap(std::span(row.writes).first(worst + 1)))
+            {
+                std::cout << ',' << part.gate_ns << ',' << part.guard_ns << ',' << part.count << ',' << part.max_ns;
+            }
+            std::cout << '\n' << std::flush;
             previous_passes = passes;
             previous = after;
         }

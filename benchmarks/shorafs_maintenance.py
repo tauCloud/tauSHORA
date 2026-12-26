@@ -30,6 +30,9 @@ REQUEST = ["worst_request_" + x for x in """index writer peers gate_us guard_us 
 hold_us write_us gap_gc gap_drain own_gc""".split()]
 STAGE = """sync_dirty_before sync_threshold_before sync_threshold_after sync_cost_ns_per_mib_before
 sync_cost_ns_per_mib_after sync_runs sync_packed_runs sync_packed_ranges""".split()
+KINDS = ("peer", "gc_gap", "drain_gap", "other_gap")
+OVERLAP = ["worst_request_" + field for k in KINDS
+           for field in (f"gate_{k}_ns", f"guard_{k}_ns", f"{k}_count", f"{k}_max_ns")]
 
 
 def check(ok, reason):
@@ -151,6 +154,42 @@ def worst_request(r):
           "invalid slow request class")
 
 
+def overlap(r):
+    def get(key):
+        return r["worst_request_" + key]
+
+    def reported_us(ns):
+        # The benchmark writes the original microsecond times with
+        # std::setprecision(10). Round only after summing integer ns.
+        return float(f"{ns / 1000:.10g}")
+
+    peers = get("peers")
+    limits = (peers, r["gap_gc"], r["gap_drain"], CALLS - r["gap_gc"] - r["gap_drain"])
+    gate = guard = gaps = split = 0
+    for k, limit in zip(KINDS, limits):
+        a, b = get("gate_" + k + "_ns"), get("guard_" + k + "_ns")
+        count, peak = get(k + "_count"), get(k + "_max_ns")
+        check(count <= limit and bool(a + b) == bool(count) == bool(peak), "invalid coverage count " + k)
+        if not count:
+            continue
+        # Each positive intersection contributes at least 1 ns. A piece
+        # spanning admission counts once, with its complete clipped length.
+        check(peak + count - 1 <= a + b <= count * peak, "invalid coverage peak " + k)
+        split += peak > max(a, b) or (a + peak - 1) // peak + (b + peak - 1) // peak > count
+        if k == "peer":
+            check(reported_us(peak) <= r["hold_max_us"], "peer coverage exceeds hold")
+        else:
+            gaps += count
+        gate += a
+        guard += b
+    check(split <= 1 and gaps <= peers + 1, "impossible wait partition")
+    if gaps > peers:
+        last = "gc" if get("gap_gc") else "drain" if get("gap_drain") else "other"
+        check(get(last + "_gap_count"), "missing final gap")
+    for phase, ns in (("gate", gate), ("guard", guard), ("wait", gate + guard)):
+        check(reported_us(ns) == get(phase + "_us"), "unbalanced coverage " + phase)
+
+
 def sync_stage(r, previous):
     # Both observations are inside the guard. Only the final sync sees
     # the dirty bytes left after any worker and writer publications.
@@ -182,7 +221,7 @@ def sync_stage(r, previous):
 def parse(reader, batches=None):
     fields = next(reader, [])
     full = FIELDS + QUEUE + SYNC + REQUEST
-    check(fields in (FIELDS, FIELDS + QUEUE, FIELDS + QUEUE + SYNC, full, full + STAGE),
+    check(fields in (FIELDS, FIELDS + QUEUE, FIELDS + QUEUE + SYNC, full, full + STAGE, full + STAGE + OVERLAP),
           "unexpected trace columns")
     rows = []
     for i, data in enumerate(reader, 1):
@@ -207,6 +246,8 @@ def parse(reader, batches=None):
             worst_request(r)
         if "sync_dirty_before" in r:
             sync_stage(r, rows[-1] if rows else None)
+        if OVERLAP[0] in r:
+            overlap(r)
         rows.append(r)
     check(rows and (batches is None or len(rows) == batches), "wrong batch count")
     check(6 <= len(rows) <= 16 if rows[0]["smoke"] else 34 <= len(rows) <= 256, "invalid trace length")
@@ -325,6 +366,12 @@ def metrics(rows):
             result["min_sync_threshold_" + side] = min(r["sync_threshold_" + side] for r in rows)
             result[f"sync_nonzero_cost_{side}_batches"] = sum(
                 r["sync_cost_ns_per_mib_" + side] > 0 for r in rows)
+    if OVERLAP[0] in first:
+        for field in OVERLAP:
+            if field.endswith("_ns"):
+                result[field[:-2] + "ms"] = round(request[field] / 1e6, 6)
+            else:
+                result[field] = request[field]
     return result
 
 

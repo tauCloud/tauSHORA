@@ -127,6 +127,44 @@ The comparison takes the matching fields from the first batch attaining
 `request_max_ms`, independently of the slowest sync. It converts the
 request times to milliseconds.
 
+### Coverage of the slowest write's wait
+
+For that same write, each batch now partitions the wait at the existing
+admission timestamp. `gate` covers arrival through admission. `guard`
+covers admission through acquisition of the foreground guard, including
+queue departure. Without a gate, admission equals arrival. No extra
+clock reads are needed. After the batch the benchmark walks writes in
+guard acquisition order through the selected write. It intersects each
+preceding measured hold and each intervening gap with these two
+half-open intervals.
+
+The fields `worst_request_gate_<kind>_ns` and
+`worst_request_guard_<kind>_ns` give integer nanoseconds of coverage.
+Sum across the four kinds to recover each phase, then divide by 1,000
+to compare with the existing microsecond fields (ten significant digits).
+
+* `peer` spans another writer's acquisition sample through the existing
+  end-of-hold sample, after in-lock accounting and just before unlocking.
+* `gc_gap`, `drain_gap` and `other_gap` classify the intervals between
+  measured holds. Each uses the following acquisition's work counters.
+  GC has priority, then drain alone, then neither. The first gap is
+  clipped at arrival and the last ends at the selected acquisition.
+
+`worst_request_<kind>_count` counts positive intersections with the
+whole wait. `worst_request_<kind>_max_ns` is the longest single such
+intersection. A segment spanning admission counts once, with its two
+pieces combined for the maximum. The original `worst_request_peers`
+samples the completion counter before timing arrival. A peer may finish
+before the wait starts, so that count can exceed the peer intersections.
+
+A gap can include unlock bookkeeping, scheduling delays or several
+worker turns. A GC or drain flag refers to progress somewhere in the
+full gap, possibly outside the measured overlap. These fields measure
+time coverage only. They cannot establish worker service time, device
+latency or a cause for the wait. The `--csv` summary converts the selected
+batch's coverage durations to milliseconds and keeps the counts unchanged.
+Comparisons with older traces leave unavailable measurements blank.
+
 ### Checkpoint window accounting
 
 The [checkpoint writer](../src/meta/checkpoint_store.cpp) groups
