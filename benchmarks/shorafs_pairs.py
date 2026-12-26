@@ -10,7 +10,8 @@ from pathlib import Path
 import shorafs_maintenance as trace
 
 PROFILES = ("u4f", "u4d", "u4a", "h4d", "h4f", "h4a", "u1d", "h1d")
-EXPERIMENTS = ("cache", "editor", "pace", "small-gc", "lead", "scan")
+SCANS = ("scan", "fragments", "forecast")
+EXPERIMENTS = ("cache", "editor", "pace", "small-gc", "lead", *SCANS)
 
 
 def schedule(experiment):
@@ -41,10 +42,17 @@ def validate(experiment, name, rows, expected):
                                  int(profile[2] == "a"), int(cache == "on"), int(experiment == "small-gc")),
                 f"{name} wrong workload or edit cache")
     trace.check("worst_request_index" in r, f"{name} missing request details")
-    trace.check(("sync_dirty_before" in r) == (experiment in ("pace", "small-gc", "lead", "scan")),
+    trace.check(("sync_dirty_before" in r) == (experiment in ("pace", "small-gc", "lead", *SCANS)),
                 f"{name} wrong stage instrumentation")
-    trace.check((trace.OVERLAP[0] in r) == (experiment == "scan"),
+    trace.check((trace.OVERLAP[0] in r) == (experiment in SCANS),
                 f"{name} wrong admission instrumentation")
+    trace.check((trace.PLANS[0] in r) == (experiment in ("fragments", "forecast")),
+                f"{name} wrong discovery instrumentation")
+    trace.check((trace.PREDICTIONS[0] in r) == (experiment == "forecast"),
+                f"{name} wrong prediction instrumentation")
+    if experiment in ("fragments", "forecast") and arm == "old":
+        inactive = trace.PLANS[1:] if experiment == "fragments" else trace.PREDICTIONS
+        trace.check(not any(row[k] for row in rows for k in inactive), f"{name} active optimization in control")
     return profile, cache if experiment != "cache" else "paired", arm, index
 
 
@@ -85,6 +93,10 @@ def summary(group, runs):
         for field in ("peers", "gate_ms", "guard_ms", "hold_ms"):
             key = "worst_request_" + field
             record[key] = slow[key]
+    if trace.PLANS[0] in stats[0]:
+        record.update({k: total(k) for k in trace.PLANS + trace.PREDICTIONS if k in stats[0]})
+        for key in ("gc_plan_ms", "gc_audit_ms"):
+            record[key] = round(total(key), 6)
     return record
 
 
@@ -125,6 +137,12 @@ def tails(group, runs):
         out["worst_sync_" + part + "_ms"] = ms(s["sync_" + part + "_us"])
     for part in ("drain", "barrier", "checkpoint", "cpu"):
         out["worst_sync_" + part + "_ms"] = s["sync_" + part + "_ns"] / 1e6
+    if trace.PLANS[0] in rows[0]:
+        for key in trace.PLANS + trace.PREDICTIONS:
+            if key in rows[0]:
+                out[key] = sum(r[key] for r in rows)
+        for phase in ("gc_plan", "gc_audit"):
+            out[phase + "_ms"] = ms(sum(r[phase + "_us"] for r in rows))
     return out
 
 

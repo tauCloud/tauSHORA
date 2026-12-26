@@ -23,7 +23,7 @@ def fixture(config, fields=FIELDS, change=None):
     mib = trace.MIB
     fair, adaptive = int(profile.endswith("f")), int(profile.endswith("a"))
     writers = int(profile[1])
-    r = dict.fromkeys(FIELDS, 0)
+    r = dict.fromkeys(FIELDS + trace.PLANS + trace.PREDICTIONS, 0)
     r.update(hot=int(profile.startswith("h")), writers=writers, calls=4096, total_ms=2000, MiB_s=8,
              wait_p99_us=1, hold_p99_us=7, hold_max_us=10, write_p99_us=6, write_max_us=8, request_p99_us=8,
              writer_streak=4096 // writers, write_other_max_us=8, guard_p99_us=1,
@@ -101,6 +101,22 @@ class Scan(unittest.TestCase):
         self.assertEqual(mid["own_write_pct"], 6)
         self.assertEqual(mid["own_other_hold_pct"], 10)
         self.assertEqual(mid["gate_other_gap_pct"], 0)
+
+    def test_planning_counts(self):
+        for name, extra in (("fragments", []), ("forecast", trace.PREDICTIONS)):
+            fields = FIELDS + trace.PLANS + extra
+            self.pack((k, fixture(v, fields, {"gc_full_plans": 1, "gc_plan_us": 25,
+                                              "sync_gc_plan_us": 25, "sync_gc_us": 50}), PROOF)
+                      for k, v in self.plan.items())
+            with self.assertRaisesRegex(ValueError, "instrumentation"):
+                scan.collect(self.path)
+            self.assertEqual(len(scan.collect(self.path, name)), 6144)
+            for pooled in (False, True):
+                records = pairs.compare(name, self.path, by_region=pooled)
+                for item in records:
+                    count = 16 if pooled else 2
+                    self.assertEqual((item["gc_full_plans"], item["gc_plan_ms"]), (count, 0.025 * count))
+                    self.assertEqual("gc_predictions" in item, bool(extra))
 
     def test_invalid_or_incomplete(self):
         name, config = next(iter(self.plan.items()))

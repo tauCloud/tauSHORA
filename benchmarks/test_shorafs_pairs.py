@@ -38,7 +38,7 @@ class Schedules(unittest.TestCase):
                 pairs.compare("lead", Path("missing"), by_region=True)
 
     def test_design(self):
-        for exp, size in zip(pairs.EXPERIMENTS, (32, 64, 64, 8, 64, 64), strict=True):
+        for exp, size in zip(pairs.EXPERIMENTS, (32, 64, 64, 8, 64, 64, 64, 64), strict=True):
             with self.subTest(exp=exp):
                 schedule = pairs.schedule(exp)
                 self.assertEqual(len(schedule), size)
@@ -47,10 +47,14 @@ class Schedules(unittest.TestCase):
                                stage_tree_cache=int(cache == "on"), fair=int(profile[2] == "f"),
                                adaptive=int(profile[2] == "a"), smoke=int(exp == "small-gc"),
                                worst_request_index=1)
-                    if exp in ("pace", "small-gc", "lead", "scan"):
+                    if exp in ("pace", "small-gc", "lead", "scan", "fragments", "forecast"):
                         row["sync_dirty_before"] = 0
-                    if exp == "scan":
+                    if exp in ("scan", "fragments", "forecast"):
                         row.update(dict.fromkeys(pairs.trace.OVERLAP, 0))
+                    if exp in ("fragments", "forecast"):
+                        row.update(dict.fromkeys(pairs.trace.PLANS, 0))
+                    if exp == "forecast":
+                        row.update(dict.fromkeys(pairs.trace.PREDICTIONS, 0))
                     group = pairs.validate(exp, key, [row], schedule)
                     self.assertEqual(group, (profile, "paired" if exp == "cache" else cache, arm, i))
                 self.assertFalse(schedule)
@@ -70,6 +74,15 @@ class Schedules(unittest.TestCase):
                 pairs.validate(exp, "u4f-off-0-old", [row], pairs.schedule(exp))
         stage = dict(row, sync_dirty_before=0)
         overlap = dict(stage, **dict.fromkeys(pairs.trace.OVERLAP, 0))
+        plans = dict(overlap, **dict.fromkeys(pairs.trace.PLANS, 0))
+        predicted = dict(plans, **dict.fromkeys(pairs.trace.PREDICTIONS, 0))
+        for exp, bad in (("scan", plans), ("fragments", overlap), ("fragments", predicted), ("forecast", plans)):
+            with self.subTest(exp=exp), self.assertRaisesRegex(ValueError, "instrumentation"):
+                pairs.validate(exp, "u4f-off-0-old", [bad], pairs.schedule(exp))
+        for exp, valid, key in (("fragments", plans, "gc_fragment_plans"),
+                                ("forecast", predicted, "gc_predictions")):
+            with self.subTest(exp=exp), self.assertRaisesRegex(ValueError, "optimization in control"):
+                pairs.validate(exp, "u4f-off-0-old", [valid, dict(valid, **{key: 1})], pairs.schedule(exp))
         for exp, bad in (("lead", overlap), ("scan", stage)):
             with self.subTest(exp=exp), self.assertRaisesRegex(ValueError, "admission instrumentation"):
                 pairs.validate(exp, "u4f-off-0-old", [bad], pairs.schedule(exp))

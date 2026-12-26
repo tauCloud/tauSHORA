@@ -48,14 +48,15 @@ def sample(name, group, row):
                 peers=worst("peers"), own_gc=worst("own_gc"), total=total, **parts)
 
 
-def collect(path):
+def collect(path, experiment="scan"):
     """Require the entire scan schedule and all recovery proofs before publication."""
     check(path.suffix == ".zip", "expected a scan ZIP")
-    expected = pairs.schedule("scan")
+    check(experiment in pairs.SCANS, "expected a scan schedule")
+    expected = pairs.schedule(experiment)
     seen, result = set(), []
     for filename, rows in trace.traces(path, BATCHES):
         name = Path(filename).stem
-        group = pairs.validate("scan", name, rows, expected)
+        group = pairs.validate(experiment, name, rows, expected)
         # Distinct names alone do not prove two repeats were measured.
         digest = hashlib.sha256()
         for row in rows:
@@ -99,12 +100,13 @@ def summarize(samples, pooled=False):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
+    parser.add_argument("--experiment", choices=pairs.SCANS, default="scan")
     output = parser.add_mutually_exclusive_group()
     output.add_argument("--samples", action="store_true", help="show each batch peak with its trace and write index")
     output.add_argument("--pooled", action="store_true", help="combine workload and edit-cache profiles by variant")
     args = parser.parse_args()
     try:
-        verified = collect(args.archive)
+        verified = collect(args.archive, args.experiment)
         rows = list(details(verified) if args.samples else summarize(verified, args.pooled))
     except (ValueError, OSError, OverflowError, csv.Error, zipfile.BadZipFile, RuntimeError) as exc:
         parser.error(str(exc))
