@@ -1,3 +1,4 @@
+#include <tau/shora/fs/jobs.hpp>
 #include <tau/shora/fs/maintenance.hpp>
 #include "../support/cases.hpp"
 #include "../support/v9.hpp"
@@ -138,6 +139,58 @@ void pending_append()
     auto a = rig.open(false);
     shora_fs fs(*a, "files", access::check);
     check(fs.read(2, 0, bytes.size()) == bytes, "growth acknowledged a volatile append");
+}
+
+void failed_growth()
+{
+    v9_rig rig({raid_layout::raid10, 4}, 12, 64_MiB, geometry);
+    array_options options;
+    options.index_cache_id = "fs/files";
+    options.index_cache_pages = 8192;
+    const byte_buffer durable(4_KiB, 0x12);
+    auto a = rig.create(5, 4096, options);
+    a->create_volume("files", 4);
+    shora_fs fs(*a, "files", access::format, 32, 3);
+    fs.enable_staging(scratch());
+    fs.enable_append_batching(true);
+    const auto ino = fs.create("payload").ino;
+    fs.write(ino, 0, durable);
+    fs.sync();
+    fs.cache_file(ino, shora_fs::selection::pin);
+    const auto fails_io = [](auto action)
+    {
+        try
+        {
+            action();
+        }
+        catch (const error& e)
+        {
+            check(e.code == errc::io, "expected a native I/O error");
+            return;
+        }
+        check(false, "request accepted after failed growth publication");
+    };
+    {
+        fs_maintenance worker(fs);
+        auto hold = worker.acquire();
+        fs_jobs jobs(fs);
+        auto& scheduler = *rig.metadata.scheduler;
+        scheduler.plan = fault_plan{scheduler.events, fault_kind::io_error, 0};
+        fails_io([&] { fs.grow(6, 128); });
+        check(a->poisoned() && jobs.status().failed && !jobs.status().writable, "growth failure was not fenced");
+        fails_io([&] { jobs.wait_writable(hold); });
+        fails_io([&] { fs.require_live(); });
+        fails_io([&] { fs.read(ino, 0, durable.size()); });
+        fails_io([&] { fs.cache_file(ino, shora_fs::selection::prefetch); });
+        fails_io([&] { fs.write(ino, 0, byte_buffer(4_KiB, 0x88)); });
+        fails_io([&] { fs.write(ino, durable.size(), byte_buffer(128_KiB, 0x88)); });
+        fails_io([&] { fs.sync(); });
+        check(!fs.staging_stats().dirty && fs.stat(ino)->size == durable.size(), "volatile state advanced");
+    }
+    auto cold = rig.fork(power_cut_policy::drop_all);
+    auto recovered = cold.open(false, options);
+    shora_fs after(*recovered, "files", access::check);
+    check(after.read(ino, 0, 256_KiB) == durable, "failed growth changed the synced prefix or exposed a later write");
 }
 
 void rejected()
@@ -352,6 +405,7 @@ void shorafs_growth_tests()
     if (!per_request_durability)
     {
         pending_append();
+        failed_growth();
     }
     rejected();
     legacy_budget();

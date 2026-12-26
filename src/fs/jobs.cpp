@@ -17,8 +17,16 @@ bool ready(const stripe_array& array, const std::string& index)
 }
 } // namespace
 
+void shora_fs::require_live() const
+{
+    // Volatile windows can otherwise serve reads and accept writes without
+    // touching native media after a failed foreground publication.
+    require(!array_.poisoned(), errc::io, "native array needs reassembly");
+}
+
 void shora_fs::require_writable() const
 {
+    require_live();
     require(writable_, errc::read_only, "read-only filesystem");
     require(!job_failed_, errc::io, "native job failed, reassemble before writing");
     require(!enrolling_, errc::resource, "native replacement enrollment in progress");
@@ -56,7 +64,7 @@ fs_job_status fs_jobs::status() const
     auto& array = fs_.array_;
     fs_job_status s;
     s.enrolling = fs_.enrolling_;
-    s.failed = fs_.job_failed_;
+    s.failed = fs_.job_failed_ || array.poisoned();
     s.writable = fs_.writable_ && !s.enrolling && !s.failed && !fs_.stop_waiters_ && ready(array, fs_.index_);
     s.zones = array.logical_zone_count();
     if (auto r = array.rebuild_status())

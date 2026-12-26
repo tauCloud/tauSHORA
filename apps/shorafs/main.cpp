@@ -90,6 +90,7 @@ void request(fuse_req_t req, F fn, bool writes = false) noexcept
             // or taking any references into the inode graph.
             fs_jobs(state.fs).wait_writable(hold);
         }
+        state.fs.require_live();
         if (state.trace)
         {
             state.entered = entered;

@@ -66,6 +66,9 @@ public:
         return nodes_.size();
     }
 
+    // Also check before serving a frontend cache hit without calling read().
+    void require_live() const;
+
     bool writable() const
     {
         return writable_;

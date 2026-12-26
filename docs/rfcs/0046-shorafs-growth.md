@@ -85,12 +85,14 @@ includes sync, checking the conventional extension and checkpoint I/O.
 
 Before certification an exception restores the old dimensions in memory.
 An ambiguous device failure can poison the native instance. Stop using
-that instance and reassemble from the members. Recovery selects a complete
-old or expanded checkpoint. An acknowledged resize requires the expanded
-one. Check read-only first, complete normal member repair if required,
-then repeat the same absolute targets on a healthy writable array. Never
-increment the requested size on retry. Growth does not override the
-degraded-write prohibition.
+that instance and reassemble from the members. A poisoned array fences
+foreground I/O, including read-ahead hits, pinned reads, staged overwrites
+and buffered appends that could otherwise avoid a native request.
+Recovery selects a complete old or expanded checkpoint. An acknowledged
+resize requires the expanded one. Check read-only first, complete normal
+member repair if required, then repeat the same absolute targets on a
+healthy writable array. Never increment the requested size on retry.
+Growth does not override the degraded-write prohibition.
 
 ## Validation
 
@@ -108,3 +110,10 @@ geometry, file bytes and inode attributes after cold assembly, then with
 two members absent. It restores healthy membership as needed, retries,
 checks idempotence, writes and reopens. The test rotates volatile-write
 policies across cases. See [the software evidence](../evidence/s5-shorafs-growth.log).
+
+The mounted RAID10 regression `failed_growth` pins a committed page,
+then injects an I/O failure during native growth publication. After the
+array requires reassembly, the write gate, pinned read, prefetch, staged
+overwrite, buffered append and sync must return I/O errors. The dirty
+count and file size remain unchanged. A read-only assembly with volatile
+writes discarded must recover only the committed page.
