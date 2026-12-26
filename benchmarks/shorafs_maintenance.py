@@ -1,0 +1,169 @@
+"""Verify fs_maintenance benchmark CSV files and their matching stderr logs."""
+
+import argparse
+import csv
+import math
+import re
+from pathlib import Path
+
+MIB = 1 << 20
+CALLS = 4096
+ACTORS = ("worker", "writer", "sync")
+FIELDS = """smoke hot writers batch calls total_ms MiB_s wait_p99_us wait_max_us wait_ge_s
+hold_p99_us hold_max_us hold_ge_s write_p99_us write_max_us write_ge_s request_p99_us
+request_max_us request_ge_s writer_streak max_peers busy_streak gap_gc gap_drain write_gc
+wait_gc_max_us wait_drain_max_us wait_other_max_us write_gc_max_us write_other_max_us
+sync_wait_us sync_hold_us sync_us sync_gap_gc sync_gap_drain sync_gc""".split()
+FIELDS += [actor + "_" + k for actor in ACTORS
+           for k in ("slices", "resets", "blocking", "moved", "drained", "proactive", "gc_us")]
+FIELDS += """capacity live written staged replaced stage_peak stage_paced raid_staged gc_plan_us
+gc_audit_us drain_ns barrier_ns checkpoint_ns member_data_bytes member_meta_bytes peak_kib""".split()
+QUEUE = """fair adaptive grace_ms pending_peak passes sync_gate_us peers_p99 peers_ge_writers
+gate_p99_us gate_max_us guard_p99_us guard_max_us""".split()
+
+
+def check(ok, reason):
+    if not ok:
+        raise ValueError(reason)
+
+
+def number(key, value):
+    floating = key in ("total_ms", "MiB_s") or key.endswith("_us")
+    if not floating:
+        check(re.fullmatch("[0-9]+", value), "expected integer " + key)
+    x = float(value) if floating else int(value)
+    check(x >= 0 and math.isfinite(x), "invalid " + key)
+    return x
+
+
+def timings(r):
+    ms = r["total_ms"]
+    check(ms > 0 and math.isclose(r["MiB_s"], 16000 / ms, rel_tol=1e-8), "invalid throughput")
+    for k in ("wait", "hold", "write", "request"):
+        peak, tail, slow = r[k + "_max_us"], r[k + "_p99_us"], r[k + "_ge_s"]
+        check(0 <= tail <= peak <= 1000 * ms + 0.01 and slow <= CALLS, "invalid timing " + k)
+        check((slow > 0) == (peak >= 1e6) and (slow > CALLS // 100) == (tail >= 1e6),
+              "invalid slow count " + k)
+    for suffix in ("_max_us", "_p99_us", "_ge_s"):
+        check(r["write" + suffix] <= r["hold" + suffix] <= r["request" + suffix]
+              and r["wait" + suffix] <= r["request" + suffix], "invalid lock accounting")
+    check(r["write_p99_us"] > 0 and r["write_max_us"] > 0, "missing write time")
+    check(r["request_max_us"] <= r["wait_max_us"] + r["hold_max_us"] + 0.01, "invalid request peak")
+    check(r["wait_max_us"] == max(r["wait_" + k + "_max_us"] for k in ("gc", "drain", "other"))
+          and r["write_max_us"] == max(r["write_gc_max_us"], r["write_other_max_us"]), "invalid classes")
+    check(0 < r["sync_us"] <= r["sync_hold_us"]
+          and r["sync_wait_us"] + r["sync_hold_us"] <= 1000 * ms + 0.01, "invalid sync time")
+
+
+def queue(r, previous_peak):
+    enabled = r["fair"] + r["adaptive"]
+    writers = r["writers"]
+    check(enabled <= 1 and (not enabled or writers >= 2), "invalid gate")
+    check(r["grace_ms"] == 20 * r["adaptive"] and r["passes"] <= CALLS * r["adaptive"],
+          "invalid grace policy")
+    check(max(previous_peak, enabled) <= r["pending_peak"] <= writers * enabled,
+          "invalid queue high water")
+    check(r["peers_p99"] <= r["max_peers"] and r["peers_ge_writers"] <= CALLS
+          and (r["peers_ge_writers"] > 0) == (r["max_peers"] >= writers)
+          and (r["peers_ge_writers"] > CALLS // 100) == (r["peers_p99"] >= writers), "peer distribution")
+    for kind in ("gate", "guard"):
+        check(r[kind + "_p99_us"] <= r[kind + "_max_us"] <= r["wait_max_us"]
+              and r[kind + "_p99_us"] <= r["wait_p99_us"], "invalid " + kind)
+    check(r["gate_max_us"] + r["guard_max_us"] + 0.01 >= r["wait_max_us"]
+          and r["sync_gate_us"] <= r["sync_wait_us"], "invalid delay split")
+    if not enabled:
+        check(r["sync_gate_us"] == r["gate_max_us"] == 0
+              and r["guard_p99_us"] == r["wait_p99_us"], "delay without gate")
+
+
+def work(r, written, zone):
+    def total(metric):
+        return sum(r[a + "_" + metric] for a in ACTORS)
+
+    check(r["sync_gc"] <= 1 and r["sync_gap_gc"] <= 1 and r["sync_gap_drain"] <= 1
+          and r["gap_gc"] + r["gap_drain"] <= CALLS and r["write_gc"] <= CALLS, "invalid work counts")
+    gc_counts = (r["gap_gc"] + r["sync_gap_gc"], r["write_gc"], r["sync_gc"])
+    for a, count in zip(ACTORS, gc_counts):
+        turns = r[a + "_slices"] + r[a + "_blocking"]
+        check(bool(count) == bool(turns) and count <= turns and r[a + "_resets"] <= turns,
+              "invalid GC attribution " + a)
+        check(turns or not (r[a + "_moved"] or r[a + "_gc_us"]), "unattributed move")
+        check(not (r[a + "_drained"] % 4096 or r[a + "_moved"] % 4096), "unaligned bytes")
+    check(total("proactive") == r["worker_proactive"]
+          and bool(r["worker_proactive"]) == bool(r["worker_drained"])
+          and r["gap_drain"] + r["sync_gap_drain"] <= r["worker_proactive"] <= r["worker_drained"] // 4096
+          and r["stage_paced"] <= r["writer_drained"] // 4096, "invalid drain attribution")
+    check(r["gc_plan_us"] + r["gc_audit_us"] <= total("gc_us"), "invalid GC time")
+    check(r["staged"] == 16 * MIB == r["replaced"] + total("drained"), "unbalanced staging")
+    # These traces relocate sealed sources and publish page-aligned updates.
+    check(r["live"] == 38 * zone and r["capacity"] == 40 * zone
+          and r["live"] <= r["written"] <= r["capacity"], "invalid capacity")
+    check(written + total("drained") + total("moved") - total("resets") * zone == r["written"],
+          "incorrect space accounting")
+
+
+def parse(reader, batches=None):
+    fields = next(reader, [])
+    check(fields in (FIELDS, FIELDS + QUEUE), "unexpected trace columns")
+    rows = []
+    for i, data in enumerate(reader, 1):
+        check(i <= 256, "too many rows")
+        r = {k: number(k, v) for k, v in zip(fields, data, strict=True)}
+        check(r["smoke"] <= 1 and r["hot"] <= 1 and r["writers"] in (1, 2, 4, 8), "invalid workload")
+        check(r["batch"] == i and r["calls"] == CALLS, "unexpected batch")
+        if rows:
+            check(all(r.get(k) == rows[0].get(k) for k in ("smoke", "hot", "writers", "fair", "adaptive")),
+                  "mixed workloads")
+        quota = CALLS // r["writers"]
+        check(r["max_peers"] <= CALLS - quota and 1 <= r["writer_streak"] <= quota
+              and r["busy_streak"] <= CALLS, "writer accounting")
+        timings(r)
+        if "fair" in r:
+            queue(r, rows[-1]["pending_peak"] if rows else 0)
+        work(r, rows[-1]["written"] if rows else r["live"], (64 if r["smoke"] else 512) * MIB)
+        rows.append(r)
+    check(rows and (batches is None or len(rows) == batches), "wrong batch count")
+    check(6 <= len(rows) <= 16 if rows[0]["smoke"] else 34 <= len(rows) <= 256, "invalid trace length")
+    return rows
+
+
+def verify(path, batches=None):
+    check(path.read_bytes().endswith(b"\n"), "incomplete final row")
+    with path.open(newline="", encoding="utf8") as stream:
+        rows = parse(csv.reader(stream, strict=True), batches)
+    proof = path.with_suffix(".log").read_text(encoding="utf8")
+    lines = proof.splitlines()
+    check(proof.endswith("\n") and len(lines) >= 2, "incomplete recovery log")
+    resets, moved, blocked = (sum(r[a + "_" + k] for r in rows for a in ACTORS)
+                              for k in ("resets", "moved", "blocking"))
+    drains = sum(r["worker_proactive"] for r in rows)
+    check(resets and moved and lines[0] ==
+          f"GC resets={resets} moved={moved} blocked={blocked} worker drains={drains}", "bad GC proof")
+    check(lines[1] == f"PASS {CALLS * len(rows)} updates, all {rows[0]['live']} bytes after cache loss",
+          "bad recovery proof")
+    if len(lines) == 3 and lines[2].strip() != "Exit status: 0":
+        check(re.fullmatch(r"Elapsed [0-9]+(?:\.[0-9]+)?s peak [1-9][0-9]*KiB", lines[2]), "bad time line")
+    elif len(lines) > 3:
+        check(lines[2].lstrip().startswith("Command being timed:") and lines[-1].strip() == "Exit status: 0"
+              and all(x.startswith("\t") for x in lines[2:]), "bad timing report")
+    return rows
+
+
+def summarize(rows):
+    mode = "adaptive" if rows[0].get("adaptive") else "fair" if rows[0].get("fair") else "raw"
+    rate = 16000 * len(rows) / sum(r["total_ms"] for r in rows)
+    peaks = " ".join(f"{k}={max(r[k] for r in rows):.3f}"
+                     for k in ("max_peers", "wait_max_us", "hold_max_us", "request_max_us", "sync_us"))
+    return f"{mode} {len(rows)} batches {rate:.3f} MiB/s {peaks}"
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--batches", type=int)
+    parser.add_argument("traces", type=Path, nargs="+")
+    args = parser.parse_args()
+    for path in args.traces:
+        try:
+            print(path.name, summarize(verify(path, args.batches)))
+        except (ValueError, OSError, OverflowError, csv.Error) as exc:
+            parser.error(f"{path.name} {exc}")

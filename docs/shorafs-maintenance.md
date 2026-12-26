@@ -1,0 +1,38 @@
+# Measuring foreground contention with fs_maintenance
+
+`shora_fs_maintenance` uses the actual shoraFS maintenance thread and its foreground guard. The benchmark never calls `writeback_step()` or `maintain()` itself. The separate `shora_fs_realzone` trace offers a fixed worker turn every sixteen writes under pressure. The two schedules can produce different queue depths, recovery work and latency.
+
+This benchmark uses only sparse in-memory v9 members. Timings include the simulated storage operations and host scheduling. No HC620 seek time, Optane service time, FUSE request queue or physical durability is modeled.
+
+## Running it
+
+Build with the benchmark targets enabled and the normal write-back policy. Keep stdout and stderr together as a trace and a recovery log. A successful run requires exit status zero and the final cache-loss PASS line.
+
+```sh
+xmake f --benchmarks=y -m release
+xmake -j2 shora_fs_maintenance
+xmake run shora_fs_maintenance --smoke --writers 1 > uniform.csv 2> uniform.log
+xmake run shora_fs_maintenance --smoke --hot --writers 4 > hot.csv 2> hot.log
+```
+
+Omit `--smoke` for a resource-intensive 19 GiB trace. The full geometry uses 44 physical 256 MiB zones on each of four simulated RAID10 members. Format 3 stores one file across 38 of the 40 logical 512 MiB zones. The 64 KiB RAID unit, 512 MiB file-stage and stripe-stage capacities, 64 MiB split cache, 131,072-page metadata arena and random seed 47011 match the single-thread trace. `--hot` restricts updates to the first two logical zones. The smaller geometry uses 32 MiB physical zones, a 2,432 MiB live file and a 16,384-page metadata arena. Its 128 MiB hot set preserves the same ratio. A minimum reclaim threshold in bytes can make uniform traffic on this geometry particularly costly.
+
+The default full trace has 96 batches (`--batches 34..256`). The small trace defaults to eight (`--batches 6..16`). Each batch issues 4,096 overwrites of 4 KiB and one final sync. With `--writers 1|2|4|8`, each foreground writer has the same quota and one outstanding request. The precomputed random positions and per-write serials are assigned in actual lock acquisition order. This keeps the acknowledged reference image deterministic even if several writers update one page. A snapshot drops volatile member state after the last successful sync under the same guard. Recovery reopens without either scratch device, disables the stripe and file read caches, checks the file metadata and compares every byte with the reference.
+
+## Reading the trace
+
+- `total_ms` spans each batch through sync completion. It includes thread creation and joining for multiple writers. After the first batch it also includes processing and printing the preceding row while the guard was free. Redirect to a local file. Sampling member statistics, preserving the final snapshot and cold replay are outside this interval. Aggregate throughput is 16 MiB times the number of rows divided by the sum of the batch durations in seconds.
+- `wait` measures the foreground acquisition call including owner bookkeeping. `hold` runs from acquisition through service and the in-lock accounting sample. `write` measures just the filesystem call inside that interval. `request` adds the wait and hold for each operation before taking the percentile or maximum. A `_ge_s` column counts calls taking at least one second. The nearest-rank P99 in one row represents only that batch. Sync has its own wait, hold and pure service times in microseconds.
+- Work counters are sampled under the guard before and after every foreground call. `worker_*` deltas come from gaps between consecutive foreground critical sections. `writer_*` counts work in the write calls and `sync_*` counts work in the final sync. The benchmark checks that these three paths reconcile to the whole interval. A worker can encounter blocking GC during an ordinary drain. A foreground writer can assist proactive GC. The actor and the reason for a move are distinct.
+- `gap_gc` counts writes preceded by worker GC progress. `gap_drain` counts preceding gaps with drained bytes and no GC. `wait_gc_max_us`, `wait_drain_max_us` and `wait_other_max_us` partition waits by those preceding gaps. They do not establish exclusive responsibility for the delay. A single gap may contain several worker turns. A request may have waited through multiple peer operations. `write_gc_max_us` and `write_other_max_us` instead classify the call's own work. The two sync gap flags can both be true.
+- `writer_streak` is the longest same-writer sequence within a batch. `max_peers` counts the most peer completions observed between sampling a request at entry and acquiring the guard. `busy_streak` counts consecutive transitions from a busy staging queue to a foreground request with no intervening worker drain or GC progress, including the final transition to sync. These diagnose contention. They do not prove a runnable thread was denied execution.
+- `gc_plan_us` and `gc_audit_us` are batch-wide subsets of the GC time counters. Avoid adding them again to actor times. `worker_proactive` counts proactive drains. `stage_paced` counts high-water foreground drains. `stage_peak` and peak RSS are cumulative high-water marks. The RSS also includes the sparse test media.
+
+## Foreground queue comparison
+
+For two or more foreground writers, try the same run with neither queue option, with `--fair`, and with `--adaptive`. These options use the frontend's `fair_requests` directly. No FUSE session is created and cancellation is disabled. The real maintenance thread continues using its normal guard.
+
+- `--fair` serializes admission to the owner in queue order. `--adaptive` allows a new arrival to compete for the guard while the oldest pending foreground request has waited less than 20 ms. The grace period does not bound total lock wait.
+- `pending_peak` is a cumulative high-water mark and `passes` counts grace-period admissions in each batch. A pass need not win the mutex. `gate` measures admission up to the instant the caller may attempt the owner lock. `guard` measures the remaining acquisition time including queue departure. Both intervals are part of `wait`. They have separate distributions, so their P99s should not be added.
+- `peers_p99` and `max_peers` count other completed writes between a request's initial sample and acquiring the guard. `peers_ge_writers` counts calls seeing at least as many peer completions as there are writers. The initial sample precedes enqueuing, so preemption there can raise even strict FIFO results above the number of competing writers.
+- To verify a trace, pair `name.csv` with `name.log` captured from stderr. Run `python3 benchmarks/shorafs_maintenance.py --batches 8 name.csv` for an eight-batch run. The verifier accepts both the original columns and the extended queue columns. It checks counter reconciliation, latency bounds, configuration, batch count and the cacheless readback log. These particular traces recover full sealed zones and publish page-aligned updates. Revisit the space equation before using it for partial-zone recovery.

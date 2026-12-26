@@ -1,0 +1,111 @@
+"""Reject incomplete or misattributed fs_maintenance measurements."""
+
+import csv
+import tempfile
+import unittest
+from pathlib import Path
+
+import shorafs_maintenance as trace
+
+
+class Maintenance(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.csv = Path(self.tmp.name) / "smoke.csv"
+        self.log = self.csv.with_suffix(".log")
+        mib = trace.MIB
+        self.rows = []
+        for i in range(1, 7):
+            row = dict.fromkeys(trace.FIELDS + trace.QUEUE, 0)
+            row.update(smoke=1, writers=4, calls=4096, batch=i, total_ms=1000, MiB_s=16,
+                       wait_p99_us=90, wait_max_us=100, wait_drain_max_us=100, gap_drain=1,
+                       hold_p99_us=70, hold_max_us=80, write_p99_us=60, write_max_us=75,
+                       write_other_max_us=75, request_p99_us=130, request_max_us=160,
+                       writer_streak=100, max_peers=6, peers_p99=3, peers_ge_writers=1,
+                       sync_wait_us=3, sync_hold_us=50_010, sync_us=50_000,
+                       adaptive=1, grace_ms=20, pending_peak=4, passes=9,
+                       gate_p99_us=50, gate_max_us=60, guard_p99_us=50, guard_max_us=70,
+                       worker_drained=mib, worker_proactive=1, writer_drained=3*mib, stage_paced=12,
+                       sync_drained=12*mib, staged=16*mib, capacity=2560*mib, live=2432*mib,
+                       written=(2432 + 16*i - (32 if i >= 5 else 0))*mib)
+            if i == 5:
+                row.update(sync_blocking=1, sync_gc=1, sync_resets=1, sync_moved=32*mib,
+                           gc_audit_us=1000, gc_plan_us=500, sync_gc_us=5000)
+            self.rows.append(row)
+        self.proof = ("GC resets=1 moved=33554432 blocked=1 worker drains=6\n"
+                      "PASS 24576 updates, all 2550136832 bytes after cache loss\n")
+        self.log.write_text(self.proof)
+        self.write()
+
+    def write(self, fields=None):
+        with self.csv.open("w", newline="") as fp:
+            out = csv.DictWriter(fp, fields or trace.FIELDS + trace.QUEUE, extrasaction="ignore")
+            out.writeheader()
+            out.writerows(self.rows)
+
+    def invalid(self, **changes):
+        old = self.rows[-1]
+        self.rows[-1] = dict(old, **changes)
+        self.write()
+        with self.subTest(changes=changes), self.assertRaises(ValueError):
+            trace.verify(self.csv)
+        self.rows[-1] = old
+
+    def test_legacy_and_gates(self):
+        self.assertEqual(len(trace.verify(self.csv, 6)), 6)
+        for row in self.rows:
+            row.update(adaptive=0, fair=1, grace_ms=0, passes=0)
+        self.write()
+        self.assertEqual(trace.verify(self.csv)[0]["fair"], 1)
+        self.write(trace.FIELDS)
+        self.assertNotIn("fair", trace.verify(self.csv)[0])
+
+    def test_schema_and_configuration(self):
+        for fields in (trace.FIELDS[:-1], trace.FIELDS + ["extra"], trace.FIELDS + ["batch"],
+                       trace.FIELDS[::-1], trace.FIELDS + trace.QUEUE[:-1]):
+            self.write(fields)
+            with self.subTest(fields=fields[-2:]), self.assertRaises(ValueError):
+                trace.verify(self.csv)
+        for key, value in (("writers", 2), ("hot", 1), ("smoke", 0), ("calls", 4095), ("batch", 3),
+                           ("staged", 1), ("written", 0), ("live", 1), ("replaced", 123), ("MiB_s", 0)):
+            self.invalid(**{key: value})
+        self.invalid(adaptive=0, fair=1, grace_ms=0, passes=0)
+
+    def test_time_and_attribution(self):
+        for key, value in (("total_ms", "NaN"), ("sync_us", "Inf"), ("wait_p99_us", -1),
+                           ("wait_p99_us", 101), ("hold_max_us", 170), ("request_ge_s", 1),
+                           ("write_gc", 1), ("gap_gc", 1), ("sync_gap_gc", 1),
+                           ("worker_proactive", 0), ("writer_proactive", 1), ("worker_moved", 4096),
+                           ("sync_gc", 1), ("writer_slices", 1), ("gc_audit_us", 100)):
+            self.invalid(**{key: value})
+        self.invalid(worker_drained=0, writer_drained=4*trace.MIB)
+        self.invalid(sync_drained=15*trace.MIB, writer_drained=0)
+
+    def test_queue(self):
+        for key, value in (("fair", 1), ("grace_ms", 21), ("passes", 5000), ("pending_peak", 5),
+                           ("pending_peak", 2), ("max_peers", 4096), ("peers_p99", 4),
+                           ("gate_p99_us", 90), ("gate_max_us", 120), ("guard_max_us", 20),
+                           ("sync_gate_us", 5), ("gate_max_us", "NaN")):
+            self.invalid(**{key: value})
+
+    def test_incomplete_or_mismatched_proof(self):
+        raw = self.csv.read_bytes()
+        for bad in (raw[:-1], raw[:-15] + b"\n", raw.rsplit(b"\n", 2)[0] + b"\n", raw + b"\n"):
+            self.csv.write_bytes(bad)
+            with self.assertRaises(ValueError):
+                trace.verify(self.csv)
+        self.csv.write_bytes(raw)
+        for proof in (self.proof[:-1], self.proof.splitlines()[0] + "\n", self.proof.replace("24576", "24575"),
+                      self.proof.replace("2550136832", "123"), self.proof.replace("blocked=1", "blocked=0"),
+                      self.proof + "Exit status: 1\n", self.proof * 2):
+            self.log.write_text(proof)
+            with self.subTest(proof=proof), self.assertRaises(ValueError):
+                trace.verify(self.csv)
+        self.log.write_text(self.proof)
+        with self.assertRaises(ValueError):
+            trace.verify(self.csv, 7)
+
+
+if __name__ == "__main__":
+    unittest.main()

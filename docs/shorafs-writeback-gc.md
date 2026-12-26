@@ -71,6 +71,9 @@ per turn do not bound wall-clock time. The production maintenance
 thread and foreground requests still share the filesystem lock.
 Measure the wait to acquire it alongside writeback time, sync latency,
 write amplification and throughput before selecting a scheduling tradeoff.
+Use the [maintenance thread benchmark](shorafs-maintenance.md) to
+measure that wait with one to eight writers and to attribute relocation,
+resets and blocking work to the thread which executed them.
 
 In an initial 96-batch uniform scheduling trial all 45 resets ran in
 writeback turns. The longest foreground write took 317 ms and the
