@@ -8,6 +8,11 @@ scheduling. Try it when a worker repeatedly wins the maintenance guard
 and other requests suffer long waits. The measured throughput cost is
 substantial.
 
+The [adaptive option](s6-adaptive-requests.md) allows brief competition
+for the guard. See the [paired comparison](s6-adaptive-evaluation.md)
+and use [request timing](shorafs-request-stats.md) to separate time in
+the queue from time waiting for the guard.
+
 Only the FUSE callbacks join this queue. The service thread, background
 maintenance and administration continue to acquire the guard directly.
 The queue orders arrival at its own mutex. Kernel submission, physical

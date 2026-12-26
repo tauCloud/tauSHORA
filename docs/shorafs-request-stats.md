@@ -7,7 +7,7 @@ covers the whole mount. Mount separately per workload for phase comparisons.
 
 The writable mount extends its existing single stderr JSON object.
 Opted-in read-only mounts emit a single object containing worker, optional
-FIFO and request fields. Defaults preserve the old output, including
+queue and request fields. Defaults preserve the old output, including
 silence on read-only mounts. The option makes no per-request log entries.
 There is one stack sample per active callback, a fixed aggregate and one
 slowest sample per operation. A short statistics mutex protects updates
@@ -27,8 +27,8 @@ maintenance and the final unmount sync have no independent samples here.
 | `count` | FUSE callbacks including failures and cancellations |
 | `errors`, `interrupted` | Replies with an errno, with EINTR counted as a subset |
 | `reply_errors` | Negative libfuse reply returns, independent of the requested errno |
-| `queue_ns` | Time through FIFO admission, zero with FIFO disabled |
-| `lock_ns` | Time acquiring the maintenance guard, including departure from the FIFO |
+| `queue_ns` | Time through strict or adaptive admission, zero when both policies are disabled |
+| `lock_ns` | Time acquiring the maintenance guard, including departure from the admission queue |
 | `enroll_ns` | Write admission check including any unlock and reacquisition while waiting for native enrollment |
 | `wait_ns` | Sum of queue, lock and enrollment times |
 | `hold_ns` | Time under the guard after admission through the instant before unlock |

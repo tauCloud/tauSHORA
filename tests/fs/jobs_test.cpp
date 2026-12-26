@@ -308,11 +308,76 @@ void fair_admission(bool fail_first)
     check(lock.owns_lock() && !queue.pending(), "admitted callback retained its turn");
 }
 
+void adaptive_admission(bool expired)
+{
+    struct guard
+    {
+        std::mutex mutex;
+
+        std::unique_lock<std::mutex> acquire()
+        {
+            return std::unique_lock(mutex);
+        }
+    } owner;
+
+    // Stretch the open window so the fast path needs no timing race.
+    cli::fair_requests queue(expired ? cli::fair_requests::poll : 1h);
+    std::promise<void> arrived;
+    std::promise<void> resume;
+    std::promise<void> probed;
+    const auto never = [] { return false; };
+    auto head = std::async(
+        std::launch::async,
+        [&]
+        {
+            auto turn = queue.acquire(
+                owner,
+                never,
+                [&]
+                {
+                    arrived.set_value();
+                    resume.get_future().wait();
+                }
+            );
+            return turn.owns_lock();
+        }
+    );
+    arrived.get_future().wait();
+    if (expired)
+    {
+        std::this_thread::sleep_for(2 * cli::fair_requests::poll);
+    }
+    auto next = std::async(
+        std::launch::async,
+        [&]
+        {
+            const bool canceled = !queue.acquire(owner, [] { return true; }).owns_lock();
+            bool failed = false;
+            try
+            {
+                (void)queue.acquire(owner, []() -> bool { throw error(errc::io, "interrupt probe failed"); });
+            }
+            catch (const error& e)
+            {
+                failed = e.code == errc::io;
+            }
+            probed.set_value();
+            auto turn = queue.acquire(owner, never);
+            return canceled && failed && turn.owns_lock();
+        }
+    );
+    const bool probes = probed.get_future().wait_for(5s) == std::future_status::ready;
+    const bool early = next.wait_for(expired ? 0ms : 5s) == std::future_status::ready;
+    resume.set_value();
+    check(probes && head.get() && next.get() && !queue.pending(), "adaptive cancellation or handoff failed");
+    check(early != expired && queue.passes() == (expired ? 0u : 3u), "wrong adaptive admission window");
+}
+
 // Foreground requests waiting for the enrollment fence must release
 // ownership and be woken by either a failure or a mount shutdown.
-void interrupt(bool shutdown, fault_kind fault, bool fair = false)
+void interrupt(bool shutdown, fault_kind fault, bool fair = false, std::chrono::milliseconds grace = {})
 {
-    cli::fair_requests queue;
+    cli::fair_requests queue(grace);
     mounted_rig r(raid_layout::raid5);
     auto& fs = *r.mount;
     fs_maintenance owner(fs);
@@ -601,6 +666,9 @@ void shorafs_job_tests()
     scrub(raid_layout::raid5);
     fair_admission(false);
     fair_admission(true);
+    adaptive_admission(false);
+    adaptive_admission(true);
+    interrupt(true, fault_kind::io_error, true, cli::fair_requests::poll);
     interrupt(true, fault_kind::io_error, true);
     interrupt(false, fault_kind::io_error, true);
     interrupt(true, fault_kind::io_error);

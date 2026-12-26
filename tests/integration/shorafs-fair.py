@@ -109,6 +109,13 @@ def run(directory, prepare_only):
                                     capture_output=True, timeout=15)
             require(result.returncode == 1 and fair.encode() in result.stderr and not point.is_mount(),
                     "invalid fair admission option accepted")
+        adaptive = "--adaptive-requests"
+        for flags in ([adaptive], ["--workers", "4", adaptive, adaptive],
+                      ["--workers", "4", adaptive, fair], ["--workers", "4", fair, adaptive]):
+            result = subprocess.run([fs, "mount", "files", point, *flags, *members],
+                                    capture_output=True, timeout=15)
+            require(result.returncode == 1 and adaptive.encode() in result.stderr and not point.is_mount(),
+                    "invalid adaptive admission option accepted")
         metrics = "--request-stats"
         for args in (["mount", "files", point, metrics, metrics], ["check", "files", metrics]):
             result = subprocess.run([fs, *args, *members], capture_output=True, timeout=15)
@@ -124,7 +131,8 @@ def run(directory, prepare_only):
         for phase, args in enumerate(([fair, "--workers", "4", "--pipeline-writes", metrics, "--trace-requests"],
                                       ["--workers", "4"],
                                       ["--workers", "4", fair, "--read-only", metrics],
-                                      ["--workers", "4", metrics])):
+                                      ["--workers", "4", metrics],
+                                      ["--workers", "4", adaptive, metrics])):
             log = root / f"log-{phase}"
             trace = root / f"trace-{phase}"
             with log.open("xb") as err, trace.open("xb") as out:
@@ -177,9 +185,15 @@ def run(directory, prepare_only):
                         "FIFO queue inactive or exceeded worker count")
             else:
                 require("fair_requests" not in stats, "fair admission enabled by default")
+            if adaptive in args:
+                require(stats["adaptive_requests"] == 1 and stats["request_grace_ms"] > 0
+                        and stats["request_grace_passes"] >= 0 and 1 <= stats["request_queue_peak"] <= 4,
+                        "missing adaptive admission diagnostics")
+            else:
+                require("adaptive_requests" not in stats, "adaptive admission enabled by default")
             if metrics in args:
                 for kind in ("read", "write", "sync"):
-                    validate_stats(stats, kind, fair in args)
+                    validate_stats(stats, kind, fair in args or adaptive in args)
                 require(stats["request_read_count"] >= 32, "missing direct reads")
                 require(stats["request_read_hold_ns"] > 0, "missing read service time")
                 if phase == 0:

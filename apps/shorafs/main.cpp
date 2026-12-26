@@ -875,7 +875,16 @@ void begin_report(const frontend_options& frontend)
     out << R"({"workers":)" << frontend.workers;
     if (frontend.fair)
     {
-        out << R"(,"fair_requests":1,"request_queue_peak":)" << frontend.fair->peak();
+        if (const auto grace = frontend.fair->grace(); grace.count())
+        {
+            out << R"(,"adaptive_requests":1,"request_grace_ms":)" << grace.count() << R"(,"request_grace_passes":)"
+                << frontend.fair->passes();
+        }
+        else
+        {
+            out << R"(,"fair_requests":1)";
+        }
+        out << R"(,"request_queue_peak":)" << frontend.fair->peak();
     }
     if (frontend.stats)
     {
@@ -1109,10 +1118,12 @@ int main(int argc, char** argv)
                 require(!frontend.stats, errc::invalid, "duplicate --request-stats");
                 frontend.stats = std::make_unique<cli::request_stats>();
             }
-            else if (op == "mount" && option == "--fair-requests")
+            else if (op == "mount" && (option == "--fair-requests" || option == "--adaptive-requests"))
             {
-                require(!frontend.fair, errc::invalid, "duplicate --fair-requests");
-                frontend.fair = std::make_unique<cli::fair_requests>();
+                require(!frontend.fair, errc::invalid, "specify only one of --fair-requests and --adaptive-requests");
+                const auto grace =
+                    option == "--adaptive-requests" ? cli::fair_requests::poll : std::chrono::milliseconds{};
+                frontend.fair = std::make_unique<cli::fair_requests>(grace);
             }
             else if (option == "--workers" && first < argc)
             {
@@ -1151,7 +1162,11 @@ int main(int argc, char** argv)
                 throw error(errc::invalid, "unknown or incomplete mount option");
             }
         }
-        require(!frontend.fair || frontend.workers > 1, errc::invalid, "--fair-requests requires --workers 2..32");
+        require(
+            !frontend.fair || frontend.workers > 1,
+            errc::invalid,
+            "both --fair-requests and --adaptive-requests require --workers 2..32"
+        );
         require(!append_window || pipeline, errc::invalid, "--append-window-mib requires --pipeline-writes");
         require(
             !cache_edits || (scratch_bytes >= 1_MiB && scratch_bytes % 4_KiB == 0 && pipeline),
@@ -1193,7 +1208,7 @@ int main(int argc, char** argv)
             "NEW_FILE BYTES] "
             "[--batch-appends|--pipeline-writes [--append-window-mib N]] "
             "[--pace-resets] [--trace-requests] [--request-stats] [--workers N] "
-            "[--fair-requests] [--read-ahead BYTES] MEMBERS..."
+            "[--fair-requests|--adaptive-requests] [--read-ahead BYTES] MEMBERS..."
         );
         const bool writable = op != "check" && !read_only;
         std::vector<std::string> paths(argv + first, argv + argc);
