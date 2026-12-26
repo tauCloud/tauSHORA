@@ -52,6 +52,7 @@ void shora_fs::configure_split_cache(std::size_t bytes)
 encoder shora_fs::encode_tree(std::uint64_t ino, const extent& run)
 {
     encoder e;
+    e.bytes.reserve(64);
     e.u8(mapping);
     e.u64(ino);
     e.u64(run.offset);
@@ -78,27 +79,43 @@ struct shora_fs::extent_tree
 {
     const shora_fs& fs;
     std::uint64_t ino;
-    std::map<std::uint32_t, extent> dirty{};
+    std::unordered_map<std::uint32_t, extent> dirty{};
     // A packed edit repeatedly visits shared ancestors during deletion,
     // rebalance and insertion. Cache only their original verified images
     // in this edit, after any placement-time GC has completed.
     mutable std::optional<std::unordered_map<std::uint32_t, extent>> original{};
 
-    extent get(std::uint32_t slot) const
+    // Read the height without copying an entire resident node on every
+    // AVL ascent. Callers consume the pointer before mutating the overlay.
+    const extent* resident(std::uint32_t slot) const
     {
         if (auto it = dirty.find(slot); it != dirty.end())
         {
-            return it->second;
+            return &it->second;
         }
         if (original)
         {
             if (auto it = original->find(slot); it != original->end() && !fs.array_.poisoned())
             {
                 ++fs.tree_stats_.edit_hits;
-                return it->second;
+                return &it->second;
             }
             ++fs.tree_stats_.edit_misses;
         }
+        return nullptr;
+    }
+
+    extent get(std::uint32_t slot) const
+    {
+        if (const auto* run = resident(slot))
+        {
+            return *run;
+        }
+        return load(slot);
+    }
+
+    extent load(std::uint32_t slot) const
+    {
         const auto raw = fs.tree_slot(slot);
         // Inline checked little-endian reads from this fixed-size slot.
         // The ordinary bridge preserves the hosted error code and message.
@@ -203,6 +220,7 @@ struct shora_fs::extent_tree
     static encoder checkpoint(std::uint32_t owner, std::uint32_t next, std::span<const std::uint32_t> values)
     {
         encoder e;
+        e.bytes.reserve(64);
         e.u8(checkpoints);
         e.u32(owner);
         e.u32(next);
@@ -511,7 +529,15 @@ struct shora_fs::extent_tree
 
     unsigned height(std::uint32_t slot) const
     {
-        return slot == none ? 0 : get(slot).height;
+        if (slot == none)
+        {
+            return 0;
+        }
+        if (const auto* run = resident(slot))
+        {
+            return run->height;
+        }
+        return load(slot).height;
     }
 
     std::uint32_t save(extent run)
@@ -965,9 +991,18 @@ void shora_fs::replace_tree(
     // all its dirty subranges before retiring the slot, keeping every
     // intervening island mapped at its original physical address.
     const bool packed = !plan.empty() && plan.front().logical != UINT64_MAX;
-    if (packed && stage_ && stage_->stats.cache_edits)
+    if (packed)
     {
-        tree.original.emplace();
+        // One overwrite can add two retained edges. A 64-range edit of a
+        // fragmented tree typically touches about 640 changed nodes and
+        // 1024 original nodes. These are allocation hints, never limits.
+        added.reserve(plan.size() * 3);
+        tree.dirty.reserve(plan.size() * 10);
+        if (stage_ && stage_->stats.cache_edits)
+        {
+            tree.original.emplace();
+            tree.original->reserve(plan.size() * 16);
+        }
     }
     const auto count_ranges = packed ? plan.size() : 1;
     for (std::size_t i = 0; i < count_ranges; ++i)
@@ -1069,6 +1104,11 @@ void shora_fs::replace_tree(
     {
         head = tree.insert(head, run);
     }
+    // Lookups during rotations use the hash table. Freeze its contents
+    // before taking pointers, then restore ascending slot order for the
+    // exact same publication sequence as the ordered overlay.
+    std::vector<const extent*> order;
+    order.reserve(tree.dirty.size());
     for (const auto& run : tree.dirty | std::views::values)
     {
         // A slot can be reused in the same edit. Compare the entire
@@ -1082,7 +1122,17 @@ void shora_fs::replace_tree(
                 continue;
             }
         }
-        tx.put_tree(ino, run);
+        order.push_back(&run);
+    }
+    std::ranges::sort(order, {}, &extent::slot);
+    if (packed)
+    {
+        // Two half-slots per record, plus inode and attributes.
+        tx.changes.reserve(tx.changes.size() + 2 * (order.size() + 2));
+    }
+    for (const auto* run : order)
+    {
+        tx.put_tree(ino, *run);
     }
     tx.put_inode(updated, next_slot(ino), head);
     if (append_limit_ > run_bytes && plan.size() > 1 && payload.size() <= append_limit_

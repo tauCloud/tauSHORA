@@ -960,7 +960,7 @@ void packed_splice(bool cache_edits = false)
     check(fs.read(2, 0, expected.size()) == expected, "packed tree survives scratch loss and a missing mirror");
 }
 
-void cuts(bool packed, bool cache, bool crossing = false, bool cache_edits = false)
+void cuts(bool packed, bool cache, bool crossing = false, bool cache_edits = false, bool fragmented = false)
 {
     native_rig base({raid_layout::mirror, 2}, 4096);
     resize_zones(base, 64);
@@ -983,6 +983,16 @@ void cuts(bool packed, bool cache, bool crossing = false, bool cache_edits = fal
         array.create_volume("vol", 5);
         shora_fs fs(array, "vol", mode::format, 0, 3);
         fs.write(fs.create("file").ino, 0, before);
+        if (fragmented)
+        {
+            // Keep the same bytes while forcing interior nodes, multiple
+            // predecessor slots and reusable edges in the next packed edit.
+            for (auto offset : {40_KiB, 96_KiB, 144_KiB})
+            {
+                fs.write(2, offset, byte_buffer(4_KiB, 1));
+            }
+            check(fs.extent_count(2) == 7, "fragmented split source");
+        }
         fs.sync();
         array.checkpoint();
     }
@@ -1101,6 +1111,8 @@ void shorafs_tree_tests()
         packed_splice(true);
         cuts(true, false, true, true);
         cuts(true, true, false, true);
+        cuts(true, false, false, true, true);
+        cuts(true, false, false, false, true);
     }
 }
 } // namespace tau::shora::test

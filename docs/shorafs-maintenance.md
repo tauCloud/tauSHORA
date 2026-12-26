@@ -67,6 +67,16 @@ queue policy, batch count and geometry fixed when comparing runs.
 A read of an already modified node in the transaction bypasses this
 cache. Both counters remain zero when this option is off.
 
+Both settings now keep changed nodes in a per-edit hash table. Height
+checks use the resident node directly. After the last rotation, the
+editor sorts the changed nodes by slot before adding them to the
+transaction. This preserves the original publication order, even when
+deleting and reinserting a range reuses a slot. The initial allocations
+are hints and grow with the edit. No table or pointer survives the edit.
+The [extent tree tests](../tests/fs/tree_test.cpp) split a source into
+seven extents, replace disjoint ranges in one batch and interrupt the
+edit at each persistence event with original-node caching on and off.
+
 The sync sample starts after foreground admission and the final worker
 gap. `sync_us` measures wall time around the call, including the two
 process CPU clock reads. `sync_cpu_ns` includes helper threads and can
