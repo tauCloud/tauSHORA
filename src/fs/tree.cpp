@@ -957,6 +957,7 @@ void shora_fs::replace_tree(
         pending.reserve(plan.size());
         checksums.reserve(payload.size() / page);
     }
+    const auto incoming = added.size();
     auto offset = first;
     for (std::size_t i = 0; i < plan.size();)
     {
@@ -1052,5 +1053,9 @@ void shora_fs::replace_tree(
     item.info = std::move(updated.info);
     item.tree_root = head;
     changed(item);
+    if (draining && recent_writes_)
+    {
+        remember_writes(ino, first, std::span(added).subspan(incoming), payload);
+    }
 }
 } // namespace tau::shora

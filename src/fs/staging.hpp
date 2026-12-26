@@ -19,6 +19,7 @@ struct shora_fs::staging
     {
         std::uint64_t slot = 0;
         std::uint32_t crc = 0;
+        bool recent = false;
         clock::time_point since;
         fifo::iterator age;
     };
@@ -33,6 +34,7 @@ struct shora_fs::staging
     staging_statistics stats;
     pages dirty;
     fifo order;
+    address previous{};
 
     // One bit per free page, with separate stacks for whole 64 KiB
     // groups and holes. Only a partial group needs a removal index.
@@ -58,7 +60,7 @@ struct shora_fs::staging
     void erase(pages::iterator it);
     byte_buffer load(const entry& e);
     void overlay(pages::iterator first, pages::iterator after, std::span<std::uint8_t> data);
-    void store(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> aligned);
+    void store(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> aligned, bool recent);
 
     bool paced() const
     {

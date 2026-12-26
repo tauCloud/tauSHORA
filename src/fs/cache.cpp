@@ -4,9 +4,20 @@
 
 namespace tau::shora
 {
-void shora_fs::configure_cache(std::size_t bytes, bool automatic, std::shared_ptr<record_cache> tier)
+void shora_fs::configure_cache(
+    std::size_t bytes,
+    bool automatic,
+    std::shared_ptr<record_cache> tier,
+    bool recent_writes
+)
 {
+    require(
+        !recent_writes || (tier && automatic && bytes >= page && format_version() == 3),
+        errc::invalid,
+        "recent writes require Format 3 and automatic external caching"
+    );
     cache_ = std::make_unique<file_cache>(bytes, automatic, std::move(tier));
+    recent_writes_ = recent_writes;
 }
 
 file_cache::file shora_fs::snapshot(std::uint64_t ino) const
@@ -14,7 +25,7 @@ file_cache::file shora_fs::snapshot(std::uint64_t ino) const
     require(nodes_.contains(ino) && !nodes_.at(ino).info.directory, errc::invalid, "not a regular file");
     const auto& item = nodes_.at(ino);
     // The mount serializes the entire call, including the synchronous loader.
-    return {
+    file_cache::file source{
         ino,
         item.version,
         item.info.size,
@@ -22,6 +33,24 @@ file_cache::file shora_fs::snapshot(std::uint64_t ino) const
         {},
         true
     };
+    if (recent_writes_)
+    {
+        source.mapped = [this, ino](auto number, auto lba, auto generation)
+        {
+            const auto offset = number * page;
+            const auto run = tree_mapping(nodes_.at(ino), offset);
+            // Never accept a partial EOF page, including a retained prefix
+            // after truncate followed by sparse growth.
+            if (!run || run->end() < offset + page || run->generation != generation
+                || run->lba + (offset - run->offset) / array_.block_size() != lba)
+            {
+                return false;
+            }
+            validate_extent(*run, array_.report_volume_zone(volume_, run->lba / zone_length_));
+            return true;
+        };
+    }
+    return source;
 }
 
 void shora_fs::changed(inode& item)

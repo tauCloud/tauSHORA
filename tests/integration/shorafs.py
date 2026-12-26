@@ -286,6 +286,15 @@ def stripe_staging(directory):
             require(f"format={version}" in report, "wrong filesystem format")
 
         check_format(2)
+        tier = root / "recent-tier"
+        subprocess.run([cli, "cache-file-create", tier, "16"], check=True, stdout=subprocess.DEVNULL)
+        recent = ["--tier-recent-writes", "--tier", tier, "--stage", stage, "2097152", "--cache-bytes", "4096"]
+
+        def reject_recent(flags):
+            result = subprocess.run([fs, "mount", "files", point, *flags, *members], capture_output=True, timeout=15)
+            require(result.returncode > 0 and not stage.exists(), "invalid write admission prepared scratch")
+
+        reject_recent(recent)
         window = ["--pipeline-writes", "--append-window-mib", "4"]
         rejected = subprocess.run([fs, "mount", "files", point, *window, *members], capture_output=True, timeout=15)
         require(rejected.returncode > 0, "format 2 accepted an append window")
@@ -301,6 +310,10 @@ def stripe_staging(directory):
         for _ in range(2):
             subprocess.run([fs, "upgrade", "files", *members], check=True)
             check_format(3)
+        for flags in ([recent[0], *recent], [recent[0], *recent[3:]], recent[:3], ["--read-only", *recent],
+                      ["--manual-only", *recent], [*recent[:5], "4096"], [*recent[:5], "8193"],
+                      [*recent[:-1], "4095"]):
+            reject_recent(flags)
         for flags in (["--split-cache-bytes", "0"], ["--split-cache-bytes", str(2**30+1)], split*2,
                       ["--read-only", *split]):
             rejected = subprocess.run([fs, "mount", "files", point, *flags, *members], capture_output=True, timeout=15)
@@ -368,6 +381,28 @@ def stripe_staging(directory):
         with mounted(fs, list(reversed(members)), point, "--read-only"):
             require((point / "window").read_bytes() == expected, "packed edits lost without staging")
         print("PASS packed edit reuse, staged sync, scratch loss and HDD-only recovery")
+
+        recent_log = root / "recent.log"
+        with recent_log.open("xb") as log, mounted(fs, members, point, *recent, stats=log):
+            with (point / "window").open("r+b", buffering=0) as handle:
+                offsets = range(32768, 1048576, 65536)
+                for i, offset in enumerate(offsets):
+                    data = bytes([64 + i]) * 4096
+                    require(os.pwrite(handle.fileno(), data, offset) == len(data), "short overwrite")
+                    expected[offset:offset + len(data)] = data
+                os.fsync(handle.fileno())
+                for offset in offsets:
+                    require(os.pread(handle.fileno(), 4096, offset) == expected[offset:offset + 4096],
+                            "published overwrite read back incorrectly")
+        counts = json.loads(recent_log.read_text().splitlines()[-1])
+        require(counts["tier_recent_writes"] and counts["tier_writes"] and counts["tier_hits"]
+                and not (counts["dirty"] or counts["tier_errors"] or counts["tier_corrupt"]),
+                "published pages missing or corrupt in the clean tier")
+        stage.unlink()
+        tier.unlink()
+        with mounted(fs, list(reversed(members)), point, "--read-only"):
+            require((point / "window").read_bytes() == expected, "published writes lost without caches")
+        print("PASS staged overwrite admission, clean hits and HDD-only recovery")
 
 
 def idle_collection(directory):

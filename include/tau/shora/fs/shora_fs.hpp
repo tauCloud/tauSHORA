@@ -244,7 +244,13 @@ public:
         unpin,
         drop
     };
-    void configure_cache(std::size_t bytes, bool automatic = true, std::shared_ptr<record_cache> tier = {});
+    // Optional recent writes only retain clean, published, full-page staged overwrites.
+    void configure_cache(
+        std::size_t bytes,
+        bool automatic = true,
+        std::shared_ptr<record_cache> tier = {},
+        bool recent_writes = false
+    );
     void cache_file(
         std::uint64_t ino,
         selection action,
@@ -514,6 +520,13 @@ private:
 
     bool evacuate(std::size_t limit, bool proactive, gc_trigger trigger = gc_trigger::foreground);
     std::unique_ptr<file_cache> cache_;
+    bool recent_writes_ = false;
+    void remember_writes(
+        std::uint64_t ino,
+        std::uint64_t first,
+        std::span<const extent> runs,
+        std::span<const std::uint8_t> data
+    );
     file_cache::file snapshot(std::uint64_t ino) const;
     byte_buffer uncached(std::uint64_t ino, std::uint64_t offset, std::size_t length) const;
     void changed(inode& item);

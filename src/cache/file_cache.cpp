@@ -17,6 +17,16 @@ using page_data = std::shared_ptr<const byte_buffer>;
 constexpr auto page_size = file_cache::page_size;
 constexpr auto batch_pages = 1_MiB / page_size;
 
+std::uint64_t file_slot(std::uint64_t id, std::uint64_t number, std::uint64_t slots)
+{
+    return (id * 0x9e3779b97f4a7c15ULL + number) % slots;
+}
+
+std::string published_owner(std::uint64_t id, std::uint64_t lba, std::uint64_t generation)
+{
+    return "published/" + std::to_string(id) + "/" + std::to_string(lba) + "/" + std::to_string(generation);
+}
+
 struct selection
 {
     std::uint64_t first, end;
@@ -116,12 +126,16 @@ struct file_cache::implementation
     // Volatile, direct-mapped proof per external slot. Collisions only miss.
     struct proof
     {
-        std::uint64_t id, version, size, page;
+        // A normal record names a file snapshot. A published record
+        // names an immutable page of this attachment instead.
+        std::uint64_t id, version_or_lba, size_or_generation, page;
         std::uint32_t crc;
+        bool published = false;
 
         bool matches(const file& source) const
         {
-            return id == source.id && version == source.version && size == source.size;
+            return !published && id == source.id && version_or_lba == source.version
+                   && size_or_generation == source.size;
         }
     };
 
@@ -391,7 +405,7 @@ struct file_cache::implementation
             return;
         }
         const auto capacity = state.slots;
-        auto slot = [&](std::uint64_t number) { return (source.id * 0x9e3779b97f4a7c15ULL + number) % capacity; };
+        auto slot = [&](std::uint64_t number) { return file_slot(source.id, number, capacity); };
         std::vector<record_cache::cache_key> promote;
         for (std::size_t i = 0; i < pages.size(); ++i)
         {
@@ -401,6 +415,7 @@ struct file_cache::implementation
             }
             const auto number = first + i;
             std::optional<std::uint32_t> expected;
+            std::optional<proof> candidate;
             if (source.page_checksum)
             {
                 expected = source.page_checksum(number);
@@ -414,6 +429,13 @@ struct file_cache::implementation
                 {
                     expected = it->second.crc;
                 }
+                else if (
+                    count && source.mapped && attachment == epoch && it != proofs.end() && it->second.published
+                    && it->second.id == source.id && it->second.page == number
+                )
+                {
+                    candidate = it->second;
+                }
                 if (random && !manual)
                 {
                     // A cold page can occupy an empty or retired slot. A
@@ -424,6 +446,13 @@ struct file_cache::implementation
                 }
             }
             record_cache::cache_key key{owner, epoch, number, 1, expected.value_or(0)};
+            if (candidate && source.mapped(number, candidate->version_or_lba, candidate->size_or_generation))
+            {
+                expected = candidate->crc;
+                key.owner = published_owner(source.id, candidate->version_or_lba, candidate->size_or_generation);
+                key.checksum = *expected;
+                key.slot = slot(number);
+            }
             if (random)
             {
                 // One replacement decision for both the trusted proof and
@@ -446,6 +475,12 @@ struct file_cache::implementation
             }
             if (admit[i])
             {
+                // A repaired or new read fill uses ordinary snapshot identity.
+                if (candidate)
+                {
+                    key.owner = owner;
+                    key.slot = random ? slot(number) : UINT64_MAX;
+                }
                 promote.push_back(std::move(key));
             }
         }
@@ -618,6 +653,31 @@ void file_cache::unpin(const file& source, std::uint64_t offset, std::optional<s
             e.pinned = false;
         }
     }
+}
+
+void file_cache::remember_write(
+    std::uint64_t id,
+    std::uint64_t number,
+    std::uint64_t lba,
+    std::uint64_t generation,
+    std::span<const std::uint8_t> bytes
+)
+{
+    const auto state = impl_->tier->stats();
+    if (!state.enabled)
+    {
+        return;
+    }
+    const auto slot = file_slot(id, number, state.slots);
+    record_cache::cache_key key{published_owner(id, lba, generation), {}, number, 1, crc32c(bytes), slot};
+    {
+        const std::scoped_lock lock(impl_->mutex);
+        key.attachment = impl_->attachment;
+        impl_->proofs.insert_or_assign(slot, implementation::proof{id, lba, generation, number, key.checksum, true});
+    }
+    // The immutable owner and trusted CRC also cover concurrent slot
+    // replacement. A failed or torn copy can only turn a probe into a miss.
+    impl_->tier->put(key, bytes);
 }
 
 void file_cache::retire(std::uint64_t id)

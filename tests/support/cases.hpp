@@ -128,6 +128,7 @@ void shorafs_tests();
 void shorafs_cut_tests();
 void shorafs_gc_tests();
 void shorafs_staging_tests();
+void shorafs_recent_write_tests();
 void fs_read_ahead_tests();
 void filesystem_attributes();
 void shorafs_format3_tests();

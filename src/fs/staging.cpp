@@ -261,8 +261,17 @@ byte_buffer shora_fs::staging::load(const entry& e)
     }
 }
 
-void shora_fs::staging::store(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> aligned)
+void shora_fs::staging::store(
+    std::uint64_t ino,
+    std::uint64_t offset,
+    std::span<const std::uint8_t> aligned,
+    bool recent
+)
 {
+    // A stream of adjacent page-sized calls gets at most one admission.
+    recent =
+        recent && (previous.first != ino || (previous.second + page != offset && offset + page != previous.second));
+    previous = {ino, offset};
     // Reserve fresh slots without changing the live map. On a short write
     // even an older, overlapping multi-page request remains wholly visible.
     // An unaligned 64 KiB request can span seventeen pages.
@@ -300,6 +309,7 @@ void shora_fs::staging::store(std::uint64_t ino, std::uint64_t offset, std::span
                 release_slot(old.slot);
                 old.slot = slots[0];
                 old.crc = crc;
+                old.recent = recent;
                 stats.staged += page;
                 stats.replaced += page;
                 ++stats.fast_replacements;
@@ -311,7 +321,7 @@ void shora_fs::staging::store(std::uint64_t ino, std::uint64_t offset, std::span
         {
             additions.emplace_back(ino, offset + i * page);
             auto age = std::prev(additions.end());
-            next.emplace(*age, entry{slots[i], crc32c(aligned.subspan(i * page, page)), now, age});
+            next.emplace(*age, entry{slots[i], crc32c(aligned.subspan(i * page, page)), recent, now, age});
         }
     }
     catch (...)
@@ -1134,6 +1144,7 @@ void shora_fs::write(std::uint64_t ino, std::uint64_t offset, std::span<const st
         s.destage(*this, s.dirty.find(s.order.front()), run_bytes);
         ++s.stats.pressure;
     }
+    const bool recent = recent_writes_ && first == offset && bytes.size() == page;
     byte_buffer aligned;
     if (first != offset || last != end)
     {
@@ -1142,10 +1153,68 @@ void shora_fs::write(std::uint64_t ino, std::uint64_t offset, std::span<const st
         std::ranges::copy(bytes, std::span(aligned).subspan(offset - first).begin());
         bytes = aligned;
     }
-    s.store(ino, first, bytes);
+    s.store(ino, first, bytes, recent);
     if (cache_)
     {
         cache_->retire(ino);
+    }
+}
+
+void shora_fs::remember_writes(
+    std::uint64_t ino,
+    std::uint64_t first,
+    std::span<const extent> runs,
+    std::span<const std::uint8_t> data
+)
+{
+    if (!stage_ || stage_->dirty.empty())
+    {
+        return;
+    }
+    try
+    {
+        // Only incoming extents in payload order. A merged predecessor
+        // can contribute a prefix outside this publication.
+        for (const auto& run : runs)
+        {
+            const auto start = std::max(run.offset, first);
+            const auto skip = start - run.offset;
+            const auto length = run.physical() - skip;
+            if (length > data.size())
+            {
+                return;
+            }
+            for (auto it = stage_->dirty.lower_bound({ino, start});
+                 it != stage_->dirty.end() && it->first.first == ino && it->first.second + page <= run.end();
+                 ++it)
+            {
+                if (it->second.recent)
+                {
+                    const auto delta = it->first.second - start;
+                    const auto bytes = data.subspan(delta, page);
+                    if (crc32c(bytes) == it->second.crc)
+                    {
+                        cache_->remember_write(
+                            ino,
+                            it->first.second / page,
+                            run.lba + (skip + delta) / array_.block_size(),
+                            run.generation,
+                            bytes
+                        );
+                    }
+                }
+            }
+            data = data.subspan(length);
+        }
+    }
+    catch (const power_cut_event&)
+    {
+        throw; // A simulated machine cut must still stop the owning operation.
+    }
+    catch (...)
+    {
+        // An optional clean copy cannot undo a completed publication.
+        return;
     }
 }
 } // namespace tau::shora

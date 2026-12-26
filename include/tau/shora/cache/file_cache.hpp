@@ -25,8 +25,11 @@ public:
         // page checksums from verified fills, never from the external tier.
         bool verified_reads = false;
         // False for internal reads or fragments of a larger caller request.
-        // This affects the single-page statistics only, never admission.
+        // Restricts single-page statistics and published-write probes to demand reads.
         bool demand = true;
+        // Optional trusted test of an immutable, complete published page.
+        // Arguments are file page, volume LBA and zone generation.
+        std::function<bool(std::uint64_t, std::uint64_t, std::uint64_t)> mapped = {};
     };
 
     struct statistics
@@ -71,6 +74,14 @@ public:
     statistics stats() const;
 
 private:
+    friend class shora_fs;
+    void remember_write(
+        std::uint64_t id,
+        std::uint64_t number,
+        std::uint64_t lba,
+        std::uint64_t generation,
+        std::span<const std::uint8_t> bytes
+    );
     struct implementation;
     std::unique_ptr<implementation> impl_;
 };

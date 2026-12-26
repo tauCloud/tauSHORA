@@ -994,6 +994,7 @@ int main(int argc, char** argv)
         bool read_only = false;
         bool direct = false;
         bool random_fills = false;
+        bool recent_writes = false;
         bool no_stripes = false;
         std::uint32_t pages = 0;
         std::uint32_t format = 2;
@@ -1101,6 +1102,11 @@ int main(int argc, char** argv)
             {
                 random_fills = true;
             }
+            else if (op == "mount" && option == "--tier-recent-writes")
+            {
+                require(!recent_writes, errc::invalid, "duplicate --tier-recent-writes");
+                recent_writes = true;
+            }
             else if (option == "--no-stripe-cache")
             {
                 no_stripes = true;
@@ -1180,6 +1186,13 @@ int main(int argc, char** argv)
             "--tier-random requires --tier and automatic caching with at least one RAM page"
         );
         require(
+            !recent_writes
+                || (automatic && !tier.empty() && !scratch.empty() && scratch_bytes >= 8_KiB
+                    && scratch_bytes % 4_KiB == 0 && cache_bytes >= 4_KiB),
+            errc::invalid,
+            "--tier-recent-writes requires --stage, --tier and automatic caching"
+        );
+        require(
             !read_only
                 || (stripe_scratch.empty() && scratch.empty() && tier.empty() && !batch_appends && !merge_flushes
                     && !writeback.early && !pace_resets),
@@ -1207,6 +1220,7 @@ int main(int argc, char** argv)
             "[--stripe-stage "
             "NEW_FILE BYTES] "
             "[--batch-appends|--pipeline-writes [--append-window-mib N]] "
+            "[--tier-recent-writes] "
             "[--pace-resets] [--trace-requests] [--request-stats] [--workers N] "
             "[--fair-requests|--adaptive-requests] [--read-ahead BYTES] MEMBERS..."
         );
@@ -1239,6 +1253,11 @@ int main(int argc, char** argv)
                 !split_bytes || (version == 3 && !read_only),
                 errc::invalid,
                 "--split-cache-bytes requires writable Format 3"
+            );
+            require(
+                !recent_writes || (version == 3 && !read_only),
+                errc::invalid,
+                "--tier-recent-writes requires writable Format 3"
             );
             require(!append_window || version == 3, errc::invalid, "--append-window-mib requires writable Format 3");
             if (version == 1 || read_only)
@@ -1309,7 +1328,7 @@ int main(int argc, char** argv)
                 {
                     external = record_cache::open(std::make_shared<direct_cache_file>(tier));
                 }
-                else if (random_fills)
+                else if (random_fills || recent_writes)
                 {
                     external = record_cache::open(file_device::open(tier, true));
                 }
@@ -1328,7 +1347,7 @@ int main(int argc, char** argv)
                 {
                     external->enable_random_fills();
                 }
-                fs.configure_cache(cache_bytes, automatic, external);
+                fs.configure_cache(cache_bytes, automatic, external, recent_writes);
                 fs.configure_split_cache(split_bytes);
                 if (!scratch.empty())
                 {
@@ -1346,6 +1365,10 @@ int main(int argc, char** argv)
                 const auto tree = fs.tree_stats();
                 auto r = external ? external->stats() : record_cache::statistics{};
                 begin_report(frontend);
+                if (recent_writes)
+                {
+                    std::cerr << R"(,"tier_recent_writes":1)";
+                }
                 std::cerr << R"(,"read_ahead_bytes":)" << frontend.read_ahead << R"(,"split_cache_bytes":)"
                           << tree.split_cache_bytes << R"(,"split_cache_hits":)" << tree.split_cache_hits
                           << R"(,"split_cache_misses":)" << tree.split_cache_misses << R"(,"split_cache_rejects":)"

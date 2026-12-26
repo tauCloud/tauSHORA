@@ -5,6 +5,9 @@ A 6 GiB clean cache holds 786,431 verified 4 KiB pages. In a uniform
 a short list of the *same* addresses gives a different result. The 32,768
 request replay hit 98.34%, while another shuffle hit only 0.35%. Keep
 the policy opt-in and report both traces when evaluating a workload.
+For small writes followed by reads of the same locations, see the
+[separate publication policy](shorafs-recent-writes.md). It admits
+verified staged pages to the clean tier after publication.
 
 [Full per-pass counters](../benchmarks/results/shorafs-tier-random.csv)
 come from the file and record cache implementations with an in-memory
