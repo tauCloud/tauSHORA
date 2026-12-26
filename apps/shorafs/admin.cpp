@@ -113,7 +113,7 @@ std::string fs_admin::command(const std::vector<std::string>& args)
     }
     if (op == "grow")
     {
-        const growth_request request(std::span(args).subspan(2));
+        const growth_request request{std::span(args).subspan(2)};
         return request.json(
             request.apply ? fs_.grow(request.zones, request.pages) : fs_.plan_growth(request.zones, request.pages)
         );
