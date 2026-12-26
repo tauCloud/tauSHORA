@@ -752,6 +752,10 @@ bool stripe_array::try_submit_write(
             const std::scoped_lock lock(sync_->pending);
             sync_->stats.stripe_bypass_bytes += full * stripe_size - carried;
         }
+        const auto& config = store_.config();
+        const auto k = config.data_members();
+        const bool mirror = config.layout == raid_layout::mirror || config.layout == raid_layout::raid10;
+        const bool overlap = batch == 0 && t->defer_close && full && config.layout != raid_layout::stripe;
         // The shards of `full` stripes into `runs` from stripe `at` of the runs on, their CRCs into `sums`.
         auto encode = [&](std::vector<io::buffer>& runs, std::size_t at, std::vector<std::vector<std::uint32_t>>& sums)
         {
@@ -790,9 +794,6 @@ bool stripe_array::try_submit_write(
             }
             // Encode into the reserved member buffers. Only the synchronous
             // encoder borrows the input. The ticket still owns all I/O bytes.
-            const auto& config = store_.config();
-            const auto k = config.data_members();
-            const bool mirror = config.layout == raid_layout::mirror || config.layout == raid_layout::raid10;
             std::array<std::span<const std::uint8_t>, 10> data{};
             for (std::size_t i = 0; i < full; ++i)
             {
@@ -804,7 +805,10 @@ bool stripe_array::try_submit_write(
                 {
                     data[j] = stripe.subspan(std::size_t{j} * unit_, unit_);
                     const auto member = physical_slot(t->first + i, j);
-                    crcs[member] = crc32c(data[j]);
+                    if (!overlap)
+                    {
+                        crcs[member] = crc32c(data[j]);
+                    }
                     std::ranges::copy(data[j], output(member).begin());
                     if (mirror)
                     {
@@ -997,6 +1001,28 @@ bool stripe_array::try_submit_write(
             r.last = t.get();
             queued = true;
             auto* ticket = t.release();
+            if (overlap)
+            {
+                // The queues only read ticket-owned runs. Hash the original
+                // input and private joined prefix while those writes run.
+                // Parity was hashed before submission. The owner has not
+                // reaped yet, and L5 excludes installation until all sums
+                // are ready. No caller span escapes admission.
+                for (std::size_t i = 0; i < full; ++i)
+                {
+                    const auto stripe = stripe_at(i);
+                    auto& sums = ticket->sums[i];
+                    for (std::uint32_t j = 0; j < k; ++j)
+                    {
+                        const auto crc = crc32c(stripe.subspan(std::size_t{j} * unit_, unit_));
+                        sums[physical_slot(ticket->first + i, j)] = crc;
+                        if (mirror)
+                        {
+                            sums[physical_slot(ticket->first + i, j + k)] = crc;
+                        }
+                    }
+                }
+            }
             auto keys = prefetch_keys(*ticket);
             zone.unlock();
             state.unlock();

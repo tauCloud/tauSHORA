@@ -1,4 +1,5 @@
 #include <tau/shora/fs/shora_fs.hpp>
+#include <tau/shora/io/engine.hpp>
 #include "../support/cases.hpp"
 #include "../support/v9.hpp"
 
@@ -137,7 +138,7 @@ struct witness
 // Check every durable shard against the independent layout encoder.
 // Overwrite the caller's buffer between appends, including while a
 // staged batch owns both complete stripes and a partial suffix.
-void member_runs(raid_config config, bool staging, bool rotate = false)
+void member_runs(raid_config config, bool staging, bool rotate = false, bool indexed = false)
 {
     const auto unit = config.data_members() > 8 ? 32_KiB : 64_KiB;
     constexpr physical_geometry geometry{sector, 1024, 1024, 0, 0};
@@ -145,7 +146,18 @@ void member_runs(raid_config config, bool staging, bool rotate = false)
     auto o = options();
     o.staging = staging;
     o.zone_batch_bytes = 4_MiB;
+    if (indexed)
+    {
+        o.io = std::make_shared<io::engine>(io::backend::threads);
+    }
     stripe_array a(rig.metadata.create(), rig.devices, 2, unit, rotate, o);
+    std::shared_ptr<void> lease;
+    if (indexed)
+    {
+        a.create_volume("v", 2);
+        lease = a.acquire_volume("v");
+        a.create_index("v", "edit", 16, 16, lease);
+    }
     byte_buffer expected;
     byte_buffer input(1_MiB);
     for (const auto n : {4_KiB, 4_KiB, 1_MiB, 1_MiB, 64_KiB})
@@ -156,7 +168,17 @@ void member_runs(raid_config config, bool staging, bool rotate = false)
             input[i] = static_cast<std::uint8_t>(at ^ (at / sector) ^ (at / unit * 37));
         }
         auto bytes = std::span(input).first(n);
-        a.append(0, bytes);
+        if (indexed)
+        {
+            // Both large writes consume a private joined prefix. The
+            // original input is overwritten immediately on return.
+            const stripe_array::index_update edit{"edit", {}, byte_buffer(8, 1), true, true};
+            a.write_volume("v", expected.size() / sector, bytes, lease, &edit);
+        }
+        else
+        {
+            a.append(0, bytes);
+        }
         expected.insert(expected.end(), bytes.begin(), bytes.end());
         std::ranges::fill(input, 0);
     }
@@ -681,6 +703,13 @@ std::size_t replacement_cuts()
 
 void native_v9_recovery_tests()
 {
+    if (!per_request_durability)
+    {
+        member_runs({raid_layout::mirror, 2}, false, false, true);
+        member_runs({raid_layout::raid10, 4}, false, false, true);
+        member_runs({raid_layout::raid5, 4}, false, true, true);
+        member_runs({raid_layout::raid6, 10}, false, false, true);
+    }
     for (bool staging : {false, true})
     {
         member_runs({raid_layout::stripe, 4}, staging);

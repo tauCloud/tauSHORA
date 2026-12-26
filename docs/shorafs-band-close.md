@@ -89,3 +89,5 @@ members. Moving one four-member CLOSE phase to sync adds 0.300 ms in
 this model. No real disk, kernel queue, HBA or firmware timing was
 measured here. See [append grouping](shorafs-append-groups.md) for the
 separate experiment that changes how much data each ticket carries.
+
+[Source checksum overlap](s6-append-overlap.md) measures a later change to eligible deferred tickets.
