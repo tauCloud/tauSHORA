@@ -27,12 +27,13 @@ def check(condition, reason):
         raise ValueError(reason)
 
 
-def parse(reader, hot):
+def parse(reader, hot, batches=BATCHES):
+    check(BATCHES <= batches <= 256, "invalid batch count")
     fields = next(reader, [])
     check(fields in (FIELDS, FIELDS + HINTS), "unexpected trace columns")
     rows = []
     written = LIVE
-    for i, raw in zip(range(1, BATCHES + 1), reader, strict=True):
+    for i, raw in zip(range(1, batches + 1), reader, strict=True):
         row = {}
         for field, value in zip(fields, raw, strict=True):
             number = (float if field in FIELDS[3:10] else int)(value)
@@ -59,7 +60,7 @@ def parse(reader, hot):
     return rows
 
 
-def verify(manifest):
+def verify(manifest, batches=BATCHES):
     lines = manifest.read_text(encoding="utf8").splitlines()
     check(len(lines) >= 14, "short proof")
     results = []
@@ -68,11 +69,11 @@ def verify(manifest):
         digest = hashlib.sha256(path.read_bytes()).hexdigest()
         check(lines[start] == f"{digest}  benchmarks/results/{path.name}", "trace digest mismatch")
         with path.open(newline="", encoding="utf8") as stream:
-            rows = parse(csv.reader(stream, strict=True), name == "hot")
+            rows = parse(csv.reader(stream, strict=True), name == "hot", batches)
         totals = " ".join(f"{k}={sum(r[k] for r in rows)}" for k in ("resets", "relocated", "reclaimed"))
         check(lines[start + 1] == name + " run" and lines[start + 2].startswith(f"prefilled {LIVE} bytes ")
               and lines[start + 3] == "GC " + totals, "inconsistent recovery log")
-        check(lines[start + 4].startswith(f"PASS {BATCHES * 4096} updates, all {LIVE} bytes after cache loss, ")
+        check(lines[start + 4].startswith(f"PASS {batches * 4096} updates, all {LIVE} bytes after cache loss, ")
               and re.fullmatch(r"Maximum resident set size \(kbytes\): [1-9][0-9]*", lines[start + 5])
               and lines[start + 6] == "Exit status: 0", "cache-free verification missing")
         results.append(rows)
@@ -88,7 +89,7 @@ def summarize(rows):
         return max(r[field] for r in rows)
 
     mode = "hot" if rows[0]["hot"] else "uniform"
-    print(f"{mode} {16000 * BATCHES / total('total_ms'):.2f} MiB/s, "
+    print(f"{mode} {16000 * len(rows) / total('total_ms'):.2f} MiB/s, "
           f"max ms write {peak('write_max_us') / 1000:.3f}, step {peak('step_max_ms'):.3f}, "
           f"sync {peak('sync_ms'):.3f}, batch {peak('total_ms'):.3f}")
     print(f"GC plan {total('gc_plan_us') / 1000:.3f} ms, audit {total('gc_audit_us') / 1000:.3f} ms, "
@@ -100,11 +101,12 @@ def summarize(rows):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--batches", type=int, default=BATCHES, help="require exactly this many batches (34..256)")
     parser.add_argument("logs", type=Path, nargs="+")
     args = parser.parse_args()
     for log in args.logs:
         try:
-            results = verify(log)
+            results = verify(log, args.batches)
         except (ValueError, OverflowError, OSError, csv.Error) as exc:
             parser.error(f"{log.name} {exc}")
         print(log.name)

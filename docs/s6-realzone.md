@@ -108,3 +108,14 @@ is followed immediately by a snapshot dropping all volatile member writes.
 A read-only assembly of that snapshot uses no external stage, file cache,
 clean stripe cache or split hints. The verifier compares every byte with
 the last serial written at each position, including zero-filled gaps.
+
+### Longer runs
+
+Use `--batches N` with 34 to 256 batches to continue the same sequence
+of writes past the first resets. Each additional batch issues 4,096
+updates of 4 KiB (16 MiB) and ends with a sync. The cold readback
+always verifies all 19 GiB against the final per-page update numbers.
+For a 1.5 GiB trace, run both modes with `--batches 96`. Supply the
+same option to `benchmarks/shorafs_realzone.py` when checking its paired
+manifest. Without this option the checker continues to require 34
+batches, including the original checks on space and recovery.

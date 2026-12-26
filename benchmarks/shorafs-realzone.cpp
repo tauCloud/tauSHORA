@@ -1,6 +1,7 @@
 // RAID10 Format 3 pressure at the HC620 zone size. Sparse simulation only.
 #include "v9-writeback.hpp"
 
+#include <charconv>
 #include <chrono>
 #include <iomanip>
 #include <iostream>
@@ -15,8 +16,7 @@ using namespace tau::shora;
 using namespace tau::shora::test;
 using timer = std::chrono::steady_clock;
 using namespace tau::shora::test::writeback;
-constexpr unsigned batches = 34, calls = 4096, zones = 40, arena = 131072;
-constexpr auto updates = std::size_t{batches} * calls;
+constexpr unsigned default_batches = 34, calls = 4096, zones = 40, arena = 131072;
 constexpr std::uint64_t file_size = 19_GiB;
 
 double ms(timer::time_point begin)
@@ -31,8 +31,9 @@ auto peak_kib()
     return usage.ru_maxrss;
 }
 
-void run(bool hot)
+void run(bool hot, unsigned batches)
 {
+    const auto updates = std::size_t{batches} * calls;
     v9_rig rig({raid_layout::raid10, 4}, 44, hc620_cmr, hc620_geometry);
     std::optional<v9_rig> durable;
     std::vector<std::uint64_t> trace;
@@ -202,19 +203,40 @@ void run(bool hot)
 int main(int argc, char** argv)
 try
 {
+    constexpr auto usage = "usage: shora_fs_realzone [--hot] [--batches 34..256]\n";
     if (argc == 2 && std::string_view(argv[1]) == "--help")
     {
-        std::cout << "usage: shora_fs_realzone [--hot]\n"
-                  << "Replay 544 MiB of 4 KiB overwrites on a 19 GiB simulated RAID10 file.\n"
+        std::cout << usage << "Replay 16 MiB batches of 4 KiB overwrites on a 19 GiB simulated RAID10 file.\n"
+                  << "By default 34 batches exercise the first GC. Each run verifies the entire file.\n"
                   << "--hot    Confine overwrites to its first GiB.\n";
         return 0;
     }
-    if (argc > 2 || (argc == 2 && std::string_view(argv[1]) != "--hot"))
+    bool hot = false;
+    unsigned batches = 0;
+    for (int i = 1; i < argc; ++i)
     {
-        std::cerr << "usage: shora_fs_realzone [--hot]\n";
-        return 2;
+        const std::string_view option = argv[i];
+        if (option == "--hot" && !hot)
+        {
+            hot = true;
+        }
+        else if (option == "--batches" && !batches && i + 1 < argc)
+        {
+            const std::string_view arg = argv[++i];
+            const auto parsed = std::from_chars(arg.begin(), arg.end(), batches);
+            if (parsed.ec != std::errc{} || parsed.ptr != arg.end() || batches < default_batches || batches > 256)
+            {
+                std::cerr << usage;
+                return 2;
+            }
+        }
+        else
+        {
+            std::cerr << usage;
+            return 2;
+        }
     }
-    run(argc == 2);
+    run(hot, batches ? batches : default_batches);
 }
 catch (const std::exception& e)
 {

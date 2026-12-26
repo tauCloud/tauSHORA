@@ -20,6 +20,25 @@ class RealZone(unittest.TestCase):
         self.assertTrue(all(r["gc_resumed_slices"] == 0 for r in uniform))
         self.assertLess(sum(r["slot_loads"] for r in hot), sum(r["slot_loads"] for r in first))
 
+    def test_requested_length(self):
+        for bad in (0, 33, 35, 96, 257):
+            with self.subTest(batches=bad), self.assertRaises(ValueError):
+                trace.verify(self.resume, bad)
+        with self.resume.with_name("s6-realzone-resume-hot.csv").open(newline="") as source:
+            header, *data = csv.reader(source)
+        # Repeat an ordinary clean batch with adjusted counters before GC
+        # to exercise a longer trace without making the old proof sufficient.
+        for i in range(1, len(data) + 1):
+            data[i-1][header.index("batch")] = str(i + 1)
+        extra = data[0].copy()
+        extra[header.index("batch")] = "1"
+        extra[header.index("drained")] = "0"
+        extra[header.index("replaced")] = str(16 * trace.MIB)
+        extra[header.index("written")] = str(trace.LIVE)
+        self.assertEqual(len(trace.parse(iter([header, extra, *data]), True, 35)), 35)
+        with self.assertRaises(ValueError):
+            trace.parse(iter([header, extra, *data]), True)
+
     def test_invalid_samples(self):
         with self.resume.with_name("s6-realzone-resume-hot.csv").open(newline="") as source:
             header, *data = csv.reader(source)
