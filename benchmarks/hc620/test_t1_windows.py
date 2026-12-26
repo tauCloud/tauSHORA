@@ -138,15 +138,18 @@ class Capture(unittest.TestCase):
         jobs, checks = build()
         cls.key = ("raid10", report.T1, 1)
         check = next(c for c in checks if archive.group(c) == cls.key)
-        base = stream([j for j in jobs if j["session"] == check["session"]], check)
+        cls.plain = stream([j for j in jobs if j["session"] == check["session"]], check)
+        cls.text = cls.tagged(cls.plain, check)
+
+    @staticmethod
+    def tagged(base, check):
         text = base.replace("'--stripe-unit-kib', '64')", "'--stripe-unit-kib', '64', '--checksum-dirty-pages', '8192')")
         stamp, = [line for line in text.splitlines() if " FUSE " in line]
         stats = json.loads(stamp.split(" FUSE ", 1)[1])
         trial = {k: check[k] for k in ("session", "layout", "stack", "rep")}
         trial.update(sample_sha256=check["sha256"], evidence=dict(stats=stats))
         end, = [line for line in text.splitlines() if " VERIFIED " in line]
-        cls.text = text.replace(end, "S6T " + json.dumps(trial) + "\n" + end)
-        cls.plain = base
+        return text.replace(end, "S6T " + json.dumps(trial) + "\n" + end)
 
     def setUp(self):
         self.work = Path(self.enterContext(tempfile.TemporaryDirectory()))
@@ -169,23 +172,26 @@ class Capture(unittest.TestCase):
         self.assertNotIn("host", stats)
         self.assertNotIn("path", stats)
 
-    def test_full_replay(self):
+    @staticmethod
+    def synthetic(text):
         # Counter-only fixtures for all 32 GiB phases, including the 31
         # completions outside the QD32 latency interval. No scaling override.
         from s6dispatch_report import FIELDS
         from test_s6member import sample
 
-        trial, = (json.loads(line[4:]) for line in self.text.splitlines() if line.startswith("S6T "))
+        trial, = (json.loads(line[4:]) for line in text.splitlines() if line.startswith("S6T "))
         trial.update(builds=dict.fromkeys(("shora", "shorafs", "shorafs_verify", "fio"), "6" * 64),
-                     options=report.options("raid10"), checksum_dirty_pages=8192, volume_zones=130, reads=[])
+                     options=report.options(trial["layout"]), checksum_dirty_pages=8192, volume_zones=130, reads=[])
         stats = trial["evidence"]["stats"]
         trial["evidence"].update(windows=[], members=[])
         staged = (32768 * 2 + 31) * 4096
         routing = dict(staged=staged, drained=staged, append_bytes=64 << 30, append_calls=65536,
                        append_batches=8192)
         stats.update(routing, fair_requests=1, request_queue_peak=2, parallel_reads=1,
-                     nearby_mirror_reads=1, defer_band_close=1, tier_recent_writes=1, stage_tree_cache=1,
+                     defer_band_close=1, tier_recent_writes=1, stage_tree_cache=1,
                      append_window_bytes=8 << 20)
+        if trial["layout"] == "raid10":
+            stats["nearby_mirror_reads"] = 1
         clock, counts = {}, {}
 
         def counters(when, events):
@@ -226,7 +232,7 @@ class Capture(unittest.TestCase):
             trial["reads"].append(dict(name=name, before=dict(blank, begin_ns=start-3, end_ns=start-3),
                                        after=dict(blank, begin_ns=stop+3, end_ns=stop+3)))
         stats.update(counters(None, counts), member_io=dict(device, begin_ns=stop+4, end_ns=stop+5))
-        lines = self.text.splitlines()
+        lines = text.splitlines()
         for i, line in enumerate(lines):
             if " FUSE " in line:
                 lines[i] = line.split(" FUSE ")[0] + " FUSE " + json.dumps(stats)
@@ -236,7 +242,10 @@ class Capture(unittest.TestCase):
                 lines[i] = "S6V " + json.dumps(check)
             if line.startswith("S6T "):
                 lines[i] = "S6T " + json.dumps(trial)
-        self.path.write_text("\n".join(lines) + "\n")
+        return "\n".join(lines) + "\n"
+
+    def test_full_replay(self):
+        self.path.write_text(self.synthetic(self.text))
         out = self.work / "out"
         selection = dict(layouts=("raid10",), rounds=(1,))
         report.capture([self.path], out, **selection)
@@ -246,6 +255,10 @@ class Capture(unittest.TestCase):
             self.assertNotIn("private", json.dumps(list(archive.records(path))))
         with self.assertRaises(RuntimeError):
             report.capture([self.path], out, **selection)
+        cold = out / "cold.csv"
+        cold.write_text(cold.read_text().replace("a" * 64, "c" * 64))
+        with self.assertRaisesRegex(ValueError, "sample"):
+            report.audit(out, **selection)
 
     def test_no_partial_publication(self):
         out = self.work / "out"

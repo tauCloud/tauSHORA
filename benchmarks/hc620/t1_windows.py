@@ -5,6 +5,7 @@ import csv
 from pathlib import Path
 import sys
 import tempfile
+import zlib
 
 import s6archive as archive
 import s6dispatch as dispatch
@@ -139,16 +140,26 @@ def trial(record, jobs, verified):
 
 
 def audit(path, *, layouts=LAYOUTS, rounds=matrix.ROUNDS):
-    expected = {(layout, T1, rep) for layout in layouts for rep in rounds}
-    jobs, _, verified, completed = archive.ingest(path / "evidence.jsonl.gz", path / "checks.jsonl.gz")
+    # Cold verification belongs to the offline replay. Keep the live
+    # measurement bundle independent of the historical control tables.
+    from s6effects import read_cold
+    from s6report import _check_json
+
+    order = [(layout, T1, rep) for layout in layouts for rep in rounds]
+    expected = set(order)
+    jobs, raw, verified, completed = archive.ingest(path / "evidence.jsonl.gz", path / "checks.jsonl.gz")
     require(completed == verified.keys() == expected and len(jobs) == len(expected) * len(matrix.WORKLOADS),
             "missing or extra groups")
     require({row["fio_version"] for row in jobs.values()} == {"fio-3.39"}, "unexpected fio version")
+    _check_json(path / "evidence.jsonl.gz", (raw[j["name"]] for key in order for j in matrix.jobs(*key)))
+    _check_json(path / "checks.jsonl.gz", (verified[k] for k in order))
+    read_cold(path / "cold.csv", [dict(check, **check["metrics"]) for check in verified.values()])
     seen, applications, members, reads = set(), [], [], []
     builds = None
     for record in archive.records(path / "windows.jsonl.gz"):
         key = archive.group(record)
         require(key in expected and key not in seen, "unexpected or duplicate windows")
+        require(record == public_record(record), "unexpected mount fields")
         seen.add(key)
         rows, devices, stripes = trial(record, jobs, verified)
         if builds is None:
@@ -176,6 +187,7 @@ def public_record(row):
 def capture(paths, output, *, layouts=LAYOUTS, rounds=matrix.ROUNDS):
     """Publish only the selected complete candidate groups, atomically after replay."""
     import s6capture as ingest
+    from s6effects import COLD
     groups, progress = {}, []
     for ordinal, source in enumerate(paths, 1):
         ingest.read_log(source, ordinal, groups, progress, instrumented=True)
@@ -189,7 +201,7 @@ def capture(paths, output, *, layouts=LAYOUTS, rounds=matrix.ROUNDS):
         archive.save_evidence(ready / "evidence.jsonl.gz", (job for key in order for job in groups[key][0]))
         archive.save_evidence(ready / "checks.jsonl.gz", (groups[key][1] for key in order))
         archive.save_evidence(ready / "windows.jsonl.gz", (public_record(groups[key][3]) for key in order))
-        archive.write_csv(ready / "cold.csv", [groups[key][2] for key in order])
+        ingest.write_table(ready / "cold.csv", COLD, (groups[key][2] for key in order))
         ingest.write_table(ready / "progress.csv", ["layout", "stack", "rep", "observed", "awaiting", "status"],
                            (dict(layout=key[0], stack=key[1], rep=key[2], observed=n, awaiting=stage,
                                  status="superseded" if key in groups else "pending") for key, n, stage in progress))
@@ -218,7 +230,8 @@ def main():
         if args.capture:
             capture(args.capture, args.directory, layouts=layouts, rounds=rounds)
         tables = audit(args.directory, layouts=layouts, rounds=rounds)
-    except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError, OSError, RuntimeError) as exc:
+    except (AttributeError, KeyError, IndexError, TypeError, ValueError, OverflowError, OSError,
+            EOFError, csv.Error, zlib.error, RuntimeError) as exc:
         parser.error(f"invalid T1 windows archive ({type(exc).__name__})")
     data = tables[2 if args.reads else 1 if args.devices else 0]
     writer = csv.DictWriter(sys.stdout, fieldnames=list(data[0]), lineterminator="\n")

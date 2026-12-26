@@ -86,8 +86,8 @@ path. The comparison includes multiple changes. Attribute a change in
 the results only to the combined configuration.
 
 Capture requires the private lab log containing the matching `S6T`
-records. The public replay needs only the reduced evidence, checks
-and windows files. `--rounds N` expects exactly the first N rounds.
+records. The public replay needs the reduced evidence, checks, windows
+and cold verification table. `--rounds N` expects exactly the first N rounds.
 `--layout LAYOUT` selects a single-layout archive.
 
 ```sh
@@ -95,3 +95,33 @@ python3 benchmarks/hc620/t1_windows.py local/candidate --capture local/run.log
 python3 benchmarks/hc620/t1_windows.py local/candidate --devices
 python3 benchmarks/hc620/t1_windows.py local/candidate --reads
 ```
+
+## Comparing three complete rounds
+
+The [comparison program](../benchmarks/hc620/t1_compare.py) requires
+the final 60-group baseline and a separate candidate archive. Each
+candidate layout needs three complete T1 sessions with matching build
+identities, nine nested measurement windows per session, a validated
+32 GiB cold read and the same 256-page sample before and after cache
+removal. It replays the public inputs, verifies the derived callback,
+member and stripe CSVs and compares the two sets of three runs. These
+measurements stay separate from the baseline score.
+
+```sh
+base=docs/evidence/s6-hc620
+python3 benchmarks/hc620/t1_compare.py "$base" local/candidate > local/compare.csv
+python3 benchmarks/hc620/t1_compare.py "$base" local/candidate --intervals > local/intervals.csv
+```
+
+The summary compares the median rates, P99s and P99.9s, the worst
+maximum and the extra syncs. Positive rate change means higher
+throughput. Positive latency change means longer waits. The `original`
+and `s15` columns refer to the [two dm-zoned controls](s6-method.md).
+The interval view keeps a row for every timed fio job. Queue, lock,
+enrollment, read hint and hold refer to the same slowest data callback.
+Sync is separate. The member peak columns bound the largest command
+time across the four members during that window. For an unchanged
+cumulative peak, the measured work and command count bound the
+interval peak without assigning it to a particular request. Member
+bytes per callback include the ramp, concurrent maintenance and any
+post-write sync in the window.
