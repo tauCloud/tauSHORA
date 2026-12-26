@@ -89,3 +89,48 @@ walk, counts, zone map, owners and 268 boundary or seeded stripe
 probes. Timings include shared host I/O and are only for tracking
 test cost. This matrix does not measure full-drive write throughput
 or physical power loss.
+
+## Full geometry on all four layouts
+
+On December 26, 2026 all four variants at `7ceb55d` reached **51,628
+simultaneously assigned bands** on 51,632 physical zones per member.
+Every layout used 530 map pages and 3,356,641 reachable checksum
+index pages for 211,468,288 keys. The fixture seeded all but the final
+key over 206 checkpoints. Native FUA supplied the last stripe.
+The runs used no external cache.
+
+Every replay below followed the 512-byte interrupted write into a
+12,288-byte checkpoint request. Each damaged read-only assembly
+recovered through another metadata replica and preserved the checkpoint
+sequence. A writable open folded the replay. A fresh read-only open
+confirmed epoch 210. All four rejected corruption of every copy of the
+tested map page or index page and the excess member loss listed above.
+
+| Layout and log | Missing at replay | Attempted index page reads during replay | Replay open s | Replay peak KiB | Final cold open s |
+|---|---:|---:|---:|---:|---:|
+| [RAID0](evidence/native-v9-dense-four/raid0.log) | 0 | 3,356,647 | 288.553 | 44,880 | 256.201 |
+| [RAID10](evidence/native-v9-dense-four/raid10.log) | 1 | 3,369,761 | 311.098 | 43,052 | 341.493 |
+| [RAID5](evidence/native-v9-dense-four/raid5.log) | 1 | 3,369,761 | 255.987 | 42,944 | 270.528 |
+| [RAID6](evidence/native-v9-dense-four/raid6.log) | 2 | 3,395,988 | 228.165 | 41,104 | 249.031 |
+| [Earlier RAID6](evidence/native-v9-dense-four/control.log) | 2 | 4,635,636 | 182.039 | 39,784 | 263.887 |
+
+The RAID6 control used the same fixture on `36bca58`. Distributing
+read batches over present members reduced attempted page reads by
+26.7%. The later replay took longer on this shared host. A page count
+includes retries and a single command can attempt multiple pages.
+Each open has a separate process high-water mark. The heaviest seed
+process reached 211,512 KiB. These runs exercised an entire reachable
+metadata graph and **268 sampled data stripes** at each checked open.
+The [standalone checksum test](native-v9-capacity.md#dense-checksum-index)
+compared every value in a separate full index.
+
+Run each layout separately, with roughly 54 GiB free for temporary
+files in the working directory. The [archive regression](../benchmarks/test_native_v9_dense.py)
+needs only the five logs.
+
+```sh
+for layout in raid0 raid10 raid5 raid6; do
+    shora_native_v9_dense 51628 "$layout" || exit 1
+done
+python3 -m unittest discover -s benchmarks -p test_native_v9_dense.py
+```

@@ -46,7 +46,7 @@ jobs:
         if: matrix.shard == 0 && matrix.compiler == 'clang'
         run: |
           python3 -m unittest discover -s benchmarks/hc620
-          python3 -m unittest discover -s benchmarks -p 'test_shorafs*.py'
+          python3 -m unittest discover -s benchmarks -p 'test_*.py'
           build/release/linux/x86_64/release/shora_fs_writeback --smoke > /dev/null
           build/release/linux/x86_64/release/shora_fs_writeback --smoke --small-index > /dev/null
           python3 tests/integration/native-v9.py build/release/linux/x86_64/release

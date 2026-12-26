@@ -7,9 +7,10 @@ zone on all four sparse HC620 geometries. All four also recovered
 A separate
 [dense checksum test](native-v9-capacity.md#dense-checksum-index) reopened
 and checked all 211,468,288 entries. The
-[dense RAID10 recovery](native-v9-dense.md) validated all reachable
-pages and sampled user data after a torn recovery write, member loss
-and retry. The prefix data was generated on demand. Physical full-drive
+[four-layout recovery tests](native-v9-dense-layouts.md#full-geometry-on-all-four-layouts)
+validated every reachable page and sampled user data after an interrupted
+checkpoint. Redundant layouts also recovered with missing members.
+The prefix data was generated on demand. Physical full-drive
 qualification remains open.
 
 **2026-12-26 · S5 software operations and S6 comparison.**
@@ -226,6 +227,10 @@ The following results cover software acceptance.
   within each layout's fault budget. Compare with an independent durability
   model after FLUSH, FUA and fsync. Require safe refusal when recovery is
   ambiguous. Check for double allocation and resurrection of freed data.
+- [x] **Dense recovery.** Repeat the [RAID10 prototype](native-v9-dense.md)
+  on [all four layouts](native-v9-dense-layouts.md#full-geometry-on-all-four-layouts)
+  with 51,628 owners, 211,468,288 checksum keys, torn checkpoint recovery,
+  read-only replay and final writable and cold opens.
 
 The v9 reader still validates the entire map and all reachable radix pages
 at assembly. The lazy recovery and process memory estimates in RFC 0024
