@@ -423,6 +423,7 @@ void shora_fs::load()
     decoder d{raw};
     require(d.string() == "shoraFS", errc::corrupt, "wrong filesystem");
     version_ = d.u32();
+    require(!scan_ || !scan_->ordered || version_ == 3, errc::unsupported, "ordered verification requires Format 3");
     require(d.string() == volume_, errc::corrupt, "wrong volume");
     transaction_ = d.u64();
     next_ = d.u64();

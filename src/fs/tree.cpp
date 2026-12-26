@@ -573,7 +573,34 @@ void shora_fs::load_tree(
                     slots.push_back(proof);
                 }
             );
-            tree.audit(run, cuts, slots);
+            if (auto* reads = scan_->ordered)
+            {
+                // Capture every verified checksum interval, including the
+                // final whole-extent CRC. Migrated runs can lack cuts.
+                const auto band = reads->bands.at(run.lba / zone_length_);
+                for (std::size_t i = 1; i < cuts.size(); ++i)
+                {
+                    require(reads->plan.size() < reads->limit, errc::no_space, "offline read plan exceeds budget");
+                    const auto start = extent_tree::boundary(run, i - 1);
+                    const auto stop = slots.empty() ? run.end() : std::min(run.end(), extent_tree::boundary(run, i));
+                    require(stop > start, errc::corrupt, "invalid offline checksum interval");
+                    reads->plan.push_back(
+                        {item.info.ino,
+                         start,
+                         run.lba + (start - run.offset) / array_.block_size(),
+                         static_cast<std::uint32_t>(stop - start),
+                         band,
+                         cuts[i - 1],
+                         cuts[i]}
+                    );
+                }
+                ++scan_->report.extents;
+                scan_->report.data_bytes += run.physical();
+            }
+            else
+            {
+                tree.audit(run, cuts, slots);
+            }
         }
         else
         {

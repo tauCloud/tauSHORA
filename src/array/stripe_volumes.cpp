@@ -213,6 +213,27 @@ stripe_zone_report stripe_array::volume_zone_report(const std::vector<std::uint3
     return report_zone(extents[zone], checked_mul(zone, zone_blocks()));
 }
 
+std::vector<std::uint32_t> stripe_array::offline_volume_bands(const std::string& id) const
+{
+    const std::shared_lock state(sync_->state);
+    require_live();
+    require(
+        !store_.allow_writes_ && store_.healthy() && !journal_loss_ && !store_.maintenance() && !maintenance_
+            && !rebuild_ && std::ranges::all_of(devices_, [](const auto& d) { return d && !d->write_enabled(); }),
+        errc::read_only,
+        "offline verification needs healthy read-only members"
+    );
+    const auto& extents = volume(id);
+    std::vector<std::uint32_t> bands;
+    bands.reserve(extents.size());
+    for (auto index : extents)
+    {
+        const std::scoped_lock zone(*zones_[index].lock);
+        bands.push_back(zones_[index].current.band);
+    }
+    return bands;
+}
+
 stripe_zone_report stripe_array::report_volume_zone(const std::string& id, std::uint64_t zone) const
 {
     const std::shared_lock state(sync_->state);

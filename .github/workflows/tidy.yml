@@ -31,10 +31,10 @@ jobs:
           package-cache: true
           package-cache-key: tidy
       - name: Install optional target dependencies
-        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y liburing-dev libfuse3-dev
+        run: sudo rm -f /etc/apt/sources.list.d/microsoft-prod.* && sudo apt-get update && sudo apt-get install -y liburing-dev libfuse3-dev libssl-dev
       - name: Configure every optional target and export compile commands
         run: |
-          xmake f -c -m debug --tests=y --benchmarks=y --ublk_lab=y --uring=y --shorafs=y -y
+          xmake f -c -m debug --tests=y --benchmarks=y --ublk_lab=y --uring=y --shorafs=y --shorafs_verify=y -y
           xmake project -k compile_commands build/cdb
       - name: Run clang-tidy on every translation unit
         run: |

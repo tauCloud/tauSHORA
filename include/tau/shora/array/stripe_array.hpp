@@ -632,6 +632,8 @@ public:
     // The physical band of every logical zone, UINT32_MAX for none; on a read-only assembly, the bands
     // of the durable state (checkpoint plus replayed journal). For B1 audits.
     std::vector<std::uint32_t> zone_bands() const;
+    // Physical ordering hints for complete, read-only offline verification.
+    std::vector<std::uint32_t> offline_volume_bands(const std::string& id) const;
 
     std::uint32_t block_size() const
     {

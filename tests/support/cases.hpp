@@ -133,6 +133,7 @@ void shorafs_format3_tests();
 void shorafs_growth_tests();
 void shorafs_tree_tests();
 void shorafs_fsck_tests();
+void shorafs_verify_tests();
 void shorafs_tier_tests();
 void native_raid_staging_tests();
 void native_writeback_contract();

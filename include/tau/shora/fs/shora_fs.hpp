@@ -93,6 +93,30 @@ public:
 
     static fsck_report fsck(stripe_array& array, const std::string& volume, bool repair = false);
 
+    // Cold, read-only Format 3 verification. All live extents on the
+    // volume are checked. The observer receives only the selected file,
+    // in physical order. Discard all output unless this call succeeds.
+    struct verification
+    {
+        std::uint64_t transaction = 0, extents = 0, segments = 0, windows = 0;
+        std::uint64_t plan_bytes = 0, live_bytes = 0, read_bytes = 0;
+        std::uint64_t logical_jumps = 0, ordered_jumps = 0;
+    };
+
+    struct verification_sink
+    {
+        std::function<void(const file&)> begin;
+        std::function<void(std::uint64_t, std::span<const std::uint8_t>)> accept;
+    };
+
+    static verification verify_file(
+        stripe_array& array,
+        const std::string& volume,
+        const std::string& path,
+        const verification_sink& sink,
+        std::size_t max_plan_bytes = 384_MiB
+    );
+
     // Zero preserves the current value. As for all operations, the caller
     // holds the maintenance guard for the full duration of a mounted call.
     using growth_plan = stripe_volume_growth;
@@ -224,9 +248,23 @@ private:
     static constexpr std::uint32_t none = UINT32_MAX;
     static constexpr std::uint64_t page = 4096, run_bytes = 1_MiB;
 
+    struct ordered_reads
+    {
+        struct segment
+        {
+            std::uint64_t ino, offset, lba;
+            std::uint32_t length, band, before, after;
+        };
+
+        std::vector<std::uint32_t> bands;
+        std::vector<segment> plan;
+        std::size_t limit = 0;
+    };
+
     struct fsck_scan
     {
         fsck_report report;
+        ordered_reads* ordered = nullptr;
         std::uint64_t ino = 0;
         std::uint32_t slot = none;
         std::map<std::uint32_t, encoder> changes;
