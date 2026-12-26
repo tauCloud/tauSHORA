@@ -230,7 +230,7 @@ def main():
                     spool.unlink()
                 members.reverse()
                 subprocess.run([fs, "check", "files", "--linux", *members], check=True)
-                parallel = ["--workers", "4", "--parallel-reads", "--request-stats"] if version == 9 else []
+                parallel = [*pipeline, "--workers", "4", "--parallel-reads", "--request-stats"] if version == 9 else []
                 report = Path(work) / "read.log"
                 with report.open("xb") as log, mounted(fs, members, point, "--linux", *parallel, stats=log):
                     if parallel:
@@ -244,6 +244,8 @@ def main():
                             "committed bytes lost without T1")
                 if parallel:
                     counts = json.loads(report.read_text().splitlines()[-1])
+                    require(counts["defer_band_close"] == 1 and "append_window_bytes" not in counts,
+                            "wrong deferred CLOSE settings")
                     require(counts["request_read_hints"] > 0 and counts["request_read_errors"] == 0,
                             "no successful Linux hint path")
                 print("PASS", layout, f"v{version}/F{fmt} Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, "

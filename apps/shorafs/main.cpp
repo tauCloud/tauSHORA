@@ -1475,6 +1475,14 @@ int main(int argc, char** argv)
                 const auto tree = fs.tree_stats();
                 auto r = external ? external->stats() : record_cache::statistics{};
                 begin_report(frontend);
+                if (defer_band_close)
+                {
+                    std::cerr << R"(,"defer_band_close":1)";
+                }
+                if (append_window)
+                {
+                    std::cerr << R"(,"append_window_bytes":)" << append_window;
+                }
                 if (recent_writes)
                 {
                     std::cerr << R"(,"tier_recent_writes":1)";

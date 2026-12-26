@@ -360,6 +360,8 @@ def stripe_staging(directory):
                         "pending append not visible")
                 os.fsync(handle.fileno())
         split_stats = json.loads(split_log.read_text().splitlines()[-1])
+        require(split_stats["append_window_bytes"] == 4 * 1048576 and "defer_band_close" not in split_stats,
+                "wrong append window settings")
         require(0 < split_stats["split_cache_bytes"] <= 1048576 and split_stats["split_cache_hits"] > 0
                 and split_stats["split_cache_rejects"] == 0, "split cache inactive")
         require(2 <= split_stats["append_batches"] <= 3 and split_stats["append_bytes"] >= 5 * 1048576,
@@ -383,6 +385,8 @@ def stripe_staging(directory):
                         expected[offset:offset + len(data)] = data
                     os.fsync(handle.fileno())
         counts = json.loads(edit_log.read_text().splitlines()[-1])
+        require("append_window_bytes" not in counts and "defer_band_close" not in counts,
+                "unexpected append options on a plain pipeline mount")
         require(counts["stage_tree_cache"] and counts["edit_hits"] and counts["edit_misses"] and counts["packed_runs"] >= 2
                 and not counts["dirty"], "no checked path reuse during packed writes")
         stage.unlink()
