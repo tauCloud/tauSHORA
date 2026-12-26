@@ -32,7 +32,7 @@ The test uses an invalid device ID so it stops before opening ublk.
 [Raw counts](../benchmarks/results/s6-native-random.csv) use four
 HC620-sized sparse members, native v9 RAID10, 64 KiB units, 32 GiB of
 written logical zeroes, 4 KiB records, 1 GiB stripe cache and 8 MiB
-read-ahead limit. After independent assembly per cache budget, draw
+read-ahead limit. After independent assembly per policy and cache budget, draw
 7500 single reads and then 20552 reads in groups of eight from one
 continuous MT19937 stream seeded with 47011. These counts approximate
 one full run including warm-up. Assembly primes the metadata LRU.
@@ -61,7 +61,34 @@ For each batch, `sum_peak` accumulates the maximum number of physical
 data reads assigned to any one disk. `sum_floor` accumulates the best
 possible such peak after cache hits are known, assuming freely selectable
 healthy mirrors and equal request costs. `imbalanced_batches` counts the
-batches above that bound. The four member totals look evenly distributed,
-yet 1446 of 2569 batches exceeded the bound (8825 versus 7032 accumulated).
+batches above that bound. With parity tie-breaking, the four member totals look evenly
+distributed, yet 1446 of 2569 batches exceeded the bound (8825 versus 7032 accumulated).
 These are command counts. Different seek distances and ordering affect
 real completion times.
+
+## In-batch mirror placement
+
+The queue owner gives each random batch a fresh `stripe_read_batch`.
+For eligible RAID10 reads, healthy members and live in-flight load take
+priority, followed by continuity with the previous head position. When
+neither member continues a sequential run, the member with fewer planned
+reads in this batch wins a tie before stripe parity. A verified shard
+already in cache adds no planned work. The preparation probe takes a
+cache lookup lock and may become inaccurate before the worker runs.
+No result from it is used to satisfy a read.
+
+The worker retains the original lookup by logical zone, band, generation,
+shard, stripe and CRC, as well as full-shard verification and recovery.
+The local hint never survives the preparation loop. The volume lease
+and exclusion of mutations until every callback completes are still
+required. Single-tag reads and coalesced sequential reads pass no hint.
+
+The benchmark compares ordinary parity tie-breaking (`parity`) with the
+owner's pending-load hint (`batch`) on the same random stream. In all
+four budgets the batched policy assigned 5030, 4981, 4996 and 4953 reads
+to the four members. Every measured batch reached its count-only lower
+bound, reducing the sum of per-batch peaks from 8825 to 7032 (20.3%).
+The metadata, data, read-ahead and single-tag counts did not change.
+This trace does not prove optimality for arbitrary workloads. Future cache
+evictions, overlapping requests, degradation and sequential preferences
+can produce different assignments.

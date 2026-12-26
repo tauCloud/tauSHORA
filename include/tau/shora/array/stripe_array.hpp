@@ -9,6 +9,7 @@
 #include <tau/shora/meta/paged_index.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <chrono>
 #include <functional>
@@ -27,6 +28,14 @@ enum class stripe_verification
 // The default for all layouts is on_read; the D8 build keeps the readback (5.5).
 inline constexpr stripe_verification default_stripe_verification =
     per_request_durability ? stripe_verification::on_commit : stripe_verification::on_read;
+
+// Queue-owner hint for a single prepared batch. Reset with every batch.
+// Entries count prospective cache misses, never outstanding I/O or reservations.
+struct stripe_read_batch
+{
+    // raid_config::validate accepts up to ten members.
+    std::array<std::uint32_t, 10> planned{};
+};
 
 struct stripe_zone_report
 {
@@ -647,7 +656,8 @@ public:
     std::function<byte_buffer()> prepare_stripe_read(
         const std::string& id,
         std::uint64_t lba,
-        std::uint32_t sectors
+        std::uint32_t sectors,
+        stripe_read_batch* batch = nullptr
     ) const;
     std::uint64_t stripe_bytes() const;
     static std::size_t indexed_write_limit(std::uint64_t stripe_bytes);
@@ -672,7 +682,8 @@ private:
         const std::string& id,
         std::uint64_t lba,
         std::uint32_t sectors,
-        bool verify_shard = false
+        bool verify_shard = false,
+        stripe_read_batch* batch = nullptr
     ) const;
     static constexpr std::uint32_t no_band = UINT32_MAX;
     static_assert(no_band == band_allocator::no_owner, "a missing band pins and owns nothing");
@@ -706,11 +717,15 @@ private:
     struct read_state;
     std::shared_ptr<read_state> reads_;
     std::uint32_t read_member(const zone_mapping& zone, std::size_t stripe, std::uint32_t logical) const;
-    // RAID10 (8): the copy of data shard `shard` from stripe `stripe` on that other reads have fewer requests
-    // in flight on; on a tie the copy whose last read ended where this one starts, else the one the stripe's
-    // parity names. Excludes missing members and pending targets. A read takes one copy per shard, so a
-    // sequential stream stays on one member per shard and never seeks between the copies.
-    std::uint32_t read_copy(const zone_mapping& zone, std::size_t stripe, std::uint32_t shard) const;
+    // RAID10 (8): prefer lower live load, then the next contiguous sector.
+    // For random prepared reads, break ties by the queue owner's batch hint
+    // before using stripe parity. Never select a pending target over a usable copy.
+    std::uint32_t read_copy(
+        const zone_mapping& zone,
+        std::size_t stripe,
+        std::uint32_t shard,
+        const stripe_read_batch* batch = nullptr
+    ) const;
     checkpoint_store store_;
     std::vector<std::shared_ptr<zoned_device>> devices_;
     std::vector<std::shared_ptr<zoned_device>> all_devices_;

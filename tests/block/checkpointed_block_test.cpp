@@ -7,6 +7,88 @@ namespace
 {
 // The commits a translated write takes before it completes: none, or its own in the D8 build (2.5).
 constexpr std::uint64_t own_commit = per_request_durability ? 1 : 0;
+
+void prepared_mirror_batch()
+{
+    native_rig rig({raid_layout::raid10, 4});
+    auto attach = [&]
+    {
+        std::vector<std::shared_ptr<native_io_counts>> counters;
+        for (auto& device : rig.devices)
+        {
+            auto counts = std::make_shared<native_io_counts>();
+            counts->subrange_reads = true;
+            device = std::make_shared<counted_zoned_device>(device, counts);
+            counters.push_back(counts);
+        }
+        return counters;
+    };
+    {
+        auto counts = attach();
+        stripe_array array(rig.metadata.create(), rig.devices, 2, 2048);
+        array.create_volume("data", 1);
+        const auto lease = array.acquire_volume("data");
+        const auto bytes = 7 * array.stripe_bytes();
+        array.write_volume("data", 0, byte_buffer(bytes, 27), lease, nullptr, default_stripe_verification, true);
+        for (const auto& c : counts)
+        {
+            c->reads = 0;
+        }
+        std::vector<std::function<byte_buffer()>> reads;
+        {
+            stripe_read_batch plan;
+            for (auto sector : {0U, 16U, 32U, 48U, 4U, 20U, 36U, 52U})
+            {
+                reads.push_back(array.prepare_stripe_read("data", sector, 1, &plan));
+            }
+        }
+        // The callbacks outlive their preparation hints.
+        for (const auto& read : reads)
+        {
+            check(read && read() == byte_buffer(512, 27), "balanced mirrored fragment");
+        }
+        stripe_read_batch warm;
+        check(array.prepare_stripe_read("data", 1, 1, &warm)() == byte_buffer(512, 27), "warm fragment");
+        check(std::ranges::all_of(warm.planned, [](auto n) { return !n; }), "cache hit adds no member load");
+        for (const auto& c : counts)
+        {
+            check(c->reads == 2, "balance same-parity reads within each pair");
+        }
+
+        stripe_read_batch faults;
+        auto first = array.prepare_stripe_read("data", 8, 1, &faults);
+        auto second = array.prepare_stripe_read("data", 24, 1, &faults);
+        counts[0]->bad_shard = true;
+        check(first() == byte_buffer(512, 27) && second() == byte_buffer(512, 27), "redirected CRC failure recovers");
+        counts[2]->bad_shard = true;
+        rejects([&] { array.prepare_stripe_read("data", 40, 1, &faults)(); });
+        counts[0]->bad_shard = false;
+        counts[2]->bad_shard = false;
+
+        array.manage_volume("data", 0, zone_op::reset, lease);
+        array.write_volume("data", 0, byte_buffer(bytes, 59), lease, nullptr, default_stripe_verification, true);
+        stripe_read_batch fresh;
+        check(array.prepare_stripe_read("data", 0, 1, &fresh)() == byte_buffer(512, 59), "new generation after reset");
+        // Make the replica's last read end just before the next demand.
+        check(array.read_volume("data", 8, 1) == byte_buffer(512, 59), "prime sequential replica");
+        stripe_read_batch sequential;
+        sequential.planned[2] = 1;
+        auto next = array.prepare_stripe_read("data", 16, 1, &sequential);
+        check(next() == byte_buffer(512, 59) && sequential.planned[2] == 2, "preserve sequential head preference");
+        array.close();
+    }
+    rig.restart({2});
+    auto counts = attach();
+    stripe_array degraded(checkpoint_store::assemble(rig.metadata.devices, false), rig.devices);
+    const auto lease = degraded.acquire_volume("data");
+    stripe_read_batch plan;
+    for (auto sector : {8U, 24U, 40U})
+    {
+        auto read = degraded.prepare_stripe_read("data", sector, 1, &plan);
+        check(read && read() == byte_buffer(512, 59), "degraded reads only select the survivor");
+    }
+    check(counts.front()->reads >= 3 && !plan.planned[2], "never charge a missing mirror");
+}
 } // namespace
 
 void native_stripe_verify_on_read()
@@ -98,6 +180,7 @@ void native_stripe_verify_on_read()
 
 void fragment_and_writeback_tests()
 {
+    prepared_mirror_batch();
     for (auto layout : {raid_layout::stripe, raid_layout::raid10, raid_layout::raid5})
     {
         native_rig rig({layout, 4});

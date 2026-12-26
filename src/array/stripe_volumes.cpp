@@ -258,10 +258,11 @@ std::vector<stripe_zone_report> stripe_array::report_volume(const std::string& i
 std::function<byte_buffer()> stripe_array::prepare_stripe_read(
     const std::string& id,
     std::uint64_t lba,
-    std::uint32_t sectors
+    std::uint32_t sectors,
+    stripe_read_batch* batch
 ) const
 {
-    auto fetch = record_read(id, lba, sectors, true);
+    auto fetch = record_read(id, lba, sectors, true, batch);
     if (!fetch)
     {
         return {};
@@ -291,7 +292,8 @@ std::function<byte_buffer()> stripe_array::record_read(
     const std::string& id,
     std::uint64_t lba,
     std::uint32_t sectors,
-    bool verify_shard
+    bool verify_shard,
+    stripe_read_batch* batch
 ) const
 {
     const operation op(*this);
@@ -312,7 +314,9 @@ std::function<byte_buffer()> stripe_array::record_read(
     {
         return {};
     }
-    const auto member = read_member(zone, stripe, static_cast<std::uint32_t>((position % stripe_bytes()) / unit_));
+    const auto shard_index = static_cast<std::uint32_t>((position % stripe_bytes()) / unit_);
+    const bool balance = batch && verify_shard && store_.config().layout == raid_layout::raid10;
+    const auto member = balance ? read_copy(zone, stripe, shard_index, batch) : read_member(zone, stripe, shard_index);
     const auto dev = devices_[member];
     if (!dev || !dev->concurrent_reads() || pending_target(zone.logical, member))
     {
@@ -329,13 +333,13 @@ std::function<byte_buffer()> stripe_array::record_read(
         if (reads_->limit >= unit_ && bytes < unit_)
         {
             // Through the stripe cache, keyed and checked like any read's (S1-15).
-            const read_state::key key{
-                zone.logical,
-                zone.band,
-                static_cast<std::uint32_t>((position % stripe_bytes()) / unit_),
-                zone.generation,
-                stripe
-            };
+            const read_state::key key{zone.logical, zone.band, shard_index, zone.generation, stripe};
+            // This probe only informs placement. The callback still performs
+            // the original generation/CRC-checked lookup and member verification.
+            if (balance && !reads_->contains(key, expected))
+            {
+                ++batch->planned.at(member);
+            }
             return [reads = reads_, dev, key, base, unit = unit_, expected, within, bytes]
             {
                 byte_buffer out(bytes);
@@ -352,6 +356,10 @@ std::function<byte_buffer()> stripe_array::record_read(
                 }
                 return out;
             };
+        }
+        if (balance)
+        {
+            ++batch->planned.at(member);
         }
         return [dev, base, within, bytes, unit = unit_, expected]
         {

@@ -216,6 +216,7 @@ public:
             if (count < 2 && first.nr_sectors == 8)
             {
                 std::vector<lab::read_workers::read_function> reads;
+                stripe_read_batch plan;
                 for (auto tag : tags)
                 {
                     const auto& io = desc[tag];
@@ -224,7 +225,7 @@ public:
                     {
                         break;
                     }
-                    auto read = array_->prepare_stripe_read(volume_, io.start_sector / factor, 8 / factor);
+                    auto read = array_->prepare_stripe_read(volume_, io.start_sector / factor, 8 / factor, &plan);
                     if (!read)
                     {
                         break;

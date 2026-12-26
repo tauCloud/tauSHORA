@@ -54,7 +54,15 @@ paged_index::statistics stats(const stripe_array& array)
     return *value;
 }
 
-void trace(const v9_rig& rig, stripe_array& array, unsigned pages, unsigned batch, unsigned count, std::mt19937& rng)
+void trace(
+    const v9_rig& rig,
+    stripe_array& array,
+    unsigned pages,
+    unsigned batch,
+    unsigned count,
+    std::mt19937& rng,
+    bool hints
+)
 {
     const auto first = stats(array);
     const auto prefetch = array.read_stats().prefetched;
@@ -74,10 +82,11 @@ void trace(const v9_rig& rig, stripe_array& array, unsigned pages, unsigned batc
         // Like native_backend::batch, resolve all checksums on the owner first.
         // Run immutable data callbacks in submission order for deterministic LRU counts.
         const counter start(rig);
+        stripe_read_batch plan;
         std::vector<std::function<byte_buffer()>> reads;
         for (unsigned j = 0; j < batch; ++j)
         {
-            auto read = array.prepare_stripe_read("raw", next(), 1);
+            auto read = array.prepare_stripe_read("raw", next(), 1, hints ? &plan : nullptr);
             require(static_cast<bool>(read), errc::unavailable, "missing batch callback");
             reads.push_back(std::move(read));
         }
@@ -110,8 +119,8 @@ void trace(const v9_rig& rig, stripe_array& array, unsigned pages, unsigned batc
     );
     require(after.data_bytes - before.data_bytes == data * unit && !ahead, errc::corrupt, "unexpected data reads");
     require(pages < last.used_pages ? meta > 0 : meta == 0, errc::corrupt, "unexpected checksum cache behavior");
-    std::cout << pages << ',' << last.used_pages << ',' << last.cached_pages << ',' << batch << ',' << count << ','
-              << meta << ',' << data << ',' << ahead;
+    std::cout << (hints ? "batch" : "parity") << ',' << pages << ',' << last.used_pages << ',' << last.cached_pages
+              << ',' << batch << ',' << count << ',' << meta << ',' << data << ',' << ahead;
     for (std::size_t i = 0; i < after.heads.size(); ++i)
     {
         std::cout << ',' << after.heads[i] - before.heads[i];
@@ -123,28 +132,32 @@ void run()
 {
     v9_rig rig({raid_layout::raid10, 4});
     fill(rig);
-    std::cout << std::unitbuf
-              << "pages,used,cached,batch,requests,cmr_4k,data_64k,prefetched,data_0,data_1,data_2,data_3,imbalanced_"
-                 "batches,sum_peak,sum_floor\n";
-    for (auto pages : {64U, 4096U, 8192U, 65536U})
+    std::cout
+        << std::unitbuf
+        << "policy,pages,used,cached,batch,requests,cmr_4k,data_64k,prefetched,data_0,data_1,data_2,data_3,imbalanced_"
+           "batches,sum_peak,sum_floor\n";
+    for (bool hints : {false, true})
     {
-        rig.restart();
-        for (auto& dev : rig.devices)
+        for (auto pages : {64U, 4096U, 8192U, 65536U})
         {
-            auto counts = std::make_shared<native_io_counts>();
-            counts->subrange_reads = true;
-            dev = std::make_shared<counted_zoned_device>(dev, counts);
+            rig.restart();
+            for (auto& dev : rig.devices)
+            {
+                auto counts = std::make_shared<native_io_counts>();
+                counts->subrange_reads = true;
+                dev = std::make_shared<counted_zoned_device>(dev, counts);
+            }
+            array_options options;
+            options.index_cache_pages = pages;
+            options.stripe_cache_bytes = 1024_MiB;
+            options.read_inflight_bytes = 256_MiB;
+            options.readahead_window = 8_MiB;
+            auto a = rig.open(true, options);
+            std::mt19937 rng(47011); // NOLINT(bugprone-random-generator-seed) Reproducible trace.
+            trace(rig, *a, pages, 1, 7500, rng, hints);
+            trace(rig, *a, pages, 8, 20552, rng, hints);
+            a->close();
         }
-        array_options options;
-        options.index_cache_pages = pages;
-        options.stripe_cache_bytes = 1024_MiB;
-        options.read_inflight_bytes = 256_MiB;
-        options.readahead_window = 8_MiB;
-        auto a = rig.open(true, options);
-        std::mt19937 rng(47011); // NOLINT(bugprone-random-generator-seed) Reproducible trace.
-        trace(rig, *a, pages, 1, 7500, rng);
-        trace(rig, *a, pages, 8, 20552, rng);
-        a->close();
     }
 }
 } // namespace

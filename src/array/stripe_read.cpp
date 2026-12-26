@@ -208,7 +208,12 @@ stripe_read_stats stripe_array::read_stats() const
     return reads_ ? reads_->stats() : stripe_read_stats{};
 }
 
-std::uint32_t stripe_array::read_copy(const zone_mapping& zone, std::size_t stripe, std::uint32_t shard) const
+std::uint32_t stripe_array::read_copy(
+    const zone_mapping& zone,
+    std::size_t stripe,
+    std::uint32_t shard,
+    const stripe_read_batch* batch
+) const
 {
     const auto primary = physical_slot(stripe, shard);
     const auto replica = primary + store_.config().data_members();
@@ -229,6 +234,15 @@ std::uint32_t stripe_array::read_copy(const zone_mapping& zone, std::size_t stri
     if (reads_->last_end[primary] != at && reads_->last_end[replica] == at)
     {
         return replica;
+    }
+    // The owner prepares all callbacks before dispatch. Pending work in
+    // this batch is invisible in member_reads. Use it only to break a tie
+    // after the live-load and sequential-head preferences have been honored.
+    if (batch && reads_->last_end[primary] != at && reads_->last_end[replica] != at
+        && devices_[primary]->concurrent_reads() && devices_[replica]->concurrent_reads()
+        && batch->planned.at(primary) != batch->planned.at(replica))
+    {
+        return batch->planned[primary] < batch->planned[replica] ? primary : replica;
     }
     return reads_->last_end[primary] == at || stripe % 2 == 0 ? primary : replica;
 }
