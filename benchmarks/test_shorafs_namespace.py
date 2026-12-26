@@ -19,6 +19,40 @@ def name_bytes(shape, count):
 
 
 class Namespace(unittest.TestCase):
+    def test_bounded_reader(self):
+        shapes = [("baseline", 0), *((kind, n) for n in (1024, 8192, 65536)
+                                     for kind in ("short", "long", "nested"))]
+        schedule = [(kind, n, access) for kind, n in shapes for access in ("check", "bounded")]
+        for capture in ("s4-bounded.csv", "s4-bounded-clang.csv"):
+            with (ROOT / capture).open() as stream:
+                for row, key in zip(csv.DictReader(stream, strict=True), schedule, strict=True):
+                    shape, count, mode = key
+                    with self.subTest(capture=capture, key=key):
+                        self.assertEqual((row.pop("shape"), int(row.pop("empty_files")), row.pop("access")), key)
+                        r = {k: int(v) for k, v in row.items()}
+                        self.assertGreaterEqual(min(r.values()), 0)
+                        folders = count // 4 if shape == "nested" else 0
+                        entries = count + folders + 1
+                        self.assertEqual((r["nonroot_dirs"], r["nonroot_inodes"]), (folders, entries))
+                        self.assertEqual(r["name_bytes"], name_bytes(shape, count))
+                        self.assertEqual(r["slots"], 3 + 2 * folders + count * (7 if shape == "long" else 2))
+                        self.assertEqual((r["mount_events"], r["cached_before"], r["cached_after"]),
+                                         (0, min(64, r["used_pages"]), min(64, r["used_pages"])))
+                        self.assertEqual(r["mounted_heap"] - r["before_heap"], r["mount_heap_delta_bytes"])
+                        for phase in ("media", "assembled", "before", "mounted", "verified"):
+                            self.assertGreaterEqual(r[phase + "_peak_kib"], r[phase + "_rss_kib"])
+                        if mode == "check":
+                            self.assertEqual((r["stride"], r["anchors"], r["name_passes"]), (0, 0, 0))
+                        else:
+                            stride = 1
+                            while entries > 4096 * stride:
+                                stride *= 2
+                            self.assertEqual(r["stride"], stride)
+                            self.assertEqual(r["anchors"], (entries + stride - 1) // stride)
+                            self.assertEqual(r["name_passes"], (entries + 8191) // 8192)
+                            # Retained glibc heap in the two captured series, excluding temporary bitmaps.
+                            self.assertLess(r["mount_heap_delta_bytes"], 1 << 20)
+
     def verify(self, path):
         schedule = [("baseline", 0), *((kind, size) for size in COUNTS for kind in ("short", "long", "nested"))]
         result = {}

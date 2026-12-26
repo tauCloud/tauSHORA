@@ -1,5 +1,9 @@
 # Format 3 mount memory by file count
 
+For offline inspection and export, the [bounded reader](shorafs-bounded.md)
+trades repeated scans for a fixed number of retained inode anchors.
+Measurements here cover ordinary mounts.
+
 **Mount memory still grows with the namespace.** With 65,536 empty files
 and one 4 KiB payload, writable mount retained 19.32 MiB of extra heap
 for short names and 36.49 MiB for 255-byte names in the
