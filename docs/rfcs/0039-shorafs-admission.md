@@ -98,6 +98,52 @@ are unavailable. Format 3 applies the same range and record budgets to a tree
 edit. It resolves old mappings again after placement, updates the
 affected paths and publishes the resulting tree in one transaction.
 
+## Format 3 packs at a zone boundary
+
+A pack of scattered overwrites can be larger than the writable tail of
+the hot zone. Falling back to one page at a time may place every page
+in the cold stream. The unused hot tail then blocks each new pack.
+For Format 3 compute the largest prefix of the plan in its first zone.
+Trim logical ranges at that page boundary, including a cut through a
+single contiguous range. Publish just that prefix. Retain the remaining
+pages' age, dirty status, external slots and metadata credits until a
+later edit publishes them. A single-zone splice is still atomic.
+
+Before a successful sync, recovery can select the old data, the
+committed prefix or both parts. After a successful sync both parts must
+survive without the scratch devices. The tree regression leaves one
+4 KiB page at the first zone's end, crosses it and interrupts 24
+persistence events with four faults and three volatile-write policies.
+All 288 combinations passed.
+
+### 32 GiB software probe
+
+The [recorded trace](../../benchmarks/results/s6-packed-boundary.csv)
+compares `66b758c` to the same engine with writeback slot reservations
+and prefix packing. Use the [split-cache probe](../s6-split-cache.md)
+with zeros throughout, 131,072 metadata pages, a file index cache of
+65,536 pages and 8,192 native checksum pages. Both variants include
+the 32 GiB fill, 256 and 257 scattered writes and 32 batches of 4,096
+random overwrites with one final sync per batch. These are simulated
+four-member RAID10 drives. All non-time counters in the archived
+columns agree through batch 31.
+
+| Batch 32 | Original | With prefix packing |
+|---|---:|---:|
+| Ranges included in packed writes | 3,597 | 4,093 |
+| File metadata slot loads | 326,820 | 102,345 |
+| CMR bytes written | 203,284,480 | 198,606,848 |
+| Checkpoints | 3 | 3 |
+| Batch including sync (ms) | 1,874.35 | 1,095.63 |
+| Final sync (ms) | 1,405.37 | 590.638 |
+
+The shorter sync coincides with fewer individual edits. The batch
+still exceeded one second on the shared host. This single comparison
+does not establish a latency distribution or show that hardware stalls
+are gone. In the CSV, `ms` includes the final `sync_ms`. Data and meta
+traffic counters are bytes except `hdd_reads` and `meta_reads`, which
+count operations. `checks` counts checkpoints.
+
 ## Tests
 
 [GC regressions](../../tests/fs/gc_test.cpp) exercise a sealed

@@ -582,13 +582,19 @@ void packed_splice()
     check(fs.read(2, 0, expected.size()) == expected, "packed tree survives scratch loss and a missing mirror");
 }
 
-void cuts(bool packed, bool cache)
+void cuts(bool packed, bool cache, bool crossing = false)
 {
     native_rig base({raid_layout::mirror, 2}, 4096);
     resize_zones(base, 64);
-    const byte_buffer before(192_KiB, 1);
+    // A 252 KiB file leaves a single writable page in the first zone.
+    const byte_buffer before(crossing ? 252_KiB : 192_KiB, 1);
     auto after = before;
     std::fill_n(after.begin() + 68_KiB, 4096, 2);
+    const auto prefix = after;
+    if (crossing)
+    {
+        std::fill_n(after.begin() + 72_KiB, 4096, 2);
+    }
     if (packed)
     {
         std::fill_n(after.begin() + 80_KiB, 4096, 3);
@@ -631,14 +637,17 @@ void cuts(bool packed, bool cache)
             plan->event += start;
             scheduler.plan = plan;
         }
-        fs.write(2, 68_KiB, byte_buffer(4096, 2));
+        fs.write(2, 68_KiB, byte_buffer(crossing ? 8_KiB : 4_KiB, 2));
         if (packed)
         {
             fs.write(2, 80_KiB, byte_buffer(4096, 3));
             fs.write(2, 136_KiB, byte_buffer(4096, 4));
         }
         fs.sync();
-        check(!packed || fs.staging_stats().packed_runs == 1, "packed split uses one publication");
+        check(
+            !packed || (fs.staging_stats().packed_runs == (crossing ? 2U : 1U) && !fs.staging_stats().dirty),
+            "packed split uses one publication per zone"
+        );
         synced = true;
         check(!cache || fs.tree_stats().split_cache_hits == (packed ? 2U : 1U), "cached split bypassed hints");
         array.checkpoint();
@@ -671,7 +680,7 @@ void cuts(bool packed, bool cache)
                 shora_fs fs(array, "vol", mode::check);
                 const auto bytes = fs.read(2, 0, before.size());
                 check(
-                    bytes == after || (!synced && bytes == before),
+                    bytes == after || (!synced && (bytes == before || (crossing && bytes == prefix))),
                     "atomic tree split through checkpoint interruption"
                 );
                 ++checks;
@@ -703,6 +712,7 @@ void shorafs_tree_tests()
             cuts(false, cache);
             cuts(true, cache);
         }
+        cuts(true, false, true);
     }
 }
 } // namespace tau::shora::test

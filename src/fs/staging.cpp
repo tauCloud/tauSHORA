@@ -565,11 +565,38 @@ bool shora_fs::staging::pack(shora_fs& fs, pages::iterator first, std::size_t li
     }
     byte_buffer data(bytes);
     auto plan = fs.place(data, stream::hot);
-    if (plan.front().lba / fs.zone_length_ != plan.back().lba / fs.zone_length_)
-    {
-        return false;
-    }
     const auto lba = plan.front().lba;
+    if (lba / fs.zone_length_ != plan.back().lba / fs.zone_length_)
+    {
+        if (!tree)
+        {
+            return false;
+        }
+        // A one-page fallback can go to the cold stream and leave the
+        // same short hot tail blocking every later pack. Use exactly the
+        // first zone's prefix. The suffix keeps its slots, age and credit.
+        std::size_t prefix = 0;
+        for (const auto& piece : plan)
+        {
+            if (piece.lba / fs.zone_length_ != lba / fs.zone_length_)
+            {
+                break;
+            }
+            prefix += piece.bytes.size();
+        }
+        require(prefix && prefix % page == 0, errc::corrupt, "unaligned staging prefix");
+        while (bytes > prefix)
+        {
+            --after;
+            if (ranges.back() == after)
+            {
+                ranges.pop_back();
+            }
+            bytes -= page;
+        }
+        end = std::prev(after)->first.second + page;
+        data.resize(bytes);
+    }
     plan.clear();
     ranges.push_back(after);
     std::size_t used = 0;
