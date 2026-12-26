@@ -3,6 +3,7 @@
 import argparse
 import errno
 import json
+import mmap
 from contextlib import contextmanager
 import os
 from pathlib import Path
@@ -285,6 +286,9 @@ def stripe_staging(directory):
             require(f"format={version}" in report, "wrong filesystem format")
 
         check_format(2)
+        window = ["--pipeline-writes", "--append-window-mib", "4"]
+        rejected = subprocess.run([fs, "mount", "files", point, *window, *members], capture_output=True, timeout=15)
+        require(rejected.returncode > 0, "format 2 accepted an append window")
         split = ["--split-cache-bytes", "1048576"]
         rejected = subprocess.run([fs, "mount", "files", point, *split, *members], capture_output=True, timeout=15)
         require(rejected.returncode > 0, "format 2 accepted a split cache")
@@ -298,8 +302,13 @@ def stripe_staging(directory):
                       ["--read-only", *split]):
             rejected = subprocess.run([fs, "mount", "files", point, *flags, *members], capture_output=True, timeout=15)
             require(rejected.returncode > 0, "invalid split-cache option accepted")
+        for flags in (window[1:], window * 2, ["--read-only", *window], ["--batch-appends", *window[1:]],
+                      *([*window[:-1], v] for v in ("0", "1", "9", "-1", "4M", "4294967298"))):
+            rejected = subprocess.run([fs, "mount", "files", point, *flags, *members], capture_output=True, timeout=15)
+            require(rejected.returncode > 0, "invalid append window accepted")
         split_log = root / "split.log"
-        with split_log.open("xb") as log, mounted(fs, members, point, *split, stats=log):
+        pieces = [bytes([i]) * 1048576 for i in range(1, 6)]
+        with split_log.open("xb") as log, mounted(fs, members, point, *split, *window, stats=log):
             require(path.read_bytes() == b"z" * 4096 + data[4096:], "upgraded bytes")
             with (point / "proof").open("wb", buffering=0) as handle:
                 handle.write(b"a" * 131072)
@@ -313,10 +322,22 @@ def stripe_staging(directory):
             with path.open("ab", buffering=0) as handle:
                 handle.write(b"v3")
                 os.fsync(handle.fileno())
+            # FUSE direct I/O can split an unaligned 1 MiB user buffer at the
+            # page count limit. Use page-aligned memory as in the fio run.
+            with (point / "window").open("w+b", buffering=0) as handle, mmap.mmap(-1, 1048576) as buf:
+                for piece in pieces:
+                    buf[:] = piece
+                    require(handle.write(buf) == len(piece), "short grouped append")
+                require(os.pread(handle.fileno(), 4096, 4 * 1048576) == pieces[-1][:4096],
+                        "pending append not visible")
+                os.fsync(handle.fileno())
         split_stats = json.loads(split_log.read_text().splitlines()[-1])
         require(0 < split_stats["split_cache_bytes"] <= 1048576 and split_stats["split_cache_hits"] > 0
                 and split_stats["split_cache_rejects"] == 0, "split cache inactive")
+        require(2 <= split_stats["append_batches"] <= 3 and split_stats["append_bytes"] >= 5 * 1048576,
+                f"unexpected grouped append counters {split_stats['append_batches']}, {split_stats['append_bytes']}")
         with mounted(fs, members, point, "--read-only"):
+            require((point / "window").read_bytes() == b"".join(pieces), "lost grouped append on remount")
             require((point / "proof").read_bytes() == b"a" * 4096 + b"b" * 4096 + b"a" * 122880,
                     "split hint affected cold recovery")
             require(path.read_bytes() == b"z" * 4096 + data[4096:] + b"v3", "lost append after migration")

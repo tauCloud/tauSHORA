@@ -8,6 +8,9 @@ data extent. A 4 KiB lookup inside a new large extent checks the enclosing
 64 KiB interval. Migrated records with only a full CRC can require up to
 1 MiB until split or extended.
 
+[Grouping large appends](shorafs-append-groups.md) describes the optional
+Format 3 pipeline window, including its latency cost and recovery checks.
+
 ## Reproduce
 
 Run the [benchmark](../benchmarks/shorafs-tree.cpp) on a Linux host.

@@ -1,6 +1,6 @@
 #include <tau/shora/fs/shora_fs.hpp>
 #include "../support/cases.hpp"
-#include "../support/fixtures.hpp"
+#include "../support/v9.hpp"
 
 namespace tau::shora::test
 {
@@ -566,6 +566,177 @@ void corruption()
     check(restored.stats().live == 132_KiB, "restore tree after fault injection");
 }
 
+// The opt-in append window may be smaller than the independent
+// in-place overwrite window. Neither may retain an older EOF.
+void append_windows()
+{
+    const auto refuses = [](errc reason, auto operation)
+    {
+        try
+        {
+            operation();
+        }
+        catch (const error& e)
+        {
+            check(e.code == reason, "unexpected append window error");
+            return;
+        }
+        check(false, "accepted invalid append window");
+    };
+    v9_rig media({raid_layout::raid10, 4}, 12, 128_MiB, {4096, 2048, 2048, 0, 0});
+    byte_buffer expected(8_MiB, 3);
+    const auto chunk = [&](unsigned index) { return std::span(expected).subspan(index * 1_MiB, 1_MiB); };
+    {
+        auto a = media.create(8);
+        a->create_volume("vol", 8);
+        shora_fs fs(*a, "vol", mode::format, 8192, 3);
+        if (per_request_durability)
+        {
+            refuses(errc::unsupported, [&] { fs.enable_append_batching(true, 2_MiB); });
+            return;
+        }
+        refuses(errc::invalid, [&] { fs.enable_append_batching(false, 2_MiB); });
+        for (const auto bytes : {1_MiB, 2_MiB + 4096, 9_MiB})
+        {
+            refuses(errc::invalid, [&] { fs.enable_append_batching(true, bytes); });
+        }
+        fs.enable_append_batching(true, 2_MiB);
+        auto stage = std::make_shared<media_image>("stage", 1_MiB);
+        fs.enable_staging(std::make_shared<memory_device>(stage, std::make_shared<simulation_scheduler>()));
+        const auto ino = fs.create("group").ino;
+        for (unsigned i = 0; i < 4; ++i)
+        {
+            chunk(i).front() = static_cast<std::uint8_t>(i);
+            fs.write(ino, i * 1_MiB, chunk(i));
+            check(fs.stats().written == ((i + 1) / 2) * 2_MiB, "unexpected publication boundary");
+            check(
+                fs.stat(ino)->size == (i + 1) * 1_MiB && fs.read(ino, i * 1_MiB, 1) == byte_buffer{chunk(i).front()},
+                "pending group visibility"
+            );
+        }
+        std::fill_n(expected.begin() + 1_MiB, 3_MiB, 0x5a);
+        fs.write(ino, 1_MiB, std::span(expected).subspan(1_MiB, 3_MiB));
+        check(fs.work_counters().overwrite_batches == 0, "append limit changed overwrite budget");
+        fs.write(ino, 4_MiB, chunk(4));
+        refuses(errc::resource, [&] { fs.enable_append_batching(true, 3_MiB); });
+        check(
+            fs.work_counters().overwrite_bytes == 3_MiB && fs.work_counters().append_bytes == 4_MiB,
+            "drain overwrite before append"
+        );
+        fs.rename("group", "new");
+        check(fs.work_counters().append_bytes == 5_MiB, "rename orders the pending append");
+        fs.write(ino, 5_MiB, std::span(expected).subspan(5_MiB, 2_MiB));
+        check(
+            fs.work_counters().append_bytes == 5_MiB && fs.stat(ino)->size == 7_MiB,
+            "full window request uses direct path"
+        );
+        fs.write(ino, 7_MiB, chunk(7));
+        fs.sync();
+        check(
+            fs.work_counters().append_bytes == 6_MiB && fs.work_counters().append_batches == 4
+                && fs.staging_stats().staged == 0 && fs.staging_stats().bypass == 11_MiB,
+            "window sync and T1 bypass"
+        );
+        fs.enable_append_batching(true);
+    }
+    auto cold = media.fork(power_cut_policy::drop_all);
+    cold.restart({0});
+    auto a = cold.open(false);
+    shora_fs fs(*a, "vol", mode::check);
+    check(
+        !fs.lookup("group") && fs.lookup("new") && fs.read(2, 0, expected.size()) == expected,
+        "cacheless grouped append after member loss"
+    );
+}
+
+void append_window_cuts()
+{
+    // An acknowledged prefix, followed by one atomic 3 MiB extension.
+    // Neither the buffered prefix of that extension nor mixed contents
+    // may reappear independently after a cut.
+    v9_rig rig({raid_layout::raid10, 4}, 12, 128_MiB, {4096, 1024, 1024, 0, 0});
+    byte_buffer expected(4_MiB, 0x56);
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        expected[i * 1_MiB] = static_cast<std::uint8_t>(1 + i);
+    }
+    {
+        auto a = rig.create(8);
+        a->create_volume("vol", 8);
+        shora_fs fs(*a, "vol", mode::format, 4096, 3);
+        fs.write(fs.create("group").ino, 0, std::span(expected).first(1_MiB));
+        fs.sync();
+    }
+    const auto stable = rig.fork(power_cut_policy::drop_all);
+    bool synced = false;
+    const auto exercise = [&](v9_rig& image, std::optional<fault_plan> fail)
+    {
+        synced = false;
+        auto a = image.open();
+        shora_fs fs(*a, "vol", mode::mount);
+        fs.enable_append_batching(true, 3_MiB);
+        auto& scheduler = *image.metadata.scheduler;
+        for (unsigned i = 1; i < 3; ++i)
+        {
+            fs.write(2, i * 1_MiB, std::span(expected).subspan(i * 1_MiB, 1_MiB));
+        }
+        check(!fs.work_counters().append_batches && fs.stat(2)->size == 3_MiB, "unexpected early append publication");
+        const auto start = scheduler.events;
+        if (fail)
+        {
+            fail->event += start;
+            scheduler.plan = fail;
+        }
+        fs.write(2, 3_MiB, std::span(expected).last(1_MiB));
+        fs.sync();
+        synced = true;
+        check(fs.work_counters().append_batches == 1, "one complete append group");
+        a->checkpoint();
+        return scheduler.events - start;
+    };
+    const auto verify = [&](const v9_rig& image, power_cut_policy policy, std::size_t seed)
+    {
+        auto cut = image.fork(policy, seed);
+        auto a = cut.open(false);
+        shora_fs fs(*a, "vol", mode::check);
+        const auto size = require_value(fs.stat(2), errc::corrupt, "lost prefix").size;
+        check(size == 4_MiB || (!synced && size == 1_MiB), "partially published append group");
+        check(
+            std::ranges::equal(fs.read(2, 0, 4_MiB), std::span(expected).first(size)),
+            "append group contents after interruption"
+        );
+    };
+    v9_rig control(stable);
+    const auto events = exercise(control, {});
+    check(events > 2 && synced, "missing append fault sites");
+    verify(control, power_cut_policy::drop_all, 8601);
+    unsigned checks = 0;
+    for (auto fault : {fault_kind::crash_before, fault_kind::crash_after, fault_kind::torn, fault_kind::dropped})
+    {
+        for (std::size_t site = 0; site < events; ++site)
+        {
+            v9_rig live(stable);
+            bool fired = false;
+            try
+            {
+                exercise(live, fault_plan{site, fault, 1024});
+            }
+            catch (const power_cut_event&)
+            {
+                fired = true;
+            }
+            check(fired, "append fault missed");
+            for (auto policy :
+                 {power_cut_policy::drop_all, power_cut_policy::persist_all, power_cut_policy::random_subset})
+            {
+                verify(live, policy, 8601 + site);
+                ++checks;
+            }
+        }
+    }
+    std::cout << "  append group recovery checks=" << checks << " sites=" << events << '\n';
+}
+
 void direct_after_tier_loss()
 {
     native_rig rig({raid_layout::mirror, 2}, 4096);
@@ -897,6 +1068,7 @@ void cuts(bool packed, bool cache, bool crossing = false)
 
 void shorafs_tree_tests()
 {
+    append_windows();
     four_members();
     large_extent(false);
     large_extent(true);
@@ -910,6 +1082,7 @@ void shorafs_tree_tests()
         writeback_capacity();
         writeback_reservations();
         direct_after_tier_loss();
+        append_window_cuts();
         cow_budget(true);
         cow_budget(false);
         packed_splice();

@@ -891,6 +891,7 @@ int main(int argc, char** argv)
         bool merge_flushes = false;
         bool batch_appends = false;
         bool pipeline = false;
+        std::size_t append_window = 0;
         bool pace_resets = false;
         frontend_options frontend;
         file_writeback_options writeback;
@@ -968,6 +969,16 @@ int main(int argc, char** argv)
                 batch_appends = true;
                 pipeline = pipeline || option == "--pipeline-writes";
             }
+            else if (option == "--append-window-mib" && first < argc)
+            {
+                const auto value = number(argv[first++]);
+                require(
+                    !append_window && value >= 2 && value <= 8,
+                    errc::invalid,
+                    "expected one --append-window-mib in [2,8]"
+                );
+                append_window = static_cast<std::size_t>(value) * 1_MiB;
+            }
             else if (option == "--stage" && first + 1 < argc)
             {
                 require(!per_request_durability && scratch.empty(), errc::invalid, "staging requires write-back mode");
@@ -1044,6 +1055,7 @@ int main(int argc, char** argv)
                 throw error(errc::invalid, "unknown or incomplete mount option");
             }
         }
+        require(!append_window || pipeline, errc::invalid, "--append-window-mib requires --pipeline-writes");
         require(!direct || !tier.empty(), errc::invalid, "--tier-direct requires --tier");
         require(
             !random_fills || (automatic && !tier.empty() && cache_bytes >= 4_KiB),
@@ -1077,7 +1089,7 @@ int main(int argc, char** argv)
             "[--index-cache-pages N] [--split-cache-bytes N] [--stage NEW_FILE BYTES] "
             "[--stripe-stage "
             "NEW_FILE BYTES] "
-            "[--batch-appends|--pipeline-writes] "
+            "[--batch-appends|--pipeline-writes [--append-window-mib N]] "
             "[--pace-resets] [--trace-requests] [--workers N] [--read-ahead BYTES] MEMBERS..."
         );
         const bool writable = op != "check" && !read_only;
@@ -1109,6 +1121,7 @@ int main(int argc, char** argv)
                 errc::invalid,
                 "--split-cache-bytes requires writable Format 3"
             );
+            require(!append_window || version == 3, errc::invalid, "--append-window-mib requires writable Format 3");
             if (version == 1 || read_only)
             {
                 require(
@@ -1199,7 +1212,7 @@ int main(int argc, char** argv)
                 }
                 if (batch_appends)
                 {
-                    fs.enable_append_batching(pipeline);
+                    fs.enable_append_batching(pipeline, append_window);
                 }
                 const auto window = serve(fs, array, argv[2], argv[3], frontend, physical);
                 fs.sync();

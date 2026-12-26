@@ -132,12 +132,20 @@ void shora_fs::staging::observe(std::uint64_t bytes, clock::duration elapsed)
     stats.threshold = std::clamp<std::uint64_t>(100'000'000ULL * 1_MiB / cost / page * page, 4_MiB, 8_MiB);
 }
 
-void shora_fs::enable_append_batching(bool pipeline)
+void shora_fs::enable_append_batching(bool pipeline, std::size_t append_window)
 {
     require(writable_ && !per_request_durability, errc::unsupported, "append batching requires write-back mode");
     require(appending_.empty(), errc::resource, "append stream busy");
     const auto limit = pipeline ? 8_MiB : run_bytes;
+    require(
+        !append_window
+            || (format_version() == 3 && pipeline && append_window >= 2_MiB && append_window <= limit
+                && append_window % 1_MiB == 0),
+        errc::invalid,
+        "a 2..8 MiB append window requires a Format 3 write pipeline"
+    );
     appending_.reserve(limit);
+    append_window_ = append_window;
     append_limit_ = limit;
 }
 
@@ -966,17 +974,17 @@ void shora_fs::write(std::uint64_t ino, std::uint64_t offset, std::span<const st
         const bool append = offset == info.size;
         const bool overwrite = append_limit_ > run_bytes && info.allocated >= info.size && offset < info.size
                                && bytes.size() <= info.size - offset;
-        // A complete device-sized append can extend the format 3 extent
-        // directly. Do not copy it into the volatile aggregation window.
-        const bool direct = append && format_version() == 3 && bytes.size() >= run_bytes;
+        // Only EOF appends use the optional window. Keep the pipeline's
+        // overwrite, writeback and GC budgets independent of this choice.
+        const auto limit = append && append_window_ ? append_window_ : append_limit_;
+        const bool direct = append && !append_window_ && format_version() == 3 && bytes.size() >= run_bytes;
         bool eligible = !direct && !info.directory && (append || overwrite) && offset % page == 0
-                        && bytes.size() >= 128_KiB && bytes.size() < append_limit_ && bytes.size() % page == 0
+                        && bytes.size() >= 128_KiB && bytes.size() < limit && bytes.size() % page == 0
                         && bytes.size() <= INT64_MAX - offset;
         // An overwrite window cannot grow past the original EOF. Publish
         // it before an append, random update or any change of stream.
         if (!eligible || append_ino_ != ino || offset != window_offset_ + appending_.size()
-            || bytes.size() > append_limit_ - appending_.size()
-            || append != (window_offset_ == nodes_.at(ino).info.size))
+            || appending_.size() > limit - bytes.size() || append != (window_offset_ == nodes_.at(ino).info.size))
         {
             drain_append();
         }
@@ -1004,7 +1012,7 @@ void shora_fs::write(std::uint64_t ino, std::uint64_t offset, std::span<const st
                 window_offset_ = offset;
             }
             appending_.insert(appending_.end(), bytes.begin(), bytes.end());
-            if (appending_.size() == append_limit_)
+            if (appending_.size() == limit)
             {
                 try
                 {
@@ -1013,7 +1021,7 @@ void shora_fs::write(std::uint64_t ino, std::uint64_t offset, std::span<const st
                 catch (...)
                 {
                     // The last request has not been acknowledged.
-                    appending_.resize(append_limit_ - bytes.size());
+                    appending_.resize(limit - bytes.size());
                     throw;
                 }
             }
