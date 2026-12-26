@@ -177,6 +177,43 @@ The sync maximum can come from a different run. Use
 python3 benchmarks/shorafs_pairs.py scan local/scan.zip
 ```
 
+### Time shares across scan batches
+
+Run the [batch report](../benchmarks/shorafs_scan.py) on the same ZIP.
+
+```sh
+python3 benchmarks/shorafs_scan.py local/scan.zip > bands.csv
+python3 benchmarks/shorafs_scan.py local/scan.zip --pooled > pooled.csv
+python3 benchmarks/shorafs_scan.py local/scan.zip --samples > samples.csv
+```
+
+Each batch contributes one foreground write, the slowest of its 4,096
+writes. The 6,144 samples exclude syncs. A batch with multiple one-second
+writes contributes just one peak. Use these shares to describe batch
+peaks only. They cannot recover the latency distribution of all writes.
+
+The default output groups two runs (192 peaks) by workload profile,
+edit cache and variant. Within each group `le250ms` includes 250 ms,
+`gt250ms_lt1s` covers the open interval to one second, and `ge1s`
+includes one second. `--pooled` combines profiles and cache settings
+within each variant. `peak_count_pct` and `peak_time_pct` give each band's
+shares of the group's count and summed peak time.
+
+For each band, the eight gate and guard components, `own_write` and
+`own_other_hold` divide the summed duration of its peaks. The latter
+two measure the selected write call and its remaining in-guard time.
+Percentages use sums of durations, so longer requests weigh more.
+Component shares are blank for an empty band. The same gap caveats
+apply to these shares.
+
+`--samples` orders the individual measurements by decreasing duration,
+with components in ms. Look up the ZIP entry named by `trace` and its
+one-based `batch`. The zero-based `request_index` and `writer` identify
+the selected write in that batch. No output is emitted until all
+scheduled traces and recovery logs pass. Reusing an entire numeric trace
+under a second name is rejected. Build identity still relies on the
+experiment's provenance records.
+
 ### Checkpoint window accounting
 
 The [checkpoint writer](../src/meta/checkpoint_store.cpp) groups
