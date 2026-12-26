@@ -472,6 +472,79 @@ void paced_burst()
     );
 }
 
+void packed_tree_cache()
+{
+    // Split the initial 8 MiB extent, then reuse old slots at a second
+    // set of boundaries. No split-proof cache is needed for correctness.
+    native_rig rig({raid_layout::raid10, 4}, 4096, 8);
+    for (auto& member : rig.media)
+    {
+        member =
+            std::make_shared<zoned_media_image>(member->data->identity, physical_geometry{4096, 1024, 1024, 0, 0}, 8);
+    }
+    rig.restart();
+    byte_buffer expected(8_MiB, 1);
+    {
+        stripe_array array(rig.metadata.create(), rig.devices, 5, 64_KiB);
+        array.create_volume("files", 5);
+        shora_fs fs(array, "files", mode::format, 1024, 3);
+        fs.enable_append_batching(true);
+        const auto ino = fs.create("service").ino;
+        fs.write(ino, 0, expected);
+        fs.sync();
+        scratch t;
+        rejects([&] { fs.enable_staging(t.device, true); });
+        t.media = std::make_shared<media_image>("cached", 16_MiB);
+        t.device = std::make_shared<memory_device>(t.media, t.scheduler);
+        fs.enable_staging(t.device, true);
+        check(fs.staging_stats().cache_edits && fs.staging_stats().threshold == 8_MiB, "original staging watermark");
+        for (unsigned pass = 0; pass < 2; ++pass)
+        {
+            const auto before = fs.tree_stats();
+            for (unsigned i = 0; i < 640; ++i)
+            {
+                const auto offset = i * 8_KiB + (pass && i % 2 ? 4_KiB : 0);
+                const auto value = static_cast<std::uint8_t>(i % 123 + 2 + pass * 124);
+                fs.write(ino, offset, byte_buffer(4_KiB, value));
+                std::fill_n(expected.begin() + offset, 4_KiB, value);
+            }
+            const auto pending = fs.staging_stats().dirty;
+            check(pending == 640 * 4_KiB, "small burst has no early publication");
+            t.media->online = false;
+            rejects([&] { fs.sync(); });
+            check(fs.staging_stats().dirty == pending, "failed publication preserves dirty overlay");
+            t.media->online = true;
+            if (!pass)
+            {
+                t.device->flush();
+                t.media->bytes[63 * 4_KiB] ^= 1;
+                rejects([&] { fs.sync(); });
+                check(
+                    fs.staging_stats().dirty == pending && !fs.staging_stats().drained,
+                    "late corrupt slot cannot publish a prefix"
+                );
+                t.media->bytes[63 * 4_KiB] ^= 1;
+            }
+            t.scheduler->plan = fault_plan{t.scheduler->events, fault_kind::io_error};
+            rejects([&] { fs.write(ino, 6_MiB, byte_buffer(4_KiB, 3)); });
+            check(fs.read(ino, 0, expected.size()) == expected, "failed incoming slot leaves acknowledged data");
+            fs.sync();
+            check(
+                !fs.staging_stats().dirty && fs.tree_stats().edit_hits > before.edit_hits
+                    && fs.tree_stats().unchanged_nodes > before.unchanged_nodes,
+                "verified decoded paths and unchanged ancestors reused during packed writeback"
+            );
+            auto image = rig.fork(power_cut_policy::drop_all);
+            stripe_array recovered(checkpoint_store::assemble(image.metadata.devices, false), image.devices);
+            shora_fs cold(recovered, "files", mode::check);
+            check(
+                cold.read(ino, 0, expected.size()) == expected,
+                "packed sync survives loss of scratch and volatile state"
+            );
+        }
+    }
+}
+
 void pipeline_window(bool staging)
 {
     native_rig rig({raid_layout::raid10, 4}, 4096, 5);
@@ -642,6 +715,7 @@ void wide_splice()
 enum class publication
 {
     staged,
+    cached,
     packed,
     pipeline,
     overwrite,
@@ -654,7 +728,8 @@ void cuts(publication kind)
     const bool overwrite = kind == publication::overwrite;
     const bool pipeline = overwrite || kind == publication::pipeline;
     const bool append = !overwrite && (pipeline || kind == publication::append);
-    const bool packed = kind == publication::packed;
+    const bool cached = kind == publication::cached;
+    const bool packed = cached || kind == publication::packed;
     const bool dense = packed || kind == publication::dense;
     native_rig base({raid_layout::mirror, 2}, 4096, 9);
     const auto before = byte_buffer(overwrite ? 1152_KiB : dense ? 128_KiB : 16_KiB, 1);
@@ -694,7 +769,7 @@ void cuts(publication kind)
                               : 4096
         );
         array.create_volume("files", 6);
-        shora_fs fs(array, "files", mode::format);
+        shora_fs fs(array, "files", mode::format, 0, cached ? 3 : 2);
         const auto ino = fs.create("test").ino;
         if (packed)
         {
@@ -728,7 +803,7 @@ void cuts(publication kind)
             t.media = std::make_shared<media_image>("dense", packed ? 16_MiB : 128_KiB);
             t.device = std::make_shared<memory_device>(t.media, t.scheduler);
         }
-        fs.enable_staging(t.device);
+        fs.enable_staging(t.device, cached);
         auto& scheduler = *rig.metadata.scheduler;
         auto start = scheduler.events;
         if (plan)
@@ -830,12 +905,13 @@ void cuts(publication kind)
             }
         }
     }
-    const auto* label = overwrite  ? "overwrite"
-                        : packed   ? "packed"
-                        : pipeline ? "pipeline"
-                        : dense    ? "dense"
-                        : append   ? "append"
-                                   : "staging";
+    const auto* label = cached      ? "cached"
+                        : overwrite ? "overwrite"
+                        : packed    ? "packed"
+                        : pipeline  ? "pipeline"
+                        : dense     ? "dense"
+                        : append    ? "append"
+                                    : "staging";
     std::cout << "  " << label << " recovery checks=" << count << " sites=" << sites << '\n';
 }
 } // namespace
@@ -850,9 +926,11 @@ void shorafs_staging_tests()
         append_limit();
         grouped_slots();
         wide_splice();
+        packed_tree_cache();
         paced_burst();
         pipeline_window(true);
         pipeline_window(false);
+        cuts(publication::cached);
         cuts(publication::packed);
         cuts(publication::pipeline);
         cuts(publication::overwrite);

@@ -175,11 +175,17 @@ void shora_fs::drain_append()
     append_ino_ = 0;
 }
 
-void shora_fs::enable_staging(std::shared_ptr<storage_device> scratch)
+void shora_fs::enable_staging(std::shared_ptr<storage_device> scratch, bool cache_edits)
 {
     require(writable_ && !per_request_durability, errc::unsupported, "staging requires write-back mode");
     require(!stage_, errc::resource, "staging already attached");
+    require(
+        !cache_edits || (version_ == 3 && scratch && scratch->size() >= 1_MiB),
+        errc::invalid,
+        "edit cache requires Format 3 and at least 1 MiB of staging"
+    );
     stage_ = std::make_unique<staging>(std::move(scratch));
+    stage_->stats.cache_edits = cache_edits;
 }
 
 shora_fs::staging_statistics shora_fs::staging_stats() const

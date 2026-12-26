@@ -139,6 +139,7 @@ public:
     {
         std::uint64_t nodes_read = 0, proofs_read = 0, payload_read = 0;
         std::uint64_t slot_hits = 0, slot_loads = 0;
+        std::uint64_t edit_hits = 0, unchanged_nodes = 0;
         std::uint32_t max_height = 0;
         std::size_t overlap_bitmap_bytes = 0;
         std::uint64_t split_cache_hits = 0, split_cache_misses = 0, split_cache_rejects = 0, split_cache_bytes = 0;
@@ -179,10 +180,12 @@ public:
         std::uint64_t packed_runs = 0, packed_ranges = 0;
         std::uint64_t slot_writes = 0, slot_reads = 0, proactive_bytes = 0, threshold = 0;
         std::uint64_t cost_ns_per_mib = 0, paced = 0, fast_replacements = 0;
+        bool cache_edits = false;
         std::uint64_t hits = 0, drained = 0, runs = 0, proactive = 0, pressure = 0, failures = 0;
     };
 
-    void enable_staging(std::shared_ptr<storage_device> scratch);
+    // Optional edit-local decoded paths for packed Format 3 staging.
+    void enable_staging(std::shared_ptr<storage_device> scratch, bool cache_edits = false);
     staging_statistics staging_stats() const;
     bool writeback_step(); // One bounded, age/pressure-driven pass.
 
@@ -324,6 +327,8 @@ private:
         // Format 3 pages are resolved through the current index root.
         std::uint32_t left = none, right = none, proof = none;
         std::uint8_t height = 1;
+
+        bool operator==(const extent&) const = default;
 
         void extend(std::span<const std::uint8_t> bytes);
         extent slice(std::uint64_t skip, std::uint64_t size, std::uint32_t sectors) const;

@@ -1,8 +1,9 @@
-#include <tau/shora/fs/shora_fs.hpp>
+#include "staging.hpp"
 
 #include <algorithm>
 #include <bit>
 #include <ranges>
+#include <unordered_map>
 
 namespace tau::shora
 {
@@ -77,12 +78,24 @@ struct shora_fs::extent_tree
     const shora_fs& fs;
     std::uint64_t ino;
     std::map<std::uint32_t, extent> dirty{};
+    // A packed edit repeatedly visits shared ancestors during deletion,
+    // rebalance and insertion. Cache only their original verified images
+    // in this edit, after any placement-time GC has completed.
+    mutable std::optional<std::unordered_map<std::uint32_t, extent>> original{};
 
     extent get(std::uint32_t slot) const
     {
         if (auto it = dirty.find(slot); it != dirty.end())
         {
             return it->second;
+        }
+        if (original)
+        {
+            if (auto it = original->find(slot); it != original->end() && !fs.array_.poisoned())
+            {
+                ++fs.tree_stats_.edit_hits;
+                return it->second;
+            }
         }
         auto raw = fs.tree_slot(slot);
         decoder d{raw};
@@ -102,6 +115,10 @@ struct shora_fs::extent_tree
             "invalid tree extent"
         );
         fs.tree_stats_.max_height = std::max<unsigned>(fs.tree_stats_.max_height, run.height);
+        if (original && original->size() < 2048)
+        {
+            original->emplace(slot, run);
+        }
         return run;
     }
 
@@ -891,6 +908,10 @@ void shora_fs::replace_tree(
     // all its dirty subranges before retiring the slot, keeping every
     // intervening island mapped at its original physical address.
     const bool packed = !plan.empty() && plan.front().logical != UINT64_MAX;
+    if (packed && stage_ && stage_->stats.cache_edits)
+    {
+        tree.original.emplace();
+    }
     const auto count_ranges = packed ? plan.size() : 1;
     for (std::size_t i = 0; i < count_ranges; ++i)
     {
@@ -992,6 +1013,17 @@ void shora_fs::replace_tree(
     }
     for (const auto& run : tree.dirty | std::views::values)
     {
+        // A slot can be reused in the same edit. Compare the entire
+        // mapping, including checksums, proof, height and child links.
+        if (tree.original)
+        {
+            const auto old = tree.original->find(run.slot);
+            if (old != tree.original->end() && old->second == run && !tx.modified.contains(run.slot))
+            {
+                ++tree_stats_.unchanged_nodes;
+                continue;
+            }
+        }
         tx.put_tree(ino, run);
     }
     tx.put_inode(updated, next_slot(ino), head);

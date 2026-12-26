@@ -775,7 +775,7 @@ void direct_after_tier_loss()
     check(fs.read(2, 0, 3_MiB) == expected, "cacheless recovery keeps the acknowledged prefix and append");
 }
 
-void cow_budget(bool tiny)
+void cow_budget(bool tiny, bool cache_edits = false)
 {
     native_rig rig({raid_layout::mirror, 2}, 4096);
     resize_zones(rig, 512);
@@ -813,7 +813,8 @@ void cow_budget(bool tiny)
             std::make_shared<memory_device>(
                 std::make_shared<media_image>("scratch", 1_MiB),
                 std::make_shared<simulation_scheduler>()
-            )
+            ),
+            cache_edits
         );
         unsigned completed = 0;
         for (; completed < count; ++completed)
@@ -871,7 +872,7 @@ void cow_budget(bool tiny)
     check(fs.read(2, 0, expected.size()) == expected && fs.lookup("reuse"), "recovery after COW pressure");
 }
 
-void packed_splice()
+void packed_splice(bool cache_edits = false)
 {
     native_rig rig({raid_layout::mirror, 2}, 4096);
     resize_zones(rig, 2048);
@@ -889,7 +890,10 @@ void packed_splice()
         fs.write(ino, 0, expected);
         fs.sync();
         auto media = std::make_shared<media_image>("scratch", 16_MiB);
-        fs.enable_staging(std::make_shared<memory_device>(media, std::make_shared<simulation_scheduler>()));
+        fs.enable_staging(
+            std::make_shared<memory_device>(media, std::make_shared<simulation_scheduler>()),
+            cache_edits
+        );
         auto update = [&](std::size_t offset, std::size_t length, std::uint8_t value)
         {
             fs.write(ino, offset, byte_buffer(length, value));
@@ -956,7 +960,7 @@ void packed_splice()
     check(fs.read(2, 0, expected.size()) == expected, "packed tree survives scratch loss and a missing mirror");
 }
 
-void cuts(bool packed, bool cache, bool crossing = false)
+void cuts(bool packed, bool cache, bool crossing = false, bool cache_edits = false)
 {
     native_rig base({raid_layout::mirror, 2}, 4096);
     resize_zones(base, 64);
@@ -996,7 +1000,8 @@ void cuts(bool packed, bool cache, bool crossing = false)
                 std::make_shared<memory_device>(
                     std::make_shared<media_image>("scratch", 1_MiB),
                     std::make_shared<simulation_scheduler>()
-                )
+                ),
+                cache_edits
             );
         }
         if (cache)
@@ -1092,6 +1097,10 @@ void shorafs_tree_tests()
             cuts(true, cache);
         }
         cuts(true, false, true);
+        cow_budget(false, true);
+        packed_splice(true);
+        cuts(true, false, true, true);
+        cuts(true, true, false, true);
     }
 }
 } // namespace tau::shora::test

@@ -898,6 +898,7 @@ int main(int argc, char** argv)
         std::string tier;
         std::string scratch;
         std::uint64_t scratch_bytes = 0;
+        bool cache_edits = false;
         std::string stripe_scratch;
         std::uint64_t stripe_bytes = 0;
         bool physical = false;
@@ -979,6 +980,11 @@ int main(int argc, char** argv)
                 );
                 append_window = static_cast<std::size_t>(value) * 1_MiB;
             }
+            else if (op == "mount" && option == "--stage-tree-cache")
+            {
+                require(!cache_edits, errc::invalid, "duplicate --stage-tree-cache");
+                cache_edits = true;
+            }
             else if (option == "--stage" && first + 1 < argc)
             {
                 require(!per_request_durability && scratch.empty(), errc::invalid, "staging requires write-back mode");
@@ -1056,6 +1062,11 @@ int main(int argc, char** argv)
             }
         }
         require(!append_window || pipeline, errc::invalid, "--append-window-mib requires --pipeline-writes");
+        require(
+            !cache_edits || (scratch_bytes >= 1_MiB && scratch_bytes % 4_KiB == 0 && pipeline),
+            errc::invalid,
+            "--stage-tree-cache requires --pipeline-writes and at least 1 MiB of --stage"
+        );
         require(!direct || !tier.empty(), errc::invalid, "--tier-direct requires --tier");
         require(
             !random_fills || (automatic && !tier.empty() && cache_bytes >= 4_KiB),
@@ -1086,7 +1097,7 @@ int main(int argc, char** argv)
             "MEMBERS... "
             "or shorafs mount ID "
             "DIRECTORY [--linux] [--read-only] [--admin SOCKET] [--tier FILE] [--tier-direct] [--tier-random] "
-            "[--index-cache-pages N] [--split-cache-bytes N] [--stage NEW_FILE BYTES] "
+            "[--index-cache-pages N] [--split-cache-bytes N] [--stage NEW_FILE BYTES] [--stage-tree-cache] "
             "[--stripe-stage "
             "NEW_FILE BYTES] "
             "[--batch-appends|--pipeline-writes [--append-window-mib N]] "
@@ -1115,6 +1126,7 @@ int main(int argc, char** argv)
             require(header.string() == "shoraFS", errc::corrupt, "missing shoraFS header");
             const auto version = header.u32();
             require(version >= 1 && version <= 3, errc::unsupported, "unknown shoraFS format");
+            require(!cache_edits || version == 3, errc::invalid, "--stage-tree-cache requires Format 3");
             require(version != 1 || op == "mount", errc::read_only, "format 1 is read-only");
             require(
                 !split_bytes || (version == 3 && !read_only),
@@ -1208,7 +1220,7 @@ int main(int argc, char** argv)
                 fs.configure_split_cache(split_bytes);
                 if (!scratch.empty())
                 {
-                    fs.enable_staging(direct_cache_file::create_scratch(scratch, scratch_bytes));
+                    fs.enable_staging(direct_cache_file::create_scratch(scratch, scratch_bytes), cache_edits);
                 }
                 if (batch_appends)
                 {
@@ -1250,9 +1262,11 @@ int main(int argc, char** argv)
                           << R"(,"slot_reads":)" << s.slot_reads << R"(,"slot_writes":)" << s.slot_writes
                           << R"(,"proactive_bytes":)" << s.proactive_bytes << R"(,"threshold":)" << s.threshold
                           << R"(,"cost_ns_per_mib":)" << s.cost_ns_per_mib << R"(,"paced":)" << s.paced
-                          << R"(,"fast_replacements":)" << s.fast_replacements << R"(,"gc_early_slices":)"
-                          << p.early_slices << R"(,"gc_partial_slices":)" << p.partial_slices << R"(,"gc_loans":)"
-                          << p.loans << R"(,"gc_partial_loans":)" << p.partial_loans << R"(,"gc_borrowed_bytes":)"
+                          << R"(,"stage_tree_cache":)" << s.cache_edits << R"(,"edit_hits":)" << tree.edit_hits
+                          << R"(,"unchanged_nodes":)" << tree.unchanged_nodes << R"(,"fast_replacements":)"
+                          << s.fast_replacements << R"(,"gc_early_slices":)" << p.early_slices
+                          << R"(,"gc_partial_slices":)" << p.partial_slices << R"(,"gc_loans":)" << p.loans
+                          << R"(,"gc_partial_loans":)" << p.partial_loans << R"(,"gc_borrowed_bytes":)"
                           << p.borrowed_bytes << R"(,"gc_sync_blocking":)" << p.sync_blocking
                           << R"(,"gc_blocking_request":)" << p.blocking_request << R"(,"gc_blocking_free":)"
                           << p.blocking_free << R"(,"gc_blocking_tail":)" << p.blocking_tail

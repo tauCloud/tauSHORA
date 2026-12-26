@@ -289,6 +289,9 @@ def stripe_staging(directory):
         window = ["--pipeline-writes", "--append-window-mib", "4"]
         rejected = subprocess.run([fs, "mount", "files", point, *window, *members], capture_output=True, timeout=15)
         require(rejected.returncode > 0, "format 2 accepted an append window")
+        edits = ["--stage-tree-cache", "--pipeline-writes", "--stage", stage, "2097152"]
+        rejected = subprocess.run([fs, "mount", "files", point, *edits, *members], capture_output=True, timeout=15)
+        require(rejected.returncode > 0 and not stage.exists(), "format 2 prepared a tree cache")
         split = ["--split-cache-bytes", "1048576"]
         rejected = subprocess.run([fs, "mount", "files", point, *split, *members], capture_output=True, timeout=15)
         require(rejected.returncode > 0, "format 2 accepted a split cache")
@@ -306,6 +309,10 @@ def stripe_staging(directory):
                       *([*window[:-1], v] for v in ("0", "1", "9", "-1", "4M", "4294967298"))):
             rejected = subprocess.run([fs, "mount", "files", point, *flags, *members], capture_output=True, timeout=15)
             require(rejected.returncode > 0, "invalid append window accepted")
+        for flags in (edits[:2], [edits[0], *edits[2:]], [edits[0], *edits], ["--read-only", *edits],
+                      [*edits[:-1], "524288"], [*edits[:-1], "1048577"]):
+            rejected = subprocess.run([fs, "mount", "files", point, *flags, *members], capture_output=True, timeout=15)
+            require(rejected.returncode > 0 and not stage.exists(), "invalid tree cache prepared scratch")
         split_log = root / "split.log"
         pieces = [bytes([i]) * 1048576 for i in range(1, 6)]
         with split_log.open("xb") as log, mounted(fs, members, point, *split, *window, stats=log):
@@ -342,6 +349,25 @@ def stripe_staging(directory):
                     "split hint affected cold recovery")
             require(path.read_bytes() == b"z" * 4096 + data[4096:] + b"v3", "lost append after migration")
         print("PASS explicit growth and upgrade, retry, attributes and HDD-only remount")
+
+        expected = bytearray(b"".join(pieces))
+        edit_log = root / "edits.log"
+        with edit_log.open("xb") as log, mounted(fs, members, point, *edits, stats=log):
+            with (point / "window").open("r+b", buffering=0) as handle:
+                for run in range(2):
+                    for i in range(64):
+                        offset = i * 65536 + run * 8192
+                        data = bytes([128 + i + run]) * 4096
+                        require(os.pwrite(handle.fileno(), data, offset) == len(data), "short staged write")
+                        expected[offset:offset + len(data)] = data
+                    os.fsync(handle.fileno())
+        counts = json.loads(edit_log.read_text().splitlines()[-1])
+        require(counts["stage_tree_cache"] and counts["edit_hits"] and counts["packed_runs"] >= 2
+                and not counts["dirty"], "no checked path reuse during packed writes")
+        stage.unlink()
+        with mounted(fs, list(reversed(members)), point, "--read-only"):
+            require((point / "window").read_bytes() == expected, "packed edits lost without staging")
+        print("PASS packed edit reuse, staged sync, scratch loss and HDD-only recovery")
 
 
 def idle_collection(directory):

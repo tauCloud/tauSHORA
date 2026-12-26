@@ -10,6 +10,8 @@ data extent. A 4 KiB lookup inside a new large extent checks the enclosing
 
 [Grouping large appends](shorafs-append-groups.md) describes the optional
 Format 3 pipeline window, including its latency cost and recovery checks.
+For scattered 4 KiB overwrites, the [packed edit cache](shorafs-t1-service.md)
+can reuse decoded ancestors inside one publication.
 
 ## Reproduce
 
