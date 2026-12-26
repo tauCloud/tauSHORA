@@ -818,7 +818,7 @@ byte_buffer shora_fs::read_tree_blocks(std::uint64_t lba, std::size_t size) cons
 
 byte_buffer shora_fs::read_tree(const inode& item, std::uint64_t first, std::uint64_t end) const
 {
-    byte_buffer out(end - first);
+    byte_buffer out;
     extent_tree tree{*this, item.info.ino};
     tree.visit(
         item.tree_root,
@@ -830,13 +830,22 @@ byte_buffer shora_fs::read_tree(const inode& item, std::uint64_t first, std::uin
             const auto stop = std::min(end, run.end());
             const auto left = run.proof == none ? 0 : extent_tree::region(run, start);
             const auto right = run.proof == none ? 1 : extent_tree::region(run, stop - 1) + 1;
-            const auto bytes = tree.checked(run, tree.proofs(run, {}, right), left, right);
+            auto bytes = tree.checked(run, tree.proofs(run, {}, right), left, right);
+            if (start == first && stop == end && bytes.size() == end - first)
+            {
+                // Every byte belongs to this one verified interval. Reuse
+                // the checked buffer rather than allocating a second copy.
+                out = std::move(bytes);
+                return;
+            }
+            out.resize(end - first);
             std::ranges::copy(
                 std::span(bytes).subspan(start - extent_tree::boundary(run, left), stop - start),
                 std::span(out).subspan(start - first).begin()
             );
         }
     );
+    out.resize(end - first); // Also covers an entirely sparse request.
     return out;
 }
 

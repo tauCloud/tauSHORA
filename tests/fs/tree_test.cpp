@@ -104,6 +104,13 @@ void large_extent(bool cache)
             fs.read(ino, 7_MiB + 83, 1) == byte_buffer{expected[7_MiB + 83]} && fs.tree_stats().payload_read == 64_KiB,
             "verify only the requested region of a large extent"
         );
+        const auto before = fs.tree_stats().payload_read;
+        const auto batch = fs.read(ino, 3_MiB, 1_MiB);
+        check(
+            std::ranges::equal(batch, std::span(expected).subspan(3_MiB, 1_MiB))
+                && fs.tree_stats().payload_read - before == 1_MiB,
+            "exact verified interval of a larger extent reads once"
+        );
         fs.write(ino, 4_MiB, byte_buffer(4_MiB, 17));
         std::fill(expected.begin() + 4_MiB, expected.end(), 17);
         check(

@@ -435,6 +435,7 @@ void stripe_array::read_sealed(
         std::size_t stripe = 0;
         std::uint32_t shard = 0, member = 0, crc = 0;
         std::size_t within = 0, length = 0, at = 0;
+        bool verified = false;
     };
 
     std::vector<want> wants;
@@ -578,17 +579,15 @@ void stripe_array::read_sealed(
     settle();
     // Each shard read and verified, or the stripe it belongs to fails.
     const auto shard_of = [&](const run& r, std::size_t j) { return r.bytes.span().subspan(j * unit_, unit_); };
-    const auto verified = [&](std::size_t i, std::size_t j)
-    {
-        const auto& w = wants[order[runs[i].first + j]];
-        return batch.result(i) && crc32c(shard_of(runs[i], j)) == w.crc;
-    };
+    // The completed run buffers stay private and immutable until the
+    // second pass has retained the good shards of each failed stripe.
     for (std::size_t i = 0; i < runs.size(); ++i)
     {
         for (std::size_t j = 0; j < runs[i].count; ++j)
         {
-            const auto& w = wants[order[runs[i].first + j]];
-            if (w.length != 0 && !verified(i, j))
+            auto& w = wants[order[runs[i].first + j]];
+            w.verified = batch.result(i) && crc32c(shard_of(runs[i], j)) == w.crc;
+            if (w.length != 0 && !w.verified)
             {
                 failed[w.stripe - lo] = 1;
                 failure = batch.result(i) ? errc::corrupt : batch.result(i).code();
@@ -597,13 +596,12 @@ void stripe_array::read_sealed(
     }
     // Shards of the stripes to decode that were read and verified: read_stripe does not read them again.
     std::vector<std::vector<byte_buffer>> have(hi - lo);
-    for (std::size_t i = 0; i < runs.size(); ++i)
+    for (auto& r : runs)
     {
-        auto& r = runs[i];
         for (std::size_t j = 0; j < r.count; ++j)
         {
             const auto& w = wants[order[r.first + j]];
-            if (!verified(i, j))
+            if (!w.verified)
             {
                 continue;
             }

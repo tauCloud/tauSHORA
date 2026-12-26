@@ -89,7 +89,9 @@ and can change the following random read's cache state.
   [split-checksum cache](s6-split-cache.md). Allocate 393,216 metadata
   pages. Set [index cache limits](shorafs-v9-index-cache.md) of 65,536
   pages per tree. fio queue depth does not measure parallel execution
-  under the filesystem lock.
+  under the filesystem lock. The separate [verified read
+  experiment](s6-shorafs-v9-read.md) measures service and queue delays
+  with simulated devices, including changes made after this campaign began.
 * T1 adds a direct clean tier with [random admission](shorafs-tier-random.md),
   786,431 slots of 4 KiB payload and 512 MiB each for file and RAID
   staging. The clean tier has 6 GiB of record media, approximately

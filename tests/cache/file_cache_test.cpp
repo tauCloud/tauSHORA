@@ -21,6 +21,64 @@ byte_buffer pattern(std::uint64_t offset, std::size_t length)
     return data;
 }
 
+void aligned_batch()
+{
+    constexpr auto batch = 1_MiB;
+    file_cache cache(batch);
+    std::size_t issued = 0;
+    file_cache::file source{
+        7,
+        1,
+        batch,
+        [&](auto offset, auto length)
+        {
+            ++issued;
+            return pattern(offset, length);
+        }
+    };
+    check(cache.read(source, 0, batch) == pattern(0, batch), "aligned first pass");
+    auto stats = cache.stats();
+    check(issued == 1 && stats.history_pages == batch / page && !stats.resident_bytes, "one run, history only");
+    check(cache.read(source, 0, batch) == pattern(0, batch), "second pass promotes verified pages");
+    check(cache.read(source, 0, batch) == pattern(0, batch), "third pass hits");
+    stats = cache.stats();
+    check(
+        issued == 2 && stats.hits == batch / page && stats.promotions == batch / page,
+        "whole-batch hits and promotions keep page granularity"
+    );
+    cache.clear();
+    auto broken = source;
+    broken.read_at = [](auto, auto length) { return byte_buffer(length - 1); };
+    rejects([&] { (void)cache.read(broken, 0, batch); });
+    check(!cache.stats().history_pages && !cache.stats().resident_bytes, "short batch never enters history");
+
+    // A second request may finish loading the same generation while the
+    // first is outside the lock. It can install a pin and track history.
+    auto raced = source;
+    raced.read_at = [&](auto offset, auto length)
+    {
+        cache.pin(source, page, page);
+        (void)cache.read(source, 2 * page, page);
+        return pattern(offset, length);
+    };
+    check(cache.read(raced, 0, batch) == pattern(0, batch), "admission race shares the original loader result");
+    stats = cache.stats();
+    check(
+        stats.pinned_bytes == page && stats.resident_bytes == 2 * page && stats.history_pages == batch / page - 2,
+        "pin survives and the overlapping second touch promotes"
+    );
+    cache.clear();
+    raced.read_at = [&](auto offset, auto length)
+    {
+        cache.invalidate(source.id);
+        return pattern(offset, length);
+    };
+    check(
+        cache.read(raced, 0, batch) == pattern(0, batch) && !cache.stats().history_pages,
+        "invalidation fences an in-flight cold batch"
+    );
+}
+
 void random_file_policy()
 {
     // Same payload ratio as 3 GiB of verified pages over a 32 GiB file.
@@ -259,6 +317,7 @@ void random_file_overlay()
 
 void file_cache_hot_reads()
 {
+    aligned_batch();
     random_file_policy();
     tier_statistics();
     random_file_faults();

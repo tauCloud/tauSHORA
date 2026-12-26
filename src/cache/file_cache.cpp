@@ -31,6 +31,32 @@ selection select_pages(const file& source, std::uint64_t offset, std::optional<s
     return {first, bytes ? (offset + bytes - 1) / page_size + 1 : first};
 }
 
+byte_buffer load_run(const file& source, std::uint64_t first, std::size_t count)
+{
+    const auto offset = first * page_size;
+    const auto bytes = static_cast<std::size_t>(std::min<std::uint64_t>(source.size - offset, count * page_size));
+    require(static_cast<bool>(source.read_at), errc::invalid, "missing file reader");
+    auto data = source.read_at(offset, bytes);
+    require(data.size() == bytes, errc::io, "file reader returned a different length");
+    return data;
+}
+
+void split_run(std::span<page_data> pages, byte_buffer data)
+{
+    if (pages.size() == 1 && data.capacity() <= page_size)
+    {
+        pages.front() = std::make_shared<const byte_buffer>(std::move(data));
+        return;
+    }
+    std::size_t at = 0;
+    for (auto& page : pages)
+    {
+        const auto part = std::span(data).subspan(at, std::min(page_size, data.size() - at));
+        page = std::make_shared<const byte_buffer>(part.begin(), part.end());
+        at += page_size;
+    }
+}
+
 // Coalesce adjacent misses. A caller can provide a snapshot on a filesystem or translate the
 // range to verified extents on a native volume. No loader runs under the cache's mutex.
 void fill(const file& source, std::uint64_t first, std::span<page_data> pages)
@@ -47,22 +73,8 @@ void fill(const file& source, std::uint64_t first, std::span<page_data> pages)
         {
             ++end;
         }
-        const auto offset = (first + i) * page_size;
-        const auto bytes =
-            static_cast<std::size_t>(std::min<std::uint64_t>(source.size - offset, (end - i) * page_size));
-        require(static_cast<bool>(source.read_at), errc::invalid, "missing file reader");
-        auto data = source.read_at(offset, bytes);
-        require(data.size() == bytes, errc::io, "file reader returned a different length");
-        if (end == i + 1 && data.capacity() <= page_size)
-        {
-            pages[i++] = std::make_shared<const byte_buffer>(std::move(data));
-            continue;
-        }
-        for (std::size_t at = 0; i < end; ++i, at += page_size)
-        {
-            const auto part = std::span(data).subspan(at, std::min(page_size, bytes - at));
-            pages[i] = std::make_shared<const byte_buffer>(part.begin(), part.end());
-        }
+        split_run(pages.subspan(i, end - i), load_run(source, first + i, end - i));
+        i = end;
     }
 }
 } // namespace
@@ -290,6 +302,32 @@ struct file_cache::implementation
         }
     }
 
+    // A first touch adds a history entry only. Recheck under the mutex
+    // after the loader runs: a concurrent reader or pin may now require
+    // real page data. In that case the caller takes the normal split path.
+    bool record_first_pass(const std::shared_ptr<generation>& token, std::uint64_t first, std::size_t count)
+    {
+        if (!automatic || !slots || !token)
+        {
+            return true;
+        }
+        const std::scoped_lock lock(mutex);
+        if (!token->current)
+        {
+            return true;
+        }
+        const auto it = token->pages.lower_bound(first);
+        if (it != token->pages.end() && it->first < first + count)
+        {
+            return false;
+        }
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            put(*token, first + i, {}, admission::demand);
+        }
+        return true;
+    }
+
     // Check both before I/O and before installing, since a different selection can be pinned while
     // the reader runs. Pins already inside the range only need one slot each.
     void check_room(const generation& g, selection range) const
@@ -485,7 +523,7 @@ byte_buffer file_cache::read(const file& source, std::uint64_t offset, std::size
     const auto range = select_pages(source, offset, length);
     auto& cache = *impl_;
     const implementation::access use(cache, source);
-    byte_buffer result(length);
+    byte_buffer result;
     for (auto first = range.first; first < range.end;)
     {
         const auto count = std::min<std::uint64_t>(range.end - first, batch_pages);
@@ -510,7 +548,23 @@ byte_buffer file_cache::read(const file& source, std::uint64_t offset, std::size
             cache.counters.hits += hits;
             cache.counters.misses += count - hits;
         }
-        cache.load(source, use.token, first, pages, false, range.end - range.first == 1);
+        // A full, page-aligned cold batch can go straight to the caller.
+        // Preserve the ordinary lookup path for manual and clean-tier hits.
+        if (!hits && count > 1 && count * page_size == length && offset % page_size == 0
+            && (!cache.tier || (cache.automatic && !source.page_checksum && cache.tier->stats().random_fills)))
+        {
+            auto data = load_run(source, first, count);
+            if (cache.record_first_pass(use.token, first, count))
+            {
+                return data;
+            }
+            split_run(pages, std::move(data));
+        }
+        else
+        {
+            cache.load(source, use.token, first, pages, false, range.end - range.first == 1);
+        }
+        result.resize(length);
         for (std::size_t i = 0; i < count; ++i)
         {
             const auto start = (first + i) * page_size;

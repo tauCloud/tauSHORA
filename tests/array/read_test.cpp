@@ -260,6 +260,34 @@ void native_read_oracles(unsigned layout)
 // reset or band change, never holding staged bytes; read-ahead is dropped over its budget.
 void native_read_cache()
 {
+    // The third 1 MiB demand and the first speculative stripes share a
+    // member buffer. Damage in a speculative shard must neither fail this
+    // demand nor put the bad bytes in the cache for a later demand.
+    {
+        constexpr auto bytes = 1_MiB;
+        constexpr auto piece = 64_KiB;
+        auto rig = large_rig({raid_layout::stripe, 4});
+        stripe_array a(rig.metadata.create(), rig.devices, 4, piece);
+        const auto chunk = pattern(bytes, 91);
+        for (unsigned i = 0; i < 4; ++i)
+        {
+            a.append(0, chunk);
+        }
+        a.flush();
+        const auto band = a.zone_bands()[0];
+        damage(rig, band, 0, 12, piece);
+        for (unsigned i = 0; i < 3; ++i)
+        {
+            check(
+                a.read(std::uint64_t{i} * blocks(bytes), blocks(bytes)) == chunk,
+                "verified demand survives a damaged future shard"
+            );
+        }
+        check(a.read_stats().prefetched == 7, "the seven other speculative shards verify independently");
+        rejects([&] { (void)a.read(3ULL * blocks(bytes), blocks(bytes)); });
+        damage(rig, band, 0, 12, piece);
+        check(a.read(3ULL * blocks(bytes), blocks(bytes)) == chunk, "repaired future shard reads successfully");
+    }
     const raid_config config{raid_layout::raid5, 4};
     constexpr std::size_t unit = 1024;
     const auto stripe = 3 * unit;
