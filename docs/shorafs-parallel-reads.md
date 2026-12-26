@@ -49,3 +49,9 @@ mount](../tests/integration/shorafs.py) and [Linux zoned
 mount](../tests/integration/linux-zoned.py) exercise the FUSE callbacks.
 The [HC620 matrix](s6-hardware.md) pins an earlier daemon and does not
 measure this option.
+
+The [simulated comparison](shorafs-parallel-reads.zh-CN.md) uses a fixed
+2 ms member delay. With T1 and depth 32, cold read P99 fell from 73.11 to
+18.56 ms. For packed reads, joining reduced physical requests from 58 to
+16 and cost about 5% throughput. Independent seeks, member queues and
+firmware latencies can change both results on hardware.
