@@ -391,10 +391,10 @@ void writeback_reservations()
     {
         stripe_array array(rig.metadata.create(), rig.devices, 5, 4096);
         array.create_volume("vol", 5);
-        shora_fs fs(array, "vol", mode::format, 32, 3);
+        shora_fs fs(array, "vol", mode::format, 96, 3);
         const auto ino = fs.create("file").ino;
         fs.write(ino, 0, expected);
-        for (unsigned i = 0; i < 382; ++i)
+        for (unsigned i = 0; i < 1150; ++i)
         {
             fs.create("empty-" + std::to_string(i));
         }
@@ -449,7 +449,7 @@ void writeback_reservations()
                 }
             }
         );
-        fs.grow_metadata(64);
+        fs.grow_metadata(128);
         std::ranges::copy(patch, expected.begin() + 4_KiB);
         check(!fs.staging_stats().dirty && fs.read(other, 0, tail.size()) == tail, "growth drained both windows");
 
@@ -573,6 +573,102 @@ void direct_after_tier_loss()
     stripe_array array(checkpoint_store::assemble(rig.metadata.devices, false), rig.devices);
     shora_fs fs(array, "vol", mode::check);
     check(fs.read(2, 0, 3_MiB) == expected, "cacheless recovery keeps the acknowledged prefix and append");
+}
+
+void cow_budget(bool tiny)
+{
+    native_rig rig({raid_layout::mirror, 2}, 4096);
+    resize_zones(rig, 512);
+    const unsigned pages = tiny ? 32 : 96;
+    const unsigned count = tiny ? 14 : 50;
+    byte_buffer expected(count * 8_KiB, 11);
+    {
+        stripe_array array(rig.metadata.create(), rig.devices, 5, 4096);
+        array.create_volume("vol", 5);
+        shora_fs fs(array, "vol", mode::format, pages, 3);
+        const auto ino = fs.create("file").ino;
+        const auto aux = fs.create("aux").ino;
+        // Place consecutive extent records on distinct radix leaves.
+        // The directory still has logical slots, but one COW batch
+        // changing every leaf would need more free pages than exist.
+        for (unsigned i = 0; i < count; ++i)
+        {
+            fs.write(ino, i * 8_KiB, byte_buffer(8_KiB, 11));
+            fs.write(aux, i * 4_KiB, byte_buffer(4_KiB, 33));
+            for (unsigned j = 0; j < 15; ++j)
+            {
+                fs.create("empty-" + std::to_string(i * 15 + j));
+            }
+        }
+        for (unsigned i = 0; i < 90; ++i)
+        {
+            fs.create("pad-" + std::to_string(i));
+        }
+        fs.sync();
+        array.checkpoint();
+        const auto stats = array.index_stats("fs/vol");
+        check(stats.used_pages + count > pages, "fragmented arena did not force a COW boundary");
+        fs.enable_append_batching(true);
+        fs.enable_staging(
+            std::make_shared<memory_device>(
+                std::make_shared<media_image>("scratch", 1_MiB),
+                std::make_shared<simulation_scheduler>()
+            )
+        );
+        unsigned completed = 0;
+        for (; completed < count; ++completed)
+        {
+            try
+            {
+                fs.write(ino, completed * 8_KiB, byte_buffer(4_KiB, 27));
+            }
+            catch (const error& e)
+            {
+                check(tiny && e.code == errc::no_space, "unexpected refusal under COW pressure");
+                break;
+            }
+            std::fill_n(expected.begin() + completed * 8_KiB, 4_KiB, 27);
+        }
+        check(fs.staging_stats().dirty == (tiny ? 0 : count * 4_KiB), "unexpected direct or staged admission");
+        fs.sync();
+        check(
+            (tiny || fs.staging_stats().packed_runs > 1) && !fs.staging_stats().dirty && !array.poisoned()
+                && fs.read(ino, 0, expected.size()) == expected,
+            "fragmented updates drained without poisoning the native queue"
+        );
+        if (completed < count)
+        {
+            // The preview already accounted for a possible checkpoint.
+            // Retrying after a real one still must not submit any data.
+            array.checkpoint();
+            const auto written = fs.stats().written;
+            rejects([&] { fs.write(ino, completed * 8_KiB, byte_buffer(4_KiB, 27)); });
+            check(!array.poisoned() && fs.stats().written == written, "oversized single page submitted data");
+        }
+        // Use every remaining slot. COW pressure must not truncate the
+        // namespace or prevent slot reuse, growth or subsequent writes.
+        const auto space = pages * 24 - (4 + 32 * count + completed + 180);
+        for (unsigned i = 0; i < space / 2; ++i)
+        {
+            fs.create("more-" + std::to_string(i));
+        }
+        rejects([&] { fs.create("over"); });
+        fs.unlink("more-0");
+        fs.create("reuse");
+        fs.grow_metadata(2 * pages);
+        for (; completed < count; ++completed)
+        {
+            fs.write(ino, completed * 8_KiB, byte_buffer(4_KiB, 27));
+            std::fill_n(expected.begin() + completed * 8_KiB, 4_KiB, 27);
+        }
+        fs.write(ino, 0, byte_buffer(4_KiB, 97));
+        std::fill_n(expected.begin(), 4_KiB, 97);
+        fs.sync();
+    }
+    rig.restart();
+    stripe_array array(checkpoint_store::assemble(rig.metadata.devices, false), rig.devices);
+    shora_fs fs(array, "vol", mode::check);
+    check(fs.read(2, 0, expected.size()) == expected && fs.lookup("reuse"), "recovery after COW pressure");
 }
 
 void packed_splice()
@@ -785,6 +881,8 @@ void shorafs_tree_tests()
         writeback_capacity();
         writeback_reservations();
         direct_after_tier_loss();
+        cow_budget(true);
+        cow_budget(false);
         packed_splice();
         for (bool cache : {false, true})
         {

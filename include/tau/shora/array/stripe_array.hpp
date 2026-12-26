@@ -664,6 +664,9 @@ private:
     friend class storage_pool;
     friend class block_volume;
     friend class volume_view;
+    // Format 3 supplies unique, in-range keys under its index lease.
+    // Test only space after a hypothetical checkpoint. Nothing is held.
+    bool index_batch_fits(const std::string& id, std::span<const paged_index::index_change> changes) const;
     std::function<byte_buffer()> record_read(
         const std::string& id,
         std::uint64_t lba,

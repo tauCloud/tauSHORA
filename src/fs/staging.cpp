@@ -34,7 +34,27 @@ std::size_t shora_fs::reserved_slots() const
 
 bool shora_fs::can_defer(std::size_t extra) const
 {
-    return version_ != 3 || reserved_slots() + extra <= free_.size() + (limit_ - high_);
+    if (version_ != 3)
+    {
+        return true;
+    }
+    const auto pending = reserved_slots() + extra;
+    if (pending > free_.size() + (limit_ - high_))
+    {
+        return false;
+    }
+    // A small arena can run out of physical COW pages before logical
+    // slots. Once even a pair of scattered updates could fill the free
+    // pages, stop deferring. The real edit, not this estimate, decides
+    // admission. A leaf holds 32 slot pairs and a branch fans out by 64.
+    auto active = (std::max<std::size_t>(high_, high_ - free_.size() + pending) + 31) / 32;
+    auto used = active;
+    for (auto n = (limit_ + 31) / 32; n > 1; n = (n + 63) / 64)
+    {
+        active = (active + 63) / 64;
+        used += active;
+    }
+    return used + 2 * staged_slots <= limit_ / slots_per_page;
 }
 
 // Match the hard evacuation floor in place(). An overwrite needs
@@ -664,6 +684,28 @@ bool shora_fs::staging::pack(shora_fs& fs, pages::iterator first, std::size_t li
 }
 
 void shora_fs::staging::destage(shora_fs& fs, pages::iterator first, std::size_t limit)
+{
+    for (;;)
+    {
+        try
+        {
+            publish_range(fs, first, limit);
+            return;
+        }
+        catch (const edit_too_wide&)
+        {
+            // Only a refusal before submission can be retried. The dirty
+            // map still owns every byte and every reservation.
+            if (limit <= page)
+            {
+                throw;
+            }
+            limit /= 2;
+        }
+    }
+}
+
+void shora_fs::staging::publish_range(shora_fs& fs, pages::iterator first, std::size_t limit)
 {
     auto start = clock::now();
     const auto backlog = stats.dirty;

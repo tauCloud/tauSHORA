@@ -269,6 +269,13 @@ paged_index::statistics stripe_array::index_stats(const std::string& id) const
     return index(id).tree->stats();
 }
 
+bool stripe_array::index_batch_fits(const std::string& id, std::span<const paged_index::index_change> changes) const
+{
+    const std::shared_lock state(sync_->state);
+    require_live();
+    return index(id).tree->fits_clean_overlay(changes);
+}
+
 std::uint64_t stripe_array::index_limit(const std::string& id) const
 {
     const std::shared_lock state(sync_->state);

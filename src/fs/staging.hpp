@@ -60,6 +60,16 @@ struct shora_fs::staging
     }
 
     void observe(std::uint64_t bytes, clock::duration elapsed);
+
+    struct edit_too_wide : error
+    {
+        edit_too_wide()
+            : error(errc::no_space, "shoraFS edit exceeds the clean index budget")
+        {
+        }
+    };
+
+    void publish_range(shora_fs& fs, pages::iterator first, std::size_t limit);
     void destage(shora_fs& fs, pages::iterator first, std::size_t limit);
 };
 } // namespace tau::shora

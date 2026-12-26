@@ -338,6 +338,7 @@ private:
         bool cold = false;
     };
 
+    bool fits_clean_overlay(std::span<const index_change> input) const;
     bool stage(
         stage_batch& batch,
         std::uint8_t level,

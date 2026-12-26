@@ -348,6 +348,12 @@ byte_buffer shora_fs::context(
 
 void shora_fs::edit::publish(std::span<const append> plan)
 {
+    // Native completion runs after the device write. A change set that
+    // cannot fit even a clean overlay must never enter that queue.
+    if (version == 3 && !plan.empty() && !fs.array_.index_batch_fits(fs.index_, changes))
+    {
+        throw staging::edit_too_wide{};
+    }
     require(changes.size() <= paged_index::max_deferred_changes, errc::no_space, "extent edit exceeds journal budget");
     fs.free_.prepare(high);
     auto context = fs.context(

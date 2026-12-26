@@ -139,9 +139,24 @@ On smaller volumes count already written bytes at the write pointers
 and fund any clean gaps copied during packing from the remaining space.
 If the request would exceed the budget, settle older writes first,
 even for a direct write to another inode. Retry synchronously if the
-request still cannot be buffered. These checks do not guarantee that
-the eventual edit can allocate its CoW pages or survive device errors.
-The on-disk encoding and the meaning of a successful sync are unchanged.
+request still cannot be buffered.
+
+Before submitting a Format 3 data edit, check whether the new paths
+would fit in the index after checkpointing its live state. Bound
+the number of touched pages from the change count first. For tight
+arenas, count shared paths and, if needed, evaluate the edit on copies
+of the touched nodes. The test holds no pages and publishes no root.
+It prevents an impossible batch from reaching completion after a
+member write. A staged drain may halve its byte budget and retry only
+on this pre-submission refusal. The unsubmitted suffix stays dirty.
+If even one page cannot be published, return ENOSPC. A checkpoint
+alone cannot increase the arena. After a clean refusal, the caller
+can grow the arena and retry if there is space in the metadata suffix.
+Growth itself requires a successful drain.
+
+These checks do not guarantee successful writeback in the presence
+of other resource limits or device errors. The on-disk encoding and
+the meaning of a successful sync are unchanged.
 
 ## Failure contract
 

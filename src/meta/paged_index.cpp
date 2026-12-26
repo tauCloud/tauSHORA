@@ -1347,6 +1347,72 @@ void paged_index::prefetch(std::span<const index_change> changes) const
     }
 }
 
+bool paged_index::fits_clean_overlay(std::span<const index_change> input) const
+{
+    std::scoped_lock lock(mutex_);
+    require(publication_ == index_publication::deferred, errc::invalid, "index is not deferred");
+    require(!poisoned_, errc::unavailable, "index needs reassembly after interrupted publication");
+    if (input.size() > max_deferred_changes)
+    {
+        return false;
+    }
+    // A checkpoint publishes the live overlay including any pending
+    // capture. Retired base pages can be reused only after that checkpoint.
+    const std::uint64_t used = used_ + overlay_pages_ - overlay_bases_;
+    const auto room = pages_ - used;
+    const auto levels = height_ + 1U;
+    const auto bound = input.size() * levels;
+    if (bound <= dirty_limit_ && bound + levels <= room)
+    {
+        return true;
+    }
+
+    std::vector<index_change> changes(input.begin(), input.end());
+    std::sort(changes.begin(), changes.end(), [](const auto& a, const auto& b) { return a.key < b.key; });
+    // A radix node covers 64 keys. Count shared paths before calling
+    // stage() so an oversized visit is a normal refusal, not a bounds fault.
+    std::size_t visited = changes.empty() ? 0 : levels;
+    for (std::size_t i = 0; i < changes.size(); ++i)
+    {
+        require(
+            changes[i].key < key_limit_ && (!i || changes[i - 1].key != changes[i].key),
+            errc::invalid,
+            "invalid or duplicate index key"
+        );
+        if (i)
+        {
+            const auto differing = (changes[i - 1].key ^ changes[i].key) >> 6;
+            visited += (std::bit_width(differing) + 5) / 6;
+        }
+    }
+    if (visited > dirty_limit_)
+    {
+        return false;
+    }
+    if (visited + levels <= room)
+    {
+        return true;
+    }
+
+    // On a tight arena distinguish unchanged links from actual COW
+    // pages. stage() works on local copies, leaving all roots untouched.
+    stage_batch batch;
+    batch.entries = live_entries_;
+    batch.limit = dirty_limit_;
+    (void)stage(batch, height_, 0, root_, changes);
+    std::size_t fresh = 0;
+    std::size_t replaced = 0;
+    for (const auto& [key, node] : batch.nodes)
+    {
+        if (node.touched)
+        {
+            fresh += node.entry.node.mask != 0;
+            replaced += node.added ? node.entry.base.present() : overlay_.at(key).node.mask != 0;
+        }
+    }
+    return fresh + replaced <= pages_ && fresh <= room && fresh + levels <= room + replaced;
+}
+
 bool paged_index::apply_deferred(
     std::span<const index_change> input,
     std::optional<byte_buffer> context,
