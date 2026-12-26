@@ -69,6 +69,57 @@ writable reopen, last-zone fill, checkpoint, read-only reopen and checks.
   It leaves durable zero pages sparse. Neither RSS value predicts memory
   usage with all zones populated.
 
+## Complete ownership and reset replay
+
+The [v9 map benchmark](../benchmarks/native-v9-fullmap.cpp) exercises
+three separate native arrays per layout. The [run log](evidence/native-v9-fullmap.log)
+covers four-member RAID0, RAID10, RAID5 and RAID6. Each uses 256 MiB zones,
+4 KiB sectors, 64 KiB stripe units, a 32 MiB journal per member and inline
+writes with staging disabled. A cold open discards the writer, native caches
+and member adapters, then assembles the surviving sparse images read-only.
+Open time includes native recovery. Process peak RSS includes the builder,
+the simulator and previous phases. These are single software trials.
+
+1. **51,628 owners.** Each logical zone has its own volume with a unique
+   128-byte ID. The certified map spans 9,138,521 bytes in 2,285 pages.
+   The writer seals one stripe in each of 128 evenly spaced zones, including
+   both endpoints. The checker reads every volume and observes its resolved
+   logical zone through the existing read hook. This catches a swapped
+   mapping even between empty zones. It checks all pointers and band
+   assignments. Corrupting the preferred copy of the last owner's page
+   exercises replica fallback. Corrupting every copy prevents assembly.
+2. **51,628 generation changes.** A single leased volume has three sealed
+   stripes. Resetting every zone in reverse order produces one transaction
+   spanning four journal groups. A torn first or last member FUA before
+   acknowledgement can recover either complete generation. Mixed generations
+   fail the test. After acknowledgement every zone must advance exactly once,
+   release its band and expose no old data. The test interrupts the recovery
+   checkpoint, retries and verifies the folded map after another cold open.
+3. **Every usable band assigned in a smaller array.** With 1,029 physical
+   zones per member the allocator assigned 1,025 distinct bands, retaining
+   four empty spares. A second RAID10 run used 8,196 physical zones and
+   8,192 assigned bands. Each zone receives one complete tagged stripe.
+   FINISH advances all but one zone to the end without filling its remaining
+   sectors. The last active zone receives a 4 KiB FUA tail after checkpoint.
+   Recovery checks every stripe, tail and member pointer. Redundant layouts
+   repeat the checks with member zero absent.
+
+The full-domain trials leave most physical bands free. The smaller trials
+exercise all usable bands at low byte occupancy. A single cold open with
+51,628 assigned bands and a fully populated checksum tree remains open.
+
+Build with `xmake f -m release --benchmarks=y` and
+`xmake shora_native_v9_fullmap`. The two counts independently select the
+map domain and the smaller allocation domain. Both add four physical zones.
+The allocation trial repeatedly scans the band table during reclamation.
+Increasing the second count substantially increases runtime and memory.
+
+```sh
+xmake run shora_native_v9_fullmap 37 13
+xmake run shora_native_v9_fullmap 51628 1025
+xmake run shora_native_v9_fullmap 51628 8192 raid10
+```
+
 ## Dense checksum index
 
 A separate [file-backed experiment](../benchmarks/native-v9-checksums.cpp)

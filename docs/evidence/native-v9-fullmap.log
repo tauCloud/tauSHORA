@@ -1,0 +1,36 @@
+Native v9 full map and sparse data, simulated members
+production snapshot a45751078a80934ad7665d711c30f6f8986b25cb
+Linux 6.18.40.1-microsoft-standard-WSL2 x86_64 GNU/Linux
+Ubuntu clang version 18.1.3 (1ubuntu1)
+standalone harness -std=c++20 -O2 -Wall -Wextra -Werror -pthread, two CPUs
+shora_native_v9_fullmap 51628 1025
+layout=raid0
+owners=51628 verified_routes=51628 sealed=128 open_s=0.168797 total_s=1.95549 peak_kib=184320
+map_bytes=9138521 map_pages=2285 fallback=ok all_bad=rejected
+reset_zones=51628 journal_groups=4 cut_0_generation=0 cut_3_generation=0 replay_verify_s=0.122187 torn_retry=ok folded=ok peak_kib=184320
+allocated=1025 physical=1029 missing=0 fill_s=1.3414 open_s=0.0660077 verify_including_open_s=0.305697 peak_kib=184320
+layout=raid10
+owners=51628 verified_routes=51628 sealed=128 open_s=0.172334 total_s=1.8458 peak_kib=190876
+map_bytes=9138521 map_pages=2285 fallback=ok all_bad=rejected
+reset_zones=51628 journal_groups=4 cut_0_generation=0 cut_3_generation=1 replay_verify_s=0.126348 torn_retry=ok folded=ok peak_kib=190876
+allocated=1025 physical=1029 missing=0 fill_s=2.20025 open_s=0.0730868 verify_including_open_s=0.263683 peak_kib=190876
+allocated=1025 physical=1029 missing=1 fill_s=2.20025 open_s=0.0745961 verify_including_open_s=0.25166 peak_kib=190876
+layout=raid5
+owners=51628 verified_routes=51628 sealed=128 open_s=0.182155 total_s=1.88467 peak_kib=191872
+map_bytes=9138521 map_pages=2285 fallback=ok all_bad=rejected
+reset_zones=51628 journal_groups=4 cut_0_generation=0 cut_3_generation=1 replay_verify_s=0.121799 torn_retry=ok folded=ok peak_kib=191872
+allocated=1025 physical=1029 missing=0 fill_s=1.11149 open_s=0.0641563 verify_including_open_s=0.240758 peak_kib=191872
+allocated=1025 physical=1029 missing=1 fill_s=1.11149 open_s=0.0637603 verify_including_open_s=0.272205 peak_kib=191872
+layout=raid6
+owners=51628 verified_routes=51628 sealed=128 open_s=0.17252 total_s=1.62492 peak_kib=191872
+map_bytes=9138521 map_pages=2285 fallback=ok all_bad=rejected
+reset_zones=51628 journal_groups=4 cut_0_generation=0 cut_3_generation=1 replay_verify_s=0.133319 torn_retry=ok folded=ok peak_kib=191872
+allocated=1025 physical=1029 missing=0 fill_s=1.18005 open_s=0.0569054 verify_including_open_s=0.206566 peak_kib=191872
+allocated=1025 physical=1029 missing=1 fill_s=1.18005 open_s=0.0633681 verify_including_open_s=0.266931 peak_kib=191872
+shora_native_v9_fullmap 51628 8192 raid10
+layout=raid10
+owners=51628 verified_routes=51628 sealed=128 open_s=0.171622 total_s=1.96788 peak_kib=184580
+map_bytes=9138521 map_pages=2285 fallback=ok all_bad=rejected
+reset_zones=51628 journal_groups=4 cut_0_generation=0 cut_3_generation=1 replay_verify_s=0.156781 torn_retry=ok folded=ok peak_kib=184580
+allocated=8192 physical=8196 missing=0 fill_s=98.2725 open_s=0.502841 verify_including_open_s=1.73946 peak_kib=524732
+allocated=8192 physical=8196 missing=1 fill_s=98.2725 open_s=0.527384 verify_including_open_s=1.79867 peak_kib=524732
