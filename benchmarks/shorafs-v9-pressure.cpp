@@ -1,7 +1,7 @@
 // Fixed-work pressure trace on sparse, in-memory v9 members. Wall times
 // describe this process only. Scratch devices have no modeled service time.
 #include <tau/shora/fs/shora_fs.hpp>
-#include "../tests/support/v9.hpp"
+#include "v9-scratch.hpp"
 
 #include <chrono>
 #include <iomanip>
@@ -16,43 +16,6 @@ constexpr unsigned zones = 40, rounds = 6, calls = 1024, group = 8;
 static_assert(calls % group == 0);
 constexpr physical_geometry geometry{4096, 32, 32, 0, 0};
 constexpr auto page = 4_KiB;
-
-// Bounded scratch storage. Avoid an ever-growing list of unflushed
-// simulated writes. Neither scratch participates in recovery.
-class scratch final : public storage_device
-{
-    v9_media image_;
-
-public:
-    explicit scratch(const char* name)
-        : image_(name, 1_MiB)
-    {
-    }
-
-    const std::string& identity() const override
-    {
-        return image_.identity;
-    }
-
-    std::uint64_t size() const override
-    {
-        return image_.bytes;
-    }
-
-    byte_buffer read(std::uint64_t offset, std::size_t length) const override
-    {
-        return image_.read(offset, length);
-    }
-
-    void write(std::uint64_t offset, std::span<const std::uint8_t> data) override
-    {
-        image_.overwrite(offset, data);
-    }
-
-    void flush() override
-    {
-    }
-};
 
 struct timing
 {
@@ -118,7 +81,7 @@ void run(raid_config config, bool stage, bool split)
     auto options = cold();
     if (stage)
     {
-        options.stripe_stage = std::make_shared<scratch>("raid-stage");
+        options.stripe_stage = std::make_shared<v9_scratch>("raid-stage", 1_MiB);
     }
     auto array = rig.create(zones, 64_KiB, options);
     array->create_volume("vol", zones);
@@ -127,7 +90,7 @@ void run(raid_config config, bool stage, bool split)
     fs.enable_append_batching(true);
     if (stage)
     {
-        fs.enable_staging(std::make_shared<scratch>("file-stage"));
+        fs.enable_staging(std::make_shared<v9_scratch>("file-stage", 1_MiB));
     }
     if (split)
     {

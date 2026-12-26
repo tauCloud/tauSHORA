@@ -144,6 +144,11 @@ are gone. In the CSV, `ms` includes the final `sync_ms`. Data and meta
 traffic counters are bytes except `hdd_reads` and `meta_reads`, which
 count operations. `checks` counts checkpoints.
 
+The [stamped writeback test](../s6-writeback.md) now uses distinct
+payloads for every overwrite, including the one retried after a space
+refusal. It checks the entire file on a cache-free copy taken immediately
+after the final sync. Its timings are separate from the all-zero run.
+
 ## Tests
 
 [GC regressions](../../tests/fs/gc_test.cpp) exercise a sealed
