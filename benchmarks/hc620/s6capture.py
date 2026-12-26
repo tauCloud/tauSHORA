@@ -30,7 +30,7 @@ logical_jumps ordered_jumps index_cache_pages index_used_pages index_recovery_re
 assembly_ms metadata_ms payload_ms elapsed_ms""".split()
 COLD_COLUMNS = ["algorithm", "sha256_tree", *COLD_FIELDS]
 EVENTS = set("""GROUP FORMAT CREATING READY INSPECT START RESULT RECLAIM TIER WARM
-SAMPLE FUSE REMOVED COLD VERIFIED COMPLETE""".split())
+SPACE SAMPLE FUSE REMOVED COLD VERIFIED COMPLETE""".split())
 STAMP = re.compile(rb"^\d{4}-\d\d-\d\dT\d\d:\d\d:\d\dZ ([A-Z]+) (.*)$")
 
 
@@ -135,7 +135,7 @@ def inspect(reader, layout, stack):
     return int(seq)
 
 
-def tier(reader, stack, phase):
+def tier(reader, stack, phase, evidence=None):
     name, payload = reader.session_field("TIER").split(" ", 1)
     require(name == phase)
     snapshots = literal("[" + payload.replace("} {", "}, {") + "]")
@@ -152,6 +152,8 @@ def tier(reader, stack, phase):
     eligible = after["eligible"] - before["eligible"]
     hits = after["eligible_hits"] - before["eligible_hits"]
     require(0 <= hits <= eligible)
+    if evidence is not None:
+        archive.retain_space({"tier_writes": after["writes"] - before["writes"]}, evidence)
     return {phase + "_eligible": eligible, phase + "_hits": hits}
 
 
@@ -213,8 +215,13 @@ def collect(reader, key):
         archive.delta(previous, evidence["io_before"])
         previous = evidence["io_after"]
         result(reader, job["name"], parsed)
+        extended = "latency_ms" in evidence["raw"]["jobs"][0]
         if fs and job["op"] == "randread":
-            counters.update(tier(reader, stack, f"tier_qd{job['qd']}"))
+            counters.update(tier(reader, stack, f"tier_qd{job['qd']}", evidence if extended else None))
+        if fs and extended:
+            workload, payload = reader.take("SPACE").split(" ", 1)
+            require(workload == job["workload"])
+            archive.retain_space({"space": json.loads(payload, object_pairs_hook=archive.unique)}, evidence)
         retained.append(evidence)
         reader.count += 1
 

@@ -47,7 +47,7 @@ def _check_csv(path, rows):
             raise ReportError(f"{path.name} 存在多余记录")
 
 
-def load(directory, *, final=False, root=ROOT):
+def load(directory, *, final=False, root=ROOT, with_tails=False):
     """Validate the entire archive, even when rendering just one layout."""
     try:
         with (directory / "cells.csv").open(encoding="utf8", newline="") as src:
@@ -61,7 +61,12 @@ def load(directory, *, final=False, root=ROOT):
         tables = archive.report_tables(mode, rows, verified, complete, archive.references(root))
         for name, table in zip(("jobs.csv", "checks.csv", "cells.csv"), tables):
             _check_csv(directory / name, table)
-        return tables
+        tails = archive.tail_rows(raw, verified, complete)
+        if tails:
+            _check_csv(directory / "tails.csv", tails)
+        elif (directory / "tails.csv").exists():
+            raise ReportError("旧版证据缺少阶段延迟，无法核对附表")
+        return (*tables, tails) if with_tails else tables
     except ReportError:
         raise
     except (ValueError, TypeError, OSError, KeyError, EOFError, OverflowError, csv.Error, zlib.error):

@@ -70,6 +70,123 @@ def clean_session(key):
     return "-".join(map(str, key))
 
 
+def phase_stat(stat):
+    """Whitelist one latency phase. fio can omit one or both percentile maps."""
+    count, mean, maximum = stat["N"], stat["mean"], stat["max"]
+    require(type(count) is int and count > 0 and type(maximum) is int and maximum >= 0
+            and number(mean) <= maximum, "invalid phase statistics")
+    kept = dict(N=count, mean=mean, max=maximum)
+    percentiles = stat.get("percentile", {})
+    require(isinstance(percentiles, dict), "invalid phase percentiles")
+    if "99.000000" in percentiles:
+        p99 = percentiles["99.000000"]
+        require(number(p99) <= maximum * 1.01 + 1, "invalid phase percentile")
+        kept["percentile"] = {"99.000000": p99}
+    return kept
+
+
+def retain_phases(rec, stat, item, kept, job):
+    if "slat_ns" not in stat and "latency_ms" not in rec and "mean" not in stat["clat_ns"]:
+        return  # Old public evidence contains only clat_ns.N.
+    require("slat_ns" in stat and ">=2000" in rec.get("latency_ms", {}), "incomplete phase data")
+    slat, clat = (phase_stat(stat[k]) for k in ("slat_ns", "clat_ns"))
+    lat = kept["lat_ns"]
+    n, m = lat["N"], slat["N"]
+    window = job["qd"] if job["op"].startswith("rand") else 0
+    require(clat["N"] == n and stat["total_ios"] <= m <= stat["total_ios"] + window,
+            "inconsistent phase counts")
+    require(max(slat["max"], clat["max"]) <= lat["max"] and clat["mean"] <= lat["mean"],
+            "phase latency exceeds total")
+    total_p99 = lat["percentile"]["99.000000"]
+    for phase in (slat, clat):
+        if phase["N"] == n and "percentile" in phase:
+            require(phase["percentile"]["99.000000"] <= total_p99, "phase percentile exceeds total")
+    # Counts can straddle the ramp boundary. Only equal populations can be
+    # compared by adding means. Scale the rounding tolerance in nanoseconds.
+    if m == n:
+        require(lat["max"] <= slat["max"] + clat["max"]
+                and math.isclose(slat["mean"] + clat["mean"], lat["mean"], abs_tol=.001),
+                "inconsistent component latency")
+    else:
+        gap = (lat["mean"] - clat["mean"]) * n - slat["mean"] * m
+        require(-window * slat["max"] - .001 * n <= gap <= window * lat["max"] + .001 * n,
+                "phase totals exceed ramp allowance")
+    pct = number(rec["latency_ms"][">=2000"])
+    require(pct <= 100 and (pct == 0 or lat["max"] >= 2_000_000_000)
+            and (pct > 0 or clat["max"] <= 2_001_000_000), "invalid latency bucket")
+    item["latency_ms"] = {">=2000": pct}
+    kept.update(slat_ns=slat, clat_ns=clat)
+    if "iops_min" in stat or "iops_max" in stat:
+        low, high = stat["iops_min"], stat["iops_max"]
+        require(type(low) is type(high) is int and 0 <= low <= high, "invalid sampled IOPS")
+        kept.update(iops_min=low, iops_max=high)
+
+
+def retain_space(source, evidence):
+    job = evidence["job"]
+    fs = job["stack"].startswith("shorafs-")
+    if "space" in source:
+        page = source["space"]
+        live, written = page["live"], page["written"]
+        capacity = 130 * s.LAYOUTS[job["layout"]] * s.ZONE
+        require(fs and type(live) is type(written) is int and live == (32 << 30) <= written <= capacity
+                and written % 4096 == 0, "invalid space usage")
+        evidence["space"] = dict(live=live, written=written)
+    if "tier_writes" in source:
+        writes = source["tier_writes"]
+        require(fs and job["op"] == "randread" and type(writes) is int and writes >= 0
+                and (job["stack"] == "shorafs-t1" or writes == 0), "invalid tier writes")
+        evidence["tier_writes"] = writes
+
+
+def tail_rows(raw, verified, completed):
+    """Only verified groups enter the public phase table. Legacy replays stay byte-identical."""
+    rows = []
+    for key in GROUPS:
+        if key not in completed:
+            continue
+        layout, stack, rep = key
+        fs = stack.startswith("shorafs-")
+        metrics = verified[key]["metrics"]
+        writes = 0
+        extended = False
+        for job in s.jobs(*key):
+            evidence = raw[job["name"]]
+            rec, = evidence["raw"]["jobs"]
+            if "latency_ms" not in rec:
+                require("space" not in evidence and "tier_writes" not in evidence, "missing phase data")
+                continue
+            extended = True
+            stat = rec[job["op"].removeprefix("rand")]
+            randread = fs and job["op"] == "randread"
+            require(fs == ("space" in evidence) and randread == ("tier_writes" in evidence),
+                    "missing or misplaced phase counters")
+            writes += evidence.get("tier_writes", 0)
+            row = dict(name=job["name"], layout=layout, stack=stack, rep=rep, workload=job["workload"],
+                       qd=job["qd"], ios=stat["total_ios"])
+            for phase in ("slat", "clat", "lat"):
+                data = stat[phase + "_ns"]
+                p99 = data.get("percentile", {}).get("99.000000")
+                row[phase + "_n"] = data["N"]
+                row[phase + "_mean_ms"] = data["mean"] / 1e6
+                row[phase + "_p99_ms"] = p99 / 1e6 if p99 is not None else None
+                row[phase + "_max_ms"] = data["max"] / 1e6
+            prefix = f"tier_qd{job['qd']}_"
+            space = evidence.get("space", {})
+            row.update(latency_ge_2000_ms_pct=rec["latency_ms"][">=2000"],
+                       iops_min=stat.get("iops_min"), iops_max=stat.get("iops_max"),
+                       live_bytes=space.get("live"), written_bytes=space.get("written"),
+                       tier_eligible=metrics.get(prefix + "eligible") if randread else None,
+                       tier_hits=metrics.get(prefix + "hits") if randread else None,
+                       tier_writes=evidence.get("tier_writes"))
+            rows.append(row)
+        if extended and fs:
+            require("tier_writes" in metrics and writes <= metrics["tier_writes"],
+                    "phase writes exceed mount total")
+    require(not rows or len(rows) == sum(len(s.jobs(*k)) for k in completed), "mixed phase coverage")
+    return rows
+
+
 def retain(raw, job):
     """Rebuild a minimum replayable fio document. Never copy arbitrary paths or disk_util."""
     rec, = raw["jobs"]
@@ -85,6 +202,7 @@ def retain(raw, job):
             pct = {f"{p:.6f}": lat["percentile"][f"{p:.6f}"] for p in s.PERCENTILES.values()}
             kept["lat_ns"] = dict(N=lat["N"], mean=lat["mean"], max=lat["max"], percentile=pct)
             kept["clat_ns"] = {"N": stat["clat_ns"]["N"]}
+            retain_phases(rec, stat, item, kept, job)
         item[direction] = kept
     return {"fio version": raw["fio version"], "jobs": [item]}
 
@@ -121,6 +239,7 @@ def measurement(record, job):
         result[field] = written / result["io_bytes"] if job["op"].endswith("write") else None
     evidence = dict(job=job, raw=kept, session=clean_session(group(job)), wall_ms=wall,
                     post_sync_ms=sync, io_before=before, io_after=after)
+    retain_space(record, evidence)
     return result, evidence
 
 
@@ -356,10 +475,13 @@ def publish(jobs, checks, output, controls, *, final=False):
     mode = "final" if final else "provisional"
     rows, raw, verified, completed = ingest(jobs, checks, final=final)
     tables = report_tables(mode, rows, verified, completed, controls)
+    tails = tail_rows(raw, verified, completed)
     report = markdown(mode, *tables)
     output.mkdir(parents=True, exist_ok=False)
     for filename, table in zip(("jobs.csv", "checks.csv", "cells.csv"), tables):
         write_csv(output / filename, table)
+    if tails:
+        write_csv(output / "tails.csv", tails)
     save_evidence(output / "evidence.jsonl.gz", (raw[n] for n in JOBS if n in raw))
     save_evidence(output / "checks.jsonl.gz", (verified[k] for k in GROUPS if k in verified))
     (output / "report.md").write_text(report, encoding="utf8")

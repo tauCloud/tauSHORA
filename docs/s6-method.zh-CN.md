@@ -175,7 +175,8 @@ python3 benchmarks/hc620/s6archive.py --jobs partial/evidence.jsonl.gz \
 [报告工具](../benchmarks/hc620/s6report.py)使用归档目录中的 `evidence.jsonl.gz` 和
 `checks.jsonl.gz` 重算三轮统计及两套历史门槛，并逐行核对 `jobs.csv`、`checks.csv` 和
 `cells.csv`。仅接受归档器输出的脱敏字段与任务顺序。预览筛选只影响展示，其他布局中的
-数据不一致也会令核对失败。
+数据不一致也会令核对失败。含分阶段统计的归档还须逐任务核对
+[延迟附表](s6-hardware.md#attribute-long-requests) `tails.csv`，每个通过重挂验证的任务恰好一行。
 
 ```sh
 python3 benchmarks/hc620/s6report.py partial --layout raid10 --stack shorafs-t1 --stack shorafs-hdd

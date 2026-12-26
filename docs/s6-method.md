@@ -205,7 +205,9 @@ byte-for-byte replay.
 The [report tool](../benchmarks/hc620/s6report.py) recalculates all
 medians and historical comparisons from `evidence.jsonl.gz` and
 `checks.jsonl.gz`. It checks `jobs.csv`, `checks.csv` and `cells.csv`
-row by row, including the groups hidden by a preview filter.
+row by row, including the groups hidden by a preview filter. Extended
+evidence also requires [the phase table](s6-hardware.md#attribute-long-requests)
+in `tails.csv`, with exactly one recomputable row per verified job.
 
 ```sh
 python3 benchmarks/hc620/s6report.py partial --layout raid10 --stack shorafs-t1 --stack shorafs-hdd

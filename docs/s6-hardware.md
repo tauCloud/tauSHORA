@@ -144,8 +144,9 @@ python3 benchmarks/hc620/s6report.py final --final --output report.zh-CN.md
 ```
 
 Omit the retry argument for a single run. Each output directory must be
-new. The six [archive outputs](s6-method.md#publish-and-replay) contain
-verified groups only. The additional `cold.csv` lists the conditioning
+new. The [archive outputs](s6-method.md#publish-and-replay) contain
+verified groups only. When the raw job has phase statistics, preserve
+`tails.csv` with the six original outputs. The additional `cold.csv` lists the conditioning
 pass, sample and recovery evidence per accepted group. Only shoraFS has
 a full tree digest, ordered-read plan and separate metadata and payload
 timings. The `progress.csv` file records excluded tails and whether a
@@ -178,3 +179,26 @@ Count jobs with a total latency maximum of at least one second and
 separate post-sync calls meeting that threshold. The fio maximum does
 not give the number of slow requests within a job. GC counters include
 the initial reclamation after preconditioning.
+
+### Attribute long requests
+
+The [latency table](../benchmarks/hc620/s6tails.py) verifies per-job
+samples and shows the largest maxima with fio submission, completion and
+total latency. Sample counts may differ across the warmup boundary.
+Means, P99s and maxima belong to their own populations. Adding the two
+maxima cannot identify the slowest request. Completion includes time
+spent waiting for the final event. It cannot locate a filesystem lock
+or a drive queue without another trace. The ≥2,000 ms percentage is
+the bucket from fio, rounded by fio. Keep post-write `fdatasync` separate.
+
+```sh
+python3 benchmarks/hc620/s6tails.py preview
+python3 benchmarks/hc620/s6tails.py final --final --output tails.zh-CN.md
+python3 benchmarks/hc620/s6tails.py final --final --check tails.zh-CN.md
+```
+
+For shoraFS, also compare the post-job live and written bytes and high
+and low IOPS samples. The random-read tier fills, eligible requests and
+hits include ramp time. Filling a clean cache record does not count as
+a cache hit. Older archives lacking phase data replay unchanged and the
+table reports that the information is unavailable.
