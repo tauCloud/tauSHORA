@@ -40,6 +40,40 @@ state in the new build. Both ran on logical CPUs 12–14. The interrupted
 positions repeated from scratch were `u4a-on-1-new`, `u4a-off-2-old`,
 `u4d-on-2-new`, `h4f-off-1-old` and `h1d-on-0-old`.
 
+## Checkpoint encoding and tree edits
+
+[64 traces with recovery logs](../benchmarks/results/s6-editor.zip) ·
+[Per run](../benchmarks/results/s6-editor.csv) · [Two-run medians](../benchmarks/results/s6-editor-pairs.csv) ·
+[One-second counts and peak breakdowns](../benchmarks/results/s6-editor-tails.csv)
+
+All one-second calls in this comparison came from a single control run,
+`u4a-off-2-old`, with two slow writes and two slow syncs. Both writes waited at least one
+second. Neither slow sync did a blocking collection. In the worst sync
+(batch 17), drain took 1,262.29 ms and the barrier took 11.31 ms.
+The candidate had no one-second calls in this sample.
+
+| Address range | Build | Worst batch P99, ms | Max write / sync, ms | Writes / syncs ≥1 s |
+|---|---|---:|---:|---:|
+| Whole file | Control | 95.84 | 1,086.88 / 1,276.11 | 2 / 2 |
+| Whole file | Candidate | 74.96 | 876.65 / 736.67 | 0 / 0 |
+| First GiB | Control | 167.37 | 534.66 / 725.77 | 0 / 0 |
+| First GiB | Candidate | 129.89 | 430.99 / 471.58 | 0 / 0 |
+
+Median throughput increased in 14 of 16 settings. With the edit cache
+on, four ordinary writers over the whole file fell from 15.06 to
+14.38 MiB/s and four adaptive writers in the first GiB fell from
+49.38 to 48.20 MiB/s. The uniform four-writer FIFO case with the cache
+on rose from 8.25 to 12.75 MiB/s, with control rates of 6.48 and
+10.02 MiB/s. The spread warrants further repetitions.
+
+This comparison used the same sync phase measurements on logical CPUs
+19–21. The control used `7b4def6` and the candidate used `bef5c73`.
+They differ in checkpoint packing, fixed leaf encoding and tree edits
+among other changes. These results describe their combined effect.
+Interrupted positions rerun from scratch were `u4a-off-0-new`,
+`u4f-on-3-new`, `u4f-off-2-new`, `h4a-on-2-old`,
+`u1d-on-0-old` and `u1d-on-2-new`.
+
 ## Protocol and replay
 
 Each 64-run experiment uses four simulated v9 RAID10 members with
@@ -65,7 +99,7 @@ same host. Compare only within an experiment and retain both repetitions.
 
 ```sh
 cd benchmarks/results
-e=pace
+e=pace  # pace or editor
 python3 ../shorafs_maintenance.py --csv --batches 96 "s6-$e.zip" | cmp - "s6-$e.csv"
 python3 ../shorafs_pairs.py "$e" "s6-$e.zip" | cmp - "s6-$e-pairs.csv"
 python3 ../shorafs_pairs.py "$e" "s6-$e.zip" --tails | cmp - "s6-$e-tails.csv"
