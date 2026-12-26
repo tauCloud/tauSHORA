@@ -127,3 +127,12 @@ collections and moved 21,014 MiB to regain 1,002 MiB. Peak sync reached
 8.43 s. Every batch preserved 19 GiB live and both 393,216-update traces
 passed cache-free readback. The two workloads ran in sequence on a
 shared host. The time measurements include scheduling delays.
+
+The [repeat with bounded hint probes](../benchmarks/results/s6-longgc-bound.txt)
+at `1b4136b` matched the baseline on all 45 non-timing, non-memory
+fields in every batch. On this trace the 256-mapping limit already
+bound the hot turns. Uniform overwrites never resumed a sliced plan.
+The new byte limit helps when larger extents fill a slice earlier.
+Peak sync was 1.16 s on the hot trace and 4.69 s on uniform overwrites.
+Both still have multi-second batches. Verify the paired runs with
+`python3 benchmarks/shorafs_realzone.py --batches 96 benchmarks/results/s6-longgc-*.txt`.

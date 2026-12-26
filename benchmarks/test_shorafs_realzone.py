@@ -20,6 +20,18 @@ class RealZone(unittest.TestCase):
         self.assertTrue(all(r["gc_resumed_slices"] == 0 for r in uniform))
         self.assertLess(sum(r["slot_loads"] for r in hot), sum(r["slot_loads"] for r in first))
 
+    def test_budgeted_replay(self):
+        before = trace.verify(self.base.with_name("s6-longgc-before.txt"), 96)
+        after = trace.verify(self.base.with_name("s6-longgc-bound.txt"), 96)
+        for left, right in zip(before, after, strict=True):
+            for a, b in zip(left, right, strict=True):
+                self.assertEqual(a.keys(), b.keys())
+                for key in a:
+                    if not key.endswith(("_ms", "_ns", "_us", "_kib", "MiB_s")):
+                        self.assertEqual(a[key], b[key], (key, a["hot"], a["batch"]))
+        with self.assertRaises(ValueError):
+            trace.verify(self.base.with_name("s6-longgc-bound.txt"))
+
     def test_requested_length(self):
         for bad in (0, 33, 35, 96, 257):
             with self.subTest(batches=bad), self.assertRaises(ValueError):

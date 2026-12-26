@@ -107,3 +107,11 @@ bin=local/realzone/out/linux/x86_64/release/shora_fs_realzone
 阻塞回收，搬迁 21,014 MiB 才净腾出 1,002 MiB，最长同步 8.43 秒。两组分别
 执行 393,216 次改写，全程保持 19 GiB 存活数据，均通过丢缓存后的全量重读。
 两组在共享主机先后运行，耗时包含调度等待。
+
+`1b4136b` 的[按字节限制查询复测](../benchmarks/results/s6-longgc-bound.txt)
+逐批比对了计时和内存以外的 45 个字段，全部一致。这轮热点回收先触及 256 个
+映射的上限，均匀组没有续用分片提示。大 extent 提前填满单次搬迁预算时，
+按字节限制才会减少多余查询。热点和均匀两组最长同步分别为 1.16 秒和
+4.69 秒，最慢整批仍超过 2 秒。可用
+`python3 benchmarks/shorafs_realzone.py --batches 96 benchmarks/results/s6-longgc-*.txt`
+核对两轮。
