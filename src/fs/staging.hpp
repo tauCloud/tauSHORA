@@ -47,6 +47,7 @@ struct shora_fs::staging
     std::size_t free_slots = 0;
     std::uint64_t ceiling = 0;
     bool slow = false;
+    std::uint64_t staged_at_reset = 0; // Suppress a fresh lead for an unchanged queue.
     std::uint64_t drained_at_sync = 0; // Scheduling only. Updated after a successful barrier.
 
     explicit staging(std::shared_ptr<storage_device> scratch);

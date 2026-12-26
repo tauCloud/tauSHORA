@@ -21,6 +21,9 @@ unreserved space still run first.
    the staging threshold since the last successful sync, room for a
    worker drain and the 2 MiB assist margin. A resumed move may
    continue without a second threshold crossing.
+   After a completed reset, an unchanged queue only needs space for
+   its remaining dirty bytes and one drain. A newly staged write
+   restores the extra margin, even if it replaces an already dirty page.
 2. If writers have passed the high watermark and there is still time
    to drain, let a publication go first. The destination check funds
    all remaining live bytes in a separate tail. A loan still cannot
@@ -55,6 +58,13 @@ The same fixture injects resource refusal, lack of space and a hard
 I/O error at the first relocation read. The first two must let the
 oldest range drain. The hard error must surface with the dirty pages
 intact. After retry and sync the degraded cold image must match.
+
+The threaded version checks an 8 MiB queue with no subsequent writes.
+The worker used to relocate two 56 MiB sources before draining it.
+The first reset now leaves enough room to drain the same queue.
+The test also reopens the full image without either scratch tier or
+one HDD. A persistent read failure must reach two successive foreground
+lock acquisitions and leave all staged bytes available for retry.
 
 These checks exercise logical progress and recovery. Bounded bytes
 per turn do not bound wall-clock time. The production maintenance

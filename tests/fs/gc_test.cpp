@@ -1184,6 +1184,89 @@ void dense_writeback()
         fs.sync();
         verify(image, true);
     }
+    // The real worker alternates between the writeback and idle GC
+    // paths. Keep acquiring the guard during its work. A transient
+    // refusal must yield a drain. A hard read fault must remain sticky.
+    for (auto code : std::array<std::optional<errc>, 4>{{{}, errc::resource, errc::no_space, errc::io}})
+    {
+        using namespace std::chrono_literals;
+        v9_rig image(stable);
+        bool armed = false;
+        array_options options;
+        options.stripe_cache_bytes = 0;
+        options.test_hook = [&](const char* point, std::uint64_t)
+        {
+            if (armed && std::string_view(point) == "read.issued")
+            {
+                armed = false;
+                throw error(*code, "worker GC read refusal");
+            }
+            return false;
+        };
+        auto a = image.open(true, options);
+        shora_fs fs(*a, "files", mode::mount);
+        fill_stage(fs);
+        armed = code.has_value();
+        bool drained = false;
+        unsigned errors = 0;
+        {
+            fs_maintenance owner(fs);
+            const auto until = std::chrono::steady_clock::now() + 120s;
+            while (!drained && errors < 2 && std::chrono::steady_clock::now() < until)
+            {
+                std::this_thread::sleep_for(1ms);
+                try
+                {
+                    const auto guard = owner.acquire();
+                    if (errors)
+                    {
+                        break;
+                    }
+                    drained = !fs.staging_stats().dirty;
+                }
+                catch (const error& e)
+                {
+                    check(e.code == errc::io && code == errc::io, "unexpected worker error");
+                    ++errors;
+                }
+            }
+        }
+        check(!armed && (code == errc::io ? errors == 2 : drained), "stalled worker or swallowed error");
+        if (!code)
+        {
+            const auto gc = fs.work_counters();
+            check(
+                gc.slices > 1 && gc.proactive_resets == 1 && gc.relocated == 56_MiB && !gc.blocking_gc,
+                "repeated dense evacuation without any new writes"
+            );
+        }
+        if (errors)
+        {
+            check(fs.staging_stats().dirty == 8_MiB, "dirty data lost on worker failure");
+            verify(image, false);
+        }
+        fs.sync();
+        verify(image, true);
+    }
+    {
+        // Replacing a staged page does not change dirty bytes. It is
+        // new activity and must restore the lead after a completed move.
+        v9_rig image(stable);
+        auto a = image.open();
+        shora_fs fs(*a, "files", mode::mount);
+        fill_stage(fs);
+        for (unsigned i = 0; i < 32 && !fs.collections(); ++i)
+        {
+            check(fs.writeback_step(), "no dense progress");
+        }
+        const auto old = fs.work_counters();
+        check(old.resets == 1 && fs.staging_stats().dirty == 8_MiB, "initial move missing");
+        fs.write(2, offset, patch);
+        check(fs.staging_stats().dirty == 8_MiB && fs.writeback_step(), "replacement stalled");
+        check(fs.work_counters().slices == old.slices + 1, "replacement lost writeback lead");
+        fs.sync();
+        verify(image, true);
+    }
     const auto exercise = [&](v9_rig& image, std::optional<std::size_t> site)
     {
         auto a = image.open();

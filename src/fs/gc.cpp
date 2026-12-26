@@ -500,8 +500,14 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
         // pressure margin, so a future burst still has time to finish
         // a move before the half-zone loan floor closes ordinary drains.
         const auto drained = stage.drained - stage_->drained_at_sync;
-        const auto lead =
-            stage.threshold - std::min(stage.threshold, drained) + staging::worker_bytes + staging::pressure_bytes;
+        // A worker can run again with no intervening foreground write.
+        // The last completed reset already protected this queue. Still
+        // fund the backlog and a drain, and finish any active evacuation.
+        auto lead = staging::worker_bytes;
+        if (stage.staged != stage_->staged_at_reset)
+        {
+            lead += stage.threshold - std::min(stage.threshold, drained) + staging::pressure_bytes;
+        }
         const bool active = best != n && best == gc_hints_.source && gc_hints_.generation == zones[best].generation;
         if (best == n || room < live[best] || dead(best) * block < append_limit_
             || (!active && live[best] && (room - live[best]) * block > stage.dirty + lead))
@@ -921,6 +927,10 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
     {
         streams_[i] = stream::unknown;
         gc_turn_[i] = 0;
+    }
+    if (stage_)
+    {
+        stage_->staged_at_reset = stage_->stats.staged;
     }
     ++counters_.batches;
     counters_.resets += victims.size();
