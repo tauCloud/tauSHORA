@@ -50,7 +50,10 @@ not increase the dirty threshold or reserve 20 MiB permanently.
 The [regression](../tests/fs/gc_test.cpp) delays one staged read to
 select the 4 MiB threshold. It checks the initial move, a second
 turn with no new writes and recovery after interruption with a
-member missing. The large-volume comparison uses the `lead` schedule
+member missing. The [four initial large-volume trials](evidence/s6-gc-lead/README.md)
+found no sync lasting a second with this change, but 33 foreground
+writes waited at least a second. Those trials predate the extent
+scan optimization. The larger comparison uses the `lead` schedule
 in [shorafs_pairs.py](../benchmarks/shorafs_pairs.py). Check foreground
 write waits and sync waits separately, since an earlier move can
 transfer work from one to the other.
