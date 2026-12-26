@@ -118,8 +118,10 @@ reader directions. Run the Linux tests only inside the designated VM.
 * Recovery still materializes the complete zone map and traverses all
   reachable radix pages. At most 16,384 fresh dirty nodes are shared by
   the array's indexes. Captures, replay, clean caches, namespace and zone
-  state need additional memory. Sparse opens give no upper bound on the
-  time or memory required with densely populated indexes.
+  state need additional memory. A [dense RAID10 recovery](native-v9-dense.md)
+  with 211,468,288 checksum entries took 306 s for the final healthy open
+  on local files. Physical disks and additional filesystem indexes can
+  change this cost substantially.
 * At most 1,024 nonempty partial tails can be live at this scale. Closing
   or finishing a zone early retains its tail. A full-stripe completion
   releases the tail after installation, which FLUSH can force. Reset also

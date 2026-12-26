@@ -1,0 +1,149 @@
+Base archive a45751078a80934ad7665d711c30f6f8986b25cb plus reclaim-combined.patch and native-v9-dense.cpp
+Production code identical between all three measurements
+Ubuntu clang version 18.1.3 (1ubuntu1)
+Target: x86_64-pc-linux-gnu
+clang++-18 -Wall -Wextra -Werror -std=c++20 -O2 -pthread -Iinclude
+Two CPUs, MALLOC_ARENA_MAX=2, virtual memory limit in KiB
+Cpus_allowed_list:	0-1
+1430000
+SHA-256
+c5808e6a0a0a62257131b0a3bacf87a87af0c09a3ba4fe43126c7f21bd832791  benchmarks/native-v9-dense.cpp
+abb0d68577e7ad155f13f342699eb02b11b5046cc3130a525b2aab2e2d8a8265  sources.sha256
+3a2b9ea54e1981ebc0703773e76484c919fca8be3946c5759da82a6571fc8e23  reclaim-combined.patch
+d5afc81e87079ea3ba7d3e7d248eb70ff3d2ff75df2594cbe3bf2c772be26dd8  lib.a
+86968a543389e9125f75aa98f926ebbde9598f3ec5980fd7cf4d526e88e5a02f  dense
+zones=3 physical=4 keys=12288 logical_bytes=1610612736 scratch_budget=2150694912
+phase=reference
+native_reference_keys=384
+ok=reference seconds=0.190456 peak_kib=142808
+phase=seed
+arena_pages=782 dirty_limit=391 map_pages=1
+checkpoint=1 entries=12287 elapsed_s=2.28758 peak_kib=7508
+ok=seed seconds=2.28812 peak_kib=7508
+phase=seal
+checkpoint_entries=12287
+epoch=3 writable=1 missing=0 open_s=0.346877 open_peak_kib=13524
+owners=3 entries=12288 used=196 read_pages=198 verified_stripes=268 exhaustive_keys=12288
+ok=seal seconds=0.729693 peak_kib=13524
+phase=bad_map
+checkpoint_entries=12287
+rejected=no valid replica for native map page map_hits=4 index_hits=0
+ok=bad_map seconds=0.00531707 peak_kib=3960
+phase=bad_index
+checkpoint_entries=12287
+rejected=no valid HDD copy of index page map_hits=0 index_hits=4
+ok=bad_index seconds=0.0049015 peak_kib=3952
+phase=torn
+checkpoint_entries=12287
+cut_at=2441216 prefix=512 request=12288
+rejected=interrupted recovery checkpoint map_hits=0 index_hits=0
+ok=torn seconds=0.0948206 peak_kib=13508
+phase=degraded
+checkpoint_entries=12287
+epoch=4 writable=0 missing=1 open_s=0.0188132 open_peak_kib=11412
+map_hits=1 index_hits=2
+owners=3 entries=12288 used=196 read_pages=203 verified_stripes=268 exhaustive_keys=12288
+ok=degraded seconds=0.139498 peak_kib=11412
+phase=fold
+checkpoint_entries=12287
+epoch=4 writable=1 missing=0 open_s=0.3369 open_peak_kib=13524
+owners=3 entries=12288 used=196 read_pages=198 verified_stripes=268 exhaustive_keys=12288
+ok=fold seconds=0.46462 peak_kib=13524
+phase=cold
+epoch=5 writable=0 missing=0 open_s=0.0306276 open_peak_kib=13280
+one_bad_data=verified both_bad_data=rejected
+owners=3 entries=12288 used=196 read_pages=204 verified_stripes=268 exhaustive_keys=12288
+checkpoint_entries=12288
+ok=cold seconds=0.125959 peak_kib=13280
+allocated_bytes=3686400
+	Command being timed: "./dense 3"
+	User time (seconds): 0.30
+	System time (seconds): 0.21
+	Percent of CPU this job got: 12%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:04.06
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 142808
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 0
+	Minor (reclaiming a frame) page faults: 61974
+	Voluntary context switches: 878
+	Involuntary context switches: 170
+	Swaps: 0
+	File system inputs: 0
+	File system outputs: 0
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0
+zones=320 physical=321 keys=1310720 logical_bytes=171798691840 scratch_budget=2488369152
+phase=reference
+native_reference_keys=384
+ok=reference seconds=0.172573 peak_kib=142804
+phase=seed
+arena_pages=37450 dirty_limit=16384 map_pages=4
+checkpoint=1 entries=1028096 elapsed_s=4.44181 peak_kib=205388
+checkpoint=2 entries=1310719 elapsed_s=5.88609 peak_kib=205388
+ok=seed seconds=5.88731 peak_kib=205388
+phase=seal
+checkpoint_entries=1310719
+epoch=4 writable=1 missing=0 open_s=2.40071 open_peak_kib=13436
+owners=320 entries=1310720 used=20806 read_pages=20809 verified_stripes=268 exhaustive_keys=0
+ok=seal seconds=4.7955 peak_kib=13436
+phase=bad_map
+checkpoint_entries=1310719
+rejected=no valid replica for native map page map_hits=4 index_hits=0
+ok=bad_map seconds=0.0915942 peak_kib=3956
+phase=bad_index
+checkpoint_entries=1310719
+rejected=no valid HDD copy of index page map_hits=0 index_hits=4
+ok=bad_index seconds=0.0274396 peak_kib=4188
+phase=torn
+checkpoint_entries=1310719
+cut_at=154173440 prefix=512 request=8192
+rejected=interrupted recovery checkpoint map_hits=0 index_hits=0
+ok=torn seconds=2.48616 peak_kib=13496
+phase=degraded
+checkpoint_entries=1310719
+epoch=5 writable=0 missing=1 open_s=6.32622 open_peak_kib=11580
+map_hits=1 index_hits=2
+owners=320 entries=1310720 used=20806 read_pages=22174 verified_stripes=268 exhaustive_keys=0
+ok=degraded seconds=7.51987 peak_kib=11580
+phase=fold
+checkpoint_entries=1310719
+epoch=5 writable=1 missing=0 open_s=3.22596 open_peak_kib=13544
+owners=320 entries=1310720 used=20806 read_pages=20809 verified_stripes=268 exhaustive_keys=0
+ok=fold seconds=5.58365 peak_kib=13544
+phase=cold
+epoch=6 writable=0 missing=0 open_s=3.19987 open_peak_kib=13268
+one_bad_data=verified both_bad_data=rejected
+owners=320 entries=1310720 used=20806 read_pages=20811 verified_stripes=268 exhaustive_keys=0
+checkpoint_entries=1310720
+ok=cold seconds=5.49462 peak_kib=13268
+allocated_bytes=341499904
+	Command being timed: "./dense 320"
+	User time (seconds): 3.39
+	System time (seconds): 1.19
+	Percent of CPU this job got: 14%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 0:32.09
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 205388
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 0
+	Minor (reclaiming a frame) page faults: 114142
+	Voluntary context switches: 6021
+	Involuntary context switches: 1392
+	Swaps: 0
+	File system inputs: 0
+	File system outputs: 0
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0

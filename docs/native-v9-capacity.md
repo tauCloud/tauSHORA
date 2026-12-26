@@ -195,8 +195,10 @@ including the builder was 206,708 KiB. The four temporary files were
 removed after the run.
 
 These local storage timings exclude data stripes, the zone map, journal
-replay and any filesystem. A full native volume with all of those
-structures populated still needs a separate recovery test.
+replay and any filesystem. The [dense native RAID10 run](native-v9-dense.md)
+combines a full map and checksum index with journal replay and a real
+final FUA append on simulated members. That run checks the key count and
+268 stripe samples. It generates the earlier user data on demand.
 
 [Regression tests](../tests/meta/paged_index_deferred_test.cpp) rotate
 the roots of a smaller dense index and verify every value after a torn

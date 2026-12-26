@@ -6,8 +6,11 @@ zone on all four sparse HC620 geometries. All four also recovered
 [51,628 simultaneously assigned bands](native-v9-capacity.md#complete-ownership-and-reset-replay).
 A separate
 [dense checksum test](native-v9-capacity.md#dense-checksum-index) reopened
-and checked all 211,468,288 entries. Keep complete dense volume recovery and physical
-drive qualification open.
+and checked all 211,468,288 entries. The
+[dense RAID10 recovery](native-v9-dense.md) validated all reachable
+pages and sampled user data after a torn recovery write, member loss
+and retry. The prefix data was generated on demand. Physical full-drive
+qualification remains open.
 
 **2026-12-26 · S5 software operations and S6 comparison.**
 [Offline checks, repairs and growth](shorafs-operations.md) and

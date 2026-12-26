@@ -1,0 +1,96 @@
+Base archive a45751078a80934ad7665d711c30f6f8986b25cb plus reclaim-combined.patch and native-v9-dense.cpp
+Production code identical between all three measurements
+Ubuntu clang version 18.1.3 (1ubuntu1)
+Target: x86_64-pc-linux-gnu
+clang++-18 -Wall -Wextra -Werror -std=c++20 -O2 -pthread -Iinclude
+Two CPUs, MALLOC_ARENA_MAX=2, virtual memory limit in KiB
+Cpus_allowed_list:	0-1
+1430000
+SHA-256
+c5808e6a0a0a62257131b0a3bacf87a87af0c09a3ba4fe43126c7f21bd832791  benchmarks/native-v9-dense.cpp
+abb0d68577e7ad155f13f342699eb02b11b5046cc3130a525b2aab2e2d8a8265  sources.sha256
+3a2b9ea54e1981ebc0703773e76484c919fca8be3946c5759da82a6571fc8e23  reclaim-combined.patch
+d5afc81e87079ea3ba7d3e7d248eb70ff3d2ff75df2594cbe3bf2c772be26dd8  lib.a
+86968a543389e9125f75aa98f926ebbde9598f3ec5980fd7cf4d526e88e5a02f  dense
+Sat Dec 26 04:21:35 UTC 2026
+zones=51628 physical=51632 keys=211468288 logical_bytes=27717571444736 scratch_budget=57142689792
+phase=reference
+native_reference_keys=384
+ok=reference seconds=0.131789 peak_kib=142796
+phase=seed
+arena_pages=3373350 dirty_limit=16384 map_pages=530
+checkpoint=1 entries=1028096 elapsed_s=4.15071 peak_kib=210948
+checkpoint=16 entries=16449536 elapsed_s=39.6706 peak_kib=211268
+checkpoint=32 entries=32899072 elapsed_s=76.6971 peak_kib=211268
+checkpoint=48 entries=49348608 elapsed_s=115.196 peak_kib=211268
+checkpoint=64 entries=65798144 elapsed_s=160.424 peak_kib=211316
+checkpoint=80 entries=82247680 elapsed_s=217.662 peak_kib=211316
+checkpoint=96 entries=98697216 elapsed_s=262.479 peak_kib=211316
+checkpoint=112 entries=115146752 elapsed_s=304.26 peak_kib=211316
+checkpoint=128 entries=131596288 elapsed_s=343.737 peak_kib=211316
+checkpoint=144 entries=148045824 elapsed_s=392.775 peak_kib=211316
+checkpoint=160 entries=164495360 elapsed_s=435.817 peak_kib=211316
+checkpoint=176 entries=180944896 elapsed_s=477.333 peak_kib=211316
+checkpoint=192 entries=197394432 elapsed_s=521.141 peak_kib=211316
+checkpoint=206 entries=211468287 elapsed_s=566.531 peak_kib=211316
+ok=seed seconds=566.55 peak_kib=211316
+phase=seal
+checkpoint_entries=211468287
+epoch=208 writable=1 missing=0 open_s=292.675 open_peak_kib=46288
+owners=51628 entries=211468288 used=3356641 read_pages=3356645 verified_stripes=268 exhaustive_keys=0
+ok=seal seconds=295.987 peak_kib=46288
+phase=bad_map
+checkpoint_entries=211468287
+rejected=no valid replica for native map page map_hits=4 index_hits=0
+ok=bad_map seconds=0.915411 peak_kib=7688
+phase=bad_index
+checkpoint_entries=211468287
+rejected=no valid HDD copy of index page map_hits=0 index_hits=4
+ok=bad_index seconds=0.166955 peak_kib=31416
+phase=torn
+checkpoint_entries=211468287
+cut_at=344219648 prefix=512 request=12288
+rejected=interrupted recovery checkpoint map_hits=0 index_hits=0
+ok=torn seconds=283.956 peak_kib=44664
+phase=degraded
+checkpoint_entries=211468287
+epoch=209 writable=0 missing=1 open_s=536.091 open_peak_kib=36604
+map_hits=1 index_hits=2
+owners=51628 entries=211468288 used=3356641 read_pages=3576513 verified_stripes=268 exhaustive_keys=0
+ok=degraded seconds=542.306 peak_kib=39864
+phase=fold
+checkpoint_entries=211468287
+epoch=209 writable=1 missing=0 open_s=359.833 open_peak_kib=46364
+owners=51628 entries=211468288 used=3356641 read_pages=3356645 verified_stripes=268 exhaustive_keys=0
+ok=fold seconds=363.503 peak_kib=46364
+phase=cold
+epoch=210 writable=0 missing=0 open_s=306.043 open_peak_kib=43784
+one_bad_data=verified both_bad_data=rejected
+owners=51628 entries=211468288 used=3356641 read_pages=3356646 verified_stripes=268 exhaustive_keys=0
+checkpoint_entries=211468288
+ok=cold seconds=308.867 peak_kib=43784
+allocated_bytes=55022297088
+	Command being timed: "./dense 51628"
+	User time (seconds): 314.12
+	System time (seconds): 85.26
+	Percent of CPU this job got: 16%
+	Elapsed (wall clock) time (h:mm:ss or m:ss): 39:25.89
+	Average shared text size (kbytes): 0
+	Average unshared data size (kbytes): 0
+	Average stack size (kbytes): 0
+	Average total size (kbytes): 0
+	Maximum resident set size (kbytes): 211316
+	Average resident set size (kbytes): 0
+	Major (requiring I/O) page faults: 867
+	Minor (reclaiming a frame) page faults: 6545845
+	Voluntary context switches: 802863
+	Involuntary context switches: 12729
+	Swaps: 0
+	File system inputs: 0
+	File system outputs: 0
+	Socket messages sent: 0
+	Socket messages received: 0
+	Signals delivered: 0
+	Page size (bytes): 4096
+	Exit status: 0
+Sat Dec 26 05:01:01 UTC 2026
