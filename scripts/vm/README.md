@@ -338,6 +338,14 @@ This uses four new memory-backed zoned devices per layout. It checks
 exclusive Linux member access, direct staging, an overwrite after fsync,
 forced process exit, loss of both cache files and HDD-only reassembly.
 
+To verify the separate [FUSE over io_uring transport](../../docs/shorafs-fuse-uring.md),
+include `shorafs-uring.py` and `shorafs.py` on a guest with libfuse
+3.18 or newer. Run `python3 shorafs-uring.py /bin --expect fallback`
+with `fuse.enable_uring=0` on the disposable guest command line. Boot
+the same image with `fuse.enable_uring=1` and use `--expect ring`.
+The script checks actual callback transport counters, file contents
+and recovery after a killed process. It needs no block devices.
+
 The io_uring backend (RFC 0023 S1-10) is optional. To qualify it, build the core
 with it (liburing-dev installed) and add `--require-uring`; the adapter test then
 drives ring writes, reads, flushes, the submitted write pointer and helper zone

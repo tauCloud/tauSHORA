@@ -35,6 +35,7 @@ struct request_sample
     // Optional second admission for an unlocked read hint. The first
     // critical section ends at unlocked. The second starts at ready.
     std::uint64_t unlocked = 0, hinted = 0, again = 0;
+    bool uring = false;
 
     std::uint64_t queue_ns() const
     {
@@ -71,6 +72,7 @@ class request_stats
         std::uint64_t wait_max_ns = 0, hold_max_ns = 0;
         std::uint64_t wait_1s = 0, hold_1s = 0, total_1s = 0;
         std::uint64_t hints = 0, hint_ns = 0, hint_max_ns = 0, hint_1s = 0;
+        std::uint64_t uring = 0;
         request_sample worst;
 
         void add(request_sample s)
@@ -111,6 +113,7 @@ class request_stats
                 worst = s;
             }
             ++count;
+            uring += s.uring;
             errors += s.code != 0;
             interrupted += s.code == EINTR;
             reply_errors += s.reply < 0;
@@ -125,11 +128,16 @@ class request_stats
             total_1s += s.end - s.entered >= second;
         }
 
-        void append(std::ostream& out, std::string_view name) const
+        void append(std::ostream& out, std::string_view name, bool transport) const
         {
             const auto field = [&](std::string_view key, auto value)
             { out << ",\"request_" << name << '_' << key << "\":" << value; };
             field("count", count);
+            if (transport)
+            {
+                field("uring", uring);
+                field("worst_uring", static_cast<unsigned>(worst.uring));
+            }
             field("errors", errors);
             field("interrupted", interrupted);
             field("reply_errors", reply_errors);
@@ -178,11 +186,11 @@ public:
     }
 
     // Called after the FUSE loop has joined all workers.
-    void append(std::ostream& out) const
+    void append(std::ostream& out, bool transport = false) const
     {
-        by_op_[0].append(out, "read");
-        by_op_[1].append(out, "write");
-        by_op_[2].append(out, "sync");
+        by_op_[0].append(out, "read", transport);
+        by_op_[1].append(out, "write", transport);
+        by_op_[2].append(out, "sync", transport);
     }
 };
 

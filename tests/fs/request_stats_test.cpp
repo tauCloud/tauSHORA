@@ -28,6 +28,30 @@ void expect(const std::string& json, const std::string& key, std::int64_t value)
     check(json.find(pair) != std::string::npos, "incorrect request metric");
 }
 
+void transport_counts()
+{
+    request_stats stats;
+    cli::request_sample ring{10, 11, 12, 12, 18};
+    ring.uring = true;
+    stats.record(request_op::read, ring);
+    stats.record(request_op::read, {20, 21, 22, 22, 41});
+    stats.record(request_op::sync, {30, 31, 32, 32, 34});
+    stats.record(request_op::sync, ring);
+    stats.record(request_op::other, ring);
+    check(summary(stats).find("uring") == std::string::npos, "transport leaked into the default report");
+    std::ostringstream out;
+    stats.append(out, true);
+    const auto json = out.str() + ",";
+    expect(json, "read_count", 2);
+    expect(json, "read_uring", 1);
+    expect(json, "read_worst_uring", 0);
+    expect(json, "write_uring", 0);
+    expect(json, "write_worst_uring", 0);
+    expect(json, "sync_count", 2);
+    expect(json, "sync_uring", 1);
+    expect(json, "sync_worst_uring", 1);
+}
+
 void paired_maxima()
 {
     request_stats stats;
@@ -187,6 +211,7 @@ void concurrent_recording()
 
 void shorafs_request_stats_tests()
 {
+    transport_counts();
     paired_maxima();
     two_read_admissions();
     failed_admission();

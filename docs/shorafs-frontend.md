@@ -10,11 +10,13 @@ command in the emulator example with the following command.
 
 | Option | Default | Limit |
 |---|---:|---|
-| `--workers N` | 1 | 1–32 FUSE workers. Multiple workers require libfuse 3.12 or newer. |
+| `--workers N` | 1 | 1–32 classic FUSE workers. Multiple workers require libfuse 3.12 or newer. |
+| [`--fuse-uring-depth N`](shorafs-fuse-uring.md) | off | Request a separate ring per configured CPU, 1–32 entries each and at most 512 in total. Requires libfuse 3.18 or newer. |
 | [`--fair-requests`](s6-fair-requests.md) | off | Order foreground callbacks at the guard with 2–32 workers. |
 | [`--adaptive-requests`](s6-adaptive-requests.md) | off | Allow guard competition for up to 20 ms of queue age with 2–32 workers. Mutually exclusive with strict FIFO. |
 | [`--request-stats`](shorafs-request-stats.md) | off | Report callback admission and service times for reads, writes and syncs on unmount. |
 | `--read-ahead BYTES` | 0 | A 4 KiB multiple through 8 MiB. Zero disables the window. |
+| [`--parallel-reads`](shorafs-parallel-reads.md) | off | Overlap eligible 4 KiB misses on writable Format 3 mounts with multiple workers and no read-ahead. |
 
 ## Ordering and memory
 

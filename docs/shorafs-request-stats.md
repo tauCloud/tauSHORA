@@ -16,6 +16,12 @@ mutex or reads a timing clock for this option when it is disabled.
 
 ## Reading the report
 
+[`--fuse-uring-depth N`](shorafs-fuse-uring.md) also enables this report.
+In that mode `uring` counts callbacks delivered by a ring and
+`worst_uring` indicates whether the slowest callback used one. The
+remaining callbacks used the classic transport. The backend's choice of
+member I/O engine is independent.
+
 All fields are integers. Prefix the suffixes below with `request_read_`,
 `request_write_` or `request_sync_`. The sync class covers fsync, fdatasync
 and directory fsync. A synchronous write stays in the write class and

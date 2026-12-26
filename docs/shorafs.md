@@ -159,7 +159,9 @@ For random reads on writable Format 3, try
 and no read-ahead. [Request statistics](shorafs-request-stats.md)
 measure the unlocked interval separately.
 [Frontend tests](shorafs-frontend.md) distinguish concurrent dispatch
-from serialization of filesystem transactions. Use `--read-only` without
+from serialization of filesystem transactions. On libfuse 3.18 or newer,
+[`--fuse-uring-depth 4`](shorafs-fuse-uring.md) requests an alternate
+transport and reports actual ring use by operation. Use `--read-only` without
 external caches for the [first mount after moving a set](whole-array-portability.md).
 
 Two independent controls for writable Format 3 require `--pipeline-writes`.

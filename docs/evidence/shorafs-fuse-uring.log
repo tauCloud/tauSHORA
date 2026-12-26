@@ -1,0 +1,37 @@
+Linux 7.0.0-44-generic QEMU TCG 4 vCPU, file-backed RAID10 v9, Format 3
+Clang 18 release, libfuse 3.18.3, liburing 2.5, libnuma 2.0.18
+libfuse tag archive SHA-256
+a26f46edc8db4e2cbf1b46d36d3e18ea208871671e56434d9ceb8f7887a690d2  fuse-3.18.3.tar.gz
+VM file SHA-256
+0ce39e67c8f8592573b93a60ebcefb45551033c2e65a9003f9e2aca1fb438f7c  bin/shora
+a39e43bf0b3aff52be63e3f8743dd0b29ff4692a45245d4c8941312e9f058e61  bin/shorafs
+8cb8b88773ebddf5b0a80dd1a3c4a4e6c6f2f5874ec348202750d9c380838e8c  lib/x86_64-linux-gnu/libfuse3.so.4
+5b0c1bbc500e6e3cc67fb39d19d282aa55881334420f1c12cf7f1b78fc16e088  lib/x86_64-linux-gnu/liburing.so.2
+02d7582c5d391e460e56aa67a414360e3183b968206645b9123f9dc7bff5d009  lib/x86_64-linux-gnu/libnuma.so.1
+4b825cd8036686036fc80a1b260c2d4fea2ea1f8621e1c7e9f43889d1bded502  shorafs-uring.py
+libfuse 3.14 compatibility
+PASS shoraFS FUSE transport unsupported
+python3.12 /shorafs-uring.py /bin --expect fallback
+Kernel FUSE
+N
+fallback read uring=0/65
+fallback write uring=0/128
+fallback sync uring=0/2
+fallback read uring=0/6
+fallback write uring=0/0
+fallback sync uring=0/0
+PASS post-fdatasync daemon loss, scratch loss and cold readback over both paths
+PASS shoraFS FUSE transport fallback
+VM integration exit=0
+python3.12 /shorafs-uring.py /bin --expect ring
+Kernel FUSE
+Y
+ring read uring=65/65
+ring write uring=128/128
+ring sync uring=2/2
+ring read uring=6/6
+ring write uring=0/0
+ring sync uring=0/0
+PASS post-fdatasync daemon loss, scratch loss and cold readback over both paths
+PASS shoraFS FUSE transport ring
+VM integration exit=0

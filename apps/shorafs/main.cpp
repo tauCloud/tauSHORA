@@ -105,6 +105,14 @@ void request(
     const auto entered = state.trace || stats ? monotonic_ns() : 0;
     cli::request_timer timer{stats, op, {entered, state.fair ? 0 : entered}};
     auto& sample = timer.sample;
+#if FUSE_VERSION >= 318
+    if (stats)
+    {
+        // Before any reply. Negotiation alone does not establish which
+        // transport actually delivered this particular callback.
+        sample.uring = fuse_req_is_uring(req);
+    }
+#endif
     const auto reject = [&](int code)
     {
         sample.code = code;
@@ -941,6 +949,7 @@ struct frontend_options
     bool trace = false;
     bool parallel_reads = false;
     unsigned workers = 1;
+    unsigned uring_depth = 0;
     std::unique_ptr<cli::fair_requests> fair;
     std::unique_ptr<cli::request_stats> stats;
     std::size_t read_ahead = 0;
@@ -951,6 +960,10 @@ void begin_report(const frontend_options& frontend)
 {
     std::ostringstream out;
     out << R"({"workers":)" << frontend.workers;
+    if (frontend.uring_depth)
+    {
+        out << R"(,"fuse_uring_depth":)" << frontend.uring_depth;
+    }
     if (frontend.parallel_reads)
     {
         out << R"(,"parallel_reads":1)";
@@ -970,7 +983,7 @@ void begin_report(const frontend_options& frontend)
     }
     if (frontend.stats)
     {
-        frontend.stats->append(out);
+        frontend.stats->append(out, frontend.uring_depth != 0);
     }
     std::cerr << out.str();
 }
@@ -1006,9 +1019,20 @@ fs_read_ahead::statistics serve(
 #endif
     auto ops = operations();
     char name[] = "shorafs";
-    char opt[] = "-odefault_permissions";
-    char ro[] = "-odefault_permissions,ro";
-    std::array<char*, 3> argv{name, fs.writable() ? opt : ro, nullptr};
+    std::string flags = fs.writable() ? "-odefault_permissions" : "-odefault_permissions,ro";
+#if FUSE_VERSION >= 318
+    if (options.uring_depth)
+    {
+        flags += ",io_uring,io_uring_q_depth=" + std::to_string(options.uring_depth);
+    }
+    else
+    {
+        // Preserve the existing worker and buffer bounds even if a
+        // process-wide libfuse environment option requests extra queues.
+        ops.init = [](void*, fuse_conn_info* conn) { fuse_unset_feature_flag(conn, FUSE_CAP_OVER_IO_URING); };
+    }
+#endif
+    std::array<char*, 3> argv{name, flags.data(), nullptr};
     fuse_args args = FUSE_ARGS_INIT(2, argv.data());
     std::unique_ptr<fuse_session, decltype(&fuse_session_destroy)> session(
         fuse_session_new(&args, &ops, sizeof(ops), &state),
@@ -1218,6 +1242,28 @@ int main(int argc, char** argv)
                 require(!frontend.stats, errc::invalid, "duplicate --request-stats");
                 frontend.stats = std::make_unique<cli::request_stats>();
             }
+            else if (op == "mount" && option == "--fuse-uring-depth" && first < argc)
+            {
+#if FUSE_VERSION >= 318
+                const auto depth = number(argv[first++]);
+                require(
+                    !frontend.uring_depth && depth && depth <= 32,
+                    errc::invalid,
+                    "expected one --fuse-uring-depth from 1 to 32"
+                );
+                // libfuse allocates a payload buffer per slot per configured
+                // CPU, regardless of the classic worker limit or affinity.
+                const auto cpus = sysconf(_SC_NPROCESSORS_CONF);
+                require(
+                    cpus > 0 && depth <= 512U / static_cast<unsigned long>(cpus),
+                    errc::resource,
+                    "FUSE io_uring exceeds 512 slots"
+                );
+                frontend.uring_depth = static_cast<unsigned>(depth);
+#else
+                throw error(errc::unsupported, "--fuse-uring-depth requires libfuse 3.18 or newer");
+#endif
+            }
             else if (op == "mount" && (option == "--fair-requests" || option == "--adaptive-requests"))
             {
                 require(!frontend.fair, errc::invalid, "specify only one of --fair-requests and --adaptive-requests");
@@ -1261,6 +1307,10 @@ int main(int argc, char** argv)
             {
                 throw error(errc::invalid, "unknown or incomplete mount option");
             }
+        }
+        if (frontend.uring_depth && !frontend.stats)
+        {
+            frontend.stats = std::make_unique<cli::request_stats>();
         }
         require(
             !frontend.fair || frontend.workers > 1,
@@ -1325,7 +1375,7 @@ int main(int argc, char** argv)
             "NEW_FILE BYTES] "
             "[--batch-appends|--pipeline-writes [--append-window-mib N] [--defer-band-close]] "
             "[--tier-recent-writes] "
-            "[--pace-resets] [--trace-requests] [--request-stats] [--workers N] "
+            "[--pace-resets] [--trace-requests] [--request-stats] [--workers N] [--fuse-uring-depth N] "
             "[--fair-requests|--adaptive-requests] [--read-ahead BYTES|--parallel-reads] MEMBERS..."
         );
         const bool writable = op != "check" && !read_only;
