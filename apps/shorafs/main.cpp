@@ -44,6 +44,7 @@ struct mount_state
     fs_read_ahead window;
     cli::fair_requests* fair = nullptr;
     cli::request_stats* stats = nullptr;
+    bool parallel_reads = false;
     std::uint64_t handle = 0;
     bool trace = false;
 
@@ -83,8 +84,21 @@ enum class interruption
     finish_close
 };
 
+struct read_range
+{
+    fuse_ino_t ino = 0;
+    off_t offset = 0;
+    std::size_t length = 0;
+};
+
 template <cli::request_op op = cli::request_op::other, class F>
-void request(fuse_req_t req, F fn, bool writes = false, interruption policy = interruption::allowed) noexcept
+void request(
+    fuse_req_t req,
+    F fn,
+    bool writes = false,
+    interruption policy = interruption::allowed,
+    read_range range = {}
+) noexcept
 {
     auto& state = *static_cast<mount_state*>(fuse_req_userdata(req));
     auto* stats = op == cli::request_op::other ? nullptr : state.stats;
@@ -107,8 +121,12 @@ void request(fuse_req_t req, F fn, bool writes = false, interruption policy = in
                 sample.head = monotonic_ns();
             }
         };
-        auto hold =
-            state.fair ? state.fair->acquire(state.maintenance, interrupted, head) : state.maintenance.acquire();
+        const auto acquire = [&](const auto& on_head)
+        {
+            return state.fair ? state.fair->acquire(state.maintenance, interrupted, on_head)
+                              : state.maintenance.acquire();
+        };
+        auto hold = acquire(head);
         if (!hold.owns_lock())
         {
             timer.stop();
@@ -132,6 +150,62 @@ void request(fuse_req_t req, F fn, bool writes = false, interruption policy = in
             }
         }
         state.fs.require_live();
+        if constexpr (op == cli::request_op::read)
+        {
+            if (state.parallel_reads && range.offset >= 0 && range.length == 4_KiB)
+            {
+                if (interrupted())
+                {
+                    reject(EINTR);
+                    return;
+                }
+                if (auto hint = state.fs.prepare_read_hint(range.ino, range.offset, range.length))
+                {
+                    // No inode, handle, cache pointer or stripe pin crosses
+                    // this boundary. The hint serves no user data.
+                    if (stats)
+                    {
+                        sample.ready = 0;
+                        sample.unlocked = monotonic_ns();
+                    }
+                    hold.unlock();
+                    hint();
+                    hint = {};
+                    if (stats)
+                    {
+                        sample.hinted = monotonic_ns();
+                        sample.again = state.fair ? 0 : sample.hinted;
+                    }
+                    hold = acquire(
+                        [&]
+                        {
+                            if (stats)
+                            {
+                                sample.again = monotonic_ns();
+                            }
+                        }
+                    );
+                    if (!hold.owns_lock())
+                    {
+                        timer.stop();
+                        reject(EINTR);
+                        return;
+                    }
+                    if (stats)
+                    {
+                        sample.ready = monotonic_ns();
+                    }
+                    // Revalidate after any intervening transaction. The
+                    // ordinary window and read callbacks run exactly once.
+                    state.fs.require_live();
+                    if (!state.fair && interrupted())
+                    {
+                        reject(EINTR);
+                        return;
+                    }
+                }
+            }
+        }
         // An interrupt can arrive while acquiring the maintenance guard
         // or waiting for enrollment. Never cancel after mutation begins.
         if (state.fair && interrupted())
@@ -698,7 +772,10 @@ fuse_lowlevel_ops operations()
                     }
                 );
                 return result;
-            }
+            },
+            false,
+            interruption::allowed,
+            {ino, off, n}
         );
     };
     ops.write = [](fuse_req_t req, fuse_ino_t ino, const char* buf, size_t n, off_t off, fuse_file_info* fi)
@@ -862,6 +939,7 @@ zoned_file_set open_members(
 struct frontend_options
 {
     bool trace = false;
+    bool parallel_reads = false;
     unsigned workers = 1;
     std::unique_ptr<cli::fair_requests> fair;
     std::unique_ptr<cli::request_stats> stats;
@@ -873,6 +951,10 @@ void begin_report(const frontend_options& frontend)
 {
     std::ostringstream out;
     out << R"({"workers":)" << frontend.workers;
+    if (frontend.parallel_reads)
+    {
+        out << R"(,"parallel_reads":1)";
+    }
     if (frontend.fair)
     {
         if (const auto grace = frontend.fair->grace(); grace.count())
@@ -906,6 +988,7 @@ fs_read_ahead::statistics serve(
     state.trace = options.trace;
     state.fair = options.fair.get();
     state.stats = options.stats.get();
+    state.parallel_reads = options.parallel_reads;
     cli::fs_admin service(fs, state.maintenance, array, volume, physical, options.admin, directory);
 #if FUSE_VERSION >= 312
     std::unique_ptr<fuse_loop_config, decltype(&fuse_loop_cfg_destroy)> pool(
@@ -1125,6 +1208,11 @@ int main(int argc, char** argv)
             {
                 frontend.trace = true;
             }
+            else if (op == "mount" && option == "--parallel-reads")
+            {
+                require(!frontend.parallel_reads, errc::invalid, "duplicate --parallel-reads");
+                frontend.parallel_reads = true;
+            }
             else if (op == "mount" && option == "--request-stats")
             {
                 require(!frontend.stats, errc::invalid, "duplicate --request-stats");
@@ -1186,6 +1274,11 @@ int main(int argc, char** argv)
         );
         require(!append_window || pipeline, errc::invalid, "--append-window-mib requires --pipeline-writes");
         require(
+            !frontend.parallel_reads || (frontend.workers > 1 && !frontend.read_ahead && !no_stripes && !read_only),
+            errc::invalid,
+            "--parallel-reads requires a writable mount, multiple workers, stripe cache and no --read-ahead"
+        );
+        require(
             !cache_edits || (scratch_bytes >= 1_MiB && scratch_bytes % 4_KiB == 0 && pipeline),
             errc::invalid,
             "--stage-tree-cache requires --pipeline-writes and at least 1 MiB of --stage"
@@ -1233,7 +1326,7 @@ int main(int argc, char** argv)
             "[--batch-appends|--pipeline-writes [--append-window-mib N] [--defer-band-close]] "
             "[--tier-recent-writes] "
             "[--pace-resets] [--trace-requests] [--request-stats] [--workers N] "
-            "[--fair-requests|--adaptive-requests] [--read-ahead BYTES] MEMBERS..."
+            "[--fair-requests|--adaptive-requests] [--read-ahead BYTES|--parallel-reads] MEMBERS..."
         );
         const bool writable = op != "check" && !read_only;
         std::vector<std::string> paths(argv + first, argv + argc);
@@ -1259,6 +1352,7 @@ int main(int argc, char** argv)
             const auto version = header.u32();
             require(version >= 1 && version <= 3, errc::unsupported, "unknown shoraFS format");
             require(!cache_edits || version == 3, errc::invalid, "--stage-tree-cache requires Format 3");
+            require(!frontend.parallel_reads || version == 3, errc::invalid, "--parallel-reads requires Format 3");
             require(version != 1 || op == "mount", errc::read_only, "format 1 is read-only");
             require(
                 !split_bytes || (version == 3 && !read_only),

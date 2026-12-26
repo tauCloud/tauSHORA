@@ -905,6 +905,16 @@ struct stripe_array::read_state
     stripe_read_stats stats() const;
 
     mutable std::mutex mutex;
+
+    // One leader per cold shard. Slot keys are written under mutex.
+    // Odd = busy. Even = free. Each leader wakes only its own followers.
+    struct flight
+    {
+        key k{};
+        std::atomic<std::uint64_t> sequence{};
+    };
+
+    std::array<flight, 32> warming{};
     std::list<entry> lru; // most recent first
     std::unordered_map<key, std::list<entry>::iterator, key_hash> index;
     std::size_t held = 0, limit = 0;

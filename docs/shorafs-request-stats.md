@@ -31,14 +31,22 @@ maintenance and the final unmount sync have no independent samples here.
 | `lock_ns` | Time acquiring the maintenance guard, including departure from the admission queue |
 | `enroll_ns` | Write admission check including any unlock and reacquisition while waiting for native enrollment |
 | `wait_ns` | Sum of queue, lock and enrollment times |
-| `hold_ns` | Time under the guard after admission through the instant before unlock |
+| `hold_ns` | Service under the guard, summed over both critical sections for a hinted read |
+| `hints`, `hint_ns`, `hint_max_ns`, `hint_1s` | Unlocked read hints, total and maximum duration, and number lasting at least one second. Emitted only when a hint ran |
 | `wait_max_ns`, `hold_max_ns` | Independent phase maxima, potentially from different callbacks |
-| `wait_1s`, `hold_1s`, `total_1s` | Counts at or above one second for each phase and their sum |
-| `total_max_ns` | Maximum observed wait plus hold for **one** callback |
+| `wait_1s`, `hold_1s`, `total_1s` | Counts at or above one second in each phase and the complete callback |
+| `total_max_ns` | Maximum observed wait plus hold plus optional unlocked hint for **one** callback |
 | `worst_entered_ns` | Its monotonic callback entry timestamp |
-| `worst_wait_ns`, `worst_hold_ns` | Its paired phases, whose sum equals `total_max_ns` |
+| `worst_wait_ns`, `worst_hold_ns`, optional `worst_hint_ns` | Its phases, whose sum equals `total_max_ns` |
 | `worst_queue_ns`, `worst_lock_ns`, `worst_enroll_ns` | Its admission breakdown |
 | `worst_errno`, `worst_reply` | Its requested errno and libfuse reply return |
+
+For `--parallel-reads`, the queue and lock durations include both
+admissions if the callback issues a hint. Timing starts before the first
+admission. Unlocked hint time runs from releasing the first guard through
+the end of the native cache fill attempt. A hint can fail or become stale.
+The callback then enters the queue again for an ordinary validated read.
+The hint count measures attempts, including those that produced no hit.
 
 All times ending in `_ns` are nanoseconds. A class with no calls has
 zeroes throughout. Admission failures charge the interrupted phase with

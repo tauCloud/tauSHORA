@@ -407,6 +407,155 @@ void stripe_array::read_segment(std::uint32_t index, std::uint64_t start, std::s
     }
 }
 
+std::function<void()> stripe_array::prepare_shard_hint(
+    const std::string& id,
+    std::uint64_t generation,
+    std::uint64_t lba,
+    std::size_t bytes
+) const
+{
+    const std::shared_lock state(sync_->state);
+    require_live();
+    const auto kind = const_cast<checkpoint_store&>(store_).io().kind();
+    // Threads serialize a non-concurrent adapter on its own queue.
+    // Automatic queues need independent members to avoid inline fallback.
+    if (reads_->limit < unit_ || reads_->inflight_limit < unit_ || maintenance_ || rebuild_
+        || (kind != io::backend::threads && kind != io::backend::automatic && kind != io::backend::uring)
+        || !std::ranges::all_of(
+            devices_,
+            [&](const auto& d) { return d && (kind == io::backend::threads || d->independent_member_io()); }
+        ))
+    {
+        return {};
+    }
+    const auto logical = lba / zone_blocks();
+    const auto start = checked_mul(lba % zone_blocks(), geometry_.block_size);
+    const auto zone = snapshot(volume(id).at(logical));
+    const auto stripe = start / stripe_bytes();
+    if (generation != zone.generation || stripe >= stripe_count(zone) || !bytes || bytes > unit_ - start % unit_)
+    {
+        return {};
+    }
+    const auto shard = static_cast<std::uint32_t>((start % stripe_bytes()) / unit_);
+    const read_state::key key{zone.logical, zone.band, shard, generation, stripe};
+    {
+        // A candidate hit need not release the guard. The real lookup
+        // still requires the current shard CRC.
+        const std::scoped_lock lock(reads_->mutex);
+        if (reads_->index.contains(key))
+        {
+            return {};
+        }
+    }
+    return [this, id, logical, key, bytes, epoch = store_.membership_epoch()]
+    {
+        try
+        {
+            // The array owns these slots until the last callback exits.
+            // Never wait with an operation, pin or mutex. A follower needs
+            // no result. Cache eviction, failure or a reset simply leaves
+            // the demand path to do its own lookup and verified read.
+            read_state::flight* vacant = nullptr;
+            {
+                std::unique_lock lock(reads_->mutex);
+                if (reads_->index.contains(key))
+                {
+                    return;
+                }
+                for (auto& slot : reads_->warming)
+                {
+                    const auto token = slot.sequence.load();
+                    if (!(token & 1))
+                    {
+                        vacant = &slot;
+                    }
+                    else if (slot.k == key)
+                    {
+                        lock.unlock();
+                        test_point("read.join", key.zone);
+                        slot.sequence.wait(token);
+                        return;
+                    }
+                }
+                if (!vacant)
+                {
+                    ++reads_->dropped;
+                    return;
+                }
+                vacant->k = key;
+                ++vacant->sequence;
+            }
+            struct finish
+            {
+                read_state& reads;
+                read_state::flight& slot;
+                std::size_t charged = 0;
+
+                finish(read_state& state, read_state::flight& leader)
+                    : reads(state)
+                    , slot(leader)
+                {
+                }
+                finish(const finish&) = delete;
+                finish& operator=(const finish&) = delete;
+                finish(finish&&) = delete;
+                finish& operator=(finish&&) = delete;
+
+                ~finish()
+                {
+                    reads.inflight -= charged;
+                    ++slot.sequence;
+                    slot.sequence.notify_all();
+                }
+            } budget{*reads_, *vacant};
+            // Admit here, never in the owner. Jobs can drain even when a
+            // hint is delayed or discarded. Do not retain a member adapter.
+            const operation op(*this);
+            band_pin pin;
+            read_view seen;
+            std::vector<std::uint32_t> sums;
+            {
+                const std::shared_lock lock(sync_->state);
+                require_live();
+                const auto& extents = volume(id);
+                if (maintenance_ || rebuild_ || epoch != store_.membership_epoch() || logical >= extents.size()
+                    || extents[logical] != key.zone)
+                {
+                    return;
+                }
+                seen = view(key.zone, 0, 0, &pin);
+                if (seen.zone.generation != key.generation || seen.zone.band != key.band
+                    || key.stripe >= stripe_count(seen.zone))
+                {
+                    return;
+                }
+                sums = stripe_checksums(seen.zone, key.stripe);
+            }
+            budget.charged = unit_;
+            if (reads_->inflight.fetch_add(unit_) + unit_ > reads_->inflight_limit)
+            {
+                ++reads_->dropped;
+                return;
+            }
+            test_point("read.issued", key.zone);
+            // Use ordinary read-ahead with a single shard and no demand
+            // bytes. No reconstruction or retry. Only a CRC-verified entry
+            // keyed by this generation and band can survive a racing reset.
+            const auto at = key.stripe * stripe_bytes() + key.shard * std::uint64_t{unit_};
+            read_sealed(seen.zone, at, {}, key.stripe, key.stripe + 1, 0, sums, bytes);
+        }
+        catch (const error&)
+        {
+            // Demand retries with the current mapping and normal recovery.
+            return;
+        }
+        catch (const std::bad_alloc&)
+        {
+            return;
+        }
+    };
+}
+
 void stripe_array::read_sealed(
     const zone_mapping& zone,
     std::uint64_t offset,
@@ -414,7 +563,8 @@ void stripe_array::read_sealed(
     std::size_t ahead,
     std::size_t ahead_end,
     std::size_t mirror_start,
-    std::span<const std::uint32_t> sums
+    std::span<const std::uint32_t> sums,
+    std::size_t hint_bytes
 ) const
 {
     const auto& config = store_.config();
@@ -459,6 +609,10 @@ void stripe_array::read_sealed(
         for (std::uint32_t d = 0; d < k; ++d)
         {
             const auto logical = s * stripe_size + std::uint64_t{d} * unit_;
+            if (hint_bytes && logical != offset)
+            {
+                continue;
+            }
             const auto begin = std::max(offset, logical);
             const auto stop = std::min(end, logical + unit_);
             const bool demanded = begin < stop;
@@ -622,7 +776,11 @@ void stripe_array::read_sealed(
             // this snapshot's generation, band and CRC may use them).
             if (caching && w.length < unit_)
             {
-                reads.insert({zone.logical, zone.band, w.shard, zone.generation, w.stripe}, crc, shard, w.length == 0);
+                // Keep short hinted reads on the ordinary partial-demand
+                // LRU. A one-use prefetch could evict the shard when the
+                // last page overtakes an earlier reader of that same shard.
+                const bool once = w.length == 0 && (!hint_bytes || hint_bytes == unit_);
+                reads.insert({zone.logical, zone.band, w.shard, zone.generation, w.stripe}, crc, shard, once);
                 reads.prefetched += w.length == 0 ? 1 : 0;
             }
         }

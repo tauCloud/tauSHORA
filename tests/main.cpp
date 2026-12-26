@@ -122,6 +122,7 @@ int main(int argc, char** argv)
             {"native v9 tails", v9_tail_tests},
             {"shoraFS v9", shorafs_v9_tests},
             {"shoraFS jobs", shorafs_job_tests},
+            {"shoraFS read hints", shorafs_read_hint_tests},
             {"shoraFS request stats", shorafs_request_stats_tests},
             {"native replacement", native_replacement_tests},
             {"native replacement faults", native_replacement_faults},

@@ -32,6 +32,34 @@ struct request_sample
 {
     std::uint64_t entered = 0, head = 0, locked = 0, ready = 0, end = 0;
     int code = 0, reply = 0;
+    // Optional second admission for an unlocked read hint. The first
+    // critical section ends at unlocked. The second starts at ready.
+    std::uint64_t unlocked = 0, hinted = 0, again = 0;
+
+    std::uint64_t queue_ns() const
+    {
+        return head - entered + (again - hinted);
+    }
+
+    std::uint64_t lock_ns() const
+    {
+        return locked - head + (unlocked ? ready - again : 0);
+    }
+
+    std::uint64_t enroll_ns() const
+    {
+        return unlocked ? 0 : ready - locked;
+    }
+
+    std::uint64_t wait_ns() const
+    {
+        return queue_ns() + lock_ns() + enroll_ns();
+    }
+
+    std::uint64_t hold_ns() const
+    {
+        return end - ready + (unlocked ? unlocked - locked : 0);
+    }
 };
 
 class request_stats
@@ -42,6 +70,7 @@ class request_stats
         std::uint64_t queue_ns = 0, lock_ns = 0, enroll_ns = 0, hold_ns = 0;
         std::uint64_t wait_max_ns = 0, hold_max_ns = 0;
         std::uint64_t wait_1s = 0, hold_1s = 0, total_1s = 0;
+        std::uint64_t hints = 0, hint_ns = 0, hint_max_ns = 0, hint_1s = 0;
         request_sample worst;
 
         void add(request_sample s)
@@ -59,8 +88,24 @@ class request_stats
             {
                 s.ready = s.end;
             }
-            const auto wait = s.ready - s.entered;
-            const auto hold = s.end - s.ready;
+            if (s.unlocked)
+            {
+                if (!s.hinted)
+                {
+                    s.hinted = s.end;
+                }
+                if (!s.again)
+                {
+                    s.again = s.end;
+                }
+                const auto hint = s.hinted - s.unlocked;
+                ++hints;
+                hint_ns += hint;
+                hint_max_ns = std::max(hint_max_ns, hint);
+                hint_1s += hint >= second;
+            }
+            const auto wait = s.wait_ns();
+            const auto hold = s.hold_ns();
             if (!count || s.end - s.entered > worst.end - worst.entered)
             {
                 worst = s;
@@ -69,15 +114,15 @@ class request_stats
             errors += s.code != 0;
             interrupted += s.code == EINTR;
             reply_errors += s.reply < 0;
-            queue_ns += s.head - s.entered;
-            lock_ns += s.locked - s.head;
-            enroll_ns += s.ready - s.locked;
+            queue_ns += s.queue_ns();
+            lock_ns += s.lock_ns();
+            enroll_ns += s.enroll_ns();
             hold_ns += hold;
             wait_max_ns = std::max(wait_max_ns, wait);
             hold_max_ns = std::max(hold_max_ns, hold);
             wait_1s += wait >= second;
             hold_1s += hold >= second;
-            total_1s += wait + hold >= second;
+            total_1s += s.end - s.entered >= second;
         }
 
         void append(std::ostream& out, std::string_view name) const
@@ -100,11 +145,19 @@ class request_stats
             field("total_1s", total_1s);
             field("total_max_ns", worst.end - worst.entered);
             field("worst_entered_ns", worst.entered);
-            field("worst_wait_ns", worst.ready - worst.entered);
-            field("worst_queue_ns", worst.head - worst.entered);
-            field("worst_lock_ns", worst.locked - worst.head);
-            field("worst_enroll_ns", worst.ready - worst.locked);
-            field("worst_hold_ns", worst.end - worst.ready);
+            field("worst_wait_ns", worst.wait_ns());
+            field("worst_queue_ns", worst.queue_ns());
+            field("worst_lock_ns", worst.lock_ns());
+            field("worst_enroll_ns", worst.enroll_ns());
+            field("worst_hold_ns", worst.hold_ns());
+            if (hints)
+            {
+                field("hints", hints);
+                field("hint_ns", hint_ns);
+                field("hint_max_ns", hint_max_ns);
+                field("hint_1s", hint_1s);
+                field("worst_hint_ns", worst.hinted - worst.unlocked);
+            }
             field("worst_errno", worst.code);
             field("worst_reply", worst.reply);
         }

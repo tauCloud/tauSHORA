@@ -169,6 +169,15 @@ public:
         truncate(ino, 0);
     }
 
+    // Optional warmup for one cold page. Prepare under the owner's guard.
+    // If nonempty, run once without that guard, while the mounted array
+    // lives. Reacquire ownership and perform a fresh, ordinary read in all
+    // cases. Neither the task nor its completion authorizes a file access.
+    [[nodiscard]] std::function<void()> prepare_read_hint(
+        std::uint64_t ino,
+        std::uint64_t offset,
+        std::size_t length
+    ) const;
     byte_buffer read(std::uint64_t ino, std::uint64_t offset, std::size_t length) const;
     void write(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes);
     void sync();

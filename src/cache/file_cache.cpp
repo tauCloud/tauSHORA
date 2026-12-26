@@ -553,6 +553,29 @@ file_cache::file_cache(std::size_t capacity_bytes, bool automatic, std::shared_p
 
 file_cache::~file_cache() = default;
 
+bool file_cache::may_hit(std::uint64_t id, std::uint64_t number) const
+{
+    auto& cache = *impl_;
+    // Keep record/device locks outside the file cache lock. A matching
+    // published-write proof is a candidate even across file versions.
+    const auto slots = cache.tier ? cache.tier->stats().slots : 0;
+    const std::scoped_lock lock(cache.mutex);
+    if (const auto it = cache.files.find(id); it != cache.files.end())
+    {
+        const auto& pages = it->second->pages;
+        if (const auto page = pages.find(number); page != pages.end() && page->second.data)
+        {
+            return true;
+        }
+    }
+    if (!slots)
+    {
+        return false;
+    }
+    const auto proof = cache.proofs.find(file_slot(id, number, slots));
+    return proof != cache.proofs.end() && proof->second.id == id && proof->second.page == number;
+}
+
 byte_buffer file_cache::read(const file& source, std::uint64_t offset, std::size_t length)
 {
     const auto range = select_pages(source, offset, length);

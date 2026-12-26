@@ -823,6 +823,48 @@ std::uint64_t shora_fs::tree_end(const inode& item, std::uint64_t offset) const
     return run ? run->end() : 0;
 }
 
+std::function<void()> shora_fs::prepare_read_hint(std::uint64_t ino, std::uint64_t offset, std::size_t length) const
+try
+{
+    if (version_ != 3 || !writable_ || enrolling_ || job_failed_ || stop_waiters_ || length != page || offset % page
+        || (ino == append_ino_ && !appending_.empty()) || (stage_ && stage_->dirty.contains({ino, offset})))
+    {
+        return {};
+    }
+    require_live();
+    const auto it = nodes_.find(ino);
+    if (it == nodes_.end() || it->second.info.directory || offset >= it->second.info.size
+        || length > it->second.info.size - offset || (cache_ && cache_->may_hit(ino, offset / page)))
+    {
+        return {};
+    }
+    const auto run = tree_mapping(it->second, offset);
+    if (!run || run->end() < offset + page)
+    {
+        return {};
+    }
+    validate_extent(*run, array_.report_volume_zone(volume_, run->lba / zone_length_));
+    // A point read checks an entire CRC interval. Legacy mappings lacking
+    // internal checkpoints require the complete physical extent.
+    const auto i = extent_tree::region(*run, offset);
+    const auto start = run->proof == none ? run->offset : extent_tree::boundary(*run, i);
+    const auto end = run->proof == none ? run->offset + run->physical() : extent_tree::boundary(*run, i + 1);
+    return array_.prepare_shard_hint(
+        volume_,
+        run->generation,
+        run->lba + (start - run->offset) / array_.block_size(),
+        end - start
+    );
+}
+catch (const error&)
+{
+    return {};
+}
+catch (const std::bad_alloc&)
+{
+    return {};
+}
+
 byte_buffer shora_fs::read_tree_blocks(std::uint64_t lba, std::size_t size) const
 {
     byte_buffer bytes;

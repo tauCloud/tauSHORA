@@ -85,6 +85,37 @@ void failed_admission()
     expect(result, "sync_reply_errors", 1);
 }
 
+void two_read_admissions()
+{
+    request_stats stats;
+    constexpr std::uint64_t second = 1'000'000'000;
+    // Two admissions, then one canceled on the second queue and one
+    // aborted while the guard is released for I/O.
+    stats.record(request_op::read, {10, 12, 15, second + 42, second + 53, 0, 0, 20, second + 20, second + 27});
+    stats.record(request_op::read, {60, 62, 64, 0, 90, EINTR, 0, 70, 80});
+    stats.record(request_op::read, {100, 100, 101, 0, 130, EIO, 0, 104});
+    const auto result = summary(stats);
+    expect(result, "read_count", 3);
+    expect(result, "read_hints", 3);
+    expect(result, "read_queue_ns", 21);
+    expect(result, "read_lock_ns", 21);
+    expect(result, "read_wait_ns", 42);
+    expect(result, "read_enroll_ns", 0);
+    expect(result, "read_hold_ns", 25);
+    expect(result, "read_hint_ns", second + 36);
+    expect(result, "read_hint_max_ns", second);
+    expect(result, "read_hint_1s", 1);
+    expect(result, "read_total_1s", 1);
+    expect(result, "read_wait_1s", 0);
+    expect(result, "read_hold_1s", 0);
+    expect(result, "read_total_max_ns", second + 43);
+    expect(result, "read_worst_wait_ns", 27);
+    expect(result, "read_worst_hint_ns", second);
+    expect(result, "read_worst_hold_ns", 16);
+    expect(result, "read_interrupted", 1);
+    check(result.find("request_write_hint") == std::string::npos, "unexpected hints without parallel reads");
+}
+
 void unwind()
 {
     request_stats stats;
@@ -157,6 +188,7 @@ void concurrent_recording()
 void shorafs_request_stats_tests()
 {
     paired_maxima();
+    two_read_admissions();
     failed_admission();
     unwind();
     concurrent_recording();

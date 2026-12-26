@@ -165,6 +165,7 @@ def main():
 
     from contextlib import ExitStack
     if args.shorafs_only:
+        from concurrent.futures import ThreadPoolExecutor
         from shorafs import mounted, require
         fs = args.shorafs_only.resolve(strict=True)
         for layout, (version, fmt) in itertools.product(("raid0", "raid10", "raid5", "raid6"), ((8, 2), (9, 3))):
@@ -229,10 +230,22 @@ def main():
                     spool.unlink()
                 members.reverse()
                 subprocess.run([fs, "check", "files", "--linux", *members], check=True)
-                with mounted(fs, members, point, "--linux"):
+                parallel = ["--workers", "4", "--parallel-reads", "--request-stats"] if version == 9 else []
+                report = Path(work) / "read.log"
+                with report.open("xb") as log, mounted(fs, members, point, "--linux", *parallel, stats=log):
+                    if parallel:
+                        with file.open("rb", buffering=0) as src, ThreadPoolExecutor(4) as pool:
+                            offsets = range(1048576, 3 * 1048576, 65536)
+                            reads = [pool.submit(os.pread, src.fileno(), 4096, at) for at in offsets]
+                            for at, read in zip(offsets, reads):
+                                require(read.result() == expected[at:at + 4096], "parallel Linux read mismatch")
                     data = file.read_bytes()
                     require(data[4096:] == expected[4096:] and data[:4096] in (expected[:4096], b"z" * 4096),
                             "committed bytes lost without T1")
+                if parallel:
+                    counts = json.loads(report.read_text().splitlines()[-1])
+                    require(counts["request_read_hints"] > 0 and counts["request_read_errors"] == 0,
+                            "no successful Linux hint path")
                 print("PASS", layout, f"v{version}/F{fmt} Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, "
                       "fsync, volatile overwrite, SIGKILL, T1 loss, check and remount", flush=True)
         return

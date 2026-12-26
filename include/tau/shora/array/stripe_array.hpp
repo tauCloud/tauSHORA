@@ -166,6 +166,7 @@ struct array_options
     // value matters only at "commit.fits" and "checkpoint.near" (simulate
     // soft ring pressure at a scheduled durability boundary).
     // "read.issued" (zone; a read took its snapshot and pinned its band, no lock held, before its member I/O).
+    // "read.join" (zone; a hint joins a leader before native admission, with no locks held).
     std::function<bool(const char* point, std::uint64_t value)> test_hook;
     // Optional per-index target for disjoint COW extents at an existing
     // commit boundary. Zero keeps the page and journal limits alone.
@@ -1228,10 +1229,18 @@ private:
     // `held`, the caller holds L4 (shared or exclusive) and the snapshot takes only the zone locks.
     byte_buffer read_locked(std::uint64_t lba, std::uint32_t blocks, bool held = false) const;
     void read_segment(std::uint32_t index, std::uint64_t start, std::span<std::uint8_t> out, bool held) const;
+    std::function<void()> prepare_shard_hint(
+        const std::string& id,
+        std::uint64_t generation,
+        std::uint64_t lba,
+        std::size_t bytes
+    ) const;
     // The member part of a zone read: bytes [offset, offset + out.size()) of sealed stripes, from the cache or
     // the members in one parallel batch together with the stripes [ahead, ahead_end) read ahead; a stripe
     // whose shard fails its CRC or cannot be read is decoded with read_stripe. `sums` holds the members' CRCs
-    // of every stripe from offset's to ahead_end. No lock held.
+    // of every stripe from offset's to ahead_end. A nonzero hint_bytes
+    // restricts prefetch to one shard for a pending request of that size.
+    // No lock held.
     void read_sealed(
         const zone_mapping& zone,
         std::uint64_t offset,
@@ -1239,7 +1248,8 @@ private:
         std::size_t ahead,
         std::size_t ahead_end,
         std::size_t mirror_start,
-        std::span<const std::uint32_t> sums
+        std::span<const std::uint32_t> sums,
+        std::size_t hint_bytes = 0
     ) const;
     stripe_zone_report volume_zone_report(const std::vector<std::uint32_t>& extents, std::size_t zone) const;
     void manage_zone_op(std::uint32_t index, zone_op kind, const std::shared_ptr<void>& lease = {});

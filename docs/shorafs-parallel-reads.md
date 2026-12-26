@@ -1,0 +1,51 @@
+# Overlapping random reads on shoraFS
+
+Use `--workers 4 --parallel-reads --request-stats` on a writable Format 3
+mount. The default keeps one admission per read. The option requires
+two to 32 workers, the native stripe cache and no sequential read-ahead.
+It is independent of the optional FIFO queue and clean Optane tier.
+
+## What can overlap
+
+For an aligned 4 KiB read, the daemon checks the current inode, extent
+and checksum interval under the filesystem guard. It skips holes,
+partial final pages, dirty staging entries, a pending append on the
+same inode, potential file-cache hits and intervals crossing a shard
+boundary. Native recovery, missing members and insufficient cache
+budget also limit eligibility. A miss on the ordinary native read path
+can still reconstruct data.
+
+For eligible reads the daemon drops the guard, attempts to fill one
+native cache entry and acquires the guard again. Different shards can
+overlap on independent members. The holder of a fill slot rechecks volume
+mapping, membership epoch, zone generation, physical band and stripe
+bounds before I/O. It pins the band for the transfer and checks the
+shard CRC. There are 32 shared slots. A worker seeing the same key waits
+on the slot sequence without a filesystem lock, array operation or band
+pin. The owner wakes waiters even on an error. A full table or exhausted
+byte budget can skip the fill.
+
+No inode reference, open handle or cache entry is carried across the
+unlocked interval. The fill returns no file data. After reacquiring the
+guard, the callback resolves the file again and uses the ordinary read
+path, including current overlays, checksum proofs, access timestamps and
+error handling. A changed mapping, failed fill or eviction can cost an
+additional read. A hint that found a cached shard can also waste a
+second admission. Small hot workloads can slow down.
+
+## Checking the result
+
+On clean unmount, `parallel_reads` records that the option was enabled.
+[`request_read_hints`](shorafs-request-stats.md) counts attempts. For the
+slowest callback, add its two admissions' combined wait and hold times
+to the unlocked hint time. fio also includes delays outside the daemon.
+Keep the worker count, request size, queue policy and cache state fixed
+for paired runs.
+
+The [unit cases](../tests/fs/read_hint_test.cpp) cover overlays, damaged
+shards, a rejected file proof, maintenance and GC races, and coalesced
+readers during success, errors and shutdown. The [file-backed
+mount](../tests/integration/shorafs.py) and [Linux zoned
+mount](../tests/integration/linux-zoned.py) exercise the FUSE callbacks.
+The [HC620 matrix](s6-hardware.md) pins an earlier daemon and does not
+measure this option.

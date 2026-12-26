@@ -154,9 +154,19 @@ drains, contention, corruption and device errors. See the
 
 The default request loop has one worker. Opt in with `--workers 4` and
 test a bounded sequential read window with `--read-ahead 65536`.
+For random reads on writable Format 3, try
+[`--parallel-reads`](shorafs-parallel-reads.md) with multiple workers
+and no read-ahead. [Request statistics](shorafs-request-stats.md)
+measure the unlocked interval separately.
 [Frontend tests](shorafs-frontend.md) distinguish concurrent dispatch
 from serialization of filesystem transactions. Use `--read-only` without
 external caches for the [first mount after moving a set](whole-array-portability.md).
+
+Two independent controls for writable Format 3 require `--pipeline-writes`.
+[`--append-window-mib 4`](shorafs-append-groups.md) collects contiguous
+appends in a 2 to 8 MiB window. With native v9,
+[`--defer-band-close`](shorafs-band-close.md) can keep the last band
+open between requests. Both default to off.
 
 ## Files and space
 
@@ -254,6 +264,9 @@ The default policy promotes a verified page on a repeat access. With
 retired slot on its first access. Multi-page reads bypass this policy.
 It requires automatic admission, at least one RAM page and a working
 `--tier` at mount. The option can be combined with `--tier-direct`.
+With writable Format 3 and file staging,
+[`--tier-recent-writes`](shorafs-recent-writes.md) can also admit
+recently published random 4 KiB overwrites for later reads.
 Removing the tier after unmount never invalidates the HDD copy.
 The daemon reports `tier_hits` and `tier_misses` for actual external
 lookups. A cold page with no trusted proof bypasses that lookup, so the

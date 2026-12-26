@@ -5,6 +5,7 @@ import errno
 import json
 import mmap
 from contextlib import contextmanager
+from concurrent.futures import ThreadPoolExecutor
 import os
 from pathlib import Path
 import shutil
@@ -286,6 +287,9 @@ def stripe_staging(directory):
             require(f"format={version}" in report, "wrong filesystem format")
 
         check_format(2)
+        parallel = ["--parallel-reads", "--workers", "4", "--request-stats"]
+        rejected = subprocess.run([fs, "mount", "files", point, *parallel, *members], capture_output=True, timeout=15)
+        require(rejected.returncode > 0, "format 2 accepted parallel hints")
         tier = root / "recent-tier"
         subprocess.run([cli, "cache-file-create", tier, "16"], check=True, stdout=subprocess.DEVNULL)
         recent = ["--tier-recent-writes", "--tier", tier, "--stage", stage, "2097152", "--cache-bytes", "4096"]
@@ -310,6 +314,10 @@ def stripe_staging(directory):
         for _ in range(2):
             subprocess.run([fs, "upgrade", "files", *members], check=True)
             check_format(3)
+        for flags in (parallel[:1], [parallel[0], *parallel], ["--read-only", *parallel],
+                      ["--no-stripe-cache", *parallel], ["--read-ahead", "65536", *parallel]):
+            rejected = subprocess.run([fs, "mount", "files", point, *flags, *members], capture_output=True, timeout=15)
+            require(rejected.returncode > 0, "invalid parallel read options accepted")
         for flags in ([recent[0], *recent], [recent[0], *recent[3:]], recent[:3], ["--read-only", *recent],
                       ["--manual-only", *recent], [*recent[:5], "4096"], [*recent[:5], "8193"],
                       [*recent[:-1], "4095"]):
@@ -403,6 +411,40 @@ def stripe_staging(directory):
         with mounted(fs, list(reversed(members)), point, "--read-only"):
             require((point / "window").read_bytes() == expected, "published writes lost without caches")
         print("PASS staged overwrite admission, clean hits and HDD-only recovery")
+
+        for index, gate in enumerate(([], ["--fair-requests"])):
+            hint_log = root / f"hints-{index}.log"
+            with hint_log.open("xb") as log, mounted(fs, members, point, *parallel, *gate, stats=log):
+                with (point / "window").open("r+b", buffering=0) as handle, ThreadPoolExecutor(4) as pool:
+                    fd = handle.fileno()
+
+                    def check_page(offset):
+                        require(os.pread(fd, 4096, offset) == expected[offset:offset + 4096],
+                                "wrong page during parallel read")
+
+                    def read_ranges(start):
+                        for offset in range(start, 5 * 1048576, 65536):
+                            check_page(offset)
+
+                    tasks = [pool.submit(read_ranges, start) for start in (0, 4096, 16384)]
+                    replacement = bytes([32 + index]) * 4096
+                    for off in range(32768, 1048576, 65536):
+                        require(os.pwrite(fd, replacement, off) == len(replacement), "short racing write")
+                        expected[off:off + 4096] = replacement
+                        check_page(off)
+                    os.fsync(fd)
+                    for task in tasks:
+                        task.result()
+                    require(os.pread(fd, 4096, len(expected)) == b"", "parallel read beyond EOF")
+            stats = json.loads(hint_log.read_text().splitlines()[-1])
+            require(stats["parallel_reads"] and stats["request_read_hints"] > 0
+                    and stats["request_read_hint_ns"] > 0 and not stats["request_read_errors"]
+                    and stats["request_read_total_max_ns"] ==
+                    sum(stats[f"request_read_worst_{k}_ns"] for k in ("wait", "hold", "hint")),
+                    "parallel read accounting")
+            with mounted(fs, list(reversed(members)), point, "--read-only"):
+                require((point / "window").read_bytes() == expected, "parallel read interfered with sync")
+        print("PASS parallel hints, ordinary and FIFO readmission, concurrent writes and cold remount")
 
 
 def idle_collection(directory):
