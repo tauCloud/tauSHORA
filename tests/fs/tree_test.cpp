@@ -484,6 +484,28 @@ void corruption()
         fs.write(fs.create("b").ino, 0, byte_buffer(4096, 1));
         fs.sync();
     }
+    // Keep the entry count unchanged so the read itself must catch a
+    // missing half. Also alter each half without refreshing the slot CRC.
+    for (std::uint64_t key : {4, 5})
+    {
+        const auto half = array.index_get("fs/vol", key).value();
+        const auto spare = array.index_limit("fs/vol") - 1;
+        check(!array.index_get("fs/vol", spare), "test requires a spare slot");
+        auto modify = [&](std::optional<paged_index::index_payload> value, bool displace)
+        {
+            const std::array<paged_index::index_change, 2> changes{
+                {{key, value}, {spare, displace ? std::optional{half} : std::nullopt}}
+            };
+            array.index_apply("vol", "fs/vol", changes, {}, array.acquire_volume("vol"));
+        };
+        modify({}, true);
+        rejects([&] { shora_fs fs(array, "vol", mode::mount); });
+        auto bad = half;
+        bad.front() ^= 1;
+        modify(bad, false);
+        rejects([&] { shora_fs fs(array, "vol", mode::mount); });
+        modify(half, false);
+    }
     auto corrupt = [&](std::uint32_t slot, std::size_t offset, std::uint8_t delta, bool proof = false)
     {
         std::array<paged_index::index_change, 2> original{};

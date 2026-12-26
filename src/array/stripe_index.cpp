@@ -245,6 +245,13 @@ std::optional<paged_index::index_payload> stripe_array::index_get(const std::str
     return index(id).tree->get(key);
 }
 
+std::optional<paged_index::index_pair> stripe_array::index_get_pair(const std::string& id, std::uint64_t first) const
+{
+    const std::shared_lock state(sync_->state);
+    require_live();
+    return index(id).tree->get_pair(first);
+}
+
 byte_buffer stripe_array::index_context(const std::string& id) const
 {
     const std::shared_lock state(sync_->state);

@@ -36,6 +36,7 @@ class paged_index
 {
 public:
     using index_payload = std::array<std::uint8_t, 32>;
+    using index_pair = std::array<index_payload, 2>;
 
     struct index_change
     {
@@ -87,6 +88,9 @@ public:
     }
 
     std::optional<index_payload> get(std::uint64_t key) const;
+    // Read two adjacent keys in the same radix leaf under one lock.
+    // Returns no value if either key is absent.
+    std::optional<index_pair> get_pair(std::uint64_t first) const;
     // Atomic batch. No-space/invalid input is rejected before member writes.
     void apply(std::span<const index_change> input, std::optional<byte_buffer> context = {});
     void scrub() const;
@@ -291,6 +295,7 @@ private:
     std::optional<pending_capture> pending_;
     bool poisoned_ = false, cache_publications_ = false;
     mutable ranked_mutex mutex_{lock_rank::index};
+    std::optional<index_payload> lookup(std::uint64_t key, index_payload* next) const;
     void geometry();
     void check_growth(std::uint64_t limit, std::uint32_t pages) const;
     void grow_arena(std::uint64_t limit, std::uint32_t pages);

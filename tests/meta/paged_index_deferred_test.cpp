@@ -133,6 +133,42 @@ void replay(paged_index& index, std::initializer_list<paged_index::index_change>
     index.apply_deferred(std::span(changes.begin(), changes.size()), {}, deferred_source::replay);
 }
 
+void paired_lookup()
+{
+    using pair = paged_index::index_pair;
+    deferred_rig r({raid_layout::mirror, 2}, 129, 32, 16);
+    const auto a = index_value(1);
+    const auto b = index_value(2);
+    const auto c = index_value(3);
+    auto& index = *r.index;
+    check(!index.get_pair(62), "empty index has no record");
+    refuses(errc::bounds, [&] { index.get_pair(128); });
+    refuses(errc::bounds, [&] { index.get_pair(UINT64_MAX); });
+    refuses(errc::invalid, [&] { index.get_pair(63); });
+    apply(index, {{62, a}, {65, b}});
+    check(!index.get_pair(62) && !index.get_pair(64), "both halves must be present");
+    apply(index, {{63, b}, {64, a}});
+    check(index.get_pair(62) == pair{a, b} && index.get_pair(64) == pair{a, b}, "both sides of a leaf boundary");
+    refuses(errc::invalid, [&] { index.get_pair(63); });
+    auto capture = r.capture();
+    r.write_pages(capture);
+    apply(index, {{63, c}, {64, std::nullopt}});
+    check(index.get_pair(62) == pair{a, c} && !index.get_pair(64), "in-flight overlay wins over captured values");
+    r.commit(capture);
+    check(index.get_pair(62) == pair{a, c} && !index.get_pair(64), "checkpoint keeps both newer overlay edits");
+    r.reopen(false);
+    check(r.index->get_pair(62) == pair{a, b}, "cut keeps only the durable pair");
+    const auto warm = r.index->stats();
+    check(r.index->get_pair(62) == pair{a, b}, "read a cached durable pair");
+    const auto after = r.index->stats();
+    check(
+        after.reads == warm.reads && after.hits - warm.hits == warm.height + 1U,
+        "one root-to-leaf path for both keys"
+    );
+    replay(*r.index, {{62, std::nullopt}, {65, c}});
+    check(!r.index->get_pair(62) && r.index->get_pair(64) == pair{a, c}, "read-only replay shadows both leaves");
+}
+
 void deferred_api_rules()
 {
     test_rig standalone(
@@ -219,6 +255,7 @@ void deferred_capture_endings()
         auto next = r.index->capture(r.store->sequence() + 1);
         check(!next.has_value() && next.code() == errc::unavailable, "an unacknowledged commit is detected");
         rejects([&] { r.index->get(0); });
+        refuses(errc::unavailable, [&] { r.index->get_pair(0); });
         rejects([&] { r.index->abandon_capture(captured.id); });
         r.reopen();
         check(
@@ -721,6 +758,7 @@ std::uint64_t immediate_media_digest()
 
 void paged_index_deferred_tests()
 {
+    paired_lookup();
     deferred_api_rules();
     deferred_capture_endings();
     deferred_slot_retirement();

@@ -70,6 +70,40 @@ bitmap, namespace, native page cache and transaction overlays have
 separate costs. Each additional window containing a live zone triggers
 another metadata walk.
 
+## Cost of a warm extent walk
+
+The [walk benchmark](../benchmarks/shorafs-tree-walk.cpp) times repeated
+enumeration of a resident tree. Enable the benchmark targets and run
+`xmake run shora_fs_tree_walk`. It fills a 2 GiB Format 3 file on sparse
+RAID10 v9 members, issues 32,768 random 4 KiB updates with a sync after
+every 1,024, checkpoints and warms the tree once. Each fresh process
+checks the node count and absence of additional radix page reads during
+18 walks. The [CSV](../benchmarks/results/s6-slot-pair.csv) records two
+processes per version in single, pair, pair, single order. The standalone
+GCC release experiment used `20579fd` and the same build with paired
+slot lookup. CPU time is the process CPU clock. Both times are medians
+over 36 walks per version.
+
+| Lookup | Nodes per walk | Radix cache hits | Radix page reads | CPU ms | Wall ms |
+|---|---:|---:|---:|---:|---:|
+| One path per half | 61,794 | 494,352 | 0 | 78.020 | 77.709 |
+| One path per slot | 61,794 | 247,176 | 0 | 58.384 | 58.704 |
+
+CPU time fell 25.17% in this isolated traversal. Physical I/O,
+relocation and sync are excluded. A [95% occupancy workload](s6-realzone.md)
+exercises those paths. The [index tests](../tests/meta/paged_index_deferred_test.cpp)
+cover missing halves, leaf and key limits and outstanding checkpoints.
+The [tree tests](../tests/fs/tree_test.cpp) also damage each half while
+preserving the entry count.
+
+On top of `ba4ba2f`, both [hot](../benchmarks/results/s6-realzone-pair-hot.csv)
+and [uniform](../benchmarks/results/s6-realzone-pair-uniform.csv)
+traces matched the earlier run in all 45 non-time, non-memory fields
+per batch. Both passed [cache-free verification](../benchmarks/results/s6-realzone-pair.txt).
+With concurrent builds the longest sync reached 2,175 ms and 2,049 ms
+respectively. The faster isolated lookup does not establish a latency
+improvement under contention.
+
 ## Recovery coverage
 
 [Tree tests](../tests/fs/tree_test.cpp) check large extent GC, sparse

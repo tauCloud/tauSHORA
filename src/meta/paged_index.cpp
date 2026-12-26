@@ -607,9 +607,30 @@ paged_index::page_ref paged_index::edit(
 
 std::optional<paged_index::index_payload> paged_index::get(std::uint64_t key) const
 {
+    return lookup(key, nullptr);
+}
+
+std::optional<paged_index::index_pair> paged_index::get_pair(std::uint64_t first) const
+{
+    index_payload second{};
+    auto value = lookup(first, &second);
+    if (!value)
+    {
+        return {};
+    }
+    return index_pair{*value, second};
+}
+
+std::optional<paged_index::index_payload> paged_index::lookup(std::uint64_t key, index_payload* next) const
+{
     std::scoped_lock lock(mutex_);
     require(!poisoned_, errc::unavailable, "index needs reassembly after interrupted publication");
     require(key < key_limit_, errc::bounds, "index key out of range");
+    if (next)
+    {
+        require(key + 1 < key_limit_, errc::bounds, "second index key out of range");
+        require((key & 63) != 63, errc::invalid, "index pair crosses a leaf");
+    }
     // The overlay holds a node and all its ancestors, so a lookup that leaves it never returns to it.
     auto ref = root_;
     std::uint64_t prefix = 0;
@@ -638,6 +659,14 @@ std::optional<paged_index::index_payload> paged_index::get(std::uint64_t key) co
         }
         if (!level)
         {
+            if (next)
+            {
+                if (!(n->mask & (1ULL << (slot + 1))))
+                {
+                    return {};
+                }
+                *next = n->values[slot + 1];
+            }
             return n->values[slot];
         }
         ref = n->children[slot];

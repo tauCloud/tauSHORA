@@ -34,6 +34,15 @@ class RealZone(unittest.TestCase):
             with self.assertRaises(ValueError):
                 trace.parse(iter([header, *rows]), True)
 
+    def test_slot_lookup_preserves_work(self):
+        before = trace.verify(self.resume)
+        after = trace.verify(self.base.with_name("s6-realzone-pair.txt"))
+        for a, b in zip(before, after, strict=True):
+            for first, second in zip(a, b, strict=True):
+                for key in first:
+                    if not key.endswith(("_ms", "_ns", "_us", "_kib", "MiB_s")):
+                        self.assertEqual(first[key], second[key], key)
+
     def test_recovery_evidence(self):
         with tempfile.TemporaryDirectory() as tmp:
             log = Path(tmp) / self.resume.name

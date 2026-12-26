@@ -569,6 +569,7 @@ public:
     bool has_index(const std::string& id) const;
     bool index_writable(const std::string& id) const;
     std::optional<paged_index::index_payload> index_get(const std::string& id, std::uint64_t key) const;
+    std::optional<paged_index::index_pair> index_get_pair(const std::string& id, std::uint64_t first) const;
     byte_buffer index_context(const std::string& id) const;
     paged_index::statistics index_stats(const std::string& id) const;
     void set_index_cache_pages(const std::string& id, std::size_t pages);

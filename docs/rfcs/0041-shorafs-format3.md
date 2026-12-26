@@ -37,6 +37,13 @@ two keys, has a zero-padded 60-byte payload and ends in the CRC32C of
 that payload followed by its u32 slot number. All slot links use u32,
 with UINT32_MAX as null. Numeric inode IDs keep their existing meaning.
 
+The record for slot S occupies keys 2S and 2S+1. A radix leaf contains
+64 entries, so even the final pair starts and ends in the same leaf.
+Format 2 and 3 readers can resolve both halves under one index lock
+with a single root-to-leaf lookup. Require both presence bits, then
+verify the slot CRC and ownership as before. Neither a missing half
+nor a torn record may be interpreted as a free slot during recovery.
+
 | Tag (u8) | Payload following tag |
 |---|---|
 | 1 regular, 2 directory | u64 inode, u64 size, u64 parent, next inode slot, extent tree root, attribute slot, u8 name length, up to 22 inline name bytes |

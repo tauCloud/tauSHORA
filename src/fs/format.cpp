@@ -407,11 +407,13 @@ void shora_fs::edit::publish(std::span<const append> plan)
 byte_buffer shora_fs::read_slot(std::uint32_t slot) const
 {
     require(slot < high_, errc::corrupt, "out of range slot");
+    // Every slot starts on an even key, so both halves share one radix leaf.
+    const auto record =
+        require_value(array_.index_get_pair(index_, std::uint64_t{slot} * 2), errc::corrupt, "missing slot");
     byte_buffer scratch;
     scratch.reserve(64);
-    for (unsigned i = 0; i < 2; ++i)
+    for (const auto& half : record)
     {
-        auto half = require_value(array_.index_get(index_, std::uint64_t{slot} * 2 + i), errc::corrupt, "missing slot");
         scratch.insert(scratch.end(), half.begin(), half.end());
     }
     decoder trailer{std::span(scratch).last(4)};
