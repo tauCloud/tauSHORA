@@ -145,6 +145,23 @@ void stripe_array::create_index(
     it->second.live_root_bytes = it->second.root.size();
 }
 
+void stripe_array::check_index_growth(const index_state& item, std::uint64_t limit, std::uint32_t pages) const
+{
+    const auto end = item.offset + std::uint64_t{item.pages} * paged_index::page_size;
+    require(end == metadata_end(), errc::no_space, "another index follows this arena");
+    item.tree->check_growth(limit, pages);
+    const auto next = checked_add(item.offset, checked_mul(pages, paged_index::page_size));
+    require(next <= store_.auxiliary_size(), errc::no_space, "insufficient conventional metadata space");
+    for (std::uint32_t member = 0; member < store_.config().members; ++member)
+    {
+        require(
+            store_.auxiliary_is_zero(member, end, next - end),
+            errc::invalid,
+            "index growth requires a zero extension"
+        );
+    }
+}
+
 void stripe_array::grow_index(
     const std::string& owner,
     const std::string& id,
@@ -159,24 +176,8 @@ void stripe_array::grow_index(
     require(volumes_.contains(owner) && index(id).owner == owner, errc::invalid, "invalid native index owner");
     authorize_zone(volumes_.at(owner).front(), lease);
     auto& item = indexes_.at(id);
-    const auto end = item.offset + std::uint64_t{item.pages} * paged_index::page_size;
-    require(end == metadata_end(), errc::no_space, "another index follows this arena");
     require(item.tree->writable(), errc::read_only, "index growth requires healthy members");
-    require(
-        pages > item.pages && pages <= paged_index::max_pages && limit > item.tree->key_limit(),
-        errc::bounds,
-        "invalid index growth"
-    );
-    const auto next = checked_add(item.offset, checked_mul(pages, paged_index::page_size));
-    require(next <= store_.auxiliary_size(), errc::no_space, "insufficient conventional metadata space");
-    for (std::uint32_t member = 0; member < store_.config().members; ++member)
-    {
-        require(
-            store_.auxiliary_is_zero(member, end, next - end),
-            errc::invalid,
-            "index growth requires a zero extension"
-        );
-    }
+    check_index_growth(item, limit, pages);
     // Commit pending deltas at their original radix height. Then certify the
     // arena descriptor and the expanded root in one native checkpoint.
     publish();

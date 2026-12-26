@@ -2,18 +2,37 @@
 
 namespace tau::shora
 {
-void shora_fs::grow_metadata(std::uint32_t pages)
+shora_fs::growth_plan shora_fs::plan_growth(std::uint32_t volume_zones, std::uint32_t metadata_pages) const
+{
+    require(version_ == 2 || version_ == 3, errc::unsupported, "unsupported filesystem growth format");
+    return array_.grow_leased(volume_, index_, lease_, volume_zones, metadata_pages, 2 * slots_per_page, false);
+}
+
+shora_fs::growth_plan shora_fs::grow(std::uint32_t volume_zones, std::uint32_t metadata_pages)
 {
     require(writable_, errc::read_only, "read-only filesystem");
-    require(pages <= paged_index::max_pages && pages * slots_per_page >= limit_, errc::bounds, "invalid arena growth");
-    if (pages * slots_per_page == limit_)
+    const auto plan = plan_growth(volume_zones, metadata_pages);
+    if (!plan.changed())
     {
-        return;
+        return plan;
     }
+    // Never allocate new bookkeeping after the new geometry is durable.
+    // Draining may change existing entries, so preserve the vectors in place.
+    streams_.reserve(plan.target_volume_zones);
+    live_.reserve(plan.target_volume_zones);
     sync();
-    const auto slots = pages * slots_per_page;
-    array_.grow_index(volume_, index_, std::uint64_t{slots} * 2, pages, lease_);
-    limit_ = slots;
+    const auto applied =
+        array_.grow_leased(volume_, index_, lease_, volume_zones, metadata_pages, 2 * slots_per_page, true);
+    streams_.resize(applied.target_volume_zones, stream::unknown);
+    live_.resize(applied.target_volume_zones, 0);
+    limit_ = applied.target_metadata_pages * slots_per_page;
+    return applied;
+}
+
+void shora_fs::grow_metadata(std::uint32_t pages)
+{
+    require(pages, errc::bounds, "invalid arena growth");
+    grow(0, pages);
 }
 
 void shora_fs::upgrade_format(std::uint32_t uid, std::uint32_t gid)

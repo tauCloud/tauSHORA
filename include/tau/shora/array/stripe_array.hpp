@@ -35,6 +35,22 @@ struct stripe_zone_report
     zone_state state = zone_state::empty;
 };
 
+// Absolute targets, including any additional pool zones the owner needs.
+struct stripe_volume_growth
+{
+    std::uint32_t pool_zones = 0, target_pool_zones = 0;
+    std::uint32_t volume_zones = 0, target_volume_zones = 0;
+    std::uint32_t metadata_pages = 0, target_metadata_pages = 0;
+    std::uint64_t capacity_bytes = 0, target_capacity_bytes = 0;
+
+    bool changed() const
+    {
+        return volume_zones != target_volume_zones || metadata_pages != target_metadata_pages;
+    }
+
+    bool operator==(const stripe_volume_growth&) const = default;
+};
+
 struct stripe_group_info
 {
     raid_config config;
@@ -603,6 +619,7 @@ public:
     }
 
 private:
+    friend class shora_fs;
     friend class native_migration;
     friend class storage_pool;
     friend class block_volume;
@@ -986,6 +1003,16 @@ private:
     ) const;
     paged_index::root_publisher index_publisher(const std::string& id);
     const index_state& index(const std::string& id) const;
+    void check_index_growth(const index_state& item, std::uint64_t limit, std::uint32_t pages) const;
+    stripe_volume_growth grow_leased(
+        const std::string& owner,
+        const std::string& id,
+        const std::shared_ptr<void>& lease,
+        std::uint32_t volume_zones,
+        std::uint32_t metadata_pages,
+        std::uint32_t keys_per_page,
+        bool apply
+    );
     std::map<std::string, std::weak_ptr<void>> volume_leases_;
     std::atomic<bool> poisoned_{false};
     std::uint64_t capacity_blocks() const;

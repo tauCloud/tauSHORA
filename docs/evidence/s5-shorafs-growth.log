@@ -1,0 +1,53 @@
+S5-D software evidence from the isolated growth snapshot on base 28ca190
+All media are simulated. No NAS or physical power interruption.
+Compiler Ubuntu clang 18.1.3, C++20, -O1 -Wall -Wextra -Werror -pthread.
+Static library built from src/*/*.cpp. A standalone runner called these
+same test functions and printed the delta of the harness check counter.
+Reproduce with the corresponding filters on the integrated shora_tests binary.
+
+growth      "shoraFS growth"      shorafs_growth_tests
+format3     "shoraFS Format 3"    shorafs_format3_tests
+v9_overlay  "native v9 overlays"  native_v9_overlay_tests
+v9_recovery "native v9 recovery"  native_v9_recovery_tests
+
+Growth injection covered every observed scheduler event from fs.grow(7, 128)
+through a following checkpoint on four-member simulated RAID6. Old geometry
+was 4 pool zones, 3 data zones and 32 pages. The target was 7, 7 and 128.
+At each site inject crash-before, crash-after, 511-byte tear, dropped write
+and I/O error. Rotate drop-all, persist-all, prefix and random-subset volatile
+write policies across cases. Each cold case also runs with members 0 and 2
+absent. Acknowledged calls must recover expanded geometry. Retry follows
+normal member repair when required. Separate sparse fixture reached 51,628
+logical zones on v9 RAID6 and kept four spare bands.
+
+Regular build
+RUN growth
+  growth recovery sites=56 cases=280 old=165 expanded=115 after acknowledgment=80
+PASS growth checks=3544
+RUN format3
+  shoraFS grow and upgrade sites=40 cuts=160 shadow=8 activated=37
+PASS format3 checks=1186
+RUN v9_overlay
+PASS v9_overlay checks=13
+RUN v9_recovery
+  v9 raid0 publication cuts=138
+  v9 raid10 publication cuts=144
+  v9 raid5 publication cuts=144
+  v9 raid6 publication cuts=750
+  v9 recovery sites: publication=1176 remap=102 fsync/GC=52 growth=44 rebuild=204
+PASS v9_recovery checks=22364
+
+Per-request durability build -DTAU_SHORA_PER_REQUEST_DURABILITY=1
+Write-back staging and append batching are disabled in this configuration.
+RUN growth
+  growth recovery sites=56 cases=280 old=165 expanded=115 after acknowledgment=80
+PASS growth checks=3540
+
+ASan and UBSan build -fsanitize=address,undefined -fno-omit-frame-pointer
+ASAN_OPTIONS=detect_leaks=0:quarantine_size_mb=48 UBSAN_OPTIONS=halt_on_error=1
+RUN growth
+  growth recovery sites=56 cases=280 old=165 expanded=115 after acknowledgment=80
+PASS growth checks=3544
+
+python3 scripts/check_layers.py
+12 modules, no include cycles, every include goes to a lower layer

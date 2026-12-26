@@ -43,3 +43,25 @@ The [process regression](../tests/integration/shorafs-ops.py) verifies
 reordered and degraded read-only assembly, lock exclusion, argument handling
 and byte-identical no-op checks. The [fault tests](../tests/fs/fsck_test.cpp)
 exercise damaged records, journal loss and interrupted publication.
+
+## Growing a volume
+
+```sh
+shora fs grow data --zones 128 --metadata-pages 8192 a b c d
+shora fs grow data --zones 128 --metadata-pages 8192 --apply a b c d
+```
+
+Review the JSON plan before applying. Both values are **absolute**. Zero
+or an omitted dimension keeps its current value. At least one dimension
+must be specified. The first command only inspects the volume. The second
+commits the plan and reopens the members to verify the new geometry.
+A retry at the same size performs no write. Shorthand additions, shrink
+and degraded growth are unsupported.
+
+The allocator can claim unowned empty zones and extend the pool up to the
+native geometry limit. Metadata needs an aligned, zero-filled continuation
+of the last index on all members. Use another volume or a separate array
+if a later index prevents extending this one. Existing files, other volumes
+and the filesystem format are preserved. See the
+[commit protocol](rfcs/0046-shorafs-growth.md) and
+[interrupted growth cases](evidence/s5-shorafs-growth.log).

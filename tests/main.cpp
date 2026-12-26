@@ -171,6 +171,7 @@ int main(int argc, char** argv)
             {"shoraFS read ahead", fs_read_ahead_tests},
             {"shoraFS attributes", filesystem_attributes},
             {"shoraFS Format 3", shorafs_format3_tests},
+            {"shoraFS growth", shorafs_growth_tests},
             {"shoraFS extent tree", shorafs_tree_tests},
             {"shoraFS fsck", shorafs_fsck_tests},
             {"shoraFS tiers at 95 percent", shorafs_tier_tests},

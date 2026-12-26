@@ -56,6 +56,27 @@ void paged_index::geometry()
     bitmap_.assign((pages_ + 63U) / 64U, 0);
 }
 
+// Exclusive array admission holds the overlay stable. Include all pages
+// that the next checkpoint will allocate and retire before adding ancestors.
+void paged_index::check_growth(std::uint64_t limit, std::uint32_t pages) const
+{
+    require(
+        publication_ == index_publication::deferred && !pending_ && !repair_ && !poisoned_,
+        errc::resource,
+        "index is not ready for growth"
+    );
+    require(pages > pages_ && pages <= max_pages && limit > key_limit_, errc::bounds, "invalid index growth");
+    const auto height = radix_height(limit);
+    const auto added = live_entries_ ? height - height_ : 0U;
+    const auto occupied = used_ + overlay_pages_ - overlay_bases_;
+    require(
+        overlay_pages_ <= pages_ - used_ && occupied + added <= pages_ && occupied + added + height + 1 <= pages
+            && pages >= 2U * (height + 1U),
+        errc::no_space,
+        "index growth would consume COW reserve"
+    );
+}
+
 // Called under the owning array's exclusive section after a clean capture.
 // Only new radix ancestors are needed. Allocate them from the OLD arena so
 // an interrupted expansion leaves the proposed extension zero and retryable.
@@ -67,13 +88,9 @@ void paged_index::grow_arena(std::uint64_t limit, std::uint32_t pages)
         errc::invalid,
         "index growth requires a clean embedded index"
     );
+    check_growth(limit, pages);
     const auto height = radix_height(limit);
     const auto added = root_.present() ? height - height_ : 0U;
-    require(
-        added <= pages_ - used_ && used_ + added + height + 1 <= pages && pages >= 2U * (height + 1U),
-        errc::no_space,
-        "index growth would consume COW reserve"
-    );
     const auto old_height = height_;
     const auto old_pages = pages_;
     const auto old_limit = key_limit_;

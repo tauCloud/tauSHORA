@@ -91,6 +91,11 @@ public:
 
     static fsck_report fsck(stripe_array& array, const std::string& volume, bool repair = false);
 
+    // Zero preserves the current value. As for all operations, the caller
+    // holds the maintenance guard for the full duration of a mounted call.
+    using growth_plan = stripe_volume_growth;
+    growth_plan plan_growth(std::uint32_t volume_zones, std::uint32_t metadata_pages) const;
+    growth_plan grow(std::uint32_t volume_zones, std::uint32_t metadata_pages);
     void grow_metadata(std::uint32_t pages);
     void upgrade_format(std::uint32_t uid = 0, std::uint32_t gid = 0);
 

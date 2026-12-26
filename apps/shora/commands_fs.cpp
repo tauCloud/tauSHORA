@@ -1,4 +1,5 @@
 #include <tau/shora/fs/shora_fs.hpp>
+#include "../common/fs_growth.hpp"
 #include "commands.hpp"
 
 namespace tau::shora::cli
@@ -120,10 +121,59 @@ void check(offline_set& members, const std::string& id, bool repair)
     require(report.clean(), errc::corrupt, "filesystem has unresolved findings");
 }
 
+void grow(const invocation& in, const std::string& id)
+{
+    int first = 4;
+    while (first < in.argc && std::string_view(in.argv[first]).starts_with("--"))
+    {
+        const std::string_view flag = in.argv[first++];
+        if (flag != "--apply" && first < in.argc)
+        {
+            ++first;
+        }
+    }
+    const std::vector<std::string> options(in.argv + 4, in.argv + first);
+    const growth_request request(options);
+    offline_set members(in, first);
+    shora_fs::growth_plan plan;
+    {
+        auto array = members.open();
+        require_idle(array);
+        const shora_fs fs(array, id, shora_fs::mode::check);
+        plan = fs.plan_growth(request.zones, request.pages);
+    }
+    if (request.apply && plan.changed())
+    {
+        {
+            auto array = members.open(true);
+            require_idle(array);
+            shora_fs fs(array, id, shora_fs::mode::mount);
+            require(fs.plan_growth(request.zones, request.pages) == plan, errc::resource, "growth plan changed");
+            plan = fs.grow(request.zones, request.pages);
+        }
+        auto array = members.open();
+        const shora_fs fs(array, id, shora_fs::mode::check);
+        const auto current = fs.plan_growth(0, 0);
+        require(
+            current.pool_zones == plan.target_pool_zones && current.volume_zones == plan.target_volume_zones
+                && current.metadata_pages == plan.target_metadata_pages
+                && current.capacity_bytes == plan.target_capacity_bytes,
+            errc::corrupt,
+            "growth did not persist"
+        );
+    }
+    std::cout << request.json(plan) << '\n';
+}
+
 void filesystem(const invocation& in)
 {
     const std::string_view op = in.argv[2];
     const std::string id = in.argv[3];
+    if (op == "grow")
+    {
+        grow(in, id);
+        return;
+    }
     const bool repair = op == "fsck" && std::string_view(in.argv[4]) == "--repair";
     offline_set members(in, repair ? 5 : 4);
     if (op == "status")

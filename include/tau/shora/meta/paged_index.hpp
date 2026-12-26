@@ -283,6 +283,7 @@ private:
     bool poisoned_ = false, cache_publications_ = false;
     mutable ranked_mutex mutex_{lock_rank::index};
     void geometry();
+    void check_growth(std::uint64_t limit, std::uint32_t pages) const;
     void grow_arena(std::uint64_t limit, std::uint32_t pages);
     void format(bool whole_auxiliary);
     void recover(std::span<const std::uint8_t> bytes);
