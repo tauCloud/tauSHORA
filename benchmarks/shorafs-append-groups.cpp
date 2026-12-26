@@ -1,7 +1,7 @@
 // Compare logical member requests with identical input and cold HDD
 // readback. The timing model serializes each host call, including sync.
 #include <tau/shora/device/timed_device.hpp>
-#include <tau/shora/fs/shora_fs.hpp>
+#include <tau/shora/fs/maintenance.hpp>
 #include "v9-scratch.hpp"
 
 #include <algorithm>
@@ -233,11 +233,191 @@ void packed(raid_layout layout, bool random, bool defer)
               << stats.full_checkpoints - initial.full_checkpoints << ','
               << stats.stripe_staged_bytes - initial.stripe_staged_bytes << ',' << expected.size() << '\n';
 }
+
+// Reproduce a fixed order after admission. Four callers hand off only
+// after obtaining the real maintenance guard. No wall latency is modeled.
+void boundaries(raid_layout layout, bool large, bool staged, std::string_view pattern, bool align)
+{
+    const raid_config config{layout, 4};
+    const auto window = layout == raid_layout::raid5 ? 6U : 8U;
+    const auto length = large ? 256 * config.data_members() + 2 * window : 32U;
+    const auto logical = large ? 130U : 24U;
+    const auto geometry =
+        large ? physical_geometry{4096, 65536, 65536, 128, 0} : physical_geometry{4096, 2048, 1536, 16, 16};
+    v9_rig rig(config, large ? 260 : 28, hc620_cmr, geometry);
+    auto model = std::make_shared<timing_model>(4);
+    std::array<std::shared_ptr<native_io_counts>, 4> counters;
+    std::array<unsigned, 4> closes{};
+    for (unsigned m = 0; m < 4; ++m)
+    {
+        auto member = make_timed_member(model, m, rig.metadata.devices[m], rig.devices[m]);
+        auto counter = std::make_shared<native_io_counts>();
+        counter->domain = member.data->flush_domain();
+        counter->queued_write_bytes = 16_MiB;
+        counter->before_manage = [&, m](std::uint32_t, zone_op op) { closes[m] += op == zone_op::close; };
+        rig.metadata.devices[m] = member.metadata;
+        rig.devices[m] = std::make_shared<counted_zoned_device>(member.data, counter);
+        counters[m] = counter;
+    }
+    array_options opt;
+    opt.index_cache_id = "fs/files";
+    opt.index_cache_pages = large ? 65536 : 1024;
+    opt.dirty_page_limit = 8192;
+    opt.pace_resets = true;
+    opt.schedule_reclamation = true;
+    opt.deferred_reset_limit = 8;
+    if (staged)
+    {
+        opt.stripe_stage = std::make_shared<v9_scratch>("stripe", 512_MiB);
+    }
+    auto a = rig.create(logical, 64_KiB, opt);
+    a->create_volume(volume, logical);
+    shora_fs fs(*a, volume, shora_fs::mode::format, large ? 393216 : 8192, 3);
+    fs.configure_cache(large ? 16_MiB : 256_KiB, true);
+    fs.configure_split_cache(large ? 64_MiB : 4_MiB);
+    fs.enable_append_batching(true, window * 1_MiB, true, align);
+    if (staged)
+    {
+        fs.enable_staging(std::make_shared<v9_scratch>("file", 512_MiB), true);
+    }
+    const auto ino = fs.create("file").ino;
+    if (pattern == "prefix")
+    {
+        fs.write(fs.create("prefix").ino, 0, byte_buffer(1_MiB, 42));
+    }
+    fs.sync();
+    closes.fill(0);
+    const auto before = model->totals();
+    const auto first = a->concurrency_stats();
+    const auto old = fs.work_counters();
+    const auto prev = fs.staging_stats();
+    const auto payload = [](byte_buffer& bytes, unsigned i)
+    {
+        bytes[0] = static_cast<std::uint8_t>(i);
+        bytes[1] = static_cast<std::uint8_t>(1 + i / 256);
+    };
+    unsigned next = 0;
+    std::exception_ptr failed;
+    std::mutex order;
+    std::condition_variable changed;
+    {
+        fs_maintenance owner(fs);
+        std::array<std::jthread, 4> workers;
+        for (unsigned m = 0; m < workers.size(); ++m)
+        {
+            workers[m] = std::jthread(
+                [&, m]
+                {
+                    try
+                    {
+                        byte_buffer data(1_MiB);
+                        for (unsigned pos = m; pos < length; pos += 4)
+                        {
+                            auto i = pos;
+                            if ((pattern == "swap" && (i == 2 || i == 3))
+                                || (pattern == "pairs" && (i % 16 == 2 || i % 16 == 3)))
+                            {
+                                i ^= 1U;
+                            }
+                            payload(data, i);
+                            std::unique_lock lock(order);
+                            changed.wait(lock, [&] { return next == pos || failed; });
+                            if (failed)
+                            {
+                                return;
+                            }
+                            auto guard = owner.acquire();
+                            ++next;
+                            lock.unlock();
+                            changed.notify_all();
+                            fs.write(ino, i * 1_MiB, data);
+                        }
+                    }
+                    catch (...)
+                    {
+                        const std::scoped_lock lock(order);
+                        failed = std::current_exception();
+                        changed.notify_all();
+                    }
+                }
+            );
+        }
+    }
+    if (failed)
+    {
+        std::rethrow_exception(failed);
+    }
+    const auto pre = model->totals() - before;
+    fs.sync();
+    const auto d = model->totals() - before;
+    const auto end = a->concurrency_stats();
+    const auto work = fs.work_counters();
+    const auto stage = fs.staging_stats();
+    std::uint64_t wide = 0;
+    for (const auto& c : counters)
+    {
+        wide += c->large_runs;
+    }
+    check(next == length && !stage.dirty && !stage.failures, "incomplete append sequence");
+    check(std::ranges::all_of(closes, [&](auto n) { return n == closes[0]; }), "uneven band closure");
+    check(d.data_writes >= 2 * wide, "bad large transfer count");
+    auto cut = rig.fork(power_cut_policy::drop_all);
+    cut.restart();
+    std::ranges::reverse(cut.metadata.devices);
+    std::ranges::reverse(cut.devices);
+    auto reader = cut.open(false);
+    shora_fs cold(*reader, volume, shora_fs::mode::check);
+    const auto recovered = cold.stat(ino);
+    check(recovered && recovered->size == length * 1_MiB, "cold length mismatch");
+    byte_buffer expected(1_MiB);
+    for (unsigned i = 0; i < length; ++i)
+    {
+        payload(expected, i);
+        check(cold.read(ino, i * 1_MiB, 1_MiB) == expected, "cold append mismatch");
+    }
+    std::cout << config.name() << ',' << geometry.capacity_blocks / 256 << ',' << staged << ',' << pattern << ','
+              << align << ',' << window << ',' << length << ',' << a->journal_layout().dirty_page_limit << ','
+              << work.append_calls - old.append_calls << ',' << work.append_batches - old.append_batches << ','
+              << work.overwrite_calls - old.overwrite_calls << ',' << end.admissions - first.admissions << ','
+              << d.data_writes - wide << ',' << d.data_write_bytes << ',' << d.reads << ',' << d.read_bytes << ','
+              << pre.flushes << ',' << pre.fua_writes << ',' << pre.metadata_writes << ',' << d.flushes << ','
+              << d.fua_writes << ',' << d.metadata_writes << ',' << d.metadata_write_bytes << ','
+              << end.journal_transactions - first.journal_transactions << ','
+              << end.full_checkpoints - first.full_checkpoints << ',' << 4 * closes[0] << ',' << d.drive_zone_reports
+              << ',' << stage.staged - prev.staged << ',' << end.stripe_staged_bytes - first.stripe_staged_bytes << '\n'
+              << std::flush;
+}
 } // namespace
 
 int main(int argc, const char* const argv[])
 try
 {
+    if (argc == 2 && (std::string_view(argv[1]) == "--boundaries" || std::string_view(argv[1]) == "--full-boundaries"))
+    {
+        const bool large = std::string_view(argv[1]) == "--full-boundaries";
+        std::cout
+            << "layout,member_capacity_MiB,staged,order,align,window_MiB,MiB,dirty_pages,append_calls,append_groups,"
+               "overwrite_calls,admissions,member_writes,data_bytes,reads,read_bytes,pre_flush,pre_fua,pre_metadata,"
+               "flush,fua,metadata,metadata_bytes,journal,checkpoints,close,reports,file_staged,stripe_staged\n";
+        for (auto layout : {raid_layout::raid10, raid_layout::raid6, raid_layout::raid5, raid_layout::stripe})
+        {
+            for (const std::string_view pattern : {"ordered", "prefix", "swap", "pairs"})
+            {
+                if (large && pattern == "pairs")
+                {
+                    continue;
+                }
+                for (bool staged : {false, true})
+                {
+                    for (bool align : {false, true})
+                    {
+                        boundaries(layout, large, staged, pattern, align);
+                    }
+                }
+            }
+        }
+        return 0;
+    }
     if (argc == 2 && std::string_view(argv[1]) == "--packed-close")
     {
         std::cout << "layout,random,defer,writes,drained,packed_runs,packed_ranges,member_writes,data_bytes,closes,"
@@ -282,7 +462,11 @@ try
         }
         return 0;
     }
-    require(argc == 1 || compare, errc::invalid, "expected [--band-close|--queued-runs|--packed-close]");
+    require(
+        argc == 1 || compare,
+        errc::invalid,
+        "expected [--band-close|--queued-runs|--packed-close|--boundaries|--full-boundaries]"
+    );
     if (compare)
     {
         std::cout << "deferred,zone_commands,";

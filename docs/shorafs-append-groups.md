@@ -93,6 +93,104 @@ issued requests whose completions have not been processed. It cannot
 determine device queue depth or throughput. Test 4 and 6 MiB on hardware
 before selecting a default, including per-call tail latency and final sync.
 
+## Ending a window on a zone or stripe boundary
+
+`--align-append-window` is an optional companion to
+`--pipeline-writes --append-window-mib N`. A Format 3 mount can
+end a shorter group on a caller's request boundary when that group
+exactly fills the known cold allocation stream. The hint uses the
+native array's in-memory write pointer. Placement still rechecks it.
+The allocator withholds the hint when four or fewer empty zones
+remain after placement. A missing hint, a request spanning the remaining
+tail, a hot overwrite or a direct write can still use the existing paths.
+
+A group crossing two zones normally writes its pieces separately,
+flushes the data, then installs the extent edit. That barrier is still
+necessary on this fallback path. Finishing a shorter group in one zone
+allows the existing single-ticket publication. Each caller's write
+remains indivisible. A rejected drain removes only the last request.
+An application still needs sync for durability.
+
+A 6 MiB window on four-member RAID5 seals exactly 32 stripes. If a
+1 MiB prefix is already on the physical stream, every subsequent full
+window can carry a new 64 KiB tail. Repeatedly replacing tails counts
+against the pending journal budget and can trigger admission waits.
+For a window containing a whole number of stripes, the option can
+clear this misalignment early. It ends one group when its byte count
+equals the remaining zone bytes modulo the window. After a 1 MiB
+prefix in a 768 MiB zone this yields a 5 MiB group followed by the
+usual 6 MiB groups. No journal limit or flush contract changes.
+
+### Four-caller counter comparison
+
+[Small volumes](../benchmarks/results/s6-append-boundary-small.csv) ·
+[256 MiB member zones](../benchmarks/results/s6-append-boundary-full.csv)
+
+The [probe](../benchmarks/shorafs-append-groups.cpp) rotates four
+callers through the real maintenance guard, controlling admission
+order. It issues 1 MiB writes at successive offsets with one end sync.
+`prefix` first leaves 1 MiB in a separate synchronized file outside
+the measured interval. `swap` submits offsets 3 and 2 MiB in reverse
+order, once. `pairs` repeats this disturbance every 16 MiB on the
+small geometry. The test controls order to expose its consequences.
+It does not estimate how often FUSE would reorder calls.
+
+Both geometries use four sparse native v9 members, 64 KiB stripe
+units, deferred CLOSE, an 8 MiB window (6 MiB on RAID5) and either
+no staging or 512 MiB each of file and RAID scratch. The clean
+external tier is absent. All data bypassed file staging. Devices
+advertise 16 MiB queued writes. A queued run over 2 MiB is counted
+once even though the sparse fixture receives two pieces. The two
+views of each drive share a flush domain. `reports` counts simulated
+reports, including two per zone command. Metadata writes include
+FUA. `pre_*` stops before the final sync. Every trial discarded
+volatile device state and staging, reversed the members, opened
+read-only and compared every file byte.
+
+The small control uses 28 physical and 24 logical zones. Each 8 MiB
+zone holds 6 MiB. At 32 MiB with ordered input, both staging settings
+for all four layouts reproduced the queued writes, data bytes,
+CLOSE, REPORT, FLUSH and FUA counts per run in the
+[Linux guest group rows](../benchmarks/results/s6-zoned-traffic.csv).
+For instance, on RAID10 the 12 MiB logical capacity splits an 8 MiB
+window. Alignment kept 20 member writes, reduced CLOSE from 12 to
+4 and FLUSH from 8 to 4. With repeated swaps on RAID5 it increased
+member writes from 40 to 44. The option stays off by default.
+
+The larger control uses 260 physical and 130 logical zones, 256 MiB
+per member zone, 8,192 checksum dirty pages and 65,536 decoded
+pages per tree. Each file spans one logical zone plus two windows.
+In all eight ordered cases from empty media the counts matched with
+and without alignment. No foreground read or checkpoint occurred.
+The table covers staging enabled. FLUSH includes final sync.
+
+| Layout and arrival | MiB | Member writes | CLOSE | FLUSH | Journal transactions | RAID staging KiB |
+|---|---:|---:|---:|---:|---:|---:|
+| RAID10, ordered | 528 | 264 → 264 | 4 → 4 | 4 → 4 | 1 → 1 | 0 → 0 |
+| RAID10, prefix | 528 | 268 → 268 | 12 → 4 | 8 → 4 | 2 → 1 | 0 → 0 |
+| RAID5, prefix | 780 | 524 → 524 | 16 → 4 | 12 → 4 | 3 → 1 | 8,320 → 64 |
+| RAID5, swap | 780 | 536 → 532 | 20 → 4 | 16 → 4 | 4 → 1 | 8,448 → 192 |
+
+All 112 rows were reproduced byte for byte with both changes compiled
+together. In the 24 larger pairs, FLUSH commands before the final sync
+fell from 88 to zero. The final four-member flush still ran for every
+file. CLOSE fell from 248 to 96. A [mounted Linux regression](../tests/integration/shorafs.py)
+also checked a 1 MiB prefix and the following 8 MiB on native v9 RAID10
+and RAID6 in QEMU. Both files matched after a reverse-order, read-only
+remount without the option.
+
+Simulated commands
+cannot establish hardware throughput or seek latency. An idle worker
+can shorten groups if the host stalls. To reproduce from a release
+build with benchmarks enabled, run the following from the project root.
+
+```sh
+xmake run shora_fs_append_groups --boundaries
+xmake run shora_fs_append_groups --full-boundaries
+xmake run shora_tests "shoraFS extent tree"
+python3 -m unittest discover -s benchmarks -p test_shorafs_boundaries.py
+```
+
 ## Earlier measurements before single-ticket groups
 
 The [benchmark](../benchmarks/shorafs-append-groups.cpp) sends 129 writes

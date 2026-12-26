@@ -329,6 +329,8 @@ def stripe_staging(directory):
             rejected = subprocess.run([fs, "mount", "files", point, *flags, *members], capture_output=True, timeout=15)
             require(rejected.returncode > 0, "invalid split-cache option accepted")
         for flags in (window[1:], window * 2, ["--read-only", *window], ["--batch-appends", *window[1:]],
+                      ["--pipeline-writes", "--align-append-window"],
+                      [*window, "--align-append-window", "--align-append-window"],
                       *([*window[:-1], v] for v in ("0", "1", "9", "-1", "4M", "4294967298"))):
             rejected = subprocess.run([fs, "mount", "files", point, *flags, *members], capture_output=True, timeout=15)
             require(rejected.returncode > 0, "invalid append window accepted")
@@ -362,7 +364,8 @@ def stripe_staging(directory):
                         "pending append not visible")
                 os.fsync(handle.fileno())
         split_stats = json.loads(split_log.read_text().splitlines()[-1])
-        require(split_stats["append_window_bytes"] == 4 * 1048576 and "defer_band_close" not in split_stats,
+        require(split_stats["append_window_bytes"] == 4 * 1048576 and "defer_band_close" not in split_stats
+                and "align_append_window" not in split_stats,
                 "wrong append window settings")
         require(0 < split_stats["split_cache_bytes"] <= 1048576 and split_stats["split_cache_hits"] > 0
                 and split_stats["split_cache_rejects"] == 0, "split cache inactive")
@@ -464,11 +467,13 @@ def layout_reads(directory, layout):
         point.mkdir()
         members = [root / f"disk-{i}" for i in range(4)]
         for m in members:
-            subprocess.run([cli, "native-member-create", m, "4", "8", "64", "4096"],
+            # Retain more than four empty zones after the first allocation.
+            # Smaller volumes intentionally disable the stream hint.
+            subprocess.run([cli, "native-member-create", m, "4", "12", "64", "4096"],
                            check=True, stdout=subprocess.DEVNULL)
-        subprocess.run([cli, "native-array-create", layout, "reads", "5", "--format", "9",
+        subprocess.run([cli, "native-array-create", layout, "reads", "8", "--format", "9",
                         "--stripe-unit-kib", "64", *members], check=True)
-        subprocess.run([cli, "native-volume-create", "files", "4", *members], check=True)
+        subprocess.run([cli, "native-volume-create", "files", "8", *members], check=True)
         subprocess.run([fs, "mkfs", "files", *members], check=True)
 
         def reject(*args):
@@ -502,9 +507,26 @@ def layout_reads(directory, layout):
             counts = json.loads(log.read_text().splitlines()[-1])
             require(counts.get(flag[2:].replace("-", "_")) == 1 and other[2:].replace("-", "_") not in counts,
                     "unexpected layout read policy")
+        # The first file occupies 1 MiB of an 8 MiB logical zone. A 6 MiB
+        # group leaves a 1 MiB tail. End the next group on that boundary.
+        following = point / "following"
+        log = root / "aligned"
+        with log.open("xb") as stats, mounted(fs, members, point, "--pipeline-writes", "--defer-band-close",
+                                               "--append-window-mib", "6", "--align-append-window", stats=stats):
+            with following.open("xb", buffering=0) as handle, mmap.mmap(-1, len(expected)) as buf:
+                for i in range(8):
+                    buf[:] = bytes([i]) * len(expected)
+                    require(handle.write(buf) == len(expected), "short boundary append")
+                os.fsync(handle.fileno())
+        counts = json.loads(log.read_text().splitlines()[-1])
+        require(counts["align_append_window"] == 1 and counts["append_window_bytes"] == 6 * len(expected)
+                and counts["append_bytes"] == 8 * len(expected) and 3 <= counts["append_batches"] <= 8,
+                f"unexpected {layout} aligned append stats {counts['append_bytes']} / {counts['append_batches']}")
         with mounted(fs, list(reversed(members)), point, "--read-only"):
             require(file.read_bytes() == expected, "ordinary remount after optional read policy")
-        print(f"PASS {layout} {flag} and default cold remount")
+            require(following.read_bytes() == b"".join(bytes([i]) * len(expected) for i in range(8)),
+                    "aligned append changed across remount")
+        print(f"PASS {layout} {flag}, aligned append and default cold remount")
 
 
 def idle_collection(directory):

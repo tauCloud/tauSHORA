@@ -139,7 +139,12 @@ void shora_fs::staging::observe(std::uint64_t bytes, clock::duration elapsed)
     stats.threshold = std::clamp<std::uint64_t>(100'000'000ULL * 1_MiB / cost / page * page, 4_MiB, 8_MiB);
 }
 
-void shora_fs::enable_append_batching(bool pipeline, std::size_t append_window, bool defer_band_close)
+void shora_fs::enable_append_batching(
+    bool pipeline,
+    std::size_t append_window,
+    bool defer_band_close,
+    bool align_window
+)
 {
     require(writable_ && !per_request_durability, errc::unsupported, "append batching requires write-back mode");
     require(appending_.empty(), errc::resource, "append stream busy");
@@ -156,7 +161,9 @@ void shora_fs::enable_append_batching(bool pipeline, std::size_t append_window, 
         errc::invalid,
         "deferred band close requires a Format 3 write pipeline on native v9"
     );
+    require(!align_window || append_window, errc::invalid, "alignment requires an append window");
     appending_.reserve(limit);
+    align_window_ = align_window;
     defer_band_close_ = defer_band_close;
     append_window_ = append_window;
     append_limit_ = limit;
@@ -1099,8 +1106,26 @@ void shora_fs::write(std::uint64_t ino, std::uint64_t offset, std::span<const st
                 append_ino_ = ino;
                 window_offset_ = offset;
             }
+            const auto before = appending_.size();
+            const auto after = before + bytes.size();
+            bool publish = after == limit;
+            if (!publish && append && align_window_ && tails_.cold != SIZE_MAX && streams_[tails_.cold] == stream::cold)
+            {
+                // A group spanning two zones needs separate data tickets
+                // and a barrier before the extent edit. Only shorten it
+                // at an exact request boundary. Read the in-memory write
+                // pointer as a hint. Placement still revalidates the zone.
+                const auto zone = array_.report_volume_zone(volume_, tails_.cold);
+                const auto remaining = (zone.capacity - (zone.wp - zone.start)) * array_.block_size();
+                const auto stripe = array_.stripe_bytes();
+                // A whole-stripe window cannot clear an existing partial
+                // stripe by itself. Realign once, before carrying the same
+                // tail through every subsequent group and journal budget.
+                publish =
+                    remaining == after || (remaining % stripe && limit % stripe == 0 && remaining % limit == after);
+            }
             appending_.insert(appending_.end(), bytes.begin(), bytes.end());
-            if (appending_.size() == limit)
+            if (publish)
             {
                 try
                 {
@@ -1109,7 +1134,7 @@ void shora_fs::write(std::uint64_t ino, std::uint64_t offset, std::span<const st
                 catch (...)
                 {
                     // The last request has not been acknowledged.
-                    appending_.resize(limit - bytes.size());
+                    appending_.resize(before);
                     throw;
                 }
             }

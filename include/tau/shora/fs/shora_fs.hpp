@@ -226,7 +226,14 @@ public:
     // must drain with sync() before giving up the filesystem.
     // Format 3 pipelines may also group consecutive large EOF writes in
     // a 2..8 MiB window. Zero keeps the direct path for complete 1 MiB runs.
-    void enable_append_batching(bool pipeline = false, std::size_t append_window = 0, bool defer_band_close = false);
+    // Alignment can publish a shorter group at a known physical stream
+    // boundary. It never splits a caller's request.
+    void enable_append_batching(
+        bool pipeline = false,
+        std::size_t append_window = 0,
+        bool defer_band_close = false,
+        bool align_window = false
+    );
 
     struct statistics
     {
@@ -694,7 +701,7 @@ private:
     byte_buffer fetch(const extent& run) const;
     byte_buffer fetch_range(const extent& run, std::size_t first, std::size_t size) const;
     std::size_t append_limit_ = 0, append_window_ = 0;
-    bool defer_band_close_ = false;
+    bool defer_band_close_ = false, align_window_ = false;
     std::uint64_t append_ino_ = 0, window_offset_ = 0;
     byte_buffer appending_;
     void drain_append();

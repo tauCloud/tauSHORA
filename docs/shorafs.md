@@ -176,9 +176,12 @@ external caches for the [first mount after moving a set](whole-array-portability
 
 Two independent controls for writable Format 3 require `--pipeline-writes`.
 [`--append-window-mib 4`](shorafs-append-groups.md) collects contiguous
-appends in a 2 to 8 MiB window. With native v9,
+appends in a 2 to 8 MiB window. Adding
+[`--align-append-window`](shorafs-append-groups.md#ending-a-window-on-a-zone-or-stripe-boundary)
+can end a group early at a request boundary. It requires an explicit
+window and reports `align_append_window` when enabled. With native v9,
 [`--defer-band-close`](shorafs-band-close.md) can keep the last band
-open between requests. Both default to off. On clean unmount the daemon
+open between requests. These options default to off. On clean unmount the daemon
 reports `append_window_bytes` and `defer_band_close` only for enabled
 options. Check `append_batches` and `append_bytes` to see how much data
 actually used grouping.

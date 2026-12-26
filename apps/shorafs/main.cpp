@@ -1125,6 +1125,7 @@ int main(int argc, char** argv)
         bool batch_appends = false;
         bool pipeline = false;
         bool defer_band_close = false;
+        bool align_window = false;
         std::size_t append_window = 0;
         bool pace_resets = false;
         frontend_options frontend;
@@ -1209,6 +1210,11 @@ int main(int argc, char** argv)
             {
                 require(!defer_band_close, errc::invalid, "duplicate --defer-band-close");
                 defer_band_close = true;
+            }
+            else if (op == "mount" && option == "--align-append-window")
+            {
+                require(!align_window, errc::invalid, "duplicate --align-append-window");
+                align_window = true;
             }
             else if (option == "--append-window-mib" && first < argc)
             {
@@ -1374,6 +1380,7 @@ int main(int argc, char** argv)
             errc::invalid,
             "--defer-band-close requires writable --pipeline-writes"
         );
+        require(!align_window || append_window, errc::invalid, "--align-append-window requires --append-window-mib");
         require(!append_window || pipeline, errc::invalid, "--append-window-mib requires --pipeline-writes");
         require(
             !frontend.join_raid6_reads || !no_stripes,
@@ -1431,7 +1438,7 @@ int main(int argc, char** argv)
             "[--index-cache-pages N] [--split-cache-bytes N] [--stage NEW_FILE BYTES] [--stage-tree-cache] "
             "[--stripe-stage "
             "NEW_FILE BYTES] "
-            "[--batch-appends|--pipeline-writes [--append-window-mib N] [--defer-band-close]] "
+            "[--batch-appends|--pipeline-writes [--append-window-mib N [--align-append-window]] [--defer-band-close]] "
             "[--tier-recent-writes] "
             "[--pace-resets] [--trace-requests] [--request-stats] [--member-stats] [--workers N] [--fuse-uring-depth "
             "N] "
@@ -1597,7 +1604,7 @@ int main(int argc, char** argv)
                 }
                 if (batch_appends)
                 {
-                    fs.enable_append_batching(pipeline, append_window, defer_band_close);
+                    fs.enable_append_batching(pipeline, append_window, defer_band_close, align_window);
                 }
                 if (frontend.members)
                 {
@@ -1614,6 +1621,10 @@ int main(int argc, char** argv)
                 if (defer_band_close)
                 {
                     std::cerr << R"(,"defer_band_close":1)";
+                }
+                if (align_window)
+                {
+                    std::cerr << R"(,"align_append_window":1)";
                 }
                 if (append_window)
                 {

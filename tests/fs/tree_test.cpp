@@ -930,6 +930,7 @@ void append_windows()
             return;
         }
         refuses(errc::invalid, [&] { fs.enable_append_batching(false, 2_MiB); });
+        refuses(errc::invalid, [&] { fs.enable_append_batching(true, 0, true, true); });
         for (const auto bytes : {1_MiB, 2_MiB + 4096, 9_MiB})
         {
             refuses(errc::invalid, [&] { fs.enable_append_batching(true, bytes); });
@@ -983,14 +984,52 @@ void append_windows()
     );
 }
 
-void append_window_cuts(unsigned mib)
+// A 12 MiB logical zone takes an 8 MiB window and a 4 MiB tail.
+// Failure on the shorter drain rolls back exactly the unacknowledged call.
+void aligned_append_failure()
+{
+    v9_rig rig({raid_layout::raid10, 4}, 12, 128_MiB, {4096, 2048, 1536, 0, 0});
+    auto counts = std::make_shared<native_io_counts>();
+    rig.devices[3] = std::make_shared<counted_zoned_device>(rig.devices[3], counts);
+    auto a = rig.create(8);
+    a->create_volume("v", 8);
+    shora_fs fs(*a, "v", mode::format, 8192, 3);
+    fs.enable_append_batching(true, 8_MiB, true, true);
+    const auto ino = fs.create("aligned").ino;
+    const byte_buffer data(1_MiB, 0x5a);
+    for (unsigned i = 0; i < 8; ++i)
+    {
+        fs.write(ino, i * 1_MiB, data);
+    }
+    fs.sync();
+    for (unsigned i = 8; i < 11; ++i)
+    {
+        fs.write(ino, i * 1_MiB, data);
+    }
+    check(fs.stats().written == 8_MiB && fs.stat(ino)->size == 11_MiB, "unexpected short window");
+    counts->before_write = [] { throw error(errc::io, "failed last member at boundary"); };
+    rejects([&] { fs.write(ino, 11_MiB, data); });
+    check(a->poisoned() && fs.stat(ino)->size == 11_MiB, "failed short publication kept wrong suffix");
+    rejects([&] { fs.sync(); });
+    auto cut = rig.fork(power_cut_policy::persist_all);
+    auto reader = cut.open(false);
+    shora_fs cold(*reader, "v", mode::check);
+    check(
+        cold.stat(ino)->size == 8_MiB && cold.read(ino, 0, 8_MiB) == byte_buffer(8_MiB, 0x5a),
+        "failed short publication changed durable prefix"
+    );
+}
+
+void append_window_cuts(unsigned mib, bool align = false)
 {
     // An acknowledged prefix, followed by one atomic extension.
     // Neither the buffered prefix of that extension nor mixed contents
     // may reappear independently after a cut.
     const bool large = mib == 8;
-    const auto blocks = large ? 2048U : 1024U;
-    v9_rig rig({raid_layout::raid10, 4}, 12, 128_MiB, {4096, blocks, blocks, 0, 0});
+    const bool partial = align && mib == 4;
+    const auto blocks = large || partial ? 2048U : align ? 512U : 1024U;
+    const auto layout = partial ? raid_layout::raid5 : raid_layout::raid10;
+    v9_rig rig({layout, 4}, 12, 128_MiB, {4096, blocks, blocks, 0, 0});
     const auto window = mib * 1_MiB;
     byte_buffer expected(window + 1_MiB, 0x56);
     for (unsigned i = 0; i <= mib; ++i)
@@ -1020,7 +1059,15 @@ void append_window_cuts(unsigned mib)
         }
         auto a = image.open();
         shora_fs fs(*a, "vol", mode::mount);
-        fs.enable_append_batching(true, window, large);
+        if (align)
+        {
+            // Seed the cold stream to 2 MiB without changing the target
+            // file prefix. RAID10 has 2 MiB of space left. RAID5 has
+            // 22 MiB left and realigns the 6 MiB window in 4 MiB.
+            fs.write(fs.create("seed").ino, 0, std::span(expected).first(1_MiB));
+            fs.sync();
+        }
+        fs.enable_append_batching(true, partial ? 6_MiB : align ? 8_MiB : window, large || align, align);
         auto& scheduler = *image.metadata.scheduler;
         for (unsigned i = 1; i < mib; ++i)
         {
@@ -1033,7 +1080,12 @@ void append_window_cuts(unsigned mib)
             fail->event += start;
             scheduler.plan = fail;
         }
+        const auto before = a->concurrency_stats().journal_transactions;
         fs.write(2, window, std::span(expected).last(1_MiB));
+        check(
+            fs.work_counters().append_batches == 1 && a->concurrency_stats().journal_transactions == before,
+            "window needs one publication without a foreground barrier"
+        );
         fs.sync();
         synced = true;
         check(fs.work_counters().append_batches == 1, "one complete append group");
@@ -1448,6 +1500,9 @@ void shorafs_tree_tests()
         writeback_capacity();
         writeback_reservations();
         direct_after_tier_loss();
+        aligned_append_failure();
+        append_window_cuts(2, true);
+        append_window_cuts(4, true);
         append_window_cuts(3);
         append_window_cuts(8);
         cow_budget(true);
