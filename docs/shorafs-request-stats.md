@@ -115,3 +115,32 @@ cancellation, exception unwinding and concurrent aggregation.
 temporary file members with and without FIFO, timer, trace and read-only
 mode. Add `--prepare-only` on hosts without FUSE to check CLI rejection
 and array and filesystem preparation only.
+
+## Checking a complete sequence
+
+The [S6 window collector](../benchmarks/hc620/s6windows.py) opens and
+samples each named phase on an otherwise idle mount. Include the warm
+pass, reclamation, any final file read and all syncs in the sequence.
+Use a separate admin client and wait for the driver inside each context.
+The first window must start at generation one.
+
+```python
+from s6windows import Windows, audit
+
+windows = Windows(shora, admin_socket, timeout=30)
+with windows.phase("read"):
+    run_read_and_wait()
+with windows.phase("write"):
+    run_write_and_sync()
+# Finish unmount and parse the daemon's complete JSON statistics here.
+phases = audit(windows.rows, unmount_stats, ["read", "write"])
+assert phases["read"]["read"]["count"] > 0
+assert phases["write"]["write"]["count"] > 0
+```
+
+A failed phase invalidates the sequence. The verifier reconciles sums,
+maxima, the exact worst callback and transport counts with the lifetime
+report. It rejects active or crossed boundaries. Empty phases and zero
+ring coverage can be valid. Each workload must also verify its own
+expected operation mix, data volume and actual transport use. The
+collector cannot establish file integrity or storage durability.
