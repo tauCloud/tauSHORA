@@ -61,6 +61,20 @@ class Maintenance(unittest.TestCase):
         self.write(trace.FIELDS)
         self.assertNotIn("fair", trace.verify(self.csv)[0])
 
+    def test_summary_preserves_batch_boundaries(self):
+        self.rows[0].update(sync_wait_us=960_000, total_ms=2000, MiB_s=8)
+        self.rows[1].update(sync_hold_us=990_000, sync_us=980_000)
+        self.rows[3].update(request_p99_us=150)
+        self.write()
+        summary = trace.metrics(trace.verify(self.csv, 6))
+        self.assertEqual((summary["mode"], summary["updates"], summary["gc_batches"]), ("adaptive", 24576, 1))
+        self.assertEqual(summary["MiB_s"], round(96 / 7, 4))
+        self.assertEqual(summary["worst_batch_p99_ms"], 0.15)
+        self.assertEqual(summary["gc_median_batch_p99_ms"], 0.13)
+        self.assertEqual((summary["sync_max_ms"], summary["sync_ge_s"]), (1010.01, 1))
+        self.assertEqual((summary["sync_service_max_ms"], summary["sync_service_ge_s"]), (980, 0))
+        self.assertEqual((summary["worker_resets"], summary["sync_blocking"]), (0, 1))
+
     def test_schema_and_configuration(self):
         for fields in (trace.FIELDS[:-1], trace.FIELDS + ["extra"], trace.FIELDS + ["batch"],
                        trace.FIELDS[::-1], trace.FIELDS + trace.QUEUE[:-1]):

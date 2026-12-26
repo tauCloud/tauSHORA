@@ -4,6 +4,8 @@ import argparse
 import csv
 import math
 import re
+import statistics
+import sys
 from pathlib import Path
 
 MIB = 1 << 20
@@ -157,13 +159,59 @@ def summarize(rows):
     return f"{mode} {len(rows)} batches {rate:.3f} MiB/s {peaks}"
 
 
+def metrics(rows):
+    """One verified run. The available percentiles are per batch."""
+    def total(key):
+        return sum(row[key] for row in rows)
+
+    def peak(key):
+        return max(row[key] for row in rows)
+
+    def ms(value):
+        return round(value / 1000, 6)
+
+    first = rows[0]
+    mode = "adaptive" if first.get("adaptive") else "fair" if first.get("fair") else "raw"
+    sync = [r["sync_wait_us"] + r["sync_hold_us"] for r in rows]
+    gc = [r for r in rows if any(r[a + "_slices"] or r[a + "_blocking"] for a in ACTORS)]
+    result = dict(
+        hot=first["hot"], writers=first["writers"], mode=mode, batches=len(rows),
+        updates=total("calls"), live_bytes=first["live"],
+        MiB_s=round(16000 * len(rows) / total("total_ms"), 4),
+        gc_batches=len(gc),
+        gc_median_batch_p99_ms=ms(statistics.median(r["request_p99_us"] for r in gc)) if gc else "",
+        worst_batch_p99_ms=ms(peak("request_p99_us")),
+        request_max_ms=ms(peak("request_max_us")), request_ge_s=total("request_ge_s"),
+        wait_max_ms=ms(peak("wait_max_us")), wait_ge_s=total("wait_ge_s"),
+        hold_max_ms=ms(peak("hold_max_us")), hold_ge_s=total("hold_ge_s"),
+        sync_max_ms=ms(max(sync)), sync_ge_s=sum(s >= 1e6 for s in sync),
+        sync_service_max_ms=ms(peak("sync_us")), sync_service_ge_s=sum(r["sync_us"] >= 1e6 for r in rows),
+        max_peers=peak("max_peers"), gc_plan_ms=ms(total("gc_plan_us")), gc_audit_ms=ms(total("gc_audit_us")),
+    )
+    for actor in ACTORS:
+        for metric in ("resets", "blocking", "moved", "drained"):
+            key = f"{actor}_{metric}"
+            result[key] = total(key)
+    return result
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--batches", type=int)
+    parser.add_argument("--csv", action="store_true", help="emit one summary row per verified trace")
     parser.add_argument("traces", type=Path, nargs="+")
     args = parser.parse_args()
+    records = []
     for path in args.traces:
         try:
-            print(path.name, summarize(verify(path, args.batches)))
+            verified = verify(path, args.batches)
+            if args.csv:
+                records.append(dict(trace=path.as_posix(), **metrics(verified)))
+            else:
+                print(path.name, summarize(verified))
         except (ValueError, OSError, OverflowError, csv.Error) as exc:
             parser.error(f"{path.name} {exc}")
+    if args.csv:
+        writer = csv.DictWriter(sys.stdout, fieldnames=list(records[0]), lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(records)

@@ -36,3 +36,20 @@ For two or more foreground writers, try the same run with neither queue option, 
 - `pending_peak` is a cumulative high-water mark and `passes` counts grace-period admissions in each batch. A pass need not win the mutex. `gate` measures admission up to the instant the caller may attempt the owner lock. `guard` measures the remaining acquisition time including queue departure. Both intervals are part of `wait`. They have separate distributions, so their P99s should not be added.
 - `peers_p99` and `max_peers` count other completed writes between a request's initial sample and acquiring the guard. `peers_ge_writers` counts calls seeing at least as many peer completions as there are writers. The initial sample precedes enqueuing, so preemption there can raise even strict FIFO results above the number of competing writers.
 - To verify a trace, pair `name.csv` with `name.log` captured from stderr. Run `python3 benchmarks/shorafs_maintenance.py --batches 8 name.csv` for an eight-batch run. The verifier accepts both the original columns and the extended queue columns. It checks counter reconciliation, latency bounds, configuration, batch count and the cacheless readback log. These particular traces recover full sealed zones and publish page-aligned updates. Revisit the space equation before using it for partial-zone recovery.
+
+## Comparing complete runs
+
+Use `python3 benchmarks/shorafs_maintenance.py --csv --batches 96 *.csv`
+on a directory of full traces. The command checks every trace and its
+recovery log before emitting the first row. It retains the input path,
+so use relative paths when publishing a comparison.
+
+Each summary uses the total bytes divided by total batch time.
+`gc_median_batch_p99_ms` takes the median of the batch write P99s for
+batches with at least one GC slice or blocking collection by any actor.
+`worst_batch_p99_ms` uses the largest batch P99 in the whole trace.
+The trace does not contain a pooled request P99. `sync_max_ms` and
+`sync_ge_s` use the sum of the guard wait and hold for each individual
+sync. `sync_service_max_ms` and `sync_service_ge_s` use the filesystem
+call alone. Request wait and hold exceedances can overlap. Moved and
+drained totals are bytes and GC planning and audit times are cumulative.
