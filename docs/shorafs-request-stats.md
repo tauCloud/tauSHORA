@@ -144,3 +144,5 @@ report. It rejects active or crossed boundaries. Empty phases and zero
 ring coverage can be valid. Each workload must also verify its own
 expected operation mix, data volume and actual transport use. The
 collector cannot establish file integrity or storage durability.
+
+[The nine-phase sequence](s6-sequence.md) retains one mount across warmup, reclamation, six jobs and a final digest.

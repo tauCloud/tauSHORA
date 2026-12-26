@@ -142,3 +142,5 @@ b35edf84b8d6d8ad0e1735d8c507a2f06aac81ab46c283da76475a3d134850dc  shorafs
 6dc650e993fa28767a316e9a2ea40331941d57c2a8f9534650aa9d223b296308  fio
 b9bf9d1463a63a53512e473f3589e66097eb6d40981d6059af231b6ef251a3b9  vmlinuz-7.0.0-44-generic
 ```
+
+Use the [continuous sequence](s6-sequence.md) to preserve cache and placement history across jobs.
