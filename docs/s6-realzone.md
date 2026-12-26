@@ -136,3 +136,20 @@ The new byte limit helps when larger extents fill a slice earlier.
 Peak sync was 1.16 s on the hot trace and 4.69 s on uniform overwrites.
 Both still have multi-second batches. Verify the paired runs with
 `python3 benchmarks/shorafs_realzone.py --batches 96 benchmarks/results/s6-longgc-*.txt`.
+
+The [warm-page lookup repeat](../benchmarks/results/s6-longgc-lookup.txt)
+at `7cf7308` also matched all 45 fields in both traces and passed both
+19 GiB cold reads. The [slot microbenchmark](shorafs-tree.md) isolates
+CPU work. End-to-end rates on the shared host moved in opposite directions.
+The counts below use the single sync at the end of each 16 MiB batch.
+
+| Workload | Revision | MiB/s | Longest sync (s) | Syncs ≥1 s / 96 | Batches ≥1 s / 96 | Blocking collections |
+|---|---|---:|---:|---:|---:|---:|
+| Hot | `1b4136b` | 23.72 | 1.160 | 2 | 13 | 4 |
+| Hot | `7cf7308` | 30.49 | 0.913 | 0 | 9 | 4 |
+| Uniform | `1b4136b` | 9.16 | 4.685 | 28 | 52 | 43 |
+| Uniform | `7cf7308` | 8.84 | 4.188 | 27 | 51 | 43 |
+
+The hot trace still took up to 1.68 s per batch. Moving records and
+auditing ownership during uniform collection still blocked progress.
+Repeated runs are needed to estimate the timing effect under contention.
