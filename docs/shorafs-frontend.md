@@ -11,6 +11,7 @@ command in the emulator example with the following command.
 | Option | Default | Limit |
 |---|---:|---|
 | `--workers N` | 1 | 1–32 FUSE workers. Multiple workers require libfuse 3.12 or newer. |
+| [`--fair-requests`](s6-fair-requests.md) | off | Order foreground callbacks at the guard with 2–32 workers. |
 | `--read-ahead BYTES` | 0 | A 4 KiB multiple through 8 MiB. Zero disables the window. |
 
 ## Ordering and memory

@@ -1,8 +1,10 @@
 #include <tau/shora/fs/jobs.hpp>
 #include <tau/shora/fs/maintenance.hpp>
+#include "../../apps/shorafs/fair_requests.hpp"
 #include "../support/cases.hpp"
 #include "../support/v9.hpp"
 
+#include <atomic>
 #include <future>
 
 namespace tau::shora::test
@@ -224,10 +226,93 @@ void scrub(raid_layout layout)
     restore(r.rig.fork(power_cut_policy::drop_all), r, kind::idle, false);
 }
 
+// Inject an interrupt in the middle of the queue while the first waiter is
+// blocked on maintenance. A failed acquisition must also pass its turn.
+void fair_admission(bool fail_first)
+{
+    struct guard
+    {
+        std::mutex mutex;
+        bool fail = false;
+
+        std::unique_lock<std::mutex> acquire()
+        {
+            std::unique_lock lock(mutex);
+            if (std::exchange(fail, false))
+            {
+                throw error(errc::io, "injected maintenance failure");
+            }
+            return lock;
+        }
+    } owner;
+
+    cli::fair_requests queue;
+    std::atomic<bool> cancel = false;
+    std::vector<unsigned> order;
+    std::array<std::future<int>, 5> tasks;
+    auto blocked = owner.acquire();
+    owner.fail = fail_first;
+    bool queued = true;
+    for (unsigned i = 0; i < tasks.size(); ++i)
+    {
+        tasks[i] = std::async(
+            std::launch::async,
+            [&, i]
+            {
+                try
+                {
+                    auto guard = queue.acquire(owner, [&] { return i == 2 && cancel.load(); });
+                    if (!guard.owns_lock())
+                    {
+                        return 1;
+                    }
+                    order.push_back(i);
+                    return 0;
+                }
+                catch (const error& e)
+                {
+                    if (e.code != errc::io)
+                    {
+                        throw;
+                    }
+                    return 2;
+                }
+            }
+        );
+        const auto deadline = std::chrono::steady_clock::now() + 5s;
+        while (queue.pending() != i + 1 && std::chrono::steady_clock::now() < deadline)
+        {
+            std::this_thread::sleep_for(1ms);
+        }
+        queued = queued && queue.pending() == i + 1;
+    }
+    cancel = true;
+    const bool canceled = tasks[2].wait_for(5s) == std::future_status::ready;
+    blocked.unlock();
+    for (unsigned i = 0; i < tasks.size(); ++i)
+    {
+        const int expected = i == 2 ? 1 : (i == 0 && fail_first ? 2 : 0);
+        check(tasks[i].get() == expected, "unexpected queue result");
+    }
+    check(
+        queued && canceled && !queue.pending() && queue.peak() == tasks.size(),
+        "canceling a queued callback must not wait for maintenance"
+    );
+    check(
+        order == (fail_first ? std::vector<unsigned>{1, 3, 4} : std::vector<unsigned>{0, 1, 3, 4}),
+        "survivors retain arrival order"
+    );
+    check(!queue.acquire(owner, [] { return true; }).owns_lock(), "canceled head took ownership");
+    rejects([&] { (void)queue.acquire(owner, []() -> bool { throw error(errc::io, "interruption probe failed"); }); });
+    auto lock = queue.acquire(owner, [] { return false; });
+    check(lock.owns_lock() && !queue.pending(), "admitted callback retained its turn");
+}
+
 // Foreground requests waiting for the enrollment fence must release
 // ownership and be woken by either a failure or a mount shutdown.
-void interrupt(bool shutdown, fault_kind fault)
+void interrupt(bool shutdown, fault_kind fault, bool fair = false)
 {
+    cli::fair_requests queue;
     mounted_rig r(raid_layout::raid5);
     auto& fs = *r.mount;
     fs_maintenance owner(fs);
@@ -242,7 +327,7 @@ void interrupt(bool shutdown, fault_kind fault)
         std::launch::async,
         [&]
         {
-            auto lock = owner.acquire();
+            auto lock = fair ? queue.acquire(owner, [] { return false; }) : owner.acquire();
             waiting.set_value();
             try
             {
@@ -256,6 +341,14 @@ void interrupt(bool shutdown, fault_kind fault)
         }
     );
     waiting.get_future().get();
+    if (fair)
+    {
+        auto read = queue.acquire(owner, [] { return false; });
+        check(
+            !queue.pending() && jobs.status().enrolling && fs.read(r.ino, 0, r.expected.size()) == r.expected,
+            "a waiting writer must release both FIFO admission and filesystem ownership"
+        );
+    }
     {
         auto lock = owner.acquire();
         if (shutdown)
@@ -506,6 +599,10 @@ void shorafs_job_tests()
     replacement(raid_layout::raid6);
     scrub(raid_layout::stripe);
     scrub(raid_layout::raid5);
+    fair_admission(false);
+    fair_admission(true);
+    interrupt(true, fault_kind::io_error, true);
+    interrupt(false, fault_kind::io_error, true);
     interrupt(true, fault_kind::io_error);
     for (auto kind : {fault_kind::io_error, fault_kind::crash_after, fault_kind::torn, fault_kind::dropped})
     {

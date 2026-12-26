@@ -10,6 +10,7 @@
 #include <tau/shora/io/engine.hpp>
 #include "admin.hpp"
 #include "attributes.hpp"
+#include "fair_requests.hpp"
 
 #include <array>
 #include <cerrno>
@@ -43,6 +44,7 @@ struct mount_state
     std::map<fuse_ino_t, unsigned> open;
     std::map<std::uint64_t, std::vector<shora_fs::file>> listings;
     fs_read_ahead window;
+    cli::fair_requests* fair = nullptr;
     std::uint64_t handle = 0;
     bool trace = false;
 
@@ -76,14 +78,26 @@ struct mount_state
     }
 };
 
+enum class interruption
+{
+    allowed,
+    finish_close
+};
+
 template <class F>
-void request(fuse_req_t req, F fn, bool writes = false) noexcept
+void request(fuse_req_t req, F fn, bool writes = false, interruption policy = interruption::allowed) noexcept
 {
     try
     {
         auto& state = *static_cast<mount_state*>(fuse_req_userdata(req));
         const auto entered = state.trace ? monotonic_ns() : 0;
-        auto hold = state.maintenance.acquire();
+        const auto interrupted = [&] { return policy == interruption::allowed && fuse_req_interrupted(req); };
+        auto hold = state.fair ? state.fair->acquire(state.maintenance, interrupted) : state.maintenance.acquire();
+        if (!hold.owns_lock())
+        {
+            fuse_reply_err(req, EINTR);
+            return;
+        }
         if (writes && state.fs.writable())
         {
             // Enrollment can release hold. Wait before resolving a handle
@@ -91,6 +105,13 @@ void request(fuse_req_t req, F fn, bool writes = false) noexcept
             fs_jobs(state.fs).wait_writable(hold);
         }
         state.fs.require_live();
+        // An interrupt can arrive while acquiring the maintenance guard
+        // or waiting for enrollment. Never cancel after mutation begins.
+        if (state.fair && interrupted())
+        {
+            fuse_reply_err(req, EINTR);
+            return;
+        }
         if (state.trace)
         {
             state.entered = entered;
@@ -509,7 +530,9 @@ fuse_lowlevel_ops operations()
             {
                 state.listings.erase(fi->fh);
                 fuse_reply_err(req, 0);
-            }
+            },
+            false,
+            interruption::finish_close
         );
     };
     ops.readdir = [](fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, fuse_file_info* fi)
@@ -610,7 +633,9 @@ fuse_lowlevel_ops operations()
             {
                 release(state, ino);
                 fuse_reply_err(req, 0);
-            }
+            },
+            false,
+            interruption::finish_close
         );
     };
     ops.read = [](fuse_req_t req, fuse_ino_t ino, size_t n, off_t off, fuse_file_info* fi)
@@ -802,6 +827,7 @@ struct frontend_options
 {
     bool trace = false;
     unsigned workers = 1;
+    std::unique_ptr<cli::fair_requests> fair;
     std::size_t read_ahead = 0;
     std::string admin;
 };
@@ -817,6 +843,7 @@ fs_read_ahead::statistics serve(
 {
     mount_state state{fs, fs_maintenance(fs), {}, {}, fs_read_ahead(options.read_ahead)};
     state.trace = options.trace;
+    state.fair = options.fair.get();
     cli::fs_admin service(fs, state.maintenance, array, volume, physical, options.admin, directory);
 #if FUSE_VERSION >= 312
     std::unique_ptr<fuse_loop_config, decltype(&fuse_loop_cfg_destroy)> pool(
@@ -1024,6 +1051,11 @@ int main(int argc, char** argv)
             {
                 frontend.trace = true;
             }
+            else if (op == "mount" && option == "--fair-requests")
+            {
+                require(!frontend.fair, errc::invalid, "duplicate --fair-requests");
+                frontend.fair = std::make_unique<cli::fair_requests>();
+            }
             else if (option == "--workers" && first < argc)
             {
                 const auto count = number(argv[first++]);
@@ -1061,6 +1093,7 @@ int main(int argc, char** argv)
                 throw error(errc::invalid, "unknown or incomplete mount option");
             }
         }
+        require(!frontend.fair || frontend.workers > 1, errc::invalid, "--fair-requests requires --workers 2..32");
         require(!append_window || pipeline, errc::invalid, "--append-window-mib requires --pipeline-writes");
         require(
             !cache_edits || (scratch_bytes >= 1_MiB && scratch_bytes % 4_KiB == 0 && pipeline),
@@ -1101,7 +1134,7 @@ int main(int argc, char** argv)
             "[--stripe-stage "
             "NEW_FILE BYTES] "
             "[--batch-appends|--pipeline-writes [--append-window-mib N]] "
-            "[--pace-resets] [--trace-requests] [--workers N] [--read-ahead BYTES] MEMBERS..."
+            "[--pace-resets] [--trace-requests] [--workers N] [--fair-requests] [--read-ahead BYTES] MEMBERS..."
         );
         const bool writable = op != "check" && !read_only;
         std::vector<std::string> paths(argv + first, argv + argc);
@@ -1233,12 +1266,17 @@ int main(int argc, char** argv)
                 const auto io = array.concurrency_stats();
                 const auto tree = fs.tree_stats();
                 auto r = external ? external->stats() : record_cache::statistics{};
-                std::cerr << R"({"workers":)" << frontend.workers << R"(,"read_ahead_bytes":)" << frontend.read_ahead
-                          << R"(,"split_cache_bytes":)" << tree.split_cache_bytes << R"(,"split_cache_hits":)"
-                          << tree.split_cache_hits << R"(,"split_cache_misses":)" << tree.split_cache_misses
-                          << R"(,"split_cache_rejects":)" << tree.split_cache_rejects << R"(,"read_ahead_hits":)"
-                          << window.hits << R"(,"read_ahead_fills":)" << window.fills << R"(,"read_ahead_served":)"
-                          << window.served << R"(,"read_ahead_peak":)" << window.peak << R"(,"read_ahead_fallbacks":)"
+                std::cerr << R"({"workers":)" << frontend.workers;
+                if (frontend.fair)
+                {
+                    std::cerr << R"(,"fair_requests":1,"request_queue_peak":)" << frontend.fair->peak();
+                }
+                std::cerr << R"(,"read_ahead_bytes":)" << frontend.read_ahead << R"(,"split_cache_bytes":)"
+                          << tree.split_cache_bytes << R"(,"split_cache_hits":)" << tree.split_cache_hits
+                          << R"(,"split_cache_misses":)" << tree.split_cache_misses << R"(,"split_cache_rejects":)"
+                          << tree.split_cache_rejects << R"(,"read_ahead_hits":)" << window.hits
+                          << R"(,"read_ahead_fills":)" << window.fills << R"(,"read_ahead_served":)" << window.served
+                          << R"(,"read_ahead_peak":)" << window.peak << R"(,"read_ahead_fallbacks":)"
                           << window.fallbacks << R"(,"gc_reads":)" << p.gc_reads << R"(,"gc_extents":)" << p.gc_extents
                           << R"(,"gc_dense_turns":)" << p.gc_dense_turns << R"(,"gc_paced_turns":)" << p.gc_paced_turns
                           << R"(,"gc_stream_turns":)" << p.stream_turns << R"(,"gc_spare_writes":)" << p.gc_spare_writes
