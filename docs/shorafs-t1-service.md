@@ -1,5 +1,7 @@
 # Small random-write service in shoraFS
 
+[Paired tests at 95% occupancy](s6-staged-pairs.md) · [中文实测](s6-staged-pairs.zh-CN.md)
+
 A 512 MiB file staging area reached 10 MiB of dirty data in the first
 S6 T1 run. The limit was set by scheduling. On stages of at least
 16 MiB, background service starts at an initial 8 MiB watermark or

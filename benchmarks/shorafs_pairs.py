@@ -88,25 +88,72 @@ def summary(group, runs):
     return record
 
 
-def compare(experiment, path):
+def tails(group, runs):
+    """Count calls, pooling by address range and arm without pooling P99s."""
+    region, arm = group
+    samples = [(name, row) for name, rows in sorted(runs) for row in rows]
+    rows = [r for _, r in samples]
+
+    def elapsed(r):
+        return r["sync_wait_us"] + r["sync_hold_us"]
+
+    def ms(us):
+        return round(us / 1000, 6)
+
+    def gc(r):
+        return any(r[a + "_slices"] or r[a + "_blocking"] for a in trace.ACTORS)
+
+    slow = [r for r in rows if elapsed(r) >= 1e6]
+    write_id, w = max(samples, key=lambda pair: pair[1]["request_max_us"])
+    sync_id, s = max(samples, key=lambda pair: elapsed(pair[1]))
+    out = dict(region=region, variant=arm, runs=len(runs), writes=sum(r["calls"] for r in rows),
+               syncs=len(rows), worst_batch_p99_ms=ms(max(r["request_p99_us"] for r in rows)),
+               request_max_ms=ms(w["request_max_us"]), request_trace=write_id, request_batch=w["batch"],
+               sync_max_ms=ms(elapsed(s)), sync_trace=sync_id, sync_batch=s["batch"])
+    for key in ("request_ge_s", "wait_ge_s", "hold_ge_s", "worker_resets", "writer_resets",
+                "writer_blocking", "sync_resets", "sync_blocking"):
+        out[key] = sum(r[key] for r in rows)
+    # One invocation per batch. A blocking collection can involve many
+    # slices. Count the containing call once, including in the slow subset.
+    out.update(sync_ge_s=len(slow), slow_sync_service_ge_s=sum(r["sync_us"] >= 1e6 for r in slow),
+               slow_sync_blocking=sum(bool(r["sync_blocking"]) for r in slow),
+               slow_sync_gc=sum(bool(r["sync_gc"]) for r in slow),
+               slow_sync_no_batch_gc=sum(not gc(r) for r in slow))
+    for part in ("gate", "guard", "hold"):
+        out["worst_request_" + part + "_ms"] = ms(w["worst_request_" + part + "_us"])
+    for part in ("wait", "hold"):
+        out["worst_sync_" + part + "_ms"] = ms(s["sync_" + part + "_us"])
+    for part in ("drain", "barrier", "checkpoint", "cpu"):
+        out["worst_sync_" + part + "_ms"] = s["sync_" + part + "_ns"] / 1e6
+    return out
+
+
+def compare(experiment, path, *, by_region=False):
     expected = schedule(experiment)
     groups = {}
     batches = 16 if experiment == "small-gc" else 96
     for filename, rows in trace.traces(path, batches):
         name = Path(filename).stem
         profile, cache, arm, index = validate(experiment, name, rows, expected)
-        groups.setdefault((profile, cache, arm), []).append((index, name, trace.metrics(rows)))
+        if by_region:
+            region = "hot" if profile[0] == "h" else "uniform"
+            groups.setdefault((region, arm), []).append((name, rows))
+        else:
+            groups.setdefault((profile, cache, arm), []).append((index, name, trace.metrics(rows)))
     trace.check(not expected, f"missing traces {', '.join(sorted(expected))}")
-    return [summary(group, groups[group]) for group in sorted(groups)]
+    aggregate = tails if by_region else summary
+    return [aggregate(group, groups[group]) for group in sorted(groups)]
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("experiment", choices=EXPERIMENTS)
     parser.add_argument("archive", type=Path)
+    parser.add_argument("--tails", action="store_true",
+                        help="pool slow-call counts by address range, preserving each peak's timing breakdown")
     args = parser.parse_args()
     try:
-        data = compare(args.experiment, args.archive)
+        data = compare(args.experiment, args.archive, by_region=args.tails)
     except (ValueError, OSError, OverflowError, csv.Error, zipfile.BadZipFile, RuntimeError) as exc:
         parser.error(str(exc))
     writer = csv.DictWriter(sys.stdout, fieldnames=list(data[0]), lineterminator="\n")

@@ -8,6 +8,35 @@ import shorafs_pairs as pairs
 
 
 class Schedules(unittest.TestCase):
+    def test_tails_by_region(self):
+        row = dict(calls=4096, batch=1, request_p99_us=200, request_max_us=1_200_000,
+                   request_ge_s=2, wait_ge_s=1, hold_ge_s=0,
+                   worst_request_gate_us=1_100_000, worst_request_guard_us=90_000,
+                   worst_request_hold_us=10_000, sync_wait_us=400_000, sync_hold_us=600_000,
+                   sync_us=500_000, sync_gc=0, sync_drain_ns=400_000_000,
+                   sync_barrier_ns=10, sync_checkpoint_ns=10_000, sync_cpu_ns=400)
+        for actor in pairs.trace.ACTORS:
+            for field in ("resets", "blocking", "slices"):
+                row[actor + "_" + field] = 0
+        slow = dict(row, request_max_us=500, request_ge_s=0, wait_ge_s=0, batch=2,
+                    worst_request_gate_us=0, worst_request_guard_us=100, worst_request_hold_us=400,
+                    sync_wait_us=1, sync_hold_us=1_800_000, sync_us=1_700_000,
+                    sync_drain_ns=1_600_000_000, sync_gc=1, sync_slices=3, sync_blocking=2)
+        other = dict(row, worker_slices=2, batch=3)
+        fast = dict(row, sync_hold_us=599_999, batch=4)
+        pooled = pairs.tails(("uniform", "new"), [("b", [slow, other]), ("a", [row, fast])])
+        self.assertEqual((pooled["runs"], pooled["writes"], pooled["syncs"]), (2, 16384, 4))
+        self.assertEqual((pooled["request_trace"], pooled["request_batch"], pooled["request_ge_s"],
+                          pooled["worst_request_gate_ms"]), ("a", 1, 6, 1100))
+        self.assertEqual((pooled["sync_trace"], pooled["sync_batch"], pooled["sync_max_ms"],
+                          pooled["worst_sync_drain_ms"]), ("b", 2, 1800.001, 1600))
+        self.assertEqual((pooled["sync_ge_s"], pooled["slow_sync_service_ge_s"],
+                          pooled["slow_sync_blocking"], pooled["slow_sync_gc"],
+                          pooled["slow_sync_no_batch_gc"]), (3, 1, 1, 1, 1))
+        with patch.object(pairs.trace, "traces", return_value=[]):
+            with self.assertRaisesRegex(ValueError, "missing traces"):
+                pairs.compare("lead", Path("missing"), by_region=True)
+
     def test_design(self):
         for exp, size in zip(pairs.EXPERIMENTS, (32, 64, 64, 8, 64, 64), strict=True):
             with self.subTest(exp=exp):
