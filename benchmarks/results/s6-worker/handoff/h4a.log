@@ -1,0 +1,3 @@
+GC resets=5 moved=1516027904 blocked=0 worker drains=3105
+PASS 393216 updates, all 20401094656 bytes after cache loss
+Elapsed 95.88s peak 5977396KiB

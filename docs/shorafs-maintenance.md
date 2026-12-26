@@ -4,6 +4,10 @@
 
 This benchmark uses only sparse in-memory v9 members. Timings include the simulated storage operations and host scheduling. No HC620 seek time, Optane service time, FUSE request queue or physical durability is modeled.
 
+The [24 full traces](s6-worker.md) compare the original scheduler,
+worker handoff and checked tree decoder at 95% logical occupancy.
+The [Chinese report](s6-worker.zh-CN.md) includes the same timing boundaries.
+
 ## Running it
 
 Build with the benchmark targets enabled and the normal write-back policy. Keep stdout and stderr together as a trace and a recovery log. A successful run requires exit status zero and the final cache-loss PASS line.

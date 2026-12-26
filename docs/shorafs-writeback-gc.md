@@ -80,6 +80,10 @@ is part of the reported guard acquisition time.
 
 ## Regression coverage
 
+See the [19 GiB maintenance thread results](s6-worker.md) for the
+frequency of blocking collections, lock waits and slow syncs under
+the different foreground admission policies.
+
 The [dense writeback case](../tests/fs/gc_test.cpp) uses four simulated
 RAID10 members and 64 MiB logical zones. A 19 MiB margin beyond the
 candidate must start early work. A 24 MiB margin must let the dirty
