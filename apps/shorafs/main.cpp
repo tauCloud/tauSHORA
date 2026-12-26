@@ -901,7 +901,12 @@ fuse_lowlevel_ops operations()
             req,
             [&](mount_state& state, auto)
             {
-                state.fs.sync();
+                // A read-only session has no writes of its own. The request
+                // guard still checks liveness for both files and directories.
+                if (state.fs.writable())
+                {
+                    state.fs.sync();
+                }
                 state.finish(req, 'S');
                 return fuse_reply_err(req, 0);
             },

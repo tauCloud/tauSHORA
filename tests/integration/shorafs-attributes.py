@@ -220,6 +220,13 @@ def run(directory):
             for path, attrs in expected.items():
                 require(snapshot(path) == attrs, f"attributes changed on remount for {path}")
             require(final.read_bytes() == b"payl", "remount content")
+            with final.open("rb") as source:
+                os.fsync(source.fileno())
+            directory_fd = os.open(final.parent, os.O_RDONLY | os.O_DIRECTORY)
+            try:
+                os.fsync(directory_fd)
+            finally:
+                os.close(directory_fd)
             require(snapshot(final) == expected[final], "read-only mount advanced atime")
             try:
                 final.chmod(0o600)
