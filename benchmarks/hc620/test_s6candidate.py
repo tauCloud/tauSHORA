@@ -3,7 +3,11 @@
 from copy import deepcopy
 import csv
 import io
+import json
 from pathlib import Path
+import subprocess
+import sys
+import tempfile
 import unittest
 from unittest.mock import patch
 
@@ -182,6 +186,153 @@ class Candidate(unittest.TestCase):
             case["test"]["offset_pages"].reverse()
             with self.assertRaises(RuntimeError):
                 report.one(case)
+
+
+def paired(suites=("cold",), depth=4):
+    cases = []
+    for rep in (1, 2, 3):
+        for suite in suites:
+            for mode in driver.order(rep, suite):
+                for stack in driver.STACKS:
+                    if suite == "recent" and stack != driver.T1:
+                        continue
+                    for d in driver.transports(stack, rep, suite, mode, depth):
+                        c = candidate(stack, rep, suite, mode)
+                        c.update(transport="uring" if d else "classic", configured_cpus=4)
+                        if d:
+                            c["options"] += ["--fuse-uring-depth", str(d)]
+                            stats = c["stats"]
+                            stats.update(fuse_uring_depth=d)
+                            for op in ("read", "write", "sync"):
+                                prefix = f"request_{op}_"
+                                n = stats[prefix + "count"]
+                                stats[prefix + "uring"] = n
+                                stats[prefix + "worst_uring"] = int(n > 0)
+                        cases.append(c)
+    return cases
+
+
+class Transport(unittest.TestCase):
+    def test_unpaired_replay(self):
+        root = Path(__file__).resolve().parents[1] / "results"
+        cases = list(archive.records(root / "s6-candidate.jsonl.gz"))
+        for summary in (False, True):
+            expected = root / ("s6-candidate-summary.csv" if summary else "s6-candidate.csv")
+            self.assertEqual(report.render(cases, summary=summary).encode(), expected.read_bytes())
+        self.assertEqual(driver.transports(driver.T1, 2, "cold", "parallel", None), (None,))
+
+    def test_order_and_counts(self):
+        for i, mode in enumerate(driver.MODES["cold"]):
+            orders = [driver.transports(driver.STACKS[0], rep, "cold", mode, 4) for rep in (1, 2, 3)]
+            self.assertEqual(orders[0], (4, 0) if i % 2 else (0, 4))
+            self.assertEqual(orders[0], orders[1][::-1])
+            self.assertEqual(orders[0], orders[2])
+            self.assertEqual(orders[1], driver.transports(driver.T1, 1, "cold", mode, 4))
+        cases = paired(driver.MODES)
+        self.assertEqual(len(cases), 96)
+        rows = report.audit(cases, compare_transport=4)
+        self.assertEqual(len(rows), 204)
+        self.assertEqual(len(list(report.summarize(rows))), 68)
+        for c in cases:
+            self.assertEqual(c["options"], driver.options(c["stack"], c["suite"], c["mode"],
+                                                        4 if c["transport"] == "uring" else 0))
+
+    def test_cold_summary(self):
+        cases = paired()
+        self.assertEqual(len(cases), 48)
+        for c in cases:
+            if c["transport"] == "uring":
+                # Only the last, slowest repetition has a classic worst read.
+                c["stats"].update(request_read_uring=1024-c["rep"], request_read_worst_uring=int(c["rep"] < 3),
+                                  request_sync_uring=0, request_sync_worst_uring=0)
+        kwargs = dict(suites=["cold"], compare_transport=4)
+        self.assertEqual(len(report.audit(cases, **kwargs)), 96)
+        rows = list(csv.DictReader(io.StringIO(report.render(cases, summary=True, **kwargs))))
+        self.assertEqual(len(rows), 32)
+        for r in rows:
+            read = r["operation"] == "read"
+            self.assertEqual(r["count"], "3072" if read else "3")
+            self.assertEqual(r["worst_rep"], "3")
+            fields = r["fuse_uring_depth"], r["uring"], r["worst_uring"]
+            if r["transport"] == "uring":
+                self.assertEqual(fields, ("4", "3066" if read else "0", "0"))
+            else:
+                self.assertEqual(fields, ("0", "", ""))
+
+    def test_pair_integrity(self):
+        cases = paired()
+        a, b, c, d, *rest = cases
+        for bad in ([b, a, c, d], [a, c, b, d], [a, a, c, d],
+                    [a, dict(b, image="1"*64), c, d], [a, b, dict(c, image="2"*64), dict(d, image="2"*64)],
+                    [a, dict(b, options=a["options"]), c, d], [a, dict(b, configured_cpus=3), c, d],
+                    [candidate(a["stack"], 1, "cold", "default"), b, c, d]):
+            with self.assertRaises(RuntimeError):
+                report.audit(bad + rest, suites=["cold"], compare_transport=4)
+        for depth in (False, 0, None, 3, 33):
+            with self.subTest(depth=depth), self.assertRaises(RuntimeError):
+                report.audit(cases, suites=["cold"], compare_transport=depth)
+        with self.assertRaises(RuntimeError):
+            report.audit(cases[::2], suites=["cold"])
+        with self.assertRaises(RuntimeError):
+            report.audit(cases[:-1], suites=["cold"], compare_transport=4)
+
+    def test_counts_fallback_and_slowest(self):
+        classic, ring = paired()[:2]
+        for key, value in (("fuse_uring_depth", 2), ("request_read_uring", 1025), ("request_read_uring", -1),
+                           ("request_read_uring", False), ("request_read_uring", 0), ("request_read_worst_uring", 0),
+                           ("request_write_uring", 1), ("request_write_worst_uring", 1), ("request_sync_uring", 2),
+                           ("request_sync_worst_uring", True), ("request_sync_worst_uring", 2)):
+            bad = deepcopy(ring)
+            bad["stats"][key] = value
+            with self.subTest(key=key, value=value), self.assertRaises(RuntimeError):
+                report.one(bad, 4)
+        for k in ring["stats"]:
+            if k.endswith("_uring") or k == "fuse_uring_depth":
+                missing = deepcopy(ring)
+                del missing["stats"][k]
+                extra = deepcopy(classic)
+                extra["stats"][k] = 0
+                with self.assertRaises(RuntimeError):
+                    report.one(missing, 4)
+                with self.assertRaises(RuntimeError):
+                    report.one(extra, 0)
+        for c in paired(driver.MODES):
+            if c["transport"] == "uring":
+                for op in ("read", "write"):
+                    if c["stats"][f"request_{op}_count"]:
+                        bad = deepcopy(c)
+                        bad["stats"][f"request_{op}_uring"] = 0
+                        bad["stats"][f"request_{op}_worst_uring"] = 0
+                        with self.assertRaisesRegex(RuntimeError, "no ring traffic"):
+                            report.one(bad, 4)
+
+    def test_ring_queue_and_budget(self):
+        driver.check_budget(32, 16)
+        for depth, cpus in ((1, 513), (33, 1), (0, 4), (4, True), (4, 0), (True, 4), (32, 17)):
+            with self.assertRaises(RuntimeError):
+                driver.check_budget(depth, cpus)
+        ring, classic = [c for c in paired() if c["mode"] == "fair"][:2]
+        classic["stats"]["request_queue_peak"] = ring["stats"]["request_queue_peak"] = 5
+        report.one(ring, 4)
+        with self.assertRaises(RuntimeError):
+            report.one(classic, 0)
+        for key, value in (("request_queue_peak", 21), ("request_queue_peak", True), ("fair_requests", 0),
+                           ("adaptive_requests", 1), ("read_ahead_bytes", 1), ("workers", 3)):
+            with self.assertRaises(RuntimeError):
+                report.one(dict(ring, stats=dict(ring["stats"], **{key: value})), 4)
+
+    def test_cli(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            data = Path(tmp) / "paired.jsonl"
+            data.write_text("".join(json.dumps(c) + "\n" for c in paired(depth=2)))
+            cmd = [sys.executable, "-B", report.__file__, str(data), "--summary", "--suite", "cold",
+                   "--compare-transport"]
+            result = subprocess.run(cmd + ["2"], capture_output=True, text=True, check=True)
+            self.assertEqual(len(result.stdout.splitlines()), 33)
+            for invalid in ("0", "4", "33"):
+                result = subprocess.run(cmd + [invalid], capture_output=True, text=True)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertEqual(result.stdout, "")
 
 
 if __name__ == "__main__":

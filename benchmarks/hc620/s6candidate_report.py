@@ -25,10 +25,12 @@ METRICS = ("MiB_s", "iops", "p99_ms", "max_ms", "wall_ms", "qd_pct", "final_sync
            "repeat_hits", "repeat_iops", "repeat_p99_ms")
 
 
-def timing(stats, op, count, fair, hints):
+def timing(stats, op, count, fair, hints, ring=False):
     prefix = f"request_{op}_"
     t = {k[len(prefix):]: v for k, v in stats.items() if k.startswith(prefix)}
     fields = set(prior.FIELDS) | (set(HINT) if hints else set())
+    if ring:
+        fields.update(("uring", "worst_uring"))
     require(t.keys() == fields and all(type(v) is int and v >= 0 for v in t.values()),
             "unexpected request fields")
     for key in HINT:
@@ -98,15 +100,33 @@ def duration(test, field):
     return value / 1e6
 
 
-def one(case):
+def mode_check(stats, fair, depth, cpus):
+    if not (fair and depth):
+        prior.validate_mode(stats, "fair" if fair else "default")
+        return
+    # io_uring callbacks arrive in addition to the classic workers. Check
+    # the FIFO separately without changing classic dispatch validation.
+    plain = stats.copy()
+    enabled, peak = plain.pop("fair_requests", None), plain.pop("request_queue_peak", None)
+    prior.validate_mode(plain, "default")
+    require(type(enabled) is int and enabled == 1 and type(peak) is int
+            and 1 <= peak <= plain["workers"] + depth * cpus, "invalid ring worker queue")
+
+
+def one(case, depth=None):
     stack, suite, mode, rep = (case[k] for k in ("stack", "suite", "mode", "rep"))
-    require(case["options"] == driver.options(stack, suite, mode), "changed arguments")
+    if depth is None:
+        require("transport" not in case and "configured_cpus" not in case, "unexpected paired record")
+    else:
+        require(case.get("transport") == driver.transport_name(depth), "wrong transport order")
+    require(case["options"] == driver.options(stack, suite, mode, depth), "changed arguments")
     require(case["volume"] == driver.VOLUME and case["layout"] == dispatch.LAYOUT, "wrong volume")
     require(re.fullmatch("[0-9a-f]{64}", case["image"]) and case["after"] == driver.expected(suite)
             and case["seed"] == (None if suite == "write" else driver.expected("cold")), "image or digest mismatch")
     stats, test = case["stats"], case["test"]
     fair, parallel = mode in ("fair", "both"), mode in ("parallel", "both")
-    prior.validate_mode(stats, "fair" if fair else "default")
+    driver.check_transport(stats, suite, depth)
+    mode_check(stats, fair, depth, case.get("configured_cpus"))
     dispatch.clean(stats)
     for key, enabled, value in (("parallel_reads", parallel, 1), ("tier_recent_writes", mode == "recent", 1),
                                 ("defer_band_close", mode in ("defer", "defer4"), 1),
@@ -122,9 +142,7 @@ def one(case):
         require(stats["staged"] == 0, "unexpected file staging")
     require(stats["append_batches"] == (8 if mode == "defer4" else 0)
             and stats["append_bytes"] == (32 * MIB if mode == "defer4" else 0), "unexpected append window")
-    n = len(driver.PAGES)
-    counts = {"write": (0, 32, 1), "cold": (driver.READS, 0, 1), "recent": (2*n, n, 2)}
-    metrics = {op: {} for op in ("read", "write", "sync")}
+    metrics = {op: {} for op in driver.OPS}
     if suite == "recent":
         metrics["read"] = probe(test, stats, mode == "recent")
         metrics["write"]["overwrite_ms"] = duration(test, "write_ns")
@@ -140,42 +158,54 @@ def one(case):
     else:
         metrics["sync"]["final_sync_ms"] = duration(test, "final_ns")
     rows = []
-    for op, count in zip(metrics, counts[suite], strict=True):
-        measured = timing(stats, op, count, fair, parallel and op == "read")
+    for op, count in zip(metrics, driver.CALLBACKS[suite], strict=True):
+        measured = timing(stats, op, count, fair, parallel and op == "read", bool(depth))
         if count:
             row = {k: case[k] for k in KEYS[:-1]}
             row.update(operation=op, rep=rep, queue_peak=stats.get("request_queue_peak", 0),
                        append_batches=stats["append_batches"], append_bytes=stats["append_bytes"])
             row.update({k: metrics[op].get(k) for k in METRICS})
             row.update({k: measured[k] for k in (*prior.FIELDS, *HINT)})
+            if depth is not None:
+                row.update(transport=case["transport"], fuse_uring_depth=depth,
+                           uring=measured.get("uring"), worst_uring=measured.get("worst_uring"))
             rows.append(row)
     return rows
 
 
-def audit(cases, stacks=STACKS, reps=matrix.ROUNDS, suites=driver.MODES):
+def audit(cases, stacks=STACKS, reps=matrix.ROUNDS, suites=driver.MODES, compare_transport=None):
     for requested, allowed in ((stacks, STACKS), (reps, matrix.ROUNDS), (suites, driver.MODES)):
         require(requested and len(set(requested)) == len(requested) and set(requested) <= set(allowed),
                 "invalid selection")
-    expected = {(stack, rep, suite): list(driver.order(rep, suite))
+    expected = {(stack, rep, suite): [
+                    (mode, depth) for mode in driver.order(rep, suite)
+                    for depth in driver.transports(stack, rep, suite, mode, compare_transport)]
                 for stack in stacks for rep in reps for suite in suites
                 if suite != "recent" or stack == driver.T1}
     require(expected and len(cases) == sum(map(len, expected.values())), "incomplete or extra records")
     images, rows = {}, []
-    for case in cases:
+    for index, case in enumerate(cases):
+        if compare_transport is not None:
+            driver.check_budget(compare_transport, case.get("configured_cpus"))
+            require(case["configured_cpus"] == cases[0]["configured_cpus"], "different configured CPU counts")
+            if index % 2:
+                require(all(case[k] == cases[index-1][k] for k in KEYS[:-1] + ("rep",)),
+                        "nonadjacent transport pair")
         for field in ("kernel", "builds", "fio_version"):
             require(case[field] == cases[0][field], "different experimental builds")
         require(case["builds"].keys() == {"shorafs", "shora", "fio"}
                 and all(re.fullmatch("[0-9a-f]{64}", x) for x in case["builds"].values())
                 and case["kernel"] and re.fullmatch(r"fio-3\.\d+", case["fio_version"]), "invalid build record")
         key = case["stack"], case["rep"], case["suite"]
-        require(type(case["rep"]) is int and expected.get(key) and case["mode"] == expected[key].pop(0),
-                "duplicate, unexpected or unordered record")
+        require(type(case["rep"]) is int and expected.get(key), "duplicate or unexpected record")
+        mode, depth = expected[key].pop(0)
+        require(case["mode"] == mode, "unordered record")
         # The two stacks clone the same source in each round. Comparing
         # only within each stack could hide a different input on T1.
         image_key = case["rep"], case["suite"] == "write"
         require(images.setdefault(image_key, case["image"]) == case["image"], "different initial images")
         require(images.get((image_key[0], not image_key[1])) != case["image"], "reused empty image")
-        rows.extend(one(case))
+        rows.extend(one(case, depth))
     require(not any(expected.values()), "missing trials")
     return rows
 
@@ -183,11 +213,16 @@ def audit(cases, stacks=STACKS, reps=matrix.ROUNDS, suites=driver.MODES):
 def summarize(rows):
     groups = {}
     for row in rows:
-        groups.setdefault(tuple(row[k] for k in KEYS), []).append(row)
-    for key, group in groups.items():
+        keys = KEYS + (("transport", "fuse_uring_depth") if "transport" in row else ())
+        groups.setdefault(tuple(row[k] for k in keys), []).append(row)
+    for group in groups.values():
         require(sorted(r["rep"] for r in group) == list(matrix.ROUNDS), "summary needs all three rounds")
         worst = max(group, key=lambda r: r["total_max_ns"])
-        row = dict(zip(KEYS, key))
+        row = {k: worst[k] for k in KEYS}
+        if "transport" in worst:
+            row.update(transport=worst["transport"], fuse_uring_depth=worst["fuse_uring_depth"],
+                       uring=sum(r["uring"] for r in group) if worst["uring"] is not None else None,
+                       worst_uring=worst["worst_uring"])
         for k in METRICS:
             row["median_" + k] = median(r[k] for r in group) if group[0][k] is not None else None
         row.update({k: sum(r[k] for r in group) for k in COUNTS})
@@ -196,8 +231,9 @@ def summarize(rows):
         yield row
 
 
-def render(cases, *, stacks=STACKS, reps=matrix.ROUNDS, suites=driver.MODES, summary=False):
-    rows = audit(cases, stacks, reps, suites)
+def render(cases, *, stacks=STACKS, reps=matrix.ROUNDS, suites=driver.MODES, summary=False,
+           compare_transport=None):
+    rows = audit(cases, stacks, reps, suites, compare_transport)
     if summary:
         rows = list(summarize(rows))
     buf = io.StringIO(newline="")
@@ -214,12 +250,14 @@ def main():
     parser.add_argument("--suite", choices=driver.MODES)
     parser.add_argument("--rep", type=int, choices=matrix.ROUNDS)
     parser.add_argument("--summary", action="store_true")
+    driver.add_transport_arg(parser)
     args = parser.parse_args()
     try:
         cases = [case for path in args.archive for case in archive.records(path)]
         result = render(cases, stacks=[args.stack] if args.stack else STACKS,
                         reps=[args.rep] if args.rep else matrix.ROUNDS,
-                        suites=[args.suite] if args.suite else driver.MODES, summary=args.summary)
+                        suites=[args.suite] if args.suite else driver.MODES, summary=args.summary,
+                        compare_transport=args.compare_transport)
     except (ValueError, RuntimeError, OSError, EOFError, KeyError, TypeError, IndexError, AttributeError, OverflowError) as exc:
         parser.error(f"invalid candidate evidence ({type(exc).__name__})")
     sys.stdout.write(result)

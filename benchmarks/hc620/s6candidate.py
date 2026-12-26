@@ -32,13 +32,58 @@ PAGES = tuple(((i * 53 + 7) % 128) * 257 + 13 for i in range(128))
 require(len({n % SLOTS for n in PAGES}) == len(PAGES) and max(PAGES) * PAGE < SIZE, "bad probe offsets")
 
 
+OPS = ("read", "write", "sync")
+CALLBACKS = {"write": (0, 32, 1), "cold": (READS, 0, 1), "recent": (2 * len(PAGES), len(PAGES), 2)}
+
+
 def order(rep, suite):
     modes = MODES[suite]
     start = (rep - 1) % len(modes)
     return modes[start:] + modes[:start]
 
 
-def options(stack, suite, mode):
+def add_transport_arg(parser):
+    parser.add_argument("--compare-transport", type=int, metavar="DEPTH", choices=range(1, 33),
+                        help="pair classic and FUSE over io_uring at depth 1..32")
+
+
+def check_budget(depth, cpus):
+    require(type(depth) is int and 1 <= depth <= 32 and type(cpus) is int and 0 < depth * cpus <= 512,
+            "invalid ring depth or CPU budget")
+
+
+def transports(stack, rep, suite, mode, depth):
+    # None keeps the original unpaired archive. Zero denotes its classic
+    # counterpart in an explicit comparison. Use the fixed mode ordinal
+    # because order() already rotates the mode list on each repetition.
+    if depth is None:
+        return (None,)
+    flip = rep - 1 + MODES[suite].index(mode) + STACKS.index(stack)
+    return (depth, 0) if flip % 2 else (0, depth)
+
+
+def transport_name(depth):
+    return "uring" if depth else "classic"
+
+
+def check_transport(stats, suite, depth):
+    if not depth:
+        require("fuse_uring_depth" not in stats and not any(k.endswith("_uring") for k in stats),
+                "unexpected ring counters on classic mount")
+        return
+    actual = stats.get("fuse_uring_depth")
+    require(type(actual) is int and actual == depth, "ring depth mismatch")
+    for op, expected_count in zip(OPS, CALLBACKS[suite], strict=True):
+        n, ring, worst = (stats.get(f"request_{op}_{k}") for k in ("count", "uring", "worst_uring"))
+        require(all(type(x) is int for x in (n, ring, worst))
+                and 0 <= ring <= n == expected_count and worst in (0, 1),
+                "invalid ring counters")
+        # Either path can own the slowest callback only in a mixed sample.
+        require(ring > 0 if worst else ring < n or n == 0, "impossible slowest callback path")
+        require(op == "sync" or not n or ring, "no ring traffic for measured data operation")
+
+
+def options(stack, suite, mode, depth=None):
     require(mode in MODES[suite] and (suite != "recent" or stack == T1), "invalid candidate")
     flags = dispatch.options(stack, "fair" if mode in ("fair", "both") else "default")
     if mode in ("parallel", "both"):
@@ -51,6 +96,8 @@ def options(stack, suite, mode):
         flags[flags.index("--cache-bytes") + 1] = str(PAGE)
     if mode == "recent":
         flags.append("--tier-recent-writes")
+    if depth:
+        flags += ["--fuse-uring-depth", str(depth)]
     return flags
 
 
@@ -192,11 +239,11 @@ def workload(path, out, job):
     return dict(raw=kept, wall_ms=wall_ms, final_ns=final_ns)
 
 
-def exercise(binary, source, root, stack, rep, suite, mode):
+def exercise(binary, source, root, stack, rep, suite, mode, depth=None):
     cli, fs = binary / "shora", binary / "shorafs"
     image = dispatch.clone(source, root)
     paths, point = dispatch.members(root), root / "mnt"
-    flags = options(stack, suite, mode)
+    flags = options(stack, suite, mode, depth)
     args = [root / flag if flag in dispatch.CACHE else flag for flag in flags]
     if stack == T1:
         run(cli, "cache-file-create", root / "tier", str(SLOTS))
@@ -226,6 +273,7 @@ def exercise(binary, source, root, stack, rep, suite, mode):
         require(path.stat().st_size == length, "cold size mismatch")
         after = digest(path)
     require(after == expected(suite), "cold verification failed")
+    check_transport(stats, suite, depth)
     return dict(layout=dispatch.LAYOUT, stack=stack, rep=rep, suite=suite, mode=mode, options=flags,
                 volume=VOLUME, image=image, seed=None if suite == "write" else expected("cold"),
                 after=after, stats=stats, test=test)
@@ -245,8 +293,12 @@ def main():
     parser.add_argument("--stack", choices=STACKS)
     parser.add_argument("--suite", choices=MODES)
     parser.add_argument("--rep", choices=matrix.ROUNDS, type=int)
+    add_transport_arg(parser)
     args = parser.parse_args()
     guard()
+    if args.compare_transport:
+        cpus = os.sysconf("SC_NPROCESSORS_CONF")
+        check_budget(args.compare_transport, cpus)
     binary = args.bin.resolve()
     os.chdir("/tmp")
     tempfile.tempdir = "/tmp"
@@ -268,11 +320,13 @@ def main():
                     for stack in stacks:
                         if suite == "recent" and stack != T1:
                             continue
-                        print("starting", rep, stack, suite, mode, flush=True)
-                        with dispatch.workspace() as root:
-                            row = exercise(binary, source, root, stack, rep, suite, mode)
-                        row.update(builds=builds, kernel=os.uname().release, fio_version=version)
-                        print("S6C", json.dumps(row, separators=(",", ":"), allow_nan=False), flush=True)
+                        for depth in transports(stack, rep, suite, mode, args.compare_transport):
+                            info = {} if depth is None else dict(transport=transport_name(depth), configured_cpus=cpus)
+                            print("starting", rep, stack, suite, mode, *info.values(), flush=True)
+                            with dispatch.workspace() as root:
+                                row = exercise(binary, source, root, stack, rep, suite, mode, depth)
+                            row.update(builds=builds, kernel=os.uname().release, fio_version=version, **info)
+                            print("S6C", json.dumps(row, separators=(",", ":"), allow_nan=False), flush=True)
 
 
 if __name__ == "__main__":

@@ -109,8 +109,8 @@ Use the designated disposable root guest with FUSE, fio, a private
 `/tmp` tmpfs and matching `shora` and `shorafs` binaries. Copy
 `s6candidate.py`, `s6dispatch.py`, `s6guest.py`, `s6archive.py` and
 `s6matrix.py` together. Keep sufficient RAM and tmpfs space for two
-simultaneous RAID10 images and the daemons. The program takes only a
-binary directory and optional stack, round and suite selectors.
+simultaneous RAID10 images and the daemons. Pass the binary directory
+and optional stack, round, suite and transport selectors.
 
 ```sh
 set -e
@@ -136,6 +136,52 @@ The validator rejects missed callbacks, interrupted or failed requests,
 unexpected cache activity, image mismatches, incomplete timings, mixed
 builds and changed parameters. It emits nothing until the complete
 selection passes. The report's fio P99 values are total request latencies.
+
+## Optional paired transport run
+
+Use the [FUSE over io_uring prerequisites](shorafs-fuse-uring.md) and
+the same disposable guest. The driver never changes kernel settings.
+Run both transports in one invocation. In the guest run
+
+```sh
+set -e
+python3 -B s6candidate.py "$bin" --suite cold --compare-transport 4 > paired.log
+sed -n 's/^S6C //p' paired.log > paired.jsonl
+```
+
+After a successful run, export the JSONL and validate it offline.
+
+```sh
+python3 -B s6candidate_report.py paired.jsonl --suite cold --compare-transport 4 > paired.csv
+python3 -B s6candidate_report.py paired.jsonl --suite cold --compare-transport 4 --summary > paired-summary.csv
+```
+
+The cold selection measures 48 mounts across three rounds, two stacks,
+four modes and two transports. Each pair uses adjacent mounts with separate
+fresh clones of the same source, identical fio settings and a cache-free
+classic read-only digest after each run. The classic mount leads when the
+zero-based round, mode ordinal in the original suite and stack ordinal
+(HDD first) sum to an even number. The order flips on the next round.
+The same option supports `write`, `recent` or all suites together.
+Without it, both programs use the original unpaired schema.
+
+`transport=classic` means the default mount without a ring request.
+Its reported depth is zero and the ring counters are blank because
+the daemon omits them. For `transport=uring`, `fuse_uring_depth` is
+the requested depth (1–32). The validated budget is at most 512 entries
+across the configured guest CPUs. The four classic workers may receive
+requests alongside ring threads, so the FIFO peak check allows the ring
+entry budget in addition to those workers.
+
+Use `uring` over `count` for observed coverage per operation. Both are
+summed over repetitions in the summary. Every active data operation
+(read or write) must have a positive ring count in every ring trial.
+A sync alone cannot qualify a run. Mixed traffic remains visible,
+including a possible zero for sync. Only equal counts show full coverage
+for that operation. `worst_uring` is 1 if the callback selected by
+`total_max_ns` came through the ring, or 0 if it used the classic path.
+The summary takes this marker and the durations from the same worst
+callback and round. These fields concern FUSE transport only.
 
 ## Timing interpretation
 
