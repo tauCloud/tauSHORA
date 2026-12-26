@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstring>
 #include <tuple>
 
 namespace tau::shora
@@ -281,6 +282,7 @@ byte_buffer paged_index::context() const
 byte_buffer paged_index::encode(const index_node& n, const page_ref& r) const
 {
     encoder e;
+    e.bytes.reserve(page_size);
     e.string("tauSHORA-index-page");
     e.u32(2);
     e.string(store_.incarnation());
@@ -290,16 +292,21 @@ byte_buffer paged_index::encode(const index_node& n, const page_ref& r) const
     e.u8(n.level);
     e.u64(n.prefix);
     e.u64(n.mask);
-    for (unsigned i = 0; i < 64; ++i)
+    if (n.level)
     {
-        if (n.level)
+        for (const auto& child : n.children)
         {
-            put_ref(e, n.children[i]);
+            put_ref(e, child);
         }
-        else
-        {
-            e.bytes.insert(e.bytes.end(), n.values[i].begin(), n.values[i].end());
-        }
+    }
+    else
+    {
+        // Leaf records are opaque byte arrays. Keep the slot order and
+        // encode the complete fixed-size payload, including empty slots.
+        const auto pos = e.bytes.size();
+        static_assert(sizeof(n.values) == std::size_t{64} * 32);
+        e.bytes.resize(pos + sizeof(n.values));
+        std::memcpy(e.bytes.data() + pos, n.values.data(), sizeof(n.values));
     }
     auto bytes = frame(e.bytes);
     require(bytes.size() <= page_size, errc::bounds, "index page overflow");
@@ -1638,6 +1645,8 @@ result<paged_index::index_capture> paged_index::capture(std::uint64_t next_seque
     out.sequence = next_sequence;
     out.id = next.id;
     const auto slots = capture_slots();
+    out.page_bytes.reserve(slots.size());
+    next.allocated.reserve(slots.size());
     // Children first: (level, prefix) order visits every level before its parents'.
     for (auto& [key, e] : overlay_)
     {
