@@ -1,7 +1,9 @@
 # RFC 0024 · HC620 capacity and bounded recovery
 
-Status is an executable design experiment for S1.5-D. There is no v9 writer.
-The v8 admission checks, version number and recovery rules stay in force.
+This executable S1.5-D design experiment predates the v9 writer.
+See [RFC 0042](0042-native-map-pages.md) for the implemented format,
+full-table recovery costs and remaining limits. The simulator's figures
+below are design estimates.
 
 ## Address space and publication
 

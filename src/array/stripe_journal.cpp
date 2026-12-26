@@ -64,6 +64,8 @@ struct stripe_array::captured_zone
 {
     jf::zone_delta_fields fields;
     byte_buffer tail_patch;
+    std::shared_ptr<stripe_spool::patch> staged_patch;
+    std::shared_ptr<const byte_buffer> read_view;
     std::vector<std::uint32_t> sums;
 };
 
@@ -272,6 +274,7 @@ void stripe_array::commit_captured(std::unique_lock<ranked_shared_mutex>& state,
             dirty.swap(sync_->dirty_zones);
             cut = sync_->completed;
             sync_->journal_bytes = 0;
+            sync_->patch_due = concurrency::time_point::max();
             sync_->changes = 0;
             sync_->committing = true;
             ++sync_->stats.captures;
@@ -296,7 +299,7 @@ void stripe_array::commit_captured(std::unique_lock<ranked_shared_mutex>& state,
             const bool replaced = r.tail_replaced();
             const std::uint32_t offset = replaced ? 0 : r.committed_tail;
             require(
-                offset + r.journal_tail.size() == z.tail.size(),
+                offset + (r.staged_patch ? r.staged_patch->length : r.journal_tail.size()) == z.tail().size(),
                 errc::corrupt,
                 "native journal tail does not follow its zone"
             );
@@ -311,10 +314,18 @@ void stripe_array::commit_captured(std::unique_lock<ranked_shared_mutex>& state,
                 .sealed_after = static_cast<std::uint32_t>(z.sealed),
                 .width = store_.config().members,
                 .tail_offset = offset,
-                .tail_length_after = static_cast<std::uint32_t>(z.tail.size()),
+                .tail_length_after = static_cast<std::uint32_t>(z.tail().size()),
                 .tail_crc_after = r.tail_crc,
             };
-            c.tail_patch.swap(r.journal_tail);
+            if (r.staged_patch)
+            {
+                c.staged_patch = std::move(r.staged_patch);
+                c.read_view = z.tail_value;
+            }
+            else
+            {
+                c.tail_patch.swap(r.journal_tail);
+            }
             c.sums.swap(r.pending_sums);
             r.commit();
         }
@@ -354,19 +365,28 @@ void stripe_array::commit_captured(std::unique_lock<ranked_shared_mutex>& state,
     try
     {
         journal_transaction txn(journal_.group_max_bytes, journal_.region_bytes);
-        for (auto& c : zones)
-        {
-            require(
-                c.sums.size()
-                    == static_cast<std::size_t>(c.fields.sealed_after - c.fields.sealed_base()) * c.fields.width,
-                errc::corrupt,
-                "native journal sums do not follow their zone"
-            );
-            txn.add(jf::zone_delta{.fields = c.fields, .sums = c.sums, .tail_patch = c.tail_patch});
-        }
         bool overflow = false;
         try
         {
+            for (auto& c : zones)
+            {
+                require(
+                    c.sums.size()
+                        == static_cast<std::size_t>(c.fields.sealed_after - c.fields.sealed_base()) * c.fields.width,
+                    errc::corrupt,
+                    "native journal sums do not follow their zone"
+                );
+                if (c.staged_patch)
+                {
+                    const auto expected = std::span(*c.read_view).subspan(c.fields.tail_offset);
+                    // A maintenance capture that retains L4 uses RAM directly (R1).
+                    c.tail_patch =
+                        hold ? byte_buffer(expected.begin(), expected.end()) : spool_->load(*c.staged_patch, expected);
+                    c.staged_patch.reset();
+                    c.read_view.reset();
+                }
+                txn.add(jf::zone_delta{.fields = c.fields, .sums = c.sums, .tail_patch = c.tail_patch});
+            }
             add_index_deltas(txn, indexes);
         }
         catch (const error& e)
@@ -375,7 +395,10 @@ void stripe_array::commit_captured(std::unique_lock<ranked_shared_mutex>& state,
             {
                 throw;
             }
-            overflow = true; // larger than a ring: a checkpoint publishes the overlays instead
+            // Individual deltas fit their group, but many active zones or
+            // indexes may together exceed one ring. Supersede the whole
+            // capture with a checkpoint rather than publishing a prefix.
+            overflow = true;
         }
         if (overflow || !journal_writer_->fits(txn) || test_point("commit.fits"))
         {
@@ -506,7 +529,7 @@ void stripe_array::wait_durable(std::uint64_t target, durability_wait_stats* wai
     // The FLUSH procedure (4.4): rounds of force, wait and capture until the target is covered. Batches
     // tagged above the target never hold it up, and a zone needs at most two rounds: a second one only for
     // tail bytes the first covered that a newer batch sealed after its drain (N1).
-    std::vector<std::uint8_t> zone_rounds;
+    std::map<std::uint32_t, std::uint8_t> zone_rounds;
     std::uint64_t round = 0;
     for (;;)
     {
@@ -535,8 +558,9 @@ void stripe_array::wait_durable(std::uint64_t target, durability_wait_stats* wai
                     waits->max_ns = std::max(waits->max_ns, ns);
                 }
                 sync_->stats.flush_rounds = std::max(sync_->stats.flush_rounds, round);
-                for (const auto count : zone_rounds)
+                for (const auto& [id, count] : zone_rounds)
                 {
+                    (void)id;
                     sync_->stats.flush_zone_rounds = std::max<std::uint64_t>(sync_->stats.flush_zone_rounds, count);
                 }
                 return;
@@ -545,9 +569,8 @@ void stripe_array::wait_durable(std::uint64_t target, durability_wait_stats* wai
         ++round;
         if (batch_bytes() != 0)
         {
-            zone_rounds.resize(zone_count_);
             submit_staged(target, &zone_rounds);
-            if (!std::ranges::all_of(zone_rounds, [](auto count) { return count <= 2; }))
+            if (!std::ranges::all_of(zone_rounds, [](const auto& entry) { return entry.second <= 2; }))
             {
                 // The batches just forced are the thread's to complete before it fails.
                 while (progress(true))
@@ -556,12 +579,10 @@ void stripe_array::wait_durable(std::uint64_t target, durability_wait_stats* wai
                 throw error(errc::invalid, "a native FLUSH needed more than two rounds for one zone");
             }
             test_point("flush.forced", target);
-            for (std::uint32_t i = 0; i < zone_count_; ++i)
+            for (const auto& [index, count] : zone_rounds)
             {
-                if (zone_rounds[i] != 0)
-                {
-                    wait_batches(i, target);
-                }
+                (void)count;
+                wait_batches(index, target);
             }
         }
         commit_round(target);
@@ -603,7 +624,7 @@ void stripe_array::commit_loop()
     {
         // Staged completions alone give a spontaneous capture nothing to record.
         const bool pending = s.completed != s.durable && s.changes != 0;
-        const auto due_at = s.dirty_since + options_.commit_interval;
+        const auto due_at = std::min(s.dirty_since + options_.commit_interval, s.patch_due);
         const bool requested = s.round_requested > s.round_served;
         const auto now = std::chrono::steady_clock::now();
         const bool due =
@@ -670,6 +691,10 @@ void stripe_array::commit_loop()
         const auto target = requested ? std::exchange(s.round_target, 0) : s.completed;
         s.round_served = s.round_requested;
         ++s.stats.thread_commits;
+        if (!requested)
+        {
+            s.count_patch_drain(now);
+        }
         lock.unlock();
         try
         {
@@ -724,6 +749,7 @@ struct stripe_array::replay_sink_impl
 
     stripe_array* array = nullptr;
     std::vector<lazy_tail> tails;
+    std::size_t tail_count = 0;
     std::vector<index_state*> indexes; // the directory by ordinal (4.3 index_slot)
     // The transaction being applied (S1-8a1): each zone it touched, with the band the zone held when
     // the transaction began. Band ownership moves only when the transaction ends.
@@ -755,7 +781,7 @@ struct stripe_array::replay_sink_impl
     {
         const auto& lazy = tails[zone];
         return lazy.referenced ? array->zones_[zone].referenced.length + static_cast<std::uint32_t>(lazy.patches.size())
-                               : static_cast<std::uint32_t>(array->zones_[zone].current.tail.size());
+                               : static_cast<std::uint32_t>(array->zones_[zone].current.tail().size());
     }
 
     static status state(void* context, std::uint32_t zone, jr::zone_state& out)
@@ -781,6 +807,11 @@ struct stripe_array::replay_sink_impl
             [&]
             {
                 auto& a = *sink.array;
+                require(
+                    a.format_version_ != native_format_version_v9 || sink.tail_count <= a.tail_limit(),
+                    errc::corrupt,
+                    "journal exceeds partial stripe limit"
+                );
                 for (const auto& [zone, from] : sink.moved)
                 {
                     if (from != no_band && from != a.zones_[zone].current.band)
@@ -816,13 +847,25 @@ struct stripe_array::replay_sink_impl
                 auto& z = a.zones_[f.zone].current;
                 auto& lazy = sink.tails[f.zone];
                 const auto before = sink.tail_length(f.zone);
+                if (a.format_version_ == native_format_version_v9)
+                {
+                    // One transaction can replace the entire set. New
+                    // records may precede the seals of all old records.
+                    sink.tail_count -= before != 0;
+                    sink.tail_count += f.tail_length_after != 0;
+                    require(
+                        sink.tail_count <= std::size_t{2} * a.tail_limit(),
+                        errc::corrupt,
+                        "excessive journal tail state"
+                    );
+                }
                 const bool reset = f.generation_after != f.generation_before;
                 if (reset)
                 {
                     // A new generation: the zone was reset before the rest applies (4.3).
                     z.generation = f.generation_after;
                     z.sealed = 0;
-                    z.tail.clear();
+                    z.tail_value.reset();
                 }
                 if (!sink.touched[f.zone])
                 {
@@ -837,6 +880,11 @@ struct stripe_array::replay_sink_impl
                     lazy.referenced = false;
                     lazy.patches.clear();
                     lazy.checks.clear();
+                    if (a.format_version_ == native_format_version_v9)
+                    {
+                        byte_buffer().swap(lazy.patches);
+                        decltype(lazy.checks)().swap(lazy.checks);
+                    }
                 }
                 if (lazy.referenced)
                 {
@@ -844,12 +892,23 @@ struct stripe_array::replay_sink_impl
                     lazy.patches.insert(lazy.patches.end(), delta.tail_patch.begin(), delta.tail_patch.end());
                     lazy.checks.emplace_back(f.tail_length_after, f.tail_crc_after);
                 }
+                else if (a.format_version_ == native_format_version_v9 && !f.tail_length_after)
+                {
+                    z.tail_value.reset();
+                    require(!f.tail_crc_after, errc::corrupt, "empty journal tail checksum mismatch");
+                }
                 else
                 {
-                    z.tail.resize(f.tail_offset);
-                    z.tail.insert(z.tail.end(), delta.tail_patch.begin(), delta.tail_patch.end());
+                    // Replay alone mutates tail bytes in place, before any readers or captures exist.
+                    if (!z.tail_value)
+                    {
+                        z.tail_value = std::make_shared<byte_buffer>();
+                    }
+                    auto& bytes = *z.tail_value;
+                    bytes.resize(f.tail_offset);
+                    bytes.insert(bytes.end(), delta.tail_patch.begin(), delta.tail_patch.end());
                     require(
-                        crc32c(z.tail) == f.tail_crc_after,
+                        crc32c(z.tail()) == f.tail_crc_after,
                         errc::corrupt,
                         "replayed native tail checksum mismatch"
                     );
@@ -926,6 +985,7 @@ void stripe_array::replay_journal()
     for (std::uint32_t i = 0; i < zone_count_; ++i)
     {
         impl.tails[i].referenced = zones_[i].referenced.length != 0;
+        impl.tail_count += impl.tails[i].referenced;
     }
     const jr::replay_sink sink{
         .state = replay_sink_impl::state,
@@ -953,6 +1013,7 @@ void stripe_array::replay_journal()
     // merge drops a trailing transaction without txn_end, so every applied one has ended: no zone may
     // be left on a band the allocator does not hold for it.
     require(impl.moved.empty(), errc::corrupt, "native journal replay left a transaction unended");
+    active_tails_ = 0;
     // Step 5: read the referenced record of every zone the journal did not replace, then apply its
     // append patches in order, checking each resulting CRC.
     for (std::uint32_t i = 0; i < zone_count_; ++i)
@@ -974,21 +1035,32 @@ void stripe_array::replay_journal()
                 at += grow;
                 require(crc32c(tail) == checksum, errc::corrupt, "replayed native tail patch checksum mismatch");
             }
-            r.current.tail = std::move(tail);
+            r.current.replace_tail(std::move(tail));
         }
         if (lazy.changed)
         {
             // T2: the recovery checkpoint writes it to the slot the durable checkpoint does not reference.
             r.change_tail();
         }
+        if (format_version_ == native_format_version_v9 && !r.current.tail().empty())
+        {
+            r.tail_reserved = true;
+            ++active_tails_;
+        }
     }
+    require(
+        format_version_ != native_format_version_v9
+            || (active_tails_ == impl.tail_count && active_tails_ <= tail_limit()),
+        errc::corrupt,
+        "inconsistent partial stripe recovery"
+    );
     count_zones();
     validate();
     bands_.durable();
     for (std::uint32_t i = 0; i < zone_count_; ++i)
     {
         zones_[i].commit();
-        zones_[i].tail_crc = crc32c(zones_[i].current.tail);
+        zones_[i].tail_crc = crc32c(zones_[i].current.tail());
     }
     {
         const std::scoped_lock lock(sync_->pending);
@@ -1028,7 +1100,7 @@ void stripe_array::scrub_tails() const
         }
         else
         {
-            require(base == r.current.tail, errc::corrupt, "native tail differs from its referenced record");
+            require(base == r.current.tail(), errc::corrupt, "native tail differs from its referenced record");
         }
     }
     if (replayed.empty())
@@ -1070,6 +1142,10 @@ void stripe_array::scrub_tails() const
             if (f.generation_after != f.generation_before || f.tail_offset == 0)
             {
                 tail.clear();
+                if (format_version_ == native_format_version_v9 && !f.tail_length_after)
+                {
+                    byte_buffer().swap(tail);
+                }
             }
             require(tail.size() == f.tail_offset, errc::corrupt, "journal tail patch does not follow its record");
             tail.insert(tail.end(), delta.tail_patch.begin(), delta.tail_patch.end());
@@ -1080,7 +1156,7 @@ void stripe_array::scrub_tails() const
     for (const auto& [zone, tail] : replayed)
     {
         require(
-            tail == zones_[zone].current.tail,
+            tail == zones_[zone].current.tail(),
             errc::corrupt,
             "committed journal patches do not reproduce the native tail"
         );

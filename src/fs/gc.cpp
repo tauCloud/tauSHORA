@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <chrono>
+#include <deque>
 
 namespace tau::shora
 {
@@ -50,6 +51,13 @@ std::vector<std::uint64_t> shora_fs::live_sectors() const
     std::vector<std::uint64_t> live(streams_.size());
     for (const auto& entry : nodes_)
     {
+        if (entry.second.tree_root != none)
+        {
+            walk_tree(
+                entry.second,
+                [&](const extent& run) { live.at(run.lba / zone_length_) += run.physical() / array_.block_size(); }
+            );
+        }
         for (const auto& part : entry.second.data)
         {
             const auto& run = part.second;
@@ -86,6 +94,46 @@ shora_fs::statistics shora_fs::stats() const
             std::min(result.capacity - result.written, zone * reserve_zones(result.capacity - result.live, zone));
     }
     return result;
+}
+
+// Once a GC slice opens the last unused zone, the previous stream can
+// still have room. Keep the largest tail entirely untouched if it can
+// evacuate a different source even after the smaller tail fills.
+std::optional<shora_fs::append> shora_fs::spare_tail(
+    std::span<const std::uint8_t> bytes,
+    const std::vector<stripe_zone_report>& zones
+) const
+{
+    const auto dest = std::ranges::max_element(zones, {}, available);
+    const auto sectors = bytes.size() / array_.block_size();
+    const stripe_zone_report* tail = nullptr;
+    bool funded = false;
+    for (std::size_t i = 0; i < zones.size(); ++i)
+    {
+        const auto& z = zones[i];
+        if (!used(z))
+        {
+            return {};
+        }
+        if (&z == &*dest)
+        {
+            continue;
+        }
+        if (available(z) >= sectors && (!tail || available(z) < available(*tail)))
+        {
+            tail = &z;
+        }
+        if (live_[i] < used(z) && live_[i] + available(z) <= available(*dest)
+            && (!available(z) || half_dead(z, live_[i])))
+        {
+            funded = true;
+        }
+    }
+    if (funded && tail)
+    {
+        return append{tail->wp, bytes};
+    }
+    return {};
 }
 
 // Never lend more than half a zone, split the loan, or rely on garbage
@@ -201,18 +249,30 @@ std::vector<shora_fs::append> shora_fs::place(std::span<const std::uint8_t> byte
         }
         if (keep == floor)
         {
-            // Charge at most one slice to the first placement attempt.
-            // Replan from the new write pointers before considering a loan.
-            if (!attempt && incremental_gc() && streams_.size() >= 20 && maintain_for(bytes.size()))
+            auto extra = paced_gc() && bytes.size() <= append_limit_ ? spare_tail(bytes, zones) : std::nullopt;
+            if (extra)
             {
-                ++counters_.assists;
-                continue;
+                ++counters_.gc_spare_writes;
             }
-            if (auto extra = borrow(bytes, zones))
+            else
             {
-                ++counters_.loans;
-                counters_.borrowed_bytes += bytes.size();
-                // A pipeline loan still needs individual checksum extents.
+                // Charge at most one slice to the first placement attempt.
+                // Replan from the new write pointers before considering a loan.
+                if (!attempt && incremental_gc() && streams_.size() >= 20 && maintain_for(bytes.size()))
+                {
+                    ++counters_.assists;
+                    continue;
+                }
+                extra = borrow(bytes, zones);
+                if (extra)
+                {
+                    ++counters_.loans;
+                    counters_.borrowed_bytes += bytes.size();
+                }
+            }
+            if (extra)
+            {
+                // A contiguous tail still needs individual checksum extents.
                 std::vector<append> plan;
                 auto pos = extra->lba;
                 auto left = extra->bytes;
@@ -291,6 +351,12 @@ bool shora_fs::maintain_for(std::uint64_t pending)
     if (incremental_gc())
     {
         lead = streams_.size() < 20 ? zone / 3 : std::min<std::uint64_t>(zone / 16, 4 * append_limit_);
+        if (paced_gc() && !streaming_)
+        {
+            // Allow time for fragmented victim reads. A fresh mount starts
+            // at one eighth of a zone and slow reads double the lead.
+            lead = std::max(lead, zone / (gc_read_cost_ >= 5'000 ? 4 : 8));
+        }
         lead = std::max(lead, std::min<std::uint64_t>(pending, append_limit_));
     }
     const auto ordinary = space.capacity - space.written - space.reserve;
@@ -337,7 +403,13 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive)
         require(live[i] <= used(zones[i]), errc::corrupt, "live extent beyond write pointer");
         // A short writable tail can strand the best source just before
         // a drain. Replan each turn and allow for the tail filling up.
-        if (dead(i) && (!sliced || !live[i] || (half_dead(zones[i], live[i]) && (!available(zones[i]) || n >= 20))))
+        // A sealed source cannot gain new live data. The destination
+        // check below funds every remaining byte before any move. This
+        // does not relax the half-zone limit for loans or open sources.
+        const bool dense =
+            sliced && paced_gc() && !available(zones[i]) && dead(i) >= zones[i].capacity - zones[i].capacity / 8 * 5;
+        if (dead(i)
+            && (!sliced || !live[i] || dense || (half_dead(zones[i], live[i]) && (!available(zones[i]) || n >= 20))))
         {
             candidates.push_back(i);
         }
@@ -421,6 +493,10 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive)
     {
         return false;
     }
+    if (sliced && live[victims.front()] > zones[victims.front()].capacity / 2)
+    {
+        ++counters_.gc_dense_turns;
+    }
     if (sliced && available(zones[victims.front()]) && live[victims.front()])
     {
         ++counters_.partial_slices;
@@ -436,8 +512,24 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive)
     };
 
     std::vector<reference> moves;
+    std::deque<extent> tree_victims;
     for (auto& [ino, item] : nodes_)
     {
+        if (item.tree_root != none)
+        {
+            walk_tree(
+                item,
+                [&](const extent& run)
+                {
+                    const auto dest = target.at(run.lba / zone_length_);
+                    if (dest != n)
+                    {
+                        tree_victims.push_back(run);
+                        moves.push_back({ino, &tree_victims.back(), none, dest, recent(ino, run.offset / region_size)});
+                    }
+                }
+            );
+        }
         for (auto it = item.data.begin(); it != item.data.end(); ++it)
         {
             auto dest = target[it->second.lba / zone_length_];
@@ -473,24 +565,94 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive)
         {
             budget = std::clamp<std::uint64_t>(zones[dest].capacity * array_.block_size() / 16, run_bytes, budget);
         }
-        while (at < moves.size() && moves[at].dest == dest && at - begin < 256
-               && pack.size() + moves[at].run->physical() <= budget)
+        // A tree mapping can span several device requests. Relocate it atomically.
+        budget = std::max<std::uint64_t>(budget, moves[at].run->physical());
+        auto end = at;
+        std::size_t total = 0;
+        while (end < moves.size() && moves[end].dest == dest && end - begin < 256
+               && total + moves[end].run->physical() <= budget)
         {
-            auto& ref = moves[at++];
-            auto next = *ref.run;
+            total += moves[end++].run->physical();
+        }
+        pack.reserve(total);
+        const auto previous_reads = counters_.gc_read_us;
+        while (at < end)
+        {
+            // Combine adjacent slices of the same physical source, never
+            // read past a gap, a generation boundary or the device limit.
+            const auto& first = *moves[at].run;
+            const auto& zone = zones.at(first.lba / zone_length_);
+            validate_extent(first, zone);
+            auto last = at + 1;
+            auto size = first.physical();
+            while (last < end && incremental_gc())
+            {
+                const auto& next = *moves[last].run;
+                if (next.lba != first.lba + size / array_.block_size()
+                    || next.lba / zone_length_ != first.lba / zone_length_ || size + next.physical() > run_bytes)
+                {
+                    break;
+                }
+                validate_extent(next, zone);
+                size += next.physical();
+                ++last;
+            }
             const auto reading = timer::now();
-            auto bytes = fetch(next);
+            auto bytes =
+                format_version() == 3
+                    ? read_tree_blocks(first.lba, size)
+                    : array_.read_volume(volume_, first.lba, static_cast<std::uint32_t>(size / array_.block_size()));
+            require(bytes.size() == size, errc::corrupt, "short GC read");
             counters_.gc_read_us +=
                 std::chrono::duration_cast<std::chrono::microseconds>(timer::now() - reading).count();
-            next.lba = pos + pack.size() / array_.block_size();
-            next.generation = zones[dest].generation;
-            pack.insert(pack.end(), bytes.begin(), bytes.end());
-            tx.put_extent(ref.owner, next, ref.link);
-            replacements.push_back(std::move(next));
+            counters_.gc_reads += (size + run_bytes - 1) / run_bytes;
+            auto data = std::span(bytes);
+            while (at < last)
+            {
+                auto& ref = moves[at++];
+                auto next = *ref.run;
+                const auto part = data.first(next.physical());
+                require(crc32c(part) == next.crc, errc::corrupt, "bad GC extent checksum");
+                ++counters_.gc_extents;
+                next.lba = pos + pack.size() / array_.block_size();
+                next.generation = zones[dest].generation;
+                pack.insert(pack.end(), part.begin(), part.end());
+                data = data.subspan(part.size());
+                if (format_version() == 3)
+                {
+                    tx.put_tree(ref.owner, next);
+                }
+                else
+                {
+                    tx.put_extent(ref.owner, next, ref.link);
+                }
+                replacements.push_back(std::move(next));
+            }
+        }
+        if (sliced && total >= run_bytes)
+        {
+            const auto sample =
+                std::min<std::uint64_t>(counters_.gc_read_us - previous_reads, 10'000'000) * run_bytes / total;
+            gc_read_cost_ = gc_read_cost_ ? (gc_read_cost_ * 7 + sample) / 8 : sample;
         }
         const append piece{pos, pack};
         const auto publishing = timer::now();
-        tx.publish(std::span(&piece, 1));
+        if (pack.size() > run_bytes && append_limit_ <= run_bytes)
+        {
+            std::vector<append> chunks;
+            for (std::size_t off = 0; off < pack.size(); off += run_bytes)
+            {
+                chunks.push_back(
+                    {pos + off / array_.block_size(),
+                     std::span(pack).subspan(off, std::min(run_bytes, pack.size() - off))}
+                );
+            }
+            tx.publish(chunks);
+        }
+        else
+        {
+            tx.publish(std::span(&piece, 1));
+        }
         counters_.gc_publish_us +=
             std::chrono::duration_cast<std::chrono::microseconds>(timer::now() - publishing).count();
         for (std::size_t i = 0; i < replacements.size(); ++i)

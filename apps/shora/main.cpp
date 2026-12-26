@@ -22,11 +22,11 @@ void print_help()
                  "  pool-balance-step|pool-balance-resume|pool-balance-pause|pool-balance-cancel GROUPS\n"
                  "  report-device PATH        Read-only Linux zone report (JSON)\n"
                  "  demo mirror|raid5|raid6    In-memory durable recovery demo\n"
-                 "  native-member-create PATH ZONE_MIB ZONES [METADATA_MIB]  Create a persistent zoned emulator\n"
+                 "  native-member-create PATH ZONE_MIB ZONES [METADATA_MIB [SECTOR_BYTES]]  Create a zoned emulator\n"
                  "  linux-member-create --confirm-empty PATH  Label an empty whole Linux host-managed disk\n"
-                 "  native-array-create LAYOUT POOL ZONES [--stripe-unit-kib N] FILE...  Initialize native placement\n"
-                 "  native-array-create-rotating raid5 POOL ZONES [--stripe-unit-kib N] FILE...  Rotate RAID5 data "
-                 "and parity\n"
+                 "  native-array-create LAYOUT POOL ZONES [--format 8|9] [--stripe-unit-kib N] FILE...\n"
+                 "  native-array-create-rotating raid5 POOL ZONES [--format 8|9] [--stripe-unit-kib N] FILE...\n"
+                 "  native-migrate-v9 DEST_DIR SOURCE_FILE...  Copy a v8 file array into a new v9 directory\n"
                  "  native-volume-create ID ZONES FILE...\n"
                  "  native-inspect FILE...    Inspect native volumes (JSON)\n"
                  "  pool-create NAME FILE...  Create protected pool catalog in one native group\n"
@@ -39,7 +39,7 @@ void print_help()
                  "  pool-reset NAME ZONE GROUPS | pool-scrub GROUPS\n"
                  "  pool-move-start NAME ZONE TARGET_GROUP GROUPS  Begin cross-group migration\n"
                  "  pool-move-step|pool-move-resume|pool-move-pause|pool-move-cancel GROUPS\n"
-                 "  native-write ID LBA INPUT FILE...\n"
+                 "  native-write ID LBA INPUT [--stripe-stage NEW_FILE BYTES] FILE...\n"
                  "  native-read ID LBA BLOCKS FILE...\n"
                  "  native-reset ID ZONE FILE...\n"
                  "  native-grow-pool ZONES FILE...\n"
@@ -74,6 +74,7 @@ std::vector<tau::shora::cli::command> all_commands()
     std::vector<tau::shora::cli::command> commands;
     tau::shora::cli::add_device_commands(commands);
     tau::shora::cli::add_array_commands(commands);
+    tau::shora::cli::add_migration_commands(commands);
     tau::shora::cli::add_pool_commands(commands);
     tau::shora::cli::add_block_commands(commands);
     return commands;

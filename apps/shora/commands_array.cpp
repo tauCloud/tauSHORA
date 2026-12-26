@@ -1,3 +1,4 @@
+#include <tau/shora/cache/direct_file.hpp>
 #include "commands.hpp"
 
 namespace tau::shora::cli
@@ -17,17 +18,27 @@ void add_array_commands(std::vector<command>& commands)
             [[maybe_unused]] const auto& [command, argc, argv] = in;
             unsigned unit = 0;
             int first_member = 5;
-            if (std::string_view(argv[5]) == "--stripe-unit-kib")
+            array_options options;
+            bool version_seen = false;
+            while (first_member < argc && std::string_view(argv[first_member]).starts_with("--"))
             {
-                require(argc >= 8, errc::invalid, "--stripe-unit-kib requires a size and members");
-                const auto kib = small_number(argv[6]);
+                const std::string_view flag = argv[first_member++];
+                require(first_member + 1 < argc, errc::invalid, "native creation needs an option value and members");
+                const auto value = small_number(argv[first_member++]);
+                if (flag == "--format")
+                {
+                    require(!version_seen && (value == 8 || value == 9), errc::invalid, "expected one --format 8 or 9");
+                    version_seen = true;
+                    options.format_version = value;
+                    continue;
+                }
+                require(flag == "--stripe-unit-kib" && !unit, errc::invalid, "unknown or duplicate creation option");
                 require(
-                    kib >= 4 && kib <= 512 && std::has_single_bit(kib),
+                    value >= 4 && value <= 512 && std::has_single_bit(value),
                     errc::bounds,
                     "stripe unit must be a power of two between 4 and 512 KiB"
                 );
-                unit = kib * 1024;
-                first_member = 7;
+                unit = value * 1024;
             }
             auto config = layout_config(argv[2], static_cast<std::uint32_t>(argc - first_member));
             require(
@@ -41,7 +52,8 @@ void add_array_commands(std::vector<command>& commands)
                 members.data,
                 small_number(argv[4]),
                 unit,
-                command == "native-array-create-rotating"
+                command == "native-array-create-rotating",
+                options
             );
             array.close();
         },
@@ -66,14 +78,16 @@ void add_array_commands(std::vector<command>& commands)
             std::cout << "{\"pool\":" << json_quote(pool) << ",\"sequence\":" << sequence
                       << ",\"membership_epoch\":" << epoch << ",\"metadata_pending\":" << (pending ? "true" : "false")
                       << ",\"block_size\":" << array.block_size();
-            // The logical caps v8 enforces at admission (RFC 0023 3.3).
+            std::cout << R"(,"format_version":)" << array.format_version() << R"(,"metadata_bytes":)"
+                      << array.metadata_bytes() << R"(,"logical_zone_limit":)" << array.logical_zone_limit();
             const auto layout = array.journal_layout();
             const auto budget = array.checkpoint_budget();
             std::cout << ",\"logical_max_open\":" << layout.logical_max_open
                       << ",\"logical_max_active\":" << layout.logical_max_active
                       << ",\"reserved_spares\":" << layout.reserved_spares
                       << R"(,"checkpoint_budget":{"required_bytes":)" << budget.required_bytes
-                      << ",\"limit_bytes\":" << stripe_checkpoint_budget::limit_bytes
+                      << ",\"limit_bytes\":" << stripe_checkpoint_budget::limit_bytes << R"(,"map_required_bytes":)"
+                      << budget.map_required_bytes << R"(,"map_limit_bytes":)" << budget.map_limit_bytes
                       << ",\"replacement_bytes\":" << budget.replacement_bytes
                       << ",\"fits\":" << (budget.fits() ? "true" : "false") << "},\"volumes\":[";
             bool first = true;
@@ -343,12 +357,38 @@ void add_array_commands(std::vector<command>& commands)
         [](const invocation& in)
         {
             [[maybe_unused]] const auto& [command, argc, argv] = in;
-            auto payload = input_file(argv[4]);
-            auto members = native_files(5, argc, argv, true);
-            stripe_array array(checkpoint_store::assemble(members.metadata), members.data);
-            array.write_volume(argv[2], number(argv[3]), payload);
-            // A native write completes before it is durable; close() commits it (RFC 0023 7.4).
+            const auto lba = number(argv[3]);
+            // A native data request may contain the largest full stripe plus a tail.
+            auto payload = input_file(argv[4], 1_MiB);
+            const bool stage = std::string_view(argv[5]) == "--stripe-stage";
+            require(
+                !stage || (argc >= 9 && !per_request_durability),
+                errc::invalid,
+                "--stripe-stage requires write-back mode, a new file, its size and members"
+            );
+            auto members = native_files(stage ? 8 : 5, argc, argv, true);
+            auto store = checkpoint_store::assemble(members.metadata);
+            array_options options;
+            if (stage)
+            {
+                options.stripe_stage = direct_cache_file::create_scratch(argv[6], number(argv[7]));
+            }
+            stripe_array array(std::move(store), members.data, options);
+            array.write_volume(argv[2], lba, payload);
+            if (stage)
+            {
+                // Exercise the journal boundary before the closing checkpoint.
+                array.flush();
+            }
             array.close();
+            if (stage)
+            {
+                const auto s = array.concurrency_stats();
+                std::cout << R"({"stripe_staged_bytes":)" << s.stripe_staged_bytes << R"(,"stripe_bypass_bytes":)"
+                          << s.stripe_bypass_bytes << R"(,"stripe_stage_reads":)" << s.stripe_stage_reads
+                          << R"(,"stripe_stage_writes":)" << s.stripe_stage_writes << R"(,"stripe_stage_errors":)"
+                          << s.stripe_stage_errors << R"(,"stripe_stage_corrupt":)" << s.stripe_stage_corrupt << "}\n";
+            }
         },
     });
     commands.push_back({

@@ -92,7 +92,9 @@ public:
     byte_buffer read(std::uint64_t offset, std::size_t count) const override
     {
         check(offset, count);
-        alignas(page) std::array<std::uint8_t, 64_KiB> buffer{};
+        // Only the prefix filled by pread or copy is consumed, after checking its exact size.
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+        alignas(page) std::array<std::uint8_t, 64_KiB> buffer;
         ssize_t n;
         do
         {
@@ -116,7 +118,9 @@ public:
             errc::bounds,
             "expected a cache page"
         );
-        alignas(page) std::array<std::uint8_t, 64_KiB> buffer{};
+        // Only the prefix filled by pread or copy is consumed, after checking its exact size.
+        // NOLINTNEXTLINE(cppcoreguidelines-pro-type-member-init)
+        alignas(page) std::array<std::uint8_t, 64_KiB> buffer;
         std::ranges::copy(data, buffer.begin());
         ssize_t n;
         do

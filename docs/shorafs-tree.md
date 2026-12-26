@@ -1,0 +1,93 @@
+# shoraFS extent tree measurements
+
+[Format 3](rfcs/0041-shorafs-format3.md) retains an extent root per file
+and reads AVL nodes through the native paged index. On writable mount it
+checks every reachable metadata record, including CRC checkpoints, then
+verifies file bytes on access. The read-only checker also reads every live
+data extent. A 4 KiB lookup inside a new large extent checks the enclosing
+64 KiB interval. Migrated records with only a full CRC can require up to
+1 MiB until split or extended.
+
+## Reproduce
+
+Run the [benchmark](../benchmarks/shorafs-tree.cpp) on a Linux host.
+
+```sh
+xmake f -m release --benchmarks=y
+xmake build shora_fs_tree
+xmake run shora_fs_tree
+```
+
+The [sample CSV](../benchmarks/results/s4-shorafs-tree.csv) uses GCC 13.3
+with `-O3 -DNDEBUG` on a simulated two-member mirror. The six logical
+8 MiB zones provide 48 MiB of capacity with 4 KiB blocks, 64 KiB stripes
+and a 384-page metadata arena. Dense writes use 1 MiB requests. Sparse
+files contain one 4 KiB page per TiB. The largest sparse file therefore
+holds only 16 MiB of data despite its roughly 4 PiB logical span. Array
+format v8 still limits the physical volume size.
+
+Each case starts with a fresh filesystem, writes and syncs one file,
+and takes an array checkpoint. The `synced_tail` cases overwrite the final
+page and sync again before discarding volatile state. Both the initial
+file size and the final page contents are checked after restart. The
+benchmark issues 128 deterministic 4 KiB probes to allocated pages with
+the file cache disabled. The underlying array and index caches remain
+active. The simulated devices count actual member read bytes separately
+for array assembly, writable mount and the probes. The final tail
+verification and extent count walk occur outside those measurements.
+
+## Results
+
+| Checkpointed file | Format | Extents | Mount heap delta (KiB) | Member bytes read by mount | Member bytes read by probes |
+|---|---:|---:|---:|---:|---:|
+| 32 MiB dense | 2 | 32 | 13,472 | 33,554,432 | 8,388,608 |
+| 32 MiB dense | 3 | 4 | 256 | 0 | 8,388,608 |
+| 1,024 sparse pages | 2 | 1,024 | 4,449 | 4,194,304 | 1,769,472 |
+| 1,024 sparse pages | 3 | 1,024 | 256 | 0 | 1,835,008 |
+| 4,096 sparse pages | 2 | 4,096 | 13,189 | 17,321,984 | 6,029,312 |
+| 4,096 sparse pages | 3 | 4,096 | 256 | 552,960 | 7,213,056 |
+
+Assembly read 4,337,664 member bytes for either checkpointed 32 MiB
+file. The same files with a synced tail required 4,378,624 bytes for
+format 2 and 4,386,816 for format 3. Zero additional member traffic on
+mount means the needed metadata was already in the native cache. The
+4,096-page sparse example exceeded that cache and required 540 KiB of
+metadata reads during format 3 mount.
+
+The sparse tree reached height 13 at 4,096 extents. Its 128 probes
+decoded 1,405 nodes and issued about 20% more member read traffic than
+format 2. The extra lookups trade foreground work for lower mount memory.
+Host time in the CSV includes simulator and allocator costs. It cannot
+predict HC620 latency or Optane performance.
+
+`heap_delta_bytes` samples glibc `mallinfo2` allocated and mapped bytes
+before and after mount, including any retained array cache allocations.
+`rss_delta_kib` samples Linux process RSS. Allocator reuse often makes the
+RSS delta zero. Both are snapshots and omit transient peaks. Unavailable
+counters report zero. Physical overlap checking used 1,536 bytes of
+bitmap scratch here and caps each 256 GiB window at 8 MiB. The slot
+bitmap, namespace, native page cache and transaction overlays have
+separate costs. Each additional window containing a live zone triggers
+another metadata walk.
+
+## Recovery coverage
+
+[Tree tests](../tests/fs/tree_test.cpp) check large extent GC, sparse
+rotations and deletion, slot exhaustion and retry, and corruption with
+recomputed outer CRCs. Four simulated 512-byte-sector members exercise
+RAID0, RAID10, RAID5 and RAID6 across zone boundaries and at the signed
+64-bit file size limit. Each redundant layout reopens with a member
+missing. The remaining fixtures use 4 KiB sectors.
+
+Packed writes retain gaps at their original
+addresses and re-read the current tree after any placement-time GC.
+Each packed publication is limited to 64 dirty ranges, 4 MiB of data
+and 256 old extent records. Split boundaries in the same source interval
+share a checked read.
+
+The two split scenarios each exercised 20 persistence events with four
+fault kinds and three pending-write persistence policies. Across 480
+software recovery checks, interrupted publications exposed an old or
+new complete file. After sync only the new contents were accepted.
+The packed case reopened without its staging device. Physical power loss
+and hardware performance are separate acceptance tests.

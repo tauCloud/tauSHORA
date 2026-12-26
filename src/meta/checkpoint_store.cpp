@@ -1055,6 +1055,16 @@ std::uint64_t checkpoint_store::auxiliary_size() const
     return size == UINT64_MAX ? 0 : size;
 }
 
+bool checkpoint_store::auxiliary_is_zero(std::uint32_t member, std::uint64_t offset, std::uint64_t length) const
+{
+    require(member < members_.size(), errc::bounds, "auxiliary member out of bounds");
+    auto dev = find_device(members_[member]);
+    require(static_cast<bool>(dev), errc::unavailable, "auxiliary member missing");
+    const auto capacity = dev->size() - media_size;
+    require(offset <= capacity && length <= capacity - offset, errc::bounds, "auxiliary zero check out of bounds");
+    return dev->is_zero(media_size + offset, length);
+}
+
 byte_buffer checkpoint_store::read_auxiliary(std::uint32_t member, std::uint64_t offset, std::size_t length) const
 {
     require(member < members_.size(), errc::bounds, "auxiliary member out of bounds");

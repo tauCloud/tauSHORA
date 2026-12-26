@@ -29,14 +29,15 @@ jobs:
       - name: Separate-process file integration
         if: matrix.shard == 0
         run: |
-          for test in native-file native-rebuild-file native-maintenance-file native-pool-file pool-balance-file block-file pool-block-file; do
+          for test in native-file native-stripe-stage native-rebuild-file native-maintenance-file native-pool-file pool-balance-file block-file pool-block-file; do
             python3 "tests/integration/$test.py" build/linux/x86_64/release/shora
           done
           xmake run shora inventory
       - name: Compile optimized configuration
         if: matrix.shard == 0
         run: |
-          xmake f -m release --sanitizers=n --benchmarks=y -o build/release
+          sudo apt-get install -y libfuse3-dev
+          xmake f -m release --sanitizers=n --benchmarks=y --shorafs=y -o build/release
           xmake -j2
       - name: Check four-member model counters and repeatability
         if: matrix.shard == 0
@@ -45,6 +46,9 @@ jobs:
         if: matrix.shard == 0 && matrix.compiler == 'clang'
         run: |
           python3 -m unittest discover -s benchmarks/hc620
+          python3 -m unittest discover -s benchmarks -p 'test_shorafs*.py'
+          python3 tests/integration/native-v9.py build/release/linux/x86_64/release
+          python3 tests/integration/native-migrate-v9.py build/release/linux/x86_64/release --capacity
           python3 benchmarks/hc620/rehearse.py build/release/linux/x86_64/release/shora
       - name: Reassemble four-member pool groups after migration, balance and GC
         if: matrix.shard == 0 && matrix.compiler == 'clang'
@@ -69,7 +73,7 @@ jobs:
           for test in "native faults" "array faults" "packed pool faults" "checkpointed pool faults" \
             "native writeback contract" "native volatile cache faults" "pool cross-group commit" \
             "pool block write counts" "pool block contract faults RAID5x3" "pool block dead space move" \
-            "native concurrency replacement"; do
+            "native concurrency replacement" "v9"; do
             xmake run shora_tests "$test"
           done
   thread-sanitizer:

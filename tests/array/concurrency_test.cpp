@@ -1004,6 +1004,63 @@ void native_concurrency_replacement()
         stripe_array created(source.metadata.create(), source.devices, logical, 1024);
         created.close();
     }
+    // One FLUSH owns the batch. A second FLUSH observes it but owns
+    // nothing. Finish the first and replace a member while the observer
+    // is suspended between checking the FIFO and entering its wait.
+    {
+        native_replacement_rig changing(source);
+        std::promise<void> owner;
+        std::promise<void> observer;
+        std::promise<void> finish;
+        std::promise<void> resume;
+        auto finish_gate = finish.get_future().share();
+        auto resume_gate = resume.get_future().share();
+        std::atomic<int> step{0};
+        array_options opts;
+        opts.test_hook = [&](std::string_view point, std::uint64_t)
+        {
+            auto expected = 0;
+            if (point == "flush.forced" && step.compare_exchange_strong(expected, 1))
+            {
+                owner.set_value();
+                finish_gate.wait();
+            }
+            expected = 1;
+            if (point == "flush.observer" && step.compare_exchange_strong(expected, 2))
+            {
+                observer.set_value();
+                resume_gate.wait();
+            }
+            return false;
+        };
+        stripe_array a(checkpoint_store::assemble(changing.base.metadata.devices), changing.base.devices, opts);
+        const auto length = 2 * a.stripe_bytes() + 512;
+        a.append(0, pattern_bytes(0, 0, 0, length));
+        auto first = std::async(std::launch::async, [&] { a.flush(); });
+        const auto timeout = std::chrono::seconds(10);
+        const auto submitted = owner.get_future().wait_for(timeout);
+        auto second = std::async(std::launch::async, [&] { a.flush(); });
+        const auto observed = observer.get_future().wait_for(timeout);
+        finish.set_value();
+        try
+        {
+            first.get();
+            a.begin_replacement(changing.replacements);
+        }
+        catch (...)
+        {
+            resume.set_value();
+            throw;
+        }
+        resume.set_value();
+        second.get();
+        check(
+            submitted == std::future_status::ready && observed == std::future_status::ready,
+            "a second FLUSH observes another thread's batch before replacement"
+        );
+        finish_native_rebuild(a);
+        check(recovered_prefix(a, 0, 0, length, length), "observer survives replacement and preserves flushed data");
+    }
     native_replacement_rig rig(source);
     std::atomic<int> phase{0};
     std::promise<void> drained;

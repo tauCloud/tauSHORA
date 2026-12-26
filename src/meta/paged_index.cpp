@@ -34,6 +34,11 @@ paged_index::page_ref paged_index::get_ref(decoder& d) const
     return r;
 }
 
+static std::uint8_t radix_height(std::uint64_t limit)
+{
+    return static_cast<std::uint8_t>((std::bit_width(limit - 1) ? std::bit_width(limit - 1) - 1 : 0) / 6);
+}
+
 void paged_index::geometry()
 {
     require(
@@ -41,7 +46,7 @@ void paged_index::geometry()
         errc::bounds,
         "invalid paged index geometry/cache budget"
     );
-    height_ = static_cast<std::uint8_t>((std::bit_width(key_limit_ - 1) ? std::bit_width(key_limit_ - 1) - 1 : 0) / 6);
+    height_ = radix_height(key_limit_);
     require(
         pages_ >= 2U * (height_ + 1U) && offset_ % page_size == 0
             && checked_add(offset_, checked_mul(pages_, page_size)) <= store_.auxiliary_size(),
@@ -49,6 +54,73 @@ void paged_index::geometry()
         "index needs page arena and COW reserve"
     );
     bitmap_.assign((pages_ + 63U) / 64U, 0);
+}
+
+// Called under the owning array's exclusive section after a clean capture.
+// Only new radix ancestors are needed. Allocate them from the OLD arena so
+// an interrupted expansion leaves the proposed extension zero and retryable.
+void paged_index::grow_arena(std::uint64_t limit, std::uint32_t pages)
+{
+    require(
+        publication_ == index_publication::deferred && overlay_.empty() && !pending_ && !repair_
+            && live_context_ == context_ && pages > pages_ && limit > key_limit_,
+        errc::invalid,
+        "index growth requires a clean embedded index"
+    );
+    const auto height = radix_height(limit);
+    const auto added = root_.present() ? height - height_ : 0U;
+    require(
+        added <= pages_ - used_ && used_ + added + height + 1 <= pages && pages >= 2U * (height + 1U),
+        errc::no_space,
+        "index growth would consume COW reserve"
+    );
+    const auto old_height = height_;
+    const auto old_pages = pages_;
+    const auto old_limit = key_limit_;
+    index_transaction tx{entries_, {}, {}, {}};
+    auto root = root_;
+    try
+    {
+        for (unsigned i = 1; i <= added; ++i)
+        {
+            index_node parent{};
+            parent.level = static_cast<std::uint8_t>(height_ + i);
+            parent.mask = 1;
+            parent.children[0] = root;
+            root = {allocate(tx), checked_add(store_.sequence(), 1), 0};
+            auto bytes = encode(parent, root);
+            root.checksum = crc32c(bytes);
+            tx.pages.push_back({root, std::move(bytes), {}});
+        }
+        std::vector<checkpoint_store::auxiliary_page> writes;
+        writes.reserve(tx.pages.size());
+        for (const auto& page : tx.pages)
+        {
+            writes.push_back({offset_ + std::uint64_t{page.ref.slot} * page_size, page.bytes});
+        }
+        bitmap_.resize((pages + 63U) / 64U);
+        pages_ = pages;
+        key_limit_ = limit;
+        height_ = height;
+        store_.write_verified_pages(writes);
+        publish(checkpoint(root, entries_, context_));
+    }
+    catch (...)
+    {
+        pages_ = old_pages;
+        key_limit_ = old_limit;
+        height_ = old_height;
+        bitmap_.resize((pages_ + 63U) / 64U);
+        for (auto slot : tx.allocated)
+        {
+            mark(slot, false);
+        }
+        throw;
+    }
+    root_ = root;
+    used_ += added;
+    writes_ += added;
+    dirty_limit_ = std::min(default_dirty_page_limit, pages_);
 }
 
 byte_buffer paged_index::checkpoint(
@@ -146,17 +218,11 @@ void paged_index::format(bool whole)
     auto end = whole ? store_.auxiliary_size() : offset_ + static_cast<std::uint64_t>(pages_) * page_size;
     for (std::uint32_t member = 0; member < store_.config().members; ++member)
     {
-        for (auto at = begin; at < end;)
-        {
-            auto count = static_cast<std::size_t>(std::min<std::uint64_t>(1_MiB, end - at));
-            auto data = store_.read_auxiliary(member, at, count);
-            require(
-                data.size() == count && std::all_of(data.begin(), data.end(), [](auto b) { return !b; }),
-                errc::invalid,
-                "index format needs zero arena bytes"
-            );
-            at += count;
-        }
+        require(
+            store_.auxiliary_is_zero(member, begin, end - begin),
+            errc::invalid,
+            "index format needs zero arena bytes"
+        );
     }
     publish(checkpoint(root_, 0, context_));
 }

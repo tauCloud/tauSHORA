@@ -161,7 +161,7 @@ void add_device_commands(std::vector<command>& commands)
         [](const invocation& in)
         {
             [[maybe_unused]] const auto& [command, argc, argv] = in;
-            return command == "native-member-create" && (argc == 5 || argc == 6);
+            return command == "native-member-create" && (argc == 5 || argc == 6 || argc == 7);
         },
         [](const invocation& in)
         {
@@ -172,8 +172,11 @@ void add_device_commands(std::vector<command>& commands)
                 errc::bounds,
                 "zone MiB must be a power of two up to 256"
             );
-            physical_geometry g{512, mib * 2048, mib * 2048, 0, 0};
-            auto metadata_bytes = argc == 6 ? checked_mul(number(argv[5]), 1_MiB) : 64_MiB;
+            const auto sector = argc == 7 ? small_number(argv[6]) : 512U;
+            require(sector == 512 || sector == 4096, errc::bounds, "sector size must be 512 or 4096 bytes");
+            const auto blocks = mib * 1_MiB / sector;
+            physical_geometry g{sector, blocks, blocks, 0, 0};
+            auto metadata_bytes = argc >= 6 ? checked_mul(number(argv[5]), 1_MiB) : 64_MiB;
             auto d = file_zoned_device::create(argv[2], g, small_number(argv[4]), metadata_bytes);
             std::cout << "{\"member\":" << json_quote(d->identity()) << ",\"zone_bytes\":" << mib * 1024_KiB << "}\n";
         },

@@ -21,7 +21,8 @@ namespace tau::shora
 {
 namespace
 {
-constexpr std::uint64_t max_size = 1ULL << 40;
+// A full 65,536-zone member at 256 MiB per zone plus its conventional prefix.
+constexpr std::uint64_t max_size = 1ULL << 45;
 
 struct owned_fd
 {
@@ -461,6 +462,53 @@ bool file_device::write_enabled() const
 void file_device::check(std::uint64_t offset, std::size_t length) const
 {
     require(offset <= size_ && length <= size_ - offset, errc::bounds, "file device range out of bounds");
+}
+
+bool file_device::is_zero(std::uint64_t offset, std::uint64_t length) const
+{
+    require(offset <= size_ && length <= size_ - offset, errc::bounds, "file zero check out of bounds");
+#if defined(SEEK_DATA) && defined(SEEK_HOLE)
+    // All file I/O uses explicit offsets. Never skip an allocated extent, even
+    // for a partially sparse file. Unsupported queries fall back to reads.
+    const auto end = data_offset + offset + length;
+    auto pos = data_offset + offset;
+    while (pos < end)
+    {
+        const auto data = ::lseek(fd_, static_cast<off_t>(pos), SEEK_DATA);
+        if (data < 0)
+        {
+            if (errno == ENXIO)
+            {
+                struct stat st{};
+                require(
+                    ::fstat(fd_, &st) == 0 && std::cmp_greater_equal(st.st_size, end),
+                    errc::io,
+                    "short device file"
+                );
+                return true;
+            }
+            break;
+        }
+        const auto start = static_cast<std::uint64_t>(data);
+        if (start >= end)
+        {
+            return true;
+        }
+        const auto hole = ::lseek(fd_, data, SEEK_HOLE);
+        if (hole <= data || start < pos)
+        {
+            break;
+        }
+        pos = std::min(end, static_cast<std::uint64_t>(hole));
+        if (!storage_device::is_zero(start - data_offset, pos - start))
+        {
+            return false;
+        }
+    }
+    return pos == end || storage_device::is_zero(pos - data_offset, end - pos);
+#else
+    return storage_device::is_zero(offset, length);
+#endif
 }
 
 byte_buffer file_device::read(std::uint64_t offset, std::size_t length) const

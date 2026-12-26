@@ -167,24 +167,27 @@ def main():
     if args.shorafs_only:
         from shorafs import mounted, require
         fs = args.shorafs_only.resolve(strict=True)
-        for layout in ("raid0", "raid10", "raid5", "raid6"):
+        for layout, (version, fmt) in itertools.product(("raid0", "raid10", "raid5", "raid6"), ((8, 2), (9, 3))):
             with ExitStack() as stack, tempfile.TemporaryDirectory() as work:
                 members = [stack.enter_context(scratch(4096, 12, max_open=8, max_active=8, conventional=4))[1]
                            for _ in range(4)]
                 for device in members:
                     run("linux-member-create", "--confirm-empty", device)
-                run("native-array-create", layout, "fs-test", 8, "--stripe-unit-kib", 64, *members)
+                run("native-array-create", layout, "fs-test", 8, "--format", version, "--stripe-unit-kib", 64, *members)
+                require(json.loads(run("native-inspect", *members))["format_version"] == version, "native version")
                 run("native-volume-create", "files", 6, *members)
-                subprocess.run([fs, "mkfs", "files", "--linux", *members], check=True)
+                subprocess.run([fs, "mkfs", "files", "--format", str(fmt), "--linux", *members], check=True)
                 point = Path(work) / "mnt"
                 point.mkdir()
+                spool = Path(work) / "raid"
+                staging = ["--stripe-stage", spool, "1048576"] if version == 9 else []
                 stage = Path(work) / "dirty"
                 tier = Path(work) / "clean"
                 run("cache-file-create", tier, 128)
                 file = point / "data"
                 expected = bytearray(bytes(range(256)) * 2048)
                 with mounted(fs, members, point, "--linux", "--pipeline-writes", "--stage", stage, "2097152",
-                             "--tier", tier, "--tier-direct", "--pace-resets") as proc:
+                             "--tier", tier, "--tier-direct", "--pace-resets", *staging) as proc:
                     file.write_bytes(expected)
                     conflict = subprocess.run([fs, "check", "files", "--linux", *members], capture_output=True)
                     require(conflict.returncode > 0, "exclusive Linux member opened twice")
@@ -201,12 +204,15 @@ def main():
                     require(proc.wait(timeout=10) == -9, "daemon did not stop")
                 stage.unlink()
                 tier.unlink()
+                if staging:
+                    spool.unlink()
+                members.reverse()
                 subprocess.run([fs, "check", "files", "--linux", *members], check=True)
                 with mounted(fs, members, point, "--linux"):
                     data = file.read_bytes()
                     require(data[4096:] == expected[4096:] and data[:4096] in (expected[:4096], b"z" * 4096),
                             "committed bytes lost without T1")
-                print("PASS", layout, "Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, "
+                print("PASS", layout, f"v{version}/F{fmt} Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, "
                       "fsync, volatile overwrite, SIGKILL, T1 loss, check and remount", flush=True)
         return
     if daemon:

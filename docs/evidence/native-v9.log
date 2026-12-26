@@ -1,0 +1,197 @@
+Native v9 software tests · Linux x86-64, Clang 18
+Full release suite, plus focused reruns with populated-volume growth and final CLI fixes
+Shard 0 PASS 1225432 assertions
+Shard 1 PASS 2052978 assertions
+Shard 2 PASS 1544780 assertions
+Shard 3 PASS 244884 assertions
+Shard 4 PASS 696065 assertions
+Shard 5 PASS 441586 assertions
+Shard 6 PASS 213287 assertions
+Shard 7 PASS 241911 assertions
+Shard 8 PASS 242973 assertions
+Shard 9 PASS 82945 assertions
+Shard 10 PASS 17808135 assertions
+Shard 11 PASS 3677648 assertions
+Shard 12 PASS 176865 assertions
+Shard 13 PASS 405696 assertions
+Shard 14 PASS 701392 assertions
+Shard 15 PASS 1235178 assertions
+233 test names match --list, no duplicates
+
+Release, shora_tests v9
+RUN native v9 capacity
+RUN native v9 overlays
+RUN native v9 migration
+RUN native v9 map
+RUN native v9 recovery
+  v9 raid0 publication cuts=138
+  v9 raid10 publication cuts=144
+  v9 raid5 publication cuts=144
+  v9 raid6 publication cuts=750
+  v9 recovery sites: publication=1176 remap=102 fsync/GC=52 growth=44 rebuild=204
+RUN native v9 rebuild
+RUN native v9 tails
+  v9 tail checkpoint sites=10 recovery checks=120
+RUN shoraFS v9
+  format 3 on v9 raid0 sync recovery checks=100 sites=5
+  format 3 on v9 raid0 zones=51628 bytes=55435142889472 first-extent-lba=13533708352 moved=8396800 overlap-window=8388608
+  format 3 on v9 raid10 sync recovery checks=120 sites=6
+  format 3 on v9 raid10 zones=51628 bytes=27717571444736 first-extent-lba=6766854176 moved=8396800 overlap-window=8388608
+  format 3 on v9 raid5 sync recovery checks=120 sites=6
+  format 3 on v9 raid5 zones=51628 bytes=41576357167104 first-extent-lba=13533708336 moved=8396800 overlap-window=8388608
+  format 3 on v9 raid6 sync recovery checks=140 sites=7
+  format 3 on v9 raid6 zones=51628 bytes=27717571444736 first-extent-lba=6766854176 moved=8396800 overlap-window=8388608
+PASS 23941 assertions
+
+Release, TAU_SHORA_V9_DENSE_LAST=1 shora_tests v9
+RUN native v9 capacity
+RUN native v9 overlays
+RUN native v9 migration
+RUN native v9 map
+RUN native v9 recovery
+  v9 raid0 publication cuts=138
+  v9 raid10 publication cuts=144
+  v9 raid5 publication cuts=144
+  v9 raid6 publication cuts=750
+  v9 recovery sites: publication=1176 remap=102 fsync/GC=52 growth=44 rebuild=204
+RUN native v9 rebuild
+RUN native v9 tails
+  v9 tail checkpoint sites=10 recovery checks=120
+RUN shoraFS v9
+  format 3 on v9 raid0 sync recovery checks=100 sites=5
+  format 3 on v9 raid0 zones=51628 bytes=55435142889472 first-extent-lba=13533708352 moved=8396800 overlap-window=8388608
+  format 3 on v9 raid10 sync recovery checks=120 sites=6
+  format 3 on v9 raid10 zones=51628 bytes=27717571444736 first-extent-lba=6766854176 moved=8396800 overlap-window=8388608
+  format 3 on v9 raid5 sync recovery checks=120 sites=6
+  format 3 on v9 raid5 zones=51628 bytes=41576357167104 first-extent-lba=13533708336 moved=8396800 overlap-window=8388608
+  format 3 on v9 raid6 sync recovery checks=140 sites=7
+  format 3 on v9 raid6 zones=51628 bytes=27717571444736 first-extent-lba=6766854176 moved=8396800 overlap-window=8388608
+PASS 23973 assertions
+
+Per-request durability, shora_tests v9
+RUN native v9 capacity
+RUN native v9 overlays
+RUN native v9 migration
+RUN native v9 map
+RUN native v9 recovery
+  v9 raid0 publication cuts=139
+  v9 raid10 publication cuts=146
+  v9 raid5 publication cuts=146
+  v9 raid6 publication cuts=765
+  v9 recovery sites: publication=1196 remap=102 fsync/GC=54 growth=44 rebuild=204
+RUN native v9 rebuild
+RUN native v9 tails
+  v9 tail checkpoint sites=10 recovery checks=120
+RUN shoraFS v9
+  format 3 on v9 raid0 FUA recovery checks=340 sites=17
+  format 3 on v9 raid0 zones=51628 bytes=55435142889472 first-extent-lba=13533708352 moved=8396800 overlap-window=8388608
+  format 3 on v9 raid10 FUA recovery checks=360 sites=18
+  format 3 on v9 raid10 zones=51628 bytes=27717571444736 first-extent-lba=6766854176 moved=8396800 overlap-window=8388608
+  format 3 on v9 raid5 FUA recovery checks=360 sites=18
+  format 3 on v9 raid5 zones=51628 bytes=41576357167104 first-extent-lba=13533708336 moved=8396800 overlap-window=8388608
+  format 3 on v9 raid6 FUA recovery checks=380 sites=19
+  format 3 on v9 raid6 zones=51628 bytes=27717571444736 first-extent-lba=6766854176 moved=8396800 overlap-window=8388608
+PASS 25365 assertions
+
+ASan, UBSan, detect_leaks=1, shora_tests v9
+RUN native v9 capacity
+RUN native v9 overlays
+RUN native v9 migration
+RUN native v9 map
+RUN native v9 recovery
+  v9 raid0 publication cuts=138
+  v9 raid10 publication cuts=144
+  v9 raid5 publication cuts=144
+  v9 raid6 publication cuts=750
+  v9 recovery sites: publication=1176 remap=102 fsync/GC=52 growth=44 rebuild=204
+RUN native v9 rebuild
+RUN native v9 tails
+  v9 tail checkpoint sites=10 recovery checks=120
+RUN shoraFS v9
+  format 3 on v9 raid0 sync recovery checks=100 sites=5
+  format 3 on v9 raid0 zones=51628 bytes=55435142889472 first-extent-lba=13533708352 moved=8396800 overlap-window=8388608
+  format 3 on v9 raid10 sync recovery checks=120 sites=6
+  format 3 on v9 raid10 zones=51628 bytes=27717571444736 first-extent-lba=6766854176 moved=8396800 overlap-window=8388608
+  format 3 on v9 raid5 sync recovery checks=120 sites=6
+  format 3 on v9 raid5 zones=51628 bytes=41576357167104 first-extent-lba=13533708336 moved=8396800 overlap-window=8388608
+  format 3 on v9 raid6 sync recovery checks=140 sites=7
+  format 3 on v9 raid6 zones=51628 bytes=27717571444736 first-extent-lba=6766854176 moved=8396800 overlap-window=8388608
+PASS 23941 assertions
+
+Concurrent replacement, release
+RUN native concurrency replacement
+  replacement under load, seed 1: 8 writes refused during enrollment
+  replacement under load, seed 2: 8 writes refused during enrollment
+  replacement under load, seed 3: 8 writes refused during enrollment
+  replacement under load, seed 4: 8 writes refused during enrollment
+RUN native concurrency replacement drain
+PASS 523 assertions
+
+QEMU Linux 7.0.0-44-generic · Linux null_blk + FUSE
+PASS raid0 v8/F2 Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, fsync, volatile overwrite, SIGKILL, T1 loss, check and remount
+PASS raid0 v9/F3 Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, fsync, volatile overwrite, SIGKILL, T1 loss, check and remount
+PASS raid10 v8/F2 Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, fsync, volatile overwrite, SIGKILL, T1 loss, check and remount
+PASS raid10 v9/F3 Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, fsync, volatile overwrite, SIGKILL, T1 loss, check and remount
+PASS raid5 v8/F2 Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, fsync, volatile overwrite, SIGKILL, T1 loss, check and remount
+PASS raid5 v9/F3 Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, fsync, volatile overwrite, SIGKILL, T1 loss, check and remount
+PASS raid6 v8/F2 Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, fsync, volatile overwrite, SIGKILL, T1 loss, check and remount
+PASS raid6 v9/F3 Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, fsync, volatile overwrite, SIGKILL, T1 loss, check and remount
+VM integration exit=0
+
+QEMU Linux 7.0.0-44-generic · Mounted staging, growth, attributes and workers
+PASS RAID6 full stripe bypass, partial stripe journal, fsync and loss of both scratch files
+PASS explicit growth and upgrade, retry, attributes and HDD-only remount
+Stripe exit=0
+Attrs exit=0
+PASS 4/4 concurrent FUSE workers, 62 trace rows, 26 prefetch hits, 65536 retained bytes, append, overwrite, truncate, SIGKILL, stage loss, remount
+Frontend exit=0
+
+QEMU Linux 7.0.0-44-generic · Mounted file-backed members
+PASS legacy v1 journal recovery, read-only mount, byte-identical members
+PASS RAID6 full stripe bypass, partial stripe journal, fsync and loss of both scratch files
+PASS explicit growth and upgrade, retry, attributes and HDD-only remount
+PASS RAID10 idle collection without manual GC, readback and check
+PASS raid0 FUSE staging, paced resets, early writeback, cache ioctl, GC, tier loss, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink
+PASS raid10 FUSE staging, paced resets, early writeback, cache ioctl, GC, tier loss, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink
+PASS raid5 FUSE staging, paced resets, early writeback, cache ioctl, GC, tier loss, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink
+PASS raid6 FUSE staging, paced resets, early writeback, cache ioctl, GC, tier loss, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink
+VM integration exit=0
+
+Separate-process CLI tests with temporary sparse files
+Previous v8-only binary SHA-256 75819944b30c96db7d3ac5ee3b340ae68b063b86114844551737ca4bb913add3
+native-v9.py --previous
+PASS raid0 v8 previous writer, current reader/writer, previous reader
+PASS raid0 1028 zones, 1052672 blocks, metadata 613892096 B/member, root budget 919 B, reopen+read 0.027 s
+PASS raid10 v8 previous writer, current reader/writer, previous reader
+PASS raid10 1028 zones, 526336 blocks, metadata 412565504 B/member, root budget 5015 B, reopen+read 0.025 s
+PASS raid5 v8 previous writer, current reader/writer, previous reader
+PASS raid5 1028 zones, 789504 blocks, metadata 513228800 B/member, root budget 5015 B, reopen+read 0.025 s
+PASS raid6 v8 previous writer, current reader/writer, previous reader
+PASS raid6 1028 zones, 526336 blocks, metadata 412565504 B/member, root budget 5015 B, reopen+read 0.025 s
+native-v9.py --full
+PASS raid0 51628 zones, 13533970432 blocks, metadata 15409053696 B/member, root budget 41399 B, reopen+read 0.921 s
+PASS raid10 51628 zones, 6766985216 blocks, metadata 15140618240 B/member, root budget 45495 B, reopen+read 0.855 s
+PASS raid5 51628 zones, 10150477824 blocks, metadata 15274835968 B/member, root budget 45495 B, reopen+read 1.142 s
+PASS raid6 51628 zones, 6766985216 blocks, metadata 15140618240 B/member, root budget 45495 B, reopen+read 0.806 s
+native-migrate-v9.py --capacity
+raid0 fs=2 mounted=0 verified=282112 entries=4 source unchanged
+raid10 private creation cut and damaged shard rejected before retry
+raid10 fs=3 mounted=0 verified=282112 entries=4 source unchanged
+raid5 fs=2 mounted=0 verified=282112 entries=4 source unchanged
+raid6 fs=3 mounted=0 verified=282112 entries=4 source unchanged
+raid10 v9 growth 8 -> 1028, four spare bands, first and last zones verified
+native v8 -> v9 migration and failure retry passed
+
+Ran 41 tests in 38.762s
+
+OK
+
+Ran 56 tests in 1.409s
+
+OK
+
+GCC 13 C++20 -Wall -Wextra -Werror -fsyntax-only, 52 modified translation units passed
+Read-ahead regression after GCC portability fix, 29 assertions passed
+Layer checks passed, freestanding core verified with Clang and GCC
+
+Sparse and Linux VM runs only. No physical power interruption or full-drive hardware fill.

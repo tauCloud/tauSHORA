@@ -149,9 +149,9 @@ void stripe_array::grow_pool(std::uint32_t count)
     require_mutable();
     require(!rebuild_ && !maintenance_, errc::resource, "finish native jobs before extending the zone map");
     require(
-        count && count <= 1024 && zone_count_ + count < physical_zones_,
+        count && count <= logical_zone_limit() - zone_count_,
         errc::bounds,
-        "native growth must retain a spare band"
+        "native growth exceeds the logical zone limit or spare band reserve"
     );
     {
         const std::scoped_lock lock(sync_->pending);

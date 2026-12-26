@@ -556,7 +556,7 @@ in the phase records are monotonic durations in nanoseconds.
 The CSV separates the first four passes (`first4`), the first 45
 ordinary groups including 11 bursts (`first45groups`) and the entire
 run including restoration (`all`). The middle window compares equal
-work across the three runs. For mixed throughput, divide total MiB by
+work across the runs. For mixed throughput, divide total MiB by
 the sum of the four phase durations in seconds within one window.
 
 The [reserve retest](../docs/shorafs-reserve.md) uses the same
@@ -565,11 +565,103 @@ sources, loans and synchronous fallback. To count half-second delays,
 count entries of at least 500,000,000 ns in each phase's `calls` and
 `syncs` separately. For the equal-work comparison use `group < 45`.
 
-Recompute and check all three reports offline.
+Recompute and check the six reports offline.
 
 ```sh
-for policy in sliced assisted reserve; do
+for policy in sliced assisted reserve grouped paced mixed; do
     base=benchmarks/results/s4-hc620-soak-$policy
     python3 benchmarks/shorafs-soak-report.py "$base.jsonl.gz" --verify "$base.csv"
 done
 ```
+
+## Concurrent HC620 overwrites
+
+The [concurrent replay](shorafs-concurrent.py) **overwrites the first
+1 GiB** of the same disposable 19 GiB payload. Verify the original
+contents first. An interrupted run can leave changed data. Use the
+[recorded setup](../docs/shorafs-concurrent.md) with fresh staging.
+The workload runs complete pairs of four and eight writers for at
+least 1,200 timed seconds. Each client uses a disjoint range on the
+same file descriptor. A phase starts at the earliest client start and
+ends at the last completion. The CSV pools individual syscall times
+across clients and divides total bytes by elapsed wall time.
+
+Save the `WSTART` and `WIDE` records from `replay(path, stats, record)`.
+It returns the group count and expected page values. After clean
+unmount and scratch removal, reopen on HDD with the pipeline enabled.
+`check_restore(path, pages)` checks the whole first GiB, returns its
+digest and rewrites that span to its original contents after the check.
+Close and reopen without scratch again and check all 19 GiB with
+`verify(path, True)` from the capacity workload. The trace header
+adds `readback` for the changed first GiB and uses `remount` for the
+restored file. Client times and durations are monotonic nanoseconds.
+Reproduce the report offline with Python 3.12 or later.
+
+```sh
+base=benchmarks/results/s4-hc620-concurrent
+python3 benchmarks/shorafs-concurrent-report.py "$base.jsonl.gz" --verify "$base.csv"
+```
+
+Use `--stalls` to check the affected phases separately. The overlap
+column is a lower bound on the maximum simultaneous one-second calls
+in the phase. A client can spend time outside syscalls. For each call,
+add all that slack to its earliest possible start and none to its
+earliest possible end. Count the peak overlap of the remaining positive
+intervals. A count of zero gives no evidence either way. Relocation
+and reset deltas describe a whole phase and cannot identify the cause
+of an individual delay.
+
+```sh
+base=benchmarks/results/s4-hc620-concurrent
+python3 benchmarks/shorafs-concurrent-report.py "$base.jsonl.gz" --stalls --verify "$base-stalls.csv"
+```
+
+The `paced` and `mixed` variants use `--trace-requests` on the
+concurrent mount. Both record per-client Linux thread IDs and
+monotonic syscall starts. Save the daemon's stdout separately from
+its unmount JSON. Use `attach_timings(phases, lines)` in
+[the report module](shorafs-concurrent-report.py) to join trace rows
+in thread order before writing the gzip. A missing, extra, reordered
+or out-of-interval callback invalidates the join. Each client
+`timings` row contains pre-callback, lock and service times in ns,
+foreground GC in µs, fallback and incremental turn counts, and sync
+drain and barrier times in ns. The residual after service includes
+trace output, reply and client wakeup. The time before entry includes
+kernel and FUSE queueing, delivery and scheduling. It is an upper
+bound on queue time. Percentiles are computed independently. GC and
+sync times are nested in service time. Do not add them. Use `--outliers`
+to recover all components for each one-second call. Pass
+`--first-groups 32` instead to compare identical work across the three
+traces, including the original concurrent run without callback timings.
+
+```sh
+for policy in paced mixed; do
+    base=benchmarks/results/s4-hc620-concurrent-$policy
+    python3 benchmarks/shorafs-concurrent-report.py "$base.jsonl.gz" --verify "$base.csv"
+    python3 benchmarks/shorafs-concurrent-report.py "$base.jsonl.gz" --stalls --verify "$base-stalls.csv"
+    python3 benchmarks/shorafs-concurrent-report.py "$base.jsonl.gz" --outliers --verify "$base-outliers.csv"
+    python3 benchmarks/shorafs-concurrent-report.py "$base.jsonl.gz" --timings --verify "$base-timings.csv"
+done
+```
+
+## S4 RAID staging, tree and FUSE experiments
+
+With `--benchmarks=y` the [partial-stripe model](../docs/raid-staging.md)
+compares RAM and RAID staging for all four layouts. It verifies the
+committed bytes from HDD images after discarding volatile writes. The
+[extent tree benchmark](../docs/shorafs-tree.md) records recovery I/O,
+heap growth and probe reads for dense and sparse files on formats 2
+and 3. These two commands use simulated media.
+
+```sh
+xmake f -m release --benchmarks=y
+xmake build shora_raid_staging
+xmake build shora_fs_tree
+xmake run shora_raid_staging
+xmake run shora_fs_tree
+```
+
+The [sequential comparison](../docs/shorafs-sequential.md) uses a separate
+guest, a native volume and FUSE. It records initial and repeated reads
+separately. Keep these guest timings separate from the physical
+[HC620 measurements](../docs/shorafs-admission.md).

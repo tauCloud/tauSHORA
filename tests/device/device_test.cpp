@@ -203,6 +203,19 @@ void linux_guard_tests()
 void file_device_tests()
 {
     temp_directory dir;
+    {
+        auto sparse = file_device::create((dir.path / "sparse").string(), 8_MiB);
+        check(sparse->is_zero(0, 8_MiB), "sparse device reads as zero");
+        sparse->write(2_MiB - 1, byte_buffer{7, 3});
+        sparse->write(7_MiB, byte_buffer{2});
+        check(!sparse->is_zero(1, 2_MiB - 1) && !sparse->is_zero(2_MiB, 1), "zero check catches edge bytes");
+        check(sparse->is_zero(2_MiB + 1, 5_MiB - 1), "partial allocated pages and a hole");
+        check(!sparse->is_zero(2_MiB + 1, 5_MiB), "zero check catches later extent before flush");
+        check(sparse->is_zero(8_MiB, 0), "empty end range");
+        rejects([&] { (void)sparse->is_zero(1, UINT64_MAX); });
+        sparse->flush();
+        check(!sparse->is_zero(3_MiB, 5_MiB), "zero check catches later durable extent");
+    }
     auto path = (dir.path / "first").string();
     std::string identity;
     {

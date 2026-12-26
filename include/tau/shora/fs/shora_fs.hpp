@@ -2,6 +2,7 @@
 #include <tau/shora/array/stripe_array.hpp>
 #include <tau/shora/cache/file_cache.hpp>
 
+#include <functional>
 #include <map>
 
 namespace tau::shora
@@ -17,6 +18,22 @@ public:
         check
     };
 
+    // Format 3 stores numeric IDs, permission bits and signed Unix nanoseconds.
+    struct attributes
+    {
+        std::uint32_t uid = 0, gid = 0, mode = 0600;
+        std::int64_t atime_ns = 0, mtime_ns = 0, ctime_ns = 0;
+
+        bool operator==(const attributes&) const = default;
+    };
+
+    struct attribute_change
+    {
+        std::optional<std::uint32_t> uid, gid, mode;
+        std::optional<std::int64_t> atime_ns, mtime_ns;
+        std::optional<std::uint64_t> size{};
+    };
+
     struct file
     {
         std::uint64_t ino = 0, size = 0;
@@ -24,10 +41,17 @@ public:
         std::uint64_t parent = 1;
         bool directory = false;
         std::uint64_t allocated = 0;
+        attributes attrs{0, 0, directory ? 0700U : 0600U};
     };
 
     static constexpr std::uint64_t root = 1;
-    shora_fs(stripe_array& array, std::string volume, mode access, std::uint32_t metadata_pages = 0);
+    shora_fs(
+        stripe_array& array,
+        std::string volume,
+        mode access,
+        std::uint32_t metadata_pages = 0,
+        std::uint32_t format_version = 2
+    );
     ~shora_fs();
     shora_fs(shora_fs&&) = delete;
     shora_fs& operator=(shora_fs&&) = delete;
@@ -44,12 +68,37 @@ public:
         return writable_;
     }
 
+    std::uint32_t format_version() const
+    {
+        return version_;
+    }
+
+    void grow_metadata(std::uint32_t pages);
+    void upgrade_format(std::uint32_t uid = 0, std::uint32_t gid = 0);
+
     std::optional<file> stat(std::uint64_t ino) const;
     std::size_t extent_count(std::uint64_t ino) const;
+
+    struct tree_statistics
+    {
+        std::uint64_t nodes_read = 0, proofs_read = 0, payload_read = 0;
+        std::uint32_t max_height = 0;
+        std::size_t overlap_bitmap_bytes = 0;
+    };
+
+    tree_statistics tree_stats() const
+    {
+        return tree_stats_;
+    }
+
     std::vector<file> list(std::uint64_t parent = root) const;
     std::optional<file> lookup(const std::string& name, std::uint64_t parent = root) const;
-    file create(const std::string& name, std::uint64_t parent = root);
-    file mkdir(const std::string& name, std::uint64_t parent = root);
+    static std::int64_t unix_ns();
+    static attributes initial_attributes(std::uint32_t uid, std::uint32_t gid, std::uint32_t mode);
+    void set_attributes(std::uint64_t ino, const attribute_change& update);
+    void touch_access(std::uint64_t ino);
+    file create(const std::string& name, std::uint64_t parent = root, std::optional<attributes> initial = {});
+    file mkdir(const std::string& name, std::uint64_t parent = root, std::optional<attributes> initial = {});
     void rename(const std::string& from, const std::string& to, std::uint64_t parent = root, std::uint64_t dest = root);
     void unlink(const std::string& name, std::uint64_t parent = root);
     void rmdir(const std::string& name, std::uint64_t parent = root);
@@ -71,7 +120,7 @@ public:
         std::uint64_t filled = 0, bypass_overwrites = 0;
         std::uint64_t packed_runs = 0, packed_ranges = 0;
         std::uint64_t slot_writes = 0, slot_reads = 0, proactive_bytes = 0, threshold = 0;
-        std::uint64_t cost_ns_per_mib = 0, paced = 0;
+        std::uint64_t cost_ns_per_mib = 0, paced = 0, fast_replacements = 0;
         std::uint64_t hits = 0, drained = 0, runs = 0, proactive = 0, pressure = 0, failures = 0;
     };
 
@@ -95,13 +144,21 @@ public:
         std::uint64_t batches = 0, proactive = 0, proactive_resets = 0, cooled_bytes = 0;
         std::uint64_t move_us = 0, barrier_us = 0, reset_us = 0;
         std::uint64_t slices = 0, yields = 0, slice_max_us = 0, blocking_gc = 0, blocking_max_us = 0;
-        std::uint64_t gc_read_us = 0, gc_publish_us = 0, assists = 0;
+        std::uint64_t gc_reads = 0, gc_extents = 0, gc_dense_turns = 0, gc_paced_turns = 0, gc_spare_writes = 0;
+        std::uint64_t stream_turns = 0, gc_read_us = 0, gc_publish_us = 0, assists = 0;
         std::uint64_t early_slices = 0, partial_slices = 0, partial_loans = 0, sync_blocking = 0;
         std::uint64_t blocking_request = 0, blocking_free = 0, blocking_tail = 0, blocking_moved = 0;
         std::uint64_t resets = 0, relocated = 0, reclaimed = 0, packed_writes = 0, pressure = 0, refused = 0;
     };
 
     statistics stats() const;
+
+    // Snapshot cumulative work under the same guard as write/sync. Does
+    // not issue a volume report or include sampled capacity and reserve.
+    statistics work_counters() const
+    {
+        return counters_;
+    }
 
     std::uint64_t collections() const
     {
@@ -148,6 +205,9 @@ private:
         std::uint32_t crc = 0, slot = none;
         // Volatile checkpoints of the running CRC at page boundaries.
         std::vector<std::uint32_t> prefixes{};
+        // Format 3 pages are resolved through the current index root.
+        std::uint32_t left = none, right = none, proof = none;
+        std::uint8_t height = 1;
 
         void extend(std::span<const std::uint8_t> bytes);
         extent slice(std::uint64_t skip, std::uint64_t size, std::uint32_t sectors) const;
@@ -172,6 +232,7 @@ private:
         std::vector<std::uint32_t> names;
         runs data;
         std::uint64_t version = 0;
+        std::uint32_t tree_root = none;
     };
 
     using key = std::pair<std::uint64_t, std::string>;
@@ -191,18 +252,53 @@ private:
         explicit edit(shora_fs& owner);
         shora_fs& fs;
         std::uint64_t next;
-        std::uint32_t high, head;
+        std::uint32_t high, head, version, cursor;
         std::size_t remaining;
+        std::optional<attributes> root_attributes;
+        std::map<std::uint32_t, std::size_t> modified;
         std::vector<std::uint32_t> released;
+        std::map<std::size_t, std::uint64_t> retired_sectors;
         std::vector<change> changes;
         std::uint32_t allocate();
         void put(std::uint32_t slot, encoder e);
         void put_inode(const inode& item, std::uint32_t link, std::uint32_t first);
+        void put_attributes(const inode& item, const file& updated);
+        void put_root(const file& updated);
         void put_extent(std::uint64_t ino, const extent& run, std::uint32_t link);
+        void put_tree(std::uint64_t ino, const extent& run);
         void put_name(inode& item);
         void publish(std::span<const append> plan = {});
     };
 
+    struct extent_tree;
+    mutable tree_statistics tree_stats_;
+    void load_tree(
+        inode& item,
+        std::uint32_t slot,
+        const std::function<void(std::uint32_t)>& mark,
+        std::vector<std::uint64_t>& claimed
+    );
+    void validate_trees() const;
+    std::uint32_t migrate_tree(const inode& item, edit& tx, const std::function<void()>& flush_batch);
+    void release_tree(const inode& item, edit& tx) const;
+    void walk_tree(const inode& item, const std::function<void(const extent&)>& visit) const;
+    bool tree_overlaps(const inode& item, std::uint64_t first, std::uint64_t end) const;
+    std::uint64_t tree_end(const inode& item, std::uint64_t offset) const;
+    byte_buffer read_tree(const inode& item, std::uint64_t first, std::uint64_t end) const;
+    byte_buffer read_tree_blocks(std::uint64_t lba, std::size_t size) const;
+    void replace_tree(
+        inode& item,
+        std::uint64_t first,
+        std::uint64_t end,
+        std::uint64_t size,
+        std::span<const append> plan,
+        std::span<const std::uint8_t> payload,
+        const attribute_change* attrs = nullptr
+    );
+
+    static constexpr std::uint32_t slots_per_page = 24;
+    file root_info_{root, 0, "/", root, true};
+    std::uint32_t version_ = 2;
     stripe_array& array_;
     std::string volume_, index_;
     std::shared_ptr<void> lease_;
@@ -235,6 +331,14 @@ private:
     std::size_t reserve_zones(std::uint64_t free, std::uint64_t zone) const;
     std::optional<append> borrow(std::span<const std::uint8_t> bytes, const std::vector<stripe_zone_report>& zones);
     bool maintain_for(std::uint64_t pending);
+    bool paced_gc() const;
+    void pace_admission(bool streaming);
+    bool streaming_ = false;
+    std::optional<append> spare_tail(
+        std::span<const std::uint8_t> bytes,
+        const std::vector<stripe_zone_report>& zones
+    ) const;
+    std::uint64_t gc_interval_ = 0, gc_read_cost_ = 0;
 
     bool incremental_gc() const
     {
@@ -248,7 +352,28 @@ private:
     void changed(inode& item);
     std::vector<append> place(std::span<const std::uint8_t> bytes, stream kind);
     std::vector<std::uint64_t> live_sectors() const;
-    std::vector<std::uint32_t> free_;
+
+    // The same bitmap checks duplicate references on mount and tracks
+    // reusable slots. Transactions borrow from its high end until commit.
+    struct free_slots
+    {
+        std::vector<std::uint64_t> words;
+        std::size_t count = 0;
+        std::uint32_t top = 0;
+
+        std::size_t size() const
+        {
+            return count;
+        }
+
+        void prepare(std::uint32_t high);
+        void release(std::uint32_t slot);
+        void claim(std::uint32_t slot);
+        std::uint32_t previous(std::uint32_t cursor) const;
+        void consume_to(std::size_t remaining);
+    };
+
+    free_slots free_;
     std::map<std::uint64_t, inode> nodes_;
     std::map<key, std::uint64_t> names_;
 
@@ -256,15 +381,32 @@ private:
     static std::uint32_t first_run(const inode& item);
     std::uint32_t next_slot(std::uint64_t ino) const;
     void load();
+    byte_buffer read_slot(std::uint32_t slot) const;
+    byte_buffer context(
+        std::uint32_t version,
+        std::uint64_t next,
+        std::uint32_t head,
+        std::uint32_t high,
+        std::uint32_t live,
+        const std::optional<attributes>& updated_root = {}
+    ) const;
     void load_legacy(decoder& d);
     void validate();
     void directory(std::uint64_t ino) const;
-    file add(const std::string& name, std::uint64_t parent, bool is_dir);
+    static void encode_attributes(encoder& e, const file& f);
+    static void decode_attributes(decoder& d, file& f);
+    static void apply_attributes(file& info, const attribute_change& update);
+    void stamp_content(file& info) const;
+    void put_attributes(edit& tx, std::uint64_t ino, const attributes& attrs);
+    void commit_attributes(std::uint64_t ino, const attributes& attrs);
+    void publish_namespace(edit& tx, std::uint64_t parent, std::uint64_t other = 0);
+    file add(const std::string& name, std::uint64_t parent, bool is_dir, std::optional<attributes> initial);
     void remove(const std::string& name, std::uint64_t parent, bool is_dir);
     void detach(edit& tx, std::uint64_t ino, inode* moving);
     static constexpr std::size_t proof_limit = 64_MiB;
     std::size_t proof_bytes_ = 0;
     void admit_proofs(extent& run, std::size_t& used) const;
+    void validate_extent(const extent& run, const stripe_zone_report& zone) const;
     byte_buffer fetch(const extent& run) const;
     byte_buffer fetch_range(const extent& run, std::size_t first, std::size_t size) const;
     std::size_t append_limit_ = 0;

@@ -1,0 +1,130 @@
+# Native RAID v9 and shoraFS format 3
+
+**The native array now addresses 51,628 logical zones on four simulated
+HC620 members.** The [capacity tests](native-v9-capacity.md) fill and
+verify the last logical zone in each layout. They leave most other
+zones empty. The [implementation](rfcs/0042-native-map-pages.md) targets
+native zoned volumes, including shoraFS. It does not provide a full-drive
+4 KiB translated block map.
+
+| Four members | Writable MiB per zone | Usable TiB before filesystem reservations | First invalid logical zone |
+|---|---:|---:|---:|
+| RAID0 | 1,024 | 50.418 | 51,628 |
+| RAID10 | 512 | 25.209 | 51,628 |
+| RAID5 | 768 | 37.813 | 51,628 |
+| RAID6 | 512 | 25.209 | 51,628 |
+
+These numbers assume 51,632 sequential zones per member, 256 MiB per
+zone, four reserved bands, 4 KiB sectors and 64 KiB stripe units. For
+RAID5 use the zone length to calculate the next start and the smaller
+capacity to calculate writable bytes. Every layout keeps four spares
+when the persisted physical zone count exceeds 1,024. Allocation may
+assign a low physical band to a high logical zone.
+
+## Versions and migration
+
+New arrays default to v8. New filesystems default to format 2.
+The two format options are independent. Ordinary assembly and mount
+preserve both versions. For a disposable example using four **new**
+emulator files in an empty directory, set `bin` to the absolute path
+of a build with `--shorafs=y`.
+
+```bash
+set -eu
+set -- a b c d
+for member do
+    "$bin/shora" native-member-create "$member" 1 1032 768 4096
+done
+"$bin/shora" native-array-create raid10 example 1028 --format 9 --stripe-unit-kib 64 "$@"
+"$bin/shora" native-volume-create files 1028 "$@"
+"$bin/shorafs" mkfs files --format 3 "$@"
+"$bin/shora" native-inspect "$@"
+"$bin/shorafs" check files "$@"
+```
+
+The optional sector size follows the conventional reservation in MiB.
+The emulator defaults to 512-byte sectors. It accepts up to 256 GiB of
+conventional space and a 32 TiB file including both regions. The host
+filesystem must support the resulting sparse file length. Zero checks
+skip only reported holes and verify allocated extents. Unsupported hole
+queries use bounded reads.
+
+Read `format_version`, `logical_zone_limit`, `reserved_spares` and
+`metadata_bytes` from `native-inspect`. The last value counts the
+conventional prefix reserved per member by the array, including its
+checkpoint store. `checkpoint_budget` checks both the directory root
+and the paged image. A geometry ceiling alone cannot establish available
+metadata space. `native-grow-pool` and `native-grow-volume` take
+increments. Release filesystem leases before extending a volume.
+Growing [filesystem metadata](rfcs/0041-shorafs-format3.md) requires
+an adjacent free conventional range.
+
+For a healthy v8 file array follow the [offline copy procedure](native-migrate-v9.md).
+It requires a new destination and leaves the source unchanged. Live
+conversion, physical-member copying and pool-bound migration remain
+unsupported. The [cross-version test](../tests/integration/native-v9.py)
+uses a previous v8-only executable to write and reread v8 arrays and
+checks that the old reader rejects v9.
+
+## Verification
+
+* [Persistent emulator files](../tests/integration/native-v9.py) exercise
+  four layouts, rotating RAID5, format selection, growth, overflow,
+  object lifetime across processes, permuted paths and reading a full
+  stripe plus its tail from the last zone. The `--full` run uses the
+  default 1 GiB journal on this geometry. The [in-memory capacity
+  measurements](native-v9-capacity.md) specify a different journal and
+  dirty budget. Do not compare their startup times directly.
+* [Format 3](../tests/fs/v9_test.cpp) starts with a populated 940-zone
+  volume, expands both the volume and its metadata and checks old and new
+  bytes after restart. A separate fresh full-size filesystem reuses a
+  persisted unreferenced prefix in zone 51,627. It places an 8 MiB
+  contiguous extent and data at a sparse file offset of 2^48 + 4,093,
+  verifies attributes and contents after removing both caches, relocates
+  live data with GC and checks the reclaimed zone. An overlapping extent
+  with matching bytes and recomputed slot CRC must be refused.
+* [Recovery faults](../tests/array/v9_recovery_test.cpp) cover page and
+  root publication, log acknowledgement, stale or torn copies, pointer
+  drift, interrupted growth, collection and rebuild. The model checks
+  committed prefixes after restart. The [tail](../tests/array/v9_tail_test.cpp)
+  and [rebuild](../tests/array/v9_rebuild_test.cpp) tests add exhausted
+  tail slots, log overflow, interrupted two-member replacement on RAID6
+  and reads after losing the other two members.
+* [Linux VM tests](../tests/integration/linux-zoned.py) run the v8/format 2
+  and v9/format 3 combinations on four memory-backed Linux zoned devices.
+  They exercise direct file staging and the clean tier, plus RAID staging
+  on v9. They kill the process after fsync and another volatile overwrite,
+  remove caches, reverse member order and verify the acknowledged bytes.
+
+See the [integrated log](evidence/native-v9.log) for per-build results.
+To reproduce the nonprivileged tests from the repository root with
+`bin` set as above, run
+
+```bash
+"$bin/shora_tests" v9
+TAU_SHORA_V9_DENSE_LAST=1 "$bin/shora_tests" "native v9 capacity"
+python3 tests/integration/native-v9.py "$bin"
+python3 tests/integration/native-v9.py "$bin" --full
+python3 tests/integration/native-migrate-v9.py "$bin" --capacity
+```
+
+The full file test needs sparse files about 12.74 TiB each. Each member
+writes about 403 MiB of pointer records plus metadata and payload.
+Use `--previous /path/to/v8-only/shora` on the CLI test to check both
+reader directions. Run the Linux tests only inside the designated VM.
+
+## Outstanding limits
+
+* Recovery still materializes the complete zone map and traverses all
+  reachable radix pages. At most 16,384 fresh dirty nodes are shared by
+  the array's indexes. Captures, replay, clean caches, namespace and zone
+  state need additional memory. Sparse opens give no upper bound on the
+  time or memory required with densely populated indexes.
+* At most 1,024 nonempty partial tails can be live at this scale. Closing
+  or finishing a zone early retains its tail. A full-stripe completion
+  releases the tail after installation, which FLUSH can force. Reset also
+  releases it. Full-stripe writes into empty zones need no tail slot.
+* The [NAS run](shorafs-admission.md) measured a 95% occupied **20 GiB**
+  v8/format 2 volume with 512 MiB of file staging. Qualification on
+  physically filled drives, physical transfer between hosts and an
+  attended power interruption remain separate work.

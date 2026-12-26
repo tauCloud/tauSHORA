@@ -1,0 +1,207 @@
+S4 integrated release, Clang 18, Linux with uring and ublk lab
+225 test names match --list, 16 shards
+Shard 0 PASS 381980 assertions
+Shard 1 PASS 160707 assertions
+Shard 2 PASS 17849389 assertions
+Shard 3 PASS 3787809 assertions
+Shard 4 PASS 620430 assertions
+Shard 5 PASS 629759 assertions
+Shard 6 PASS 729279 assertions
+Shard 7 PASS 1199800 assertions
+Shard 8 PASS 1086353 assertions
+Shard 9 PASS 1952852 assertions
+Shard 10 PASS 1503420 assertions
+Shard 11 PASS 135663 assertions
+Shard 12 PASS 251719 assertions
+Shard 13 PASS 217121 assertions
+Shard 14 PASS 185387 assertions
+Shard 15 PASS 277280 assertions
+
+Focused release cases
+RUN shoraFS tiers at 95 percent
+PASS 845 assertions
+RUN shoraFS attributes
+  shoraFS attribute recovery cases=48 sites=6
+PASS 303 assertions
+RUN shoraFS Format 3
+  shoraFS grow and upgrade sites=40 cuts=160 shadow=8 activated=37
+PASS 1187 assertions
+RUN shoraFS extent tree
+  tree split recovery checks=240 sites=20
+  packed tree split recovery checks=240 sites=20
+PASS 784 assertions
+RUN shoraFS read ahead
+PASS 29 assertions
+RUN native-raid-staging
+  raid0 stripe staging, 44 member cuts without scratch
+  raid10 stripe staging, 48 member cuts without scratch
+  raid5 stripe staging, 48 member cuts without scratch
+  raid6 stripe staging, 52 member cuts without scratch
+PASS 638 assertions
+RUN shoraFS staging
+  packed recovery checks=1056 sites=22
+  pipeline recovery checks=1152 sites=24
+  overwrite recovery checks=1152 sites=24
+  staging recovery checks=960 sites=20
+  append recovery checks=1056 sites=22
+  dense recovery checks=960 sites=20
+PASS 7316 assertions
+
+Per-request durability before FLUSH fix
+RUN shoraFS tiers at 95 percent
+PASS 10 assertions
+RUN shoraFS attributes
+  shoraFS attribute recovery cases=48 sites=6
+PASS 299 assertions
+RUN shoraFS Format 3
+  shoraFS grow and upgrade sites=40 cuts=160 shadow=8 activated=37
+PASS 1187 assertions
+RUN shoraFS extent tree
+PASS 54 assertions
+RUN shoraFS read ahead
+PASS 29 assertions
+RUN native-raid-staging
+PASS 56 assertions
+RUN shoraFS staging
+PASS 5 assertions
+
+ASan, UBSan with leak checks before FLUSH fix
+RUN shoraFS tiers at 95 percent
+PASS 845 assertions
+RUN shoraFS attributes
+  shoraFS attribute recovery cases=48 sites=6
+PASS 303 assertions
+RUN shoraFS Format 3
+  shoraFS grow and upgrade sites=40 cuts=160 shadow=8 activated=37
+PASS 1187 assertions
+RUN shoraFS extent tree
+  tree split recovery checks=240 sites=20
+  packed tree split recovery checks=240 sites=20
+PASS 784 assertions
+RUN shoraFS read ahead
+PASS 29 assertions
+RUN native-raid-staging
+  raid0 stripe staging, 44 member cuts without scratch
+  raid10 stripe staging, 48 member cuts without scratch
+  raid5 stripe staging, 48 member cuts without scratch
+  raid6 stripe staging, 52 member cuts without scratch
+PASS 638 assertions
+RUN shoraFS staging
+  packed recovery checks=1056 sites=22
+  pipeline recovery checks=1152 sites=24
+  overwrite recovery checks=1152 sites=24
+  staging recovery checks=960 sites=20
+  append recovery checks=1056 sites=22
+  dense recovery checks=960 sites=20
+PASS 7316 assertions
+
+ASan, UBSan with leak checks before FLUSH fix
+RUN shoraFS GC and cache
+  shoraFS GC dense recovery cases=512 degraded=1024 resumes=88 repairs=0 sites=32
+  shoraFS GC partial-pack recovery cases=448 degraded=896 resumes=64 repairs=0 sites=28
+  shoraFS GC partial recovery cases=544 degraded=1088 resumes=96 repairs=0 sites=34
+  shoraFS GC assisted recovery cases=512 degraded=1024 resumes=88 repairs=0 sites=32
+  shoraFS GC sliced recovery cases=672 degraded=1344 resumes=88 repairs=0 sites=42
+  shoraFS GC paced recovery cases=736 degraded=1472 resumes=136 repairs=8 sites=46
+  shoraFS GC scheduled recovery cases=736 degraded=1472 resumes=136 repairs=8 sites=46
+  shoraFS GC deferred recovery cases=576 degraded=1152 resumes=104 repairs=0 sites=36
+  shoraFS GC batch recovery cases=576 degraded=1152 resumes=64 repairs=0 sites=36
+  shoraFS GC loan recovery cases=512 degraded=1024 resumes=48 repairs=0 sites=32
+  shoraFS GC packs recovery cases=608 degraded=1216 resumes=72 repairs=0 sites=38
+  shoraFS GC pipeline recovery cases=576 degraded=1152 resumes=64 repairs=0 sites=36
+PASS 51869 assertions
+
+CLI direct scratch files
+PASS raid0: direct scratch, cache-free restart, full-stripe bypass
+PASS raid10: direct scratch, cache-free restart, full-stripe bypass
+PASS raid5: direct scratch, cache-free restart, full-stripe bypass
+PASS raid6: direct scratch, cache-free restart, full-stripe bypass
+
+QEMU paired scratch loss, upgrade, permissions, concurrency
+PASS RAID6 full stripe bypass, partial stripe journal, fsync and loss of both scratch files
+PASS explicit growth and upgrade, retry, attributes and HDD-only remount
+Stripe exit=0
+shoraFS Format 3 FUSE attributes passed
+Attrs exit=0
+PASS 4/4 concurrent FUSE workers, 62 trace rows, 26 prefetch hits, 65536 retained bytes, append, overwrite, truncate, SIGKILL, stage loss, remount
+Frontend exit=0
+
+QEMU file-backed members
+PASS legacy v1 journal recovery, read-only mount, byte-identical members
+PASS RAID6 full stripe bypass, partial stripe journal, fsync and loss of both scratch files
+PASS explicit growth and upgrade, retry, attributes and HDD-only remount
+PASS RAID10 idle collection without manual GC, readback and check
+PASS raid0 FUSE staging, paced resets, early writeback, cache ioctl, GC, tier loss, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink
+PASS raid10 FUSE staging, paced resets, early writeback, cache ioctl, GC, tier loss, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink
+PASS raid5 FUSE staging, paced resets, early writeback, cache ioctl, GC, tier loss, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink
+PASS raid6 FUSE staging, paced resets, early writeback, cache ioctl, GC, tier loss, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink
+VM integration exit=0
+
+QEMU Linux HM-SMR null_blk members
+PASS raid0 Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, fsync, volatile overwrite, SIGKILL, T1 loss, check and remount
+PASS raid10 Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, fsync, volatile overwrite, SIGKILL, T1 loss, check and remount
+PASS raid5 Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, fsync, volatile overwrite, SIGKILL, T1 loss, check and remount
+PASS raid6 Linux HM-SMR null_blk, finite limits, direct T1, exclusive open, fsync, volatile overwrite, SIGKILL, T1 loss, check and remount
+VM integration exit=0
+
+Member replacement under concurrent FLUSH
+The initial suite failed a FLUSH in seed 4 with Invalid argument. The full suite above includes the table lifetime fix.
+Run 1 PASS 371 assertions
+Run 2 PASS 319 assertions
+Run 3 PASS 375 assertions
+Run 4 PASS 367 assertions
+Run 5 PASS 323 assertions
+Run 6 PASS 346 assertions
+Run 7 PASS 341 assertions
+Run 8 PASS 271 assertions
+Run 9 PASS 332 assertions
+Run 10 PASS 345 assertions
+Run 11 PASS 345 assertions
+Run 12 PASS 347 assertions
+Run 13 PASS 368 assertions
+Run 14 PASS 291 assertions
+Run 15 PASS 345 assertions
+Run 16 PASS 405 assertions
+Run 17 PASS 307 assertions
+Run 18 PASS 341 assertions
+Run 19 PASS 308 assertions
+Run 20 PASS 394 assertions
+
+asan concurrent FLUSH and tier checks after fix
+RUN native concurrency replacement
+  replacement under load, seed 1: 46 writes refused during enrollment
+  replacement under load, seed 2: 28 writes refused during enrollment
+  replacement under load, seed 3: 38 writes refused during enrollment
+  replacement under load, seed 4: 35 writes refused during enrollment
+RUN native concurrency replacement drain
+PASS 491 assertions
+RUN native concurrency interleavings
+  16 commit rounds in 1000 ms at a 40 ms interval
+PASS 61 assertions
+RUN native pipeline interleavings
+PASS 172 assertions
+RUN native-raid-staging
+  raid0 stripe staging, 44 member cuts without scratch
+  raid10 stripe staging, 48 member cuts without scratch
+  raid5 stripe staging, 48 member cuts without scratch
+  raid6 stripe staging, 52 member cuts without scratch
+PASS 638 assertions
+RUN shoraFS tiers at 95 percent
+PASS 845 assertions
+
+d8 concurrent FLUSH and tier checks after fix
+RUN native concurrency replacement
+  replacement under load, seed 1: 8 writes refused during enrollment
+  replacement under load, seed 2: 8 writes refused during enrollment
+  replacement under load, seed 3: 23 writes refused during enrollment
+  replacement under load, seed 4: 10 writes refused during enrollment
+RUN native concurrency replacement drain
+PASS 214 assertions
+RUN native concurrency interleavings
+PASS 15 assertions
+RUN native pipeline interleavings
+PASS 172 assertions
+RUN native-raid-staging
+PASS 56 assertions
+RUN shoraFS tiers at 95 percent
+PASS 10 assertions

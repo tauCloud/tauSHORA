@@ -29,14 +29,25 @@ struct shora_fs::staging
     staging_statistics stats;
     pages dirty;
     fifo order;
-    std::vector<std::uint64_t> available;
-    std::size_t head = 0, free_slots = 0;
+
+    // One bit per free page, with separate stacks for whole 64 KiB
+    // groups and holes. Only a partial group needs a removal index.
+    struct group
+    {
+        std::uint16_t mask = 0;
+        std::size_t index = 0;
+    };
+
+    std::vector<group> groups;
+    std::vector<std::size_t> whole, partial;
+    std::size_t free_slots = 0;
     std::uint64_t ceiling = 0;
     bool slow = false;
 
     explicit staging(std::shared_ptr<storage_device> scratch);
-    std::uint64_t slot_at(std::size_t index) const;
+    std::uint64_t take_slot(bool wide);
     void release_slot(std::uint64_t slot);
+    static void splice(shora_fs& fs, inode& item, std::span<const append> plan, std::span<const std::uint8_t> payload);
     bool pack(shora_fs& fs, pages::iterator first, std::size_t limit);
     void erase(pages::iterator it);
     byte_buffer load(const entry& e);

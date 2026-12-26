@@ -32,8 +32,8 @@ std::uint64_t stripe_array::checksum_key(std::uint32_t zone, std::size_t stripe,
 std::uint64_t stripe_array::checksum_limit() const
 {
     auto stripes = checked_mul(geometry_.capacity_blocks, geometry_.block_size) / unit_;
-    // Reserve the complete growable logical domain now; reset reuses its keys.
-    return checked_mul(checked_mul(std::min(physical_zones_ - 1, 1024U), stripes), checksum_slots());
+    // Reserve the complete growable logical domain. Reset reuses its keys.
+    return checked_mul(checked_mul(logical_zone_limit(), stripes), checksum_slots());
 }
 
 bool stripe_array::checksum_ready() const

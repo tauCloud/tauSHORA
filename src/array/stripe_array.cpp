@@ -74,7 +74,7 @@ std::uint64_t stripe_array::zone_blocks() const
 
 std::uint64_t stripe_array::valid_bytes(const zone_mapping& z) const
 {
-    return checked_add(checked_mul(stripe_count(z), stripe_bytes()), z.tail.size());
+    return checked_add(checked_mul(stripe_count(z), stripe_bytes()), z.tail().size());
 }
 
 std::uint64_t stripe_array::write_pointer(const zone_mapping& z) const
@@ -125,6 +125,21 @@ stripe_group_info stripe_array::group_info() const
 
 void stripe_array::attach(std::vector<std::shared_ptr<zoned_device>> devices)
 {
+    if (options_.stripe_stage)
+    {
+        const auto& id = options_.stripe_stage->identity();
+        const auto proposed = store_.proposed_members();
+        require(
+            !store_.knows_device(id) && std::ranges::find(store_.members(), id) == store_.members().end()
+                && std::ranges::find(proposed, id) == proposed.end(),
+            errc::invalid,
+            "native stripe staging aliases a member"
+        );
+        if (!spool_)
+        {
+            spool_ = std::make_unique<stripe_spool>(options_.stripe_stage);
+        }
+    }
     std::map<std::string, std::shared_ptr<zoned_device>> by_id;
     for (auto& d : devices)
     {
@@ -218,6 +233,19 @@ void stripe_array::attach(std::vector<std::shared_ptr<zoned_device>> devices)
     }
 }
 
+std::uint64_t stripe_array::metadata_bytes() const
+{
+    const std::shared_lock state(sync_->state);
+    return checked_add(checkpoint_store::media_size, metadata_end());
+}
+
+std::uint32_t stripe_array::logical_zone_limit() const
+{
+    const bool paged = format_version_ == native_format_version_v9;
+    const auto reserve = paged && physical_zones_ > 1024 ? 4U : 1U;
+    return physical_zones_ > reserve ? std::min(physical_zones_ - reserve, paged ? 65535U : 1024U) : 0U;
+}
+
 stripe_array::stripe_array(
     checkpoint_store store,
     std::vector<std::shared_ptr<zoned_device>> devices,
@@ -229,6 +257,7 @@ stripe_array::stripe_array(
     : store_(std::move(store))
     , unit_(stripe_unit)
     , sync_(std::make_unique<concurrency>())
+    , format_version_(options.format_version)
     , options_(std::move(options))
 {
     if (options_.io)
@@ -240,12 +269,17 @@ stripe_array::stripe_array(
         errc::invalid,
         "native creation requires an empty metadata store"
     );
+    require(
+        format_version_ == native_format_version || format_version_ == native_format_version_v9,
+        errc::unsupported,
+        "unsupported native creation version"
+    );
     geometry_ = devices.front()->geometry();
     geometry_.validate();
     auto count = devices.front()->report_zones().size();
-    require(count <= UINT32_MAX, errc::bounds, "too many physical zones");
-    require(logical_zones && logical_zones <= 1024, errc::bounds, "invalid native logical zone count");
+    require(count <= 65536, errc::bounds, "too many physical zones");
     physical_zones_ = static_cast<std::uint32_t>(count);
+    require(logical_zones && logical_zones <= logical_zone_limit(), errc::bounds, "invalid native logical zone count");
     require(
         !rotate || store_.config().layout == raid_layout::raid5,
         errc::invalid,
@@ -381,8 +415,16 @@ io::queue_counts stripe_array::queues_created()
 
 stripe_concurrency_stats stripe_array::concurrency_stats() const
 {
-    const std::scoped_lock lock(sync_->pending);
-    return sync_->stats;
+    stripe_concurrency_stats stats;
+    {
+        const std::scoped_lock lock(sync_->pending);
+        stats = sync_->stats;
+    }
+    if (spool_)
+    {
+        spool_->sample(stats);
+    }
+    return stats;
 }
 
 stripe_array::zone_mapping stripe_array::snapshot(std::uint32_t index) const
@@ -390,7 +432,7 @@ stripe_array::zone_mapping stripe_array::snapshot(std::uint32_t index) const
     const auto& r = zones_[index];
     const std::scoped_lock zone(*r.lock);
     auto copy = band_view(r.current, r.current.band);
-    copy.tail.resize(r.current.tail.size());
+    copy.tail_value = r.current.tail_value;
     return copy;
 }
 
@@ -418,7 +460,7 @@ stripe_array::read_view stripe_array::view(
         last = t->batch ? t : last;
     }
     v.valid = last ? checked_add(checked_mul(last->first + last->sums.size(), stripe_size), last->tail.size())
-                   : checked_add(base, r.current.tail.size());
+                   : checked_add(base, r.current.tail().size());
     v.zone.state = last ? last->state_after : r.current.state;
     v.from = std::max(from, base);
     const auto end = std::min(checked_add(from, length), v.valid);
@@ -441,7 +483,7 @@ stripe_array::read_view stripe_array::view(
             );
         }
     };
-    copy(base, r.current.tail);
+    copy(base, r.current.tail());
     for (const auto* t = r.first; t != nullptr; t = t->next)
     {
         // A data shard of stripe `s` is the run of member physical_slot(s, shard), unchanged (raid/layout).
@@ -621,6 +663,18 @@ std::uint64_t stripe_array::mark_dirty(std::uint32_t index, std::uint64_t journa
 std::uint64_t stripe_array::covered_cut(std::uint64_t cut) const
 {
     // Coverage (4.4, N1): below the oldest completion a batch still holds, whichever zone holds it.
+    // L4 exclusive here prevents admissions, resets and installations.
+    if (format_version_ == native_format_version_v9)
+    {
+        for (const auto i : sync_->batch_zones)
+        {
+            const auto& r = zones_[i];
+            const std::scoped_lock zone(*r.lock);
+            const auto oldest = r.oldest_unrepresented();
+            cut = oldest <= cut ? oldest - 1 : cut;
+        }
+        return cut;
+    }
     for (std::uint32_t i = 0; i < zone_count_; ++i)
     {
         const auto& r = zones_[i];

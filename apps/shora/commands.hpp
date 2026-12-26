@@ -39,6 +39,7 @@ struct command
 };
 
 void add_device_commands(std::vector<command>& commands);
+void add_migration_commands(std::vector<command>& commands);
 void add_array_commands(std::vector<command>& commands);
 void add_pool_commands(std::vector<command>& commands);
 void add_block_commands(std::vector<command>& commands);
@@ -221,16 +222,12 @@ inline void inspect_block(const block_volume& block)
     std::cout << "}\n";
 }
 
-inline byte_buffer input_file(const std::string& path)
+inline byte_buffer input_file(const std::string& path, std::size_t limit = checkpoint_store::max_payload)
 {
     std::ifstream input(path, std::ios::binary | std::ios::ate);
     require(static_cast<bool>(input), errc::io, "cannot open input payload");
     const std::streamoff size = input.tellg();
-    require(
-        size > 0 && std::cmp_less_equal(size, checkpoint_store::max_payload),
-        errc::bounds,
-        "invalid payload length"
-    );
+    require(size > 0 && std::cmp_less_equal(size, limit), errc::bounds, "invalid payload length");
     input.seekg(0);
     byte_buffer payload(static_cast<std::size_t>(size));
     input.read(reinterpret_cast<char*>(payload.data()), size);

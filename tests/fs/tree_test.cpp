@@ -1,0 +1,503 @@
+#include <tau/shora/fs/shora_fs.hpp>
+#include "../support/cases.hpp"
+#include "../support/fixtures.hpp"
+
+namespace tau::shora::test
+{
+namespace
+{
+using mode = shora_fs::mode;
+
+void resize_zones(native_rig& rig, std::uint32_t blocks)
+{
+    for (auto& m : rig.media)
+    {
+        m = std::make_shared<zoned_media_image>(m->data->identity, physical_geometry{4096, blocks, blocks, 0, 0}, 7);
+    }
+    rig.restart();
+}
+
+void four_members()
+{
+    for (auto raid : {raid_layout::stripe, raid_layout::raid10, raid_layout::raid5, raid_layout::raid6})
+    {
+        native_rig rig({raid, 4}, 512, 7);
+        for (auto& disk : rig.media)
+        {
+            disk = std::make_shared<zoned_media_image>(disk->data->identity, physical_geometry{512, 256, 256, 0, 0}, 7);
+        }
+        rig.restart();
+        byte_buffer expected(600_KiB + 17, 41);
+        constexpr auto far = static_cast<std::uint64_t>(INT64_MAX) - 1;
+        {
+            stripe_array array(rig.metadata.create(), rig.devices, 5, 16_KiB);
+            array.create_volume("vol", 5);
+            shora_fs fs(array, "vol", mode::format, 0, 3);
+            auto ino = fs.create("file").ino;
+            fs.write(ino, 0, expected);
+            check(fs.extent_count(ino) > 1, "extent ends at a volume zone boundary");
+            fs.write(ino, 251_KiB + 9, byte_buffer(64_KiB, 67));
+            std::fill_n(expected.begin() + 251_KiB + 9, 64_KiB, 67);
+            fs.truncate(ino, 397_KiB + 37);
+            expected.resize(397_KiB + 37);
+            fs.write(ino, far, byte_buffer{89});
+            rejects([&] { fs.write(ino, far, byte_buffer{1, 2}); });
+            fs.sync();
+            array.checkpoint();
+        }
+        if (raid == raid_layout::stripe)
+        {
+            rig.restart();
+        }
+        else
+        {
+            rig.restart({1});
+        }
+        stripe_array array(checkpoint_store::assemble(rig.metadata.devices, false), rig.devices);
+        shora_fs fs(array, "vol", mode::check);
+        check(
+            fs.read(2, 0, expected.size()) == expected && fs.read(2, expected.size(), 4_KiB) == byte_buffer(4_KiB),
+            "512-byte member split and sparse extension across layouts"
+        );
+        check(
+            fs.stat(2)->size == INT64_MAX && fs.read(2, far - 1, 3) == byte_buffer({0, 89}),
+            "last signed file offset with 4 KiB rounding"
+        );
+    }
+}
+
+void large_extent()
+{
+    native_rig rig({raid_layout::mirror, 2}, 4096);
+    resize_zones(rig, 2048);
+    byte_buffer expected(8_MiB);
+    std::mt19937 rng(97431); // NOLINT(bugprone-random-generator-seed) Reproducible oracle.
+    for (auto& b : expected)
+    {
+        b = static_cast<std::uint8_t>(rng());
+    }
+    {
+        stripe_array array(rig.metadata.create(), rig.devices, 5, 64_KiB);
+        array.create_volume("vol", 5);
+        shora_fs fs(array, "vol", mode::format, 0, 3);
+        const auto ino = fs.create("long").ino;
+        // Exercise a non-aligned checkpoint when appending to an existing extent.
+        fs.write(ino, 0, std::span(expected).first(68_KiB));
+        fs.write(ino, 68_KiB, std::span(expected).subspan(68_KiB, 1_MiB - 68_KiB));
+        fs.write(ino, 1_MiB, std::span(expected).subspan(1_MiB));
+        check(fs.extent_count(ino) == 1 && fs.stats().live == expected.size(), "8 MiB sequential extent");
+        fs.sync();
+        array.checkpoint();
+    }
+    rig.restart();
+    {
+        stripe_array array(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
+        shora_fs fs(array, "vol", mode::mount);
+        const auto ino = fs.lookup("long")->ino;
+        const auto mounted = fs.tree_stats();
+        check(mounted.payload_read == 0 && mounted.proofs_read == 11, "metadata-only mount and bounded proof chain");
+        check(
+            fs.read(ino, 7_MiB + 83, 1) == byte_buffer{expected[7_MiB + 83]} && fs.tree_stats().payload_read == 64_KiB,
+            "verify only the requested region of a large extent"
+        );
+        fs.write(ino, 4_MiB, byte_buffer(4_MiB, 17));
+        std::fill(expected.begin() + 4_MiB, expected.end(), 17);
+        check(
+            fs.collect() && fs.stats().relocated == 4_MiB && fs.stats().live == expected.size(),
+            "GC publishes a large extent across device requests"
+        );
+        check(fs.read(ino, 0, expected.size()) == expected, "preserve checksums through GC");
+        for (unsigned i = 0; i < 96; ++i)
+        {
+            const auto offset = rng() % (expected.size() - 16_KiB);
+            byte_buffer patch(1 + rng() % 16_KiB, static_cast<std::uint8_t>(rng()));
+            fs.write(ino, offset, patch);
+            std::ranges::copy(patch, std::span(expected).subspan(offset).begin());
+            if (i % 24 == 23)
+            {
+                check(fs.read(ino, 0, expected.size()) == expected, "random splits preserve partial checksums");
+            }
+        }
+        fs.truncate(ino, 1337_KiB + 13);
+        expected.resize(1337_KiB + 13);
+        fs.truncate(ino, 2_MiB);
+        expected.resize(2_MiB);
+        fs.sync();
+        array.checkpoint();
+    }
+    rig.restart({0});
+    stripe_array array(checkpoint_store::assemble(rig.metadata.devices, false), rig.devices);
+    shora_fs fs(array, "vol", mode::check);
+    check(
+        fs.tree_stats().payload_read == fs.stats().live && fs.read(2, 0, expected.size()) == expected,
+        "check reads all data and a sparse extension never exposes clipped bytes"
+    );
+}
+
+void sparse_tree()
+{
+    native_rig rig({raid_layout::mirror, 2}, 4096);
+    resize_zones(rig, 256);
+    constexpr std::uint64_t stride = std::uint64_t{1} << 40;
+    {
+        stripe_array array(rig.metadata.create(), rig.devices, 5, 4096);
+        array.create_volume("vol", 5);
+        shora_fs fs(array, "vol", mode::format, 0, 3);
+        auto ino = fs.create("sparse").ino;
+        for (unsigned i = 0; i < 255; ++i)
+        {
+            // Alternate shortest and longest remaining offset to trigger both double rotations.
+            const auto key = i % 2 ? 254 - i / 2 : i / 2;
+            fs.write(ino, key * stride, byte_buffer{static_cast<std::uint8_t>(key + 1)});
+        }
+        check(
+            fs.extent_count(ino) == 255 && fs.stats().live == 255 * 4_KiB,
+            "sparse writes only allocate touched pages"
+        );
+        fs.sync();
+        array.checkpoint();
+    }
+    rig.restart();
+    stripe_array array(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
+    {
+        shora_fs fs(array, "vol", mode::mount);
+        const auto info = fs.lookup("sparse").value();
+        const auto before = fs.tree_stats();
+        check(
+            before.nodes_read == 255 && before.max_height <= 11 && !before.payload_read
+                && before.overlap_bitmap_bytes <= 8_MiB,
+            "balanced tree with bounded physical validation"
+        );
+        check(
+            fs.read(info.ino, 243 * stride, 1) == byte_buffer{244}
+                && fs.tree_stats().nodes_read - before.nodes_read <= before.max_height,
+            "point read follows one search path"
+        );
+        const auto read = fs.tree_stats().payload_read;
+        check(
+            fs.read(info.ino, 243 * stride + 4096, 4096) == byte_buffer(4096) && fs.tree_stats().payload_read == read,
+            "holes do not issue data I/O"
+        );
+        fs.truncate(info.ino, 128 * stride);
+        check(fs.extent_count(info.ino) == 128 && fs.stats().live == 128 * 4_KiB, "large range deletion");
+        const auto victim = fs.create("victim").ino;
+        fs.write(victim, 0, byte_buffer(128_KiB, 9));
+        fs.rename("sparse", "victim");
+        check(
+            fs.stats().live == 128 * 4_KiB && fs.read(info.ino, 127 * stride, 1) == byte_buffer{128},
+            "replacement can reuse victim slots without losing live accounting"
+        );
+        fs.sync();
+    }
+    {
+        shora_fs fs(array, "vol", mode::mount);
+        auto ino = fs.lookup("victim")->ino;
+        check(fs.extent_count(ino) == 128, "rebalanced deletion survives remount");
+        fs.truncate_zero(ino);
+        fs.write(ino, 17, byte_buffer{1});
+        fs.unlink("victim");
+        check(!fs.stats().live && !fs.entry_count(), "truncate, slot reuse and unlink retire all extents");
+        fs.sync();
+    }
+    shora_fs check_empty(array, "vol", mode::check);
+    check(!check_empty.entry_count(), "no leaked tree slots");
+}
+
+void exhausted_split()
+{
+    native_rig rig({raid_layout::mirror, 2}, 4096);
+    resize_zones(rig, 64);
+    stripe_array array(rig.metadata.create(), rig.devices, 5, 4096);
+    array.create_volume("vol", 5);
+    byte_buffer expected(128_KiB, 31);
+    {
+        // 32 pages provide 768 slots. The source inode, attributes, extent
+        // and proof occupy four, then 382 empty files consume the rest.
+        shora_fs fs(array, "vol", mode::format, 32, 3);
+        auto ino = fs.create("file").ino;
+        fs.write(ino, 0, expected);
+        for (unsigned i = 0; i < 382; ++i)
+        {
+            fs.create("empty-" + std::to_string(i));
+        }
+        const auto written = fs.stats().written;
+        rejects([&] { fs.write(ino, 64_KiB, byte_buffer(4_KiB, 59)); });
+        check(
+            fs.stats().written == written && fs.stats().live == expected.size() && fs.extent_count(ino) == 1
+                && fs.read(ino, 0, expected.size()) == expected,
+            "failed split leaves old data and allocation untouched"
+        );
+        fs.unlink("empty-0");
+        fs.write(ino, 64_KiB, byte_buffer(4_KiB, 59));
+        std::fill_n(expected.begin() + 64_KiB, 4_KiB, 59);
+        fs.sync();
+    }
+    shora_fs fs(array, "vol", mode::check);
+    check(
+        fs.extent_count(2) == 3 && fs.read(2, 0, expected.size()) == expected,
+        "retry reuses retired slots after ENOSPC"
+    );
+}
+
+// Refresh the slot CRC after tampering. Structural validation and data
+// verification must still reject a self-consistent outer envelope.
+void corruption()
+{
+    native_rig rig({raid_layout::mirror, 2}, 4096);
+    resize_zones(rig, 64);
+    stripe_array array(rig.metadata.create(), rig.devices, 5, 4096);
+    array.create_volume("vol", 5);
+    {
+        shora_fs fs(array, "vol", mode::format, 0, 3);
+        fs.write(fs.create("a").ino, 0, byte_buffer(128_KiB, 1));
+        fs.write(fs.create("b").ino, 0, byte_buffer(4096, 1));
+        fs.sync();
+    }
+    auto corrupt = [&](std::uint32_t slot, std::size_t offset, std::uint8_t delta, bool proof = false)
+    {
+        std::array<paged_index::index_change, 2> original{};
+        byte_buffer raw;
+        for (unsigned i = 0; i < 2; ++i)
+        {
+            const auto key = slot * 2ULL + i;
+            auto half = array.index_get("fs/vol", key).value();
+            original[i] = {key, half};
+            raw.insert(raw.end(), half.begin(), half.end());
+        }
+        raw.at(offset) ^= delta;
+        for (unsigned i = 0; i < 4; ++i)
+        {
+            raw[60 + i] = static_cast<std::uint8_t>(slot >> (8 * i));
+        }
+        const auto crc = crc32c(raw);
+        for (unsigned i = 0; i < 4; ++i)
+        {
+            raw[60 + i] = static_cast<std::uint8_t>(crc >> (8 * i));
+        }
+        auto damaged = original;
+        for (unsigned i = 0; i < 2; ++i)
+        {
+            std::ranges::copy(std::span(raw).subspan(i * 32ULL, 32), damaged[i].value->begin());
+        }
+        auto lease = array.acquire_volume("vol");
+        array.index_apply("vol", "fs/vol", damaged, {}, lease);
+        lease.reset();
+        if (proof)
+        {
+            shora_fs fs(array, "vol", mode::mount);
+            rejects([&] { fs.read(2, 23, 1); });
+        }
+        else
+        {
+            rejects([&] { shora_fs fs(array, "vol", mode::mount); });
+        }
+        rejects([&] { shora_fs fs(array, "vol", mode::check); });
+        lease = array.acquire_volume("vol");
+        array.index_apply("vol", "fs/vol", original, {}, lease);
+    };
+    corrupt(2, 1, 1);        // owner
+    corrupt(2, 53, 3);       // wrong height
+    corrupt(2, 54, 1);       // proof now points to the owning node
+    corrupt(3, 1, 1);        // wrong proof owner
+    corrupt(3, 9, 1);        // invalid checkpoint count
+    corrupt(3, 10, 1, true); // invalid partial checksum with intact payload and full CRC
+    corrupt(6, 25, 32);      // physical alias with identical content across inodes
+    shora_fs restored(array, "vol", mode::check);
+    check(restored.stats().live == 132_KiB, "restore tree after fault injection");
+}
+
+void packed_splice()
+{
+    native_rig rig({raid_layout::mirror, 2}, 4096);
+    resize_zones(rig, 2048);
+    byte_buffer expected(8_MiB);
+    for (std::size_t i = 0; i < expected.size(); ++i)
+    {
+        expected[i] = static_cast<std::uint8_t>(i / 4096 % 251);
+    }
+    {
+        stripe_array array(rig.metadata.create(), rig.devices, 5, 64_KiB);
+        array.create_volume("vol", 5);
+        shora_fs fs(array, "vol", mode::format, 0, 3);
+        const auto ino = fs.create("file").ino;
+        fs.enable_append_batching(true);
+        fs.write(ino, 0, expected);
+        fs.sync();
+        auto media = std::make_shared<media_image>("scratch", 16_MiB);
+        fs.enable_staging(std::make_shared<memory_device>(media, std::make_shared<simulation_scheduler>()));
+        auto update = [&](std::size_t offset, std::size_t length, std::uint8_t value)
+        {
+            fs.write(ino, offset, byte_buffer(length, value));
+            std::fill_n(expected.begin() + offset, length, value);
+        };
+        auto payload = fs.tree_stats().payload_read;
+        for (unsigned i = 0; i < 4; ++i)
+        {
+            update(i * 8_KiB + 4_KiB, 4_KiB, 91);
+        }
+        fs.sync();
+        check(
+            fs.staging_stats().packed_runs == 1 && fs.tree_stats().payload_read - payload == 64_KiB,
+            "a packed edit checks a shared source region once"
+        );
+        for (unsigned i = 0; i < 64; ++i)
+        {
+            update(i * 128_KiB, 64_KiB, static_cast<std::uint8_t>(i + 23));
+        }
+        fs.sync();
+        auto packed = fs.staging_stats();
+        check(
+            packed.packed_runs == 2 && packed.packed_ranges == 68 && !packed.filled
+                && fs.read(ino, 0, expected.size()) == expected,
+            "one 4 MiB publication preserves 64 disjoint gaps"
+        );
+        for (unsigned i = 0; i < 65; ++i)
+        {
+            update(1_MiB + i * 8_KiB, 4_KiB, 13);
+        }
+        fs.sync();
+        check(
+            fs.staging_stats().packed_ranges == packed.packed_ranges + 64 && fs.staging_stats().runs == packed.runs + 2,
+            "the 65th disjoint write stays pending for the next publication"
+        );
+        // Split a dense 2 MiB region into alternating pages. A subsequent
+        // splice touches 384 records and must stop at the verified prefix.
+        for (unsigned i = 0; i < 256; ++i)
+        {
+            update(2_MiB + i * 8_KiB, 4_KiB, 81);
+        }
+        fs.sync();
+        packed = fs.staging_stats();
+        for (unsigned i = 0; i < 8; ++i)
+        {
+            for (unsigned j = 0; j < 3; ++j)
+            {
+                update(2_MiB + i * 256_KiB + j * 64_KiB, 64_KiB, 24);
+            }
+        }
+        check(fs.collect(), "relocate old mappings under pending staged data");
+        fs.sync();
+        check(
+            fs.staging_stats().packed_runs >= packed.packed_runs + 2 && !fs.staging_stats().dirty
+                && fs.stats().live == expected.size() && fs.read(ino, 0, expected.size()) == expected,
+            "bounded packed splice survives GC and a fragmented source"
+        );
+        media->online = false;
+        array.checkpoint();
+    }
+    rig.restart({1});
+    stripe_array array(checkpoint_store::assemble(rig.metadata.devices, false), rig.devices);
+    shora_fs fs(array, "vol", mode::check);
+    check(fs.read(2, 0, expected.size()) == expected, "packed tree survives scratch loss and a missing mirror");
+}
+
+void cuts(bool packed)
+{
+    native_rig base({raid_layout::mirror, 2}, 4096);
+    resize_zones(base, 64);
+    const byte_buffer before(192_KiB, 1);
+    auto after = before;
+    std::fill_n(after.begin() + 68_KiB, 4096, 2);
+    if (packed)
+    {
+        std::fill_n(after.begin() + 80_KiB, 4096, 3);
+        std::fill_n(after.begin() + 136_KiB, 4096, 4);
+    }
+    {
+        stripe_array array(base.metadata.create(), base.devices, 5, 4096);
+        array.create_volume("vol", 5);
+        shora_fs fs(array, "vol", mode::format, 0, 3);
+        fs.write(fs.create("file").ino, 0, before);
+        fs.sync();
+        array.checkpoint();
+    }
+    base.restart();
+    bool synced = false;
+    auto run = [&](native_rig& rig, std::optional<fault_plan> plan)
+    {
+        synced = false;
+        stripe_array array(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
+        shora_fs fs(array, "vol", mode::mount);
+        if (packed)
+        {
+            fs.enable_append_batching(true);
+            fs.enable_staging(
+                std::make_shared<memory_device>(
+                    std::make_shared<media_image>("scratch", 1_MiB),
+                    std::make_shared<simulation_scheduler>()
+                )
+            );
+        }
+        auto& scheduler = *rig.metadata.scheduler;
+        auto start = scheduler.events;
+        if (plan)
+        {
+            plan->event += start;
+            scheduler.plan = plan;
+        }
+        fs.write(2, 68_KiB, byte_buffer(4096, 2));
+        if (packed)
+        {
+            fs.write(2, 80_KiB, byte_buffer(4096, 3));
+            fs.write(2, 136_KiB, byte_buffer(4096, 4));
+        }
+        fs.sync();
+        check(!packed || fs.staging_stats().packed_runs == 1, "packed split uses one publication");
+        synced = true;
+        array.checkpoint();
+        return scheduler.events - start;
+    };
+    native_rig control(base);
+    auto events = run(control, {});
+    check(events && synced, "extent split fault control");
+    unsigned checks = 0;
+    for (auto fault : {fault_kind::crash_before, fault_kind::crash_after, fault_kind::torn, fault_kind::dropped})
+    {
+        for (std::size_t i = 0; i < events; ++i)
+        {
+            native_rig live(base);
+            bool cut = false;
+            try
+            {
+                run(live, fault_plan{i, fault, 1024});
+            }
+            catch (const power_cut_event&)
+            {
+                cut = true;
+            }
+            check(cut, "extent split fault fired");
+            for (auto policy :
+                 {power_cut_policy::drop_all, power_cut_policy::persist_all, power_cut_policy::random_subset})
+            {
+                auto image = live.fork(policy, i + 77);
+                stripe_array array(checkpoint_store::assemble(image.metadata.devices, false), image.devices);
+                shora_fs fs(array, "vol", mode::check);
+                const auto bytes = fs.read(2, 0, before.size());
+                check(
+                    bytes == after || (!synced && bytes == before),
+                    "atomic tree split through checkpoint interruption"
+                );
+                ++checks;
+            }
+        }
+    }
+    std::cout << (packed ? "  packed tree" : "  tree") << " split recovery checks=" << checks << " sites=" << events
+              << '\n';
+}
+} // namespace
+
+void shorafs_tree_tests()
+{
+    four_members();
+    large_extent();
+    sparse_tree();
+    exhausted_split();
+    corruption();
+    if (!per_request_durability)
+    {
+        packed_splice();
+        cuts(false);
+        cuts(true);
+    }
+}
+} // namespace tau::shora::test

@@ -11,13 +11,20 @@ retest](docs/hc620-queue.md) reduced gaps over one second from 23 to one across
 nine fills. Per-write p99 still exceeded a second. [Software fault injection](docs/hc620-power.md)
 passed. Physical power-loss testing is still pending. Use disposable media for experiments.
 
-1. **Native zoned RAID** is the main storage interface. The VM lab exercises
+1. **Native zoned RAID** is the main storage interface. Opt-in [v9](docs/native-v9.md)
+   reached 51,628 logical zones on four sparse HC620-sized members across RAID0,
+   RAID10, RAID5 and RAID6. New arrays default to v8. The VM lab exercises
    zoned Btrfs and XFS, including paired HDD-backed XFS metadata.
 2. **Translated block volumes** support random overwrites and remain in maintenance.
 3. **[shoraFS](docs/shorafs.md)** has an experimental low-level FUSE mount on
    native RAID over Linux HM-SMR members or file emulators. It supports nested directories, sparse
    files, CoW extents, idle and pressure-driven zone collection, and a
-   read-only checker.
+   read-only checker. [Format 3](docs/rfcs/0041-shorafs-format3.md) adds
+   an on-disk extent tree, [persistent attributes](docs/shorafs-attributes.md)
+   and explicit upgrade from format 2. See [moving a member set](docs/whole-array-portability.md)
+   and [FUSE concurrency and read-ahead](docs/shorafs-frontend.md).
+   [RAID partial-stripe staging](docs/rfcs/0040-raid-stripe-staging.md) is independent
+   of file-level caching.
    The [mounted cache controls](docs/shorafs.md#cache-and-collection) let
    callers warm and pin files or ranges alongside automatic hot-page admission.
    An optional SSD tier stores verified clean copies. A separate
@@ -30,6 +37,10 @@ passed. Physical power-loss testing is still pending. Use disposable media for e
    syncs with incremental GC and 512 MiB of Optane staging.
    The [reserve retest](docs/shorafs-reserve.md) checks whether starting
    earlier and evacuating partially filled zones avoids synchronous GC.
+   The [concurrent write test](docs/shorafs-concurrent.md) compares
+   hot-page latency and bursts and adds four and eight writers.
+   The [next two runs](docs/shorafs-admission.md) separate queueing,
+   GC, writeback and sync timing under the same sustained workload.
    Writable mounts can
    [defer physical reset](docs/rfcs/0029-shorafs-deferred-reset.md) after
    durable release. [95% occupancy tests](docs/shorafs-schedule.md) track
@@ -86,7 +97,7 @@ The new format bounds map-cache and replay memory, supports metadata-page
 replacement, and removes the old block-map capacity ceiling.
 [Paged native checksum tables](docs/rfcs/0018-paged-native-checksums.md) keep
 per-stripe checksums out of RAM and out of the native checkpoint; every array
-(native format v8) uses them. [Live pool control](docs/rfcs/0019-live-pool-control.md) now adds
+(native formats v8 and v9) uses them. [Live pool control](docs/rfcs/0019-live-pool-control.md) now adds
 same-owner enrollment, migration controls and fixed-range tail exports without
 closing the original device. Both kernel profiles pass its three-layout control
 and crash-recovery matrix; mounted filesystem qualification is recorded in the

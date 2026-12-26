@@ -67,6 +67,28 @@ paged_index::root_publisher stripe_array::index_publisher(const std::string& id)
     };
 }
 
+// Called only on assembly before replay or immediately after a checkpoint
+// under exclusive admission. Repartitioning a dirty tree would lose context.
+void stripe_array::configure_overlay_limits()
+{
+    const auto count = static_cast<std::uint32_t>(indexes_.size());
+    require(count && count <= 64 && indexes_.contains(checksum_index), errc::corrupt, "bad native index roster");
+    auto checksums = journal_.dirty_page_limit;
+    auto other = paged_index::default_dirty_page_limit;
+    if (format_version_ == native_format_version_v9 && count > 1)
+    {
+        // Reserve at least a quarter of the array budget for user indexes.
+        // Even 63 trees get at least 65 nodes each, enough for two radix paths.
+        checksums = std::min(checksums, v9_overlay_pages * 3 / 4);
+        other = std::min(other, (v9_overlay_pages - checksums) / (count - 1));
+    }
+    for (auto& [id, item] : indexes_)
+    {
+        const auto limit = id == checksum_index ? checksums : std::min(other, item.pages);
+        item.tree->set_publication(index_publication::deferred, limit);
+    }
+}
+
 void stripe_array::create_index(
     const std::string& owner,
     const std::string& id,
@@ -110,10 +132,73 @@ void stripe_array::create_index(
         throw;
     }
     // Its format checkpoint is durable; from now on its changes go to the journal (4.7.2, S1-7e).
-    it->second.tree->set_publication(index_publication::deferred);
+    if (format_version_ == native_format_version_v9)
+    {
+        configure_overlay_limits();
+    }
+    else
+    {
+        it->second.tree->set_publication(index_publication::deferred);
+    }
     it->second.committed_context = it->second.tree->context();
     it->second.root_header = it->second.root.size();
     it->second.live_root_bytes = it->second.root.size();
+}
+
+void stripe_array::grow_index(
+    const std::string& owner,
+    const std::string& id,
+    std::uint64_t limit,
+    std::uint32_t pages,
+    const std::shared_ptr<void>& lease
+)
+{
+    const exclusive_section section(*this);
+    require_mutable();
+    require(can_write(), errc::read_only, "index growth needs writable members");
+    require(volumes_.contains(owner) && index(id).owner == owner, errc::invalid, "invalid native index owner");
+    authorize_zone(volumes_.at(owner).front(), lease);
+    auto& item = indexes_.at(id);
+    const auto end = item.offset + std::uint64_t{item.pages} * paged_index::page_size;
+    require(end == metadata_end(), errc::no_space, "another index follows this arena");
+    require(item.tree->writable(), errc::read_only, "index growth requires healthy members");
+    require(
+        pages > item.pages && pages <= paged_index::max_pages && limit > item.tree->key_limit(),
+        errc::bounds,
+        "invalid index growth"
+    );
+    const auto next = checked_add(item.offset, checked_mul(pages, paged_index::page_size));
+    require(next <= store_.auxiliary_size(), errc::no_space, "insufficient conventional metadata space");
+    for (std::uint32_t member = 0; member < store_.config().members; ++member)
+    {
+        require(
+            store_.auxiliary_is_zero(member, end, next - end),
+            errc::invalid,
+            "index growth requires a zero extension"
+        );
+    }
+    // Commit pending deltas at their original radix height. Then certify the
+    // arena descriptor and the expanded root in one native checkpoint.
+    publish();
+    const auto old = item.pages;
+    item.pages = pages;
+    try
+    {
+        item.tree->grow_arena(limit, pages);
+    }
+    catch (...)
+    {
+        item.pages = old;
+        if (!store_.writable())
+        {
+            poison();
+        }
+        throw;
+    }
+    if (format_version_ == native_format_version_v9)
+    {
+        configure_overlay_limits();
+    }
 }
 
 bool stripe_array::prepare_index_step()

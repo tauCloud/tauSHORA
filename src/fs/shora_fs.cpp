@@ -15,7 +15,7 @@ std::optional<shora_fs::file> shora_fs::stat(std::uint64_t ino) const
 {
     if (ino == root)
     {
-        return file{root, 0, "/", root, true};
+        return root_info_;
     }
     auto it = nodes_.find(ino);
     if (it == nodes_.end())
@@ -32,7 +32,13 @@ void shora_fs::directory(std::uint64_t ino) const
 
 std::size_t shora_fs::extent_count(std::uint64_t ino) const
 {
-    return nodes_.at(ino).data.size();
+    const auto& item = nodes_.at(ino);
+    auto count = item.data.size();
+    if (item.tree_root != none)
+    {
+        walk_tree(item, [&](const extent&) { ++count; });
+    }
+    return count;
 }
 
 std::vector<shora_fs::file> shora_fs::list(std::uint64_t parent) const
@@ -59,7 +65,7 @@ std::optional<shora_fs::file> shora_fs::lookup(const std::string& name, std::uin
 
 std::uint32_t shora_fs::first_run(const inode& item)
 {
-    return item.data.empty() ? none : item.data.begin()->second.slot;
+    return item.data.empty() ? item.tree_root : item.data.begin()->second.slot;
 }
 
 std::uint32_t shora_fs::next_slot(std::uint64_t ino) const
@@ -68,11 +74,25 @@ std::uint32_t shora_fs::next_slot(std::uint64_t ino) const
     return it == nodes_.begin() ? none : std::prev(it)->second.slot;
 }
 
-shora_fs::file shora_fs::add(const std::string& name, std::uint64_t parent, bool is_dir)
+shora_fs::file shora_fs::add(
+    const std::string& name,
+    std::uint64_t parent,
+    bool is_dir,
+    std::optional<attributes> initial
+)
 {
     edit tx(*this);
     require(valid_name(name) && !lookup(name, parent), errc::invalid, "invalid or duplicate name");
     file f{tx.next, 0, name, parent, is_dir};
+    if (format_version() == 3)
+    {
+        const auto a = initial.value_or(f.attrs);
+        f.attrs = initial_attributes(a.uid, a.gid, a.mode);
+    }
+    else
+    {
+        require(!initial, errc::unsupported, "persistent attributes require format 3");
+    }
     tx.next = checked_add(tx.next, 1);
     inode item{f, tx.allocate(), {}, {}};
     tx.put_name(item);
@@ -85,20 +105,20 @@ shora_fs::file shora_fs::add(const std::string& name, std::uint64_t parent, bool
     item.version = checked_add(transaction_, 1);
     nodes.emplace(f.ino, std::move(item));
     names.emplace(key{parent, name}, f.ino);
-    tx.publish();
+    publish_namespace(tx, parent);
     nodes_.merge(nodes);
     names_.merge(names);
     return f;
 }
 
-shora_fs::file shora_fs::create(const std::string& name, std::uint64_t parent)
+shora_fs::file shora_fs::create(const std::string& name, std::uint64_t parent, std::optional<attributes> initial)
 {
-    return add(name, parent, false);
+    return add(name, parent, false, initial);
 }
 
-shora_fs::file shora_fs::mkdir(const std::string& name, std::uint64_t parent)
+shora_fs::file shora_fs::mkdir(const std::string& name, std::uint64_t parent, std::optional<attributes> initial)
 {
-    return add(name, parent, true);
+    return add(name, parent, true, initial);
 }
 
 // The inode chain is ordered by descending inode number. Only its incoming
@@ -122,6 +142,10 @@ void shora_fs::detach(edit& tx, std::uint64_t ino, inode* moving)
     }
     tx.released.push_back(old.slot);
     tx.released.insert(tx.released.end(), old.names.begin(), old.names.end());
+    if (old.tree_root != none)
+    {
+        release_tree(old, tx);
+    }
     for (const auto& entry : old.data)
     {
         tx.released.push_back(entry.second.slot);
@@ -151,7 +175,7 @@ void shora_fs::remove(const std::string& name, std::uint64_t parent, bool is_dir
     require(f.directory == is_dir, errc::invalid, "wrong entry type");
     auto it = names_.find({parent, name});
     detach(tx, f.ino, nullptr);
-    tx.publish();
+    publish_namespace(tx, parent);
     names_.erase(it);
     forget_inode(f.ino);
 }
@@ -188,6 +212,10 @@ void shora_fs::rename(const std::string& from, const std::string& to, std::uint6
     inode moved{f, item.slot, {}, {}};
     moved.info.name = to;
     moved.info.parent = dest;
+    if (format_version() == 3)
+    {
+        moved.info.attrs.ctime_ns = unix_ns();
+    }
     auto link = next_slot(f.ino);
     auto old = names_.find({parent, from});
     auto target = names_.find({dest, to});
@@ -205,7 +233,7 @@ void shora_fs::rename(const std::string& from, const std::string& to, std::uint6
     tx.put_inode(moved, link, first_run(item));
     decltype(names_) renamed;
     renamed.emplace(key{dest, to}, f.ino);
-    tx.publish();
+    publish_namespace(tx, parent, dest);
     if (victim)
     {
         names_.erase(target);

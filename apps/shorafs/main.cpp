@@ -1,16 +1,19 @@
 // RFC 0026 and 0027. Experimental foreground mount on file or Linux HM-SMR members.
-#define FUSE_USE_VERSION 35 // NOLINT(readability-identifier-naming) Required by libfuse.
+#define FUSE_USE_VERSION 312 // NOLINT(readability-identifier-naming) Required by libfuse.
 #include <tau/shora/cache/direct_file.hpp>
 #include <tau/shora/device/file_device.hpp>
 #include <tau/shora/device/file_zoned.hpp>
 #include <tau/shora/device/linux_zoned.hpp>
 #include <tau/shora/fs/control.hpp>
 #include <tau/shora/fs/maintenance.hpp>
+#include <tau/shora/fs/read_ahead.hpp>
 #include <tau/shora/io/engine.hpp>
+#include "attributes.hpp"
 
 #include <array>
 #include <cerrno>
 #include <charconv>
+#include <cstdio>
 #include <cstring>
 #include <iostream>
 
@@ -25,13 +28,50 @@ namespace
 {
 using namespace tau::shora;
 
+std::uint64_t monotonic_ns()
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now().time_since_epoch())
+        .count();
+}
+
 struct mount_state
 {
     shora_fs& fs;
     fs_maintenance maintenance;
     std::map<fuse_ino_t, unsigned> open;
     std::map<std::uint64_t, std::vector<shora_fs::file>> listings;
+    fs_read_ahead window;
     std::uint64_t handle = 0;
+    bool trace = false;
+
+    // Updated under the maintenance guard. A trace row ends just before
+    // the reply. It never includes work from the background thread.
+    std::uint64_t entered = 0, acquired = 0;
+    shora_fs::statistics before{};
+
+    void finish(fuse_req_t req, char op) const
+    {
+        if (!trace)
+        {
+            return;
+        }
+        const auto done = monotonic_ns();
+        const auto after = fs.work_counters();
+        const auto gc = [](const auto& s) { return s.move_us + s.barrier_us + s.reset_us; };
+        std::printf(
+            "IO %d %c %llu %llu %llu %llu %llu %llu %llu %llu\n",
+            fuse_req_ctx(req)->pid,
+            op,
+            static_cast<unsigned long long>(entered),
+            static_cast<unsigned long long>(acquired),
+            static_cast<unsigned long long>(done),
+            static_cast<unsigned long long>(gc(after) - gc(before)),
+            static_cast<unsigned long long>(after.blocking_gc - before.blocking_gc),
+            static_cast<unsigned long long>(after.slices - before.slices),
+            static_cast<unsigned long long>(after.drain_ns - before.drain_ns),
+            static_cast<unsigned long long>(after.barrier_ns - before.barrier_ns)
+        );
+    }
 };
 
 template <class F>
@@ -40,7 +80,14 @@ void request(fuse_req_t req, F fn) noexcept
     try
     {
         auto& state = *static_cast<mount_state*>(fuse_req_userdata(req));
+        const auto entered = state.trace ? monotonic_ns() : 0;
         const auto hold = state.maintenance.acquire();
+        if (state.trace)
+        {
+            state.entered = entered;
+            state.acquired = monotonic_ns();
+            state.before = state.fs.work_counters();
+        }
         fn(state);
     }
     catch (const error& e)
@@ -74,26 +121,12 @@ void request(fuse_req_t req, F fn) noexcept
     }
 }
 
-struct stat attributes(const shora_fs::file& f)
-{
-    struct stat out{};
-    out.st_ino = f.ino;
-    out.st_uid = getuid();
-    out.st_gid = getgid();
-    out.st_mode = f.directory ? S_IFDIR | 0700 : S_IFREG | 0600;
-    out.st_nlink = f.directory ? 2 : 1;
-    out.st_size = static_cast<off_t>(f.size);
-    out.st_blksize = 4096;
-    out.st_blocks = static_cast<blkcnt_t>(f.allocated / 512);
-    return out;
-}
-
-fuse_entry_param entry(const shora_fs::file& f)
+fuse_entry_param entry(const shora_fs& fs, const shora_fs::file& f)
 {
     fuse_entry_param e{};
     e.ino = f.ino;
     e.generation = 1;
-    e.attr = attributes(f);
+    e.attr = attributes(fs, f);
     return e;
 }
 
@@ -101,7 +134,7 @@ void reply_attributes(mount_state& state, fuse_req_t req, fuse_ino_t ino)
 {
     if (auto file = state.fs.stat(ino))
     {
-        auto st = attributes(*file);
+        auto st = attributes(state.fs, *file);
         fuse_reply_attr(req, &st, 0);
         return;
     }
@@ -110,6 +143,7 @@ void reply_attributes(mount_state& state, fuse_req_t req, fuse_ino_t ino)
 
 void release(mount_state& state, fuse_ino_t ino)
 {
+    state.window.invalidate(ino);
     auto it = state.open.find(ino);
     if (it != state.open.end() && !--it->second)
     {
@@ -272,6 +306,10 @@ fuse_lowlevel_ops operations()
                 }
                 fs_control input;
                 std::memcpy(&input, data, sizeof(input));
+                if (input.action == fs_control::operation::drop)
+                {
+                    state.window.invalidate(ino);
+                }
                 auto result = control(state.fs, ino, input);
                 return fuse_reply_ioctl(req, 0, &result, sizeof(result));
             }
@@ -288,7 +326,7 @@ fuse_lowlevel_ops operations()
                 {
                     return fuse_reply_err(req, ENOENT);
                 }
-                auto e = entry(*file);
+                auto e = entry(state.fs, *file);
                 return fuse_reply_entry(req, &e);
             }
         );
@@ -301,18 +339,41 @@ fuse_lowlevel_ops operations()
             req,
             [&](mount_state& state)
             {
-                if (!(flags & FUSE_SET_ATTR_SIZE) || st->st_size < 0
-                    || (flags & (FUSE_SET_ATTR_MODE | FUSE_SET_ATTR_UID | FUSE_SET_ATTR_GID)))
+                auto current = state.fs.stat(ino);
+                if (!current)
+                {
+                    fuse_reply_err(req, ENOENT);
+                    return;
+                }
+                const bool resize = flags & FUSE_SET_ATTR_SIZE;
+                const bool persistent = state.fs.format_version() == 3;
+                if (!persistent && (!resize || (flags & (FUSE_SET_ATTR_MODE | FUSE_SET_ATTR_UID | FUSE_SET_ATTR_GID))))
                 {
                     fuse_reply_err(req, EOPNOTSUPP);
                     return;
                 }
-                state.fs.truncate(ino, st->st_size);
+                if (resize && (current->directory || st->st_size < 0))
+                {
+                    fuse_reply_err(req, current->directory ? EISDIR : EINVAL);
+                    return;
+                }
+                if (resize)
+                {
+                    state.window.invalidate(ino);
+                }
+                if (persistent)
+                {
+                    state.fs.set_attributes(ino, changed_attributes(*current, *st, flags));
+                }
+                else
+                {
+                    state.fs.truncate(ino, st->st_size);
+                }
                 reply_attributes(state, req, ino);
             }
         );
     };
-    ops.mkdir = [](fuse_req_t req, fuse_ino_t parent, const char* name, mode_t)
+    ops.mkdir = [](fuse_req_t req, fuse_ino_t parent, const char* name, mode_t mode)
     {
         request(
             req,
@@ -322,7 +383,8 @@ fuse_lowlevel_ops operations()
                 {
                     return fuse_reply_err(req, EEXIST);
                 }
-                auto e = entry(state.fs.mkdir(name, parent));
+                auto attrs = creation_attributes(state.fs, *fuse_req_ctx(req), parent, mode, true);
+                auto e = entry(state.fs, state.fs.mkdir(name, parent, attrs));
                 return fuse_reply_entry(req, &e);
             }
         );
@@ -391,7 +453,7 @@ fuse_lowlevel_ops operations()
             }
         );
     };
-    ops.readdir = [](fuse_req_t req, fuse_ino_t, size_t size, off_t off, fuse_file_info* fi)
+    ops.readdir = [](fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, fuse_file_info* fi)
     {
         request(
             req,
@@ -407,7 +469,7 @@ fuse_lowlevel_ops operations()
                 for (std::size_t i = off; i < files.size() && used < size; ++i)
                 {
                     const auto& file = files[i];
-                    auto st = attributes(file);
+                    auto st = attributes(state.fs, file);
                     auto n = fuse_add_direntry(req, buf.data() + used, size - used, file.name.c_str(), &st, i + 1);
                     if (n > size - used)
                     {
@@ -415,11 +477,15 @@ fuse_lowlevel_ops operations()
                     }
                     used += n;
                 }
+                if (used)
+                {
+                    state.fs.touch_access(ino);
+                }
                 return fuse_reply_buf(req, buf.data(), used);
             }
         );
     };
-    ops.create = [](fuse_req_t req, fuse_ino_t parent, const char* name, mode_t, fuse_file_info* fi)
+    ops.create = [](fuse_req_t req, fuse_ino_t parent, const char* name, mode_t mode, fuse_file_info* fi)
     {
         request(
             req,
@@ -429,7 +495,9 @@ fuse_lowlevel_ops operations()
                 {
                     return fuse_reply_err(req, EEXIST);
                 }
-                auto e = entry(state.fs.create(name, parent));
+                auto attrs = creation_attributes(state.fs, *fuse_req_ctx(req), parent, mode, false);
+                auto e = entry(state.fs, state.fs.create(name, parent, attrs));
+                fi->fh = ++state.handle;
                 fi->direct_io = 1;
                 ++state.open[e.ino];
                 int rc = fuse_reply_create(req, &e, fi);
@@ -458,8 +526,10 @@ fuse_lowlevel_ops operations()
                 }
                 if (fi->flags & O_TRUNC)
                 {
+                    state.window.invalidate(ino);
                     state.fs.truncate_zero(ino);
                 }
+                fi->fh = ++state.handle;
                 fi->direct_io = 1;
                 ++state.open[ino];
                 int rc = fuse_reply_open(req, fi);
@@ -482,7 +552,7 @@ fuse_lowlevel_ops operations()
             }
         );
     };
-    ops.read = [](fuse_req_t req, fuse_ino_t ino, size_t n, off_t off, fuse_file_info*)
+    ops.read = [](fuse_req_t req, fuse_ino_t ino, size_t n, off_t off, fuse_file_info* fi)
     {
         request(
             req,
@@ -492,8 +562,20 @@ fuse_lowlevel_ops operations()
                 {
                     return fuse_reply_err(req, EINVAL);
                 }
-                auto bytes = state.fs.read(ino, off, n);
-                return fuse_reply_buf(req, reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                int result = 0;
+                state.window.read(
+                    ino,
+                    fi->fh,
+                    off,
+                    n,
+                    [&](std::size_t length) { return state.fs.read(ino, off, length); },
+                    [&](std::span<const std::uint8_t> bytes)
+                    {
+                        state.fs.touch_access(ino);
+                        result = fuse_reply_buf(req, reinterpret_cast<const char*>(bytes.data()), bytes.size());
+                    }
+                );
+                return result;
             }
         );
     };
@@ -516,11 +598,13 @@ fuse_lowlevel_ops operations()
                     }
                     off = static_cast<off_t>(f->size);
                 }
+                state.window.invalidate(ino);
                 state.fs.write(ino, off, {reinterpret_cast<const std::uint8_t*>(buf), n});
                 if (fi->flags & (O_SYNC | O_DSYNC))
                 {
                     state.fs.sync();
                 }
+                state.finish(req, 'W');
                 return fuse_reply_write(req, n);
             }
         );
@@ -597,6 +681,7 @@ fuse_lowlevel_ops operations()
             [&](mount_state& state)
             {
                 state.fs.sync();
+                state.finish(req, 'S');
                 fuse_reply_err(req, 0);
             }
         );
@@ -628,9 +713,31 @@ zoned_file_set open_members(
     return result;
 }
 
-void serve(shora_fs& fs, const char* directory)
+struct frontend_options
 {
-    mount_state state{fs, fs_maintenance(fs), {}, {}};
+    bool trace = false;
+    unsigned workers = 1;
+    std::size_t read_ahead = 0;
+};
+
+fs_read_ahead::statistics serve(shora_fs& fs, const char* directory, frontend_options options)
+{
+    mount_state state{fs, fs_maintenance(fs), {}, {}, fs_read_ahead(options.read_ahead)};
+    state.trace = options.trace;
+#if FUSE_VERSION >= 312
+    std::unique_ptr<fuse_loop_config, decltype(&fuse_loop_cfg_destroy)> pool(
+        options.workers > 1 ? fuse_loop_cfg_create() : nullptr,
+        fuse_loop_cfg_destroy
+    );
+    if (options.workers > 1)
+    {
+        require(pool != nullptr, errc::resource, "cannot allocate FUSE worker pool");
+        fuse_loop_cfg_set_max_threads(pool.get(), options.workers);
+        fuse_loop_cfg_set_idle_threads(pool.get(), options.workers);
+    }
+#else
+    require(options.workers == 1, errc::invalid, "--workers requires libfuse 3.12 or newer");
+#endif
     auto ops = operations();
     char name[] = "shorafs";
     char opt[] = "-odefault_permissions";
@@ -644,13 +751,21 @@ void serve(shora_fs& fs, const char* directory)
     fuse_opt_free_args(&args);
     require(session && !fuse_set_signal_handlers(session.get()), errc::io, "FUSE initialization failed");
     const auto mounted = fuse_session_mount(session.get(), directory) == 0;
-    const auto result = mounted ? fuse_session_loop(session.get()) : -1;
+    int result = -1;
     if (mounted)
     {
+        // Only reception and dispatch overlap. Every filesystem operation,
+        // trace sample and reply still runs under the maintenance guard.
+#if FUSE_VERSION >= 312
+        result = pool ? fuse_session_loop_mt(session.get(), pool.get()) : fuse_session_loop(session.get());
+#else
+        result = fuse_session_loop(session.get());
+#endif
         fuse_session_unmount(session.get());
     }
     fuse_remove_signal_handlers(session.get());
     require(result == 0, errc::io, "FUSE mount or request loop failed");
+    return state.window.stats();
 }
 } // namespace
 
@@ -670,14 +785,19 @@ int main(int argc, char** argv)
         bool batch_appends = false;
         bool pipeline = false;
         bool pace_resets = false;
+        frontend_options frontend;
         file_writeback_options writeback;
         std::string tier;
         std::string scratch;
         std::uint64_t scratch_bytes = 0;
+        std::string stripe_scratch;
+        std::uint64_t stripe_bytes = 0;
         bool physical = false;
+        bool read_only = false;
         bool direct = false;
         bool no_stripes = false;
         std::uint32_t pages = 0;
+        std::uint32_t format = 2;
         while (first < argc && std::string_view(argv[first]).starts_with("--"))
         {
             std::string_view option = argv[first++];
@@ -685,7 +805,13 @@ int main(int argc, char** argv)
             {
                 physical = true;
             }
-            else if (op == "mkfs" && option == "--metadata-pages" && first < argc)
+            else if (op == "mkfs" && option == "--format" && first < argc)
+            {
+                auto value = number(argv[first++]);
+                require(value == 2 || value == 3, errc::invalid, "expected --format 2 or --format 3");
+                format = static_cast<std::uint32_t>(value);
+            }
+            else if ((op == "mkfs" || op == "grow") && option == "--metadata-pages" && first < argc)
             {
                 auto value = number(argv[first++]);
                 require(value && value <= UINT32_MAX, errc::invalid, "invalid metadata page count");
@@ -694,6 +820,10 @@ int main(int argc, char** argv)
             else if (op != "mount")
             {
                 throw error(errc::invalid, "invalid member option");
+            }
+            else if (option == "--read-only")
+            {
+                read_only = true;
             }
             else if (option == "--batch-appends" || option == "--pipeline-writes")
             {
@@ -708,6 +838,18 @@ int main(int argc, char** argv)
                 scratch_bytes = number(argv[first++]);
                 require(!scratch.empty() && scratch_bytes, errc::invalid, "expected new staging path and bytes");
             }
+            else if (option == "--stripe-stage" && first + 1 < argc)
+            {
+                require(!per_request_durability, errc::invalid, "RAID staging requires write-back mode");
+                require(stripe_scratch.empty(), errc::invalid, "duplicate RAID staging option");
+                stripe_scratch = argv[first++];
+                stripe_bytes = number(argv[first++]);
+                require(
+                    !stripe_scratch.empty() && stripe_bytes >= 8_KiB && stripe_bytes % 4_KiB == 0,
+                    errc::invalid,
+                    "expected a new RAID staging path and a page-aligned size"
+                );
+            }
             else if (option == "--tier-direct")
             {
                 direct = true;
@@ -719,6 +861,22 @@ int main(int argc, char** argv)
             else if (option == "--manual-only")
             {
                 automatic = false;
+            }
+            else if (option == "--trace-requests")
+            {
+                frontend.trace = true;
+            }
+            else if (option == "--workers" && first < argc)
+            {
+                const auto count = number(argv[first++]);
+                require(count && count <= 32, errc::invalid, "expected 1 to 32 FUSE workers");
+                frontend.workers = static_cast<unsigned>(count);
+            }
+            else if (option == "--read-ahead" && first < argc)
+            {
+                const auto bytes = number(argv[first++]);
+                require(bytes <= 8_MiB && bytes % 4096 == 0, errc::invalid, "expected aligned read window up to 8 MiB");
+                frontend.read_ahead = bytes;
             }
             else if (option == "--pace-resets")
             {
@@ -746,42 +904,67 @@ int main(int argc, char** argv)
             }
         }
         require(!direct || !tier.empty(), errc::invalid, "--tier-direct requires --tier");
-        require(!physical || (!merge_flushes && !writeback.early), errc::invalid, "file-only writeback options");
-        require(scratch.empty() || scratch != tier, errc::invalid, "read and write caches need distinct files");
         require(
-            (op == "mkfs" || op == "check" || op == "mount") && argc > first,
+            !read_only
+                || (stripe_scratch.empty() && scratch.empty() && tier.empty() && !batch_appends && !merge_flushes
+                    && !writeback.early && !pace_resets),
             errc::invalid,
-            "usage: shorafs mkfs ID [--linux] [--metadata-pages N] MEMBERS... or shorafs check ID [--linux] MEMBERS... "
-            "or shorafs mount ID "
-            "DIRECTORY [--linux] [--tier FILE] [--tier-direct] [--stage NEW_FILE BYTES] "
-            "[--batch-appends|--pipeline-writes] "
-            "[--pace-resets] MEMBERS..."
+            "read-only mount does not accept external caches or write scheduling"
         );
-        const bool writable = op != "check";
+        require(!physical || (!merge_flushes && !writeback.early), errc::invalid, "file-only writeback options");
+        require(
+            (scratch.empty() || scratch != tier)
+                && (stripe_scratch.empty() || (stripe_scratch != scratch && stripe_scratch != tier)),
+            errc::invalid,
+            "file and RAID caches need distinct files"
+        );
+        require(
+            (op == "mkfs" || op == "check" || op == "mount" || op == "upgrade" || (op == "grow" && pages))
+                && argc > first,
+            errc::invalid,
+            "usage: shorafs mkfs ID [--linux] [--format 2|3] [--metadata-pages N] MEMBERS... "
+            "or shorafs grow ID [--linux] --metadata-pages N MEMBERS... "
+            "or shorafs upgrade ID [--linux] MEMBERS... or shorafs check ID [--linux] MEMBERS... "
+            "or shorafs mount ID "
+            "DIRECTORY [--linux] [--read-only] [--tier FILE] [--tier-direct] [--stage NEW_FILE BYTES] [--stripe-stage "
+            "NEW_FILE BYTES] "
+            "[--batch-appends|--pipeline-writes] "
+            "[--pace-resets] [--trace-requests] [--workers N] [--read-ahead BYTES] MEMBERS..."
+        );
+        const bool writable = op != "check" && !read_only;
         std::vector<std::string> paths(argv + first, argv + argc);
-        if (op == "mount")
+        array_options options;
+        if (no_stripes)
         {
-            // Discover legacy media on a read-only assembly so that even
-            // closing a volume with a pending v1 journal cannot rewrite it.
+            options.stripe_cache_bytes = 0;
+        }
+        if (op == "mount" || op == "upgrade" || op == "grow")
+        {
+            // Keep read-only mounts on the probe assembly, including legacy
+            // media where even closing a writable array could replay a journal.
             auto probe = open_members(paths, physical, false);
-            stripe_array source(checkpoint_store::assemble(probe.metadata, false), probe.data);
+            stripe_array source(checkpoint_store::assemble(probe.metadata, false), probe.data, options);
             auto bytes = unframe(source.index_context("fs/" + std::string(argv[2])));
             decoder header{bytes};
             require(header.string() == "shoraFS", errc::corrupt, "missing shoraFS header");
-            if (header.u32() == 1)
+            const auto version = header.u32();
+            require(version >= 1 && version <= 3, errc::unsupported, "unknown shoraFS format");
+            require(version != 1 || op == "mount", errc::read_only, "format 1 is read-only");
+            if (version == 1 || read_only)
             {
-                shora_fs legacy(source, argv[2], shora_fs::mode::check);
-                serve(legacy, argv[3]);
+                require(stripe_scratch.empty(), errc::invalid, "RAID staging requires a writable filesystem");
+                shora_fs reader(source, argv[2], shora_fs::mode::check);
+                reader.configure_cache(cache_bytes, automatic);
+                serve(reader, argv[3], frontend);
                 return 0;
             }
         }
         auto devices = open_members(paths, physical, writable, op == "mount", merge_flushes, writeback);
-        array_options options;
         if (writable && op == "mount")
         {
-            if (no_stripes)
+            if (!stripe_scratch.empty())
             {
-                options.stripe_cache_bytes = 0;
+                options.stripe_stage = direct_cache_file::create_scratch(stripe_scratch, stripe_bytes);
             }
             options.deferred_reset_limit = 8;
             options.schedule_reclamation = true;
@@ -802,9 +985,18 @@ int main(int argc, char** argv)
                 op == "mkfs" ? shora_fs::mode::format
                 : writable   ? shora_fs::mode::mount
                              : shora_fs::mode::check,
-                pages
+                op == "mkfs" ? pages : 0,
+                format
             );
-            if (op == "mount")
+            if (op == "grow")
+            {
+                fs.grow_metadata(pages);
+            }
+            else if (op == "upgrade")
+            {
+                fs.upgrade_format(geteuid(), getegid());
+            }
+            else if (op == "mount")
             {
                 std::shared_ptr<record_cache> external;
                 if (direct)
@@ -831,35 +1023,51 @@ int main(int argc, char** argv)
                 {
                     fs.enable_append_batching(pipeline);
                 }
-                serve(fs, argv[3]);
+                const auto window = serve(fs, argv[3], frontend);
                 fs.sync();
                 auto s = fs.staging_stats();
                 auto p = fs.stats();
                 const auto io = array.concurrency_stats();
                 auto r = external ? external->stats() : record_cache::statistics{};
-                std::cerr << R"({"dirty":)" << s.dirty << R"(,"peak":)" << s.peak << R"(,"staged":)" << s.staged
-                          << R"(,"replaced":)" << s.replaced << R"(,"bypass":)" << s.bypass << R"(,"dirty_hits":)"
-                          << s.hits << R"(,"drained":)" << s.drained << R"(,"runs":)" << s.runs << R"(,"proactive":)"
-                          << s.proactive << R"(,"pressure":)" << s.pressure << R"(,"failures":)" << s.failures
-                          << R"(,"filled":)" << s.filled << R"(,"bypass_overwrites":)" << s.bypass_overwrites
-                          << R"(,"packed_runs":)" << s.packed_runs << R"(,"packed_ranges":)" << s.packed_ranges
-                          << R"(,"pipelined":)" << io.pipelined << R"(,"budget_waits":)" << io.budget_waits
-                          << R"(,"checkpoints":)" << io.full_checkpoints << R"(,"checkpoint_max_ns":)"
-                          << io.max_checkpoint_ns << R"(,"slot_reads":)" << s.slot_reads << R"(,"slot_writes":)"
-                          << s.slot_writes << R"(,"proactive_bytes":)" << s.proactive_bytes << R"(,"threshold":)"
-                          << s.threshold << R"(,"cost_ns_per_mib":)" << s.cost_ns_per_mib << R"(,"paced":)" << s.paced
-                          << R"(,"gc_early_slices":)" << p.early_slices << R"(,"gc_partial_slices":)"
-                          << p.partial_slices << R"(,"gc_loans":)" << p.loans << R"(,"gc_partial_loans":)"
-                          << p.partial_loans << R"(,"gc_borrowed_bytes":)" << p.borrowed_bytes
-                          << R"(,"gc_sync_blocking":)" << p.sync_blocking << R"(,"gc_blocking_request":)"
-                          << p.blocking_request << R"(,"gc_blocking_free":)" << p.blocking_free
-                          << R"(,"gc_blocking_tail":)" << p.blocking_tail << R"(,"gc_blocking_moved":)"
-                          << p.blocking_moved << R"(,"gc_slices":)" << p.slices << R"(,"gc_assists":)" << p.assists
-                          << R"(,"gc_yields":)" << p.yields << R"(,"gc_slice_max_us":)" << p.slice_max_us
-                          << R"(,"gc_blocking":)" << p.blocking_gc << R"(,"gc_blocking_max_us":)" << p.blocking_max_us
-                          << R"(,"gc_read_us":)" << p.gc_read_us << R"(,"gc_publish_us":)" << p.gc_publish_us
-                          << R"(,"capacity":)" << s.capacity << R"(,"resets":)" << p.resets << R"(,"relocated":)"
-                          << p.relocated << R"(,"overwrite_calls":)" << p.overwrite_calls << R"(,"overwrite_batches":)"
+                std::cerr << R"({"workers":)" << frontend.workers << R"(,"read_ahead_bytes":)" << frontend.read_ahead
+                          << R"(,"read_ahead_hits":)" << window.hits << R"(,"read_ahead_fills":)" << window.fills
+                          << R"(,"read_ahead_served":)" << window.served << R"(,"read_ahead_peak":)" << window.peak
+                          << R"(,"read_ahead_fallbacks":)" << window.fallbacks << R"(,"gc_reads":)" << p.gc_reads
+                          << R"(,"gc_extents":)" << p.gc_extents << R"(,"gc_dense_turns":)" << p.gc_dense_turns
+                          << R"(,"gc_paced_turns":)" << p.gc_paced_turns << R"(,"gc_stream_turns":)" << p.stream_turns
+                          << R"(,"gc_spare_writes":)" << p.gc_spare_writes << R"(,"dirty":)" << s.dirty << R"(,"peak":)"
+                          << s.peak << R"(,"staged":)" << s.staged << R"(,"replaced":)" << s.replaced << R"(,"bypass":)"
+                          << s.bypass << R"(,"dirty_hits":)" << s.hits << R"(,"drained":)" << s.drained << R"(,"runs":)"
+                          << s.runs << R"(,"proactive":)" << s.proactive << R"(,"pressure":)" << s.pressure
+                          << R"(,"failures":)" << s.failures << R"(,"filled":)" << s.filled
+                          << R"(,"bypass_overwrites":)" << s.bypass_overwrites << R"(,"packed_runs":)" << s.packed_runs
+                          << R"(,"packed_ranges":)" << s.packed_ranges << R"(,"stripe_staged_bytes":)"
+                          << io.stripe_staged_bytes << R"(,"stripe_bypass_bytes":)" << io.stripe_bypass_bytes
+                          << R"(,"stripe_stage_errors":)" << io.stripe_stage_errors << R"(,"stripe_stage_busy":)"
+                          << io.stripe_stage_busy << R"(,"stripe_stage_corrupt":)" << io.stripe_stage_corrupt
+                          << R"(,"stripe_pressure_drains":)" << io.stripe_pressure_drains
+                          << R"(,"stripe_timed_drains":)" << io.stripe_timed_drains << R"(,"stripe_stage_reads":)"
+                          << io.stripe_stage_reads << R"(,"stripe_stage_writes":)" << io.stripe_stage_writes
+                          << R"(,"stripe_stage_used_bytes":)" << io.stripe_stage_used_bytes
+                          << R"(,"stripe_stage_peak_bytes":)" << io.stripe_stage_peak_bytes << R"(,"pipelined":)"
+                          << io.pipelined << R"(,"budget_waits":)" << io.budget_waits << R"(,"checkpoints":)"
+                          << io.full_checkpoints << R"(,"checkpoint_max_ns":)" << io.max_checkpoint_ns
+                          << R"(,"slot_reads":)" << s.slot_reads << R"(,"slot_writes":)" << s.slot_writes
+                          << R"(,"proactive_bytes":)" << s.proactive_bytes << R"(,"threshold":)" << s.threshold
+                          << R"(,"cost_ns_per_mib":)" << s.cost_ns_per_mib << R"(,"paced":)" << s.paced
+                          << R"(,"fast_replacements":)" << s.fast_replacements << R"(,"gc_early_slices":)"
+                          << p.early_slices << R"(,"gc_partial_slices":)" << p.partial_slices << R"(,"gc_loans":)"
+                          << p.loans << R"(,"gc_partial_loans":)" << p.partial_loans << R"(,"gc_borrowed_bytes":)"
+                          << p.borrowed_bytes << R"(,"gc_sync_blocking":)" << p.sync_blocking
+                          << R"(,"gc_blocking_request":)" << p.blocking_request << R"(,"gc_blocking_free":)"
+                          << p.blocking_free << R"(,"gc_blocking_tail":)" << p.blocking_tail
+                          << R"(,"gc_blocking_moved":)" << p.blocking_moved << R"(,"gc_slices":)" << p.slices
+                          << R"(,"gc_assists":)" << p.assists << R"(,"gc_yields":)" << p.yields
+                          << R"(,"gc_slice_max_us":)" << p.slice_max_us << R"(,"gc_blocking":)" << p.blocking_gc
+                          << R"(,"gc_blocking_max_us":)" << p.blocking_max_us << R"(,"gc_read_us":)" << p.gc_read_us
+                          << R"(,"gc_publish_us":)" << p.gc_publish_us << R"(,"capacity":)" << s.capacity
+                          << R"(,"resets":)" << p.resets << R"(,"relocated":)" << p.relocated
+                          << R"(,"overwrite_calls":)" << p.overwrite_calls << R"(,"overwrite_batches":)"
                           << p.overwrite_batches << R"(,"overwrite_bytes":)" << p.overwrite_bytes << R"(,"gc_move_us":)"
                           << p.move_us << R"(,"gc_barrier_us":)" << p.barrier_us << R"(,"gc_reset_us":)" << p.reset_us
                           << R"(,"gc_publications":)" << p.packed_writes << R"(,"append_calls":)" << p.append_calls
@@ -875,7 +1083,8 @@ int main(int argc, char** argv)
             }
             else if (op == "check")
             {
-                std::cout << "shoraFS check passed, entries=" << fs.entry_count() << '\n';
+                std::cout << "shoraFS check passed, entries=" << fs.entry_count() << ", format=" << fs.format_version()
+                          << '\n';
             }
         }
         if (writable)

@@ -142,13 +142,20 @@ void native_format_tests()
     }
 
     // v5-v7 are refused with unsupported, as is any other version or an unknown feature bit.
-    for (std::uint32_t version : {5U, 6U, 7U, 9U, 0U})
+    for (std::uint32_t version : {5U, 6U, 7U, 10U, 0U})
     {
         auto changed = payload;
         patch(changed, version_at, u32_value(version));
         native_rig copy(rig);
         store_payload(copy, changed);
         fails_with(errc::unsupported, [&] { open_array(copy); }, "old and unknown native versions are unsupported");
+    }
+    {
+        auto changed = payload;
+        patch(changed, version_at, u32_value(9));
+        native_rig copy(rig);
+        store_payload(copy, changed);
+        rejects([&] { open_array(copy); }); // A v8 body alone is never a v9 page directory.
     }
     {
         auto changed = payload;

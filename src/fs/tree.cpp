@@ -1,0 +1,753 @@
+#include <tau/shora/fs/shora_fs.hpp>
+
+#include <algorithm>
+#include <ranges>
+
+namespace tau::shora
+{
+namespace
+{
+constexpr std::uint8_t mapping = 5, checkpoints = 6;
+constexpr std::uint64_t max_run = 8_MiB;
+constexpr std::size_t per_slot = 12;
+// An AVL tree of height 47 needs more than UINT32_MAX slots.
+constexpr unsigned max_height = 46;
+constexpr std::uint64_t window = 8_MiB * 8;
+
+void claim_pages(std::span<std::uint64_t> bits, std::uint64_t start, std::uint64_t first, std::uint64_t count)
+{
+    const auto last = std::min(start + bits.size() * 64, first + count);
+    for (auto i = std::max(first, start); i < last; ++i)
+    {
+        auto& word = bits[(i - start) / 64];
+        const auto mask = std::uint64_t{1} << (i % 64);
+        require(!(word & mask), errc::corrupt, "overlapping physical tree extents");
+        word |= mask;
+    }
+}
+
+void padding(decoder& d)
+{
+    require(
+        std::ranges::all_of(d.bytes.subspan(d.pos), [](auto b) { return b == 0; }),
+        errc::corrupt,
+        "invalid extent metadata padding"
+    );
+}
+} // namespace
+
+void shora_fs::edit::put_tree(std::uint64_t ino, const extent& run)
+{
+    encoder e;
+    e.u8(mapping);
+    e.u64(ino);
+    e.u64(run.offset);
+    e.u64(run.length);
+    e.u64(run.lba);
+    e.u64(run.generation);
+    e.u32(run.crc);
+    e.u32(run.left);
+    e.u32(run.right);
+    e.u8(run.height);
+    e.u32(run.proof);
+    put(run.slot, std::move(e));
+}
+
+// The paged index owns the CoW pages and publishes a single new root. Logical
+// slot numbers therefore survive rotations, GC and updates to neighboring
+// slots. Only changed paths live in this transaction-local overlay.
+struct shora_fs::extent_tree
+{
+    const shora_fs& fs;
+    std::uint64_t ino;
+    std::map<std::uint32_t, extent> dirty{};
+
+    extent get(std::uint32_t slot) const
+    {
+        if (auto it = dirty.find(slot); it != dirty.end())
+        {
+            return it->second;
+        }
+        auto raw = fs.read_slot(slot);
+        decoder d{raw};
+        ++fs.tree_stats_.nodes_read;
+        require(d.u8() == mapping && d.u64() == ino, errc::corrupt, "invalid extent tree owner");
+        extent run{d.u64(), d.u64(), d.u64(), d.u64(), d.u32(), slot};
+        run.left = d.u32();
+        run.right = d.u32();
+        run.height = d.u8();
+        run.proof = d.u32();
+        padding(d);
+        require(
+            run.height && run.height <= max_height && run.offset % page == 0 && run.offset <= INT64_MAX && run.length
+                && run.length <= max_run && run.length <= INT64_MAX - run.offset
+                && run.lba / fs.zone_length_ < fs.streams_.size(),
+            errc::corrupt,
+            "invalid tree extent"
+        );
+        fs.tree_stats_.max_height = std::max<unsigned>(fs.tree_stats_.max_height, run.height);
+        return run;
+    }
+
+    // Checkpoints include the implicit initial and final states in memory.
+    // The on-disk chain contains just the internal logical 64 KiB boundaries.
+    using states = std::vector<std::uint32_t>;
+
+    static std::size_t region(const extent& run, std::uint64_t at)
+    {
+        return at / region_size - run.offset / region_size;
+    }
+
+    static std::uint64_t boundary(const extent& run, std::size_t i)
+    {
+        return i == 0 ? run.offset
+                      : std::min(run.offset + run.physical(), (run.offset / region_size + i) * region_size);
+    }
+
+    states proofs(
+        const extent& run,
+        const std::function<void(std::uint32_t)>& mark = {},
+        std::size_t through = SIZE_MAX
+    ) const
+    {
+        auto left = region(run, run.offset + run.physical() - 1);
+        auto slot = run.proof;
+        if (slot == none)
+        {
+            // Migrated format 2 mappings only have a whole-run CRC.
+            require(run.physical() <= run_bytes, errc::corrupt, "missing extent checkpoints");
+            return {0, run.crc};
+        }
+        states cuts{0};
+        cuts.reserve(left + 2);
+        while (left)
+        {
+            require(slot != none, errc::corrupt, "short extent checkpoint chain");
+            if (mark)
+            {
+                mark(slot);
+            }
+            auto raw = fs.read_slot(slot);
+            decoder d{raw};
+            ++fs.tree_stats_.proofs_read;
+            require(d.u8() == checkpoints && d.u32() == run.slot, errc::corrupt, "invalid checkpoint owner");
+            slot = d.u32();
+            const auto count = std::min(left, per_slot);
+            require(d.u8() == count, errc::corrupt, "bad extent checkpoint count");
+            for (std::size_t i = 0; i < count; ++i)
+            {
+                cuts.push_back(d.u32());
+            }
+            left -= count;
+            padding(d);
+            if (left && through < cuts.size())
+            {
+                // Mount and edits validate the complete chain. A point read
+                // can stop once it has both ends of its checksum interval.
+                return cuts;
+            }
+        }
+        require(slot == none, errc::corrupt, "long extent checkpoint chain");
+        cuts.push_back(run.crc);
+        return cuts;
+    }
+
+    static void store(edit& tx, extent& run, const states& cuts)
+    {
+        run.crc = cuts.back();
+        run.slot = tx.allocate();
+        run.proof = none;
+        // Allocate backwards so every link names the next populated slot.
+        for (std::size_t end = cuts.size() - 2; end;)
+        {
+            const auto first = (end - 1) / per_slot * per_slot;
+            encoder e;
+            e.u8(checkpoints);
+            e.u32(run.slot);
+            e.u32(run.proof);
+            e.u8(static_cast<std::uint8_t>(end - first));
+            for (auto i = first; i < end; ++i)
+            {
+                e.u32(cuts[i + 1]);
+            }
+            run.proof = tx.allocate();
+            tx.put(run.proof, std::move(e));
+            end = first;
+        }
+    }
+
+    byte_buffer checked(const extent& run, const states& cuts, std::size_t first, std::size_t last) const
+    {
+        fs.validate_extent(run, fs.array_.report_volume_zone(fs.volume_, run.lba / fs.zone_length_));
+        if (run.proof == none)
+        {
+            auto bytes = fs.read_tree_blocks(run.lba, run.physical());
+            require(crc32c(bytes) == run.crc, errc::corrupt, "bad tree extent checksum");
+            return bytes;
+        }
+        const auto start = boundary(run, first);
+        auto bytes =
+            fs.read_tree_blocks(run.lba + (start - run.offset) / fs.array_.block_size(), boundary(run, last) - start);
+        for (auto i = first; i < last; ++i)
+        {
+            auto part = std::span(bytes).subspan(boundary(run, i) - start, boundary(run, i + 1) - boundary(run, i));
+            require(extend_crc32c(cuts.at(i), part) == cuts.at(i + 1), errc::corrupt, "bad tree extent checkpoint");
+        }
+        return bytes;
+    }
+
+    static void extend(states& cuts, std::uint64_t logical, std::span<const std::uint8_t> bytes)
+    {
+        auto crc = cuts.back();
+        if (logical % region_size && cuts.size() > 1)
+        {
+            cuts.pop_back();
+        }
+        while (!bytes.empty())
+        {
+            auto count = std::min(bytes.size(), region_size - logical % region_size);
+            crc = extend_crc32c(crc, bytes.first(count));
+            cuts.push_back(crc);
+            logical += count;
+            bytes = bytes.subspan(count);
+        }
+    }
+
+    // A disjoint edit may split the same region at many boundaries.
+    // Retain one checked region until the walk advances beyond it.
+    struct split_source
+    {
+        states cuts;
+        byte_buffer data{};
+        std::uint64_t start = 0;
+    };
+
+    std::uint32_t prefix(const extent& run, split_source& source, std::uint64_t pos) const
+    {
+        if (pos == run.offset + run.physical())
+        {
+            return run.crc;
+        }
+        const auto i = region(run, pos);
+        const auto start = boundary(run, i);
+        if (start == pos)
+        {
+            return source.cuts.at(i);
+        }
+        if (source.data.empty() || start < source.start || pos > source.start + source.data.size())
+        {
+            source.data = checked(run, source.cuts, i, i + 1);
+            source.start = run.proof == none ? run.offset : start;
+        }
+        return extend_crc32c(source.cuts.at(i), std::span(source.data).subspan(start - source.start, pos - start));
+    }
+
+    states slice(const extent& run, split_source& source, const extent& kept) const
+    {
+        states result{0};
+        auto previous = kept.offset;
+        auto seed = prefix(run, source, previous);
+        std::uint32_t empty = 0;
+        static constexpr std::array<std::uint8_t, region_size> zeros{};
+        for (std::size_t i = 1; previous < kept.offset + kept.physical(); ++i)
+        {
+            const auto at = boundary(kept, i);
+            if (kept.offset != run.offset)
+            {
+                // Remove the discarded prefix contribution from each state.
+                const auto part = std::span(zeros).first(at - previous);
+                seed = extend_crc32c(seed, part);
+                empty = extend_crc32c(empty, part);
+            }
+            result.push_back(prefix(run, source, at) ^ seed ^ empty);
+            previous = at;
+        }
+        return result;
+    }
+
+    split_source retire(const extent& run, edit& tx, bool retain) const
+    {
+        split_source source{proofs(run, [&](auto slot) { tx.released.push_back(slot); })};
+        tx.released.push_back(run.slot);
+        tx.retired_sectors[run.lba / fs.zone_length_] += run.physical() / fs.array_.block_size();
+        if (retain && run.proof == none && region(run, run.offset + run.physical() - 1))
+        {
+            source.data = checked(run, source.cuts, 0, 1);
+            source.start = run.offset;
+            source.cuts = {0};
+            extend(source.cuts, run.offset, source.data);
+        }
+        return source;
+    }
+
+    void visit(
+        std::uint32_t slot,
+        std::uint64_t first,
+        std::uint64_t end,
+        const std::function<void(const extent&)>& callback,
+        unsigned depth = 0
+    ) const
+    {
+        if (slot == none)
+        {
+            return;
+        }
+        require(depth < max_height, errc::corrupt, "extent tree too deep");
+        const auto run = get(slot);
+        if (run.offset > first)
+        {
+            visit(run.left, first, end, callback, depth + 1);
+        }
+        if (run.end() > first && run.offset < end)
+        {
+            callback(run);
+        }
+        if (run.end() < end)
+        {
+            visit(run.right, first, end, callback, depth + 1);
+        }
+    }
+
+    std::optional<extent> overlap(std::uint32_t slot, std::uint64_t first, std::uint64_t end) const
+    {
+        for (unsigned depth = 0; slot != none; ++depth)
+        {
+            require(depth < max_height, errc::corrupt, "extent tree too deep");
+            auto run = get(slot);
+            if (run.offset < end && run.end() > first)
+            {
+                return run;
+            }
+            slot = run.offset >= end ? run.left : run.right;
+        }
+        return {};
+    }
+
+    unsigned height(std::uint32_t slot) const
+    {
+        return slot == none ? 0 : get(slot).height;
+    }
+
+    std::uint32_t save(extent run)
+    {
+        run.height = static_cast<std::uint8_t>(1 + std::max(height(run.left), height(run.right)));
+        dirty[run.slot] = run;
+        return run.slot;
+    }
+
+    std::uint32_t rotate(extent run, bool left)
+    {
+        auto child = get(left ? run.right : run.left);
+        if (left)
+        {
+            run.right = child.left;
+            child.left = save(run);
+        }
+        else
+        {
+            run.left = child.right;
+            child.right = save(run);
+        }
+        return save(child);
+    }
+
+    std::uint32_t balance(extent run)
+    {
+        auto l = height(run.left);
+        auto r = height(run.right);
+        if (l > r + 1)
+        {
+            auto child = get(run.left);
+            if (height(child.left) < height(child.right))
+            {
+                run.left = rotate(child, true);
+            }
+            return rotate(run, false);
+        }
+        if (r > l + 1)
+        {
+            auto child = get(run.right);
+            if (height(child.right) < height(child.left))
+            {
+                run.right = rotate(child, false);
+            }
+            return rotate(run, true);
+        }
+        run.height = static_cast<std::uint8_t>(1 + std::max(l, r));
+        dirty[run.slot] = run;
+        return run.slot;
+    }
+
+    std::uint32_t insert(std::uint32_t slot, const extent& added)
+    {
+        if (slot == none)
+        {
+            dirty[added.slot] = added;
+            return added.slot;
+        }
+        auto run = get(slot);
+        if (added.end() <= run.offset)
+        {
+            run.left = insert(run.left, added);
+        }
+        else
+        {
+            require(added.offset >= run.end(), errc::corrupt, "overlapping tree insertion");
+            run.right = insert(run.right, added);
+        }
+        return balance(run);
+    }
+
+    std::uint32_t take_min(std::uint32_t slot, extent& result)
+    {
+        auto run = get(slot);
+        if (run.left == none)
+        {
+            result = run;
+            return run.right;
+        }
+        run.left = take_min(run.left, result);
+        return balance(run);
+    }
+
+    std::uint32_t erase(std::uint32_t slot, std::uint64_t offset)
+    {
+        auto run = get(slot);
+        if (offset < run.offset)
+        {
+            run.left = erase(run.left, offset);
+        }
+        else if (offset > run.offset)
+        {
+            run.right = erase(run.right, offset);
+        }
+        else
+        {
+            dirty.erase(slot);
+            if (run.left == none || run.right == none)
+            {
+                return run.left == none ? run.right : run.left;
+            }
+            extent successor;
+            const auto right = take_min(run.right, successor);
+            successor.left = run.left;
+            successor.right = right;
+            return balance(successor);
+        }
+        return balance(run);
+    }
+};
+
+void shora_fs::load_tree(
+    inode& item,
+    std::uint32_t slot,
+    const std::function<void(std::uint32_t)>& mark,
+    std::vector<std::uint64_t>& claimed
+)
+{
+    if (claimed.empty() && slot != none)
+    {
+        const auto pages = checked_mul(streams_.size(), zone_length_ / sectors_);
+        claimed.resize((std::min(pages, window) + 63) / 64);
+        tree_stats_.overlap_bitmap_bytes = claimed.size() * sizeof(std::uint64_t);
+    }
+    extent_tree tree{*this, item.info.ino};
+    std::uint64_t end = 0;
+    auto load = [&](auto&& self, std::uint32_t current, unsigned depth) -> unsigned
+    {
+        if (current == none)
+        {
+            return 0;
+        }
+        require(depth < max_height && !item.info.directory, errc::corrupt, "invalid extent tree");
+        mark(current);
+        const auto run = tree.get(current);
+        const auto left = self(self, run.left, depth + 1);
+        require(run.offset >= end && run.end() <= item.info.size, errc::corrupt, "invalid logical tree extent");
+        end = run.end();
+        validate_extent(run, array_.report_volume_zone(volume_, run.lba / zone_length_));
+        claim_pages(claimed, 0, run.lba / sectors_, run.physical() / page);
+        live_.at(run.lba / zone_length_) += run.physical() / array_.block_size();
+        auto cuts = tree.proofs(run, mark);
+        if (!writable_)
+        {
+            tree.checked(run, cuts, 0, cuts.size() - 1);
+        }
+        item.info.allocated = checked_add(item.info.allocated, run.physical());
+        const auto right = self(self, run.right, depth + 1);
+        require(
+            left <= right + 1 && right <= left + 1 && run.height == 1 + std::max(left, right),
+            errc::corrupt,
+            "unbalanced extent tree"
+        );
+        return run.height;
+    };
+    load(load, slot, 0);
+    item.tree_root = slot;
+}
+
+// Physical overlap has to be checked across inodes too. A bitmap per
+// 256 GiB window caps this scratch space at 8 MiB even for sparse volumes.
+void shora_fs::validate_trees() const
+{
+    const auto zone_pages = zone_length_ / sectors_;
+    const auto pages = checked_mul(streams_.size(), zone_pages);
+    // The first window was checked during the structural walk. Skip any
+    // remaining window without live zones, especially on a sparse volume.
+    for (std::uint64_t start = window; start < pages; start += window)
+    {
+        const auto stop = std::min(pages, start + window);
+        const auto first = start / zone_pages;
+        const auto count = (stop - 1) / zone_pages + 1 - first;
+        if (std::ranges::none_of(std::span(live_).subspan(first, count), [](auto n) { return n != 0; }))
+        {
+            continue;
+        }
+        std::vector<std::uint64_t> bits((stop - start + 63) / 64);
+        for (const auto& item : nodes_ | std::views::values)
+        {
+            walk_tree(
+                item,
+                [&](const extent& run) { claim_pages(bits, start, run.lba / sectors_, run.physical() / page); }
+            );
+        }
+    }
+}
+
+std::uint32_t shora_fs::migrate_tree(const inode& item, edit& tx, const std::function<void()>& flush_batch)
+{
+    // In-order consumption of v2 records, post-order publication of shadow
+    // pages. A batch boundary never leaves an allocated slot unpopulated.
+    auto it = item.data.begin();
+    auto build = [&](auto&& self, std::size_t count) -> std::pair<std::uint32_t, unsigned>
+    {
+        if (!count)
+        {
+            return {none, 0};
+        }
+        const auto [left, l] = self(self, count / 2);
+        const auto& old = (it++)->second;
+        const auto [right, r] = self(self, count - 1 - count / 2);
+        extent run{old.offset, old.length, old.lba, old.generation, old.crc, tx.allocate()};
+        run.left = left;
+        run.right = right;
+        run.height = static_cast<std::uint8_t>(1 + std::max(l, r));
+        tx.put_tree(item.info.ino, run);
+        if (tx.changes.size() >= 128)
+        {
+            flush_batch();
+        }
+        return {run.slot, run.height};
+    };
+    return build(build, item.data.size()).first;
+}
+
+void shora_fs::release_tree(const inode& item, edit& tx) const
+{
+    extent_tree tree{*this, item.info.ino};
+    tree.visit(item.tree_root, 0, UINT64_MAX, [&](const extent& run) { tree.retire(run, tx, false); });
+}
+
+void shora_fs::walk_tree(const inode& item, const std::function<void(const extent&)>& visit) const
+{
+    extent_tree{*this, item.info.ino}.visit(item.tree_root, 0, UINT64_MAX, visit);
+}
+
+bool shora_fs::tree_overlaps(const inode& item, std::uint64_t first, std::uint64_t end) const
+{
+    return extent_tree{*this, item.info.ino}.overlap(item.tree_root, first, end).has_value();
+}
+
+std::uint64_t shora_fs::tree_end(const inode& item, std::uint64_t offset) const
+{
+    const auto run = extent_tree{*this, item.info.ino}.overlap(item.tree_root, offset, offset + 1);
+    return run ? run->end() : 0;
+}
+
+byte_buffer shora_fs::read_tree_blocks(std::uint64_t lba, std::size_t size) const
+{
+    byte_buffer bytes;
+    if (size > run_bytes)
+    {
+        bytes.reserve(size);
+    }
+    while (size)
+    {
+        const auto length = std::min(size, run_bytes);
+        auto part = array_.read_volume(volume_, lba, static_cast<std::uint32_t>(length / array_.block_size()));
+        require(part.size() == length, errc::corrupt, "short tree extent read");
+        tree_stats_.payload_read += length;
+        if (size == length && bytes.empty())
+        {
+            return part;
+        }
+        bytes.insert(bytes.end(), part.begin(), part.end());
+        size -= length;
+        lba += length / array_.block_size();
+    }
+    return bytes;
+}
+
+byte_buffer shora_fs::read_tree(const inode& item, std::uint64_t first, std::uint64_t end) const
+{
+    byte_buffer out(end - first);
+    extent_tree tree{*this, item.info.ino};
+    tree.visit(
+        item.tree_root,
+        first,
+        end,
+        [&](const extent& run)
+        {
+            const auto start = std::max(first, run.offset);
+            const auto stop = std::min(end, run.end());
+            const auto left = run.proof == none ? 0 : extent_tree::region(run, start);
+            const auto right = run.proof == none ? 1 : extent_tree::region(run, stop - 1) + 1;
+            const auto bytes = tree.checked(run, tree.proofs(run, {}, right), left, right);
+            std::ranges::copy(
+                std::span(bytes).subspan(start - extent_tree::boundary(run, left), stop - start),
+                std::span(out).subspan(start - first).begin()
+            );
+        }
+    );
+    return out;
+}
+
+void shora_fs::replace_tree(
+    inode& item,
+    std::uint64_t first,
+    std::uint64_t end,
+    std::uint64_t size,
+    std::span<const append> plan,
+    std::span<const std::uint8_t> payload,
+    const attribute_change* attrs
+)
+{
+    edit tx(*this);
+    const auto ino = item.info.ino;
+    extent_tree tree{*this, ino};
+    auto head = item.tree_root;
+    inode updated{item.info, item.slot, item.names, {}};
+    updated.info.size = size;
+    stamp_content(updated.info);
+    if (attrs)
+    {
+        apply_attributes(updated.info, *attrs);
+    }
+    std::vector<extent> added;
+    auto stage = [&](extent run, const extent_tree::states& cuts)
+    {
+        extent_tree::store(tx, run, cuts);
+        updated.info.allocated += run.physical();
+        added.push_back(run);
+    };
+    if (size == 0)
+    {
+        release_tree(item, tx);
+        head = none;
+        updated.info.allocated = 0;
+    }
+    // A packed plan may touch the same old record more than once. Cut
+    // all its dirty subranges before retiring the slot, keeping every
+    // intervening island mapped at its original physical address.
+    const bool packed = !plan.empty() && plan.front().logical != UINT64_MAX;
+    const auto count_ranges = packed ? plan.size() : 1;
+    for (std::size_t i = 0; i < count_ranges; ++i)
+    {
+        const auto from = packed ? plan[i].logical : first;
+        const auto to = packed ? from + plan[i].bytes.size() : end;
+        while (auto run = tree.overlap(head, from, to))
+        {
+            head = tree.erase(head, run->offset);
+            updated.info.allocated -= run->physical();
+            auto source = tree.retire(*run, tx, run->offset < from || run->end() > to);
+            auto pos = run->offset;
+            auto keep = [&](std::uint64_t stop)
+            {
+                if (pos < stop)
+                {
+                    extent part{pos, stop - pos, run->lba + (pos - run->offset) / array_.block_size(), run->generation};
+                    stage(part, tree.slice(*run, source, part));
+                }
+            };
+            keep(from);
+            pos = to;
+            for (std::size_t j = i + 1; j < count_ranges && plan[j].logical < run->end(); ++j)
+            {
+                keep(plan[j].logical);
+                pos = plan[j].logical + plan[j].bytes.size();
+            }
+            keep(run->end());
+        }
+    }
+
+    // Merge consecutive device-sized pieces into a single checksum tree
+    // record. A previous sequential append can be extended from its CRC.
+    auto offset = first;
+    for (std::size_t i = 0; i < plan.size();)
+    {
+        const auto& piece = plan[i];
+        if (packed)
+        {
+            offset = piece.logical;
+        }
+        const auto lba = piece.lba;
+        const auto zone = lba / zone_length_;
+        auto count = plan[i++].bytes.size();
+        while (!packed && i < plan.size() && count + plan[i].bytes.size() <= max_run
+               && plan[i].lba == lba + count / array_.block_size() && plan[i].lba / zone_length_ == zone)
+        {
+            count += plan[i++].bytes.size();
+        }
+        extent run{
+            offset,
+            std::min<std::uint64_t>(count, size - offset),
+            lba,
+            array_.report_volume_zone(volume_, zone).generation
+        };
+        extent_tree::states cuts{0};
+        if (!packed && offset == first && first && count < max_run)
+        {
+            auto prev = tree.overlap(head, first - 1, first);
+            if (prev && prev->end() == first && prev->length + count <= max_run && prev->lba / zone_length_ == zone
+                && prev->lba + prev->physical() / array_.block_size() == lba && prev->generation == run.generation)
+            {
+                head = tree.erase(head, prev->offset);
+                updated.info.allocated -= prev->physical();
+                cuts = tree.retire(*prev, tx, true).cuts;
+                run.offset = prev->offset;
+                run.lba = prev->lba;
+                run.length += prev->length;
+            }
+        }
+        extent_tree::extend(cuts, offset, packed ? piece.bytes : payload.subspan(offset - first, count));
+        stage(run, cuts);
+        offset += count;
+    }
+    for (const auto& run : added)
+    {
+        head = tree.insert(head, run);
+    }
+    for (const auto& run : tree.dirty | std::views::values)
+    {
+        tx.put_tree(ino, run);
+    }
+    tx.put_inode(updated, next_slot(ino), head);
+    if (append_limit_ > run_bytes && plan.size() > 1 && payload.size() <= append_limit_
+        && plan.front().lba / zone_length_ == plan.back().lba / zone_length_)
+    {
+        const append combined{plan.front().lba, payload};
+        tx.publish(std::span(&combined, 1));
+    }
+    else
+    {
+        tx.publish(plan);
+    }
+    for (const auto& run : added)
+    {
+        account(run, true);
+    }
+    item.info = std::move(updated.info);
+    item.tree_root = head;
+    changed(item);
+}
+} // namespace tau::shora

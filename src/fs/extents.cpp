@@ -70,9 +70,8 @@ byte_buffer shora_fs::fetch(const extent& run) const
     return fetch_range(run, 0, run.physical());
 }
 
-byte_buffer shora_fs::fetch_range(const extent& run, std::size_t first, std::size_t size) const
+void shora_fs::validate_extent(const extent& run, const stripe_zone_report& zone) const
 {
-    auto zone = array_.report_volume_zone(volume_, run.lba / zone_length_);
     auto sectors = static_cast<std::uint32_t>(run.physical() / array_.block_size());
     require(
         run.lba % sectors_ == 0 && zone.generation == run.generation && run.lba >= zone.start && run.lba < zone.wp
@@ -81,6 +80,11 @@ byte_buffer shora_fs::fetch_range(const extent& run, std::size_t first, std::siz
         errc::corrupt,
         "invalid or stale physical extent"
     );
+}
+
+byte_buffer shora_fs::fetch_range(const extent& run, std::size_t first, std::size_t size) const
+{
+    validate_extent(run, array_.report_volume_zone(volume_, run.lba / zone_length_));
     auto bytes = array_.read_volume(
         volume_,
         run.lba + first / array_.block_size(),
@@ -102,6 +106,10 @@ byte_buffer shora_fs::uncached(std::uint64_t ino, std::uint64_t offset, std::siz
         return {};
     }
     const auto end = offset + std::min<std::uint64_t>(length, item.info.size - offset);
+    if (format_version() == 3)
+    {
+        return read_tree(item, offset, end);
+    }
     byte_buffer out(end - offset);
     auto it = item.data.upper_bound(offset);
     if (it != item.data.begin())
@@ -138,6 +146,11 @@ void shora_fs::replace(
     std::span<const std::uint8_t> payload
 )
 {
+    if (format_version() == 3)
+    {
+        replace_tree(item, first, end, size, plan, payload);
+        return;
+    }
     edit tx(*this);
     const auto ino = item.info.ino;
     auto begin = item.data.lower_bound(first);
@@ -182,8 +195,7 @@ void shora_fs::replace(
             }
             else
             {
-                auto prefix = left;
-                prefix.length = size;
+                extent prefix{left.offset, size, left.lba, left.generation, left.crc};
                 if (prefix.physical() != left.physical())
                 {
                     auto bytes = fetch(left);
@@ -266,6 +278,7 @@ void shora_fs::replace(
     inode updated{item.info, item.slot, item.names, {}};
     updated.info.size = size;
     updated.info.allocated = allocated;
+    stamp_content(updated.info);
     tx.put_inode(updated, next_slot(ino), link);
     // Keep 1 MiB checksum extents, but publish an aligned window as one
     // ordered run when place() did not have to change zones.
@@ -349,6 +362,10 @@ void shora_fs::write_through(std::uint64_t ino, std::uint64_t offset, std::span<
     auto it = item.data.lower_bound(first);
     bool overwrite =
         (it != item.data.end() && it->first < end) || (it != item.data.begin() && std::prev(it)->second.end() > first);
+    if (format_version() == 3)
+    {
+        overwrite = tree_overlaps(item, first, end);
+    }
     const auto last_region = (end - 1) / region_size;
     const auto start_region =
         std::max(first / region_size, last_region + 1 - std::min<std::uint64_t>(history_.size(), last_region + 1));

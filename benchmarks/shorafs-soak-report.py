@@ -13,18 +13,19 @@ require, MIB = soak["require"], soak["MIB"]
 DIGEST = "95a7de7aecf761f46ea7f6229b9c828cc263ad560496d1934841da58e59be51e"
 
 
+def occupancy(s):
+    require(s["live"] == 19 * 1024 * MIB and s["volume"] == 20 * 1024 * MIB
+            and s["live"] <= s["written"] <= s["volume"]
+            and 0 <= s["reserve"] <= s["volume"] - s["written"], "95% live space")
+
+
 def validate(trace, phases):
-    require(trace["policy"] in ("sliced", "assisted", "reserve"), "unknown policy")
+    require(trace["policy"] in ("sliced", "assisted", "reserve", "grouped", "paced", "mixed"), "unknown policy")
     require(len(trace["sequence"]) == 2 and trace["sequence"][1] > trace["sequence"][0], "unchanged sequence")
     require(trace["volume"] == "j95" and trace["remount"] == DIGEST, "reopened payload")
     require(trace["groups"] >= 2 and len(phases) >= 12 * trace["groups"], "incomplete workload")
-    elapsed = index = staged = bypass = syncs = 0
+    elapsed = index = staged = bypass = syncs = calls = singles = 0
     last = trace["initial"]
-
-    def occupancy(s):
-        require(s["live"] == 19 * 1024 * MIB and s["volume"] == 20 * 1024 * MIB
-                and s["live"] <= s["written"] <= s["volume"]
-                and 0 <= s["reserve"] <= s["volume"] - s["written"], "95% live space")
 
     occupancy(last)
     for group in range(trace["groups"]):
@@ -49,22 +50,40 @@ def validate(trace, phases):
                 bypass += len(writes) * size
             else:
                 staged += len(writes) * size
+                calls += len(writes)
+                if size == 4096:
+                    singles += len(writes)
     require(index == len(phases), "extra phase")
+    validate_counters(trace, last, staged, calls, singles, syncs)
+    c = trace["counters"]
+    require(c["bypass"] == c["bypass_overwrites"] == c["overwrite_bytes"] == bypass
+            and 0 < c["overwrite_batches"] < c["overwrite_calls"] == bypass // soak["work"]["STREAM"],
+            "pipeline accounting")
+
+
+def validate_counters(trace, last, staged, calls, singles, syncs):
     c = trace["counters"]
     require(c["capacity"] == 512 * MIB and 0 < c["peak"] <= c["capacity"], "capacity")
     require(4 * MIB <= c["threshold"] <= 8 * MIB and c["cost_ns_per_mib"] > 0, "drain feedback")
     require(c["staged"] == staged == c["replaced"] + c["drained"]
             and 0 <= c["proactive_bytes"] <= c["drained"], "staging accounting")
-    require(c["bypass"] == c["bypass_overwrites"] == c["overwrite_bytes"] == bypass
-            and 0 < c["overwrite_batches"] < c["overwrite_calls"] == bypass // soak["work"]["STREAM"],
-            "pipeline accounting")
     require(c["syncs"] == syncs + 1, "final sync")
     require(not any(c[k] for k in ("dirty", "failures", "tier_errors", "tier_corrupt")), "cache errors")
     require(c["resets"] >= last["resets"] > 0 and c["relocated"] >= last["relocated"]
             and c["gc_slices"] >= c["gc_yields"] > 0, "incremental collection")
     if trace["policy"] == "assisted":
         require(0 < c["gc_assists"] <= c["gc_slices"], "no foreground assistance")
-    if trace["policy"] == "reserve":
+    if trace["policy"] in ("grouped", "paced", "mixed"):
+        require(calls <= c["slot_writes"] <= staged // 4096, "invalid scratch write count")
+        require(0 <= c["fast_replacements"] <= min(singles, c["replaced"] // 4096), "invalid replacement count")
+    if trace["policy"] in ("paced", "mixed"):
+        if trace["policy"] == "mixed":
+            require(0 <= c["gc_stream_turns"] <= c["gc_paced_turns"], "invalid stream turns")
+        require(0 < c["gc_reads"] <= c["gc_extents"] <= c["relocated"] // 4096, "gc reads")
+        require(0 <= c["gc_paced_turns"] <= c["gc_slices"] - c["gc_assists"], "admission turns")
+        require(0 <= c["gc_dense_turns"] <= c["gc_slices"], "sealed victim turns")
+        require(0 <= c["gc_spare_writes"] <= c["runs"] + c["overwrite_calls"], "spare writes")
+    if trace["policy"] in ("reserve", "grouped", "paced", "mixed"):
         for key in ("gc_early_slices", "gc_partial_slices", "gc_assists"):
             require(0 <= c[key] <= c["gc_slices"], "invalid turn count")
         require(0 <= c["gc_partial_loans"] <= c["gc_loans"], "invalid loan count")
@@ -91,17 +110,23 @@ def validate(trace, phases):
 
 def summary(trace, phases):
     validate(trace, phases)
-    out = io.StringIO()
-    writer = csv.writer(out, lineterminator="\n")
-    writer.writerow(["window", "workload", "MiB", "elapsed_ns", "MiB_s", "writes", "p50_us", "p99_us",
-                     "p999_us", "max_us", "writes_1s", "syncs", "sync_p50_us", "sync_p99_us", "sync_max_us",
-                     "syncs_1s"])
     windows = [("first4", phases[:12])]
     # The sliced run finished 45 ordinary groups before its restore.
     # Only compare the same sequence of writes on a long enough run.
     if trace["groups"] > 45:
         windows.append(("first45groups", [p for p in phases if p["group"] < 45]))
+    if trace["policy"] in ("paced", "mixed") and trace["groups"] > 32:
+        windows.append(("first32groups", [p for p in phases if p["group"] < 32]))
     windows.append(("all", phases))
+    return summarize_windows(windows)
+
+
+def summarize_windows(windows):
+    out = io.StringIO()
+    writer = csv.writer(out, lineterminator="\n")
+    writer.writerow(["window", "workload", "MiB", "elapsed_ns", "MiB_s", "writes", "p50_us", "p99_us",
+                     "p999_us", "max_us", "writes_1s", "syncs", "sync_p50_us", "sync_p99_us", "sync_max_us",
+                     "syncs_1s"])
     for label, window in windows:
         for name in dict.fromkeys(p["name"] for p in window):
             sample = [p for p in window if p["name"] == name]

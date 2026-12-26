@@ -319,6 +319,100 @@ void append_limit()
     );
 }
 
+void grouped_slots()
+{
+    native_rig rig({raid_layout::mirror, 2}, 4096, 10);
+    for (auto& m : rig.media)
+    {
+        m = std::make_shared<zoned_media_image>(m->data->identity, physical_geometry{4096, 1024, 1024, 0, 0}, 10);
+    }
+    rig.restart();
+    byte_buffer expected(2_MiB, 1);
+    {
+        stripe_array array(rig.metadata.create(), rig.devices, 7, 64_KiB);
+        array.create_volume("files", 7);
+        shora_fs fs(array, "files", mode::format);
+        fs.enable_append_batching(true);
+        auto n = fs.create("recycle").ino;
+        fs.write(n, 0, expected);
+        fs.sync();
+        auto scheduler = std::make_shared<simulation_scheduler>();
+        auto media = std::make_shared<media_image>("slots", 1_MiB + 4_KiB);
+        fs.enable_staging(std::make_shared<memory_device>(media, scheduler));
+        auto update = [&](std::size_t offset, std::size_t bytes, std::uint8_t value)
+        {
+            fs.write(n, offset, byte_buffer(bytes, value));
+            std::fill_n(expected.begin() + offset, bytes, value);
+        };
+        update(0, 4_KiB, 2);
+        for (unsigned i = 0; i < 40; ++i)
+        {
+            scheduler->plan = fault_plan{scheduler->events, fault_kind::io_error};
+            rejects([&] { fs.write(n, 0, byte_buffer(4_KiB, 11)); });
+            check(fs.read(n, 0, 4_KiB) == byte_buffer(4_KiB, 2), "failed replacement keeps the old page");
+            update(0, 4_KiB, 2);
+        }
+        check(
+            fs.staging_stats().fast_replacements == 40 && fs.staging_stats().dirty == 4_KiB,
+            "hot replacements preserve one dirty entry"
+        );
+        // An unaligned write needs seventeen pages. Fail after the first
+        // sixteen, often enough to exhaust the arena if a group leaks.
+        for (unsigned i = 0; i < 20; ++i)
+        {
+            scheduler->plan = fault_plan{scheduler->events + 1, fault_kind::io_error};
+            rejects([&] { fs.write(n, 1, byte_buffer(64_KiB, 8)); });
+            check(
+                fs.staging_stats().dirty == 4_KiB && fs.read(n, 0, expected.size()) == expected,
+                "split write failure rolls back all fresh slots"
+            );
+        }
+        update(1, 64_KiB, 3);
+        fs.sync();
+        for (unsigned turn = 0; turn < 4; ++turn)
+        {
+            for (unsigned i = 0; i < 192; ++i)
+            {
+                update(((i * 47 + turn) % 192) * 4_KiB, 4_KiB, 4 + turn);
+            }
+            fs.sync();
+            auto before = fs.staging_stats().slot_writes;
+            for (unsigned i = 0; i < 16; ++i)
+            {
+                update(i * 64_KiB, 64_KiB, 12 + turn);
+            }
+            check(fs.staging_stats().slot_writes == before + 16, "coalesce shuffled slots back into whole groups");
+            fs.sync();
+            check(fs.read(n, 0, expected.size()) == expected, "group recycling preserves contents");
+        }
+        // Build over 256 old extents. The packed prefix must stop before
+        // the record cap, preserving both the pending suffix and gaps.
+        for (unsigned part = 0; part < 4; ++part)
+        {
+            for (unsigned i = 0; i < 64; ++i)
+            {
+                update((part * 128 + i * 2) * 4_KiB, 4_KiB, 31 + part);
+            }
+            fs.sync();
+        }
+        auto packs = fs.staging_stats().packed_runs;
+        for (unsigned i = 0; i < 8; ++i)
+        {
+            update(i * 256_KiB, 4_KiB, 66);
+        }
+        fs.sync();
+        check(
+            fs.staging_stats().packed_runs >= packs + 2 && fs.read(n, 0, expected.size()) == expected,
+            "pack verified prefixes of a fragmented file"
+        );
+        array.close();
+    }
+    rig.restart({0});
+    stripe_array array(checkpoint_store::assemble(rig.metadata.devices, false), rig.devices);
+    shora_fs fs(array, "files", mode::check);
+    check(fs.read(2, 0, expected.size()) == expected, "recycled group recovery without scratch and one mirror");
+}
+
 void paced_burst()
 {
     native_rig rig({raid_layout::raid10, 4}, 4096, 8);
@@ -487,6 +581,64 @@ void pipeline_window(bool staging)
     check(fs.read(2, 0, expected.size()) == expected, "degraded pipelined reopen without T1");
 }
 
+void wide_splice()
+{
+    native_rig rig({raid_layout::mirror, 2}, 4096, 10);
+    for (auto& m : rig.media)
+    {
+        m = std::make_shared<zoned_media_image>(m->data->identity, physical_geometry{4096, 1024, 1024, 0, 0}, 10);
+    }
+    rig.restart();
+    byte_buffer expected(18_MiB);
+    for (std::size_t i = 0; i < expected.size(); ++i)
+    {
+        expected[i] = static_cast<std::uint8_t>((i / 4096) % 251);
+    }
+    {
+        stripe_array array(rig.metadata.create(), rig.devices, 7, 64_KiB);
+        array.create_volume("files", 7);
+        shora_fs fs(array, "files", mode::format);
+        fs.enable_append_batching(true);
+        const auto ino = fs.create("wide").ino;
+        for (std::size_t i = 0; i < expected.size(); i += 1_MiB)
+        {
+            fs.write(ino, i, std::span(expected).subspan(i, 1_MiB));
+        }
+        fs.sync();
+        auto scheduler = std::make_shared<simulation_scheduler>();
+        auto media = std::make_shared<media_image>("wide-splice", 16_MiB);
+        fs.enable_staging(std::make_shared<memory_device>(media, scheduler));
+        auto update = [&](std::size_t offset, std::size_t bytes, std::uint8_t value)
+        {
+            fs.write(ino, offset, byte_buffer(bytes, value));
+            std::fill_n(expected.begin() + offset, bytes, value);
+        };
+        update(0, 4_KiB, 17);
+        update(16_KiB, 4_KiB, 18);
+        update(1_MiB - 32_KiB, 64_KiB, 19);
+        update(8_MiB + 4_KiB, 4_KiB, 20);
+        update(18_MiB - 4_KiB, 4_KiB, 21);
+        fs.sync();
+        check(fs.staging_stats().packed_runs == 1, "one publication spans distant logical islands");
+        check(fs.read(ino, 0, expected.size()) == expected, "retained chains and split boundary");
+        for (unsigned pass = 0; pass < 4; ++pass)
+        {
+            for (unsigned i = 0; i < 96; ++i)
+            {
+                auto offset = ((i * 139 + pass * 7) % 4560) * 4096;
+                update(offset, i % 3 ? 4_KiB : 64_KiB, static_cast<std::uint8_t>(i + pass));
+            }
+            fs.sync();
+            check(fs.read(ino, 0, expected.size()) == expected, "wide splice oracle after slot reuse");
+        }
+        array.checkpoint();
+    }
+    rig.restart({1});
+    stripe_array array(checkpoint_store::assemble(rig.metadata.devices, false), rig.devices);
+    shora_fs fs(array, "files", mode::check);
+    check(fs.read(2, 0, expected.size()) == expected, "wide splice survives missing mirror and scratch");
+}
+
 enum class publication
 {
     staged,
@@ -543,7 +695,19 @@ void cuts(publication kind)
         );
         array.create_volume("files", 6);
         shora_fs fs(array, "files", mode::format);
-        fs.write(fs.create("test").ino, 0, before);
+        const auto ino = fs.create("test").ino;
+        if (packed)
+        {
+            // Leave untouched records between every pair of edits.
+            for (std::size_t offset = before.size(); offset; offset -= 4096)
+            {
+                fs.write(ino, offset - 4096, byte_buffer(4096, 1));
+            }
+        }
+        else
+        {
+            fs.write(ino, 0, before);
+        }
         fs.sync();
         array.checkpoint();
     }
@@ -561,7 +725,7 @@ void cuts(publication kind)
             {
                 fs.enable_append_batching(true);
             }
-            t.media = std::make_shared<media_image>("dense", packed ? 1_MiB : 128_KiB);
+            t.media = std::make_shared<media_image>("dense", packed ? 16_MiB : 128_KiB);
             t.device = std::make_shared<memory_device>(t.media, t.scheduler);
         }
         fs.enable_staging(t.device);
@@ -586,6 +750,10 @@ void cuts(publication kind)
             {
                 if (i % 4 != 2)
                 {
+                    if (packed)
+                    {
+                        fs.write(2, i * 4096, byte_buffer(4096, 7));
+                    }
                     fs.write(2, i * 4096, byte_buffer(4096, 2));
                 }
             }
@@ -602,7 +770,11 @@ void cuts(publication kind)
         fs.sync();
         if (packed)
         {
-            check(fs.staging_stats().packed_runs == 1 && !fs.staging_stats().filled, "packed cut control");
+            check(
+                fs.staging_stats().packed_runs == 1 && !fs.staging_stats().filled
+                    && fs.staging_stats().fast_replacements == 24,
+                "packed replacement cut control"
+            );
         }
         if (pipeline)
         {
@@ -676,6 +848,8 @@ void shorafs_staging_tests()
         failures();
         batching();
         append_limit();
+        grouped_slots();
+        wide_splice();
         paced_burst();
         pipeline_window(true);
         pipeline_window(false);

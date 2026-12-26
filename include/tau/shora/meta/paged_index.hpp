@@ -283,9 +283,11 @@ private:
     bool poisoned_ = false, cache_publications_ = false;
     mutable ranked_mutex mutex_{lock_rank::index};
     void geometry();
+    void grow_arena(std::uint64_t limit, std::uint32_t pages);
     void format(bool whole_auxiliary);
     void recover(std::span<const std::uint8_t> bytes);
     friend class stripe_array;
+    friend class native_migration;
     // Native write-size policy (stripe_array's write limits): the changes of one contiguous run.
     static constexpr std::size_t max_contiguous_changes = 1024;
     void publish(const byte_buffer& root);

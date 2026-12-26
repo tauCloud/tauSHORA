@@ -1,6 +1,11 @@
 # Development roadmap
 
-**2026-12-24 · shoraFS append batching, page verification and Optane writeback on HC620.**
+**Highest priority — [native RAID v9 full-drive support](#native-raid-v9).**
+[Native v9 and shoraFS format 3](native-v9.md) reached the last logical
+zone on all four sparse HC620 geometries. Keep physical drive qualification
+and recovery with densely populated indexes open.
+
+**2026-12-26 · S4 software recovery tests, shoraFS format 3 and HC620 sustained writes.**
 All four raw layouts met their write targets in the extended runs. High-occupancy
 fill latency remains a performance issue. S1.5-D requires a separate attended
 power interruption before hardware qualification. The scale prototype does not change the v8 format.
@@ -171,11 +176,52 @@ Before qualifying shoraFS on hardware, verify the last completed FLUSH and FUA, 
 stripes and HDD-only reassembly after a physical power cut. Keep process-kill and simulated cuts
 as separate evidence. S7 extends this experiment across GC, rebuild and checkpoint rotation.
 
-The v8 table caps one array at 1,024 logical zones. Its 192 KiB payload budget can reduce that
-further. The target HC620 geometry has 51,632 sequential zones per drive. An RFC and simulator
-prototype must bound the on-demand zone map, job progress, all index overlays, caches, recovery
-I/O and recovery time at that geometry. Specify a compatibility or migration path and decide
-whether the 30 s checkpoint timer is needed from measured recovery cost.
+#### Native RAID v9
+
+The v8 table caps one array at 1,024 logical zones. Its 192 KiB checkpoint
+budget can reduce that further. [RFC 0024](rfcs/0024-hc620-paged-recovery.md)
+and its simulator establish a design baseline. Acceptance requires the native
+reader, writer and recovery code to handle 51,632 sequential zones per HC620,
+with 51,628 logical zones in the four-band reserve profile.
+
+[RFC 0042](rfcs/0042-native-map-pages.md) records the implemented format.
+The [capacity report](native-v9-capacity.md) measures sparse cold opens,
+the [integration report](native-v9.md) covers recovery and the filesystem,
+and the [test log](evidence/native-v9.log) separates each validation environment.
+The following results cover software acceptance.
+
+- [x] **Array metadata.** Page the zone map, volume ownership and maintenance
+  progress. Publish changed pages and allocator state through a small
+  certified root. Scale checksum coverage and partial-tail allocation beyond
+  v8. Budget all index overlays, active tails and recovery I/O. Reject
+  insufficient reserves before mutation. Preserve v8 recovery and test
+  version rejection and offline migration to a separate empty destination.
+- [x] **Format 3 integration.** Exercise volume creation and growth, sparse
+  and dense extents, sync, GC, remount and read-only checking above the old
+  address limit. Verify file bytes and attributes after HDD-only recovery.
+  Keep array and filesystem versions independently selectable and tested.
+- [x] **Capacity regressions.** Run RAID0, RAID10, RAID5 and RAID6 against
+  sparse full-geometry members. Cross the v8 checkpoint and 1,024-zone
+  boundaries, exercise the last usable zone and reject the first invalid
+  one. Verify data, tails and checksums after growth, checkpoint rotation,
+  replay and replacement where supported. Report memory, CMR usage, cold
+  recovery reads and time. Preserve the existing v8 regression suite.
+- [x] **Fault injection.** Cut at page, log, root certification and reuse
+  boundaries, including interrupted GC and rebuild. Inject torn or stale
+  metadata, I/O errors, write-pointer drift, lost Optane and member loss
+  within each layout's fault budget. Compare with an independent durability
+  model after FLUSH, FUA and fsync. Require safe refusal when recovery is
+  ambiguous. Check for double allocation and resurrection of freed data.
+
+The v9 reader still validates the entire map and all reachable radix pages
+at assembly. The lazy recovery and process memory estimates in RFC 0024
+remain design targets. Offline migration currently supports regular-file
+members and a separate destination directory.
+
+Report sparse full-geometry coverage, physically filled 95% HC620 workloads
+and attended power cuts separately. Record actual usable capacity and
+reserves at each layer. Keep the existing checkpoint timer policy pending
+cold recovery measurements.
 
 ## Deferred until after S1-20
 
@@ -189,8 +235,9 @@ RFC 0023 records these for after the HC620 runs (section 13 and the "as delivere
   start, and an eventfd signalled by the array should replace the 100 µs poll (7.5).
 - **Measurements on HC620.** Quantify the queue stall and measure RAID10 read tails
   with concurrent streams and a missing member.
-- **Array-wide overlay memory budget.** Each deferred index bounds its own overlay, but nothing
-  bounds their sum (about 15 MiB per block map at 4,096 dirty pages).
+- **Array-wide overlay memory budget.** V9 divides at most 16,384 fresh dirty nodes
+  among all radix indexes. Measure total memory including captures, replay,
+  namespace and caches on densely populated volumes. V8 retains per-index quotas.
 - **`zone_write_depth > 1`.** S1 keeps one write in flight per member band with large transfers;
   zone write plugging on newer kernels is to be measured first (open question 2).
 
@@ -223,8 +270,8 @@ with nested directories, sparse files, 64-bit offsets, extent splitting and
 coalescing, and atomic cross-directory replacement. Format 1 mounts read-only.
 Four layouts passed FUSE crash and remount tests. Simulated mirror cuts cover
 multi-zone writes, subtree moves, truncation, slot reuse and subsequent member
-loss. The format remains experimental. Physical power testing, bounded mount
-memory and broader POSIX coverage remain open.
+loss. The format remains experimental. Physical power testing, namespace memory
+at large file counts and broader POSIX coverage remain open.
 
 [S4](rfcs/0027-shorafs-gc.md) adds per-file and range cache controls.
 [Batch GC](rfcs/0028-shorafs-batch-gc.md) adds shared publication,
@@ -269,9 +316,17 @@ includes repeated bursts with 512 MiB of Optane staging. Assistance
 lowered the stall count but increased the longest write to 2.45 s.
 The [reserve retest](shorafs-reserve.md) used earlier GC and a
 conservative bound on writable source tails. It recorded no synchronous
-fallback or one-second calls. Investigate the remaining long sync drains
-and small-write latency with a larger working set and multiple writers.
-Whole-device occupancy remains open.
+fallback or one-second calls. [Grouped staging and concurrent writes](shorafs-concurrent.md)
+improved serial hot-write p99 and burst throughput. With wider ranges
+and four or eight writers, 170 writes and five syncs took at least a
+second. All affected phases recorded relocation. [Admission and collection](rfcs/0039-shorafs-admission.md)
+now use contiguous loan capacity and measured source read cost.
+The [hardware follow-up](shorafs-admission.md) separates callback delay,
+lock wait, collection, drain and barrier times. Its final concurrent run
+had 18 writes over one second, all with eight writers, and no slow syncs.
+Serial throughput regressed and the longest write took 3.23 s. Investigate
+queueing before callback entry and compare identical initial fragmentation
+before enabling these policies by default. Whole-device occupancy remains open.
 The [four-layout recovery tests](evidence/s4-optimized.log) include Linux
 null_blk and staged GC in simulation. Physical power testing remains open.
 
@@ -286,6 +341,53 @@ null_blk and staged GC in simulation. Physical power testing remains open.
 
 Network exports and the object/extent API remain deferred. If a network frontend needs PACE,
 start evaluation at 1.2.0. Disk queues and the file-cache API have no PACE dependency.
+
+### Planned S4 extensions and S5 handoff
+
+The following acceptance criteria retain the [durability contract](durability.md).
+See the [integrated regression log](evidence/s4-integrated.log) for the
+release, durability, sanitizer and mounted tests.
+
+| Work | Evidence | Still open |
+|---|---|---|
+| Partial stripes | [Protected journal](rfcs/0040-raid-stripe-staging.md), [four-layout model and faults](raid-staging.md) | Physical Optane comparison. Equal sync intervals gave the same modeled HDD traffic. Keep off by default. |
+| Format 3 | [Growth and restartable upgrade](rfcs/0041-shorafs-format3.md), [tree measurements](shorafs-tree.md), [attributes](shorafs-attributes.md) | Default stays at format 2. Namespace memory still scales with inode count. Growth requires a free suffix. Use [v9](native-v9.md) for volumes beyond the v8 limit. |
+| Whole sets | [Two independent boots](whole-array-portability.md) across four layouts and both writable formats, including missing caches and conflicting sets | A physical transfer between two hosts and a real power interruption are separate tests. |
+| Foreground I/O | [Dispatch and read-ahead](shorafs-frontend.md), [long sequential runs](shorafs-sequential.md), [four HC620 drives](shorafs-admission.md) | Transactions still serialize. The 95% hardware workload uses a bounded format 2 volume. Validate the new format and optional RAID tier independently on hardware. |
+
+1. **RAID partial stripes on Optane.** Add optional staging below shoraFS,
+   distinct from its file cache. Combine short writes, bypass staging for
+   full stripes and drain on age or space pressure. Keep uncommitted tails
+   readable. FLUSH, FUA and filesystem sync must wait for all covered data
+   and dependencies to be recoverable from HDD, including protected journal
+   records for outstanding tails. Never require Optane for replay. Test
+   removal, corruption, saturation and crashes around drain, journal commit
+   and checkpoint rotation. Compare with RAM alone across all four layouts,
+   including small writes, sync p99 and HDD bytes per logical byte.
+2. **shoraFS format 3.** Specify a paged CoW extent tree with on-demand
+   lookup, bounded memory, larger contiguous extents with partial verification
+   and growable metadata space. Persist UID, GID, mode, atime, mtime and
+   ctime per inode. Define creation, permission checks and timestamp policy
+   through FUSE. Test chmod, chown, time changes, rename, GC, remount and
+   crash recovery. Provide an explicit, restartable format 2 migration with
+   documented defaults for missing attributes and no silent conversion.
+   Keep format 1 read-only. Measure mount memory, recovery I/O and large
+   sparse and dense file access. Full-drive claims also require the separate
+   [native RAID v9 tests](#native-raid-v9).
+3. **Whole-array portability.** After sync, clean unmount and exclusive
+   release on the source, assemble all healthy HDD members in a fresh host
+   environment with changed paths and order, no host state and no external
+   cache. Verify read-only first, then write, sync, remount and compare
+   contents and inode attributes. Cover all four layouts, reject foreign or
+   duplicate members and test conflicting histories. Record simulated host
+   changes and a two-machine physical transfer separately from pool migration
+   and from power-loss tests.
+4. **Foreground I/O and measurements.** Evaluate concurrent FUSE dispatch
+   and bounded sequential read-ahead with ordering and memory tests. Compare
+   long sequential reads and writes with the raw volume under matched
+   conditions, separating cold and warm reads. Repeat the 95% concurrent
+   overwrite soak and report throughput, p99, maximum latency, one-second
+   stalls and GC activity. State the logical and physical capacity tested.
 
 ## Release gates
 

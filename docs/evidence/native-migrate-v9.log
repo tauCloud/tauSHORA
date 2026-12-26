@@ -1,0 +1,28 @@
+21a14e5d869895467f91c8b98747fd0d1019fda37ce6b6324f4fdad5aadf8479  bin/shora
+b35edf84b8d6d8ad0e1735d8c507a2f06aac81ab46c283da76475a3d134850dc  bin/shorafs
+
+Host Linux 6.18.40.1-microsoft-standard-WSL2
+549be04641ddc30603e4087e027d3e68bfa561b95f6509b7acd825ed20012941  tests/integration/native-migrate-v9.py
+python3 tests/integration/native-migrate-v9.py BIN --capacity
+raid0 fs=2 mounted=0 verified=282112 entries=4 source unchanged
+raid10 private creation cut and damaged shard rejected before retry
+raid10 fs=3 mounted=0 verified=282112 entries=4 source unchanged
+raid5 fs=2 mounted=0 verified=282112 entries=4 source unchanged
+raid6 fs=3 mounted=0 verified=282112 entries=4 source unchanged
+raid10 v9 growth 8 -> 1028, four spare bands, first and last zones verified
+native v8 -> v9 migration and failure retry passed
+
+QEMU FUSE guest, per-mount performance counters omitted
+QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)
+ad55d6d03e51a0091923dbff0f2ea6d7dfb19f8441b53a580d271640915873e7  native-migrate-v9.py
+47c2a79acff9ceea41333c12a0422bf16347f96d13d59ef4d0f46c6c6d25cfe9  shorafs.py
+python3 /native-migrate-v9.py /bin --mounted
+Linux (none) 7.0.0-44-generic #44~24.04.1-Ubuntu SMP PREEMPT_DYNAMIC Tue Nov 10 20:33:11 UTC 2 x86_64 GNU/Linux
+crw-------    1 root     root       10, 229 Dec 26 00:38 /dev/fuse
+raid0 fs=2 mounted=1 verified=556544 entries=12 source unchanged
+raid10 fs=3 mounted=1 verified=556544 entries=18 source unchanged
+raid5 fs=2 mounted=1 verified=556544 entries=12 source unchanged
+raid6 fs=3 mounted=1 verified=556544 entries=18 source unchanged
+native v8 -> v9 migration and failure retry passed
+VM integration exit=0
+[  123.889212] reboot: Power down

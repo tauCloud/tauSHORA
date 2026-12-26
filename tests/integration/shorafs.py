@@ -18,8 +18,8 @@ def require(ok, what):
 
 
 @contextmanager
-def mounted(binary, members, point, *options):
-    daemon = subprocess.Popen([binary, "mount", "files", point, *options, *members])
+def mounted(binary, members, point, *options, trace=None, stats=None):
+    daemon = subprocess.Popen([binary, "mount", "files", point, *options, *members], stdout=trace, stderr=stats)
     stopped = False
     try:
         for _ in range(300):
@@ -141,7 +141,9 @@ def run(directory, layout):
     scratch.unlink()
     tier.unlink()
     subprocess.run([fs, "check", "files", *members], check=True)
-    with mounted(fs, members, point, "--manual-only", "--tier", tier):
+    timing = root / "requests"
+    with timing.open("xb") as trace, mounted(fs, members, point, "--manual-only", "--tier", tier,
+                                              "--trace-requests", trace=trace):
         require(not tier.exists(), "mount silently created a replacement tier")
         require(cache("stats")["resident"] == 0, "cache survived remount")
         require(dest.read_bytes() == expected and not temp.exists(), "remount mismatch")
@@ -174,14 +176,90 @@ def run(directory, layout):
             else:
                 raise RuntimeError("open inode removed")
             require(busy.read() == expected, "busy inode changed")
-        dest.write_bytes(b"short")
+        with dest.open("wb", buffering=0) as file:
+            start = time.monotonic_ns()
+            file.write(b"short")
+            written = time.monotonic_ns()
+            os.fsync(file.fileno())
+            synced = time.monotonic_ns()
         require(dest.read_bytes() == b"short", "truncate leaked old bytes")
         dest.unlink()
         require(not os.listdir(point), "unlink failed")
     subprocess.run([fs, "check", "files", *members], check=True)
+    rows = [line.split() for line in timing.read_text().splitlines() if line.startswith("IO ")]
+    require(len(rows) >= 2, "missing trace rows")
+    for row, op, begin, end in ((rows[-2], "W", start, written), (rows[-1], "S", written, synced)):
+        require(len(row) == 11 and row[1:3] == [str(os.getpid()), op], "wrong trace client or operation")
+        entered, locked, done, gc, blocking, slices, drain, barrier = map(int, row[3:])
+        require(begin <= entered <= locked <= done <= end, "trace clock")
+        require(0 <= gc * 1000 <= done - locked and min(blocking, slices) >= 0, "trace GC")
+        require(0 <= drain + barrier <= done - locked and (op == "S") == bool(barrier), "trace sync")
     require(not os.path.ismount(point), "still mounted")
     shutil.rmtree(root)
     print(f"PASS {layout} FUSE staging, paced resets, early writeback, cache ioctl, GC, tier loss, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink")
+
+
+def stripe_staging(directory):
+    cli, fs = directory / "shora", directory / "shorafs"
+    with tempfile.TemporaryDirectory(prefix="shorafs-stripe-") as tmp:
+        root = Path(tmp)
+        point = root / "mount"
+        point.mkdir()
+        members = [root / f"disk-{i}" for i in range(4)]
+        for member in members:
+            subprocess.run([cli, "native-member-create", member, "4", "8", "16"], check=True, stdout=subprocess.DEVNULL)
+        subprocess.run([cli, "native-array-create", "raid6", "spool", "5", "--stripe-unit-kib", "64", *members],
+                       check=True)
+        subprocess.run([cli, "native-volume-create", "files", "3", *members], check=True)
+        subprocess.run([fs, "mkfs", "files", *members], check=True)
+        stage, spool, stats = root / "file-stage", root / "stripe-stage", root / "stats"
+        flags = ["--stripe-stage", spool, "131072"]
+        for bad in (["--stage", spool, "131072"], ["--tier", spool], ["--read-only"], flags):
+            rejected = subprocess.run([fs, "mount", "files", point, *bad, *flags, *members],
+                                      capture_output=True, timeout=15)
+            require(rejected.returncode > 0 and not spool.exists(), "unsafe RAID staging option")
+        path = point / "saved"
+        data = b"x" * 131072 + b"y" * 4096
+        with stats.open("xb") as log, mounted(fs, members, point, "--stage", stage, "131072", *flags, stats=log):
+            with path.open("wb", buffering=0) as handle:
+                require(handle.write(data) == len(data), "short direct write")
+                os.fsync(handle.fileno())
+                require(os.pwrite(handle.fileno(), b"z" * 4096, 0) == 4096, "short staged overwrite")
+                os.fsync(handle.fileno())
+        counters = json.loads(stats.read_text().splitlines()[-1])
+        require(counters["stripe_bypass_bytes"] >= 131072 and counters["stripe_stage_writes"] > 0
+                and counters["stripe_stage_reads"] > 0 and counters["stripe_stage_used_bytes"] == 0,
+                "RAID scratch did not stage and release a partial stripe")
+        require(counters["staged"] > 0 and counters["dirty"] == 0, "file scratch did not drain")
+        stage.unlink()
+        spool.unlink()
+        with mounted(fs, list(reversed(members)), point, "--read-only"):
+            require(path.read_bytes() == b"z" * 4096 + data[4096:], "HDD-only recovery after both caches lost")
+        print("PASS RAID6 full stripe bypass, partial stripe journal, fsync and loss of both scratch files")
+
+        def check_format(version):
+            report = subprocess.check_output([fs, "check", "files", *members], text=True)
+            require(f"format={version}" in report, "wrong filesystem format")
+
+        check_format(2)
+        for _ in range(2):
+            subprocess.run([fs, "grow", "files", "--metadata-pages", "512", *members], check=True)
+            check_format(2)
+        for _ in range(2):
+            subprocess.run([fs, "upgrade", "files", *members], check=True)
+            check_format(3)
+        with mounted(fs, members, point):
+            require(path.read_bytes() == b"z" * 4096 + data[4096:], "upgraded bytes")
+            for item, mode in ((point, 0o700), (path, 0o600)):
+                st = item.stat()
+                require((st.st_uid, st.st_gid, st.st_mode & 0o7777) == (os.geteuid(), os.getegid(), mode),
+                        "unexpected owner or mode after explicit upgrade")
+            with path.open("ab", buffering=0) as handle:
+                handle.write(b"v3")
+                os.fsync(handle.fileno())
+        with mounted(fs, members, point, "--read-only"):
+            require(path.read_bytes() == b"z" * 4096 + data[4096:] + b"v3", "lost append after migration")
+        print("PASS explicit growth and upgrade, retry, attributes and HDD-only remount")
 
 
 def idle_collection(directory):
@@ -274,6 +352,7 @@ if __name__ == "__main__":
     args = parser.parse_args()
     if args.legacy:
         legacy_readonly(args.bin.resolve(strict=True), args.legacy.resolve(strict=True))
+    stripe_staging(args.bin.resolve(strict=True))
     idle_collection(args.bin.resolve(strict=True))
     for layout in ("raid0", "raid10", "raid5", "raid6"):
         run(args.bin.resolve(strict=True), layout)

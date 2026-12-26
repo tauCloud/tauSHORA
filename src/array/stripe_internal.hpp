@@ -24,6 +24,7 @@ inline constexpr std::size_t member_transfer = 2_MiB;
 // Native checkpoint format (RFC 0023 3.1, 3.3). Feature bits replace what v6 and v7 meant by their
 // version numbers.
 inline constexpr std::uint32_t native_format_version = 8;
+inline constexpr std::uint32_t native_format_version_v9 = 9;
 inline constexpr std::uint32_t feature_compact_tails = 1U << 0;
 inline constexpr std::uint32_t feature_rotate = 1U << 1;
 // Journal region bounds (3.2): 1 MiB aligned, default clamp(free / 4, 4 MiB, 1 GiB).
@@ -33,6 +34,79 @@ inline constexpr std::uint64_t journal_max_bytes = 1_GiB;
 // Logical open/active cap when the device reports no limit (3.3).
 inline constexpr std::uint32_t unlimited_logical_cap = 128;
 inline constexpr std::size_t index_root_reserve = 8_KiB;
+
+// Disposable storage for the not-yet-captured part of a tail (RFC 0040).
+// The allocator lives longer than every patch. Each patch moves from a zone
+// into at most one journal capture. Its slots are never reused during readback.
+struct stripe_array::stripe_spool
+{
+    explicit stripe_spool(std::shared_ptr<storage_device> device);
+
+    struct patch
+    {
+        explicit patch(stripe_spool& spool)
+            : owner(spool)
+        {
+        }
+
+        patch(const patch&) = delete;
+        patch(patch&&) = delete;
+        patch& operator=(const patch&) = delete;
+        patch& operator=(patch&&) = delete;
+        ~patch();
+
+        stripe_spool& owner;
+        std::vector<std::size_t> slots;
+        std::size_t length = 0;  // under gate_ until capture
+        std::size_t written = 0; // under io_
+    };
+
+    enum class result
+    {
+        staged,
+        pressure,
+        full,
+        offline
+    };
+
+    result reserve(std::shared_ptr<patch>& target, std::size_t length);
+    void write(patch& p, std::span<const std::uint8_t> bytes);
+    byte_buffer load(const patch& source, std::span<const std::uint8_t> expected);
+    void sample(stripe_concurrency_stats& stats) const;
+
+private:
+    // Leaf lock for the allocator only. Neither an adapter call nor a wait
+    // for io_ under this lock or a zone lock (RFC 0023 R1).
+    mutable std::mutex gate_;
+    std::mutex io_; // storage_device need not support concurrent writes
+    std::shared_ptr<storage_device> device_;
+    std::shared_ptr<void> writer_;
+    std::uint64_t capacity_ = 0, used_ = 0, peak_ = 0;
+    // Intrusive free list, grown on demand up to the actual high-water mark.
+    std::vector<std::size_t> next_;
+    std::size_t free_ = SIZE_MAX;
+    std::atomic<std::uint64_t> staged_{}, reads_{}, writes_{}, busy_{};
+    std::atomic<bool> error_{}, corrupt_{};
+};
+
+// An installer retains immutable bytes and the corresponding reservation
+// until after it releases L4/L5. A subsequent seal or capture may race it.
+struct stripe_array::stage_transfer
+{
+    std::shared_ptr<stripe_spool::patch> target;
+    std::shared_ptr<const byte_buffer> tail;
+    std::size_t offset = 0;
+
+    void send()
+    {
+        if (target)
+        {
+            target->owner.write(*target, std::span(*tail).subspan(offset));
+            target.reset();
+            tail.reset();
+        }
+    }
+};
 
 // Runtime state of one logical zone (RFC 0023 5.1). Requests mutate `current` in place: admission
 // validates before anything changes, and a failure after that poisons the array, so no rollback copy
@@ -63,6 +137,9 @@ struct stripe_array::zone_runtime
     // The tail record the durable checkpoint references (4.7.3). Tails reach their slots only at
     // checkpoints (S1-7d): until the next one, a changed tail lives in RAM and in the journal.
     tail_reference referenced;
+    // V9 charges a partial tail from admission until its last sealing
+    // ticket installs. Closing or finishing a zone preserves that charge.
+    bool tail_reserved = false;
     // The tail or generation changed since the durable checkpoint. Otherwise the current tail is the
     // referenced record's.
     bool tail_changed = false;
@@ -87,6 +164,7 @@ struct stripe_array::zone_runtime
     // The band whose member write pointers admission last checked (ensure_band), or no_band: until the
     // band changes or a job runs, writes to it trust their own submitted pointer (7.2). L5.
     std::uint32_t ready_band = no_band;
+    std::uint64_t ready_epoch = 0, finished_epoch = 0;
     // The band and generation whose physical finish reclaim last found complete on every member: it skips
     // them until either changes or a job runs (S1-12b: a zone switch no longer reports every full zone).
     std::uint32_t finished_band = no_band;
@@ -98,8 +176,9 @@ struct stripe_array::zone_runtime
     // capture, or the whole tail once stripes sealed or the generation changed, and the shard CRCs of
     // the stripes sealed since then. A capture swaps them out.
     byte_buffer journal_tail;
+    std::shared_ptr<stripe_spool::patch> staged_patch; // replaces journal_tail while staged
     std::vector<std::uint32_t> pending_sums;
-    std::uint32_t tail_crc = 0; // crc32c(current.tail), kept at completion so a capture never hashes
+    std::uint32_t tail_crc = 0; // crc32c(current.tail()), kept at completion so a capture never hashes
 
     // The lowest completion number held by a batch of the FIFO, staged or in flight, UINT64_MAX when none
     // (4.4, finding N1): derived on demand, never stored, so it cannot go stale. L5.
@@ -111,16 +190,24 @@ struct stripe_array::zone_runtime
     // keeps journal_tail, tail_crc and tail_changed. A replaced tail is journaled whole.
     void completed_tail(std::size_t before_length, bool replaced, std::uint32_t crc)
     {
-        if (replaced)
+        if (staged_patch)
         {
-            journal_tail = current.tail;
+            // FUA, a full scratch device or an adapter failure. Rebuild the
+            // entire pending delta from the read view, not just this write.
+            staged_patch.reset();
+            const auto bytes = std::span(current.tail()).subspan(replaced ? 0 : committed_tail);
+            journal_tail.assign(bytes.begin(), bytes.end());
+        }
+        else if (replaced)
+        {
+            journal_tail = current.tail();
         }
         else
         {
             journal_tail.insert(
                 journal_tail.end(),
-                current.tail.begin() + static_cast<std::ptrdiff_t>(before_length),
-                current.tail.end()
+                current.tail().begin() + static_cast<std::ptrdiff_t>(before_length),
+                current.tail().end()
             );
         }
         tail_crc = crc;
@@ -136,11 +223,12 @@ struct stripe_array::zone_runtime
     {
         committed_generation = current.generation;
         committed_sealed = static_cast<std::uint32_t>(current.sealed);
-        committed_tail = static_cast<std::uint32_t>(current.tail.size());
+        committed_tail = static_cast<std::uint32_t>(current.tail().size());
         committed_band = current.band;
         committed_state = current.state;
         dirty = false;
         journal_tail.clear();
+        staged_patch.reset();
         pending_sums.clear();
     }
 
@@ -150,23 +238,29 @@ struct stripe_array::zone_runtime
     void change_tail()
     {
         tail_changed = true;
-        if (!current.tail.empty())
+        if (!current.tail().empty())
         {
             current.tail_version = checked_add(referenced.version, 1);
         }
     }
 
     // A durable checkpoint now references the current tail; its slot was written with it.
-    void checkpointed()
+    void checkpointed(bool release_buffers = false)
     {
         commit();
+        if (release_buffers)
+        {
+            byte_buffer().swap(journal_tail);
+            std::vector<std::uint32_t>().swap(pending_sums);
+        }
         if (tail_changed)
         {
             referenced = {
                 .generation = current.generation,
                 .version = current.tail_version,
-                .length = static_cast<std::uint32_t>(current.tail.size()),
-                .checksum = crc32c(current.tail),
+                .length = static_cast<std::uint32_t>(current.tail().size()),
+                .checksum = crc32c(current.tail()),
+                .slot = current.tail_slot,
             };
             tail_changed = false;
         }
@@ -307,6 +401,23 @@ struct stripe_array::concurrency
     // Changes since the last capture that one would record: a spontaneous commit with none would capture
     // nothing, while staged completions keep `completed` ahead of `durable` (S1-12b).
     std::uint64_t changes = 0;
+    // v9. A batch enters before its first completion and leaves only
+    // after installation or reset. L4 shared + L5 + L8 for mutations.
+    std::set<std::uint32_t> batch_zones;
+    // Invalidate band hints in O(1) in drained band-changing sections.
+    std::uint64_t band_epoch = 0;
+    bool job_reconciled = false; // L3d, cleared by enrollment or a new job
+    // First installed patch arms a deadline for the whole capture. Newer
+    // bytes and a foreground seal may advance it but never postpone it.
+    using time_point = std::chrono::steady_clock::time_point;
+    time_point patch_due = time_point::max(); // min() denotes space pressure
+
+    void count_patch_drain(time_point now)
+    {
+        stats.stripe_pressure_drains += patch_due == time_point::min();
+        stats.stripe_timed_drains += patch_due != time_point::min() && now >= patch_due;
+    }
+
     std::chrono::steady_clock::time_point stale_check{}; // threaded: the staging timer's next check
     std::uint64_t member_writes = 0;                     // issued by tickets and batches not yet ended
     std::uint64_t journal_bytes = 0;                     // pending journal state, for commit_soft_bytes
@@ -433,6 +544,23 @@ public:
         : sync_(*array.sync_)
     {
         enter(array);
+    }
+
+    // A FLUSH can be forcing an older batch after admission has
+    // closed. Waiting for admission here would deadlock a draining
+    // job. Like submit_batch, register under L4 so the job's final
+    // quiet() check either waits for us or precedes our table lookup.
+    struct observe_batch
+    {
+    };
+
+    operation(const stripe_array& array, observe_batch)
+        : sync_(*array.sync_)
+    {
+        const std::shared_lock state(sync_.state);
+        array.require_live();
+        const std::scoped_lock lock(sync_.pending);
+        ++sync_.operations;
     }
 
     operation(const operation&) = delete;
@@ -591,6 +719,11 @@ public:
         }
         // Such a job may leave a member's write pointer behind a zone's (a replacement member, a moved
         // band): the next write to each zone checks its band again (7.2).
+        if (bands && array.format_version_ == native_format_version_v9)
+        {
+            ++sync_.band_epoch;
+            return;
+        }
         for (std::uint32_t i = 0; bands && i < array.zone_count_; ++i)
         {
             array.zones_[i].ready_band = no_band;
@@ -644,6 +777,13 @@ private:
     // L4 exclusive: no request or batch is in flight, and with `write` nothing is staged either.
     static bool quiet(const stripe_array& array, bool write)
     {
+        if (array.format_version_ == native_format_version_v9)
+        {
+            // Every queued regular ticket and every submitted batch holds
+            // an operation. Only never-submitted batches can remain.
+            const std::scoped_lock lock(array.sync_->pending);
+            return array.sync_->operations == 0 && (!write || array.sync_->batch_zones.empty());
+        }
         for (std::uint32_t i = 0; i < array.zone_count_; ++i)
         {
             const auto& r = array.zones_[i];

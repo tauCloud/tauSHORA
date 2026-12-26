@@ -1,0 +1,200 @@
+#include "../support/cases.hpp"
+#include "../support/v9.hpp"
+
+namespace tau::shora::test
+{
+namespace
+{
+struct page_entry
+{
+    std::uint64_t generation;
+    std::uint32_t slot, crc;
+    bool operator==(const page_entry&) const = default;
+};
+
+std::vector<page_entry> map_root(const v9_rig& rig, std::uint64_t offset)
+{
+    const auto store = checkpoint_store::assemble(rig.metadata.devices, false);
+    decoder d{store.payload()};
+    check(
+        d.string() == "tauSHORA-native" && d.u32() == 9 && d.u32() == 1 && d.u32() == rig.media.front()->zones.size()
+            && d.u64() == offset && d.u64() == store.membership_epoch(),
+        "v9 root and arena identity"
+    );
+    const auto length = d.u32();
+    const auto count = d.u32();
+    check(count == (length + 3999) / 4000 && store.payload().size() == 55 + count * 16, "v9 compact directory");
+    std::vector<page_entry> directory;
+    directory.reserve(count);
+    for (std::uint32_t i = 0; i < count; ++i)
+    {
+        page_entry ref{d.u64(), d.u32(), d.u32()};
+        directory.push_back(ref);
+        check(ref.slot / 2 == i && ref.generation <= store.sequence(), "v9 slot pair and generation");
+        const auto bytes = store.read_auxiliary(0, offset + ref.slot * 4_KiB, 4_KiB);
+        decoder page{bytes};
+        check(
+            crc32c(bytes) == ref.crc && page.string() == "tauSHORA-native-page" && page.u32() == 1
+                && page.string() == store.incarnation() && page.u64() == ref.generation && page.u64() == offset
+                && page.u32() == i && page.u32() == ref.slot && page.u32() == std::min(4000U, length - 4000 * i)
+                && page.pos == 96,
+            "certified v9 map page and path"
+        );
+    }
+    d.end();
+    return directory;
+}
+
+void patch32(byte_buffer& bytes, std::size_t at, std::uint32_t value)
+{
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        bytes.at(at + i) = static_cast<std::uint8_t>(value >> (8 * i));
+    }
+}
+
+void map_budget()
+{
+    v9_rig rig({raid_layout::mirror, 2}, 6, 16_MiB, {4096, 32, 28, 0, 0});
+    const byte_buffer large(paged_index::max_context, 0x6a);
+    {
+        auto array = rig.create(4, 4096);
+        array->create_volume("v", 2);
+        const auto lease = array->acquire_volume("v");
+        for (unsigned i = 0; i < 8; ++i)
+        {
+            array->create_index("v", std::to_string(i), 64, 24, lease);
+        }
+        for (unsigned i = 0; i < 7; ++i)
+        {
+            array->index_apply("v", std::to_string(i), {}, large, lease);
+        }
+        array->checkpoint();
+        const auto budget = array->checkpoint_budget();
+        check(
+            budget.fits() && budget.map_required_bytes > checkpoint_store::max_payload
+                && budget.required_bytes < checkpoint_store::max_payload,
+            "v9 embedded roots can span more than the v8 payload limit"
+        );
+        const auto before = rig.metadata.scheduler->events;
+        rejects([&] { array->index_apply("v", "7", {}, large, lease); });
+        check(
+            rig.metadata.scheduler->events == before && array->index_context("7").empty(),
+            "a full v9 map rejects a larger context before mutation"
+        );
+        array->index_apply("v", "0", {}, byte_buffer{}, lease);
+        array->index_apply("v", "7", {}, large, lease);
+        array->close();
+    }
+    rig.restart();
+    auto array = rig.open(false);
+    check(
+        array->index_context("0").empty() && array->index_context("1") == large && array->index_context("7") == large,
+        "released directory space is reusable and recoverable"
+    );
+}
+
+// Recompute the native page checksum and recertify the root. Reassembly
+// must also validate the page's own identity and canonical representation.
+void malformed(const v9_rig& base, std::uint64_t offset, std::size_t field, bool page)
+{
+    v9_rig broken(base);
+    {
+        auto store = checkpoint_store::assemble(broken.metadata.devices);
+        auto root = store.payload();
+        if (page)
+        {
+            const auto last = root.size() - 16;
+            decoder ref{std::span(root).subspan(last)};
+            ref.u64();
+            auto address = offset + ref.u32() * 4_KiB;
+            auto bytes = store.read_auxiliary(0, address, 4_KiB);
+            bytes.at(field) ^= 1;
+            store.write_auxiliary(address, bytes);
+            patch32(root, last + 12, crc32c(bytes));
+        }
+        else
+        {
+            root.at(field) ^= 1;
+        }
+        store.commit(root);
+    }
+    broken.restart();
+    rejects([&] { broken.open(false); });
+}
+} // namespace
+
+void native_v9_map_tests()
+{
+    map_budget();
+    constexpr unsigned physical = 241;
+    v9_rig rig({raid_layout::mirror, 2}, physical, 32_MiB, {4096, 32, 28, 0, 0});
+    std::uint64_t offset = 0;
+    {
+        auto a = rig.create(physical - 2, 4096);
+        a->create_volume("v", 128);
+        auto lease = a->acquire_volume("v");
+        a->create_index("v", "user", 24, 24, lease);
+        const auto journal = a->journal_layout();
+        offset = journal.region_offset + journal.region_bytes;
+        const auto before = map_root(rig, offset);
+        check(before.size() >= 3, "v9 test spans at least three map pages");
+        a->write_volume("v", 0, byte_buffer(4096, 0x5a), lease);
+        a->checkpoint();
+        const auto after = map_root(rig, offset);
+        check(
+            before.size() == after.size() && (before.front().slot ^ after.front().slot) == 1
+                && before.front().generation < after.front().generation,
+            "changed v9 page uses the inactive slot"
+        );
+        check(before[1] == after[1], "unchanged v9 page keeps its original slot and generation");
+        const auto budget = a->checkpoint_budget();
+        check(
+            budget.fits() && budget.map_required_bytes >= 239ULL * 200
+                && budget.map_limit_bytes == stripe_array::map_region_size(physical) / 8192 * 4000,
+            "v9 reports both root and map budgets"
+        );
+        // User indexes sit strictly past the entire dual-slot reservation.
+        encoder marker;
+        marker.string("user");
+        marker.string("v");
+        auto last =
+            rig.metadata.media.front()->read(checkpoint_store::media_size + offset + after.back().slot * 4_KiB, 4_KiB);
+        auto it = std::search(last.begin(), last.end(), marker.bytes.begin(), marker.bytes.end());
+        check(it != last.end(), "v9 index entry is present");
+        decoder arena{std::span(last).subspan(static_cast<std::size_t>(it - last.begin()) + marker.bytes.size())};
+        check(arena.u64() == offset + stripe_array::map_region_size(physical), "indexes follow map reserve");
+        a->close();
+    }
+    rig.restart();
+    {
+        v9_rig dirty({raid_layout::mirror, 2}, physical, 32_MiB, {4096, 32, 28, 0, 0});
+        dirty.metadata.media.back()->corrupt(
+            checkpoint_store::media_size + offset + stripe_array::map_region_size(physical) - 1
+        );
+        const auto before = dirty.metadata.scheduler->events;
+        rejects([&] { dirty.create(physical - 2, 4096); });
+        check(before == dirty.metadata.scheduler->events, "v9 refuses a nonzero arena before publication");
+    }
+    {
+        auto a = rig.open(false);
+        check(
+            a->has_index("user") && a->read_volume("v", 0, 1) == byte_buffer(4096, 0x5a),
+            "v9 data and index recover"
+        );
+    }
+    for (auto at : {23U, 27U, 31U, 39U, 47U, 51U, 55U, 63U, 64U, 67U})
+    {
+        malformed(rig, offset, at, false);
+    }
+    for (auto at : {4U, 24U, 32U, 68U, 76U, 84U, 88U, 92U, 4095U})
+    {
+        malformed(rig, offset, at, true);
+    }
+    const auto entries = map_root(rig, offset);
+    rig.metadata.media.front()->corrupt(checkpoint_store::media_size + offset + entries[1].slot * 4_KiB + 128);
+    auto healthy = rig.open(false);
+    check(healthy->read_volume("v", 0, 1) == byte_buffer(4096, 0x5a), "v9 assembly retries another member");
+    rejects([&] { healthy->scrub(); });
+}
+} // namespace tau::shora::test

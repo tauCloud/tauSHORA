@@ -174,6 +174,14 @@ struct array_options
     std::function<void(std::size_t, std::uint64_t, std::uint64_t)> data_flush_observer;
     // Same constraints. Only adapters with phase instrumentation populate the fields.
     std::function<void(std::size_t, const flush_sample&)> data_flush_phases;
+
+    // Optional disposable RAID journal-patch staging (RFC 0040). Dedicated, writable,
+    // 4 KiB aligned scratch, never consulted on recovery. Reuses staging_interval.
+    // Independent of the RAM member-run batches and of any filesystem cache.
+    std::shared_ptr<storage_device> stripe_stage;
+
+    // Creation only. Assembly always reads the certified version from the members.
+    std::uint32_t format_version = 8;
 };
 
 struct durability_wait_stats
@@ -233,6 +241,13 @@ struct stripe_concurrency_stats
     // waiting for its recovery remap boosts it to the front of the job).
     std::uint64_t remaps = 0;
     std::uint64_t remap_waits = 0;
+    // RFC 0040. Logical patch bytes staged and bytes going straight into sealed
+    // stripes. Occupancy counts 4 KiB slots including padding and in-flight captures.
+    std::uint64_t stripe_staged_bytes = 0, stripe_bypass_bytes = 0;
+    std::uint64_t stripe_stage_used_bytes = 0, stripe_stage_peak_bytes = 0;
+    std::uint64_t stripe_stage_reads = 0, stripe_stage_writes = 0;
+    std::uint64_t stripe_stage_errors = 0, stripe_stage_corrupt = 0, stripe_stage_busy = 0;
+    std::uint64_t stripe_pressure_drains = 0, stripe_timed_drains = 0;
 };
 
 // Counters of the read path (RFC 0023 8, S1-15), cumulative over the array's life except cached_bytes.
@@ -333,16 +348,18 @@ struct stripe_zone_limits
     std::uint32_t max_open = 0, max_active = 0, reserved_spares = 0;
 };
 
-// Worst-case v8 payload, including space for enrolling failed members on redundant layouts.
+// Worst-case certified payload, including enrollment on redundant layouts,
+// and the separate capacity of a format 9 page arena.
 // This is a capacity check only. Replacement also requires suitable members and zone resources.
 struct stripe_checkpoint_budget
 {
     static constexpr auto limit_bytes = checkpoint_store::max_payload;
     std::uint64_t required_bytes = 0, replacement_bytes = 0;
+    std::uint64_t map_required_bytes = 0, map_limit_bytes = 0;
 
     bool fits() const
     {
-        return required_bytes <= limit_bytes;
+        return required_bytes <= limit_bytes && map_required_bytes <= map_limit_bytes;
     }
 };
 
@@ -366,7 +383,7 @@ public:
         bool rotate = false,
         array_options options = {}
     );
-    // Assembles a v8 array. Native checkpoints v5-v7 are errc::unsupported: recreate the array (D3).
+    // Assembles a v8 or v9 array. Native checkpoints v5-v7 are errc::unsupported: recreate the array (D3).
     stripe_array(
         checkpoint_store store,
         std::vector<std::shared_ptr<zoned_device>> devices,
@@ -377,6 +394,17 @@ public:
     stripe_array(stripe_array&&) = delete;
     stripe_array& operator=(stripe_array&&) = delete;
     ~stripe_array();
+
+    std::uint32_t format_version() const
+    {
+        return format_version_;
+    }
+
+    // Geometry ceiling including the format's minimum spare bands. Publication
+    // also requires enough metadata space for the configured volumes and jobs.
+    std::uint32_t logical_zone_limit() const;
+    // Conventional prefix reserved per member including the checkpoint store.
+    std::uint64_t metadata_bytes() const;
     // The creation defaults of 3.3, scaled down for small geometries: with h(x) = min(3, x / 4), a
     // device limit x gives x - h(x) open and x - max(1, h(x)) active zones, an unlimited device 128 of
     // each, and min(2, physical - logical) reserved spares.
@@ -482,6 +510,13 @@ public:
         std::uint32_t pages,
         const std::shared_ptr<void>& lease
     );
+    void grow_index(
+        const std::string& owner,
+        const std::string& id,
+        std::uint64_t limit,
+        std::uint32_t pages,
+        const std::shared_ptr<void>& lease
+    );
     bool prepare_index_step();
     bool has_index(const std::string& id) const;
     bool index_writable(const std::string& id) const;
@@ -535,6 +570,8 @@ public:
     stripe_journal_layout journal_layout() const;
     // Includes replayed index contexts and outstanding reservations. Safe on a read-only assembly.
     stripe_checkpoint_budget checkpoint_budget() const;
+    // Bytes reserved immediately after the journal on each v9 member.
+    static std::uint64_t map_region_size(std::uint32_t physical_zones);
     // How often this object allocated or copied its whole zone table: once at creation or assembly,
     // and once per growth. Requests and jobs mutate the table in place (S1-7b).
     std::uint64_t zone_table_copies() const;
@@ -566,6 +603,7 @@ public:
     }
 
 private:
+    friend class native_migration;
     friend class storage_pool;
     friend class block_volume;
     friend class volume_view;
@@ -585,8 +623,23 @@ private:
         std::uint64_t generation = 0;
         zone_state state = zone_state::empty;
         std::uint32_t band = no_band;
-        byte_buffer tail;
+        // Once installed, immutable until replaced. A journal capture can retain
+        // the read view in O(1) while it validates scratch outside the zone lock.
+        std::shared_ptr<byte_buffer> tail_value;
+
+        const byte_buffer& tail() const
+        {
+            static const byte_buffer empty;
+            return tail_value ? *tail_value : empty;
+        }
+
+        void replace_tail(byte_buffer bytes)
+        {
+            tail_value = bytes.empty() ? nullptr : std::make_shared<byte_buffer>(std::move(bytes));
+        }
+
         std::uint64_t tail_version = 0;
+        std::uint32_t tail_slot = no_band; // V9 assigns a record only at checkpoint.
     };
     // The read path's state (8, S1-15): the verified stripe cache, read-ahead streams, read budgets.
     struct read_state;
@@ -638,6 +691,8 @@ private:
     physical_geometry geometry_;
     std::uint32_t physical_zones_ = 0, unit_ = 0;
     // Defined in stripe_internal.hpp (RFC 0023 5.1).
+    struct stripe_spool;
+    std::unique_ptr<stripe_spool> spool_; // outlives the zone patches
     struct zone_runtime;
     std::unique_ptr<zone_runtime[]> zones_;
     std::uint32_t zone_count_ = 0;
@@ -711,11 +766,11 @@ private:
     // on. Its zone's lock is held.
     void submit_batch(write_ticket& b);
     // Submits every staged batch tagged at or below `target` (4.4 step 1). With `rounds`, which has an
-    // entry per zone, counts each zone that holds any batch so tagged. Takes L4 shared and each zone's lock.
+    // entry per affected zone, counts each zone that holds any batch so tagged. Takes L4 shared and each zone's lock.
     // With `before`, only batches staged no later than it (the staging timer).
     void submit_staged(
         std::uint64_t target,
-        std::vector<std::uint8_t>* rounds,
+        std::map<std::uint32_t, std::uint8_t>* rounds,
         std::chrono::steady_clock::time_point before = std::chrono::steady_clock::time_point::max()
     );
     // The staging timer (5.2 step 3): writes the batches staged at least staging_interval ago and completes
@@ -746,7 +801,8 @@ private:
         cold  // a resident change needs a page that is not cached: prefetch and retry
     };
     // The ticket's completion under L4 shared and its zone's lock.
-    staged install(write_ticket& t, deferred_source source);
+    struct stage_transfer;
+    staged install(write_ticket& t, deferred_source source, stage_transfer& transfer);
     struct prefetch_set;
     // Under the ticket's zone lock: what prefetch() reads, copied.
     prefetch_set prefetch_keys(const write_ticket& t) const;
@@ -780,7 +836,7 @@ private:
         std::uint32_t index
     );
     void clear_busy(std::uint32_t index) noexcept;
-    // The zone's installed fields, consistent under its lock; the tail keeps its length but holds no bytes.
+    // The zone's installed fields, consistent under its lock; shares the immutable tail bytes.
     zone_mapping snapshot(std::uint32_t index) const;
     // What a read of zone bytes [from, from + length) sees (8, S1-12b): the installed stripes on the members,
     // and the completed bytes beyond them, tail and staged or in-flight stripes, copied from RAM.
@@ -818,10 +874,15 @@ private:
     };
 
     std::map<std::string, index_state> indexes_;
+    // Maximum fresh nodes across all v9 overlays. Capture and replay can
+    // temporarily retain the preceding generation as well (J7).
+    static constexpr std::uint32_t v9_overlay_pages = 16384;
+    void configure_overlay_limits();
     struct root_reservation;
     stripe_checkpoint_budget checkpoint_budget_locked(std::uint32_t zones) const;
     void check_checkpoint_budget(std::uint32_t zones) const; // L4 and L8 held
     bool compact_tails_ = false, rotate_ = false;
+    std::uint32_t format_version_ = 8;
     array_options options_;
     stripe_journal_layout journal_;
     std::atomic<std::uint64_t> journal_commits_{0}; // journal transactions this object committed
@@ -939,6 +1000,36 @@ private:
     void require_mutable() const;
     void attach(std::vector<std::shared_ptr<zoned_device>> devices);
     byte_buffer encode() const;
+    static constexpr std::uint32_t map_chunk = 4000;
+
+    struct map_reference
+    {
+        std::uint64_t generation;
+        std::uint32_t slot, checksum;
+    };
+
+    struct map_image
+    {
+        std::uint64_t offset = 0, membership = 0;
+        std::uint32_t physical_zones = 0;
+        std::vector<map_reference> directory;
+        byte_buffer bytes;
+    };
+
+    struct map_capture
+    {
+        map_image image;
+        std::vector<byte_buffer> writes;
+    };
+
+    map_image durable_map_;
+    std::uint64_t map_region_offset() const;
+    byte_buffer capture_map(map_capture& capture, std::vector<checkpoint_store::auxiliary_page>& pages) const;
+    void recover_map(decoder& root);
+    void repair_map_pages(std::uint32_t member);
+    void scrub_map_pages() const;
+    byte_buffer map_page(const map_image& image, std::uint32_t page) const;
+    void decode_map_page(map_image& image, std::uint32_t page, std::span<const std::uint8_t> bytes) const;
     void decode();
     void validate() const;
     // Commits the in-place state as a checkpoint; the live band owners become durable.
@@ -1056,13 +1147,20 @@ private:
         std::uint64_t version,
         std::span<const std::uint8_t> tail
     ) const;
-    std::uint64_t tail_offset(std::uint32_t index, std::uint64_t version) const;
+    std::uint64_t tail_offset(std::uint32_t index, std::uint64_t version, std::uint32_t slot) const;
+    std::uint32_t tail_limit() const;
+    std::uint32_t active_tails_ = 0; // L8, includes outstanding FIFO reservations.
+    bool reserve_tail(zone_runtime& zone);
+    void release_tail(zone_runtime& zone);
+    void validate_tail_slots() const;
+    void prepare_tail_slots();
 
     // The tail record a checkpoint references for a zone: its identity, length and CRC (RFC 0004).
     struct tail_reference
     {
         std::uint64_t generation = 0, version = 0;
         std::uint32_t length = 0, checksum = 0;
+        std::uint32_t slot = no_band;
     };
 
     byte_buffer recover_tail(std::uint32_t index, const tail_reference& tail, bool require_all = false) const;

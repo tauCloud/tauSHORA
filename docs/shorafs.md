@@ -5,6 +5,11 @@ members or regular-file zoned emulators. It provides a low-level FUSE 3 frontend
 read-only checker. It uses [batch GC](rfcs/0028-shorafs-batch-gc.md) to
 recover space during idle periods and under write pressure. Keep the only copy of every important file elsewhere.
 
+The [native RAID version](native-v9.md) is independent of the filesystem.
+For new sparse HC620-sized arrays select `--format 9` at array creation
+and `--format 3` when formatting the filesystem. Existing arrays and
+filesystems keep their versions on ordinary mounts.
+
 ## Build and run
 
 On Linux with xmake, pkg-config, the libfuse3 development package and a working
@@ -51,7 +56,7 @@ Use `--linux` only with a preassembled set of labelled whole native
 members. All members must be idle. The adapter claims the block devices
 exclusively, checks geometry and opens their metadata and zoned views.
 It does not label devices or create a RAID array. Use a dedicated
-disposable volume. Keep both cache paths outside the mount.
+disposable volume. Keep all cache paths outside the mount.
 
 Given an existing **empty** native volume named `files`, an array of
 member paths in `members`, a mount point in `mnt` and a writable
@@ -87,6 +92,10 @@ is never overwritten by `--stage`, even after a failed mount.
   1 MiB of staging, 64 KiB requests go directly to the HDDs. Extensions,
   appends and larger writes bypass dirty staging. A small sequential
   overwrite can qualify. Staging uses direct I/O and CRC32C.
+  [Grouped allocation](rfcs/0038-shorafs-staging-groups.md) keeps
+  64 KiB groups available for bursts. The unmount record counts
+  single-page replacements reusing a dirty entry in `fast_replacements`
+  and scratch write requests in `slot_writes`.
 - `--batch-appends` enables a single volatile 1 MiB buffer in the
   write-back build. It combines consecutive 4 KiB-aligned appends of
   128 KiB to less than 1 MiB. This option works with or without Optane.
@@ -120,12 +129,71 @@ is never overwritten by `--stage`, even after a failed mount.
   [measured HC620 results](shorafs-optimized.md). No physical power-loss
   qualification has been performed.
 
+## RAID staging and dispatch
+
+A separate `--stripe-stage NEW_FILE BYTES` on a write-back mount stages
+partial stripes in the native RAID layer. It can run alone or alongside
+`--stage` for file overwrites. Use a new, distinct file for each, separate
+from any clean tier. Reserve at least 8 KiB in multiples of 4 KiB, plus
+the file header. Direct I/O and preallocation are required. For example,
+on an existing writable test volume with file-backed members:
+
+```sh
+"$bin/shorafs" mount files "$mnt" --stripe-stage "$ssd/raid-new" 67108864 \
+    --stage "$ssd/files-new" 134217728 "${members[@]}"
+```
+
+Complete stripes go directly to members. An outstanding tail can be
+committed to the protected HDD journal. Discard both scratch files after
+unmount. Never reattach them for recovery. Success of a file sync requires
+recovery from the HDD members alone. The unmount JSON reports file
+staging separately from RAID staging. Compare `stripe_staged_bytes`,
+`stripe_bypass_bytes`, slot I/O, peak and final usage, pressure and timed
+drains, contention, corruption and device errors. See the
+[RAID protocol](rfcs/0040-raid-stripe-staging.md).
+
+The default request loop has one worker. Opt in with `--workers 4` and
+test a bounded sequential read window with `--read-ahead 65536`.
+[Frontend tests](shorafs-frontend.md) distinguish concurrent dispatch
+from serialization of filesystem transactions. Use `--read-only` without
+external caches for the [first mount after moving a set](whole-array-portability.md).
+
 ## Files and space
 
-New volumes use [format 2](rfcs/0026-shorafs-extents.md). The same mount
-command opens a [format 1](rfcs/0025-shorafs-prototype.md) volume read-only.
-Use a fresh volume and copy the files to migrate. Do not run mkfs on an
-existing volume.
+The default is [format 2](rfcs/0026-shorafs-extents.md). For new
+filesystems, `shorafs mkfs ID --format 3 MEMBERS...` opts into
+[format 3](rfcs/0041-shorafs-format3.md). Format 1 is
+[read-only](rfcs/0025-shorafs-prototype.md). Copy files from format 1
+to a fresh volume. Never run mkfs over an existing filesystem.
+
+For an existing format 2 test volume, back up its contents and stop
+all users. Run the following offline, adding `--linux` before any
+options on physical members. Growth is optional. Pick a larger page
+count only if enough contiguous metadata space follows this index.
+
+```sh
+"$bin/shorafs" check files "${members[@]}"
+"$bin/shorafs" grow files --metadata-pages 1024 "${members[@]}"
+"$bin/shorafs" upgrade files "${members[@]}"
+"$bin/shorafs" check files "${members[@]}"
+```
+
+Growth is available to formats 2 and 3 at the end of the arena and
+does not enlarge the RAID volume. Upgrade builds shadow records while
+the old graph remains reachable. It needs spare slots for that graph.
+A final root change activates format 3. After interruption check the
+reported format and rerun the command. There is no in-place downgrade.
+An ordinary mount never converts the format.
+
+Format 3 uses an on-disk extent tree, runs of up to 8 MiB and checksums
+at 64 KiB boundaries for new long runs. Lookups load tree paths on
+demand. Mount scans metadata for ownership, ordering and overlaps.
+Scratch for the overlap check is capped at 8 MiB per sequential window.
+The namespace, free-slot bitmap and zone accounting still grow with
+their respective sizes. The [inode attributes](shorafs-attributes.md)
+include UID, GID, mode and three timestamps. Attribute and checksum
+slots cost additional metadata. The following slot examples and
+1 MiB run limit apply to format 2.
 
 - Create nested directories, move entire subtrees and atomically replace
   files or empty directories across parents. Names are 1–255 bytes.
@@ -210,7 +278,7 @@ If a safe loan cannot fit,
 allocation can still wait for synchronous collection. The maintenance
 worker never runs on read-only mounts.
 
-The reset count tracks durable logical releases. Writable format 2 mounts
+The reset count tracks durable logical releases. Writable format 2 and 3 mounts
 can queue up to eight [physical resets](rfcs/0029-shorafs-deferred-reset.md)
 on arrays without open or active limits. Old physical bands stay pinned
 until every member finishes. Writes can wait for a band or a queue slot.
@@ -266,16 +334,18 @@ and the [NAS simulation](shorafs-pacing.md). Linux members reject
 
 ## Limits and durability
 
-- One serialized request loop. No links, xattrs or persistent ownership,
-  timestamps and permissions. Directories use mode 0700 and files use 0600.
-  Unlink and replacement of an open file return EBUSY. An open directory
-  holds a listing snapshot. Mount keeps inode and extent indexes in RAM.
+- No links or xattrs. Formats 1 and 2 report the mounting user's IDs,
+  directory mode 0700 and file mode 0600. Only format 3 persists these
+  attributes. Unlink and replacement of an open file return EBUSY.
+  An open directory holds a listing snapshot. Formats 1 and 2 keep
+  all extent records in RAM.
 - Direct FUSE I/O bypasses the page cache. Ordinary writes may be volatile.
   Use file fsync, rename, then fsync the affected directories for durable
   replacement. With staging, sync drains pending updates before the native
   barrier. Several updates can share an extent transaction. A crash can
-  preserve only parts of unsynced writes. Mount and check read all mapped data.
-  The checker never repairs media.
+  preserve only parts of unsynced writes. The checker reads all mapped data
+  and never repairs media. Writable format 3 mounts defer data verification
+  to reads. Older formats also read mapped data during mount.
 - The native RAID engine runs in the application. FUSE provides the kernel
   filesystem interface. The separate ublk lab exports block devices.
 
@@ -348,3 +418,31 @@ After the last sync in each scenario the test also assembles each survivor
 alone, totaling 1,024 additional assemblies per build on those same images.
 Run `shora_tests shoraFS` to repeat. Neither simulated cuts nor process
 termination establishes physical power-loss behavior on HC620 hardware.
+
+## Collection and foreground request timing
+
+[Admission checks](rfcs/0039-shorafs-admission.md) let staged writes
+and bypass windows advance collection before they use the last
+contiguous tail. The worker, foreground placement and explicit sync
+can all incur GC work. The mounted request loop remains serial.
+
+`shorafs mount ... --trace-requests ...` emits one buffered line on
+standard output for each successful write and sync callback, including
+directory sync. Redirect it to a local file outside the mount. A full
+pipe can delay replies. The option is off by default. Each row gives
+
+```text
+IO tid W|S entered_ns acquired_ns done_ns gc_us fallbacks turns drain_ns barrier_ns
+```
+
+The three timestamps use the Linux monotonic clock. They mark callback
+entry, acquisition of the maintenance lock and the end of service just
+before logging and replying. The other values are per-request deltas
+under that lock. GC time includes foreground relocation, GC barriers
+and logical resets. A sync drain can include GC, so the two durations
+overlap. The final barrier is the sync's array flush. Work that runs
+on the worker while a request is waiting is outside the foreground
+counters. Buffered lines may be lost on termination. Trace rows alone
+cannot recover the kernel or client portions of queueing. The
+[concurrent benchmark](../benchmarks/README.md#concurrent-hc620-overwrites)
+joins each row to the client thread and syscall interval.

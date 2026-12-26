@@ -13,7 +13,7 @@ byte_buffer stripe_array::encode_rebuild(const stripe_rebuild& job) const
 {
     encoder e;
     e.string("tauSHORA-native-rebuild");
-    e.u32(1);
+    e.u32(format_version_ == native_format_version_v9 ? 2 : 1);
     e.u64(job.epoch);
     e.u32(static_cast<std::uint32_t>(job.targets.size()));
     for (const auto& [slot, id] : job.targets)
@@ -21,7 +21,25 @@ byte_buffer stripe_array::encode_rebuild(const stripe_rebuild& job) const
         e.u32(slot);
         e.string(id);
     }
-    e.blob(job.done);
+    if (format_version_ == native_format_version_v9)
+    {
+        // The rebuild always verifies the first unfinished zone. Encoding
+        // that frontier keeps enrollment below the 4 KiB suffix reserve,
+        // even for 65,535 logical zones. Never hide an out-of-order bit.
+        const auto first = std::ranges::find(job.done, 0);
+        require(
+            job.done.size() == zone_count_ && first != job.done.end()
+                && std::all_of(job.done.begin(), first, [](auto bit) { return bit == 1; })
+                && std::all_of(first, job.done.end(), [](auto bit) { return bit == 0; }),
+            errc::corrupt,
+            "invalid native rebuild frontier"
+        );
+        e.u32(static_cast<std::uint32_t>(first - job.done.begin()));
+    }
+    else
+    {
+        e.blob(job.done);
+    }
     e.u32(job.zone);
     e.u32(job.member);
     e.u64(job.copied_bytes);
@@ -37,7 +55,7 @@ byte_buffer stripe_array::encode_rebuild(const stripe_rebuild& job) const
 stripe_rebuild stripe_array::decode_rebuild(decoder& d) const
 {
     require(
-        d.string() == "tauSHORA-native-rebuild" && d.u32() == 1,
+        d.string() == "tauSHORA-native-rebuild" && d.u32() == (format_version_ == native_format_version_v9 ? 2U : 1U),
         errc::unsupported,
         "unknown native checkpoint annotation"
     );
@@ -55,7 +73,18 @@ stripe_rebuild stripe_array::decode_rebuild(decoder& d) const
             "invalid native rebuild target"
         );
     }
-    job.done = d.blob(1024);
+    std::uint32_t frontier = 0;
+    if (format_version_ == native_format_version_v9)
+    {
+        frontier = d.u32();
+        require(frontier < zone_count_, errc::corrupt, "native rebuild frontier out of bounds");
+        job.done.resize(zone_count_);
+        std::fill_n(job.done.begin(), frontier, 1);
+    }
+    else
+    {
+        job.done = d.blob(1024);
+    }
     job.zone = d.u32();
     job.member = d.u32();
     job.copied_bytes = d.u64();
@@ -63,7 +92,8 @@ stripe_rebuild stripe_array::decode_rebuild(decoder& d) const
     require(paused <= 1, errc::corrupt, "invalid native rebuild pause state");
     job.paused = paused;
     require(
-        job.zone < zone_count_ && job.member < store_.config().members,
+        job.zone < zone_count_ && job.member < store_.config().members
+            && (format_version_ != native_format_version_v9 || job.zone == frontier || job.zone + 1 == frontier),
         errc::corrupt,
         "invalid native rebuild progress hint"
     );
@@ -141,7 +171,8 @@ void stripe_array::begin_replacement(const std::map<std::uint32_t, stripe_replac
         const auto& d = replacement.data;
         require(
             slot < store_.config().members && m && d && m->identity() == d->identity()
-                && !store_.knows_device(m->identity()) && same_geometry(geometry_, d->geometry()),
+                && !store_.knows_device(m->identity()) && same_geometry(geometry_, d->geometry())
+                && (!options_.stripe_stage || m->identity() != options_.stripe_stage->identity()),
             errc::invalid,
             "invalid native replacement identity/geometry"
         );
@@ -198,6 +229,7 @@ void stripe_array::begin_replacement(const std::map<std::uint32_t, stripe_replac
         drop_scratch();
         leases_ = std::move(next_leases);
         rebuild_ = std::move(job);
+        sync_->job_reconciled = false;
         attach(std::move(next_devices));
         validate();
     }
@@ -222,7 +254,7 @@ void stripe_array::repair_tail_member(std::uint32_t index, std::uint32_t member)
         return;
     }
     const auto record = encode_tail(index, referenced.generation, referenced.version, recover_tail(index, referenced));
-    const auto offset = tail_offset(index, referenced.version);
+    const auto offset = tail_offset(index, referenced.version, referenced.slot);
     // Repair only an invalid destination replica.
     if (try_or_none([&] { return store_.read_auxiliary(member, offset, record.size()) == record; }).value_or(false))
     {
@@ -285,11 +317,23 @@ bool stripe_array::step_rebuild(std::size_t max_bytes)
         }
         // Orphan/open recovery must not issue one command per physical zone
         // while holding the foreground lock. Each call retires at most one.
-        if (reclaim(true))
+        // Reconcile once per assembly or job. A v9 member can have tens
+        // of thousands of bands. Do not rescan all of them between data
+        // quanta. Foreground operations reconcile their own releases.
+        if (format_version_ != native_format_version_v9 || !sync_->job_reconciled)
         {
-            return false;
+            if (reclaim(true))
+            {
+                return false;
+            }
+            sync_->job_reconciled = true;
         }
-        auto index = static_cast<std::uint32_t>(std::find(job.done.begin(), job.done.end(), 0) - job.done.begin());
+        // v9 validates the hint against the persisted prefix at assembly.
+        // Avoid rescanning that prefix for every 64 KiB copy quantum.
+        const auto index =
+            format_version_ == native_format_version_v9
+                ? job.zone + static_cast<std::uint32_t>(job.done[job.zone])
+                : static_cast<std::uint32_t>(std::find(job.done.begin(), job.done.end(), 0) - job.done.begin());
         require(index < zone_count_, errc::corrupt, "unfinished native rebuild has no pending zone");
         const auto& z = mapping(index);
         auto count = stripe_count(z);
@@ -392,7 +436,12 @@ bool stripe_array::step_rebuild(std::size_t max_bytes)
             job.zone = index;
             job.member = member;
             job.copied_bytes = checked_mul(scan.prefix, unit_);
-            publish();
+            // Only verified zones advance the durable v9 frontier. A crash
+            // during a copy rechecks the actual target write pointer and CRCs.
+            if (format_version_ != native_format_version_v9)
+            {
+                publish();
+            }
             return false;
         }
         // Final stripe verification also yields between quanta. A foreground
@@ -429,9 +478,40 @@ bool stripe_array::step_rebuild(std::size_t max_bytes)
         job.done[index] = 1;
         job.zone = index;
         job.copied_bytes = checked_mul(count, unit_);
-        bool finished = std::find(job.done.begin(), job.done.end(), 0) == job.done.end();
+        if (format_version_ == native_format_version_v9)
+        {
+            // Empty zones need no target I/O. Bound the walk and retain
+            // the same publication fence as one ordinary verified zone.
+            const auto stop = std::min(zone_count_, index + 1024);
+            for (auto next = index + 1; next < stop; ++next)
+            {
+                const auto& r = zones_[next];
+                if (r.current.band != no_band || r.current.sealed || !r.current.tail().empty() || r.tail_changed
+                    || r.referenced.length)
+                {
+                    break;
+                }
+                job.done[next] = 1;
+                job.zone = next;
+                job.copied_bytes = 0;
+            }
+        }
+        const bool finished = format_version_ == native_format_version_v9
+                                  ? job.zone + 1 == zone_count_
+                                  : std::ranges::find(job.done, 0) == job.done.end();
         if (finished)
         {
+            if (format_version_ == native_format_version_v9)
+            {
+                // Repair all currently referenced map replicas before a
+                // checkpoint may advertise complete redundancy.
+                for (const auto& [member, id] : job.targets)
+                {
+                    (void)id;
+                    repair_map_pages(member);
+                }
+                scrub_map_pages();
+            }
             rebuild_.reset(); // Ends the lifetime of job.
         }
         publish();

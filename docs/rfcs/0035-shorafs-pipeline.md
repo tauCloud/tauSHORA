@@ -56,6 +56,10 @@ Physical resets can run later.
 
 ## Scratch slots and writeback
 
+The FIFO and initial thresholds below describe the original pipeline.
+See [adaptive drain scheduling](0036-shorafs-gc-slices.md) and
+[grouped allocation](0038-shorafs-staging-groups.md) for current behavior.
+
 On areas of 1 MiB or more, the slot allocator and loader group adjacent
 slots into requests up to 64 KiB. Checksums remain per 4 KiB page.
 Allocation is tentative until the entire request has been written. A
@@ -81,6 +85,9 @@ take the filesystem lock. These are scheduling thresholds. They do not
 guarantee a maximum latency.
 
 ## Packing separate ranges
+
+[RFC 0038](0038-shorafs-staging-groups.md#publishing-a-verified-prefix)
+allows verified prefixes and placement under reserve pressure.
 
 With the pipeline and at least 1 MiB of staging, the
 [drain](../../src/fs/staging.cpp) can combine up to 64 updated ranges

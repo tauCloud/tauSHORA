@@ -42,6 +42,12 @@ public:
         return file_->write_enabled();
     }
 
+    bool is_zero(std::uint64_t offset, std::uint64_t length) const override
+    {
+        require(offset <= size_ && length <= size_ - offset, errc::bounds, "conventional slice out of bounds");
+        return file_->is_zero(label_bytes + offset, length);
+    }
+
     byte_buffer read(std::uint64_t offset, std::size_t length) const override
     {
         check(offset, length);
@@ -88,7 +94,7 @@ void validate_layout(const physical_geometry& g, std::uint32_t count, std::uint6
     g.validate();
     require(count && count <= 65536, errc::bounds, "invalid persistent zone count");
     require(
-        metadata_bytes >= checkpoint_reservation_bytes && metadata_bytes % page == 0 && metadata_bytes <= (1ULL << 30),
+        metadata_bytes >= checkpoint_reservation_bytes && metadata_bytes % page == 0 && metadata_bytes <= (1ULL << 38),
         errc::bounds,
         "invalid conventional metadata reservation"
     );

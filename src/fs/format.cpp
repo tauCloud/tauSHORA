@@ -1,15 +1,17 @@
 #include "staging.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <set>
+
+#include <unistd.h>
 
 namespace tau::shora
 {
 namespace
 {
-constexpr std::uint32_t slots_per_page = 24; // leave radix branches and CoW room
 constexpr unsigned inline_name = 22, more_name = 47;
-constexpr std::uint8_t regular = 1, folder = 2, continuation = 3, mapping = 4;
+constexpr std::uint8_t regular = 1, folder = 2, continuation = 3, mapping = 4, attribute = 7;
 
 void finish(decoder& d)
 {
@@ -21,8 +23,15 @@ void finish(decoder& d)
 }
 } // namespace
 
-shora_fs::shora_fs(stripe_array& array, std::string volume, mode access, std::uint32_t metadata_pages)
-    : array_(array)
+shora_fs::shora_fs(
+    stripe_array& array,
+    std::string volume,
+    mode access,
+    std::uint32_t metadata_pages,
+    std::uint32_t format_version
+)
+    : version_(format_version)
+    , array_(array)
     , volume_(std::move(volume))
     , index_("fs/" + volume_)
     , lease_(array.acquire_volume(volume_))
@@ -55,6 +64,11 @@ shora_fs::shora_fs(stripe_array& array, std::string volume, mode access, std::ui
     }
     if (access == mode::format)
     {
+        require(version_ == 2 || version_ == 3, errc::unsupported, "unsupported shoraFS creation format");
+        if (version_ == 3)
+        {
+            root_info_.attrs = initial_attributes(geteuid(), getegid(), 0700);
+        }
         const auto pages =
             metadata_pages
                 ? metadata_pages
@@ -82,8 +96,12 @@ shora_fs::shora_fs(stripe_array& array, std::string volume, mode access, std::ui
             "missing shoraFS index or unexpected geometry"
         );
     }
+    live_.assign(streams_.size(), 0);
     load();
-    live_ = live_sectors();
+    if (version_ != 3)
+    {
+        live_ = live_sectors();
+    }
     for (auto& entry : nodes_)
     {
         counters_.live += entry.second.info.allocated;
@@ -97,11 +115,59 @@ shora_fs::shora_fs(stripe_array& array, std::string volume, mode access, std::ui
     require(!writable_ || array.index_writable(index_), errc::read_only, "filesystem requires a writable array");
 }
 
+void shora_fs::free_slots::prepare(std::uint32_t high)
+{
+    words.resize((high + 63ULL) / 64);
+}
+
+void shora_fs::free_slots::release(std::uint32_t slot)
+{
+    words[slot / 64] |= 1ULL << (slot % 64);
+    ++count;
+    top = std::max(top, slot + 1);
+}
+
+void shora_fs::free_slots::claim(std::uint32_t slot)
+{
+    const auto bit = 1ULL << (slot % 64);
+    auto& word = words[slot / 64];
+    require(word & bit, errc::corrupt, "duplicate metadata slot");
+    word &= ~bit;
+    --count;
+}
+
+std::uint32_t shora_fs::free_slots::previous(std::uint32_t cursor) const
+{
+    while (cursor)
+    {
+        auto index = (cursor - 1) / 64;
+        auto word = words[index] & (UINT64_MAX >> (63 - (cursor - 1) % 64));
+        if (word)
+        {
+            return index * 64 + 63 - std::countl_zero(word);
+        }
+        cursor = index * 64;
+    }
+    throw error(errc::corrupt, "invalid free slot count");
+}
+
+void shora_fs::free_slots::consume_to(std::size_t remaining)
+{
+    while (count > remaining)
+    {
+        top = previous(top);
+        claim(top);
+    }
+    top = count ? previous(top) + 1 : 0;
+}
+
 shora_fs::edit::edit(shora_fs& owner)
     : fs(owner)
     , next(fs.next_)
     , high(fs.high_)
     , head(fs.head_)
+    , version(fs.version_)
+    , cursor(fs.free_.top)
     , remaining(fs.free_.size())
 {
     require(fs.writable_, errc::read_only, "read-only filesystem");
@@ -117,7 +183,9 @@ std::uint32_t shora_fs::edit::allocate()
     }
     if (remaining)
     {
-        return fs.free_[--remaining];
+        --remaining;
+        cursor = fs.free_.previous(cursor);
+        return cursor;
     }
     require(high < fs.limit_, errc::no_space, "shoraFS metadata full");
     return high++;
@@ -131,11 +199,25 @@ void shora_fs::edit::put(std::uint32_t slot, encoder e)
     const auto checksum = crc32c(e.bytes);
     e.bytes.resize(60);
     e.u32(checksum);
+    // A namespace operation can patch both a link and a timestamp
+    // on the same inode. The last image of each slot is authoritative.
+    auto position = changes.size();
+    if (version == 3)
+    {
+        position = modified.emplace(slot, position).first->second;
+    }
     for (unsigned half = 0; half < 2; ++half)
     {
         paged_index::index_payload payload{};
         std::ranges::copy(std::span(e.bytes).subspan(half * 32ULL, 32), payload.begin());
-        changes.push_back({std::uint64_t{slot} * 2 + half, payload});
+        if (position + half == changes.size())
+        {
+            changes.push_back({std::uint64_t{slot} * 2 + half, payload});
+        }
+        else
+        {
+            changes[position + half].value = payload;
+        }
     }
 }
 
@@ -156,22 +238,48 @@ void shora_fs::edit::put_inode(const inode& item, std::uint32_t link, std::uint3
         e.u8(ch);
     }
     put(item.slot, std::move(e));
+    if (version == 3)
+    {
+        put_attributes(item, f);
+    }
+}
+
+void shora_fs::edit::put_attributes(const inode& item, const file& updated)
+{
+    require(version == 3 && !item.names.empty() && item.info.ino == updated.ino, errc::corrupt, "bad attribute target");
+    encoder e;
+    e.u8(attribute);
+    e.u64(updated.ino);
+    e.u32(item.names.size() > 1 ? item.names[1] : none);
+    encode_attributes(e, updated);
+    put(item.names.front(), std::move(e));
+}
+
+void shora_fs::edit::put_root(const file& updated)
+{
+    require(version == 3 && updated.ino == root, errc::corrupt, "bad root attributes");
+    root_attributes = updated.attrs;
 }
 
 void shora_fs::edit::put_name(inode& item)
 {
     const auto& name = item.info.name;
+    if (version == 3)
+    {
+        item.names.push_back(allocate());
+    }
+    const auto first = item.names.size();
     for (std::size_t i = inline_name; i < name.size(); i += more_name)
     {
         item.names.push_back(allocate());
     }
-    for (std::size_t i = 0; i < item.names.size(); ++i)
+    for (std::size_t i = first; i < item.names.size(); ++i)
     {
         encoder e;
         e.u8(continuation);
         e.u64(item.info.ino);
         e.u32(i + 1 == item.names.size() ? none : item.names[i + 1]);
-        for (char ch : std::string_view(name).substr(inline_name + i * more_name, more_name))
+        for (char ch : std::string_view(name).substr(inline_name + (i - first) * more_name, more_name))
         {
             e.u8(ch);
         }
@@ -193,25 +301,48 @@ void shora_fs::edit::put_extent(std::uint64_t ino, const extent& run, std::uint3
     put(run.slot, std::move(e));
 }
 
-void shora_fs::edit::publish(std::span<const append> plan)
+byte_buffer shora_fs::context(
+    std::uint32_t version,
+    std::uint64_t next,
+    std::uint32_t head,
+    std::uint32_t high,
+    std::uint32_t live,
+    const std::optional<attributes>& updated_root
+) const
 {
-    require(changes.size() <= paged_index::max_deferred_changes, errc::no_space, "extent edit exceeds journal budget");
-    const auto required = remaining + released.size();
-    if (required > fs.free_.capacity())
-    {
-        fs.free_.reserve(std::max(required, 2 * fs.free_.capacity()));
-    }
     encoder e;
     e.string("shoraFS");
-    e.u32(2);
-    e.string(fs.volume_);
-    const auto transaction = checked_add(fs.transaction_, 1);
-    e.u64(transaction);
+    e.u32(version);
+    e.string(volume_);
+    e.u64(checked_add(transaction_, 1));
     e.u64(next);
     e.u32(head);
     e.u32(high);
-    e.u32(static_cast<std::uint32_t>(high - remaining - released.size()));
-    auto context = frame(e.bytes);
+    e.u32(live);
+    if (version == 3)
+    {
+        auto entry = root_info_;
+        if (updated_root)
+        {
+            entry.attrs = *updated_root;
+        }
+        encode_attributes(e, entry);
+    }
+    return frame(e.bytes);
+}
+
+void shora_fs::edit::publish(std::span<const append> plan)
+{
+    require(changes.size() <= paged_index::max_deferred_changes, errc::no_space, "extent edit exceeds journal budget");
+    fs.free_.prepare(high);
+    auto context = fs.context(
+        version,
+        next,
+        head,
+        high,
+        static_cast<std::uint32_t>(high - remaining - released.size()),
+        root_attributes
+    );
     if (plan.size() == 1)
     {
         stripe_array::index_update update{fs.index_, changes, std::move(context), fs.append_limit_ > run_bytes};
@@ -231,12 +362,46 @@ void shora_fs::edit::publish(std::span<const append> plan)
         }
         fs.array_.index_apply(fs.volume_, fs.index_, changes, context, fs.lease_);
     }
-    fs.transaction_ = transaction;
+    if (root_attributes)
+    {
+        fs.root_info_.attrs = *root_attributes;
+    }
+    for (auto [zone, sectors] : retired_sectors)
+    {
+        fs.live_[zone] -= sectors;
+        fs.counters_.live -= sectors * fs.array_.block_size();
+    }
+    ++fs.transaction_;
+    fs.version_ = version;
     fs.head_ = head;
     fs.next_ = next;
     fs.high_ = high;
-    fs.free_.resize(remaining);
-    fs.free_.insert(fs.free_.end(), released.begin(), released.end());
+    fs.free_.consume_to(remaining);
+    for (auto slot : released)
+    {
+        fs.free_.release(slot);
+    }
+}
+
+byte_buffer shora_fs::read_slot(std::uint32_t slot) const
+{
+    require(slot < high_, errc::corrupt, "out of range slot");
+    byte_buffer scratch;
+    scratch.reserve(64);
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        auto half = require_value(array_.index_get(index_, std::uint64_t{slot} * 2 + i), errc::corrupt, "missing slot");
+        scratch.insert(scratch.end(), half.begin(), half.end());
+    }
+    decoder trailer{std::span(scratch).last(4)};
+    const auto sum = trailer.u32();
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        scratch[60 + i] = static_cast<std::uint8_t>(slot >> (i * 8));
+    }
+    require(crc32c(scratch) == sum, errc::corrupt, "bad slot checksum");
+    scratch.resize(60);
+    return scratch;
 }
 
 void shora_fs::load()
@@ -244,23 +409,27 @@ void shora_fs::load()
     auto raw = unframe(array_.index_context(index_));
     decoder d{raw};
     require(d.string() == "shoraFS", errc::corrupt, "wrong filesystem");
-    const auto version = d.u32();
+    version_ = d.u32();
     require(d.string() == volume_, errc::corrupt, "wrong volume");
     transaction_ = d.u64();
     next_ = d.u64();
     require(transaction_ && next_ >= 2, errc::corrupt, "invalid filesystem counters");
-    if (version == 1)
+    if (version_ == 1)
     {
         load_legacy(d);
         validate();
         return;
     }
-    require(version == 2, errc::unsupported, "unsupported shoraFS version");
+    require(version_ == 2 || version_ == 3, errc::unsupported, "unsupported shoraFS version");
     const auto stats = array_.index_stats(index_);
     limit_ = stats.total_pages * slots_per_page;
     head_ = d.u32();
     high_ = d.u32();
     const auto live = d.u32();
+    if (version_ == 3)
+    {
+        decode_attributes(d, root_info_);
+    }
     d.end();
     require(
         stats.total_pages >= 32 && array_.index_limit(index_) == std::uint64_t{limit_} * 2 && high_ <= limit_
@@ -268,32 +437,30 @@ void shora_fs::load()
         errc::corrupt,
         "invalid slot accounting"
     );
-    std::vector<bool> seen(high_);
-    byte_buffer scratch;
-    auto read_slot = [&](std::uint32_t slot)
+    free_.prepare(high_);
+    std::ranges::fill(free_.words, UINT64_MAX);
+    if (high_ % 64)
     {
-        require(slot < high_ && !seen[slot], errc::corrupt, "duplicate or out of range slot");
-        seen[slot] = true;
-        scratch.clear();
-        for (unsigned i = 0; i < 2; ++i)
-        {
-            auto half =
-                require_value(array_.index_get(index_, std::uint64_t{slot} * 2 + i), errc::corrupt, "missing slot");
-            scratch.insert(scratch.end(), half.begin(), half.end());
-        }
-        decoder trailer{std::span(scratch).last(4)};
-        const auto sum = trailer.u32();
-        for (unsigned i = 0; i < 4; ++i)
-        {
-            scratch[60 + i] = static_cast<std::uint8_t>(slot >> (i * 8));
-        }
-        require(crc32c(scratch) == sum, errc::corrupt, "bad slot checksum");
-        return decoder{std::span(scratch).first(60)};
+        free_.words.back() = (1ULL << (high_ % 64)) - 1;
+    }
+    free_.count = free_.top = high_;
+    auto mark = [&](std::uint32_t slot)
+    {
+        require(slot < high_, errc::corrupt, "out of range slot");
+        free_.claim(slot);
     };
+    byte_buffer scratch;
+    auto record = [&](std::uint32_t slot)
+    {
+        mark(slot);
+        scratch = read_slot(slot);
+        return decoder{scratch};
+    };
+    std::vector<std::uint64_t> claimed;
     auto previous = next_;
     for (auto slot = head_; slot != none;)
     {
-        auto r = read_slot(slot);
+        auto r = record(slot);
         const auto kind = r.u8();
         file f{r.u64(), r.u64(), {}, r.u64(), kind == folder};
         require(
@@ -313,10 +480,19 @@ void shora_fs::load()
             f.name += static_cast<char>(r.u8());
         }
         finish(r);
+        if (version_ == 3)
+        {
+            item.names.push_back(link);
+            auto attrs = record(link);
+            require(attrs.u8() == attribute && attrs.u64() == f.ino, errc::corrupt, "misdirected attributes");
+            link = attrs.u32();
+            decode_attributes(attrs, f);
+            finish(attrs);
+        }
         while (f.name.size() < len)
         {
             item.names.push_back(link);
-            auto part = read_slot(link);
+            auto part = record(link);
             require(part.u8() == continuation && part.u64() == f.ino, errc::corrupt, "misdirected name");
             link = part.u32();
             for (unsigned j = 0; j < more_name && f.name.size() < len; ++j)
@@ -327,9 +503,14 @@ void shora_fs::load()
         }
         require(link == none, errc::corrupt, "overlong name");
         item.info = std::move(f);
+        if (version_ == 3)
+        {
+            load_tree(item, data, mark, claimed);
+            continue;
+        }
         while (data != none)
         {
-            auto part = read_slot(data);
+            auto part = record(data);
             require(part.u8() == mapping && part.u64() == item.info.ino, errc::corrupt, "misdirected extent");
             extent run{part.u64(), part.u64(), part.u64(), part.u64(), part.u32(), data};
             data = part.u32();
@@ -342,13 +523,8 @@ void shora_fs::load()
             item.data.emplace_hint(item.data.end(), run.offset, run);
         }
     }
-    for (std::uint32_t slot = 0; slot < high_; ++slot)
-    {
-        if (!seen[slot])
-        {
-            free_.push_back(slot);
-        }
-    }
+    std::vector<std::uint64_t>().swap(claimed);
+    free_.consume_to(free_.size());
     require(high_ - free_.size() == live, errc::corrupt, "live slot count mismatch");
     validate();
 }
@@ -395,6 +571,10 @@ void shora_fs::load_legacy(decoder& d)
 
 void shora_fs::validate()
 {
+    if (version_ == 3)
+    {
+        validate_trees();
+    }
     std::map<std::uint64_t, std::uint64_t> ranges;
     std::set<std::uint64_t> connected{root};
     for (auto& [ino, item] : nodes_)

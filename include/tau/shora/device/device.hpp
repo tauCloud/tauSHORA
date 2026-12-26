@@ -32,6 +32,9 @@ public:
     virtual const std::string& identity() const = 0;
     virtual std::uint64_t size() const = 0;
     virtual byte_buffer read(std::uint64_t offset, std::size_t length) const = 0;
+    // Exact zero check, including unflushed bytes. Sparse adapters may skip
+    // proven holes. The fallback validates all bytes in bounded transfers.
+    virtual bool is_zero(std::uint64_t offset, std::uint64_t length) const;
     virtual void write(std::uint64_t offset, std::span<const std::uint8_t> data) = 0;
     virtual void flush() = 0;
 

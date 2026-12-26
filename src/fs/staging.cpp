@@ -1,6 +1,9 @@
 #include "staging.hpp"
 
 #include <algorithm>
+#include <array>
+#include <bit>
+#include <ranges>
 
 namespace tau::shora
 {
@@ -21,10 +24,24 @@ shora_fs::staging::staging(std::shared_ptr<storage_device> scratch)
     ceiling = std::min<std::uint64_t>({ceiling, 64_MiB, 16_MiB + stats.capacity / 32});
     stats.threshold = paced() ? 8_MiB : ceiling;
     free_slots = stats.capacity / page;
-    available.reserve(free_slots);
-    for (std::uint64_t slot = 0; slot < stats.capacity; slot += page)
+    const auto count = (free_slots + 15) / 16;
+    groups.resize(count);
+    // A failed publication must be able to return every slot without
+    // allocating memory, even when all groups become partial.
+    whole.reserve(count);
+    partial.reserve(count);
+    for (auto i = count; i-- > 0;)
     {
-        available.push_back(slot);
+        if (auto pages = free_slots - i * 16; pages < 16)
+        {
+            groups[i].mask = (1U << pages) - 1;
+            partial.push_back(i);
+        }
+        else
+        {
+            groups[i].mask = UINT16_MAX;
+            whole.push_back(i);
+        }
     }
 }
 
@@ -94,16 +111,47 @@ shora_fs::staging_statistics shora_fs::staging_stats() const
     return stage_ ? stage_->stats : staging_statistics{};
 }
 
-// Recycle at the back. Rapid small replacements must not fragment
-// every subsequent wide request while fresh contiguous slots remain.
-std::uint64_t shora_fs::staging::slot_at(std::size_t index) const
+// A wide request takes a whole group if possible. Small overwrites
+// fill holes first, keeping other groups available for burst traffic.
+std::uint64_t shora_fs::staging::take_slot(bool wide)
 {
-    return available[(head + index) % available.size()];
+    if (partial.empty() || (wide && !whole.empty()))
+    {
+        const auto i = whole.back();
+        whole.pop_back();
+        groups[i].index = partial.size();
+        partial.push_back(i);
+    }
+    const auto i = partial.back();
+    auto& mask = groups[i].mask;
+    const auto bit = std::countr_zero(mask);
+    mask &= mask - 1;
+    if (!mask)
+    {
+        partial.pop_back();
+    }
+    --free_slots;
+    return (16 * i + bit) * page;
 }
 
 void shora_fs::staging::release_slot(std::uint64_t slot)
 {
-    available[(head + free_slots) % available.size()] = slot;
+    const auto i = slot / 64_KiB;
+    auto& block = groups[i];
+    if (!block.mask)
+    {
+        block.index = partial.size();
+        partial.push_back(i);
+    }
+    block.mask |= 1U << (slot / page % 16);
+    if (block.mask == UINT16_MAX)
+    {
+        const auto last = partial.back();
+        partial[block.index] = last;
+        groups[last].index = block.index;
+        partial.pop_back();
+        whole.push_back(i);
+    }
     ++free_slots;
 }
 
@@ -135,41 +183,64 @@ void shora_fs::staging::store(std::uint64_t ino, std::uint64_t offset, std::span
 {
     // Reserve fresh slots without changing the live map. On a short write
     // even an older, overlapping multi-page request remains wholly visible.
+    // An unaligned 64 KiB request can span seventeen pages.
+    std::array<std::uint64_t, 17> slots{};
+    const auto count = aligned.size() / page;
+    require(count && count <= slots.size() && count <= free_slots, errc::bounds, "invalid staging reservation");
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        slots[i] = take_slot(i == 0 && count >= 16);
+    }
     pages next;
     fifo additions;
-    auto now = clock::now();
-    std::size_t taken = 0;
-    while (!aligned.empty())
+    try
     {
-        const auto slot = slot_at(taken++);
-        std::size_t size = page;
-        while (stats.capacity >= 1_MiB && size < 64_KiB && size < aligned.size() && slot_at(taken) == slot + size)
+        for (std::size_t i = 0; i < count;)
         {
-            size += page;
-            ++taken;
-        }
-        auto bytes = aligned.first(size);
-        try
-        {
+            auto end = i + 1;
+            while (stats.capacity >= 1_MiB && end < count && end - i < 16 && slots[end] == slots[end - 1] + page)
+            {
+                ++end;
+            }
             ++stats.slot_writes;
-            device->write(slot, bytes);
+            device->write(slots[i], aligned.subspan(i * page, (end - i) * page));
+            i = end;
         }
-        catch (...)
+
+        // Replacing a hot page needs neither a new tree node nor a
+        // new FIFO node. Preserve its original age and publish last.
+        if (count == 1)
         {
-            ++stats.failures;
-            throw;
+            if (auto it = dirty.find({ino, offset}); it != dirty.end())
+            {
+                auto& old = it->second;
+                const auto crc = crc32c(aligned);
+                release_slot(old.slot);
+                old.slot = slots[0];
+                old.crc = crc;
+                stats.staged += page;
+                stats.replaced += page;
+                ++stats.fast_replacements;
+                return;
+            }
         }
-        for (std::size_t i = 0; i < size; i += page)
+        const auto now = clock::now();
+        for (std::size_t i = 0; i < count; ++i)
         {
-            additions.emplace_back(ino, offset + i);
+            additions.emplace_back(ino, offset + i * page);
             auto age = std::prev(additions.end());
-            next.emplace(*age, entry{slot + i, crc32c(bytes.subspan(i, page)), now, age});
+            next.emplace(*age, entry{slots[i], crc32c(aligned.subspan(i * page, page)), now, age});
         }
-        aligned = aligned.subspan(size);
-        offset += size;
     }
-    head = (head + taken) % available.size();
-    free_slots -= taken;
+    catch (...)
+    {
+        for (std::size_t i = 0; i < count; ++i)
+        {
+            release_slot(slots[i]);
+        }
+        ++stats.failures;
+        throw;
+    }
     for (auto& item : next)
     {
         if (auto old = dirty.find(item.first); old != dirty.end())
@@ -226,6 +297,123 @@ void shora_fs::staging::overlay(pages::iterator first, pages::iterator after, st
     }
 }
 
+// All ranges were checked before placement. A GC turn can change
+// physical addresses, so look up the current records under the guard.
+// Preserve untouched chains between edits. Only their last predecessor
+// needs a new link, even if two writes are a gigabyte apart.
+void shora_fs::staging::splice(
+    shora_fs& fs,
+    inode& item,
+    std::span<const append> plan,
+    std::span<const std::uint8_t> payload
+)
+{
+    edit tx(fs);
+    std::vector<runs::iterator> removed;
+    for (const auto& piece : plan)
+    {
+        auto it = std::prev(item.data.upper_bound(piece.logical));
+        const auto stop = piece.logical + piece.bytes.size();
+        for (; it != item.data.end() && it->first < stop; ++it)
+        {
+            if (removed.empty() || removed.back() != it)
+            {
+                removed.push_back(it);
+                tx.released.push_back(it->second.slot);
+            }
+        }
+    }
+    runs added;
+    auto budget = fs.proof_bytes_;
+    std::uint64_t old_bytes = 0;
+    std::uint64_t new_bytes = 0;
+    auto stage = [&](extent run)
+    {
+        new_bytes += run.physical();
+        run.slot = tx.allocate();
+        fs.admit_proofs(run, budget);
+        const auto inserted = added.emplace(run.offset, std::move(run)).second;
+        require(inserted, errc::corrupt, "overlapping splice");
+    };
+    auto slice = plan.begin();
+    for (auto it : removed)
+    {
+        const auto& old = it->second;
+        old_bytes += old.physical();
+        auto pos = old.offset;
+        while (slice != plan.end() && slice->logical < old.end())
+        {
+            if (slice->logical > pos)
+            {
+                stage(old.slice(pos - old.offset, slice->logical - pos, fs.sectors_));
+            }
+            pos = slice->logical + slice->bytes.size();
+            if (pos > old.end())
+            {
+                break;
+            }
+            ++slice;
+        }
+        if (pos < old.end())
+        {
+            stage(old.slice(pos - old.offset, old.end() - pos, fs.sectors_));
+        }
+    }
+    const auto zone = fs.array_.report_volume_zone(fs.volume_, plan.front().lba / fs.zone_length_);
+    for (const auto& piece : plan)
+    {
+        extent run{piece.logical, piece.bytes.size(), piece.lba, zone.generation};
+        run.extend(piece.bytes);
+        stage(std::move(run));
+    }
+    require(old_bytes == new_bytes, errc::corrupt, "splice allocation changed");
+
+    const auto ino = item.info.ino;
+    auto head = first_run(item);
+    auto first = added.begin();
+    for (auto it = removed.begin(); it != removed.end();)
+    {
+        const auto begin = *it;
+        auto after = std::next(*it++);
+        while (it != removed.end() && *it == after)
+        {
+            ++after;
+            ++it;
+        }
+        auto link = after == item.data.end() ? none : after->second.slot;
+        auto last = after == item.data.end() ? added.end() : added.lower_bound(after->first);
+        for (auto current = last; current != first;)
+        {
+            const auto& run = (--current)->second;
+            tx.put_extent(ino, run, link);
+            link = run.slot;
+        }
+        if (begin == item.data.begin())
+        {
+            head = link;
+        }
+        else
+        {
+            tx.put_extent(ino, std::prev(begin)->second, link);
+        }
+        first = last;
+    }
+    tx.put_inode(item, fs.next_slot(ino), head);
+    const append combined{plan.front().lba, payload};
+    tx.publish(std::span(&combined, 1));
+    for (auto it : removed)
+    {
+        fs.account(it->second, false);
+        item.data.erase(it);
+    }
+    for (const auto& run : added | std::views::values)
+    {
+        fs.account(run, true);
+    }
+    item.data.merge(added);
+    fs.changed(item);
+}
+
 // Publish a bounded set of disjoint overwrites in one physical append.
 // Only bridge fully mapped ranges with trusted page CRCs. Every other
 // case falls back to the ordinary single-range drain.
@@ -233,7 +421,8 @@ bool shora_fs::staging::pack(shora_fs& fs, pages::iterator first, std::size_t li
 {
     const auto [ino, start] = first->first;
     auto& item = fs.nodes_.at(ino);
-    if (item.info.allocated < item.info.size || item.data.empty())
+    const bool tree = fs.format_version() == 3;
+    if (item.info.allocated < item.info.size || (tree ? item.tree_root == none : item.data.empty()))
     {
         return false;
     }
@@ -245,7 +434,7 @@ bool shora_fs::staging::pack(shora_fs& fs, pages::iterator first, std::size_t li
     while (after != dirty.end() && after->first.first == ino && bytes < limit)
     {
         const auto offset = after->first.second;
-        if (offset + page > item.info.size || offset - start >= 16_MiB)
+        if (offset + page > item.info.size || (!paced() && offset - start >= 16_MiB))
         {
             break;
         }
@@ -265,26 +454,79 @@ bool shora_fs::staging::pack(shora_fs& fs, pages::iterator first, std::size_t li
     {
         return false;
     }
-    auto it = item.data.upper_bound(start);
-    if (it == item.data.begin())
-    {
-        return false;
-    }
-    --it;
     std::size_t records = 0;
-    for (auto pos = start; pos < end; ++it)
+    auto pos = start;
+    // Small arenas use the original contiguous edit. The wide path
+    // skips entire untouched chains and charges only affected records.
+    auto uncovered = first;
+    while (pos < end && records < 256)
     {
-        if (it == item.data.end() || it->first > pos || it->second.end() <= pos || it->second.prefixes.empty()
-            || ++records > 256)
+        if (tree || paced())
+        {
+            while (uncovered != after && uncovered->first.second + page <= pos)
+            {
+                ++uncovered;
+            }
+            if (uncovered == after)
+            {
+                break;
+            }
+            pos = std::max(pos, uncovered->first.second);
+        }
+        if (tree)
+        {
+            // Only carry a logical boundary across place(). Any GC assist
+            // can change the physical addresses before the actual cut.
+            pos = fs.tree_end(item, pos);
+            if (!pos)
+            {
+                return false;
+            }
+            ++records;
+            continue;
+        }
+        auto it = item.data.upper_bound(pos);
+        if (it == item.data.begin())
+        {
+            return false;
+        }
+        --it;
+        if (it->second.end() <= pos || it->second.prefixes.empty())
         {
             return false;
         }
         pos = it->second.end();
+        ++records;
     }
-    // Do not spend the GC reserve or change the zone during a splice.
-    auto space = fs.stats();
+    // Fragmented files can exhaust the old-record budget well before
+    // the byte limit. Keep the verified prefix instead of draining each
+    // scattered page separately. The suffix stays in the dirty map.
+    while (end > pos)
+    {
+        --after;
+        if (ranges.back() == after)
+        {
+            ranges.pop_back();
+        }
+        bytes -= page;
+        if (ranges.size() < 2)
+        {
+            return false;
+        }
+        end = std::prev(after)->first.second + page;
+    }
+    // With reserve loans, place() can assist GC and replan under the
+    // guard. It relocates existing extents without editing their logical
+    // ranges. Still require one physical zone for the entire splice.
+    const auto space = fs.stats();
     if (space.capacity - space.written - space.reserve < bytes
-        || fs.free_.size() + fs.limit_ - fs.high_ < 2 * ranges.size())
+        && (fs.streams_.size() < 20 || space.capacity - space.live < space.capacity / fs.streams_.size() + bytes))
+    {
+        return false;
+    }
+    // A tree splice also needs space for the checksums of new pieces
+    // and both retained edges, including migrated single-CRC extents.
+    if (fs.free_.size() + fs.limit_ - fs.high_ < (tree ? 8 : 2) * ranges.size())
     {
         return false;
     }
@@ -308,7 +550,14 @@ bool shora_fs::staging::pack(shora_fs& fs, pages::iterator first, std::size_t li
         plan.push_back({lba + used / fs.array_.block_size(), part, offset});
         used += part.size();
     }
-    fs.replace(item, start, end, item.info.size, plan, data);
+    if (!tree && paced())
+    {
+        splice(fs, item, plan, data);
+    }
+    else
+    {
+        fs.replace(item, start, end, item.info.size, plan, data);
+    }
     auto& current = fs.streams_.at(lba / fs.zone_length_);
     if (current == stream::cold)
     {
@@ -428,6 +677,43 @@ void shora_fs::discard_staged(std::uint64_t ino)
         {
             s.erase(it++);
         }
+    }
+}
+
+bool shora_fs::paced_gc() const
+{
+    return incremental_gc() && streams_.size() >= 20 && stage_ && stage_->paced();
+}
+
+// Recheck before publishing a large bypass window as well as on the
+// staged path. Use the current request class: cumulative byte ratios
+// remain stale for an entire burst after a long sequential transfer.
+void shora_fs::pace_admission(bool streaming)
+{
+    if (!paced_gc())
+    {
+        return;
+    }
+    const auto& stats = stage_->stats;
+    const auto admitted = stats.staged + stats.bypass_overwrites;
+    if (streaming == streaming_ && (!admitted || admitted < gc_interval_))
+    {
+        return;
+    }
+    streaming_ = streaming;
+    const auto reports = array_.report_volume(volume_);
+    const auto capacity = reports.front().capacity;
+    std::uint64_t largest = 0;
+    for (const auto& z : reports)
+    {
+        largest = std::max(largest, z.capacity - (z.wp - z.start));
+    }
+    const auto margin = largest > capacity / 2 ? largest - capacity / 2 : 0;
+    gc_interval_ = admitted + (margin <= capacity / 8 ? 256_KiB : 1_MiB);
+    if (maintain_for(0))
+    {
+        ++counters_.gc_paced_turns;
+        counters_.stream_turns += streaming;
     }
 }
 
@@ -553,6 +839,10 @@ void shora_fs::write(std::uint64_t ino, std::uint64_t offset, std::span<const st
         }
         if (eligible)
         {
+            if (overwrite)
+            {
+                pace_admission(true);
+            }
             if (appending_.empty())
             {
                 drain_staged(ino);
@@ -615,6 +905,7 @@ void shora_fs::write(std::uint64_t ino, std::uint64_t offset, std::span<const st
         }
         return;
     }
+    pace_admission(false);
     // A stream can outrun the worker between wakeups. Apply a single
     // bounded drain before accepting more pages rather than leaving
     // the entire burst for the next fsync.

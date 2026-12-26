@@ -142,6 +142,7 @@ public:
     // Reserved conventional area beyond checkpoint/maintenance banks. Native
     // logs use it under the same writer lease and member durability policy.
     std::uint64_t auxiliary_size() const;
+    bool auxiliary_is_zero(std::uint32_t member, std::uint64_t offset, std::uint64_t length) const;
     byte_buffer read_auxiliary(std::uint32_t member, std::uint64_t offset, std::size_t length) const;
     void write_auxiliary(std::uint64_t offset, std::span<const std::uint8_t> bytes);
 

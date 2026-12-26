@@ -132,7 +132,7 @@ void packing()
     );
 }
 
-void steady(raid_layout layout, bool limited, bool paced = false, bool stage = false)
+void steady(raid_layout layout, bool limited, bool paced = false, bool stage = false, bool tree = false)
 {
     native_rig rig({layout, 4}, 4096, 44);
     if (!limited)
@@ -144,20 +144,32 @@ void steady(raid_layout layout, bool limited, bool paced = false, bool stage = f
         rig.restart();
     }
     byte_buffer expected;
+    shora_fs::attributes durable;
     {
         array_options options;
         options.deferred_reset_limit = 3;
         options.schedule_reclamation = true;
         options.pace_resets = paced;
+        if (tree && stage)
+        {
+            options.stripe_stage = std::make_shared<memory_device>(
+                std::make_shared<media_image>("stripe-stage", 32_KiB),
+                std::make_shared<simulation_scheduler>()
+            );
+        }
         stripe_array array(rig.metadata.create(), rig.devices, 40, 4096, false, options);
         array.create_volume("files", 40);
-        shora_fs fs(array, "files", mode::format);
+        shora_fs fs(array, "files", mode::format, 0, tree ? 3 : 2);
         cache_rig tier(8);
         if (paced)
         {
             fs.configure_cache(4096, true, tier.cache);
         }
         auto f = fs.create("hot").ino;
+        if (tree)
+        {
+            fs.set_attributes(f, shora_fs::attribute_change{1234, 4567, 0640, {}, {}});
+        }
         auto zone = fs.stats().capacity / 40;
         expected.resize(zone * 38, 0x43);
         for (unsigned i = 0; i < 38; ++i)
@@ -204,6 +216,7 @@ void steady(raid_layout layout, bool limited, bool paced = false, bool stage = f
             auto t = fs.staging_stats();
             check(t.proactive && !t.dirty && t.drained == 200 * 4_KiB, "drain staged overwrites at 95 percent");
         }
+        durable = fs.stat(f)->attrs;
         auto s = fs.stats();
         check(s.live * 100 == s.capacity * 95 && s.resets && s.pressure && !s.refused, "95 percent steady GC");
         array.drain_resets();
@@ -219,12 +232,28 @@ void steady(raid_layout layout, bool limited, bool paced = false, bool stage = f
                 && timing.checkpoint_ns >= timing.checkpoint_flush_ns,
             "journal and checkpoint phase timings"
         );
+        if (tree && stage)
+        {
+            check(
+                timing.stripe_stage_writes && timing.stripe_stage_reads && !timing.stripe_stage_used_bytes
+                    && !timing.stripe_stage_errors && !timing.stripe_stage_corrupt,
+                "file and RAID scratch drained under pressure"
+            );
+        }
         check(fs.read(f, 0, expected.size()) == expected, "whole file after collection");
     }
     rig.restart(layout == raid_layout::stripe ? std::set<unsigned>{} : std::set<unsigned>{0});
     stripe_array array(checkpoint_store::assemble(rig.metadata.devices, false), rig.devices);
     shora_fs fs(array, "files", mode::check);
     check(fs.read(2, 0, expected.size()) == expected, "reopen with no cache after steady writes");
+    if (tree)
+    {
+        check(
+            fs.format_version() == 3 && fs.stat(2)->attrs == durable && durable.uid == 1234 && durable.gid == 4567
+                && durable.mode == 0640,
+            "tree ownership and timestamps after losing all tiers and a redundant member"
+        );
+    }
     rejects([&] { fs.collect(); });
 }
 
@@ -424,6 +453,101 @@ void partial_reserve(bool worker)
     stripe_array array(checkpoint_store::assemble(rig.metadata.devices, false), rig.devices);
     shora_fs fs(array, "files", mode::check);
     check(fs.read(2, 0, expected.size()) == expected, "partial source recovery without staging and one mirror");
+}
+
+// A sealed victim with 5/8 live data and an ordinary half-MiB
+// tail. The first publication must leave that smaller tail usable.
+void paced_evacuation(bool switch_stream)
+{
+    native_rig rig({raid_layout::mirror, 2}, 4096, 24);
+    for (auto& m : rig.media)
+    {
+        m = std::make_shared<zoned_media_image>(m->data->identity, physical_geometry{4096, 1024, 1024, 0, 0}, 24);
+    }
+    rig.restart();
+    byte_buffer expected(3 * 4_MiB, 1);
+    {
+        stripe_array array(rig.metadata.create(), rig.devices, 20, 64_KiB);
+        array.create_volume("files", 20);
+        shora_fs fs(array, "files", mode::format);
+        fs.enable_append_batching(true);
+        const auto f = fs.create("dense").ino;
+        // Descending logical order prevents adjacent physical records
+        // from being merged into a single checksum extent at append.
+        for (unsigned i = 64; i-- > 0;)
+        {
+            fs.write(f, i * 64_KiB, byte_buffer(64_KiB, 1));
+        }
+        for (unsigned i = 1; i < 18; ++i)
+        {
+            fs.write(f, i * 4_MiB, byte_buffer(4_MiB, 1));
+        }
+        fs.sync();
+        fs.enable_staging(
+            std::make_shared<memory_device>(
+                std::make_shared<media_image>("dense", 16_MiB),
+                std::make_shared<simulation_scheduler>()
+            )
+        );
+        auto update = [&](std::size_t start, std::size_t count, std::uint8_t value)
+        {
+            for (std::size_t i = 0; i < count; i += 64_KiB)
+            {
+                fs.write(f, start + i, byte_buffer(64_KiB, value));
+            }
+            std::fill_n(expected.begin() + start, count, value);
+            fs.sync();
+        };
+        if (switch_stream)
+        {
+            auto bypass = [&](std::size_t start, std::size_t count)
+            {
+                fs.write(f, start, byte_buffer(count, 7));
+                std::ranges::fill(std::span(expected).subspan(start, count), 7);
+                fs.sync();
+            };
+            bypass(0, 1536_KiB);
+            bypass(4_MiB, 1_MiB);
+            bypass(8_MiB, 1280_KiB);
+            bypass(10_MiB, 128_KiB);
+            auto before = fs.work_counters();
+            check(
+                before.stream_turns == 1 && before.gc_spare_writes == 1,
+                "advance collection before bypass publication"
+            );
+            update(11_MiB, 64_KiB, 9);
+            auto after = fs.work_counters();
+            check(
+                after.gc_paced_turns == 2 && after.stream_turns == 1 && !after.blocking_gc,
+                "first staged overwrite checks pressure after stream"
+            );
+            check(fs.maintain() && fs.collections() == 1, "finish before running out of tails");
+        }
+        else
+        {
+            update(0, 1536_KiB, 2);
+            update(4_MiB, 1_MiB, 3);
+            update(8_MiB, 1_MiB, 4);
+            check(fs.maintain(), "start dense victim at one eighth of a zone");
+            auto a = fs.work_counters();
+            check(
+                a.gc_dense_turns == 1 && a.relocated == 1_MiB && a.gc_extents == 16 && a.gc_reads == 1,
+                "merge adjacent reads and validate each extent"
+            );
+            update(10_MiB, 512_KiB, 5);
+            auto b = fs.work_counters();
+            check(b.gc_spare_writes == 1 && !b.loans && !b.blocking_gc, "spend spare tail before reserve");
+            update(11_MiB, 128_KiB, 6);
+            auto c = fs.work_counters();
+            check(c.gc_paced_turns && c.resets && !c.blocking_gc, "admission and placement finish evacuation in turns");
+        }
+        check(fs.read(f, 0, expected.size()) == expected, "verify fragmented source across collection");
+        array.close();
+    }
+    rig.restart({1});
+    stripe_array array(checkpoint_store::assemble(rig.metadata.devices, false), rig.devices);
+    shora_fs fs(array, "files", mode::check);
+    check(fs.read(2, 0, expected.size()) == expected, "dense collection survives lost scratch and mirror");
 }
 
 void replan_after_yield()
@@ -1256,6 +1380,8 @@ enum class scenario
     sliced,
     assisted,
     partial,
+    partial_pack,
+    dense,
     pipeline,
     batch,
     loan
@@ -1267,37 +1393,64 @@ void gc_cuts(scenario which)
 {
     const bool pipeline = which == scenario::pipeline;
     const bool sliced = which == scenario::sliced;
-    const bool partial = which == scenario::partial;
-    const bool assisted = which == scenario::assisted || partial;
+    const bool packed = which == scenario::partial_pack;
+    const bool partial = which == scenario::partial || packed;
+    const bool dense = which == scenario::dense;
+    const bool assisted = which == scenario::assisted || partial || dense;
     const bool small = !pipeline && !sliced && which != scenario::packs;
     const bool paced = which == scenario::paced;
     const bool scheduled = paced || which == scenario::scheduled;
     const bool deferred = scheduled || which == scenario::deferred;
     const bool loan = which == scenario::loan;
     const unsigned count = loan || assisted ? 20 : 4;
-    const unsigned sectors = partial ? 64 : small ? 32 : sliced ? 768 : 512;
+    const unsigned sectors = dense ? 40 : partial ? 64 : small ? 32 : sliced ? 768 : 512;
     native_rig base({raid_layout::mirror, 2}, 4096, count + 3);
     for (auto& m : base.media)
     {
         m = std::make_shared<zoned_media_image>(
             m->data->identity,
-            physical_geometry{4096, sliced ? 1024U : sectors, sectors, 0, 0},
+            physical_geometry{
+                4096,
+                sliced  ? 1024U
+                : dense ? 64U
+                        : sectors,
+                sectors,
+                0,
+                0
+            },
             count + 3
         );
     }
     base.restart();
     const byte_buffer old(sliced ? 1536_KiB : 64_KiB, 0x31);
     const byte_buffer hot(old.size(), 0x55);
-    const byte_buffer cold(std::size_t{sectors} * 4096 - old.size(), 0xa7);
+    byte_buffer cold(std::size_t{sectors} * 4096 - old.size(), 0xa7);
+    if (dense)
+    {
+        std::fill_n(cold.begin(), 48_KiB, 0xa5);
+    }
     byte_buffer filler(sliced ? 4_MiB : (std::size_t{count} - 3) * sectors * 4096, 0x7e);
     auto again = hot;
     std::fill_n(again.begin(), 64_KiB, 0x1f);
+    if (packed)
     {
-        stripe_array array(base.metadata.create(), base.devices, count, pipeline ? 16_KiB : 64_KiB);
+        std::fill_n(again.begin() + 32_KiB, 4_KiB, 0x55);
+    }
+    {
+        stripe_array array(base.metadata.create(), base.devices, count, pipeline || dense ? 16_KiB : 64_KiB);
         array.create_volume("files", count);
         shora_fs fs(array, "files", mode::format);
         fs.write(fs.create("hot").ino, 0, old);
-        fs.write(fs.create("cold").ino, 0, cold);
+        const auto owner = fs.create("cold").ino;
+        if (dense)
+        {
+            fs.write(owner, 48_KiB, std::span(cold).subspan(48_KiB));
+            fs.write(owner, 0, std::span(cold).first(48_KiB));
+        }
+        else
+        {
+            fs.write(owner, 0, cold);
+        }
         fs.write(fs.create("filler").ino, 0, filler);
         fs.write(2, 0, hot);
         if (partial)
@@ -1306,6 +1459,14 @@ void gc_cuts(scenario which)
             fs.write(2, 0, hot);
             fs.write(2, 0, hot);
             fs.write(2, 0, std::span(hot).first(32_KiB));
+        }
+        else if (dense)
+        {
+            for (auto offset : {0_KiB, 160_KiB})
+            {
+                fs.write(4, offset, std::span(hot).first(48_KiB));
+                std::ranges::fill(std::span(filler).subspan(offset, 48_KiB), 0x55);
+            }
         }
         else if (small)
         {
@@ -1345,11 +1506,11 @@ void gc_cuts(scenario which)
         if (assisted)
         {
             fs.enable_append_batching(true);
-            if (partial)
+            if (partial || dense)
             {
                 fs.enable_staging(
                     std::make_shared<memory_device>(
-                        std::make_shared<media_image>("stage", 1_MiB),
+                        std::make_shared<media_image>("stage", dense ? 16_MiB : 1_MiB),
                         std::make_shared<simulation_scheduler>()
                     )
                 );
@@ -1391,10 +1552,26 @@ void gc_cuts(scenario which)
         }
         ack = 1;
         near = scheduled;
-        fs.write(2, 0, std::span(again).first(64_KiB));
-        check(!partial || fs.staging_stats().dirty == 64_KiB, "cut with a pending staged drain");
+        if (packed)
+        {
+            fs.write(2, 0, std::span(again).first(32_KiB));
+            fs.write(2, 36_KiB, std::span(again).subspan(36_KiB));
+        }
+        else
+        {
+            fs.write(2, 0, std::span(again).first(64_KiB));
+        }
+        check(!partial || fs.staging_stats().dirty == (packed ? 60_KiB : 64_KiB), "cut with a pending staged drain");
         fs.sync();
         ack = 2;
+        check(
+            !packed || (fs.staging_stats().packed_runs == 1 && !fs.staging_stats().filled),
+            "packed publication after GC"
+        );
+        check(
+            !dense || (fs.stats().gc_dense_turns == 1 && fs.stats().gc_reads == 1 && fs.stats().gc_extents == 2),
+            "read both dense records in one turn before a staged drain"
+        );
         check(!assisted || (fs.stats().assists == 1 && !fs.stats().blocking_gc), "assisted publication before write");
         check(
             !partial || (fs.stats().partial_slices == 1 && fs.stats().early_slices == 1 && fs.collections() == 1),
@@ -1486,7 +1663,9 @@ void gc_cuts(scenario which)
     check(resumes > 0 && cases == events * 16, "GC replay coverage");
     check(!scheduled || repairs, "cut between early checkpoint certificates");
     std::cout << "  shoraFS GC "
-              << (partial     ? "partial"
+              << (dense       ? "dense"
+                  : packed    ? "partial-pack"
+                  : partial   ? "partial"
                   : assisted  ? "assisted"
                   : sliced    ? "sliced"
                   : pipeline  ? "pipeline"
@@ -1500,6 +1679,22 @@ void gc_cuts(scenario which)
               << " repairs=" << repairs << " sites=" << events << '\n';
 }
 } // namespace
+
+void shorafs_tier_tests()
+{
+    if (!per_request_durability)
+    {
+        for (auto layout : {raid_layout::stripe, raid_layout::raid10, raid_layout::raid5, raid_layout::raid6})
+        {
+            steady(layout, true, true, true, true);
+        }
+    }
+    else
+    {
+        // In per-request mode the two volatile staging paths stay disabled.
+        steady(raid_layout::raid10, true, true, false, true);
+    }
+}
 
 void shorafs_gc_tests()
 {
@@ -1532,7 +1727,11 @@ void shorafs_gc_tests()
         loan_boundary(true);
         partial_reserve(false);
         partial_reserve(true);
+        paced_evacuation(false);
+        paced_evacuation(true);
         replan_after_yield();
+        gc_cuts(scenario::dense);
+        gc_cuts(scenario::partial_pack);
         gc_cuts(scenario::partial);
         gc_cuts(scenario::assisted);
         gc_cuts(scenario::sliced);

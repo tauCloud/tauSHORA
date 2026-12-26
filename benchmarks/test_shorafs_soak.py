@@ -45,12 +45,17 @@ class Soak(unittest.TestCase):
 
 class HardwareEvidence(unittest.TestCase):
     def test_published_reports(self):
-        for policy in ("sliced", "assisted", "reserve"):
+        for policy in ("sliced", "assisted", "reserve", "grouped", "paced", "mixed"):
             base = HERE / "results" / ("s4-hc620-soak-" + policy)
             trace, phases = REPORT["read_trace"](base.with_suffix(".jsonl.gz"))
             self.assertEqual(trace["policy"], policy)
             summary = REPORT["summary"](trace, phases)
             self.assertEqual(summary, base.with_suffix(".csv").read_text())
+            if policy in ("paced", "mixed"):
+                prefix = [r for r in csv.DictReader(summary.splitlines()) if r["window"] == "first32groups"]
+                self.assertEqual(sum(int(r["MiB"]) for r in prefix), 32 * 1600 + 7 * 576)
+                if trace["groups"] <= 45:
+                    continue
             same_work = [r for r in csv.DictReader(summary.splitlines()) if r["window"] == "first45groups"]
             self.assertEqual(sum(int(r["MiB"]) for r in same_work), 78336)
             self.assertEqual(sum(int(r["writes"]) for r in same_work), 1046016)

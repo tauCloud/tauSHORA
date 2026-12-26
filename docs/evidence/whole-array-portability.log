@@ -1,0 +1,38 @@
+QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)
+99b86bbd084b6027d54d8894717ff0ebac7b88608e189ba22f8c5b2f2202c5d2  bin/shora
+c218b670653f9c521e28817e737c2e9f6c6a684d66e9b05b5db848283ea95600  bin/shorafs
+a11b41c6b3ff36ebccee9d121167521d2aade9a4419f022e914bce8e4387c5b6  whole-array-portability.py
+
+Linux (none) 7.0.0-44-generic #44~24.04.1-Ubuntu SMP PREEMPT_DYNAMIC Tue Nov 10 20:33:11 UTC 2 x86_64 GNU/Linux
+crw-------    1 root     root       10, 229 Dec 25 23:33 /dev/fuse
+phase=prepare
+81ac116a-8185-44e2-b65d-f204ee4dd3e6
+/dev/vda /media ext4 rw,relatime 0 0
+format=2 stripe_stage=0 order=(2, 0, 3, 1)
+raid0 clean release, staged=8192 dirty=0 tier_writes=51, only four member files exported
+raid10 clean release, staged=8192 dirty=0 tier_writes=51, only four member files exported
+raid5 clean release, staged=8192 dirty=0 tier_writes=51, only four member files exported
+raid6 clean release, staged=8192 dirty=0 tier_writes=51, only four member files exported
+whole-array portability prepare passed on portable-prepare
+VM integration exit=0
+transfer unmounted
+[   42.547979] reboot: Power down
+
+Linux (none) 7.0.0-44-generic #44~24.04.1-Ubuntu SMP PREEMPT_DYNAMIC Tue Nov 10 20:33:11 UTC 2 x86_64 GNU/Linux
+crw-------    1 root     root       10, 229 Dec 25 23:34 /dev/fuse
+phase=verify
+5a74a99d-d99f-45e9-ac00-44e09509b955
+/dev/vda /media ext4 ro,relatime,norecovery 0 0
+format=2 stripe_stage=0 order=(2, 0, 3, 1)
+raid0 read-only byte comparison, EROFS, cacheless update, fsync and remount passed
+raid0 rejected duplicate, foreign and divergent generation 12
+raid10 read-only byte comparison, EROFS, cacheless update, fsync and remount passed
+raid10 rejected duplicate, foreign and divergent generation 12
+raid5 read-only byte comparison, EROFS, cacheless update, fsync and remount passed
+raid5 rejected duplicate, foreign and divergent generation 12
+raid6 read-only byte comparison, EROFS, cacheless update, fsync and remount passed
+raid6 rejected duplicate, foreign and divergent generation 12
+whole-array portability verify passed on portable-verify
+VM integration exit=0
+transfer unmounted
+[   42.590834] reboot: Power down

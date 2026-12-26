@@ -49,6 +49,7 @@ void stripe_array::begin_maintenance(stripe_maintenance_kind kind)
     require(can_write(), errc::read_only, "native maintenance needs writable members");
     require(!rebuild_ && !maintenance_ && !store_.maintenance(), errc::resource, "another native job is active");
     store_.scrub();
+    sync_->job_reconciled = false;
     maintenance_ = stripe_maintenance{kind, store_.membership_epoch(), 0, false};
     try
     {
@@ -137,10 +138,18 @@ bool stripe_array::try_step_maintenance(std::size_t max_bytes, bool& blocked)
                 || maintenance_scan_->stripes != stripe_count(source)))
         {
             drop_scratch();
+            sync_->job_reconciled = false;
         }
-        if (reclaim(true))
+        // Reconcile once per assembly or job. A v9 member can have tens
+        // of thousands of bands. Do not rescan all of them between data
+        // quanta. Foreground operations reconcile their own releases.
+        if (format_version_ != native_format_version_v9 || !sync_->job_reconciled)
         {
-            return false;
+            if (reclaim(true))
+            {
+                return false;
+            }
+            sync_->job_reconciled = true;
         }
         if (!maintenance_scan_)
         {
@@ -196,6 +205,22 @@ bool stripe_array::try_step_maintenance(std::size_t max_bytes, bool& blocked)
         {
             (void)recover_tail(index, referenced, true);
         }
+        if (format_version_ == native_format_version_v9 && scan.scratch == no_band)
+        {
+            // Publish a bounded empty run together. Leave the final zone
+            // for the paged-index scrub cursor when further steps are needed.
+            const auto stop = std::min(zone_count_ - 1, index + 1024);
+            while (index + 1 < stop)
+            {
+                const auto& r = zones_[index + 1];
+                if (r.current.band != no_band || r.current.sealed || !r.current.tail().empty() || r.tail_changed
+                    || r.referenced.length)
+                {
+                    break;
+                }
+                ++index;
+            }
+        }
         const bool finished = index + 1 == zone_count_;
         if (finished && job.kind == stripe_maintenance_kind::scrub)
         {
@@ -214,15 +239,20 @@ bool stripe_array::try_step_maintenance(std::size_t max_bytes, bool& blocked)
         {
             // The source band stays durably owned until this publication commits (B1).
             install_band(index, scan.scratch, band_allocator::scratch_owner);
+            sync_->job_reconciled = false;
         }
         if (finished)
         {
             store_.scrub();
+            if (format_version_ == native_format_version_v9)
+            {
+                scrub_map_pages();
+            }
             maintenance_.reset(); // Ends the lifetime of job.
         }
         else
         {
-            ++job.zone;
+            job.zone = index + 1;
         }
         maintenance_scan_.reset();
         publish();

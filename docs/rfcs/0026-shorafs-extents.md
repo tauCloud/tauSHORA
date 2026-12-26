@@ -16,7 +16,8 @@ remaining pages leave room for radix branches and copy-on-write updates.
 The CLI accepts `--metadata-pages P` at format time. Valid P ranges from
 32 to 16,777,216 subject to conventional space on every member. The
 default takes one page per full 8 MiB of initial volume capacity with a
-384-page minimum and the same upper bound. The arena cannot grow in place.
+384-page minimum and the same upper bound. [RFC 0041](0041-shorafs-format3.md) adds
+explicit growth for the last arena and migration to format 3.
 
 Records are charged for actual names and mappings. A short empty file or
 directory takes one slot. A sequential file takes one additional slot per
