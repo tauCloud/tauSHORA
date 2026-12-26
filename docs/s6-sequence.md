@@ -1,5 +1,9 @@
 # S6 · Following a workload through one mount
 
+See [54 complete sequences](s6-sequence-results.md) or the
+[Chinese report](s6-sequence-results.zh-CN.md) for the measured
+callback waits, application latency and recovery checks.
+
 The [sequence driver](../benchmarks/hc620/s6sequence.py) rehearses the
 application order of the [hardware matrix](s6-hardware.md) on a small
 RAID10 volume. Unlike the [isolated tests](s6-candidate.md), the file,

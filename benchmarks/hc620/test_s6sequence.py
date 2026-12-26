@@ -2,6 +2,8 @@
 
 import argparse
 from copy import deepcopy
+import csv
+import io
 from pathlib import Path
 import unittest
 from unittest.mock import patch
@@ -90,6 +92,23 @@ class Sequence(unittest.TestCase):
         self.run_data["image"] = "0" * 64
         with self.assertRaisesRegex(RuntimeError, "clone"):
             report.audit([self.source, self.run_data], self.selection * 2)
+
+    def test_published_sequences(self):
+        root = Path(__file__).resolve().parents[1] / "results"
+        selection = driver.selected(argparse.Namespace(mode=None, stack=None, rep=None))
+        cases = list(archive.records(root / "s6-sequence.jsonl.gz"))
+        full = report.audit(cases, selection)
+        self.assertEqual(len(full), 54 * 13)
+        self.assertEqual(len({case["image"] for case in cases}), 3)
+        self.assertEqual(sum(row["callbacks"] for row in full), 439608)
+        self.assertEqual(sum(row["callback_ge_s"] for row in full), 2)
+        for suffix, rows in (("", full), ("-summary", report.summary(full))):
+            with self.subTest(suffix=suffix):
+                data = io.StringIO()
+                writer = csv.DictWriter(data, fieldnames=list(rows[0]), lineterminator="\n")
+                writer.writeheader()
+                writer.writerows(rows)
+                self.assertEqual(data.getvalue(), (root / f"s6-sequence{suffix}.csv").read_text())
 
 
 if __name__ == "__main__":
