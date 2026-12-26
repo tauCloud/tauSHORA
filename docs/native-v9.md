@@ -66,6 +66,30 @@ unsupported. The [cross-version test](../tests/integration/native-v9.py)
 uses a previous v8-only executable to write and reread v8 arrays and
 checks that the old reader rejects v9.
 
+## Checksum dirty pages
+
+For a new v9 array, `native-array-create` and
+`native-array-create-rotating` accept `--checksum-dirty-pages N` with
+`--format 9`. With no option the request remains 4,096 pages. The
+array reserves extra conventional space for the checksum tree at
+creation. `native-inspect` reports the persisted limit in
+`checksum_dirty_pages`. Mounting or growing the array cannot change
+this reservation. The clean-page cache is a separate setting.
+
+The limit must fit two complete paths including the root reserve.
+The CLI rejects values below four or above 16,384. The required lower
+bound increases with tree depth. The formatter also caps the request
+at the size of the full tree including its path reserve. Once the
+array has application indexes the checksum tree can use at most
+12,288 of the 16,384 shared dirty pages.
+
+The [32 GiB comparison](s6-overlay-limit.md) used
+`--checksum-dirty-pages 8192` as the higher setting on RAID10 and
+RAID6. The larger reserve cost 16 MiB per member. Each pass avoided
+one foreground checkpoint. More unsynced bytes could be lost at a
+cut, and replay immediately after sync did more work. Set application
+sync boundaries for the amount of work that may be lost.
+
 ## Verification
 
 * [Persistent emulator files](../tests/integration/native-v9.py) exercise

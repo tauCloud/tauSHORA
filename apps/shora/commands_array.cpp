@@ -20,6 +20,7 @@ void add_array_commands(std::vector<command>& commands)
             int first_member = 5;
             array_options options;
             bool version_seen = false;
+            bool pages_seen = false;
             while (first_member < argc && std::string_view(argv[first_member]).starts_with("--"))
             {
                 const std::string_view flag = argv[first_member++];
@@ -32,6 +33,18 @@ void add_array_commands(std::vector<command>& commands)
                     options.format_version = value;
                     continue;
                 }
+                if (flag == "--checksum-dirty-pages")
+                {
+                    require(!pages_seen, errc::invalid, "duplicate --checksum-dirty-pages");
+                    require(
+                        value >= 4 && value <= stripe_array::v9_overlay_pages,
+                        errc::bounds,
+                        "checksum dirty page limit outside v9 bounds"
+                    );
+                    pages_seen = true;
+                    options.dirty_page_limit = value;
+                    continue;
+                }
                 require(flag == "--stripe-unit-kib" && !unit, errc::invalid, "unknown or duplicate creation option");
                 require(
                     value >= 4 && value <= 512 && std::has_single_bit(value),
@@ -40,6 +53,11 @@ void add_array_commands(std::vector<command>& commands)
                 );
                 unit = value * 1024;
             }
+            require(
+                !pages_seen || options.format_version == 9,
+                errc::invalid,
+                "--checksum-dirty-pages requires --format 9"
+            );
             auto config = layout_config(argv[2], static_cast<std::uint32_t>(argc - first_member));
             require(
                 !unit || static_cast<std::size_t>(unit) * config.data_members() <= 512_KiB,
@@ -86,11 +104,11 @@ void add_array_commands(std::vector<command>& commands)
             const auto budget = array.checkpoint_budget();
             std::cout << ",\"logical_max_open\":" << layout.logical_max_open
                       << ",\"logical_max_active\":" << layout.logical_max_active
-                      << ",\"reserved_spares\":" << layout.reserved_spares
-                      << R"(,"checkpoint_budget":{"required_bytes":)" << budget.required_bytes
-                      << ",\"limit_bytes\":" << stripe_checkpoint_budget::limit_bytes << R"(,"map_required_bytes":)"
-                      << budget.map_required_bytes << R"(,"map_limit_bytes":)" << budget.map_limit_bytes
-                      << ",\"replacement_bytes\":" << budget.replacement_bytes
+                      << ",\"reserved_spares\":" << layout.reserved_spares << R"(,"checksum_dirty_pages":)"
+                      << layout.dirty_page_limit << R"(,"checkpoint_budget":{"required_bytes":)"
+                      << budget.required_bytes << ",\"limit_bytes\":" << stripe_checkpoint_budget::limit_bytes
+                      << R"(,"map_required_bytes":)" << budget.map_required_bytes << R"(,"map_limit_bytes":)"
+                      << budget.map_limit_bytes << ",\"replacement_bytes\":" << budget.replacement_bytes
                       << ",\"fits\":" << (budget.fits() ? "true" : "false") << "},\"volumes\":[";
             bool first = true;
             for (const auto& id : array.volume_ids())

@@ -12,6 +12,47 @@ import tempfile
 import time
 
 
+def checksum_reserve(binary):
+    # 128 logical bands x 4096 stripes yield 8192 leaves plus their paths.
+    # The members are sparse. No workload files are stored outside this root.
+    files = ("a", "b", "c", "d")
+    for rotating, requested in ((False, 4096), (True, 8192)):
+        with tempfile.TemporaryDirectory(prefix="shora-v9-budget-") as root:
+            def call(*args, reject=False):
+                result = subprocess.run([binary, *map(str, args)], cwd=root, capture_output=True, timeout=90)
+                assert result.returncode == int(reject), (args, result.returncode, result.stderr)
+                return result.stdout
+
+            def labels():
+                result = []
+                for name in files:
+                    with Path(root, name).open("rb") as f:
+                        result.append(f.read(1 << 20))
+                return result
+
+            for name in files:
+                call("native-member-create", name, 16, 132, 192, 4096)
+            command = ("native-array-create-rotating", "raid5") if rotating else ("native-array-create", "raid10")
+            create = (*command, "reserve", 128, "--stripe-unit-kib", 4)
+            option = "--checksum-dirty-pages"
+            before = labels()
+            for flags in ((option, 8192), ("--format", 8, option, 8192),
+                          ("--format", 9, option, 4096, option, 8192),
+                          *(("--format", 9, option, v) for v in (0, 1, -1, 16385, 2**32))):
+                call(*create, *flags, *files, reject=True)
+            assert labels() == before
+            flags = (option, requested, "--format", 9) if rotating else ("--format", 9)
+            call(*create, *flags, *files)
+            call("native-volume-create", "data", 128, *files)
+            payload = b"A" * 4096
+            Path(root, "source").write_bytes(payload)
+            call("native-write", "data", 0, "source", *files)
+            info = json.loads(call("native-inspect", *files[::-1]))
+            assert info["checksum_dirty_pages"] == requested
+            assert call("native-read", "data", 0, 1, *files[::-1]) == payload
+            print(f"PASS {info['layout']} persisted v9 checksum reserve {requested}", flush=True)
+
+
 def cross_version(previous, binary, layout):
     with tempfile.TemporaryDirectory(prefix="shora-old-") as root:
         def call(exe, *args):
@@ -68,6 +109,8 @@ def exercise(binary, layout, width, full, previous):
         info = inspect()
         assert info["layout"] == layout
         assert info["format_version"] == 9 and info["reserved_spares"] == 4
+        assert 0 < info["checksum_dirty_pages"] <= 4096
+        assert (info["checksum_dirty_pages"] == 4096) == full
         assert info["logical_zone_limit"] == logical and info["block_size"] == 4096
         assert info["metadata_bytes"] <= cmr * 2**20
         budget = info["checkpoint_budget"]
@@ -106,6 +149,7 @@ def main():
     args = parser.parse_args()
     previous = args.previous.resolve(strict=True) if args.previous else None
     binary = (args.bin_dir / "shora").resolve(strict=True)
+    checksum_reserve(binary)
     for layout, width in (("raid0", 4), ("raid10", 2), ("raid5", 3), ("raid6", 2)):
         if previous:
             cross_version(previous, binary, layout)

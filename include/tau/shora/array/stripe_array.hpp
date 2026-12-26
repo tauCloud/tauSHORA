@@ -434,6 +434,10 @@ struct native_media_audit
 class stripe_array
 {
 public:
+    // Maximum fresh nodes across all v9 overlays. Capture and replay can
+    // temporarily retain the preceding generation as well (J7).
+    static constexpr std::uint32_t v9_overlay_pages = 16384;
+
     // Assemble without ordinary writable recovery. No repair write before
     // preflight. An invalid root, journal loss or unavailable source can throw.
     static native_media_audit audit_media(
@@ -976,9 +980,6 @@ private:
     };
 
     std::map<std::string, index_state> indexes_;
-    // Maximum fresh nodes across all v9 overlays. Capture and replay can
-    // temporarily retain the preceding generation as well (J7).
-    static constexpr std::uint32_t v9_overlay_pages = 16384;
     void configure_overlay_limits();
     struct root_reservation;
     stripe_checkpoint_budget checkpoint_budget_locked(std::uint32_t zones) const;
