@@ -25,6 +25,11 @@ SIZE = 32 << 30
 STAGE = 512 << 20
 SLOTS = 786431
 METADATA_PAGES = 393216
+# These flags are easy to lose when normalizing the private daemon report.
+# The baseline used the standard read stream and ordinary four-worker queue.
+NON_BASELINE = ("join_raid6_reads", "nearby_mirror_reads", "parallel_reads", "read_ahead_bytes",
+                "stage_tree_cache", "tier_recent_writes", "append_window_bytes", "defer_band_close",
+                "fuse_uring_depth", "fair_requests", "adaptive_requests")
 COLD_FIELDS = """bytes transaction extents segments plan_bytes windows live_bytes read_bytes
 logical_jumps ordered_jumps index_cache_pages index_used_pages index_recovery_reads index_check_reads
 assembly_ms metadata_ms payload_ms elapsed_ms""".split()
@@ -233,6 +238,8 @@ def collect(reader, key, *, instrumented=False):
     if fs:
         fuse = json.loads(reader.take("FUSE"), object_pairs_hook=archive.unique)
         require(isinstance(fuse, dict) and "workers" in fuse and "stripe_capacity" in fuse)
+        if not instrumented:
+            require(all(fuse.get(k, 0) == 0 for k in NON_BASELINE))
     if t1:
         require(reader.take("REMOVED") == "all three Optane scratch files")
     tree = cold_tree(reader, sample) if fs else dict.fromkeys(COLD_COLUMNS)

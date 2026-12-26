@@ -58,7 +58,7 @@ def configuration(layout, stats, calls):
     dispatch.clean(stats)
     require(stats["workers"] == 4 and not any(k in stats for k in ("fuse_uring_depth", "adaptive_requests"))
             and not stats.get("read_ahead_bytes"), "unexpected frontend")
-    for option in ("fair-requests", "parallel-reads", "nearby-mirror-reads",
+    for option in ("fair-requests", "parallel-reads", "nearby-mirror-reads", "join-raid6-reads",
                    "defer-band-close", "tier-recent-writes", "stage-tree-cache"):
         key = option.replace("-", "_")
         require(stats.get(key) == 1 if "--" + option in options(layout) else key not in stats, key)
@@ -178,7 +178,7 @@ def public_record(row):
     data = row["evidence"]
     stats = data["stats"]
     fields = set(archive.FUSE) | callbacks.QUEUE | {"tier_misses", "stage_tree_cache", "parallel_reads",
-             "nearby_mirror_reads", "tier_recent_writes", "defer_band_close", "append_window_bytes",
+             "nearby_mirror_reads", "join_raid6_reads", "tier_recent_writes", "defer_band_close", "append_window_bytes",
              "member_io", "fuse_uring_depth"}
     keep = {k: v for k, v in stats.items() if k in fields or k.startswith(callbacks.PREFIXES)}
     return dict(row, evidence=dict(data, stats=keep))

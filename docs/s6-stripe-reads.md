@@ -81,6 +81,9 @@ cache sizes. It requests [8,192 checksum pages](s6-overlay-limit.md)
 at array creation. Mount options enable FIFO admission, parallel read
 hints, deferred closes, an 8 MiB append window, recent-write admission
 and cached tree edits. RAID10 also enables nearby mirror reads.
+The [RAID6 stream-joining experiment](s6-raid6-read-order.md) is
+excluded. Capture keeps that flag through redaction so the profile
+check can reject a run that used it.
 Record request and member statistics and use an absolute admin socket
 path. The comparison includes multiple changes. Attribute a change in
 the results only to the combined configuration.

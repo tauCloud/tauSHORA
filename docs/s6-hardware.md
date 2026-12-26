@@ -159,7 +159,10 @@ python3 benchmarks/hc620/s6report.py final --final --output report.zh-CN.md
 ```
 
 Omit the retry argument for a single run. Each output directory must be
-new. The [archive outputs](s6-method.md#publish-and-replay) contain
+new. The importer checks the original four-worker policy before
+discarding private FUSE fields. Enabling read hints, stream joining,
+alternative admission, deferred closes, tree editing or a larger append
+window requires a separate experiment. The [archive outputs](s6-method.md#publish-and-replay) contain
 verified groups only. When the raw job has phase statistics, preserve
 `tails.csv` with the six original outputs. The additional `cold.csv` lists the conditioning
 pass, sample and recovery evidence per accepted group. Only shoraFS has

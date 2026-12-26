@@ -167,6 +167,13 @@ class Capture(unittest.TestCase):
             capture.capture([path], self.out)
         self.assertEqual(capture.capture([self.path(text)], self.out), (6, 1))
 
+    def test_baseline_excludes_other_policies_before_redaction(self):
+        for option in capture.NON_BASELINE:
+            text = self.groups[0].replace(" FUSE {", ' FUSE {"' + option + '": 1, ', 1)
+            with self.subTest(option=option), self.assertRaises(capture.CaptureError):
+                capture.capture([self.path(text)], self.out)
+            self.assertFalse(self.out.exists())
+
     def test_conflicts_and_redaction(self):
         path = self.path(self.groups[0])
         with self.assertRaises(capture.CaptureError):
