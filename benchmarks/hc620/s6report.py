@@ -133,6 +133,18 @@ def _hit_ratio(checks):
     return f"{_num(100 * hits / queries)}%（{hits:,}/{queries:,}）"
 
 
+def _eligible_ratio(checks, qd):
+    if len(checks) != 3:
+        return "待齐"
+    counts = [c[f"tier_qd{qd}_eligible"] for c in checks]
+    if None in counts:
+        return "计数不全"
+    if not sum(counts):
+        return "无请求"
+    hits = sum(c[f"tier_qd{qd}_hits"] for c in checks)
+    return f"{_num(100 * hits / sum(counts))}%（{hits:,}/{sum(counts):,}）"
+
+
 def _sync(lines, checks, available, layouts, stacks):
     writable = [stack for stack in stacks if stack != "raw"]
     if not any(r["workload"].startswith("randwrite") for r in available.values()):
@@ -141,7 +153,7 @@ def _sync(lines, checks, available, layouts, stacks):
                   "各栈列出 QD1 / QD32 两项写完后的额外同步耗时中位数（ms），单独计时。"])
     header = ["布局", *(LABEL[stack] for stack in writable)]
     if T1 in stacks:
-        header.append("T1 查询命中率")
+        header.extend(["T1 查询命中率", "T1 单页随机读 QD1", "T1 单页随机读 QD32"])
     rows = []
     for layout in layouts:
         if not any((layout, stack, "randwrite-qd1") in available for stack in writable):
@@ -153,11 +165,13 @@ def _sync(lines, checks, available, layouts, stacks):
         if T1 in stacks:
             group = [c for c in checks if c["layout"] == layout and c["stack"] == T1 and c["status"] == "verified"]
             fields.append(_hit_ratio(group))
+            fields.extend(_eligible_ratio(group, qd) for qd in (1, 32))
         rows.append(fields)
     _table(lines, header, rows)
     if T1 in stacks:
-        lines.extend(["命中率按三轮累计命中数除以累计查询数计算。只统计实际进入读缓存的查询，"
-                      "不含绕过查询的冷缺失。整轮计数无法单独推算热点文件或某个负载的命中率。", ""])
+        lines.extend(["查询命中率只覆盖整轮实际进入读缓存的查询，不含绕过查询的冷缺失。"
+                      "后两列按随机读阶段前后的计数差计算，包括预热和无校验证据的冷缺失，"
+                      "排除 RAM 命中、多页读取和手动预取。各列先对三轮计数求和，再计算比值。", ""])
     timed = [r for r in available.values() if r["workload"].startswith("randwrite")]
     if timed:
         worst = max(timed, key=lambda r: r["max_post_sync_ms"])

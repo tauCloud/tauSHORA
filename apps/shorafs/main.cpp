@@ -236,8 +236,13 @@ int client(int argc, char** argv)
         errc::invalid,
         "usage: shorafs gc FILE or shorafs cache ACTION FILE [OFFSET LENGTH]"
     );
+    const bool tier = !gc && std::string_view(argv[2]) == "tier";
     fs_control msg;
-    if (gc)
+    if (tier)
+    {
+        require(argc == 4, errc::invalid, "usage: shorafs cache tier FILE");
+    }
+    else if (gc)
     {
         msg.action = op::collect;
     }
@@ -250,7 +255,7 @@ int client(int argc, char** argv)
             {"drop", op::drop},
             {"stats", op::stats}
         };
-        require(actions.contains(argv[2]), errc::invalid, "expected pin, unpin, prefetch, drop or stats");
+        require(actions.contains(argv[2]), errc::invalid, "expected pin, unpin, prefetch, drop, stats or tier");
         msg.action = actions.at(argv[2]);
         if (argc == 6)
         {
@@ -272,12 +277,31 @@ int client(int argc, char** argv)
         ::close(fd);
         throw error(errc::invalid, "expected regular file on a shoraFS mount");
     }
-    int rc = ::ioctl(fd, fs_ioctl, &msg);
+    fs_tier_stats snapshot;
+    int rc = tier ? ::ioctl(fd, fs_tier_ioctl, &snapshot) : ::ioctl(fd, fs_ioctl, &msg);
     int code = errno;
     ::close(fd);
     if (rc < 0)
     {
-        throw std::system_error(code, std::generic_category(), "shoraFS ioctl");
+        throw std::system_error(
+            code,
+            std::generic_category(),
+            tier ? "shoraFS tier statistics ioctl" : "shoraFS ioctl"
+        );
+    }
+    if (tier)
+    {
+        require(
+            rc == 0 && snapshot.version == 1 && snapshot.enabled <= 1,
+            errc::unsupported,
+            "incompatible shoraFS tier statistics reply"
+        );
+        std::cout << R"({"enabled":)" << (snapshot.enabled ? "true" : "false") << R"(,"slots":)" << snapshot.slots
+                  << R"(,"hits":)" << snapshot.hits << R"(,"misses":)" << snapshot.misses << R"(,"writes":)"
+                  << snapshot.writes << R"(,"errors":)" << snapshot.errors << R"(,"corrupt":)" << snapshot.corrupt
+                  << R"(,"eligible":)" << snapshot.eligible << R"(,"eligible_hits":)" << snapshot.eligible_hits
+                  << "}\n";
+        return 0;
     }
     std::cout << R"({"capacity":)" << msg.capacity << R"(,"resident":)" << msg.resident << R"(,"pinned":)" << msg.pinned
               << R"(,"hits":)" << msg.hits << R"(,"misses":)" << msg.misses << R"(,"promotions":)" << msg.promotions
@@ -304,9 +328,31 @@ fuse_lowlevel_ops operations()
             req,
             [&](mount_state& state)
             {
-                if (cmd != fs_ioctl || (flags & FUSE_IOCTL_UNRESTRICTED))
+                if ((flags & FUSE_IOCTL_UNRESTRICTED) || (cmd != fs_ioctl && cmd != fs_tier_ioctl))
                 {
                     return fuse_reply_err(req, ENOTTY);
+                }
+                if (cmd == fs_tier_ioctl)
+                {
+                    const auto file = state.fs.stat(ino);
+                    if (size || out != sizeof(fs_tier_stats) || !file || file->directory)
+                    {
+                        return fuse_reply_err(req, EINVAL);
+                    }
+                    const auto t = state.fs.tier_stats();
+                    const fs_tier_stats result{
+                        1,
+                        t.enabled,
+                        t.slots,
+                        t.hits,
+                        t.misses,
+                        t.writes,
+                        t.errors,
+                        t.corrupt,
+                        t.eligible,
+                        t.eligible_hits
+                    };
+                    return fuse_reply_ioctl(req, 0, &result, sizeof(result));
                 }
                 if (size != sizeof(fs_control) || out != sizeof(fs_control))
                 {
@@ -321,7 +367,7 @@ fuse_lowlevel_ops operations()
                 auto result = control(state.fs, ino, input);
                 return fuse_reply_ioctl(req, 0, &result, sizeof(result));
             },
-            true
+            cmd == fs_ioctl
         );
     };
     ops.lookup = [](fuse_req_t req, fuse_ino_t parent, const char* name)
@@ -1176,10 +1222,11 @@ int main(int argc, char** argv)
                           << s.proactive << R"(,"pressure":)" << s.pressure << R"(,"failures":)" << s.failures
                           << R"(,"filled":)" << s.filled << R"(,"bypass_overwrites":)" << s.bypass_overwrites
                           << R"(,"packed_runs":)" << s.packed_runs << R"(,"packed_ranges":)" << s.packed_ranges
-                          << R"(,"stripe_staged_bytes":)" << io.stripe_staged_bytes << R"(,"stripe_bypass_bytes":)"
-                          << io.stripe_bypass_bytes << R"(,"stripe_stage_errors":)" << io.stripe_stage_errors
-                          << R"(,"stripe_stage_busy":)" << io.stripe_stage_busy << R"(,"stripe_stage_corrupt":)"
-                          << io.stripe_stage_corrupt << R"(,"stripe_pressure_drains":)" << io.stripe_pressure_drains
+                          << R"(,"stripe_capacity":)" << stripe_bytes << R"(,"stripe_staged_bytes":)"
+                          << io.stripe_staged_bytes << R"(,"stripe_bypass_bytes":)" << io.stripe_bypass_bytes
+                          << R"(,"stripe_stage_errors":)" << io.stripe_stage_errors << R"(,"stripe_stage_busy":)"
+                          << io.stripe_stage_busy << R"(,"stripe_stage_corrupt":)" << io.stripe_stage_corrupt
+                          << R"(,"stripe_pressure_drains":)" << io.stripe_pressure_drains
                           << R"(,"stripe_timed_drains":)" << io.stripe_timed_drains << R"(,"stripe_stage_reads":)"
                           << io.stripe_stage_reads << R"(,"stripe_stage_writes":)" << io.stripe_stage_writes
                           << R"(,"stripe_stage_used_bytes":)" << io.stripe_stage_used_bytes

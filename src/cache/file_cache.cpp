@@ -99,6 +99,7 @@ struct file_cache::implementation
     std::map<std::uint64_t, std::shared_ptr<generation>> files;
     queue history, lru, pins;
     statistics counters;
+    std::uint64_t eligible = 0, eligible_hits = 0;
 
     // Volatile, direct-mapped proof per external slot. Collisions only miss.
     struct proof
@@ -329,12 +330,16 @@ struct file_cache::implementation
                            + std::to_string(source.size);
         std::string epoch;
         bool stream = false;
+        const bool count = automatic && !manual && single && source.demand && !pages.front();
         std::vector<bool> admit(pages.size(), manual);
         {
             const std::scoped_lock lock(mutex);
             if (token->current)
             {
                 epoch = attachment;
+                // Count before looking up the volatile proof. A cold miss
+                // has no record probe but still required a backing read.
+                eligible += count;
                 stream = random && !manual && adjacent(source.id, first);
                 for (std::size_t i = 0; automatic && i < pages.size(); ++i)
                 {
@@ -393,6 +398,11 @@ struct file_cache::implementation
                 {
                     data->resize(std::min<std::uint64_t>(page_size, source.size - number * page_size));
                     pages[i] = std::make_shared<const byte_buffer>(std::move(*data));
+                    if (count)
+                    {
+                        const std::scoped_lock lock(mutex);
+                        ++eligible_hits;
+                    }
                     continue;
                 }
             }
@@ -587,6 +597,31 @@ void file_cache::clear()
     {
         impl_->drop(impl_->files.begin()->first);
     }
+}
+
+file_cache::tier_statistics file_cache::tier_stats() const
+{
+    if (!impl_->tier)
+    {
+        return {};
+    }
+    tier_statistics out;
+    {
+        const std::scoped_lock lock(impl_->mutex);
+        out.eligible = impl_->eligible;
+        out.eligible_hits = impl_->eligible_hits;
+    }
+    // Never nest file-cache and device locks. A mount serializes the
+    // entire snapshot with its ordinary maintenance guard.
+    const auto external = impl_->tier->stats();
+    out.enabled = external.enabled;
+    out.slots = external.slots;
+    out.hits = external.hits;
+    out.misses = external.misses;
+    out.writes = external.writes;
+    out.errors = external.errors;
+    out.corrupt = external.corrupt;
+    return out;
 }
 
 file_cache::statistics file_cache::stats() const

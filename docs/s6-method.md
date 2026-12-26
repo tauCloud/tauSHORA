@@ -186,4 +186,12 @@ python3 benchmarks/hc620/s6report.py complete --final --check summary.md
 速率和 P99 各取三轮中位数再计算 T1/HDD 比值。两套 dm-zoned 对照的达标数分别计算。
 速率短板按实测与门槛之比从小到大选取，P99 短板取该比值最大者。
 额外同步按随机写任务单列。三轮的读缓存查询命中率用累计命中数除以累计查询数，
-缺计数或无查询时留出说明。整轮数据无法区分热点文件、某个读阶段或未发起查询的冷缺失。
+缺计数或无查询时留出说明。另在两个随机读阶段前后调用 `shorafs cache tier FILE`，
+将 `eligible` 和 `eligible_hits` 的增量分别存为 `tier_qd1_eligible` / `tier_qd1_hits`
+与 `tier_qd32_eligible` / `tier_qd32_hits`。统计含预热、未发起查询的冷缺失，
+不含 RAM 命中、多页读取、手动预取和阶段结束后的抽样核验。
+
+文件层会把多个离散改写打包成整条带。即使配有 RAID 暂存，也可能没有部分条带。
+记录 `stripe_capacity`、`stripe_staged_bytes` 和 `stripe_bypass_bytes`。
+只有容量和直写量都有证据时，才接受已配置但暂存量为零的样本。此时不能把加速归因于
+RAID 暂存。文件层暂存仍须有真实流量。另列拆分校验缓存的字节数、命中、缺失和拒绝次数。

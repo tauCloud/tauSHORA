@@ -28,4 +28,16 @@ struct fs_control
 
 static_assert(sizeof(fs_control) == 128);
 inline constexpr unsigned fs_ioctl = _IOWR('S', 0xb4, fs_control);
+
+// An output-only command separate from the existing 128-byte ABI. The
+// regular file identifies a mount, never a per-inode statistics scope.
+struct fs_tier_stats
+{
+    std::uint32_t version = 0, enabled = 0;
+    std::uint64_t slots = 0, hits = 0, misses = 0, writes = 0, errors = 0, corrupt = 0;
+    std::uint64_t eligible = 0, eligible_hits = 0;
+};
+
+static_assert(sizeof(fs_tier_stats) == 72);
+inline constexpr unsigned fs_tier_ioctl = _IOR('S', 0xb5, fs_tier_stats);
 } // namespace tau::shora

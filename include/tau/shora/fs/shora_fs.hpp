@@ -240,6 +240,7 @@ public:
         std::optional<std::uint64_t> length = {}
     );
     file_cache::statistics cache_stats() const;
+    file_cache::tier_statistics tier_stats() const;
     void clear_cache();
 
 private:
@@ -291,7 +292,8 @@ private:
 
     struct staging;
     std::unique_ptr<staging> stage_;
-    byte_buffer read_clean(std::uint64_t ino, std::uint64_t offset, std::size_t length) const;
+    byte_buffer read_overlay(std::uint64_t ino, std::uint64_t offset, std::size_t length, bool demand) const;
+    byte_buffer read_clean(std::uint64_t ino, std::uint64_t offset, std::size_t length, bool demand) const;
     void write_through(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes);
     void drain_staged(std::uint64_t ino = 0);
     void discard_staged(std::uint64_t ino);

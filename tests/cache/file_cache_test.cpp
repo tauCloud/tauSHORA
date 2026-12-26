@@ -77,6 +77,68 @@ void random_file_policy()
     check(tier.cache->stats().writes == before.writes + 3, "manual prefetch still works");
 }
 
+void tier_statistics()
+{
+    file_cache::file f{11, 7, 32 * page, pattern, {}, true};
+    file_cache inactive(page);
+    inactive.read(f, 0, page);
+    auto off = inactive.tier_stats();
+    check(!off.enabled && !off.slots && !off.eligible, "absent tier has zero counters");
+
+    cache_rig tier(64);
+    file_cache cache(page, true, tier.cache);
+    cache.read(f, 0, page);
+    auto cold = cache.tier_stats();
+    check(
+        cold.enabled && cold.slots == 64 && cold.eligible == 1 && !cold.eligible_hits && !cold.hits && !cold.misses
+            && !cold.writes,
+        "a cold automatic miss is eligible before an expected checksum exists"
+    );
+    cache.clear();
+    tier.cache->enable_random_fills();
+    cache.read(f, 0, page);
+    cache.read(f, 8 * page, page);
+    cache.read(f, 0, page);
+    auto replay = cache.tier_stats();
+    check(
+        replay.eligible - cold.eligible == 3 && replay.eligible_hits == 1 && replay.hits == 1 && replay.writes == 2
+            && !replay.misses,
+        "tier counters survive clears and distinguish actual probes"
+    );
+    cache.read(f, 0, page); // A second touch promotes the page to RAM.
+    auto promoted = cache.tier_stats();
+    cache.read(f, 0, page);
+    cache.read(f, page - 1, 2);
+    cache.read(f, 3 * page, 0);
+    cache.read(f, 0, 2 * page);
+    cache.prefetch(f, 8 * page, page);
+    cache.pin(f, 0, page);
+    auto selected = cache.tier_stats();
+    check(
+        promoted.eligible == 5 && promoted.eligible_hits == 2 && selected.eligible == promoted.eligible
+            && selected.eligible_hits == promoted.eligible_hits && selected.hits > promoted.hits,
+        "RAM, cross-page, empty, pin and prefetch reads stay outside demand hit accounting"
+    );
+
+    file_cache manual(page, false, tier.cache);
+    manual.read(f, 0, page);
+    check(!manual.tier_stats().eligible, "manual-only reads are not automatically eligible");
+    cache.unpin(f);
+    cache.clear();
+    cache.read(f, 8 * page, 1);
+    auto short_read = cache.tier_stats();
+    check(short_read.eligible == selected.eligible + 1, "one-page short request counts once");
+    tier.media->online = false;
+    cache.read(f, 8 * page, page);
+    auto failed = cache.tier_stats();
+    cache.read(f, 16 * page, page);
+    check(
+        !failed.enabled && failed.slots == 64 && failed.errors == 1 && failed.misses == 1
+            && failed.eligible == short_read.eligible + 1 && cache.tier_stats().eligible == failed.eligible,
+        "the failing probe counts once and subsequent disabled reads do not"
+    );
+}
+
 void random_file_faults()
 {
     cache_rig tier(1);
@@ -106,6 +168,7 @@ void random_file_faults()
             cache.read(source, 0, 73) == pattern(0, 73) && reads == 2 && tier.cache->stats().corrupt == 1,
             "corrupt external data falls back to the verified loader"
         );
+        check(cache.tier_stats().corrupt == 1 && cache.tier_stats().misses == 1, "corrupt probe is visible online");
         cache.invalidate(source.id);
         cache.read(source, 0, 73);
         check(reads == 3, "invalidation starts a new attachment");
@@ -172,6 +235,24 @@ void random_file_overlay()
     auto expected = byte_buffer(page);
     std::fill_n(expected.begin(), 7, 2);
     check(fs.read(ino, 0, page) == expected, "truncation and regrowth cannot resurrect a cached suffix");
+    const auto before = fs.tier_stats();
+    fs.clear_cache();
+    fs.read(ino, 0, 2 * page);
+    check(fs.tier_stats().eligible == before.eligible, "EOF clipping does not reclassify a multi-page request");
+    if (!per_request_durability)
+    {
+        fs.truncate(ino, 4 * page);
+        fs.write(ino, page + 7, byte_buffer{9});
+        fs.read(ino, page, page);
+        fs.read(ino, 0, 3 * page);
+        check(
+            fs.tier_stats().eligible == before.eligible,
+            "write alignment reads, dirty hits and single clean fragments are not eligible"
+        );
+        fs.read(ino, 0, page);
+        check(fs.tier_stats().eligible == before.eligible + 1, "a clean single page remains eligible during staging");
+        fs.sync();
+    }
 }
 
 } // namespace
@@ -179,6 +260,7 @@ void random_file_overlay()
 void file_cache_hot_reads()
 {
     random_file_policy();
+    tier_statistics();
     random_file_faults();
     random_file_overlay();
     std::size_t reads = 0;

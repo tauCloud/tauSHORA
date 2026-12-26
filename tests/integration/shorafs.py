@@ -152,9 +152,30 @@ def run(directory, layout):
     with results.open("xb") as stats, mounted(fs, members, point, "--tier", tier, "--tier-direct",
                                               "--tier-random", "--cache-bytes", "4096",
                                               "--index-cache-pages", "8192", stats=stats):
+        empty_tier = dict(enabled=False, slots=0, hits=0, misses=0, writes=0, errors=0, corrupt=0,
+                          eligible=0, eligible_hits=0)
+        before = cache("tier")
+        require(before == dict(empty_tier, enabled=True, slots=64), "fresh tier counters")
+        for invalid in ([dest, "0", "1"], [tree]):
+            rejected = subprocess.run([fs, "cache", "tier", *invalid], capture_output=True)
+            require(rejected.returncode and not rejected.stdout, "tier query accepted a range or directory")
         with dest.open("rb", buffering=0) as f:
             for offset in (0, 32768, 0):
                 require(os.pread(f.fileno(), 4096, offset) == expected[offset:offset + 4096], "random tier data")
+            replay = cache("tier")
+            require(replay == dict(before, eligible=3, eligible_hits=1, hits=1, writes=2),
+                    "cold reads must count despite missing proofs")
+            require(json.loads(subprocess.check_output([fs, "cache", "tier", huge])) == replay,
+                    "tier query should be mount-wide and read-only")
+            require(os.pread(f.fileno(), 4096, 0) == expected[:4096], "promoting tier hit")
+            hot = cache("tier")
+            require(hot == dict(replay, eligible=4, eligible_hits=2, hits=2), "tier replay delta")
+            require(os.pread(f.fileno(), 4096, 0) == expected[:4096], "RAM hit")
+            require(os.pread(f.fileno(), 8192, 0) == expected[:8192], "multi-page tier bypass")
+            require(cache("tier") == hot and cache("stats")["hits"] > 0, "RAM and large reads excluded")
+            cache("prefetch", 32768, 4096)
+            final = cache("tier")
+            require(final == dict(hot, hits=3), "manual tier hit excluded from eligible hits")
     counters = json.loads(results.read_text().splitlines()[-1])
     require(counters["tier_hits"] > 0 and counters["tier_writes"] >= 2
             and counters["tier_misses"] == counters["tier_corrupt"] == counters["tier_errors"] == 0,
@@ -165,6 +186,7 @@ def run(directory, layout):
     with timing.open("xb") as trace, mounted(fs, members, point, "--manual-only", "--tier", tier,
                                               "--trace-requests", trace=trace):
         require(not tier.exists(), "mount silently created a replacement tier")
+        require(cache("tier") == empty_tier, "a missing tier must be visible as disabled")
         require(cache("stats")["resident"] == 0, "cache survived remount")
         require(dest.read_bytes() == expected and not temp.exists(), "remount mismatch")
         require(dest.read_bytes() == expected and cache("stats")["resident"] == 0, "manual-only mount")
@@ -247,7 +269,8 @@ def stripe_staging(directory):
                 require(os.pwrite(handle.fileno(), b"z" * 4096, 0) == 4096, "short staged overwrite")
                 os.fsync(handle.fileno())
         counters = json.loads(stats.read_text().splitlines()[-1])
-        require(counters["stripe_bypass_bytes"] >= 131072 and counters["stripe_stage_writes"] > 0
+        require(counters["stripe_capacity"] == 131072 and counters["stripe_bypass_bytes"] >= 131072
+                and counters["stripe_stage_writes"] > 0
                 and counters["stripe_stage_reads"] > 0 and counters["stripe_stage_used_bytes"] == 0,
                 "RAID scratch did not stage and release a partial stripe")
         require(counters["staged"] > 0 and counters["dirty"] == 0, "file scratch did not drain")

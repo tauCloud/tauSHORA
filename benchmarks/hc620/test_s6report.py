@@ -29,6 +29,17 @@ class Report(unittest.TestCase):
         dump(self.work / "checks", self.checks if checks is None else checks)
         archive.publish(self.work / "jobs", self.work / "checks", self.data, self.refs, final=final)
 
+    def test_phase_hits_include_cold_single_pages(self):
+        for row in self.checks:
+            if row["stack"] == report.T1:
+                row["metrics"].update(tier_qd1_eligible=100 * row["rep"], tier_qd1_hits=7,
+                                      tier_qd32_eligible=0, tier_qd32_hits=0)
+        self.publish(final=True)
+        result = report.render(self.data, final=True)
+        self.assertIn("3.50%（21/600）", result)
+        self.assertIn("无请求", result)
+        self.assertIn("40.00%（120/300）", result)
+
     def test_full_final_and_subset(self):
         # Change one stack's rates and p99 independently to check both ratios.
         for rec in self.jobs:

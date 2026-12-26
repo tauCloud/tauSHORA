@@ -270,6 +270,7 @@ at least 8 KiB of file data.
 shorafs cache prefetch "$file" 0 8192
 shorafs cache pin "$file" 4096 4096
 shorafs cache stats "$file"
+shorafs cache tier "$file"
 shorafs cache unpin "$file"
 shorafs cache drop "$file"
 shorafs gc "$file"
@@ -283,7 +284,40 @@ and changes the optional tier's attachment. Content changes retire that
 file's cached version. A rename or GC move preserves its pins. Pins do
 not survive remount.
 
-Each command returns JSON with mount-wide cache capacity, resident and
+`shorafs cache tier FILE` returns a read-only snapshot for the whole mount.
+Use any readable regular file on that mount, preferably a separate marker
+file if a benchmark is exercising a sequential read-ahead stream. No range
+arguments are accepted. Opening and closing the marker reads no file data.
+The ioctl samples the counters under the mount guard without forcing a
+sync or loading the tier. The equivalent C++ call is `fs.tier_stats()`.
+
+| JSON field | Meaning |
+| --- | --- |
+| `enabled`, `slots` | Boolean device availability and configured number of 8 KiB record slots. No tier returns false and all zeros. A failed tier retains its last counts and capacity. |
+| `hits`, `misses` | All actual record probes, including manual warm-up and any multi-page lookups. Cold reads lacking a trusted checksum can bypass probing. |
+| `writes` | Completed record fills, including manual selections. |
+| `errors`, `corrupt` | Tier failures and invalid records observed during probes. |
+| `eligible` | Automatic demand reads within one 4 KiB page that missed RAM and reached the enabled tier policy, including cold reads with no checksum. |
+| `eligible_hits` | The subset of those reads served from a verified external record. |
+
+Classification uses the original filesystem request before EOF clipping
+or splitting around dirty pages. Short reads inside one page count. Reads
+crossing a page boundary, manual prefetch or pin, RAM or dirty-stage hits,
+read-ahead window hits, and internal reads to align a write do not count.
+A request that discovers an I/O failure counts once. Later reads bypass the
+disabled device. In manual-only mode both eligibility counters stay zero.
+
+Take snapshots immediately before and after each workload on the same
+mount. The external hit fraction among eligible requests is
+`Δeligible_hits / Δeligible`. If the denominator is zero, report the
+fraction as unavailable. The raw probe count `hits + misses` omits
+proofless misses. Record verification and warm-up as separate intervals
+to keep their reads out of the measured delta. Other readers on this
+mount also contribute. Dropping cached data preserves counters. A remount
+starts a new series. An older daemon rejects the new ioctl. A failed
+query leaves the cache state unknown.
+
+The other commands return JSON with mount-wide cache capacity, resident and
 pinned bytes, demand hits, misses and promotions, volume capacity, live,
 written and reserved bytes, and cumulative resets, relocated and reclaimed
 bytes. Manual GC attempts up to four victims on the volume. An unchanged

@@ -33,9 +33,10 @@ void shora_fs::changed(inode& item)
     }
 }
 
-byte_buffer shora_fs::read_clean(std::uint64_t ino, std::uint64_t offset, std::size_t length) const
+byte_buffer shora_fs::read_clean(std::uint64_t ino, std::uint64_t offset, std::size_t length, bool demand) const
 {
     auto source = snapshot(ino);
+    source.demand = demand;
     if (!length || offset >= source.size)
     {
         return {};
@@ -84,6 +85,11 @@ void shora_fs::cache_file(
 file_cache::statistics shora_fs::cache_stats() const
 {
     return cache_ ? cache_->stats() : file_cache::statistics{};
+}
+
+file_cache::tier_statistics shora_fs::tier_stats() const
+{
+    return cache_ ? cache_->tier_stats() : file_cache::tier_statistics{};
 }
 
 void shora_fs::clear_cache()

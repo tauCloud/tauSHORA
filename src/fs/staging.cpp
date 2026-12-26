@@ -774,28 +774,35 @@ bool shora_fs::writeback_step()
 
 byte_buffer shora_fs::read(std::uint64_t ino, std::uint64_t offset, std::size_t length) const
 {
+    // Classify the original request before clipping at EOF or splitting
+    // it around staged pages. A single clean fragment is not a new read.
+    return read_overlay(ino, offset, length, length <= page - offset % page);
+}
+
+byte_buffer shora_fs::read_overlay(std::uint64_t ino, std::uint64_t offset, std::size_t length, bool demand) const
+{
     if (ino == append_ino_ && !appending_.empty())
     {
         const auto end = window_offset_ + appending_.size();
         const auto start = std::max(offset, window_offset_);
         if (start >= end || start - offset >= length)
         {
-            return read_clean(ino, offset, length);
+            return read_clean(ino, offset, length, demand);
         }
-        auto result = read_clean(ino, offset, start - offset);
+        auto result = read_clean(ino, offset, start - offset, demand);
         auto tail = std::span(appending_).subspan(start - window_offset_);
         tail = tail.first(std::min(length - result.size(), tail.size()));
         result.insert(result.end(), tail.begin(), tail.end());
         if (result.size() < length)
         {
-            auto suffix = read_clean(ino, end, length - result.size());
+            auto suffix = read_clean(ino, end, length - result.size(), demand);
             result.insert(result.end(), suffix.begin(), suffix.end());
         }
         return result;
     }
     if (!stage_ || stage_->dirty.empty())
     {
-        return read_clean(ino, offset, length);
+        return read_clean(ino, offset, length, demand);
     }
     auto source = snapshot(ino);
     if (!length || offset >= source.size)
@@ -812,7 +819,7 @@ byte_buffer shora_fs::read(std::uint64_t ino, std::uint64_t offset, std::size_t 
         auto next = it == s.dirty.end() || it->first.first != ino ? end : std::min(end, it->first.second);
         if (offset < next)
         {
-            auto bytes = read_clean(ino, offset, next - offset);
+            auto bytes = read_clean(ino, offset, next - offset, demand);
             result.insert(result.end(), bytes.begin(), bytes.end());
             offset = next;
             continue;
@@ -936,7 +943,7 @@ void shora_fs::write(std::uint64_t ino, std::uint64_t offset, std::span<const st
     byte_buffer aligned;
     if (first != offset || last != end)
     {
-        aligned = read(ino, first, last - first);
+        aligned = read_overlay(ino, first, last - first, false);
         aligned.resize(last - first);
         std::ranges::copy(bytes, std::span(aligned).subspan(offset - first).begin());
         bytes = aligned;

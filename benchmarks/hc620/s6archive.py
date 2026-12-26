@@ -29,7 +29,9 @@ gc_sync_blocking gc_blocking_request gc_blocking_free gc_blocking_tail gc_blocki
 gc_assists gc_yields gc_slice_max_us gc_blocking gc_blocking_max_us gc_read_us gc_publish_us
 capacity resets relocated overwrite_calls overwrite_batches overwrite_bytes gc_move_us
 gc_barrier_us gc_reset_us gc_publications append_calls append_batches append_bytes syncs drain_ns
-barrier_ns max_drain_ns max_barrier_ns tier_hits tier_writes tier_errors tier_corrupt""".split()
+barrier_ns max_drain_ns max_barrier_ns tier_hits tier_writes tier_errors tier_corrupt stripe_capacity
+split_cache_bytes split_cache_hits split_cache_misses split_cache_rejects
+tier_qd1_eligible tier_qd1_hits tier_qd32_eligible tier_qd32_hits""".split()
 EXTRAS = "tier_misses tier_payload_bytes open_ms peak_rss_kib verify_ms warm_bytes warm_ms".split()
 
 
@@ -139,13 +141,26 @@ def verification(record, key):
         for k in ("dirty", "failures", "stripe_stage_errors", "stripe_stage_corrupt",
                   "stripe_stage_used_bytes", "tier_errors", "tier_corrupt"):
             require(known.get(k) == 0, f"missing or nonzero {k}")
+        for qd in (1, 32):
+            eligible = known.get(f"tier_qd{qd}_eligible")
+            hits = known.get(f"tier_qd{qd}_hits")
+            require((eligible is None and hits is None) or
+                    (eligible is not None and hits is not None and hits <= eligible),
+                    "inconsistent phase counters")
         if stack == "shorafs-t1":
+            # A fully aligned workload can bypass an enabled stripe stage throughout.
+            # Older daemons attest to actual traffic without reporting the configured limit.
+            stripe = known.get("stripe_staged_bytes")
+            active = stripe is not None and (stripe > 0 or (known.get("stripe_capacity", 0) > 0
+                                                             and known.get("stripe_bypass_bytes", 0) > 0))
             require(known.get("capacity", 0) > 0 and known.get("staged", 0) > 0
-                    and known.get("stripe_staged_bytes", 0) > 0 and known.get("tier_payload_bytes", 0) > 0,
+                    and active and known.get("stripe_capacity", 1) > 0 and known.get("tier_payload_bytes", 0) > 0,
                     "inactive T1 configuration")
         else:
             for k in ("staged", "capacity", "stripe_staged_bytes", "tier_hits", "tier_writes"):
                 require(known.get(k) == 0, "cache activity in HDD-only run")
+            for k in ("stripe_capacity", "tier_payload_bytes", "tier_misses", "tier_qd1_eligible", "tier_qd32_eligible"):
+                require(known.get(k, 0) == 0, "external cache in HDD-only run")
     return dict(session=clean_session(key), layout=layout, stack=stack, rep=rep,
                 sha256=record["sha256"].lower(), verified=True, metrics=known,
                 elapsed_s=number(record["elapsed_s"], positive=True))

@@ -24,6 +24,9 @@ public:
         // Opt in only for a loader verifying every extent. Learn expected
         // page checksums from verified fills, never from the external tier.
         bool verified_reads = false;
+        // False for internal reads or fragments of a larger caller request.
+        // This affects the single-page statistics only, never admission.
+        bool demand = true;
     };
 
     struct statistics
@@ -31,6 +34,15 @@ public:
         std::size_t capacity_bytes = 0, resident_bytes = 0, pinned_bytes = 0, history_pages = 0;
         std::uint64_t hits = 0, misses = 0, promotions = 0, evictions = 0;
     };
+
+    struct tier_statistics
+    {
+        bool enabled = false;
+        std::uint64_t slots = 0, hits = 0, misses = 0, writes = 0, errors = 0, corrupt = 0;
+        std::uint64_t eligible = 0, eligible_hits = 0;
+    };
+
+    tier_statistics tier_stats() const;
 
     static constexpr std::size_t page_size = 4_KiB;
     // Round down to whole pages. With automatic admission, a second touch of a recently missed

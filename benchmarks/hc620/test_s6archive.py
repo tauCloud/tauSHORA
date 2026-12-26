@@ -29,7 +29,7 @@ def build():
         if stack.startswith("shorafs-"):
             metrics.update({k: 0 for k in a.FUSE})
         if stack == "shorafs-t1":
-            metrics.update(capacity=100, stripe_staged_bytes=30)
+            metrics.update(capacity=100, stripe_capacity=100, stripe_staged_bytes=30)
             metrics.update(tier_hits=40, tier_misses=60, staged=77, tier_payload_bytes=80)
         checks.append(dict(layout=layout, stack=stack, rep=rep, sha256="a"*64, verified=True,
                            elapsed_s=500, session=key, metrics=metrics))
@@ -112,6 +112,22 @@ class Archive(unittest.TestCase):
         self.assertEqual(rows[17]["p99_ms"], "")
         self.assertEqual(rows[18]["status"], "pending-remount")
         self.assertIn("临时", (self.out / "report.md").read_text())
+
+    def test_aligned_raids_and_lookup_phases(self):
+        _, checks = build()
+        row = checks[0]
+        key = a.group(row)
+        metrics = dict(row["metrics"], stripe_capacity=131072, stripe_staged_bytes=0,
+                       stripe_bypass_bytes=131072, tier_qd1_eligible=510, tier_qd1_hits=2)
+        self.assertEqual(a.verification(dict(row, metrics=metrics), key)["metrics"]["tier_qd1_hits"], 2)
+        del metrics["tier_qd32_eligible"], metrics["tier_qd32_hits"]
+        for bad in (dict(stripe_capacity=0), dict(stripe_bypass_bytes=0),
+                    dict(tier_qd1_hits=511), dict(tier_qd32_hits=0)):
+            with self.subTest(bad=bad), self.assertRaises(ValueError):
+                a.verification(dict(row, metrics={**metrics, **bad}), key)
+        hdd = next(c for c in checks if c["stack"] == "shorafs-hdd")
+        with self.assertRaises(ValueError):
+            a.verification(dict(hdd, metrics=dict(hdd["metrics"], stripe_capacity=131072)), a.group(hdd))
 
     def test_bad_inputs(self):
         jobs, checks = build()

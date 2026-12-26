@@ -82,3 +82,12 @@ The [Linux control ABI](../../include/tau/shora/fs/control.hpp) uses a
 length are bytes. UINT64_MAX selects through EOF. Drop, statistics and
 collection require the default range. Statistics and GC refer to the entire
 mounted filesystem. See the [commands and C++ API](../shorafs.md#cache-and-collection).
+
+The optional online clean-tier snapshot uses a separate output-only
+`fs_tier_ioctl` command, `_IOR('S', 0xb5, fs_tier_stats)`. Its 72-byte
+response contains two 32-bit words for version 1 and device availability,
+then eight 64-bit words for slots, hits, misses, writes, errors, corrupt,
+eligible and eligible_hits. It has no input payload or embedded pointers.
+The existing `fs_ioctl` number, 128-byte layout and operation codes remain
+unchanged. A daemon without this command returns ENOTTY. Clients must
+check success and the version before interpreting the response.
