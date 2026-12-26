@@ -137,6 +137,18 @@ writes about 403 MiB of pointer records plus metadata and payload.
 Use `--previous /path/to/v8-only/shora` on the CLI test to check both
 reader directions. Run the Linux tests only inside the designated VM.
 
+Combining `--full` and `--previous` checks two different boundaries.
+On a small member the old adapter can read the device header and must
+reject the v9 checkpoint version. On a 12.74 TiB member, the 1 TiB file
+limit in `34a4886f4` stops the old adapter at the device header. The test
+checks that refusal on the blank members and again after v9 creation and
+growth. The current CLI still has to reopen the grown volume, write and
+read its last logical zone and reject out-of-bounds requests.
+The [four-layout replay](evidence/native-v9-previous-full.log) used
+the v8-only CLI from `34a4886f4` and the v9 CLI from `e46e0d1`. It
+also confirmed that the old reader saw both the original v8 payload
+and the data appended by the new writer.
+
 ## Outstanding limits
 
 * Recovery still materializes the complete zone map and traverses all

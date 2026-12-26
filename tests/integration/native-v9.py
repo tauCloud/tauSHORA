@@ -87,9 +87,17 @@ def exercise(binary, layout, width, full, previous):
         def inspect():
             return json.loads(run("native-inspect", *files[::-1]))
 
+        def previous_error():
+            old = subprocess.run([previous, "native-inspect", *files], cwd=root, capture_output=True)
+            assert old.returncode == 1 and not old.stdout, (old.returncode, old.stdout, old.stderr)
+            return old.stderr
+
         run("native-member-create", "bad", mib, count, cmr, 2048, reject=True)
         for path in files:
             run("native-member-create", path, mib, count, cmr, 4096)
+        # The v8-only file adapter capped a member at 1 TiB. Check what
+        # it rejects before there is any checkpoint to interpret.
+        blank = previous_error() if previous and full else None
         command = "native-array-create-rotating" if layout == "raid5" else "native-array-create"
         for flags in (("--format", 10), ("--format", 9, "--format", 8),
                       ("--stripe-unit-kib", 64, "--stripe-unit-kib", 64)):
@@ -104,8 +112,15 @@ def exercise(binary, layout, width, full, previous):
         run("native-grow-pool", logical - 900, *files)
         run("native-grow-volume", "data", logical - 900, *files)
         if previous:
-            old = subprocess.run([previous, "native-inspect", *files], cwd=root, capture_output=True)
-            assert old.returncode == 1 and b"unsupported native checkpoint version" in old.stderr, old.stderr
+            error = previous_error()
+            if full and b"both device bootstrap copies are invalid" in blank:
+                assert all(Path(root, path).stat().st_size > 1 << 40 for path in files)
+                assert error == blank, (error, blank)
+                print(f"PASS {layout} previous file adapter rejected oversized members before and after format",
+                      flush=True)
+            else:
+                assert b"unsupported native checkpoint version" in error, error
+                print(f"PASS {layout} previous reader rejected the v9 checkpoint", flush=True)
         info = inspect()
         assert info["layout"] == layout
         assert info["format_version"] == 9 and info["reserved_spares"] == 4
@@ -153,6 +168,10 @@ def main():
     for layout, width in (("raid0", 4), ("raid10", 2), ("raid5", 3), ("raid6", 2)):
         if previous:
             cross_version(previous, binary, layout)
+            if args.full:
+                # Always exercise the version check on members that even
+                # the size-limited previous adapter can open.
+                exercise(binary, layout, width, False, previous)
         exercise(binary, layout, width, args.full, previous)
 
 

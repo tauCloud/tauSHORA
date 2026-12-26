@@ -1,0 +1,27 @@
+Clang 18 release, native-v9.py --full --previous, regular sparse files
+34a4886f494c042128da32bbc33dd4736dd8ca36
+109cb440eec3c32bc83ebc1fe36083d3a0eeb820ca31b98c99bedbe83e2da310  shora
+e46e0d1e3149ce05b2d8793a46342cc7f3c0263f
+08f718b61131a71acf280dcf0ba8995cf8d408da1f09ebf1ba3f15e785fafd4f  shora
+PASS raid10 persisted v9 checksum reserve 4096
+PASS raid5 persisted v9 checksum reserve 8192
+PASS raid0 v8 previous writer, current reader/writer, previous reader
+PASS raid0 previous reader rejected the v9 checkpoint
+PASS raid0 1028 zones, 1052672 blocks, metadata 613892096 B/member, root budget 919 B, reopen+read 0.015 s
+PASS raid0 previous file adapter rejected oversized members before and after format
+PASS raid0 51628 zones, 13533970432 blocks, metadata 15409053696 B/member, root budget 41399 B, reopen+read 0.342 s
+PASS raid10 v8 previous writer, current reader/writer, previous reader
+PASS raid10 previous reader rejected the v9 checkpoint
+PASS raid10 1028 zones, 526336 blocks, metadata 412565504 B/member, root budget 5015 B, reopen+read 0.013 s
+PASS raid10 previous file adapter rejected oversized members before and after format
+PASS raid10 51628 zones, 6766985216 blocks, metadata 15140618240 B/member, root budget 45495 B, reopen+read 0.281 s
+PASS raid5 v8 previous writer, current reader/writer, previous reader
+PASS raid5 previous reader rejected the v9 checkpoint
+PASS raid5 1028 zones, 789504 blocks, metadata 513228800 B/member, root budget 5015 B, reopen+read 0.014 s
+PASS raid5 previous file adapter rejected oversized members before and after format
+PASS raid5 51628 zones, 10150477824 blocks, metadata 15274835968 B/member, root budget 45495 B, reopen+read 0.333 s
+PASS raid6 v8 previous writer, current reader/writer, previous reader
+PASS raid6 previous reader rejected the v9 checkpoint
+PASS raid6 1028 zones, 526336 blocks, metadata 412565504 B/member, root budget 5015 B, reopen+read 0.016 s
+PASS raid6 previous file adapter rejected oversized members before and after format
+PASS raid6 51628 zones, 6766985216 blocks, metadata 15140618240 B/member, root budget 45495 B, reopen+read 0.357 s
