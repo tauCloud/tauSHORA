@@ -182,8 +182,66 @@ static void fragmented_publication(std::uint32_t target)
     reopened.scrub();
 }
 
+// Retire pairs of adjacent leaves so the next capture needs several
+// multi-page queued writes. A bad byte in a later constituent page on
+// just one member must fence the certificate.
+static void corrupt_merged_checkpoint()
+{
+    constexpr unsigned leaves = 384;
+    native_rig rig({raid_layout::mirror, 2}, 4096, 6);
+    const auto disk = rig.metadata.media.front();
+    auto bad = std::make_shared<parallel_metadata_device>(disk);
+    rig.metadata.devices.front() = bad;
+    {
+        array_options options;
+        options.io = std::make_shared<io::engine>(io::backend::simulated, 51);
+        options.commit_interval = std::chrono::hours(1);
+        stripe_array array(rig.metadata.create(), rig.devices, 5, 4096, false, options);
+        array.create_volume("volume", 1);
+        auto lease = array.acquire_volume("volume");
+        array.create_index("volume", "dense", leaves * 64ULL, 639, lease);
+        auto stage = [&](unsigned round)
+        {
+            std::vector<paged_index::index_change> changes;
+            for (unsigned i = 0; i < leaves; ++i)
+            {
+                if (!round || i % 4 < 2)
+                {
+                    changes.push_back({i * 64ULL, index_value(round * leaves + i + 1)});
+                }
+            }
+            array.index_apply("volume", "dense", changes, {}, lease);
+        };
+        stage(0);
+        array.checkpoint();
+        stage(1);
+        array.checkpoint();
+        stage(2);
+        unsigned pairs = 0;
+        bad->on_auxiliary_read = [&](auto offset, auto n)
+        {
+            if (n == 8_KiB && ++pairs == 33)
+            {
+                disk->bytes.at(offset + n - 1) ^= 1;
+            }
+        };
+        rejects([&] { array.checkpoint(); });
+        bad->on_auxiliary_read = {};
+        check(pairs >= 33 && array.poisoned(), "corrupt merged page fences the publisher");
+    }
+    rig.restart();
+    stripe_array cold(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
+    for (unsigned i = 0; i < leaves; ++i)
+    {
+        const auto previous = (i % 4 < 2 ? leaves : 0) + i + 1;
+        check(cold.index_get("dense", i * 64ULL) == index_value(previous), "previous root survives");
+    }
+    cold.scrub();
+}
+
 void store_faults()
 {
+    corrupt_merged_checkpoint();
     fragmented_checkpoint_pages();
     fragmented_publication(0);
     fragmented_publication(32);

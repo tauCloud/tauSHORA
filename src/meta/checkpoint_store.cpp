@@ -12,7 +12,38 @@ namespace tau::shora
 {
 namespace
 {
-using page_run = checkpoint_store::auxiliary_page;
+using page = checkpoint_store::auxiliary_page;
+
+// Runs borrow the source pages for the duration of a synchronous
+// publication. Queued writes pack only the current 1 MiB window.
+struct page_run
+{
+    std::uint64_t offset;
+    std::size_t size;
+    std::span<const page> parts;
+
+    page_run(std::span<const page> pages, std::size_t bytes)
+        : offset(pages.front().offset)
+        , size(bytes)
+        , parts(pages)
+    {
+    }
+
+    // write_verified_pages supplies individual pages without merging.
+    page_run(const page& p)
+        : page_run({&p, 1}, p.bytes.size())
+    {
+    }
+
+    void copy_to(std::span<std::uint8_t> dest) const
+    {
+        for (const auto& p : parts)
+        {
+            std::ranges::copy(p.bytes, dest.begin());
+            dest = dest.subspan(p.bytes.size());
+        }
+    }
+};
 
 bool zero_range(const storage_device& dev, std::uint64_t offset, std::uint64_t length)
 {
@@ -63,21 +94,21 @@ void account(
 // COW reuse can leave thousands of small, non-adjacent extents in a capture.
 // Only reorder disjoint, aligned runs. Keep the original path for short lists
 // and for callers of write_verified_pages with arbitrary byte ranges.
-bool queue_runs(std::span<const page_run> runs)
+bool queue_runs(const auto& runs)
 {
     if (runs.size() < 16)
     {
         return false;
     }
     std::uint64_t end = 0;
-    for (const auto& run : runs)
+    for (page_run run : runs)
     {
-        if (run.offset < end || run.offset % io::buffer::alignment || run.bytes.empty()
-            || run.bytes.size() % io::buffer::alignment || run.bytes.size() > 1_MiB)
+        if (run.offset < end || run.offset % io::buffer::alignment || !run.size || run.size % io::buffer::alignment
+            || run.size > 1_MiB)
         {
             return false;
         }
-        end = run.offset + run.bytes.size();
+        end = run.offset + run.size;
     }
     return true;
 }
@@ -88,7 +119,7 @@ bool queue_runs(std::span<const page_run> runs)
 void transfer_runs(
     io::engine& engine,
     const std::vector<std::shared_ptr<storage_device>>& devices,
-    std::span<const page_run> runs,
+    const auto& runs,
     checkpoint_store::commit_times& times,
     std::span<member_times> members = {}
 )
@@ -102,13 +133,19 @@ void transfer_runs(
     }
     for (bool verify : {false, true})
     {
-        for (auto left = runs; !left.empty();)
+        for (auto left = std::span(runs); !left.empty();)
         {
             std::size_t bytes = 0;
             std::size_t count = 0;
-            while (count < left.size() && count < 32 && bytes + left[count].bytes.size() <= 1_MiB)
+            while (count < left.size() && count < 32)
             {
-                bytes += left[count++].bytes.size();
+                const auto size = page_run(left[count]).size;
+                if (bytes + size > 1_MiB)
+                {
+                    break;
+                }
+                bytes += size;
+                ++count;
             }
             auto window = left.first(count);
             std::vector<io::request_timing> samples(members.size() * count);
@@ -116,10 +153,12 @@ void transfer_runs(
             for (std::size_t i = 0; i < devices.size(); ++i)
             {
                 auto& queue = engine.queue_for(devices[i]);
-                auto space = buffers[i].span();
-                for (auto run : window)
+                // add_write borrows a read-only span until the batch
+                // joins. Verification still needs one buffer per member.
+                auto space = buffers[verify ? i : 0].span();
+                for (page_run run : window)
                 {
-                    auto target = space.first(run.bytes.size());
+                    auto target = space.first(run.size);
                     const auto offset = checkpoint_store::media_size + run.offset;
                     if (verify)
                     {
@@ -127,7 +166,10 @@ void transfer_runs(
                     }
                     else
                     {
-                        std::ranges::copy(run.bytes, target.begin());
+                        if (!i)
+                        {
+                            run.copy_to(target);
+                        }
                         batch.add_write(queue, offset, target, false);
                     }
                     if (!members.empty())
@@ -151,14 +193,17 @@ void transfer_runs(
                 for (const auto& buffer : buffers)
                 {
                     auto space = buffer.span();
-                    for (auto run : window)
+                    for (page_run run : window)
                     {
-                        require(
-                            std::ranges::equal(space.first(run.bytes.size()), run.bytes),
-                            errc::io,
-                            "checkpoint page write verification failed"
-                        );
-                        space = space.subspan(run.bytes.size());
+                        for (const auto& p : run.parts)
+                        {
+                            require(
+                                std::ranges::equal(space.first(p.bytes.size()), p.bytes),
+                                errc::io,
+                                "checkpoint page write verification failed"
+                            );
+                            space = space.subspan(p.bytes.size());
+                        }
                     }
                 }
             }
@@ -696,8 +741,7 @@ void checkpoint_store::commit(std::span<const std::uint8_t> payload)
     const auto devices = current_devices();
     auto pages = checkpoint_pages_;
     std::sort(pages.begin(), pages.end(), [](const auto& a, const auto& b) { return a.offset < b.offset; });
-    std::vector<byte_buffer> buffers;
-    std::vector<auxiliary_page> runs;
+    std::vector<page_run> runs;
     for (std::size_t i = 0; i < pages.size();)
     {
         const auto start = i++;
@@ -707,28 +751,36 @@ void checkpoint_store::commit(std::span<const std::uint8_t> payload)
             end += pages[i].bytes.size();
             ++i;
         }
-        if (i == start + 1)
-        {
-            runs.push_back(pages[start]);
-        }
-        else
-        {
-            auto& buf = buffers.emplace_back();
-            buf.reserve(end - pages[start].offset);
-            for (auto j = start; j < i; ++j)
-            {
-                buf.insert(buf.end(), pages[j].bytes.begin(), pages[j].bytes.end());
-            }
-            runs.push_back({pages[start].offset, buf});
-        }
-    }
-    for (auto run : runs)
-    {
-        times.page_bytes += run.bytes.size();
+        const auto size = static_cast<std::size_t>(end - pages[start].offset);
+        runs.emplace_back(std::span(pages).subspan(start, i - start), size);
+        times.page_bytes += size;
     }
     if (!runs.empty())
     {
-        times.span_bytes = runs.back().offset - runs.front().offset + runs.back().bytes.size();
+        times.span_bytes = runs.back().offset - runs.front().offset + runs.back().size;
+    }
+    const bool queued = queue_runs(runs);
+    std::vector<byte_buffer> buffers;
+    std::vector<auxiliary_page> serial;
+    if (!queued)
+    {
+        for (const auto& run : runs)
+        {
+            if (run.parts.size() == 1)
+            {
+                serial.push_back(run.parts.front());
+            }
+            else
+            {
+                auto& buf = buffers.emplace_back();
+                buf.reserve(run.size);
+                for (const auto& part : run.parts)
+                {
+                    buf.insert(buf.end(), part.bytes.begin(), part.bytes.end());
+                }
+                serial.push_back({run.offset, buf});
+            }
+        }
     }
     const byte_buffer invalid(page_size);
     auto members = std::make_shared<std::vector<member_times>>(devices.size());
@@ -763,7 +815,6 @@ void checkpoint_store::commit(std::span<const std::uint8_t> payload)
             );
         }
         times.invalidate_ns = timer.lap();
-        const bool queued = queue_runs(runs);
         phase(
             [&](storage_device& dev, std::size_t slot, member_times& sample, stage_timer& service)
             {
@@ -779,7 +830,7 @@ void checkpoint_store::commit(std::span<const std::uint8_t> payload)
                     }
                     return;
                 }
-                for (const auto& page : runs)
+                for (const auto& page : serial)
                 {
                     dev.write(media_size + page.offset, page.bytes);
                 }
@@ -789,7 +840,7 @@ void checkpoint_store::commit(std::span<const std::uint8_t> payload)
                 }
                 dev.flush();
                 sample.flush_ns = service.lap();
-                for (auto& page : std::views::reverse(runs))
+                for (auto& page : std::views::reverse(serial))
                 {
                     require(
                         std::ranges::equal(dev.read(media_size + page.offset, page.bytes.size()), page.bytes),

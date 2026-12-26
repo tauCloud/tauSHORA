@@ -92,3 +92,20 @@ gap, even when an earlier operation contributed to the wait.
 The comparison takes the matching fields from the first batch attaining
 `request_max_ms`, independently of the slowest sync. It converts the
 request times to milliseconds.
+
+### Checkpoint window accounting
+
+The [checkpoint writer](../src/meta/checkpoint_store.cpp) groups
+contiguous pages into runs of up to 1 MiB. For queued runs it now
+packs up to 32 runs or 1 MiB at a time into one aligned write buffer.
+Members share that immutable buffer until completion. Every member
+still flushes before the first readback. Verification uses separate
+read buffers and compares each page with its original data. A mismatch
+prevents certification. The serial path retains its merged buffers.
+
+The copy into the active window is part of `write_ns`. Earlier builds
+included the cost of merging all pages in `encode_ns` and then copied
+each window separately for each member. Compare the complete checkpoint
+time when crossing that change. The [regression](../tests/meta/checkpoint_store_test.cpp)
+corrupts the last byte of the second page in a run after the first
+32 runs, then checks all 384 keys of the prior publication after restart.
