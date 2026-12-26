@@ -1,0 +1,19 @@
+zones=51628 keys=211468288 pages_per_member=3373350 used_when_full=3356641 dirty_limit=16384 cache_pages=64 file_bytes=55271194624
+checkpoint=1 entries=1028096 seconds=4.05789 peak_kib=206492
+checkpoint=16 entries=16449536 seconds=44.9097 peak_kib=206828
+checkpoint=32 entries=32899072 seconds=98.0552 peak_kib=206828
+checkpoint=48 entries=49348608 seconds=169.355 peak_kib=206828
+checkpoint=64 entries=65798144 seconds=217.446 peak_kib=206828
+checkpoint=80 entries=82247680 seconds=260.377 peak_kib=206828
+checkpoint=96 entries=98697216 seconds=302.184 peak_kib=206828
+checkpoint=112 entries=115146752 seconds=342.963 peak_kib=206828
+checkpoint=128 entries=131596288 seconds=380.479 peak_kib=206828
+checkpoint=144 entries=148045824 seconds=422.768 peak_kib=206828
+checkpoint=160 entries=164495360 seconds=479.493 peak_kib=206828
+checkpoint=176 entries=180944896 seconds=547.257 peak_kib=206828
+checkpoint=192 entries=197394432 seconds=619.548 peak_kib=206828
+fill_s=658.189 checkpoints=207 peak_dirty=16323 page_bytes_written=55005380608 peak_kib=206828
+recover_s=278.697 radix_s=278.662 initial_peak_kib=988 peak_kib=8324 entries=211468288 used=3356641 bitmap_bytes=421672 cached=64 read_pages=3356641 height=4
+verified_keys=268 verify_s=1.70081
+	Maximum resident set size (kbytes): 206828
+	Exit status: 0

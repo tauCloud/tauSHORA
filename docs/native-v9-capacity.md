@@ -1,4 +1,4 @@
-# Native RAID v9 capacity on sparse HC620 geometry
+# Native RAID v9 capacity on HC620 geometry
 
 **All four layouts reached 51,628 logical zones.** Each reopened with the
 last zone full and the last stripe intact. The [capacity regression](../tests/array/v9_capacity_test.cpp)
@@ -69,6 +69,36 @@ writable reopen, last-zone fill, checkpoint, read-only reopen and checks.
   It leaves durable zero pages sparse. Neither RSS value predicts memory
   usage with all zones populated.
 
+## Dense checksum index
+
+A separate [file-backed experiment](../benchmarks/native-v9-checksums.cpp)
+tests the checksum arena at the same 51,628-zone limit. It calibrates
+the sizes and encoding against a real stripe written by a simulated
+native v9 RAID10 array, then generates deterministic values for every
+stripe. Four temporary files store replicas of the index. The production
+paged index, deferred captures, verified page writes and certificate
+store publish new roots. The last update changes both endpoints after
+all keys are occupied. A new process opens the files read-only, walks
+the reachable pages, reconstructs the allocator and checks values. It
+requests file-cache eviction via `POSIX_FADV_DONTNEED`. The OS may keep
+some pages resident.
+
+The [first full-size run](evidence/native-v9-checksums.log) used the
+index implementation at `d1e534b`. It filled 211,468,288 entries in
+658.19 s across 207 checkpoints. The largest dirty set was 16,323 pages
+against a 16,384-page budget. Recovery read 3,356,641 pages in 278.70 s
+with 64 cached pages, a 421,672-byte allocator bitmap and a peak RSS
+of 8,324 KiB. The value check covered 12 boundary and 256 seeded probes.
+These local storage timings exclude data stripes, the zone map, journal
+replay and any filesystem. A full native volume with all of those
+structures populated still needs a separate recovery test.
+
+[Regression tests](../tests/meta/paged_index_deferred_test.cpp) rotate
+the roots of a smaller dense index and verify every value after a torn
+page and an uncertified replacement. A single corrupt replica allows
+a read but fails strict scrub. Losing every copy of a reachable page
+prevents open.
+
 ## Reproduce
 
 Build the tests in release mode. Use the same filter for the default and
@@ -80,4 +110,17 @@ xmake f -m release --tests=y
 xmake shora_tests
 xmake run shora_tests "native v9 capacity"
 TAU_SHORA_V9_DENSE_LAST=1 xmake run shora_tests "native v9 capacity"
+```
+
+To reproduce the metadata test, use an existing scratch directory with
+at least 52 GiB free. The helper creates a private subdirectory and
+removes its four files on normal exit. A 64-zone smoke test needs
+much less space. Use `--all` for exhaustive value checks above 64 zones.
+
+```sh
+xmake f -m release --tests=y --benchmarks=y
+xmake shora_native_v9_checksums
+xmake run shora_native_v9_checksums "$SCRATCH" 64
+xmake run shora_native_v9_checksums "$SCRATCH" 51628 --all
+xmake run shora_tests "paged index deferred"
 ```

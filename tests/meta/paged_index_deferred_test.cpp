@@ -1,7 +1,7 @@
 // RFC 0023 S1-6: deferred paged_index publication (overlay, capture, checkpoint_durable, J6, the dirty
 // limit), the index part of fault matrix F5, and a golden digest of immediate-mode media.
 #include "../support/cases.hpp"
-#include "../support/fixtures.hpp"
+#include "../support/dense_index.hpp"
 
 #include <random>
 
@@ -167,6 +167,92 @@ void paired_lookup()
     );
     replay(*r.index, {{62, std::nullopt}, {65, c}});
     check(!r.index->get_pair(62) && r.index->get_pair(64) == pair{a, c}, "read-only replay shadows both leaves");
+}
+
+void dense_checksum_recovery()
+{
+    const auto g = dense_index::calibrate(4, 96);
+    test_rig rig(dense_index::layout, g.bytes());
+    {
+        auto store = rig.create();
+        const auto progress = dense_index::populate(store, g, [](const dense_index::progress&) {});
+        check(progress.checkpoints > 2 && progress.entries == g.keys, "dense index did not rotate checkpoints");
+    }
+
+    // Reopen without a warm index, then exercise an interrupted rewrite
+    // of the last leaf at full key occupancy.
+    const auto open = [&](test_rig& media, bool writable, auto run)
+    {
+        auto store = checkpoint_store::assemble(media.devices, writable);
+        paged_index index(store, 0, store.payload(), [&](const byte_buffer& root) { store.commit(root); }, g.cache);
+        index.set_publication(index_publication::deferred, g.dirty);
+        run(store, index);
+    };
+    const auto original = [&](checkpoint_store&, paged_index& index) { dense_index::verify(index, g.keys, true); };
+    const auto update = [&](checkpoint_store& store, paged_index& index)
+    {
+        apply(index, {{g.keys - 1, dense_index::value(g.keys - 1)}});
+        auto capture = value_or_throw(index.capture(store.sequence() + 1));
+        store.write_verified_pages(capture.pages);
+        return capture;
+    };
+
+    test_rig torn(rig);
+    bool cut = false;
+    try
+    {
+        open(
+            torn,
+            true,
+            [&](checkpoint_store& store, paged_index& index)
+            {
+                torn.scheduler->plan = fault_plan{torn.scheduler->events, fault_kind::torn, 1024};
+                update(store, index);
+            }
+        );
+    }
+    catch (const power_cut_event&)
+    {
+        cut = true;
+    }
+    check(cut, "dense checksum fault missed the write");
+    auto interrupted = torn.fork(power_cut_policy::persist_all);
+    open(interrupted, false, original);
+
+    std::uint64_t offset = 0;
+    open(
+        rig,
+        true,
+        [&](checkpoint_store& store, paged_index& index)
+        {
+            auto capture = update(store, index);
+            auto uncertified = rig.fork(power_cut_policy::persist_all);
+            open(uncertified, false, original);
+            offset = checkpoint_store::media_size + capture.pages.front().offset;
+            store.commit(capture.root);
+            index.checkpoint_durable(capture);
+        }
+    );
+
+    // One damaged replica permits read recovery but must fail a strict
+    // scrub. Losing all copies of the reachable page must fail assembly.
+    rig.media.front()->bytes.at(offset) ^= 1;
+    rig.restart();
+    open(
+        rig,
+        false,
+        [&](checkpoint_store&, paged_index& index)
+        {
+            check(index.get(g.keys - 1) == dense_index::value(g.keys - 1), "lost the certified replacement");
+            rejects([&] { index.scrub(); });
+        }
+    );
+    for (std::size_t i = 1; i < rig.media.size(); ++i)
+    {
+        rig.media[i]->bytes.at(offset) ^= 1;
+    }
+    rig.restart();
+    refuses(errc::unavailable, [&] { open(rig, false, [](checkpoint_store&, paged_index&) {}); });
 }
 
 void deferred_api_rules()
@@ -759,6 +845,7 @@ std::uint64_t immediate_media_digest()
 void paged_index_deferred_tests()
 {
     paired_lookup();
+    dense_checksum_recovery();
     deferred_api_rules();
     deferred_capture_endings();
     deferred_slot_retirement();
