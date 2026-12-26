@@ -1,5 +1,8 @@
 # S6 · Close traffic and FUSE waits on four Linux zoned devices
 
+The [packed write follow-up](s6-packed-linux.md) tests deferral on
+random staged publications with matched before and after builds.
+
 [中文](s6-zoned-results.zh-CN.md) · [Protocol](s6-zoned.md) ·
 [Archive](../benchmarks/results/s6-zoned.jsonl.gz) ·
 [Per interval](../benchmarks/results/s6-zoned.csv) ·

@@ -1,5 +1,7 @@
 # S6 · 四个 Linux 模拟分区盘上的关区开销和等待时间
 
+后续[打包写入对照](s6-packed-linux.zh-CN.md)使用同一套流程测量随机写延迟关区的效果。
+
 [English](s6-zoned-results.md) · [试验方法](s6-zoned.md) ·
 [原始记录](../benchmarks/results/s6-zoned.jsonl.gz) ·
 [分轮明细](../benchmarks/results/s6-zoned.csv) ·

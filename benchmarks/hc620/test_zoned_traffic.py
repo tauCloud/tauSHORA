@@ -54,6 +54,22 @@ class Replay(unittest.TestCase):
                 self.assertLess(writes["defer"]["zone_close"], writes["base"]["zone_close"])
                 self.assertLess(writes["group"]["data_write"], writes["defer"]["data_write"])
 
+    def test_packed_closes(self):
+        old, new = (self.check_archive("s6-packed-" + tag, "shorafs-t1") for tag in ("old", "new"))
+        for before, after in zip(old, new, strict=True):
+            label = tuple(before[k] for k in ("layout", "mode", "phase"))
+            self.assertEqual(label, tuple(after[k] for k in ("layout", "mode", "phase")))
+            _, mode, phase = label
+            if phase == "seq-write":
+                for field in ("zone_close", "zone_report", "data_write"):
+                    self.assertEqual(before[field], after[field], (label, field))
+            elif phase.startswith("randwrite") and mode in ("defer", "group"):
+                # The timed jobs complete different numbers of I/Os. Compare
+                # exact rates, including the ramp in both counters.
+                for field in ("zone_close", "zone_report"):
+                    self.assertLess(after[field] * before["callbacks"],
+                                    before[field] * after["callbacks"], (label, field))
+
 
 if __name__ == "__main__":
     unittest.main()

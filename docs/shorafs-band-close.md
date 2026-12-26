@@ -1,5 +1,8 @@
 # Deferred member CLOSE for leased shoraFS writes
 
+The [72 paired Linux trials](s6-packed-linux.md) measure packed writes
+and check sequential CLOSE and REPORT counts across four layouts.
+
 Use `--pipeline-writes --defer-band-close` on a writable Format 3 mount
 over native v9. The default keeps the previous CLOSE schedule. This
 experiment needs no append window or additional payload buffer.
