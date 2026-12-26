@@ -262,14 +262,27 @@ def stripe_staging(directory):
             require(f"format={version}" in report, "wrong filesystem format")
 
         check_format(2)
+        split = ["--split-cache-bytes", "1048576"]
+        rejected = subprocess.run([fs, "mount", "files", point, *split, *members], capture_output=True, timeout=15)
+        require(rejected.returncode > 0, "format 2 accepted a split cache")
         for _ in range(2):
             subprocess.run([fs, "grow", "files", "--metadata-pages", "512", *members], check=True)
             check_format(2)
         for _ in range(2):
             subprocess.run([fs, "upgrade", "files", *members], check=True)
             check_format(3)
-        with mounted(fs, members, point):
+        for flags in (["--split-cache-bytes", "0"], ["--split-cache-bytes", str(2**30+1)], split*2,
+                      ["--read-only", *split]):
+            rejected = subprocess.run([fs, "mount", "files", point, *flags, *members], capture_output=True, timeout=15)
+            require(rejected.returncode > 0, "invalid split-cache option accepted")
+        split_log = root / "split.log"
+        with split_log.open("xb") as log, mounted(fs, members, point, *split, stats=log):
             require(path.read_bytes() == b"z" * 4096 + data[4096:], "upgraded bytes")
+            with (point / "proof").open("wb", buffering=0) as handle:
+                handle.write(b"a" * 131072)
+                os.fsync(handle.fileno())
+                os.pwrite(handle.fileno(), b"b" * 4096, 4096)
+                os.fsync(handle.fileno())
             for item, mode in ((point, 0o700), (path, 0o600)):
                 st = item.stat()
                 require((st.st_uid, st.st_gid, st.st_mode & 0o7777) == (os.geteuid(), os.getegid(), mode),
@@ -277,7 +290,12 @@ def stripe_staging(directory):
             with path.open("ab", buffering=0) as handle:
                 handle.write(b"v3")
                 os.fsync(handle.fileno())
+        split_stats = json.loads(split_log.read_text().splitlines()[-1])
+        require(0 < split_stats["split_cache_bytes"] <= 1048576 and split_stats["split_cache_hits"] > 0
+                and split_stats["split_cache_rejects"] == 0, "split cache inactive")
         with mounted(fs, members, point, "--read-only"):
+            require((point / "proof").read_bytes() == b"a" * 4096 + b"b" * 4096 + b"a" * 122880,
+                    "split hint affected cold recovery")
             require(path.read_bytes() == b"z" * 4096 + data[4096:] + b"v3", "lost append after migration")
         print("PASS explicit growth and upgrade, retry, attributes and HDD-only remount")
 

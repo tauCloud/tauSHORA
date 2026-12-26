@@ -66,7 +66,7 @@ void four_members()
     }
 }
 
-void large_extent()
+void large_extent(bool cache)
 {
     native_rig rig({raid_layout::mirror, 2}, 4096);
     resize_zones(rig, 2048);
@@ -94,6 +94,10 @@ void large_extent()
         stripe_array array(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
         shora_fs fs(array, "vol", mode::mount);
         const auto ino = fs.lookup("long")->ino;
+        if (cache)
+        {
+            fs.configure_split_cache(128_KiB);
+        }
         const auto mounted = fs.tree_stats();
         check(mounted.payload_read == 0 && mounted.proofs_read == 11, "metadata-only mount and bounded proof chain");
         check(
@@ -106,6 +110,17 @@ void large_extent()
             fs.collect() && fs.stats().relocated == 4_MiB && fs.stats().live == expected.size(),
             "GC publishes a large extent across device requests"
         );
+        if (cache)
+        {
+            const auto start = fs.tree_stats();
+            fs.write(ino, 140_KiB, byte_buffer(4_KiB, 0x63));
+            std::fill_n(expected.begin() + 140_KiB, 4_KiB, 0x63);
+            check(
+                fs.tree_stats().split_cache_hits == start.split_cache_hits + 1
+                    && fs.tree_stats().payload_read == start.payload_read,
+                "verified GC copy did not warm destination split hints"
+            );
+        }
         check(fs.read(ino, 0, expected.size()) == expected, "preserve checksums through GC");
         for (unsigned i = 0; i < 96; ++i)
         {
@@ -235,7 +250,7 @@ void sparse_tree()
     check(!check_empty.entry_count(), "no leaked tree slots");
 }
 
-void exhausted_split()
+void exhausted_split(bool cache)
 {
     native_rig rig({raid_layout::mirror, 2}, 4096);
     resize_zones(rig, 64);
@@ -246,6 +261,10 @@ void exhausted_split()
         // 32 pages provide 768 slots. The source inode, attributes, extent
         // and proof occupy four, then 382 empty files consume the rest.
         shora_fs fs(array, "vol", mode::format, 32, 3);
+        if (cache)
+        {
+            fs.configure_split_cache(4_KiB);
+        }
         auto ino = fs.create("file").ino;
         fs.write(ino, 0, expected);
         for (unsigned i = 0; i < 382; ++i)
@@ -461,7 +480,7 @@ void packed_splice()
     check(fs.read(2, 0, expected.size()) == expected, "packed tree survives scratch loss and a missing mirror");
 }
 
-void cuts(bool packed)
+void cuts(bool packed, bool cache)
 {
     native_rig base({raid_layout::mirror, 2}, 4096);
     resize_zones(base, 64);
@@ -498,6 +517,11 @@ void cuts(bool packed)
                 )
             );
         }
+        if (cache)
+        {
+            fs.configure_split_cache(4_KiB);
+            check(fs.read(2, 0, before.size()) == before, "warm split proof fault image");
+        }
         auto& scheduler = *rig.metadata.scheduler;
         auto start = scheduler.events;
         if (plan)
@@ -514,6 +538,7 @@ void cuts(bool packed)
         fs.sync();
         check(!packed || fs.staging_stats().packed_runs == 1, "packed split uses one publication");
         synced = true;
+        check(!cache || fs.tree_stats().split_cache_hits == (packed ? 2U : 1U), "cached split bypassed hints");
         array.checkpoint();
         return scheduler.events - start;
     };
@@ -559,17 +584,22 @@ void cuts(bool packed)
 void shorafs_tree_tests()
 {
     four_members();
-    large_extent();
+    large_extent(false);
+    large_extent(true);
     split_steps();
     sparse_tree();
-    exhausted_split();
+    exhausted_split(false);
+    exhausted_split(true);
     corruption();
     if (!per_request_durability)
     {
         direct_after_tier_loss();
         packed_splice();
-        cuts(false);
-        cuts(true);
+        for (bool cache : {false, true})
+        {
+            cuts(false, cache);
+            cuts(true, cache);
+        }
     }
 }
 } // namespace tau::shora::test

@@ -37,6 +37,16 @@ void padding(decoder& d)
 }
 } // namespace
 
+void shora_fs::configure_split_cache(std::size_t bytes)
+{
+    if (bytes)
+    {
+        require_writable();
+        require(format_version() == 3, errc::unsupported, "split cache requires shoraFS Format 3");
+    }
+    tree_stats_.split_cache_bytes = split_.configure(bytes);
+}
+
 encoder shora_fs::encode_tree(std::uint64_t ino, const extent& run)
 {
     encoder e;
@@ -188,6 +198,30 @@ struct shora_fs::extent_tree
         }
     }
 
+    // Keep the existing streaming CRC as the authority. At each page
+    // boundary remove the previous CRC's contribution to obtain a hint
+    // without a second pass over the payload.
+    static std::uint32_t page_checksums(
+        std::uint32_t crc,
+        std::span<const std::uint8_t> data,
+        std::span<std::uint32_t> hints
+    )
+    {
+        if (hints.empty())
+        {
+            return extend_crc32c(crc, data);
+        }
+        require(hints.size() * page == data.size(), errc::corrupt, "invalid split proof span");
+        for (auto& hint : hints)
+        {
+            const auto before = crc;
+            crc = extend_crc32c(crc, data.first(page));
+            hint = crc ^ advance(before, page);
+            data = data.subspan(page);
+        }
+        return crc;
+    }
+
     byte_buffer checked(const extent& run, const states& cuts, std::size_t first, std::size_t last) const
     {
         fs.validate_extent(run, fs.array_.report_volume_zone(fs.volume_, run.lba / fs.zone_length_));
@@ -195,6 +229,7 @@ struct shora_fs::extent_tree
         {
             auto bytes = fs.read_tree_blocks(run.lba, run.physical());
             require(crc32c(bytes) == run.crc, errc::corrupt, "bad tree extent checksum");
+            fs.split_.remember(run.lba / fs.sectors_, run.generation, bytes);
             return bytes;
         }
         const auto start = boundary(run, first);
@@ -203,12 +238,28 @@ struct shora_fs::extent_tree
         for (auto i = first; i < last; ++i)
         {
             auto part = std::span(bytes).subspan(boundary(run, i) - start, boundary(run, i + 1) - boundary(run, i));
-            require(extend_crc32c(cuts.at(i), part) == cuts.at(i + 1), errc::corrupt, "bad tree extent checkpoint");
+            std::array<std::uint32_t, region_size / page> scratch{};
+            auto hints = std::span(scratch).first(fs.split_.enabled() ? part.size() / page : 0);
+            require(
+                page_checksums(cuts.at(i), part, hints) == cuts.at(i + 1),
+                errc::corrupt,
+                "bad tree extent checkpoint"
+            );
+            auto first_page = run.lba / fs.sectors_ + (boundary(run, i) - run.offset) / page;
+            for (auto crc : hints)
+            {
+                fs.split_.put(first_page++, run.generation, crc);
+            }
         }
         return bytes;
     }
 
-    static void extend(states& cuts, std::uint64_t logical, std::span<const std::uint8_t> bytes)
+    static void extend(
+        states& cuts,
+        std::uint64_t logical,
+        std::span<const std::uint8_t> bytes,
+        std::span<std::uint32_t> hints = {}
+    )
     {
         auto crc = cuts.back();
         if (logical % region_size && cuts.size() > 1)
@@ -218,7 +269,9 @@ struct shora_fs::extent_tree
         while (!bytes.empty())
         {
             auto count = std::min(bytes.size(), region_size - logical % region_size);
-            crc = extend_crc32c(crc, bytes.first(count));
+            const auto pages = hints.empty() ? 0 : count / page;
+            crc = page_checksums(crc, bytes.first(count), hints.first(pages));
+            hints = hints.subspan(pages);
             cuts.push_back(crc);
             logical += count;
             bytes = bytes.subspan(count);
@@ -261,7 +314,8 @@ struct shora_fs::extent_tree
     {
         states cuts;
         byte_buffer data{};
-        std::uint64_t start = 0;
+        std::uint64_t start = 0, verified = UINT64_MAX;
+        std::array<std::uint32_t, region_size / page + 1> prefixes{};
     };
 
     std::uint32_t prefix(const extent& run, split_source& source, std::uint64_t pos) const
@@ -278,6 +332,35 @@ struct shora_fs::extent_tree
         }
         if (source.data.empty() || start < source.start || pos > source.start + source.data.size())
         {
+            if (fs.split_.enabled())
+            {
+                // A complete split interval fits in one fixed array, even
+                // when disjoint updates cut it at several page boundaries.
+                const auto at = (pos - start) / page;
+                if (source.verified == start)
+                {
+                    return source.prefixes.at(at);
+                }
+                fs.validate_extent(run, fs.array_.report_volume_zone(fs.volume_, run.lba / fs.zone_length_));
+                source.verified = UINT64_MAX;
+                source.prefixes[0] = source.cuts.at(i);
+                const auto count = (boundary(run, i + 1) - start) / page;
+                const auto outcome = fs.split_.resolve(
+                    run.lba / fs.sectors_ + (start - run.offset) / page,
+                    run.generation,
+                    std::span(source.prefixes).first(count + 1),
+                    source.cuts.at(i + 1),
+                    advance
+                );
+                if (outcome == detail::split_cache::result::hit)
+                {
+                    ++fs.tree_stats_.split_cache_hits;
+                    source.verified = start;
+                    return source.prefixes.at(at);
+                }
+                ++fs.tree_stats_.split_cache_misses;
+                fs.tree_stats_.split_cache_rejects += outcome == detail::split_cache::result::rejected;
+            }
             source.data = checked(run, source.cuts, i, i + 1);
             source.start = run.proof == none ? run.offset : start;
         }
@@ -822,6 +905,19 @@ void shora_fs::replace_tree(
 
     // Merge consecutive device-sized pieces into a single checksum tree
     // record. A previous sequential append can be extended from its CRC.
+    struct pending_proof
+    {
+        std::uint64_t lba, generation;
+        std::size_t pages;
+    };
+
+    std::vector<pending_proof> pending;
+    std::vector<std::uint32_t> checksums;
+    if (split_.enabled())
+    {
+        pending.reserve(plan.size());
+        checksums.reserve(payload.size() / page);
+    }
     auto offset = first;
     for (std::size_t i = 0; i < plan.size();)
     {
@@ -859,7 +955,16 @@ void shora_fs::replace_tree(
                 run.length += prev->length;
             }
         }
-        extent_tree::extend(cuts, offset, packed ? piece.bytes : payload.subspan(offset - first, count));
+        const auto data = packed ? piece.bytes : payload.subspan(offset - first, count);
+        const auto before = checksums.size();
+        if (split_.enabled())
+        {
+            // Use the incoming physical address, even when a prior extent
+            // is kept as a prefix of this larger mapping.
+            pending.push_back({lba, run.generation, count / page});
+            checksums.resize(before + count / page);
+        }
+        extent_tree::extend(cuts, offset, data, std::span(checksums).subspan(before));
         stage(run, cuts);
         offset += count;
     }
@@ -881,6 +986,14 @@ void shora_fs::replace_tree(
     else
     {
         tx.publish(plan);
+    }
+    auto hint = checksums.begin();
+    for (const auto& part : pending)
+    {
+        for (std::size_t i = 0; i < part.pages; ++i)
+        {
+            split_.put(part.lba / sectors_ + i, part.generation, *hint++);
+        }
     }
     for (const auto& run : added)
     {

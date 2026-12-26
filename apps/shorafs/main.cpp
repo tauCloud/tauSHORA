@@ -839,6 +839,7 @@ int main(int argc, char** argv)
         int first = op == "mount" ? 4 : 3;
         std::size_t cache_bytes = 16_MiB;
         std::size_t index_pages = 0;
+        std::size_t split_bytes = 0;
         bool automatic = true;
         bool merge_flushes = false;
         bool batch_appends = false;
@@ -890,6 +891,16 @@ int main(int argc, char** argv)
             else if (op != "mount")
             {
                 throw error(errc::invalid, "invalid member option");
+            }
+            else if (option == "--split-cache-bytes" && first < argc)
+            {
+                const auto value = number(argv[first++]);
+                require(
+                    !split_bytes && value >= 4_KiB && value <= 1024_MiB,
+                    errc::invalid,
+                    "expected one --split-cache-bytes in [4096,1073741824]"
+                );
+                split_bytes = static_cast<std::size_t>(value);
             }
             else if (option == "--admin" && first < argc)
             {
@@ -1016,7 +1027,7 @@ int main(int argc, char** argv)
             "MEMBERS... "
             "or shorafs mount ID "
             "DIRECTORY [--linux] [--read-only] [--admin SOCKET] [--tier FILE] [--tier-direct] [--tier-random] "
-            "[--index-cache-pages N] [--stage NEW_FILE BYTES] "
+            "[--index-cache-pages N] [--split-cache-bytes N] [--stage NEW_FILE BYTES] "
             "[--stripe-stage "
             "NEW_FILE BYTES] "
             "[--batch-appends|--pipeline-writes] "
@@ -1046,6 +1057,11 @@ int main(int argc, char** argv)
             const auto version = header.u32();
             require(version >= 1 && version <= 3, errc::unsupported, "unknown shoraFS format");
             require(version != 1 || op == "mount", errc::read_only, "format 1 is read-only");
+            require(
+                !split_bytes || (version == 3 && !read_only),
+                errc::invalid,
+                "--split-cache-bytes requires writable Format 3"
+            );
             if (version == 1 || read_only)
             {
                 require(
@@ -1129,6 +1145,7 @@ int main(int argc, char** argv)
                     external->enable_random_fills();
                 }
                 fs.configure_cache(cache_bytes, automatic, external);
+                fs.configure_split_cache(split_bytes);
                 if (!scratch.empty())
                 {
                     fs.enable_staging(direct_cache_file::create_scratch(scratch, scratch_bytes));
@@ -1142,24 +1159,27 @@ int main(int argc, char** argv)
                 auto s = fs.staging_stats();
                 auto p = fs.stats();
                 const auto io = array.concurrency_stats();
+                const auto tree = fs.tree_stats();
                 auto r = external ? external->stats() : record_cache::statistics{};
                 std::cerr << R"({"workers":)" << frontend.workers << R"(,"read_ahead_bytes":)" << frontend.read_ahead
-                          << R"(,"read_ahead_hits":)" << window.hits << R"(,"read_ahead_fills":)" << window.fills
-                          << R"(,"read_ahead_served":)" << window.served << R"(,"read_ahead_peak":)" << window.peak
-                          << R"(,"read_ahead_fallbacks":)" << window.fallbacks << R"(,"gc_reads":)" << p.gc_reads
-                          << R"(,"gc_extents":)" << p.gc_extents << R"(,"gc_dense_turns":)" << p.gc_dense_turns
-                          << R"(,"gc_paced_turns":)" << p.gc_paced_turns << R"(,"gc_stream_turns":)" << p.stream_turns
-                          << R"(,"gc_spare_writes":)" << p.gc_spare_writes << R"(,"dirty":)" << s.dirty << R"(,"peak":)"
-                          << s.peak << R"(,"staged":)" << s.staged << R"(,"replaced":)" << s.replaced << R"(,"bypass":)"
-                          << s.bypass << R"(,"dirty_hits":)" << s.hits << R"(,"drained":)" << s.drained << R"(,"runs":)"
-                          << s.runs << R"(,"proactive":)" << s.proactive << R"(,"pressure":)" << s.pressure
-                          << R"(,"failures":)" << s.failures << R"(,"filled":)" << s.filled
-                          << R"(,"bypass_overwrites":)" << s.bypass_overwrites << R"(,"packed_runs":)" << s.packed_runs
-                          << R"(,"packed_ranges":)" << s.packed_ranges << R"(,"stripe_staged_bytes":)"
-                          << io.stripe_staged_bytes << R"(,"stripe_bypass_bytes":)" << io.stripe_bypass_bytes
-                          << R"(,"stripe_stage_errors":)" << io.stripe_stage_errors << R"(,"stripe_stage_busy":)"
-                          << io.stripe_stage_busy << R"(,"stripe_stage_corrupt":)" << io.stripe_stage_corrupt
-                          << R"(,"stripe_pressure_drains":)" << io.stripe_pressure_drains
+                          << R"(,"split_cache_bytes":)" << tree.split_cache_bytes << R"(,"split_cache_hits":)"
+                          << tree.split_cache_hits << R"(,"split_cache_misses":)" << tree.split_cache_misses
+                          << R"(,"split_cache_rejects":)" << tree.split_cache_rejects << R"(,"read_ahead_hits":)"
+                          << window.hits << R"(,"read_ahead_fills":)" << window.fills << R"(,"read_ahead_served":)"
+                          << window.served << R"(,"read_ahead_peak":)" << window.peak << R"(,"read_ahead_fallbacks":)"
+                          << window.fallbacks << R"(,"gc_reads":)" << p.gc_reads << R"(,"gc_extents":)" << p.gc_extents
+                          << R"(,"gc_dense_turns":)" << p.gc_dense_turns << R"(,"gc_paced_turns":)" << p.gc_paced_turns
+                          << R"(,"gc_stream_turns":)" << p.stream_turns << R"(,"gc_spare_writes":)" << p.gc_spare_writes
+                          << R"(,"dirty":)" << s.dirty << R"(,"peak":)" << s.peak << R"(,"staged":)" << s.staged
+                          << R"(,"replaced":)" << s.replaced << R"(,"bypass":)" << s.bypass << R"(,"dirty_hits":)"
+                          << s.hits << R"(,"drained":)" << s.drained << R"(,"runs":)" << s.runs << R"(,"proactive":)"
+                          << s.proactive << R"(,"pressure":)" << s.pressure << R"(,"failures":)" << s.failures
+                          << R"(,"filled":)" << s.filled << R"(,"bypass_overwrites":)" << s.bypass_overwrites
+                          << R"(,"packed_runs":)" << s.packed_runs << R"(,"packed_ranges":)" << s.packed_ranges
+                          << R"(,"stripe_staged_bytes":)" << io.stripe_staged_bytes << R"(,"stripe_bypass_bytes":)"
+                          << io.stripe_bypass_bytes << R"(,"stripe_stage_errors":)" << io.stripe_stage_errors
+                          << R"(,"stripe_stage_busy":)" << io.stripe_stage_busy << R"(,"stripe_stage_corrupt":)"
+                          << io.stripe_stage_corrupt << R"(,"stripe_pressure_drains":)" << io.stripe_pressure_drains
                           << R"(,"stripe_timed_drains":)" << io.stripe_timed_drains << R"(,"stripe_stage_reads":)"
                           << io.stripe_stage_reads << R"(,"stripe_stage_writes":)" << io.stripe_stage_writes
                           << R"(,"stripe_stage_used_bytes":)" << io.stripe_stage_used_bytes

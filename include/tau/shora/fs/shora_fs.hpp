@@ -1,6 +1,7 @@
 #pragma once
 #include <tau/shora/array/stripe_array.hpp>
 #include <tau/shora/cache/file_cache.hpp>
+#include <tau/shora/fs/split_cache.hpp>
 
 #include <array>
 #include <condition_variable>
@@ -128,12 +129,16 @@ public:
     std::optional<file> stat(std::uint64_t ino) const;
     std::size_t extent_count(std::uint64_t ino) const;
 
+    // Format 3 only. Zero (default) disables volatile 4 KiB split proofs.
+    void configure_split_cache(std::size_t bytes);
+
     struct tree_statistics
     {
         std::uint64_t nodes_read = 0, proofs_read = 0, payload_read = 0;
         std::uint64_t slot_hits = 0, slot_loads = 0;
         std::uint32_t max_height = 0;
         std::size_t overlap_bitmap_bytes = 0;
+        std::uint64_t split_cache_hits = 0, split_cache_misses = 0, split_cache_rejects = 0, split_cache_bytes = 0;
     };
 
     tree_statistics tree_stats() const
@@ -366,6 +371,7 @@ private:
     static encoder encode_tree(std::uint64_t ino, const extent& run);
     struct extent_tree;
     mutable tree_statistics tree_stats_;
+    detail::split_cache split_;
 
     struct verified_slot
     {

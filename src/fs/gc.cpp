@@ -689,6 +689,7 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive)
         {
             tx.publish(std::span(&piece, 1));
         }
+        split_.remember(pos / sectors_, zones[dest].generation, pack);
         counters_.gc_publish_us +=
             std::chrono::duration_cast<std::chrono::microseconds>(timer::now() - publishing).count();
         for (std::size_t i = 0; i < replacements.size(); ++i)

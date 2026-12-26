@@ -257,6 +257,11 @@ native checksum tree from the first recovery read. Each defaults to 64
 decoded pages. Values from 1 through 65,536 are accepted. This RAM
 budget is independent of file pages, stripe read-ahead and Optane.
 
+On a writable Format 3 mount, [`--split-cache-bytes 67108864`](s6-split-cache.md)
+reserves up to 64 MiB of volatile per-page checksums. Small overwrites can
+use them to split an existing extent after matching its on-disk checkpoint.
+The option accepts 4 KiB through 1 GiB. Omit it to keep this cache disabled.
+
 Use an existing regular file on the mounted volume. In the second terminal,
 set `file` to its path and put `shorafs` on PATH. This example assumes
 at least 8 KiB of file data.
