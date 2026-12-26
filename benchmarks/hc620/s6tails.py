@@ -1,6 +1,9 @@
 """Verify and summarize the optional per-job S6 latency and cache evidence."""
 
 import argparse
+import csv
+import io
+import math
 from pathlib import Path
 
 import s6report as report
@@ -16,6 +19,42 @@ def _phases(row, metric):
             return "—"
         return str(value) if metric == "n" else f"{value:.3f}"
     return " / ".join(format_cell(row[k + "_" + metric]) for k in ("slat", "clat", "lat"))
+
+
+def progress_floor(n, depth, wall_ms, longest_clat_ms, p50_ms):
+    """Lower bound conditional on half the latencies reaching half the median bin."""
+    if depth == 1 or p50_ms <= 0:
+        return 0
+    # Across all slots we can spend at most this much time outside the
+    # longest completion interval, allowing for the wall clock tolerance.
+    # Drop any lifetimes crossing either end, even if counted twice.
+    outside = depth * max(0, wall_ms + 1 - longest_clat_ms)
+    if outside >= (n // 2) * (p50_ms / 2):
+        return 0
+    return max(0, n // 2 - 2 * depth - math.ceil(outside / (p50_ms / 2)))
+
+
+def overlap_csv(directory, *, final=False):
+    """Expose the calculation inputs for verified jobs with phase data."""
+    samples, _, _, phases = report.load(directory, final=final, with_tails=True)
+    verified = {r["name"]: r for r in samples if r["status"] == "verified"}
+    stream = io.StringIO()
+    writer = csv.writer(stream, lineterminator="\n")
+    writer.writerow(("name", "qd", "lat_n", "runtime_ms", "wall_ms", "p50_ms", "lat_max_ms", "clat_max_ms",
+                     "slat_at_peak_clat_us_upper", "within_peak_clat_lower"))
+    for r in phases:
+        job = verified.get(r["name"])
+        if job is None:
+            continue
+        # The operation with max clat has lat <= max lat. Its submission
+        # time is bounded even when the two maxima refer to distinct I/Os.
+        # A submission that predates the end of the ramp may be absent
+        # from the separate slat population. Do not cap it at slat_max.
+        slat_us = (r["lat_max_ms"] - r["clat_max_ms"]) * 1000
+        count = progress_floor(r["lat_n"], r["qd"], job["wall_ms"], r["clat_max_ms"], job["p50_ms"])
+        writer.writerow((r["name"], r["qd"], r["lat_n"], job["runtime_ms"], job["wall_ms"], job["p50_ms"],
+                         r["lat_max_ms"], r["clat_max_ms"], f"{slat_us:.3f}", count))
+    return stream.getvalue()
 
 
 def render(directory, *, final=False):
@@ -60,12 +99,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("archive", type=Path)
     parser.add_argument("--final", action="store_true", help="require the complete final archive")
+    parser.add_argument("--overlap-csv", action="store_true",
+                        help="report conditional progress bounds during the longest completion interval")
     actions = parser.add_mutually_exclusive_group()
-    actions.add_argument("--output", type=Path, help="create a new Markdown file")
+    actions.add_argument("--output", type=Path, help="create a new report file")
     actions.add_argument("--check", type=Path, help="verify an existing report byte for byte")
     args = parser.parse_args()
     try:
-        text = render(args.archive, final=args.final)
+        text = (overlap_csv if args.overlap_csv else render)(args.archive, final=args.final)
         if args.check:
             if args.check.read_bytes() != text.encode("utf8"):
                 parser.error("Report differs from verified evidence")

@@ -144,6 +144,23 @@ class Archive(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "elapsed group time"):
             a.ingest(self.jobs, self.checks)
 
+    def test_long_latency_across_ramp(self):
+        jobs, _ = build()
+        rec = jobs[4]  # One 4 KiB QD32 random reader, 61 s measured, 74 s wall.
+        job = rec["job"]
+        lat = rec["raw"]["jobs"][0]["read"]["lat_ns"]
+        # Completions from the 10 s ramp can exceed directional runtime.
+        lat.update(mean=3_100_000, max=68_000_000_000)
+        row, _ = a.measurement(rec, job)
+        self.assertGreater(row["max_ms"], row["runtime_ms"])
+        # A request cannot outlive the process, exceed its population
+        # sum, or contribute to more aggregate time than QD allows.
+        for maximum, mean in [(75_000_000_000, 3_100_000), (68_000_000_000, 1_000_000),
+                              (68_000_000_000, 90_000_000)]:
+            lat.update(mean=mean, max=maximum)
+            with self.subTest(maximum=maximum, mean=mean), self.assertRaisesRegex(ValueError, "latency"):
+                a.measurement(rec, job)
+
     def test_bad_inputs(self):
         jobs, checks = build()
         first = jobs[0]

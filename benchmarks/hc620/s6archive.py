@@ -236,6 +236,12 @@ def measurement(record, job):
     # reports directional runtime rounded to whole milliseconds.
     ramp_ms = 1000 * int(job["options"].get("ramp_time", 0))
     require(wall + 1 >= result["runtime_ms"] + ramp_ms, "fio time exceeds process interval")
+    # A completion can include time before the ramp ended. Bound it by
+    # the whole process, with the same 1 ms slack as the duration check.
+    # The matrix uses one fio job. At most QD request lifetimes overlap.
+    total_ms = result["mean_ms"] * result["latency_ios"]
+    require(result["max_ms"] <= wall + 1 and result["max_ms"] <= total_ms + 1
+            and total_ms <= (wall + 1) * job["qd"], "impossible fio latency for process interval")
     kept = retain(record["raw"], job)
     require(s.parse(job, kept, wall_ms=wall, post_sync_ms=sync) == result, "redaction changed result")
     result.update(zip(COUNTERS, delta(before, after)))

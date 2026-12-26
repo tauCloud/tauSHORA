@@ -1,6 +1,7 @@
 """Phase counter regression tests with standalone synthetic traces."""
 
 import ast
+import csv
 import gzip
 import json
 import subprocess
@@ -105,10 +106,34 @@ class Tails(unittest.TestCase):
         self.assertFalse((self.out / "tails.csv").exists())
         self.assertEqual(report.load(self.out, with_tails=True)[-1], [])
         self.assertIn("缺失值不按零", s6tails.render(self.out))
+        self.assertEqual(len(s6tails.overlap_csv(self.out).splitlines()), 1)
         self.replay()
         (self.out / "tails.csv").write_text("unexpected")
         with self.assertRaises(report.ReportError):
             report.load(self.out)
+
+    def test_boundaries_of_peak(self):
+        floor = s6tails.progress_floor
+        # Half the 201 requests take at least 5 ms. Four may span the
+        # boundaries and two can fit in the 2 * (100 + 1 - 96) ms outside.
+        self.assertEqual(floor(201, 2, 100, 96, 10), 94)
+        self.assertEqual(floor(201, 2, 100, 95.999, 10), 93)
+        self.assertEqual(floor(201, 2, 100, 96, 0), 0)
+        self.assertEqual(floor(201, 1, 100, 96, 10), 0)
+        self.assertEqual(floor(4, 2, 100, 99, 10), 0)
+        self.assertEqual(floor(201, 2, 100, 1, 0.1), 0)
+
+    def test_overlap_csv(self):
+        self.publish(fixture())
+        data = list(csv.DictReader(s6tails.overlap_csv(self.out).splitlines()))
+        self.assertEqual(len(data), 6)
+        for row in data:
+            self.assertEqual(int(row["within_peak_clat_lower"]), 0)
+            self.assertAlmostEqual(float(row["slat_at_peak_clat_us_upper"]),
+                                   (float(row["lat_max_ms"]) - float(row["clat_max_ms"])) * 1000)
+        (self.out / "tails.csv").write_text("unverified")
+        with self.assertRaises(report.ReportError):
+            s6tails.overlap_csv(self.out)
 
     def test_raw_phase_binding(self):
         rec = build()[0][0]

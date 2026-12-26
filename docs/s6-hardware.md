@@ -206,7 +206,12 @@ total latency. Sample counts may differ across the warmup boundary.
 Means, P99s and maxima belong to their own populations. Adding the two
 maxima cannot identify the slowest request. Completion includes time
 spent waiting for the final event. It cannot locate a filesystem lock
-or a drive queue without another trace. The ≥2,000 ms percentage is
+or a drive queue without another trace. An I/O started during the 10 s
+random ramp can outlast the 60 s measured interval. Check the maximum
+against the whole fio process, including ramp. With one job the sum
+of the sampled total latencies (mean times sample count) must cover
+the maximum and cannot exceed queue depth times process duration.
+The archive allows 1 ms of timing slack. The ≥2,000 ms percentage is
 the bucket from fio, rounded by fio. Keep post-write `fdatasync` separate.
 
 ```sh
@@ -220,3 +225,38 @@ and low IOPS samples. The random-read tier fills, eligible requests and
 hits include ramp time. Filling a clean cache record does not count as
 a cache hit. Older archives lacking phase data replay unchanged and the
 table reports that the information is unavailable.
+
+### Did all work stop during the slowest completion?
+
+```sh
+python3 benchmarks/hc620/s6tails.py docs/evidence/s6-hc620 --overlap-csv
+```
+
+The optional CSV covers verified jobs with phase counters. The submission
+time of the operation with the longest completion interval is at most the
+difference between the total and completion maxima. This bound works even
+if they belong to different operations. A submission during ramp can be
+missing from the measured submission histogram.
+
+For one fio job, let `D` denote the queue depth, `N` the number of
+observed total latencies, `W` the process duration plus 1 ms, and `C` the
+longest completion interval. Assume at least `floor(N/2)` requests took
+at least `T = total_p50 / 2`. This deliberately allows for histogram
+rounding. Outside that interval the slots have at most `D × (W − C)`
+milliseconds available in aggregate. At most `D` lifetimes can straddle
+each endpoint. A conservative lower bound on other requests started and
+completed inside the interval is therefore
+`max(0, floor(N/2) − 2D − ceil(D × (W − C) / T))`. Zero is inconclusive.
+The bound assumes the single-job queue limit and the stated median-bin
+condition. It does not recover individual timestamps or prove that the
+device made continuous progress throughout the interval.
+
+In repetition one, six of eight shoraFS sequential reads had a maximum
+total latency within 2.1 ms of the workload runtime. Their lower bounds
+were 15,795–16,043 other completions. For example, RAID6 with T1 recorded
+83,935.833 ms in the longest completion and at most 13.472 µs in that
+operation's submission. The bound is 16,002 other completions. A stall
+lasting that entire time across all requests is inconsistent with this
+model. Shorter device pauses, starvation of one callback and delayed
+completion delivery remain possible. The [timing windows](shorafs-request-stats.md)
+can help separate these effects in a dedicated run.
