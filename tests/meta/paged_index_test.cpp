@@ -104,8 +104,132 @@ static void evict_lookup_path()
     check(index.stats().reads > warm.reads, "scrub skipped checked pages");
 }
 
+// The first 1 MiB recovery window normally goes to member zero. Removing
+// it must redistribute entire windows before issuing any leaf reads.
+static void degraded_leaf_runs()
+{
+    constexpr std::size_t base = checkpoint_store::media_size;
+    constexpr std::size_t page = paged_index::page_size;
+    constexpr unsigned leaves = 640;
+    test_rig rig({raid_layout::raid6, 4}, base + 768 * page);
+    {
+        paged_index index(rig.create(), std::uint64_t{leaves} * 64, 768);
+        for (unsigned first = 0; first < leaves; first += 64)
+        {
+            std::array<paged_index::index_change, 64> changes{};
+            for (unsigned i = 0; i < changes.size(); ++i)
+            {
+                changes[i] = {std::uint64_t{first + i} * 64, index_value(first + i)};
+            }
+            index.apply(changes);
+        }
+    }
+
+    enum class fault
+    {
+        none,
+        io,
+        short_run,
+        corrupt
+    };
+    std::uint64_t first_leaf = 0;
+    const auto reopen = [&](const std::vector<unsigned>& present, fault failure)
+    {
+        std::size_t singles = 0;
+        std::set<unsigned> readers;
+        bool injected = false;
+        std::vector<std::shared_ptr<storage_device>> devices;
+        // Discovery order differs from the certified member order.
+        for (const auto slot : std::views::reverse(present))
+        {
+            auto dev = std::make_shared<parallel_metadata_device>(rig.media[slot]);
+            dev->on_auxiliary_read = [&, slot](std::uint64_t at, std::size_t& len)
+            {
+                if (len == page)
+                {
+                    ++singles;
+                    return;
+                }
+                const auto window = (at - base) / 1_MiB;
+                check(!readers.empty() || !window, "missing first bulk leaf window");
+                check(
+                    len > page && len <= 1_MiB && slot == present[window % present.size()],
+                    "bulk leaf read not striped over present members"
+                );
+                readers.insert(slot);
+                if (!window)
+                {
+                    first_leaf = at;
+                    if (failure == fault::io)
+                    {
+                        injected = true;
+                        throw error(errc::io, "unreadable leaf run");
+                    }
+                    if (failure == fault::short_run)
+                    {
+                        injected = true;
+                        --len;
+                    }
+                }
+            };
+            devices.push_back(std::move(dev));
+        }
+        paged_index index(checkpoint_store::assemble(devices, false), 768);
+        const auto stats = index.stats();
+        check(stats.entries == leaves && stats.used_pages >= leaves, "bulk leaf recovery count");
+        const auto branches = stats.used_pages - leaves;
+        if (failure == fault::none)
+        {
+            check(
+                singles == branches && readers.size() == std::min<std::size_t>(3, present.size()),
+                "degraded recovery fell back to individual leaf reads"
+            );
+            if (present.size() == rig.media.size())
+            {
+                index.scrub();
+            }
+        }
+        else if (failure == fault::corrupt)
+        {
+            check(singles > branches && singles <= branches + 2, "bad leaf forced an entire run retry");
+            // Only on a complete roster is a scrub failure evidence of
+            // corruption independent of missing members.
+            if (present.size() == rig.media.size())
+            {
+                rejects([&] { index.scrub(); });
+            }
+        }
+        else
+        {
+            check(injected && singles > branches + 128, "failed leaf run did not retry individual pages");
+        }
+        for (unsigned i = 0; i < leaves; ++i)
+        {
+            check(index.get(std::uint64_t{i} * 64) == index_value(i), "leaf lost during recovery");
+        }
+    };
+    reopen({1, 2, 3}, fault::none);
+    reopen({1, 3}, fault::none);
+    reopen({1, 3}, fault::io);
+    reopen({1, 3}, fault::short_run);
+    check(first_leaf >= base, "first leaf run was never submitted");
+    reopen({0, 1, 2, 3}, fault::none);
+    rig.media[1]->bytes.at(first_leaf) ^= 1;
+    reopen({1, 3}, fault::corrupt);
+    rig.media[1]->bytes.at(first_leaf) ^= 1;
+    rig.media.front()->bytes.at(first_leaf) ^= 1;
+    reopen({0, 1, 2, 3}, fault::corrupt);
+    for (unsigned i = 1; i < rig.media.size(); ++i)
+    {
+        rig.media[i]->bytes.at(first_leaf) ^= 1;
+    }
+    rig.restart();
+    rejects([&] { paged_index index(checkpoint_store::assemble(rig.devices, false)); });
+}
+
 void cold_metadata_replica_distribution()
 {
+    degraded_leaf_runs();
     test_rig rig({raid_layout::raid5, 4}, checkpoint_store::media_size + std::size_t{128} * paged_index::page_size);
     {
         paged_index index(rig.create(), 4096, 128, 1);

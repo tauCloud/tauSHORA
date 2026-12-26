@@ -849,6 +849,20 @@ std::uint64_t paged_index::walk(bool strict, std::vector<std::uint64_t>& seen) c
 
 std::uint64_t paged_index::recover_leaves(std::span<page_visit> leaves) const
 {
+    // Use certified slot order even when devices were discovered in a
+    // different order. A known missing member must not turn every window
+    // assigned to that slot into hundreds of individual replica reads.
+    const auto& members = store_.members();
+    std::vector<std::uint32_t> present;
+    present.reserve(members.size());
+    for (std::uint32_t i = 0; i < members.size(); ++i)
+    {
+        if (store_.knows_device(members[i]))
+        {
+            present.push_back(i);
+        }
+    }
+    require(!present.empty(), errc::unavailable, "no index replicas available");
     std::sort(leaves.begin(), leaves.end(), [](const auto& a, const auto& b) { return a.ref.slot < b.ref.slot; });
     std::uint64_t count = 0;
     while (!leaves.empty())
@@ -867,7 +881,7 @@ std::uint64_t paged_index::recover_leaves(std::span<page_visit> leaves) const
             {
                 const std::size_t pages = leaves[n - 1].ref.slot - first + 1;
                 bytes = store_.read_auxiliary(
-                    (first / (1_MiB / page_size)) % store_.config().members,
+                    present[(first / (1_MiB / page_size)) % present.size()],
                     offset_ + static_cast<std::uint64_t>(first) * page_size,
                     pages * page_size
                 );
@@ -879,7 +893,7 @@ std::uint64_t paged_index::recover_leaves(std::span<page_visit> leaves) const
             }
             catch (const error&)
             {
-                // A missing member or failed extent falls back to per-page replica reads.
+                // A failed extent still falls back to verified per-page replica reads.
                 bytes.clear();
             }
         }

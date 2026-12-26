@@ -833,7 +833,8 @@ public:
         return dev.size();
     }
 
-    std::function<void(std::uint64_t, std::size_t)> on_auxiliary_read;
+    // A fault probe may shorten the requested range to simulate a short read.
+    std::function<void(std::uint64_t, std::size_t&)> on_auxiliary_read;
     mutable std::atomic<unsigned> auxiliary_reads{0};
 
     byte_buffer read(std::uint64_t pos, std::size_t len) const override

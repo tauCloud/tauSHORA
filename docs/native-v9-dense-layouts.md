@@ -61,6 +61,24 @@ checks verified data reconstruction through the redundancy limit,
 then rejection with one more bad unit. For RAID6 this includes loss
 of both data units of stripe zero, requiring both P and Q.
 
+## Reading the index after losing members
+
+Recovery sorts up to 65,536 leaves by slot and groups nearby pages into
+reads of at most 1 MiB. Earlier builds assigned each run to one of the
+original member slots. A missing slot forced a separate replica lookup
+for every page in the run. The new selection distributes runs over
+present replicas in the certified slot order, independent of discovery
+order. A short read or I/O error still retries individual pages. Each
+page must pass the normal decoder. One corrupt leaf retries that leaf
+alone. Strict scrub continues to visit every copy.
+
+The [batched metadata I/O regression](../tests/meta/paged_index_test.cpp)
+populates 640 leaves over three windows on four-member RAID6. It removes
+slot 0, then slots 0 and 2, and assembles the survivors in reverse order.
+The clean runs allow individual reads for internal nodes only. The test
+also injects a failed transfer, a one-byte short read and corrupt copies,
+compares all 640 keys and rejects loss of the last valid replica.
+
 ## Scope of the software runs
 
 The [matrix log](evidence/native-v9-dense-layouts.log) covers 1, 3, 64
