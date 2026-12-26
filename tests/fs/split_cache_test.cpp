@@ -33,7 +33,7 @@ void cache_lines()
     );
     check(fold(8) == cache::result::miss, "zone generation ignored");
     auto bad = data;
-    bad.back() ^= 1;
+    bad.at(64_KiB - 1) ^= 1;
     hints.remember(15, 7, bad);
     check(fold(7) == cache::result::rejected, "first pages accepted before end-to-end CRC validation");
     hints.configure(128);
