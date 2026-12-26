@@ -154,6 +154,26 @@ public:
     }
 
     std::vector<file> list(std::uint64_t parent = root) const;
+    bool directory_empty(std::uint64_t ino) const;
+
+    // Serialized by the owner like list(). The handle identifies one
+    // open view. Offset zero includes "." and "..". Advance by the
+    // number actually consumed, even when the page only partly fits.
+    struct directory_entry
+    {
+        std::uint64_t ino = 0;
+        bool directory = false;
+        std::string name;
+    };
+
+    void open_directory(std::uint64_t ino, std::uint64_t handle);
+    void close_directory(std::uint64_t ino, std::uint64_t handle) noexcept;
+    void read_directory(
+        std::uint64_t ino,
+        std::uint64_t handle,
+        std::uint64_t offset,
+        std::vector<directory_entry>& out
+    ) const;
     std::optional<file> lookup(const std::string& name, std::uint64_t parent = root) const;
     static std::int64_t unix_ns();
     static attributes initial_attributes(std::uint32_t uid, std::uint32_t gid, std::uint32_t mode);
@@ -635,6 +655,10 @@ private:
     free_slots free_;
     std::map<std::uint64_t, inode> nodes_;
     std::set<std::reference_wrapper<const file>, name_order> names_;
+
+    struct directory_view;
+    std::map<std::pair<std::uint64_t, std::uint64_t>, std::shared_ptr<directory_view>> views_;
+    void preserve_directory(std::uint64_t parent, const std::string& name);
 
     static bool valid_name(const std::string& name);
     static std::uint32_t first_run(const inode& item);

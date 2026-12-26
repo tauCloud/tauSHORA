@@ -52,6 +52,36 @@ def pending_write(fs, root, members, point):
                 "cache loss changed overwritten content")
 
 
+def directory_snapshots(point):
+    folder = point / "directory-cookies"
+    folder.mkdir()
+    # More than one libc readdir buffer. Mutate names beyond its first read.
+    names = [f"{i:03}" + "x" * 252 for i in range(260)]
+    for name in names:
+        (folder / name).touch()
+    expected = [(name, (folder / name).stat().st_ino) for name in names]
+
+    def pairs(entries):
+        return [(entry.name, entry.inode()) for entry in entries]
+
+    with os.scandir(folder) as first, os.scandir(folder) as second:
+        begin = pairs([next(first)])
+        other = pairs([next(second)])
+        os.replace(folder / names[192], folder / names[256])
+        (folder / names[192]).mkdir()
+        (folder / names[193]).unlink()
+        (folder / names[193]).touch()
+        (folder / "new").touch()
+        require(begin + pairs(first) == expected, "directory changed after rename or same-name reuse")
+        require(other + pairs(second) == expected, "second directory snapshot changed")
+    with os.scandir(folder) as entries:
+        current = pairs(entries)
+    require([name for name, _ in current] == names + ["new"], "fresh directory order")
+    require(current[256][1] == expected[192][1] and current[192][1] != expected[192][1]
+            and current[193][1] != expected[193][1], "stale inode after replacement")
+    require((folder / names[192]).is_dir(), "stale type after replacement")
+
+
 def exercise(point):
     uid, gid = os.geteuid(), os.getegid()
     require(snapshot(point)[:3] == (uid, gid, 0o700), "format owner and mode")
@@ -130,6 +160,7 @@ def run(directory):
         subprocess.run([cli, "native-volume-create", "files", "3", *members], check=True)
         subprocess.run([fs, "mkfs", "files", "--format", "3", *members], check=True)
         with mounted(fs, members, point) as daemon:
+            directory_snapshots(point)
             expected = exercise(point)
             daemon.kill()
             require(daemon.wait(timeout=10) == -9, "expected daemon kill")

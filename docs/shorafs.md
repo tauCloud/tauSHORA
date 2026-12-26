@@ -428,8 +428,10 @@ and the [NAS simulation](shorafs-pacing.md). Linux members reject
 - No links or xattrs. Formats 1 and 2 report the mounting user's IDs,
   directory mode 0700 and file mode 0600. Only format 3 persists these
   attributes. Unlink and replacement of an open file return EBUSY.
-  An open directory holds a listing snapshot. Formats 1 and 2 keep
-  all extent records in RAM.
+  Open directories share [paged listing snapshots](shorafs-directory.md)
+  until the namespace changes. A long-lived handle can retain every old
+  name if changes span all pages. Formats 1 and 2 keep all extent records
+  in RAM.
 - Direct FUSE I/O bypasses the page cache. Ordinary writes may be volatile.
   Use file fsync, rename, then fsync the affected directories for durable
   replacement. With staging, sync drains pending updates before the native

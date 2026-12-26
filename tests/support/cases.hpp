@@ -135,6 +135,7 @@ void filesystem_attributes();
 void shorafs_format3_tests();
 void shorafs_growth_tests();
 void shorafs_tree_tests();
+void shorafs_directory_tests();
 void shorafs_split_cache_tests();
 void shorafs_fsck_tests();
 void shorafs_verify_tests();

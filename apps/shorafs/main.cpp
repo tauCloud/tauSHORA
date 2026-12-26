@@ -41,7 +41,6 @@ struct mount_state
     shora_fs& fs;
     fs_maintenance maintenance;
     std::map<fuse_ino_t, unsigned> open;
-    std::map<std::uint64_t, std::vector<shora_fs::file>> listings;
     fs_read_ahead window;
     cli::fair_requests* fair = nullptr;
     cli::request_stats* stats = nullptr;
@@ -602,7 +601,7 @@ fuse_lowlevel_ops operations()
                 {
                     return fuse_reply_err(req, ENOTDIR);
                 }
-                if (!state.fs.list(f->ino).empty())
+                if (!state.fs.directory_empty(f->ino))
                 {
                     return fuse_reply_err(req, ENOTEMPTY);
                 }
@@ -627,27 +626,24 @@ fuse_lowlevel_ops operations()
                 {
                     return fuse_reply_err(req, ENOTDIR);
                 }
-                // Per-open snapshots keep getdents offsets stable across renames.
-                auto files = state.fs.list(ino);
-                files.insert(files.begin(), {{ino, 0, ".", ino, true}, {self->parent, 0, "..", ino, true}});
                 fi->fh = ++state.handle;
-                state.listings.emplace(fi->fh, std::move(files));
+                state.fs.open_directory(ino, fi->fh);
                 int rc = fuse_reply_open(req, fi);
                 if (rc < 0)
                 {
-                    state.listings.erase(fi->fh);
+                    state.fs.close_directory(ino, fi->fh);
                 }
                 return rc;
             }
         );
     };
-    ops.releasedir = [](fuse_req_t req, fuse_ino_t, fuse_file_info* fi)
+    ops.releasedir = [](fuse_req_t req, fuse_ino_t ino, fuse_file_info* fi)
     {
         request(
             req,
             [&](mount_state& state)
             {
-                state.listings.erase(fi->fh);
+                state.fs.close_directory(ino, fi->fh);
                 fuse_reply_err(req, 0);
             },
             false,
@@ -664,19 +660,33 @@ fuse_lowlevel_ops operations()
                 {
                     return fuse_reply_err(req, EINVAL);
                 }
-                const auto& files = state.listings.at(fi->fh);
                 std::vector<char> buf(size);
                 std::size_t used = 0;
-                for (std::size_t i = off; i < files.size() && used < size; ++i)
+                std::vector<shora_fs::directory_entry> files;
+                bool full = false;
+                while (!full && used < size)
                 {
-                    const auto& file = files[i];
-                    auto st = attributes(state.fs, file);
-                    auto n = fuse_add_direntry(req, buf.data() + used, size - used, file.name.c_str(), &st, i + 1);
-                    if (n > size - used)
+                    state.fs.read_directory(ino, fi->fh, off, files);
+                    if (files.empty())
                     {
                         break;
                     }
-                    used += n;
+                    for (const auto& file : files)
+                    {
+                        // Plain fuse_add_direntry only consumes the inode and type.
+                        struct stat st{};
+                        st.st_ino = file.ino;
+                        st.st_mode = file.directory ? S_IFDIR : S_IFREG;
+                        const auto n =
+                            fuse_add_direntry(req, buf.data() + used, size - used, file.name.c_str(), &st, off + 1);
+                        if (n > size - used)
+                        {
+                            full = true;
+                            break;
+                        }
+                        ++off;
+                        used += n;
+                    }
                 }
                 if (used)
                 {
@@ -845,7 +855,7 @@ fuse_lowlevel_ops operations()
                     {
                         return fuse_reply_err(req, victim->directory ? EISDIR : ENOTDIR);
                     }
-                    if (victim->directory && !state.fs.list(victim->ino).empty())
+                    if (victim->directory && !state.fs.directory_empty(victim->ino))
                     {
                         return fuse_reply_err(req, ENOTEMPTY);
                     }
@@ -1013,7 +1023,7 @@ fs_read_ahead::statistics serve(
     bool physical
 )
 {
-    mount_state state{fs, fs_maintenance(fs), {}, {}, fs_read_ahead(options.read_ahead)};
+    mount_state state{fs, fs_maintenance(fs), {}, fs_read_ahead(options.read_ahead)};
     state.trace = options.trace;
     state.fair = options.fair.get();
     state.stats = options.stats.get();

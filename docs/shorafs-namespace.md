@@ -182,8 +182,8 @@ permissions, all three timestamps and all file contents.
   For 65,536 short files, RW mount raised the process peak by 27.39 MiB
   originally and 24.58 MiB after the change. Enumerating and verifying
   that directory raised the latter peak by another 20.92 MiB. The
-  benchmark calls the library directly. FUSE holds a separate full
-  listing for each open directory to keep offsets stable across renames.
+  benchmark calls the library directly. FUSE now uses [paged directory
+  views](shorafs-directory.md) to preserve offsets across renames.
 * The object counts include the payload file. Each non-root inode has
   one name entry. Short names use two slots and 255-byte names use
   seven. The payload adds a single extent. All runs used a 1 KiB
@@ -210,7 +210,7 @@ restart. Preserve bounded parent-chain validation and keep
 the independent final GC scan before zone reset. Preserve existing
 slot ownership and physical overlap checks.
 
-Large directory handles also need paged snapshots with stable cookies,
-including across rename and unlink. The current list API materializes
-all children. Until those paths and scratch loss are tested, neither
-the namespace nor directory enumeration has a fixed memory budget.
+The FUSE cursor shares unchanged views and saves pages before edits.
+A pinned view can still accumulate a full set of old names. The C++
+list API materializes all children. Neither the namespace nor directory
+enumeration has a fixed memory budget.

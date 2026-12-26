@@ -69,6 +69,33 @@ class Namespace(unittest.TestCase):
             if key[1]:
                 self.assertLess(slots[key]["mount_heap_delta_bytes"], shared[key]["mount_heap_delta_bytes"])
 
+    def test_paginated_directories(self):
+        phases = (("open", 1), ("open", 8), ("open", 16), ("scan", 16),
+                  ("replace", 16), ("rescan", 16), ("close", 0))
+        with (ROOT / "s4-directory-cursors.csv").open(newline="") as src:
+            table = csv.reader(src, strict=True)
+            self.assertEqual(next(table), "layout empty_files policy phase open_handles baseline_heap_bytes "
+                             "heap_delta_bytes elapsed_us".split())
+            for count in (1024, 8192, 65536):
+                for names in ("short", "long"):
+                    cost = {}
+                    for mode in ("eager", "cursor"):
+                        baseline = None
+                        for phase, handles in phases:
+                            layout, size, policy, label, opened, heap, delta, elapsed = next(table)
+                            self.assertEqual((layout, int(size), policy, label, int(opened)),
+                                             (names, count, mode, phase, handles))
+                            self.assertGreater(int(heap), 0)
+                            self.assertGreaterEqual(int(elapsed), 0)
+                            self.assertGreater(int(delta), 0)
+                            baseline = baseline or int(heap)
+                            self.assertEqual(int(heap), baseline)
+                            cost[mode, phase, handles] = int(delta)
+                        self.assertGreater(cost[mode, "rescan", 16], cost[mode, "close", 0])
+                    # A measured property of the archive, not a limit on any allocator.
+                    self.assertLess(cost["cursor", "open", 16], cost["eager", "open", 1])
+            self.assertEqual(list(table), [])
+
     def test_parent_walk(self):
         control = self.verify(ROOT / "s4-namespace-slots.csv")
         order = ("old", "new", "new", "old", "new", "old", "old", "new")

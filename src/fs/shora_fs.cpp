@@ -105,6 +105,7 @@ shora_fs::file shora_fs::add(
     item.version = checked_add(transaction_, 1);
     const auto inserted = nodes.emplace(f.ino, std::move(item)).first;
     names.insert(std::cref(inserted->second.info));
+    preserve_directory(parent, name);
     publish_namespace(tx, parent);
     nodes_.merge(nodes);
     names_.merge(names);
@@ -128,8 +129,7 @@ void shora_fs::detach(edit& tx, std::uint64_t ino, inode* moving)
     const auto& old = nodes_.at(ino);
     if (old.info.directory)
     {
-        auto child = names_.lower_bound(key{ino, {}});
-        require(child == names_.end() || child->get().parent != ino, errc::invalid, "directory not empty");
+        require(directory_empty(ino), errc::invalid, "directory not empty");
     }
     auto before = nodes_.upper_bound(ino);
     if (before == nodes_.end())
@@ -169,6 +169,7 @@ void shora_fs::forget_inode(std::uint64_t ino)
 
 void shora_fs::remove(const std::string& name, std::uint64_t parent, bool is_dir)
 {
+    preserve_directory(parent, name);
     drain_append();
     edit tx(*this);
     const auto f = require_value(lookup(name, parent), errc::invalid, "missing entry");
@@ -192,6 +193,8 @@ void shora_fs::rmdir(const std::string& name, std::uint64_t parent)
 
 void shora_fs::rename(const std::string& from, const std::string& to, std::uint64_t parent, std::uint64_t dest)
 {
+    preserve_directory(parent, from);
+    preserve_directory(dest, to);
     drain_append();
     edit tx(*this);
     require(valid_name(to), errc::invalid, "invalid target");

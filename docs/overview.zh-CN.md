@@ -101,7 +101,9 @@ RAID0、RAID10、RAID5、RAID6 分别提供 50.418、25.209、37.813、25.209 Ti
 [Format 3](rfcs/0041-shorafs-format3.md) 通过 `shorafs mkfs ID --format 3` 显式选择，新建默认仍用 Format 2。
 已有卷可以离线增长末尾元数据区，再用 `upgrade` 构建影子记录并切换根。普通挂载不会自动转换。
 [分页 extent 树](shorafs-tree.md)支持最长 8 MiB 连续区间和局部校验，挂载仍需扫描映射元数据，
-目录和 inode 常驻内存。[权限和时间戳](shorafs-attributes.md)随卷保存。整组成员换路径、打乱顺序并移除缓存后，
+目录和 inode 常驻内存。FUSE 的[目录快照](shorafs-directory.md)按 64 项分页。
+同一目录内容未变时，多次打开可共享一份视图。若修改遍及每一页，旧句柄仍可能保留全部旧名称。
+[权限和时间戳](shorafs-attributes.md)随卷保存。整组成员换路径、打乱顺序并移除缓存后，
 [两次独立启动](whole-array-portability.md)在两种可写格式、四种布局上均能先只读核验再读写重挂。双物理机搬迁另验。
 
 `--stripe-stage` 单独暂存 RAID 部分条带，整条带直写。同步成功后，HDD 上的受保护日志可恢复未满条带。
