@@ -683,7 +683,7 @@ void shora_fs::validate()
         auto& f = item.info;
         require(
             valid_name(f.name) && f.size <= INT64_MAX && (!f.directory || !f.size)
-                && names_.emplace(key{f.parent, f.name}, ino).second,
+                && names_.insert(std::cref(f)).second,
             errc::corrupt,
             "bad or duplicate file"
         );

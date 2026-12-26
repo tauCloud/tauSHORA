@@ -54,6 +54,13 @@ class Namespace(unittest.TestCase):
             if key[0] == "long":
                 self.assertLess(tight[key]["mount_heap_delta_bytes"], base[key]["mount_heap_delta_bytes"])
 
+    def test_single_name_per_inode(self):
+        tight, shared = (self.verify(ROOT / f"s4-namespace-{variant}.csv") for variant in ("tight", "shared"))
+        for key in shared:
+            self.assertEqual(tight[key]["used_pages"], shared[key]["used_pages"])
+            if key[1]:
+                self.assertLess(shared[key]["mount_heap_delta_bytes"], tight[key]["mount_heap_delta_bytes"])
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -1,9 +1,10 @@
 # Format 3 mount memory by file count
 
 **Mount memory still grows with the namespace.** With 65,536 empty files
-and one 4 KiB payload, writable mount retained 24.30 MiB of extra heap
-for short names and 59.42 MiB for 255-byte names in the reduced build.
-The latter previously needed 73.47 MiB. This experiment isolates file
+and one 4 KiB payload, writable mount retained 21.34 MiB of extra heap
+for short names and 39.51 MiB for 255-byte names in the
+[shared index build](#one-name-per-inode). The latter originally needed
+73.47 MiB. This experiment isolates file
 count from extent count. See the [extent study](shorafs-tree.md) for
 the cost of adding mappings to one file.
 
@@ -39,7 +40,7 @@ RW also initializes the write history and file cache. RO uses check
 mode and verifies the payload during mount. RW verifies it on access.
 
 The [loader](../src/fs/format.cpp) retains an inode for every live record.
-The directory index duplicates the name in its parent/name key. Each
+Both loaders above duplicated the name in the parent/name key. Each
 inode owns a vector of attribute and continuation slots. The reduced
 loader reserves the name length from the one-byte field once, avoiding
 excess string capacity after decoding multiple continuation records.
@@ -47,6 +48,34 @@ Its temporary connectivity set records only directories. A parent has
 to exist and be a directory before it can end a walk. Cycle detection,
 name uniqueness, slot ownership, padding, checksums and all extent
 checks still run. The encoding and namespace capacity are unchanged.
+
+## One name per inode
+
+The [third run](../benchmarks/results/s4-namespace-shared.csv) uses
+the reduced loader with a directory index referencing the file in
+the inode map. The name can change its storage when a write publishes
+updated file information. The file object stays at the same address.
+Comparisons borrow the characters only while comparing keys. Lookup
+and directory enumeration copy the visible result for the caller.
+
+Create prepares both nodes before publication. A successful rename
+removes the target key before releasing the victim, extracts the
+source key, changes its parent and name, and inserts the original
+node again. Failure before publication leaves the directory index
+unchanged. Format 2 and 3 regressions cover replacement, writes,
+truncation, name reuse, earlier directory snapshots and simulated
+cache loss on both sides of sync.
+
+| Shape at 65,536 empty files | RO MiB | RW MiB | RW savings from reduced loader |
+|---|---:|---:|---:|
+| Short | 21.08 | 21.34 | 12.21% |
+| Long | 39.26 | 39.51 | 33.51% |
+| Nested | 26.38 | 26.64 | 12.13% |
+
+The same GCC procedure recompiled all filesystem objects with the new
+private index type. All 26 combinations retained their on-disk slot
+and page counts. Run the [archive checks](../benchmarks/test_shorafs_namespace.py)
+with `python3 -m unittest discover -s benchmarks -p test_shorafs_namespace.py`.
 
 ## Reproduction and interpretation
 

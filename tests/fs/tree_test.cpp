@@ -9,6 +9,94 @@ namespace
 {
 using mode = shora_fs::mode;
 
+// The directory index borrows each inode's file object. Exercise both
+// inline names and heap strings across storage changes and node reuse.
+void namespace_keys(unsigned version)
+{
+    v9_rig rig({raid_layout::raid10, 4}, 12, 128_MiB, {4096, 512, 512, 0, 0});
+    auto array = rig.create(8);
+    array->create_volume("keys", 8);
+    shora_fs fs(*array, "keys", mode::format, 384, version);
+    const auto left = fs.mkdir("left").ino;
+    const auto right = fs.mkdir("right").ino;
+    const std::string prefix(254, 'x');
+    const std::string large = prefix + "b";
+    auto input = large;
+    const auto ino = fs.create(input, left).ino;
+    input.assign(255, 'z');
+    const auto victim = fs.create("z", right).ino;
+    const auto retained = fs.create(large, right).ino;
+    fs.create(prefix + "a", left);
+    fs.create(prefix + "c", left);
+    const byte_buffer data(4096, 0x52);
+    fs.write(ino, 0, data);
+    fs.sync();
+    const auto snapshot = fs.list(left);
+    check(snapshot.size() == 3 && snapshot[1].ino == ino, "namespace order and caller name lifetime");
+
+    const auto verify = [&](const shora_fs& mounted, bool renamed)
+    {
+        const auto a = mounted.list(left);
+        const auto b = mounted.list(right);
+        const auto owner = renamed ? right : left;
+        const auto active = renamed ? "z" : large;
+        check(a.size() == (renamed ? 2U : 3U) && b.size() == 2, "namespace size after replacement");
+        check(a.front().name == prefix + "a" && a.back().name == prefix + "c", "adjacent long names");
+        check(b.front().ino == retained && b.back().ino == (renamed ? ino : victim), "destination order");
+        check(
+            mounted.lookup(large, left).has_value() != renamed && mounted.stat(victim).has_value() != renamed,
+            "victim identity"
+        );
+        const auto f = mounted.lookup(active, owner);
+        check(f && f->parent == owner && f->ino == ino && f->size == data.size(), "moved file key");
+        check(mounted.read(ino, 0, data.size()) == data, "moved file data");
+    };
+
+    rejects([&] { fs.rename(large, "right", left, shora_fs::root); });
+    verify(fs, false);
+    const auto move = [&](bool forward)
+    {
+        std::string dest = forward ? "z" : large;
+        fs.rename(forward ? large : "z", dest, forward ? left : right, forward ? right : left);
+        dest.assign(255, 'y');
+    };
+    move(true);
+    verify(fs, true);
+    // A power cut may see either complete namespace before sync. Once
+    // synced, only the replacement and its original data may remain.
+    for (const bool barrier : {false, true})
+    {
+        if (barrier)
+        {
+            fs.sync();
+        }
+        auto cut = rig.fork(power_cut_policy::drop_all);
+        auto opened = cut.open(false);
+        shora_fs cold(*opened, "keys", mode::check);
+        verify(cold, barrier || !cold.lookup(large, left));
+    }
+    for (unsigned i = 0; i < 16; ++i)
+    {
+        move(false);
+        fs.write(ino, 4096, data);
+        const auto longer = fs.lookup(large, left);
+        check(longer && longer->size == 8192 && !fs.lookup("z", right), "cross-directory name after write");
+        fs.truncate(ino, 4096);
+        const auto shorter = fs.lookup(large, left);
+        check(shorter && shorter->size == 4096, "long name after truncate");
+        move(true);
+        fs.create(large, left);
+        fs.unlink(large, left);
+        verify(fs, true);
+    }
+    check(snapshot[1].name == large && snapshot[1].parent == left, "earlier listing owns its names");
+    fs.unlink("z", right);
+    fs.unlink(large, right);
+    fs.rmdir("right");
+    const auto again = fs.mkdir("right").ino;
+    check(again != right && fs.list(again).empty(), "recreated directory has no stale entries");
+}
+
 void namespace_recovery()
 {
     using shape = namespace_image::shape;
@@ -1294,6 +1382,8 @@ void cuts(bool packed, bool cache, bool crossing = false, bool cache_edits = fal
 
 void shorafs_tree_tests()
 {
+    namespace_keys(2);
+    namespace_keys(3);
     namespace_recovery();
     append_windows();
     four_members();

@@ -7,6 +7,8 @@
 #include <condition_variable>
 #include <functional>
 #include <map>
+#include <set>
+#include <string_view>
 
 namespace tau::shora
 {
@@ -374,7 +376,36 @@ private:
         std::uint32_t tree_root = none;
     };
 
-    using key = std::pair<std::uint64_t, std::string>;
+    // The inode map owns the file objects for their entire indexed
+    // lifetime. Writes may replace the string's storage. Borrow the
+    // object itself and take a view only for the duration of a comparison.
+    using key = std::pair<std::uint64_t, std::string_view>;
+
+    struct name_order
+    {
+        using is_transparent = void;
+
+        static key view(const file& f) noexcept
+        {
+            return {f.parent, f.name};
+        }
+
+        bool operator()(const file& lhs, const file& rhs) const noexcept
+        {
+            return view(lhs) < view(rhs);
+        }
+
+        bool operator()(const file& lhs, key rhs) const noexcept
+        {
+            return view(lhs) < rhs;
+        }
+
+        bool operator()(key lhs, const file& rhs) const noexcept
+        {
+            return lhs < view(rhs);
+        }
+    };
+
     using change = paged_index::index_change;
 
     struct append
@@ -567,7 +598,7 @@ private:
 
     free_slots free_;
     std::map<std::uint64_t, inode> nodes_;
-    std::map<key, std::uint64_t> names_;
+    std::set<std::reference_wrapper<const file>, name_order> names_;
 
     static bool valid_name(const std::string& name);
     static std::uint32_t first_run(const inode& item);

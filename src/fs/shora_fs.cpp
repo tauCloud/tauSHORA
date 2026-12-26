@@ -45,9 +45,9 @@ std::vector<shora_fs::file> shora_fs::list(std::uint64_t parent) const
 {
     directory(parent);
     std::vector<file> out;
-    for (auto it = names_.lower_bound({parent, {}}); it != names_.end() && it->first.first == parent; ++it)
+    for (auto it = names_.lower_bound(key{parent, {}}); it != names_.end() && it->get().parent == parent; ++it)
     {
-        out.push_back(visible(nodes_.at(it->second).info));
+        out.push_back(visible(it->get()));
     }
     return out;
 }
@@ -55,12 +55,12 @@ std::vector<shora_fs::file> shora_fs::list(std::uint64_t parent) const
 std::optional<shora_fs::file> shora_fs::lookup(const std::string& name, std::uint64_t parent) const
 {
     directory(parent);
-    auto it = names_.find({parent, name});
+    auto it = names_.find(key{parent, name});
     if (it == names_.end())
     {
         return {};
     }
-    return visible(nodes_.at(it->second).info);
+    return visible(it->get());
 }
 
 std::uint32_t shora_fs::first_run(const inode& item)
@@ -98,13 +98,13 @@ shora_fs::file shora_fs::add(
     tx.put_name(item);
     tx.put_inode(item, head_, none);
     tx.head = item.slot;
-    // Allocate both map nodes before the commit. Merging them afterwards
-    // transfers ownership without allocating or invalidating other inodes.
+    // Allocate both nodes before the commit. The merge keeps the file
+    // object at the same address, including for small inline names.
     decltype(nodes_) nodes;
     decltype(names_) names;
     item.version = checked_add(transaction_, 1);
-    nodes.emplace(f.ino, std::move(item));
-    names.emplace(key{parent, name}, f.ino);
+    const auto inserted = nodes.emplace(f.ino, std::move(item)).first;
+    names.insert(std::cref(inserted->second.info));
     publish_namespace(tx, parent);
     nodes_.merge(nodes);
     names_.merge(names);
@@ -128,8 +128,8 @@ void shora_fs::detach(edit& tx, std::uint64_t ino, inode* moving)
     const auto& old = nodes_.at(ino);
     if (old.info.directory)
     {
-        auto child = names_.lower_bound({ino, {}});
-        require(child == names_.end() || child->first.first != ino, errc::invalid, "directory not empty");
+        auto child = names_.lower_bound(key{ino, {}});
+        require(child == names_.end() || child->get().parent != ino, errc::invalid, "directory not empty");
     }
     auto before = nodes_.upper_bound(ino);
     if (before == nodes_.end())
@@ -173,7 +173,7 @@ void shora_fs::remove(const std::string& name, std::uint64_t parent, bool is_dir
     edit tx(*this);
     const auto f = require_value(lookup(name, parent), errc::invalid, "missing entry");
     require(f.directory == is_dir, errc::invalid, "wrong entry type");
-    auto it = names_.find({parent, name});
+    auto it = names_.find(key{parent, name});
     detach(tx, f.ino, nullptr);
     publish_namespace(tx, parent);
     names_.erase(it);
@@ -219,8 +219,8 @@ void shora_fs::rename(const std::string& from, const std::string& to, std::uint6
         moved.info.attrs.ctime_ns = unix_ns();
     }
     auto link = next_slot(f.ino);
-    auto old = names_.find({parent, from});
-    auto target = names_.find({dest, to});
+    auto old = names_.find(key{parent, from});
+    auto target = names_.find(key{dest, to});
     if (victim)
     {
         require(victim->directory == f.directory, errc::invalid, "incompatible rename");
@@ -233,18 +233,18 @@ void shora_fs::rename(const std::string& from, const std::string& to, std::uint6
     tx.released.insert(tx.released.end(), item.names.begin(), item.names.end());
     tx.put_name(moved);
     tx.put_inode(moved, link, first_run(item));
-    decltype(names_) renamed;
-    renamed.emplace(key{dest, to}, f.ino);
     publish_namespace(tx, parent, dest);
     if (victim)
     {
         names_.erase(target);
         forget_inode(victim->ino);
     }
-    names_.erase(old);
-    names_.merge(renamed);
+    // No ordering key changes while indexed. Reuse the existing set
+    // node so that the committed move cannot require an allocation.
+    auto renamed = names_.extract(old);
     item.info = std::move(moved.info);
     item.names = std::move(moved.names);
+    names_.insert(std::move(renamed));
 }
 
 void shora_fs::sync()
