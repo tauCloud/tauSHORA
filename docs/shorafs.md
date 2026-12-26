@@ -242,7 +242,7 @@ pass `--tier PATH`. Mount never formats the tier. An unavailable tier
 can be omitted on the next mount. The RAM and external read caches hold only clean data.
 
 The default policy promotes a verified page on a repeat access. With
-`--tier-random`, an isolated single-page read can fill an unused or
+[`--tier-random`](shorafs-tier-random.md), an isolated single-page read can fill an unused or
 retired slot on its first access. Multi-page reads bypass this policy.
 It requires automatic admission, at least one RAM page and a working
 `--tier` at mount. The option can be combined with `--tier-direct`.
