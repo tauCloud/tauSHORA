@@ -83,16 +83,14 @@ def workload(binary, job, path, output):
     return dict(**record, raw=data, tier=[before, after] if before else None)
 
 
-def exercise(binary, source, root, stack, rep, mode):
-    image = dispatch.clone(source, root)
-    paths, point = dispatch.members(root), root / "mnt"
-    flags = options(stack, mode)
+def measure(binary, root, layout, stack, rep, paths, flags, windows):
+    """Run identical file jobs on a prepared, empty filesystem in the disposable guest."""
+    point = root / "mnt"
     args = [root / flag if flag in (*dispatch.CACHE, SOCKET) else flag for flag in flags]
     if stack == candidate.T1:
         run(binary / "shora", "cache-file-create", root / "tier", str(SLOTS))
-    windows = Windows(binary / "shora", root / SOCKET)
     stats, records = {}, []
-    jobs = matrix.jobs(dispatch.LAYOUT, stack, rep, smoke=True)
+    jobs = matrix.jobs(layout, stack, rep, smoke=True)
     with guest.mounted(binary / "shorafs", paths, point, args, stats) as path:
         require(not path.exists(), "unexpected payload")
         with windows.phase("warm"):
@@ -105,15 +103,22 @@ def exercise(binary, source, root, stack, rep, mode):
         with windows.phase("digest"):
             before = guest.digest(path)
     dispatch.clean(stats)
-    audit(windows.rows, stats, NAMES)
     if stack == candidate.T1:
         for name in dispatch.CACHE:
             (root / name).unlink()
+    return dict(before=before, warm=warm, empty=empty, jobs=records, stats=stats)
+
+
+def exercise(binary, source, root, stack, rep, mode):
+    image = dispatch.clone(source, root)
+    flags = options(stack, mode)
+    windows = Windows(binary / "shora", root / SOCKET)
+    data = measure(binary, root, dispatch.LAYOUT, stack, rep, dispatch.members(root), flags, windows)
+    audit(windows.rows, data["stats"], NAMES)
     after, cold_order = candidate.recover(binary, root, guest.SIZE)
-    require(before == after, "payload changed after reverse assembly without caches")
+    require(data["before"] == after, "payload changed after reverse assembly without caches")
     return dict(layout=dispatch.LAYOUT, stack=stack, mode=mode, rep=rep, volume=candidate.VOLUME,
-                options=flags, image=image, before=before, after=after, cold_order=cold_order,
-                warm=warm, empty=empty, jobs=records, windows=windows.rows, stats=stats)
+                options=flags, image=image, after=after, cold_order=cold_order, windows=windows.rows, **data)
 
 
 def selections(parser):

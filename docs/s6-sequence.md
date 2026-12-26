@@ -3,6 +3,8 @@
 See [54 complete sequences](s6-sequence-results.md) or the
 [Chinese report](s6-sequence-results.zh-CN.md) for the measured
 callback waits, application latency and recovery checks.
+The [Linux zoned variant](s6-zoned.md) uses the same file jobs with
+four memory-backed zoned block devices and per-member timing.
 
 The [sequence driver](../benchmarks/hc620/s6sequence.py) rehearses the
 application order of the [hardware matrix](s6-hardware.md) on a small

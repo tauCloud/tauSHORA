@@ -1,5 +1,8 @@
 # Measuring Linux member operations
 
+See [four-device sequence replay](s6-zoned.md) for a worked example
+joining these counters to FUSE and fio observations.
+
 Each Linux zoned member owns a [timing counter set](../include/tau/shora/device/member_timing.hpp)
 shared by its conventional metadata and sequential data views. The
 counters start disabled. Call `io_timing().enable()` on the member

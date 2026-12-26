@@ -101,6 +101,12 @@ def trial(record):
             "wrong fixture")
     flags = sequence.options(stack, mode)
     require(record["options"] == flags and digest(record["image"]), "unexpected options or image")
+    return phase_rows(record, flags)
+
+
+def phase_rows(record, flags):
+    """Validate the complete file workload after the caller checks the member fixture."""
+    stack, mode, rep = (record[k] for k in ("stack", "mode", "rep"))
     require(record["cold_order"] == [3, 2, 1, 0] and all(type(i) is int for i in record["cold_order"])
             and digest(record["before"]) and record["before"] == record["after"], "cold verification mismatch")
     require(record["empty"] == {"live": 0, "written": 0} and all(type(v) is int for v in record["empty"].values()),
@@ -111,7 +117,7 @@ def trial(record):
     require([counts["reclaim"][op]["count"] for op in windows.OPS] == [0, 0, 1]
             and counts["digest"]["read"]["count"] and not counts["digest"]["write"]["count"]
             and not counts["digest"]["sync"]["count"], "missing recovery or reclamation callbacks")
-    jobs = matrix.jobs(dispatch.LAYOUT, stack, rep, smoke=True)
+    jobs = matrix.jobs(record["layout"], stack, rep, smoke=True)
     require(len(record["jobs"]) == len(jobs), "incomplete sequence")
     samples = dict(zip(matrix.WORKLOADS, zip(jobs, record["jobs"], strict=True), strict=True))
     samples["warm"] = jobs[0], record["warm"]

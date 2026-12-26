@@ -20,6 +20,8 @@ def main():
     parser.add_argument("binary", type=Path)
     parser.add_argument("adapter_test", type=Path)
     parser.add_argument("--shorafs-only", type=Path, help="only run the mounted Linux member and staging matrix")
+    parser.add_argument("--s6-sequence", nargs=4, metavar=("LAYOUT", "STACK", "MODE", "ROUND"),
+                        help="use the S6 file sequence on four new memory-backed devices")
     parser.add_argument("--ublk", type=Path, help="also exercise reserved export 31 through this VM daemon")
     parser.add_argument("--pool-block-budget-only", action="store_true",
                         help="exercise four-member RAID5 with the HC620 open-zone budget")
@@ -27,6 +29,8 @@ def main():
                         help="fail unless the adapter test drives its io_uring queue checks (RFC 0023 S1-10); "
                              "build the core with --uring=y and link both binaries with -luring")
     args = parser.parse_args()
+    if args.s6_sequence and (not args.shorafs_only or args.ublk or args.require_uring):
+        parser.error("--s6-sequence requires --shorafs-only without other adapters")
     if args.pool_block_budget_only and not args.ublk:
         parser.error("--pool-block-budget-only requires --ublk")
     binary, adapter = args.binary.resolve(strict=True), args.adapter_test.resolve(strict=True)
@@ -164,6 +168,10 @@ def main():
         return True
 
     from contextlib import ExitStack
+    if args.s6_sequence:
+        import s6zoned
+        s6zoned.capture(binary, args.shorafs_only.resolve(strict=True), scratch, *args.s6_sequence)
+        return
     if args.shorafs_only:
         from concurrent.futures import ThreadPoolExecutor
         from shorafs import mounted, require
