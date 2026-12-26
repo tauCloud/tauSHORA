@@ -4,7 +4,7 @@
 [Native v9 and shoraFS format 3](native-v9.md) reached the last logical
 zone on all four sparse HC620 geometries. A separate
 [dense checksum test](native-v9-capacity.md#dense-checksum-index) reopened
-211,468,288 entries. Keep complete dense volume recovery and physical
+and checked all 211,468,288 entries. Keep complete dense volume recovery and physical
 drive qualification open.
 
 **2026-12-26 · S5 software operations and S6 comparison.**

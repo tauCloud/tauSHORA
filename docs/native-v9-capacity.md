@@ -140,6 +140,17 @@ index implementation at `d1e534b`. It filled 211,468,288 entries in
 against a 16,384-page budget. Recovery read 3,356,641 pages in 278.70 s
 with 64 cached pages, a 421,672-byte allocator bitmap and a peak RSS
 of 8,324 KiB. The value check covered 12 boundary and 256 seeded probes.
+
+A second run of the [same benchmark](evidence/native-v9-checksums.log)
+with `--all` checked **all 211,468,288 values**. It filled the tree in
+583.95 s and again used 207 checkpoints with 16,323 dirty pages at peak.
+The cold open took 332.20 s for 3,356,641 page reads. Peak RSS in the
+opening process at that point was 8,588 KiB. The separate sequential
+comparison of every key with its deterministic value took 1,907.76 s.
+All values matched, including the two rewritten endpoints. Peak RSS
+including the builder was 206,708 KiB. The four temporary files were
+removed after the run.
+
 These local storage timings exclude data stripes, the zone map, journal
 replay and any filesystem. A full native volume with all of those
 structures populated still needs a separate recovery test.
