@@ -17,6 +17,8 @@ qualification remains open.
 [mounted jobs](shorafs-jobs.md) passed software tests. The
 [four-drive campaign](s6-hardware.md) follows the [S6 matrix](s6-method.md).
 Track verified groups, three-run performance and hardware qualification separately.
+The [72 Linux zoned trials](s6-zoned-results.md) isolate close and
+report counts and measure callback waits on four simulated members.
 
 The earlier S1.5 raw layouts met their write targets in the extended runs. High-occupancy
 fill latency remains a performance issue. S1.5-D requires a separate attended

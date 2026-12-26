@@ -1,5 +1,7 @@
 # S6 · Linux zoned member sequences
 
+[Three-round results](s6-zoned-results.md) · [中文实测](s6-zoned-results.zh-CN.md)
+
 The [guest driver](../benchmarks/hc620/s6zoned.py) runs the
 [file sequence](s6-sequence.md) through the Linux zoned adapter on
 four fresh, memory-backed null_blk devices. This lets us count zone
@@ -16,9 +18,10 @@ open and active limits are both 16. Create a v9 array with 64 KiB
 stripe units, four reserve bands and one 24-zone Format 3 volume.
 Keep one writable mount through warm-up, reclamation, sequential
 write and read, random reads and writes at both depths, and a full
-digest. Each write job includes a separate final sync. The working
-set is 32 MiB. Timed jobs use a one-second ramp and two seconds of
-measurement. The callback and member intervals include the ramp.
+digest. The 32 MiB sequential writes include fio's end sync. A
+separate fdatasync follows each random write. Random jobs use a
+one-second ramp and two seconds of measurement. The callback and
+member intervals include the ramp.
 
 | Mode | Changes from base |
 |---|---|
