@@ -370,7 +370,7 @@ release, durability, sanitizer and mounted tests.
 | Work | Evidence | Still open |
 |---|---|---|
 | Partial stripes | [Protected journal](rfcs/0040-raid-stripe-staging.md), [four-layout model and faults](raid-staging.md) | Physical Optane comparison. Equal sync intervals gave the same modeled HDD traffic. Keep off by default. |
-| Format 3 | [Growth and restartable upgrade](rfcs/0041-shorafs-format3.md), [tree measurements](shorafs-tree.md), [attributes](shorafs-attributes.md) | Default stays at format 2. Namespace memory still scales with inode count. Growth requires a free suffix. Use [v9](native-v9.md) for volumes beyond the v8 limit. |
+| Format 3 | [Growth and restartable upgrade](rfcs/0041-shorafs-format3.md), [tree measurements](shorafs-tree.md), [attributes](shorafs-attributes.md), [bounded read-only access](shorafs-bounded.md) | Default stays at format 2. Writable namespace memory still grows with inode count. Bounded read-only access trades repeated scans for lower memory use. Growth requires a free suffix. Use [v9](native-v9.md) for volumes beyond the v8 limit. |
 | Whole sets | [Two independent boots](whole-array-portability.md) across four layouts and both writable formats, including missing caches and conflicting sets | A physical transfer between two hosts and a real power interruption are separate tests. |
 | Foreground I/O | [Dispatch and read-ahead](shorafs-frontend.md), [long sequential runs](shorafs-sequential.md), [four HC620 drives](shorafs-admission.md) | Transactions still serialize. The 95% hardware workload uses a bounded format 2 volume. Validate the new format and optional RAID tier independently on hardware. |
 

@@ -177,6 +177,27 @@ On a read-only mount, file and directory `fsync` check that the session
 is live and succeed without publishing a transaction. There are no dirty
 writes in that session. This does not flush any other writer.
 
+### Checking or mounting a large Format 3 namespace read-only
+
+```sh
+shorafs check files --bounded a b c d
+shorafs mount files /mnt/view --read-only --bounded --workers 4 a b c d
+```
+
+Use [`--bounded`](shorafs-bounded.md) for an occasional read when keeping all
+inode and name records in memory would be expensive. Both commands check
+the live data before returning or serving requests. A mount requires
+`--read-only` explicitly. Omit file cache settings, external caches,
+read-ahead and write scheduling. Native page and stripe caches have
+separate budgets. The daemon reports `bounded` as 1 at unmount.
+
+Directory entries follow descending inode order. A seek back across
+directory pages can restart the scan, and each name lookup can read the
+whole chain. For a full metadata inventory prefer [`shora fs list`](shorafs-operations.md#low-memory-inventory-and-range-export).
+The default mount keeps the normal in-memory namespace and name order.
+
+### Writable append groups
+
 Two independent controls for writable Format 3 require `--pipeline-writes`.
 [`--append-window-mib 4`](shorafs-append-groups.md) collects contiguous
 appends in a 2 to 8 MiB window. Adding

@@ -102,9 +102,12 @@ bounded native page cache. Physical overlap validation scans 256 GiB
 windows using at most 8 MiB of bitmap scratch, with another metadata pass
 per window. A single allocation bitmap costs one bit per slot below the
 high-water mark, at most 48 MiB of bits at the arena limit. It doubles as
-the duplicate-reference check. The mount still retains inode and directory
+the duplicate-reference check. A normal mount retains inode and directory
 maps proportional to the namespace. The [namespace benchmark](../shorafs-namespace.md)
-measures this separately from extent count. Recovery still scans metadata.
+measures this separately from extent count. The optional
+[bounded read-only mode](../shorafs-bounded.md) trades extra scans for
+up to 4,096 inode anchors, an 8,192-name validation window and paged
+directory handles. Both modes check the physical windows and live data.
 Format 2 migration also needs its legacy in-memory extent map and temporary
 workspace. These limits preclude inferring full-drive readiness from the
 larger maximum extent size alone.

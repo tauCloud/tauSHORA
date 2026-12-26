@@ -194,6 +194,50 @@ def bounded_export(cli, fs, members, point):
             offline("list", "files", ok=False, stdout=sink)
     require(offline("list", "files") == raw, "offline reads changed metadata")
     print("PASS streaming Format 3 metadata and exact sparse ranges without caches")
+    damaged = members[0].with_name("unused-tier")
+    for options in ([], ["--read-only", "--bounded"], ["--cache-bytes", "65536", "--read-only"],
+                    ["--read-only", "--manual-only"], ["--read-only", "--read-ahead", "65536"],
+                    ["--read-only", "--tier", damaged], ["--read-only", "--stage", damaged, "2097152"]):
+        denied = subprocess.run([fs, "mount", "files", point, "--bounded", *options, *members],
+                                capture_output=True, timeout=15)
+        require(denied.returncode == 1 and not damaged.exists(), "unexpected bounded mount or scratch write")
+
+    report_path = members[0].with_name("bounded.log")
+    with report_path.open("xb") as output, mounted(fs, members[::-1], point, "--read-only", "--bounded",
+                                                  "--workers", "4", "--request-stats", stats=output):
+        original = point / "directory-cookies"
+        tree, = (r for r in entries if r["name_hex"] == original.name.encode().hex())
+        items = [(bytes.fromhex(r["name_hex"]), r["ino"], r["directory"]) for r in entries
+                 if r["parent"] == tree["ino"]]
+        require(len(items) == 261, "expected multiple getdents buffers")
+
+        def remaining(it):
+            return [(os.fsencode(row.name), row.inode(), row.is_dir(follow_symlinks=False)) for row in it]
+
+        with os.scandir(original) as a, os.scandir(original) as b:
+            first = remaining([next(a)])
+            require(remaining(b) == items, "bounded enumeration altered another handle")
+            require(first + remaining(a) == items, "bounded directory continuation")
+        require(snapshot(target) == expected, "bounded file attributes")
+        with target.open("rb", buffering=0) as source:
+            fd = source.fileno()
+            require(os.pread(fd, len(data), 0) == data, "bounded content")
+            require(os.pread(fd, 2 << 20, high - (1 << 20)) == bytes(1 << 20) + tail, "bounded EOF")
+            os.fsync(fd)
+        require(snapshot(target) == expected, "bounded reads altered times")
+        require(not (folder / "missing").exists(), "bounded lookup invented an inode")
+        require(os.statvfs(point).f_flag & os.ST_RDONLY, "bounded mount writable")
+        try:
+            target.unlink()
+        except OSError as error:
+            require(error.errno == errno.EROFS, "unexpected read-only refusal")
+        else:
+            raise RuntimeError("bounded mount accepted unlink")
+    stats = json.loads(report_path.read_text().splitlines()[-1])
+    require(stats["bounded"] == 1 and stats["workers"] == 4, "missing bounded mount state")
+    require(offline("list", "files") == raw, "bounded mount altered metadata")
+    print("PASS bounded mount, sparse reads, independent directory handles and deactivation")
+
 
 
 def run(directory):

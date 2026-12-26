@@ -34,7 +34,9 @@ def exercise(bindir, array_format, version):
         run("native-volume-create", "blank", 1, *files)
         run("mkfs", "data", "--format", version, "--metadata-pages", 96, *files, program="shorafs")
         before = snapshot()
+        checked = run("check", "data", "--bounded", *reversed(files), ok=version == 3, program="shorafs")
         if version == 3:
+            assert b"entries=0, format=3" in checked
             root_info = fs("list", "data", *reversed(files))
             assert root_info["ino"] == 1 and root_info["directory"]
             assert root_info == fs("list", "data", *files[1:])

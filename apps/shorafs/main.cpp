@@ -965,6 +965,7 @@ struct frontend_options
     bool trace = false;
     bool parallel_reads = false;
     bool retain_read_hints = false;
+    bool bounded = false;
     bool nearby_mirror_reads = false;
     bool join_raid6_reads = false;
     unsigned workers = 1;
@@ -987,6 +988,10 @@ void begin_report(const frontend_options& frontend)
     if (frontend.parallel_reads)
     {
         out << R"(,"parallel_reads":1)";
+    }
+    if (frontend.bounded)
+    {
+        out << R"(,"bounded":1)";
     }
     if (frontend.retain_read_hints)
     {
@@ -1131,6 +1136,7 @@ int main(int argc, char** argv)
         std::size_t index_pages = 0;
         std::size_t split_bytes = 0;
         bool automatic = true;
+        bool file_cache_option = false;
         bool merge_flushes = false;
         bool batch_appends = false;
         bool pipeline = false;
@@ -1182,6 +1188,11 @@ int main(int argc, char** argv)
                     "expected one --index-cache-pages in [1,65536]"
                 );
                 index_pages = static_cast<std::size_t>(value);
+            }
+            else if ((op == "mount" || op == "check") && option == "--bounded")
+            {
+                require(!frontend.bounded, errc::invalid, "duplicate --bounded");
+                frontend.bounded = true;
             }
             else if (op != "mount")
             {
@@ -1279,6 +1290,7 @@ int main(int argc, char** argv)
             }
             else if (option == "--manual-only")
             {
+                file_cache_option = true;
                 automatic = false;
             }
             else if (option == "--trace-requests")
@@ -1370,6 +1382,7 @@ int main(int argc, char** argv)
             }
             else if (option == "--cache-bytes" && first < argc)
             {
+                file_cache_option = true;
                 cache_bytes = number(argv[first++]);
             }
             else if (option == "--tier" && first < argc)
@@ -1381,6 +1394,16 @@ int main(int argc, char** argv)
                 throw error(errc::invalid, "unknown or incomplete mount option");
             }
         }
+        require(
+            !frontend.bounded || (op == "check" || read_only),
+            errc::invalid,
+            "--bounded requires check or a --read-only mount"
+        );
+        require(
+            !frontend.bounded || (!file_cache_option && !frontend.read_ahead),
+            errc::invalid,
+            "--bounded does not use file caches or read-ahead"
+        );
         if (frontend.uring_depth && !frontend.stats)
         {
             frontend.stats = std::make_unique<cli::request_stats>();
@@ -1451,10 +1474,12 @@ int main(int argc, char** argv)
             errc::invalid,
             "usage: shorafs mkfs ID [--linux] [--format 2|3] [--metadata-pages N] MEMBERS... "
             "or shorafs grow ID [--linux] --metadata-pages N MEMBERS... "
-            "or shorafs upgrade ID [--linux] MEMBERS... or shorafs check ID [--linux] [--index-cache-pages N] "
+            "or shorafs upgrade ID [--linux] MEMBERS... or shorafs check ID [--linux] [--bounded] [--index-cache-pages "
+            "N] "
             "MEMBERS... "
             "or shorafs mount ID "
-            "DIRECTORY [--linux] [--read-only] [--admin SOCKET] [--tier FILE] [--tier-direct] [--tier-random] "
+            "DIRECTORY [--linux] [--read-only [--bounded]] [--admin SOCKET] [--tier FILE] [--tier-direct] "
+            "[--tier-random] "
             "[--index-cache-pages N] [--split-cache-bytes N] [--stage NEW_FILE BYTES] [--stage-tree-cache] "
             "[--stripe-stage "
             "NEW_FILE BYTES] "
@@ -1466,6 +1491,7 @@ int main(int argc, char** argv)
             "[--nearby-mirror-reads|--join-raid6-reads] MEMBERS..."
         );
         const bool writable = op != "check" && !read_only;
+        const auto inspection = frontend.bounded ? shora_fs::mode::bounded_check : shora_fs::mode::check;
         std::vector<std::string> paths(argv + first, argv + argc);
         array_options options;
         // Offline changes may retire a journal during writable assembly,
@@ -1533,14 +1559,18 @@ int main(int argc, char** argv)
                     errc::invalid,
                     "cache options require a writable filesystem"
                 );
-                shora_fs reader(source, argv[2], shora_fs::mode::check);
-                reader.configure_cache(cache_bytes, automatic);
+                shora_fs reader(source, argv[2], inspection);
+                if (!frontend.bounded)
+                {
+                    reader.configure_cache(cache_bytes, automatic);
+                }
                 if (frontend.members)
                 {
                     frontend.members->start(probe.data);
                 }
                 serve(reader, source, argv[2], argv[3], frontend, physical);
-                if (frontend.stats || frontend.nearby_mirror_reads || frontend.join_raid6_reads || frontend.members)
+                if (frontend.bounded || frontend.stats || frontend.nearby_mirror_reads || frontend.join_raid6_reads
+                    || frontend.members)
                 {
                     begin_report(frontend);
                     std::cerr << "}\n";
@@ -1579,7 +1609,7 @@ int main(int argc, char** argv)
                 argv[2],
                 op == "mkfs" ? shora_fs::mode::format
                 : writable   ? shora_fs::mode::mount
-                             : shora_fs::mode::check,
+                             : inspection,
                 op == "mkfs" ? pages : 0,
                 format
             );
