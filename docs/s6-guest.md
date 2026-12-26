@@ -6,6 +6,8 @@ to check the six fio workloads, direct I/O, post-write synchronization,
 cache removal and reassembly before using physical media. All backing
 files are on guest tmpfs. These results cannot establish HC620 seek or
 Optane latency, steady-state GC behavior or the physical S6 thresholds.
+The [RAID10 dispatch experiment](s6-dispatch.md) uses cloned guest
+images and a separate mount per workload to compare admission policies.
 
 ## Results
 
