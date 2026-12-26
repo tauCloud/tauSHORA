@@ -165,6 +165,18 @@ latency or a cause for the wait. The `--csv` summary converts the selected
 batch's coverage durations to milliseconds and keeps the counts unchanged.
 Comparisons with older traces leave unavailable measurements blank.
 
+The [paired verifier](../benchmarks/shorafs_pairs.py) accepts a
+`scan` archive with 64 complete 96-batch traces, including the
+stage and overlap fields. It checks uniform and hot updates, one
+and four writers, admission policy and the two edit-cache settings
+against the scheduled positions. For each pair the coverage fields
+come from the same request as `request_trace` and `request_batch`.
+The sync maximum can come from a different run. Use
+
+```sh
+python3 benchmarks/shorafs_pairs.py scan local/scan.zip
+```
+
 ### Checkpoint window accounting
 
 The [checkpoint writer](../src/meta/checkpoint_store.cpp) groups

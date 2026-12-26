@@ -9,7 +9,7 @@ import shorafs_pairs as pairs
 
 class Schedules(unittest.TestCase):
     def test_design(self):
-        for exp, size in zip(pairs.EXPERIMENTS, (32, 64, 64, 8, 64), strict=True):
+        for exp, size in zip(pairs.EXPERIMENTS, (32, 64, 64, 8, 64, 64), strict=True):
             with self.subTest(exp=exp):
                 schedule = pairs.schedule(exp)
                 self.assertEqual(len(schedule), size)
@@ -18,8 +18,10 @@ class Schedules(unittest.TestCase):
                                stage_tree_cache=int(cache == "on"), fair=int(profile[2] == "f"),
                                adaptive=int(profile[2] == "a"), smoke=int(exp == "small-gc"),
                                worst_request_index=1)
-                    if exp in ("pace", "small-gc", "lead"):
+                    if exp in ("pace", "small-gc", "lead", "scan"):
                         row["sync_dirty_before"] = 0
+                    if exp == "scan":
+                        row.update(dict.fromkeys(pairs.trace.OVERLAP, 0))
                     group = pairs.validate(exp, key, [row], schedule)
                     self.assertEqual(group, (profile, "paired" if exp == "cache" else cache, arm, i))
                 self.assertFalse(schedule)
@@ -37,6 +39,11 @@ class Schedules(unittest.TestCase):
         for exp in ("pace", "lead"):
             with self.subTest(exp=exp), self.assertRaisesRegex(ValueError, "instrumentation"):
                 pairs.validate(exp, "u4f-off-0-old", [row], pairs.schedule(exp))
+        stage = dict(row, sync_dirty_before=0)
+        overlap = dict(stage, **dict.fromkeys(pairs.trace.OVERLAP, 0))
+        for exp, bad in (("lead", overlap), ("scan", stage)):
+            with self.subTest(exp=exp), self.assertRaisesRegex(ValueError, "admission instrumentation"):
+                pairs.validate(exp, "u4f-off-0-old", [bad], pairs.schedule(exp))
         with self.assertRaisesRegex(ValueError, "request details"):
             pairs.validate("cache", "u4f-0-off", [{k: v for k, v in row.items() if k != "worst_request_index"}],
                            pairs.schedule("cache"))
@@ -62,6 +69,14 @@ class Schedules(unittest.TestCase):
         self.assertEqual((rec["request_trace"], rec["request_batch"], rec["request_ge_s"]), ("earlier", 2, 1))
         self.assertEqual((rec["sync_trace"], rec["sync_batch"], rec["sync_ge_s"]), ("later", 3, 2))
         self.assertEqual((rec["first_MiB_s"], rec["median_MiB_s"], rec["worst_batch_p99_ms"]), (10, 17, 4))
+        for record, delay in ((run, 1), (other, 2)):
+            for field in pairs.trace.OVERLAP:
+                record[field[:-2] + "ms" if field.endswith("_ns") else field] = 0
+            record.update(worst_request_gate_peer_ms=delay, worst_request_peer_count=1,
+                          worst_request_peer_max_ms=delay, worst_request_peers=1,
+                          worst_request_gate_ms=delay, worst_request_guard_ms=0, worst_request_hold_ms=1)
+        attributed = pairs.summary(group, [(2, "later", other), (1, "earlier", run)])
+        self.assertEqual((attributed["worst_request_gate_peer_ms"], attributed["worst_request_gate_ms"]), (1, 1))
         with self.assertRaisesRegex(ValueError, "invalid pair"):
             pairs.summary(group, [(0, "first", run), (1, "second", other)])
 

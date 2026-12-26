@@ -10,7 +10,7 @@ from pathlib import Path
 import shorafs_maintenance as trace
 
 PROFILES = ("u4f", "u4d", "u4a", "h4d", "h4f", "h4a", "u1d", "h1d")
-EXPERIMENTS = ("cache", "editor", "pace", "small-gc", "lead")
+EXPERIMENTS = ("cache", "editor", "pace", "small-gc", "lead", "scan")
 
 
 def schedule(experiment):
@@ -41,8 +41,10 @@ def validate(experiment, name, rows, expected):
                                  int(profile[2] == "a"), int(cache == "on"), int(experiment == "small-gc")),
                 f"{name} wrong workload or edit cache")
     trace.check("worst_request_index" in r, f"{name} missing request details")
-    trace.check(("sync_dirty_before" in r) == (experiment in ("pace", "small-gc", "lead")),
+    trace.check(("sync_dirty_before" in r) == (experiment in ("pace", "small-gc", "lead", "scan")),
                 f"{name} wrong stage instrumentation")
+    trace.check((trace.OVERLAP[0] in r) == (experiment == "scan"),
+                f"{name} wrong admission instrumentation")
     return profile, cache if experiment != "cache" else "paired", arm, index
 
 
@@ -73,6 +75,16 @@ def summary(group, runs):
         record.update(cost_before_batches=total("sync_nonzero_cost_before_batches"),
                       minimum_trigger_bytes=min(s["min_sync_threshold_before"] for s in stats),
                       peak_dirty_bytes=max(s["max_sync_dirty_before"] for s in stats))
+    if "worst_request_gate_peer_ms" in stats[0]:
+        # Copy the partition of the reported worst request. Peaks of
+        # individual categories may belong to different requests.
+        slow = next(s for _, name, s in runs if name == record["request_trace"])
+        for field in trace.OVERLAP:
+            key = field[:-2] + "ms" if field.endswith("_ns") else field
+            record[key] = slow[key]
+        for field in ("peers", "gate_ms", "guard_ms", "hold_ms"):
+            key = "worst_request_" + field
+            record[key] = slow[key]
     return record
 
 
