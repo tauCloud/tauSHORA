@@ -338,6 +338,23 @@ class Maintenance(unittest.TestCase):
         with self.assertRaises(ValueError):
             trace.verify(self.csv)
 
+    def test_fragment_discovery_counters(self):
+        self.coverage()
+        self.assertNotIn("gc_full_plans", trace.metrics(trace.verify(self.csv)))
+        self.fields += trace.PLANS
+        for row in self.rows:
+            row.update(gc_full_plans=2, gc_fragment_plans=3, gc_fragment_fallbacks=1)
+        self.write()
+        report = trace.metrics(trace.verify(self.csv))
+        self.assertEqual([report[k] for k in trace.PLANS], [x * len(self.rows) for x in (2, 3, 1)])
+        self.invalid(gc_full_plans=0)
+        self.invalid(gc_fragment_fallbacks=3)
+        self.invalid(gc_fragment_plans=-1)
+        self.invalid(gc_full_plans=1.5)
+        self.write(self.fields[:-1])
+        with self.assertRaises(ValueError):
+            trace.verify(self.csv)
+
     def test_coverage_legacy_zip(self):
         self.coverage()
         current = self.csv.read_bytes()

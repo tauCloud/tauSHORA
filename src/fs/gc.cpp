@@ -3,6 +3,7 @@
 #include <algorithm>
 #include <chrono>
 #include <deque>
+#include <utility>
 
 namespace tau::shora
 {
@@ -683,7 +684,6 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
     std::deque<extent> tree_victims;
     const auto planning = timer::now();
     constexpr std::size_t ordinary_moves = 256;
-    constexpr std::size_t max_hints = 65536; // one MiB of logical keys
     const auto source = victims.front();
     const auto& origin = zones[source];
     const bool reusable = sliced && version_ == 3 && victims.size() == 1 && !available(origin) && live[source];
@@ -695,6 +695,7 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
     if (!reusable || gc_hints_.source != source || gc_hints_.generation != origin.generation)
     {
         pending.clear();
+        gc_hints_.retained = 0;
     }
     const bool revisiting = reusable && source == gc_hints_.source && origin.generation == gc_hints_.generation;
     const auto select_tree = [&](std::uint64_t ino, const extent& run)
@@ -717,15 +718,9 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
     // lookups of most of a 256-extent prefix.
     const auto hint_budget = reusable ? budget_for(target[source]) : 0;
     std::uint64_t hinted = 0;
-    // A sealed source can lose references, including through a split.
-    // Resolve each key from the current root. Cap probes after a large
-    // truncate or unlink and fall back to a full walk if none survive.
-    for (std::size_t probes = 0;
-         !pending.empty() && hinted < hint_budget && moves.size() < max_moves && probes < 2 * max_moves;
-         ++probes)
+    const auto resolve = [&](const evacuation_hints::key& key) -> std::uint64_t
     {
-        const auto [ino, offset] = pending.back();
-        pending.pop_back();
+        const auto& [ino, offset] = key;
         if (auto it = nodes_.find(ino); it != nodes_.end())
         {
             auto run = tree_mapping(it->second, offset);
@@ -733,17 +728,56 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
                 && run->generation == origin.generation)
             {
                 select_tree(ino, *run);
-                hinted += run->physical();
-                continue;
+                return run->physical();
             }
         }
         ++counters_.gc_stale_hints;
+        return 0;
+    };
+    // A sealed source can lose references, including through a split.
+    // Resolve each key from the current root. Cap probes after a large
+    // truncate or unlink and fall back to a full walk if none survive.
+    std::size_t probes = 0;
+    for (; !pending.empty() && hinted < hint_budget && moves.size() < max_moves && probes < 2 * max_moves; ++probes)
+    {
+        const auto key = pending.back();
+        pending.pop_back();
+        hinted += resolve(key);
     }
     const bool resumed = !moves.empty();
+    // A staged overwrite can leave fragments at new logical offsets.
+    // Keep the ordinary hint order and the separate final audit turn.
+    // Only replace rediscovery when unique, re-resolved keys account
+    // for every remaining sector of this one sealed source.
+    if (!resumed && revisiting && gc_hints_.retained)
+    {
+        pending.clear();
+        const auto count = std::exchange(gc_hints_.retained, 0);
+        // Preserve the per-turn probe limit even when the old plan was
+        // stale. A dropped live key leaves a shortfall in the byte check.
+        if (probes + count <= 2 * max_moves)
+        {
+            for (const auto& key : std::span(gc_hints_.fragments).first(count))
+            {
+                hinted += resolve(key);
+            }
+        }
+        if (hinted != live[source] * array_.block_size())
+        {
+            ++counters_.gc_fragment_fallbacks;
+            moves.clear();
+            tree_victims.clear();
+        }
+        else
+        {
+            ++counters_.gc_fragment_plans;
+        }
+    }
     // When all victim counts reach zero, skip discovery only. The
     // independent full live_sectors() audit still precedes every reset.
-    if (!resumed && std::ranges::any_of(victims, [&](auto i) { return live[i]; }))
+    if (moves.empty() && std::ranges::any_of(victims, [&](auto i) { return live[i]; }))
     {
+        ++counters_.gc_full_plans;
         pending.clear();
         for (auto& [ino, item] : nodes_)
         {
@@ -821,7 +855,8 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
             // fails, the next full walk rediscovers any skipped live data.
             gc_hints_.source = source;
             gc_hints_.generation = origin.generation;
-            const auto count = std::min(max_hints - pending.size(), moves.size() - end);
+            const auto count =
+                std::min(evacuation_hints::limit - pending.size() - gc_hints_.retained, moves.size() - end);
             pending.reserve(pending.size() + count);
             for (auto i = end + count; i > end; --i)
             {
@@ -938,6 +973,7 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
     }
 
     gc_hints_.pending.clear();
+    gc_hints_.retained = 0;
     const auto moved = timer::now();
     const auto remaining = live_sectors();
     require(remaining == live_, errc::corrupt, "incorrect live sector accounting");

@@ -222,6 +222,7 @@ public:
         // Subsets of move_us and reset_us, respectively.
         std::uint64_t gc_plan_us = 0, gc_audit_us = 0;
         std::uint64_t gc_resumed_slices = 0, gc_stale_hints = 0;
+        std::uint64_t gc_full_plans = 0, gc_fragment_plans = 0, gc_fragment_fallbacks = 0;
         std::uint64_t slices = 0, yields = 0, slice_max_us = 0, blocking_gc = 0, blocking_max_us = 0;
         std::uint64_t gc_reads = 0, gc_extents = 0, gc_dense_turns = 0, gc_paced_turns = 0, gc_spare_writes = 0;
         std::uint64_t handoff_requests = 0, handoff_turns = 0, handoff_timeouts = 0;
@@ -529,7 +530,13 @@ private:
     {
         std::size_t source = SIZE_MAX;
         std::uint64_t generation = 0;
-        std::vector<std::pair<std::uint64_t, std::uint64_t>> pending;
+        static constexpr std::size_t limit = 65536; // one MiB of logical keys
+        using key = std::pair<std::uint64_t, std::uint64_t>;
+        std::vector<key> pending;
+        // One packed edit can leave up to 64 new islands. Only consult
+        // these after exhausting the original physical-order plan.
+        std::array<key, 64> fragments;
+        std::size_t retained = 0;
     } gc_hints_;
 
     // Only place() and GC can consume an empty zone under this volume

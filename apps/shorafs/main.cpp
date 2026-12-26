@@ -1662,18 +1662,20 @@ int main(int argc, char** argv)
                           << R"(,"gc_blocking_max_us":)" << p.blocking_max_us << R"(,"gc_read_us":)" << p.gc_read_us
                           << R"(,"gc_publish_us":)" << p.gc_publish_us << R"(,"gc_plan_us":)" << p.gc_plan_us
                           << R"(,"gc_audit_us":)" << p.gc_audit_us << R"(,"gc_resumed_slices":)" << p.gc_resumed_slices
-                          << R"(,"gc_stale_hints":)" << p.gc_stale_hints << R"(,"capacity":)" << s.capacity
-                          << R"(,"resets":)" << p.resets << R"(,"relocated":)" << p.relocated
-                          << R"(,"overwrite_calls":)" << p.overwrite_calls << R"(,"overwrite_batches":)"
-                          << p.overwrite_batches << R"(,"overwrite_bytes":)" << p.overwrite_bytes << R"(,"gc_move_us":)"
-                          << p.move_us << R"(,"gc_barrier_us":)" << p.barrier_us << R"(,"gc_reset_us":)" << p.reset_us
-                          << R"(,"gc_publications":)" << p.packed_writes << R"(,"append_calls":)" << p.append_calls
-                          << R"(,"append_batches":)" << p.append_batches << R"(,"append_bytes":)" << p.append_bytes
-                          << R"(,"syncs":)" << p.syncs << R"(,"drain_ns":)" << p.drain_ns << R"(,"barrier_ns":)"
-                          << p.barrier_ns << R"(,"max_drain_ns":)" << p.max_drain_ns << R"(,"max_barrier_ns":)"
-                          << p.max_barrier_ns << R"(,"tier_hits":)" << r.hits << R"(,"tier_misses":)" << r.misses
-                          << R"(,"tier_writes":)" << r.writes << R"(,"tier_errors":)" << r.errors
-                          << R"(,"tier_corrupt":)" << r.corrupt << "}\n";
+                          << R"(,"gc_stale_hints":)" << p.gc_stale_hints << R"(,"gc_full_plans":)" << p.gc_full_plans
+                          << R"(,"gc_fragment_plans":)" << p.gc_fragment_plans << R"(,"gc_fragment_fallbacks":)"
+                          << p.gc_fragment_fallbacks << R"(,"capacity":)" << s.capacity << R"(,"resets":)" << p.resets
+                          << R"(,"relocated":)" << p.relocated << R"(,"overwrite_calls":)" << p.overwrite_calls
+                          << R"(,"overwrite_batches":)" << p.overwrite_batches << R"(,"overwrite_bytes":)"
+                          << p.overwrite_bytes << R"(,"gc_move_us":)" << p.move_us << R"(,"gc_barrier_us":)"
+                          << p.barrier_us << R"(,"gc_reset_us":)" << p.reset_us << R"(,"gc_publications":)"
+                          << p.packed_writes << R"(,"append_calls":)" << p.append_calls << R"(,"append_batches":)"
+                          << p.append_batches << R"(,"append_bytes":)" << p.append_bytes << R"(,"syncs":)" << p.syncs
+                          << R"(,"drain_ns":)" << p.drain_ns << R"(,"barrier_ns":)" << p.barrier_ns
+                          << R"(,"max_drain_ns":)" << p.max_drain_ns << R"(,"max_barrier_ns":)" << p.max_barrier_ns
+                          << R"(,"tier_hits":)" << r.hits << R"(,"tier_misses":)" << r.misses << R"(,"tier_writes":)"
+                          << r.writes << R"(,"tier_errors":)" << r.errors << R"(,"tier_corrupt":)" << r.corrupt
+                          << "}\n";
             }
             else if (fs.writable())
             {

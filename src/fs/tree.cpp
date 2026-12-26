@@ -1013,6 +1013,26 @@ void shora_fs::replace_tree(
             tree.original->reserve(plan.size() * 16);
         }
     }
+    // A prefix keeps its old key. Record only new starts in the unused
+    // tail of the hint buffer. Publish the count only after the edit
+    // succeeds, including on a retry with a narrower pack.
+    auto& hints = gc_hints_;
+    auto retained = hints.retained;
+    const auto remember = [&](const extent& part)
+    {
+        if (retained == hints.fragments.size() || hints.pending.size() + retained == evacuation_hints::limit
+            || part.lba / zone_length_ != hints.source || part.generation != hints.generation)
+        {
+            return;
+        }
+        const evacuation_hints::key key{ino, part.offset};
+        auto keys = std::span(hints.fragments).first(retained);
+        if (std::ranges::find(keys, key) == keys.end())
+        {
+            hints.fragments[retained++] = key;
+        }
+    };
+    const bool tracking = draining && hints.source != SIZE_MAX && staged_collection();
     const auto count_ranges = packed ? plan.size() : 1;
     for (std::size_t i = 0; i < count_ranges; ++i)
     {
@@ -1030,6 +1050,10 @@ void shora_fs::replace_tree(
                 {
                     extent part{pos, stop - pos, run->lba + (pos - run->offset) / array_.block_size(), run->generation};
                     stage(part, tree.slice(*run, source, part));
+                    if (tracking && pos != run->offset)
+                    {
+                        remember(part);
+                    }
                 }
             };
             keep(from);
@@ -1158,6 +1182,7 @@ void shora_fs::replace_tree(
     {
         tx.publish(plan);
     }
+    hints.retained = retained;
     auto hint = checksums.begin();
     for (const auto& part : pending)
     {

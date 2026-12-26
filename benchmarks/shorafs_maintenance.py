@@ -33,6 +33,7 @@ sync_cost_ns_per_mib_after sync_runs sync_packed_runs sync_packed_ranges""".spli
 KINDS = ("peer", "gc_gap", "drain_gap", "other_gap")
 OVERLAP = ["worst_request_" + field for k in KINDS
            for field in (f"gate_{k}_ns", f"guard_{k}_ns", f"{k}_count", f"{k}_max_ns")]
+PLANS = ["gc_full_plans", "gc_fragment_plans", "gc_fragment_fallbacks"]
 
 
 def check(ok, reason):
@@ -221,7 +222,8 @@ def sync_stage(r, previous):
 def parse(reader, batches=None):
     fields = next(reader, [])
     full = FIELDS + QUEUE + SYNC + REQUEST
-    check(fields in (FIELDS, FIELDS + QUEUE, FIELDS + QUEUE + SYNC, full, full + STAGE, full + STAGE + OVERLAP),
+    coverage = full + STAGE + OVERLAP
+    check(fields in (FIELDS, FIELDS + QUEUE, FIELDS + QUEUE + SYNC, full, full + STAGE, coverage, coverage + PLANS),
           "unexpected trace columns")
     rows = []
     for i, data in enumerate(reader, 1):
@@ -248,6 +250,8 @@ def parse(reader, batches=None):
             sync_stage(r, rows[-1] if rows else None)
         if OVERLAP[0] in r:
             overlap(r)
+        if PLANS[0] in r:
+            check(r["gc_fragment_fallbacks"] <= r["gc_full_plans"], "missing full GC discovery")
         rows.append(r)
     check(rows and (batches is None or len(rows) == batches), "wrong batch count")
     check(6 <= len(rows) <= 16 if rows[0]["smoke"] else 34 <= len(rows) <= 256, "invalid trace length")
@@ -372,6 +376,8 @@ def metrics(rows):
                 result[field[:-2] + "ms"] = round(request[field] / 1e6, 6)
             else:
                 result[field] = request[field]
+    if PLANS[0] in first:
+        result.update({k: total(k) for k in PLANS})
     return result
 
 

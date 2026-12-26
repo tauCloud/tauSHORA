@@ -396,7 +396,7 @@ void run(config c)
             std::cout << ",worst_request_gate_" << name << "_ns,worst_request_guard_" << name << "_ns,worst_request_"
                       << name << "_count,worst_request_" << name << "_max_ns";
         }
-        std::cout << '\n';
+        std::cout << ",gc_full_plans,gc_fragment_plans,gc_fragment_fallbacks\n";
         sample previous(fs, *a, rig);
         work last(fs);
         auto start = timer::now();
@@ -582,7 +582,9 @@ void run(config c)
             {
                 std::cout << ',' << part.gate_ns << ',' << part.guard_ns << ',' << part.count << ',' << part.max_ns;
             }
-            std::cout << '\n' << std::flush;
+            std::cout << ',' << gc.gc_full_plans - g.gc_full_plans << ',' << gc.gc_fragment_plans - g.gc_fragment_plans
+                      << ',' << gc.gc_fragment_fallbacks - g.gc_fragment_fallbacks << '\n'
+                      << std::flush;
             previous_passes = passes;
             previous = after;
         }

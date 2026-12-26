@@ -47,7 +47,9 @@ mandatory.
 When the next turn selects the same sealed source and generation,
 reuse up to 65,536 pairs of inode number and logical byte offset
 from the previous sort. The hints contain no physical location, tree
-slot or reserved space. Limit a turn to 512 probes and 256 matches.
+slot or reserved space. Ordinary turns allow 512 probes and 256 matches.
+For a single sealed tree source, a writeback worker can match up to
+one append limit of 4 KiB pages with twice that many probes.
 Stop resolving keys when their physical bytes reach the destination's
 publication budget. A mapping that straddles this limit stays atomic.
 Leave later keys for the turn that might actually move them. An unlink
@@ -58,15 +60,25 @@ Validate its new length, bounds and checksum before publication.
 Recompute temperature, destination and available capacity on every
 turn. A change of victim or generation discards the hints.
 
-If no key survives, enumerate the tree in the same turn. A split can
-retain a prefix at a known offset and leave a suffix at a new one.
-In this case publish the prefix, yield and rediscover the suffix
-through a full walk once the hints run out. Even if the running count
-reaches zero, require the independent full reference audit before
-issuing the native reset. No recovery step depends on this state.
+Staged writeback can leave a prefix at a known offset and new fragments
+elsewhere in the same sealed source. Record up to 64 distinct new logical
+starts within the same 65,536-key budget. Make them visible only after a
+successful edit. Keep the original plan first. If no original key resolves
+on a later turn, look up those extra starts within the remaining probe
+budget. Use the results only when their total physical bytes exactly
+match the remaining live count. Otherwise enumerate the tree in the same
+turn. Missing, stale or excess keys can force discovery even on a small
+edit. On the admin socket, `gc_fragment_plans` counts exact plans,
+`gc_fragment_fallbacks` counts failed attempts, and `gc_full_plans`
+counts all full discovery walks including those fallbacks.
+
+Even if the running count reaches zero, require the independent full
+reference audit before issuing the native reset. No recovery step depends
+on this state.
 The [regressions](../../tests/fs/gc_test.cpp) cover a split, a completely
 stale list, truncate, deletion and slot reuse, and a simulated cut and
-mirror loss during a resumed publication.
+mirror loss during a resumed publication. They also cover 64 and 65
+new starts, an interrupted final audit and cold recovery without staging.
 
 ## When to start and when to help
 

@@ -983,6 +983,123 @@ void split_gc_hints()
     }
 }
 
+// Scan a sealed source, then split its pending 2 MiB mapping through
+// writeback. A rediscovery should re-resolve the surviving logical keys,
+// while the final audit must independently walk all the unrelated data.
+void staged_gc_fragments()
+{
+    constexpr auto zone = 64_MiB;
+    v9_rig rig({raid_layout::raid10, 4}, 24, 512_MiB, {4096, 8192, 8192, 0, 0});
+    const byte_buffer original(10_MiB, 0x47);
+    std::uint64_t target = 0;
+    {
+        auto array = rig.create(20);
+        array->create_volume("files", 20);
+        shora_fs fs(*array, "files", mode::format, 2048, 3);
+        const byte_buffer zero(8_MiB);
+        const auto trash = fs.create("trash").ino;
+        for (auto i = 0_MiB; i < 54_MiB; i += 8_MiB)
+        {
+            fs.write(trash, i, std::span(zero).first(std::min(8_MiB, 54_MiB - i)));
+        }
+        target = fs.create("target").ino;
+        fs.write(target, 0, std::span(original).first(8_MiB));
+        fs.write(target, 8_MiB, std::span(original).subspan(8_MiB));
+        const auto padding = fs.create("padding").ino;
+        for (auto i = 0_MiB; i < 18 * zone - 8_MiB; i += 8_MiB)
+        {
+            fs.write(padding, i, zero);
+        }
+        fs.unlink("trash");
+        fs.sync();
+    }
+    for (unsigned edits : {1U, 2U, 64U, 65U})
+    {
+        auto image = rig.fork(power_cut_policy::drop_all);
+        std::atomic<bool> fail = false;
+        array_options options;
+        options.test_hook = [&](const char* point, std::uint64_t)
+        {
+            if (std::string_view(point) == "index.scan_pair" && fail.exchange(false))
+            {
+                throw error(errc::unavailable, "interrupted final scan");
+            }
+            return false;
+        };
+        auto array = image.open(true, options);
+        shora_fs fs(*array, "files", mode::mount);
+        fs.enable_append_batching(true);
+        fs.enable_staging(
+            std::make_shared<memory_device>(
+                std::make_shared<media_image>("stage", 16_MiB),
+                std::make_shared<simulation_scheduler>()
+            )
+        );
+        const byte_buffer patch(4_KiB, 0x62);
+        auto expected = original;
+        for (unsigned i = 0; i < edits; ++i)
+        {
+            const auto pos = 9_MiB + i * 8_KiB;
+            std::ranges::copy(patch, std::span(expected).subspan(pos).begin());
+            fs.write(target, pos, patch);
+        }
+        check((fs.work_counters().slices || fs.maintain()) && fs.work_counters().relocated == 8_MiB, "first GC move");
+        fs.sync();
+        if (edits == 2)
+        {
+            // A new transaction retires one of the two retained keys.
+            expected.resize(9_MiB + 12_KiB);
+            fs.truncate(target, expected.size());
+            fs.sync();
+        }
+        check(fs.maintain() && fs.work_counters().relocated == 9_MiB && !fs.collections(), "move original prefix");
+        const bool interrupt = edits == 1;
+        if (interrupt)
+        {
+            auto& scheduler = *image.metadata.scheduler;
+            scheduler.plan = fault_plan{scheduler.events, fault_kind::crash_after, 0};
+        }
+        bool cut = false;
+        try
+        {
+            const auto counters = fs.work_counters();
+            const auto before = fs.tree_stats().nodes_read;
+            check(fs.maintain() && !fs.collections(), "yield after moving retained keys");
+            const auto reads = fs.tree_stats().nodes_read - before;
+            const auto after = fs.work_counters();
+            const bool overflow = edits > 64;
+            check(after.gc_full_plans == counters.gc_full_plans + overflow, "full discovery only on fragment overflow");
+            check(after.gc_fragment_plans == counters.gc_fragment_plans + !overflow, "lost exact fragment plan");
+            check(after.gc_fragment_fallbacks == counters.gc_fragment_fallbacks + overflow, "missed fragment fallback");
+            // This counts path lookups and the CoW publication as well
+            // as discovery. The two-edit case retired one candidate.
+            check(overflow ? reads >= 140 : reads <= 6 * edits + 12, "bounded fragment probes");
+            check(fs.work_counters().relocated == expected.size() - edits * patch.size(), "moved stale fragment");
+            if (edits == 2)
+            {
+                check(fs.work_counters().gc_stale_hints == 1, "missed retired fragment");
+                fail = true;
+                rejects([&] { fs.maintain(); });
+                check(!fail && !fs.collections(), "incomplete audit released source");
+            }
+            const auto moved = fs.tree_stats().nodes_read;
+            check(fs.maintain() && fs.collections() == 1, "reset after rediscovery");
+            check(fs.tree_stats().nodes_read >= moved + 140, "skipped independent final audit");
+            fs.sync();
+        }
+        catch (const power_cut_event&)
+        {
+            cut = true;
+        }
+        check(cut == interrupt, "missed GC fault");
+        auto durable = image.fork(power_cut_policy::drop_all);
+        durable.restart({0});
+        auto replica = durable.open(false);
+        shora_fs cold(*replica, "files", mode::check);
+        check(cold.read(target, 0, original.size()) == expected, "lost split after cache and mirror loss");
+    }
+}
+
 // One full publication is followed by a key that a foreground unlink
 // invalidates. Recheck it only when its turn arrives, once, before reset.
 void bounded_gc_hints()
@@ -2537,6 +2654,7 @@ void shorafs_tier_tests()
         }
         checked_gc_hints();
         split_gc_hints();
+        staged_gc_fragments();
         staged_capacity(raid_layout::raid10);
         staged_capacity(raid_layout::raid5);
     }
