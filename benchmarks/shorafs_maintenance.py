@@ -196,9 +196,12 @@ def sync_stage(r, previous):
     # Both observations are inside the guard. Only the final sync sees
     # the dirty bytes left after any worker and writer publications.
     dirty = r["sync_dirty_before"]
-    # At the largest threshold (8 MiB) plus 2 MiB of pressure,
-    # admission drains at least one page before adding the next page.
-    check(dirty == r["sync_drained"] and dirty <= r["stage_peak"] <= 10 * MIB
+    # Above 8 MiB plus 2 MiB of pressure, each 4 KiB update must
+    # drain at least a page or record a productive GC yield. Only
+    # these yields can raise the historical peak by up to 1 MiB.
+    previous_limit = max(10 * MIB, previous["stage_peak"] if previous else 0)
+    limit = min(11 * MIB, previous_limit + 4096 * r.get("gc_pressure_yields", 0))
+    check(dirty == r["sync_drained"] and dirty <= r["stage_peak"] <= limit
           and r["stage_peak"] >= (previous["stage_peak"] if previous else 4096)
           and not r["stage_peak"] % 4096, "invalid sync backlog")
     runs, packed, ranges = r["sync_runs"], r["sync_packed_runs"], r["sync_packed_ranges"]
@@ -226,7 +229,7 @@ def parse(reader, batches=None):
     coverage = full + STAGE + OVERLAP
     plans = coverage + PLANS
     check(fields in (FIELDS, FIELDS + QUEUE, FIELDS + QUEUE + SYNC, full, full + STAGE, coverage, plans,
-                     plans + PREDICTIONS),
+                     plans + PREDICTIONS, plans + PREDICTIONS + ["gc_pressure_yields"]),
           "unexpected trace columns")
     rows = []
     pending = 0
@@ -260,6 +263,9 @@ def parse(reader, batches=None):
             check(r["gc_predictions"] <= sum(r[a + "_resets"] for a in ACTORS), "prediction without reset")
             pending += r["gc_predictions"] - r["gc_prediction_matches"] - r["gc_prediction_misses"]
             check(pending in (0, 1), "inconsistent outstanding prediction")
+        if "gc_pressure_yields" in r:
+            check(r["gc_pressure_yields"] <= min(r["writer_slices"], r["write_gc"]),
+                  "pressure yield without foreground slice")
         rows.append(r)
     check(rows and (batches is None or len(rows) == batches), "wrong batch count")
     check(6 <= len(rows) <= 16 if rows[0]["smoke"] else 34 <= len(rows) <= 256, "invalid trace length")
@@ -388,6 +394,8 @@ def metrics(rows):
         result.update({k: total(k) for k in PLANS})
     if PREDICTIONS[0] in first:
         result.update({k: total(k) for k in PREDICTIONS})
+    if "gc_pressure_yields" in first:
+        result["gc_pressure_yields"] = total("gc_pressure_yields")
     return result
 
 

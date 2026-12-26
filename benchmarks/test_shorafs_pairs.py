@@ -76,6 +76,9 @@ class Schedules(unittest.TestCase):
         overlap = dict(stage, **dict.fromkeys(pairs.trace.OVERLAP, 0))
         plans = dict(overlap, **dict.fromkeys(pairs.trace.PLANS, 0))
         predicted = dict(plans, **dict.fromkeys(pairs.trace.PREDICTIONS, 0))
+        with self.assertRaisesRegex(ValueError, "drain instrumentation"):
+            pairs.validate("forecast", "u4f-off-0-old", [dict(predicted, gc_pressure_yields=0)],
+                           pairs.schedule("forecast"))
         for exp, key in (("forecast", "f256-u4f-off-0-old"), ("fragments256", "u4f-off-0-old")):
             with self.assertRaisesRegex(ValueError, "unexpected trace"):
                 pairs.validate(exp, key, [predicted], pairs.schedule(exp))

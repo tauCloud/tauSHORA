@@ -257,6 +257,7 @@ public:
         std::uint64_t gc_predictions = 0, gc_prediction_matches = 0, gc_prediction_misses = 0;
         std::uint64_t slices = 0, yields = 0, slice_max_us = 0, blocking_gc = 0, blocking_max_us = 0;
         std::uint64_t gc_reads = 0, gc_extents = 0, gc_dense_turns = 0, gc_paced_turns = 0, gc_spare_writes = 0;
+        std::uint64_t gc_pressure_yields = 0;
         std::uint64_t handoff_requests = 0, handoff_turns = 0, handoff_timeouts = 0;
         std::uint64_t stream_turns = 0, gc_read_us = 0, gc_publish_us = 0, assists = 0;
         std::uint64_t early_slices = 0, partial_slices = 0, partial_loans = 0, sync_blocking = 0;
@@ -649,6 +650,7 @@ private:
     bool maintain_for(std::uint64_t pending, gc_trigger trigger = gc_trigger::foreground);
     bool paced_gc() const;
     void pace_admission(bool streaming);
+    bool yield_pressure_drain(std::size_t pages, bool progressed);
     bool streaming_ = false;
     std::optional<append> spare_tail(
         std::span<const std::uint8_t> bytes,

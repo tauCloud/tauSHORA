@@ -56,6 +56,7 @@ def validate(experiment, name, rows, expected):
                 f"{name} wrong discovery instrumentation")
     trace.check((trace.PREDICTIONS[0] in r) == (experiment in PREDICTED),
                 f"{name} wrong prediction instrumentation")
+    trace.check("gc_pressure_yields" not in r, f"{name} unexpected drain instrumentation")
     if experiment in ("fragments", "forecast") and arm == "old":
         inactive = trace.PLANS[1:] if experiment == "fragments" else trace.PREDICTIONS
         trace.check(not any(row[k] for row in rows for k in inactive), f"{name} active optimization in control")

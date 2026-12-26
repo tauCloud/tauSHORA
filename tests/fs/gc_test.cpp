@@ -1235,6 +1235,118 @@ void small_zone_writeback()
     }
 }
 
+// Eight dense sources each have 56 MiB left. Fragment the final
+// 6 MiB of the first one so one foreground publication cannot finish it.
+void late_pressure()
+{
+    constexpr auto zone = 64_MiB;
+    constexpr auto offset = 17 * zone;
+    v9_rig rig({raid_layout::raid10, 4}, 24, 512_MiB, {4096, 8192, 8192, 0, 0});
+    const byte_buffer zero(8_MiB);
+    const byte_buffer patch(64_KiB, 0x42);
+    byte_buffer tail(6_MiB);
+    {
+        auto a = rig.create(20, 64_KiB);
+        a->create_volume("files", 20);
+        shora_fs fs(*a, "files", mode::format, 2048, 3);
+        const auto ino = fs.create("late").ino;
+        for (std::uint64_t pos = 0; pos < 18 * zone; pos += zero.size())
+        {
+            if (pos == zone - 8_MiB)
+            {
+                fs.write(ino, pos, std::span(zero).first(2_MiB));
+                for (auto p = tail.size(); p; p -= 16_KiB)
+                {
+                    tail[p - 1] = static_cast<std::uint8_t>(p / 16_KiB);
+                    fs.write(ino, zone - tail.size() + p - 16_KiB, std::span(tail).subspan(p - 16_KiB, 16_KiB));
+                }
+            }
+            else
+            {
+                fs.write(ino, pos, zero);
+            }
+        }
+        for (unsigned i = 0; i < 8; ++i)
+        {
+            fs.write(ino, i * zone, zero);
+        }
+        fs.sync();
+    }
+    for (unsigned failure = 0; failure < 3; ++failure)
+    {
+        auto image = rig.fork(power_cut_policy::drop_all);
+        auto a = image.open();
+        shora_fs fs(*a, "files", mode::mount);
+        auto scratch = std::make_shared<simulation_scheduler>();
+        fs.enable_append_batching(true);
+        fs.enable_staging(std::make_shared<memory_device>(std::make_shared<media_image>("stage", 16_MiB), scratch));
+        for (std::size_t pos = 0; pos < 8_MiB; pos += patch.size())
+        {
+            fs.write(2, offset + pos, patch);
+        }
+        for (unsigned i = 0; i < 6; ++i)
+        {
+            check(fs.writeback_step(), "missed late worker turn");
+        }
+        for (std::size_t pos = 8_MiB; pos < 10_MiB; pos += patch.size())
+        {
+            fs.write(2, offset + pos, patch);
+        }
+        const auto old = fs.work_counters();
+        check(old.relocated == 48_MiB && fs.staging_stats().dirty == 10_MiB, "wrong late pressure geometry");
+        if (failure == 1)
+        {
+            auto& scheduler = *image.metadata.scheduler;
+            scheduler.plan = fault_plan{scheduler.events, fault_kind::crash_after, 0};
+        }
+        if (failure == 2)
+        {
+            scratch->plan = fault_plan{scratch->events, fault_kind::io_error};
+        }
+        bool interrupted = false;
+        try
+        {
+            fs.write(2, offset + 10_MiB, patch);
+        }
+        catch (const power_cut_event&)
+        {
+            check(failure == 1, "unexpected late relocation cut");
+            interrupted = true;
+        }
+        catch (const error& e)
+        {
+            check(failure == 2 && e.code == errc::io, "unexpected late write refusal");
+            check(fs.read(2, offset, patch.size()) == patch, "pressure lost earlier staging");
+            check(fs.read(2, offset + 10_MiB, patch.size()) == byte_buffer(patch.size()), "failed slot exposed");
+            interrupted = true;
+        }
+        check(interrupted == (failure != 0), "missed late GC fault");
+        if (failure != 1)
+        {
+            const auto now = fs.work_counters();
+            check(
+                now.gc_pressure_yields == 1 && now.slices == old.slices + 1 && !now.blocking_gc && !now.resets,
+                "drain ran through a second collection under the writer guard"
+            );
+            check(now.relocated == 52_MiB && !fs.staging_stats().drained, "pressure bypassed the publication budget");
+            check(fs.writeback_step() && fs.collections() == 1, "worker failed to finish the move");
+            fs.sync();
+            check(!fs.staging_stats().dirty && !fs.work_counters().blocking_gc, "late pressure blocked sync");
+        }
+        auto durable = image.fork(power_cut_policy::drop_all);
+        durable.restart({0});
+        auto replica = durable.open(false);
+        shora_fs cold(*replica, "files", mode::check);
+        check(cold.read(2, zone - tail.size(), tail.size()) == tail, "late GC lost a fragment");
+        byte_buffer expected(10_MiB + patch.size(), failure == 1 ? 0 : patch.front());
+        if (failure == 2)
+        {
+            std::fill(expected.begin() + 10_MiB, expected.end(), 0);
+        }
+        check(cold.read(2, offset, expected.size()) == expected, "wrong durable staged data after pressure");
+    }
+}
+
 // Eight almost-live sources. After a fully funded drain the last
 // 64 MiB reserve must still be able to hold the full 56 MiB victim.
 // Fragment zone zero to require several independent publications.
@@ -2770,6 +2882,7 @@ void shorafs_gc_tests()
     {
         funded_prefix();
         small_zone_writeback();
+        late_pressure();
         dense_writeback();
         bounded_gc_hints();
         loan_boundary(false);

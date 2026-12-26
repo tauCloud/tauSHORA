@@ -1697,12 +1697,13 @@ int main(int argc, char** argv)
                           << R"(,"read_ahead_peak":)" << window.peak << R"(,"read_ahead_fallbacks":)"
                           << window.fallbacks << R"(,"gc_reads":)" << p.gc_reads << R"(,"gc_extents":)" << p.gc_extents
                           << R"(,"gc_dense_turns":)" << p.gc_dense_turns << R"(,"gc_paced_turns":)" << p.gc_paced_turns
-                          << R"(,"handoff_requests":)" << p.handoff_requests << R"(,"handoff_turns":)"
-                          << p.handoff_turns << R"(,"handoff_timeouts":)" << p.handoff_timeouts
-                          << R"(,"gc_stream_turns":)" << p.stream_turns << R"(,"gc_spare_writes":)" << p.gc_spare_writes
-                          << R"(,"dirty":)" << s.dirty << R"(,"peak":)" << s.peak << R"(,"staged":)" << s.staged
-                          << R"(,"replaced":)" << s.replaced << R"(,"bypass":)" << s.bypass << R"(,"dirty_hits":)"
-                          << s.hits << R"(,"drained":)" << s.drained << R"(,"runs":)" << s.runs << R"(,"proactive":)"
+                          << R"(,"gc_pressure_yields":)" << p.gc_pressure_yields << R"(,"handoff_requests":)"
+                          << p.handoff_requests << R"(,"handoff_turns":)" << p.handoff_turns
+                          << R"(,"handoff_timeouts":)" << p.handoff_timeouts << R"(,"gc_stream_turns":)"
+                          << p.stream_turns << R"(,"gc_spare_writes":)" << p.gc_spare_writes << R"(,"dirty":)"
+                          << s.dirty << R"(,"peak":)" << s.peak << R"(,"staged":)" << s.staged << R"(,"replaced":)"
+                          << s.replaced << R"(,"bypass":)" << s.bypass << R"(,"dirty_hits":)" << s.hits
+                          << R"(,"drained":)" << s.drained << R"(,"runs":)" << s.runs << R"(,"proactive":)"
                           << s.proactive << R"(,"pressure":)" << s.pressure << R"(,"failures":)" << s.failures
                           << R"(,"filled":)" << s.filled << R"(,"bypass_overwrites":)" << s.bypass_overwrites
                           << R"(,"packed_runs":)" << s.packed_runs << R"(,"packed_ranges":)" << s.packed_ranges

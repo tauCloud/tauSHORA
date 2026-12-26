@@ -355,6 +355,29 @@ class Maintenance(unittest.TestCase):
         with self.assertRaises(ValueError):
             trace.verify(self.csv)
 
+    def test_pressure_yield_requires_foreground_progress(self):
+        self.coverage()
+        extra = trace.PLANS + trace.PREDICTIONS + ["gc_pressure_yields"]
+        self.fields += extra
+        for row in self.rows:
+            row.update(dict.fromkeys(extra, 0))
+        self.rows[-1].update(write_gc=1, writer_slices=2, gc_pressure_yields=1)
+        self.write()
+        self.assertEqual(trace.metrics(trace.verify(self.csv))["gc_pressure_yields"], 1)
+        self.invalid(gc_pressure_yields=2)
+        self.invalid(gc_pressure_yields=-1)
+        self.invalid(stage_peak=10 * trace.MIB + 4096, gc_pressure_yields=0)
+        self.invalid(stage_peak=10 * trace.MIB + 8192)
+        self.invalid(stage_peak=11 * trace.MIB + 4096, write_gc=257, writer_slices=257, gc_pressure_yields=257)
+        self.write(self.fields[:-1])
+        self.assertNotIn("gc_pressure_yields", trace.metrics(trace.verify(self.csv)))
+        self.rows[-1].update(stage_peak=10 * trace.MIB + 4096)
+        self.write()
+        trace.verify(self.csv)
+        self.write(self.fields[:-1])
+        with self.assertRaisesRegex(ValueError, "sync backlog"):
+            trace.verify(self.csv)
+
     def test_prediction_lifetime(self):
         self.coverage()
         self.fields += trace.PLANS + trace.PREDICTIONS

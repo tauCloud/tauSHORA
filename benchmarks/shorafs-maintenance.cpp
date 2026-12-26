@@ -397,7 +397,7 @@ void run(config c)
                       << name << "_count,worst_request_" << name << "_max_ns";
         }
         std::cout << ",gc_full_plans,gc_fragment_plans,gc_fragment_fallbacks"
-                     ",gc_predictions,gc_prediction_matches,gc_prediction_misses\n";
+                     ",gc_predictions,gc_prediction_matches,gc_prediction_misses,gc_pressure_yields\n";
         sample previous(fs, *a, rig);
         work last(fs);
         auto start = timer::now();
@@ -587,7 +587,8 @@ void run(config c)
                       << ',' << gc.gc_fragment_fallbacks - g.gc_fragment_fallbacks << ','
                       << gc.gc_predictions - g.gc_predictions << ','
                       << gc.gc_prediction_matches - g.gc_prediction_matches << ','
-                      << gc.gc_prediction_misses - g.gc_prediction_misses << '\n'
+                      << gc.gc_prediction_misses - g.gc_prediction_misses << ','
+                      << gc.gc_pressure_yields - g.gc_pressure_yields << '\n'
                       << std::flush;
             previous_passes = passes;
             previous = after;

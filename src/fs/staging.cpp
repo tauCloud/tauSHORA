@@ -1188,11 +1188,13 @@ void shora_fs::write(std::uint64_t ino, std::uint64_t offset, std::span<const st
         }
         return;
     }
+    const auto slices = counters_.slices;
     pace_admission(false);
     // A stream can outrun the worker between wakeups. Apply a single
     // bounded drain before accepting more pages rather than leaving
     // the entire burst for the next fsync.
-    if (s.paced() && s.stats.dirty >= s.stats.threshold + staging::pressure_bytes)
+    if (s.paced() && s.stats.dirty >= s.stats.threshold + staging::pressure_bytes
+        && !yield_pressure_drain(count, counters_.slices != slices))
     {
         s.destage(*this, s.dirty.find(s.order.front()), run_bytes);
         ++s.stats.paced;

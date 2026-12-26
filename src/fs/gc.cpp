@@ -243,6 +243,46 @@ std::optional<shora_fs::append> shora_fs::borrow(
     return {};
 }
 
+// A paced drain is optional. At the loan floor, placing even one page
+// can turn an incremental assist into an immediate whole-victim move.
+// Spend at most one publication and let the owner release the guard.
+// Never defer a mandatory drain or rely on an uncommitted overwrite.
+bool shora_fs::yield_pressure_drain(std::size_t pages, bool progressed)
+{
+    const auto& stage = *stage_;
+    const auto source = gc_hints_.source;
+    if (!staged_collection() || stage.free_slots < pages || source >= streams_.size() || !live_[source]
+        || stage.stats.dirty + pages * page > stage.stats.threshold + staging::pressure_bytes + run_bytes)
+    {
+        return false;
+    }
+    const auto zones = array_.report_volume(volume_);
+    if (available(zones.at(source)) || zones[source].generation != gc_hints_.generation)
+    {
+        return false;
+    }
+    // A second writable tail could permit an ordinary or spare-tail
+    // placement. Only intervene when both it and a loan are impossible.
+    bool tail = false;
+    for (const auto& zone : zones)
+    {
+        if (const auto room = available(zone))
+        {
+            if (tail || room > zone.capacity / 2)
+            {
+                return false;
+            }
+            tail = true;
+        }
+    }
+    if (!tail || (!progressed && !maintain_for(run_bytes)))
+    {
+        return false;
+    }
+    ++counters_.gc_pressure_yields;
+    return true;
+}
+
 std::vector<shora_fs::append> shora_fs::place(std::span<const std::uint8_t> bytes, stream kind, bool prefix)
 {
     std::vector<append> plan;

@@ -77,6 +77,38 @@ there is no smaller candidate. This leaves the usual proactive limits
 in place for larger zones and for foreground admission. See the
 [paired pressure tests](../s6-pressure.md#short-packs-and-maintenance).
 
+## Yielding a pressure drain at the loan floor
+
+On a pipelined Format 3 mount with staged collection, a writer can reach
+the dirty threshold plus 2 MiB during relocation. A pressure drain used
+to assist with one slice, fail to borrow and immediately finish the rest
+of the victim under the same guard. Other writers could spend that whole
+time waiting.
+
+Allow a writer to postpone this optional drain only while moving a
+still-live sealed source with the expected generation. The only writable
+tail must be at or below half a zone. No second tail, spare placement or
+loan is then available. Require spare scratch slots for the entire new
+request and charge all its aligned pages against one extra 1 MiB window
+above the pressure mark, even on a replacement. All existing metadata
+and live data admission checks still apply.
+
+Require one productive incremental turn in **this** call. Reuse the turn
+performed at admission or attempt a foreground slice with the ordinary
+256-record limit. With no progress, use the existing drain. The admin
+counter and maintenance trace field `gc_pressure_yields` count postponed
+drains, including a yield followed by an error writing the new scratch
+slot. This rule does not postpone a hard capacity drain, an explicit
+sync, a bypass or a writeback worker. A final audit can still take a
+long time.
+
+The [late pressure regression](../../tests/fs/gc_test.cpp) fills 19 of
+20 zones with 18 live zones and leaves 8 MiB of fragmented live data in
+the current source. With a 10 MiB backlog, one write relocates 4 MiB
+and returns. A worker completes the move. The test checks interruption
+during relocation and an error writing the next scratch slot, then loses
+scratch and one HDD before verifying the durable ranges.
+
 ## Reading fragmented victims
 
 Within one publication, physically adjacent extents of the same source
