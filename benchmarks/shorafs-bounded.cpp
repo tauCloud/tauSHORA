@@ -147,7 +147,81 @@ void sample(v9_rig& rig, const namespace_image& image, const char* label, unsign
     );
 }
 
-void run(shape kind, const char* label, unsigned count)
+void directories(v9_rig& rig, const namespace_image& image, unsigned handles, unsigned consume)
+{
+    constexpr auto root = shora_fs::root;
+    array_options options;
+    options.io = std::make_shared<io::engine>(io::backend::inline_only);
+    options.stripe_cache_bytes = 0;
+    auto array = rig.open(false, options);
+    shora_fs fs(*array, "bench", shora_fs::mode::bounded_check);
+    check(fs.entry_count() == image.records.size(), "unexpected entry count");
+    check(!release_trace(rig), "mount wrote to media");
+    malloc_trim(0);
+    const auto baseline = heap();
+    for (unsigned h = 0; h < handles; ++h)
+    {
+        fs.open_directory(root, h);
+    }
+    const auto positions = heap();
+    {
+        std::vector<shora_fs::directory_entry> page;
+        for (unsigned h = 0; h < handles; ++h)
+        {
+            fs.read_directory(root, h, 0, page);
+            check(page.size() == 66 && page[0].name == "." && page[1].name == "..", "bad root page");
+        }
+    }
+    const auto primed = heap();
+    // Keep the other handles open, without including their first replies
+    // in the single-handle walk. A short caller resumes at its own cookie.
+    const auto before = array->index_stats(index);
+    std::size_t calls = 0;
+    std::size_t offset = 0;
+    const auto start = timer::now();
+    {
+        std::vector<shora_fs::directory_entry> page;
+        for (;;)
+        {
+            ++calls;
+            fs.read_directory(root, 0, offset, page);
+            if (page.empty())
+            {
+                break;
+            }
+            const auto take = std::min<std::size_t>(page.size(), consume);
+            for (std::size_t i = 0; i < take; ++i, ++offset)
+            {
+                if (offset < 2)
+                {
+                    continue;
+                }
+                const auto& expected = image.records.at(image.records.size() + 1 - offset);
+                const auto& got = page[i];
+                check(
+                    expected.ino == got.ino && expected.name == got.name && expected.directory == got.directory,
+                    "partial directory reply"
+                );
+            }
+        }
+    }
+    const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(timer::now() - start).count();
+    const auto after = array->index_stats(index);
+    check(offset == image.records.size() + 2, "short directory scan");
+    for (unsigned h = 0; h < handles; ++h)
+    {
+        fs.close_directory(root, h);
+    }
+    const auto closed = heap();
+    check(!rig.metadata.scheduler->events, "read-only write");
+    std::cout << handles << ',' << consume << ',' << fs.entry_count() << ',' << positions - baseline << ','
+              << primed - baseline << ',' << closed - baseline << ',' << offset << ',' << calls << ','
+              << after.reads - before.reads << ',' << after.hits - before.hits << ',' << elapsed << '\n'
+              << std::flush;
+    check(static_cast<bool>(std::cout), "directory report write failed");
+}
+
+void run(shape kind, const char* label, unsigned count, bool cursors = false)
 {
     v9_rig rig({raid_layout::raid10, 4}, 12, 256_MiB, {4096, 512, 512, 0, 0});
     const auto image = [&]
@@ -161,6 +235,17 @@ void run(shape kind, const char* label, unsigned count)
     }();
     rig.restart();
     malloc_trim(0);
+    if (cursors)
+    {
+        for (const auto handles : {1U, 8U, 512U})
+        {
+            for (const auto consume : {66U, 14U, 1U})
+            {
+                isolated([&] { directories(rig, image, handles, consume); });
+            }
+        }
+        return;
+    }
     for (bool bounded : {false, true})
     {
         isolated([&] { sample(rig, image, label, count, bounded); });
@@ -168,10 +253,18 @@ void run(shape kind, const char* label, unsigned count)
 }
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
     try
     {
+        if (argc == 2 && std::string_view(argv[1]) == "--directories")
+        {
+            std::cout << "handles,consume,inodes,position_bytes,first_bytes,close_bytes,entries,calls,"
+                         "index_reads,index_hits,elapsed_us\n";
+            run(shape::long_names, "long", 65536, true);
+            return 0;
+        }
+        require(argc == 1, errc::invalid, "usage: shora_fs_bounded [--directories]");
         std::cout << "shape,empty_files,access,nonroot_inodes,nonroot_dirs,name_bytes,slots,used_pages,cached_before,"
                      "cached_after,media_heap,media_rss_kib,media_peak_kib,"
                      "assembled_heap,assembled_rss_kib,assembled_peak_kib,before_heap,before_rss_kib,before_peak_kib,"

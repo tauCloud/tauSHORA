@@ -46,6 +46,32 @@ the mount. Open handles still have a per-handle cost. Avoid building a
 full list in a client that needs streaming access. The API rejects file
 cache configuration and mutations in this mode.
 
+### Directory cursor measurements
+
+Build `shora_fs_bounded` and run
+`MALLOC_ARENA_MAX=1 xmake run shora_fs_bounded --directories`.
+The [nine captures](../benchmarks/results/s4-bounded-directories.csv)
+share a checkpointed four-member memory RAID10 image with 65,536
+255-byte names and one payload file. Each case opens a new read-only
+view in a child process. Every handle requests the first page, then
+one handle reads the directory from offset zero with the others idle.
+The walk checks every child's name, inode and type and checks for
+unexpected writes. It excludes priming and FUSE overhead.
+
+| Open handles | Positions (B) | After first page (B) | After close (B) |
+|---:|---:|---:|---:|
+| 1 | 2,816 | 23,056 | 2,464 |
+| 8 | 2,816 | 23,056 | 2,464 |
+| 512 | 181,616 | 201,856 | 2,464 |
+
+These are glibc heap deltas relative to the mounted view. Existing
+allocator space can hide small changes. The 65,539 entries include
+`.` and `..`. Taking up to 66, 14 or 1 entries per call required 1,026,
+5,122 and 65,540 calls, including the empty reply. All nine walks
+recorded 14,548 index reads and 1,818,696 hits. The short replies
+did not add index reads in this single-handle traversal. Alternating
+handles on different pages can evict the shared decoded page.
+
 ## Verification and working space
 
 1. The normal inode decoder walks the committed chain in strictly descending

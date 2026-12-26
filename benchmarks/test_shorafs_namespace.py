@@ -19,6 +19,26 @@ def name_bytes(shape, count):
 
 
 class Namespace(unittest.TestCase):
+    def test_bounded_directories(self):
+        expected = [(n, c) for n in (1, 8, 512) for c in (66, 14, 1)]
+        visits = set()
+        with (ROOT / "s4-bounded-directories.csv").open() as stream:
+            for row, (handles, consume) in zip(csv.DictReader(stream, strict=True), expected, strict=True):
+                r = {k: int(v) for k, v in row.items()}
+                self.assertEqual((r["handles"], r["consume"]), (handles, consume))
+                self.assertEqual((r["inodes"], r["entries"]), (65537, 65539))
+                # First page includes . and .., then 1,023 full pages,
+                # one final child and the empty end-of-directory reply.
+                calls = (66 + consume - 1) // consume + 1023 * ((64 + consume - 1) // consume) + 2
+                self.assertEqual(r["calls"], calls)
+                self.assertLessEqual(0, r["position_bytes"])
+                self.assertLessEqual(r["position_bytes"], r["first_bytes"])
+                self.assertLess(r["first_bytes"], 256 << 10)
+                self.assertLess(r["close_bytes"], r["first_bytes"])
+                self.assertGreater(min(r["index_reads"], r["index_hits"], r["elapsed_us"]), 0)
+                visits.add((r["index_reads"], r["index_hits"]))
+        self.assertEqual(len(visits), 1)
+
     def test_bounded_reader(self):
         shapes = [("baseline", 0), *((kind, n) for n in (1024, 8192, 65536)
                                      for kind in ("short", "long", "nested"))]
