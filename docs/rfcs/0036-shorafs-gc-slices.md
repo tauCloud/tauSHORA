@@ -80,6 +80,30 @@ stale list, truncate, deletion and slot reuse, and a simulated cut and
 mirror loss during a resumed publication. They also cover 64 and 65
 new starts, an interrupted final audit and cold recovery without staging.
 
+## Reusing the final audit for the next worker turn
+
+When dirty staging reaches its active threshold, the final count for a
+sliced writeback collection can also record logical keys for one other
+sealed source. Pick the least live of the full, partially dead sources
+that did not receive relocated data. This step has no effect on the
+next victim selection. Finish counting every reference even if allocation
+fails or the key list overflows. A list of at most 65,536 records needs
+up to 2 MiB of temporary sort space. Order it by temperature and physical
+address, then discard those two values. Reuse the ordinary 1 MiB key
+buffer. Keep the list only after the full count agrees and the reset
+has been accepted.
+
+The next collection plans normally. Only a writeback turn that selects
+the same single sealed source and generation can reuse these keys. A
+selection mismatch discards the list. Each surviving entry still needs
+a current mapping, a fresh bounds and data check, a new destination and
+the independent final count. `gc_predictions` counts prepared lists.
+`gc_prediction_matches` and `gc_prediction_misses` measure selection,
+so a match can still lead to a stale key or a full walk. At most one
+list can be awaiting selection. Tests cover a different victim after
+a drain, a rename between victims, interrupted publication, and the
+reference audit after a matching prediction.
+
 ## When to start and when to help
 
 The first hardware variant began copying at one third of a zone above

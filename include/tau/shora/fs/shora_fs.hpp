@@ -223,6 +223,7 @@ public:
         std::uint64_t gc_plan_us = 0, gc_audit_us = 0;
         std::uint64_t gc_resumed_slices = 0, gc_stale_hints = 0;
         std::uint64_t gc_full_plans = 0, gc_fragment_plans = 0, gc_fragment_fallbacks = 0;
+        std::uint64_t gc_predictions = 0, gc_prediction_matches = 0, gc_prediction_misses = 0;
         std::uint64_t slices = 0, yields = 0, slice_max_us = 0, blocking_gc = 0, blocking_max_us = 0;
         std::uint64_t gc_reads = 0, gc_extents = 0, gc_dense_turns = 0, gc_paced_turns = 0, gc_spare_writes = 0;
         std::uint64_t handoff_requests = 0, handoff_turns = 0, handoff_timeouts = 0;
@@ -539,6 +540,11 @@ private:
         std::size_t retained = 0;
     } gc_hints_;
 
+    // Volatile prediction only. Never consulted by selection, pressure
+    // or loan accounting. The next eligible worker must independently
+    // select the same sealed source before resolving any of its keys.
+    std::optional<evacuation_hints> forecast_;
+
     // Only place() and GC can consume an empty zone under this volume
     // lease. A hint never supplies a write pointer or a zone generation.
     struct placement
@@ -604,7 +610,7 @@ private:
     void changed(inode& item);
     // Only a tree staging pack can publish a shorter, single-zone prefix.
     std::vector<append> place(std::span<const std::uint8_t> bytes, stream kind, bool prefix = false);
-    std::vector<std::uint64_t> live_sectors() const;
+    std::vector<std::uint64_t> live_sectors(evacuation_hints* next = nullptr) const;
 
     // The same bitmap checks duplicate references on mount and tracks
     // reusable slots. Transactions borrow from its high end until commit.

@@ -34,6 +34,7 @@ KINDS = ("peer", "gc_gap", "drain_gap", "other_gap")
 OVERLAP = ["worst_request_" + field for k in KINDS
            for field in (f"gate_{k}_ns", f"guard_{k}_ns", f"{k}_count", f"{k}_max_ns")]
 PLANS = ["gc_full_plans", "gc_fragment_plans", "gc_fragment_fallbacks"]
+PREDICTIONS = ["gc_predictions", "gc_prediction_matches", "gc_prediction_misses"]
 
 
 def check(ok, reason):
@@ -223,9 +224,12 @@ def parse(reader, batches=None):
     fields = next(reader, [])
     full = FIELDS + QUEUE + SYNC + REQUEST
     coverage = full + STAGE + OVERLAP
-    check(fields in (FIELDS, FIELDS + QUEUE, FIELDS + QUEUE + SYNC, full, full + STAGE, coverage, coverage + PLANS),
+    plans = coverage + PLANS
+    check(fields in (FIELDS, FIELDS + QUEUE, FIELDS + QUEUE + SYNC, full, full + STAGE, coverage, plans,
+                     plans + PREDICTIONS),
           "unexpected trace columns")
     rows = []
+    pending = 0
     for i, data in enumerate(reader, 1):
         check(i <= 256, "too many rows")
         r = {k: number(k, v) for k, v in zip(fields, data, strict=True)}
@@ -252,6 +256,10 @@ def parse(reader, batches=None):
             overlap(r)
         if PLANS[0] in r:
             check(r["gc_fragment_fallbacks"] <= r["gc_full_plans"], "missing full GC discovery")
+        if PREDICTIONS[0] in r:
+            check(r["gc_predictions"] <= sum(r[a + "_resets"] for a in ACTORS), "prediction without reset")
+            pending += r["gc_predictions"] - r["gc_prediction_matches"] - r["gc_prediction_misses"]
+            check(pending in (0, 1), "inconsistent outstanding prediction")
         rows.append(r)
     check(rows and (batches is None or len(rows) == batches), "wrong batch count")
     check(6 <= len(rows) <= 16 if rows[0]["smoke"] else 34 <= len(rows) <= 256, "invalid trace length")
@@ -378,6 +386,8 @@ def metrics(rows):
                 result[field] = request[field]
     if PLANS[0] in first:
         result.update({k: total(k) for k in PLANS})
+    if PREDICTIONS[0] in first:
+        result.update({k: total(k) for k in PREDICTIONS})
     return result
 
 

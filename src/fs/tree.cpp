@@ -1016,7 +1016,7 @@ void shora_fs::replace_tree(
     // A prefix keeps its old key. Record only new starts in the unused
     // tail of the hint buffer. Publish the count only after the edit
     // succeeds, including on a retry with a narrower pack.
-    auto& hints = gc_hints_;
+    auto& hints = forecast_ ? *forecast_ : gc_hints_;
     auto retained = hints.retained;
     const auto remember = [&](const extent& part)
     {

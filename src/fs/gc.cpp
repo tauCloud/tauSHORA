@@ -3,6 +3,8 @@
 #include <algorithm>
 #include <chrono>
 #include <deque>
+#include <new>
+#include <tuple>
 #include <utility>
 
 namespace tau::shora
@@ -47,22 +49,62 @@ void shora_fs::account(const extent& run, bool add)
     }
 }
 
-std::vector<std::uint64_t> shora_fs::live_sectors() const
+std::vector<std::uint64_t> shora_fs::live_sectors(evacuation_hints* next) const
 {
     std::vector<std::uint64_t> live(streams_.size());
+    // Count every extent even when the optional lookahead fills up.
+    // Keep physical ordering only long enough to sort the logical keys.
+    using position = std::tuple<bool, std::uint64_t, std::uint64_t, std::uint64_t>;
+    std::vector<position> ordered;
+    auto prediction = next ? next->source : SIZE_MAX;
+    std::size_t cap = 0;
+    if (prediction != SIZE_MAX)
+    {
+        cap = std::min<std::uint64_t>(live_[prediction] / sectors_, evacuation_hints::limit);
+        try
+        {
+            next->pending.reserve(cap);
+            ordered.reserve(cap);
+        }
+        catch (const std::bad_alloc&)
+        {
+            prediction = SIZE_MAX;
+        }
+    }
+    const auto count = [&](std::uint64_t ino, const extent& run)
+    {
+        const auto zone = run.lba / zone_length_;
+        live.at(zone) += run.physical() / array_.block_size();
+        if (zone == prediction)
+        {
+            if (ordered.size() == cap)
+            {
+                prediction = SIZE_MAX;
+            }
+            else
+            {
+                ordered.emplace_back(recent(ino, run.offset / region_size), run.lba, ino, run.offset);
+            }
+        }
+    };
     for (const auto& entry : nodes_)
     {
         if (entry.second.tree_root != none)
         {
-            walk_tree(
-                entry.second,
-                [&](const extent& run) { live.at(run.lba / zone_length_) += run.physical() / array_.block_size(); }
-            );
+            walk_tree(entry.second, [&](const extent& run) { count(entry.first, run); });
         }
         for (const auto& part : entry.second.data)
         {
             const auto& run = part.second;
             live.at(run.lba / zone_length_) += run.physical() / array_.block_size();
+        }
+    }
+    if (prediction != SIZE_MAX)
+    {
+        std::ranges::sort(ordered, std::greater<>());
+        for (const auto& [hot, lba, ino, offset] : ordered)
+        {
+            next->pending.emplace_back(ino, offset);
         }
     }
     return live;
@@ -691,6 +733,20 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
     // worker moving one sealed tree source may use the entire byte
     // budget for small records. Foreground assists retain the old cap.
     const auto max_moves = reusable && trigger == gc_trigger::writeback ? append_limit_ / page : ordinary_moves;
+    if (forecast_)
+    {
+        if (reusable && trigger == gc_trigger::writeback && forecast_->source == source
+            && forecast_->generation == origin.generation)
+        {
+            ++counters_.gc_prediction_matches;
+            gc_hints_ = std::move(*forecast_);
+        }
+        else
+        {
+            ++counters_.gc_prediction_misses;
+        }
+        forecast_.reset();
+    }
     auto& pending = gc_hints_.pending;
     if (!reusable || gc_hints_.source != source || gc_hints_.generation != origin.generation)
     {
@@ -975,7 +1031,23 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
     gc_hints_.pending.clear();
     gc_hints_.retained = 0;
     const auto moved = timer::now();
-    const auto remaining = live_sectors();
+    // Uniform staged churn often chooses the next least-live sealed
+    // source. This guess cannot affect which zone the planner selects.
+    evacuation_hints next;
+    if (sliced && trigger == gc_trigger::writeback && staged_collection() && staging_busy())
+    {
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            if (!receiving[i] && !available(zones[i]) && live[i] && dead(i)
+                && (next.source == SIZE_MAX || live[i] < live[next.source]))
+            {
+                next.source = i;
+                next.generation = zones[i].generation;
+            }
+        }
+        next.pending.swap(gc_hints_.pending);
+    }
+    const auto remaining = live_sectors(&next);
     require(remaining == live_, errc::corrupt, "incorrect live sector accounting");
     for (auto i : victims)
     {
@@ -983,6 +1055,11 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
     }
     counters_.gc_audit_us += std::chrono::duration_cast<std::chrono::microseconds>(timer::now() - moved).count();
     const auto barrier = array_.reset_volume_zones(volume_, victims, lease_);
+    if (!next.pending.empty())
+    {
+        ++counters_.gc_predictions;
+        forecast_ = std::move(next);
+    }
     const auto elapsed = std::chrono::duration_cast<std::chrono::microseconds>(timer::now() - moved);
     counters_.move_us += std::chrono::duration_cast<std::chrono::microseconds>(moved - start).count();
     counters_.barrier_us += barrier.count();

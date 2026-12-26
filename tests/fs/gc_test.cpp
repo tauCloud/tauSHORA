@@ -1570,6 +1570,45 @@ void dense_writeback()
         fs.sync();
         verify(image, true);
     }
+    // An unchanged queue must still drain. That publication takes live
+    // sectors from a different sealed zone, replacing the prediction
+    // before the next worker decision.
+    {
+        v9_rig image(stable);
+        auto a = image.open();
+        shora_fs fs(*a, "files", mode::mount);
+        fs.enable_append_batching(true);
+        fs.enable_staging(scratch());
+        constexpr auto alternate = 2 * zone + 8_MiB;
+        for (unsigned pos = 0; pos < 16_MiB; pos += 8_KiB)
+        {
+            fs.write(2, alternate + pos, patch);
+        }
+        for (unsigned i = 0; i < 32 && !fs.collections(); ++i)
+        {
+            check(fs.writeback_step(), "missed first worker move");
+        }
+        check(fs.collections() == 1 && fs.staging_stats().dirty == 8_MiB, "premature dense drain");
+        check(fs.work_counters().gc_predictions == 1, "absent prediction before alternate drain");
+        check(fs.writeback_step() && fs.staging_stats().dirty < 8_MiB, "prediction preempted unchanged queue");
+        for (unsigned pos = 0; pos < 16_MiB && fs.staging_stats().dirty < 8_MiB; pos += 8_KiB)
+        {
+            fs.write(2, alternate + pos, patch);
+        }
+        const auto before = fs.tree_stats().nodes_read;
+        check(fs.writeback_step() && fs.tree_stats().nodes_read >= before + 512, "selection followed stale guess");
+        check(
+            fs.work_counters().gc_prediction_misses == 1 && !fs.work_counters().gc_prediction_matches,
+            "wrong prediction survived selection"
+        );
+        fs.sync();
+        auto durable = image.fork(power_cut_policy::drop_all);
+        durable.restart({0});
+        auto replica = durable.open(false);
+        shora_fs cold(*replica, "files", mode::check);
+        check(cold.read(2, alternate, patch.size()) == patch, "lost intervening writeback after forecast miss");
+    }
+    for (bool interrupt : {false, true})
     {
         // Replacing a staged page does not change dirty bytes. It is
         // new activity and must restore the lead after a completed move.
@@ -1583,11 +1622,44 @@ void dense_writeback()
         }
         const auto old = fs.work_counters();
         check(old.resets == 1 && fs.staging_stats().dirty == 8_MiB, "initial move missing");
+        check(old.gc_predictions == 1 && !old.gc_prediction_matches, "unavailable predicted selection");
+        // Even a transaction between victims must leave the worker able
+        // to resolve a logical position without reusing any old slot.
+        fs.rename("dense", "renamed");
         fs.write(2, offset, patch);
-        check(fs.staging_stats().dirty == 8_MiB && fs.writeback_step(), "replacement stalled");
-        check(fs.work_counters().slices == old.slices + 1, "replacement lost writeback lead");
-        fs.sync();
-        verify(image, true);
+        if (interrupt)
+        {
+            auto& scheduler = *image.metadata.scheduler;
+            scheduler.plan = fault_plan{scheduler.events, fault_kind::crash_after, 0};
+        }
+        bool cut = false;
+        try
+        {
+            const auto nodes = fs.tree_stats().nodes_read;
+            check(fs.staging_stats().dirty == 8_MiB && fs.writeback_step(), "replacement stalled");
+            check(fs.work_counters().slices == old.slices + 1, "replacement lost writeback lead");
+            check(fs.tree_stats().nodes_read - nodes < 64, "predicted source required another full walk");
+            check(
+                fs.work_counters().gc_prediction_matches == 1 && !fs.work_counters().gc_prediction_misses
+                    && fs.work_counters().gc_full_plans == old.gc_full_plans,
+                "missed or rescanned predicted source"
+            );
+            auto before = fs.tree_stats().nodes_read;
+            for (unsigned i = 0; i < 32 && fs.collections() < 2; ++i)
+            {
+                before = fs.tree_stats().nodes_read;
+                check(fs.writeback_step(), "predicted move stalled");
+            }
+            check(fs.collections() == 2 && fs.staging_stats().dirty == 8_MiB, "predicted move stole drain");
+            check(fs.tree_stats().nodes_read >= before + 512, "predicted victim skipped final audit");
+            fs.sync();
+        }
+        catch (const power_cut_event&)
+        {
+            cut = true;
+        }
+        check(cut == interrupt, "missed interruption after prediction");
+        verify(image, !cut);
     }
     const auto exercise = [&](v9_rig& image, std::optional<std::size_t> site)
     {

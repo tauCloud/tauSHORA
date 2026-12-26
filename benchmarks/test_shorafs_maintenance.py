@@ -355,6 +355,25 @@ class Maintenance(unittest.TestCase):
         with self.assertRaises(ValueError):
             trace.verify(self.csv)
 
+    def test_prediction_lifetime(self):
+        self.coverage()
+        self.fields += trace.PLANS + trace.PREDICTIONS
+        for row in self.rows:
+            row.update(dict.fromkeys(trace.PLANS + trace.PREDICTIONS, 0))
+        self.rows[-2].update(gc_predictions=1)
+        self.rows[-1].update(gc_prediction_matches=1)
+        self.write()
+        report = trace.metrics(trace.verify(self.csv))
+        self.assertEqual([report[k] for k in trace.PREDICTIONS], [1, 1, 0])
+        self.invalid(gc_prediction_misses=1)
+        self.invalid(gc_predictions=1)
+        self.invalid(gc_prediction_matches=-1)
+        self.rows[0].update(gc_prediction_matches=1)
+        self.rows[-1].update(gc_prediction_matches=0)
+        self.write()
+        with self.assertRaisesRegex(ValueError, "outstanding prediction"):
+            trace.verify(self.csv)
+
     def test_coverage_legacy_zip(self):
         self.coverage()
         current = self.csv.read_bytes()

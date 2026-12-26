@@ -396,7 +396,8 @@ void run(config c)
             std::cout << ",worst_request_gate_" << name << "_ns,worst_request_guard_" << name << "_ns,worst_request_"
                       << name << "_count,worst_request_" << name << "_max_ns";
         }
-        std::cout << ",gc_full_plans,gc_fragment_plans,gc_fragment_fallbacks\n";
+        std::cout << ",gc_full_plans,gc_fragment_plans,gc_fragment_fallbacks"
+                     ",gc_predictions,gc_prediction_matches,gc_prediction_misses\n";
         sample previous(fs, *a, rig);
         work last(fs);
         auto start = timer::now();
@@ -583,7 +584,10 @@ void run(config c)
                 std::cout << ',' << part.gate_ns << ',' << part.guard_ns << ',' << part.count << ',' << part.max_ns;
             }
             std::cout << ',' << gc.gc_full_plans - g.gc_full_plans << ',' << gc.gc_fragment_plans - g.gc_fragment_plans
-                      << ',' << gc.gc_fragment_fallbacks - g.gc_fragment_fallbacks << '\n'
+                      << ',' << gc.gc_fragment_fallbacks - g.gc_fragment_fallbacks << ','
+                      << gc.gc_predictions - g.gc_predictions << ','
+                      << gc.gc_prediction_matches - g.gc_prediction_matches << ','
+                      << gc.gc_prediction_misses - g.gc_prediction_misses << '\n'
                       << std::flush;
             previous_passes = passes;
             previous = after;

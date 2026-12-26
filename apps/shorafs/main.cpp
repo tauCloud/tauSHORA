@@ -1664,7 +1664,9 @@ int main(int argc, char** argv)
                           << R"(,"gc_audit_us":)" << p.gc_audit_us << R"(,"gc_resumed_slices":)" << p.gc_resumed_slices
                           << R"(,"gc_stale_hints":)" << p.gc_stale_hints << R"(,"gc_full_plans":)" << p.gc_full_plans
                           << R"(,"gc_fragment_plans":)" << p.gc_fragment_plans << R"(,"gc_fragment_fallbacks":)"
-                          << p.gc_fragment_fallbacks << R"(,"capacity":)" << s.capacity << R"(,"resets":)" << p.resets
+                          << p.gc_fragment_fallbacks << R"(,"gc_predictions":)" << p.gc_predictions
+                          << R"(,"gc_prediction_matches":)" << p.gc_prediction_matches << R"(,"gc_prediction_misses":)"
+                          << p.gc_prediction_misses << R"(,"capacity":)" << s.capacity << R"(,"resets":)" << p.resets
                           << R"(,"relocated":)" << p.relocated << R"(,"overwrite_calls":)" << p.overwrite_calls
                           << R"(,"overwrite_batches":)" << p.overwrite_batches << R"(,"overwrite_bytes":)"
                           << p.overwrite_bytes << R"(,"gc_move_us":)" << p.move_us << R"(,"gc_barrier_us":)"
