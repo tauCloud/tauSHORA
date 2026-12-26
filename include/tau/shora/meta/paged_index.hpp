@@ -315,6 +315,10 @@ private:
         std::uint64_t prefix
     ) const;
     void remember(const page_ref& ref, const index_node& node) const;
+    index_node read_node(const page_ref& ref, std::uint8_t level, std::uint64_t prefix, bool strict) const;
+    // A reference is valid under mutex_ only until the next cache access.
+    // A recursive operation must take a copy before visiting its child.
+    const index_node& cached(const page_ref& ref, std::uint8_t level, std::uint64_t prefix) const;
     index_node load(const page_ref& ref, std::uint8_t level, std::uint64_t prefix, bool strict = false) const;
     static void put_ref(encoder& e, const page_ref& ref);
     page_ref get_ref(decoder& d) const;

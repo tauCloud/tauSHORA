@@ -104,6 +104,26 @@ With concurrent builds the longest sync reached 2,175 ms and 2,049 ms
 respectively. The faster isolated lookup does not establish a latency
 improvement under contention.
 
+### Avoiding copies during a radix descent
+
+The [follow-up experiment](../benchmarks/results/s6-slot-reference.csv)
+uses the same 61,794-extent walk with a Clang 18 release build. The
+baseline is `1b4136b`. A lookup now reads each checked cache node
+in place while holding the index mutex. It copies out the selected
+child reference before accessing another page. The last lookup returns
+the payload by value. Even a one-page cache can evict the previous
+level on the next access. Recursive updates still copy their nodes,
+and strict scrub still reads every member. The assembled 64-byte
+slot uses a fixed buffer and validates its address and checksum.
+
+Four paired trials alternated which build ran first, pinned to the
+same CPU with one allocator arena. Each process performed 18 walks.
+The median of 72 walks per build went from 64.005 to 43.905 ms of
+process CPU time (31.4% lower). The wall medians were 63.955 and
+43.770 ms. Each walk had 247,176 radix cache hits and zero page I/O.
+This comparison measures a warm in-process traversal on a shared host.
+Keep it separate from the earlier GCC run and physical device measurements.
+
 ## Recovery coverage
 
 [Tree tests](../tests/fs/tree_test.cpp) check large extent GC, sparse

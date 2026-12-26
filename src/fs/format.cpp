@@ -404,18 +404,16 @@ void shora_fs::edit::publish(std::span<const append> plan)
     }
 }
 
-byte_buffer shora_fs::read_slot(std::uint32_t slot) const
+std::array<std::uint8_t, 60> shora_fs::read_slot(std::uint32_t slot) const
 {
     require(slot < high_, errc::corrupt, "out of range slot");
     // Every slot starts on an even key, so both halves share one radix leaf.
     const auto record =
         require_value(array_.index_get_pair(index_, std::uint64_t{slot} * 2), errc::corrupt, "missing slot");
-    byte_buffer scratch;
-    scratch.reserve(64);
-    for (const auto& half : record)
-    {
-        scratch.insert(scratch.end(), half.begin(), half.end());
-    }
+    std::array<std::uint8_t, 64> scratch{};
+    static_assert(sizeof(record) == scratch.size());
+    std::ranges::copy(record[0], scratch.begin());
+    std::ranges::copy(record[1], scratch.begin() + record[0].size());
     decoder trailer{std::span(scratch).last(4)};
     const auto sum = trailer.u32();
     for (unsigned i = 0; i < 4; ++i)
@@ -423,8 +421,9 @@ byte_buffer shora_fs::read_slot(std::uint32_t slot) const
         scratch[60 + i] = static_cast<std::uint8_t>(slot >> (i * 8));
     }
     require(crc32c(scratch) == sum, errc::corrupt, "bad slot checksum");
-    scratch.resize(60);
-    return scratch;
+    std::array<std::uint8_t, 60> body{};
+    std::ranges::copy_n(scratch.begin(), body.size(), body.begin());
+    return body;
 }
 
 void shora_fs::load()
@@ -493,7 +492,7 @@ void shora_fs::load()
         require(slot < high_ && slot < recorded_high, errc::corrupt, "out of range slot");
         free_.claim(slot);
     };
-    byte_buffer scratch;
+    std::array<std::uint8_t, 60> scratch{};
     auto record = [&](std::uint32_t slot)
     {
         mark(slot);

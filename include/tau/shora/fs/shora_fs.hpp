@@ -534,7 +534,7 @@ private:
     static std::uint32_t first_run(const inode& item);
     std::uint32_t next_slot(std::uint64_t ino) const;
     void load();
-    byte_buffer read_slot(std::uint32_t slot) const;
+    std::array<std::uint8_t, 60> read_slot(std::uint32_t slot) const;
     byte_buffer context(
         std::uint32_t version,
         std::uint64_t next,

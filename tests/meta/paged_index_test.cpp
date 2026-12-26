@@ -47,6 +47,63 @@ void batched_metadata_io()
     rejects([&] { reopened.set_cache_pages(paged_index::max_cache_pages + 1); });
 }
 
+// With one cached page, reading the child evicts the parent immediately.
+// Each lookup must copy its selected child before touching the cache again.
+static void evict_lookup_path()
+{
+    test_rig rig({raid_layout::raid5, 4}, checkpoint_store::media_size + std::size_t{64} * paged_index::page_size);
+    constexpr std::uint64_t far = 1ULL << 40;
+    const std::array keys{std::uint64_t{62}, far + 62};
+    using pair = paged_index::index_pair;
+    {
+        paged_index index(rig.create(), far + 64, 64, 1);
+        for (unsigned generation = 0; generation < 8; ++generation)
+        {
+            const auto key = keys[generation % 2];
+            index_apply(index, {{key, index_value(generation)}, {key + 1, index_value(generation + 32)}});
+            for (const auto size : {1U, 2U, 32U, 1U})
+            {
+                index.set_cache_pages(size);
+                for (unsigned i = 0; i < 2; ++i)
+                {
+                    const auto got = index.get_pair(keys[i]);
+                    if (!generation && i)
+                    {
+                        check(!got, "missing branch during cache churn");
+                        continue;
+                    }
+                    const auto last = generation - (generation % 2 != i);
+                    check(
+                        got == pair{index_value(last), index_value(last + 32)}
+                            && index.get(keys[i]) == index_value(last) && index.stats().cached_pages <= size,
+                        "radix descent lost a child under cache churn"
+                    );
+                }
+            }
+        }
+    }
+    rig.restart();
+    paged_index index(checkpoint_store::assemble(rig.devices), 32);
+    for (auto key : keys)
+    {
+        check(index.get_pair(key).has_value(), "reopen both leaf boundaries");
+    }
+    const auto warm = index.stats();
+    for (auto key : keys)
+    {
+        check(index.get_pair(key).has_value(), "warm leaf boundary");
+    }
+    check(index.stats().reads == warm.reads, "unexpected warm miss");
+    // A normal request sees its already validated snapshot. A strict
+    // scrub still has to consult the now damaged member.
+    for (auto pos = checkpoint_store::media_size; pos < rig.media[0]->bytes.size(); pos += paged_index::page_size)
+    {
+        rig.media[0]->bytes[pos] ^= 1;
+    }
+    rejects([&] { index.scrub(); });
+    check(index.stats().reads > warm.reads, "scrub skipped checked pages");
+}
+
 void cold_metadata_replica_distribution()
 {
     test_rig rig({raid_layout::raid5, 4}, checkpoint_store::media_size + std::size_t{128} * paged_index::page_size);
@@ -234,6 +291,7 @@ static void parallel_zero_checks()
 
 void paged_index_tests()
 {
+    evict_lookup_path();
     parallel_zero_checks();
     for (auto config : layouts)
     {

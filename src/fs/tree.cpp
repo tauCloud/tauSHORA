@@ -607,9 +607,8 @@ std::array<std::uint8_t, 60> shora_fs::tree_slot(std::uint32_t slot) const
         ++tree_stats_.slot_hits;
         return entry.bytes;
     }
-    auto raw = read_slot(slot);
+    entry.bytes = read_slot(slot);
     ++tree_stats_.slot_loads;
-    std::ranges::copy(raw, entry.bytes.begin());
     entry.slot = slot;
     entry.transaction = transaction_;
     return entry.bytes;

@@ -409,17 +409,31 @@ paged_index::index_node paged_index::load(
     bool strict
 ) const
 {
-    if (!strict)
+    // Scrub always rereads every physical copy, even for a warm tree.
+    return strict ? read_node(r, level, prefix, true) : cached(r, level, prefix);
+}
+
+const paged_index::index_node& paged_index::cached(const page_ref& r, std::uint8_t level, std::uint64_t prefix) const
+{
+    if (auto it = cache_index_.find(r); it != cache_index_.end())
     {
-        if (auto it = cache_index_.find(r); it != cache_index_.end())
-        {
-            const auto& n = it->second->node;
-            require(n.level == level && n.prefix == prefix, errc::corrupt, "cached index path mismatch");
-            cache_.splice(cache_.begin(), cache_, it->second);
-            ++hits_;
-            return n;
-        }
+        const auto& n = it->second->node;
+        require(n.level == level && n.prefix == prefix, errc::corrupt, "cached index path mismatch");
+        cache_.splice(cache_.begin(), cache_, it->second);
+        ++hits_;
+        return n;
     }
+    remember(r, read_node(r, level, prefix, false));
+    return cache_.front().node; // The minimum cache size is one page.
+}
+
+paged_index::index_node paged_index::read_node(
+    const page_ref& r,
+    std::uint8_t level,
+    std::uint64_t prefix,
+    bool strict
+) const
+{
     std::optional<index_node> node;
     const auto members = store_.config().members;
     // All replicas have the same checked page. Distribute cold metadata I/O
@@ -451,12 +465,7 @@ paged_index::index_node paged_index::load(
             }
         }
     }
-    const auto& loaded = require_value(node, errc::unavailable, "no valid HDD copy of index page");
-    if (!strict)
-    {
-        remember(r, loaded);
-    }
-    return loaded;
+    return require_value(node, errc::unavailable, "no valid HDD copy of index page");
 }
 
 bool paged_index::marked(std::uint32_t slot) const
@@ -634,7 +643,6 @@ std::optional<paged_index::index_payload> paged_index::lookup(std::uint64_t key,
     // The overlay holds a node and all its ancestors, so a lookup that leaves it never returns to it.
     auto ref = root_;
     std::uint64_t prefix = 0;
-    index_node loaded;
     for (int level = height_;; --level)
     {
         const auto at = static_cast<std::uint8_t>(level);
@@ -645,8 +653,9 @@ std::optional<paged_index::index_payload> paged_index::lookup(std::uint64_t key,
         }
         else if (ref.present())
         {
-            loaded = load(ref, at, prefix);
-            n = &loaded;
+            // Copy only the selected child reference or payload before
+            // the next iteration could evict this node.
+            n = &cached(ref, at, prefix);
         }
         else
         {
