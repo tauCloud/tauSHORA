@@ -74,6 +74,40 @@ Interrupted positions rerun from scratch were `u4a-off-0-new`,
 `u4f-on-3-new`, `u4f-off-2-new`, `h4a-on-2-old`,
 `u1d-on-0-old` and `u1d-on-2-new`.
 
+## Starting relocation earlier during a burst
+
+[64 traces with recovery logs](../benchmarks/results/s6-lead.zip) ·
+[Per run](../benchmarks/results/s6-lead.csv) · [Two-run medians](../benchmarks/results/s6-lead-pairs.csv) ·
+[One-second counts and peak breakdowns](../benchmarks/results/s6-lead-tails.csv)
+
+Earlier relocation removed the one-second syncs observed in the control
+but left more one-second write waits. All 53 slow control syncs ran
+blocking collection. The worst sync spent 2,483.23 ms draining and
+5.93 ms in the barrier. No candidate sync collected synchronously.
+The worker completed 99 more resets during uniform writes.
+
+| Address range | Relocation | Writes ≥1 s | Syncs ≥1 s | Blocking collections during sync | Worker resets | Worst batch P99, ms | Max write / sync, ms |
+|---|---|---:|---:|---:|---:|---:|---:|
+| Whole file | Control | 6 | 53 | 78 | 610 | 111.68 | 1,486.04 / 2,489.18 |
+| Whole file | Earlier | 38 | 0 | 0 | 709 | 159.86 | 2,056.88 / 721.17 |
+| First GiB | Control | 0 | 0 | 0 | 71 | 163.33 | 471.54 / 690.49 |
+| First GiB | Earlier | 0 | 0 | 0 | 72 | 110.42 | 527.52 / 471.70 |
+
+All 38 slow candidate writes waited at least a second. Thirty were in
+`u4d-off-3-new` alone. That run achieved 6.38 MiB/s, versus 13.39
+in its other repetition. Batch 89 included a 2,056.67 ms guard wait
+followed by a 0.22 ms hold. The other eight slow writes occurred
+with the edit cache enabled, across ordinary (1), FIFO (4) and
+adaptive (3) admission. Five of eight uniform settings improved in
+median throughput. A guard wait alone cannot identify the owner or
+how much time the scheduler gave it.
+
+Both builds used `8e24272` with the GC object built separately using
+Clang 18 at `-O3`. Only the candidate included the lead change from
+`342235e`. Both ran on logical CPUs 0–2. The interrupted positions
+repeated from scratch were `u4a-on-1-new`, `u4d-off-0-new`,
+`h4a-on-1-old` and `h4f-off-3-new`.
+
 ## Protocol and replay
 
 Each 64-run experiment uses four simulated v9 RAID10 members with
@@ -99,7 +133,7 @@ same host. Compare only within an experiment and retain both repetitions.
 
 ```sh
 cd benchmarks/results
-e=pace  # pace or editor
+e=pace  # pace, editor or lead
 python3 ../shorafs_maintenance.py --csv --batches 96 "s6-$e.zip" | cmp - "s6-$e.csv"
 python3 ../shorafs_pairs.py "$e" "s6-$e.zip" | cmp - "s6-$e-pairs.csv"
 python3 ../shorafs_pairs.py "$e" "s6-$e.zip" --tails | cmp - "s6-$e-tails.csv"
