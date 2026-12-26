@@ -47,6 +47,10 @@ and directory fsync for durable changes.
 * Creation uses the caller's UID, GID and masked mode. Under a setgid
   directory children inherit its GID, and subdirectories inherit setgid.
   Regular-file writes, size changes and ownership changes clear set-ID bits.
+  Stat, lookup and fresh directory listings show the cleared bits as soon
+  as buffered data is visible. The mode and the data change together on
+  disk when the write drains. A rename or atime update before that drain
+  preserves the mode of the previously published contents.
   chmod, chown and utimens use the same setattr callback. A timestamp outside
   the signed nanosecond range fails with EINVAL. ctime is generated internally.
 * Creation sets all three times. Data edits advance mtime and ctime at

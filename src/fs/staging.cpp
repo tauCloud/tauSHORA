@@ -165,10 +165,26 @@ void shora_fs::enable_append_batching(bool pipeline, std::size_t append_window, 
 shora_fs::file shora_fs::visible(const file& info) const
 {
     auto result = info;
-    if (info.ino == append_ino_ && window_offset_ == info.size)
+    const bool buffered = info.ino == append_ino_ && !appending_.empty();
+    if (buffered && window_offset_ == info.size)
     {
         result.size += appending_.size();
         result.allocated += appending_.size();
+    }
+    // Match the visible bytes. stamp_content clears the committed bits
+    // together with the corresponding extent edit when the data drains.
+    if (format_version() == 3 && !info.directory && (info.attrs.mode & 06000U))
+    {
+        bool pending = buffered;
+        if (!pending && stage_)
+        {
+            const auto it = stage_->dirty.lower_bound({info.ino, 0});
+            pending = it != stage_->dirty.end() && it->first.first == info.ino;
+        }
+        if (pending)
+        {
+            result.attrs.mode &= ~06000U;
+        }
     }
     return result;
 }

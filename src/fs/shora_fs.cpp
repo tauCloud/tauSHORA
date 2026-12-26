@@ -209,7 +209,9 @@ void shora_fs::rename(const std::string& from, const std::string& to, std::uint6
         }
     }
     auto& item = nodes_.at(f.ino);
-    inode moved{f, item.slot, {}, {}};
+    // Rename can commit before staged data. Preserve the mode of the
+    // published contents until that write drains.
+    inode moved{item.info, item.slot, {}, {}};
     moved.info.name = to;
     moved.info.parent = dest;
     if (format_version() == 3)

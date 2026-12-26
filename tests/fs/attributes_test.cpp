@@ -2,6 +2,8 @@
 #include "../support/cases.hpp"
 #include "../support/fixtures.hpp"
 
+#include <algorithm>
+
 namespace tau::shora::test
 {
 namespace
@@ -139,6 +141,101 @@ void writeback_ordering()
         fs.lookup("file")->attrs == expected && fs.read(2, 12, 3) == byte_buffer({9, 7, 9}),
         "detached scratch retains synced bytes and metadata ordering"
     );
+}
+
+void pending_mode()
+{
+    if (per_request_durability)
+    {
+        return;
+    }
+    native_rig rig({raid_layout::mirror, 2}, 4096, 12);
+    stripe_array array(rig.metadata.create(), rig.devices, 8, 4096);
+    array.create_volume("files", 8);
+    shora_fs fs(array, "files", mode::format, 0, 3);
+    auto scratch = std::make_shared<media_image>("scratch", 32_KiB);
+    fs.enable_staging(std::make_shared<memory_device>(scratch, std::make_shared<simulation_scheduler>()));
+    fs.enable_append_batching(true);
+    const auto other = fs.create("target", 1, attrs{7, 8, 06711}).ino;
+    const auto ino = fs.create("source", 1, attrs{7, 8, 06750}).ino;
+    fs.write(other, 0, byte_buffer(4_KiB, 9));
+    fs.set_attributes(other, change{{}, {}, 06711, {}, {}});
+    const auto check_view = [&](const std::string& name, std::uint32_t bits, std::uint8_t value)
+    {
+        auto files = fs.list();
+        auto it = std::ranges::find(files, ino, &shora_fs::file::ino);
+        const auto entry = fs.lookup(name);
+        const auto info = fs.stat(ino);
+        check(
+            it != files.end() && it->attrs.mode == bits && entry && entry->attrs.mode == bits && info
+                && info->attrs.mode == bits && fs.read(ino, 0, 1) == byte_buffer{value},
+            "visible writes clear set-ID across directory and inode views"
+        );
+    };
+    const auto recover = [&](const std::string& name, std::uint32_t bits, std::uint8_t value, std::uint64_t size)
+    {
+        auto cut = rig.fork(power_cut_policy::drop_all);
+        stripe_array cold(checkpoint_store::assemble(cut.metadata.devices, false), cut.devices);
+        shora_fs checked(cold, "files", mode::check);
+        const auto target = checked.lookup(name);
+        check(
+            (name != "target" || !checked.lookup("source")) && target && target->ino == ino
+                && target->attrs.mode == bits && target->size == size && checked.read(ino, 0, 1) == byte_buffer{value},
+            "recovered mode belongs to the published data"
+        );
+    };
+
+    fs.write(ino, 0, byte_buffer(128_KiB, 1));
+    check(fs.work_counters().append_calls == 1, "buffered append required");
+    check_view("source", 0750, 1);
+    fs.sync();
+    recover("source", 0750, 1, 128_KiB);
+    fs.set_attributes(ino, change{{}, {}, 06750, {}, {}});
+    fs.write(ino, 0, byte_buffer(128_KiB, 2));
+    check(fs.work_counters().overwrite_calls == 1, "buffered overwrite required");
+    check_view("source", 0750, 2);
+    fs.set_attributes(ino, change{{}, {}, 06750, {}, {}});
+    fs.sync();
+
+    scratch->online = false;
+    rejects([&] { fs.write(ino, 0, byte_buffer(4_KiB, 3)); });
+    check_view("source", 06750, 2);
+    scratch->online = true;
+    fs.write(ino, 0, byte_buffer(4_KiB, 3));
+    const auto untouched = fs.stat(other);
+    check(fs.staging_stats().dirty == 4_KiB && untouched && untouched->attrs.mode == 06711, "per-inode staging");
+    check_view("source", 0750, 3);
+    fs.touch_access(ino);
+    fs.write(other, 0, byte_buffer(4_KiB, 8));
+    fs.rename("source", "target");
+    check(!fs.stat(other) && fs.staging_stats().dirty == 4_KiB, "only the replaced inode loses its staged pages");
+    check_view("target", 0750, 3);
+    // The array can persist namespace edits while a dirty page remains
+    // on scratch. Recover both sides of the later filesystem barrier.
+    array.flush();
+    recover("target", 06750, 2, 128_KiB);
+    scratch->online = false;
+    rejects([&] { fs.sync(); });
+    const auto pending = fs.stat(ino);
+    check(pending && pending->attrs.mode == 0750, "failed drain retained the pending mode");
+    scratch->online = true;
+    fs.sync();
+    recover("target", 0750, 3, 128_KiB);
+
+    fs.write(ino, 0, byte_buffer(4_KiB, 4));
+    fs.set_attributes(ino, change{{}, {}, 06755, {}, {}});
+    check_view("target", 06755, 4);
+    fs.sync();
+    recover("target", 06755, 4, 128_KiB);
+    fs.truncate(ino, 123);
+    check_view("target", 0755, 4);
+    fs.sync();
+    recover("target", 0755, 4, 123);
+    fs.set_attributes(ino, change{{}, {}, 06755, {}, {}});
+    fs.write(ino, 0, byte_buffer(4_KiB, 5)); // grows EOF, bypasses staging
+    check_view("target", 0755, 5);
+    fs.sync();
+    recover("target", 0755, 5, 4_KiB);
 }
 
 void malformed()
@@ -293,6 +390,7 @@ void filesystem_attributes()
 {
     lifecycle();
     writeback_ordering();
+    pending_mode();
     malformed();
     interrupted_edits();
 }

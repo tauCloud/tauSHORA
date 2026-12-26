@@ -26,6 +26,32 @@ def denied(operation):
     raise RuntimeError("permission check bypassed")
 
 
+def pending_write(fs, root, members, point):
+    path = point / "pending"
+    moved = point / "moved"
+    scratch = root / "staged"
+    size = 128 * 1024
+    with mounted(fs, members, point, "--pipeline-writes", "--append-window-mib", "2",
+                 "--stage", scratch, str(4 << 20)):
+        with path.open("xb", buffering=0) as f:
+            fd = f.fileno()
+            for count in (size, 4096):
+                os.fchmod(fd, 0o6750)
+                os.fsync(fd)
+                require(snapshot(path)[2] == 0o6750, "expected set-ID bits before writing")
+                require(os.pwrite(fd, bytes([count // 4096]) * count, 0) == count, "short overwrite")
+                require(stat.S_IMODE(os.fstat(fd).st_mode) == snapshot(path)[2] == 0o750,
+                        "visible write retained old mode before sync")
+                os.fsync(fd)
+                require(snapshot(path)[2] == 0o750, "sync restored old mode")
+        path.rename(moved)
+    scratch.unlink()
+    with mounted(fs, members[::-1], point, "--read-only"):
+        require(snapshot(moved)[2] == 0o750, "cache loss restored old mode")
+        require(moved.read_bytes() == bytes([1]) * 4096 + bytes([32]) * (size - 4096),
+                "cache loss changed overwritten content")
+
+
 def exercise(point):
     uid, gid = os.geteuid(), os.getegid()
     require(snapshot(point)[:3] == (uid, gid, 0o700), "format owner and mode")
@@ -123,6 +149,7 @@ def run(directory):
         with mounted(fs, members[::-1], point):
             require(snapshot(final) == expected[final], "metadata changed after read-only mount")
             require(final.read_bytes() == b"payl", "read-write remount content")
+        pending_write(fs, root, members, point)
     print("shoraFS Format 3 FUSE attributes passed")
 
 
