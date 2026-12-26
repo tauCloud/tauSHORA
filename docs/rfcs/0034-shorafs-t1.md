@@ -115,6 +115,25 @@ separate totals and maxima. This includes orderly unmount. Application
 latency can also include queueing behind an active worker. Independent
 maxima need not occur in the same call.
 
+## Format 3 writeback reservations
+
+A queued update may need new tree records even without a change in
+file size. Count eight slots per isolated dirty page and one slot per
+page plus seven per contiguous RAM window. The seven cover the extra
+retained mapping and proof records for the two edges and a possible
+merge with its predecessor. Keep this budget across edits to other
+files, including creation and rename. A publishing edit can spend only
+the credit for the pages it drains. A failed publication preserves the
+window and its credit for retry.
+
+If another deferred update would exceed the available slot count,
+drain prior updates and recheck. If it still does not fit, use the
+ordinary synchronous edit so that actual allocation and recycling
+determine whether to report ENOSPC. This reservation covers logical
+record slots. Physical zone capacity, transient CoW page requirements
+and media errors are separate constraints. The on-disk encoding and
+the meaning of a successful sync are unchanged.
+
 ## Failure contract
 
 File and directory fsync, synchronized writes and orderly unmount drain

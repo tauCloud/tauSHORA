@@ -143,12 +143,13 @@ void shora_fs::replace(
     std::uint64_t end,
     std::uint64_t size,
     std::span<const append> plan,
-    std::span<const std::uint8_t> payload
+    std::span<const std::uint8_t> payload,
+    std::size_t draining
 )
 {
     if (format_version() == 3)
     {
-        replace_tree(item, first, end, size, plan, payload);
+        replace_tree(item, first, end, size, plan, payload, nullptr, draining);
         return;
     }
     edit tx(*this);
@@ -333,7 +334,12 @@ bool shora_fs::recent(std::uint64_t ino, std::uint64_t region) const
     return h.ino == ino && h.region == region && clock_ - h.stamp <= (h.repeated ? 512U : 128U);
 }
 
-void shora_fs::write_through(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes)
+void shora_fs::write_through(
+    std::uint64_t ino,
+    std::uint64_t offset,
+    std::span<const std::uint8_t> bytes,
+    std::size_t draining
+)
 {
     require_writable();
     require(nodes_.contains(ino) && !nodes_.at(ino).info.directory, errc::invalid, "not a regular file");
@@ -376,7 +382,7 @@ void shora_fs::write_through(std::uint64_t ino, std::uint64_t offset, std::span<
     }
     const auto kind = hot ? stream::hot : stream::cold;
     auto plan = place(bytes, kind);
-    replace(item, first, end, std::max(item.info.size, last), plan, bytes);
+    replace(item, first, end, std::max(item.info.size, last), plan, bytes, draining);
     for (auto i = start_region; i <= last_region; ++i)
     {
         history_[bucket(ino, i)] = {ino, i, clock_ + 1, overwrite && recent(ino, i)};

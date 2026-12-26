@@ -7,6 +7,36 @@
 
 namespace tau::shora
 {
+namespace
+{
+// A contiguous Format 3 replacement costs at most one slot per page for
+// the new data, even if placement splits it at every page. The two kept
+// edges add at most one mapping and four proof slots after recycling
+// the old records. A merged predecessor can add two more proofs. These
+// bounds include migrated, proofless runs of up to 1 MiB (16 cuts).
+constexpr std::size_t edge_slots = 7;
+constexpr std::size_t staged_slots = 1 + edge_slots;
+
+std::size_t window_slots(std::size_t pages)
+{
+    return pages ? pages + edge_slots : 0;
+}
+} // namespace
+
+std::size_t shora_fs::reserved_slots() const
+{
+    if (version_ != 3)
+    {
+        return 0;
+    }
+    return window_slots(appending_.size() / page) + (stage_ ? stage_->dirty.size() * staged_slots : 0);
+}
+
+bool shora_fs::can_defer(std::size_t extra) const
+{
+    return version_ != 3 || reserved_slots() + extra <= free_.size() + (limit_ - high_);
+}
+
 shora_fs::~shora_fs() = default;
 
 shora_fs::staging::staging(std::shared_ptr<storage_device> scratch)
@@ -92,7 +122,7 @@ void shora_fs::drain_append()
     }
     // Keep the entire visible tail until its single extent edit succeeds.
     const bool append = window_offset_ == nodes_.at(append_ino_).info.size;
-    write_through(append_ino_, window_offset_, appending_);
+    write_through(append_ino_, window_offset_, appending_, window_slots(appending_.size() / page));
     ++(append ? counters_.append_batches : counters_.overwrite_batches);
     (append ? counters_.append_bytes : counters_.overwrite_bytes) += appending_.size();
     appending_.clear();
@@ -559,7 +589,7 @@ bool shora_fs::staging::pack(shora_fs& fs, pages::iterator first, std::size_t li
     }
     else
     {
-        fs.replace(item, start, end, item.info.size, plan, data);
+        fs.replace(item, start, end, item.info.size, plan, data, bytes / page * staged_slots);
     }
     auto& current = fs.streams_.at(lba / fs.zone_length_);
     if (current == stream::cold)
@@ -638,7 +668,9 @@ void shora_fs::staging::destage(shora_fs& fs, pages::iterator first, std::size_t
     // Do not publish padding beyond EOF. GC only moves the prior HDD
     // contents. A failed HDD publication leaves the overlay intact.
     const auto length = std::min<std::uint64_t>(data.size(), fs.nodes_.at(ino).info.size - offset);
-    fs.write_through(ino, offset, std::span(data).first(length));
+    // Bridging only accepts >= 75% dirty spans of at least eight pages.
+    // The same per-dirty-page credit covers those clean gaps as well.
+    fs.write_through(ino, offset, std::span(data).first(length), count * staged_slots);
     while (first != after)
     {
         erase(first++);
@@ -848,9 +880,9 @@ void shora_fs::write(std::uint64_t ino, std::uint64_t offset, std::span<const st
         // A complete device-sized append can extend the format 3 extent
         // directly. Do not copy it into the volatile aggregation window.
         const bool direct = append && format_version() == 3 && bytes.size() >= run_bytes;
-        const bool eligible = !direct && !info.directory && (append || overwrite) && offset % page == 0
-                              && bytes.size() >= 128_KiB && bytes.size() < append_limit_ && bytes.size() % page == 0
-                              && bytes.size() <= INT64_MAX - offset;
+        bool eligible = !direct && !info.directory && (append || overwrite) && offset % page == 0
+                        && bytes.size() >= 128_KiB && bytes.size() < append_limit_ && bytes.size() % page == 0
+                        && bytes.size() <= INT64_MAX - offset;
         // An overwrite window cannot grow past the original EOF. Publish
         // it before an append, random update or any change of stream.
         if (!eligible || append_ino_ != ino || offset != window_offset_ + appending_.size()
@@ -858,6 +890,13 @@ void shora_fs::write(std::uint64_t ino, std::uint64_t offset, std::span<const st
             || append != (window_offset_ == nodes_.at(ino).info.size))
         {
             drain_append();
+        }
+        const auto extra = bytes.size() / page + (appending_.empty() ? edge_slots : 0);
+        if (eligible && !can_defer(extra))
+        {
+            drain_append();
+            drain_staged();
+            eligible = can_defer(window_slots(bytes.size() / page));
         }
         if (eligible)
         {
@@ -916,7 +955,15 @@ void shora_fs::write(std::uint64_t ino, std::uint64_t offset, std::span<const st
     // Size changes are metadata operations. Preserve their existing ordering,
     // and keep large requests out of T1 regardless of access pattern.
     const bool expensive = bytes.size() == 64_KiB && s.stats.capacity < 1_MiB;
-    if (end > source.size || bytes.size() > 64_KiB || expensive || last - first > s.stats.capacity / 2)
+    bool bypass = end > source.size || bytes.size() > 64_KiB || expensive || last - first > s.stats.capacity / 2;
+    if (!bypass && !can_defer(count * staged_slots))
+    {
+        // Near a full arena, settle older writes first. With fewer than
+        // the worst-case slots left, let the actual edit decide ENOSPC.
+        drain_staged();
+        bypass = !can_defer(count * staged_slots);
+    }
+    if (bypass)
     {
         drain_staged(ino);
         write_through(ino, offset, bytes);

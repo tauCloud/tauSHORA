@@ -31,7 +31,7 @@ python3 benchmarks/shorafs_pressure.py local/pressure/run.csv
   预填充一个无空洞的文件，恰占 38 个逻辑区，每窗复查 live/capacity 为 95%。
 - 所有组启用流水线，关闭文件和原生条带干净读缓存。`stage=1` 同时启用文件层
   和 RAID 部分条带暂存，各 1 MiB 内存空间。`split=1` 单独启用 64 KiB
-  [拆分校验缓存](s6-split-cache.md)。两项均做开关对照。每批最多 32 KiB，
+  [拆分校验缓存](s6-split-cache.zh-CN.md)。两项均做开关对照。每批最多 32 KiB，
   持续压力来自 GC 和频繁同步，不覆盖暂存耗尽。
 - 每组在同一次挂载上连续写六窗，每窗 1,024 次 4 KiB 对齐覆盖。每组重置
   `std::mt19937(987654)`，窗口之间延续序列。每四次前三次在文件开头 1/8

@@ -290,6 +290,108 @@ void exhausted_split(bool cache)
     );
 }
 
+void writeback_reservations()
+{
+    native_rig rig({raid_layout::mirror, 2}, 4096);
+    resize_zones(rig, 256);
+    byte_buffer expected(128_KiB, 31);
+    const byte_buffer patch(4_KiB, 59);
+    const byte_buffer tail(128_KiB, 99);
+    const auto full = [](auto operation)
+    {
+        try
+        {
+            operation();
+        }
+        catch (const error& e)
+        {
+            check(e.code == errc::no_space, "metadata exhaustion must report ENOSPC");
+            return;
+        }
+        check(false, "unexpectedly consumed reserved metadata");
+    };
+    {
+        stripe_array array(rig.metadata.create(), rig.devices, 5, 4096);
+        array.create_volume("vol", 5);
+        shora_fs fs(array, "vol", mode::format, 32, 3);
+        const auto ino = fs.create("file").ino;
+        fs.write(ino, 0, expected);
+        for (unsigned i = 0; i < 382; ++i)
+        {
+            fs.create("empty-" + std::to_string(i));
+        }
+        fs.sync();
+        auto media = std::make_shared<media_image>("scratch", 1_MiB);
+        fs.enable_staging(std::make_shared<memory_device>(media, std::make_shared<simulation_scheduler>()));
+        fs.enable_append_batching(true);
+        const auto other = fs.lookup("empty-0")->ino;
+        full([&] { fs.write(ino, 64_KiB, patch); });
+        full([&] { fs.write(other, 0, tail); });
+        check(
+            !fs.staging_stats().dirty && !fs.stat(other)->size && fs.read(ino, 0, expected.size()) == expected,
+            "full arena rejected updates before either window acknowledged them"
+        );
+        fs.sync();
+
+        // Free exactly one worst-case staged page. The slot bitmap, the
+        // unallocated suffix, and edits recycling old slots share a budget.
+        for (unsigned i = 1; i <= 4; ++i)
+        {
+            fs.unlink("empty-" + std::to_string(i));
+        }
+        fs.write(ino, 64_KiB, patch);
+        check(fs.staging_stats().dirty == patch.size(), "staged page holds its reservation");
+        full([&] { fs.create("intruder"); });
+        full([&] { fs.rename("file", std::string(255, 'r')); });
+        full([&] { fs.write(other, 0, byte_buffer(96_KiB, 1)); });
+        fs.rename("file", "moved");
+        media->online = false;
+        rejects([&] { fs.sync(); });
+        full([&] { fs.create("failed-drain"); });
+        media->online = true;
+        fs.sync();
+        std::ranges::copy(patch, expected.begin() + 64_KiB);
+        check(!fs.staging_stats().dirty && fs.read(ino, 0, expected.size()) == expected, "retry published old credit");
+
+        // With one pending overwrite and one append on different inodes,
+        // the namespace may use only space beyond both obligations.
+        for (unsigned i = 5; i <= 28; ++i)
+        {
+            fs.unlink("empty-" + std::to_string(i));
+        }
+        fs.write(ino, 4_KiB, patch);
+        fs.write(other, 0, tail);
+        check(fs.staging_stats().dirty && fs.stat(other)->size == tail.size(), "both volatile windows active");
+        full(
+            [&]
+            {
+                for (unsigned i = 0; i < 10; ++i)
+                {
+                    fs.create("new-" + std::to_string(i));
+                }
+            }
+        );
+        fs.grow_metadata(64);
+        std::ranges::copy(patch, expected.begin() + 4_KiB);
+        check(!fs.staging_stats().dirty && fs.read(other, 0, tail.size()) == tail, "growth drained both windows");
+
+        // Renaming onto a staged victim drops only the victim's credit.
+        fs.write(ino, 12_KiB, patch);
+        fs.write(other, 8_KiB, patch);
+        fs.rename("moved", "empty-0");
+        check(fs.staging_stats().dirty == patch.size() && !fs.stat(other), "replace discarded one pending page");
+        std::ranges::copy(patch, expected.begin() + 12_KiB);
+        fs.sync();
+    }
+    rig.restart({1});
+    stripe_array array(checkpoint_store::assemble(rig.metadata.devices, false), rig.devices);
+    shora_fs fs(array, "vol", mode::check);
+    check(
+        fs.read(fs.lookup("empty-0")->ino, 0, expected.size()) == expected,
+        "cacheless degraded recovery after ENOSPC"
+    );
+}
+
 // Refresh the slot CRC after tampering. Structural validation and data
 // verification must still reject a self-consistent outer envelope.
 void corruption()
@@ -593,6 +695,7 @@ void shorafs_tree_tests()
     corruption();
     if (!per_request_durability)
     {
+        writeback_reservations();
         direct_after_tier_loss();
         packed_splice();
         for (bool cache : {false, true})

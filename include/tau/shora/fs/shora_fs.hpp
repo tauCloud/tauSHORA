@@ -297,7 +297,14 @@ private:
     std::unique_ptr<staging> stage_;
     byte_buffer read_overlay(std::uint64_t ino, std::uint64_t offset, std::size_t length, bool demand) const;
     byte_buffer read_clean(std::uint64_t ino, std::uint64_t offset, std::size_t length, bool demand) const;
-    void write_through(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes);
+    std::size_t reserved_slots() const;
+    bool can_defer(std::size_t extra) const;
+    void write_through(
+        std::uint64_t ino,
+        std::uint64_t offset,
+        std::span<const std::uint8_t> bytes,
+        std::size_t draining = 0
+    );
     void drain_staged(std::uint64_t ino = 0);
     void discard_staged(std::uint64_t ino);
     bool staging_busy() const;
@@ -356,7 +363,7 @@ private:
         shora_fs& fs;
         std::uint64_t next;
         std::uint32_t high, head, version, cursor;
-        std::size_t remaining;
+        std::size_t remaining, reserved;
         std::optional<attributes> root_attributes;
         std::map<std::uint32_t, std::size_t> modified;
         std::vector<std::uint32_t> released;
@@ -408,7 +415,8 @@ private:
         std::uint64_t size,
         std::span<const append> plan,
         std::span<const std::uint8_t> payload,
-        const attribute_change* attrs = nullptr
+        const attribute_change* attrs = nullptr,
+        std::size_t draining = 0
     );
 
     static constexpr std::uint32_t slots_per_page = 24;
@@ -544,7 +552,8 @@ private:
         std::uint64_t end,
         std::uint64_t size,
         std::span<const append> plan,
-        std::span<const std::uint8_t> payload
+        std::span<const std::uint8_t> payload,
+        std::size_t draining = 0
     );
 };
 } // namespace tau::shora

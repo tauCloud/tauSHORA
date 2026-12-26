@@ -1,131 +1,165 @@
-# S6 · Format 3 随机覆盖时的校验缓存
+# S6 · Checksum caching for Format 3 overwrites
 
-一个 4 KiB 覆盖会切开旧 extent。保留旧数据的左右两段需要精确到页边界的
-CRC32C。盘上每 64 KiB 有一个累计校验点。以往遇到落在区间内部的边界，
-即使文件层已经把 64 个随机写聚合起来，拆分时仍可能在挂载锁内同步读取
-64 个不同的旧区间。这个读取走原生卷，绕过文件干净读缓存。
+[中文说明](s6-split-cache.zh-CN.md) · [95% pressure trace](s6-pressure.md)
 
-## 范围与校验
+Replacing a 4 KiB page can split an existing extent twice. The retained
+parts need CRC32C values at page boundaries. On disk there is a cumulative
+checksum every 64 KiB. When a split falls inside such an interval,
+a single batch of 64 random overwrites can trigger synchronous reads of
+64 different intervals under the mount lock. These reads use the native
+volume and bypass the clean file cache.
 
-挂载时可传入 `--split-cache-bytes 67108864` 启用 64 MiB 缓存。
-可写 Format 3 以 `fs.configure_split_cache(64_MiB)` 显式启用。
-默认关闭，传零释放，最大 1 GiB。有效内存向下取整到完整缓存行，
-每行 16 个物理页。缓存仅属于当前挂载，使用卷内物理页号、区代次和有效
-位识别内容。冲突直接淘汰。在当前构建中每行 88 字节，64 MiB 可覆盖约
-46.5 GiB 的连续地址。稀疏分布、区间空洞和回收重用都会影响命中率。
+## Operation and limits
 
-* 写入沿用原始累计 CRC，每走过一页，用两端状态计算这个 4 KiB 页的独立
-  CRC。只有文件索引发布成功后才安装新提示。正常读在校验旧区间后填充，
-  GC 在验证数据并发布新地址后填充。扩容不改变已有卷地址。
-* 拆分首先核对区代次、容量和写指针。对每个待拆分的校验区间，从旧的
-  起点 CRC 出发逐页合并。每步把前一状态推进 4096 字节，再异或页 CRC。
-  仅整段结果等于已有终点 CRC 时，才使用中间值。缺页、冲突、代次变化
-  或合并不符时执行原有读取校验。完整边界沿用原有校验点。多个散写切开
-  同一区间时复用固定大小的中间状态数组。
-* 缓存没有文件数据，不参与持久化。命中时跳过旧数据的即时读取，因此
-  介质在上次校验后发生的静默损坏可能延迟到后续读取或检查才暴露。保留
-  页继续受原有预期 CRC 保护。普通读和全卷检查仍验证数据。缓存不增加
-  CRC32C 的检错强度，也不改变磁盘格式。
+Use `--split-cache-bytes 67108864` on a writable Format 3 mount or
+`fs.configure_split_cache(64_MiB)` in the library. The default is off.
+Zero releases the memory. The maximum is 1 GiB. Round the budget down
+to complete cache lines, each covering 16 physical pages. Use the volume
+page address, zone generation and validity bits. A collision evicts the
+old entry. At 88 bytes per line in this build, 64 MiB can cover about
+46.5 GiB of contiguous addresses. Sparse placement, gaps and reuse affect
+coverage.
 
-`tree_stats()` 中 `split_cache_hits` 和 `split_cache_misses` 以需要拆分的
-校验区间计数，`split_cache_rejects` 是未命中中合并校验失败的次数，
-`split_cache_bytes` 是当前配置的缓存行总字节数。它们与文件暂存、
-RAID 尾部暂存及 CMR 索引缓存相互独立。
+* On write derive each page's CRC from successive cumulative states.
+  Install hints only after publishing the file index. Normal reads fill
+  hints after verification. GC fills them after verification and
+  publication of the new locations. Growth preserves volume addresses.
+* Check generation, capacity and write pointer. For each interval, start
+  with the prior checkpoint, advance the state by 4,096 bytes and XOR
+  with each page CRC. Use intermediate states only if the combined result
+  matches the stored endpoint. Fall back to a verified read on a missing
+  page, collision, changed generation or mismatch. Reuse a fixed-size
+  array of intermediate states for multiple splits in one interval.
+  Aligned boundaries keep the existing checkpoints.
+* Hints store no file bytes and have no role in persistence. A hit avoids
+  rereading the old bytes, so damage since the last verification can
+  remain undetected until a later read or audit. Retained pages keep
+  their expected CRCs. Normal reads and volume checks still verify data.
+  The design preserves the on-disk encoding and CRC32C detection limits.
 
-## 软件对照
+In `tree_stats()`, `split_cache_hits` and `split_cache_misses` count
+intervals that required splitting. `split_cache_rejects` counts failures
+to reproduce an endpoint, a subset of misses. `split_cache_bytes` counts
+the allocated lines. This memory is separate from file and RAID staging
+and from CMR index caches.
 
-[模拟阶段计数](../benchmarks/results/s6-split-cache.csv)按策略和工作负载列出访存量、回写量和计时。空列表示该探测版本未记录。
+## Simulated 32 GiB comparison
 
-以 72724b1 独立快照为基础，Clang 18、C++20、-O2，进程内 sparse v9
-模拟器。四个 RAID10 成员各 160 个 256 MiB 区，4 KiB 扇区，64 KiB
-条带单元，156 个逻辑区。文件和 RAID 暂存各 512 MiB，均为稀疏内存
-适配器。启用流水线，关闭文件干净读缓存，保留默认原生条带读缓存。
-不经过 FUSE、fio 或实盘。
+The [stage counters](../benchmarks/results/s6-split-cache.csv) report
+traffic and timings by policy and phase. Blank fields were unavailable
+in that build. The experiment used a snapshot based on `72724b1`,
+Clang 18, C++20 and `-O2` with sparse v9 members in process. Four RAID10
+members each have 160 zones of 256 MiB, 4 KiB sectors and 64 KiB stripe
+units. There are 156 logical zones. File and RAID staging use separate
+512 MiB sparse memory adapters. Enable the pipeline, disable clean
+file caching and retain the default native stripe cache. The trace
+excludes FUSE, fio and physical service time.
 
-顺序写入 32 GiB 零数据文件，每次 1 MiB。先做两批固定散写，分别为 256
-和 257 页。页号为 `((i * 19) % (32768 * 16)) * 16 + k`，第一批 k=7，
-第二批 k=5。随后使用 `std::mt19937(47011)` 连续生成两批各 4096 次
-随机覆盖，以输出值对文件页数取模。每次写 4 KiB，填充值为本批序号对
-250 取模再加 1。每 16 次在脏页达到 8 MiB 时执行一步主动回写。
-每批结束调用 sync。各组丢弃未刷盘数据和所有临时缓存，重挂只读校验
-整个文件，并逐页比对 8,698 个修改页。全部通过。
+Write 32 GiB of zeros in 1 MiB calls. Overwrite 256 pages followed by
+257 pages at `((i * 19) % (32768 * 16)) * 16 + k` with k=7 then k=5.
+For the next two batches draw 4,096 page indices each from a continuous
+`std::mt19937(47011)` stream modulo the file page count. Each 4 KiB write
+uses its within-batch index modulo 250 plus one as the fill byte. Every
+16 writes, run a proactive step when dirty bytes reach 8 MiB. Sync after
+each batch. Discard volatile data and all temporary caches. Every run
+passed the full read-only check and byte comparisons on 8,698 modified
+pages.
 
-| 配置 | 第一批数据区读次数 | 第二批数据区读次数 | 第一批 CMR 读次数 | 第二批 CMR 读次数 |
+| Policy | Data reads 1 | Data reads 2 | CMR reads 1 | CMR reads 2 |
 |---|---:|---:|---:|---:|
-| 默认 | 4,075 | 4,074 | 4,796 | 3,040 |
-| 文件索引和 native/checksums 各缓存 4,096 页 | 4,075 | 4,074 | 0 | 0 |
-| 上一行加 64 MiB 拆分校验缓存 | 0 | 0 | 0 | 0 |
+| Default | 4,075 | 4,074 | 4,796 | 3,040 |
+| File and native checksum indexes at 4,096 pages each | 4,075 | 4,074 | 0 | 0 |
+| Same plus 64 MiB of split hints | 0 | 0 | 0 | 0 |
 
-默认数据区读取量分别为 267,059,200 和 266,993,664 字节。开启拆分缓存
-后两批分别命中 4,081 和 4,077 个区间，无未命中。用累计状态生成提示
-需要额外 CPU。共享主机单次 32 GiB 顺写用时从仅索引缓存的 32.22 秒到
-35.58 秒。这些样本用于定位 I/O 来源，不能据此估计机械盘吞吐和尾延迟。
+The two random batches at default settings read 267,059,200 and
+266,993,664 bytes of member payload. With hints they recorded 4,081 and
+4,077 interval hits with zero misses. Generating hints takes CPU.
+Sequential fill time on a shared host changed from 32.22 s with only
+index caching to 35.58 s with hints. One such pair can locate I/O
+sources but cannot predict HDD throughput or latency.
 
-## 解读 RAID 暂存计数
+## Interpreting partial-stripe counters
 
-另以同一几何在四种布局各做一次文件暂存和一次双层暂存对照，文件缩至
-128 MiB。首批 256 个离散页合并成四个 256 KiB 发布。RAID0、RAID10、
-RAID6 的条带有效载荷分别为 256、128、128 KiB，顺写和首批散写全部
-直写。即使已配置 RAID 暂存，累计 `stripe_staged_bytes` 仍为零。
-第二批 257 个离散页多出一页，这三种布局均记录 4096 字节暂存。
-RAID5 每条 192 KiB，单是顺写就产生 8,454,144 字节暂存。
+A separate trace used the same geometry and a 128 MiB file across all
+four layouts, comparing file-only and dual staging. The first 256 pages
+formed four 256 KiB publications. RAID0, RAID10 and RAID6 have payloads
+of 256, 128 and 128 KiB respectively. All three bypassed RAID staging for
+the sequential write and the first batch. Their `stripe_staged_bytes`
+remained zero despite configured capacity. The next 257 pages left a
+4,096-byte tail on each. RAID5 has 192 KiB stripes and staged 8,454,144
+bytes during the sequential phase alone.
 
-同一轨迹开启 RAID 暂存前后，四布局的五个阶段数据区读写字节数和
-CMR 写入字节数均未变化。RAID 暂存保存的是未提交尾部的日志补丁，
-原有不可变读视图仍在 RAM，合并到整条带时可直接释放补丁。验收时应
-分别记录配置容量、整条带直写和尾部暂存量，区分已配置但全程对齐和
-未配置。尾部暂存字节数无法单独证明性能收益。
+Enabling RAID staging left data traffic and CMR writes unchanged in
+the five phases of all four layouts. It stores journal patches for
+uncommitted tails. The immutable read view remains in RAM. Completing
+a stripe can release the patch immediately. Keep configured capacity,
+bypassed bytes and staged bytes separate. A nonzero staging counter
+alone cannot demonstrate a performance benefit.
 
-## 回归
+## Regression tests
 
-`shora_tests 'shoraFS split cache'` 覆盖四布局、512 B 与 4 KiB 扇区、
-扩容、容量边界、代次、冲突、错误提示回退及旧页静默损坏。在无冗余
-RAID0 上翻转一个保留页的字节，命中缓存拆分相邻页后，普通读取和去缓存
-重启检查都检测到损坏。恢复原始字节后重新核验通过。
+`shora_tests 'shoraFS split cache'` covers all layouts, 512 B and 4 KiB
+sectors, growth, budget boundaries, generation changes, collisions and
+fallback. On RAID0 a byte in a retained page was flipped. After a
+cached split of the adjacent page, both a normal read and a cache-free
+restart audit detected it. Restoring the original byte passed recheck.
 
-`shoraFS extent tree` 额外复跑 GC 搬迁、元数据不足重试和启用提示时
-的断点恢复。普通拆分和打包拆分各有 20 个持久化事件，分别注入写前
-中断、写后中断、撕裂写和丢写，结合三种易失缓存处理方式。开启和关闭
-提示各验证 480 个恢复镜像。拆分、树和扩容三套测试累计通过 5,546 项，
-逐请求持久化构建通过 3,755 项。
+`shoraFS extent tree` covers relocation, retry after metadata exhaustion
+and recovery with hints. Each ordinary or packed split had 20 persistence
+events. Inject before and after writes, torn writes and lost writes under
+three volatile-cache policies. Verify 480 recovered images per hint
+setting. Split, tree and growth tests passed 5,546 checks in the standard
+build and 3,755 with per-request durability.
 
-## 延长覆盖后的限制
+## Longer trace and resource limits
 
-另一次压力探测将随机写内容改为零，便于模拟器省去全零物理页的实际
-分配。保留原有写指针、CoW、校验和刷盘路径，继续每 4,096 个随机请求
-调用一次 sync。这组只用于观测资源水位，没有执行重挂校验。
+The extended pressure probe wrote zeros so the simulator could avoid
+allocating zero-filled physical pages. Write pointers, CoW, checksums,
+flushes and sync after every 4,096 random requests remained active.
+This probe measured resource usage only, without a remount check.
 
-默认元数据区有 9,984 页，可用 239,616 个记录槽。第 18 批结束时，
-索引高水位达到 236,105 个槽。第 19 批报 `shoraFS metadata full`。
-即使拆分校验命中，元数据 I/O 仍可能成为瓶颈。
+The default 9,984 metadata pages allow 239,616 record slots. The high
+watermark reached 236,105 after batch 18 and batch 19 returned
+`shoraFS metadata full`. Metadata I/O can still dominate even with
+a perfect split hit rate.
 
-| 批次 | 累计随机请求 | 数据区读次数 | CMR 读次数 | CMR 写入字节 | 本批检查点 |
+| Batch | Requests so far | Data reads | CMR reads | CMR bytes written | Checkpoints |
 |---:|---:|---:|---:|---:|---:|
 | 7 | 28,672 | 0 | 0 | 7,004,160 | 0 |
 | 8 | 32,768 | 0 | 84 | 75,587,584 | 1 |
 | 12 | 49,152 | 0 | 5,703 | 117,702,656 | 2 |
 | 18 | 73,728 | 0 | 29,496 | 158,121,984 | 4 |
 
-元数据区大小、内存中可保留的已验证索引页数、单轮可延迟发布的脏页数
-是三个独立上限。增大拆分缓存无法扩大这三个上限。正式负载应按文件
-碎片程度预先分配元数据区，分别观察索引读、检查点次数和同步耗时。
+The arena, resident verified index pages and deferred publication
+budget have independent limits. Size the arena for expected fragmentation.
+Measure index reads, checkpoint count and sync duration separately.
 
-另在临时构建中仅将 `max_cache_pages` 允许上限提高到 131,072，配置文件
-索引缓存 65,536 页、校验索引缓存 8,192 页和元数据区 131,072 页，保持
-脏页上限不变。重复同一探测，完成 22 批共 90,112 个随机请求。下表只
-比较两组都完成的前 18 批。两组同时变更了元数据区和索引缓存的大小，
-表中差异应视为组合结果。
+An experimental build raised the allowed `max_cache_pages` to 131,072
+and configured a 65,536-page file cache for the index, 8,192 pages for
+native checksums and a 131,072-page arena. The dirty-page limit was
+unchanged. It completed 22 batches or 90,112 requests. Compare the first
+18 batches only. These results combine two changes in capacity.
 
-| 指标 | 初始配置 | 扩大元数据区与已验证索引缓存 |
+| Metric | Original | Larger arena and index caches |
 |---|---:|---:|
-| 拆分校验命中 | 73,169 | 73,169 |
-| 拆分校验未命中 | 0 | 0 |
-| 成员数据区读取次数 | 0 | 0 |
-| CMR 读取次数 | 135,449 | 1,644 |
-| CMR 读取字节 | 1,494,306,816 | 1,209,008,128 |
-| CMR 写入字节 | 1,372,790,784 | 1,297,948,672 |
-| 检查点 | 24 | 18 |
+| Split hits | 73,169 | 73,169 |
+| Split misses | 0 | 0 |
+| Data reads | 0 | 0 |
+| CMR reads | 135,449 | 1,644 |
+| CMR bytes read | 1,494,306,816 | 1,209,008,128 |
+| CMR bytes written | 1,372,790,784 | 1,297,948,672 |
+| Checkpoints | 24 | 18 |
 
-扩容组第 18 批覆盖 16 MiB，仍写入 133,980,160 字节 CMR 数据，并读取
-133,038,080 字节。后续需要分别计量检查点 CoW 发布、成员读回与尾部
-延迟，再评估这种配置在持续负载下的效果。
+Batch 18 in the enlarged configuration overwrote 16 MiB and still
+wrote 133,980,160 CMR bytes and read 133,038,080. Further measurement
+needs to distinguish checkpoint CoW publication, member readback and
+the tail of sync latency.
+
+### Retrying after the slot limit
+
+With [writeback slot reservations](rfcs/0034-shorafs-t1.md#format-3-writeback-reservations)
+the 32 GiB probe again reached ENOSPC in batch 19 at the default arena
+size. The file stage held zero dirty bytes at rejection. Growing the
+arena to 16,384 pages, rewriting nonzero data and syncing succeeded.
+A cold read-only check with the volatile layers removed passed. This
+addresses the retry path. It does not increase the default capacity.

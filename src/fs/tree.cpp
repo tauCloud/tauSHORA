@@ -842,10 +842,15 @@ void shora_fs::replace_tree(
     std::uint64_t size,
     std::span<const append> plan,
     std::span<const std::uint8_t> payload,
-    const attribute_change* attrs
+    const attribute_change* attrs,
+    std::size_t draining
 )
 {
     edit tx(*this);
+    // The credit belongs only to this edit. Failure leaves the window
+    // and therefore its full reservation intact for a retry.
+    require(draining <= tx.reserved, errc::corrupt, "invalid writeback credit");
+    tx.reserved -= draining;
     const auto ino = item.info.ino;
     extent_tree tree{*this, ino};
     auto head = item.tree_root;

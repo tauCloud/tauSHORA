@@ -180,6 +180,7 @@ shora_fs::edit::edit(shora_fs& owner)
     , version(fs.version_)
     , cursor(fs.free_.top)
     , remaining(fs.free_.size())
+    , reserved(fs.reserved_slots())
 {
     fs.require_writable();
 }
@@ -192,13 +193,15 @@ std::uint32_t shora_fs::edit::allocate()
         released.pop_back();
         return slot;
     }
+    // Reuse within the same edit is free. New allocations must leave
+    // enough space for acknowledged writes in both volatile windows.
+    require(remaining + (fs.limit_ - high) > reserved, errc::no_space, "shoraFS metadata full");
     if (remaining)
     {
         --remaining;
         cursor = fs.free_.previous(cursor);
         return cursor;
     }
-    require(high < fs.limit_, errc::no_space, "shoraFS metadata full");
     return high++;
 }
 
