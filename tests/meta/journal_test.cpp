@@ -186,6 +186,7 @@ public:
 
     void write_fua(std::uint64_t offset, std::span<const std::uint8_t> bytes) override
     {
+        require(bytes.size() <= 2_MiB, errc::bounds, "Linux FUA limit");
         inner_->write_fua(offset, bytes);
     }
 
@@ -517,6 +518,190 @@ byte_buffer data_bytes(std::size_t t)
     return bytes;
 }
 
+// A bad sector outside the group but in its last read-ahead chunk
+// forces the scanner and payload reader to retry the whole range.
+void large_group()
+{
+    constexpr auto region = 12_MiB;
+    constexpr auto group = 3_MiB;
+    test_rig rig({raid_layout::mirror, 2}, checkpoint_store::media_size + region);
+    const std::set<std::uint64_t> bad{checkpoint_store::media_size + group - 4_KiB};
+    for (auto& dev : rig.devices)
+    {
+        dev = std::make_shared<sector_error_device>(dev, bad);
+    }
+    auto store = rig.create();
+    store.commit(byte_buffer(64, 1));
+    journal log(descriptor_for(store, region, group), 0);
+    const auto txn = make_txn(1, {2_MiB + 512_KiB}, group);
+    log.commit(store, txn, {});
+    log.scrub(store);
+    journal_reader reader(store, log.descriptor(), 0);
+    const auto found = reader.recover();
+    byte_buffer scratch(group);
+    check(found.groups.size() == 1 && found.groups.front().copy_count == 2, "large group on both replicas");
+    check(std::ranges::equal(reader.payload(found.groups.front(), scratch), txn.payload(0)), "large group fallback");
+}
+
+// Twelve groups, six per mirror or RAID5 member and nine per RAID6 member.
+// The first 2 MiB piece ends inside the sixth group. Model each member's
+// durable prefix from the submitted offsets, independently of the scanner.
+void large_commit(raid_layout layout)
+{
+    constexpr auto region = 4_MiB;
+    constexpr auto group = 384_KiB;
+    constexpr auto base = checkpoint_store::media_size;
+    const auto prefix = make_txn(1, {100}, group);
+    journal_transaction large(group, 5_MiB);
+    journal_transaction old(group, 5_MiB);
+    for (unsigned i = 0; i < 12; ++i)
+    {
+        large.add(owned_delta(100 + i, group - 4_KiB).delta);
+        old.add(owned_delta(200 + i, group - 4_KiB).delta);
+    }
+    check(large.groups() == 12 && large.media_bytes() == 12 * group, "large transaction geometry");
+    const auto receives = [&](unsigned slot, unsigned lsn)
+    {
+        if (layout == raid_layout::raid10)
+        {
+            return slot % 2 == lsn % 2;
+        }
+        return (slot + 4 - lsn % 4) % 4 < (layout == raid_layout::raid6 ? 3U : 2U);
+    };
+    test_rig initial({layout, 4}, base + region + data_block);
+    for (auto& dev : initial.devices)
+    {
+        dev = std::make_shared<sector_error_device>(dev, std::set<std::uint64_t>{});
+    }
+    {
+        auto store = initial.create();
+        store.commit(byte_buffer(64, 1));
+        journal log(descriptor_for(store, region, group), 0);
+        log.commit(store, prefix, {});
+        log.commit(store, old, {});
+        log.scrub(store);
+        check(
+            count_trace(*initial.scheduler, 0, ":fua:") == journal_replicas(initial.config).replicas + 8,
+            "large commit takes two bounded FUA writes per member"
+        );
+    }
+    // Leave valid older-epoch bytes in the unwritten suffix.
+    for (auto kind : {fault_kind::crash_before, fault_kind::crash_after, fault_kind::torn, fault_kind::io_error})
+    {
+        for (unsigned cut = 0; cut < 12; ++cut)
+        {
+            test_rig rig(initial);
+            auto store = checkpoint_store::assemble(rig.devices);
+            store.commit(byte_buffer(64, 2));
+            const auto descriptor = descriptor_for(store, region, group, store.sequence());
+            journal log(descriptor, 0);
+            log.commit(store, prefix, {});
+            store.set_io(std::make_shared<io::engine>(io::backend::simulated, 73 + cut));
+            for (unsigned m = 0; m < 4; ++m)
+            {
+                rig.devices[m]->write(base + region, data_bytes(m));
+            }
+            const auto start = rig.scheduler->events;
+            constexpr auto tear = 64_KiB + 17;
+            rig.scheduler->plan = fault_plan{start + cut, kind, tear};
+            try
+            {
+                log.commit(store, large, [&] { store.flush_members(std::array{0U, 1U, 2U, 3U}); });
+                check(false, "cut must interrupt a large commit");
+            }
+            catch (const power_cut_event&)
+            {
+                check(kind != fault_kind::io_error, "injected cut");
+            }
+            catch (const error& e)
+            {
+                check(kind == fault_kind::io_error && e.code == errc::io, "large commit reports member failure");
+            }
+            check(log.poisoned() && !store.writable() && log.next_lsn() == 2, "failed commit is fenced");
+            if (kind == fault_kind::io_error)
+            {
+                continue;
+            }
+            std::array<std::size_t, 4> written{};
+            for (unsigned i = 4; i <= cut; ++i)
+            {
+                const auto& op = rig.scheduler->trace.at(start + i);
+                const auto m = static_cast<unsigned>(op.at(5) - '0');
+                const auto offset = base + (receives(m, 1) ? data_block : 0) + written.at(m);
+                check(
+                    op == "disk-" + std::to_string(m) + ":fua:" + std::to_string(offset),
+                    "FUA pieces follow each member's chain"
+                );
+                const auto total = (layout == raid_layout::raid6 ? 9 : 6) * group;
+                auto bytes = std::min<std::size_t>(2_MiB, total - written[m]);
+                if (i == cut && kind != fault_kind::crash_after)
+                {
+                    bytes = kind == fault_kind::torn ? tear : 0;
+                }
+                written[m] += bytes;
+            }
+            bool complete = true;
+            std::array<std::size_t, 4> needed{};
+            for (unsigned lsn = 2; lsn <= 13; ++lsn)
+            {
+                bool present = false;
+                for (unsigned m = 0; m < 4; ++m)
+                {
+                    if (receives(m, lsn))
+                    {
+                        needed[m] += group;
+                        present |= written[m] >= needed[m];
+                    }
+                }
+                complete &= present;
+            }
+            for (unsigned mask = 0; mask < 16; ++mask)
+            {
+                test_rig image(rig);
+                for (unsigned m = 0; m < 4; ++m)
+                {
+                    const auto policy = mask & (1U << m) ? power_cut_policy::persist_all : power_cut_policy::drop_all;
+                    rig.simulated[m]->cut_into(*image.media[m], policy, 0);
+                }
+                auto reboot = checkpoint_store::assemble(image.devices, false);
+                journal_reader reader(reboot, descriptor, 0);
+                const auto found = reader.recover();
+                check(
+                    !found.merged.loss && found.groups.size() == (complete ? 13 : 1),
+                    "replay exposes exactly the complete transactions"
+                );
+                byte_buffer scratch(group);
+                for (std::size_t i = 0; i < found.groups.size(); ++i)
+                {
+                    const auto& g = found.groups[i];
+                    check(
+                        g.lsn == i + 1 && g.txn_end() == (i == 0 || i == 12)
+                            && std::ranges::equal(
+                                reader.payload(g, scratch),
+                                i ? large.payload(i - 1) : prefix.payload(0)
+                            ),
+                        "exact transaction payloads and boundaries"
+                    );
+                }
+                for (unsigned m = 0; m < 4; ++m)
+                {
+                    check(
+                        found.members[m].scan.resyncs == 0 && found.next_free_lsn > found.members[m].last_lsn,
+                        "a prefix preserves the chain and consumes its LSNs"
+                    );
+                    if (complete)
+                    {
+                        check(
+                            reboot.read_auxiliary(m, region, data_block) == data_bytes(m),
+                            "data precedes publication"
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 // Runs the F2 workload until it completes or the first failure (power cut or injected error). After an
 // injected I/O error, checks that the failed step poisoned what it must. With a reorder seed the store's
 // I/O runs on the simulated backend (S1-9), which executes each barrier's flushes, here of every member,
@@ -672,6 +857,11 @@ void journal_runtime_tests()
     commit_costs();
     rings_and_epochs();
     recovery_reads();
+    large_group();
+    for (auto layout : {raid_layout::raid10, raid_layout::raid5, raid_layout::raid6})
+    {
+        large_commit(layout);
+    }
 }
 
 // F2 (S1-5). With `reorder`, F2 again under 16 reorder seeds of the simulated I/O backend (S1-9): every

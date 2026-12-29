@@ -8,8 +8,8 @@ namespace tau::shora::test
 // Included after the storage fixtures in main.cpp.
 void control_socket_tests()
 {
-    char pattern[] = "/tmp/taushora-control-XXXXXX";
-    auto* directory = mkdtemp(pattern);
+    auto pattern = (std::filesystem::temp_directory_path() / "taushora-control-XXXXXX").string();
+    auto* directory = mkdtemp(pattern.data());
     check(directory != nullptr, "private control directory");
 
     struct directory_cleanup
@@ -234,8 +234,8 @@ void live_pool_lease_tests()
 
 void control_concurrency_tests()
 {
-    char pattern[] = "/tmp/taushora-cas-XXXXXX";
-    auto* directory = mkdtemp(pattern);
+    auto pattern = (std::filesystem::temp_directory_path() / "taushora-cas-XXXXXX").string();
+    auto* directory = mkdtemp(pattern.data());
     check(directory != nullptr, "concurrent control directory");
 
     struct directory_cleanup

@@ -10,11 +10,53 @@
 
 namespace tau::shora::test
 {
+namespace
+{
+void transfer_limits(storage_device& device)
+{
+    const byte_buffer bytes(2_MiB + 4_KiB, 19);
+    rejects([&] { device.read(0, bytes.size()); });
+    rejects([&] { device.write(0, bytes); });
+    rejects([&] { device.write_durable(0, bytes); });
+    rejects([&] { device.write_fua(0, bytes); });
+    if (auto* direct = dynamic_cast<direct_access*>(&device))
+    {
+        rejects([&] { direct->begin_read(0, bytes.size()); });
+        rejects([&] { direct->begin_write(0, bytes.size()); });
+    }
+    if (auto* zoned = dynamic_cast<zoned_device*>(&device))
+    {
+        const byte_buffer oversized(64_MiB + 4_KiB);
+        rejects([&] { zoned->write_run(0, oversized, false); });
+        rejects([&] { zoned->verify_run(0, oversized); });
+        check(!zoned->report_zone(0).wp, "oversize refusal precedes pointer advance");
+        zoned->write_run(0, bytes, false);
+        zoned->verify_run(0, bytes);
+    }
+    else
+    {
+        device.write_range(0, bytes);
+    }
+    device.flush();
+    check(device.read_range(0, bytes.size()) == bytes, "bounded transfers preserve a large range");
+}
+} // namespace
+
 void device_tests()
 {
     auto m = std::make_shared<media_image>("m", 128);
     auto s = std::make_shared<simulation_scheduler>();
     memory_device dev(m, s);
+    memory_device large(std::make_shared<media_image>("large", 4_MiB), s);
+    transfer_limits(large);
+    const physical_geometry geometry{4096, 1024, 1024, 1, 1};
+    memory_zoned_device zoned(std::make_shared<zoned_media_image>("zone", geometry, 1), s);
+    transfer_limits(zoned);
+    temp_directory dir;
+    transfer_limits(*file_device::create((dir.path / "large").string(), 4_MiB));
+    auto file = file_zoned_device::create((dir.path / "zone").string(), geometry, 1, 4_MiB);
+    transfer_limits(*file);
+    transfer_limits(*file->metadata());
     dev.write(0, byte_buffer(8, 1));
     dev.write(8, byte_buffer(8, 2));
     dev.persist_pending(1);

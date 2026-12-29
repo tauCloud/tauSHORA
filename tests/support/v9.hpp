@@ -155,6 +155,7 @@ class v9_device final : public storage_device
 
     void submit(std::uint64_t offset, std::span<const std::uint8_t> data, bool fua)
     {
+        require(data.size() <= member_transfer, errc::bounds, "oversized sparse I/O");
         if (before_write)
         {
             before_write();
@@ -267,6 +268,7 @@ public:
 
     byte_buffer read(std::uint64_t offset, std::size_t n) const override
     {
+        require(n <= member_transfer, errc::bounds, "oversized sparse I/O");
         const std::scoped_lock lock(scheduler_->mutex);
         auto out = image_->read(offset, n);
         read_bytes += n;
@@ -433,6 +435,7 @@ class v9_zoned final : public zoned_device
 
     void submit(std::uint64_t offset, std::span<const std::uint8_t> bytes, bool fua)
     {
+        require(bytes.size() <= member_transfer, errc::bounds, "oversized sparse I/O");
         const std::scoped_lock lock(scheduler_->mutex);
         const auto& g = geometry();
         image_->bounds(offset, bytes.size());

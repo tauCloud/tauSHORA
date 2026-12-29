@@ -17,7 +17,7 @@ void stripe_array::wait_resets(std::uint64_t below)
     auto& s = *sync_;
     std::unique_lock lock(s.pending);
     auto& stats = s.stats;
-    auto ready = [&] { return s.reset_error || stats.resets_queued - stats.resets_done < below; };
+    auto ready = [&] { return poisoned_ || s.reset_error || stats.resets_queued - stats.resets_done < below; };
     if (!ready())
     {
         ++stats.reset_waits;
@@ -32,6 +32,7 @@ void stripe_array::wait_resets(std::uint64_t below)
     {
         std::rethrow_exception(s.reset_error);
     }
+    require_live();
 }
 
 void stripe_array::drain_resets()
@@ -144,8 +145,9 @@ void stripe_array::reset_loop() noexcept
             concurrency::reset_job job{};
             {
                 std::unique_lock lock(s.pending);
-                s.reset_changed.wait(lock, [&] { return s.reset_stop || !s.resets.empty(); });
-                if (options_.pace_resets && !s.reset_stop)
+                auto stopped = [&] { return s.reset_stop || poisoned_; };
+                s.reset_changed.wait(lock, [&] { return stopped() || !s.resets.empty(); });
+                if (options_.pace_resets && !stopped())
                 {
                     // Only wait on L8 state. An outstanding write can itself
                     // need a free band. A waiter, a second release or pressure
@@ -163,7 +165,7 @@ void stripe_array::reset_loop() noexcept
                     if (!urgent() && start < deadline)
                     {
                         ++s.stats.reset_graces;
-                        auto interrupt = [&] { return s.reset_stop || urgent(); };
+                        auto interrupt = [&] { return stopped() || urgent(); };
                         if (start < grace)
                         {
                             s.reset_changed.wait_until(lock, grace, interrupt);
@@ -181,14 +183,14 @@ void stripe_array::reset_loop() noexcept
                     }
                     s.stats.reset_urgent += urgent();
                 }
-                else if (s.publications && !s.reset_stop)
+                else if (s.publications && !stopped())
                 {
                     ++s.stats.reset_yields;
                     // Bound priority under a stream of independent FLUSHes.
                     s.reset_changed
-                        .wait_for(lock, std::chrono::milliseconds(2), [&] { return s.reset_stop || !s.publications; });
+                        .wait_for(lock, std::chrono::milliseconds(2), [&] { return stopped() || !s.publications; });
                 }
-                if (s.reset_stop)
+                if (stopped())
                 {
                     return;
                 }
@@ -252,13 +254,13 @@ void stripe_array::reset_loop() noexcept
     {
         // Keep this group and the remaining queue pinned. Only reassembly
         // may reconcile members after a partial or failed physical reset.
-        poison();
         {
             const std::scoped_lock lock(s.pending);
+            poisoned_ = true;
             s.reset_error = std::current_exception();
             ++s.stats.resets_failed;
         }
-        s.reset_changed.notify_all();
+        poison();
     }
 }
 

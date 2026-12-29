@@ -94,6 +94,21 @@ check the unmounted filesystem. To remount, use the same mount command and
 member files. Do not repeat mkfs or write to the backing volume with another
 frontend. A second format on an initialized root is rejected.
 
+A failed array mutation fences the mount. Requests report EIO, including
+failures of internal transfer bounds. File ranges past the signed offset
+limit report EFBIG. Unmount exits with failure after a poisoned write.
+Discard both staging files and reassemble from the members. Only writes
+covered by a successful durability barrier are guaranteed to survive.
+
+Build `shorafs_dispatch` as well for the failure sweep. It uses fresh
+regular files and four FUSE workers. The second command needs a working
+FUSE mount environment.
+
+```sh
+python3 tests/integration/shorafs-poison.py "$bin"
+python3 tests/integration/shorafs-poison.py "$bin" --mounted
+```
+
 ## Version history
 
 Use native v9. Allocate at least four logical zones for keeps. On a

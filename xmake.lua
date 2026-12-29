@@ -89,7 +89,8 @@ if has_config("shorafs") then
             add_deps("tau_shora")
             add_packages("pkgconfig::fuse3")
             add_links("pthread")
-            add_ldflags("-Wl,--wrap=fuse_session_mount", "-Wl,--wrap=fuse_session_unmount", "-Wl,--wrap=fsync", {force = true})
+            add_ldflags("-Wl,--wrap=fuse_session_mount", "-Wl,--wrap=fuse_session_unmount", "-Wl,--wrap=fsync",
+                        "-Wl,--wrap=pwrite", "-Wl,--wrap=pwritev2", {force = true})
     end
 end
 if has_config("benchmarks") then

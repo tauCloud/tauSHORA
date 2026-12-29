@@ -452,13 +452,11 @@ bool stripe_array::step_rebuild(std::size_t max_bytes)
                 auto shards = physical_shards(stripe, read_stripe(z, stripe));
                 bytes.insert(bytes.end(), shards[member].begin(), shards[member].end());
             }
-            target->write(base + scan.prefix * unit_, bytes);
+            // The rebuild quantum is at most 16 MiB in one physical zone.
+            const auto offset = base + scan.prefix * unit_;
+            target->write_run(offset, bytes, false);
             target->flush();
-            require(
-                target->read(base + scan.prefix * unit_, bytes.size()) == bytes,
-                errc::corrupt,
-                "rebuilt native stripe failed readback"
-            );
+            target->verify_run(offset, bytes);
             manage_band({target}, z.band, zone_op::close);
             scan.prefix += chunk;
             job.zone = index;

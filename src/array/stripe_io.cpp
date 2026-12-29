@@ -536,7 +536,7 @@ void stripe_array::reserve_budget(std::uint64_t bytes, std::uint32_t slots)
         {
             // Staged batches may have taken the budget since it was read: then the pressure path runs.
             lock.lock();
-            if (!fits() && s.staged == 0)
+            if (!fits() && s.staged == 0 && !poisoned_)
             {
                 s.changed.wait(lock);
             }
@@ -1155,7 +1155,7 @@ void stripe_array::issue(write_ticket& t)
     auto transfer = member_transfer;
     if (run > transfer)
     {
-        transfer = run;
+        transfer = std::min(run, max_member_run);
         for (const auto& device : devices_)
         {
             transfer = std::min(transfer, device->queued_write_bytes());
@@ -1343,8 +1343,9 @@ void stripe_array::wait_batches(std::uint32_t index, std::uint64_t target)
             auto& r = zones_[index];
             {
                 std::unique_lock lock(*r.lock);
-                r.idle->wait(
+                r.idle->wait_for(
                     lock,
+                    std::chrono::milliseconds(100),
                     [&] { return !pending(r) || r.first->state != write_ticket::phase::writing || poisoned_; }
                 );
                 if (!pending(r))
@@ -1437,7 +1438,15 @@ void stripe_array::handle_written(write_ticket& ticket)
         {
             for (std::size_t m = 0; m < devices_.size(); ++m)
             {
-                devices_[m]->verify_run(t->offset, t->runs[m].span());
+                // A staged batch can span multiple runs for large stripe units.
+                auto bytes = t->runs[m].span();
+                for (auto at = t->offset; !bytes.empty();)
+                {
+                    const auto count = std::min(bytes.size(), max_member_run);
+                    devices_[m]->verify_run(at, bytes.first(count));
+                    bytes = bytes.subspan(count);
+                    at += count;
+                }
             }
         }
         catch (const error& e)
@@ -1629,6 +1638,21 @@ bool stripe_array::progress(bool wait)
                 return true;
             }
         }
+        // A failed ticket cannot install. Its owner must still reap all
+        // its requests before releasing buffers, but must not wait for
+        // another submitter to poll the head of the zone FIFO.
+        if (poisoned_)
+        {
+            for (auto* t = own; t != nullptr; t = t->next_own)
+            {
+                if (&t->array == this && t->outstanding != 0)
+                {
+                    return true;
+                }
+            }
+            abandon_own();
+            return true;
+        }
         // A ticket is checked once its writes completed and it heads its zone's FIFO, then installed and
         // finished; earlier ones of other threads install it along with theirs. A waiting call returns
         // once one of the thread's tickets finished, so the thread sees its writes complete in order.
@@ -1679,8 +1703,11 @@ bool stripe_array::progress(bool wait)
                     auto* head = r.first;
                     if (head != t)
                     {
-                        r.idle->wait(
+                        // Poison is published under the pending lock, so
+                        // its notification can race entry to this wait.
+                        r.idle->wait_for(
                             lock,
+                            std::chrono::milliseconds(100),
                             [&]
                             {
                                 return r.first != head || head == nullptr || head->state != write_ticket::phase::writing
@@ -2030,8 +2057,9 @@ void stripe_array::drain_zone(std::uint32_t index, bool keep_staged)
             // Another thread's writes: wait until they move, and install what is ready.
             {
                 std::unique_lock lock(*r.lock);
-                r.idle->wait(
+                r.idle->wait_for(
                     lock,
+                    std::chrono::milliseconds(100),
                     [&] { return r.first == nullptr || r.first->state != write_ticket::phase::writing || poisoned_; }
                 );
             }

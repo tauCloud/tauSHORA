@@ -2,6 +2,7 @@
 // target substitutes pipes for the mount. libfuse runs its regular loop.
 #define FUSE_USE_VERSION 312 // NOLINT(readability-identifier-naming) Required by libfuse.
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <charconv>
 #include <chrono>
@@ -10,6 +11,7 @@
 #include <cstdlib>
 #include <cstring>
 #include <mutex>
+#include <string>
 #include <string_view>
 
 #include <sys/resource.h>
@@ -88,12 +90,64 @@ struct profile
     }
 };
 
+// Arm only after assembly. Match the four disposable regular files by
+// inode so direct scratch, cache and FUSE writes cannot consume a fault.
+std::array<struct stat, 4> members{};
+std::atomic<bool> armed = false;
+std::atomic<unsigned> events = 0;
+unsigned inject = 0;
+const bool mounted = std::getenv("SHORAFS_TEST_MOUNT") != nullptr;
+
+bool fail_member(int fd, const char* op)
+{
+    if (!armed)
+    {
+        return false;
+    }
+    struct stat file{};
+    if (!::fstat(fd, &file))
+    {
+        for (const auto& member : members)
+        {
+            if (member.st_dev == file.st_dev && member.st_ino == file.st_ino)
+            {
+                const auto event = ++events;
+                std::fprintf(stderr, "member event %u %s%s\n", event, op, event == inject ? " failed" : "");
+                if (event == inject)
+                {
+                    errno = EIO;
+                    return true;
+                }
+                break;
+            }
+        }
+    }
+    return false;
+}
+
 const bool measure = std::getenv("SHORAFS_DISPATCH_PROFILE") != nullptr;
 } // namespace
 
 // GNU ld's --wrap convention applies only to the linker symbols.
 extern "C" int dispatch_mount(fuse_session*, const char*) asm("__wrap_fuse_session_mount");
 extern "C" void dispatch_unmount(fuse_session*) asm("__wrap_fuse_session_unmount");
+
+extern "C" int real_mount(fuse_session*, const char*) asm("__real_fuse_session_mount");
+extern "C" void real_unmount(fuse_session*) asm("__real_fuse_session_unmount");
+extern "C" ssize_t dispatch_write(int, const void*, size_t, off_t) asm("__wrap_pwrite");
+extern "C" ssize_t real_write(int, const void*, size_t, off_t) asm("__real_pwrite");
+extern "C" ssize_t dispatch_fua(int, const iovec*, int, off_t, int) asm("__wrap_pwritev2");
+extern "C" ssize_t real_fua(int, const iovec*, int, off_t, int) asm("__real_pwritev2");
+
+ssize_t dispatch_write(int fd, const void* bytes, size_t size, off_t offset)
+{
+    return fail_member(fd, "write") ? -1 : real_write(fd, bytes, size, offset);
+}
+
+ssize_t dispatch_fua(int fd, const iovec* data, int count, off_t offset, int flags)
+{
+    return fail_member(fd, "fua") ? -1 : real_fua(fd, data, count, offset, flags);
+}
 
 // The crash test arms a symlink to one member or log leg after
 // bootstrapping. Stop at its next barrier until the driver kills us.
@@ -128,13 +182,38 @@ int dispatch_sync(int fd)
             }
         }
     }
-    return real_sync(fd);
+    return fail_member(fd, "flush") ? -1 : real_sync(fd);
 }
 
-int dispatch_mount(fuse_session* session, const char*)
+int dispatch_mount(fuse_session* session, const char* directory)
 {
+    if (const auto* path = std::getenv("SHORAFS_TEST_MEMBERS"))
+    {
+        for (unsigned i = 0; i < members.size(); ++i)
+        {
+            const auto name = std::string(path) + "/member-" + std::to_string(i);
+            if (::stat(name.c_str(), &members[i]) || !S_ISREG(members[i].st_mode))
+            {
+                return -1;
+            }
+        }
+        if (const auto* value = std::getenv("SHORAFS_TEST_FAIL"))
+        {
+            std::from_chars(value, value + std::strlen(value), inject);
+        }
+        armed = true;
+    }
+    if (mounted)
+    {
+        return real_mount(session, directory);
+    }
     fuse_custom_io io{};
-    io.writev = [](int, iovec* data, int count, void*) { return ::writev(STDOUT_FILENO, data, count); };
+    io.writev = [](int, iovec* data, int count, void*)
+    {
+        static std::mutex output;
+        const std::scoped_lock lock(output);
+        return ::writev(STDOUT_FILENO, data, count);
+    };
     io.read = [](int, void* data, std::size_t size, void*) -> ssize_t
     {
         static thread_local profile timing;
@@ -173,7 +252,12 @@ int dispatch_mount(fuse_session* session, const char*)
     return fuse_session_custom_io(session, &io, STDIN_FILENO);
 }
 
-void dispatch_unmount(fuse_session*)
+void dispatch_unmount(fuse_session* session)
 {
-    // The session owns the input file descriptor.
+    armed = false;
+    if (mounted)
+    {
+        real_unmount(session);
+    }
+    // On pipes the session owns the input file descriptor.
 }

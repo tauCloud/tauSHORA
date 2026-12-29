@@ -2401,5 +2401,142 @@ void native_pipeline_regression(unsigned which)
             "every write survives the final FLUSH"
         );
     }
+    // After poison no ticket can install. A later writer that has all its
+    // completions must be able to retire even if the FIFO head's owner is
+    // waiting for that writer before it polls again.
+    if (which == 9 && !per_request_durability)
+    {
+        for (bool fail_write : {false, true})
+        {
+            const deadline guard("poisoned ticket behind an idle owner", 10s);
+            hooked_array h(write_through());
+            auto& a = *h.array;
+            byte_buffer data(a.stripe_bytes(), 3);
+            a.append(0, data);
+            gate held;
+            auto first = std::async(
+                std::launch::async,
+                [&]
+                {
+                    auto view = a.open_view();
+                    volume_request request;
+                    request.op = volume_op::append;
+                    request.data = data;
+                    view->submit(request);
+                    held.set(1);
+                    const bool released = held.wait_for(2);
+                    while (view->poll(true))
+                    {
+                    }
+                    return released && request.completed && request.result.code() == errc::io;
+                }
+            );
+            check(held.wait_for(1), "first ticket submitted");
+            auto view = a.open_view();
+            unsigned calls = 0;
+            volume_request later;
+            later.op = volume_op::append;
+            later.data = data;
+            later.context = &calls;
+            later.done = [](volume_request& r) noexcept { ++*static_cast<unsigned*>(r.context); };
+            auto& scheduler = *h.rig.metadata.scheduler;
+            if (fail_write)
+            {
+                scheduler.plan = fault_plan{scheduler.events, fault_kind::io_error};
+            }
+            view->submit(later);
+            check(!later.completed, "second owner has an outstanding ticket");
+            if (!fail_write)
+            {
+                scheduler.plan = fault_plan{scheduler.events, fault_kind::io_error};
+                rejects([&] { a.flush(); });
+            }
+            const bool retired = !view->poll(false) && later.completed;
+            held.set(2);
+            check(first.get(), "earlier ticket also fails after poison");
+            while (view->poll(true))
+            {
+            }
+            check(
+                retired && calls == 1 && later.result.code() == errc::io,
+                "poison retires a later owner exactly once"
+            );
+        }
+    }
+    // FLUSH can force several batches. A failed one must not leave
+    // requests on this thread's list when its caller unwinds.
+    if (which == 10 && !per_request_durability)
+    {
+        const deadline guard("poison between forcing and waiting", 10s);
+        array_options options;
+        options.io = std::make_shared<io::engine>(io::backend::simulated);
+        hooked_array h(options);
+        auto& a = *h.array;
+        auto view = a.open_view();
+        const byte_buffer data(a.stripe_bytes(), 7);
+        a.append(1, data);
+        a.append(2, data);
+        *h.hook = [&](std::string_view point, std::uint64_t)
+        {
+            if (point == "flush.forced")
+            {
+                auto& scheduler = *h.rig.metadata.scheduler;
+                scheduler.plan = fault_plan{scheduler.events, fault_kind::io_error};
+                std::async(std::launch::async, [&] { rejects([&] { a.append(0, data, true); }); }).get();
+            }
+            return false;
+        };
+        rejects([&] { a.flush(); });
+        const auto trace = options.io->trace();
+        const auto completed = std::ranges::count(trace, true, &io::sim_event::completion);
+        while (view->poll(true))
+        {
+        }
+        check(a.concurrency_stats().forced == 2, "FLUSH forced two batches");
+        check(a.poisoned() && completed * 2 == std::ssize(trace), "failed FLUSH drained its own member I/O");
+    }
+    // A foreground failure must release a drain waiter even while
+    // a physical reset is still in flight on the paced queue.
+    if (which == 11 && !per_request_durability)
+    {
+        const deadline guard("poisoned reset drain", 10s);
+        gate held;
+        array_options options;
+        options.deferred_reset_limit = 4;
+        options.pace_resets = true;
+        hooked_array h(options);
+        auto& a = *h.array;
+        *h.hook = [&](std::string_view point, std::uint64_t)
+        {
+            if (point == "reset.deferred")
+            {
+                held.set(1);
+                require(held.wait_for(2, 5s), errc::io, "reset gate timed out");
+            }
+            return false;
+        };
+        a.create_volume("v", 3);
+        auto lease = a.acquire_volume("v");
+        const byte_buffer data(a.stripe_bytes(), 3);
+        a.append_volume("v", 0, data, lease);
+        a.append_volume("v", 1, data, lease);
+        a.flush();
+        a.reset_volume_zones("v", std::array{0U}, lease);
+        check(held.wait_for(1, 3s), "paced reset in flight");
+        auto drain = std::async(std::launch::async, [&] { a.drain_resets(); });
+        const auto until = std::chrono::steady_clock::now() + 2s;
+        while (!a.concurrency_stats().reset_waits && std::chrono::steady_clock::now() < until)
+        {
+            std::this_thread::sleep_for(1ms);
+        }
+        check(a.concurrency_stats().reset_waits != 0, "drain waiting on physical reset");
+        auto& scheduler = *h.rig.metadata.scheduler;
+        scheduler.plan = fault_plan{scheduler.events, fault_kind::io_error};
+        rejects([&] { a.append_volume("v", 1, data, lease, true); });
+        const bool woke = drain.wait_for(2s) == std::future_status::ready;
+        held.set(2);
+        check(woke && a.poisoned(), "foreground poison woke the reset waiter");
+        rejects([&] { drain.get(); });
+    }
 }
 } // namespace tau::shora::test

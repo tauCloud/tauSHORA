@@ -401,7 +401,7 @@ std::uint64_t physical(const binding& config, std::uint64_t position)
 
 byte_buffer read_exact(const storage_device& device, std::uint64_t offset, std::size_t length)
 {
-    auto data = device.read(offset, length);
+    auto data = device.read_range(offset, length);
     require(data.size() == length, errc::io, "short log read");
     return data;
 }

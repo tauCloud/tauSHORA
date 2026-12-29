@@ -29,6 +29,7 @@
 #include <cstring>
 #include <iostream>
 #include <sstream>
+#include <utility>
 
 #include <fcntl.h>
 #include <linux/falloc.h>
@@ -53,7 +54,9 @@ struct session_state
     using owner = std::conditional_t<logged, cli::log_maintenance, fs_maintenance>;
     Fs& fs;
     owner maintenance;
+    const stripe_array* array = nullptr;
     cli::fs_admin* admin = nullptr;
+    fuse_session* session = nullptr;
     cli::history_control history{};
     cli::file_refs refs{};
     std::atomic<bool> retry_reclaim = false;
@@ -361,13 +364,12 @@ void callbacks<State>::request(fuse_req_t req, F fn, bool writes, interruption p
     catch (const error& e)
     {
         int code = EIO;
-        switch (e.code)
+        // A failed mutation can report the original adapter error before
+        // subsequent requests see the poison latch. Neither is a caller error.
+        switch (state.array && state.array->poisoned() ? errc::io : e.code)
         {
             case errc::no_space:
                 code = ENOSPC;
-                break;
-            case errc::bounds:
-                code = EFBIG;
                 break;
             case errc::invalid:
                 code = EINVAL;
@@ -376,7 +378,7 @@ void callbacks<State>::request(fuse_req_t req, F fn, bool writes, interruption p
                 code = EBUSY;
                 break;
             case errc::read_only:
-                code = EROFS;
+                code = state.fs.writable() ? EIO : EROFS;
                 break;
             case errc::unsupported:
                 code = EOPNOTSUPP;
@@ -1240,6 +1242,12 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
                     }
                     off = static_cast<off_t>(f->size);
                 }
+                // Only an overflowing file range is EFBIG. Device, arena
+                // and journal bounds failures are internal I/O errors.
+                if (std::cmp_greater(n, INT64_MAX - off))
+                {
+                    return reject(EFBIG);
+                }
                 cli::attribute_replies::batch pending;
                 if (state.replies && fi->writepage)
                 {
@@ -1285,6 +1293,10 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
                 if (offset < 0 || length <= 0)
                 {
                     return fuse_reply_err(req, EINVAL);
+                }
+                if (length > INT64_MAX - offset)
+                {
+                    return fuse_reply_err(req, EFBIG);
                 }
                 state.window.invalidate(ino);
                 switch (mode)
@@ -1334,6 +1346,16 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
                 if (state.no_open && !out->fh && state.fs.writable())
                 {
                     return fuse_reply_err(req, EOPNOTSUPP);
+                }
+                const auto room = static_cast<std::uint64_t>(INT64_MAX - to);
+                if (length > room)
+                {
+                    // COPY_FILE_RANGE clips to the source EOF first.
+                    const auto file = state.fs.stat(source);
+                    if (file && file->size > static_cast<std::uint64_t>(from) + room)
+                    {
+                        return fuse_reply_err(req, EFBIG);
+                    }
                 }
                 cli::attribute_replies::batch pending;
                 if (state.replies && state.fs.format_version() >= 3)
@@ -1657,6 +1679,7 @@ fs_read_ahead::statistics serve(
     mount_state state{
         .fs = fs,
         .maintenance = typename mount_state::owner(fs),
+        .array = array,
         .window = fs_read_ahead(options.read_ahead)
     };
     state.trace = options.trace;
@@ -1711,10 +1734,20 @@ fs_read_ahead::statistics serve(
     }
 #endif
     state.uring = options.uring_depth != 0;
-    if (service)
+    ops.destroy = [](void* data)
     {
-        ops.destroy = [](void* data) { static_cast<mount_state*>(data)->admin->stop_sampling(); };
-    }
+        auto& mount = *static_cast<mount_state*>(data);
+        // DESTROY is the last request. A receiver may still be blocked
+        // waiting for EOF. Have the dispatching worker end the pool.
+        if (mount.session)
+        {
+            fuse_session_exit(mount.session);
+        }
+        if (mount.admin)
+        {
+            mount.admin->stop_sampling();
+        }
+    };
     ops.init = [](void* data, fuse_conn_info* conn)
     {
         auto& mount = *static_cast<mount_state*>(data);
@@ -1798,6 +1831,7 @@ fs_read_ahead::statistics serve(
             fuse_remove_signal_handlers(session.get());
             throw;
         }
+        state.session = session.get();
         // Only reception and dispatch overlap. Filesystem operations and
         // trace samples still run under the maintenance guard.
 #if FUSE_VERSION >= 312
@@ -1805,6 +1839,7 @@ fs_read_ahead::statistics serve(
 #else
         result = fuse_session_loop(session.get());
 #endif
+        state.session = nullptr;
         if (service)
         {
             service->stop_sampling();

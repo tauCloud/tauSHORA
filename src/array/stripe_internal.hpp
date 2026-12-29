@@ -40,9 +40,8 @@ inline bool possible_journal_suffix(
     return matches == 3 || (matches == 2 && !journal_format::decode_header(bytes));
 }
 
-// Largest single member transfer and per-member copy budget.
+// Ordinary logical request size.
 inline constexpr std::size_t max_io = 1_MiB;
-inline constexpr std::size_t member_transfer = 2_MiB;
 
 // A ticket may finish an earlier partial stripe and retain a new tail.
 // Use the same upper bound for grouping and for actual admission (7.3).
@@ -385,6 +384,9 @@ struct stripe_array::write_ticket
         if (!r.result && t.failure)
         {
             t.failure = r.result;
+            // The owner ahead of us may be waiting for this submitter.
+            // Report the member failure before waiting for FIFO order.
+            t.array.poison();
         }
     }
 };

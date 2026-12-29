@@ -24,8 +24,7 @@ namespace tau::shora
 {
 namespace
 {
-constexpr std::uint64_t page = 4096, labels_size = 2 * page, max_io = 2_MiB;
-constexpr std::size_t max_member_run = 64_MiB;
+constexpr std::uint64_t page = 4096, labels_size = 2 * page;
 constexpr std::uint32_t max_zones = 65536;
 
 std::string failure(const char* operation)
@@ -100,7 +99,7 @@ std::uint32_t limit(const std::filesystem::path& path)
     return n;
 }
 
-void bounds(std::uint64_t offset, std::size_t count, std::uint64_t size, std::size_t transfer_limit = max_io)
+void bounds(std::uint64_t offset, std::size_t count, std::uint64_t size, std::size_t transfer_limit = member_transfer)
 {
     require(
         offset <= size && count <= size - offset && count <= transfer_limit,
@@ -799,7 +798,7 @@ public:
 
     std::uint64_t begin_read(std::uint64_t offset, std::size_t length) const override
     {
-        bounds(offset, length, size(), max_member_run);
+        bounds(offset, length, size());
         return labels_size + offset;
     }
 
@@ -807,7 +806,7 @@ public:
     {
         std::scoped_lock lock(state_->mutex);
         require(state_->can_write(), errc::read_only, "Linux metadata is read-only or needs recovery");
-        bounds(offset, length, size(), max_member_run);
+        bounds(offset, length, size());
         return labels_size + offset;
     }
 
@@ -863,7 +862,8 @@ std::shared_ptr<linux_zoned_device> linux_zoned_device::create_empty(const std::
     }
     for (std::uint64_t at = 0; at < state->layout.conventional_bytes;)
     {
-        auto n = static_cast<std::size_t>(std::min<std::uint64_t>(max_io, state->layout.conventional_bytes - at));
+        auto n =
+            static_cast<std::size_t>(std::min<std::uint64_t>(member_transfer, state->layout.conventional_bytes - at));
         auto bytes = read_bytes(state->fd, at, n, state->layout.geometry.block_size);
         require(
             std::all_of(bytes.begin(), bytes.end(), [](auto b) { return b == 0; }),

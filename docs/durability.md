@@ -202,6 +202,22 @@ FLUSH forces every batch holding a request completed before it, in every zone of
 those writes, then commits; it repeats until its target is durable, at most two rounds per zone
 (RFC 0023 4.4). A FLUSH with nothing pending issues no I/O. A commit becomes a checkpoint instead when
 a ring is half full, the transaction does not fit, or an index overlay is due.
+
+The checkpoint store sends each member's adjacent journal copies in
+pieces of at most 2 MiB. One round issues one FUA per participating
+member in parallel. All must finish before the next round starts.
+Each round waits for its slowest member. There is no separate FLUSH
+between rounds. A device emulating FUA with a flush still pays for it
+per piece. Unordered pieces on one member could persist the end before the prefix.
+Any failed piece poisons the store. The group encoding, per-member LSN
+chain and acknowledgement point are unchanged.
+
+Ordinary device transfers have the same 2 MiB limit on emulated and
+Linux members. Replay, scrub, auxiliary pages and write log frames can
+span transfers. Contiguous zoned writes and readback use runs of at
+most 64 MiB. Rebuild flushes before verifying a run and advancing its
+copy cursor.
+
 Deferred page capture uses a bounded search for contiguous free extents when
 the arena has at least 25% more slots than dense leaf coverage or the changes
 are compact. A near-full dense map otherwise keeps first fit. Selection
@@ -314,9 +330,13 @@ passes in this build (RFC 0023 10.2).
 
 On the next assembly, tauSHORA decodes the last durable checkpoint and replays the journal's
 complete transactions (RFC 0023 4.6). Everything a completed FLUSH or FUA covered comes back, with
-the guarantees above. A trailing transaction with no complete copy on any member is dropped; no
-FLUSH or FUA waited for it, because a commit completes only when every group is durable on every
-replica (rule J2).
+the guarantees above. A piece can end inside a group. A valid header alone cannot
+supply its payload. Resynchronization can find a later group on a member,
+but merge still needs a verified copy of every consecutive LSN through
+`txn_end`. Different members can supply those copies. A complete transaction
+can therefore survive before acknowledgement. An incomplete suffix is
+discarded. Its headers attest durability only through the previous commit.
+Acknowledgement requires every replica of every group (rule J2).
 
 Each zone's band is then compared with the member write pointers:
 

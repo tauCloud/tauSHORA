@@ -429,7 +429,7 @@ void writer::publish(head next)
                 auto position = head_.committed.end;
                 for (const auto& bytes : pending_)
                 {
-                    device.write(codec::physical(config_, position), bytes);
+                    device.write_range(codec::physical(config_, position), bytes);
                     position += bytes.size();
                 }
                 device.flush();

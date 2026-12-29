@@ -8,6 +8,11 @@
 
 namespace tau::shora
 {
+// Ordinary reads, writes and FUA use the smaller limit on both views.
+// Only contiguous zoned runs and their verification can use the larger one.
+inline constexpr std::size_t member_transfer = 2_MiB;
+inline constexpr std::size_t max_member_run = 64_MiB;
+
 // Bytes the checkpoint store occupies at the start of every protected metadata
 // device. Device adapters reject metadata reservations smaller than this.
 inline constexpr std::size_t checkpoint_reservation_bytes = 2 * 256_KiB + 2 * 16_KiB;
@@ -37,6 +42,11 @@ public:
     virtual bool is_zero(std::uint64_t offset, std::uint64_t length) const;
     virtual void write(std::uint64_t offset, std::span<const std::uint8_t> data) = 0;
     virtual void flush() = 0;
+
+    // Arbitrary ranges in bounded ordinary transfers. The caller owns the
+    // publication barrier for writes.
+    byte_buffer read_range(std::uint64_t offset, std::size_t length) const;
+    void write_range(std::uint64_t offset, std::span<const std::uint8_t> bytes);
 
     virtual void measure_flush(flush_sample& /*sample*/)
     {

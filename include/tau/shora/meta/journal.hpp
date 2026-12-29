@@ -125,7 +125,7 @@ public:
     // checkpoint is not this epoch's (sequence, membership epoch, roster size, region) is errc::invalid
     // before anything happens (J4): restart_epoch must follow every durable checkpoint, and only it. Otherwise the
     // commit runs `barrier` once, which must make every data write the transaction references durable
-    // (J1), then writes all replicas of all groups with one FUA write per member, in parallel. The
+    // (J1), then writes all replicas of all groups in ordered FUA pieces, in parallel across members. The
     // transaction is durable when commit returns. Any failure of the barrier or of a write poisons the
     // journal and the store: this and every later commit fail (errc::io), and only a new assembly
     // recovers.

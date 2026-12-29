@@ -55,7 +55,7 @@ public:
     // A power of two, at least 2 MiB. Ordinary write() keeps its original limit.
     virtual std::size_t queued_write_bytes() const noexcept
     {
-        return 2_MiB;
+        return member_transfer;
     }
 
     // Contiguous member data for one zone. Verification precedes publication

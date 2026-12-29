@@ -367,7 +367,11 @@ void file_zoned_device::write(std::uint64_t offset, std::span<const std::uint8_t
         errc::invalid,
         "unaligned persistent zoned write"
     );
-    require(offset < size() && bytes.size() <= size() - offset, errc::bounds, "persistent zoned write out of bounds");
+    require(
+        bytes.size() <= member_transfer && offset < size() && bytes.size() <= size() - offset,
+        errc::bounds,
+        "persistent zoned write out of bounds"
+    );
     auto zone_bytes = checked_mul(geometry_.zone_blocks, geometry_.block_size);
     auto index = static_cast<std::uint32_t>(offset / zone_bytes);
     auto relative = offset % zone_bytes;

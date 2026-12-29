@@ -43,7 +43,7 @@ std::size_t stripe_array::stripe_io_limit() const
     }
     return std::max<std::size_t>(
         max_io,
-        std::min<std::uint64_t>(2_MiB * devices_.size(), stripe_bytes() * paged_index::max_changes)
+        std::min<std::uint64_t>(member_transfer * devices_.size(), stripe_bytes() * paged_index::max_changes)
     );
 }
 
@@ -57,7 +57,7 @@ std::size_t stripe_array::stripe_write_limit(stripe_verification verification) c
     const auto members = verification == stripe_verification::on_read ? std::min<std::size_t>(devices_.size(), 4) : 1;
     return std::max<std::size_t>(
         max_io,
-        std::min<std::uint64_t>(members * 64_MiB, stripe_bytes() * paged_index::max_contiguous_changes)
+        std::min<std::uint64_t>(members * max_member_run, stripe_bytes() * paged_index::max_contiguous_changes)
     );
 }
 

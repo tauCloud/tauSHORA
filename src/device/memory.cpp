@@ -96,7 +96,11 @@ std::uint64_t memory_device::size() const
 void memory_device::check(std::uint64_t offset, std::size_t length) const
 {
     require(media_->online, errc::unavailable, "member offline");
-    require(offset <= size() && length <= size() - offset, errc::bounds, "device range out of bounds");
+    require(
+        length <= member_transfer && offset <= size() && length <= size() - offset,
+        errc::bounds,
+        "device range or transfer limit exceeded"
+    );
 }
 
 byte_buffer memory_device::read(std::uint64_t offset, std::size_t length) const

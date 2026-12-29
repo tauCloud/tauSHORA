@@ -11,6 +11,30 @@ namespace
 {
 constexpr std::uint32_t last_zone = hc620_logical - 1;
 
+void multi_piece_rebuild()
+{
+    v9_rig rig({raid_layout::raid10, 4}, 8, 32_MiB);
+    array_options options;
+    options.journal_bytes = 4_MiB;
+    auto a = rig.create(5, 64_KiB, options);
+    const byte_buffer data(1_MiB, 0x37);
+    for (unsigned i = 0; i < 6; ++i)
+    {
+        a->append(0, data);
+    }
+    a->flush();
+    a.reset();
+    rig.restart({0});
+    a = rig.open(true, options);
+    rig.add_replacement(0);
+    a->begin_replacement(rig.replacements);
+    for (unsigned step = 0; step < 128 && !a->step_rebuild(16_MiB); ++step)
+    {
+    }
+    check(a->redundancy_restored(), "verified a 3 MiB member rebuild run");
+    a->scrub();
+}
+
 void large_rebuild()
 {
     v9_rig rig({raid_layout::raid6, 4});
@@ -195,6 +219,7 @@ void large_rebuild()
 
 void native_v9_rebuild_tests()
 {
+    multi_piece_rebuild();
     large_rebuild();
     if constexpr (!per_request_durability)
     {

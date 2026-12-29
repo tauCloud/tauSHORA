@@ -7,11 +7,10 @@ namespace tau::shora
 {
 namespace
 {
-constexpr std::size_t member_transfer = 2_MiB;
-
 template <class F>
 void for_member_chunks(std::uint64_t address, std::span<const std::uint8_t> bytes, F action)
 {
+    require(bytes.size() <= max_member_run, errc::bounds, "member run too large");
     while (!bytes.empty())
     {
         const auto chunk = bytes.first(std::min(bytes.size(), member_transfer));
@@ -285,7 +284,11 @@ void memory_zoned_device::submit(std::uint64_t offset, std::span<const std::uint
         errc::invalid,
         "unaligned/empty physical write"
     );
-    require(offset < size() && bytes.size() <= size() - offset, errc::bounds, "physical write out of bounds");
+    require(
+        bytes.size() <= member_transfer && offset < size() && bytes.size() <= size() - offset,
+        errc::bounds,
+        "physical write out of bounds"
+    );
     auto index = static_cast<std::uint32_t>(offset / zone_bytes);
     auto relative = offset % zone_bytes;
     auto next = zones()[index];

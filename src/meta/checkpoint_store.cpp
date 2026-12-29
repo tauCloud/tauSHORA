@@ -886,7 +886,7 @@ void checkpoint_store::commit_image(std::span<const std::uint8_t> payload, const
                 }
                 for (const auto& page : serial)
                 {
-                    dev.write(media_size + page.offset, page.bytes);
+                    dev.write_range(media_size + page.offset, page.bytes);
                 }
                 if (!d.inline_payload || !runs.empty())
                 {
@@ -897,7 +897,7 @@ void checkpoint_store::commit_image(std::span<const std::uint8_t> payload, const
                 for (auto& page : std::views::reverse(serial))
                 {
                     require(
-                        std::ranges::equal(dev.read(media_size + page.offset, page.bytes.size()), page.bytes),
+                        std::ranges::equal(dev.read_range(media_size + page.offset, page.bytes.size()), page.bytes),
                         errc::io,
                         "checkpoint page write verification failed"
                     );
@@ -1396,7 +1396,7 @@ byte_buffer checkpoint_store::read_auxiliary(std::uint32_t member, std::uint64_t
         errc::bounds,
         "auxiliary read out of bounds"
     );
-    return dev->read(media_size + offset, length);
+    return dev->read_range(media_size + offset, length);
 }
 
 void checkpoint_store::write_auxiliary(std::uint64_t offset, std::span<const std::uint8_t> bytes)
@@ -1410,7 +1410,7 @@ void checkpoint_store::write_auxiliary(std::uint64_t offset, std::span<const std
             current_devices(),
             [&](storage_device& dev, std::size_t)
             {
-                dev.write(media_size + offset, bytes);
+                dev.write_range(media_size + offset, bytes);
                 dev.flush();
             }
         );
@@ -1452,12 +1452,12 @@ void checkpoint_store::write_verified_pages(std::span<const auxiliary_page> page
             {
                 for (const auto& page : pages)
                 {
-                    dev.write(media_size + page.offset, page.bytes);
+                    dev.write_range(media_size + page.offset, page.bytes);
                 }
                 dev.flush();
                 for (const auto& page : pages)
                 {
-                    const auto copy = dev.read(media_size + page.offset, page.bytes.size());
+                    const auto copy = dev.read_range(media_size + page.offset, page.bytes.size());
                     require(std::ranges::equal(copy, page.bytes), errc::io, "index page write verification failed");
                 }
             }
@@ -1489,7 +1489,7 @@ void checkpoint_store::write_auxiliary_member(
     );
     try
     {
-        dev->write(media_size + offset, bytes);
+        dev->write_range(media_size + offset, bytes);
         dev->flush();
     }
     catch (...)
@@ -1531,14 +1531,35 @@ void checkpoint_store::write_auxiliary_fua(std::span<const member_write> writes)
             "auxiliary FUA write out of bounds"
         );
     }
-    io::batch fua(io());
-    for (std::size_t i = 0; i < writes.size(); ++i)
-    {
-        fua.add_write(io().queue_for(devices[i]), media_size + writes[i].offset, writes[i].bytes, true);
-    }
+    // Metadata queues need not preserve submission order. Join each round
+    // before issuing any later piece, including one carrying txn_end.
     try
     {
-        fua.run();
+        for (std::size_t at = 0;; at += member_transfer)
+        {
+            io::batch fua(io());
+            bool more = false;
+            for (std::size_t i = 0; i < writes.size(); ++i)
+            {
+                const auto& w = writes[i];
+                if (at < w.bytes.size())
+                {
+                    const auto count = std::min(member_transfer, w.bytes.size() - at);
+                    fua.add_write(
+                        io().queue_for(devices[i]),
+                        media_size + w.offset + at,
+                        w.bytes.subspan(at, count),
+                        true
+                    );
+                    more |= at + count < w.bytes.size();
+                }
+            }
+            fua.run();
+            if (!more)
+            {
+                return;
+            }
+        }
     }
     catch (...)
     {

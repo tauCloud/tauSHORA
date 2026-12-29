@@ -169,8 +169,8 @@ public:
         std::span<const std::uint8_t> bytes;
     };
 
-    // One FUA write per entry, submitted together through the members' queues: each has completed,
-    // and is durable, when the call returns. Nothing is flushed.
+    // One FUA piece per member per round. Each round is durable before the
+    // next is submitted. No additional flush is issued.
     void write_auxiliary_fua(std::span<const member_write> writes);
     // Flushes the volatile cache of each listed member (a barrier) through the members' queues, and
     // returns once every flush has completed.

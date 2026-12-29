@@ -521,6 +521,7 @@ void stripe_array::commit_round(std::uint64_t target)
 }
 
 void stripe_array::wait_durable(std::uint64_t target, durability_wait_stats* waits)
+try
 {
     const io::path_timing::scope timing(io::path_timing::phase::durable);
     const auto start = std::chrono::steady_clock::now();
@@ -586,6 +587,15 @@ void stripe_array::wait_durable(std::uint64_t target, durability_wait_stats* wai
         commit_round(target);
     }
 }
+catch (...)
+{
+    // A failed FLUSH can own batches in several zones. Reap every
+    // member request before the submitter (possibly a FUSE worker) exits.
+    while (poisoned_ && progress(true))
+    {
+    }
+    throw;
+}
 
 bool stripe_array::test_point(const char* point, std::uint64_t value) const
 {
@@ -599,6 +609,7 @@ void stripe_array::poison() noexcept
         poisoned_ = true;
     }
     sync_->changed.notify_all();
+    sync_->reset_changed.notify_all();
     // Zone waiters also wake when the busy owner clears `busy`, which every failure path does.
     for (std::uint32_t i = 0; i < zone_count_; ++i)
     {

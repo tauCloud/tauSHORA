@@ -246,8 +246,8 @@ void journal::commit(checkpoint_store& store, const journal_transaction& txn, co
             "journal transaction does not fit the rings"
         );
     }
-    // Encode every copy. The copies a member receives are adjacent in its ring, so each member gets one
-    // buffer and one FUA write.
+    // Encode adjacent copies in one buffer per member. The store splits
+    // transfers without changing group boundaries or LSN chains.
     // The buffers are sector-aligned and come from the journal's pool (7.3), so a member that submits
     // directly (io_uring) takes them on its ring, not on its helper thread (S1-12a). Padding is zero.
     const auto slots = descriptor_.replicas.members;

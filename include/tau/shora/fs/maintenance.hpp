@@ -132,6 +132,9 @@ private:
             }
             try
             {
+                // A foreground publication may have poisoned the array
+                // while the worker slept with dirty windows.
+                fs.require_live();
                 // Staging must make progress even during continuous foreground
                 // traffic. Never let an unsuccessful drain look like idle GC.
                 const bool appending = !fs.appending_.empty();

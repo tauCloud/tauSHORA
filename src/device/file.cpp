@@ -461,7 +461,11 @@ bool file_device::write_enabled() const
 
 void file_device::check(std::uint64_t offset, std::size_t length) const
 {
-    require(offset <= size_ && length <= size_ - offset, errc::bounds, "file device range out of bounds");
+    require(
+        length <= member_transfer && offset <= size_ && length <= size_ - offset,
+        errc::bounds,
+        "file device range or transfer limit exceeded"
+    );
 }
 
 bool file_device::is_zero(std::uint64_t offset, std::uint64_t length) const
