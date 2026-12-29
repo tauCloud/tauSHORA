@@ -134,6 +134,36 @@ is never overwritten by `--stage`, even after a failed mount.
   [measured HC620 results](shorafs-optimized.md). No physical power-loss
   qualification has been performed.
 
+## Native read budgets
+
+On a writable or read-only mount, each of these options takes one
+positive decimal byte count in multiples of 4096. The unmount JSON
+reports the configured values in bytes. Setting any of them also
+requests the report on a read-only mount.
+
+| Mount option | Default | Maximum | JSON field |
+|---|---:|---:|---|
+| `--stripe-cache-bytes` | 64 MiB | 1 GiB | `stripe_cache_bytes` |
+| `--read-inflight-bytes` | 64 MiB | 256 MiB | `read_inflight_bytes` |
+| `--readahead-window` | 8 MiB | 64 MiB | `readahead_window` |
+
+The cache holds verified sealed shards. A budget below one stripe unit
+disables it. The forward window uses at most half the cache, shared
+between streams. RAID10 can also read a separate span on the other copy.
+The in-flight limit controls admission of speculative reads. Demand can
+exceed it. File caches, index pages and the FUSE `--read-ahead` window
+have separate budgets.
+
+Demand and read-ahead complete together. `--no-stripe-cache` disables
+both native caching and read-ahead. It conflicts with these options.
+
+This mount uses the lab RAID10 read budgets.
+
+```sh
+"$bin/shorafs" mount files "$mnt" --stripe-cache-bytes 1073741824 \
+    --read-inflight-bytes 268435456 --readahead-window 8388608 "${members[@]}"
+```
+
 ## RAID staging and dispatch
 
 A separate `--stripe-stage NEW_FILE BYTES` on a write-back mount stages
@@ -161,7 +191,7 @@ The default request loop has one worker. Opt in with `--workers 4` and
 test a bounded sequential read window with `--read-ahead 65536`.
 For random reads on writable Format 3, try
 [`--parallel-reads`](shorafs-parallel-reads.md) with multiple workers
-and no read-ahead. [Request statistics](shorafs-request-stats.md)
+and no FUSE `--read-ahead`. [Request statistics](shorafs-request-stats.md)
 measure the unlocked interval separately. On Format 3 RAID10,
 [`--nearby-mirror-reads`](native-read-choice.md) can choose between
 two idle members using their last issued read positions.

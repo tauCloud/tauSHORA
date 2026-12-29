@@ -1094,10 +1094,12 @@ struct frontend_options
     std::string admin;
 };
 
-void begin_report(const frontend_options& frontend)
+void begin_report(const frontend_options& frontend, const array_options& options)
 {
     std::ostringstream out;
-    out << R"({"workers":)" << frontend.workers;
+    out << R"({"workers":)" << frontend.workers << R"(,"stripe_cache_bytes":)" << options.stripe_cache_bytes
+        << R"(,"read_inflight_bytes":)" << options.read_inflight_bytes << R"(,"readahead_window":)"
+        << options.readahead_window;
     frontend.band_close.append(out);
     if (frontend.uring_depth)
     {
@@ -1301,6 +1303,7 @@ int main(int argc, char** argv)
         bool random_fills = false;
         bool recent_writes = false;
         bool no_stripes = false;
+        std::uint64_t stripe_cache = 0, read_inflight = 0, readahead_window = 0;
         std::uint32_t pages = 0;
         std::uint32_t format = 2;
         while (first < argc && std::string_view(argv[first]).starts_with("--"))
@@ -1456,6 +1459,36 @@ int main(int argc, char** argv)
             {
                 no_stripes = true;
             }
+            else if (option == "--stripe-cache-bytes" && first < argc)
+            {
+                const auto value = number(argv[first++]);
+                require(
+                    !stripe_cache && value && value <= 1_GiB && value % 4_KiB == 0,
+                    errc::invalid,
+                    "expected one page-aligned --stripe-cache-bytes in [4096,1073741824]"
+                );
+                stripe_cache = value;
+            }
+            else if (option == "--read-inflight-bytes" && first < argc)
+            {
+                const auto value = number(argv[first++]);
+                require(
+                    !read_inflight && value && value <= 256_MiB && value % 4_KiB == 0,
+                    errc::invalid,
+                    "expected one page-aligned --read-inflight-bytes in [4096,268435456]"
+                );
+                read_inflight = value;
+            }
+            else if (option == "--readahead-window" && first < argc)
+            {
+                const auto value = number(argv[first++]);
+                require(
+                    !readahead_window && value && value <= 64_MiB && value % 4_KiB == 0,
+                    errc::invalid,
+                    "expected one page-aligned --readahead-window in [4096,67108864]"
+                );
+                readahead_window = value;
+            }
             else if (option == "--manual-only")
             {
                 file_cache_option = true;
@@ -1589,6 +1622,8 @@ int main(int argc, char** argv)
         );
         require(!align_window || append_window, errc::invalid, "--align-append-window requires --append-window-mib");
         require(!append_window || pipeline, errc::invalid, "--append-window-mib requires --pipeline-writes");
+        const bool native_reads = stripe_cache || read_inflight || readahead_window;
+        require(!native_reads || !no_stripes, errc::invalid, "native read options require the stripe cache");
         require(
             !frontend.join_raid6_reads || !no_stripes,
             errc::invalid,
@@ -1665,6 +1700,7 @@ int main(int argc, char** argv)
             "[--fuse-uring-depth "
             "N] "
             "[--fair-requests|--adaptive-requests] [--read-ahead BYTES|--parallel-reads [--retain-read-hints]] "
+            "[--no-stripe-cache | [--stripe-cache-bytes N] [--read-inflight-bytes N] [--readahead-window N]] "
             "[--nearby-mirror-reads|--join-raid6-reads] MEMBERS..."
         );
         const bool writable = op != "check" && !read_only;
@@ -1683,9 +1719,17 @@ int main(int argc, char** argv)
             options.index_cache_pages = index_pages;
             options.index_cache_id = "fs/" + std::string(argv[2]);
         }
-        if (no_stripes)
+        if (stripe_cache || no_stripes)
         {
-            options.stripe_cache_bytes = 0;
+            options.stripe_cache_bytes = stripe_cache;
+        }
+        if (read_inflight)
+        {
+            options.read_inflight_bytes = read_inflight;
+        }
+        if (readahead_window)
+        {
+            options.readahead_window = readahead_window;
         }
         if (op == "mount" || op == "upgrade" || op == "grow")
         {
@@ -1745,9 +1789,9 @@ int main(int argc, char** argv)
                 }
                 serve(reader, source, argv[2], argv[3], frontend, physical);
                 if (frontend.bounded || frontend.stats || frontend.nearby_mirror_reads || frontend.join_raid6_reads
-                    || frontend.members)
+                    || frontend.members || native_reads || no_stripes)
                 {
-                    begin_report(frontend);
+                    begin_report(frontend, options);
                     std::cerr << "}\n";
                 }
                 return 0;
@@ -1847,7 +1891,7 @@ int main(int argc, char** argv)
                 const auto io = array.concurrency_stats();
                 const auto tree = fs.tree_stats();
                 auto r = external ? external->stats() : record_cache::statistics{};
-                begin_report(frontend);
+                begin_report(frontend, options);
                 if (checkpoint_pages)
                 {
                     std::cerr << R"(,"checkpoint_page_target":)" << checkpoint_pages;

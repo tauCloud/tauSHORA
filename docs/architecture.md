@@ -280,7 +280,9 @@ never cached. Scrub, rebuild, maintenance and remap copies bypass it.
 doubles up to `readahead_window` (8 MiB), refilled when half is consumed. All windows together fit in
 half the cache (`readahead_streams`, 16, are tracked). Prefetch that would exceed
 `read_inflight_bytes` (64 MiB) is dropped; demand reads never wait for that budget. A prefetched shard
-is dropped from the cache once a demand read has consumed it to its end.
+is dropped from the cache once a demand read has consumed it to its end. RAID10 and RAID0 join adjacent
+whole-stripe requests that arrive out of order into one forward stream; RAID6 does so with
+`join_raid6_reads`.
 
 **RAID10.** Each data shard is read from one copy: the one with fewer reads in flight from other
 threads, then the one whose last read ends where this read starts, so a sequential stream stays on

@@ -15,6 +15,23 @@ from shorafs import mounted, require
 PAGE = 4096
 WINDOW = 65536
 WORKERS = 4
+MIB = 1024 ** 2
+
+
+def native_read_options(fs, point, missing):
+    def reject(*flags):
+        result = subprocess.run([fs, "mount", "files", point, *flags, missing], capture_output=True)
+        require(result.returncode == 1 and any(s in result.stderr for s in (b"expected", b"duplicate", b"require")),
+                f"bad native read options reached member open {flags}")
+
+    for option, limit in (("--stripe-cache-bytes", 1024), ("--read-inflight-bytes", 256),
+                          ("--readahead-window", 64)):
+        for bad in ("0", "-4096", "4097", "4K", str(2**64), str(limit * MIB + PAGE)):
+            reject(option, bad)
+        reject(option, str(PAGE), option, str(PAGE))
+        reject("--no-stripe-cache", option, str(PAGE))
+        result = subprocess.run([fs, "check", "files", option, str(PAGE), missing], capture_output=True)
+        require(result.returncode == 1 and b"invalid member option" in result.stderr, "mount-only budget")
 
 
 def verify_window(path):
@@ -108,7 +125,10 @@ def run(directory):
         result = subprocess.run([fs, "mount", "files", point, option, value, root / "missing"], capture_output=True)
         require(result.returncode > 0 and b"expected" in result.stderr, f"accepted {option} {value}")
 
-    options = ["--workers", str(WORKERS), "--read-ahead", str(WINDOW), "--pipeline-writes"]
+    native_read_options(fs, point, root / "missing")
+    options = ["--workers", str(WORKERS), "--read-ahead", str(WINDOW), "--pipeline-writes",
+               "--stripe-cache-bytes", str(1024 * MIB), "--read-inflight-bytes", str(256 * MIB),
+               "--readahead-window", str(4 * MIB)]
     timing = root / "trace"
     counters = root / "stats"
     with timing.open("wb") as trace, counters.open("wb") as stats, mounted(
@@ -122,6 +142,8 @@ def run(directory):
                 require(b"".join(file.read(PAGE) for _ in range(8)) == data, "concurrent file mismatch")
     summary, = (json.loads(line) for line in counters.read_text().splitlines() if line.startswith("{"))
     require(summary["workers"] == WORKERS and summary["read_ahead_bytes"] == WINDOW, "options")
+    require(summary["stripe_cache_bytes"] == 1024 * MIB and summary["read_inflight_bytes"] == 256 * MIB
+            and summary["readahead_window"] == 4 * MIB, "native budgets")
     require(0 < summary["read_ahead_peak"] <= WINDOW and summary["read_ahead_fills"] >= WORKERS, "bound")
     require(summary["read_ahead_hits"] >= 6 * WORKERS and not summary["read_ahead_fallbacks"], "prefetch")
     rows = [line.split() for line in timing.read_text().splitlines() if line.startswith("IO ")]
@@ -156,6 +178,12 @@ def run(directory):
             require((point / f"file-{index}").read_bytes() == data, "lost acknowledged data")
     default, = (json.loads(line) for line in counters.read_text().splitlines() if line.startswith("{"))
     require(default["workers"] == 1 and not default["read_ahead_bytes"] and not default["read_ahead_peak"], "defaults")
+    require(default["stripe_cache_bytes"] == default["read_inflight_bytes"] == 64 * MIB
+            and default["readahead_window"] == 8 * MIB, "native defaults")
+    with counters.open("wb") as stats, mounted(fs, members, point, "--read-only", "--no-stripe-cache", stats=stats):
+        require((point / "append").read_bytes() == appended, "read-only remount mismatch")
+    disabled, = (json.loads(line) for line in counters.read_text().splitlines() if line.startswith("{"))
+    require(disabled["stripe_cache_bytes"] == 0, "disabled stripe cache")
     require(not os.path.ismount(point), "still mounted")
     shutil.rmtree(root)
     print(f"PASS {peak}/{WORKERS} concurrent FUSE workers, {len(rows)} trace rows, {summary['read_ahead_hits']} prefetch hits, "

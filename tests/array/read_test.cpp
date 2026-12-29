@@ -354,11 +354,49 @@ static void raid6_reordered_reads()
     check(degraded->read_stats().degraded > 0, "RAID6 joined stream must reconstruct missing data");
 }
 
+// Concurrent requests may arrive out of order. RAID0 joins them into one
+// forward stream, reads every shard once and never prefetches in reverse.
+static void raid0_reordered_reads()
+{
+    constexpr auto unit = 32_KiB, stripe = 4 * unit;
+    constexpr std::size_t n = 48;
+    auto rig = large_rig({raid_layout::stripe, 4});
+    auto data = pattern(n * stripe, 13);
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        data[i * stripe] = static_cast<std::uint8_t>(i);
+    }
+    {
+        stripe_array a(rig.metadata.create(), rig.devices, 4, unit);
+        for (std::size_t at = 0; at < data.size(); at += 8 * stripe)
+        {
+            a.append(0, std::span(data).subspan(at, 8 * stripe));
+        }
+        a.close();
+    }
+    for (std::size_t flip : {0U, 1U, 3U, 47U})
+    {
+        rig.restart();
+        stripe_array a(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
+        for (std::size_t i = 0; i < n; ++i)
+        {
+            const auto at = flip == 47 ? n - 1 - i : i ^ flip;
+            const auto bytes = a.read(blocks(at * stripe), blocks(stripe));
+            check(std::ranges::equal(bytes, std::span(data).subspan(at * stripe, stripe)), "RAID0 reordered data");
+        }
+        const auto stats = a.read_stats();
+        check((stats.prefetched != 0) == (flip != 47), "only forward RAID0 fragments read ahead");
+        check(stats.cache_hits == stats.prefetched, "every prefetched RAID0 shard is used once");
+        check(stats.member_reads <= (flip == 47 ? 4 * n : 3 * n), "joined RAID0 reads are merged");
+    }
+}
+
 // The stripe cache: bounded, served only with the reading snapshot's generation, band and CRC, freed at a
 // reset or band change, never holding staged bytes; read-ahead is dropped over its budget.
 void native_read_cache()
 {
     raid6_reordered_reads();
+    raid0_reordered_reads();
     // The third 1 MiB demand and the first speculative stripes share a
     // member buffer. Damage in a speculative shard must neither fail this
     // demand nor put the bad bytes in the cache for a later demand.

@@ -120,7 +120,7 @@ std::pair<std::uint64_t, std::uint64_t> stripe_array::read_state::advance(
     std::uint64_t bound,
     std::uint64_t stripe,
     bool mirrored,
-    bool join_raid6,
+    bool join_fragments,
     std::uint64_t& mirror_span
 )
 {
@@ -133,8 +133,8 @@ std::pair<std::uint64_t, std::uint64_t> stripe_array::read_state::advance(
     // Concurrent requests can reach us in a different order. Track contiguous
     // runs of whole, sealed stripes. A prepend fills prior history only:
     // a reverse scan never trains a forward window.
-    const bool whole =
-        (mirrored || join_raid6) && end - start >= stripe && start % stripe == 0 && end % stripe == 0 && end <= bound;
+    const bool whole = (mirrored || join_fragments) && end - start >= stripe && start % stripe == 0 && end % stripe == 0
+                       && end <= bound;
     auto right = streams.end();
     if (whole)
     {
@@ -219,7 +219,7 @@ std::pair<std::uint64_t, std::uint64_t> stripe_array::read_state::advance(
     // A hole just closed. A small speculative read beyond the joined
     // interval would cost an extra command per member. Wait for a refill
     // at least as large as this demand before crossing that gap.
-    if (join_raid6 && s->issued < end && bytes < s->issued - start)
+    if (join_fragments && s->issued < end && bytes < s->issued - start)
     {
         return {};
     }
@@ -398,14 +398,17 @@ void stripe_array::read_segment(std::uint32_t index, std::uint64_t start, std::s
             end = std::min({start + out.size(), seen.valid, std::max(sealed, start)});
             if (attempt == 0)
             {
+                const auto layout = store_.config().layout;
+                const bool join = layout == raid_layout::stripe
+                                  || (options_.join_raid6_reads && format_version_ == native_format_version_v9
+                                      && layout == raid_layout::raid6);
                 std::tie(from, to) = reads_->advance(
                     base + start,
                     base + start + out.size(),
                     base + sealed,
                     stripe_size,
-                    store_.config().layout == raid_layout::raid10,
-                    options_.join_raid6_reads && format_version_ == native_format_version_v9
-                        && store_.config().layout == raid_layout::raid6,
+                    layout == raid_layout::raid10,
+                    join,
                     span
                 );
                 release.charged = to - from;

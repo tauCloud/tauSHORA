@@ -933,7 +933,7 @@ struct stripe_array::read_state
         std::uint64_t bound,
         std::uint64_t stripe,
         bool mirrored,
-        bool join_raid6,
+        bool join_fragments,
         std::uint64_t& mirror_span
     );
     // The read-ahead [from, to) of the stream now at `next` was discarded (a retry or an error): it is read
