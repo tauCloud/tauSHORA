@@ -14,6 +14,10 @@ filesystems keep their versions on ordinary mounts.
 snapshots and file clones. Only the ownership model runs in the test
 suite. The mount does not support either operation.
 
+[RFC 0049](rfcs/0049-shorafs-version-history.md) proposes read-only file
+versions, kept only on request. It has a tested model and no
+implementation.
+
 The [inline log session](rfcs/0047-durable-write-back-log.md#inline-replay-stage-3-subset)
 is a separate library experiment. An attached log prevents ordinary
 mounts. A committed session cannot yet be drained or detached.
