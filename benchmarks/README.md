@@ -30,6 +30,37 @@ The [completion queue retest](../docs/hc620-queue.md) separates ublk result
 submission, checkpoint I/O waits and fio's final drain.
 See the [CMR decision](../docs/hc620-cmr.md) and [file cache comparison](../docs/hc620-file-cache.md).
 
+## Stage 1 write log
+
+Build the standalone [RFC 0047](../docs/rfcs/0047-durable-write-back-log.md)
+media benchmark in release mode.
+
+```sh
+xmake f -m release --benchmarks=y
+xmake build -j 4 shora_write_log
+xmake run shora_write_log
+xmake run shora_write_log --file
+```
+
+The default uses `memory_device` with a shared simulator scheduler for
+one and two legs. The additional `ram-independent` mirror gives each
+leg its own scheduler and enables concurrent member I/O. `--file` uses
+new temporary regular files under the system temporary directory. Set
+`TMPDIR` to choose the filesystem. The file adapter uses a write and
+flush for FUA. It does not request parallel dispatch.
+
+One group contains one frame of 1, 16 or 256 pages. Each run uses five
+8 MiB segments and releases through the latest commit every 20 groups.
+Exclude format, open and 20 warm-up groups. Each CSV row reports
+process CPU in microseconds per commit across threads, elapsed append
+and commit percentiles in microseconds, user MiB/s and mean adapter
+calls per commit on the indicated leg. The CPU, throughput and call
+counts include periodic release. The latency samples exclude it.
+FUA counts as one adapter call. Writes include PAD and segment headers.
+The 256-page case measures the media codec with inline data. The
+proposed filesystem would normally send a write that large to HDD.
+These runs include no filesystem replay, destage or physical power cut.
+
 ## Checkpoint placement
 
 A new standalone translated volume accepts an optional

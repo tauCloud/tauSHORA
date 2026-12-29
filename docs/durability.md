@@ -5,6 +5,10 @@ This page describes the durability contract on branch `s1`, including the experi
 page restates it for users and adds what failures do. Simulation backs every claim here; real-disk
 power-cut tests have not been run (see "Limits of the evidence").
 
+The [proposed durable write-back log](rfcs/0047-durable-write-back-log.md)
+has a standalone media library. No filesystem or CLI mount uses it.
+The HDD durability and volatile staging rules below are unchanged.
+
 ## Principles
 
 1. HDD members are the durable authority for array identity, membership, volume allocation, layout,

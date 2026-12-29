@@ -1,0 +1,1097 @@
+// RFC 0047 stage 1. These small rings force the first lap to overlap
+// released bytes while the next group is still in flight.
+#include <tau/shora/meta/write_log.hpp>
+#include "../../src/meta/write_log_hash.hpp"
+#include "../support/cases.hpp"
+#include "../support/fixtures.hpp"
+
+namespace tau::shora::test
+{
+namespace
+{
+namespace wl = write_log;
+constexpr auto block = wl::block_bytes;
+constexpr auto image_bytes = 8 * block;
+
+wl::binding binding_for(std::uint32_t legs)
+{
+    return {
+        .array = {1},
+        .filesystem = {2},
+        .log_set = {3},
+        .epoch = {4},
+        .geometry = {5},
+        .volume = "vol",
+        .segments = 2,
+        .segment_bytes = 3 * block,
+        .legs = legs,
+        .roster = {wl::member{{6}, "disk-0"}, wl::member{{7}, "disk-1"}}
+    };
+}
+
+wl::devices devices(const test_rig& rig)
+{
+    return {rig.devices[0], rig.devices.size() == 2 ? rig.devices[1] : nullptr};
+}
+
+test_rig blank(std::uint32_t legs)
+{
+    return test_rig({raid_layout::mirror, legs}, image_bytes);
+}
+
+wl::anchor small(wl::writer& log, std::string_view text)
+{
+    wl::item value{wl::item_type::metadata, {reinterpret_cast<const std::uint8_t*>(text.data()), text.size()}};
+    return log.append(wl::operation::create, {&value, 1});
+}
+
+wl::anchor page(wl::writer& log, std::uint64_t lsn)
+{
+    byte_buffer name{'b', 'a', 'r'};
+    byte_buffer data(block, 0x5a);
+    const std::array values{
+        wl::item{wl::item_type::metadata, name},
+        wl::item{wl::item_type::page, data, 7, block, lsn, 19}
+    };
+    return log.append(wl::operation::write, values);
+}
+
+std::string image_hash(const byte_buffer& image)
+{
+    std::string result;
+    for (auto byte : wl::format_v1::sha256({image}))
+    {
+        result += "0123456789abcdef"[byte >> 4];
+        result += "0123456789abcdef"[byte & 15];
+    }
+    return result;
+}
+
+void golden_images(std::uint32_t legs)
+{
+    // write_log_vectors.py hashes complete images, including unused bytes,
+    // for genesis, a two-frame group with PAD, and a mid-segment release.
+    constexpr const char* golden[] = {
+        "ea233e81d8bcd3f0db33fd990954cbf38e4e9dabd21c556c5d6e80fa70251b69",
+        "dca5bf68dd14a2baef525364fed63e75af1920c6bb38abace8158826a747ccfd",
+        "4db5aae282aee0cb793bf4371a75a7247bf0de362bd83372ae2a55ebfcb5bf53",
+        "ea0d394bd699b03f7efd71cf97d9c668491a7ab8587d4aad5f3b88761732e53d",
+        "f91f5386914c55833c9ee6774dd1b017f60cf930abf8593d776f4ab4ab1432a8",
+        "14ffb9393474a34f594c2f814d175d9aaec24453e902044825a00762652de01a",
+        "f1258f4a6b7f136f4e714b7f8bb7d740af9361d5942047a9d9507cc01aa9ba7e",
+        "daec9ad7acc4a9e3ddce69b19c5ea580f5c005811035470c7d7b5092762bc3e2",
+        "e017ac990c671aeca1c3e103ecb35e89bbad59f0762db14a8c56b6884fe94d62"
+    };
+    auto config = binding_for(legs);
+    auto rig = blank(legs);
+    auto media = devices(rig);
+    auto index = legs == 1 ? 0 : 3;
+    auto compare = [&]
+    {
+        for (const auto& image : rig.media)
+        {
+            check(image_hash(image->bytes) == golden[index++], "golden write log image");
+        }
+    };
+    rejects([&] { wl::writer log(config, media); });
+    check(rig.scheduler->events == 0, "opening empty media never writes");
+    wl::format(config, media);
+    compare();
+    rejects([&] { wl::format(config, media); });
+    wl::anchor zero;
+    wl::anchor one;
+    wl::anchor two;
+    {
+        wl::writer log(config, media);
+        rejects([&] { wl::writer second(config, media); });
+        zero = log.durable().committed;
+        auto before = rig.scheduler->events;
+        one = small(log, "foo");
+        two = page(log, 2);
+        rejects([&] { small(log, "full"); });
+        rejects([&] { log.release(one); });
+        check(rig.scheduler->events == before && log.durable().committed == zero, "RAM admission only");
+        check(log.commit() == two, "one commit covers both frames after clean refusal");
+        compare();
+        before = rig.scheduler->events;
+        check(log.commit() == two && rig.scheduler->events == before, "covered cut costs no IO");
+    }
+    auto before = rig.scheduler->events;
+    std::size_t replayed = 0;
+    auto report = wl::inspect(
+        config,
+        media,
+        wl::recovery_points{one, two},
+        [&](const wl::anchor& point, wl::operation op, std::span<const wl::item> items)
+        {
+            ++replayed;
+            check(point == two && op == wl::operation::write && items.size() == 2, "replay skips applied prefix");
+            check(
+                items[0].type == wl::item_type::metadata
+                    && std::ranges::equal(items[0].bytes, byte_buffer{'b', 'a', 'r'}),
+                "metadata item round trip"
+            );
+            const auto& p = items[1];
+            check(
+                p.type == wl::item_type::page && p.inode == 7 && p.offset == block && p.user_lsn == 2
+                    && p.dirty_since == 19 && std::ranges::equal(p.bytes, byte_buffer(block, 0x5a)),
+                "page item round trip"
+            );
+        }
+    );
+    check(report.selected.generation == 2 && replayed == 1 && rig.scheduler->events == before, "offline inspection");
+    {
+        wl::writer log(config, media);
+        log.release(one);
+        compare();
+        rejects([&] { small(log, "still full"); });
+    }
+    rejects([&] { wl::inspect(config, media, wl::recovery_points{zero, two}); });
+    auto wrong = two;
+    wrong.chain[0] ^= 1;
+    rejects([&] { wl::inspect(config, media, wl::recovery_points{one, wrong}); });
+    wrong = one;
+    wrong.end += block;
+    rejects([&] { wl::inspect(config, media, wl::recovery_points{wrong, two}); });
+    rejects([&] { wl::inspect(config, media, wl::recovery_points{two, one}); });
+    {
+        wl::writer log(config, media);
+        rejects([&] { log.release(wrong); });
+    }
+    check(wl::inspect(config, media).selected.floor == one, "refused release keeps the old floor");
+    for (unsigned lap = 0; lap < 24; ++lap)
+    {
+        wl::writer log(config, media);
+        log.release(two);
+        for (unsigned i = 0; i < 4; ++i)
+        {
+            auto previous = two;
+            two = small(log, "next");
+            check(two.lsn == previous.lsn + 1 && two.end > previous.end, "absolute LSN and end across laps");
+        }
+        rejects([&] { small(log, "too far"); });
+        check(log.commit() == two, "commit a full lap");
+    }
+    check(wl::inspect(config, media).selected.committed == two, "repeated wrap recovery");
+}
+
+void limits()
+{
+    auto config = binding_for(1);
+    auto rig = blank(1);
+    auto media = devices(rig);
+    auto bad = config;
+    bad.segments = UINT64_MAX;
+    rejects([&] { wl::format(bad, media); });
+    bad.segments = 3;
+    rejects([&] { wl::format(bad, media); });
+    bad.segment_bytes = 4097;
+    rejects([&] { wl::format(bad, media); });
+    bad.segment_bytes = wl::max_segment_bytes + block;
+    rejects([&] { wl::format(bad, media); });
+    wl::format(config, media);
+    wl::writer log(config, media);
+    auto first = small(log, "a");
+    rejects([&] { small(log, ""); });
+    rejects([&] { small(log, std::string(2 * block, 'x')); });
+    rejects([&] { page(log, 3); });
+    byte_buffer data(block, 7);
+    std::array values{wl::item{wl::item_type::page, data, 7, 1, 2, 19}};
+    rejects([&] { log.append(wl::operation::write, values); });
+    values[0].offset = 0;
+    rejects([&] { log.append(static_cast<wl::operation>(0), values); });
+    rejects([&] { log.append(wl::operation::mkdir, values); });
+    values[0].bytes = std::span(data).first(block - 1);
+    rejects([&] { log.append(wl::operation::write, values); });
+    rejects([&] { log.append(wl::operation::write, {}); });
+    std::vector<wl::item> too_many(wl::max_items + 1, wl::item{wl::item_type::metadata, data});
+    rejects([&] { log.append(wl::operation::write, too_many); });
+    check(log.commit() == first, "bad admissions do not consume LSN or lose pending group");
+
+    config.segments = 3;
+    config.segment_bytes = wl::max_segment_bytes;
+    test_rig large({raid_layout::stripe, 1}, 2 * block + config.segments * config.segment_bytes);
+    wl::format(config, devices(large));
+    wl::writer bounded(config, devices(large));
+    std::string big(config.segment_bytes - 2 * block, 'x');
+    small(bounded, big);
+    auto second = small(bounded, big);
+    rejects([&] { small(bounded, "commit first"); });
+    check(bounded.commit() == second && small(bounded, "retry").lsn == 3, "bounded group reserves wrap bytes");
+}
+
+void file_restart()
+{
+    temp_directory dir;
+    auto path = (dir.path / "log").string();
+    auto config = binding_for(1);
+    wl::anchor point;
+    {
+        wl::devices media{file_device::create(path, image_bytes)};
+        config.roster[0].identity = media[0]->identity();
+        wl::format(config, media);
+        wl::writer log(config, media);
+        point = small(log, "file");
+        log.commit();
+    }
+    {
+        wl::devices media{file_device::open(path)};
+        check(wl::inspect(config, media).selected.committed == point, "read-only file restart");
+        rejects([&] { wl::writer log(config, media); });
+    }
+    wl::writer log(config, {file_device::open(path, true)});
+    check(log.durable().committed == point, "writable file restart");
+}
+
+void store_u32(std::span<std::uint8_t> target, std::uint32_t value)
+{
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        target[i] = static_cast<std::uint8_t>(value >> (8 * i));
+    }
+}
+
+void reseal(std::span<std::uint8_t> bytes)
+{
+    store_u32(bytes.last(4), 0);
+    store_u32(bytes.last(4), crc32c(bytes));
+}
+
+void damage_fields()
+{
+    auto config = binding_for(1);
+    auto rig = blank(1);
+    auto media = devices(rig);
+    wl::format(config, media);
+    wl::anchor first;
+    wl::anchor second;
+    {
+        wl::writer log(config, media);
+        first = small(log, "foo");
+        second = page(log, 2);
+        log.commit();
+    }
+    auto& image = rig.media[0]->bytes;
+    const auto good = image;
+    auto refused = [&]
+    {
+        std::size_t seen = 0;
+        rejects([&] { wl::inspect(config, media, {}, [&](auto&, auto, auto) { ++seen; }); });
+        check(seen == 0, "never offer a shorter replay on a bad suffix");
+        image = good;
+    };
+    // Common head fields, both anchors, reserved space, copy and device
+    // identity. A valid CRC must not hide a second incompatible head.
+    for (auto offset : {0,   8,   12,  16,  32,  48,  64,  80,  112, 120, 124,  128,  132,
+                        135, 143, 175, 183, 191, 223, 231, 239, 271, 303, 4068, 4072, 4076})
+    {
+        image[offset] ^= 1;
+        reseal(std::span(image).first(block));
+        refused();
+    }
+    image[block - 1] ^= 1;
+    auto report = wl::inspect(config, media);
+    check(report.generations[0][0] == 0 && report.selected.committed == second, "torn head with good sibling");
+    image[2 * block - 1] ^= 1;
+    refused();
+
+    for (auto offset : {0, 8, 24, 32, 40, 48, 80, 4092})
+    {
+        image[2 * block + offset] ^= 1;
+        refused();
+    }
+    for (auto offset : {0, 8, 12, 4092})
+    {
+        image[4 * block + offset] ^= 1;
+        refused();
+    }
+    // Header, each item field including page identity and CRC, padding,
+    // repeated length and LSN, end magic and chain digest.
+    for (auto offset : {0,   8,   12,  16,  20,  36,  44,  52,  60,  92,   96,   100,  104,  124,  128,  132,
+                        136, 139, 143, 147, 155, 163, 171, 179, 183, 4278, 4279, 8136, 8140, 8144, 8152, 8160})
+    {
+        image[6 * block + offset] ^= 1;
+        refused();
+    }
+    // Even after a page CRC is repaired the committed chain must
+    // bind both kinds of data and the logical page identity.
+    for (auto offset : {136, 147, 183})
+    {
+        auto frame = std::span(image).subspan(6 * block);
+        frame[offset] ^= 1;
+        store_u32(frame.subspan(179), crc32c(frame.subspan(183, block)));
+        refused();
+    }
+    // Recompute the enclosing checksums so that only the semantic checks
+    // can catch a malformed length, item, page, reserved byte or trailer.
+    for (auto offset :
+         {12, 16, 36, 44, 52, 60, 92, 96, 100, 104, 128, 132, 139, 143, 155, 163, 179, 183, 4279, 8140, 8144, 8152})
+    {
+        auto frame = std::span(image).subspan(6 * block);
+        frame[offset] ^= 0x80;
+        reseal(frame.first(128));
+        std::array<std::uint8_t, 4> metadata_sum{};
+        store_u32(metadata_sum, crc32c(frame.subspan(136, 3)));
+        auto chain = wl::format_v1::sha256({frame.first(136), metadata_sum, frame.subspan(139, 44)});
+        std::ranges::copy(chain, frame.last(32).begin());
+        for (unsigned copy = 0; copy < 2; ++copy)
+        {
+            auto head = std::span(image).subspan(copy * block, block);
+            std::ranges::copy(chain, head.subspan(191).begin());
+            reseal(head);
+        }
+        refused();
+    }
+    // Ignore a complete but uncommitted suffix. Conversely, a valid A
+    // pointing at missing bytes cannot be discarded in favour of B.
+    auto old = blank(1);
+    wl::format(config, devices(old));
+    {
+        wl::writer log(config, devices(old));
+        small(log, "foo");
+        log.commit();
+    }
+    std::copy_n(old.media[0]->bytes.begin(), 2 * block, image.begin());
+    check(wl::inspect(config, media).selected.committed == first, "no speculative tail scan");
+    // Make adjacent generations with a common predecessor.
+    {
+        wl::writer log(config, media);
+        page(log, 2);
+        log.commit();
+    }
+    std::copy_n(old.media[0]->bytes.begin() + block, block, image.begin() + block);
+    check(wl::inspect(config, media).selected.committed == second, "adopt higher complete A");
+    image.back() ^= 1;
+    refused();
+    {
+        wl::writer log(config, media);
+        log.release(first);
+    }
+    image[2 * block + 40] ^= 1;
+    reseal(std::span(image).subspan(2 * block, block));
+    rejects([&] { wl::inspect(config, media); });
+}
+
+void history()
+{
+    auto config = binding_for(2);
+    auto rig = blank(2);
+    auto media = devices(rig);
+    wl::format(config, media);
+    auto initial = rig;
+    wl::anchor first;
+    wl::anchor second;
+    {
+        wl::writer log(config, media);
+        first = small(log, "one");
+        log.commit();
+    }
+    auto old = rig;
+    auto other = rig;
+    {
+        wl::writer log(config, devices(other));
+        small(log, "fork");
+        log.commit();
+    }
+    {
+        wl::writer log(config, media);
+        second = small(log, "two");
+        log.commit();
+    }
+    auto refused = [&](const wl::devices& attempt)
+    {
+        auto before = rig.scheduler->events;
+        rejects([&] { wl::inspect(config, attempt); });
+        rejects([&] { wl::writer log(config, attempt); });
+        check(rig.scheduler->events == before, "conflict discovery is read only");
+    };
+    refused({media[1], media[0]});
+    refused({media[0], {}});
+    refused({media[0], media[0]});
+    refused({media[0], other.devices[1]});
+    refused({media[0], initial.devices[1]});
+    refused({old.devices[0], media[1]});
+    refused({media[0], old.devices[1]});
+    rejects([&] { wl::inspect_survivor(config, 1, old.devices[1], wl::recovery_points{first, second}); });
+    auto wrong = config;
+    wrong.epoch[0]++;
+    rejects([&] { wl::inspect(wrong, media); });
+    wrong = config;
+    wrong.roster[1].id[0]++;
+    rejects([&] { wl::inspect(wrong, media); });
+
+    // A leg from before a release still has exactly the right body.
+    // Its two complete old heads cannot be a publication cut.
+    auto released = rig;
+    {
+        wl::writer log(config, devices(released));
+        log.release(first);
+    }
+    refused({released.devices[0], media[1]});
+    refused({media[0], released.devices[1]});
+
+    auto& image = rig.media[1]->bytes;
+    const auto good = image;
+    {
+        wl::writer log(config, media, {}, true);
+        small(log, "pending");
+        image = old.media[1]->bytes;
+        auto before = rig.scheduler->events;
+        rejects([&] { log.commit(); });
+        rejects([&] { log.commit(); });
+        check(rig.scheduler->events == before, "a leg returning old fences an active writer before reuse");
+        image = good;
+    }
+    {
+        wl::writer log(config, media);
+        small(log, "pending");
+        rig.media[1]->identity = "replacement";
+        auto before = rig.scheduler->events;
+        rejects([&] { log.commit(); });
+        check(rig.scheduler->events == before, "identity change fences before the first write");
+        rig.media[1]->identity = config.roster[1].identity;
+        rejects([&] { log.commit(); });
+    }
+    // A complete old pair is impossible even when the newer body happens
+    // to be present. Neither leg may be silently promoted over its peer.
+    std::copy_n(old.media[1]->bytes.begin(), 2 * block, image.begin());
+    refused(media);
+    // Losing either newest copy while the other leg returns old must
+    // never make the previous generation electable, even on a survivor.
+    for (auto offset : {1U, 4097U})
+    {
+        rig.media[0]->bytes[offset] ^= 1;
+        refused(media);
+        check(wl::inspect_survivor(config, 0, media[0]).selected.committed == second, "surviving head is current");
+        rig.media[0]->bytes[offset] ^= 1;
+    }
+    image = good;
+    image[3 * block + 128] ^= 1;
+    refused(media);
+    check(wl::inspect_survivor(config, 0, media[0]).selected.committed == second, "verified read-only survivor");
+    image = good;
+    std::copy_n(initial.media[1]->bytes.begin() + block, block, image.begin() + block);
+    refused(media);
+    image = good;
+    std::copy_n(old.media[1]->bytes.begin() + block, block, image.begin() + block);
+    image[block + 143] ^= 1;
+    reseal(std::span(image).subspan(block, block));
+    refused(media);
+    image = good;
+    {
+        wl::writer log(config, media);
+        log.release(second);
+        for (int i = 0; i < 4; ++i)
+        {
+            small(log, "new");
+        }
+        log.commit();
+    }
+    const auto wrapped = image;
+    for (auto offset : {2, 3, 4})
+    {
+        std::copy_n(good.begin() + offset * block, block, image.begin() + offset * block);
+        refused(media);
+        image = wrapped;
+    }
+}
+
+class faulty_device final : public storage_device
+{
+public:
+    std::shared_ptr<storage_device> device;
+    mutable std::size_t reads = 0;
+    std::uint64_t bad_read = UINT64_MAX;
+    bool eio = false, short_write = false, short_head = false;
+    bool independent = false;
+    std::function<void(char)> before = [](char) {};
+
+    bool independent_member_io() const override
+    {
+        return independent;
+    }
+
+    const std::string& identity() const override
+    {
+        return device->identity();
+    }
+
+    std::uint64_t size() const override
+    {
+        return device->size();
+    }
+
+    byte_buffer read(std::uint64_t offset, std::size_t length) const override
+    {
+        ++reads;
+        if (offset == bad_read)
+        {
+            require(!eio, errc::io, "injected log read EIO");
+            --length;
+        }
+        return device->read(offset, length);
+    }
+
+    void write(std::uint64_t offset, std::span<const std::uint8_t> bytes) override
+    {
+        before('W');
+        device->write(offset, short_write ? bytes.first(1) : bytes);
+    }
+
+    void flush() override
+    {
+        before('F');
+        device->flush();
+    }
+
+    void write_fua(std::uint64_t offset, std::span<const std::uint8_t> bytes) override
+    {
+        before(offset ? 'B' : 'A');
+        device->write_fua(offset, short_head ? bytes.first(1024) : bytes);
+    }
+};
+
+void fenced(wl::writer& log)
+{
+    rejects([&] { log.commit(); });
+    rejects([&] { log.release(log.durable().floor); });
+    rejects([&] { small(log, "retry"); });
+}
+
+void parallel_io()
+{
+    auto config = binding_for(2);
+    for (unsigned bad : {0, 1})
+    {
+        for (auto failure : std::string_view("-WFAB"))
+        {
+            auto rig = blank(2);
+            std::array pair{std::make_shared<faulty_device>(), std::make_shared<faulty_device>()};
+            wl::devices media{pair[0], pair[1]};
+            for (unsigned leg : {0, 1})
+            {
+                pair[leg]->device = rig.devices[leg];
+                pair[leg]->independent = true;
+            }
+            wl::format(config, media);
+            {
+                wl::writer log(config, media);
+                small(log, "first");
+                log.commit();
+            }
+            std::mutex mutex;
+            std::condition_variable changed;
+            std::array<std::string, 2> seen;
+            {
+                wl::writer log(config, media);
+                for (unsigned leg : {0, 1})
+                {
+                    pair[leg]->reads = 0;
+                    pair[leg]->before = [&, leg](char op)
+                    {
+                        // Rendezvous inside the adapter. A serial dispatch
+                        // times out instead of hanging the test runner.
+                        std::unique_lock lock(mutex);
+                        seen[leg] += op;
+                        auto n = seen[leg].size();
+                        changed.notify_all();
+                        if (failure == 'W' && op == 'F')
+                        {
+                            return;
+                        }
+                        auto both =
+                            changed.wait_for(lock, std::chrono::seconds(2), [&] { return seen[1 - leg].size() >= n; });
+                        require(both, errc::io, "log mirror did not overlap");
+                        require(leg != bad || op != failure, errc::io, "injected mirror failure");
+                    };
+                }
+                small(log, "second");
+                if (failure == '-')
+                {
+                    log.commit();
+                }
+                else
+                {
+                    rejects([&] { log.commit(); });
+                    fenced(log);
+                    check(log.durable().committed.lsn == 1, "failed mirror never acknowledges the group");
+                }
+                check(pair[0]->reads == 0 && pair[1]->reads == 0, "no mirror read-back by default");
+            }
+            // A body failure may let the other leg flush. A failed
+            // phase always drains both workers before returning.
+            for (unsigned leg : {0, 1})
+            {
+                const auto* expected = failure == 'W' && leg == bad       ? "W"
+                                       : failure == 'W' || failure == 'F' ? "WF"
+                                       : failure == 'A'                   ? "WFA"
+                                                                          : "WFAB";
+                check(seen[leg] == expected, "failed mirror drains before the next publication phase");
+                pair[leg]->before = [](char) {};
+            }
+            rig.restart();
+            auto selected = wl::inspect(config, devices(rig)).selected;
+            auto published = failure != 'W' && failure != 'F';
+            check(selected.committed.lsn == (published ? 2U : 1U), "only a complete mirrored body can be published");
+            wl::writer recovered(config, devices(rig));
+            check(recovered.durable() == selected, "repair either completion order");
+        }
+    }
+}
+
+void mirror_reuse()
+{
+    auto config = binding_for(2);
+    auto rig = blank(2);
+    auto second = std::make_shared<faulty_device>();
+    second->device = rig.devices[1];
+    auto first = std::make_shared<faulty_device>();
+    first->device = rig.devices[0];
+    first->independent = true;
+    wl::devices media{first, second};
+    wl::format(config, media);
+    auto caller = std::this_thread::get_id();
+    second->before = [&](char)
+    { require(std::this_thread::get_id() == caller, errc::io, "parallel dispatch to a serial device"); };
+    {
+        wl::writer log(config, media);
+        small(log, "one");
+        log.commit();
+    }
+    second->before = [](char) {};
+    second->independent = true;
+    wl::anchor last;
+    {
+        wl::writer log(config, media);
+        for (unsigned i = 0; i < 128; ++i)
+        {
+            log.release(log.durable().committed);
+            last = small(log, "again");
+            log.commit();
+        }
+    }
+    check(wl::inspect(config, media).selected.committed == last, "mirror worker preserves both histories across laps");
+}
+
+void release_index()
+{
+    auto config = binding_for(1);
+    auto rig = blank(1);
+    auto counted = std::make_shared<faulty_device>();
+    counted->device = rig.devices[0];
+    wl::devices media{counted};
+    wl::format(config, media);
+    wl::anchor first;
+    wl::anchor second;
+    wl::anchor third;
+    {
+        wl::writer log(config, media);
+        counted->reads = 0;
+        first = small(log, "one");
+        second = small(log, "two");
+        log.commit();
+        third = small(log, "three");
+        log.commit();
+        check(counted->reads == 0, "ordinary commits never read");
+        auto wrong = first;
+        wrong.chain.back() ^= 1;
+        rejects([&] { log.release(wrong); });
+        log.release(first);
+        check(counted->reads == 0, "release checks the complete anchor in RAM");
+    }
+    {
+        wl::writer log(config, media);
+        counted->reads = 0;
+        log.release(second);
+        check(log.durable().floor_header == wl::digest{}, "release to segment boundary clears header");
+        log.release(third);
+        auto fourth = small(log, "four");
+        log.commit();
+        log.release(fourth);
+        check(counted->reads == 0, "restart rebuilds retained anchors through a partial segment");
+    }
+    check(wl::inspect(config, media).selected.floor.lsn == 4, "released through the rebuilt index");
+}
+
+void short_io()
+{
+    auto config = binding_for(1);
+    auto rig = blank(1);
+    auto faulty = std::make_shared<faulty_device>();
+    faulty->device = rig.devices[0];
+    wl::devices media{faulty};
+    wl::format(config, media);
+    wl::anchor first;
+    {
+        wl::writer log(config, media);
+        first = small(log, "one");
+        log.commit();
+    }
+    for (bool eio : {false, true})
+    {
+        faulty->eio = eio;
+        for (auto offset : {0, 1, 2, 3})
+        {
+            faulty->bad_read = offset * block;
+            rejects([&] { wl::writer log(config, media); });
+            rejects([&] { wl::inspect(config, media); });
+        }
+    }
+    faulty->bad_read = UINT64_MAX;
+    for (bool head : {false, true})
+    {
+        wl::writer log(config, media, {}, true);
+        faulty->short_head = head;
+        faulty->short_write = !head;
+        small(log, "two");
+        rejects([&] { log.commit(); });
+        fenced(log);
+        check(log.durable().committed == first, "short write cannot advance D");
+    }
+    check(wl::inspect(config, media).selected.committed == first, "short IO preserves earlier group");
+}
+
+// Model each successful barrier independently of the media. The last
+// body group in the first lap ends at the physical end of the ring.
+struct cut_point
+{
+    unsigned committed, floor;
+};
+
+constexpr cut_point cuts[] = {{1, 0}, {2, 0}, {2, 2}, {4, 2}, {4, 3}, {5, 3}, {5, 4}};
+
+void exercise(test_rig& rig, unsigned& ack)
+{
+    wl::writer log(binding_for(rig.media.size()), devices(rig));
+    try
+    {
+        auto two = page(log, 2);
+        log.commit();
+        ++ack;
+        log.release(two);
+        ++ack;
+        auto three = small(log, "three");
+        auto four = small(log, "four");
+        log.commit();
+        ++ack;
+        log.release(three);
+        ++ack;
+        page(log, 5);
+        log.commit();
+        ++ack;
+        log.release(four);
+        ++ack;
+    }
+    catch (const error&)
+    {
+        fenced(log);
+        throw;
+    }
+}
+
+wl::head check_prefix(test_rig& rig, unsigned ack, std::optional<std::uint32_t> survivor = {})
+{
+    auto config = binding_for(rig.media.size());
+    auto media = devices(rig);
+    std::vector<std::uint64_t> seen;
+    auto replay = [&](const wl::anchor& point, wl::operation op, std::span<const wl::item> items)
+    {
+        auto lsn = point.lsn;
+        seen.push_back(lsn);
+        if (lsn == 2 || lsn == 5)
+        {
+            check(
+                op == wl::operation::write && items.size() == 2 && items[1].user_lsn == lsn
+                    && std::ranges::equal(items[0].bytes, byte_buffer{'b', 'a', 'r'})
+                    && std::ranges::equal(items[1].bytes, byte_buffer(block, 0x5a)),
+                "whole page transaction after cut"
+            );
+        }
+        else
+        {
+            std::string_view text = lsn == 1 ? "one" : lsn == 3 ? "three" : "four";
+            check(
+                op == wl::operation::create && items.size() == 1 && std::ranges::equal(items[0].bytes, text),
+                "metadata transaction after cut"
+            );
+        }
+    };
+    auto before = rig.scheduler->events;
+    auto report = survivor ? wl::inspect_survivor(config, *survivor, media[*survivor], {}, replay)
+                           : wl::inspect(config, media, {}, replay);
+    auto head = report.selected;
+    check(rig.scheduler->events == before, "inspection never repairs");
+    check(
+        head.generation >= 2 + ack && head.generation <= 3 + ack && head.generation - 2 < std::size(cuts),
+        "acknowledged cut or whole in-flight group"
+    );
+    auto expected = cuts[head.generation - 2];
+    check(
+        head.committed.lsn == expected.committed && head.floor.lsn == expected.floor,
+        "cut preserves exact commit and release boundaries"
+    );
+    check(seen.size() == expected.committed - expected.floor, "no missing or extra replay");
+    for (std::size_t i = 0; i < seen.size(); ++i)
+    {
+        check(seen[i] == expected.floor + i + 1, "each protected LSN once in order");
+    }
+    return head;
+}
+
+void reopen(test_rig& rig, unsigned ack, unsigned repair_generation = 0)
+{
+    auto config = binding_for(rig.media.size());
+    auto selected = check_prefix(rig, ack);
+    if (config.legs == 2)
+    {
+        auto left = check_prefix(rig, ack, 0);
+        auto right = check_prefix(rig, ack, 1);
+        check(selected.generation == std::max(left.generation, right.generation), "adopt highest verified generation");
+    }
+    if (repair_generation)
+    {
+        check(selected.generation == repair_generation, "recovery cut never rolls back a certified group");
+    }
+    {
+        wl::writer log(config, devices(rig));
+        check(log.durable() == selected, "writable restart agrees with inspector");
+    }
+    rig.restart();
+    auto again = wl::inspect(config, devices(rig));
+    check(again.selected == selected, "second cold open after repair");
+    for (std::size_t i = 0; i < config.legs; ++i)
+    {
+        check(
+            again.generations[i][0] == selected.generation && again.generations[i][1] == selected.generation,
+            "both copies current on every leg"
+        );
+    }
+}
+
+enum class scenario
+{
+    format,
+    groups,
+    repair
+};
+
+void run_scenario(test_rig& rig, scenario test, unsigned& ack)
+{
+    auto config = binding_for(rig.media.size());
+    switch (test)
+    {
+        case scenario::format:
+            wl::format(config, devices(rig));
+            break;
+        case scenario::groups:
+            exercise(rig, ack);
+            break;
+        case scenario::repair:
+        {
+            wl::writer log(config, devices(rig));
+            break;
+        }
+    }
+}
+
+void cut_matrix(const test_rig& stable, scenario test, unsigned prior = 0, unsigned repair_generation = 0)
+{
+    auto config = binding_for(stable.media.size());
+    test_rig clean(stable);
+    unsigned completed = prior;
+    run_scenario(clean, test, completed);
+    auto events = clean.scheduler->events;
+    const auto trace = clean.scheduler->trace;
+    check(events > 0, "nonempty log fault exercise");
+    if (test == scenario::groups)
+    {
+        check(completed + 1 == std::size(cuts), "model covers every successful group");
+        reopen(clean, completed);
+    }
+    if (test == scenario::repair)
+    {
+        reopen(clean, completed, repair_generation);
+    }
+    for (std::size_t site = 0; site < events; ++site)
+    {
+        for (auto fault :
+             {fault_kind::crash_before,
+              fault_kind::crash_after,
+              fault_kind::torn,
+              fault_kind::dropped,
+              fault_kind::io_error})
+        {
+            for (auto tear : {1024U, 1U, 140U, 512U, 4095U, 4096U, 8160U})
+            {
+                if (fault != fault_kind::torn && tear != 1024)
+                {
+                    continue;
+                }
+                test_rig live(stable);
+                live.scheduler->plan = fault_plan{site, fault, tear};
+                unsigned ack = prior;
+                bool fired = false;
+                try
+                {
+                    run_scenario(live, test, ack);
+                }
+                catch (const power_cut_event&)
+                {
+                    fired = fault != fault_kind::io_error;
+                }
+                catch (const error& e)
+                {
+                    fired = fault == fault_kind::io_error && e.code == errc::io;
+                }
+                check(
+                    fired && live.scheduler->events == site + 1 && live.scheduler->trace.back() == trace[site],
+                    "log fault fired at requested operation and stopped IO"
+                );
+                for (auto policy :
+                     {power_cut_policy::drop_all,
+                      power_cut_policy::persist_all,
+                      power_cut_policy::prefix,
+                      power_cut_policy::random_subset})
+                {
+                    auto seed = 0x47'0000ULL + site * 8192 + tear;
+                    auto cold = live.fork(policy, seed);
+                    if (test == scenario::format)
+                    {
+                        // There is no previously acknowledged head during
+                        // format. Every leg needs at least its complete A.
+                        bool ready = true;
+                        for (std::size_t i = 0; i < config.legs; ++i)
+                        {
+                            ready &= std::equal(
+                                cold.media[i]->bytes.begin(),
+                                cold.media[i]->bytes.begin() + block,
+                                clean.media[i]->bytes.begin()
+                            );
+                        }
+                        if (!ready)
+                        {
+                            rejects([&] { wl::inspect(config, devices(cold)); });
+                        }
+                        else
+                        {
+                            wl::writer opened(config, devices(cold));
+                            check(
+                                opened.durable().generation == 1 && !opened.durable().committed.lsn,
+                                "interrupted format yields only genesis"
+                            );
+                        }
+                    }
+                    else
+                    {
+                        reopen(cold, ack, repair_generation);
+                    }
+                }
+            }
+        }
+    }
+}
+
+void cut_tests(std::uint32_t legs)
+{
+    auto config = binding_for(legs);
+    auto rig = blank(legs);
+    cut_matrix(rig, scenario::format);
+    wl::format(config, devices(rig));
+    {
+        wl::writer log(config, devices(rig));
+        small(log, "one");
+        log.commit();
+    }
+    cut_matrix(rig, scenario::groups);
+
+    // Interrupt immediately after A0 was published. Enumerate another
+    // power cut at every barrier and FUA of the writable recovery itself.
+    rig.restart();
+    auto original = rig.media[0]->bytes;
+    test_rig complete(rig);
+    unsigned ack = 0;
+    exercise(complete, ack);
+    const auto& trace = complete.scheduler->trace;
+    auto first = std::ranges::find(trace, "disk-0:fua:0");
+    check(first != trace.end(), "commits use FUA");
+    rig.scheduler->plan = fault_plan{static_cast<std::size_t>(first - trace.begin()), fault_kind::crash_after};
+    ack = 0;
+    try
+    {
+        exercise(rig, ack);
+        check(false, "missing cut during initial A");
+    }
+    catch (const power_cut_event&)
+    {
+        check(ack == 0, "A alone was not acknowledged");
+    }
+    cut_matrix(rig, scenario::repair, 0, 3);
+    if (legs == 2)
+    {
+        // Either leg can win either phase. Start from the cut just
+        // after A0, with both bodies flushed and both old B copies.
+        auto next = rig;
+        {
+            wl::writer log(config, devices(next));
+        }
+        for (unsigned prior : {0, 1})
+        {
+            auto old = prior ? next : rig;
+            if (!prior)
+            {
+                std::copy_n(original.begin(), block, old.media[0]->bytes.begin());
+            }
+            else
+            {
+                wl::writer log(config, devices(next));
+                log.release(log.durable().committed);
+            }
+            for (unsigned copy : {0, 1})
+            {
+                for (auto left : {0U, 512U, 4096U})
+                {
+                    for (auto right : {0U, 512U, 4096U})
+                    {
+                        auto cut = old;
+                        for (unsigned leg : {0, 1})
+                        {
+                            auto bytes = copy * block + (leg ? right : left);
+                            std::copy_n(next.media[leg]->bytes.begin(), bytes, cut.media[leg]->bytes.begin());
+                        }
+                        auto elected = check_prefix(cut, prior);
+                        bool published = copy || left == block || right == block;
+                        auto generation = 2 + prior + published;
+                        check(elected.generation == generation, "concurrent head cut");
+                        cut_matrix(cut, scenario::repair, prior, generation);
+                    }
+                }
+            }
+        }
+    }
+}
+} // namespace
+
+void write_log_media_tests()
+{
+    golden_images(1);
+    golden_images(2);
+    parallel_io();
+    mirror_reuse();
+    release_index();
+    limits();
+    file_restart();
+}
+
+void write_log_corruption_tests()
+{
+    damage_fields();
+    history();
+    short_io();
+}
+
+void write_log_cut_tests()
+{
+    cut_tests(1);
+    cut_tests(2);
+}
+} // namespace tau::shora::test

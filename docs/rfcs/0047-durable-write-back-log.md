@@ -1,0 +1,988 @@
+# RFC 0047 — Durable write-back log for shoraFS
+
+**Status** · Proposal for an opt-in mode. Stage 1 (Media) is implemented
+as a standalone library. The filesystem mode has not been measured.
+Sizes, limits, timings and gates below are design choices
+or unmeasured targets. Source references are relative to the repository at
+`506a0f8`.
+
+**Decision** · Order all mutations in one redo log above the extent
+allocator. Commit small writes, sizes, attributes and directory edits
+together on Optane. Large writes append directly to HDD zones. Their log
+records hold checksummed extent references. A file or directory sync waits
+for a durable prefix including any HDD dependencies. One background
+writer installs prefixes in the HDD filesystem. It can copy the latest
+version of a hot page forward in the ring while writing its cold
+neighbours to disk. A dirty pin makes that choice mandatory.
+
+Use a mirrored log by default. **A single log device can lose acknowledged
+writes on device failure, even on RAID6.** While attached, the log is part
+of the volume. Unmount preserves that dependency. An explicit drain and
+detach restores HDD-only recovery.
+
+## Stage 1 implementation
+
+[The media library](../../include/tau/shora/meta/write_log.hpp) is in
+`tau::shora::write_log`. It has no mount or CLI entry point. The rest of
+this RFC describes the proposed filesystem mode. The existing
+[durability contract](../durability.md) still applies to all mounts.
+
+### Interface and limits
+
+Supply a binding and an ordered array of one or two `storage_device`
+instances. Leave the second pointer empty for a single leg. The simulator
+uses `memory_device` and a shared `simulation_scheduler`. A persistent
+regular file can be reopened with `file_device`. The caller supplies a
+fresh epoch, stable identities, exclusive ranges and the same binding
+on every open. The library checks the roster, sizes, distinct identities
+and known shared flush domains. It holds each instance's writer token
+while writable. Physical independence, alias checks and fencing across
+hosts remain caller obligations.
+
+1. `format` requires two zero head blocks per leg. It installs generation
+   one. A failed format has no acknowledged data. Do not bind until both
+   copies verify on all legs.
+2. Construct a `writer` under exclusive ownership. Serialize calls.
+   `append` copies one transaction and returns its prospective anchor.
+   `commit` covers all pending transactions and returns the durable
+   anchor. Destruction discards pending work. A full group can be
+   committed and retried. A full ring needs a release.
+3. Call `release` between groups with the exact anchor of a committed
+   transaction that the caller has durably consumed. Release also
+   requires all references to the old bytes to be gone. The writer
+   checks the exact anchor in RAM and publishes F without rescanning.
+   It cannot establish HDD durability. A mistaken release can destroy
+   the only copy on reuse.
+4. `inspect` checks quiescent media without writing. It returns the
+   selected head and each copy's generation. Zero denotes a missing or
+   CRC-invalid copy. Optional `recovery_points` supply H and R as exact
+   anchors. Without them the protected interval starts at F. The reader
+   verifies the interval on each leg before a second pass delivers
+   whole transactions above H (or F) to the visitor. Discard the result
+   on any error. `inspect_survivor` is read-only and requires the caller
+   to identify a known current mirror leg.
+
+### Version 1 choices and differences from the proposal
+
+* Geometry is explicit. Use at least two segments of 8 KiB to 8 MiB in
+  4 KiB multiples. Each device must fit 8192 bytes plus the ring. The
+  larger device's surplus is unused. Bound a pending group to 16 MiB
+  including PAD and headers, and a frame to 4096 items and the space
+  after one segment header. Inspection streams one frame at a time.
+  Writable open indexes the verified frames above F on the first leg.
+  Each append adds its anchor and the segment header digest needed for
+  release. Drop entries only after F is durable. At most one entry per
+  4 KiB of ring space can be live, including pending frames.
+* The caller closes each group. There are no timers or sync waiters.
+  Logical metadata is opaque, including any future extent references.
+  The filesystem interpreter, HDD fence, credit accounting and emergency
+  sweep belong to later stages. The optional sweep target is absent.
+* The floor stores one additional SHA-256 digest of its containing
+  segment header when the end of F is inside a segment. It is zero at
+  a boundary. This permits verification after the first frame in the
+  segment has been released. The slot containing a partial segment stays
+  occupied, including any PAD needed to reach the next frame.
+* Each nonempty commit or release publishes a separate generation.
+  A commit writes the body and flushes on each leg. Wait for both legs
+  before writing A with FUA, then wait for every A before writing B
+  with FUA. A release needs only the head phases. Both legs must report
+  `independent_member_io()` for parallel dispatch. Queue the second leg
+  to one worker. If the first leg finishes before the worker starts,
+  the caller takes the queued work. Drain the current phase on error.
+  Fence the writer even for a covered commit until reassembly.
+* Open validates the device identities, per-copy UUIDs and ordinals,
+  binding and protected data before repair. Normal publication checks
+  the adapter identities but reads no media. A lease must refer to one
+  stable image until close. Disconnect or replacement requires fencing
+  and a fresh open. The identity string cannot detect a silent rollback
+  under the same name. The optional fourth constructor argument
+  `verify_writes` also compares both old heads before publication and
+  reads back body and head writes. It defaults to false. Format and
+  head repair always verify their writes.
+* A CRC-valid head is evidence. Reject wrong bindings, unknown formats,
+  conflicts, gaps and missing referenced data. Adjacent generations must
+  be linked and fit the write order. Only D or F can advance in a
+  generation. Two complete legs a generation apart violate that order.
+  A torn head can be replaced from a valid sibling. Each required leg
+  must have at least one valid head and verify the whole selected span.
+  Read errors, short reads or a damaged body on one leg stop normal
+  assembly. Adapters must report short writes as failures.
+  There is no automatic body repair or degraded writer.
+  Writable open flushes verified media before replacing only missing or
+  lagging head copies. It never falls back from a higher valid head.
+  Without a witness a complete rollback of all available images remains
+  undetectable.
+
+### Why both heads are written
+
+With alternating copies a successful generation g can leave A = g and
+B = g−1. If A later fails its CRC, the survivor looks like a cut while
+writing A before g was acknowledged. The body can be complete in both
+cases. A returning leg from g−1 can also agree on the lower head. Picking
+g−1 loses a possible success. Refusing every such tear would prevent
+recovery from an ordinary power cut on a single device or survivor.
+There is no independent witness of every sync. Keep both FUA phases.
+
+After success both copies on each leg name g. A cut during body writes
+or flushes leaves both intact. During phase A every B is still g. During
+phase B every A is already g+1. Either leg can finish first or tear in
+each phase. Require one readable head per leg. If two generations occur,
+require one of those phase patterns, the predecessor link, a legal D or F
+advance and a verified chain from the older floor through the higher end
+on every leg. A complete stale pair opposite a complete new pair fits
+neither phase. If the higher head has a bad body, refuse assembly.
+
+Repair flushes the verified contents, fills only missing or lagging A
+copies, waits, then does the same for B. It leaves the selected source
+intact. A second cut therefore preserves the same highest head and fits
+the same phase rules. Reuse cannot have started under a partially
+published F. These arguments assume honest durability, a stable current
+image and detection of torn writes by the checksums.
+
+### Version 1 bytes
+
+Positions start at zero after the two head blocks and increase across
+laps. All integers are little-endian. Reserved bytes are zero. An anchor
+is a u64 LSN, u64 absolute end and 32 digest bytes. Fixed headers and
+PAD end with a u32 CRC32C computed with that word zero. Item CRCs
+cover just their data bytes.
+
+| Region | Contents in order |
+|---|---|
+| Immutable head prefix | `TSWBLOG1`, u32 version 1, u32 zero flags, array, filesystem, log-set and epoch UUIDs, 32 geometry digest bytes, u64 segment count, u32 segment bytes, u32 leg count, u32 volume length and 1–256 volume bytes |
+| Remaining common head | u64 generation, 32 previous digest bytes, D and F anchors, 32 floor header digest bytes, zeros through byte 4067 |
+| Head bytes 4068–4095 | u32 copy (A = 0), u32 ordinal, device UUID, CRC |
+| Segment header, 4096 bytes | `TSWBSEG1`, epoch, u64 absolute segment, u64 slot, u64 first LSN, predecessor digest, zeros and CRC |
+| PAD to segment end | `TSWBPAD1`, u32 total bytes, zeros and CRC |
+| Frame header, 128 bytes | `TSWBTXN1`, u32 version 1, u32 operation, u32 zero flags, epoch, u64 segment, u64 absolute start, u64 LSN, predecessor digest, u32 body bytes, u32 padded frame bytes, u32 item count, zeros and CRC |
+| Body and alignment | Items with u32 type and u32 value length, then zero fill up to the trailer |
+| Trailer, 52 bytes | u32 padded frame bytes, u64 LSN, `TSWBEND1`, chain digest |
+
+Operation numbers 1–10 follow the public `operation` enumeration. Item
+1 is nonempty metadata. Item 2 holds u64 inode, aligned file offset,
+user LSN and first-dirty time, u32 page CRC and 4096 bytes. Genesis
+hashes the immutable prefix. The common head digest covers the prefix
+through all 32 floor header digest bytes, excluding reserved padding.
+The chain hashes the 128-byte frame header (including the predecessor
+and header CRC) followed in order by each item's type and length, its four u64
+fields for a page, and a u32 CRC32C of that item's data. The metadata
+CRC is computed for the digest only. Use SHA-256 for these hashes.
+Regenerate PAD and new segment headers from the expected position and
+predecessor. Check alignment zeros and trailer fields separately.
+
+Payload protection is **CRC32C strength**. A changed payload with the
+same CRC32C and length can pass the chain check. For uniform random
+checksum errors the chance of a match is about 1 in 2^32 per damaged
+item. A whole-body CRC32C would also miss a same-length substitution
+with the same CRC. SHA-256 binds the order, identities and checksum
+values. There is no protection against deliberate changes.
+
+`shora_tests "write log"` exercises the codec, file restart, bounded
+admission, reuse, corruption and simulated cuts during format, commit,
+release and head repair. The mirror cases include both completion orders,
+simultaneous tears, cuts during repair and stale returns.
+[The independent encoder](../../tests/meta/write_log_vectors.py)
+prints the golden image digests. The
+[media benchmark](../../benchmarks/README.md#stage-1-write-log)
+measures the library separately from shoraFS. Neither exercise tests
+physical power loss.
+
+## Why this boundary
+
+* Today only RAM identifies live staging slots. The mount creates fresh
+  scratch, reads verify the RAM CRC, and replacements keep the original
+  age. Size increases and writes over 64 KiB bypass the small-write path.
+  The optional append window and packed drain each work within one inode
+  (`docs/rfcs/0034-shorafs-t1.md:18-25`,
+  `docs/rfcs/0035-shorafs-pipeline.md:14-22`,
+  `apps/shorafs/main.cpp:1693-1706`, `src/fs/staging.cpp:289-303`,
+  `src/fs/staging.cpp:377-395`, `src/fs/staging.cpp:554-578`,
+  `src/fs/staging.cpp:1073-1095`, `src/fs/staging.cpp:1175-1195`).
+* FUSE resolves append at visible EOF. Synchronized writes, file sync
+  including the datasync case, directory sync and orderly shutdown call
+  `shora_fs::sync()`. It drains the append and staging queues, then flushes
+  the array (`apps/shorafs/main.cpp:822-838`,
+  `apps/shorafs/main.cpp:910-928`, `apps/shorafs/main.cpp:1711-1713`,
+  `src/fs/shora_fs.cpp:275-286`). This proposal changes the HDD-only
+  promise in `docs/durability.md:10-21` and `docs/durability.md:49-67`
+  **only for an attached filesystem**.
+* RAID staging holds a pending partial-stripe journal patch. It can fall
+  back to the installed RAM tail. Native FLUSH still waits for the durable
+  array cut (`src/array/stripe_io.cpp:1778-1815`,
+  `src/array/stripe_stage.cpp:142-182`, `src/array/stripe_io.cpp:2386-2399`,
+  `docs/rfcs/0040-raid-stripe-staging.md:69-88`). Making that patch durable
+  alone would miss namespace dependencies and would assign SMR locations
+  before coalescing. Leave native FLUSH, FUA, parity and recovery intact.
+* On S6 RAID10 the three-run median 4 KiB QD1 random-write P99 was
+  **23.986176 ms for T1 and 0.284672 ms for zoned XFS**. These are total
+  fio latencies. Random writes requested no per-write fsync or FUA.
+  A separate fdatasync followed the job. The gap motivates testing both
+  admission and sync. It cannot be attributed to fsync alone
+  (`docs/evidence/s6-hc620/cells.csv:1`,
+  `docs/evidence/s6-hc620/cells.csv:33`,
+  `docs/evidence/s6-hc620/cells.csv:45`, `docs/s6-method.md:41-49`,
+  `docs/s6-method.md:71-84`, `docs/s6-hardware.md:93-106`).
+
+## Scope and recovery invariant
+
+Start with one writable Format 3 filesystem on an exclusively managed
+native v9 array, one writer, no concurrent raw exports, jobs or other
+writers. Require the write-back build. Disable the volatile file windows
+and optional RAID scratch in this mode. Use one ordering point for
+metadata, inline data and extent references. Negotiate a maximum FUSE
+write whose record and installation fit the admission limits. A larger
+library request must fit atomically or fail before admission. Existing
+volumes stay in their current mode until bound.
+
+Track three positions in the log. Assign consecutive log sequence
+numbers (LSNs) within a binding epoch, one per complete transaction
+including internal copies. Zero is the empty log.
+
+| Symbol | Meaning |
+|---|---|
+| V | Last transaction installed in the visible view, possibly only in RAM |
+| D | Last transaction covered by a successful Optane commit on all required legs |
+| H | Last transaction consumed by the durable HDD filesystem context |
+
+Maintain `H <= D <= V`. **Recover the HDD base at H, then replay
+`(H, D]` in order.** H means all metadata through H was applied.
+Every earlier page is installed on HDD, superseded, removed or covered by a later
+durable record. A displaced page can therefore hide an old mapping or a
+hole in the base. Never expose that base alone. Store a second HDD value
+`R`, the minimum log head required by this particular base, with
+`H <= R <= D`. A crash can also expose a complete commit whose caller
+never saw success. Recovery adopts it before resuming service.
+
+The existing filesystem transaction counter increments on each index edit,
+and native assembly can start a new journal epoch
+(`src/fs/format.cpp:346-373`, `src/fs/format.cpp:422-439`,
+`src/array/stripe_array.cpp:333-343`). Neither is a log LSN. GC can
+increment the filesystem transaction without changing H or R.
+
+## Media and binding
+
+Assume exclusive, disjoint, power-loss-safe block namespaces, stable
+hardware identities, honest completion, flush and FUA, and no corruption
+of previously durable, untouched blocks during a torn write. No sector
+atomicity is required. Fence writers across hosts and acquire the device
+and volume leases. Check underlying device ranges, including aliases,
+against members, caches and the other log leg. Require independent failure
+domains for the pair. Use a reopenable adapter. The current scratch adapter
+creates a new file, and the generic writer token only excludes other
+users of that instance (`include/tau/shora/cache/direct_file.hpp:43-54`,
+`include/tau/shora/device/device.hpp:81-94`,
+`src/array/stripe_volumes.cpp:20-50`).
+
+### HDD fence
+
+The filesystem already owns the leased `fs/<volume>` index. Its framed
+context contains the volume name, transaction, next inode, list head,
+slot counts and Format 3 root attributes. Old readers check the version
+and exact end of the context (`src/fs/format.cpp:38-55`,
+`src/fs/format.cpp:346-373`, `src/fs/format.cpp:547-583`). Use a new
+incompatible **context version 4** while bound. Decode its inner
+filesystem as Format 3 so internal tree and attribute paths keep their
+Format 3 semantics. Add the following fields to every context publication.
+
+* `REQUIRED`, array incarnation (from `stripe_array::identity()`,
+  `include/tau/shora/array/stripe_array.hpp:700-703`), exact volume ID,
+  fresh filesystem binding UUID, log-set UUID and never-reused random
+  128-bit epoch E. Include the native membership epoch, geometry digest,
+  log layout, single or mirror mode, roster generation and ordered
+  (ordinal, device UUID, hardware ID) roster.
+* H, absolute byte position immediately after H, chain digest at H,
+  R and digest at R. Zero uses the binding's genesis digest. Include a
+  fixed-capacity, canonical table of dirty-pin intervals as of H.
+
+Also set an incompatible native feature bit with the bound volume ID
+in the certified v9 map. Old native code rejects unknown bits
+(`src/array/stripe_format.cpp:136-146`). This closes the raw write
+and reset paths which can operate outside a mounted lease
+(`apps/shora/commands_array.cpp:339-350`,
+`apps/shora/commands_array.cpp:391-397`). New code gates all mutation
+on log-aware ownership. A bit/context mismatch is a recovery error.
+
+Bind offline. Verify healthy membership and budgets, drain the old mode,
+flush and checkpoint. Initialize and verify both empty superblocks on
+each leg. Under exclusive native publication, install the feature and
+extended context **in the same checkpoint**, with H = R = 0. Suppress
+intermediate captures and journal exposure of either half. Checkpoint
+again to cover both certificate banks and verify all replicas before
+allowing logged mutations. Interruption leaves an ordinary volume or a
+required, possibly empty log. Finish the fence before use. The existing
+checkpoint path captures deferred indexes, barriers data and publishes
+pages before certification (`src/array/stripe_format.cpp:794-838`,
+`src/meta/checkpoint_store.cpp:818-870`).
+
+### Optane layout
+
+Use little-endian fixed-width fields, length-prefixed strings, 16-byte
+UUIDs, u64 counters and offsets, u32 lengths within a segment. Zero
+reserved bytes and alignment padding. Check sizes, arithmetic, version,
+feature bits and bounds before allocating or following an address. Stop
+before any counter wraps. Each leg has two separately written 4 KiB
+superblocks A and B, then the same ring of N equal segments (suggested
+8 MiB each). Use the smaller leg's geometry.
+
+| Object | Fields and validation |
+|---|---|
+| A or B, also the commit record | Magic, version, copy index, array incarnation, volume ID, filesystem and log UUIDs, E, geometry digest, N and segment size, own ordinal and device UUID, mode, generation, previous common commit digest, D and absolute end position, digest at D, reuse floor F with absolute end position and digest, optional sweep target, whole-block CRC32C |
+| Segment header | Magic, E, absolute segment number s, physical slot s mod N, first LSN, predecessor digest, header CRC32C |
+| Transaction header | Magic, version, type, flags, E, s, absolute position, LSN, predecessor digest, payload and padded lengths, item count, header CRC32C |
+| Body and trailer | Typed, length-delimited items, each page's CRC32C, repeated LSN and total length, end magic and chain digest |
+
+Use the checksums and digest inputs in [Version 1 bytes](#version-1-bytes).
+Generation one has a zero predecessor. Keep the mutable device roster
+on HDD so replacing a leg leaves the common chain intact.
+
+Start frames on 4 KiB boundaries. One frame holds one atomic mutation.
+Never split a frame across segments. End a short segment with checked PAD
+to the boundary, then write the next header. PAD has no LSN. Record
+absolute positions across laps. Check the containing header even
+when replay starts mid-segment. Never modify a committed frame to fill
+free space. The superblock commits a contiguous run of whole frames.
+Ignore any bytes beyond its end, even a valid-looking next
+frame. A bad frame, gap, wrong lap, fork or digest mismatch **inside**
+the required run stops normal assembly. Recover from a known current
+survivor separately.
+
+## Admission, visibility and sync
+
+1. Serialize logical mutations in one sequencer. Validate against the
+   visible namespace and reserve all resources below. Prepare the entire
+   frame and replacement RAM entries before assigning its LSN. Publish
+   the entries, invalidations and V together. Ordinary writes, creates
+   and renames may return now. A clean refusal has no effect. No part of
+   an uncommitted transaction may enter the HDD filesystem index.
+   Unpublished data appends follow the rules below.
+2. On fsync, fdatasync or fsyncdir capture V after earlier completions.
+   For O_SYNC and O_DSYNC include the write itself before replying. Use
+   one volume-wide cut, including earlier changes to both parents and
+   other files. Close a group promptly at a waiter, timer or byte limit.
+   Later arrivals cannot postpone the cut. Concurrent callers may share
+   a commit. A covered cut needs no I/O after checking the error latch.
+3. Serialize all head changes, including reclamation, through one
+   committer. First satisfy the HDD dependencies below. On each leg
+   write all frames through the cut, then **flush that leg and wait**.
+   After both flushes, publish the next common generation with the new
+   end and digest by writing A with FUA on all
+   legs, waiting, then B with FUA on all legs and waiting. Never start
+   the next generation while copies disagree. A separate flush matters
+   because FUA alone need not order earlier writes
+   (`include/tau/shora/device/device.hpp:46-57`). The mirrored phases
+   can run concurrently across devices.
+4. Advance D and wake covered waiters only after all phases succeed.
+   Close and FUSE flush convey errors but provide no sync guarantee.
+   Keep each visible value in memory or at a checked location. Loss
+   of an uncommitted suffix is allowed.
+   A failed or ambiguous persistence operation fences the writer, fails
+   outstanding syncs with EIO and requires reassembly. An error does
+   not prove absence. Never retry an append at a newly computed EOF.
+
+### Large writes
+
+Use a tunable byte threshold per resolved write request. Start testing
+with writes over 64 KiB taking the direct path, matching the current
+small-write limit. Measure the crossover by layout, alignment and sync
+frequency. No threshold is established by the media benchmark.
+
+1. Before issuing data, reserve HDD append space, native tickets,
+   reference records, RAM and the later index edit. Resolve append at
+   visible EOF. Serialize conflicting range, size, pin and namespace
+   changes while the request is prepared. Drop the sequencer during
+   I/O. Merge partial edge pages from the current view and zero holes
+   and padding. Reject overlap with a dirty pin before admission with
+   EBUSY. Do not bypass a placement promise.
+2. Append the data once through the native HDD zone path. Keep the old
+   mappings. Protect each new allocation against GC and reset from
+   reservation onward. After the appends complete, publish one WRITE
+   at V with the usual logical results and an ordered extent list.
+   For each extent record inode, logical offset and visible length,
+   volume zone, zone generation, zone offset, padded length and CRC32C
+   over the padded bytes. Include the proof information needed to
+   reconstruct slices. No file data enters the log. Reads use the new
+   locations immediately. A buffered write may return at V.
+3. Before committing **any** group covering a new reference, wait for
+   the native writes and a successful `array.flush()` covering their
+   data, parity or protected tail, checksums, zone generations and
+   write pointers. An already completed covering barrier suffices.
+   Only then submit the log group and run the log barriers. This applies
+   to timer and space commits, unmount, fsync, fdatasync, fsyncdir,
+   O_SYNC and O_DSYNC, including a sync on another file that closes
+   the same prefix. Even a superseded reference must replay until H
+   passes it. A group containing only inline pages and metadata with
+   no outstanding HDD dependency needs no foreground HDD flush.
+   A covered sync needs none. Publishing H still needs its own barrier.
+4. On a failed or ambiguous barrier, fence and reassemble. Before a
+   valid log commit the new locations can be unreachable after a cut.
+   Keep the native write pointers. Reclaim orphans only after recovery
+   accounts for all base and replay references. Never infer a WRITE
+   from an advanced pointer. After a valid commit the complete extent
+   list is a replay dependency, even if the caller received no reply.
+
+### What replay applies
+
+Use a single interpreter for admission and replay. Log logical after-images
+and expected prior identities. Only direct WRITE carries physical
+extent references. Never replay slot allocations, tree paths, clock
+calls or a second invocation of a pathname syscall. Key pages by
+`(E, inode, aligned file offset)`. Allocate from the visible monotone
+next-inode counter and persist each advance even if creation and deletion
+cancel. Never recycle a committed number in E. Discard volatile LSN and
+inode allocations beyond the selected head on recovery. Existing creation
+uses `tx.next` and advances it independently of the allocated slot
+(`src/fs/shora_fs.cpp:108-134`, `src/fs/format.cpp:195-213`).
+
+* **WRITE** records the resolved offset, inode, old and final EOF, final
+  attributes and either the direct extent list or complete 4 KiB page
+  images. Each inline page item carries the inode, aligned offset,
+  user LSN, first-dirty time, CRC and bytes.
+  Use the same item for SETATTR and CARRY. Merge partial edges from
+  the latest visible version, zero holes, gaps and padding past EOF.
+  A full-page overwrite needs no read of the previous contents. A small
+  new file takes the same path as an overwrite. No append window needs
+  draining. Include the exact timestamp and mode changes made by the
+  content operation (`src/fs/attributes.cpp:54-60`).
+* **SETATTR** includes resize, ownership, mode and times as one result.
+  Log access-time updates too when enabled. On shrink mask the old base
+  from the new EOF onwards and kill dirty pages beyond it. For a dirty
+  straddling page include a replacement with the preserved prefix and
+  zero suffix. For a clean boundary retain only its visible prefix.
+  Growth changes EOF without lifting that mask. For example, shrink to
+  length 5, grow to 4096 and write at offset 9. Bytes 5–8 must still
+  read as zero after replay.
+  Retain the lowest clipping point until applied to the base. This
+  preserves the resize and attribute ordering in
+  `src/fs/extents.cpp:311-324` and `src/fs/attributes.cpp:89-139`.
+* **CREATE/MKDIR, UNLINK/RMDIR, RENAME** encode exact source and target
+  parent IDs, names, expected entries or absence, object IDs, types,
+  victim and resulting inode and parent attributes as applicable.
+  Rename including victim removal is one frame. Dirty pages and policy
+  follow the source inode. Removal kills the victim's pages and pins,
+  including on name reuse. Retain directory snapshot preservation,
+  cycle/type checks and the FUSE EBUSY rule for open victims
+  (`src/fs/directory.cpp:300-308`, `src/fs/shora_fs.cpp:193-205`,
+  `src/fs/shora_fs.cpp:217-272`, `src/fs/attributes.cpp:156-183`,
+  `apps/shorafs/main.cpp:850-905`). The namespace
+  edit itself needs no HDD publication. A sync covering earlier direct
+  writes still waits for their data barrier.
+* **PIN/UNPIN** change interval policy. **CARRY** contains a complete
+  page item with the original user version and dirty age. Its new LSN orders
+  the storage copy. It changes neither EOF, attributes nor heat. Replay
+  accepts it for a live page within the current file, even when the
+  original frame has already been consumed.
+
+Serve lookup, readdir, stat, permission checks and reads from the same
+composed view. Check visible EOF and deletion first, then newest pending
+or committed page or direct extent, clipping masks, then verified base
+bytes or holes. Verify frame identity and the page or extent checksum
+on each load. Never fall through to stale HDD data on error.
+Invalidate the FUSE window and
+clean cache on visible changes. Tag cached and prepared reads with the
+logical version and recheck it before delivery, or disable those fast
+paths. The existing cache snapshot uses the published inode version
+and mapping (`src/fs/cache.cpp:28-68`), and current staged reads overlay
+only the published size outside the append window
+(`src/fs/staging.cpp:1017-1069`).
+
+## Publishing an HDD prefix
+
+Keep the physical inode graph and free-slot allocator private to one
+HDD writer. Keep a RAM overlay for logged namespace changes, masks and
+page locations. Only that writer runs GC. It may combine many logical
+transactions into one physical edit. It must never use a newer visible
+inode image when publishing an older prefix.
+
+1. Choose a whole-frame prefix `(H, K]` of the committed stream.
+   Prepare the namespace, attributes, sizes, pin table, next inode
+   and truncation cuts **as of K** on a private edit of the base.
+   Process cuts and removals in order, including a shrink followed by
+   growth in the same batch. An overwrite can leave its old base mapping
+   hidden. No stale bytes may become visible through a hole or regrowth.
+2. Install surviving direct mappings at their recorded HDD locations
+   without appending their data again. Apply overwrites and clipping in
+   LSN order. For each inline page version, find its last covering event.
+   Drop it if a **durable** newer full image, truncate or deletion makes
+   it irrelevant. This may depend on a record after K. Otherwise either
+   put that version in the HDD pack, or append a CARRY beyond K for a
+   pinned, hot or excess page. Recheck the source LSN and pin policy
+   under the sequencer before assigning copies or marking a page for
+   HDD placement. Commit any intervening user group on which the plan
+   depends. Retry selection if the version changed. Never put an old
+   copy after a newer write or kill. Verify each selected image before
+   copying or packing it.
+3. Commit all dependencies, including copies, on Optane. Freeze R at
+   that D and save its digest. Only now may the HDD edit be submitted.
+   Later writes can proceed against the overlay. Keep credits for both
+   an in-flight HDD version and its replacement. Serialize overlapping
+   pin decisions with selection, as described below.
+4. Append any packed inline data and install **one** native indexed
+   transaction containing all changed slot pairs, roots, context,
+   K as the new H, new replay position and R. With no new data to
+   append use `index_apply`.
+   Wait for `array.flush()` covering the edit. The current one-piece
+   publication embeds an index update while multiple pieces require a
+   separate barrier (`src/fs/format.cpp:376-421`). Use only a single
+   indexed ticket in v1. Stop at the zone or ticket limit, and carry
+   excess pages or shorten the prefix **before** submission. This
+   avoids spending append reservations on unreachable prefix writes
+   (`src/array/stripe_volumes.cpp:457-491`).
+5. After native durability, advance the in-memory base and remove only
+   covered versions, retaining the suffix and pending writes. Commit a
+   new superblock generation on all legs with reuse floor F = K and
+   its digest, preserving any newer D. F starts at zero. Only then
+   reuse whole segments completely before the replay position, after
+   all readers, transfers and workers release them. Supersession,
+   native admission and log sync alone cannot free ring space. On
+   uncertain publication stop and reassemble.
+
+For example, let LSN 10 create a file, 11 and 12 write page A and
+13 write B. To consume through 13 while retaining A, commit copy 14 of
+A@12, append B, and install the file with H = 13 and R = 14. Before
+installation replaying 10–14 yields A@12 and B. After installation
+replaying just 14 yields the same result. If 15 rewrites A during the
+HDD flush, it wins. A sync at 12 or 13 required no HDD write.
+
+### Extent and GC rules
+
+Factor the current per-inode editor so several inodes can contribute to
+one `edit`. Resolve keys against the base at publication time. Cut out
+selected pages, retain verified slices and holes, and insert only actual
+HDD locations with current zone generations. Preserve exact visible
+length and CRC over padded physical bytes. Regenerate or rebase the
+64 KiB proofs, including the whole-CRC fallback for migrated extents,
+rebalance AVL paths and publish final inode roots and slot checksums.
+Use recorded attributes without restamping content during drain
+(`src/fs/tree.cpp:159-219`, `src/fs/tree.cpp:455-486`,
+`src/fs/tree.cpp:1064-1086`, `src/fs/tree.cpp:1138-1169`,
+`src/fs/tree.cpp:1196-1241`, `src/fs/tree.cpp:1268-1302`,
+`src/fs/format.cpp:215-242`). No log address is an extent.
+
+Native installation joins checksums, index and zone state. The member
+data barrier precedes journal FUA, or a checkpoint supersedes the
+capture (`src/array/stripe_io.cpp:1764-1786`,
+`src/array/stripe_journal.cpp:390-434`, `src/meta/journal.cpp:297-319`).
+A spontaneous native commit may thus expose the new H before the
+worker's flush returns. Step 3 makes this safe.
+
+Protect direct extents separately from the base tree. Count pending
+appends, every reference above durable H (including hidden versions),
+in-flight edits and readers. Exclude these zone generations from GC
+victim selection and reset. Transfer protection to the base or retire
+an obsolete reference only after the mapping edit and new H are durable.
+A durable superseding log record alone cannot release it. Keep reader
+pins until the last read completes. Entries at or below H need no data
+lookup during replay even when F lags H.
+
+GC counts **every** base extent, including hidden ones, until its
+replacement or removal publishes. It verifies and moves the base bytes,
+preserves H, R and the binding, and invalidates stale placement plans.
+Never use the visible overlay to prove a victim dead. Recount references
+at the same base transaction and generation. Flush relocated data
+and the replacement index before retiring the source. Under exclusion
+against new reservations, recheck that the base, direct references,
+in-flight I/O and readers all have zero claims. Only then issue the
+native reset barrier. Wait for physical release and the new durable
+generation before reusing the zone. Existing relocation, independent
+audit and deferred physical release provide these boundaries
+(`src/fs/gc.cpp:128-178`,
+`src/fs/gc.cpp:1066-1129`, `src/fs/gc.cpp:1170-1186`,
+`src/array/stripe_reset.cpp:42-77`). Once H owns a mapping, replay follows
+the recovered tree and a move needs no Optane redo.
+
+## Recovery and failure model
+
+1. Fence writers. Select the native checkpoint and replay its complete
+   journal transactions first, including index contexts, zone maps and
+   tails. Reject loss or uncertain history. Perform this discovery
+   read-only, before any automatic writable recovery checkpoint.
+   Current assembly can checkpoint immediately after replay
+   (`src/meta/checkpoint_store.cpp:884-926`,
+   `src/array/stripe_journal.cpp:968-995`,
+   `src/array/stripe_journal.cpp:1011-1046`,
+   `src/array/stripe_array.cpp:333-343`). Validate the base graph,
+   slot accounting, AVL shape, proofs, physical non-overlap, generation
+   and write-pointer bounds as for Format 3
+   (`src/fs/format.cpp:584-639`, `src/fs/tree.cpp:678-730`,
+   `src/fs/tree.cpp:771-792`, `src/fs/extents.cpp:73-83`).
+2. REQUIRED applies even if the last recorded H equalled R or the
+   operator omits the log option. Without a valid log refuse mount,
+   read-only export, check-as-current, repair and automatic clearing.
+   A diagnostic can report the binding and last HDD cut. Never create
+   a replacement empty log on open.
+3. Match all identities and geometry against the HDD roster. With both
+   copies valid, require the same common generation and contents or
+   adjacent generations linked by the predecessor digest. A torn copy
+   may leave only one valid block. Take the highest certified head
+   across current legs consistent with this protocol. A higher valid
+   header with unverifiable referenced bytes requires refusal. Reject
+   conflicting heads, impossible gaps and ambiguous freshness. Apply
+   the [phase checks](#why-both-heads-are-written) across legs. Require
+   `F <= H <= R <= D`,
+   matching anchors and a continuous checked chain from the HDD replay
+   position through R to the exact advertised D and end. If F trails H,
+   verify the still-protected interval from F to H before advancing F.
+4. Before GC, reset, allocation or serving reads, rebuild protection
+   for every direct extent in (H, D]. Check volume, generation, aligned
+   physical bounds against recovered capacity and write pointer, logical
+   coverage, ownership, proofs and checksum of the actual padded data.
+   A missing, stale, overlapping or corrupt extent stops recovery. Never
+   shorten D or substitute an older mapping. Rebuild the overlay from
+   scratch, replaying each LSN above H exactly once. Install references
+   at their recorded offsets without issuing another zone append.
+   Validate expected identities, namespace connectivity, lengths,
+   page ownership, pin limits and reservations before serving anything.
+   A mismatch fails closed. No replay writes or original syscall side
+   effects are needed. A second cut repeats the same construction from
+   the newly selected H. For a writable restart repair only missing or
+   lagging copies, flushing verified bodies before heads. Keep a valid
+   source untouched throughout. Restore agreement on all legs and finish
+   any F update and emergency sweep before admission. Recheck the
+   binding under the lease when promoting the assembly.
+
+| Power cut | Only safe recovery |
+|---|---|
+| Preparing the log or binding | Old unbound checkpoint or required empty binding. No logged success yet. |
+| During direct HDD append or its flush | No new log reference. Keep recovered native allocation state. Reclaim unreachable bytes through GC. |
+| After direct HDD flush, before log publication | Old filesystem mapping. A later valid head must reference only durable extents. |
+| During frames, PAD, wrap or body flush | Old certified head. Ignore the incomplete suffix. |
+| During A or B, or before reply | Old or complete new group according to the surviving head. A returned success survives on every required leg. |
+| After CARRY, before HDD installation | Old base plus suffix, possibly including an identical copy. |
+| During member writes, barrier, journal FUA or checkpoint | Native recovery selects the old or new edit including its H and R. Discard placement guesses and use recovered write pointers and native remap. |
+| After native commit, before F, or during segment reuse | Replay above recovered H. Reuse waits for durable F. Lap, position and chain checks reject old bytes. |
+| During relocation or reset | Use the recovered base references and generations. No log record can point into a freed band. |
+| During detach | Required log still intact or fully independent HDD checkpoint. |
+
+**Single device (explicit opt-in).** Honest power-loss persistence protects
+syncs across process and power failure. There is **zero log-device failure
+tolerance**. Losing the only dirty leg or its only readable committed
+record can permanently lose data, names and attributes acknowledged by
+fsync. RAID cannot regenerate them. Stop service, preserve evidence and
+restore a consistent backup if the log cannot be recovered. An HDD-only
+salvage image may contain stale data under newer names or sizes.
+
+**Mirror.** Require 2/2 for every success, including internal copies and
+reuse. Losing either independent leg preserves all acknowledged groups
+on the surviving current leg. Freeze writes immediately. Allow verified
+read-only recovery from a known current survivor under the no-rollback
+assumption. Never silently switch to 1/2 writes. Native HDD failures are
+a separate budget. A mirror adds no HDD redundancy and cannot survive
+both logs being lost or a common failure destroying both copies.
+With a missing HDD, allow verified read-only copy-out when native
+reconstruction succeeds. Require a healthy native assembly for writes.
+The native writer currently requires all member leases
+(`src/array/stripe_array.cpp:85-93`). In-place HDD replacement while
+bound is outside v1. If the member cannot return, recover the composed
+view to a fresh array.
+
+**Return and replacement.** Quarantine a disconnected leg. An old epoch,
+removed UUID, head below R, reuse floor ahead of H or divergent chain
+cannot rejoin. A leg with the same epoch and an older consistent prefix
+is never allowed to overwrite a newer one. Offline, fence the old leg,
+copy the verified survivor's required span to fresh media, flush, install
+and verify both heads with a fresh device UUID. In a protected HDD edit,
+update the expected UUID and hardware ID and increment the roster
+generation. Checkpoint and verify before reopening. Keep the survivor and its E
+unchanged across the switch. A cut selects the old or new roster.
+No hot rejoin, timestamp election or automatic destructive recovery.
+
+**Freshness limit.** A device that silently rolls its *entire* image back
+to a valid head between R and the actual last success can fool a lone
+reader. The HDD has no evidence of every sync. Assume no such rollback
+on a trusted survivor or on the single device. Refuse a suspect return
+without a known current peer or independent proof. Protecting against
+undetectable rollback would require an independent durable witness on
+each commit. UUIDs and checksums alone cannot supply it.
+
+**Exit.** Ordinary unmount stops admission, commits V, joins workers
+and closes native I/O with REQUIRED intact. For detach, explicitly clear
+pins, quiesce, commit, drain without retention until H = R = D = V,
+flush, drain resets and verify the HDD-only view. Atomically remove the
+feature and restore the ordinary Format 3 context by exclusive checkpoint.
+Verify both banks before authorizing log reuse. Never reuse E. Require
+detach before growth, migration, modifying fsck or native jobs in v1.
+In particular, growth and job startup currently depend on the stronger
+old sync (`src/fs/upgrade.cpp:11-25`, `src/fs/jobs.cpp:87-104`,
+`src/fs/fsck.cpp:48-76`). No implicit detach or force-clean on error.
+
+## Retention and placement
+
+The following are starting policies to measure. The existing worker
+considers age at 100 or 250 ms and shares the owner guard with foreground
+operations (`src/fs/staging.cpp:946-959`,
+`include/tau/shora/fs/maintenance.hpp:25-47`,
+`include/tau/shora/fs/maintenance.hpp:91-151`).
+
+* Track first dirty time, last user write and a decaying rewrite count
+  per page. A second write within 10 s promotes a page. Batch ordinary
+  pages after 1 s or when a stripe is ready. Keep hot pages until 60 s
+  idle or 30 min since first dirtied, whichever comes first. Sync and
+  CARRY never refresh age. Persist first-dirty time in page records.
+  On clock uncertainty after reboot make unpinned pages eligible.
+  Eligibility schedules work, it gives no wall-clock completion bound.
+* Use the higher of ring occupancy and reserved capacity utilization.
+  At 70% start pressure cleaning to 50%, cold and oldest first. At 85%
+  stop retaining unpinned hot pages. Hard reservation checks override
+  timers. Sweep the oldest prefix so cold pages behind a hot one make
+  progress. Coalesce only at write-back. Each acknowledged version
+  remains recoverable until durably superseded.
+* Group current pages by temperature, then by inode and offset. Pack
+  unrelated small files, sparse updates and EOF runs next to each other
+  physically, with separate mappings and zero-padded final pages. No
+  shared sub-page blocks. Fill an existing stripe tail first, then
+  multiples of `stripe_bytes()` up to the indexed ticket limit. Keep
+  hot and cold zone tails separate when affordable. Respect zone WP,
+  capacity, open/active and partial-tail limits. Roll before padding or
+  a zone boundary. On timeout or drain allow a protected partial stripe.
+  The native code derives stripe width from data members, enforces WP
+  and capacity and limits pooled tails (`src/array/stripe_array.cpp:21-35`,
+  `src/array/stripe_io.cpp:663-676`, `src/array/stripe_tail.cpp:66-76`).
+  For example, on four-member RAID10 with 64 KiB units, 32 one-page
+  files can fill a 128 KiB stripe in one append if their combined index
+  edit fits (`src/raid/layout.cpp:26-29`, `docs/s6-hardware.md:44-49`).
+* Give the log committer priority over copying. Close groups after
+  100 µs or 1 MiB, closing immediately for a lone sync. Give
+  the HDD writer one pack or GC slice per turn, alternating under space
+  pressure. Never hold the sequencer across HDD reads, writes, resets
+  or barriers. Use immutable frame references and a separate base lock.
+  A reader or partial-page writer needing disk drops the sequencer,
+  reads under the base lock and retries if the view changed. This
+  requires releasing the outer mount guard as well. A sync waiter
+  holds neither lock during I/O. Space waiters drop both locks and
+  queue in order. Bound copy traffic per turn and wake the worker even
+  under continuous arrivals. Record queue and service latency separately.
+  Small unaligned writes can still wait for verified HDD data.
+
+### Space is reserved before success
+
+Today deferred slot and byte checks are estimates, and the clean-overlay
+fit test holds no space (`src/fs/staging.cpp:17-76`,
+`include/tau/shora/array/stripe_array.hpp:717-719`,
+`src/meta/paged_index.cpp:1512-1576`). The new mode needs a stronger
+invariant. On healthy unchanged media, every admitted mutation can be
+synced and eventually drained after unpin **without later ENOSPC**.
+Use these conservative admission tests.
+
+1. **Ring.** Charge direct writes for metadata and extent lists only.
+   Charge on each leg for whole occupied segments, pending
+   frames, headers, padding, wrap loss, outstanding references and
+   in-flight copies. Reserve room for one worst-case single-page CARRY
+   per distinct dirty page, including pins, and a control margin for
+   unpin and rollover. Bound the total copy cost to a quarter of the
+   ring and the pinned part to an eighth. Include segment rounding in
+   these bounds. Keep at least two extra segments for alignment and
+   control. Count copies on both devices, never add their capacities.
+   Commit blocks are preallocated outside the ring.
+2. **Emergency sweep.** If another normal append or copy would eat
+   that reserve, stop new mutations, commit the pending group and
+   persist its D as a sweep target in the heads. Advance H to that
+   target in bounded edits. Copy each surviving deferred page at most
+   once beyond the target. A later copy already there supersedes its
+   source on retry. Resume the same target after a crash, even if some
+   old segments are already free. The reserved bytes therefore suffice
+   without assuming any immediate reuse. Clear the target durably after
+   F reaches it. Even a ring of obsolete versions behind one pinned
+   page can now be recycled.
+3. **HDD data.** Charge the full padded direct append before submission
+   and count its actual consumption even if publication fails. Exclude
+   zones held by references from reclaimable space. Never rely on a
+   reset that first needs this prefix to be installed.
+   Charge one fresh 4 KiB page for every distinct dirty inline
+   page, including overwrites and pinned bytes. A replacement can
+   inherit the charge unless the old version is in a submitted pack.
+   Count usable space from actual appendable `capacity - (wp - start)`,
+   excluding stranded tails, padding, GC destinations and at least one
+   whole evacuation zone. Require enough zones and spare bands at bind.
+   Convert sectors to bytes before comparing. For example, an overwrite
+   still needs 4096 appendable bytes even if live size stays constant.
+   Reserve a feasible single-stream append path including active, open,
+   native tail and checksum resources. No reserve loans. Neither GC nor
+   other work can spend this promise. Count reclaimed space only after
+   verified release and availability. The current reserve and placement
+   rules are in `src/fs/gc.cpp:183-208` and `src/fs/gc.cpp:356-410`.
+4. **Filesystem slots.** Reserve new inode, attribute and continuation
+   slots for each pending create or rename, plus tree splits and proof
+   chains. A conservative isolated-page budget without merging is 25
+   new slots. Each of two retained fragments needs at most one node
+   and 11 proof slots, plus one incoming node overall. This follows
+   from 8 MiB extents, at most 128 interior 64 KiB boundaries and 12
+   cuts per slot (`src/fs/tree.cpp:13-17`, `src/fs/tree.cpp:159-205`,
+   `src/fs/tree.cpp:238-250`). Charge a clipped boundary separately
+   for resize. Rotations update existing nodes. Account for those
+   changed keys too (`src/fs/tree.cpp:545-592`,
+   `src/fs/format.cpp:245-315`). Never budget future frees twice.
+5. **Publishability.** At bind certify a fallback edit for one logical
+   operation with data carried forward if necessary, and a separate
+   one-page drain. Bound changed slot pairs including AVL ancestors,
+   rotations, links, proofs and attributes. For large shrink use an AVL
+   split at EOF and retire the detached subtree by traversal without
+   rewriting it. Size the reservation by the changed paths.
+   If no bound is established, reject the operation before logging it.
+   For a conservative radix test let L be root-to-leaf pages and M the
+   fallback's maximum changed pairs. Allow 2M keys, at most M×L dirty
+   pages (each pair shares a leaf), and M×L free CoW pages plus L after
+   budgeting the dense high-water tree including reserved slots.
+   Check actual per-index dirty limits, context and checkpoint budgets
+   including the full pin table, native checksum paths and journal or
+   checkpoint fallback. Reject insufficient geometry. Recheck each
+   larger candidate with `index_batch_fits`, shrinking only before
+   submission. Checkpoint an occupied overlay and retry the funded
+   minimum. During forced drain, split excess data into single-page
+   CARRY frames. Each such frame at the front must then be placed or
+   superseded, so an oversized request cannot circulate forever.
+   Relevant limits and pair layout are in
+   `src/fs/format.cpp:449-458`, `include/tau/shora/meta/paged_index.hpp:55-61`,
+   `src/meta/paged_index.cpp:1671-1685`, `src/array/stripe_index.cpp:8-27`,
+   `src/array/stripe_index.cpp:77-95` and `src/array/stripe_format.cpp:693-702`.
+
+Reconstruct credits from the recovered base and log before admission.
+Transfer them only on durable supersession or publication. Charge RAM
+for the bounded index and pending frames too. If short, throttle new
+writes, advance write-back or GC, then refuse with ENOSPC before changing
+V if no legal plan exists. Leave previously admitted syncs serviceable.
+Report conservative available space after these deductions in statfs,
+which currently subtracts live data and reserve
+(`apps/shorafs/main.cpp:935-944`). A media or invariant failure fences
+the mount with EIO and preserves the log for recovery.
+
+### Dirty pins on an open file
+
+Keep the 128-byte v1 `fs_control` and `_IOWR('S', 0xb4, fs_control)`.
+Append actions 6 `pin_dirty`, 7 `unpin_dirty`, 8 `dirty_stats`. Retain
+size, version and regular-file checks. Existing pin and unpin select
+clean cache pages and pin/prefetch can drain staging
+(`include/tau/shora/fs/control.hpp:9-42`,
+`apps/shorafs/main.cpp:314-350`, `apps/shorafs/main.cpp:483-522`,
+`src/fs/cache.cpp:85-115`). Keep them separate. Clean actions must
+never force a dirty pin out or serve hidden bytes.
+
+* Require a writable handle and owner or mount-admin authority for
+  mutation. Use half-open byte ranges rounded out to pages. Reject
+  zero length, overflow and invalid offsets. UINT64_MAX length means
+  through future EOF, so (0, UINT64_MAX) selects the entire file.
+  Return EOPNOTSUPP outside log mode.
+* Union or subtract intervals idempotently by inode. Limit the canonical
+  table to 128 intervals. Reject a split exceeding that bound, always
+  allow whole-file removal. Charge current covered dirty pages at pin
+  time and new ones on write. A policy on clean or sparse bytes does
+  not populate them or promise capacity for future writes. Reject quota
+  excess with ENOSPC. Reject overlap with an already selected HDD pack
+  with EBUSY so success has an unambiguous start.
+* Commit the change on Optane before replying. Policy survives restart,
+  rename and truncation. Truncate still discards removed bytes. Unlink
+  or replacement deletes the victim's policy. Pinned versions can move
+  within Optane and be superseded but cannot be destaged by age,
+  pressure, sync or shutdown. Unpin restores normal eligibility without
+  forcing HDD I/O. For dirty_stats return usable log bytes, mount dirty
+  bytes and dirty pinned bytes in capacity, resident and pinned, plus
+  selected-file dirty and pinned bytes in live and reserve. Zero unused
+  output fields. Leave existing actions and the tier ioctl unchanged.
+
+## Implementation and acceptance
+
+Keep the mode experimental until all stages pass. Each stage has a
+standalone test boundary.
+
+| Stage | Deliverable and exit test |
+|---|---|
+| 1. Media | In-memory and block adapters, codec, head protocol and offline inspector. Round-trip golden images. Cut every write, flush and head update on one and two legs. Reject malformed frames, forks and stale laps. |
+| 2. Fence | Bind and detach an empty log. Cut both transitions and retry. Test old readers and raw tools, missing or swapped devices, wrong volume, recreated array, degraded assembly and both checkpoint banks. |
+| 3. Replay | A bounded, fill-once test mount with admission credits, logical transactions and sync. Disable reuse. Compare the complete namespace and bytes against a reference interpreter after every cut. Check the HDD barrier before direct references and its absence for inline-only cuts. |
+| 4. Write-back | Add one-ticket publication, CARRY, reuse, sweep and explicit drain. Start with one inode then pack many. Run tiny rings, tight metadata, tree splits and GC to repeated wrap. Verify HDD-only contents after detach. |
+| 5. Service | Connect FUSE, dirty pins, scheduling, telemetry and offline leg replacement. Exercise concurrent syncs, pressure, worker failure and real adapter power cuts before enabling the mode for deployment. |
+
+### Cut enumeration and fault injection
+
+Follow `tests/fs/staging_test.cpp:855-879` and
+`tests/fs/staging_test.cpp:911-971`, with the multiple acknowledgement
+points in `tests/fs/gc_test.cpp:2884-2932`. Put HDDs **and** persistent
+log images on one `simulation_scheduler`. Record the event count of a
+fault-free exercise from a stable `native_rig`. Clone that starting
+image per site. At every relative event inject `crash_before`,
+`crash_after`, `torn` and `dropped` via `fault_plan`. Assert the cut
+fired. Start with the harness's 1024-byte tear and vary across headers,
+sector boundaries and trailers. Fork each cut with `drop_all`,
+`persist_all`, `prefix` and `random_subset`, recording seeds
+(`include/tau/shora/device/device.hpp:152-188`,
+`src/device/memory.cpp:177-210`, `src/device/memory.cpp:273-302`).
+Discard all RAM. Repeat with full members and each legal degraded set,
+each log survivor, no log, and cuts during recovery and resync.
+
+Keep an independent ordered model of admitted requests and returned sync
+targets, including operations in flight at the cut. Every accepted
+recovery must equal a complete prefix at least through the latest
+acknowledged barrier, with no partial transaction,
+duplicate append or resurrected byte. Check names, parents, attributes,
+IDs, holes, pins, all page contents, credits, tree ownership and
+generation counts. Reopen twice. Within the model require successful
+recovery when sufficient current media survive. Require explicit refusal
+on missing dependencies. Also inject short I/O, EIO, checksum damage,
+lost final frames, stale superblocks, failed native flush and late reset
+failure. Check latches even on cache hits.
+
+Include write–sync–rewrite, sparse extend, shrink–grow, combined setattr,
+cross-directory replacement, unlink–recreate, long names, overlapping
+pins, GC beneath a dirty page, rotation and proof splits, RAID5 padding,
+in-flight overwrite during drain, exhausted pin quota and crashes at
+every sweep boundary. Cut direct appends on each side of the threshold,
+between HDD and log flushes and while a referenced zone is considered
+for reset. Corrupt the generation, pointer and data independently.
+After each clean ENOSPC, sync the accepted prefix,
+restart, unpin, drain and verify without increasing any capacity.
+
+### Performance gates
+
+Repeat S6 on the same four HC620 members and native v9 layout per pair,
+64 KiB units, with zoned XFS over ublk and its metadata device on that
+array. Include HDD-only and volatile T1 controls. Match working set,
+preconditioning, seeds, layout and run order across three verified rounds.
+Record cache budgets and transport differences. The original rig had
+one Optane device. Report single and independent two-device results
+separately (`docs/s6-hardware.md:44-55`, `docs/s6-hardware.md:78-96`,
+`docs/s6-hardware.md:101-134`). Use the S6 32 GiB direct-I/O matrix,
+total latency percentiles and separate post-sync timing. Reverse member
+order and verify after log replay and again after clean detach
+(`docs/s6-method.md:37-49`, `docs/s6-method.md:71-84`,
+`docs/s6-hardware.md:144-158`).
+
+Proposed pass gates, **unmeasured**, per layout and log mode using
+medians of per-run results.
+
+* QD1 and QD32 4 KiB random writes must reach at least XFS IOPS with
+  total P99 no higher than XFS. Report P50, P99.9, maximum and achieved
+  depth too. Repeat past several ring wraps with GC active. Report
+  foreground and fully drained rates, backlog slope and drain time.
+  Reject sustained claims with growing debt.
+* Separately time complete QD1 write + fdatasync, O_DSYNC, and small
+  create–write–fsync–rename–fsyncdir cycles on both stacks. Require P99
+  at or below matched XFS and zero foreground HDD barriers for inline
+  cuts without direct dependencies. Report mixed cuts separately.
+  Trace queueing behind GC and Optane group commit independently.
+* Sync 10,000 distinct versions of one 4 KiB page within its retention
+  window without pressure. Require zero HDD payload placements before
+  forced drain and one final image afterwards. Verify the last sync
+  after restart. Under pressure require zero pinned payload placements
+  through multiple wraps. For a backlog of stripe-sized multiples of
+  independent 4 KiB files require at least 90% of payload in full
+  stripes. Report tail bytes, GC copies, log copy traffic, physical
+  bytes per user byte on both tiers, barriers, stall time and replay
+  time. Include an almost-full run and competing sequential traffic.
+
+## Related designs
+
+These are architectural comparisons, independent of particular releases.
+
+| Design | What to borrow | HM-SMR choice here |
+|---|---|---|
+| ZFS ZIL / separate SLOG | A stable intent record can satisfy synchronous operations before a later transaction group commits. A SLOG gives those records a dedicated device. | All changes share one replay order. Hot data can remain authoritative across many HDD publications through CARRY. |
+| bcachefs / bcache writeback | Borrow filesystem-aware foreground and background placement from bcachefs and dirty-block coalescing and pressure control from bcache. | Cache logical file pages and namespace results before assigning a physical location. Choose the destination by stripe width, zone capacity and lifetime. |
+| dm-writecache | Explicit persistence boundaries, watermarks and a bounded dirty set. | A block cache lacks the inode and truncate history needed here. Resolve overwrites into fresh sequential appends and atomically change the extent tree before freeing old zones. |
+
+## Summary
+
+Sync commits an ordered prefix on Optane. Large writes first make
+their referenced HDD extents durable. The HDD fence makes the log
+dependency visible until verified detach. Copying live
+pages forward lets cold files share stripes while hot or pinned pages
+stay on Optane. Reserve the space to finish before acknowledging work.
+Use two independent legs to survive one log-device loss.

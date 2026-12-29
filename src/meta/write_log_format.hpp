@@ -1,0 +1,37 @@
+#pragma once
+#include <tau/shora/meta/write_log.hpp>
+
+namespace tau::shora::write_log::format_v1
+{
+using frame_index = std::deque<std::pair<anchor, digest>>;
+
+anchor genesis(const binding& config);
+digest common_digest(const binding& config, const head& value);
+byte_buffer encode_head(const binding& config, const head& value, std::uint32_t leg, std::uint32_t copy);
+std::optional<head> decode_head(const binding& config, const byte_buffer& block, std::uint32_t leg, std::uint32_t copy);
+
+std::uint64_t physical(const binding& config, std::uint64_t position);
+byte_buffer read_exact(const storage_device& device, std::uint64_t offset, std::size_t length);
+
+anchor encode(
+    const binding& config,
+    const head& durable,
+    const anchor& previous,
+    operation type,
+    std::span<const item> items,
+    std::vector<byte_buffer>& pending,
+    frame_index& retained
+);
+
+// Scan from the older floor, if any. This also proves the relationship
+// between two adjacent generations interrupted during publication.
+void scan(
+    const binding& config,
+    const storage_device& device,
+    const head& start,
+    const head& selected,
+    const recovery_points& points,
+    const visitor& visit = {},
+    frame_index* retained = nullptr
+);
+} // namespace tau::shora::write_log::format_v1

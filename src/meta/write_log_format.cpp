@@ -1,0 +1,566 @@
+#include "write_log_format.hpp"
+
+#include "write_log_hash.hpp"
+
+#include <algorithm>
+
+namespace tau::shora::write_log::format_v1
+{
+namespace
+{
+using bytes = std::span<const std::uint8_t>;
+constexpr std::uint64_t head_magic = 0x31474f4c42575354;    // TSWBLOG1
+constexpr std::uint64_t segment_magic = 0x3147455342575354; // TSWBSEG1
+constexpr std::uint64_t pad_magic = 0x3144415042575354;     // TSWBPAD1
+constexpr std::uint64_t frame_magic = 0x314e585442575354;   // TSWBTXN1
+constexpr std::uint64_t end_magic = 0x31444e4542575354;     // TSWBEND1
+constexpr std::uint32_t version = 1;
+constexpr std::size_t common_bytes = block_bytes - 28; // copy, ordinal, device UUID and CRC follow
+constexpr std::size_t header_bytes = 128, trailer_bytes = 52;
+
+void put(encoder& e, bytes value)
+{
+    e.bytes.insert(e.bytes.end(), value.begin(), value.end());
+}
+
+digest read_digest(decoder& d)
+{
+    digest value;
+    for (auto& b : value)
+    {
+        b = d.u8();
+    }
+    return value;
+}
+
+// Each checked structure ends with the CRC of its full size including a
+// zero checksum word. This also covers every reserved and alignment byte.
+byte_buffer seal(encoder e, std::size_t size)
+{
+    require(e.bytes.size() <= size - 4, errc::bounds, "log header too long");
+    e.bytes.resize(size);
+    auto sum = crc32c(e.bytes);
+    e.bytes.resize(size - 4);
+    e.u32(sum);
+    return std::move(e.bytes);
+}
+
+bool intact(bytes block)
+{
+    decoder d{block.last(4)};
+    return d.u32() == extend_crc32c(crc32c(block.first(block.size() - 4)), std::array<std::uint8_t, 4>{});
+}
+
+encoder immutable(const binding& config)
+{
+    encoder e;
+    e.bytes.reserve(block_bytes);
+    e.u64(head_magic);
+    e.u32(version);
+    e.u32(0);
+    put(e, config.array);
+    put(e, config.filesystem);
+    put(e, config.log_set);
+    put(e, config.epoch);
+    put(e, config.geometry);
+    e.u64(config.segments);
+    e.u32(config.segment_bytes);
+    e.u32(config.legs);
+    e.string(config.volume);
+    return e;
+}
+
+void put_anchor(encoder& e, const anchor& point)
+{
+    e.u64(point.lsn);
+    e.u64(point.end);
+    put(e, point.chain);
+}
+
+anchor read_anchor(decoder& d)
+{
+    return {d.u64(), d.u64(), read_digest(d)};
+}
+
+encoder common(const binding& config, const head& value)
+{
+    auto e = immutable(config);
+    e.u64(value.generation);
+    put(e, value.previous);
+    put_anchor(e, value.committed);
+    put_anchor(e, value.floor);
+    put(e, value.floor_header);
+    return e;
+}
+
+void check_anchor(const binding& config, const anchor& point)
+{
+    if (point.lsn == 0)
+    {
+        require(point == genesis(config), errc::corrupt, "wrong log genesis");
+        return;
+    }
+    auto within = point.end % config.segment_bytes;
+    require(
+        point.end % block_bytes == 0 && within != block_bytes && point.lsn < point.end / block_bytes
+            && (point.end - 1) / config.segment_bytes < point.lsn,
+        errc::corrupt,
+        "invalid log anchor"
+    );
+}
+
+byte_buffer segment_header(const binding& config, std::uint64_t segment, const anchor& previous)
+{
+    encoder e;
+    e.u64(segment_magic);
+    put(e, config.epoch);
+    e.u64(segment);
+    e.u64(segment % config.segments);
+    e.u64(previous.lsn + 1);
+    put(e, previous.chain);
+    return seal(std::move(e), block_bytes);
+}
+
+byte_buffer padding(std::size_t length)
+{
+    encoder e;
+    e.u64(pad_magic);
+    e.u32(static_cast<std::uint32_t>(length));
+    return seal(std::move(e), length);
+}
+
+std::uint64_t frame_size(std::uint64_t payload)
+{
+    return (header_bytes + payload + trailer_bytes + block_bytes - 1) / block_bytes * block_bytes;
+}
+
+struct frame_fields
+{
+    operation type;
+    std::uint32_t payload, length, count;
+};
+
+byte_buffer frame_header(
+    const binding& config,
+    const anchor& previous,
+    std::uint64_t position,
+    const frame_fields& fields
+)
+{
+    encoder e;
+    e.bytes.reserve(header_bytes);
+    e.u64(frame_magic);
+    e.u32(version);
+    e.u32(static_cast<std::uint32_t>(fields.type));
+    e.u32(0);
+    put(e, config.epoch);
+    e.u64(position / config.segment_bytes);
+    e.u64(position);
+    e.u64(previous.lsn + 1);
+    put(e, previous.chain);
+    e.u32(fields.payload);
+    e.u32(fields.length);
+    e.u32(fields.count);
+    return seal(std::move(e), header_bytes);
+}
+
+void check_item(operation type, const item& value, std::uint64_t lsn, errc failure)
+{
+    if (value.type == item_type::metadata)
+    {
+        require(
+            !value.bytes.empty() && !value.inode && !value.offset && !value.user_lsn && !value.dirty_since,
+            failure,
+            "invalid log metadata item"
+        );
+        return;
+    }
+    require(
+        value.type == item_type::page && value.bytes.size() == block_bytes && value.inode != 0
+            && value.offset % block_bytes == 0 && value.offset <= UINT64_MAX - block_bytes && value.user_lsn != 0
+            && value.user_lsn <= lsn
+            && (type == operation::write || type == operation::setattr || type == operation::carry),
+        failure,
+        "invalid log page item"
+    );
+}
+
+// Feed the exact item headers to SHA-256. The page header already
+// contains its CRC. Metadata has no stored per-item CRC, so append it
+// to the digest input only. Length and type delimit every contribution.
+void put_item(encoder& e, encoder& headers, const item& value)
+{
+    auto start = e.bytes.size();
+    e.u32(static_cast<std::uint32_t>(value.type));
+    auto page = value.type == item_type::page;
+    e.u32(static_cast<std::uint32_t>(value.bytes.size()) + (page ? 36 : 0));
+    if (page)
+    {
+        e.u64(value.inode);
+        e.u64(value.offset);
+        e.u64(value.user_lsn);
+        e.u64(value.dirty_since);
+    }
+    put(headers, bytes(e.bytes).subspan(start));
+    auto sum = crc32c(value.bytes);
+    headers.u32(sum);
+    if (page)
+    {
+        e.u32(sum);
+    }
+    put(e, value.bytes);
+}
+
+std::vector<item> read_items(bytes body, const frame_fields& fields, const anchor& point, bytes header)
+{
+    decoder d{body};
+    encoder headers;
+    headers.bytes.reserve(std::size_t{44} * fields.count);
+    std::vector<item> items;
+    items.reserve(fields.count);
+    for (std::size_t i = 0; i < fields.count; ++i)
+    {
+        auto start = d.pos;
+        item value{static_cast<item_type>(d.u32()), {}};
+        auto length = d.u32();
+        require(length <= body.size() - d.pos, errc::corrupt, "truncated log item");
+        auto payload = body.subspan(d.pos, length);
+        d.pos += length;
+        if (value.type == item_type::page)
+        {
+            decoder page{payload};
+            value.inode = page.u64();
+            value.offset = page.u64();
+            value.user_lsn = page.u64();
+            value.dirty_since = page.u64();
+            auto sum = page.u32();
+            value.bytes = payload.subspan(page.pos);
+            require(crc32c(value.bytes) == sum, errc::corrupt, "log page checksum");
+            put(headers, body.subspan(start, 8 + page.pos));
+        }
+        else
+        {
+            value.bytes = payload;
+            put(headers, body.subspan(start, 8));
+            headers.u32(crc32c(payload));
+        }
+        check_item(fields.type, value, point.lsn, errc::corrupt);
+        items.push_back(value);
+    }
+    d.end();
+    require(point.chain == sha256({header, headers.bytes}), errc::corrupt, "log chain mismatch");
+    return items;
+}
+
+frame_fields parse_header(const binding& config, const anchor& previous, std::uint64_t position, bytes block)
+{
+    // Only the four variable fields come from the frame. Regenerate the
+    // rest from the expected chain before using a length for another read.
+    decoder d{block.first(header_bytes), 12};
+    auto type = static_cast<operation>(d.u32());
+    d.pos = 92;
+    frame_fields fields{type, d.u32(), d.u32(), d.u32()};
+    require(
+        type >= operation::write && type <= operation::carry && fields.count > 0 && fields.count <= max_items
+            && fields.count <= fields.payload / 8 && fields.length == frame_size(fields.payload)
+            && fields.length <= config.segment_bytes - position % config.segment_bytes
+            && std::ranges::equal(block.first(header_bytes), frame_header(config, previous, position, fields)),
+        errc::corrupt,
+        "invalid log transaction header"
+    );
+    return fields;
+}
+
+anchor read_frame(
+    const binding& config,
+    const storage_device& device,
+    const anchor& previous,
+    std::uint64_t end,
+    digest& header_hash,
+    const visitor& visit
+)
+{
+    auto position = previous.end;
+    auto read = [&](std::size_t length)
+    {
+        require(length <= end - position, errc::corrupt, "log frame exceeds head");
+        auto data = read_exact(device, physical(config, position), length);
+        position += length;
+        return data;
+    };
+    byte_buffer pad;
+    auto block = read(block_bytes);
+    if (previous.end % config.segment_bytes && decoder{block}.u64() == pad_magic)
+    {
+        auto length = config.segment_bytes - previous.end % config.segment_bytes;
+        require(length < end - previous.end, errc::corrupt, "log padding reaches head");
+        pad = padding(length);
+        require(std::ranges::equal(block, bytes(pad).first(block_bytes)), errc::corrupt, "log padding header");
+        if (length > block_bytes)
+        {
+            require(
+                std::ranges::equal(read(length - block_bytes), bytes(pad).subspan(block_bytes)),
+                errc::corrupt,
+                "log padding"
+            );
+        }
+        block = read(block_bytes);
+    }
+    if ((position - block_bytes) % config.segment_bytes == 0)
+    {
+        auto segment = (position - block_bytes) / config.segment_bytes;
+        require(block == segment_header(config, segment, previous), errc::corrupt, "log segment header");
+        header_hash = sha256({block});
+        block = read(block_bytes);
+    }
+    auto fields = parse_header(config, previous, position - block_bytes, block);
+    require(fields.length > pad.size(), errc::corrupt, "unnecessary log padding");
+    if (fields.length > block_bytes)
+    {
+        auto tail = read(fields.length - block_bytes);
+        block.insert(block.end(), tail.begin(), tail.end());
+    }
+    bytes frame = block;
+    auto body = frame.subspan(header_bytes, fields.payload);
+    auto gap =
+        frame.subspan(header_bytes + fields.payload, fields.length - trailer_bytes - header_bytes - fields.payload);
+    decoder trailer{frame.last(trailer_bytes)};
+    require(
+        std::ranges::all_of(gap, [](auto byte) { return byte == 0; }) && trailer.u32() == fields.length
+            && trailer.u64() == previous.lsn + 1 && trailer.u64() == end_magic,
+        errc::corrupt,
+        "invalid log body or trailer"
+    );
+    anchor point{previous.lsn + 1, position, read_digest(trailer)};
+    auto items = read_items(body, fields, point, frame.first(header_bytes));
+    if (position % config.segment_bytes == 0)
+    {
+        header_hash = {};
+    }
+    if (visit)
+    {
+        visit(point, fields.type, items);
+    }
+    return point;
+}
+} // namespace
+
+anchor genesis(const binding& config)
+{
+    return {0, 0, sha256({immutable(config).bytes})};
+}
+
+digest common_digest(const binding& config, const head& value)
+{
+    return sha256({common(config, value).bytes});
+}
+
+byte_buffer encode_head(const binding& config, const head& value, std::uint32_t leg, std::uint32_t copy)
+{
+    auto e = common(config, value);
+    e.bytes.resize(common_bytes);
+    e.u32(copy);
+    e.u32(leg);
+    put(e, config.roster[leg].id);
+    return seal(std::move(e), block_bytes);
+}
+
+std::optional<head> decode_head(const binding& config, const byte_buffer& block, std::uint32_t leg, std::uint32_t copy)
+{
+    require(block.size() == block_bytes, errc::io, "short log head read");
+    if (!intact(block))
+    {
+        return {};
+    }
+    // A checksum-valid block is evidence, even if it names another
+    // binding or a version this reader does not understand.
+    decoder d{block, immutable(config).bytes.size()};
+    head result{d.u64(), read_digest(d), read_anchor(d), read_anchor(d), read_digest(d)};
+    require(block == encode_head(config, result, leg, copy), errc::corrupt, "wrong log binding or head format");
+    const auto& f = result.floor;
+    const auto& last = result.committed;
+    check_anchor(config, f);
+    check_anchor(config, last);
+    require(
+        result.generation && result.generation - 1 <= last.lsn + f.lsn && (!f.lsn || result.generation >= 3)
+            && (result.generation == 1) == (result.previous == digest{}) && (result.generation == 1) == (last.lsn == 0)
+            && (f.end % config.segment_bytes == 0) == (result.floor_header == digest{}) && f.lsn <= last.lsn
+            && f.end <= last.end
+            && (last.end == f.end
+                || (last.end - 1) / config.segment_bytes - f.end / config.segment_bytes < config.segments),
+        errc::corrupt,
+        "impossible log head"
+    );
+    return result;
+}
+
+std::uint64_t physical(const binding& config, std::uint64_t position)
+{
+    return 2 * block_bytes + position % (config.segments * config.segment_bytes);
+}
+
+byte_buffer read_exact(const storage_device& device, std::uint64_t offset, std::size_t length)
+{
+    auto data = device.read(offset, length);
+    require(data.size() == length, errc::io, "short log read");
+    return data;
+}
+
+anchor encode(
+    const binding& config,
+    const head& durable,
+    const anchor& previous,
+    operation type,
+    std::span<const item> items,
+    std::vector<byte_buffer>& pending,
+    frame_index& retained
+)
+{
+    require(durable.generation < UINT64_MAX, errc::bounds, "log generation exhausted");
+    auto lsn = checked_add(previous.lsn, 1);
+    require(
+        type >= operation::write && type <= operation::carry && !items.empty() && items.size() <= max_items,
+        errc::invalid,
+        "invalid log transaction"
+    );
+    std::size_t payload = 0;
+    for (const auto& value : items)
+    {
+        check_item(type, value, lsn, errc::invalid);
+        require(value.bytes.size() <= config.segment_bytes, errc::no_space, "log item too large");
+        payload += 8 + value.bytes.size() + (value.type == item_type::page ? 36 : 0);
+        require(frame_size(payload) <= config.segment_bytes - block_bytes, errc::no_space, "log frame too large");
+    }
+    auto length = frame_size(payload);
+    auto remaining = config.segment_bytes - previous.end % config.segment_bytes;
+    auto skip = length > remaining ? remaining : 0;
+    auto position = checked_add(previous.end, skip);
+    bool starts_segment = position % config.segment_bytes == 0;
+    if (starts_segment)
+    {
+        position = checked_add(position, block_bytes);
+    }
+    auto end = checked_add(position, length);
+    // Charge the entire slot containing F. Even the tail PAD there is
+    // part of the chain up to the first frame in the following segment.
+    require(
+        position / config.segment_bytes - durable.floor.end / config.segment_bytes < config.segments,
+        errc::no_space,
+        "log ring full"
+    );
+    require(end - durable.committed.end <= max_group_bytes, errc::resource, "commit the pending log group");
+
+    byte_buffer pad;
+    byte_buffer header;
+    if (skip)
+    {
+        pad = padding(skip);
+    }
+    if (starts_segment)
+    {
+        header = segment_header(config, position / config.segment_bytes, previous);
+    }
+    frame_fields fields{
+        type,
+        static_cast<std::uint32_t>(payload),
+        static_cast<std::uint32_t>(length),
+        static_cast<std::uint32_t>(items.size())
+    };
+    encoder frame{frame_header(config, previous, position, fields)};
+    frame.bytes.reserve(length);
+    encoder headers;
+    headers.bytes.reserve(44 * items.size());
+    for (const auto& value : items)
+    {
+        put_item(frame, headers, value);
+    }
+    frame.bytes.resize(length - trailer_bytes);
+    frame.u32(fields.length);
+    frame.u64(lsn);
+    frame.u64(end_magic);
+    // The frame header includes its predecessor and absolute position.
+    // Recovery regenerates any intervening PAD and segment header.
+    auto chain = sha256({bytes(frame.bytes).first(header_bytes), headers.bytes});
+    put(frame, chain);
+
+    // No partial admission on allocation failure.
+    if (pending.capacity() - pending.size() < 3)
+    {
+        pending.reserve(2 * pending.size() + 3);
+    }
+    auto header_hash = retained.empty() ? durable.floor_header : retained.back().second;
+    if (end % config.segment_bytes == 0)
+    {
+        header_hash = {};
+    }
+    else if (starts_segment)
+    {
+        header_hash = sha256({header});
+    }
+    retained.emplace_back(anchor{lsn, end, chain}, header_hash);
+    if (skip)
+    {
+        pending.push_back(std::move(pad));
+    }
+    if (starts_segment)
+    {
+        pending.push_back(std::move(header));
+    }
+    pending.push_back(std::move(frame.bytes));
+    return retained.back().first;
+}
+
+void scan(
+    const binding& config,
+    const storage_device& device,
+    const head& start,
+    const head& selected,
+    const recovery_points& points,
+    const visitor& visit,
+    frame_index* retained
+)
+{
+    auto point = start.floor;
+    auto header_hash = start.floor_header;
+    if (auto offset = point.end % config.segment_bytes)
+    {
+        auto header = read_exact(device, physical(config, point.end - offset), block_bytes);
+        require(intact(header) && sha256({header}) == header_hash, errc::corrupt, "wrong log floor segment");
+    }
+
+    const visitor skip;
+    for (;;)
+    {
+        // Check anchors at the point reached by parsing, never by seeking
+        // to a position supplied in a head or by the caller.
+        for (const auto& expected : {start.committed, selected.floor, points.applied, points.required})
+        {
+            if (point.lsn == expected.lsn)
+            {
+                require(point == expected, errc::corrupt, "log anchor mismatch");
+            }
+        }
+        if (point == selected.floor)
+        {
+            require(header_hash == selected.floor_header, errc::corrupt, "log floor header mismatch");
+        }
+        if (retained && point.lsn > selected.floor.lsn)
+        {
+            retained->emplace_back(point, header_hash);
+        }
+        if (point.lsn == selected.committed.lsn)
+        {
+            require(point == selected.committed, errc::corrupt, "log does not reach committed head");
+            return;
+        }
+        point = read_frame(
+            config,
+            device,
+            point,
+            selected.committed.end,
+            header_hash,
+            point.lsn >= points.applied.lsn ? visit : skip
+        );
+    }
+}
+} // namespace tau::shora::write_log::format_v1
