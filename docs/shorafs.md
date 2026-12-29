@@ -485,7 +485,9 @@ and the [NAS simulation](shorafs-pacing.md). Linux members reject
   kernel's last lookup reference. After a crash the file has no name and
   the next writable mount frees it. A read-only mount hides it and leaves
   its space allocated. An `O_PATH` descriptor alone keeps a replaced file
-  but not an unlinked one. Builds that predate this rule reject a volume
+  but not an unlinked one. An open that keeps racing with unlink and
+  re-creation of the same name can fail with ESTALE after the kernel's
+  one retry. Replacement by rename does not have this window. Builds that predate this rule reject a volume
   still holding such a file. On format 2 both operations return EBUSY
   while the old file is open. The [regression](../tests/integration/shorafs-unlink.py)
   covers concurrent opens and process loss.

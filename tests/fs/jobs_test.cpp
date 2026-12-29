@@ -114,7 +114,18 @@ void replacement(raid_layout layout)
         check(jobs.status().writable && jobs.step(), "admission error fenced a healthy mount");
         r.update(0, 0x79);
         check(per_request_durability || fs.staging_stats().dirty == 4_KiB, "no staged write before replacement");
+        const auto gone = fs.create("gone").ino;
+        fs.unlink("gone", shora_fs::root, true);
         jobs.begin_replacement(r.rig.replacements);
+        try
+        {
+            fs.reclaim(gone);
+            check(false, "reclaim during enrollment succeeded");
+        }
+        catch (const error& e)
+        {
+            check(e.code == errc::resource && fs.orphans().size() == 1, "reclaim refused");
+        }
         check(!fs.staging_stats().dirty && jobs.status().enrolling && !jobs.status().writable, "write gate failed");
         if (r.stage)
         {

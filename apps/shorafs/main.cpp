@@ -42,6 +42,7 @@ struct mount_state
     shora_fs& fs;
     fs_maintenance maintenance;
     cli::file_refs refs{};
+    bool retry_reclaim = false; // Under the maintenance guard.
     fs_read_ahead window;
     cli::fair_requests* fair = nullptr;
     cli::request_stats* stats = nullptr;
@@ -84,6 +85,8 @@ enum class interruption
     allowed,
     finish_close
 };
+
+void reclaim_unlinked(mount_state& state) noexcept;
 
 struct read_range
 {
@@ -160,6 +163,10 @@ void request(
             // or taking any references into the inode graph.
             sample.ready = 0;
             fs_jobs(state.fs).wait_writable(hold);
+            if (state.retry_reclaim)
+            {
+                reclaim_unlinked(state);
+            }
             if (stats)
             {
                 sample.ready = monotonic_ns();
@@ -303,13 +310,14 @@ void reply_attributes(mount_state& state, fuse_req_t req, fuse_ino_t ino)
 }
 
 // Free unlinked files without kernel references. The caller holds the
-// maintenance guard. A failure keeps the files for the next attempt, or
-// for the next writable mount.
+// maintenance guard. A failure, such as during native enrollment, keeps
+// the file for the next modifying request or the next writable mount.
 void reclaim_unlinked(mount_state& state) noexcept
 {
-    try
+    state.retry_reclaim = false;
+    for (const auto ino : state.refs.reclaimable())
     {
-        for (const auto ino : state.refs.reclaimable())
+        try
         {
             const auto file = state.fs.stat(ino);
             if (file && file->parent == shora_fs::unlinked)
@@ -318,9 +326,10 @@ void reclaim_unlinked(mount_state& state) noexcept
             }
             state.refs.reclaimed(ino);
         }
-    }
-    catch (...)
-    {
+        catch (...)
+        {
+            state.retry_reclaim = true;
+        }
     }
 }
 
@@ -1201,22 +1210,22 @@ fs_read_ahead::statistics serve(
     int result = -1;
     if (mounted)
     {
-        if (fs.writable() && fs.format_version() == 3)
-        {
-            // Files that lost their name before an unclean shutdown.
-            const auto hold = state.maintenance.acquire();
-            for (const auto ino : fs.orphans())
-            {
-                state.refs.add_unlinked(ino);
-            }
-            reclaim_unlinked(state);
-            if (const auto left = state.refs.reclaimable().size())
-            {
-                std::cerr << "shorafs: could not reclaim " << left << " unlinked files\n";
-            }
-        }
         try
         {
+            if (fs.writable() && fs.format_version() == 3)
+            {
+                // Files that lost their name before an unclean shutdown.
+                const auto hold = state.maintenance.acquire();
+                for (const auto ino : fs.orphans())
+                {
+                    state.refs.add_unlinked(ino);
+                }
+                reclaim_unlinked(state);
+                if (const auto left = state.refs.reclaimable().size())
+                {
+                    std::cerr << "shorafs: could not reclaim " << left << " unlinked files\n";
+                }
+            }
             service.start();
         }
         catch (...)

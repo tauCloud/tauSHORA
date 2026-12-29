@@ -4,6 +4,7 @@
 
 #include <map>
 #include <random>
+#include <set>
 
 namespace tau::shora::test
 {
@@ -657,10 +658,194 @@ void interrupted_replacement()
     }
     check(before && after, "cuts must cover both sides of the replacement");
 }
+
+// Compare names, contents, unlinked files and space with a plain model
+// across random edits, listings, GC and remounts.
+void random_model(unsigned seed, bool buffered)
+{
+    std::mt19937 random(seed);
+    auto roll = [&](unsigned n) { return static_cast<unsigned>(random() % n); };
+    v9_rig rig({raid_layout::raid10, 4}, 24, 128_MiB, {4096, 512, 512, 0, 0});
+    using place = std::pair<std::uint64_t, std::string>;
+    std::map<place, std::uint64_t> names;
+    std::map<std::uint64_t, byte_buffer> data;
+    std::set<std::uint64_t> orphans;
+    std::vector<std::uint64_t> dirs{shora_fs::root};
+    auto name = [&]
+    {
+        const auto i = roll(40);
+        return std::string(i % 4 == 0 ? 250 : i % 4 == 1 ? 60 : 0, 'n') + std::to_string(i);
+    };
+    std::uint64_t handle = 0;
+    std::map<std::pair<std::uint64_t, std::uint64_t>, listing> open;
+    auto compare = [&](const shora_fs& fs)
+    {
+        auto found = fs.orphans();
+        std::ranges::sort(found);
+        check(std::ranges::equal(found, orphans), "model orphans");
+        for (const auto& [where, ino] : names)
+        {
+            const auto f = fs.lookup(where.second, where.first);
+            check(f && f->ino == ino && f->size == data.at(ino).size(), "model name");
+        }
+        for (const auto& [ino, bytes] : data)
+        {
+            const auto f = fs.stat(ino);
+            check(f && (f->parent == shora_fs::unlinked) == orphans.contains(ino), "model inode");
+            check(fs.read(ino, 0, bytes.size() + 1) == bytes, "model contents");
+        }
+    };
+    for (unsigned round = 0; round < 5; ++round)
+    {
+        {
+            auto array = round ? rig.open() : rig.create(20);
+            if (!round)
+            {
+                array->create_volume("view", 20);
+            }
+            shora_fs fs(
+                *array,
+                "view",
+                round ? shora_fs::mode::mount : shora_fs::mode::format,
+                round ? 0 : 384,
+                round ? 2 : 3
+            );
+            if (!round)
+            {
+                dirs.push_back(fs.mkdir("d1").ino);
+                dirs.push_back(fs.mkdir("d2", dirs.back()).ino);
+            }
+            auto media = std::make_shared<media_image>("scratch", 4_MiB);
+            if (buffered)
+            {
+                fs.enable_staging(std::make_shared<memory_device>(media, std::make_shared<simulation_scheduler>()));
+                fs.enable_append_batching(true);
+            }
+            open.clear();
+            for (unsigned i = 0; i < 400; ++i)
+            {
+                const auto dir = dirs[roll(dirs.size())];
+                const auto what = name();
+                const auto it = names.find({dir, what});
+                const auto op = roll(100);
+                if (op < 30)
+                {
+                    if (it == names.end())
+                    {
+                        const auto ino = fs.create(what, dir).ino;
+                        names[{dir, what}] = ino;
+                        data[ino] = {};
+                    }
+                }
+                else if (op < 55 && !data.empty())
+                {
+                    auto d = std::next(data.begin(), roll(data.size()));
+                    auto& old = d->second;
+                    const bool big = roll(4) == 0;
+                    const auto offset = big ? old.size() / 4096 * 4096 : roll(old.size() + 1);
+                    if (offset < 1_MiB)
+                    {
+                        const auto bytes = contents(big ? 128_KiB : 1 + roll(12000), random());
+                        fs.write(d->first, offset, bytes);
+                        old.resize(std::max<std::size_t>(old.size(), offset + bytes.size()));
+                        std::ranges::copy(bytes, old.begin() + offset);
+                    }
+                }
+                else if (op < 68)
+                {
+                    if (it != names.end())
+                    {
+                        const bool keep = roll(3);
+                        const auto ino = it->second;
+                        fs.unlink(what, dir, keep);
+                        names.erase(it);
+                        keep ? void(orphans.insert(ino)) : void(data.erase(ino));
+                    }
+                }
+                else if (op < 85 && !names.empty())
+                {
+                    const auto from = std::next(names.begin(), roll(names.size()));
+                    const auto ino = from->second;
+                    const bool keep = roll(3);
+                    const auto key = from->first;
+                    fs.rename(key.second, what, key.first, dir, keep);
+                    if (key != place{dir, what})
+                    {
+                        if (it != names.end())
+                        {
+                            const auto victim = it->second;
+                            keep ? void(orphans.insert(victim)) : void(data.erase(victim));
+                        }
+                        names.erase(key);
+                        names[{dir, what}] = ino;
+                    }
+                }
+                else if (op < 93 && !orphans.empty())
+                {
+                    const auto ino = *std::next(orphans.begin(), roll(orphans.size()));
+                    fs.reclaim(ino);
+                    orphans.erase(ino);
+                    data.erase(ino);
+                }
+                else if (op < 95)
+                {
+                    fs.open_directory(dir, ++handle);
+                    open[{dir, handle}] = snapshot(fs, dir);
+                }
+                else if (op < 97 && !open.empty())
+                {
+                    const auto o = std::next(open.begin(), roll(open.size()));
+                    fs.close_directory(o->first.first, o->first.second);
+                    open.erase(o);
+                }
+                else if (op < 98)
+                {
+                    fs.sync();
+                }
+                else if (op < 99)
+                {
+                    fs.collect();
+                }
+                if (i % 40 == 0)
+                {
+                    compare(fs);
+                    for (const auto& [h, want] : open)
+                    {
+                        verify(fs, h.first, h.second, want);
+                    }
+                }
+            }
+            compare(fs);
+            fs.sync();
+            array->checkpoint();
+        }
+        rig.restart();
+        {
+            auto array = rig.open(false);
+            check(shora_fs::fsck(*array, "view").clean(), "model fsck");
+            for (auto access : {shora_fs::mode::check, shora_fs::mode::bounded_check})
+            {
+                shora_fs cold(*array, "view", access);
+                compare(cold);
+                std::uint64_t live = 0;
+                for (const auto& d : data)
+                {
+                    live += cold.stat(d.first)->allocated;
+                }
+                check(cold.stats().live == live, "model live bytes");
+            }
+        }
+        rig.restart();
+    }
+}
 } // namespace
 
 void shorafs_directory_tests()
 {
+    for (unsigned seed = 1; seed <= 6; ++seed)
+    {
+        random_model(seed, seed % 2 && !per_request_durability);
+    }
     unlinked_files();
     interrupted_replacement();
     exercise(2);
