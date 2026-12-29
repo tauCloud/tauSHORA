@@ -140,6 +140,8 @@ void add_array_commands(std::vector<command>& commands)
             {
                 std::cout << "null";
             }
+            std::cout << R"(,"read_repair":)"
+                      << read_repair_json(array.read_stats(), array.group_info().config.members);
             std::cout << ",\"maintenance\":";
             if (auto job = array.maintenance_status())
             {
@@ -160,6 +162,18 @@ void add_array_commands(std::vector<command>& commands)
                           << ",\"checksum_entries\":" << stats->entries;
             }
             std::cout << "}\n";
+        },
+    });
+    commands.push_back({
+        {"native-clear-failing"},
+        [](const invocation& in) { return in.command == "native-clear-failing" && in.argc >= 4; },
+        [](const invocation& in)
+        {
+            const auto slot = small_number(in.argv[2]);
+            auto members = native_files(3, in.argc, in.argv, true);
+            stripe_array array(checkpoint_store::assemble(members.metadata), members.data);
+            array.clear_failing(slot);
+            array.close();
         },
     });
     commands.push_back({

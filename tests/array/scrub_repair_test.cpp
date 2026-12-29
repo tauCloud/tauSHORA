@@ -384,7 +384,7 @@ void scrub_repair_tests()
     invalidation();
 }
 
-void scrub_repair_cuts(unsigned layout)
+void scrub_repair_cuts(unsigned layout, bool background)
 {
     const auto config = configs.at(layout);
     v9_rig base(config, 5, 16_MiB, geometry);
@@ -409,11 +409,27 @@ void scrub_repair_cuts(unsigned layout)
         // Erase one half of each mirror pair, one data shard, or data plus Q.
         damage(base, source, 0, layout == 0 ? 3U : layout == 1 ? 1U : 9U);
     }
+    const auto repair = [&](stripe_array& a)
+    {
+        if (!background)
+        {
+            a.begin_maintenance(scrub, fast);
+            check(finish(a).repaired_zones == 1, "fault-free repair");
+            return;
+        }
+        verify_files(a, expected);
+        check(a.read_stats().repair_depth == 1, "reads queue one band");
+        for (unsigned n = 0; n < 64 && a.read_repair_pending(); ++n)
+        {
+            a.tick();
+            std::this_thread::sleep_for(std::chrono::microseconds(300));
+        }
+        check(!a.read_repair_pending() && a.read_stats().repairs[0].repaired == 1, "read repair finished");
+    };
     v9_rig reference(base);
     auto control = reference.open();
     const auto first = reference.metadata.scheduler->events;
-    control->begin_maintenance(scrub, fast);
-    check(finish(*control).repaired_zones == 1, "fault-free repair");
+    repair(*control);
     const auto last = reference.metadata.scheduler->events;
     check(first < last && !reference.media[0]->zones[source].wp, "includes reclamation after publication");
 
@@ -427,8 +443,7 @@ void scrub_repair_cuts(unsigned layout)
             bool cut = false;
             try
             {
-                a->begin_maintenance(scrub, fast);
-                finish(*a);
+                repair(*a);
             }
             catch (const power_cut_event&)
             {
@@ -457,7 +472,7 @@ void scrub_repair_cuts(unsigned layout)
               << config.name() << '\n';
 }
 
-void scrub_repair_files()
+void scrub_repair_files(bool background)
 {
     for (auto config : configs)
     {
@@ -484,20 +499,46 @@ void scrub_repair_files()
             const auto old = a->zone_bands()[0];
             damage(rig, old, 2, 1);
             fs_jobs jobs(fs);
-            jobs.begin_scrub(fast);
-            check(!jobs.step() && jobs.status().repair_kib_per_second == fast, "mounted repair");
-            check(!jobs.step(unit), "reserve repair spare");
-            std::this_thread::sleep_for(a->maintenance_delay());
-            check(!jobs.step(unit), "first stripe copied");
+            if (background)
+            {
+                check(fs.read(stable, 0, files.at("stable").size()) == files.at("stable"), "read and queue");
+                check(a->read_stats().repair_depth == 1, "one live file repair");
+                a->step_read_repair();
+                a->step_read_repair();
+                std::this_thread::sleep_for(std::chrono::milliseconds(1));
+                a->step_read_repair();
+            }
+            else
+            {
+                jobs.begin_scrub(fast);
+                check(!jobs.step() && jobs.status().repair_kib_per_second == fast, "mounted repair");
+                check(!jobs.step(unit), "reserve repair spare");
+                std::this_thread::sleep_for(a->maintenance_delay());
+                check(!jobs.step(unit), "first stripe copied");
+            }
+            check(
+                std::ranges::any_of(rig.media[0]->zones, [](const auto& z) { return z.wp == unit; }),
+                "partial copy before GC"
+            );
             const auto patch = model(unit, 383);
             fs.write(changing, unit, patch);
             std::ranges::copy(patch, files.at("changing").begin() + unit);
             fs.sync();
             check(fs.collect() && fs.stats().relocated, "GC between repair quanta");
-            for (unsigned n = 0; n < 256 && jobs.status().type != fs_job_status::kind::idle; ++n)
+            const auto pending = [&]
+            { return background ? a->read_repair_pending() : jobs.status().type != fs_job_status::kind::idle; };
+            for (unsigned n = 0; n < 256 && pending(); ++n)
             {
-                std::this_thread::sleep_for(a->maintenance_delay());
-                jobs.step(unit);
+                if (background)
+                {
+                    std::this_thread::sleep_for(std::chrono::microseconds(300));
+                    a->step_read_repair();
+                }
+                else
+                {
+                    std::this_thread::sleep_for(a->maintenance_delay());
+                    jobs.step(unit);
+                }
                 if (n < 4)
                 {
                     const auto next = model(unit, 91 + n);
@@ -506,12 +547,17 @@ void scrub_repair_files()
                 }
             }
             fs.sync();
-            const auto report = a->maintenance_report();
-            check(
-                report.resolved() && report.repaired_zones == 1 && a->zone_bands()[0] != old,
-                "repair published during collection and writes"
-            );
-            check(fs.affected_files(report).ranges.at(0).ino == stable, "repair finding still names its owner");
+            check(!pending() && a->zone_bands()[0] != old, "repair published during collection and writes");
+            if (background)
+            {
+                check(a->read_stats().repairs[0].repaired == 1, "background copy credited");
+            }
+            else
+            {
+                const auto report = a->maintenance_report();
+                check(report.resolved() && report.repaired_zones == 1, "completed scrub");
+                check(fs.affected_files(report).ranges.at(0).ino == stable, "repair finding still names its owner");
+            }
         }
         a.reset();
         rig.restart();

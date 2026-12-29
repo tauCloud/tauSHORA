@@ -146,6 +146,8 @@ void stripe_array::begin_maintenance(stripe_maintenance_kind kind, std::uint32_t
         initial.complete = false;
         store_.scrub();
     }
+    // An operator job takes the single spare from speculative read repair.
+    drop_scratch();
     sync_->job_reconciled = false;
     maintenance_ = stripe_maintenance{kind, store_.membership_epoch(), 0, false, repair_kib_per_second};
     repair_due_ = {};
@@ -237,6 +239,19 @@ void stripe_array::abandon_repair(maintenance_scan& scan)
     sync_->job_reconciled = false;
 }
 
+namespace
+{
+std::uint32_t member_mask(std::span<const std::uint32_t> missing)
+{
+    std::uint32_t mask = 0;
+    for (auto member : missing)
+    {
+        mask |= 1U << member;
+    }
+    return mask;
+}
+} // namespace
+
 void stripe_array::copy_repair_stripe(const zone_mapping& source, maintenance_scan& scan)
 {
     // Recheck under the same pins as the write. The earlier scan only
@@ -245,7 +260,11 @@ void stripe_array::copy_repair_stripe(const zone_mapping& source, maintenance_sc
     std::vector<byte_buffer> shards;
     const auto stripe = scan.cursor++;
     scrub_stripe(source, stripe, probe, scan.report, &shards);
-    if (shards.empty())
+    if (!maintenance_ && !probe.missing.empty())
+    {
+        read_damage(source, stripe, member_mask(probe.missing));
+    }
+    if (shards.empty() || sync_->repairs.failing)
     {
         abandon_repair(scan);
         return;
@@ -256,13 +275,25 @@ void stripe_array::copy_repair_stripe(const zone_mapping& source, maintenance_sc
     }
     catch (const error& e)
     {
-        if (e.code != errc::corrupt)
+        // Automatic repair can encounter a persistently unreadable
+        // destination. Only disposable scratch has been written here.
+        if (e.code != errc::corrupt && (maintenance_ || (e.code != errc::io && e.code != errc::unavailable)))
         {
             throw;
         }
         // A failed readback is not damage to the mapped source.
         abandon_repair(scan);
     }
+}
+
+void stripe_array::install_repair(std::uint32_t index, const maintenance_scan& scan)
+{
+    install_band(index, scan.scratch, band_allocator::scratch_owner);
+    const std::scoped_lock lock(*zones_[index].lock);
+    zones_[index].ready_band = no_band;
+    zones_[index].finished_band = no_band;
+    unmark_remap(index);
+    sync_->job_reconciled = false;
 }
 
 bool stripe_array::step_maintenance(std::size_t max_bytes)
@@ -298,6 +329,15 @@ bool stripe_array::try_step_maintenance(std::size_t max_bytes, bool& blocked)
     {
         return false;
     }
+    return advance_maintenance(job, max_bytes, blocked, false);
+}
+
+// A read repair borrows only the volatile band cursor. Its publication
+// carries no maintenance suffix and cannot advance an operator job.
+bool stripe_array::advance_maintenance(stripe_maintenance& job, std::size_t max_bytes, bool& blocked, bool background)
+{
+    scrub_report empty;
+    auto& previous = background ? empty : maintenance_report_;
     try
     {
         auto index = job.zone;
@@ -324,7 +364,7 @@ bool stripe_array::try_step_maintenance(std::size_t max_bytes, bool& blocked)
         if (!maintenance_scan_)
         {
             maintenance_scan_ = maintenance_scan{index, source.band, no_band, source.generation, stripe_count(source)};
-            maintenance_scan_->report = maintenance_report_;
+            maintenance_scan_->report = previous;
             if (job.kind == stripe_maintenance_kind::rebalance && stripe_count(source) != 0)
             {
                 // Scratch is never durably owned before the relocation commits (B1). A remap has priority on the
@@ -341,6 +381,12 @@ bool stripe_array::try_step_maintenance(std::size_t max_bytes, bool& blocked)
         }
         auto& scan = *maintenance_scan_;
         const bool repair = job.repair_kib_per_second != 0;
+        if (repair && sync_->repairs.failing && scan.scratch != no_band)
+        {
+            drop_scratch();
+            sync_->job_reconciled = false;
+            return false;
+        }
         const auto end = std::min(scan.stripes, scan.cursor + max_bytes / unit_);
         if (scan.scratch != no_band && !scan.verifying)
         {
@@ -398,7 +444,7 @@ bool stripe_array::try_step_maintenance(std::size_t max_bytes, bool& blocked)
             return true;
         };
         // Do not leave a verified replacement waiting on the final index walk.
-        if (repair && scan.verifying && !scan.cursor && index + 1 == zone_count_ && scan_tree())
+        if (!background && repair && scan.verifying && !scan.cursor && index + 1 == zone_count_ && scan_tree())
         {
             return false;
         }
@@ -422,6 +468,14 @@ bool stripe_array::try_step_maintenance(std::size_t max_bytes, bool& blocked)
             else if (scrub)
             {
                 scrub_stripe(checked, scan.cursor, probe, scan.report);
+                if (background && !probe.missing.empty())
+                {
+                    read_damage(source, scan.cursor, member_mask(probe.missing));
+                    if (sync_->repairs.failing)
+                    {
+                        return false;
+                    }
+                }
             }
             else
             {
@@ -435,11 +489,11 @@ bool stripe_array::try_step_maintenance(std::size_t max_bytes, bool& blocked)
         const auto shard_errors = [&](damage_kind kind)
         {
             const auto k = static_cast<std::size_t>(kind);
-            return scan.report.counts[k] - maintenance_report_.counts[k];
+            return scan.report.counts[k] - previous.counts[k];
         };
         const auto damaged = shard_errors(damage_kind::data_shard) + shard_errors(damage_kind::parity);
-        if (repair && scan.scratch == no_band && damaged && scan.report.unrepairable == maintenance_report_.unrepairable
-            && scan.report.failed_zones == maintenance_report_.failed_zones)
+        if (repair && !sync_->repairs.failing && scan.scratch == no_band && damaged
+            && scan.report.unrepairable == previous.unrepairable && scan.report.failed_zones == previous.failed_zones)
         {
             if (reading)
             {
@@ -462,9 +516,26 @@ bool stripe_array::try_step_maintenance(std::size_t max_bytes, bool& blocked)
             scan.cursor = 0;
             // Count the fresh copy pass once, including any newly failed
             // source shards. The preliminary pass is still tentative.
-            scan.report = maintenance_report_;
+            scan.report = previous;
             pace_repair(job.repair_kib_per_second);
             return false;
+        }
+        if (background)
+        {
+            using outcome = concurrency::repair_queue::outcome;
+            auto& q = sync_->repairs;
+            auto result =
+                scan.report.unrepairable || scan.report.failed_zones ? outcome::unrepairable : outcome::dropped;
+            if (scan.scratch != no_band)
+            {
+                install_repair(index, scan);
+                publish();
+                result = outcome::repaired;
+                q.cleanup = true;
+            }
+            maintenance_scan_.reset();
+            q.retire(result);
+            return true;
         }
         if (format_version_ == native_format_version_v9 && scan.scratch == no_band)
         {
@@ -505,13 +576,7 @@ bool stripe_array::try_step_maintenance(std::size_t max_bytes, bool& blocked)
         if (scan.scratch != no_band)
         {
             // The source band stays durably owned until this publication commits (B1).
-            install_band(index, scan.scratch, band_allocator::scratch_owner);
-            if (repair)
-            {
-                const std::scoped_lock lock(*zones_[index].lock);
-                unmark_remap(index);
-            }
-            sync_->job_reconciled = false;
+            install_repair(index, scan);
         }
         if (finished)
         {

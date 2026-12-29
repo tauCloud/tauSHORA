@@ -231,6 +231,19 @@ mount advances any existing unpaused job even without a socket. A read-only
 mount can inspect progress. The client sends a command once. After a timeout,
 inspect state before deciding whether a retry is appropriate.
 
+`status` and the unmount report include `read_repair` with queue depth,
+limit, rewrite KiB/s per member (default 16384) and one row per member.
+`findings` counts observations including retries. `queued`, `repaired`,
+`dropped` and `unrepairable` track work by zone. The counters start at
+assembly. Read repair runs independently of the operator job.
+
+Check a `failing` member and replace it if necessary. The
+[read error limit](durability.md#media-damage) suspends band repair.
+To clear slot zero, run `shora fs admin "$socket" clear-failing 0`.
+Unmounted, check `shora native-inspect a b c d` and use
+`shora native-clear-failing 0 a b c d`. Run a repairing scrub after
+clearing all affected slots to cover discarded work.
+
 After `status` returns `idle`, save `scrub-report` before unmount. The
 [report](durability.md#what-normal-reads-check-and-what-scrub-checks) includes
 up to 64 intersections with live file extents on this volume. Each range names

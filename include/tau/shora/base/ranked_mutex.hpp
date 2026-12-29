@@ -111,6 +111,7 @@ public:
     ~ranked_shared_mutex() = default;
 
     void lock();
+    bool try_lock();
     void unlock();
     void lock_shared();
     void unlock_shared();

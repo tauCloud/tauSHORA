@@ -106,6 +106,18 @@ void ranked_shared_mutex::lock()
     writer_ = true;
 }
 
+bool ranked_shared_mutex::try_lock()
+{
+    const std::unique_lock lock(mutex_, std::try_to_lock);
+    if (!lock || writer_ || waiting_writers_ || active_readers_)
+    {
+        return false;
+    }
+    writer_ = true;
+    detail::rank_record(rank_, this);
+    return true;
+}
+
 void ranked_shared_mutex::unlock()
 {
     detail::rank_release(this);

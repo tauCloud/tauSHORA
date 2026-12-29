@@ -156,6 +156,9 @@ struct array_options
     std::uint32_t readahead_streams = 16;
     std::uint64_t readahead_window = 8_MiB;
     std::uint64_t read_inflight_bytes = 64_MiB;
+    // Per member. The background worker charges one unit before every copy.
+    std::uint32_t read_repair_kib_per_second = 16384;
+    std::chrono::milliseconds read_failure_window{60000};
     // Tests only: called at named points of the lock split, on the thread that reaches them, so a test
     // can hold a thread there. "reclaim.claimed" (band; the band is pinned, no lock held),
     // "reclaim.finishing" (band; a full zone's band about to be pinned for its finish, no lock held),
@@ -305,7 +308,13 @@ struct stripe_concurrency_stats
     std::uint64_t stripe_pressure_drains = 0, stripe_timed_drains = 0;
 };
 
-// Counters of the read path (RFC 0023 8, S1-15), cumulative over the array's life except cached_bytes.
+struct member_repair_stats
+{
+    std::uint64_t findings = 0, queued = 0, repaired = 0, dropped = 0, unrepairable = 0;
+    bool failing = false;
+};
+
+// Counters of the read path (RFC 0023 8, S1-15). Member slots are in roster order.
 struct stripe_read_stats
 {
     std::uint64_t member_reads = 0;     // member read requests issued, read-ahead included
@@ -316,6 +325,8 @@ struct stripe_read_stats
         0;                     // stripes decoded with parity or the other copy after a CRC mismatch or a missing member
     std::uint64_t retries = 0; // zone reads redone after a racing reset or band change (6.2)
     std::uint64_t cached_bytes = 0; // what the stripe cache holds now
+    std::array<member_repair_stats, 10> repairs{};
+    std::uint32_t repair_depth = 0, repair_kib_per_second = 0;
 };
 
 // The asynchronous array API (RFC 0023 7.5, S1-12a).
@@ -519,6 +530,12 @@ public:
     stripe_concurrency_stats concurrency_stats() const;
     io::queue_counts queues_created();
     stripe_read_stats read_stats() const;
+    static constexpr std::size_t repair_queue_limit = 16;
+    static constexpr std::size_t read_failure_limit = 8;
+    // Inline executors call tick() or offer a single idle turn directly.
+    bool read_repair_pending() const;
+    void step_read_repair();
+    void clear_failing(std::uint32_t member);
     // Commits first (a FLUSH), so it checks durable state only (4.7.4).
     // Strict callers still get an exception after the pass.
     void scrub();
@@ -822,6 +839,9 @@ private:
     std::chrono::steady_clock::time_point repair_due_{};
     void pace_repair(std::uint32_t kib_per_second);
     void abandon_repair(maintenance_scan& scan);
+    void install_repair(std::uint32_t index, const maintenance_scan& scan);
+    bool advance_maintenance(stripe_maintenance& job, std::size_t max_bytes, bool& blocked, bool background);
+    void read_damage(const zone_mapping& source, std::size_t stripe, std::uint32_t members, bool lost = false) const;
     void copy_repair_stripe(const zone_mapping& source, maintenance_scan& scan);
     physical_geometry geometry_;
     std::uint32_t physical_zones_ = 0, unit_ = 0;

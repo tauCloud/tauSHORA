@@ -618,6 +618,7 @@ void stripe_array::commit_loop()
 {
     std::unique_lock lock(sync_->pending);
     auto& s = *sync_;
+    auto repair_check = concurrency::time_point{};
     for (;;)
     {
         // Staged completions alone give a spontaneous capture nothing to record.
@@ -671,7 +672,24 @@ void stripe_array::commit_loop()
         }
         if (!due)
         {
+            const bool repair = !s.remaps && read_repair_pending();
+            if (repair && now >= repair_check)
+            {
+                lock.unlock();
+                try
+                {
+                    step_read_repair();
+                }
+                catch (...)
+                {
+                    poison();
+                }
+                lock.lock();
+                repair_check = std::chrono::steady_clock::now() + std::chrono::milliseconds(1);
+                continue;
+            }
             auto until = pending ? due_at : std::chrono::steady_clock::time_point::max();
+            until = repair ? std::min(until, repair_check) : until;
             until = staged ? std::min(until, s.stale_check) : until;
             until = s.remaps != 0 ? std::min(until, s.remap_check) : until;
             if (until != std::chrono::steady_clock::time_point::max())

@@ -376,11 +376,30 @@ Multiple metadata copies on one HDD do not add member-failure protection.
 
 ### Media damage
 
-Every sealed shard has a CRC32C recorded when its stripe is sealed and made durable with it. A read
-that finds a mismatch reconstructs the stripe from the other shards and checks the result against
-every other shard present; RAID0 fails the read. Damage beyond the redundancy is an explicit error
-(`errc::corrupt` or `errc::unavailable`). Reads and reporting scrub leave the damaged shard in place.
-For explicit offline repair see [physical media checks](shorafs-operations.md#physical-media-first).
+Each sealed shard has a durable CRC32C. On a mismatch or member read error,
+the reader reconstructs from the other shards and checks surviving redundancy.
+RAID0 and damage beyond the redundancy fail the read. Reporting scrub leaves
+the damage in place. For offline repair see [physical media checks](shorafs-operations.md#physical-media-first).
+
+On an ordinary writable array, reads queue suspect bands without waiting for
+repair. Up to 16 distinct zones can wait, including the one being copied.
+Entries identify the generation and band. A reset or move makes an entry
+stale. A full queue drops new entries. Read-only assemblies, rebuild and
+write-log mounts do not run read repair.
+
+The worker uses the same checks, spare and publication order as repairing
+scrub below. A clean retry needs no rewrite. A failed copy leaves the source
+mapped and suppresses immediate retries of that zone. Losing the queue on
+close or power loss is safe. A later read or scrub rediscovers live damage.
+
+Eight different stripe locations on one member within 60 seconds mark
+that slot failing. Repeated observations at one location refresh its time.
+This includes source reads during automatic repair. Every relocation writes
+all members, so read repair stops and repairing scrub skips further copies
+until the [operator clears the flag](shorafs-operations.md#mounted-jobs).
+The flag takes effect immediately. The next checkpoint, including one issued
+by the idle worker, makes it durable. A cut before then can lose a new flag.
+The observation window and counters are volatile.
 
 A [repairing scrub](rfcs/0009-native-scrub-and-relocation-jobs.md#repairing-sealed-stripes)
 can relocate a damaged sealed band. It checks every stripe first. Reads bypass
@@ -427,8 +446,8 @@ that operation. The default assembly policy above is unchanged.
 
 ## What normal reads check, and what scrub checks
 
-A **normal read** reads the data shards it needs and checks each against its CRC. It never reads or
-re-encodes parity (RFC 0023 5.5). A shard that matches its CRC holds the bytes that were sealed, and
+A **normal read** reads the data shards it needs and checks each against its CRC.
+Only a degraded read needs the other shards (RFC 0023 5.5). A shard that matches its CRC holds the bytes that were sealed, and
 the contract promises only those. Damage that leaves the CRC matching (probability 2⁻³² for random
 damage) passes a normal read.
 

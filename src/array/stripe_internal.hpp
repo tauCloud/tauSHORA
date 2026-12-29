@@ -71,6 +71,7 @@ inline constexpr std::uint32_t native_format_version = 8;
 inline constexpr std::uint32_t native_format_version_v9 = 9;
 inline constexpr std::uint32_t feature_compact_tails = 1U << 0;
 inline constexpr std::uint32_t feature_rotate = 1U << 1;
+inline constexpr unsigned failing_shift = 16; // One bit per roster slot in the native checkpoint.
 // Journal region bounds (3.2): 1 MiB aligned, default clamp(free / 4, 4 MiB, 1 GiB).
 inline constexpr std::uint64_t journal_alignment = 1_MiB;
 inline constexpr std::uint64_t journal_min_bytes = 4_MiB;
@@ -431,6 +432,56 @@ struct stripe_array::concurrency
     std::mutex retention;
     std::atomic<std::uint32_t> retained{no_band};
 
+    // Unranked leaf. Never take an array lock, allocate or issue I/O under it.
+    struct repair_queue
+    {
+        struct location
+        {
+            std::uint32_t zone = no_band, band = no_band;
+            std::uint64_t generation = 0;
+            bool operator==(const location&) const = default;
+        };
+
+        struct finding
+        {
+            location source;
+            std::size_t stripe = 0;
+            std::chrono::steady_clock::time_point seen{};
+            bool rejected = false;
+        };
+
+        struct member
+        {
+            member_repair_stats stats;
+            std::array<finding, read_failure_limit> recent{};
+            void reject(location source);
+        };
+
+        struct entry
+        {
+            location source;
+            std::uint32_t members = 0;
+        };
+
+        std::mutex mutex;
+        std::array<entry, repair_queue_limit> queue{};
+        std::size_t size = 0;
+        std::array<member, 10> slots{};
+        std::atomic<bool> pending{false};
+        std::atomic<std::uint32_t> failing{0};
+        std::uint32_t certified = 0; // L4, last checkpoint
+        bool cleanup = false;        // L3d, reclaim after publication or abandonment
+
+        enum class outcome
+        {
+            repaired,
+            dropped,
+            unrepairable
+        };
+        void retire(outcome result);
+        void discard();
+    } repairs;
+
     // L8 (journal_pending) and what it guards.
     ranked_mutex pending{lock_rank::journal_pending};
     // Large index contexts admitted but not yet installed. Concurrent writes to the same index
@@ -789,6 +840,32 @@ public:
         }
     }
 
+    bool admitted = true;
+
+    // Opportunistic work must never drain a request, wait for an issuer
+    // or get ahead of foreground callers waiting on the previous section.
+    exclusive_section(const stripe_array& array, std::try_to_lock_t)
+        : sync_(*array.sync_)
+        , jobs_(sync_.jobs, std::try_to_lock)
+        , commit_(sync_.commit, std::defer_lock)
+        , state(sync_.state, std::defer_lock)
+    {
+        admitted = false;
+        if (!jobs_ || !commit_.try_lock() || !state.try_lock())
+        {
+            return;
+        }
+        const std::unique_lock lock(sync_.pending, std::try_to_lock);
+        if (!lock || sync_.operations || sync_.waiting || sync_.staged || sync_.remaps || sync_.admission_closed
+            || sync_.stats.resets_queued != sync_.stats.resets_done || sync_.stop)
+        {
+            state.unlock();
+            return;
+        }
+        sync_.admission_closed = true;
+        admitted = true;
+    }
+
     exclusive_section(const exclusive_section&) = delete;
     exclusive_section& operator=(const exclusive_section&) = delete;
     exclusive_section(exclusive_section&&) = delete;
@@ -796,7 +873,10 @@ public:
 
     ~exclusive_section()
     {
-        reopen();
+        if (admitted)
+        {
+            reopen();
+        }
     }
 
 private:

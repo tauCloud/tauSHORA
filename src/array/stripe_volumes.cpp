@@ -268,10 +268,6 @@ std::function<byte_buffer()> stripe_array::prepare_stripe_read(
     {
         return {};
     }
-    if (store_.config().layout == raid_layout::stripe)
-    {
-        return fetch;
-    }
     return [this, id, lba, sectors, fetch = std::move(fetch)]
     {
         try
@@ -331,6 +327,25 @@ std::function<byte_buffer()> stripe_array::record_read(
             return {};
         }
         const auto expected = stripe_checksums(zone, stripe).at(member);
+        auto verified = [this, dev, base, expected, zone, stripe, member]
+        {
+            const operation request(*this);
+            require(unchanged(zone.logical, zone), errc::unavailable, "prepared read moved");
+            try
+            {
+                auto shard = dev->read(base, unit_);
+                require(shard.size() == unit_ && crc32c(shard) == expected, errc::corrupt, "invalid native data shard");
+                return shard;
+            }
+            catch (const error& e)
+            {
+                if (e.code == errc::io || e.code == errc::corrupt || e.code == errc::unavailable)
+                {
+                    read_damage(zone, stripe, 1U << member, !store_.config().parity());
+                }
+                throw;
+            }
+        };
         if (reads_->limit >= unit_ && bytes < unit_)
         {
             // Through the stripe cache, keyed and checked like any read's (S1-15).
@@ -341,17 +356,12 @@ std::function<byte_buffer()> stripe_array::record_read(
             {
                 ++batch->planned.at(member);
             }
-            return [reads = reads_, dev, key, base, unit = unit_, expected, within, bytes]
+            return [reads = reads_, verified, key, expected, within, bytes]
             {
                 byte_buffer out(bytes);
                 if (!reads->lookup(key, expected, within, out))
                 {
-                    auto shard = dev->read(base, unit);
-                    require(
-                        shard.size() == unit && crc32c(shard) == expected,
-                        errc::corrupt,
-                        "invalid native data shard"
-                    );
+                    auto shard = verified();
                     reads->insert(key, expected, shard);
                     std::copy_n(shard.begin() + static_cast<std::ptrdiff_t>(within), bytes, out.begin());
                 }
@@ -362,14 +372,9 @@ std::function<byte_buffer()> stripe_array::record_read(
         {
             ++batch->planned.at(member);
         }
-        return [dev, base, within, bytes, unit = unit_, expected]
+        return [verified, within, bytes]
         {
-            auto shard = dev->read(base, unit);
-            require(
-                shard.size() == unit && crc32c(shard) == expected,
-                errc::corrupt,
-                "native data shard failed verification"
-            );
+            auto shard = verified();
             const auto part = std::span(shard).subspan(within, bytes);
             return byte_buffer(part.begin(), part.end());
         };

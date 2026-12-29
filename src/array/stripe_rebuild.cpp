@@ -254,6 +254,7 @@ void stripe_array::begin_replacement(
         maintenance_.reset();
         maintenance_report_.complete = false;
         drop_scratch();
+        sync_->repairs.discard();
         leases_ = std::move(next_leases);
         rebuild_ = std::move(job);
         sync_->job_reconciled = false;

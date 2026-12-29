@@ -99,7 +99,7 @@ private:
             // consecutive slices of the same victim.
             const auto before = activity_;
             const bool busy = fs.staging_busy() || more;
-            auto interval = std::chrono::milliseconds(busy ? 1 : 25);
+            auto interval = std::chrono::milliseconds(busy || fs.array_.read_repair_pending() ? 1 : 25);
             wake_.wait_for(
                 lock,
                 stop,
@@ -134,6 +134,7 @@ private:
             {
                 // Staging must make progress even during continuous foreground
                 // traffic. Never let an unsuccessful drain look like idle GC.
+                const bool appending = !fs.appending_.empty();
                 if (!busy && before == activity_)
                 {
                     fs.drain_append();
@@ -143,6 +144,12 @@ private:
                 {
                     gc_turn = true;
                     continue;
+                }
+                // Offer one idle turn after age-based writeback. Do not
+                // combine a repair with an append drain or collection.
+                if (!handoff && !busy && !appending && checked_ == fs.transaction_ && fs.array_.read_repair_pending())
+                {
+                    fs.array_.step_read_repair();
                 }
             }
             catch (...)

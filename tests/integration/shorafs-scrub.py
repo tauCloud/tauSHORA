@@ -36,10 +36,10 @@ def exercise(binary, root, layout, dispatch):
     run(fs, "mkfs", "files", "--format", 3, "--metadata-pages", 128, *members)
 
     @contextmanager
-    def mount():
+    def mount(trace=None):
         flags = ["--admin", str(endpoint)]
         if dispatch:
-            with packets["dispatch"](binary / "shorafs_dispatch", members) as send:
+            with packets["dispatch"](binary / "shorafs_dispatch", members, trace=trace) as send:
                 packets["initialize"](send)
                 yield send
         else:
@@ -154,11 +154,82 @@ def exercise(binary, root, layout, dispatch):
     run(cli, "native-job-start", "repair", 8192, *members)
     again = json.loads(run(cli, "native-job-resume", *members, status=int(not good)).stdout)
     require(again["errors"] == cold["errors"] and not again["repaired_zones"], again)
-    if not dispatch and good:
-        with mount():
-            for name, data in model.items():
+    def compare(send):
+        for name, data in model.items():
+            if send:
+                packets["compare"](send, packets["opened"](send, name.encode()), data)
+            else:
                 require((point / name).read_bytes() == data, "incorrect cold file contents")
-    print("PASS", layout, "three files, repair and cold repeat", flush=True)
+
+    def demand_repair(count):
+        # Previous copies of this shard have a bad first byte. Start at
+        # the only intact copy and damage consecutive member stripes.
+        image = first.read_bytes()
+        pos = image.rfind(model["alpha"][:4096])
+        require(pos >= 16 << 20, "missing relocated shard")
+        with first.open("r+b") as f:
+            for i in range(count):
+                offset = pos + i * 4096
+                f.seek(offset)
+                f.write(bytes([image[offset] ^ 1]))
+        def checkpoint():
+            with first.open("rb") as f:
+                f.seek(2 * 4096)  # emulator labels
+                return f.read(2 * (256 << 10))
+
+        trace = bytearray()
+        with mount(trace) as send:
+            before = checkpoint()
+            compare(send)
+            deadline = time.monotonic() + 45
+            if send:
+                # The packet harness has no admin socket. Only the idle
+                # worker can change a checkpoint bank during these reads.
+                # The next request waits for that publication to finish.
+                while checkpoint() == before:
+                    require(time.monotonic() < deadline, "worker did not publish")
+                    time.sleep(.05)
+                compare(send)
+            else:
+                while True:
+                    status = admin("status")["read_repair"]
+                    member = status["members"][0]
+                    if not status["depth"] and (member["repaired"] or member["failing"]):
+                        break
+                    require(time.monotonic() < deadline, status)
+                    time.sleep(.02)
+                if count == 8:
+                    cleared = admin("clear-failing", 0)
+                    require(not cleared["read_repair"]["members"][0]["failing"], cleared)
+        if dispatch:
+            status = json.loads(trace.splitlines()[-1])["read_repair"]
+            member = status["members"][0]
+        require(status["limit"] == 16 and not status["depth"] and status["kib_per_second"] == 16384, status)
+        require(member["findings"] >= count and member["queued"] == 1, status)
+        require(member["repaired"] == int(count == 1) and member["failing"] == (count == 8), status)
+        if count == 8:
+            require(member["dropped"] and not member["unrepairable"], status)
+
+    def failing():
+        return json.loads(run(cli, "native-inspect", *members).stdout)["read_repair"]["members"][0]["failing"]
+
+    if good:
+        demand_repair(1)
+        run(cli, "native-scrub", *members)
+        if layout == "raid5":
+            demand_repair(8)
+            require(json.loads(run(cli, "native-scrub", *members, status=1).stdout)["errors"] == 8,
+                    "suspended repair changed the source")
+            if dispatch:
+                require(failing(), "failing slot was forgotten")
+                run(cli, "native-clear-failing", 0, *members)
+            require(not failing(), "operator clear was forgotten")
+            run(cli, "native-job-start", "repair", 8192, *members)
+            run(cli, "native-job-resume", *members)
+            run(cli, "native-scrub", *members)
+        with mount() as send:
+            compare(send)
+    print("PASS", layout, "three files, scrub, reads and cold repeat", flush=True)
 
 
 if __name__ == "__main__":

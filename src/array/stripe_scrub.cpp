@@ -28,6 +28,7 @@ void stripe_array::scrub_stripe(
     const auto& config = store_.config();
     const auto start = stripe * stripe_bytes();
     const auto number = static_cast<std::uint32_t>(stripe);
+    probe.missing.clear();
     const auto sums = try_or_none([&] { return stripe_checksums(zone, stripe); });
     if (!sums)
     {
@@ -45,7 +46,6 @@ void stripe_array::scrub_stripe(
         );
         return;
     }
-    probe.missing.clear();
     bool verified = false;
     try
     {

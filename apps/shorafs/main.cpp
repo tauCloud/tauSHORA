@@ -2578,6 +2578,8 @@ int main(int argc, char** argv)
                 const auto tree = fs.tree_stats();
                 auto r = external ? external->stats() : record_cache::statistics{};
                 begin_report(frontend, options);
+                std::cerr << R"(,"read_repair":)"
+                          << cli::read_repair_json(array.read_stats(), array.group_info().config.members);
                 if (fs.format_version() == 4)
                 {
                     std::cerr << R"(,"used":)" << p.used << R"(,"kept_history":)" << p.kept_history

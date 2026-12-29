@@ -98,13 +98,15 @@ std::string fs_admin::status()
     using kind = fs_job_status::kind;
     const auto* const name = job.type == kind::idle ? "idle" : job.type == kind::scrub ? "scrub" : "rebuild";
     const auto zones = array_.report_volume(volume_);
+    const auto roster = array_.group_info();
     const auto index = array_.index_stats("fs/" + volume_);
     std::ostringstream out;
     out << std::boolalpha << R"({"volume":)" << json_quote(volume_) << R"(,"fs_format":)" << fs_.format_version()
-        << R"(,"roster":)" << roster_json(array_.group_info()) << R"(,"job":)" << json_quote(name) << R"(,"paused":)"
-        << job.paused << R"(,"repair_kib_per_second":)" << job.repair_kib_per_second << R"(,"enrolling":)"
-        << job.enrolling << R"(,"writable":)" << job.writable << R"(,"failed":)" << job.failed << R"(,"zone":)"
-        << job.zone << R"(,"zones":)" << job.zones << R"(,"copied_bytes":)" << job.copied_bytes << R"(,"volume_zones":)"
+        << R"(,"read_repair":)" << read_repair_json(array_.read_stats(), roster.config.members) << R"(,"roster":)"
+        << roster_json(roster) << R"(,"job":)" << json_quote(name) << R"(,"paused":)" << job.paused
+        << R"(,"repair_kib_per_second":)" << job.repair_kib_per_second << R"(,"enrolling":)" << job.enrolling
+        << R"(,"writable":)" << job.writable << R"(,"failed":)" << job.failed << R"(,"zone":)" << job.zone
+        << R"(,"zones":)" << job.zones << R"(,"copied_bytes":)" << job.copied_bytes << R"(,"volume_zones":)"
         << zones.size() << R"(,"capacity_bytes":)"
         << checked_mul(zones.size(), checked_mul(zones.front().capacity, array_.block_size()))
         << R"(,"metadata_pages":)" << index.total_pages << R"(,"dirty":)" << staging.dirty << R"(,"drained":)"
@@ -122,7 +124,7 @@ std::string fs_admin::command(const std::vector<std::string>& args)
     {
         require(args.size() == 2, errc::invalid, "expected stripe-reads without arguments");
         // The lifetime counters and cache gauge are sampled independently.
-        // This path takes only the read cache's own short lock.
+        // This path takes only the cache and repair queue leaf locks.
         const auto begin = monotonic_ns();
         const auto r = array_.read_stats();
         const auto end = monotonic_ns();
@@ -153,7 +155,9 @@ std::string fs_admin::command(const std::vector<std::string>& args)
     }
     const bool replace = op == "replace";
     const bool repair = op == "scrub-repair";
-    require(op == "grow" || args.size() == (replace ? 4U : repair ? 3U : 2U), errc::invalid, "invalid argument count");
+    const bool clear = op == "clear-failing";
+    const auto count = replace ? 4U : repair || clear ? 3U : 2U;
+    require(op == "grow" || args.size() == count, errc::invalid, "invalid argument count");
     require(op == "status" || op == "scrub-report" || fs_.writable(), errc::read_only, "read-only filesystem");
 
     // Resolve and open the candidate outside the guard. Its path may
@@ -198,6 +202,10 @@ std::string fs_admin::command(const std::vector<std::string>& args)
         }
         jobs_.begin_scrub(rate);
         active_ = true;
+    }
+    else if (clear)
+    {
+        array_.clear_failing(member_slot(args[2]));
     }
     else if (op == "cancel")
     {

@@ -94,6 +94,23 @@ without copying. The CLI waits outside the array locks and the mount skips
 the step until due. Scan, readback and checkpoint traffic are outside the
 rewrite rate. Zero selects a reporting scrub in the library.
 
+## Read repair
+
+A read records the member and stripe under a short queue lock. A failed
+multi-stripe request counts once unless individual retries confirm more
+failures. The [failure limit](../durability.md#media-damage) uses the last
+eight distinct locations per member. Bits 16 through 25 of the protected
+native feature word record the failing slots. Clearing a flag checkpoints
+the change before returning.
+
+The commit thread, inline `tick()` and ordinary mount worker offer one
+step at a time. Admission uses nonblocking locks and skips a turn with
+outstanding or waiting operations, staged writes, remaps or queued resets.
+An operator job takes priority and can discard scratch. A read repair
+borrows the scrub cursor with a 1 MiB scan budget and the same rewrite
+pacing. Only the verified mapping is published. There is no job suffix
+to resume after a cut. The old band follows the same release rule.
+
 ## Relocation and promotion
 
 The `rebalance` operation currently relocates allocated bands **within one

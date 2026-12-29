@@ -21,7 +21,10 @@ byte_buffer stripe_array::encode() const
     }
     e.string("tauSHORA-native");
     e.u32(format_version_);
-    e.u32((compact_tails_ ? feature_compact_tails : 0U) | (rotate_ ? feature_rotate : 0U));
+    e.u32(
+        (compact_tails_ ? feature_compact_tails : 0U) | (rotate_ ? feature_rotate : 0U)
+        | (sync_->repairs.certified << failing_shift)
+    );
     e.u32(geometry_.block_size);
     e.u64(geometry_.zone_blocks);
     e.u64(geometry_.capacity_blocks);
@@ -140,6 +143,11 @@ void stripe_array::decode()
         require(d.string() == "tauSHORA-native" && d.u32() == version, errc::corrupt, "wrong paged native image");
     }
     auto features = d.u32();
+    auto& repairs = sync_->repairs;
+    repairs.certified = features >> failing_shift;
+    require(repairs.certified < (1U << store_.config().members), errc::corrupt, "invalid failing member mask");
+    repairs.failing = repairs.certified;
+    features &= (1U << failing_shift) - 1;
     require(
         (features & ~(feature_compact_tails | feature_rotate)) == 0,
         errc::unsupported,
@@ -744,6 +752,7 @@ void stripe_array::publish()
     const auto started = std::chrono::steady_clock::now();
     require(can_write(), errc::read_only, "native array is read-only");
     validate();
+    sync_->repairs.certified = sync_->repairs.failing.load();
     // The checkpoint captures the installed state: completions up to the cut, below any staged or
     // in-flight batch (4.4, 4.5 step 5).
     std::uint64_t round = 0;

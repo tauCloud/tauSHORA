@@ -18,6 +18,7 @@ stripe_array::read_state::read_state(const array_options& options, std::size_t u
     , last_end(std::make_unique<std::atomic<std::uint64_t>[]>(members))
     , buffers(static_cast<std::size_t>(std::min<std::uint64_t>(options.read_inflight_bytes / 4, 16_MiB)))
 {
+    require(options.read_failure_window.count() > 0, errc::invalid, "expected positive read failure window");
     require(options.readahead_streams <= 1024, errc::invalid, "at most 1024 read-ahead streams");
 }
 
@@ -267,7 +268,17 @@ stripe_read_stats stripe_array::read_state::stats() const
 
 stripe_read_stats stripe_array::read_stats() const
 {
-    return reads_ ? reads_->stats() : stripe_read_stats{};
+    auto out = reads_ ? reads_->stats() : stripe_read_stats{};
+    auto& q = sync_->repairs;
+    const std::scoped_lock lock(q.mutex);
+    out.repair_depth = static_cast<std::uint32_t>(q.size);
+    out.repair_kib_per_second = options_.read_repair_kib_per_second;
+    for (std::size_t i = 0; i < q.slots.size(); ++i)
+    {
+        out.repairs[i] = q.slots[i].stats;
+        out.repairs[i].failing = q.failing & (1U << i);
+    }
+    return out;
 }
 
 std::uint32_t stripe_array::read_copy(
@@ -683,7 +694,7 @@ void stripe_array::read_sealed(
     };
 
     std::vector<want> wants;
-    std::vector<std::uint8_t> failed(hi - lo);
+    std::vector<std::uint32_t> failed(hi - lo);
     errc failure = errc::corrupt;
     const auto stop_stripe = std::max(hi, ahead_end);
     const auto extra = sums.size() / members - (stop_stripe - lo);
@@ -739,7 +750,7 @@ void stripe_array::read_sealed(
             {
                 if (demanded)
                 {
-                    failed[s - lo] = 1;
+                    failed[s - lo] |= 1U << members; // absent or rebuilding, not a media finding
                     failure = errc::unavailable;
                 }
                 continue;
@@ -843,10 +854,19 @@ void stripe_array::read_sealed(
         {
             auto& w = wants[order[runs[i].first + j]];
             w.verified = batch.result(i) && crc32c(shard_of(runs[i], j)) == w.crc;
+            // One failed multi-stripe I/O is one observation. The individual
+            // retries below can establish further independent failures.
+            const bool finding = batch.result(i) || j == 0;
             if (w.length != 0 && !w.verified)
             {
-                failed[w.stripe - lo] = 1;
+                failed[w.stripe - lo] |= 1U << (finding ? w.member : members);
                 failure = batch.result(i) ? errc::corrupt : batch.result(i).code();
+            }
+            else if (!w.verified && finding)
+            {
+                // A speculative miss has no caller to retry it. Qualification
+                // at the worker still requires a verified reconstruction.
+                read_damage(zone, w.stripe, 1U << w.member, !config.parity());
             }
         }
     }
@@ -903,13 +923,46 @@ void stripe_array::read_sealed(
         {
             continue;
         }
+        auto mask = failed[s - lo] & ((1U << members) - 1);
         if (config.layout == raid_layout::stripe)
         {
+            read_damage(zone, s, mask, true);
             throw error(failure, "native RAID0 read found a missing or corrupt shard");
         }
         ++reads.degraded;
-        const auto data =
-            read_stripe(zone, s, false, UINT32_MAX, sums.subspan((s - lo) * members, members), have[s - lo]);
+        // The retry can uncover a second erasure, including parity. Keep
+        // the first failure even if that particular retry succeeds.
+        stripe_probe probe;
+        auto record = [&](bool lost)
+        {
+            for (auto m : probe.missing)
+            {
+                if (devices_[m] && !pending_target(zone.logical, m))
+                {
+                    mask |= 1U << m;
+                }
+            }
+            read_damage(zone, s, mask, lost);
+        };
+        byte_buffer data;
+        try
+        {
+            data = read_stripe(
+                zone,
+                s,
+                false,
+                UINT32_MAX,
+                sums.subspan((s - lo) * members, members),
+                have[s - lo],
+                &probe
+            );
+        }
+        catch (const error&)
+        {
+            record(true);
+            throw;
+        }
+        record(false);
         const auto from = std::max<std::uint64_t>(offset, s * stripe_size);
         const auto to = std::min<std::uint64_t>(end, (s + 1) * stripe_size);
         std::copy_n(

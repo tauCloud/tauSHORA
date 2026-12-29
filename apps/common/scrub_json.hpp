@@ -5,6 +5,22 @@
 
 namespace tau::shora::cli
 {
+inline std::string read_repair_json(const stripe_read_stats& stats, std::uint32_t members)
+{
+    std::ostringstream out;
+    out << std::boolalpha << R"({"depth":)" << stats.repair_depth << R"(,"limit":)" << stripe_array::repair_queue_limit
+        << R"(,"kib_per_second":)" << stats.repair_kib_per_second << R"(,"members":[)";
+    for (std::uint32_t i = 0; i < members; ++i)
+    {
+        const auto& r = stats.repairs.at(i);
+        out << (i ? "," : "") << R"({"member":)" << i << R"(,"findings":)" << r.findings << R"(,"queued":)" << r.queued
+            << R"(,"repaired":)" << r.repaired << R"(,"dropped":)" << r.dropped << R"(,"unrepairable":)"
+            << r.unrepairable << R"(,"failing":)" << r.failing << '}';
+    }
+    out << "]}";
+    return out.str();
+}
+
 inline std::string scrub_json(const scrub_report& report, const shora_fs::scrub_files* owners = nullptr)
 {
     constexpr std::array names{"data_shard", "parity", "index_page", "checkpoint_copy", "journal_copy", "tail_copy"};

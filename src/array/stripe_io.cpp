@@ -76,7 +76,7 @@ byte_buffer stripe_array::read_stripe(
     for (std::uint32_t i = 0; i < devices_.size(); ++i)
     {
         if (!shards[i] && devices_[i] && i != exclude && (require_all || !pending_target(index, i))
-            && (!probe || probe->pointers[i] >= checked_mul(stripe + 1, unit_)))
+            && (!probe || probe->pointers.empty() || probe->pointers[i] >= checked_mul(stripe + 1, unit_)))
         {
             bytes[i] = io::buffer(unit_);
             batch.add_read(engine.queue_for(devices_[i]), offset, bytes[i].span());
@@ -2501,7 +2501,10 @@ void stripe_array::tick()
     }
     if (!threaded)
     {
-        (void)remap_background();
+        if (!remap_background())
+        {
+            step_read_repair();
+        }
     }
     std::uint64_t target = 0;
     {
@@ -2542,7 +2545,7 @@ void stripe_array::close()
         // Nothing is pending unless the array lost its writers: never report that as a clean close.
         require(!pending, errc::read_only, "native array cannot commit its pending state");
     }
-    else if (pending || journaled)
+    else if (pending || journaled || sync_->repairs.failing != sync_->repairs.certified)
     {
         try
         {
