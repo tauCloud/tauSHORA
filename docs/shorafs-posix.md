@@ -30,9 +30,9 @@ filesystem format.
 | RENAME_EXCHANGE | Both names must exist. Exchange can cross parents and swap a file with a nonempty directory. Open handles follow their inodes. | ENOENT for a missing name, EINVAL for a cycle or incompatible flags | No |
 | RENAME_WHITEOUT | No whiteout inode kind. | EOPNOTSUPP from the daemon. Linux can reject flags or privileges with EINVAL or EPERM. | Yes |
 | O_TMPFILE | No low-level tmpfile callback in the supplied libfuse 3.14. Use a private named temporary file. | Expect EOPNOTSUPP on Linux with tmpfile support. Older kernels can return EISDIR. | No for an anonymous Format 3 file |
-| mmap, MAP_SHARED | All regular handles use FUSE direct I/O. Shared mappings are not negotiated. | Expect ENODEV, including a read-only shared mapping on kernels enforcing the direct I/O restriction. | No |
+| mmap, MAP_SHARED | With `--kernel-cache`, Linux maps regular file pages, including read-only mappings. | Expect ENODEV on the default direct FUSE handles. Faults beyond EOF can raise SIGBUS. | No |
 | mmap, MAP_PRIVATE | Linux handles private faults and private changes. Changes do not write the file. | Subject to kernel direct I/O support. A fault beyond EOF can raise SIGBUS. | No |
-| O_DIRECT | Direct FUSE requests also serve ordinary opens. The daemon adds no alignment check. Filesystem caches and volatile staging can still apply. | Normal read and write errors. No implied sync. | No |
+| O_DIRECT | With `--kernel-cache`, Linux coordinates direct requests with the inode's page cache. The default uses direct FUSE requests for every open. Daemon caches and staging can still apply. | Normal read and write errors. No implied sync. | No |
 | fcntl record locks and flock | No remote lock handlers. The kernel arbitrates local advisory locks for this mount. | EAGAIN or EACCES for conflicting nonblocking record locks, EWOULDBLOCK for flock | No |
 | statfs | 4096-byte units. Free space includes reclaimable dead data. Available space subtracts the current GC reserve. Free inode count estimates short empty files from unused metadata slots after writeback credits. | A later allocation can still fail with ENOSPC. The total inode count varies as extents and long names consume slots. | No |
 | utimensat, futimens | Format 3 stores signed nanoseconds, including pre-epoch times. NOW uses the daemon clock and omitted fields stay unchanged. Explicit changes drain earlier writes to the file. | EINVAL outside the signed range, EOPNOTSUPP for timestamp changes on Format 2 | No on Format 3 |
@@ -42,6 +42,38 @@ filesystem format.
 | Sparse files | Seek past EOF then write, or extend with truncate. Holes read as zeros. Block counts use 512-byte units and exclude unmapped pages. | ENOSPC for data, metadata or an edit too large for the journal | No |
 | readdir during mutation | A handle keeps its opening view and ordinal cookies including dot entries. Reopen to see changes. The bounded read-only mount uses descending inode order. | EINVAL for a negative offset | No |
 | fsync, fdatasync, directory fsync | A writable session drains both write windows and flushes the array. Read-only sync checks liveness. No per-descriptor error queue. Close is not a barrier. | ENOSPC on a failed drain, EIO on corruption, device or poisoned-array failure, EBUSY on a resource conflict | No |
+
+## Kernel cache
+
+`--kernel-cache` uses [Linux FUSE write-through I/O](https://docs.kernel.org/filesystems/fuse/fuse-io.html).
+Positive and negative lookups and stable attributes have a one-second
+timeout. The following rules rely on all namespace and content edits
+going through this mount.
+
+| Change | Coherence rule |
+|---|---|
+| Create, mknod, mkdir, unlink, rmdir, rename, replacement and exchange | [Linux](https://github.com/torvalds/linux/blob/v6.18/fs/fuse/dir.c) updates dentries and expires parent attributes and affected ctimes. Unlink and replacement drop the victim's link count. Format 3 open victims retain their pages and report zero links. |
+| Directory snapshots | Only read-only mounts share the kernel listing cache. Adaptive READDIRPLUS returns live attributes only for matching inode, parent and name. Dot entries and stale snapshot names keep their cookies and carry node ID zero. Only returned live children gain lookup references. Bounded read-only mounts use plain READDIR to avoid a cold stat per name. |
+| Reuse | Metadata slots are reusable. Inode numbers increase with overflow checking, so generation 1 is sufficient within a connection. A remount starts with empty kernel caches. |
+| Reads and listings | Format 3 retains relatime on daemon reads, including read-ahead, and listings. Linux expires atime on these requests. A page hit alone cannot advance it. Read-only mounts never update it. |
+| chmod, chown, utimens, truncate and O_TRUNC | SETATTR replies carry the resulting mode, size and timestamps. Atomic truncate in OPEN is disabled. Linux truncates the page cache. Regular files with set-ID bits get zero attribute lifetime on writable mounts because content edits can clear both bits. |
+| Write, append, punch, zero and range copy | [Linux](https://github.com/torvalds/linux/blob/v6.18/fs/fuse/file.c) updates or removes the affected pages and expires size, blocks, mtime and ctime. The daemon uses the kernel's write offset, including for append. Keeping pages across opens also leaves `O_DIRECT` on the kernel's coordinated direct I/O path. |
+| Staging and append publication | While either window contains data for an inode, all its attribute replies have zero lifetime. A background drain, another file's write, an ioctl, administration or sync can change blocks and timestamps without changing visible bytes. GC and replacement of array members preserve logical content and attributes. |
+| Control ioctls | Pin and prefetch can drain data. Unpin, drop and statistics act on daemon caches and counters. Drop leaves kernel pages intact. Manual GC follows the same relocation rules as the worker. |
+| Copy source atime and mapped page writes | A separate thread expires only the affected inode's attributes before returning the byte count. It holds no request lock. The request loop never waits for it. A missing inode needs no invalidation. Other notification errors are logged and the timeout bounds stale attributes. |
+
+The cached open interface also permits writable shared mappings. A store
+can remain in Linux until page writeback. File timestamps and set-ID
+clearing follow delivery to the daemon. Use `msync(MS_SYNC)` and check
+`fsync` on the mapped file before an unrelated file or directory sync.
+Avoid overlapping mapped writes with range operations. Linux can discard
+concurrent edits at a partial copy boundary.
+
+FUSE writeback caching stays disabled. It can acknowledge ordinary writes
+before the daemon sees them, give Linux ownership of size and timestamps,
+move append placement to the kernel and defer errors to flush or sync.
+A directory sync cannot drain dirty kernel pages on every file. The
+existing daemon barrier alone would give no such guarantee.
 
 ## Publication and recovery
 
@@ -65,8 +97,7 @@ rename it and sync the affected directories. Check each result. See the
 
 Inserting or collapsing a range could require changing every following
 extent and its logical checksum boundaries. Such a change can exceed one
-index transaction. Shared writable mappings would need a policy for page
-cache invalidation and a way to include dirty mapped pages in the barrier.
+index transaction.
 An anonymous Format 3 file could use the existing orphan records if the
 frontend gained a tmpfile request and a way to publish the first name.
 
@@ -95,6 +126,20 @@ them and switch roots once. Include all reachable slots in mount, checker,
 bounded traversal and reclamation accounting.
 
 ## Checks
+
+The [cache regression](../tests/integration/shorafs-kernel-cache.py) runs
+with one and four workers on disposable file-backed RAID10 members.
+The optional dispatch target uses libfuse 3.14 custom I/O over pipes
+and needs no mount. The second test needs the mount environment below.
+It keeps cached and direct handles and a shared mapping across edits by
+another process, kills the daemon after sync and checks both remounts.
+
+```sh
+bin=local/bld/linux/x86_64/release
+xmake -P . -j 6 shorafs_dispatch
+python3 tests/integration/shorafs-kernel-cache.py --bin-dir "$bin" --dispatch
+python3 tests/integration/shorafs-kernel-cache.py --bin-dir "$bin"
+```
 
 Run the [native tests](../tests/fs/posix_test.cpp) and
 [Linux checks](../tests/integration/shorafs-posix.py) from the repository

@@ -167,6 +167,20 @@ void shora_fs::enable_append_batching(
     append_limit_ = limit;
 }
 
+bool shora_fs::pending_data(std::uint64_t ino) const
+{
+    if (append_ino_ == ino && !appending_.empty())
+    {
+        return true;
+    }
+    if (!stage_)
+    {
+        return false;
+    }
+    const auto it = stage_->dirty.lower_bound({ino, 0});
+    return it != stage_->dirty.end() && it->first.first == ino;
+}
+
 shora_fs::file shora_fs::visible(const file& info) const
 {
     auto result = info;
@@ -178,18 +192,9 @@ shora_fs::file shora_fs::visible(const file& info) const
     }
     // Match the visible bytes. stamp_content clears the committed bits
     // together with the corresponding extent edit when the data drains.
-    if (format_version() == 3 && !info.directory && (info.attrs.mode & 06000U))
+    if (format_version() == 3 && !info.directory && (info.attrs.mode & 06000U) && pending_data(info.ino))
     {
-        bool pending = buffered;
-        if (!pending && stage_)
-        {
-            const auto it = stage_->dirty.lower_bound({info.ino, 0});
-            pending = it != stage_->dirty.end() && it->first.first == info.ino;
-        }
-        if (pending)
-        {
-            result.attrs.mode &= ~06000U;
-        }
+        result.attrs.mode &= ~06000U;
     }
     return result;
 }

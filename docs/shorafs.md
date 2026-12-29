@@ -347,6 +347,31 @@ slots cost additional metadata. The following slot examples and
 
 ## Cache and collection
 
+### Linux kernel cache
+
+Add `--kernel-cache` before the members to try one-second name and
+attribute caching and retain regular file pages across opens.
+
+```sh
+shorafs mount files "$mnt" --kernel-cache --workers 4 "${members[@]}"
+```
+
+The default still uses zero timeouts and direct FUSE I/O. The option
+relies on the volume lease and a single namespace writer. Linux handles
+`O_DIRECT` and shared mappings. Ordinary writes still reach the daemon
+before completion. FUSE writeback caching stays off. For mapped writes,
+sync the mapped file itself before relying on a directory barrier.
+See [coherence and limits](shorafs-posix.md#kernel-cache).
+
+Budget separately for reclaimable kernel pages, dentries and inodes.
+The same bytes can also occupy the daemon's file, read-ahead and stripe
+caches. `--cache-bytes`, `--bounded` and the cache ioctls only control
+daemon memory. A kernel hit bypasses the daemon's request counters,
+relatime update, liveness check and media verification. Cached data can
+hide a failure. Check sync errors and remount after daemon failure.
+
+### Daemon caches
+
 The foreground mount enables a 16 MiB clean read cache. Recently repeated
 reads admit 4 KiB pages. Use `--cache-bytes N` for another RAM budget
 in bytes, `--cache-bytes 0` to disable caching, or `--manual-only` to
@@ -541,7 +566,7 @@ exchange and unsupported operations.
   until the namespace changes. A long-lived handle can retain every old
   name if changes span all pages. Formats 1 and 2 keep all extent records
   in RAM.
-- Direct FUSE I/O bypasses the page cache. Ordinary writes may be volatile.
+- Direct FUSE I/O is the default. Ordinary writes may be volatile.
   Use file fsync, rename, then fsync the affected directories for durable
   replacement. A [file or directory sync](shorafs-sync.md) covers all
   earlier changes, including staged updates to other files. Several

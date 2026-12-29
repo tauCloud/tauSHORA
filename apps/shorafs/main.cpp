@@ -13,6 +13,7 @@
 #include "band_close.hpp"
 #include "fair_requests.hpp"
 #include "file_refs.hpp"
+#include "kernel_cache.hpp"
 #include "member_stats.hpp"
 #include "request_stats.hpp"
 
@@ -53,6 +54,27 @@ struct mount_state
     bool parallel_reads = false;
     std::uint64_t handle = 0;
     bool trace = false;
+    bool kernel_cache = false;
+    bool uring = false;
+    cli::attribute_replies* replies = nullptr;
+
+    static constexpr double lifetime = 1;
+
+    double attribute_timeout(const shora_fs::file& file) const
+    {
+        if (!kernel_cache)
+        {
+            return 0;
+        }
+        // Linux expires size, blocks and times on write, but not necessarily
+        // mode. Neither a background drain nor one inside another callback
+        // has a corresponding VFS operation on this inode.
+        if (fs.writable() && !file.directory && ((file.attrs.mode & 06000U) || fs.pending_data(file.ino)))
+        {
+            return 0;
+        }
+        return lifetime;
+    }
 
     // FALLOCATE and COPY_FILE_RANGE carry handles but no open flags.
     static constexpr std::uint64_t synchronous = 1ULL << 63;
@@ -64,7 +86,10 @@ struct mount_state
         {
             fi->fh |= synchronous;
         }
-        fi->direct_io = 1;
+        // Leave O_DIRECT to Linux's IOCB_DIRECT path. FOPEN_DIRECT_IO
+        // bypasses its coordination with cached and mapped pages.
+        fi->direct_io = !kernel_cache;
+        fi->keep_cache = kernel_cache && !(fi->flags & O_TRUNC);
         refs.add_open(ino);
     }
 
@@ -310,12 +335,16 @@ void request(
     }
 }
 
-fuse_entry_param entry(const shora_fs& fs, const shora_fs::file& f)
+fuse_entry_param entry(const mount_state& state, const shora_fs::file& f)
 {
     fuse_entry_param e{};
     e.ino = f.ino;
+    // shora_fs::add advances a checked counter. Slots can be recycled,
+    // inode numbers cannot recur within this FUSE connection.
     e.generation = 1;
-    e.attr = attributes(fs, f);
+    e.attr = attributes(state.fs, f);
+    e.entry_timeout = state.kernel_cache ? mount_state::lifetime : 0;
+    e.attr_timeout = state.attribute_timeout(f);
     return e;
 }
 
@@ -324,7 +353,7 @@ void reply_attributes(mount_state& state, fuse_req_t req, fuse_ino_t ino)
     if (auto file = state.fs.stat(ino))
     {
         auto st = attributes(state.fs, *file);
-        fuse_reply_attr(req, &st, 0);
+        fuse_reply_attr(req, &st, state.attribute_timeout(*file));
         return;
     }
     fuse_reply_err(req, ENOENT);
@@ -384,7 +413,7 @@ void release(mount_state& state, fuse_ino_t ino)
 template <class Reply>
 int reply_entry(mount_state& state, const shora_fs::file& file, Reply reply)
 {
-    const auto e = entry(state.fs, file);
+    const auto e = entry(state, file);
     const bool counted = !file.directory && state.fs.writable();
     if (counted)
     {
@@ -582,7 +611,115 @@ void create_file(fuse_req_t req, fuse_ino_t parent, const char* name, mode_t mod
     );
 }
 
-fuse_lowlevel_ops operations()
+// A directory view can outlive the name or even its inode. Keep its
+// original dirent and cookie, but a zero nodeid tells Linux to skip dcache
+// population and the lookup reference for a stale name or a dot entry.
+fuse_entry_param directory_entry(const mount_state& state, fuse_ino_t parent, const shora_fs::directory_entry& file)
+{
+    if (file.name != "." && file.name != "..")
+    {
+        auto live = state.fs.stat(file.ino);
+        if (live && live->parent == parent && live->name == file.name)
+        {
+            return entry(state, *live);
+        }
+    }
+    fuse_entry_param e{};
+    e.attr.st_ino = file.ino;
+    e.attr.st_mode = file.directory ? S_IFDIR : S_IFREG;
+    return e;
+}
+
+template <bool plus>
+void read_directory(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, fuse_file_info* fi)
+{
+    request(
+        req,
+        [&](mount_state& state)
+        {
+            if (off < 0)
+            {
+                return fuse_reply_err(req, EINVAL);
+            }
+            std::vector<char> buf(size);
+            std::size_t used = 0;
+            std::vector<shora_fs::directory_entry> files;
+            std::vector<fuse_ino_t> lookups;
+            bool full = false;
+            while (!full && used < size)
+            {
+                state.fs.read_directory(ino, fi->fh, off, files);
+                if (files.empty())
+                {
+                    break;
+                }
+                for (const auto& file : files)
+                {
+                    auto* out = buf.data() + used;
+                    const auto left = size - used;
+                    std::size_t n = 0;
+                    if constexpr (plus)
+                    {
+                        const auto e = directory_entry(state, ino, file);
+                        n = fuse_add_direntry_plus(req, out, left, file.name.c_str(), &e, off + 1);
+                        if (n <= left && e.ino && !file.directory && state.fs.writable())
+                        {
+                            lookups.push_back(e.ino);
+                        }
+                    }
+                    else
+                    {
+                        struct stat st{};
+                        st.st_ino = file.ino;
+                        st.st_mode = file.directory ? S_IFDIR : S_IFREG;
+                        n = fuse_add_direntry(req, out, left, file.name.c_str(), &st, off + 1);
+                    }
+                    if (n > left)
+                    {
+                        full = true;
+                        break;
+                    }
+                    ++off;
+                    used += n;
+                }
+            }
+            if (used)
+            {
+                state.fs.touch_access(ino);
+            }
+            // As for reply_entry, install counts before sending. Only live
+            // names can have acquired a count, so rollback cannot reclaim.
+            std::size_t counted = 0;
+            try
+            {
+                for (const auto child : lookups)
+                {
+                    state.refs.add_lookup(child);
+                    ++counted;
+                }
+            }
+            catch (...)
+            {
+                for (const auto child : std::span(lookups).first(counted))
+                {
+                    state.refs.forget(child, 1);
+                }
+                throw;
+            }
+            const auto rc = fuse_reply_buf(req, buf.data(), used);
+            if (rc < 0)
+            {
+                for (const auto child : lookups)
+                {
+                    state.refs.forget(child, 1);
+                }
+            }
+            return rc;
+        }
+    );
+}
+
+fuse_lowlevel_ops operations(bool plus)
 {
     fuse_lowlevel_ops ops{};
     ops.ioctl = [](fuse_req_t req,
@@ -654,6 +791,12 @@ fuse_lowlevel_ops operations()
                 auto file = state.fs.lookup(name, parent);
                 if (!file)
                 {
+                    if (state.kernel_cache)
+                    {
+                        fuse_entry_param missing{};
+                        missing.entry_timeout = mount_state::lifetime;
+                        return fuse_reply_entry(req, &missing);
+                    }
                     return fuse_reply_err(req, ENOENT);
                 }
                 return reply_entry(state, *file, [&](const auto& e) { return fuse_reply_entry(req, &e); });
@@ -718,7 +861,7 @@ fuse_lowlevel_ops operations()
                     return fuse_reply_err(req, EEXIST);
                 }
                 auto attrs = creation_attributes(state.fs, *fuse_req_ctx(req), parent, mode, true);
-                auto e = entry(state.fs, state.fs.mkdir(name, parent, attrs));
+                auto e = entry(state, state.fs.mkdir(name, parent, attrs));
                 return fuse_reply_entry(req, &e);
             },
             true
@@ -766,6 +909,10 @@ fuse_lowlevel_ops operations()
                 }
                 fi->fh = ++state.handle;
                 state.fs.open_directory(ino, fi->fh);
+                // The kernel cache is shared by all handles of one inode.
+                // Only immutable directory snapshots are interchangeable.
+                fi->cache_readdir = state.kernel_cache && !state.fs.writable();
+                fi->keep_cache = fi->cache_readdir;
                 int rc = fuse_reply_open(req, fi);
                 if (rc < 0)
                 {
@@ -788,52 +935,11 @@ fuse_lowlevel_ops operations()
             interruption::finish_close
         );
     };
-    ops.readdir = [](fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, fuse_file_info* fi)
+    ops.readdir = read_directory<false>;
+    if (plus)
     {
-        request(
-            req,
-            [&](mount_state& state)
-            {
-                if (off < 0)
-                {
-                    return fuse_reply_err(req, EINVAL);
-                }
-                std::vector<char> buf(size);
-                std::size_t used = 0;
-                std::vector<shora_fs::directory_entry> files;
-                bool full = false;
-                while (!full && used < size)
-                {
-                    state.fs.read_directory(ino, fi->fh, off, files);
-                    if (files.empty())
-                    {
-                        break;
-                    }
-                    for (const auto& file : files)
-                    {
-                        // Plain fuse_add_direntry only consumes the inode and type.
-                        struct stat st{};
-                        st.st_ino = file.ino;
-                        st.st_mode = file.directory ? S_IFDIR : S_IFREG;
-                        const auto n =
-                            fuse_add_direntry(req, buf.data() + used, size - used, file.name.c_str(), &st, off + 1);
-                        if (n > size - used)
-                        {
-                            full = true;
-                            break;
-                        }
-                        ++off;
-                        used += n;
-                    }
-                }
-                if (used)
-                {
-                    state.fs.touch_access(ino);
-                }
-                return fuse_reply_buf(req, buf.data(), used);
-            }
-        );
-    };
+        ops.readdirplus = read_directory<true>;
+    }
     ops.create = create_file;
     ops.mknod = [](fuse_req_t req, fuse_ino_t parent, const char* name, mode_t mode, dev_t)
     {
@@ -930,7 +1036,10 @@ fuse_lowlevel_ops operations()
                 {
                     return reject(EINVAL);
                 }
-                if (fi->flags & O_APPEND)
+                // In cached mode generic_write_checks already chose the
+                // position under the inode lock. Moving it here would split
+                // the kernel page and the daemon's copy (including mmap).
+                if (!state.kernel_cache && (fi->flags & O_APPEND))
                 {
                     auto f = state.fs.stat(ino);
                     if (!f)
@@ -939,6 +1048,11 @@ fuse_lowlevel_ops operations()
                     }
                     off = static_cast<off_t>(f->size);
                 }
+                cli::attribute_replies::batch pending;
+                if (state.replies && fi->writepage)
+                {
+                    pending.push_back({req, ino, n});
+                }
                 state.window.invalidate(ino);
                 state.fs.write(ino, off, {reinterpret_cast<const std::uint8_t*>(buf), n});
                 if ((fi->fh & mount_state::synchronous) || (fi->flags & (O_SYNC | O_DSYNC)))
@@ -946,7 +1060,7 @@ fuse_lowlevel_ops operations()
                     state.fs.sync();
                 }
                 state.finish(req, 'W');
-                return fuse_reply_write(req, n);
+                return pending.empty() ? fuse_reply_write(req, n) : state.replies->submit(pending);
             },
             true
         );
@@ -1019,6 +1133,11 @@ fuse_lowlevel_ops operations()
                 {
                     return fuse_reply_err(req, EINVAL);
                 }
+                cli::attribute_replies::batch pending;
+                if (state.replies && state.fs.format_version() == 3)
+                {
+                    pending.push_back({req, source, 0});
+                }
                 state.window.invalidate(dest);
                 const auto copied = state.fs.copy_range(source, from, dest, to, length);
                 if (copied)
@@ -1027,6 +1146,11 @@ fuse_lowlevel_ops operations()
                     if (out->fh & mount_state::synchronous)
                     {
                         state.fs.sync();
+                    }
+                    if (!pending.empty())
+                    {
+                        pending.front().count = copied;
+                        return state.replies->submit(pending);
                     }
                 }
                 return fuse_reply_write(req, copied);
@@ -1227,6 +1351,7 @@ zoned_file_set open_members(
 struct frontend_options
 {
     cli::band_close_policy band_close;
+    bool kernel_cache = false;
     bool trace = false;
     bool parallel_reads = false;
     bool retain_read_hints = false;
@@ -1249,6 +1374,10 @@ void begin_report(const frontend_options& frontend, const array_options& options
         << R"(,"read_inflight_bytes":)" << options.read_inflight_bytes << R"(,"readahead_window":)"
         << options.readahead_window;
     frontend.band_close.append(out);
+    if (frontend.kernel_cache)
+    {
+        out << R"(,"kernel_cache":1)";
+    }
     if (frontend.uring_depth)
     {
         out << R"(,"fuse_uring_depth":)" << frontend.uring_depth;
@@ -1337,7 +1466,9 @@ fs_read_ahead::statistics serve(
 #else
     require(options.workers == 1, errc::invalid, "--workers requires libfuse 3.12 or newer");
 #endif
-    auto ops = operations();
+    state.kernel_cache = options.kernel_cache;
+    // A bounded stat can scan the inode chain and walk an extent tree.
+    auto ops = operations(options.kernel_cache && !options.bounded);
     char name[] = "shorafs";
     std::string flags = fs.writable() ? "-odefault_permissions" : "-odefault_permissions,ro";
 #if FUSE_VERSION >= 318
@@ -1345,13 +1476,31 @@ fs_read_ahead::statistics serve(
     {
         flags += ",io_uring,io_uring_q_depth=" + std::to_string(options.uring_depth);
     }
-    else
+#endif
+    state.uring = options.uring_depth != 0;
+    ops.init = [](void* data, fuse_conn_info* conn)
     {
+        const auto& mount = *static_cast<mount_state*>(data);
+#if FUSE_VERSION >= 318
         // Preserve the existing worker and buffer bounds even if a
         // process-wide libfuse environment option requests extra queues.
-        ops.init = [](void*, fuse_conn_info* conn) { fuse_unset_feature_flag(conn, FUSE_CAP_OVER_IO_URING); };
-    }
+        if (!mount.uring)
+        {
+            fuse_unset_feature_flag(conn, FUSE_CAP_OVER_IO_URING);
+        }
 #endif
+        if (mount.kernel_cache)
+        {
+            // Use SETATTR for O_TRUNC so the size, mode and timestamps
+            // travel together. Keep the write-through fsync contract.
+#if FUSE_VERSION >= 318
+            fuse_unset_feature_flag(conn, FUSE_CAP_WRITEBACK_CACHE);
+            fuse_unset_feature_flag(conn, FUSE_CAP_ATOMIC_O_TRUNC);
+#else
+            conn->want &= ~(FUSE_CAP_WRITEBACK_CACHE | FUSE_CAP_ATOMIC_O_TRUNC);
+#endif
+        }
+    };
     std::array<char*, 3> argv{name, flags.data(), nullptr};
     fuse_args args = FUSE_ARGS_INIT(2, argv.data());
     std::unique_ptr<fuse_session, decltype(&fuse_session_destroy)> session(
@@ -1364,8 +1513,13 @@ fs_read_ahead::statistics serve(
     int result = -1;
     if (mounted)
     {
+        std::optional<cli::attribute_replies> replies;
         try
         {
+            if (options.kernel_cache && fs.writable())
+            {
+                state.replies = &replies.emplace(session.get());
+            }
             if (fs.writable() && fs.format_version() == 3)
             {
                 // Files that lost their name before an unclean shutdown.
@@ -1388,13 +1542,14 @@ fs_read_ahead::statistics serve(
             fuse_remove_signal_handlers(session.get());
             throw;
         }
-        // Only reception and dispatch overlap. Every filesystem operation,
-        // trace sample and reply still runs under the maintenance guard.
+        // Only reception and dispatch overlap. Filesystem operations and
+        // trace samples still run under the maintenance guard.
 #if FUSE_VERSION >= 312
         result = pool ? fuse_session_loop_mt(session.get(), pool.get()) : fuse_session_loop(session.get());
 #else
         result = fuse_session_loop(session.get());
 #endif
+        replies.reset();
         fuse_session_unmount(session.get());
         try
         {
@@ -1517,6 +1672,11 @@ int main(int argc, char** argv)
             else if (option == "--read-only")
             {
                 read_only = true;
+            }
+            else if (option == "--kernel-cache")
+            {
+                require(!frontend.kernel_cache, errc::invalid, "duplicate --kernel-cache");
+                frontend.kernel_cache = true;
             }
             else if (option == "--batch-appends" || option == "--pipeline-writes")
             {

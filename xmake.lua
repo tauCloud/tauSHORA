@@ -81,6 +81,16 @@ if has_config("shorafs") then
         add_deps("tau_shora")
         add_packages("pkgconfig::fuse3")
         add_links("pthread")
+    if has_config("tests") then
+        target("shorafs_dispatch")
+            set_default(false)
+            set_kind("binary")
+            add_files("apps/shorafs/*.cpp", "tests/integration/shorafs-dispatch.cpp")
+            add_deps("tau_shora")
+            add_packages("pkgconfig::fuse3")
+            add_links("pthread")
+            add_ldflags("-Wl,--wrap=fuse_session_mount", "-Wl,--wrap=fuse_session_unmount", {force = true})
+    end
 end
 if has_config("benchmarks") then
     target("shora_fs_sync")

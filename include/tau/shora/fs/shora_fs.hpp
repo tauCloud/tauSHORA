@@ -139,6 +139,8 @@ public:
     void upgrade_format(std::uint32_t uid = 0, std::uint32_t gid = 0);
 
     std::optional<file> stat(std::uint64_t ino) const;
+    // Publication can still change block counts and content timestamps.
+    bool pending_data(std::uint64_t ino) const;
     std::size_t extent_count(std::uint64_t ino) const;
 
     // Format 3 only. Zero (default) disables volatile 4 KiB split proofs.
