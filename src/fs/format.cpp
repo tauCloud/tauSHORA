@@ -582,9 +582,11 @@ std::array<std::uint8_t, 60> shora_fs::read_slot(std::uint32_t slot, stripe_arra
 shora_fs::inode shora_fs::decode_inode(
     std::uint32_t& slot,
     std::uint64_t& previous,
-    const std::function<void(std::uint32_t)>& mark
+    const std::function<void(std::uint32_t)>& mark,
+    stripe_array::pair_scan* scan
 ) const
 {
+    require(!scan || scan->transaction == transaction_, errc::corrupt, "mutation during inode walk");
     std::array<std::uint8_t, 60> scratch{};
     auto record = [&](std::uint32_t slot)
     {
@@ -592,7 +594,7 @@ shora_fs::inode shora_fs::decode_inode(
         {
             mark(slot);
         }
-        scratch = read_slot(slot);
+        scratch = read_slot(slot, scan);
         return decoder{scratch};
     };
     if (scan_)
@@ -755,12 +757,16 @@ void shora_fs::load(read_index* bounded, log_access log)
     };
     tree_claims claims;
     auto previous = next_;
+    // Only the initial, immutable chain walk can share this weak
+    // reference across inodes. Every slot still passes mark and CRC.
+    stripe_array::pair_scan chain{transaction_, (high_ + 31ULL) / 32};
+    chain.sequential.emplace();
     for (auto slot = head_; slot != none;)
     {
-        auto parsed = decode_inode(slot, previous, mark);
+        auto parsed = decode_inode(slot, previous, mark, &chain);
         auto data = std::exchange(parsed.tree_root, none);
         const auto ino = parsed.info.ino;
-        auto& item = bounded ? parsed : nodes_.try_emplace(ino, std::move(parsed)).first->second;
+        auto& item = bounded ? parsed : nodes_.try_emplace(nodes_.begin(), ino, std::move(parsed))->second;
         if (bounded)
         {
             bounded->add(ino, item.slot);
@@ -792,6 +798,8 @@ void shora_fs::load(read_index* bounded, log_access log)
     }
     if (catalogue_)
     {
+        // History resolves unchanged names against the checked live indexes.
+        validate();
         if (scan_)
         {
             scan_->ino = 0;
@@ -833,7 +841,10 @@ void shora_fs::load(read_index* bounded, log_access log)
         validate_bounded(*bounded);
         return;
     }
-    validate();
+    if (!catalogue_)
+    {
+        validate();
+    }
 }
 
 void shora_fs::load_legacy(decoder& d)

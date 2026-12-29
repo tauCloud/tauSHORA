@@ -1,7 +1,9 @@
 #include "history.hpp"
+#include "names.hpp"
 
 #include <algorithm>
 #include <ranges>
+#include <utility>
 
 namespace tau::shora
 {
@@ -150,67 +152,77 @@ shora_fs::catalogue::namespace_map shora_fs::catalogue::describe(const shora_fs&
     return entries;
 }
 
-// Undo the namespace once in descending cut order. Only a changed edge
-// can introduce a cycle, duplicate name or missing parent. Remove all
-// outgoing names in a group before installing either side of an exchange.
+// Walk cuts backwards. The checked live indexes supply every unchanged
+// inode below the watermark. Only before-images need temporary entries.
 void shora_fs::catalogue::validate_names(const shora_fs& fs) const
 {
-    std::map<std::uint64_t, const file*> names{{root, &fs.root_info_}};
+    std::map<std::uint64_t, const file*> images;
     std::set<key> children;
-    for (const auto& [ino, item] : fs.nodes_)
+    auto high = fs.next_;
+    const auto visible = [&](const file& f) { return f.ino < high && !images.contains(f.ino); };
+    const auto remove = [&](auto pos)
     {
-        if (item.info.parent)
-        {
-            names.emplace(ino, &item.info);
-            children.emplace(item.info.parent, item.info.name);
-        }
-    }
-    auto it = prior.rbegin();
-    auto remove = [&](const file& f)
-    {
+        const auto& f = *pos->second;
         children.erase({f.parent, f.name});
-        names.erase(f.ino);
+        images.erase(pos);
     };
+    auto it = prior.rbegin();
     for (const auto& [id, p] : std::views::reverse(points))
     {
         const auto begin = it;
         while (it != prior.rend() && it->second.death > id)
         {
-            auto found = names.find(it->second.info.ino);
-            if (found != names.end())
+            if (auto found = images.find(it->second.info.ino); found != images.end())
             {
-                remove(*found->second);
+                remove(found);
             }
             ++it;
         }
-        std::vector<std::uint64_t> gone;
-        while (!names.empty() && names.rbegin()->first >= p.high)
+        while (!images.empty() && images.rbegin()->first >= p.high)
         {
-            gone.push_back(names.rbegin()->first);
-            remove(*names.rbegin()->second);
+            remove(std::prev(images.end()));
         }
+        // Shadow the entire group before probing live names. Either
+        // half of an exchange can still own the other's previous key.
         for (auto entry = begin; entry != it; ++entry)
         {
             const auto& f = entry->second.info;
             require(
-                children.emplace(f.parent, f.name).second && names.emplace(f.ino, &f).second,
+                children.emplace(f.parent, f.name).second && images.emplace(f.ino, &f).second,
                 errc::corrupt,
                 "duplicate historical inode or name"
             );
         }
-        for (auto ino : gone)
+        // A falling watermark can remove a parent of an unchanged
+        // child. Inspect each such live parent range at most once.
+        const auto previous = std::exchange(high, p.high);
+        require(children.empty() || children.rbegin()->first < high, errc::corrupt, "missing historical parent");
+        if (high < previous)
         {
-            const auto child = children.lower_bound({ino, {}});
-            require(child == children.end() || child->first != ino, errc::corrupt, "missing historical parent");
+            for (auto c = fs.names_->lower_bound({high, {}}); c.get() && c.get()->parent < previous; c.advance())
+            {
+                require(!visible(*c.get()), errc::corrupt, "missing historical parent");
+            }
         }
         for (auto entry = begin; entry != it; ++entry)
         {
             const auto& f = entry->second.info;
+            const auto* live = fs.names_->find({f.parent, f.name});
+            require(!live || !visible(*live), errc::corrupt, "duplicate historical name");
             auto at = f.parent;
             for (std::size_t depth = 0; at != root; ++depth)
             {
+                const file* parent = nullptr;
+                if (auto saved = images.find(at); saved != images.end())
+                {
+                    parent = saved->second;
+                }
+                else if (auto head = fs.nodes_.find(at); head != fs.nodes_.end() && at < high)
+                {
+                    parent = &head->second.info;
+                }
                 require(
-                    depth < names.size() && names.contains(at) && names.at(at)->directory,
+                    depth < images.size() + fs.nodes_.size() && parent && parent->directory,
                     errc::corrupt,
                     "cycle or invalid historical parent"
                 );
@@ -218,7 +230,7 @@ void shora_fs::catalogue::validate_names(const shora_fs& fs) const
                 {
                     break;
                 }
-                at = names.at(at)->parent;
+                at = parent->parent;
             }
         }
     }
@@ -236,22 +248,22 @@ void shora_fs::catalogue::validate(const shora_fs& fs)
             "inconsistent history change flag"
         );
     }
-    std::map<std::uint64_t, bool> types;
-    for (const auto& [ino, item] : fs.nodes_)
+    // Retain a type only when the live inode no longer exists.
+    std::map<std::uint64_t, bool> detached;
+    const auto same_type = [&](const file& f)
     {
-        types.emplace(ino, item.info.directory);
-    }
+        const auto head = fs.nodes_.find(f.ino);
+        const auto directory =
+            head == fs.nodes_.end() ? detached.emplace(f.ino, f.directory).first->second : head->second.info.directory;
+        return directory == f.directory;
+    };
     std::multimap<std::uint64_t, const hold*> events;
     for (const auto& [id, k] : keeps)
     {
         events.emplace(k.info.point, &k);
         for (const auto& [ino, i] : k.members)
         {
-            require(
-                types.emplace(ino, i.info.directory).first->second == i.info.directory,
-                errc::corrupt,
-                "keep changed inode type"
-            );
+            require(same_type(i.info), errc::corrupt, "keep changed inode type");
         }
     }
     const auto bytes = kept_bytes;
@@ -272,11 +284,7 @@ void shora_fs::catalogue::validate(const shora_fs& fs)
     for (auto& [key, i] : prior)
     {
         const auto ino = i.info.ino;
-        require(
-            types.emplace(ino, i.info.directory).first->second == i.info.directory,
-            errc::corrupt,
-            "inode changed type"
-        );
+        require(same_type(i.info), errc::corrupt, "inode changed type");
         if (auto* p = preceding(i.death))
         {
             auto next = by_inode.upper_bound({ino, p->info.id});
@@ -327,8 +335,10 @@ void shora_fs::catalogue::validate(const shora_fs& fs)
             end = 0;
             owner = u.ino;
         }
+        const auto head = fs.nodes_.find(owner);
         require(
-            owner == u.ino && u.run.offset >= end && (!types.contains(owner) || !types.at(owner)),
+            owner == u.ino && u.run.offset >= end && (head == fs.nodes_.end() || !head->second.info.directory)
+                && (!detached.contains(owner) || !detached.at(owner)),
             errc::corrupt,
             "misdirected or overlapping undo"
         );
@@ -342,7 +352,7 @@ void shora_fs::catalogue::validate(const shora_fs& fs)
                 const auto& i = prior.at({next->second, owner});
                 require(i.death <= u.death || i.info.size <= u.run.offset, errc::corrupt, "late before-image");
             }
-            else if (auto head = fs.nodes_.find(owner); head != fs.nodes_.end())
+            else if (head != fs.nodes_.end())
             {
                 require(
                     !head->second.info.parent || head->second.info.size <= u.run.offset,

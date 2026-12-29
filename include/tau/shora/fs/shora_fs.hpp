@@ -930,10 +930,21 @@ private:
     static std::uint32_t first_run(const inode& item);
     std::uint32_t next_slot(std::uint64_t ino) const;
     void load(read_index* bounded, log_access log);
+
     inode decode_inode(
         std::uint32_t& slot,
         std::uint64_t& previous,
         const std::function<void(std::uint32_t)>& mark = {}
+    ) const
+    {
+        return decode_inode(slot, previous, mark, nullptr);
+    }
+
+    inode decode_inode(
+        std::uint32_t& slot,
+        std::uint64_t& previous,
+        const std::function<void(std::uint32_t)>& mark,
+        stripe_array::pair_scan* scan
     ) const;
     std::optional<inode> cold_inode(const read_index& index, std::uint64_t ino) const;
     void validate_bounded(read_index& index);

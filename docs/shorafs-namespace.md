@@ -2,7 +2,9 @@
 
 For offline inspection and export, the [bounded reader](shorafs-bounded.md)
 trades repeated scans for a fixed number of retained inode anchors.
-Measurements here cover ordinary mounts.
+Measurements here cover ordinary mounts. See the
+[Format 3 and 4 scale study](shorafs-scale.md) for larger runs,
+operation costs and the [on-demand design](rfcs/0050-shorafs-namespace.md).
 
 **Mount memory still grows with the namespace.** With 65,536 empty files
 and one 4 KiB payload, writable mount retained 15.30 MiB of extra heap

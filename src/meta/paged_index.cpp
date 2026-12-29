@@ -650,6 +650,15 @@ std::optional<paged_index::index_pair> paged_index::read_pair(std::uint64_t firs
 
 paged_index::pair_scan::shortcut* paged_index::scan_slot(pair_scan& scan, std::uint64_t prefix) const
 {
+    if (scan.sequential && prefix < scan.limit)
+    {
+        auto& last = *scan.sequential;
+        if (last.prefix != prefix)
+        {
+            last = {prefix};
+        }
+        return &last.entry;
+    }
     // Only shortcut a tree that fits the decoded index budget, including
     // its ancestors. Allocate on demand after the first small paths.
     if (prefix >= scan.limit || scan.limit > cache_limit_ || used_ + overlay_pages_ > cache_limit_)

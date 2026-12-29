@@ -331,6 +331,91 @@ void bounded_handles()
     );
 }
 
+array_options tiny_index(const std::string& id)
+{
+    array_options options;
+    options.index_cache_id = id;
+    options.index_cache_pages = 2;
+    return options;
+}
+
+// Sixteen short records per leaf. Even when the cache cannot hold
+// the radix path, a contiguous chain needs only one descent per leaf.
+void streaming_mount(unsigned format)
+{
+    constexpr auto index = "fs/pages";
+    constexpr unsigned count = 320;
+    v9_rig rig({raid_layout::mirror, 2}, 10, 128_MiB, {4096, 512, 512, 0, 0});
+    {
+        auto array = rig.create(6);
+        array->create_volume("pages", 6);
+        shora_fs fs(*array, "pages", shora_fs::mode::format, 384, format);
+        for (unsigned i = 0; i < count; ++i)
+        {
+            fs.create(std::to_string(i));
+        }
+        fs.sync();
+        array->checkpoint();
+    }
+    rig.restart();
+    constexpr auto last = 4 * (count - 1);
+    auto options = tiny_index(index);
+    std::function<void()> evict;
+    options.test_hook = [&](std::string_view site, std::uint64_t key)
+    {
+        if (evict && site == "index.scan_pair" && key == last + 2)
+        {
+            evict();
+        }
+        return false;
+    };
+    auto array = rig.open(true, options);
+    const auto before = array->index_stats(index);
+    {
+        shora_fs fs(*array, "pages", shora_fs::mode::mount);
+        const auto after = array->index_stats(index);
+        const auto reads = after.reads - before.reads;
+        constexpr std::uint64_t leaves = count / 16;
+        check(fs.entry_count() == count && after.cached_pages == 2 && after.height >= 2, "tiny mount cache");
+        check(reads >= leaves - 1 && reads <= leaves * (after.height + 1U), "repeated inode leaf descent");
+    }
+
+    // Corrupt both copies after reading the inode but before its
+    // attributes. Force eviction. A weak shortcut must miss and fail.
+    const auto part = array->index_get(index, last).value();
+    const auto flip = [&]
+    {
+        for (auto& member : rig.metadata.media)
+        {
+            bool found = false;
+            for (const auto& [id, bytes] : member->pages)
+            {
+                if (!std::ranges::search(*bytes, std::string_view("tauSHORA-index-page")).empty()
+                    && !std::ranges::search(*bytes, part).empty())
+                {
+                    member->corrupt((id + 1) * v9_media::page_size - 1);
+                    found = true;
+                }
+            }
+            check(found, "missing inode page");
+        }
+    };
+    bool damaged = false;
+    evict = [&]
+    {
+        flip();
+        damaged = true;
+        check(array->index_get(index, 0).has_value(), "evict inode page");
+    };
+    rejects([&] { shora_fs fs(*array, "pages", shora_fs::mode::mount); });
+    check(damaged, "missed eviction during inode decode");
+    evict = {};
+    rejects([&] { shora_fs fs(*array, "pages", shora_fs::mode::check); });
+    flip();
+    shora_fs recovered(*array, "pages", shora_fs::mode::check);
+    check(recovered.lookup(std::to_string(count - 1)).value().ino == count + 1, "bad retry after leaf damage");
+}
+
 // Compare repeated splits, cross-page replacements and coalescing to
 // an independent ordered namespace. Keep handles to earlier generations
 // open throughout, including after every one of their children is gone.
@@ -360,9 +445,10 @@ void name_pages(unsigned format)
         }
         check(want == expected.end(), "lost name");
     };
+    const auto options = tiny_index("fs/pages");
     v9_rig rig({raid_layout::mirror, 2}, 10, 128_MiB, {4096, 512, 512, 0, 0});
     {
-        auto array = rig.create(6);
+        auto array = rig.create(6, 64_KiB, options);
         array->create_volume("pages", 6);
         shora_fs fs(*array, "pages", shora_fs::mode::format, 1024, format);
         std::mt19937 random(47011); // NOLINT(bugprone-random-generator-seed) Replayable name trace.
@@ -385,6 +471,7 @@ void name_pages(unsigned format)
             old[i] = snapshot(fs, dir);
             fs.open_directory(dir, 1);
         }
+        const auto cut = format == 4 ? fs.sample(1).id : 0;
         auto pick = [&] { return std::next(expected.begin(), random() % expected.size()); };
         for (unsigned step = 0; step < 1500; ++step)
         {
@@ -404,6 +491,26 @@ void name_pages(unsigned format)
             if (step % 100 == 0)
             {
                 compare(fs);
+                fs.sync();
+                array->checkpoint();
+                auto image = rig.fork(power_cut_policy::drop_all);
+                auto cold = image.open(false, options);
+                const auto before = cold->index_stats("fs/pages");
+                shora_fs checked(*cold, "pages", shora_fs::mode::check);
+                const auto after = cold->index_stats("fs/pages");
+                check(after.cached_pages <= 2 && after.reads > before.reads + 100, "random model missed eviction");
+                compare(checked);
+                if (cut)
+                {
+                    const auto dir = step / 100 % dirs.size();
+                    const auto children = checked.open_point(cut).list(dirs[dir]);
+                    check(children.size() + 2 == old[dir].size(), "historical listing size");
+                    for (std::size_t j = 0; j < children.size(); ++j)
+                    {
+                        const auto& want = old[dir][j + 2];
+                        check(children[j].ino == want.ino && children[j].name == want.name, "historical child");
+                    }
+                }
             }
         }
         while (!expected.empty())
@@ -430,64 +537,92 @@ void name_pages(unsigned format)
         array->checkpoint();
     }
     rig.restart();
-    auto reopened = rig.open(false);
+    auto reopened = rig.open(false, options);
     shora_fs cold(*reopened, "pages", shora_fs::mode::check);
     compare(cold);
 }
 
-void interrupted_rename()
+void interrupted_rename(unsigned format, bool checkpoint)
 {
     v9_rig source({raid_layout::raid10, 4}, 12, 128_MiB, {4096, 512, 512, 0, 0});
     {
         auto array = source.create(8);
         array->create_volume("view", 8);
-        shora_fs fs(*array, "view", shora_fs::mode::format, 384, 3);
+        shora_fs fs(*array, "view", shora_fs::mode::format, 384, format);
         for (unsigned i = 0; i < 128; ++i)
         {
             fs.create("entry-" + std::to_string(i));
         }
+        if (format == 4)
+        {
+            fs.sample(1);
+        }
         fs.sync();
         array->checkpoint();
     }
-    for (auto fault : {fault_kind::crash_before, fault_kind::torn, fault_kind::io_error})
+    const auto options = tiny_index("fs/view");
+    for (auto fault : {fault_kind::crash_before, fault_kind::crash_after, fault_kind::torn, fault_kind::io_error})
     {
-        auto live = source.fork(power_cut_policy::drop_all);
-        auto array = live.open();
-        shora_fs fs(*array, "view", shora_fs::mode::mount);
-        const auto old = snapshot(fs, shora_fs::root);
-        fs.open_directory(shora_fs::root, 1);
-        auto& scheduler = *live.metadata.scheduler;
-        scheduler.plan = fault_plan{scheduler.events, fault, 32};
-        bool interrupted = false;
-        try
+        for (std::size_t at = 0;; ++at)
         {
-            fs.rename(old[2].name, old[66].name);
-            fs.sync();
-        }
-        catch (const power_cut_event&)
-        {
-            interrupted = true;
-        }
-        catch (const error& e)
-        {
-            if (fault != fault_kind::io_error || e.code != errc::io)
+            auto live = source.fork(power_cut_policy::drop_all);
+            auto array = live.open(true, options);
+            shora_fs fs(*array, "view", shora_fs::mode::mount);
+            const auto old = snapshot(fs, shora_fs::root);
+            fs.open_directory(shora_fs::root, 1);
+            auto& scheduler = *live.metadata.scheduler;
+            scheduler.plan = fault_plan{scheduler.events + at, fault, 32};
+            bool interrupted = false;
+            try
             {
-                throw;
+                fs.rename(old[2].name, old[66].name);
+                if (checkpoint)
+                {
+                    array->checkpoint();
+                }
+                else
+                {
+                    fs.sync();
+                }
             }
-            interrupted = true;
+            catch (const power_cut_event&)
+            {
+                interrupted = true;
+            }
+            catch (const error& e)
+            {
+                if (fault != fault_kind::io_error || e.code != errc::io)
+                {
+                    throw;
+                }
+                interrupted = true;
+            }
+            auto cut = live.fork(power_cut_policy::drop_all);
+            auto opened = cut.open(false, options);
+            shora_fs cold(*opened, "view", shora_fs::mode::check);
+            cold.open_directory(shora_fs::root, 1);
+            auto expected = old;
+            if (!cold.lookup(old[2].name))
+            {
+                expected[66].ino = old[2].ino;
+                expected.erase(expected.begin() + 2);
+            }
+            verify(cold, shora_fs::root, 1, expected);
+            if (format == 4)
+            {
+                auto point = cold.open_point(cold.list_points().at(0).id);
+                check(
+                    point.lookup("/" + old[2].name).value().ino == old[2].ino
+                        && point.lookup("/" + old[66].name).value().ino == old[66].ino,
+                    "rename changed sampled names"
+                );
+            }
+            if (!interrupted)
+            {
+                check(at && expected.size() + 1 == old.size(), "missing namespace checkpoint");
+                break;
+            }
         }
-        check(interrupted, "missing namespace fault");
-        auto cut = live.fork(power_cut_policy::drop_all);
-        auto opened = cut.open(false);
-        shora_fs cold(*opened, "view", shora_fs::mode::check);
-        cold.open_directory(shora_fs::root, 1);
-        auto expected = old;
-        if (!cold.lookup(old[2].name))
-        {
-            expected[66].ino = old[2].ino;
-            expected.erase(expected.begin() + 2);
-        }
-        verify(cold, shora_fs::root, 1, expected);
     }
 }
 
@@ -933,8 +1068,13 @@ void shorafs_directory_tests()
     exercise(2);
     exercise(3);
     name_pages(2);
-    name_pages(3);
     bounded_handles();
-    interrupted_rename();
+    for (unsigned format : {3U, 4U})
+    {
+        streaming_mount(format);
+        name_pages(format);
+        interrupted_rename(format, false);
+        interrupted_rename(format, true);
+    }
 }
 } // namespace tau::shora::test

@@ -356,6 +356,38 @@ void damage(stripe_array& a, unsigned tag, std::size_t byte, std::uint8_t mask)
     throw std::runtime_error("missing history record");
 }
 
+// Each edit below is legal in isolation. The inconsistency appears
+// only when merging a before-image with the live namespace at a cut.
+void corrupt_names()
+{
+    auto base = fresh();
+    {
+        auto a = format(base);
+        shora_fs fs(*a, vol, mode::format, 384, 4);
+        fs.create("b");
+        fs.create("a");
+        fs.sample(1);
+        check(fs.mkdir("later").ino == 4, "unexpected directory id");
+        fs.rename("a", "c");
+        fs.sync();
+    }
+    base.restart();
+    const auto refuse = [&](unsigned tag, std::size_t offset, std::uint8_t mask)
+    {
+        v9_rig rig(base);
+        auto a = rig.open();
+        damage(*a, tag, offset, mask);
+        a->flush();
+        rejects([&] { shora_fs fs(*a, vol, mode::mount); });
+        rejects([&] { shora_fs fs(*a, vol, mode::check); });
+        check(!shora_fs::fsck(*a, vol).complete, "accepted inconsistent historical namespace");
+    };
+    refuse(11, 46, 'a' ^ 'b'); // Restored name collides with unchanged b.
+    refuse(11, 0, 11 ^ 12);    // Restored a is a directory, live c is a file.
+    refuse(11, 17, 1 ^ 4);     // Restored a under a directory born after the cut.
+    refuse(1, 17, 1 ^ 4);      // Unchanged b under that same directory.
+}
+
 void corruptions()
 {
     auto base = fresh();
@@ -1196,6 +1228,7 @@ void shorafs_history_tests()
     eviction();
     full_arena();
     reset();
+    corrupt_names();
     corruptions();
     swapped_placements();
 }

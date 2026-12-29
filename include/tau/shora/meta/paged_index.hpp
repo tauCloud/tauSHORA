@@ -313,6 +313,15 @@ private:
             bool overlay = false;
         };
 
+        // A streaming walk needs just the last leaf, even when the
+        // cache is smaller than a single root-to-leaf path.
+        struct last_leaf
+        {
+            std::uint64_t prefix = UINT64_MAX;
+            shortcut entry{};
+        };
+
+        std::optional<last_leaf> sequential{};
         static constexpr std::size_t per_block = 256;
         using block = std::array<shortcut, per_block>;
         std::vector<std::unique_ptr<block>> blocks{};
