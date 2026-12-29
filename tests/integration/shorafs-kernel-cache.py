@@ -12,6 +12,7 @@ from pathlib import Path
 import re
 import select
 import stat
+from statistics import median
 from struct import pack, unpack_from
 import subprocess
 import sys
@@ -22,6 +23,7 @@ from shorafs import mounted, require
 
 PAGE = 4096
 CACHE = "--kernel-cache"
+NO_OPEN_OPTION = "--no-open"
 
 
 def format_volume(binary, root, version=3):
@@ -43,7 +45,7 @@ def opcodes(log):
 # Linux fuse.h protocol 7.38. Feed the actual request loop over pipes
 # using the test target's fuse_session_custom_io transport.
 @contextmanager
-def dispatch(fs, members, *options, trace=None):
+def dispatch(fs, members, *options, trace=None, crash=False):
     with tempfile.TemporaryFile() as log:
         proc = subprocess.Popen([fs, "mount", "files", "-", *options, *members],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log)
@@ -67,7 +69,7 @@ def dispatch(fs, members, *options, trace=None):
             header = pack("IIQQIIII", 40 + len(data), op, seq, ino, os.getuid(), os.getgid(), os.getpid(), 0)
             proc.stdin.write(header + data)
             proc.stdin.flush()
-            if op == 2:  # FORGET
+            if op in (2, 42):  # FORGET, BATCH_FORGET
                 return
             if invalidate is not None:
                 notice = receive()
@@ -80,9 +82,13 @@ def dispatch(fs, members, *options, trace=None):
             return buf[16:]
 
         try:
+            request.pid = proc.pid
             yield request
-            proc.stdin.close()
-            require(proc.wait(timeout=60) == 0, "dispatch exit")
+            if crash:
+                proc.kill()
+            else:
+                proc.stdin.close()
+            require(proc.wait(timeout=60) == (-9 if crash else 0), "dispatch exit")
             if trace is not None:
                 log.seek(0)
                 trace.extend(log.read())
@@ -123,10 +129,67 @@ def probes(send, ino, fh):
     send(34, ino, pack("II", os.R_OK, 0), errno.ENOSYS)  # ACCESS
 
 
-def dispatch_handles(fs, members, workers, version):
+def forget_batch(send, inodes):
+    send(42, 0, pack("II", len(inodes), 0) + b"".join(pack("QQ", ino, 1) for ino in inodes))
+
+
+def unlink_cost(binary):
+    """Single-worker pipe time through the last FORGET. Exclude creation and sync."""
+    def drop(send, group):
+        if len(group) == 1:
+            send(2, group[0], pack("Q", 1))
+        else:
+            forget_batch(send, group)
+
+    data = b"x" * (4 * PAGE)
+    names = [f"file-{i}\0".encode() for i in range(32)]
+    with tempfile.TemporaryDirectory(prefix="shorafs-unlink-") as tmp:
+        members = format_volume(binary, Path(tmp))
+        with dispatch(binary / "shorafs_dispatch", members, CACHE, NO_OPEN_OPTION) as send:
+            initialize(send)
+            # The process clock excludes the Python driver and time asleep
+            # on pipes. Wall time also includes scheduling on a shared host.
+            clock = ctypes.c_int()
+            require(ctypes.CDLL(None).clock_getcpuclockid(send.pid, ctypes.byref(clock)) == 0, "daemon clock")
+            samples = {(group, cached): [] for group in (1, 16) for cached in (False, True)}
+            for trial in range(12):
+                for group, cached in (reversed(samples) if trial % 2 else samples):
+                    inodes = []
+                    for name in names:
+                        entry = send(35, 1, pack("IIII", os.O_RDWR, stat.S_IFREG | 0o600, 0, 0) + name)
+                        ino = unpack_from("Q", entry)[0]
+                        fh = unpack_from("Q", entry, 128)[0]
+                        send(16, ino, pack("QQIIQII", fh, 0, len(data), 0, 0, os.O_RDWR, 0) + data)
+                        send(18, ino, pack("QIIQ", fh, os.O_RDWR, 0, 0))
+                        inodes.append(ino)
+                    send(30, 1, bytes(16))
+                    # Same packets in both cases. Moving FORGET before UNLINK
+                    # forces direct removal as a control for the orphan edit.
+                    cpu = time.clock_gettime_ns(clock.value)
+                    start = time.perf_counter_ns()
+                    for i in range(0, len(names), group):
+                        if not cached:
+                            drop(send, inodes[i:i+group])
+                        for name in names[i:i+group]:
+                            send(10, 1, name)
+                        if cached:
+                            drop(send, inodes[i:i+group])
+                    # Serial dispatch. A round trip fences the last one-way request.
+                    send(3, inodes[-1], bytes(16), errno.ENOENT)
+                    elapsed = time.perf_counter_ns() - start
+                    cost = time.clock_gettime_ns(clock.value) - cpu
+                    if trial:
+                        samples[group, cached].append((cost, elapsed))
+            for (group, cached), times in samples.items():
+                cpu, wall = (median(values) / len(names) / 1000 for values in zip(*times))
+                print(f"FORGET group {group}, cached={cached}, median of {len(times)} x "
+                      f"{len(names)} unlinks, CPU {cpu:.2f}, wall {wall:.2f} us/file", flush=True)
+
+
+def dispatch_handles(fs, members, workers, version, *extra, support=NO_OPEN | NO_OPENDIR):
     trace = bytearray()
-    with dispatch(fs, members, CACHE, "--workers", str(workers), "--fuse-debug", trace=trace) as send:
-        initialize(send)
+    with dispatch(fs, members, CACHE, *extra, "--workers", str(workers), "--fuse-debug", trace=trace) as send:
+        initialize(send, support)
         create = pack("IIII", os.O_RDWR, stat.S_IFREG | 0o600, 0, 0)
         entry = send(35, 1, create + b"held\0")
         ino = unpack_from("Q", entry)[0]
@@ -169,8 +232,8 @@ def dispatch_test(fs, members, root, workers):
     def read(fh, size=PAGE, offset=0):
         return pack("QQIIQII", fh, offset, size, 0, 0, 0, 0)
 
-    def write(fh, data, mapped=False):
-        return pack("QQIIQII", fh, 0, len(data), int(mapped), 0, os.O_RDWR, 0) + data
+    def write(fh, data, mapped=False, flags=os.O_RDWR, offset=0):
+        return pack("QQIIQII", fh, offset, len(data), int(mapped), 0, flags, 0) + data
 
     def entries(buf):
         while buf:
@@ -264,6 +327,7 @@ def dispatch_test(fs, members, root, workers):
             require(unpack_from("QQ", entry, 16) == (1, 1), "read-only TTL")
             send(14, a, bytes(8), errno.ENOSYS)
             require(send(15, a, read(0)) == b"p" * PAGE, "handleless READ")
+            send(47, a, pack("7Q", 0, 0, a, 0, PAGE, PAGE, 0), errno.EROFS)
             send(20, a, bytes(16))
             probes(send, a, 0)
             send(27, 1, open_dir, errno.ENOSYS)
@@ -292,10 +356,102 @@ def dispatch_test(fs, members, root, workers):
                 view, flags = open_reply(send(27, 1, open_dir))
                 require(view and flags == 10, "read-only OPENDIR fallback")
                 send(29, 1, pack("QIIQ", view, os.O_DIRECTORY, 0, 0))
+    trace = bytearray()
+    with dispatch(fs, members, CACHE, NO_OPEN_OPTION, *opts, "--fuse-debug", trace=trace) as send:
+        flags = initialize(send)
+        require(flags & PLUS and not flags & (WRITEBACK | ATOMIC), "no-open INIT")
+        # A CREATE before no_open takes effect can lose its RELEASE on
+        # older Linux. The CREATE lookup remains until eviction.
+        entry = send(35, 1, create + b"created\0")
+        created = unpack_from("Q", entry)[0]
+        writer, flags = open_reply(entry[128:])
+        require(writer and flags == 2, "missing CREATE handle")
+        send(14, a, pack("II", os.O_RDWR | os.O_DIRECT, 0), errno.ENOSYS)
+        node = send(8, 1, pack("IIII", stat.S_IFREG | 0o600, 0, 0, 0) + b"node\0")
+        ino = unpack_from("Q", node)[0]
+        send(16, ino, write(0, b"x" * PAGE, flags=os.O_WRONLY | os.O_DIRECT | os.O_DSYNC))
+        send(16, ino, write(0, b"y", flags=os.O_WRONLY | os.O_APPEND | os.O_SYNC, offset=PAGE))
+        require(send(15, ino, read(0, PAGE+1)) == b"x" * PAGE + b"y", "handleless WRITE flags")
+        send(4, ino, pack("I84x", 8))  # O_TRUNC via SETATTR
+        require(not send(15, ino, read(0)), "handleless truncate")
+        send(16, ino, write(0, b"r" * PAGE))
+        # The same connection can fall back on a reopened destination
+        # and still offload a copy to a new file without a sync.
+        send(47, a, pack("7Q", 0, 0, ino, 0, 0, PAGE, 0), errno.EOPNOTSUPP)
+        require(send(15, ino, read(0)) == b"r" * PAGE, "refused copy changed destination")
+        send(43, ino, pack("QQQII", 0, 0, PAGE, 16, 0))
+        send(43, created, pack("QQQII", writer, 0, PAGE, 16, 0))
+        send(16, ino, write(0, b"m" * PAGE, True, flags=0), invalidate=ino)
+        send(47, ino, pack("7Q", 0, 0, created, writer, 0, PAGE, 0), invalidate=ino)
+        require(send(15, created, read(writer)) == b"m" * PAGE, "CREATE copy")
+        view, flags = open_reply(send(27, 1, open_dir))
+        require(view and flags == 0, "writable directory lost its handle")
+        children = dict(entries(send(44, 1, read(view))))
+        require(children[b"node"][0] == ino and children[b"created"][0] == created, "plus counts")
+        send(10, 1, b"created\0")
+        send(10, 1, b"node\0")
+        forget_batch(send, [created, ino])  # retain one reference each
+        for old in (created, ino):
+            require(unpack_from("I", send(3, old, bytes(16)), 80)[0] == 0, "lost unlinked inode")
+            require(send(15, old, read(0)) == b"m" * PAGE, "lost unlinked data")
+        stale = dict(entries(send(44, 1, read(view))))
+        require(stale[b"node"][0] == stale[b"created"][0] == 0, "stale snapshot acquired references")
+        # A live inode at the end of the batch must not hide the victims.
+        require(unpack_from("Q", send(1, 1, b"b\0"))[0] == a, "live inode")
+        forget_batch(send, [ino, created, a])
+        reclaimed(send, created)
+        reclaimed(send, ino)
+        # Newer Linux sends RELEASE even after switching to no_open.
+        entry = send(35, 1, pack("IIII", os.O_RDWR | os.O_DSYNC, stat.S_IFREG | 0o600, 0, 0) + b"replace\0")
+        target = unpack_from("Q", entry)[0]
+        handle, _ = open_reply(entry[128:])
+        send(47, a, pack("7Q", 0, 0, target, handle, 0, PAGE, 0), invalidate=a)
+        send(18, target, pack("QIIQ", handle, os.O_RDWR | os.O_DSYNC, 0, 0))
+        send(1, 1, b"replace\0")
+        send(12, 1, pack("Q", 1) + b"b\0replace\0")
+        require(send(15, target, read(0)) == b"p" * PAGE, "replaced victim")
+        send(2, target, pack("Q", 2))
+        reclaimed(send, target)
+        send(29, 1, pack("QIIQ", view, os.O_DIRECTORY, 0, 0))
+    # Two flagged writes, handleless fallocate, mapped write, synchronous
+    # CREATE copy and unmount. No barrier on the ordinary write or copy.
+    require(json.loads(trace.splitlines()[-1])["syncs"] == 6, "no-open sync count")
+    counts = opcodes(trace)
+    expected = dict(OPEN=1, CREATE=2, RELEASE=1, MKNOD=1, WRITE=4, SETATTR=1, FALLOCATE=2,
+                    COPY_FILE_RANGE=3, OPENDIR=1, RELEASEDIR=1, READDIRPLUS=2, UNLINK=2,
+                    FORGET=1, BATCH_FORGET=2)
+    require(all(counts[op] == n for op, n in expected.items()), f"no-open dispatch counts {counts}")
+
+    # Kill the daemon before RELEASE, FORGET or clean unmount. A single
+    # synchronous write through handle zero must cover the orphan edit.
+    with dispatch(fs, members, CACHE, NO_OPEN_OPTION, *opts, crash=True) as send:
+        initialize(send)
+        live = unpack_from("Q", send(1, 1, b"replace\0"))[0]
+        send(14, live, pack("II", os.O_RDWR | os.O_DSYNC, 0), errno.ENOSYS)
+        entry = send(35, 1, create + b"gone\0")
+        gone = unpack_from("Q", entry)[0]
+        send(16, gone, write(open_reply(entry[128:])[0], b"z" * PAGE))
+        send(10, 1, b"gone\0")
+        send(16, live, write(0, b"s" * PAGE, flags=os.O_RDWR | os.O_DSYNC))
+    for mode in (["--read-only", "--bounded"], []):
+        with dispatch(fs, members, CACHE, NO_OPEN_OPTION, *opts, *mode) as send:
+            initialize(send)
+            require(unpack_from("Q", send(1, 1, b"gone\0"))[0] == 0, "orphan name restored")
+            require(unpack_from("Q", send(1, 1, b"replace\0"))[0] == live, "recovered name")
+            send(14, live, bytes(8), errno.ENOSYS)
+            require(send(15, live, read(0)) == b"s" * PAGE, "lost synchronous write")
+            free = unpack_from("Q", send(17, 1), 8)[0]
+            if mode:
+                before_cleanup = free
+            else:
+                require(free == before_cleanup + 1, "orphan recovery after SIGKILL")
+                send(3, gone, bytes(16), errno.ENOENT)
     dispatch_handles(fs, members, workers, 3)
+    dispatch_handles(fs, members, workers, 3, NO_OPEN_OPTION, support=NO_OPENDIR)
+    dispatch_handles(fs, members, workers, 3, NO_OPEN_OPTION, "--read-ahead", "65536")
     legacy = root / "format2"
     legacy.mkdir()
-    dispatch_handles(fs, format_volume(fs.parent, legacy, 2), workers, 2)
+    dispatch_handles(fs, format_volume(fs.parent, legacy, 2), workers, 2, NO_OPEN_OPTION)
     print(f"PASS libfuse dispatch --workers {workers}", flush=True)
 
 
@@ -383,7 +539,7 @@ def sync(path):
         os.fsync(fd)
 
 
-def contents(fs, point):
+def contents(fs, point, zero_open):
     path, source = point / "data", point / "source"
     expected = bytearray(b"a" * (4 * PAGE))
     path.write_bytes(expected)
@@ -457,8 +613,10 @@ def contents(fs, point):
         mutate(copy, source, path)
         expected[PAGE-3:2*PAGE-3] = b"s" * PAGE
         st = check(expected)
-        require(source.stat().st_atime_ns > stamp[0] and st.st_mtime_ns > before.st_mtime_ns
-                and st.st_ctime_ns > before.st_ctime_ns, "copy times")
+        # A splice fallback can get all the source pages from Linux.
+        if not zero_open:
+            require(source.stat().st_atime_ns > stamp[0], "copy source atime")
+        require(st.st_mtime_ns > before.st_mtime_ns and st.st_ctime_ns > before.st_ctime_ns, "copy times")
         # These two controls drain the file without a FUSE write or fsync.
         for action, byte in (("pin", b"i"), ("prefetch", b"j")):
             before = check(expected)
@@ -568,22 +726,101 @@ def measure(log, label, count, cycle, cold=False, **expected):
             require(seen[op] <= 1, f"repeated {op}")
             continue
         require(seen[op] == expected.get(op, 0), f"{label} {op} count {seen[op]}")
+    return seen
 
 
-def warm_reads(log, path, data, readonly):
+def warm_reads(log, path, data, zero_open):
     def cycle(_):
         with opened(path, os.O_RDONLY) as fd:
             require(os.read(fd, len(data)) == data, "warm reopen")
 
     # Prime the name, pages and the connection-wide ENOSYS responses.
-    measure(log, "first open/read/close", 1, cycle, cold=True, OPEN=1, RELEASE=int(not readonly))
+    measure(log, "first open/read/close", 1, cycle, cold=True, OPEN=1, RELEASE=int(not zero_open))
     require(os.access(path, os.R_OK), "access")
     first = opcodes(log.read_bytes())
     require(first["FLUSH"] <= 1 and first["GETXATTR"] <= 1 and not first["ACCESS"],
             f"cold probes {first}")
-    handles = 0 if readonly else 8
-    measure(log, "read-only reopen" if readonly else "writable reopen", 8, cycle,
-            OPEN=handles, RELEASE=handles)
+    handles = 0 if zero_open else 8
+    seen = measure(log, "handleless reopen" if zero_open else "ordinary reopen", 8, cycle,
+                   OPEN=handles, RELEASE=handles)
+    if zero_open:
+        require(not seen, f"warm reopens sent requests {seen}")
+
+
+def wait_for_space(point, free):
+    deadline = time.monotonic() + 15
+    while os.statvfs(point).f_bfree != free:
+        require(time.monotonic() < deadline, "unlinked files not reclaimed")
+        time.sleep(.02)
+
+
+@contextmanager
+def hold(path, kind, data):
+    if kind == "mapping":
+        # Python mmap can keep a duplicate descriptor. Use one VMA alone.
+        libc = ctypes.CDLL(None, use_errno=True)
+        libc.mmap.restype = ctypes.c_void_p
+        with opened(path, os.O_RDONLY) as fd:
+            addr = libc.mmap(None, ctypes.c_size_t(len(data)), mmap.PROT_READ,
+                             mmap.MAP_SHARED, fd, ctypes.c_int64(0))
+        if addr == ctypes.c_void_p(-1).value:
+            raise OSError(ctypes.get_errno(), "mmap")
+        try:
+            yield
+            require(ctypes.string_at(addr, len(data)) == data, "orphan mapping")
+        finally:
+            require(libc.munmap(ctypes.c_void_p(addr), ctypes.c_size_t(len(data))) == 0, "munmap")
+    elif kind == "killed client":
+        with opened(path, os.O_RDONLY) as fd:
+            child = subprocess.Popen([sys.executable, "-c", "import signal; signal.pause()"], pass_fds=(fd,))
+        try:
+            yield
+            require(child.poll() is None, "client exited early")
+        finally:
+            child.kill()
+            require(child.wait(timeout=10) == -9, "client SIGKILL")
+    else:
+        with opened(path, os.O_PATH if kind == "O_PATH" else os.O_RDONLY) as fd:
+            yield
+            require(os.fstat(fd).st_nlink == 0, "unlinked descriptor")
+            if kind != "O_PATH":
+                require(os.read(fd, len(data)) == data, "unlinked data")
+
+
+def lifetime_counts(log, path, kind, data):
+    point = path.parent
+    free = os.statvfs(point).f_bfree
+    before = opcodes(log.read_bytes())
+    with hold(path, kind, data):
+        path.unlink()
+        require(os.statvfs(point).f_bfree == free, f"premature reclaim with {kind}")
+    wait_for_space(point, free + len(data) // PAGE)
+    seen = opcodes(log.read_bytes()) - before
+    print(f"unlink with {kind} {dict(sorted(seen.items()))}", flush=True)
+    require(seen["UNLINK"] == 1 and seen["FORGET"] + seen["BATCH_FORGET"] >= 1 and
+            not (seen["OPEN"] or seen["RELEASE"] or seen["FLUSH"]), f"{kind} requests {seen}")
+
+
+def copy_counts(log, source, dest, data, create):
+    if not create:
+        update(dest, b"!" * len(data))
+    before = opcodes(log.read_bytes())
+    flags = os.O_CREAT | os.O_EXCL if create else os.O_DSYNC
+    with opened(source, os.O_RDONLY) as src, opened(dest, os.O_WRONLY | flags) as out:
+        done = 0
+        while done < len(data):
+            n = os.copy_file_range(src, out, len(data) - done)
+            require(n > 0, "short copy")
+            done += n
+    require(dest.read_bytes() == data, "copy contents")
+    free = os.statvfs(dest.parent).f_bfree
+    dest.unlink()
+    wait_for_space(dest.parent, free + len(data) // PAGE)
+    seen = opcodes(log.read_bytes()) - before
+    print(f"copy and unlink, create={create} {dict(sorted(seen.items()))}", flush=True)
+    require(seen["COPY_FILE_RANGE"] + seen["COPY_FILE_RANGE_64"] >= 1 and not seen["OPEN"] and
+            seen["CREATE"] == int(create) and seen["RELEASE"] <= int(create) and
+            bool(seen["WRITE"]) != create, f"range copy path {seen}")
 
 
 def writable_counts(fs, members, point, opts, log):
@@ -598,27 +835,51 @@ def writable_counts(fs, members, point, opts, log):
         base = os.statvfs(point).f_bfree
         measure(log, "first create/write/close", 1, lambda _: create(8), cold=True, CREATE=1, WRITE=1, RELEASE=1)
         measure(log, "create/write/close", 8, create, CREATE=8, WRITE=8, RELEASE=8)
-        warm_reads(log, paths[0], data, False)
+        zero_open = NO_OPEN_OPTION in opts
+        if zero_open:
+            # Keep a CREATE handle across the OPEN that switches Linux
+            # into no_open. Its RELEASE depends on the kernel version.
+            before = opcodes(log.read_bytes())
+            free = os.statvfs(point).f_bfree
+            created = point / "held-create"
+            with opened(created, os.O_RDWR | os.O_CREAT | os.O_EXCL) as fd:
+                require(os.write(fd, data) == len(data), "held create")
+                warm_reads(log, paths[0], data, True)
+                created.unlink()
+                require(os.pread(fd, len(data), 0) == data and os.statvfs(point).f_bfree < free,
+                        "lost CREATE across OPEN")
+            wait_for_space(point, free)
+            seen = opcodes(log.read_bytes()) - before
+            print(f"CREATE across OPEN {dict(sorted(seen.items()))}", flush=True)
+            require(seen["RELEASE"] <= 1 and seen["CREATE"] == seen["WRITE"] == 1, f"CREATE counts {seen}")
+            for kind in ("reader", "mapping", "killed client", "O_PATH"):
+                lifetime_counts(log, paths.pop(), kind, data)
+            dest = paths.pop()
+            copy_counts(log, paths[0], dest, data, False)
+            copy_counts(log, paths[0], dest, data, True)
+        else:
+            warm_reads(log, paths[0], data, False)
         with opened(paths[0], os.O_RDONLY) as held:
             for path in paths:
                 path.unlink()
             require(os.fstat(held).st_nlink == 0 and os.read(held, len(data)) == data, "unlinked reader")
             require(os.statvfs(point).f_bfree < base, "reclaimed before last close")
-        deadline = time.monotonic() + 15
-        while os.statvfs(point).f_bfree != base:
-            require(time.monotonic() < deadline, "unlinked files not reclaimed")
-            time.sleep(.02)
+        wait_for_space(point, base)
 
 
-def mounted_test(fs, members, root, workers):
+def mounted_test(fs, members, root, workers, zero_open):
     point = root / "mount"
     point.mkdir()
     opts = [CACHE, "--workers", str(workers)]
+    if zero_open:
+        opts.append(NO_OPEN_OPTION)
+    print(f"mount {' '.join(opts)}", flush=True)
     log = root / "requests"
     writable_counts(fs, members, point, opts, log)
+    window = [] if zero_open else ["--read-ahead", "65536"]
     with mounted(fs, members, point, *opts, "--stage", root / "stage", "131072",
-                 "--pipeline-writes", "--read-ahead", "65536") as daemon:
-        expected = contents(fs, point)
+                 "--pipeline-writes", *window) as daemon:
+        expected = contents(fs, point, zero_open)
         namespace(point)
         # Force directory and file data, then leave an orphan at the cut.
         victim = point / "orphan"
@@ -629,7 +890,12 @@ def mounted_test(fs, members, root, workers):
             check(b"z" * PAGE, links=0)
             sync(point)
             # No intervening fsync or clean unmount can rescue this edit.
-            mutate(update, point / "append", b"q" * PAGE, 0, os.O_DSYNC | os.O_DIRECT)
+            if zero_open and workers == 4:
+                mutate(copy, point / "source", point / "append")
+                recovered = b"p" * (PAGE - 3) + b"s" * PAGE + b"p" * (30 * PAGE + 3)
+            else:
+                mutate(update, point / "append", b"q" * PAGE, 0, os.O_DSYNC | os.O_DIRECT)
+                recovered = b"q" * PAGE + b"p" * (31 * PAGE)
             daemon.kill()
             require(daemon.wait(timeout=10) == -9, "SIGKILL")
     (root / "stage").unlink()
@@ -637,7 +903,10 @@ def mounted_test(fs, members, root, workers):
     for mode in (["--read-only", "--bounded"], []):
         with log.open("wb") as out, mounted(fs, members[::-1], point, *opts, *mode, "--fuse-debug", stats=out):
             if mode:
+                before_cleanup = os.statvfs(point).f_bfree
                 warm_reads(log, point / "data", expected, True)
+            else:
+                require(os.statvfs(point).f_bfree > before_cleanup, "orphan retained after writable recovery")
             for _ in range(2):
                 require(set(os.listdir(point)) == {"data", "source", "left", "append"} and
                         os.listdir(point / "left") == ["new"], "namespace after remount")
@@ -645,7 +914,7 @@ def mounted_test(fs, members, root, workers):
                 seen = opcodes(log.read_bytes())
                 require(seen["OPENDIR"] == 1 and not seen["RELEASEDIR"], f"directory probes {seen}")
             with observe(point / "append") as check:
-                check(b"q" * PAGE + b"p" * (31 * PAGE))
+                check(recovered)
             with observe(point / "data") as check:
                 before = check(expected)
                 check(expected)
@@ -674,9 +943,13 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bin-dir", type=Path, required=True)
     parser.add_argument("--dispatch", action="store_true", help="no mount, requires shorafs_dispatch")
+    parser.add_argument("--unlink-cost", action="store_true", help="time unlink and FORGET over dispatch pipes")
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
     args = parser.parse_args()
     binary = args.bin_dir.resolve()
+    if args.unlink_cost:
+        unlink_cost(binary)
+        sys.exit(0)
     if not args.dispatch:
         if not Path("/dev/fuse").is_char_device():
             sys.exit("mounted test requires /dev/fuse")
@@ -684,10 +957,11 @@ if __name__ == "__main__":
             os.execvp("unshare", ["unshare", "--map-root-user", "--mount", "--propagation", "private",
                                   sys.executable, __file__, "--inside", "--bin-dir", str(binary)])
     for workers in (1, 4):
-        with tempfile.TemporaryDirectory(prefix="shorafs-kernel-") as tmp:
-            root = Path(tmp)
-            members = format_volume(binary, root)
-            if args.dispatch:
-                dispatch_test(binary / "shorafs_dispatch", members, root, workers)
-            else:
-                mounted_test(binary / "shorafs", members, root, workers)
+        for zero_open in ([False] if args.dispatch else [False, True]):
+            with tempfile.TemporaryDirectory(prefix="shorafs-kernel-") as tmp:
+                root = Path(tmp)
+                members = format_volume(binary, root)
+                if args.dispatch:
+                    dispatch_test(binary / "shorafs_dispatch", members, root, workers)
+                else:
+                    mounted_test(binary / "shorafs", members, root, workers, zero_open)

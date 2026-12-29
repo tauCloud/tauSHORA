@@ -17,6 +17,7 @@
 #include "member_stats.hpp"
 #include "request_stats.hpp"
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -55,7 +56,7 @@ struct mount_state
     std::uint64_t handle = 0;
     bool trace = false;
     bool kernel_cache = false;
-    bool read_ahead = false;
+    bool allow_no_open = false;
     bool no_open = false;
     bool no_opendir = false;
     fuse_ino_t shared_directory = 0;
@@ -94,7 +95,13 @@ struct mount_state
         // bypasses its coordination with cached and mapped pages.
         fi->direct_io = !kernel_cache;
         fi->keep_cache = kernel_cache && !(fi->flags & O_TRUNC);
-        refs.add_open(ino);
+        // CREATE still supplies a handle with known flags. Older kernels
+        // can suppress even its RELEASE after the first OPEN gets ENOSYS.
+        // The CREATE lookup alone pins this inode in no-open mode.
+        if (!no_open)
+        {
+            refs.add_open(ino);
+        }
     }
 
     // Updated under the maintenance guard. A trace row ends just before
@@ -369,7 +376,40 @@ void reply_attributes(mount_state& state, fuse_req_t req, fuse_ino_t ino)
 void reclaim_unlinked(mount_state& state) noexcept
 {
     state.retry_reclaim = false;
-    for (const auto ino : state.refs.reclaimable())
+    std::vector<std::uint64_t> ready;
+    try
+    {
+        ready = state.refs.reclaimable();
+    }
+    catch (...)
+    {
+        state.retry_reclaim = true;
+        return;
+    }
+    if (state.no_open && ready.size() > 1)
+    {
+        // One chain patch per run. Bound the number of trees retired
+        // together, and fall back to individual edits on failure.
+        std::ranges::sort(ready);
+        while (ready.size() > 1)
+        {
+            const auto group = std::span(ready).last(std::min<std::size_t>(16, ready.size()));
+            try
+            {
+                state.fs.reclaim_batch(group);
+            }
+            catch (...)
+            {
+                break;
+            }
+            for (const auto ino : group)
+            {
+                state.refs.reclaimed(ino);
+            }
+            ready.resize(ready.size() - group.size());
+        }
+    }
+    for (const auto ino : ready)
     {
         try
         {
@@ -387,11 +427,19 @@ void reclaim_unlinked(mount_state& state) noexcept
     }
 }
 
-void forget(mount_state& state, fuse_ino_t ino, std::uint64_t lookups) noexcept
+void forget(mount_state& state, std::span<const fuse_forget_data> items) noexcept
 {
     try
     {
-        if (state.refs.forget(ino, lookups))
+        bool reclaim = false;
+        for (const auto& item : items)
+        {
+            if (state.refs.forget(item.ino, item.nlookup))
+            {
+                reclaim = true;
+            }
+        }
+        if (reclaim)
         {
             const auto hold = state.maintenance.acquire();
             state.fs.require_live();
@@ -406,6 +454,10 @@ void forget(mount_state& state, fuse_ino_t ino, std::uint64_t lookups) noexcept
 
 void release(mount_state& state, fuse_ino_t ino)
 {
+    if (state.no_open)
+    {
+        return;
+    }
     state.window.invalidate(ino);
     if (state.refs.close(ino))
     {
@@ -1080,7 +1132,10 @@ fuse_lowlevel_ops operations(bool plus)
                 }
                 state.window.invalidate(ino);
                 state.fs.write(ino, off, {reinterpret_cast<const std::uint8_t*>(buf), n});
-                if ((fi->fh & mount_state::synchronous) || (fi->flags & (O_SYNC | O_DSYNC)))
+                // Direct and write-through requests include file flags.
+                // Mapped writeback can omit them.
+                if ((fi->fh & mount_state::synchronous) || (fi->flags & (O_SYNC | O_DSYNC))
+                    || (state.no_open && !fi->fh && fi->writepage))
                 {
                     state.fs.sync();
                 }
@@ -1131,7 +1186,7 @@ fuse_lowlevel_ops operations(bool plus)
                         // here cannot guarantee a subsequent allocation.
                         return fuse_reply_err(req, EOPNOTSUPP);
                 }
-                if (fi->fh & mount_state::synchronous)
+                if ((fi->fh & mount_state::synchronous) || (state.no_open && !fi->fh))
                 {
                     state.fs.sync();
                 }
@@ -1157,6 +1212,13 @@ fuse_lowlevel_ops operations(bool plus)
                 if (from < 0 || to < 0 || flags)
                 {
                     return fuse_reply_err(req, EINVAL);
+                }
+                // Linux falls back to writes carrying the destination
+                // flags. ENOSYS would disable future copies to CREATE
+                // handles, where the synchronous bit is known.
+                if (state.no_open && !out->fh && state.fs.writable())
+                {
+                    return fuse_reply_err(req, EOPNOTSUPP);
                 }
                 cli::attribute_replies::batch pending;
                 if (state.replies && state.fs.format_version() == 3)
@@ -1271,7 +1333,7 @@ fuse_lowlevel_ops operations(bool plus)
                 {
                     return fuse_reply_err(req, EISDIR);
                 }
-                const bool keep = state.refs.opened(file->ino);
+                const bool keep = state.no_open ? state.refs.referenced(file->ino) : state.refs.opened(file->ino);
                 if (keep && state.fs.format_version() != 3)
                 {
                     return fuse_reply_err(req, EBUSY);
@@ -1280,6 +1342,12 @@ fuse_lowlevel_ops operations(bool plus)
                 if (keep)
                 {
                     state.refs.add_unlinked(file->ino);
+                    // FORGET can drop the final lookup without the guard
+                    // between the keep decision and orphan registration.
+                    if (state.no_open && !state.refs.referenced(file->ino))
+                    {
+                        reclaim_unlinked(state);
+                    }
                 }
                 return fuse_reply_err(req, 0);
             },
@@ -1295,14 +1363,21 @@ fuse_lowlevel_ops operations(bool plus)
     {
         auto& state = *static_cast<mount_state*>(fuse_req_userdata(req));
         fuse_reply_none(req);
-        forget(state, ino, lookups);
+        forget(state, std::array{fuse_forget_data{ino, lookups}});
     };
     ops.forget_multi = [](fuse_req_t req, size_t count, fuse_forget_data* items)
     {
         auto& state = *static_cast<mount_state*>(fuse_req_userdata(req));
-        for (const auto& item : std::span(items, count))
+        if (state.no_open)
         {
-            forget(state, item.ino, item.nlookup);
+            forget(state, {items, count});
+        }
+        else
+        {
+            for (const auto& item : std::span(items, count))
+            {
+                forget(state, {&item, 1});
+            }
         }
         fuse_reply_none(req);
     };
@@ -1377,6 +1452,7 @@ struct frontend_options
 {
     cli::band_close_policy band_close;
     bool kernel_cache = false;
+    bool no_open = false;
     bool fuse_debug = false;
     bool trace = false;
     bool parallel_reads = false;
@@ -1493,7 +1569,7 @@ fs_read_ahead::statistics serve(
     require(options.workers == 1, errc::invalid, "--workers requires libfuse 3.12 or newer");
 #endif
     state.kernel_cache = options.kernel_cache;
-    state.read_ahead = options.read_ahead != 0;
+    state.allow_no_open = !options.read_ahead && (!fs.writable() || (options.no_open && fs.format_version() == 3));
     // A bounded stat can scan the inode chain and walk an extent tree.
     auto ops = operations(options.kernel_cache && !options.bounded);
     char name[] = "shorafs";
@@ -1531,18 +1607,14 @@ fs_read_ahead::statistics serve(
             conn->want &= ~(FUSE_CAP_WRITEBACK_CACHE | FUSE_CAP_ATOMIC_O_TRUNC);
 #endif
             // ENOSYS disables the operation for the entire connection.
-            // Writers need per-handle sync flags, open counts and directory
-            // snapshots. Read-ahead also needs distinct handles and RELEASE.
-            if (!mount.fs.writable())
-            {
+            // Writable directory snapshots always need distinct handles.
 #if FUSE_VERSION >= 318
-                mount.no_open = !mount.read_ahead && fuse_get_feature_flag(conn, FUSE_CAP_NO_OPEN_SUPPORT);
-                mount.no_opendir = fuse_get_feature_flag(conn, FUSE_CAP_NO_OPENDIR_SUPPORT);
+            mount.no_open = mount.allow_no_open && fuse_get_feature_flag(conn, FUSE_CAP_NO_OPEN_SUPPORT);
+            mount.no_opendir = !mount.fs.writable() && fuse_get_feature_flag(conn, FUSE_CAP_NO_OPENDIR_SUPPORT);
 #else
-                mount.no_open = !mount.read_ahead && (conn->capable & FUSE_CAP_NO_OPEN_SUPPORT);
-                mount.no_opendir = conn->capable & FUSE_CAP_NO_OPENDIR_SUPPORT;
+            mount.no_open = mount.allow_no_open && (conn->capable & FUSE_CAP_NO_OPEN_SUPPORT);
+            mount.no_opendir = !mount.fs.writable() && (conn->capable & FUSE_CAP_NO_OPENDIR_SUPPORT);
 #endif
-            }
         }
     };
     std::array<char*, 3> argv{name, flags.data(), nullptr};
@@ -1725,6 +1797,11 @@ int main(int argc, char** argv)
             {
                 require(!frontend.kernel_cache, errc::invalid, "duplicate --kernel-cache");
                 frontend.kernel_cache = true;
+            }
+            else if (option == "--no-open")
+            {
+                require(!frontend.no_open, errc::invalid, "duplicate --no-open");
+                frontend.no_open = true;
             }
             else if (option == "--batch-appends" || option == "--pipeline-writes")
             {
@@ -1958,6 +2035,7 @@ int main(int argc, char** argv)
                 throw error(errc::invalid, "unknown or incomplete mount option");
             }
         }
+        require(!frontend.no_open || frontend.kernel_cache, errc::invalid, "--no-open requires --kernel-cache");
         require(
             !frontend.bounded || (op == "check" || read_only),
             errc::invalid,
@@ -2059,7 +2137,8 @@ int main(int argc, char** argv)
             "[--batch-appends|--pipeline-writes [--append-window-mib N [--align-append-window]]] "
             "[--defer-band-close|--no-defer-band-close] "
             "[--tier-recent-writes] "
-            "[--pace-resets] [--kernel-cache] [--fuse-debug] [--trace-requests] [--request-stats|--path-stats] "
+            "[--pace-resets] [--kernel-cache [--no-open]] [--fuse-debug] [--trace-requests] "
+            "[--request-stats|--path-stats] "
             "[--member-stats] [--workers N] "
             "[--fuse-uring-depth "
             "N] "

@@ -146,33 +146,46 @@ shora_fs::file shora_fs::mkdir(const std::string& name, std::uint64_t parent, st
     return add(name, parent, true, initial);
 }
 
-// The inode chain is ordered by descending inode number. Only its incoming
-// link needs changing, even for a file with millions of extent records.
-void shora_fs::detach(edit& tx, std::uint64_t ino, inode* moving)
+// The chain runs in descending inode order. Walk victims in ascending
+// order and patch just the incoming link of each contiguous run.
+void shora_fs::detach(edit& tx, std::span<const std::uint64_t> inodes, const inode* moving)
 {
-    const auto& old = nodes_.at(ino);
-    if (old.info.directory)
+    std::uint32_t link = none;
+    bool continuing = false;
+    for (std::size_t i = 0; i < inodes.size(); ++i)
     {
-        require(directory_empty(ino), errc::invalid, "directory not empty");
-    }
-    auto before = nodes_.upper_bound(ino);
-    if (before == nodes_.end())
-    {
-        tx.head = next_slot(ino);
-    }
-    else if (!moving || before->first != moving->info.ino)
-    {
-        tx.put_inode(before->second, next_slot(ino), first_run(before->second));
-    }
-    tx.released.push_back(old.slot);
-    tx.release_name(old.names);
-    if (old.tree_root != none)
-    {
-        release_tree(old, tx);
-    }
-    for (const auto& entry : old.extents())
-    {
-        tx.released.push_back(entry.second.slot);
+        const auto ino = inodes[i];
+        const auto it = nodes_.find(ino);
+        require(it != nodes_.end(), errc::invalid, "missing inode");
+        const auto& old = it->second;
+        if (old.info.directory)
+        {
+            require(directory_empty(ino), errc::invalid, "directory not empty");
+        }
+        if (!continuing)
+        {
+            link = it == nodes_.begin() ? none : std::prev(it)->second.slot;
+        }
+        const auto before = std::next(it);
+        continuing = before != nodes_.end() && i + 1 < inodes.size() && before->first == inodes[i + 1];
+        if (before == nodes_.end())
+        {
+            tx.head = link;
+        }
+        else if (!continuing && (!moving || before->first != moving->info.ino))
+        {
+            tx.put_inode(before->second, link, first_run(before->second));
+        }
+        tx.released.push_back(old.slot);
+        tx.release_name(old.names);
+        if (old.tree_root != none)
+        {
+            release_tree(old, tx);
+        }
+        for (const auto& entry : old.extents())
+        {
+            tx.released.push_back(entry.second.slot);
+        }
     }
 }
 
@@ -245,14 +258,32 @@ std::vector<std::uint64_t> shora_fs::orphans() const
 
 void shora_fs::reclaim(std::uint64_t ino)
 {
+    reclaim_batch(std::array{ino});
+}
+
+void shora_fs::reclaim_batch(std::span<const std::uint64_t> inodes)
+{
+    require(!inodes.empty(), errc::invalid, "empty reclaim batch");
     drain_append();
     edit tx(*this);
-    const auto it = nodes_.find(ino);
-    require(it != nodes_.end() && it->second.info.parent == unlinked, errc::invalid, "file still has a name");
-    detach(tx, ino, nullptr);
+    std::uint64_t previous = 0;
+    for (const auto ino : inodes)
+    {
+        const auto it = nodes_.find(ino);
+        require(
+            ino > previous && it != nodes_.end() && it->second.info.parent == unlinked,
+            errc::invalid,
+            "expected ordered orphan inodes"
+        );
+        previous = ino;
+    }
+    detach(tx, inodes, nullptr);
     tx.publish();
-    names_->erase(it->second.info);
-    forget_inode(ino);
+    for (const auto ino : inodes)
+    {
+        names_->erase(nodes_.at(ino).info);
+        forget_inode(ino);
+    }
 }
 
 void shora_fs::remove(const std::string& name, std::uint64_t parent, bool is_dir, bool keep)
@@ -276,7 +307,7 @@ void shora_fs::remove(const std::string& name, std::uint64_t parent, bool is_dir
         names_->insert(item.info, std::move(spare));
         return;
     }
-    detach(tx, f.ino, nullptr);
+    detach(tx, std::array{f.ino}, nullptr);
     publish_namespace(tx, parent);
     names_->erase(entry);
     forget_inode(f.ino);
@@ -348,7 +379,7 @@ void shora_fs::rename(
         {
             link = next_slot(victim->ino);
         }
-        detach(tx, victim->ino, &moved);
+        detach(tx, std::array{victim->ino}, &moved);
     }
     tx.release_name(item.names);
     tx.put_name(moved);

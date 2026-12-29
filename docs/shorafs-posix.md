@@ -60,20 +60,47 @@ NO_OPENDIR_SUPPORT works independently. The daemon keeps one read-only
 directory view or bounded cursor and resumes by cookie after a switch.
 Without either capability the corresponding handles work as before.
 
-Both choices apply to the whole connection. A writable mount keeps OPEN
-even for readers. FALLOCATE and COPY_FILE_RANGE need the destination
-handle to distinguish synchronous writes. Format 2 needs open counts to
-refuse removal. On Format 3, [file_refs](../apps/shorafs/file_refs.hpp)
-holds open victims through both the last RELEASE and the final FORGET.
-[Linux](https://github.com/torvalds/linux/blob/v6.18/fs/fuse/inode.c)
-returns the inode's remaining lookup count on eviction. Unmount drops
-all references and the next writable mount retries orphan cleanup.
-Writable directory handles keep distinct snapshots across edits.
+On writable Format 3, add `--no-open` to `--kernel-cache` to use the same
+OPEN shortcut for readers and writers. This needs NO_OPEN_SUPPORT and
+no `--read-ahead`. Otherwise writable mounts keep OPEN and RELEASE.
+Format 2 needs open counts to refuse removal. Writable directories
+always keep distinct handles for their opening snapshots.
 
-For a warm name, attributes and pages, expect OPEN and RELEASE on a
-writable mount and neither on a read-only mount with zero-message opens.
-A new name can need LOOKUP before CREATE, WRITE and RELEASE. A missing
-FLUSH handler already returns ENOSYS. Linux remembers this after one
+[Linux](https://github.com/torvalds/linux/blob/v6.18/fs/fuse/dir.c)
+counts LOOKUP, CREATE and MKNOD entries. A live non-dot
+[READDIRPLUS](https://github.com/torvalds/linux/blob/v6.18/fs/fuse/readdir.c)
+entry adds another lookup even for a cached inode. Failed installs
+return the unused reference. An open file pins the inode, a
+[mapping](https://github.com/torvalds/linux/blob/v6.18/mm/vma.c) pins
+the file, and [process exit](https://github.com/torvalds/linux/blob/v6.18/kernel/exit.c)
+drops both kinds of reference even on SIGKILL.
+[Eviction](https://github.com/torvalds/linux/blob/v6.18/fs/fuse/inode.c)
+queues FORGET for the remaining count. The daemon installs counts in
+[file_refs](../apps/shorafs/file_refs.hpp) before replying and rolls
+back failed replies.
+
+Ordinary handles pin open victims through both RELEASE and final FORGET.
+With zero-message opens, unlink and replacement retain the victim until
+the final lookup drops. Even a closed cached file can need a separate
+orphan edit. A batch of FORGETs can reclaim up to 16 files per edit.
+Unmount drops all references. The next writable mount retries cleanup.
+CREATE still supplies a handle. [Linux 6.6](https://github.com/torvalds/linux/blob/v6.6/fs/fuse/file.c#L100-L150)
+can suppress its RELEASE after the first OPEN returns ENOSYS.
+[Linux 6.18](https://github.com/torvalds/linux/blob/v6.18/fs/fuse/file.c#L96-L159)
+tracks RELEASE per file. Neither case needs a daemon open count.
+
+WRITE carries synchronous flags. With handle zero, mapped writeback and
+successful FALLOCATE requests sync conservatively. COPY_FILE_RANGE to
+handle zero returns EOPNOTSUPP so [Linux](https://github.com/torvalds/linux/blob/v6.18/fs/fuse/file.c#L2881-L2892)
+falls back to writes with flags. This costs a rejected request plus
+WRITEs and any source cache misses. A source page hit can skip relatime.
+Copies and allocations through the original CREATE handle still use
+its sync flags.
+
+For a warm name, attributes and pages, expect no requests with
+zero-message opens and OPEN and RELEASE with ordinary handles.
+A new name can need LOOKUP before CREATE, WRITE and possibly RELEASE.
+A missing FLUSH handler already returns ENOSYS. Linux remembers this after one
 probe per connection. FOPEN_NOFLUSH would also skip kernel writeback
 error checks. [GETXATTR](https://codebrowser.dev/linux/linux/fs/fuse/xattr.c.html)
 also stops after ENOSYS, including probes for `security.capability`.
@@ -159,19 +186,23 @@ bounded traversal and reclamation accounting.
 The [cache regression](../tests/integration/shorafs-kernel-cache.py) runs
 with one and four workers on disposable file-backed RAID10 members.
 The optional dispatch target uses libfuse custom I/O over pipes
-and needs no mount. The second test needs the mount environment below.
+and needs no mount. `--unlink-cost` times the same packets through final
+reclaim with FORGET before or after UNLINK, excluding creation and sync.
+The mounted test needs the environment below.
 It counts incoming opcodes with `--fuse-debug` on Linux with both
 zero-message capabilities, checks mapped and direct I/O across edits by
-another process, kills the daemon after sync and checks both remounts.
+another process, checks orphan lifetimes across close, munmap and client
+SIGKILL, kills the daemon after sync and checks both remounts.
 Run the [16 KiB comparison](../benchmarks/shorafs-small-files.py) separately
 without debugging. It uses private temporary directories and no fsync.
 For read-only comparisons, use `--existing --files N` with two directories
-each containing only N regular 16 KiB files. This skips creation.
+each containing only N regular 16 KiB files. This skips creation and unlink.
 
 ```sh
 bin=local/bld/linux/x86_64/release
 xmake -P . -j 6 shorafs_dispatch
 python3 tests/integration/shorafs-kernel-cache.py --bin-dir "$bin" --dispatch
+python3 tests/integration/shorafs-kernel-cache.py --bin-dir "$bin" --unlink-cost
 python3 tests/integration/shorafs-kernel-cache.py --bin-dir "$bin"
 python3 benchmarks/shorafs-small-files.py "$mnt" "$reference"
 ```

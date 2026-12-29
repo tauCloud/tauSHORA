@@ -52,6 +52,10 @@ def measure(parent, count, rounds, existing):
                 for entry in entries:
                     entry.stat()
 
+        def unlink():
+            for path in paths:
+                os.unlink(path)
+
         def rate(operation, repeats):
             start = time.perf_counter()
             for _ in range(repeats):
@@ -62,6 +66,9 @@ def measure(parent, count, rounds, existing):
         for name, operation in (("open+read+close", read), ("stat", stat), ("list+stat", listing)):
             operation()  # Warm the same files before each timed series.
             rates[name] = rate(operation, rounds)
+        if not existing:
+            stat()
+            rates["unlink"] = rate(unlink, 1)  # FORGET can finish later.
         return rates
 
 

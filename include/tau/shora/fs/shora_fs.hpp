@@ -206,6 +206,8 @@ public:
     void unlink(const std::string& name, std::uint64_t parent = root, bool keep = false);
     std::vector<std::uint64_t> orphans() const;
     void reclaim(std::uint64_t ino);
+    // Publish one edit for a strictly increasing list of orphan numbers.
+    void reclaim_batch(std::span<const std::uint64_t> inodes);
     void rmdir(const std::string& name, std::uint64_t parent = root);
     void truncate(std::uint64_t ino, std::uint64_t size);
 
@@ -810,7 +812,7 @@ private:
     static std::string orphan_name(std::uint64_t ino);
     bool valid_orphan(const file& f) const;
     inode put_orphan(edit& tx, std::uint64_t ino) const;
-    void detach(edit& tx, std::uint64_t ino, inode* moving);
+    void detach(edit& tx, std::span<const std::uint64_t> inodes, const inode* moving);
     static constexpr std::size_t proof_limit = 64_MiB;
     std::size_t proof_bytes_ = 0;
     void admit_proofs(extent& run, std::size_t& used) const;

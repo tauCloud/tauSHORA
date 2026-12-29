@@ -606,6 +606,78 @@ void unlinked_files()
     check(fs.list().size() == 2, "rejected removal changed format 2");
 }
 
+// Remove runs at the head, middle and tail. A cut must not publish a
+// partial chain or free a slot that is still reachable.
+void interrupted_reclaim()
+{
+    v9_rig source({raid_layout::raid10, 4}, 12, 128_MiB, {4096, 512, 512, 0, 0});
+    std::vector<std::uint64_t> victims;
+    std::vector<std::uint64_t> kept;
+    const auto bytes = contents(16_KiB, 42);
+    {
+        auto array = source.create(8);
+        array->create_volume("view", 8);
+        shora_fs fs(*array, "view", shora_fs::mode::format, 384, 3);
+        for (unsigned i = 0; i < 8; ++i)
+        {
+            const auto name = std::to_string(i);
+            const auto ino = fs.create(name).ino;
+            fs.write(ino, 0, bytes);
+            if (i == 2 || i == 5)
+            {
+                kept.push_back(ino);
+            }
+            else
+            {
+                fs.unlink(name, shora_fs::root, true);
+                victims.push_back(ino);
+            }
+        }
+        rejects([&] { fs.reclaim_batch(std::array{victims[0], victims[0]}); });
+        rejects([&] { fs.reclaim_batch(std::array{victims[1], victims[0]}); });
+        rejects([&] { fs.reclaim_batch(std::array{victims[0], kept[0]}); });
+        fs.sync();
+        array->checkpoint();
+    }
+    bool retained = false;
+    for (std::uint64_t at = 0;; ++at)
+    {
+        auto live = source.fork(power_cut_policy::drop_all);
+        auto array = live.open();
+        shora_fs fs(*array, "view", shora_fs::mode::mount);
+        auto& scheduler = *live.metadata.scheduler;
+        scheduler.plan = fault_plan{scheduler.events + at, fault_kind::crash_before, 32};
+        bool interrupted = false;
+        try
+        {
+            fs.reclaim_batch(victims);
+            fs.sync();
+        }
+        catch (const power_cut_event&)
+        {
+            interrupted = true;
+        }
+        auto cut = live.fork(power_cut_policy::drop_all);
+        auto opened = cut.open(false);
+        check(shora_fs::fsck(*opened, "view").clean(), "reclaim chain");
+        shora_fs cold(*opened, "view", shora_fs::mode::check);
+        auto left = cold.orphans();
+        std::ranges::sort(left);
+        check(left.empty() || left == victims, "partial reclaim batch");
+        check(cold.stats().live == (left.size() + kept.size()) * bytes.size(), "reclaim accounting");
+        for (const auto ino : kept)
+        {
+            check(cold.read(ino, 0, bytes.size()) == bytes, "reclaimed a live neighbour");
+        }
+        if (!interrupted)
+        {
+            check(retained && left.empty(), "reclaim cut coverage");
+            break;
+        }
+        retained = retained || !left.empty();
+    }
+}
+
 // Every cut leaves either both old names or the new name plus one
 // unlinked file. The replaced contents are never lost or exposed.
 void interrupted_replacement()
@@ -856,6 +928,7 @@ void shorafs_directory_tests()
         random_model(seed, seed % 2 && !per_request_durability);
     }
     unlinked_files();
+    interrupted_reclaim();
     interrupted_replacement();
     exercise(2);
     exercise(3);

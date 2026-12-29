@@ -368,6 +368,13 @@ before completion. FUSE writeback caching stays off. For mapped writes,
 sync the mapped file itself before relying on a directory barrier.
 See [coherence and limits](shorafs-posix.md#kernel-cache).
 
+For frequent reopens on writable Format 3, try `--kernel-cache --no-open`
+without `--read-ahead`. On Linux with NO_OPEN_SUPPORT a warm open, read
+and close can then stay in the kernel. Unlink can cost an extra orphan
+edit. Reopened files use a barrier for successful fallocate and ordinary
+writes for range copy destinations. New files keep their CREATE handles
+and the usual range operations.
+
 Budget separately for reclaimable kernel pages, dentries and inodes.
 The same bytes can also occupy the daemon's file, read-ahead and stripe
 caches. `--cache-bytes`, `--bounded` and the cache ioctls only control
@@ -560,10 +567,11 @@ exchange and unsupported operations.
   with a link count of 0. Its space returns after the last close and the
   kernel's last lookup reference. After a crash the file has no name and
   the next writable mount frees it. A read-only mount hides it and leaves
-  its space allocated. An `O_PATH` descriptor alone keeps a replaced file
-  but not an unlinked one. An open that keeps racing with unlink and
-  re-creation of the same name can fail with ESTALE after the kernel's
-  one retry. Replacement by rename does not have this window. Builds that predate this rule reject a volume
+  its space allocated. An `O_PATH` descriptor alone keeps a replaced file.
+  With zero-message opens it also keeps an unlinked file. An ordinary
+  open racing with unlink and re-creation of the same name can fail with
+  ESTALE after the kernel's one retry. Replacement by rename does not
+  have this window. Builds that predate this rule reject a volume
   still holding such a file. On format 2 both operations return EBUSY
   while the old file is open. The [regression](../tests/integration/shorafs-unlink.py)
   covers concurrent opens and process loss.
