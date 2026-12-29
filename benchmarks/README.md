@@ -488,6 +488,14 @@ restored WCE, CMR gates, file traces, workload counts, per-member timing
 and HDD-only recovery. This command opens no block devices. Physical
 power interruption remains a separate attended procedure.
 
+## Mounted file comparison
+
+The [S6 file workload](hc620/s6files.py) measures small files, metadata,
+synced appends and renames, overwrites, concurrent streams and tree
+extraction on a prepared directory. See the [run sheet](../docs/s6-files.md)
+for local smoke tests, matched XFS controls and the
+[offline comparison](hc620/s6files_report.py).
+
 ## shoraFS sustained writes
 
 The [S4 95% run sheet](../docs/shorafs-steady.md) describes the

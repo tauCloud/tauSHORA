@@ -12,6 +12,10 @@ device. The numbers on this page describe the two historical dm-zoned
 controls. Keep the [FUSE](s6-guest.md) and [native](s6-native.md)
 smoke runs separate from the four-drive results.
 
+The [mounted file workloads](s6-files.md) cover small files, directory
+operations, synced updates, mixed streams and source trees. They use
+separate run records and comparisons from the fio matrix.
+
 ## What constitutes one group
 
 Use RAID0, RAID10, RAID5 and RAID6. Test each stack on each layout
