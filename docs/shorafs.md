@@ -14,9 +14,12 @@ filesystems keep their versions on ordinary mounts.
 snapshots and file clones. Only the ownership model runs in the test
 suite. The mount does not support either operation.
 
-[RFC 0049](rfcs/0049-shorafs-version-history.md) proposes read-only file
-versions, kept only on request. It has a tested model and no
-implementation.
+[Format 4](rfcs/0049-shorafs-version-history.md#library-implementation)
+is a library experiment on native v9. An administrator can sample and
+read old versions. Deleted names and contents can remain readable.
+GC can discard cached data. A read across lost bytes fails. The
+checker understands Format 4. FUSE mounts, deferred writes, write-back
+log binding and upgrade are unavailable on these volumes.
 
 The [inline log session](rfcs/0047-durable-write-back-log.md#inline-replay-stage-3-subset)
 is a separate library experiment. An attached log prevents ordinary

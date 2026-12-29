@@ -1,0 +1,50 @@
+// Only for the disposable regular-file fixture in shorafs-version-history.py.
+#include <tau/shora/device/file_zoned.hpp>
+#include <tau/shora/fs/shora_fs.hpp>
+#include "../support/harness.hpp"
+
+#include <iostream>
+
+int main(int argc, char** argv)
+{
+    using namespace tau::shora;
+    using test::check;
+    using mode = shora_fs::mode;
+    try
+    {
+        check(argc == 2, "expected fixture phase");
+        const std::string_view phase(argv[1]);
+        const bool seed = phase == "seed";
+        check(seed || phase == "verify", "unknown fixture phase");
+        const std::vector<std::string> names{"disk-0", "disk-1", "disk-2", "disk-3"};
+        const auto members = open_zoned_files(names, seed);
+        stripe_array array(checkpoint_store::assemble(members.metadata, seed), members.data);
+        shora_fs fs(array, "files", seed ? mode::format : mode::check, 0, 4);
+        const byte_buffer original(2_MiB, 19);
+        if (seed)
+        {
+            const auto ino = fs.create("source").ino;
+            fs.write(ino, 0, original);
+            fs.sample(10);
+            fs.write(ino, 1_MiB - 1, byte_buffer{7, 8});
+            fs.rename("source", "dest");
+            fs.sample(20);
+            fs.unlink("dest");
+            fs.sync();
+        }
+        const auto cuts = fs.list_points();
+        check(cuts.size() == 2 && fs.list().empty(), "catalogue or live tree");
+        const auto first = fs.open_point(cuts.front().id);
+        const auto second = fs.open_point(cuts.back().id);
+        auto expected = original;
+        expected[1_MiB - 1] = 7;
+        expected[1_MiB] = 8;
+        check(first.lookup("/source")->ino == 2 && first.read(2, 0, SIZE_MAX) == original, "first sample");
+        check(second.lookup("/dest")->ino == 2 && second.read(2, 0, SIZE_MAX) == expected, "second sample");
+    }
+    catch (const std::exception& e)
+    {
+        std::cerr << e.what() << '\n';
+        return 1;
+    }
+}

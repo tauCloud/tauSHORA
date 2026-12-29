@@ -471,11 +471,9 @@ struct shora_fs::extent_tree
         return result;
     }
 
-    split_source retire(const extent& run, edit& tx, bool retain) const
+    split_source split_proofs(const extent& run, states cuts, bool retain) const
     {
-        split_source source{proofs(run, [&](auto slot) { tx.released.push_back(slot); })};
-        tx.released.push_back(run.slot);
-        tx.retired_sectors[run.lba / fs.zone_length_] += run.physical() / fs.array_.block_size();
+        split_source source{std::move(cuts)};
         if (retain && run.proof == none && region(run, run.offset + run.physical() - 1))
         {
             source.data = checked(run, source.cuts, 0, 1);
@@ -484,6 +482,14 @@ struct shora_fs::extent_tree
             extend(source.cuts, run.offset, source.data);
         }
         return source;
+    }
+
+    split_source retire(const extent& run, edit& tx, bool retain) const
+    {
+        auto cuts = proofs(run, [&](auto slot) { tx.released.push_back(slot); });
+        tx.released.push_back(run.slot);
+        tx.retired_sectors[run.lba / fs.zone_length_] += run.physical() / fs.array_.block_size();
+        return split_proofs(run, std::move(cuts), retain);
     }
 
     void visit(
@@ -675,7 +681,7 @@ std::array<std::uint8_t, 60> shora_fs::tree_slot(std::uint32_t slot, stripe_arra
     return entry.bytes;
 }
 
-void shora_fs::claim_extent(tree_claims& claims, const extent& run)
+void shora_fs::claim_extent(tree_claims& claims, const extent& run, bool live)
 {
     const auto zone = run.lba / zone_length_;
     validate_extent(run, array_.report_volume_zone(volume_, zone));
@@ -703,7 +709,10 @@ void shora_fs::claim_extent(tree_claims& claims, const extent& run)
         auto& limit = claims.ends.at(zone);
         limit = first >= limit ? first + count : UINT64_MAX;
     }
-    live_.at(zone) += run.physical() / array_.block_size();
+    if (live)
+    {
+        live_.at(zone) += run.physical() / array_.block_size();
+    }
 }
 
 void shora_fs::load_tree(
@@ -832,6 +841,11 @@ void shora_fs::validate_trees(tree_claims claims, bool bounded) const
         for (const auto& item : nodes_ | std::views::values)
         {
             verify(item);
+        }
+        if (catalogue_)
+        {
+            visit_history([&](const extent& run)
+                          { claim_pages(claims.bits, start, run.lba / sectors_, run.physical() / page); });
         }
     }
 }
@@ -1209,6 +1223,39 @@ std::uint32_t shora_fs::logged_tree(
     return head;
 }
 
+void shora_fs::visit_range(
+    const inode& item,
+    std::uint64_t first,
+    std::uint64_t end,
+    const std::function<void(const extent&)>& visit
+) const
+{
+    extent_tree{*this, item.info.ino}.visit(item.tree_root, first, end, visit);
+}
+
+shora_fs::extent shora_fs::history_slice(
+    std::uint64_t ino,
+    const extent& run,
+    std::uint64_t first,
+    std::uint64_t end
+) const
+{
+    extent part{
+        first,
+        std::min(end, run.end()) - first,
+        run.lba + (first - run.offset) / array_.block_size(),
+        run.generation,
+        run.crc
+    };
+    if (part.physical() != run.physical())
+    {
+        extent_tree tree{*this, ino};
+        auto source = tree.split_proofs(run, tree.proofs(run), true);
+        part.crc = tree.slice(run, source, part).back();
+    }
+    return part;
+}
+
 void shora_fs::replace_tree(
     inode& item,
     std::uint64_t first,
@@ -1220,7 +1267,18 @@ void shora_fs::replace_tree(
     std::size_t draining
 )
 {
+    if (catalogue_ && first % page)
+    {
+        replace_edges(item, first, end, size, attrs);
+        return;
+    }
     edit tx(*this);
+    const bool edges = catalogue_ && !plan.empty() && plan.front().logical != UINT64_MAX;
+    if (catalogue_)
+    {
+        tx.remember(item.info);
+        tx.displace(item, first, end, !plan.empty() && !edges);
+    }
     // The credit belongs only to this edit. Failure leaves the window
     // and therefore its full reservation intact for a retry.
     require(draining <= tx.reserved, errc::corrupt, "invalid writeback credit");
@@ -1251,7 +1309,7 @@ void shora_fs::replace_tree(
     // A packed plan may touch the same old record more than once. Cut
     // all its dirty subranges before retiring the slot, keeping every
     // intervening island mapped at its original physical address.
-    const bool packed = !plan.empty() && plan.front().logical != UINT64_MAX;
+    const bool packed = !edges && !plan.empty() && plan.front().logical != UINT64_MAX;
     if (packed)
     {
         // One overwrite can add two retained edges. A 64-range edit of a
@@ -1350,26 +1408,28 @@ void shora_fs::replace_tree(
     for (std::size_t i = 0; i < plan.size();)
     {
         const auto& piece = plan[i];
-        if (packed)
+        if (packed || edges)
         {
             offset = piece.logical;
         }
         const auto lba = piece.lba;
         const auto zone = lba / zone_length_;
         auto count = plan[i++].bytes.size();
-        while (!packed && i < plan.size() && count + plan[i].bytes.size() <= max_run
+        while (!edges && !packed && i < plan.size() && count + plan[i].bytes.size() <= max_run
                && plan[i].lba == lba + count / array_.block_size() && plan[i].lba / zone_length_ == zone)
         {
             count += plan[i++].bytes.size();
         }
+        const auto& tail = plan[i - 1];
+        const auto padding = tail.visible < tail.bytes.size() ? tail.bytes.size() - tail.visible : 0;
         extent run{
             offset,
-            std::min<std::uint64_t>(count, size - offset),
+            std::min<std::uint64_t>(count - padding, size - offset),
             lba,
             array_.report_volume_zone(volume_, zone).generation
         };
         extent_tree::states cuts{0};
-        if (!packed && offset == first && first && count < max_run)
+        if (!packed && !edges && offset == first && first && count < max_run)
         {
             auto prev = tree.overlap(head, first - 1, first);
             if (prev && prev->end() == first && prev->length + count <= max_run && prev->lba / zone_length_ == zone
@@ -1383,7 +1443,7 @@ void shora_fs::replace_tree(
                 run.length += prev->length;
             }
         }
-        const auto data = packed ? piece.bytes : payload.subspan(offset - start, count);
+        const auto data = packed || edges ? piece.bytes : payload.subspan(offset - start, count);
         const auto before = checksums.size();
         if (split_.enabled())
         {

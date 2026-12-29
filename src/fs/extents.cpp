@@ -106,7 +106,7 @@ byte_buffer shora_fs::uncached(std::uint64_t ino, std::uint64_t offset, std::siz
         return {};
     }
     const auto end = offset + std::min<std::uint64_t>(length, item.info.size - offset);
-    if (format_version() == 3)
+    if (format_version() >= 3)
     {
         return read_tree(item, offset, end);
     }
@@ -147,7 +147,7 @@ void shora_fs::replace(
     std::size_t draining
 )
 {
-    if (format_version() == 3)
+    if (format_version() >= 3)
     {
         replace_tree(item, first, end, size, plan, payload, nullptr, draining);
         return;
@@ -339,6 +339,11 @@ void shora_fs::punch_hole(std::uint64_t ino, std::uint64_t offset, std::uint64_t
     drain_staged(ino);
     auto& item = nodes_.at(ino);
     const auto last = std::min(offset + length, item.info.size);
+    if (catalogue_)
+    {
+        replace_edges(item, offset, last, item.info.size, nullptr);
+        return;
+    }
     const auto end = (last + page - 1) / page * page;
     // A left prefix can keep its physical page with a shorter visible
     // length, as in truncate. A suffix must start on a page boundary.
@@ -447,7 +452,7 @@ void shora_fs::write_through(
     // A single overwrite of long-idle data is a weak signal. Look for
     // recent writes to the same inode and logical 64 KiB region.
     bool overwrite;
-    if (format_version() == 3)
+    if (format_version() >= 3)
     {
         overwrite = tree_overlaps(item, first, end);
     }
@@ -468,6 +473,12 @@ void shora_fs::write_through(
     }
     const auto kind = hot ? stream::hot : stream::cold;
     auto plan = place(bytes, kind);
+    if (catalogue_ && last != end)
+    {
+        // A write inside a clipped prefix need not allocate its sparse suffix.
+        const auto visible = std::min(end, std::max(last, tree_end(item, end - page)));
+        plan.back().visible = plan.back().bytes.size() - (end - visible);
+    }
     replace(item, first, end, std::max(item.info.size, last), plan, bytes, draining);
     for (auto i = start_region; i <= last_region; ++i)
     {

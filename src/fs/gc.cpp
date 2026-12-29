@@ -197,9 +197,13 @@ shora_fs::statistics shora_fs::stats() const
     // Names, extent records and checksums share the inode arena. Count
     // additional short empty files after outstanding writeback credits.
     const auto slots = free_.size() + (limit_ - high_);
-    result.free_files = (slots - std::min(slots, reserved_slots())) / (version_ == 3 ? 2 : 1);
+    result.free_files = (slots - std::min(slots, reserved_slots())) / (version_ >= 3 ? 2 : 1);
     result.files = 1 + entry_count() + result.free_files;
     auto zones = array_.report_volume(volume_);
+    if (catalogue_)
+    {
+        history_usage(result, zones);
+    }
     for (const auto& z : zones)
     {
         result.capacity += z.capacity * array_.block_size();
@@ -843,7 +847,7 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
     constexpr std::size_t ordinary_moves = 256;
     const auto source = victims.front();
     const auto& origin = zones[source];
-    const bool reusable = sliced && version_ == 3 && victims.size() == 1 && !available(origin) && live[source];
+    const bool reusable = sliced && version_ >= 3 && victims.size() == 1 && !available(origin) && live[source];
     // A cold source can hold over 100,000 individual pages. Only a
     // worker moving one sealed tree source may use the entire byte
     // budget for small records. Foreground assists retain the old cap.
@@ -1069,7 +1073,7 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
             }
             const auto reading = timer::now();
             auto bytes =
-                format_version() == 3
+                format_version() >= 3
                     ? read_tree_blocks(first.lba, size)
                     : array_.read_volume(volume_, first.lba, static_cast<std::uint32_t>(size / array_.block_size()));
             require(bytes.size() == size, errc::corrupt, "short GC read");
@@ -1088,7 +1092,7 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
                 next.generation = zones[dest].generation;
                 pack.insert(pack.end(), part.begin(), part.end());
                 data = data.subspan(part.size());
-                if (format_version() == 3)
+                if (format_version() >= 3)
                 {
                     tx.put_tree(ref.owner, next);
                 }

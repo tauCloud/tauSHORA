@@ -32,7 +32,7 @@ void shora_fs::finish_slot(decoder& d, std::uint32_t slot) const
     }
     // Names are variable length. Unexpected trailing bytes might be a
     // lost suffix, so only fixed-size formats can be canonicalized.
-    require(scan_ && slot != none, errc::corrupt, "nonzero slot padding");
+    require(!catalogue_ && scan_ && slot != none, errc::corrupt, "nonzero slot padding");
     encoder payload;
     payload.bytes.assign(d.bytes.begin(), d.bytes.begin() + static_cast<std::ptrdiff_t>(d.pos));
     scan_->fix(slot, std::move(payload), "zero unused slot padding");
@@ -50,7 +50,9 @@ shora_fs::fsck_report shora_fs::fsck(stripe_array& array, const std::string& vol
         // read and validated even when a writable array was passed.
         shora_fs checked(array, volume, mode::check, 0, 2, lease, &scan);
         require(!report.planned || report.transaction < UINT64_MAX, errc::bounds, "fsck transaction exhausted");
+        require(!checked.catalogue_ || !report.planned, errc::corrupt, "invalid Format 4 live tree");
         report.complete = true;
+        require(!repair || !checked.catalogue_, errc::unsupported, "Format 4 fsck is read-only");
         if (repair && report.planned)
         {
             // This tree can finish enrollment before native/checksums.

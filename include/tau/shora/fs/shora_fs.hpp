@@ -58,12 +58,70 @@ public:
     static constexpr unsigned max_name = UINT8_MAX;
     // Parent of files without a name. Never a valid inode number.
     static constexpr std::uint64_t unlinked = 0;
+
+    // Format 4 on native v9. Zero slots selects a quarter of the arena.
+    struct history_options
+    {
+        std::uint32_t slots = 0;
+        std::uint64_t period_ns = 3'600'000'000'000;
+    };
+
+    struct history_point
+    {
+        std::uint64_t id;
+        std::int64_t time_ns;
+        bool operator==(const history_point&) const = default;
+    };
+
+    struct history_gap
+    {
+        std::uint64_t first, end;
+        enum class cause
+        {
+            reset,
+            unreadable,
+            checksum
+        } reason;
+        bool operator==(const history_gap&) const = default;
+    };
+
+    // Trusted administrator interface. The owner holds the same guard as
+    // for writes through each call. IDs are local to this volume. Views
+    // borrow the filesystem, recheck eviction and never update atime.
+    class history_view
+    {
+        friend class shora_fs;
+        const shora_fs& fs_;
+        std::uint64_t id_;
+        history_view(const shora_fs& fs, std::uint64_t id);
+        std::vector<history_gap> scan(
+            std::uint64_t ino,
+            std::uint64_t offset,
+            std::size_t length,
+            byte_buffer* output
+        ) const;
+
+    public:
+        std::vector<file> list(std::uint64_t parent = root) const;
+        std::optional<file> lookup(std::string_view absolute_path) const;
+        std::optional<file> stat(std::uint64_t ino) const;
+        std::vector<history_gap> missing(std::uint64_t ino) const;
+        byte_buffer read(std::uint64_t ino, std::uint64_t offset, std::size_t length) const;
+    };
+
+    history_options history_policy() const;
+    std::vector<history_point> list_points() const;
+    history_view open_point(std::uint64_t id) const;
+    history_point sample(std::int64_t now_ns);
+    std::optional<history_point> sample_if_due(std::int64_t now_ns);
+
     shora_fs(
         stripe_array& array,
         std::string volume,
         mode access,
         std::uint32_t metadata_pages = 0,
-        std::uint32_t format_version = 2
+        std::uint32_t format_version = 2,
+        std::optional<history_options> history = {}
     );
     ~shora_fs();
     shora_fs(shora_fs&&) = delete;
@@ -97,6 +155,8 @@ public:
         std::uint32_t format_version = 0;
         std::uint64_t transaction = 0, inodes = 0, extents = 0, data_bytes = 0;
         std::uint64_t live_slots = 0, free_slots = 0, planned = 0, repaired = 0;
+        std::uint64_t history_slots = 0, points = 0, images = 0, undos = 0;
+        std::uint64_t stale_records = 0, unreadable_records = 0;
         std::vector<std::string> findings;
 
         bool clean() const
@@ -286,6 +346,7 @@ public:
         std::uint64_t capacity = 0, live = 0, written = 0, reserve = 0;
         std::uint64_t files = 0;
         std::uint64_t free_files = 0;
+        std::uint64_t history_slots = 0, reclaimable_history = 0;
         std::uint64_t hot_bytes = 0, cold_bytes = 0, mixed_bytes = 0;
         std::uint64_t loans = 0, borrowed_bytes = 0;
         std::uint64_t placement_scans = 0, tail_hits = 0;
@@ -431,7 +492,8 @@ private:
         std::uint32_t format_version,
         std::shared_ptr<void> lease,
         fsck_scan* scan,
-        bool logged = false
+        bool logged = false,
+        std::optional<history_options> history = {}
     );
     void finish_slot(decoder& d, std::uint32_t slot = none) const;
 
@@ -539,14 +601,39 @@ private:
     {
         std::uint64_t lba;
         std::span<const std::uint8_t> bytes;
-        std::uint64_t logical = UINT64_MAX; // Explicit offset for packed dirty ranges.
+        std::uint64_t logical = UINT64_MAX; // Packed dirty range or a replacement edge.
+        std::uint64_t visible = UINT64_MAX;
     };
+
+    struct catalogue;
+    std::unique_ptr<catalogue> catalogue_;
+    const catalogue& history() const;
+    std::optional<history_gap::cause> history_payload(const extent& run, byte_buffer& data) const;
+    void history_usage(statistics& result, std::span<const stripe_zone_report> zones) const;
+    void replace_edges(
+        inode& item,
+        std::uint64_t first,
+        std::uint64_t end,
+        std::uint64_t size,
+        const attribute_change* attrs
+    );
+    extent history_slice(std::uint64_t ino, const extent& run, std::uint64_t first, std::uint64_t end) const;
+    void visit_range(
+        const inode& item,
+        std::uint64_t first,
+        std::uint64_t end,
+        const std::function<void(const extent&)>& visit
+    ) const;
 
     // A transaction borrows free slots until publication. Retired slots are
     // unreachable in the new tree and may be used immediately via index CoW.
     struct edit
     {
         explicit edit(shora_fs& owner);
+        ~edit();
+        std::unique_ptr<catalogue> versions;
+        void remember(const file& before);
+        void displace(const inode& item, std::uint64_t first, std::uint64_t end, bool writing);
         shora_fs& fs;
         std::uint64_t next;
         std::uint32_t high, head, version, cursor;
@@ -590,7 +677,10 @@ private:
         std::vector<std::uint64_t> bits, ends;
     };
 
-    void claim_extent(tree_claims& claims, const extent& run);
+    void claim_extent(tree_claims& claims, const extent& run, bool live = true);
+    void load_history(decoder& d);
+    void check_history(const std::function<void(std::uint32_t)>& mark, tree_claims& claims);
+    void visit_history(const std::function<void(const extent&)>& visit) const;
     void load_tree(
         inode& item,
         std::uint32_t slot,
@@ -794,7 +884,8 @@ private:
         std::uint32_t head,
         std::uint32_t high,
         std::uint32_t live,
-        const std::optional<attributes>& updated_root = {}
+        const std::optional<attributes>& updated_root = {},
+        const catalogue* versions = nullptr
     ) const;
     void load_legacy(decoder& d);
     void validate();

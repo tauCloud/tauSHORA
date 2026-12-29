@@ -109,7 +109,7 @@ shora_fs::file shora_fs::add(
     edit tx(*this);
     require(valid_name(name) && !lookup(name, parent), errc::invalid, "invalid or duplicate name");
     file f{tx.next, 0, name, parent, is_dir};
-    if (format_version() == 3)
+    if (format_version() >= 3)
     {
         const auto a = initial.value_or(f.attrs);
         f.attrs = initial_attributes(a.uid, a.gid, a.mode);
@@ -162,6 +162,11 @@ void shora_fs::detach(edit& tx, std::span<const std::uint64_t> inodes, const ino
         {
             require(directory_empty(ino), errc::invalid, "directory not empty");
         }
+        if (catalogue_)
+        {
+            tx.remember(old.info);
+            tx.displace(old, 0, UINT64_MAX, false);
+        }
         if (!continuing)
         {
             link = it == nodes_.begin() ? none : std::prev(it)->second.slot;
@@ -213,7 +218,7 @@ std::string shora_fs::orphan_name(std::uint64_t ino)
 
 bool shora_fs::valid_orphan(const file& f) const
 {
-    return version_ == 3 && f.parent == unlinked && !f.directory && f.name == orphan_name(f.ino);
+    return version_ >= 3 && f.parent == unlinked && !f.directory && f.name == orphan_name(f.ino);
 }
 
 // The file keeps its inode record, data and attribute slot. Its new name
@@ -264,6 +269,8 @@ void shora_fs::reclaim(std::uint64_t ino)
 void shora_fs::reclaim_batch(std::span<const std::uint64_t> inodes)
 {
     require(!inodes.empty(), errc::invalid, "empty reclaim batch");
+    // All undos of one edit belong to one inode.
+    require(!catalogue_ || inodes.size() == 1, errc::unsupported, "history reclaims one file per edit");
     drain_append();
     edit tx(*this);
     std::uint64_t previous = 0;
@@ -297,7 +304,7 @@ void shora_fs::remove(const std::string& name, std::uint64_t parent, bool is_dir
     const auto& entry = item.info;
     if (keep)
     {
-        require(!is_dir && format_version() == 3, errc::unsupported, "keeping an unlinked file requires format 3");
+        require(!is_dir && format_version() >= 3, errc::unsupported, "keeping an unlinked file requires format 3");
         auto orphan = put_orphan(tx, f.ino);
         auto spare = names_->prepare(orphan.info, true);
         publish_namespace(tx, parent);
@@ -355,7 +362,7 @@ void shora_fs::rename(
     inode moved{item.info, item.slot, {}, {}};
     moved.info.name = to;
     moved.info.parent = dest;
-    if (format_version() == 3)
+    if (format_version() >= 3)
     {
         moved.info.attrs.ctime_ns = unix_ns();
     }
@@ -369,7 +376,7 @@ void shora_fs::rename(
     }
     if (victim && keep && !f.directory)
     {
-        require(format_version() == 3, errc::unsupported, "keeping a replaced file requires format 3");
+        require(format_version() >= 3, errc::unsupported, "keeping a replaced file requires format 3");
         orphan = put_orphan(tx, victim->ino);
         orphan_spare = names_->prepare(orphan->info, true);
     }
@@ -440,7 +447,7 @@ void shora_fs::exchange(std::uint64_t first, std::uint64_t second)
     inode right{b.info, b.slot, {}, {}};
     std::swap(left.info.name, right.info.name);
     std::swap(left.info.parent, right.info.parent);
-    if (version_ == 3)
+    if (version_ >= 3)
     {
         left.info.attrs.ctime_ns = right.info.attrs.ctime_ns = unix_ns();
     }

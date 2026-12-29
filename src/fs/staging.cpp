@@ -144,6 +144,7 @@ void shora_fs::enable_append_batching(
     bool align_window
 )
 {
+    require(!catalogue_, errc::unsupported, "deferred windows disable history capture");
     require(writable_ && !per_request_durability, errc::unsupported, "append batching requires write-back mode");
     require(appending_.empty(), errc::resource, "append stream busy");
     const auto limit = pipeline ? 8_MiB : run_bytes;
@@ -216,6 +217,7 @@ void shora_fs::drain_append()
 
 void shora_fs::enable_staging(std::shared_ptr<storage_device> scratch, bool cache_edits, std::size_t audit_nodes)
 {
+    require(!catalogue_, errc::unsupported, "deferred windows disable history capture");
     require(writable_ && !per_request_durability, errc::unsupported, "staging requires write-back mode");
     require(!stage_, errc::resource, "staging already attached");
     require(

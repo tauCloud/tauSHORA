@@ -412,7 +412,7 @@ refer to a clean base page. Verify its prefix and zero suffix.
 * Fold pre-bind journal state before the first ticket. Use native
   checkpoints for all bound publications, including remaps. Each batch
   uses one indexed append or a metadata-only edit and flush. Context
-  version 4 has Format 3 fields followed by H then R, each a u64 LSN,
+  version 5 has Format 3 fields followed by H then R, each a u64 LSN,
   u64 end and digest blob. Set H to the batch end and R to D. Verify
   certificates, native replicas, stripes and the reloaded filesystem
   before advancing. Keep F at zero.

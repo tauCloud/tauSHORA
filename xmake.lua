@@ -305,6 +305,11 @@ if has_config("ublk_lab") then
         add_links("uring", "pthread")
 end
 if has_config("tests") then
+    target("shora_test_history")
+        set_kind("binary")
+        add_files("tests/integration/shorafs-history.cpp")
+        add_deps("tau_shora")
+        add_links("pthread")
     target("shora_test_logged_session")
         set_kind("binary")
         add_files("tests/integration/shorafs-logged.cpp")

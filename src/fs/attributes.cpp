@@ -53,7 +53,7 @@ void shora_fs::decode_attributes(decoder& d, file& f)
 
 void shora_fs::stamp_content(file& info) const
 {
-    if (format_version() == 3)
+    if (format_version() >= 3)
     {
         info.attrs.mtime_ns = info.attrs.ctime_ns = unix_ns();
         info.attrs.mode &= ~06000U;
@@ -89,7 +89,7 @@ void shora_fs::commit_attributes(std::uint64_t ino, const attributes& attrs)
 void shora_fs::set_attributes(std::uint64_t ino, const attribute_change& update)
 {
     require_writable();
-    require(format_version() == 3, errc::unsupported, "persistent attributes require format 3");
+    require(format_version() >= 3, errc::unsupported, "persistent attributes require format 3");
     require(ino == root || nodes_.contains(ino), errc::invalid, "missing inode");
     const auto& info = ino == root ? root_info_ : nodes_.at(ino).info;
     if (update.size)
@@ -140,7 +140,7 @@ void shora_fs::apply_attributes(file& info, const attribute_change& update)
 
 void shora_fs::touch_access(std::uint64_t ino)
 {
-    if (!writable_ || enrolling_ || job_failed_ || format_version() != 3 || (ino != root && !nodes_.contains(ino)))
+    if (!writable_ || enrolling_ || job_failed_ || format_version() < 3 || (ino != root && !nodes_.contains(ino)))
     {
         return;
     }
@@ -155,7 +155,7 @@ void shora_fs::touch_access(std::uint64_t ino)
 
 void shora_fs::publish_namespace(edit& tx, std::uint64_t parent, std::uint64_t other)
 {
-    if (format_version() != 3)
+    if (format_version() < 3)
     {
         tx.publish();
         return;
@@ -164,7 +164,13 @@ void shora_fs::publish_namespace(edit& tx, std::uint64_t parent, std::uint64_t o
     const auto moved = other && other != parent;
     const auto prepare = [&](std::uint64_t ino)
     {
-        auto a = ino == root ? root_info_.attrs : nodes_.at(ino).info.attrs;
+        const auto& info = ino == root ? root_info_ : nodes_.at(ino).info;
+        if (tx.versions)
+        {
+            // The name changed even if the clock hasn't advanced.
+            tx.remember(info);
+        }
+        auto a = info.attrs;
         a.ctime_ns = a.mtime_ns = now;
         put_attributes(tx, ino, a);
         return a;

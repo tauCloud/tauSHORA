@@ -1,4 +1,5 @@
 #include <tau/shora/io/path_timing.hpp>
+#include "history.hpp"
 #include "names.hpp"
 #include "staging.hpp"
 
@@ -13,6 +14,8 @@ namespace tau::shora
 namespace
 {
 constexpr std::uint8_t regular = 1, folder = 2, continuation = 3, mapping = 4, attribute = 7;
+// Format 3 with log anchors, only while a write log is bound.
+constexpr std::uint32_t logged_context = 5;
 } // namespace
 
 shora_fs::shora_fs(
@@ -20,9 +23,10 @@ shora_fs::shora_fs(
     std::string volume,
     mode access,
     std::uint32_t metadata_pages,
-    std::uint32_t format_version
+    std::uint32_t format_version,
+    std::optional<history_options> history
 )
-    : shora_fs(array, std::move(volume), access, metadata_pages, format_version, {}, nullptr)
+    : shora_fs(array, std::move(volume), access, metadata_pages, format_version, {}, nullptr, false, history)
 {
 }
 
@@ -34,7 +38,8 @@ shora_fs::shora_fs(
     std::uint32_t format_version,
     std::shared_ptr<void> lease,
     fsck_scan* scan,
-    bool logged
+    bool logged,
+    std::optional<history_options> history
 )
     : bounded_(access == mode::bounded_check ? std::make_unique<read_index>() : nullptr)
     , scan_(scan)
@@ -72,10 +77,19 @@ shora_fs::shora_fs(
             require(z.state == zone_state::empty && z.wp == z.start, errc::invalid, "format needs an empty volume");
         }
     }
+    require(
+        !history || (access == mode::format && version_ == 4),
+        errc::invalid,
+        "history policy requires Format 4 creation"
+    );
     if (access == mode::format)
     {
-        require(version_ == 2 || version_ == 3, errc::unsupported, "unsupported shoraFS creation format");
-        if (version_ == 3)
+        require(
+            version_ == 2 || version_ == 3 || (version_ == 4 && array.format_version() == 9),
+            errc::unsupported,
+            "unsupported shoraFS creation format"
+        );
+        if (version_ >= 3)
         {
             root_info_.attrs = initial_attributes(geteuid(), getegid(), 0700);
         }
@@ -84,6 +98,22 @@ shora_fs::shora_fs(
                 ? metadata_pages
                 : static_cast<std::uint32_t>(std::clamp<std::uint64_t>(capacity / 8_MiB, 384, paged_index::max_pages));
         require(pages >= 32 && pages <= paged_index::max_pages, errc::bounds, "invalid metadata arena");
+        if (version_ == 4)
+        {
+            auto policy = history.value_or(history_options{});
+            if (!policy.slots)
+            {
+                policy.slots = pages * slots_per_page / 4;
+            }
+            require(
+                policy.period_ns && policy.period_ns <= INT64_MAX && policy.slots <= pages * slots_per_page,
+                errc::bounds,
+                "invalid history policy"
+            );
+            catalogue_ = std::make_unique<catalogue>();
+            catalogue_->policy = policy;
+            catalogue_->sampled = unix_ns();
+        }
         const auto keys = std::uint64_t{pages} * slots_per_page * 2;
         if (!array.has_index(index_))
         {
@@ -109,7 +139,7 @@ shora_fs::shora_fs(
     live_.assign(streams_.size(), 0);
     require(!bounded_ || (!writable_ && !scan_), errc::invalid, "invalid bounded read mode");
     load(bounded_.get(), logged);
-    if (version_ != 3)
+    if (version_ < 3)
     {
         live_ = live_sectors();
     }
@@ -133,6 +163,7 @@ shora_fs::shora_fs(
 }
 
 shora_fs::~shora_fs() = default;
+shora_fs::edit::~edit() = default;
 
 void shora_fs::free_slots::prepare(std::uint32_t high)
 {
@@ -191,15 +222,23 @@ shora_fs::edit::edit(shora_fs& owner)
     , reserved(fs.reserved_slots())
 {
     fs.require_writable();
-    if (version == 3)
+    if (version >= 3)
     {
         // Two keys each for an inode, its attributes and a first extent.
         changes.reserve(6);
+    }
+    if (fs.catalogue_)
+    {
+        versions = std::make_unique<catalogue>(*fs.catalogue_);
     }
 }
 
 std::uint32_t shora_fs::edit::allocate()
 {
+    if (versions && released.empty() && !remaining && high == fs.limit_)
+    {
+        versions->evict(*this);
+    }
     if (!released.empty())
     {
         const auto slot = released.back();
@@ -229,7 +268,7 @@ void shora_fs::edit::put(std::uint32_t slot, encoder e)
     // A namespace operation can patch both a link and a timestamp
     // on the same inode. The last image of each slot is authoritative.
     auto position = changes.size();
-    if (version == 3)
+    if (version >= 3)
     {
         position = modified.emplace(slot, position).first->second;
     }
@@ -259,14 +298,14 @@ void shora_fs::edit::put_inode(const inode& item, std::uint32_t link, std::uint3
     e.u64(f.parent);
     e.u32(link);
     e.u32(first);
-    e.u32(version == 3 ? item.names.attrs : item.names.parts.front());
+    e.u32(version >= 3 ? item.names.attrs : item.names.parts.front());
     e.u8(static_cast<std::uint8_t>(f.name.size()));
     for (char ch : std::string_view(f.name).substr(0, inline_name))
     {
         e.u8(ch);
     }
     put(item.slot, std::move(e));
-    if (version == 3)
+    if (version >= 3)
     {
         put_attributes(item, f);
     }
@@ -275,10 +314,19 @@ void shora_fs::edit::put_inode(const inode& item, std::uint32_t link, std::uint3
 void shora_fs::edit::put_attributes(const inode& item, const file& updated)
 {
     require(
-        version == 3 && item.names.attrs != none && item.info.ino == updated.ino,
+        version >= 3 && item.names.attrs != none && item.info.ino == updated.ino,
         errc::corrupt,
         "bad attribute target"
     );
+    if (versions && updated.ino < fs.next_)
+    {
+        const auto& old = fs.nodes_.at(updated.ino).info;
+        if (old.attrs != updated.attrs || old.size != updated.size || old.parent != updated.parent
+            || old.name != updated.name)
+        {
+            remember(old);
+        }
+    }
     encoder e;
     e.bytes.reserve(64);
     e.u8(attribute);
@@ -290,14 +338,18 @@ void shora_fs::edit::put_attributes(const inode& item, const file& updated)
 
 void shora_fs::edit::put_root(const file& updated)
 {
-    require(version == 3 && updated.ino == root, errc::corrupt, "bad root attributes");
+    require(version >= 3 && updated.ino == root, errc::corrupt, "bad root attributes");
+    if (versions)
+    {
+        remember(fs.root_info_);
+    }
     root_attributes = updated.attrs;
 }
 
 void shora_fs::edit::put_name(inode& item)
 {
     const auto& name = item.info.name;
-    if (version == 3)
+    if (version >= 3)
     {
         item.names.attrs = allocate();
     }
@@ -358,20 +410,21 @@ byte_buffer shora_fs::context(
     std::uint32_t head,
     std::uint32_t high,
     std::uint32_t live,
-    const std::optional<attributes>& updated_root
+    const std::optional<attributes>& updated_root,
+    const catalogue* versions
 ) const
 {
     encoder e;
     e.bytes.reserve(96 + volume_.size());
     e.string("shoraFS");
-    e.u32(log_points_ ? 4 : version);
+    e.u32(log_points_ ? logged_context : version);
     e.string(volume_);
     e.u64(checked_add(transaction_, 1));
     e.u64(next);
     e.u32(head);
     e.u32(high);
     e.u32(live);
-    if (version == 3)
+    if (version >= 3)
     {
         auto entry = root_info_;
         if (updated_root)
@@ -389,15 +442,23 @@ byte_buffer shora_fs::context(
             e.blob(point.chain);
         }
     }
+    if (versions)
+    {
+        versions->encode(e);
+    }
     return frame(e.bytes);
 }
 
 void shora_fs::edit::publish(std::span<const append> plan, bool append_group)
 {
     const io::path_timing::scope timing(io::path_timing::phase::publish);
+    if (versions)
+    {
+        versions->store(*this);
+    }
     // Native completion runs after the device write. A change set that
     // cannot fit even a clean overlay must never enter that queue.
-    if (version == 3 && !plan.empty() && !fs.array_.index_batch_fits(fs.index_, changes))
+    if (version >= 3 && (!plan.empty() || versions) && !fs.array_.index_batch_fits(fs.index_, changes))
     {
         throw staging::edit_too_wide{};
     }
@@ -409,7 +470,8 @@ void shora_fs::edit::publish(std::span<const append> plan, bool append_group)
         head,
         high,
         static_cast<std::uint32_t>(high - remaining - released.size()),
-        root_attributes
+        root_attributes,
+        versions.get()
     );
     if (plan.size() == 1)
     {
@@ -422,6 +484,10 @@ void shora_fs::edit::publish(std::span<const append> plan, bool append_group)
             append_group,
             packed_writeback
         };
+        if (versions)
+        {
+            fs.array_.test_point("history.before");
+        }
         fs.array_.write_volume(fs.volume_, plan.front().lba, plan.front().bytes, fs.lease_, &update);
     }
     else
@@ -436,7 +502,16 @@ void shora_fs::edit::publish(std::span<const append> plan, bool append_group)
         {
             fs.array_.flush();
         }
+        if (versions)
+        {
+            fs.array_.test_point("history.before");
+        }
         fs.array_.index_apply(fs.volume_, fs.index_, changes, context, fs.lease_);
+    }
+    if (versions)
+    {
+        fs.array_.test_point("history.after");
+        fs.catalogue_.swap(versions);
     }
     if (root_attributes)
     {
@@ -535,7 +610,7 @@ shora_fs::inode shora_fs::decode_inode(
         f.name += static_cast<char>(r.u8());
     }
     finish_slot(r);
-    if (version_ == 3)
+    if (version_ >= 3)
     {
         item.names.attrs = link;
         auto attrs = record(link);
@@ -571,7 +646,7 @@ void shora_fs::load(read_index* bounded, bool logged)
     decoder d{raw};
     require(d.string() == "shoraFS", errc::corrupt, "wrong filesystem");
     version_ = d.u32();
-    const bool anchored = logged && version_ == 4;
+    const bool anchored = logged && version_ == logged_context;
     if (anchored)
     {
         version_ = 3;
@@ -593,14 +668,18 @@ void shora_fs::load(read_index* bounded, bool logged)
         validate();
         return;
     }
-    require(version_ == 2 || version_ == 3, errc::unsupported, "unsupported shoraFS version");
+    require(
+        version_ == 2 || version_ == 3 || (version_ == 4 && array_.format_version() == 9),
+        errc::unsupported,
+        "unsupported shoraFS version"
+    );
     const auto stats = array_.index_stats(index_);
     limit_ = stats.total_pages * slots_per_page;
     head_ = d.u32();
     high_ = d.u32();
     const auto recorded_high = high_;
     const auto live = d.u32();
-    if (version_ == 3)
+    if (version_ >= 3)
     {
         decode_attributes(d, root_info_);
     }
@@ -617,8 +696,13 @@ void shora_fs::load(read_index* bounded, bool logged)
         log_points_ = write_log::recovery_points{anchor(), anchor()};
         require(log_points_->applied.lsn, errc::corrupt, "invalid logged context");
     }
+    if (version_ == 4)
+    {
+        require(!array_.journal_loss() && frame(raw) == encoded, errc::corrupt, "untrustworthy history context");
+        load_history(d);
+    }
     d.end();
-    if (scan_ && stats.entries != std::uint64_t{high_} * 2)
+    if (scan_ && !catalogue_ && stats.entries != std::uint64_t{high_} * 2)
     {
         // Both halves of every allocated slot remain present after unlink.
         // Count alone cannot prove a dense prefix. Also verify each pair and
@@ -667,7 +751,7 @@ void shora_fs::load(read_index* bounded, bool logged)
         {
             bounded->add(ino, item.slot);
         }
-        if (version_ == 3)
+        if (version_ >= 3)
         {
             load_tree(item, data, mark, claims);
             if (bounded)
@@ -691,6 +775,14 @@ void shora_fs::load(read_index* bounded, bool logged)
             auto& records = item.edit_extents();
             records.emplace_hint(records.end(), run.offset, run);
         }
+    }
+    if (catalogue_)
+    {
+        if (scan_)
+        {
+            scan_->ino = 0;
+        }
+        check_history(mark, claims);
     }
     free_.consume_to(free_.size());
     if (scan_)
@@ -718,7 +810,7 @@ void shora_fs::load(read_index* bounded, bool logged)
         scan_->report.live_slots = high_ - free_.size();
     }
     require(high_ - free_.size() == live, errc::corrupt, "live slot count mismatch or orphaned metadata");
-    if (version_ == 3)
+    if (version_ >= 3)
     {
         validate_trees(std::move(claims), bounded != nullptr);
     }

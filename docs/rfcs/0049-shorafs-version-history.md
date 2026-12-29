@@ -1,12 +1,13 @@
 # RFC 0049 — File version history for shoraFS
 
-Proposal. Only the [model](../../tests/fs/history_model.hpp) and
-[tests](../../tests/fs/history_model_test.cpp) implement history.
-No format number, command or ioctl is assigned here.
+Accepted. Format 4 on native v9 implements sampled, best-effort
+history in the [library](../../include/tau/shora/fs/shora_fs.hpp).
+The model also covers keeps. No history command, ioctl, daemon timer
+or FUSE view is assigned. The ordinary mount refuses Format 4.
 
 ## Recommendation
 
-Try sampled undo before [RFC 0048](0048-shorafs-snapshots.md). On a
+Use sampled undo before [RFC 0048](0048-shorafs-snapshots.md). On a
 history volume, record the first displacement after each point by
 default. Leave the old data where it is. A reset can make some or all
 of it unavailable. Only an explicit **keep** turns recoverable history
@@ -255,7 +256,7 @@ old or new edit. Never recover metadata by scanning garbage.
 Use one required context with the existing identity, transaction,
 next inode, head, root attributes and slot accounting plus list heads,
 counts and policy. Keep the paired 32-byte values, position-bound
-CRC and zero-padded 60-byte bodies. One possible budget follows.
+CRC and zero-padded 60-byte bodies. Format 4 uses the following budget.
 Links are u32. IDs, offsets, times, generations and transactions are
 64 bit. Live inode and tree layouts stay as in 0041.
 
@@ -266,11 +267,31 @@ Links are u32. IDs, offsets, times, generations and transactions are
 | Point | tag, cut, time, next inode, prev/next | 1 |
 | Keep | tag, ID, cut, time, scope type and root inode, manifest head and count, prev/next | 1 plus manifest |
 
+The framed context starts with the Format 3 fields, version 4. After
+root attributes store u32 cache slots, u64 period in ns, i64 last cut
+time (initially mkfs time), u8 changed, u32 cache slots in use, then
+four (head, count) u32 pairs for points, images, undo and keeps.
+Null is UINT32_MAX. The keep pair must be null and zero. Decoders
+require an exact frame, canonical padding and disjoint slot claims.
+Only creation advances the watermark, once per edit. Mkfs is
+transaction 1. A sample cannot share a transaction with a creation.
+For each selected undo the inode image must have been saved after
+the cut and by the undo's death, even for a now hidden handle.
+
+Lists run oldest first. Tags 8, 9 and 10 denote point, data and hole.
+A distinct hole tag avoids interpreting a zero address as a hole.
+Undo fields follow table order. Holes span whole pages and are clipped
+at the sampled EOF. Tags 11 and 12 denote file and directory images,
+13 detail, 14 continuation. Detail and continuation owner links name
+the image slot. A continuation adds its one-based u32 ordinal after
+the next link. The root image is directory 1 with parent 1 and name
+`/`. Reserve 15 and 16 for keeps and manifests. Refuse either.
+
 Keep intrusive lists outside the namespace. Derive the payload charges
 from reachable records at mount. One global undo list and a metadata
-list suffice. Cache indexes by logical range in RAM. After unlinking
-a point or keep, leave now unselected undos on those lists, still
-charged as metadata. Remove one at a time by patching at most two
+list suffice. With keeps, release may need incremental pruning. Leave
+unselected undos on those lists, still charged as metadata.
+Remove one at a time by patching at most two
 neighbours and the context. Recheck selection under the guard. Scan
 again after a crash. No persistent work queue, decrement replay or
 GC obligation for dead entries. A whole private manifest can be
@@ -307,6 +328,44 @@ before publication. Freed pairs remain well formed below high water.
   Without room, or if the final atomic edit itself cannot fit, refuse
   before changing the file. Never make a wide rename or shrink partly
   visible. Earlier cache evictions, drains and GC may survive.
+
+### Library implementation
+
+The caller serializes the trusted administrator API with all live
+operations. Use `mode::format`, version 4 and optional `history_options`.
+`sample(now_ns)` takes a manual point. `sample_if_due(now_ns)` uses
+signed Unix nanoseconds. It skips backwards time, unchanged intervals
+and a full arena with no point to evict. A manual cut restarts the
+period. No catch-up samples. Both calls return only after the array
+barrier. Deferred file windows are refused. The existing log fence
+and logged session require Format 3.
+
+`list_points()` returns ascending volume-local IDs and wall times.
+`open_point(id)` borrows the filesystem and checks expiration on
+each operation. Use `list`, `lookup` (absolute path), `stat` and
+`read`. `missing(ino)` verifies the file and reports half-open ranges
+with causes. An expired point raises `unavailable`, a read across
+a gap raises `io`. A lookup can return no entry. A read never updates
+access time. As for Format 3 the writable owner calls `reclaim` on
+orphans after the last reference or during writable recovery.
+
+The [writer](../../src/fs/history.cpp) sweeps covering deaths and
+sampled EOFs. FIFO eviction permits pruning by the **last** selecting
+cut, recomputed on load. This implementation prunes in the same edit.
+It copies the checked catalogue per edit and builds temporary range
+maps. RAM and scan time grow with the cache. Open checks each point's
+namespace. No persistent accelerator. One edit records undos for one
+inode, so `reclaim_batch` takes a single orphan here. More than 256 new undo records
+with sufficient free space use unreachable batches of 128 before
+publication. A refused batch or final edit can leave free pairs and
+advance the transaction. There is no admission guarantee at full
+allocation. The final edit must fit the native overlay.
+
+[Checking](../../src/fs/history_format.cpp) counts stale and
+unreadable cache records separately. Neither pins a zone. A live
+failure, invalid metadata or conflicting ownership fails the check.
+Format 4 refuses repair, bounded and ordered readers, growth and
+upgrade. Live evacuation and victim selection are unchanged.
 
 ### Sizes and write cost
 
@@ -561,10 +620,48 @@ parent CRC, accepted incomplete promotion or copied twice during GC.
 The model assumes atomic publication. It omits codecs, real barriers,
 large shadow builds, proof rebasing, concurrent readers, deep trees,
 orphan handles, device failure and physical power cuts.
-The [mounted baseline](../../tests/integration/shorafs-version-history.py)
-tests only today's live tree on disposable file members. Run
-`python3 tests/integration/shorafs-version-history.py BIN` with both
-executables in BIN and FUSE available.
+
+Run `shora_tests "shoraFS history"` for Format 4. The
+[byte oracle](../../tests/fs/history_trace_test.cpp) checks four seeds
+and 1,000 cold recoveries with a 40-slot cache. Isolated pages allow
+independent slot counting. Another 96 reset rounds track lost bytes
+by generation. A separate test replaces each of the 2,048 pages in
+one 8 MiB extent. The [cut matrix](../../tests/fs/history_cut_test.cpp)
+crosses 94 sites in 19 cases with four faults and four cache policies
+(1,504 recoveries). Index publication in RAM has only two sides.
+Member writes exercise tears and drops. The
+[fixtures](../../tests/fs/history_test.cpp) include damaged metadata
+with valid pair CRCs, a full arena and Format 3 encoding checks.
+
+On a simulated v9 mirror, 16 KiB stripe unit, 384 arena pages, one
+short name and a single 4 KiB page, the first operation after a point
+added the following history slots. Each row starts fresh and includes
+one sync. The point itself costs one slot and a separate barrier.
+
+| Operation | Extra slots | Extra member commands |
+|---|---:|---:|
+| Aligned overwrite | 3 | 0 |
+| Aligned append | 2 | 0 |
+| Same-parent rename | 4 | 0 |
+| Unlink | 5 | 0 |
+
+Each operation used two commands in Format 3 and in Format 4 with
+or without a point. Without a point no history slots were allocated.
+Format 4 adds 57 context bytes. This warm tail-only case says nothing
+about boundary reads, media bytes, wide edits or checkpoint frequency.
+
+Copying and rescanning the catalogue on each edit is not good enough
+for a mount. In a separate run with 1,000 files on a shared host, the
+first aligned overwrite after a point took about 10 us in Format 3,
+42 us with 3,000 history slots, 210 us with 9,000 and 900 us with
+24,000. Make the per-edit work independent of the retained history
+before stage 6.
+
+Run `python3 tests/integration/shorafs-version-history.py BIN` with
+`shora`, `shorafs` and `shora_test_history` in BIN. The
+[fixture](../../tests/integration/shorafs-version-history.py) checks
+Format 4 restart, checker and mount refusal on disposable members,
+then mounts Format 3. Use `--offline` to skip the live mounts.
 
 | Stage | Exit test |
 |---|---|
@@ -575,13 +672,16 @@ executables in BIN and FUSE available.
 | 5. GC and administration | Extend GC and fsck fault matrices through packed moves, audit restart, reset, reuse, growth, member loss and repair. Cross torn and dropped writes with volatile-cache policies. |
 | 6. Mounted views and restore | Race reads against reset and revocation. Test EROFS, denied paths, purge, exact EIO, copy-out and crash recovery. Measure metadata traffic and sync tails against history off. |
 
-### Decisions for the owner
+### Owner decisions
 
-* Is hourly sampling useful, and how much of the arena should the
-  disposable history cache be allowed to use?
-* Is a full scan under the writer lock acceptable for keep, particularly
-  for a whole volume?
-* Should historical reads stay administrator-only? Is logical purge
-  sufficient for the intended users?
-* Is losing six additional recent pages in this trace preferable to
-  21 extra writes? Start with least-live selection until larger tests.
+* Sample once per active hour by default. Persist the period per
+  volume. Skip unchanged intervals. Manual cuts are always available.
+  Start with a quarter of arena slots for the disposable cache.
+* Implement keep and release for a file or a directory and descendants
+  first. Defer whole-volume keep because it scans under the writer lock.
+* Historical reads, enumeration, points, keeps and policy are initially
+  administrator-only. Old versions are strictly read-only.
+* Retain least-live victim selection and no default quota. Charge kept
+  history as used space. Show best-effort history as reclaimable.
+* Select a new format at mkfs. No compatibility with previous media or
+  binaries and no upgrade path. Ordinary Format 3 keeps its encoding.
