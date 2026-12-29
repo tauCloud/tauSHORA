@@ -49,65 +49,135 @@ void shora_fs::account(const extent& run, bool add)
     }
 }
 
-std::vector<std::uint64_t> shora_fs::live_sectors(evacuation_hints* next) const
+shora_fs::reference_audit::reference_audit(const shora_fs& fs, evacuation_hints hints)
+    : live(fs.streams_.size())
+    , next(std::move(hints))
+    , scan{fs.transaction_, (fs.high_ + 31ULL) / 32}
 {
-    std::vector<std::uint64_t> live(streams_.size());
-    // Count every extent even when the optional lookahead fills up.
-    // Keep physical ordering only long enough to sort the logical keys.
-    using position = std::tuple<bool, std::uint64_t, std::uint64_t, std::uint64_t>;
-    std::vector<position> ordered;
-    auto prediction = next ? next->source : SIZE_MAX;
-    std::size_t cap = 0;
-    if (prediction != SIZE_MAX)
+    if (next.source != SIZE_MAX)
     {
-        cap = std::min<std::uint64_t>(live_[prediction] / sectors_, evacuation_hints::limit);
+        cap = std::min<std::uint64_t>(fs.live_[next.source] / fs.sectors_, evacuation_hints::limit);
         try
         {
-            next->pending.reserve(cap);
+            next.pending.reserve(cap);
             ordered.reserve(cap);
         }
         catch (const std::bad_alloc&)
         {
-            prediction = SIZE_MAX;
+            next.source = SIZE_MAX;
         }
     }
-    const auto count = [&](std::uint64_t ino, const extent& run)
+}
+
+void shora_fs::reference_audit::add(const shora_fs& fs, std::uint64_t ino, const extent& run)
+{
+    const auto zone = run.lba / fs.zone_length_;
+    live.at(zone) += run.physical() / fs.array_.block_size();
+    // Keep counting even when the optional prediction fills up.
+    if (zone == next.source)
     {
-        const auto zone = run.lba / zone_length_;
-        live.at(zone) += run.physical() / array_.block_size();
-        if (zone == prediction)
+        if (ordered.size() == cap)
         {
-            if (ordered.size() == cap)
-            {
-                prediction = SIZE_MAX;
-            }
-            else
-            {
-                ordered.emplace_back(recent(ino, run.offset / region_size), run.lba, ino, run.offset);
-            }
+            next.source = SIZE_MAX;
         }
-    };
-    for (const auto& entry : nodes_)
-    {
-        if (entry.second.tree_root != none)
+        else
         {
-            walk_tree(entry.second, [&](const extent& run) { count(entry.first, run); });
-        }
-        for (const auto& part : entry.second.data)
-        {
-            const auto& run = part.second;
-            live.at(run.lba / zone_length_) += run.physical() / array_.block_size();
+            ordered.emplace_back(fs.recent(ino, run.offset / region_size), run.lba % fs.zone_length_, ino, run.offset);
         }
     }
-    if (prediction != SIZE_MAX)
+}
+
+void shora_fs::reference_audit::finish()
+{
+    if (next.source != SIZE_MAX)
     {
         std::ranges::sort(ordered, std::greater<>());
-        for (const auto& [hot, lba, ino, offset] : ordered)
+        for (const auto& [hot, position, ino, offset] : ordered)
         {
-            next->pending.emplace_back(ino, offset);
+            next.pending.emplace_back(ino, offset);
         }
     }
-    return live;
+}
+
+std::vector<std::uint64_t> shora_fs::live_sectors(evacuation_hints* next) const
+{
+    reference_audit audit(*this, next ? std::move(*next) : evacuation_hints{});
+    for (const auto& [ino, item] : nodes_)
+    {
+        if (item.tree_root != none)
+        {
+            walk_tree(item, [&](const extent& run) { audit.add(*this, ino, run); });
+        }
+        for (const auto& part : item.extents())
+        {
+            const auto& run = part.second;
+            audit.live.at(run.lba / zone_length_) += run.physical() / array_.block_size();
+        }
+    }
+    if (next)
+    {
+        audit.finish();
+        *next = std::move(audit.next);
+    }
+    return std::move(audit.live);
+}
+
+// Only a background pass over a single sealed victim can defer release.
+// No scan state is installed during a probe, so any exception forces
+// the next attempt to begin at the current root.
+std::optional<std::vector<std::uint64_t>> shora_fs::audit_before_reset(
+    std::size_t source,
+    std::uint64_t generation,
+    bool background,
+    evacuation_hints& next
+)
+{
+    if (!stage_ || !stage_->audit_nodes)
+    {
+        return live_sectors(&next);
+    }
+    auto audit = std::move(stage_->audit);
+    if (audit
+        && (audit->scan.transaction != transaction_ || audit->source != source || audit->generation != generation
+            || audit->live.size() != live_.size()))
+    {
+        ++counters_.gc_audit_invalidations;
+        ++stage_->audit_discards;
+        audit.reset();
+    }
+    const bool sliced = background && source != SIZE_MAX && high_ > stage_->audit_nodes
+                        && stage_->audit_discards < staging::max_audit_discards && staging_busy()
+                        && staged_collection();
+    if (audit)
+    {
+        ++counters_.gc_audit_resumes;
+    }
+    else if (sliced)
+    {
+        audit = std::make_unique<reference_audit>(*this, std::move(next));
+        audit->source = source;
+        audit->generation = generation;
+    }
+    else
+    {
+        auto live = live_sectors(&next);
+        stage_->audit_discards = 0;
+        return live;
+    }
+    // A mandatory placement may finish the remaining audit in this turn.
+    const auto complete = audit_tree_step(*audit, sliced ? stage_->audit_nodes : SIZE_MAX);
+    require(audit->scan.transaction == transaction_, errc::corrupt, "mutation during GC audit");
+    if (!complete)
+    {
+        require(sliced, errc::corrupt, "short reference audit");
+        ++counters_.gc_audit_yields;
+        stage_->audit = std::move(audit);
+        return std::nullopt;
+    }
+    stage_->audit_discards = 0;
+    audit->finish();
+    next = std::move(audit->next);
+    return std::move(audit->live);
 }
 
 std::size_t shora_fs::reserve_zones(std::uint64_t free, std::uint64_t zone) const
@@ -886,7 +956,11 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
             {
                 walk_tree(item, [&](const extent& run) { select_tree(ino, run); });
             }
-            for (auto it = item.data.begin(); it != item.data.end(); ++it)
+            if (!item.legacy)
+            {
+                continue;
+            }
+            for (auto it = item.legacy->begin(); it != item.legacy->end(); ++it)
             {
                 auto dest = target[it->second.lba / zone_length_];
                 if (dest == n)
@@ -897,7 +971,7 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
                 moves.push_back(
                     {ino,
                      &it->second,
-                     next == item.data.end() ? none : next->second.slot,
+                     next == item.legacy->end() ? none : next->second.slot,
                      dest,
                      recent(ino, it->second.offset / region_size)}
                 );
@@ -1093,13 +1167,22 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
         next.pending.swap(gc_hints_.pending);
         next.fragments.swap(gc_hints_.fragments);
     }
-    const auto remaining = live_sectors(&next);
-    require(remaining == live_, errc::corrupt, "incorrect live sector accounting");
+    const auto sealed = victims.size() == 1 && !available(origin) ? source : SIZE_MAX;
+    const auto remaining =
+        audit_before_reset(sealed, origin.generation, sliced && trigger != gc_trigger::foreground, next);
+    const auto audited = std::chrono::duration_cast<std::chrono::microseconds>(timer::now() - moved);
+    counters_.gc_audit_us += audited.count();
+    if (!remaining)
+    {
+        counters_.move_us += std::chrono::duration_cast<std::chrono::microseconds>(moved - start).count();
+        counters_.reset_us += audited.count();
+        return true;
+    }
+    require(*remaining == live_, errc::corrupt, "incorrect live sector accounting");
     for (auto i : victims)
     {
-        require(!remaining[i], errc::corrupt, "collection left a live reference");
+        require(!remaining->at(i), errc::corrupt, "collection left a live reference");
     }
-    counters_.gc_audit_us += std::chrono::duration_cast<std::chrono::microseconds>(timer::now() - moved).count();
     const auto barrier = array_.reset_volume_zones(volume_, victims, lease_);
     if (!next.pending.empty())
     {

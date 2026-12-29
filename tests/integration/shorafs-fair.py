@@ -61,7 +61,7 @@ with open(sys.argv[1], 'rb', buffering=0) as f:
         p.stdout.close()
 
 
-def validate_stats(stats, kind, fair):
+def validate_stats(stats, kind, fair, profiled):
     def metric(name):
         return stats[f"request_{kind}_{name}"]
 
@@ -83,9 +83,21 @@ def validate_stats(stats, kind, fair):
         require(metric("queue_ns") == 0, "FIFO time recorded without FIFO")
     if kind == "read":
         require(metric("enroll_ns") == 0, "read waited for write enrollment")
+    if profiled:
+        phases = ("publish", "read", "submit", "progress", "install", "close", "durable", "checkpoint")
+        total = [metric(f"path_{p}_ns") for p in phases]
+        worst = [metric(f"worst_path_{p}_ns") for p in phases]
+        require(all(0 <= w <= t for w, t in zip(worst, total)), f"{kind} path counters lost a sample")
+        require(sum(worst) <= metric("worst_hold_ns")
+                and sum(total) - sum(worst) <= metric("hold_ns") - metric("worst_hold_ns"),
+                f"{kind} overlapping path timers")
+        require(0 <= metric("worst_intervening") <= metric("intervening"), f"{kind} lost guard acquisitions")
+    else:
+        require(f"request_{kind}_intervening" not in stats and f"request_{kind}_path_read_ns" not in stats,
+                "path timing enabled by default")
 
 
-def run(directory, prepare_only):
+def run(directory, prepare_only, layout="raid10"):
     cli = directory / "shora"
     fs = directory / "shorafs"
     with tempfile.TemporaryDirectory(prefix="shorafs-fair-") as tmp:
@@ -99,7 +111,7 @@ def run(directory, prepare_only):
 
         for disk in members:
             call(cli, "native-member-create", disk, "4", "12", "32", "4096")
-        call(cli, "native-array-create", "raid10", "experiment", "8",
+        call(cli, "native-array-create", layout, "experiment", "8",
              "--format", "9", "--stripe-unit-kib", "64", *members)
         call(cli, "native-volume-create", "files", "8", *members)
         call(fs, "mkfs", "files", "--format", "3", *members)
@@ -117,12 +129,14 @@ def run(directory, prepare_only):
             require(result.returncode == 1 and adaptive.encode() in result.stderr and not point.is_mount(),
                     "invalid adaptive admission option accepted")
         metrics = "--request-stats"
-        for args in (["mount", "files", point, metrics, metrics], ["check", "files", metrics]):
+        profile = "--path-stats"
+        for args in (["mount", "files", point, metrics, metrics], ["check", "files", metrics],
+                     ["mount", "files", point, metrics, profile], ["check", "files", profile]):
             result = subprocess.run([fs, *args, *members], capture_output=True, timeout=15)
             require(result.returncode == 1 and not point.is_mount(), "invalid request stats option accepted")
         call(fs, "check", "files", *members)
         if prepare_only:
-            print("PASS fair admission CLI and fresh v9 / Format 3 preparation")
+            print("PASS fair admission CLI and fresh v9 / Format 3 preparation", layout)
             return
 
         mib = 1 << 20
@@ -130,9 +144,9 @@ def run(directory, prepare_only):
         path = point / "data"
         for phase, args in enumerate(([fair, "--workers", "4", "--pipeline-writes", metrics, "--trace-requests"],
                                       ["--workers", "4"],
-                                      ["--workers", "4", fair, "--read-only", metrics],
+                                      ["--workers", "4", fair, "--read-only", profile],
                                       ["--workers", "4", metrics],
-                                      ["--workers", "4", adaptive, metrics])):
+                                      ["--workers", "4", adaptive, profile])):
             log = root / f"log-{phase}"
             trace = root / f"trace-{phase}"
             with log.open("xb") as err, trace.open("xb") as out:
@@ -191,9 +205,9 @@ def run(directory, prepare_only):
                         "missing adaptive admission diagnostics")
             else:
                 require("adaptive_requests" not in stats, "adaptive admission enabled by default")
-            if metrics in args:
+            if metrics in args or profile in args:
                 for kind in ("read", "write", "sync"):
-                    validate_stats(stats, kind, fair in args or adaptive in args)
+                    validate_stats(stats, kind, fair in args or adaptive in args, profile in args)
                 require(stats["request_read_count"] >= 32, "missing direct reads")
                 require(stats["request_read_hold_ns"] > 0, "missing read service time")
                 if phase == 0:
@@ -213,12 +227,14 @@ def run(directory, prepare_only):
             else:
                 require(not rows, "unexpected request logging")
             call(fs, "check", "files", *members)
-        print("PASS four FUSE workers, fair and default, request stats, legacy trace, interrupt, busy detach, cold checks")
+        print("PASS four FUSE workers, fair and default, request stats, legacy trace, interrupt, busy detach, cold checks",
+              layout)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--bin", type=Path, default=Path.cwd())
     parser.add_argument("--prepare-only", action="store_true")
+    parser.add_argument("--layout", choices=("raid0", "raid10", "raid5", "raid6"), default="raid10")
     args = parser.parse_args()
-    run(args.bin.resolve(strict=True), args.prepare_only)
+    run(args.bin.resolve(strict=True), args.prepare_only, args.layout)

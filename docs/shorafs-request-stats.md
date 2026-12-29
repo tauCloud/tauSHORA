@@ -87,6 +87,44 @@ the end of the native cache fill attempt. A hint can fail or become stale.
 The callback then enters the queue again for an ordinary validated read.
 The hint count measures attempts, including those that produced no hit.
 
+## Time inside a callback
+
+Use `--path-stats` in place of `--request-stats` for diagnostic runs.
+It includes the same lifetime counters and `requests begin` windows.
+The unprofiled JSON retains its existing fields. Each operation gains
+`intervening` and the phases below. Each also has a `worst_` field
+paired with the largest total callback time, including when that
+callback spent almost the entire interval waiting.
+
+| Suffix | Measured work |
+|---|---|
+| `intervening` | Other measured acquisitions while trying to enter the guard, summed over admission attempts |
+| `path_publish_ns` | Filesystem edit publication |
+| `path_read_ns` | Native volume reads |
+| `path_submit_ns` | Native write submission |
+| `path_progress_ns` | Driving native write completion |
+| `path_install_ns` | Installing completed tickets |
+| `path_close_ns` | Native member CLOSE phase, including waiting for the group |
+| `path_durable_ns` | Waiting for durable journal publication |
+| `path_checkpoint_ns` | Native checkpoint on the calling thread |
+
+Timers start inside the guarded operation. A nested phase suspends its
+parent until return, including on an exception. Each call therefore has
+`sum(path_*_ns) <= hold_ns`. The remainder includes uninstrumented
+service such as lookup, payload processing and replying. A worker on
+another thread does not inherit the capture. Its work can lengthen
+a wait on the caller. Do not add member latencies across parallel
+devices to callback time.
+
+Only successful acquisitions by measured reads, writes and syncs advance
+the counter. A waiter already queued can acquire first. The counter does
+not establish arrival order or count distinct requests. An unlocked read
+hint is outside the two admission attempts. For a long callback, compare
+`worst_intervening` with `worst_wait_ns`, `worst_hold_ns` and the
+paired path times. For example, a long wait alongside thousands of
+other acquisitions shows that other callbacks got the guard during
+the wait. It cannot establish that any particular disk was always busy.
+
 All times ending in `_ns` are nanoseconds. A class with no calls has
 zeroes throughout. Admission failures charge the interrupted phase with
 the remaining elapsed time and have zero service time. Service includes
@@ -94,6 +132,13 @@ liveness checks, post-admission cancellation, internal I/O, and any reply
 sent while holding the guard. An exception stops service measurement during
 stack unwind, before releasing the guard and sending the error reply.
 The error and reply outcome are still counted.
+
+The application may resume before the daemon finishes returning from
+the reply. Comparing the sum of callback wait and hold times to the sum
+of caller latencies can therefore give a difference of either sign.
+The [FUSE reply experiment](s6-full-v9.md#sync-reply-and-callback-end)
+checks this timing boundary with a controlled delay after sending
+success to the client.
 
 The measurement starts in the userspace callback. Kernel queues, waiting
 for a libfuse worker, application scheduling and the cost of aggregating
@@ -115,7 +160,10 @@ distinct worst wait, hold and total samples, failure injection, FIFO
 cancellation, exception unwinding and concurrent aggregation.
 `tests/integration/shorafs-fair.py --bin DIR` exercises real callbacks on
 temporary file members with and without FIFO, timer, trace and read-only
-mode. Add `--prepare-only` on hosts without FUSE to check CLI rejection
+mode. It checks path totals both for the slowest callback and for the
+remaining callbacks combined. Plain request timing must omit these fields.
+Use [`--layout`](s6-fair-requests.md) to select RAID0, RAID10, RAID5 or
+RAID6. Add `--prepare-only` on hosts without FUSE to check CLI rejection
 and array and filesystem preparation only.
 
 ## Checking a complete sequence

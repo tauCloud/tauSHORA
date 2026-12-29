@@ -19,6 +19,25 @@ def name_bytes(shape, count):
 
 
 class Namespace(unittest.TestCase):
+    def test_overlap_windows(self):
+        for suffix in ("-base", ""):
+            with (ROOT / f"s4-overlap-windows{suffix}.csv").open() as stream:
+                rows = csv.DictReader(stream, strict=True)
+                for shuffled in (0, 1):
+                    for access in ("mount", "check", "bounded"):
+                        row = next(rows)
+                        self.assertEqual(row.pop("access"), access)
+                        n = 96 * 8
+                        passes = 96 if suffix else 1 + shuffled
+                        # The 512-slot cache retains 256 of these mappings
+                        # across each subsequent walk of the same 768 slots.
+                        self.assertEqual({k: int(v) for k, v in row.items()}, dict(
+                            windows=96, shuffled=shuffled, extents=n, nodes=passes * n,
+                            slot_loads=n + 512 * (passes - 1), slot_hits=256 * (passes - 1),
+                            payload_bytes=0 if access == "mount" else 4096 * n,
+                            bitmap_bytes=8 << 20, verified_bytes=(2 * n - 1) * 4096))
+                self.assertIsNone(next(rows, None))
+
     def test_bounded_directories(self):
         expected = [(n, c) for n in (1, 8, 512) for c in (66, 14, 1)]
         visits = set()
@@ -149,6 +168,20 @@ class Namespace(unittest.TestCase):
                     # A measured property of the archive, not a limit on any allocator.
                     self.assertLess(cost["cursor", "open", 16], cost["eager", "open", 1])
             self.assertEqual(list(table), [])
+
+    def test_packed_name_pages(self):
+        base, pages, combined = (self.verify(ROOT / f"s4-name-pages-{stage}.csv")
+                                 for stage in ("base", "names", "memory"))
+        for key in base:
+            with self.subTest(key=key):
+                rows = (base[key], pages[key], combined[key])
+                self.assertEqual(len({r["used_pages"] for r in rows}), 1)
+                old, packed, lazy = (r["mount_heap_delta_bytes"] for r in rows)
+                if key[1]:
+                    self.assertLess(lazy, packed)
+                    self.assertLess(packed, old)
+                else:
+                    self.assertLessEqual(abs(lazy - old), 1136)
 
     def test_parent_walk(self):
         control = self.verify(ROOT / "s4-namespace-slots.csv")

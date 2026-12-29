@@ -182,6 +182,52 @@ static void fragmented_publication(std::uint32_t target)
     reopened.scrub();
 }
 
+// Contiguous COW pages can take a long time to write and verify even
+// with just one extent. A page target can fold them at a normal flush.
+static void contiguous_publication(std::uint32_t target)
+{
+    native_rig rig({raid_layout::raid10, 4}, 4096, 6);
+    std::array<paged_index::index_payload, 24> expected{};
+    {
+        array_options options;
+        options.commit_interval = std::chrono::hours(1);
+        options.checkpoint_page_target = target;
+        stripe_array array(rig.metadata.create(), rig.devices, 5, 4096, false, options);
+        array.create_volume("volume", 1);
+        auto lease = array.acquire_volume("volume");
+        array.create_index("volume", "dense", 64ULL * 64, 128, lease);
+        const auto initial = array.concurrency_stats().full_checkpoints;
+        for (unsigned batch = 0; batch < 3; ++batch)
+        {
+            std::vector<paged_index::index_change> changes;
+            for (unsigned i = 8 * batch; i < 8 * (batch + 1); ++i)
+            {
+                expected[i].fill(i + 1);
+                changes.push_back({i * 64ULL, expected[i]});
+            }
+            array.index_apply("volume", "dense", changes, {}, lease);
+            array.tick();
+            check(
+                array.concurrency_stats().full_checkpoints == initial + (target && batch == 2),
+                "a page target must not bypass the commit timer"
+            );
+            array.flush();
+            check(
+                array.concurrency_stats().full_checkpoints == initial + (target && batch >= 1),
+                "only the second flush reached the page target"
+            );
+        }
+        // Leave the final group in the journal for the recovery check.
+    }
+    rig.restart();
+    stripe_array reopened(checkpoint_store::assemble(rig.metadata.devices), rig.devices);
+    for (unsigned i = 0; i < expected.size(); ++i)
+    {
+        check(reopened.index_get("dense", i * 64ULL) == expected[i], "recover both checkpoint and later changes");
+    }
+    reopened.scrub();
+}
+
 // Retire pairs of adjacent leaves so the next capture needs several
 // multi-page queued writes. A bad byte in a later constituent page on
 // just one member must fence the certificate.
@@ -245,6 +291,8 @@ void store_faults()
     fragmented_checkpoint_pages();
     fragmented_publication(0);
     fragmented_publication(32);
+    contiguous_publication(0);
+    contiguous_publication(16);
     std::size_t scenarios = 0;
     for (auto config : layouts)
     {

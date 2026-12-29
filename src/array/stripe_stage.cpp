@@ -116,17 +116,17 @@ void stripe_array::stripe_spool::write(patch& p, std::span<const std::uint8_t> b
     {
         const auto n = run_length(std::span(slots).first(count), first);
         auto data = bytes.subspan(first * page);
-        byte_buffer padded;
-        if (data.size() < n * page)
+        const auto length = n * page;
+        byte_buffer padded(data.size() < length ? length : 0);
+        if (!padded.empty())
         {
-            padded.resize(n * page);
             std::ranges::copy(data, padded.begin());
             data = padded;
         }
         try
         {
             ++writes_;
-            device_->write(slots[first] * page, data.first(n * page));
+            device_->write(slots[first] * page, data.first(length));
         }
         catch (...)
         {

@@ -2,6 +2,11 @@
 
 The [72 paired Linux trials](s6-packed-linux.md) measure packed writes
 and check sequential CLOSE and REPORT counts across four layouts.
+On [four physical HC620s in RAID10](s6-hc620-paths.md), the CLOSE
+phase took 40.859 s of 53.041 s holding the guard in one 4 GiB write.
+Deferring CLOSE reduced the phase to 0.278 s and the number of member
+CLOSE operations from 16,352 to 96. The three-round comparison used
+the original schedule throughout.
 
 Use `--pipeline-writes --defer-band-close` on a writable Format 3 mount
 over native v9. The default keeps the previous CLOSE schedule. This
@@ -21,8 +26,8 @@ already avoid intermediate CLOSEs.
 The Linux block layer can split a single member request. Block write
 counts do not directly measure CLOSE, REPORT or their latency. A slow
 host submission can also include mirror waits, FUSE serialization,
-CPU and checkpoint work. Measuring actual member and ioctl times on
-the target system is needed to attribute a real throughput gap.
+CPU and checkpoint work. Use [path timers](shorafs-request-stats.md)
+and member snapshots together to distinguish these costs.
 
 ## Hand-off and recovery
 

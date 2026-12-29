@@ -1,6 +1,7 @@
 #include <tau/shora/array/stripe_array.hpp>
 #include <tau/shora/array/translated_volume.hpp>
 #include <tau/shora/device/member_phase.hpp>
+#include <tau/shora/io/path_timing.hpp>
 #include "stripe_internal.hpp"
 
 #include <algorithm>
@@ -727,6 +728,7 @@ stripe_journal_layout stripe_array::journal_layout() const
 // pending when a request stages a change (S1-7e, S1-11).
 void stripe_array::publish()
 {
+    const io::path_timing::scope timing(io::path_timing::phase::checkpoint);
     const concurrency::publication priority(*this);
     const auto started = std::chrono::steady_clock::now();
     require(can_write(), errc::read_only, "native array is read-only");

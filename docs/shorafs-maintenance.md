@@ -8,6 +8,65 @@ The [24 full traces](s6-worker.md) compare the original scheduler,
 worker handoff and checked tree decoder at 95% logical occupancy.
 The [Chinese report](s6-worker.zh-CN.md) includes the same timing boundaries.
 
+## Resumable reference checks
+
+Before resetting an evacuated zone, GC independently walks the current
+extent trees and counts live physical sectors by zone. An evacuation
+hint cannot replace this walk. By default the worker completes the
+check under the foreground guard. On a busy staged mount, a positive
+`--gc-audit-nodes` permits it to yield between slices. One visited
+inode or extent consumes one unit. The scan retains a bounded stack of
+slot numbers and depths, counts by zone and bounded hints. No decoded
+page, iterator into a mutable map or cursor borrowed from the writer
+survives a yield.
+
+The transaction number, source, generation and zone count must still
+match on resume. Publication discards the unfinished scan. After four
+discards without a completed scan, the next attempt finishes in a
+single turn, so steady metadata edits cannot hold back reclamation or
+the staging drain. That turn holds the guard for the whole scan. An idle
+worker or a foreground request that needs space can finish the rest
+in one turn. This budget cannot bound lock duration, I/O time or the
+cost of selecting a victim. Read the `gc_audit_yields`,
+`gc_audit_resumes` and `gc_audit_invalidations` counters alongside
+`gc_audit_us`. The mount prints the three event counters with
+`gc_audit_nodes` when slicing is enabled.
+
+### Four writers at 95% occupancy
+
+[Eight traces and recovery logs](../benchmarks/results/s6-audit.zip) ·
+[Per-run results](../benchmarks/results/s6-audit.csv)
+
+Each run updated 393,216 pages in 96 batches. After losing both
+stages, every run checked all 20,401,094,656 live bytes. All eight
+finished with zero write requests and zero syncs at or above one
+second. Throughput is the median of two runs. The three latency
+columns take the largest observation across the two runs. Event
+counts are sums.
+
+| Workload | Budget | MiB/s | Write max ms | Guard hold max ms | Sync max ms | Yields | Resumes | Discards |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Uniform | Off | 9.11 | 804.51 | 232.77 | 661.71 | 0 | 0 | 0 |
+| Uniform | 8,192 | 8.76 | 648.95 | 637.30 | 725.80 | 1,119 | 1,119 | 0 |
+| First GiB | Off | 23.53 | 421.45 | 126.23 | 599.67 | 0 | 0 | 0 |
+| First GiB | 8,192 | 24.67 | 389.01 | 128.48 | 577.91 | 84 | 62 | 22 |
+
+The largest write fell in both cases. Uniform throughput fell 3.8%
+and the largest uniform hold increased. Hot throughput rose 4.9%.
+The two repetitions on a shared host do not establish a stable latency
+gain. Slicing remains opt-in. The uniform order was off/on/on/off,
+then hot on/off/off/on, using Clang 18 release on the same three
+logical CPUs. A terminated hot run was repeated in its original slot.
+Only completed runs are included. Both FIFO and the staging edit cache
+were disabled. The traces predate the four-discard limit.
+
+```sh
+bin=build/linux/x86_64/release
+"$bin/shora_fs_maintenance" --writers 4 --batches 96 --gc-audit-nodes 8192 >u1-on.csv 2>u1-on.log
+python3 benchmarks/shorafs_maintenance.py --batches 96 --csv benchmarks/results/s6-audit.zip \
+  | cmp - benchmarks/results/s6-audit.csv
+```
+
 ## Running it
 
 Build with the benchmark targets enabled and the normal write-back policy. Keep stdout and stderr together as a trace and a recovery log. A successful run requires exit status zero and the final cache-loss PASS line.

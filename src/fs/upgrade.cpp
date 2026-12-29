@@ -52,7 +52,7 @@ void shora_fs::upgrade_format(std::uint32_t uid, std::uint32_t gid)
     for (const auto& [ino, item] : nodes_)
     {
         (void)ino;
-        needed += item.data.size();
+        needed += item.extents().size();
     }
     const auto old_live = static_cast<std::uint32_t>(high_ - free_.size());
     require(needed <= limit_ - old_live, errc::no_space, "grow metadata before format 3 migration");
@@ -148,7 +148,7 @@ void shora_fs::upgrade_format(std::uint32_t uid, std::uint32_t gid)
     {
         (void)ino;
         tx.released.push_back(old.slot);
-        for (const auto& entry : old.data)
+        for (const auto& entry : old.extents())
         {
             tx.released.push_back(entry.second.slot);
         }
@@ -162,7 +162,7 @@ void shora_fs::upgrade_format(std::uint32_t uid, std::uint32_t gid)
         item.names.attrs = current->attrs;
         item.tree_root = current->tree;
         item.info.attrs = {uid, gid, item.info.directory ? 0700U : 0600U};
-        item.data.clear();
+        item.legacy.reset();
         ++current;
     }
     proof_bytes_ = 0;

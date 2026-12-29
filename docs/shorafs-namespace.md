@@ -5,9 +5,9 @@ trades repeated scans for a fixed number of retained inode anchors.
 Measurements here cover ordinary mounts.
 
 **Mount memory still grows with the namespace.** With 65,536 empty files
-and one 4 KiB payload, writable mount retained 19.32 MiB of extra heap
-for short names and 36.49 MiB for 255-byte names in the
-[inline address build](#inline-name-record-addresses). The latter originally needed
+and one 4 KiB payload, writable mount retained 15.30 MiB of extra heap
+for short names and 32.42 MiB for 255-byte names in the
+[packed name page build](#packed-name-pages). The latter originally needed
 73.47 MiB. This experiment isolates file
 count from extent count. See the [extent study](shorafs-tree.md) for
 the cost of adding mappings to one file.
@@ -138,6 +138,45 @@ its space bound. A regression moves two early files under a newer chain
 of 2,048 directories and checks both cold access modes. Faults with
 valid record checksums cover a missing parent, a regular file used as a
 parent and cycles of different lengths.
+
+## Packed name pages
+
+The [name index](../src/fs/names.cpp) stores up to 127 pointers in
+each sorted leaf. A balanced tree routes a parent/name key to the
+first leaf whose largest key covers it. On this ABI each leaf uses
+1 KiB plus its tree links and allocator overhead. Creating a file
+prepares the inode node and any split before publication. Renaming
+reserves one leaf even when the destination currently has space,
+because removing the source or victim can change its destination.
+A failed publication drops the preparation. After success the code
+can detach, split and reinsert leaves without allocating. Sparse
+adjacent leaves merge with space for new insertions.
+
+The [directory cursor](shorafs-directory.md) records a stable file
+pointer every 64 children. No leaf iterator survives an edit.
+The inode owns the name bytes. A Format 3 inode holds its tree root
+and never allocates the legacy extent map. Formats 1 and 2 allocate
+that map on demand. Migration releases it after the new root commits.
+Neither change alters the durable format or the duplicate-name check.
+
+| Shape at 65,536 empty files | RW control MiB | RW packed leaves MiB | RW with lazy legacy map MiB | RW savings | Final RO MiB |
+|---|---:|---:|---:|---:|---:|
+| Short | 19.32 | 17.30 | 15.30 | 20.78% | 15.05 |
+| Long | 36.49 | 34.44 | 32.42 | 11.15% | 32.17 |
+| Nested | 24.15 | 21.61 | 19.11 | 20.86% | 18.86 |
+
+The [control](../benchmarks/results/s4-name-pages-base.csv),
+[packed leaves](../benchmarks/results/s4-name-pages-names.csv) and
+[combined build](../benchmarks/results/s4-name-pages-memory.csv)
+used the same Clang 18 release setup and the procedure below. Each
+file contains 26 cases. The sample with only the payload cost up to
+1,136 bytes more. All 24 populated cases used less retained heap
+in each successive build. The nested case has 16,384 extra directory
+inodes. The [replay](../benchmarks/test_shorafs_namespace.py)
+checks page counts, ownership counts and payload verification. Timings
+are single observations on a busy host. The [cursor test](../tests/fs/directory_test.cpp)
+also compares 1,500 mixed moves and creates per format to an independent
+map, deletes the children and replays the original directory cookies.
 
 ## Reproduction and interpretation
 

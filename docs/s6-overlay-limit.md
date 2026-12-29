@@ -157,3 +157,84 @@ awk 'NR==1 || FNR>1' "$work"/raid*.cuts >"$work/recovery"
 cmp "$work/counts" benchmarks/results/s6-v9-overlay.csv
 cmp "$work/recovery" benchmarks/results/s6-v9-overlay-cuts.csv
 ```
+
+## Runtime checkpoints at a fixed sync interval
+
+The [full-drive run](s6-full-v9.md) motivated a second comparison.
+Every 32 GiB the caller syncs a growing file. Some writes in the
+intervening intervals spent more than a second publishing a checkpoint.
+An optional [page target](shorafs.md#checkpoints-and-gc) now checks
+each deferred tree at an existing commit decision. A compact run can
+cost tens of MiB in writes and readback even when it has very few
+disjoint ranges. The page target therefore works independently of
+the run-count trigger. Empty overlay nodes and changes to context
+alone do not count toward the page target.
+
+Here all three cases create the same 12,288-page checksum budget,
+51,628-zone volume and 2,359,296-page Format 3 arena. The caller
+issues six 32 GiB intervals with 1 MiB writes and aligned 8 MiB
+appends. The simulated devices use the same marker and sparse
+storage scheme as above. No external caches, FUSE dispatch or
+background worker participate.
+
+Fork the array just before and after each sync, then after a final
+explicit checkpoint. Each fork drops volatile writes and assembles
+with the runtime target disabled. The probe checks the persisted
+budget, recovered length and marker samples. Every pre-sync cut
+must retain at least the preceding sync. Every post-sync cut must
+recover exactly the new file length. All
+[78 recovery points](../benchmarks/results/s6-checkpoint-cadence.csv)
+passed. The measured I/O excludes assembly of the forks. The
+[replay test](../benchmarks/test_shorafs_overlay.py) checks the recovered
+prefix and command counts at each step.
+
+| Layout | Page target | During writes | During syncs | Largest page set per member, MiB | CMR writes, MiB | Readback, MiB | FUA | Flushes |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| RAID10 | Off | 2 | 0 | 58.67 | 618.70 | 537.58 | 24 | 60 |
+| RAID10 | 4,096 | 0 | 6 | 22.48 | 539.36 | 538.92 | 0 | 84 |
+| RAID10 | 8,192 | 0 | 3 | 44.83 | 584.98 | 537.53 | 12 | 60 |
+| RAID6 | Off | 2 | 0 | 58.67 | 659.17 | 537.58 | 24 | 60 |
+| RAID6 | 4,096 | 0 | 6 | 22.48 | 539.36 | 538.92 | 0 | 84 |
+| RAID6 | 8,192 | 0 | 3 | 44.83 | 608.59 | 537.53 | 12 | 60 |
+
+The two event columns count full checkpoints. Traffic and command
+totals sum all four members over 192 GiB of user data and include
+the final explicit checkpoint. That checkpoint ran once in every
+case. The largest page set counts auxiliary bytes for one copy.
+Readback includes verification of the other three copies.
+
+With the target disabled, both layouts reached the hard limit
+during the third and sixth 32 GiB intervals. The corresponding cuts recovered
+85,968 and 171,448 MiB. Earlier checkpoints at sync removed both
+interruptions. Each pre-sync cut then exposed just the preceding
+synced length. At 4,096 pages the largest page set shrank the most,
+but flushes rose from 60 to 84. At 8,192 pages every second sync
+took a checkpoint and the flush count stayed at 60. These counts
+show where the work runs. Measuring the sync tail on real drives
+remains necessary before choosing a new default.
+
+The timing-independent regression in [v9_test.cpp](../tests/fs/v9_test.cpp)
+also forces an early checkpoint during a partial-stripe overwrite.
+Each of the four layouts exercised 36 boundary positions under five
+fault modes and four device-cache loss policies, for 2,880 recovery
+checks. Each recovery required the previously acknowledged neighbor
+and a consistent pair of file data and attributes. These simulated
+cuts do not replace physical power-loss testing.
+
+To repeat the comparison with a release build, use the same binary
+as above. Benchmark target zero means disabled. On a real mount omit
+the option to disable it. For a quick test, append `--smoke` to each
+invocation to divide the checksum budget, nonzero targets and interval
+length by 128.
+
+```sh
+set -eu
+work=$(mktemp -d)
+for layout in raid10 raid6; do
+    for target in 0 4096 8192; do
+        "$bin/shora_fs_v9_overlay" "$layout" --cadence "$target" >"$work/$layout-$target.csv"
+    done
+done
+awk 'NR==1 || FNR>1' "$work"/raid*.csv >"$work/cadence.csv"
+cmp "$work/cadence.csv" benchmarks/results/s6-checkpoint-cadence.csv
+```

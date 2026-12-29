@@ -72,8 +72,66 @@ RSS delta zero. Both are snapshots and omit transient peaks. Unavailable
 counters report zero. Physical overlap checking used 1,536 bytes of
 bitmap scratch here and caps each 256 GiB window at 8 MiB. The slot
 bitmap, namespace, native page cache and transaction overlays have
-separate costs. Each additional window containing a live zone triggers
-another metadata walk.
+separate costs.
+
+## Physical overlap on large volumes
+
+During mount, the [structural scan](../src/fs/tree.cpp) checks the
+generation, alignment, bounds and write pointer of every extent. Each
+validated extent lies entirely in one logical zone. Its physical range
+is measured in whole 4 KiB pages, including the last page's padding.
+The scan claims the first occupied 256 GiB address window in a bitmap.
+All inodes share that bitmap.
+
+For a larger address space, the scan also keeps one exclusive end
+position per zone. When the next range starts at or beyond that end,
+it cannot overlap any earlier range in that zone. A lower start makes
+the zone inconclusive for the remainder of the scan. A later ascending
+range cannot clear this condition. Each additional window intersecting
+such a zone gets an exact bitmap pass over **all** owners. Clipping to
+the current window includes extents crossing its boundary on both passes.
+This accepts legitimate out-of-order placement and rejects aliases.
+
+The scan reuses one bitmap of at most 8 MiB. The temporary end positions
+take eight bytes per zone, or 413,024 bytes on the 51,628-zone RAID10
+volume. Both allocations are released before directory validation.
+Disorder throughout the volume can still require one walk per occupied
+window. The checker's payload reads, slot ownership and metadata checks
+are unchanged.
+
+The [sparse comparison](../benchmarks/shorafs-v9-perf.cpp) uses four
+simulated HC620-sized RAID10 members. It writes a single native stripe
+to zone `512 * i + 3` in each of 96 windows. The filesystem then appends
+eight 4 KiB extents to that tail. Holes of 4 KiB keep the mappings
+distinct. The second fixture writes the eight extents of the last
+window in reverse file-offset order. Only 3 MiB of file data is live.
+
+| Physical ordering | Previous tree visits | Current tree visits | Current metadata slot loads | Extra walks |
+|---|---:|---:|---:|---:|
+| Ascending within each zone | 73,728 | 768 | 768 | 0 |
+| Reversed in the last window | 73,728 | 1,536 | 1,280 | 1 |
+
+Both the [control](../benchmarks/results/s4-overlap-windows-base.csv)
+and [current build](../benchmarks/results/s4-overlap-windows.csv) opened
+each fixture in writable, checking and bounded checking modes. Each
+recovered the entire 6,287,360-byte file, including holes. Counts in
+the table are per open, before the final file comparison. The control
+always walked the tree once per occupied window. Slot loads can hit
+the native metadata cache. These counts do not measure physical I/O
+or predict the duration of the [four-drive reassembly](s6-full-v9.md).
+
+The [multi-file regression](../tests/fs/v9_test.cpp) puts the first
+bitmap in window 1 and three other owners in window 0. It checks both
+ascending and shuffled addresses. A redirected extent still has the
+right data, generation and slot CRC. All three access modes must reject
+its overlap. A separate case covers aliases in the first occupied
+window at a high LBA on four layouts.
+
+```sh
+xmake run shora_fs_v9_perf --overlap
+xmake run shora_tests 'shoraFS v9'
+python3 -m unittest discover -s benchmarks -p test_shorafs_namespace.py
+```
 
 ## Cost of a warm extent walk
 

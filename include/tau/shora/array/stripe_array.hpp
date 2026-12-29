@@ -172,6 +172,9 @@ struct array_options
     // Optional per-index target for disjoint COW extents at an existing
     // commit boundary. Zero keeps the page and journal limits alone.
     std::uint32_t checkpoint_run_target = 0;
+    // Optional per-index target for nonempty overlay pages at the same
+    // boundary. This affects scheduling only, never the on-disk reserve.
+    std::uint32_t checkpoint_page_target = 0;
     // B1 quarantine for leased batch releases. Finite limits require the
     // paced policy and physically full bands across the entire group.
     // Zero reclaims inline. Positive bounds queued plus executing physical bands.

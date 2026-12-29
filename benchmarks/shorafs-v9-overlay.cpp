@@ -1,5 +1,5 @@
-// Four sparse members only. Compare the native checksum dirty-page budget at
-// creation, recording actual command counts and durable prefixes, not latency.
+// Four sparse members only. Compare the on-disk checksum budget at creation
+// or early checkpoints at a fixed sync cadence. Record I/O and durable prefixes.
 #include <tau/shora/device/timed_device.hpp>
 #include <tau/shora/fs/shora_fs.hpp>
 #include "../tests/support/v9.hpp"
@@ -158,13 +158,8 @@ prefix recover(v9_rig& copy, std::uint64_t ino, unsigned pass, unsigned length, 
     return result;
 }
 
-void trial(raid_layout layout, unsigned dirty, unsigned length)
+auto instrument(v9_rig& rig, std::atomic<std::uint64_t>& queued)
 {
-    const raid_config cfg{layout, 4};
-    auto g = hc620_geometry;
-    g.max_open = 128;
-    std::atomic<std::uint64_t> queued = 0;
-    v9_rig rig(cfg, hc620_physical, hc620_cmr, g);
     auto model = std::make_shared<timing_model>(4);
     for (unsigned i = 0; i < 4; ++i)
     {
@@ -172,6 +167,83 @@ void trial(raid_layout layout, unsigned dirty, unsigned length)
         rig.metadata.devices[i] = m.metadata;
         rig.devices[i] = std::make_shared<sparse_run>(m.data, queued);
     }
+    return model;
+}
+
+// Keep the on-disk reserve fixed and use the same sync spacing as the
+// full-drive fill. Reopen disposable cuts before and after every sync.
+void cadence(raid_layout layout, unsigned target, unsigned scale)
+{
+    const raid_config cfg{layout, 4};
+    auto g = hc620_geometry;
+    g.max_open = 128;
+    std::atomic<std::uint64_t> queued = 0;
+    v9_rig rig(cfg, hc620_physical, hc620_cmr, g);
+    auto model = instrument(rig, queued);
+    const auto dirty = 12288 / scale;
+    const auto interval = 32768 / scale;
+    const auto length = 6 * interval;
+    array_options opt;
+    opt.index_cache_id = "fs/data";
+    opt.index_cache_pages = 65536;
+    opt.dirty_page_limit = dirty;
+    opt.checkpoint_page_target = target;
+    auto a = rig.create(hc620_logical, 64_KiB, opt);
+    a->create_volume("data", hc620_logical);
+    shora_fs fs(*a, "data", shora_fs::mode::format, 2359296, 3);
+    fs.enable_append_batching(true, window, true, true);
+    fs.configure_split_cache(64_MiB);
+    const auto ino = fs.create("series").ino;
+    fs.sync();
+    check(a->journal_layout().dirty_page_limit == dirty, "different persisted reserve");
+    auto before = model->totals();
+    auto prev = a->concurrency_stats();
+    auto record = [&](std::string_view phase, unsigned end)
+    {
+        const auto now = model->totals();
+        const auto d = now - before;
+        const auto s = a->concurrency_stats();
+        const auto n = s.full_checkpoints - prev.full_checkpoints;
+        check(n <= 1, "more than one checkpoint per observation");
+        const bool writing = phase == "write";
+        check(queued == (writing ? 4 * interval / group_mib : 0), "unexpected member runs");
+        auto copy = rig.fork(power_cut_policy::drop_all);
+        const auto p = recover(copy, ino, 1, length, dirty);
+        check(p.mib <= end && p.mib >= (writing ? end - interval : end), "lost a synced prefix");
+        std::cout << cfg.name() << ',' << dirty << ',' << target << ',' << interval << ',' << end << ',' << phase << ','
+                  << a->metadata_bytes() << ',' << n << ',' << (n ? s.last_commit.page_bytes : 0) << ','
+                  << s.journal_groups - prev.journal_groups << ',' << queued << ',' << d.data_write_bytes << ','
+                  << d.metadata_write_bytes << ',' << d.read_bytes << ',' << d.fua_writes << ',' << d.flushes << ','
+                  << p.mib << '\n'
+                  << std::flush;
+        before = now;
+        prev = s;
+        queued = 0;
+    };
+    byte_buffer data(1_MiB);
+    for (unsigned i = 0; i < length; ++i)
+    {
+        data.front() = marker(1, i, length);
+        fs.write(ino, i * 1_MiB, data);
+        if ((i + 1) % interval == 0)
+        {
+            record("write", i + 1);
+            fs.sync();
+            record("sync", i + 1);
+        }
+    }
+    a->checkpoint();
+    record("final", length);
+}
+
+void trial(raid_layout layout, unsigned dirty, unsigned length)
+{
+    const raid_config cfg{layout, 4};
+    auto g = hc620_geometry;
+    g.max_open = 128;
+    std::atomic<std::uint64_t> queued = 0;
+    v9_rig rig(cfg, hc620_physical, hc620_cmr, g);
+    auto model = instrument(rig, queued);
     std::optional<v9_rig> cut;
     std::atomic<bool> watch = false;
     array_options opt;
@@ -307,17 +379,31 @@ int main(int argc, char** argv)
     {
         const std::string_view layout = argc > 1 ? argv[1] : "";
         const std::string_view pages = argc > 2 ? argv[2] : "";
-        if ((argc != 3 && (argc != 4 || std::string_view(argv[3]) != "--smoke"))
-            || (layout != "raid10" && layout != "raid6") || (pages != "4096" && pages != "8192"))
+        const bool smoke = argc > 3 && std::string_view(argv[argc - 1]) == "--smoke";
+        const auto args = argc - smoke;
+        const std::string_view target = args > 3 ? argv[3] : "";
+        const bool series = pages == "--cadence";
+        if ((layout != "raid10" && layout != "raid6")
+            || (series ? args != 4 || (target != "0" && target != "4096" && target != "8192")
+                       : args != 3 || (pages != "4096" && pages != "8192")))
         {
-            std::cerr << "usage: shora_fs_v9_overlay raid10|raid6 4096|8192 [--smoke]\n";
+            std::cerr << "usage: shora_fs_v9_overlay raid10|raid6 (4096|8192 or --cadence 0|4096|8192) [--smoke]\n";
             return 2;
         }
-        trial(
-            layout == "raid10" ? raid_layout::raid10 : raid_layout::raid6,
-            pages == "4096" ? 4096 : 8192,
-            argc == 4 ? 512 : 32768
-        );
+        const auto kind = layout == "raid10" ? raid_layout::raid10 : raid_layout::raid6;
+        if (series)
+        {
+            const auto scale = smoke ? 128u : 1u;
+            std::cout << "layout,dirty_pages,page_target,interval_MiB,end_MiB,phase,cmr_member_bytes,checkpoints,"
+                         "checkpoint_page_bytes,journal_groups,data_requests,data_bytes,cmr_write_bytes,read_bytes,"
+                         "fua,flushes,prefix_MiB\n";
+            const auto budget = target == "0" ? 0u : target == "4096" ? 4096u : 8192u;
+            cadence(kind, budget / scale, scale);
+        }
+        else
+        {
+            trial(kind, pages == "4096" ? 4096 : 8192, smoke ? 512 : 32768);
+        }
         return 0;
     }
     catch (const std::exception& e)

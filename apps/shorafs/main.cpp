@@ -105,6 +105,7 @@ void request(
     const auto entered = state.trace || stats ? monotonic_ns() : 0;
     cli::request_timer timer{stats, op, {entered, state.fair ? 0 : entered}};
     auto& sample = timer.sample;
+    const bool profile = stats && stats->profiling();
 #if FUSE_VERSION >= 318
     if (stats)
     {
@@ -131,8 +132,14 @@ void request(
         };
         const auto acquire = [&](const auto& on_head)
         {
-            return state.fair ? state.fair->acquire(state.maintenance, interrupted, on_head)
-                              : state.maintenance.acquire();
+            const auto before = profile ? stats->turns() : 0;
+            auto guard =
+                state.fair ? state.fair->acquire(state.maintenance, interrupted, on_head) : state.maintenance.acquire();
+            if (profile && guard.owns_lock())
+            {
+                sample.intervening += stats->acquired_since(before);
+            }
+            return guard;
         };
         auto hold = acquire(head);
         if (!hold.owns_lock())
@@ -233,6 +240,11 @@ void request(
         }
         else
         {
+            std::optional<io::path_timing::capture> capture;
+            if (profile)
+            {
+                capture.emplace(sample.path);
+            }
             sample.reply = fn(state, reject);
         }
     }
@@ -1150,6 +1162,8 @@ int main(int argc, char** argv)
         std::string scratch;
         std::uint64_t scratch_bytes = 0;
         bool cache_edits = false;
+        std::size_t audit_nodes = 0;
+        std::uint32_t checkpoint_pages = 0;
         std::string stripe_scratch;
         std::uint64_t stripe_bytes = 0;
         bool physical = false;
@@ -1247,6 +1261,26 @@ int main(int argc, char** argv)
                 );
                 append_window = static_cast<std::size_t>(value) * 1_MiB;
             }
+            else if (op == "mount" && option == "--checkpoint-page-target" && first < argc)
+            {
+                const auto value = number(argv[first++]);
+                require(
+                    !per_request_durability && !checkpoint_pages && value && value <= UINT32_MAX,
+                    errc::invalid,
+                    "expected one positive --checkpoint-page-target in write-back mode"
+                );
+                checkpoint_pages = static_cast<std::uint32_t>(value);
+            }
+            else if (op == "mount" && option == "--gc-audit-nodes" && first < argc)
+            {
+                const auto value = number(argv[first++]);
+                require(
+                    !audit_nodes && value >= 256 && value <= 65536,
+                    errc::invalid,
+                    "expected one --gc-audit-nodes in [256,65536]"
+                );
+                audit_nodes = static_cast<std::size_t>(value);
+            }
             else if (op == "mount" && option == "--stage-tree-cache")
             {
                 require(!cache_edits, errc::invalid, "duplicate --stage-tree-cache");
@@ -1322,10 +1356,10 @@ int main(int argc, char** argv)
                 require(!frontend.members, errc::invalid, "duplicate --member-stats");
                 frontend.members = std::make_unique<cli::member_stats>();
             }
-            else if (op == "mount" && option == "--request-stats")
+            else if (op == "mount" && (option == "--request-stats" || option == "--path-stats"))
             {
-                require(!frontend.stats, errc::invalid, "duplicate --request-stats");
-                frontend.stats = std::make_unique<cli::request_stats>();
+                require(!frontend.stats, errc::invalid, "specify only one of --request-stats and --path-stats");
+                frontend.stats = std::make_unique<cli::request_stats>(option == "--path-stats");
             }
             else if (op == "mount" && option == "--fuse-uring-depth" && first < argc)
             {
@@ -1440,6 +1474,11 @@ int main(int argc, char** argv)
             errc::invalid,
             "--stage-tree-cache requires --pipeline-writes and at least 1 MiB of --stage"
         );
+        require(
+            !audit_nodes || (scratch_bytes >= 16_MiB && scratch_bytes % 4_KiB == 0 && pipeline),
+            errc::invalid,
+            "--gc-audit-nodes requires --pipeline-writes and at least 16 MiB of --stage"
+        );
         require(!direct || !tier.empty(), errc::invalid, "--tier-direct requires --tier");
         require(
             !random_fills || (automatic && !tier.empty() && cache_bytes >= 4_KiB),
@@ -1456,7 +1495,7 @@ int main(int argc, char** argv)
         require(
             !read_only
                 || (stripe_scratch.empty() && scratch.empty() && tier.empty() && !batch_appends && !merge_flushes
-                    && !writeback.early && !pace_resets),
+                    && !writeback.early && !pace_resets && !checkpoint_pages),
             errc::invalid,
             "read-only mount does not accept external caches or write scheduling"
         );
@@ -1481,11 +1520,13 @@ int main(int argc, char** argv)
             "DIRECTORY [--linux] [--read-only [--bounded]] [--admin SOCKET] [--tier FILE] [--tier-direct] "
             "[--tier-random] "
             "[--index-cache-pages N] [--split-cache-bytes N] [--stage NEW_FILE BYTES] [--stage-tree-cache] "
+            "[--gc-audit-nodes N] [--checkpoint-page-target N] "
             "[--stripe-stage "
             "NEW_FILE BYTES] "
             "[--batch-appends|--pipeline-writes [--append-window-mib N [--align-append-window]] [--defer-band-close]] "
             "[--tier-recent-writes] "
-            "[--pace-resets] [--trace-requests] [--request-stats] [--member-stats] [--workers N] [--fuse-uring-depth "
+            "[--pace-resets] [--trace-requests] [--request-stats|--path-stats] [--member-stats] [--workers N] "
+            "[--fuse-uring-depth "
             "N] "
             "[--fair-requests|--adaptive-requests] [--read-ahead BYTES|--parallel-reads [--retain-read-hints]] "
             "[--nearby-mirror-reads|--join-raid6-reads] MEMBERS..."
@@ -1500,6 +1541,7 @@ int main(int argc, char** argv)
         options.retain_read_hints = frontend.retain_read_hints;
         options.nearby_mirror_reads = frontend.nearby_mirror_reads;
         options.join_raid6_reads = frontend.join_raid6_reads;
+        options.checkpoint_page_target = checkpoint_pages;
         if (index_pages)
         {
             options.index_cache_pages = index_pages;
@@ -1520,6 +1562,7 @@ int main(int argc, char** argv)
             require(header.string() == "shoraFS", errc::corrupt, "missing shoraFS header");
             const auto version = header.u32();
             require(version >= 1 && version <= 3, errc::unsupported, "unknown shoraFS format");
+            require(!audit_nodes || version == 3, errc::invalid, "--gc-audit-nodes requires Format 3");
             require(!cache_edits || version == 3, errc::invalid, "--stage-tree-cache requires Format 3");
             require(
                 !frontend.nearby_mirror_reads
@@ -1555,7 +1598,7 @@ int main(int argc, char** argv)
             if (version == 1 || read_only)
             {
                 require(
-                    stripe_scratch.empty() && !random_fills,
+                    stripe_scratch.empty() && !random_fills && !checkpoint_pages,
                     errc::invalid,
                     "cache options require a writable filesystem"
                 );
@@ -1651,7 +1694,11 @@ int main(int argc, char** argv)
                 fs.configure_split_cache(split_bytes);
                 if (!scratch.empty())
                 {
-                    fs.enable_staging(direct_cache_file::create_scratch(scratch, scratch_bytes), cache_edits);
+                    fs.enable_staging(
+                        direct_cache_file::create_scratch(scratch, scratch_bytes),
+                        cache_edits,
+                        audit_nodes
+                    );
                 }
                 if (batch_appends)
                 {
@@ -1669,6 +1716,10 @@ int main(int argc, char** argv)
                 const auto tree = fs.tree_stats();
                 auto r = external ? external->stats() : record_cache::statistics{};
                 begin_report(frontend);
+                if (checkpoint_pages)
+                {
+                    std::cerr << R"(,"checkpoint_page_target":)" << checkpoint_pages;
+                }
                 if (defer_band_close)
                 {
                     std::cerr << R"(,"defer_band_close":1)";
@@ -1684,6 +1735,12 @@ int main(int argc, char** argv)
                 if (recent_writes)
                 {
                     std::cerr << R"(,"tier_recent_writes":1)";
+                }
+                if (audit_nodes)
+                {
+                    std::cerr << R"(,"gc_audit_nodes":)" << audit_nodes << R"(,"gc_audit_yields":)" << p.gc_audit_yields
+                              << R"(,"gc_audit_resumes":)" << p.gc_audit_resumes << R"(,"gc_audit_invalidations":)"
+                              << p.gc_audit_invalidations;
                 }
                 if (s.cache_edits)
                 {

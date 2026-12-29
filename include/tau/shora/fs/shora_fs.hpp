@@ -220,8 +220,9 @@ public:
         std::uint64_t hits = 0, drained = 0, runs = 0, proactive = 0, pressure = 0, failures = 0;
     };
 
-    // Optional edit-local decoded paths for packed Format 3 staging.
-    void enable_staging(std::shared_ptr<storage_device> scratch, bool cache_edits = false);
+    // Optional edit-local decoded paths and a worker audit budget in
+    // Format 3. Zero leaves the reference audit in a single turn.
+    void enable_staging(std::shared_ptr<storage_device> scratch, bool cache_edits = false, std::size_t audit_nodes = 0);
     staging_statistics staging_stats() const;
     bool writeback_step(); // One bounded, age/pressure-driven pass.
 
@@ -258,6 +259,7 @@ public:
         std::uint64_t slices = 0, yields = 0, slice_max_us = 0, blocking_gc = 0, blocking_max_us = 0;
         std::uint64_t gc_reads = 0, gc_extents = 0, gc_dense_turns = 0, gc_paced_turns = 0, gc_spare_writes = 0;
         std::uint64_t gc_pressure_yields = 0;
+        std::uint64_t gc_audit_yields = 0, gc_audit_resumes = 0, gc_audit_invalidations = 0;
         std::uint64_t handoff_requests = 0, handoff_turns = 0, handoff_timeouts = 0;
         std::uint64_t stream_turns = 0, gc_read_us = 0, gc_publish_us = 0, assists = 0;
         std::uint64_t early_slices = 0, partial_slices = 0, partial_loans = 0, sync_blocking = 0;
@@ -388,6 +390,7 @@ private:
     );
     void finish_slot(decoder& d, std::uint32_t slot = none) const;
 
+    struct reference_audit;
     struct staging;
     std::unique_ptr<staging> stage_;
     byte_buffer read_overlay(std::uint64_t ino, std::uint64_t offset, std::size_t length, bool demand) const;
@@ -459,41 +462,31 @@ private:
         file info;
         std::uint32_t slot = none;
         name_slots names;
-        runs data;
+        // Only formats 1 and 2 store an in-memory extent map. Keep an
+        // empty file or a Format 3 tree root free of the map header.
+        std::unique_ptr<runs> legacy;
         std::uint64_t version = 0;
         std::uint32_t tree_root = none;
         path_state path = path_state::unseen; // Used only during initial validation.
+
+        const runs& extents() const noexcept
+        {
+            static const runs empty;
+            return legacy ? *legacy : empty;
+        }
+
+        runs& edit_extents()
+        {
+            if (!legacy)
+            {
+                legacy = std::make_unique<runs>();
+            }
+            return *legacy;
+        }
     };
 
-    // The inode map owns the file objects for their entire indexed
-    // lifetime. Writes may replace the string's storage. Borrow the
-    // object itself and take a view only for the duration of a comparison.
     using key = std::pair<std::uint64_t, std::string_view>;
-
-    struct name_order
-    {
-        using is_transparent = void;
-
-        static key view(const file& f) noexcept
-        {
-            return {f.parent, f.name};
-        }
-
-        bool operator()(const file& lhs, const file& rhs) const noexcept
-        {
-            return view(lhs) < view(rhs);
-        }
-
-        bool operator()(const file& lhs, key rhs) const noexcept
-        {
-            return view(lhs) < rhs;
-        }
-
-        bool operator()(key lhs, const file& rhs) const noexcept
-        {
-            return lhs < view(rhs);
-        }
-    };
+    class name_index;
 
     using change = paged_index::index_change;
 
@@ -545,13 +538,21 @@ private:
 
     mutable std::vector<verified_slot> tree_cache_;
     std::array<std::uint8_t, 60> tree_slot(std::uint32_t slot, stripe_array::pair_scan* scan = nullptr) const;
+
+    struct tree_claims
+    {
+        std::uint64_t start = 0;
+        std::vector<std::uint64_t> bits, ends;
+    };
+
+    void claim_extent(tree_claims& claims, const extent& run);
     void load_tree(
         inode& item,
         std::uint32_t slot,
         const std::function<void(std::uint32_t)>& mark,
-        std::vector<std::uint64_t>& claimed
+        tree_claims& claims
     );
-    void validate_trees(bool bounded = false) const;
+    void validate_trees(tree_claims claims, bool bounded) const;
     std::uint32_t migrate_tree(const inode& item, edit& tx, const std::function<void()>& flush_batch);
     void release_tree(const inode& item, edit& tx) const;
     void walk_tree(const inode& item, const std::function<void(const extent&)>& visit) const;
@@ -678,6 +679,13 @@ private:
     // Only a tree staging pack can publish a shorter, single-zone prefix.
     std::vector<append> place(std::span<const std::uint8_t> bytes, stream kind, bool prefix = false);
     std::vector<std::uint64_t> live_sectors(evacuation_hints* next = nullptr) const;
+    bool audit_tree_step(reference_audit& audit, std::size_t budget) const;
+    std::optional<std::vector<std::uint64_t>> audit_before_reset(
+        std::size_t source,
+        std::uint64_t generation,
+        bool background,
+        evacuation_hints& next
+    );
 
     // The same bitmap checks duplicate references on mount and tracks
     // reusable slots. Transactions borrow from its high end until commit.
@@ -701,7 +709,7 @@ private:
 
     free_slots free_;
     std::map<std::uint64_t, inode> nodes_;
-    std::set<std::reference_wrapper<const file>, name_order> names_;
+    std::unique_ptr<name_index> names_;
 
     struct directory_view;
     std::map<std::pair<std::uint64_t, std::uint64_t>, std::shared_ptr<directory_view>> views_;

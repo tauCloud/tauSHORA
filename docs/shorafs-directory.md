@@ -22,27 +22,27 @@ The C++ list API continues to return a full owning copy.
 
 The [cursor implementation](../src/fs/directory.cpp) runs under the
 same owner lock as namespace operations. The first open walks the
-ordered index once. Every 64 children it records the iterator for the
-first entry. Handles for the same unchanged directory and parent share
-a view. Reading copies a page into caller-owned storage, reused within
-one FUSE reply. No borrowed string or set iterator escapes to a caller.
+ordered index once. Every 64 children it records the address of the
+first file. Handles for the same unchanged directory and parent share
+a view. Reading locates that anchor in the [current name index](shorafs-namespace.md#packed-name-pages)
+and copies a page into caller-owned storage, reused within one FUSE
+reply. No borrowed string or cursor escapes to a caller.
 
 * The first keys of a view partition its original order. Inserting or
   removing a key can affect only the page starting at the greatest
   first key less than or equal to that key. An insertion before the
   first page leaves every original starting point and count intact.
 * Before publication, save the affected page for every live version
-  of that parent. Remove the borrowed iterator only after the copy
+  of that parent. Remove the borrowed file pointer only after the copy
   succeeds. The saved first name continues to delimit its interval.
   For a rename, protect both the source and destination before any
   pending append drains. A failed preparation can leave an equivalent
   saved page and prevent reuse of that view by new handles.
-* Ordered-set insertions leave existing iterators valid. Erase and
-  extraction affect only the removed entry. A saved page owns that
-  entry before either operation. This depends on the current stable
-  set nodes and on the namespace hooks in
-  [shora_fs.cpp](../src/fs/shora_fs.cpp). Any future index replacement
-  must preserve this invariant or save all borrowed pages first.
+* Splits and merges move pointers within the name index. The inode map
+  owns the files and keeps their addresses stable. The namespace hooks
+  in [shora_fs.cpp](../src/fs/shora_fs.cpp) preserve affected pages
+  before deleting a file or changing its key. A future inode index must
+  preserve this invariant or save the borrowed pages first.
 * Closing the last handle frees the view. Directory handles never
   persist on disk. Rmdir and rename check for one child directly.
 

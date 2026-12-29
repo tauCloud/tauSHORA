@@ -4,6 +4,7 @@
 #include "../support/harness.hpp"
 
 #include <sstream>
+#include <stdexcept>
 #include <thread>
 #include <vector>
 
@@ -224,6 +225,57 @@ void observed_intervals()
     expect(all, "read_total_max_ns", 47);
 }
 
+void path_counters()
+{
+    using timing = io::path_timing;
+    request_stats stats(true);
+    stats.enable_observation();
+    const auto first = stats.turns();
+    check(stats.acquired_since(first) == 0, "unexpected first turn");
+    check(stats.acquired_since(first) == 1, "missed a concurrent turn");
+    cli::request_sample slow{10, 11, 91, 91, 121};
+    slow.intervening = 7;
+    slow.path.ns[static_cast<unsigned>(timing::phase::close)] = 20;
+    cli::request_sample fast{10, 11, 12, 12, 42};
+    fast.intervening = 1;
+    fast.path.ns[static_cast<unsigned>(timing::phase::submit)] = 25;
+    stats.record(request_op::write, slow);
+    stats.record(request_op::write, fast);
+    const auto json = summary(stats);
+    expect(json, "write_path_close_ns", 20);
+    expect(json, "write_worst_path_close_ns", 20);
+    expect(json, "write_path_submit_ns", 25);
+    expect(json, "write_worst_path_submit_ns", 0);
+    expect(json, "write_intervening", 8);
+    expect(json, "write_worst_intervening", 7);
+    expect(*stats.snapshot(true, 0), "write_intervening", 0);
+    expect(*stats.snapshot(false, 0), "write_path_close_ns", 0);
+    check(summary(request_stats{}).find("path_") == std::string::npos, "unexpected default profiling");
+
+    timing sample;
+    const auto start = cli::monotonic_ns();
+    {
+        const timing::capture active(sample);
+        const timing::scope transaction(timing::phase::publish);
+        try
+        {
+            const timing::scope sub(timing::phase::close);
+            std::this_thread::sleep_for(std::chrono::milliseconds(1));
+            throw std::runtime_error("leave nested phase");
+        }
+        catch (const std::runtime_error& e)
+        {
+            check(std::string_view(e.what()) == "leave nested phase", "unexpected phase exception");
+        }
+        std::jthread other([] { const timing::scope foreign(timing::phase::read); });
+    }
+    const auto elapsed = cli::monotonic_ns() - start;
+    const auto nested = sample.ns[static_cast<unsigned>(timing::phase::close)];
+    const auto outer = sample.ns[static_cast<unsigned>(timing::phase::publish)];
+    check(nested && outer && nested + outer <= elapsed, "double counted nested interval");
+    check(!sample.ns[static_cast<unsigned>(timing::phase::read)], "captured another thread");
+}
+
 void concurrent_recording()
 {
     request_stats stats;
@@ -266,6 +318,7 @@ void shorafs_request_stats_tests()
     failed_admission();
     unwind();
     observed_intervals();
+    path_counters();
     concurrent_recording();
 }
 } // namespace tau::shora::test

@@ -378,6 +378,48 @@ class Maintenance(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "sync backlog"):
             trace.verify(self.csv)
 
+    def test_published_reference_audit(self):
+        path = Path(__file__).resolve().parent / "results" / "s6-audit.zip"
+        records = []
+        for name, rows in trace.traces(path, 96):
+            label = Path(name).name
+            m = trace.metrics(rows)
+            self.assertEqual(m["hot"], int(label.startswith("h")))
+            self.assertEqual(m["gc_audit_nodes"], 8192 if label.endswith("-on.csv") else 0)
+            self.assertEqual(m["gc_audit_yields"], m["gc_audit_resumes"] + m["gc_audit_invalidations"])
+            self.assertEqual(m["live_bytes"], 19 << 30)
+            self.assertEqual(m["updates"], 96 * 4096)
+            records.append(dict(trace="benchmarks/results/s6-audit.zip/" + label, **m))
+        self.assertEqual(len(records), 8)
+        out = io.StringIO()
+        writer = csv.DictWriter(out, records[0].keys(), lineterminator="\n")
+        writer.writeheader()
+        writer.writerows(records)
+        self.assertEqual(out.getvalue(), path.with_suffix(".csv").read_text())
+
+    def test_suspended_reference_audit(self):
+        self.coverage()
+        extra = trace.PLANS + trace.PREDICTIONS + ["gc_pressure_yields"] + trace.AUDIT
+        self.fields += extra
+        for row in self.rows:
+            row.update(dict.fromkeys(extra, 0))
+            row["gc_audit_nodes"] = 8192
+        self.rows[-2].update(write_gc=1, writer_slices=3, gc_audit_yields=3, gc_audit_resumes=2)
+        self.rows[-1].update(gc_audit_invalidations=1)
+        self.write()
+        report = trace.metrics(trace.verify(self.csv))
+        self.assertEqual([report[k] for k in trace.AUDIT], [8192, 3, 2, 1])
+        self.invalid(gc_audit_resumes=1)
+        self.invalid(gc_audit_nodes=256)
+        self.invalid(gc_audit_yields=1)
+        self.invalid(gc_audit_invalidations=2)
+        for budget in (0, 255, 65537):
+            for row in self.rows:
+                row["gc_audit_nodes"] = budget
+            self.write()
+            with self.assertRaisesRegex(ValueError, "audit budget"):
+                trace.verify(self.csv)
+
     def test_prediction_lifetime(self):
         self.coverage()
         self.fields += trace.PLANS + trace.PREDICTIONS

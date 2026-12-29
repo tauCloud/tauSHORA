@@ -35,6 +35,7 @@ OVERLAP = ["worst_request_" + field for k in KINDS
            for field in (f"gate_{k}_ns", f"guard_{k}_ns", f"{k}_count", f"{k}_max_ns")]
 PLANS = ["gc_full_plans", "gc_fragment_plans", "gc_fragment_fallbacks"]
 PREDICTIONS = ["gc_predictions", "gc_prediction_matches", "gc_prediction_misses"]
+AUDIT = ["gc_audit_nodes", "gc_audit_yields", "gc_audit_resumes", "gc_audit_invalidations"]
 
 
 def check(ok, reason):
@@ -228,11 +229,13 @@ def parse(reader, batches=None):
     full = FIELDS + QUEUE + SYNC + REQUEST
     coverage = full + STAGE + OVERLAP
     plans = coverage + PLANS
+    pressure = plans + PREDICTIONS + ["gc_pressure_yields"]
     check(fields in (FIELDS, FIELDS + QUEUE, FIELDS + QUEUE + SYNC, full, full + STAGE, coverage, plans,
-                     plans + PREDICTIONS, plans + PREDICTIONS + ["gc_pressure_yields"]),
+                     plans + PREDICTIONS, pressure, pressure + AUDIT),
           "unexpected trace columns")
     rows = []
     pending = 0
+    suspended = 0
     for i, data in enumerate(reader, 1):
         check(i <= 256, "too many rows")
         r = {k: number(k, v) for k, v in zip(fields, data, strict=True)}
@@ -240,7 +243,7 @@ def parse(reader, batches=None):
         check(r["batch"] == i and r["calls"] == CALLS, "unexpected batch")
         if rows:
             check(all(r.get(k) == rows[0].get(k) for k in
-                      ("smoke", "hot", "writers", "fair", "adaptive", "stage_tree_cache")),
+                      ("smoke", "hot", "writers", "fair", "adaptive", "stage_tree_cache", "gc_audit_nodes")),
                   "mixed workloads")
         quota = CALLS // r["writers"]
         check(r["max_peers"] <= CALLS - quota and 1 <= r["writer_streak"] <= quota
@@ -266,6 +269,14 @@ def parse(reader, batches=None):
         if "gc_pressure_yields" in r:
             check(r["gc_pressure_yields"] <= min(r["writer_slices"], r["write_gc"]),
                   "pressure yield without foreground slice")
+        if "gc_audit_nodes" in r:
+            nodes, yields, resumes, invalidations = (r[k] for k in AUDIT)
+            check(256 <= nodes <= 65536 or not any(r[k] for k in AUDIT), "invalid GC audit budget")
+            check(yields <= sum(r[a + "_slices"] for a in ACTORS), "audit yield without slice")
+            # At most one saved walk can cross a batch boundary. A resume
+            # consumes that walk even if the same turn yields again.
+            suspended += yields - resumes - invalidations
+            check(suspended in (0, 1), "unbalanced GC audit")
         rows.append(r)
     check(rows and (batches is None or len(rows) == batches), "wrong batch count")
     check(6 <= len(rows) <= 16 if rows[0]["smoke"] else 34 <= len(rows) <= 256, "invalid trace length")
@@ -396,6 +407,9 @@ def metrics(rows):
         result.update({k: total(k) for k in PREDICTIONS})
     if "gc_pressure_yields" in first:
         result["gc_pressure_yields"] = total("gc_pressure_yields")
+    if AUDIT[0] in first:
+        result["gc_audit_nodes"] = first["gc_audit_nodes"]
+        result.update({k: total(k) for k in AUDIT[1:]})
     return result
 
 

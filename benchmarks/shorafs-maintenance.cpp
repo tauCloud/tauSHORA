@@ -30,7 +30,7 @@ constexpr unsigned calls = 4096, zones = 40;
 struct config
 {
     bool smoke = false, hot = false, fair = false, adaptive = false, cache_edits = false;
-    unsigned batches = 0, writers = 1;
+    unsigned batches = 0, writers = 1, audit_nodes = 0;
 };
 
 double us(timer::time_point first, timer::time_point last)
@@ -356,7 +356,7 @@ void run(config c)
         fs.enable_append_batching(true);
         a->set_index_cache_pages(index_id, 65536);
         a->set_index_cache_pages("native/checksums", 8192);
-        fs.enable_staging(std::make_shared<v9_scratch>("file", 512_MiB), c.cache_edits);
+        fs.enable_staging(std::make_shared<v9_scratch>("file", 512_MiB), c.cache_edits, c.audit_nodes);
         const auto ino = fs.create("large").ino;
         byte_buffer zeros(1_MiB);
         for (std::uint64_t offset = 0; offset < length; offset += zeros.size())
@@ -397,7 +397,8 @@ void run(config c)
                       << name << "_count,worst_request_" << name << "_max_ns";
         }
         std::cout << ",gc_full_plans,gc_fragment_plans,gc_fragment_fallbacks"
-                     ",gc_predictions,gc_prediction_matches,gc_prediction_misses,gc_pressure_yields\n";
+                     ",gc_predictions,gc_prediction_matches,gc_prediction_misses,gc_pressure_yields"
+                     ",gc_audit_nodes,gc_audit_yields,gc_audit_resumes,gc_audit_invalidations\n";
         sample previous(fs, *a, rig);
         work last(fs);
         auto start = timer::now();
@@ -588,7 +589,9 @@ void run(config c)
                       << gc.gc_predictions - g.gc_predictions << ','
                       << gc.gc_prediction_matches - g.gc_prediction_matches << ','
                       << gc.gc_prediction_misses - g.gc_prediction_misses << ','
-                      << gc.gc_pressure_yields - g.gc_pressure_yields << '\n'
+                      << gc.gc_pressure_yields - g.gc_pressure_yields << ',' << c.audit_nodes << ','
+                      << gc.gc_audit_yields - g.gc_audit_yields << ',' << gc.gc_audit_resumes - g.gc_audit_resumes
+                      << ',' << gc.gc_audit_invalidations - g.gc_audit_invalidations << '\n'
                       << std::flush;
             previous_passes = passes;
             previous = after;
@@ -606,7 +609,7 @@ int main(int argc, char** argv)
 try
 {
     constexpr auto usage = "usage: shora_fs_maintenance [--smoke] [--hot] [--writers 1|2|4|8] [--fair|--adaptive] "
-                           "[--stage-tree-cache] [--batches N]\n";
+                           "[--stage-tree-cache] [--gc-audit-nodes 256..65536] [--batches N]\n";
     config c;
     bool set = false;
     for (int i = 1; i < argc; ++i)
@@ -636,7 +639,11 @@ try
         {
             c.hot = true;
         }
-        else if (((option == "--batches" && !c.batches) || (option == "--writers" && !set)) && i + 1 < argc)
+        else if (
+            ((option == "--batches" && !c.batches) || (option == "--writers" && !set)
+             || (option == "--gc-audit-nodes" && !c.audit_nodes))
+            && i + 1 < argc
+        )
         {
             const std::string_view value = argv[++i];
             unsigned n = 0;
@@ -646,7 +653,16 @@ try
                 std::cerr << usage;
                 return 2;
             }
-            if (option == "--writers")
+            if (option == "--gc-audit-nodes")
+            {
+                if (n < 256 || n > 65536)
+                {
+                    std::cerr << usage;
+                    return 2;
+                }
+                c.audit_nodes = n;
+            }
+            else if (option == "--writers")
             {
                 set = true;
                 c.writers = n;

@@ -98,9 +98,13 @@ on access. Check and read-only mount additionally verify file contents.
 Unreachable records below the high-water mark are reusable.
 
 An open file keeps its tree root. Lookup loads nodes on demand from the
-bounded native page cache. Physical overlap validation scans 256 GiB
-windows using at most 8 MiB of bitmap scratch, with another metadata pass
-per window. A single allocation bitmap costs one bit per slot below the
+bounded native page cache. [Physical overlap validation](../shorafs-tree.md#physical-overlap-on-large-volumes)
+claims the first occupied 256 GiB window with at most 8 MiB of bitmap
+scratch. Larger volumes also track an exclusive end per zone across
+all inodes, at eight bytes per zone. A range starting before that end
+requires an exact bitmap pass in each affected window that has not yet
+been checked. This can still take one pass per window on fragmented
+media. A single allocation bitmap costs one bit per slot below the
 high-water mark, at most 48 MiB of bits at the arena limit. It doubles as
 the duplicate-reference check. A normal mount retains inode and directory
 maps proportional to the namespace. The [namespace benchmark](../shorafs-namespace.md)

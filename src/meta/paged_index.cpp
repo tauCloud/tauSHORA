@@ -1342,7 +1342,7 @@ bool paged_index::compact_overlay() const
                   < std::min(dirty_limit_, (pages_ - used_) / 2) / 2;
 }
 
-bool paged_index::checkpoint_due(std::uint32_t target) const
+bool paged_index::checkpoint_due(std::uint32_t run_target, std::uint32_t page_target) const
 {
     std::scoped_lock lock(mutex_);
     const auto dirty = dirty_count();
@@ -1351,19 +1351,25 @@ bool paged_index::checkpoint_due(std::uint32_t target) const
     {
         return true;
     }
-    if (!target || overlay_pages_ < target || pending_ || publication_ != index_publication::deferred)
+    if (pending_ || publication_ != index_publication::deferred)
     {
         return false;
     }
-    // Compact overwrites can coalesce until the ordinary hard watermark.
-    if (compact_overlay())
+    // A contiguous capture still has to write and verify every page.
+    // Exclude empty nodes and context-only changes from this I/O target.
+    if (page_target && overlay_pages_ >= page_target)
+    {
+        return true;
+    }
+    // The fragmentation trigger alone skips compact overwrites.
+    if (!run_target || overlay_pages_ < run_target || compact_overlay())
     {
         return false;
     }
     std::uint32_t previous = UINT32_MAX;
     for (auto slot : capture_slots())
     {
-        if ((previous == UINT32_MAX || slot != previous + 1) && --target == 0)
+        if ((previous == UINT32_MAX || slot != previous + 1) && --run_target == 0)
         {
             return true;
         }

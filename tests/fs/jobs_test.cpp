@@ -226,8 +226,9 @@ void scrub(raid_layout layout)
     restore(r.rig.fork(power_cut_policy::drop_all), r, kind::idle, false);
 }
 
-// Inject an interrupt in the middle of the queue while the first waiter is
-// blocked on maintenance. A failed acquisition must also pass its turn.
+// Cancel a middle waiter and the tail while the head is blocked on
+// maintenance. A new arrival must join the surviving tail, and a failed
+// acquisition must also pass its turn.
 void fair_admission(bool fail_first)
 {
     struct guard
@@ -249,19 +250,26 @@ void fair_admission(bool fail_first)
     cli::fair_requests queue;
     std::atomic<bool> cancel = false;
     std::vector<unsigned> order;
-    std::array<std::future<int>, 5> tasks;
+    std::array<std::future<int>, 6> tasks;
     auto blocked = owner.acquire();
     owner.fail = fail_first;
     bool queued = true;
+    bool canceled = false;
     for (unsigned i = 0; i < tasks.size(); ++i)
     {
+        if (i == 5)
+        {
+            cancel = true;
+            canceled = tasks[2].wait_for(5s) == std::future_status::ready
+                       && tasks[4].wait_for(5s) == std::future_status::ready && queue.pending() == 3;
+        }
         tasks[i] = std::async(
             std::launch::async,
             [&, i]
             {
                 try
                 {
-                    auto guard = queue.acquire(owner, [&] { return i == 2 && cancel.load(); });
+                    auto guard = queue.acquire(owner, [&] { return (i == 2 || i == 4) && cancel.load(); });
                     if (!guard.owns_lock())
                     {
                         return 1;
@@ -280,26 +288,25 @@ void fair_admission(bool fail_first)
             }
         );
         const auto deadline = std::chrono::steady_clock::now() + 5s;
-        while (queue.pending() != i + 1 && std::chrono::steady_clock::now() < deadline)
+        const auto count = i == 5 ? 4 : i + 1;
+        while (queue.pending() != count && std::chrono::steady_clock::now() < deadline)
         {
             std::this_thread::sleep_for(1ms);
         }
-        queued = queued && queue.pending() == i + 1;
+        queued = queued && queue.pending() == count;
     }
-    cancel = true;
-    const bool canceled = tasks[2].wait_for(5s) == std::future_status::ready;
     blocked.unlock();
     for (unsigned i = 0; i < tasks.size(); ++i)
     {
-        const int expected = i == 2 ? 1 : (i == 0 && fail_first ? 2 : 0);
+        const int expected = i == 2 || i == 4 ? 1 : (i == 0 && fail_first ? 2 : 0);
         check(tasks[i].get() == expected, "unexpected queue result");
     }
     check(
-        queued && canceled && !queue.pending() && queue.peak() == tasks.size(),
+        queued && canceled && !queue.pending() && queue.peak() == 5,
         "canceling a queued callback must not wait for maintenance"
     );
     check(
-        order == (fail_first ? std::vector<unsigned>{1, 3, 4} : std::vector<unsigned>{0, 1, 3, 4}),
+        order == (fail_first ? std::vector<unsigned>{1, 3, 5} : std::vector<unsigned>{0, 1, 3, 5}),
         "survivors retain arrival order"
     );
     check(!queue.acquire(owner, [] { return true; }).owns_lock(), "canceled head took ownership");

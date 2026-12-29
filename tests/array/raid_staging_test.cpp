@@ -412,12 +412,19 @@ void patch_growth()
 {
     native_rig rig({raid_layout::raid5, 4});
     const scratch tier(page);
+    tier.device->write(0, byte_buffer(page, 0xa5));
     stripe_array a(rig.metadata.create(), rig.devices, 2, page, false, tier.options());
     contents expected;
     for (std::uint8_t i = 1; i <= 11; ++i)
     {
         a.append(0, byte_buffer(512, i));
         expected[0].insert(expected[0].end(), 512, i);
+        if (i <= 2)
+        {
+            byte_buffer wire(page);
+            std::ranges::copy(expected[0], wire.begin());
+            check(tier.device->read(0, page) == wire, "short stage rewrites clear unused bytes in a stale slot");
+        }
         if (i == 2)
         {
             a.flush();

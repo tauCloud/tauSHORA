@@ -111,12 +111,12 @@ byte_buffer shora_fs::uncached(std::uint64_t ino, std::uint64_t offset, std::siz
         return read_tree(item, offset, end);
     }
     byte_buffer out(end - offset);
-    auto it = item.data.upper_bound(offset);
-    if (it != item.data.begin())
+    auto it = item.extents().upper_bound(offset);
+    if (it != item.extents().begin())
     {
         --it;
     }
-    for (; it != item.data.end() && it->first < end; ++it)
+    for (; it != item.extents().end() && it->first < end; ++it)
     {
         const auto& run = it->second;
         if (run.end() <= offset)
@@ -154,8 +154,9 @@ void shora_fs::replace(
     }
     edit tx(*this);
     const auto ino = item.info.ino;
-    auto begin = item.data.lower_bound(first);
-    auto after = item.data.lower_bound(end);
+    auto& records = item.edit_extents();
+    auto begin = records.lower_bound(first);
+    auto after = records.lower_bound(end);
     auto allocated = item.info.allocated;
     runs added;
     auto budget = proof_bytes_;
@@ -167,7 +168,7 @@ void shora_fs::replace(
         added.emplace(run.offset, std::move(run));
     };
     bool merge = false;
-    if (begin != item.data.begin() && first != end)
+    if (begin != records.begin() && first != end)
     {
         const auto& last = std::prev(begin)->second;
         merge = !plan.empty() && plan.front().logical == UINT64_MAX && last.end() == first
@@ -230,7 +231,7 @@ void shora_fs::replace(
         if (piece.logical != UINT64_MAX && piece.logical != offset)
         {
             require(offset < piece.logical, errc::invalid, "overlapping packed ranges");
-            auto it = std::prev(item.data.upper_bound(offset));
+            auto it = std::prev(records.upper_bound(offset));
             while (offset < piece.logical)
             {
                 const auto& old = it->second;
@@ -262,13 +263,13 @@ void shora_fs::replace(
     }
 
     // Splice one range. The old suffix is immutable and already linked.
-    auto link = after == item.data.end() ? none : after->second.slot;
+    auto link = after == records.end() ? none : after->second.slot;
     for (const auto& run : added | std::views::values | std::views::reverse)
     {
         tx.put_extent(ino, run, link);
         link = run.slot;
     }
-    if (begin != item.data.begin())
+    if (begin != records.begin())
     {
         if (begin != after || !added.empty())
         {
@@ -301,8 +302,8 @@ void shora_fs::replace(
     {
         account(run, true);
     }
-    item.data.erase(begin, after);
-    item.data.merge(added);
+    records.erase(begin, after);
+    records.merge(added);
     item.info = std::move(updated.info);
     changed(item);
 }
@@ -365,12 +366,17 @@ void shora_fs::write_through(
     }
     // A single overwrite of long-idle data is a weak signal. Look for
     // recent writes to the same inode and logical 64 KiB region.
-    auto it = item.data.lower_bound(first);
-    bool overwrite =
-        (it != item.data.end() && it->first < end) || (it != item.data.begin() && std::prev(it)->second.end() > first);
+    bool overwrite;
     if (format_version() == 3)
     {
         overwrite = tree_overlaps(item, first, end);
+    }
+    else
+    {
+        const auto& records = item.extents();
+        auto it = records.lower_bound(first);
+        overwrite =
+            (it != records.end() && it->first < end) || (it != records.begin() && std::prev(it)->second.end() > first);
     }
     const auto last_region = (end - 1) / region_size;
     const auto start_region =

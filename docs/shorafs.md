@@ -210,6 +210,25 @@ reports `append_window_bytes` and `defer_band_close` only for enabled
 options. Check `append_batches` and `append_bytes` to see how much data
 actually used grouping.
 
+### Checkpoints and GC
+
+On a writable mount in write-back mode, `--checkpoint-page-target N`
+requests a checkpoint at an existing commit boundary if any deferred
+index would write at least N nonempty CoW pages. This also applies to
+contiguous changes. It leaves the commit timer and the on-disk dirty
+page limits unchanged. A single batch can overshoot the target, and
+the hard limits and journal can still force earlier checkpoints.
+The [overlay study](s6-overlay-limit.md) separates the creation
+budget from this runtime setting. The daemon reports
+`checkpoint_page_target` only if configured.
+
+For Format 3 with `--pipeline-writes` and at least 16 MiB of file
+staging, [`--gc-audit-nodes N`](shorafs-maintenance.md#resumable-reference-checks)
+lets background GC yield while checking live references before a
+reset. Valid budgets range from 256 through 65,536. A required
+foreground placement may still finish the scan synchronously.
+Both scheduling options are disabled by default.
+
 ## Files and space
 
 The default is [format 2](rfcs/0026-shorafs-extents.md). For new
@@ -240,7 +259,9 @@ An ordinary mount never converts the format.
 Format 3 uses an on-disk extent tree, runs of up to 8 MiB and checksums
 at 64 KiB boundaries for new long runs. Lookups load tree paths on
 demand. Mount scans metadata for ownership, ordering and overlaps.
-Scratch for the overlap check is capped at 8 MiB per sequential window.
+The [overlap check](shorafs-tree.md#physical-overlap-on-large-volumes)
+reuses an 8 MiB maximum bitmap and tracks address order at eight bytes
+per zone for volumes larger than 256 GiB.
 The namespace, free-slot bitmap and zone accounting still grow with
 their respective sizes. The [inode attributes](shorafs-attributes.md)
 include UID, GID, mode and three timestamps. Attribute and checksum

@@ -1,7 +1,8 @@
 # Native RAID v9 and shoraFS format 3
 
-**The native array now addresses 51,628 logical zones on four simulated
-HC620 members.** The [capacity tests](native-v9-capacity.md) fill and
+**The [four-HC620 RAID10 run](s6-full-v9.md) assigned 51,628 logical
+zones and wrote 23.949 TiB of live data.** This occupied 95% of the
+usable volume. The separate [capacity simulations](native-v9-capacity.md) fill and
 verify the last logical zone in each layout. They leave most other
 zones empty. The [implementation](rfcs/0042-native-map-pages.md) targets
 native zoned volumes, including shoraFS. It does not provide a full-drive
@@ -162,7 +163,9 @@ and the data appended by the new writer.
   or finishing a zone early retains its tail. A full-stripe completion
   releases the tail after installation, which FLUSH can force. Reset also
   releases it. Full-stripe writes into empty zones need no tail slot.
-* The [NAS run](shorafs-admission.md) measured a 95% occupied **20 GiB**
-  v8/format 2 volume with 512 MiB of file staging. Qualification on
-  physically filled drives, physical transfer between hosts and an
-  attended power interruption remain separate work.
+* The earlier [NAS run](shorafs-admission.md) measured a 95% occupied
+  **20 GiB** v8/format 2 volume with 512 MiB of file staging. The
+  [full-volume v9 test](s6-full-v9.md) uses RAID10, Format 3 and
+  both file and RAID staging. Other layouts, cache saturation, physical
+  transfer between hosts and an attended power interruption still need
+  separate full-scale measurements.

@@ -15,6 +15,7 @@ command in the emulator example with the following command.
 | [`--fair-requests`](s6-fair-requests.md) | off | Order foreground callbacks at the guard with 2–32 workers. |
 | [`--adaptive-requests`](s6-adaptive-requests.md) | off | Allow guard competition for up to 20 ms of queue age with 2–32 workers. Mutually exclusive with strict FIFO. |
 | [`--request-stats`](shorafs-request-stats.md) | off | Report callback admission and service times for reads, writes and syncs on unmount. |
+| [`--path-stats`](shorafs-request-stats.md#time-inside-a-callback) | off | Include request stats, intervening guard acquisitions and exclusive service times on the calling thread. |
 | `--read-ahead BYTES` | 0 | A 4 KiB multiple through 8 MiB. Zero disables the window. |
 | [`--parallel-reads`](shorafs-parallel-reads.md) | off | Overlap eligible 4 KiB misses on writable Format 3 mounts with multiple workers and no read-ahead. |
 

@@ -1,3 +1,5 @@
+#include <tau/shora/io/path_timing.hpp>
+#include "names.hpp"
 #include "staging.hpp"
 
 #include <algorithm>
@@ -42,6 +44,7 @@ shora_fs::shora_fs(
     , lease_(lease ? std::move(lease) : array.acquire_volume(volume_))
     , writable_(access != mode::check && !bounded_)
     , sectors_(page / array.block_size())
+    , names_(bounded_ ? nullptr : std::make_unique<name_index>())
 {
     require(
         sectors_ && std::uint64_t{sectors_} * array.block_size() == page,
@@ -127,6 +130,8 @@ shora_fs::shora_fs(
         "filesystem requires a writable array"
     );
 }
+
+shora_fs::~shora_fs() = default;
 
 void shora_fs::free_slots::prepare(std::uint32_t high)
 {
@@ -370,6 +375,7 @@ byte_buffer shora_fs::context(
 
 void shora_fs::edit::publish(std::span<const append> plan, bool append_group)
 {
+    const io::path_timing::scope timing(io::path_timing::phase::publish);
     // Native completion runs after the device write. A change set that
     // cannot fit even a clean overlay must never enter that queue.
     if (version == 3 && !plan.empty() && !fs.array_.index_batch_fits(fs.index_, changes))
@@ -423,6 +429,12 @@ void shora_fs::edit::publish(std::span<const append> plan, bool append_group)
         fs.counters_.live -= sectors * fs.array_.block_size();
     }
     ++fs.transaction_;
+    if (fs.stage_ && fs.stage_->audit)
+    {
+        ++fs.counters_.gc_audit_invalidations;
+        ++fs.stage_->audit_discards;
+        fs.stage_->audit.reset();
+    }
     fs.version_ = version;
     fs.head_ = head;
     fs.next_ = next;
@@ -606,7 +618,7 @@ void shora_fs::load(read_index* bounded)
         scratch = read_slot(slot);
         return decoder{scratch};
     };
-    std::vector<std::uint64_t> claimed;
+    tree_claims claims;
     auto previous = next_;
     for (auto slot = head_; slot != none;)
     {
@@ -620,7 +632,7 @@ void shora_fs::load(read_index* bounded)
         }
         if (version_ == 3)
         {
-            load_tree(item, data, mark, claimed);
+            load_tree(item, data, mark, claims);
             if (bounded)
             {
                 counters_.live = checked_add(counters_.live, item.info.allocated);
@@ -635,14 +647,14 @@ void shora_fs::load(read_index* bounded)
             data = part.u32();
             finish_slot(part, run.slot);
             require(
-                item.data.empty() || item.data.rbegin()->first < run.offset,
+                item.extents().empty() || item.extents().rbegin()->first < run.offset,
                 errc::corrupt,
                 "unsorted extent chain"
             );
-            item.data.emplace_hint(item.data.end(), run.offset, run);
+            auto& records = item.edit_extents();
+            records.emplace_hint(records.end(), run.offset, run);
         }
     }
-    std::vector<std::uint64_t>().swap(claimed);
     free_.consume_to(free_.size());
     if (scan_)
     {
@@ -669,6 +681,10 @@ void shora_fs::load(read_index* bounded)
         scan_->report.live_slots = high_ - free_.size();
     }
     require(high_ - free_.size() == live, errc::corrupt, "live slot count mismatch or orphaned metadata");
+    if (version_ == 3)
+    {
+        validate_trees(std::move(claims), bounded != nullptr);
+    }
     if (bounded)
     {
         validate_bounded(*bounded);
@@ -714,7 +730,7 @@ void shora_fs::load_legacy(decoder& d)
             extent run{i * page, std::min(page, f.size - i * page), p.u64(), p.u64(), 0};
             require(p.u64() == f.ino && p.u32() == i, errc::corrupt, "misdirected v1 block");
             run.crc = p.u32();
-            item.data.emplace(run.offset, run);
+            item.edit_extents().emplace(run.offset, run);
             ++blocks;
         }
     }
@@ -758,10 +774,6 @@ void shora_fs::validate_path(inode& item)
 
 void shora_fs::validate()
 {
-    if (version_ == 3)
-    {
-        validate_trees();
-    }
     std::map<std::uint64_t, std::uint64_t> ranges;
     for (auto& [ino, item] : nodes_)
     {
@@ -772,14 +784,17 @@ void shora_fs::validate()
         }
         auto& f = item.info;
         require(
-            valid_name(f.name) && f.size <= INT64_MAX && (!f.directory || !f.size)
-                && names_.insert(std::cref(f)).second,
+            valid_name(f.name) && f.size <= INT64_MAX && (!f.directory || !f.size) && names_->load(f),
             errc::corrupt,
             "bad or duplicate file"
         );
         validate_path(item);
         std::uint64_t end = 0;
-        for (auto& [off, run] : item.data)
+        if (!item.legacy)
+        {
+            continue;
+        }
+        for (auto& [off, run] : *item.legacy)
         {
             require(
                 off % page == 0 && off >= end && off < f.size && run.length && run.length <= run_bytes

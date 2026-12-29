@@ -3,8 +3,8 @@
 #include <algorithm>
 #include <chrono>
 #include <condition_variable>
+#include <cstddef>
 #include <cstdint>
-#include <list>
 #include <mutex>
 
 namespace tau::shora::cli
@@ -14,10 +14,11 @@ namespace tau::shora::cli
 class fair_requests
 {
     struct waiter;
-    using queue = std::list<waiter*>;
 
     std::mutex mutex_;
-    queue pending_;
+    waiter* head_ = nullptr;
+    waiter* tail_ = nullptr;
+    std::size_t pending_ = 0;
     std::size_t peak_ = 0;
     using clock = std::chrono::steady_clock;
     const std::chrono::milliseconds grace_;
@@ -26,17 +27,31 @@ class fair_requests
     struct waiter
     {
         fair_requests& gate;
-        queue::iterator entry;
+        waiter* previous = nullptr;
+        waiter* next = nullptr;
         std::condition_variable ready;
         clock::time_point joined{};
-        bool pass = false;
+        bool admitted = false;
 
         explicit waiter(fair_requests& owner)
             : gate(owner)
         {
             const std::scoped_lock lock(gate.mutex_);
-            entry = gate.pending_.insert(gate.pending_.end(), this);
-            gate.peak_ = std::max(gate.peak_, gate.pending_.size());
+            // The nonmovable stack frame is the queue node. A new head
+            // cannot lose its place before it leaves, so skip wait().
+            previous = gate.tail_;
+            if (previous)
+            {
+                previous->next = this;
+            }
+            else
+            {
+                gate.head_ = this;
+                admitted = true;
+            }
+            gate.tail_ = this;
+            ++gate.pending_;
+            gate.peak_ = std::max(gate.peak_, gate.pending_);
             if (gate.grace_.count())
             {
                 // Only newly arriving callbacks may race for the guard.
@@ -44,11 +59,10 @@ class fair_requests
                 // already blocked on the guard. Never promote a sleeper
                 // except at the head. A pass does not remove its node.
                 joined = clock::now();
-                const auto* first = gate.pending_.front();
-                if (first != this && joined - first->joined < gate.grace_)
+                if (previous && joined - gate.head_->joined < gate.grace_)
                 {
                     ++gate.passes_;
-                    pass = true;
+                    admitted = true;
                 }
             }
         }
@@ -59,12 +73,27 @@ class fair_requests
         ~waiter()
         {
             const std::scoped_lock lock(gate.mutex_);
-            const bool head = gate.pending_.front() == this;
-            gate.pending_.erase(entry);
-            // Notify while the successor's stack node is still protected.
-            if (head && !gate.pending_.empty())
+            --gate.pending_;
+            if (previous)
             {
-                gate.pending_.front()->ready.notify_one();
+                previous->next = next;
+            }
+            else
+            {
+                gate.head_ = next;
+            }
+            if (next)
+            {
+                next->previous = previous;
+                if (!previous)
+                {
+                    // Notify while the successor's stack node is protected.
+                    next->ready.notify_one();
+                }
+            }
+            else
+            {
+                gate.tail_ = previous;
             }
         }
 
@@ -72,7 +101,7 @@ class fair_requests
         bool wait(Interrupted& interrupted)
         {
             std::unique_lock lock(gate.mutex_);
-            while (gate.pending_.front() != this)
+            while (gate.head_ != this)
             {
                 // Never call libfuse under the queue mutex. Polling avoids
                 // storing a callback pointer beyond this request's lifetime.
@@ -102,7 +131,7 @@ public:
     std::unique_lock<std::mutex> acquire(Owner& owner, Interrupted interrupted, Head head = {})
     {
         waiter turn(*this);
-        if ((!turn.pass && !turn.wait(interrupted)) || interrupted())
+        if ((!turn.admitted && !turn.wait(interrupted)) || interrupted())
         {
             return {};
         }
@@ -115,7 +144,7 @@ public:
     std::size_t pending()
     {
         const std::scoped_lock lock(mutex_);
-        return pending_.size();
+        return pending_;
     }
 
     std::chrono::milliseconds grace() const

@@ -60,7 +60,6 @@ std::optional<shora_fs::inode> shora_fs::cold_inode(const read_index& index, std
 
 void shora_fs::validate_bounded(read_index& index)
 {
-    validate_trees(true);
     // Every live slot has been checked for unique ownership. Reuse two
     // disjoint bits per directory (inode and required attribute slot)
     // for visiting and connected. No recursive stack or depth limit.

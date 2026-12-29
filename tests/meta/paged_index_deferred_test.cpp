@@ -277,7 +277,13 @@ void deferred_api_rules()
     const auto events = r.rig.scheduler->events;
     apply(index, {{0, index_value(1)}, {64, index_value(2)}, {128, index_value(3)}});
     check(index.dirty_pages() == 4, "a root and three leaves are dirty");
+    check(
+        !index.checkpoint_due() && !index.checkpoint_due(0, 5) && index.checkpoint_due(0, 4)
+            && index.checkpoint_due(100, 4),
+        "the page target applies to a contiguous overlay independently of the run target"
+    );
     index.apply_deferred({}, byte_buffer{1, 2, 3});
+    check(!index.checkpoint_due(0, 5), "context-only bytes do not consume a page in the capture");
     check(
         r.rig.scheduler->events == events && index.dirty_pages() == 5 && index.stats().entries == 3
             && index.get(64) == index_value(2) && index.context() == byte_buffer{1, 2, 3},

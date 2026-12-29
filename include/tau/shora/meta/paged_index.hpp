@@ -184,9 +184,9 @@ public:
     // Overlay nodes, plus one while the context differs from the durable one.
     std::size_t dirty_pages() const;
     // dirty_pages() is non-zero and at least min(dirty page limit, free arena pages / 2) (4.5).
-    // With a nonzero run target a fragmented pending capture can also
-    // request a checkpoint at this commit, without changing admission.
-    bool checkpoint_due(std::uint32_t run_target = 0) const;
+    // Optional early triggers count disjoint extents or nonempty pages
+    // to be written at this commit. Neither changes admission.
+    bool checkpoint_due(std::uint32_t run_target = 0, std::uint32_t page_target = 0) const;
 
 private:
     struct page_ref

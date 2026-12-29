@@ -4,6 +4,7 @@
 #include "../tests/support/v9.hpp"
 
 #include <iomanip>
+#include <string_view>
 
 namespace
 {
@@ -136,10 +137,80 @@ void run(bool occupied, bool tier)
         );
     }
 }
+
+// Measure repeat traversals separately from the full-drive data fill.
+// Place eight disjoint 4 KiB extents in each of 96 different 256 GiB
+// address windows. Every skip in the physical address space is sparse.
+void overlap(bool shuffled)
+{
+    constexpr unsigned windows = 96;
+    constexpr unsigned runs = 8;
+    v9_rig rig({raid_layout::raid10, 4});
+    array_options options;
+    options.stripe_cache_bytes = 0;
+    std::uint64_t ino = 0;
+    byte_buffer oracle((windows * runs * 2 - 1) * 4_KiB);
+    {
+        auto array = rig.create(hc620_logical, 64_KiB, options);
+        array->create_volume("vol", hc620_logical);
+        {
+            shora_fs fs(*array, "vol", shora_fs::mode::format, 4096, 3);
+            ino = fs.create("probe").ino;
+            fs.sync();
+        }
+        const auto stripe = array->stripe_bytes();
+        for (unsigned i = 0; i < windows; ++i)
+        {
+            // Supply the only appendable tail before taking the lease.
+            const auto z = i * 512 + 3;
+            const auto start = array->report_volume_zone("vol", z).start;
+            array->write_volume("vol", start, byte_buffer(stripe, 0x63));
+            array->flush();
+            {
+                shora_fs fs(*array, "vol", shora_fs::mode::mount);
+                for (unsigned j = 0; j < runs; ++j)
+                {
+                    const auto k = shuffled && i == windows - 1 ? runs - 1 - j : j;
+                    const auto n = i * runs + k;
+                    auto payload = std::span(oracle).subspan(n * 8_KiB, 4_KiB);
+                    std::ranges::fill(payload, static_cast<std::uint8_t>(n % 251 + 1));
+                    fs.write(ino, n * 8_KiB, payload);
+                }
+                fs.sync();
+            }
+            check(array->report_volume_zone("vol", z).wp == start + stripe / 4096 + runs, "missed window");
+            array->manage_volume("vol", z, zone_op::finish);
+        }
+        array->flush();
+        array->checkpoint();
+    }
+    using mode = shora_fs::mode;
+    for (auto access : {mode::mount, mode::check, mode::bounded_check})
+    {
+        rig.restart();
+        auto array = rig.open(access == mode::mount, options);
+        shora_fs fs(*array, "vol", access);
+        const auto stats = fs.tree_stats();
+        check(fs.read(ino, 0, oracle.size()) == oracle, "window data mismatch");
+        const std::string_view name = access == mode::mount ? "mount" : access == mode::check ? "check" : "bounded";
+        std::cout << windows << ',' << shuffled << ',' << name << ',' << windows * runs << ',' << stats.nodes_read
+                  << ',' << stats.slot_loads << ',' << stats.slot_hits << ',' << stats.payload_read << ','
+                  << stats.overlap_bitmap_bytes << ',' << oracle.size() << '\n';
+    }
+}
 } // namespace
 
-int main()
+int main(int argc, char** argv)
 {
+    if (argc == 2 && std::string_view(argv[1]) == "--overlap")
+    {
+        std::cout
+            << "windows,shuffled,access,extents,nodes,slot_loads,slot_hits,payload_bytes,bitmap_bytes,verified_bytes\n";
+        overlap(false);
+        overlap(true);
+        return 0;
+    }
+    check(argc == 1, "usage: shora_fs_v9_perf [--overlap]");
     std::cout << std::setprecision(9)
               << "zones,tier,phase,calls,seconds,MiB_s,p50_us,p99_us,max_us,sync_ms,nodes,proofs,payload_bytes,resets,"
                  "moved_bytes,scans,tail_hits,slot_loads,slot_hits\n";

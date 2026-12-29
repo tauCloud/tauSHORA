@@ -1,0 +1,34 @@
+QEMU emulator version 8.2.2 (Debian 1:8.2.2+ds-0ubuntu1.18)
+df130c8795361ccb41ecfa1adb66847ceedf0db898b1cf22320821017f2ae9fe  bin/shora
+560f5a5946e62e8b8078cabcaa8660a17697a828b56573e50716c88a1bf428a8  bin/shorafs
+5ad6dacf16ce26a22d83bb107d666a2589d6d632f4ba245cab8fa53b1281af15  whole-array-portability.py
+
+Linux (none) 7.0.0-44-generic #44~24.04.1-Ubuntu SMP PREEMPT_DYNAMIC Tue Nov 10 20:33:11 UTC 2 x86_64 GNU/Linux
+Starting /whole-array-portability.py /bin --format3 --stripe-stage --native-v9 --phase prepare --transfer /media/members
+native=9 format=3 stripe_stage=1 order=(2, 0, 3, 1)
+raid0 stripe_staged_bytes=20480 remaining=0
+raid0 clean release, staged=8192 dirty=0 tier_writes=51, only four member files exported
+raid10 stripe_staged_bytes=98304 remaining=0
+raid10 clean release, staged=8192 dirty=0 tier_writes=51, only four member files exported
+raid5 stripe_staged_bytes=32768 remaining=0
+raid5 clean release, staged=8192 dirty=0 tier_writes=51, only four member files exported
+raid6 stripe_staged_bytes=98304 remaining=0
+raid6 clean release, staged=8192 dirty=0 tier_writes=51, only four member files exported
+whole-array portability prepare passed on shora-prepare
+VM integration exit=0
+a425ca7f16a12e862548ffe6804130451d33415c48371cd89ef7c6fed97f6388  transfer.img
+
+Linux (none) 7.0.0-44-generic #44~24.04.1-Ubuntu SMP PREEMPT_DYNAMIC Tue Nov 10 20:33:11 UTC 2 x86_64 GNU/Linux
+Starting /whole-array-portability.py /bin --format3 --stripe-stage --native-v9 --phase verify --transfer /media/members
+native=9 format=3 stripe_stage=1 order=(2, 0, 3, 1)
+raid0 read-only byte comparison, EROFS, cacheless update, fsync and remount passed
+raid0 rejected duplicate, foreign and divergent generation 12
+raid10 read-only byte comparison, EROFS, cacheless update, fsync and remount passed
+raid10 rejected duplicate, foreign and divergent generation 12
+raid5 read-only byte comparison, EROFS, cacheless update, fsync and remount passed
+raid5 rejected duplicate, foreign and divergent generation 12
+raid6 read-only byte comparison, EROFS, cacheless update, fsync and remount passed
+raid6 rejected duplicate, foreign and divergent generation 12
+whole-array portability verify passed on shora-verify
+VM integration exit=0
+a425ca7f16a12e862548ffe6804130451d33415c48371cd89ef7c6fed97f6388  transfer.img

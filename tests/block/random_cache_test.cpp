@@ -105,7 +105,7 @@ static void check_writeback_export(native_rig& rig, const byte_buffer& page)
         {
             ublksrv_io_desc io{};
             io.op_flags = op;
-            io.start_sector = lba * 8;
+            io.start_sector = lba * 8ULL;
             io.nr_sectors = op == UBLK_IO_OP_FLUSH ? 0 : 8;
             std::uint64_t append = 0;
             return backend.process(fd, 0, io, append);

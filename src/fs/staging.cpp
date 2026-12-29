@@ -75,8 +75,6 @@ bool shora_fs::can_defer_bytes(std::uint64_t bytes) const
     return pending <= free && bytes <= free - pending;
 }
 
-shora_fs::~shora_fs() = default;
-
 shora_fs::staging::staging(std::shared_ptr<storage_device> scratch)
     : device(std::move(scratch))
 {
@@ -211,7 +209,7 @@ void shora_fs::drain_append()
     append_ino_ = 0;
 }
 
-void shora_fs::enable_staging(std::shared_ptr<storage_device> scratch, bool cache_edits)
+void shora_fs::enable_staging(std::shared_ptr<storage_device> scratch, bool cache_edits, std::size_t audit_nodes)
 {
     require(writable_ && !per_request_durability, errc::unsupported, "staging requires write-back mode");
     require(!stage_, errc::resource, "staging already attached");
@@ -220,7 +218,14 @@ void shora_fs::enable_staging(std::shared_ptr<storage_device> scratch, bool cach
         errc::invalid,
         "edit cache requires Format 3 and at least 1 MiB of staging"
     );
+    require(
+        !audit_nodes
+            || (version_ == 3 && scratch && scratch->size() >= 16_MiB && audit_nodes >= 256 && audit_nodes <= 65536),
+        errc::invalid,
+        "GC audit slices require Format 3, 16 MiB staging and a budget of 256..65536 nodes"
+    );
     stage_ = std::make_unique<staging>(std::move(scratch));
+    stage_->audit_nodes = audit_nodes;
     stage_->stats.cache_edits = cache_edits;
 }
 
@@ -437,12 +442,13 @@ void shora_fs::staging::splice(
 )
 {
     edit tx(fs);
+    auto& records = item.edit_extents();
     std::vector<runs::iterator> removed;
     for (const auto& piece : plan)
     {
-        auto it = std::prev(item.data.upper_bound(piece.logical));
+        auto it = std::prev(records.upper_bound(piece.logical));
         const auto stop = piece.logical + piece.bytes.size();
-        for (; it != item.data.end() && it->first < stop; ++it)
+        for (; it != records.end() && it->first < stop; ++it)
         {
             if (removed.empty() || removed.back() != it)
             {
@@ -508,15 +514,15 @@ void shora_fs::staging::splice(
             ++after;
             ++it;
         }
-        auto link = after == item.data.end() ? none : after->second.slot;
-        auto last = after == item.data.end() ? added.end() : added.lower_bound(after->first);
+        auto link = after == records.end() ? none : after->second.slot;
+        auto last = after == records.end() ? added.end() : added.lower_bound(after->first);
         for (auto current = last; current != first;)
         {
             const auto& run = (--current)->second;
             tx.put_extent(ino, run, link);
             link = run.slot;
         }
-        if (begin == item.data.begin())
+        if (begin == records.begin())
         {
             head = link;
         }
@@ -532,13 +538,13 @@ void shora_fs::staging::splice(
     for (auto it : removed)
     {
         fs.account(it->second, false);
-        item.data.erase(it);
+        records.erase(it);
     }
     for (const auto& run : added | std::views::values)
     {
         fs.account(run, true);
     }
-    item.data.merge(added);
+    records.merge(added);
     fs.changed(item);
 }
 
@@ -550,7 +556,7 @@ bool shora_fs::staging::pack(shora_fs& fs, pages::iterator first, std::size_t li
     const auto [ino, start] = first->first;
     auto& item = fs.nodes_.at(ino);
     const bool tree = fs.format_version() == 3;
-    if (item.info.allocated < item.info.size || (tree ? item.tree_root == none : item.data.empty()))
+    if (item.info.allocated < item.info.size || (tree ? item.tree_root == none : item.extents().empty()))
     {
         return false;
     }
@@ -613,8 +619,8 @@ bool shora_fs::staging::pack(shora_fs& fs, pages::iterator first, std::size_t li
             ++records;
             continue;
         }
-        auto it = item.data.upper_bound(pos);
-        if (it == item.data.begin())
+        auto it = item.extents().upper_bound(pos);
+        if (it == item.extents().begin())
         {
             return false;
         }

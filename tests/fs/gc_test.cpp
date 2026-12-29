@@ -1250,6 +1250,14 @@ void late_pressure()
         a->create_volume("files", 20);
         shora_fs fs(*a, "files", mode::format, 2048, 3);
         const auto ino = fs.create("late").ino;
+        // Force one turn to expire between inodes. A later nonempty
+        // tree must still contribute its sectors to the independent sum.
+        fs.create("moved");
+        for (unsigned i = 0; i < 320; ++i)
+        {
+            fs.create("empty-" + std::to_string(i));
+        }
+        const auto last = fs.create("last").ino;
         for (std::uint64_t pos = 0; pos < 18 * zone; pos += zero.size())
         {
             if (pos == zone - 8_MiB)
@@ -1260,6 +1268,10 @@ void late_pressure()
                     tail[p - 1] = static_cast<std::uint8_t>(p / 16_KiB);
                     fs.write(ino, zone - tail.size() + p - 16_KiB, std::span(tail).subspan(p - 16_KiB, 16_KiB));
                 }
+            }
+            else if (pos + zero.size() == 18 * zone)
+            {
+                fs.write(last, 0, zero);
             }
             else
             {
@@ -1272,6 +1284,142 @@ void late_pressure()
         }
         fs.sync();
     }
+    enum class route
+    {
+        resume,
+        change,
+        fault,
+        drop,
+        sync
+    };
+    for (auto way : {route::resume, route::change, route::fault, route::drop, route::sync})
+    {
+        auto image = rig.fork(power_cut_policy::drop_all);
+        bool armed = false;
+        array_options options;
+        options.test_hook = [&](const char* event, std::uint64_t)
+        {
+            if (armed && std::string_view(event) == "index.scan_pair")
+            {
+                armed = false;
+                throw error(errc::unavailable, "interrupted reference audit");
+            }
+            return false;
+        };
+        auto a = image.open(true, options);
+        shora_fs fs(*a, "files", mode::mount);
+        const auto scratch = std::make_shared<memory_device>(
+            std::make_shared<media_image>("stage", 16_MiB),
+            std::make_shared<simulation_scheduler>()
+        );
+        fs.enable_append_batching(true);
+        rejects([&] { fs.enable_staging(scratch, false, 255); });
+        rejects([&] { fs.enable_staging(scratch, false, 65537); });
+        fs.enable_staging(scratch, true, 256);
+        for (std::size_t pos = 0; pos < 8_MiB; pos += patch.size())
+        {
+            fs.write(2, offset + pos, patch);
+        }
+        for (unsigned i = 0; i < 20 && !fs.work_counters().gc_audit_yields; ++i)
+        {
+            check(fs.writeback_step(), "missing audit turn");
+        }
+        const auto first = fs.work_counters();
+        check(
+            first.gc_audit_yields == 1 && !first.gc_audit_resumes && !first.resets && first.relocated == 56_MiB,
+            "released before complete audit"
+        );
+        const auto wp = a->report_volume_zone("files", 0);
+        check(wp.wp == wp.start + wp.capacity, "intermediate audit changed the source pointer");
+        if (way == route::change)
+        {
+            fs.rename("late", "moved");
+            check(fs.work_counters().gc_audit_invalidations == 1, "mutation retained the old audit");
+        }
+        if (way == route::fault)
+        {
+            armed = true;
+            rejects([&] { fs.writeback_step(); });
+            check(!armed && !fs.collections(), "interrupted scan released the source");
+        }
+        if (way == route::sync)
+        {
+            fs.sync();
+            check(
+                fs.work_counters().gc_audit_resumes == 1 && fs.collections() == 1,
+                "foreground did not finish the audit"
+            );
+        }
+        else if (way != route::drop)
+        {
+            fs.write(2, offset, patch);
+            bool restarted = way == route::change || way == route::fault;
+            for (unsigned i = 0; i < 8 && !fs.collections(); ++i)
+            {
+                auto before = fs.tree_stats().nodes_read;
+                check(fs.writeback_step(), "missing resumed audit");
+                check(fs.tree_stats().nodes_read - before <= 256, "audit exceeded the node budget");
+                if (!i && restarted)
+                {
+                    check(!fs.collections() && fs.work_counters().gc_audit_yields == 2, "continued a discarded prefix");
+                }
+            }
+            const auto now = fs.work_counters();
+            check(
+                now.gc_audit_resumes >= 3 && now.resets == 1 && !now.blocking_gc && now.gc_predictions == 1,
+                "failed to release after complete audit"
+            );
+            fs.sync();
+        }
+        auto durable = image.fork(power_cut_policy::drop_all);
+        durable.restart({0});
+        auto replica = durable.open(false);
+        shora_fs cold(*replica, "files", mode::check);
+        check(cold.read(2, zone - tail.size(), tail.size()) == tail, "lost reference during GC audit");
+        check(
+            cold.read(2, offset, 8_MiB) == byte_buffer(8_MiB, way == route::drop ? 0 : patch.front()),
+            "wrong overlay after audit"
+        );
+        const auto source = cold.lookup(way == route::change ? "moved" : "late");
+        check(source && source->ino == 2, "lost replacement rename during audit");
+        const auto last = cold.lookup("last");
+        check(last && cold.read(last->ino, 0, zero.size()) == zero, "lost the last tree after empty inodes");
+    }
+
+    // Publish an unrelated edit before every worker turn. Each one discards
+    // the partial audit, but must not hold up the reset and drain forever.
+    {
+        auto image = rig.fork(power_cut_policy::drop_all);
+        auto a = image.open();
+        shora_fs fs(*a, "files", mode::mount);
+        const auto scratch = std::make_shared<memory_device>(
+            std::make_shared<media_image>("stage", 16_MiB),
+            std::make_shared<simulation_scheduler>()
+        );
+        fs.enable_append_batching(true);
+        fs.enable_staging(scratch, true, 256);
+        for (std::size_t pos = 0; pos < 8_MiB; pos += patch.size())
+        {
+            fs.write(2, offset + pos, patch);
+        }
+        for (unsigned i = 0; i < 40 && fs.staging_stats().dirty; ++i)
+        {
+            fs.rename(i % 2 ? "renamed" : "empty-0", i % 2 ? "empty-0" : "renamed");
+            check(fs.writeback_step(), "missing worker turn between edits");
+        }
+        const auto now = fs.work_counters();
+        check(now.gc_audit_invalidations == 4 && now.gc_audit_yields == 4, "expected a bounded number of discards");
+        check(now.resets == 1 && !now.blocking_gc, "steady edits starved the reset");
+        check(!fs.staging_stats().dirty, "steady edits starved the drain");
+        fs.sync();
+        auto durable = image.fork(power_cut_policy::drop_all);
+        durable.restart({0});
+        auto replica = durable.open(false);
+        shora_fs cold(*replica, "files", mode::check);
+        check(cold.read(2, offset, 8_MiB) == byte_buffer(8_MiB, patch.front()), "wrong overlay after steady edits");
+        check(cold.read(2, zone - tail.size(), tail.size()) == tail, "lost reference during steady edits");
+    }
+
     for (unsigned failure = 0; failure < 3; ++failure)
     {
         auto image = rig.fork(power_cut_policy::drop_all);

@@ -43,9 +43,8 @@ stripe_zone_report prepare(stripe_array& array, std::uint32_t logical)
     return array.report_volume_zone("files", logical - 1);
 }
 
-// Redirect the sparse extent to identical bytes already owned by the
-// dense file. Both the payload and the recomputed slot CRC are valid.
-// The overlap is wholly outside the first 256 GiB validation window.
+// Redirect an extent to identical bytes already owned by a different
+// file. Both the payload and the recomputed slot CRC are valid.
 void reject_alias(const v9_rig& healthy, std::uint64_t sparse, std::uint64_t lba)
 {
     v9_rig damaged(healthy);
@@ -91,7 +90,7 @@ void reject_alias(const v9_rig& healthy, std::uint64_t sparse, std::uint64_t lba
             {
                 rejected = e.code == errc::corrupt && std::string_view(e.what()) == "overlapping physical tree extents";
             }
-            check(rejected, "must detect overlap beyond first validation window");
+            check(rejected, "must detect physical overlap across files");
         }
         bool rejected = false;
         try
@@ -102,10 +101,84 @@ void reject_alias(const v9_rig& healthy, std::uint64_t sparse, std::uint64_t lba
         {
             rejected = e.code == errc::corrupt && std::string_view(e.what()) == "overlapping physical tree extents";
         }
-        check(rejected, "bounded reader detects overlap beyond first validation window");
+        check(rejected, "bounded reader detects physical overlap across files");
         return;
     }
     throw std::runtime_error("missing high-LBA mapping for alias test");
+}
+
+// The highest inode is visited first, so the initial bitmap covers
+// window 1. Window 0 gets either ascending or shuffled physical claims
+// from three different inodes. A later ascending claim must not undo a
+// reversal. Windows 2 and 3 each have one high, non-overlapping run.
+void overlap_windows(bool shuffled)
+{
+    constexpr unsigned logical = 1540;
+    v9_rig rig({raid_layout::raid10, 4}, logical + 4, 4_GiB);
+    const byte_buffer data(4_KiB, 0x75);
+    std::uint64_t a = 0;
+    std::uint64_t b = 0;
+    std::uint64_t last = 0;
+    std::uint64_t anchor = 0;
+    std::uint64_t high = 0;
+    std::uint64_t target = 0;
+    {
+        auto array = rig.create(logical, 64_KiB, cold());
+        array->create_volume("files", logical);
+        {
+            shora_fs fs(*array, "files", mode::format, 4096, 3);
+            last = fs.create("last").ino;
+            b = fs.create("b").ino;
+            a = fs.create("a").ino;
+            high = fs.create("high").ino;
+            anchor = fs.create("anchor").ino;
+            fs.sync();
+        }
+        const auto stripe = array->stripe_bytes();
+        for (auto z : {3U, 513U, 1027U, 1539U})
+        {
+            const auto start = array->report_volume_zone("files", z).start;
+            array->write_volume("files", start, byte_buffer(stripe, 0x61));
+            array->flush();
+            {
+                shora_fs fs(*array, "files", mode::mount);
+                if (z == 3)
+                {
+                    fs.write(shuffled ? b : a, 0, data);
+                    fs.write(shuffled ? a : b, 0, data);
+                    fs.write(last, 0, data);
+                    target = start + stripe / 4096 + (shuffled ? 0 : 1);
+                }
+                else if (z == 513)
+                {
+                    fs.write(anchor, 0, data);
+                }
+                else
+                {
+                    fs.write(high, z == 1027 ? 0 : 8_KiB, data);
+                }
+                fs.sync();
+            }
+            const auto written = stripe / 4096 + (z == 3 ? 3 : 1);
+            check(array->report_volume_zone("files", z).wp == start + written, "expected physical window");
+            array->manage_volume("files", z, zone_op::finish);
+        }
+        array->flush();
+        array->checkpoint();
+    }
+    rig.restart();
+    {
+        auto array = rig.open(true, cold());
+        for (auto access : {mode::mount, mode::check, mode::bounded_check})
+        {
+            shora_fs fs(*array, "files", access);
+            const auto stats = fs.tree_stats();
+            check(stats.nodes_read == (shuffled ? 12U : 6U), "one extra traversal only for an unordered window");
+            check(stats.overlap_bitmap_bytes == 8_MiB, "reuse a single overlap bitmap");
+            check(fs.read(a, 0, data.size()) == data && fs.read(high, 8_KiB, data.size()) == data, "high window data");
+        }
+    }
+    reject_alias(rig, a, target);
 }
 
 // Exercise a populated filesystem through native expansion independently
@@ -309,7 +382,7 @@ void full_geometry(raid_config config)
 
 // Cut the sync operation, or the FUA write itself on a D8 build. The
 // mutation seals one stripe and leaves a partial tail in the same edit.
-void sync_faults(raid_config config)
+void sync_faults(raid_config config, bool early)
 {
     constexpr unsigned logical = 1025;
     v9_rig base(config, logical + 4, 1_GiB, {4096, 256, 256, 0, 0});
@@ -337,6 +410,7 @@ void sync_faults(raid_config config)
         if (!per_request_durability)
         {
             options.stripe_stage = scratch("partial-tail");
+            options.checkpoint_page_target = early ? 1 : 0;
         }
         auto array = rig.open(true, options);
         shora_fs fs(*array, "files", mode::mount);
@@ -371,7 +445,16 @@ void sync_faults(raid_config config)
         }
         else
         {
+            const auto checkpoints = array->concurrency_stats().full_checkpoints;
             fs.sync();
+            if (early)
+            {
+                const auto stats = array->concurrency_stats();
+                check(
+                    stats.full_checkpoints == checkpoints + 1 && stats.last_commit.page_bytes,
+                    "page target did not checkpoint the overwrite"
+                );
+            }
         }
         return scheduler.events - first;
     };
@@ -437,7 +520,10 @@ void sync_faults(raid_config config)
             }
         }
     }
-    std::cout << "  format 3 on v9 " << config.name() << (per_request_durability ? " FUA" : " sync")
+    std::cout << "  format 3 on v9 " << config.name()
+              << (per_request_durability ? " FUA"
+                  : early                ? " early"
+                                         : " sync")
               << " recovery checks=" << cases << " sites=" << events << '\n';
 }
 
@@ -974,6 +1060,8 @@ void retained_cuts()
 
 void shorafs_v9_tests()
 {
+    overlap_windows(false);
+    overlap_windows(true);
     if (!per_request_durability)
     {
         retained_band();
@@ -988,7 +1076,11 @@ void shorafs_v9_tests()
     }
     for (auto layout : {raid_layout::stripe, raid_layout::raid10, raid_layout::raid5, raid_layout::raid6})
     {
-        sync_faults({layout, 4});
+        sync_faults({layout, 4}, false);
+        if (!per_request_durability)
+        {
+            sync_faults({layout, 4}, true);
+        }
         grown_volume({layout, 4});
         full_geometry({layout, 4});
     }

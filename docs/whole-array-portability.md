@@ -38,7 +38,7 @@ simultaneously.
 
 Use a Linux build containing `shora` and `shorafs`, Python 3, a working
 `/dev/fuse`, an unmount helper and local temporary storage supporting
-direct I/O. Budget 1 GiB each for temporary files and the transfer
+direct I/O. Budget 2 GiB each for temporary files and the transfer
 filesystem. The test never takes a block device or a list of existing
 arrays. Prepare requires a new directory. Verify only reads that directory
 and makes fresh disposable working copies.
@@ -61,6 +61,13 @@ Use root for the explicit change of owner. The optional `--stripe-stage`
 adds a separate 128 KiB RAID staging file on the source and checks that
 no dirty RAID staging bytes remain after clean shutdown.
 
+For the [native v9 handoff](evidence/whole-array-portability-v9.log),
+pass `--format3 --stripe-stage --native-v9` on **both** hosts. The
+source creates four 4 KiB-sector members per layout. Each has twelve
+1 MiB zones and a 32 MiB metadata region. The five-zone array uses
+64 KiB stripe units. The destination checks the native version as
+well as the layout before importing the three-zone volume.
+
 ## Checks and evidence
 
 The [format 2 run](evidence/whole-array-portability.log) and
@@ -80,7 +87,7 @@ binary and test digests, boot IDs and both exit codes.
 | RAID6 | Pass | Pass | 96 KiB | 6/6 |
 
 - Each member has eight 1 MiB simulated zones and 16 MiB of metadata
-  space. A three-zone shoraFS volume holds a nested payload with a
+  space in the v8 trials. A three-zone shoraFS volume holds a nested payload with a
   cross-page overwrite, a sparse file extending past 4 GiB and a saved
   inode snapshot. Payload bytes and holes are checked independently.
 - The source pins the payload in a clean tier, stages an overwrite and
@@ -109,6 +116,13 @@ binary and test digests, boot IDs and both exit codes.
   members each. Inspection, filesystem check and a mutating volume-create
   attempt must reject each mixed set for the expected reason. Both valid
   histories must retain their previous generation.
+
+The separate v9 run passed all four layouts, including the three
+mixed-history rejections per layout. The source drained all file and
+RAID staging bytes. The destination verified each imported payload,
+updated it without caches, synced it and checked it again on remount.
+The SHA-256 of the 1,280 MiB transfer image was identical before and
+after the second boot. The two guests shared no writable state.
 
 Physical transfer between two machines remains untested. This exercise
 covers clean handoff only. It makes no claims about pool-internal migration,

@@ -99,7 +99,7 @@ struct layout_model
         row_patterns out{};
         for (unsigned lane = 0; lane < lanes; ++lane)
         {
-            out[lane] = data(key, lane);
+            out.at(lane) = data(key, lane);
         }
         if (config.layout == raid_layout::raid10)
         {

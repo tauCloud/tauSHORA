@@ -2,6 +2,9 @@
 #include "../support/cases.hpp"
 #include "../support/v9.hpp"
 
+#include <map>
+#include <random>
+
 namespace tau::shora::test
 {
 namespace
@@ -85,8 +88,8 @@ void exercise(unsigned format)
     rejects([&] { fs.read_directory(src, 1, 0, page); });
     verify(fs, src, 2, a);
 
-    // Changing the backing character storage keeps the file and ordered
-    // set node alive. Neighbour insertions and all page boundaries follow.
+    // Changing the backing character storage keeps the file alive.
+    // Neighbour insertions and all page boundaries follow.
     fs.write(a[66].ino, 0, byte_buffer(4096, 5));
     fs.truncate(a[66].ino, 8);
     fs.create("first", src);
@@ -327,6 +330,110 @@ void bounded_handles()
     );
 }
 
+// Compare repeated splits, cross-page replacements and coalescing to
+// an independent ordered namespace. Keep handles to earlier generations
+// open throughout, including after every one of their children is gone.
+void name_pages(unsigned format)
+{
+    using entry = std::pair<std::uint64_t, std::string>;
+    std::map<entry, std::uint64_t> expected;
+    std::array<std::uint64_t, 3> dirs{};
+    auto compare = [&](const shora_fs& fs)
+    {
+        check(fs.entry_count() == expected.size() + dirs.size(), "namespace count");
+        auto want = expected.begin();
+        for (auto dir : dirs)
+        {
+            const auto children = fs.list(dir);
+            check(fs.directory_empty(dir) == children.empty(), "empty lookup across parents");
+            for (const auto& f : children)
+            {
+                check(
+                    want != expected.end() && want->first == entry{dir, f.name} && want->second == f.ino,
+                    "ordered page mismatch"
+                );
+                const auto found = fs.lookup(f.name, dir);
+                check(found && found->ino == f.ino && found->parent == dir, "wrong child");
+                ++want;
+            }
+        }
+        check(want == expected.end(), "lost name");
+    };
+    v9_rig rig({raid_layout::mirror, 2}, 10, 128_MiB, {4096, 512, 512, 0, 0});
+    {
+        auto array = rig.create(6);
+        array->create_volume("pages", 6);
+        shora_fs fs(*array, "pages", shora_fs::mode::format, 1024, format);
+        std::mt19937 random(47011); // NOLINT(bugprone-random-generator-seed) Replayable name trace.
+        auto name = [](unsigned n)
+        { return std::string(n % 5 == 0 ? 250 : 1, n % 2 ? 'a' : '\xff') + std::to_string(10000 + n); };
+        auto add = [&](std::uint64_t parent, const std::string& label)
+        {
+            check(!fs.lookup(label, parent), "unexpected existing key");
+            const auto ino = fs.create(label, parent).ino;
+            check(expected.emplace(entry{parent, label}, ino).second, "duplicate model key");
+        };
+        std::array<listing, 3> old;
+        for (unsigned i = 0; i < dirs.size(); ++i)
+        {
+            const auto dir = dirs[i] = fs.mkdir(std::to_string(i)).ino;
+            for (unsigned j = 0; j < 257; ++j)
+            {
+                add(dir, name(j));
+            }
+            old[i] = snapshot(fs, dir);
+            fs.open_directory(dir, 1);
+        }
+        auto pick = [&] { return std::next(expected.begin(), random() % expected.size()); };
+        for (unsigned step = 0; step < 1500; ++step)
+        {
+            if (step % 4 == 0)
+            {
+                add(dirs[random() % dirs.size()], name(1000 + step));
+            }
+            else
+            {
+                auto src = pick();
+                auto dest = step % 4 == 1 ? pick()->first : entry{dirs[random() % dirs.size()], name(1000 + step)};
+                fs.rename(src->first.second, dest.second, src->first.first, dest.first);
+                const auto ino = src->second;
+                expected.erase(src);
+                expected[dest] = ino;
+            }
+            if (step % 100 == 0)
+            {
+                compare(fs);
+            }
+        }
+        while (!expected.empty())
+        {
+            auto it = pick();
+            fs.unlink(it->first.second, it->first.first);
+            expected.erase(it);
+            if (expected.size() % 127 == 0)
+            {
+                compare(fs);
+            }
+        }
+        for (unsigned i = 0; i < dirs.size(); ++i)
+        {
+            verify(fs, dirs[i], 1, old[i]);
+            fs.close_directory(dirs[i], 1);
+        }
+        for (unsigned j = 0; j < 512; ++j)
+        {
+            add(dirs[2], name(511 - j));
+        }
+        compare(fs);
+        fs.sync();
+        array->checkpoint();
+    }
+    rig.restart();
+    auto reopened = rig.open(false);
+    shora_fs cold(*reopened, "pages", shora_fs::mode::check);
+    compare(cold);
+}
+
 void interrupted_rename()
 {
     v9_rig source({raid_layout::raid10, 4}, 12, 128_MiB, {4096, 512, 512, 0, 0});
@@ -388,6 +495,8 @@ void shorafs_directory_tests()
 {
     exercise(2);
     exercise(3);
+    name_pages(2);
+    name_pages(3);
     bounded_handles();
     interrupted_rename();
 }

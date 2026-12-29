@@ -1,45 +1,46 @@
-#include <tau/shora/fs/shora_fs.hpp>
+#include "names.hpp"
 
 #include <algorithm>
 
 namespace tau::shora
 {
-// A page initially borrows just its first set iterator. Balanced-tree
-// insertion preserves every iterator, and erase invalidates only the
-// erased one. A change between two first keys can affect the earlier
-// page alone. Preserve that page *before* publishing the change. Its
-// copied first key keeps the search order identical for future edits.
+// A page borrows only its first file. Insertion, splitting or merging
+// a leaf never moves a file. A change between two first keys can affect
+// the earlier page alone. Save it before publishing the change. Its
+// copied first key keeps the original order for future edits.
 struct shora_fs::directory_view
 {
     static constexpr std::size_t span = 64;
-    using iterator = decltype(names_)::const_iterator;
 
     struct page
     {
-        std::optional<iterator> first;
+        const file* first;
         std::vector<directory_entry> saved;
 
         std::string_view key() const
         {
-            return first ? (*first)->get().name : saved.front().name;
+            return first ? first->name : saved.front().name;
         }
 
-        void copy(std::span<directory_entry> out, std::size_t skip) const
+        void copy(const name_index& index, std::span<directory_entry> out, std::size_t skip) const
         {
             if (!first)
             {
                 std::ranges::copy(std::span(saved).subspan(skip), out.begin());
                 return;
             }
-            auto it = *first;
-            std::advance(it, skip);
+            auto it = index.lower_bound({first->parent, first->name});
+            for (std::size_t i = 0; i < skip; ++i)
+            {
+                it.advance();
+            }
             for (auto& entry : out)
             {
-                const auto& file = it->get();
+                const auto& file = *it.get();
                 entry.ino = file.ino;
                 entry.directory = file.directory;
                 entry.name = file.name;
-                ++it;
+                it.advance();
             }
         }
     };
@@ -54,7 +55,7 @@ struct shora_fs::directory_view
         return std::min(span, count - i * span);
     }
 
-    void preserve(std::string_view name)
+    void preserve(const name_index& index, std::string_view name)
     {
         current = false;
         auto after = std::ranges::upper_bound(pages, name, {}, &page::key);
@@ -65,13 +66,13 @@ struct shora_fs::directory_view
         auto& target = *--after;
         if (target.first)
         {
-            // Build privately. Allocation failure leaves the iterator
+            // Build privately. Allocation failure leaves the anchor
             // and all prior cookies usable, even halfway through rename.
             const auto n = length(static_cast<std::size_t>(after - pages.begin()));
             std::vector<directory_entry> saved(n);
-            target.copy(saved, 0);
+            target.copy(index, saved, 0);
             target.saved.swap(saved);
-            target.first.reset();
+            target.first = nullptr;
         }
     }
 };
@@ -91,8 +92,8 @@ bool shora_fs::directory_empty(std::uint64_t ino) const
         }
         return true;
     }
-    const auto first = names_.lower_bound(key{ino, {}});
-    return first == names_.end() || first->get().parent != ino;
+    const auto* first = names_->lower_bound({ino, {}}).get();
+    return !first || first->parent != ino;
 }
 
 void shora_fs::open_directory(std::uint64_t ino, std::uint64_t handle)
@@ -125,11 +126,11 @@ void shora_fs::open_directory(std::uint64_t ino, std::uint64_t handle)
     {
         view = std::make_shared<directory_view>();
         view->parent = parent;
-        for (auto it = names_.lower_bound(key{ino, {}}); it != names_.end() && it->get().parent == ino; ++it)
+        for (auto it = names_->lower_bound({ino, {}}); it.get() && it.get()->parent == ino; it.advance())
         {
             if (view->count % directory_view::span == 0)
             {
-                view->pages.push_back({it, {}});
+                view->pages.push_back({it.get(), {}});
             }
             ++view->count;
         }
@@ -183,7 +184,7 @@ void shora_fs::read_directory(
         const auto i = child / directory_view::span;
         const auto skip = child % directory_view::span;
         out.resize(prefix + view.length(i) - skip);
-        view.pages[i].copy(std::span(out).subspan(prefix), skip);
+        view.pages[i].copy(*names_, std::span(out).subspan(prefix), skip);
     }
     else
     {
@@ -302,7 +303,7 @@ void shora_fs::preserve_directory(std::uint64_t parent, const std::string& name)
     // anchors, even when a newer view exists for this directory.
     for (auto it = views_.lower_bound({parent, 0}); it != views_.end() && it->first.first == parent; ++it)
     {
-        it->second->preserve(name);
+        it->second->preserve(*names_, name);
     }
 }
 } // namespace tau::shora

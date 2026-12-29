@@ -1,3 +1,4 @@
+#include "names.hpp"
 #include "staging.hpp"
 
 #include <algorithm>
@@ -51,7 +52,7 @@ std::size_t shora_fs::extent_count(std::uint64_t ino) const
         return result;
     }
     const auto& item = nodes_.at(ino);
-    auto count = item.data.size();
+    auto count = item.extents().size();
     if (item.tree_root != none)
     {
         walk_tree(item, [&](const extent&) { ++count; });
@@ -64,9 +65,9 @@ std::vector<shora_fs::file> shora_fs::list(std::uint64_t parent) const
     require(!bounded_, errc::unsupported, "use paged directory access in bounded mode");
     directory(parent);
     std::vector<file> out;
-    for (auto it = names_.lower_bound(key{parent, {}}); it != names_.end() && it->get().parent == parent; ++it)
+    for (auto it = names_->lower_bound({parent, {}}); it.get() && it.get()->parent == parent; it.advance())
     {
-        out.push_back(visible(it->get()));
+        out.push_back(visible(*it.get()));
     }
     return out;
 }
@@ -78,17 +79,17 @@ std::optional<shora_fs::file> shora_fs::lookup(const std::string& name, std::uin
         return bounded_lookup(name, parent);
     }
     directory(parent);
-    auto it = names_.find(key{parent, name});
-    if (it == names_.end())
+    const auto* found = names_->find({parent, name});
+    if (!found)
     {
         return {};
     }
-    return visible(it->get());
+    return visible(*found);
 }
 
 std::uint32_t shora_fs::first_run(const inode& item)
 {
-    return item.data.empty() ? item.tree_root : item.data.begin()->second.slot;
+    return item.extents().empty() ? item.tree_root : item.extents().begin()->second.slot;
 }
 
 std::uint32_t shora_fs::next_slot(std::uint64_t ino) const
@@ -121,17 +122,16 @@ shora_fs::file shora_fs::add(
     tx.put_name(item);
     tx.put_inode(item, head_, none);
     tx.head = item.slot;
-    // Allocate both nodes before the commit. The merge keeps the file
-    // object at the same address, including for small inline names.
+    // Prepare the inode and any leaf split before committing. Merging
+    // the inode node preserves the file address even with inline names.
     decltype(nodes_) nodes;
-    decltype(names_) names;
+    auto spare = names_->prepare(f);
     item.version = checked_add(transaction_, 1);
-    const auto inserted = nodes.emplace(f.ino, std::move(item)).first;
-    names.insert(std::cref(inserted->second.info));
+    const auto& indexed = nodes.emplace(f.ino, std::move(item)).first->second.info;
     preserve_directory(parent, name);
     publish_namespace(tx, parent);
     nodes_.merge(nodes);
-    names_.merge(names);
+    names_->insert(indexed, std::move(spare));
     return f;
 }
 
@@ -169,7 +169,7 @@ void shora_fs::detach(edit& tx, std::uint64_t ino, inode* moving)
     {
         release_tree(old, tx);
     }
-    for (const auto& entry : old.data)
+    for (const auto& entry : old.extents())
     {
         tx.released.push_back(entry.second.slot);
     }
@@ -178,7 +178,7 @@ void shora_fs::detach(edit& tx, std::uint64_t ino, inode* moving)
 void shora_fs::forget_inode(std::uint64_t ino)
 {
     const auto& item = nodes_.at(ino);
-    for (const auto& entry : item.data)
+    for (const auto& entry : item.extents())
     {
         account(entry.second, false);
     }
@@ -197,10 +197,10 @@ void shora_fs::remove(const std::string& name, std::uint64_t parent, bool is_dir
     edit tx(*this);
     const auto f = require_value(lookup(name, parent), errc::invalid, "missing entry");
     require(f.directory == is_dir, errc::invalid, "wrong entry type");
-    auto it = names_.find(key{parent, name});
+    const auto& entry = nodes_.at(f.ino).info;
     detach(tx, f.ino, nullptr);
     publish_namespace(tx, parent);
-    names_.erase(it);
+    names_->erase(entry);
     forget_inode(f.ino);
 }
 
@@ -245,8 +245,7 @@ void shora_fs::rename(const std::string& from, const std::string& to, std::uint6
         moved.info.attrs.ctime_ns = unix_ns();
     }
     auto link = next_slot(f.ino);
-    auto old = names_.find(key{parent, from});
-    auto target = names_.find(key{dest, to});
+    auto spare = names_->prepare(moved.info, true);
     if (victim)
     {
         require(victim->directory == f.directory, errc::invalid, "incompatible rename");
@@ -262,15 +261,15 @@ void shora_fs::rename(const std::string& from, const std::string& to, std::uint6
     publish_namespace(tx, parent, dest);
     if (victim)
     {
-        names_.erase(target);
+        names_->erase(nodes_.at(victim->ino).info);
         forget_inode(victim->ino);
     }
-    // No ordering key changes while indexed. Reuse the existing set
-    // node so that the committed move cannot require an allocation.
-    auto renamed = names_.extract(old);
+    // Reacquire the source after a possible leaf merge. Its file object
+    // stays in place, but neither its old name nor its parent may be indexed.
+    names_->erase(item.info);
     item.info = std::move(moved.info);
     item.names = moved.names;
-    names_.insert(std::move(renamed));
+    names_->insert(item.info, std::move(spare));
 }
 
 void shora_fs::sync()

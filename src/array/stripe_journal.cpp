@@ -4,6 +4,7 @@
 // their slots only at checkpoints; in between, the journal carries them as append patches or
 // replacements.
 #include <tau/shora/array/stripe_array.hpp>
+#include <tau/shora/io/path_timing.hpp>
 #include "stripe_internal.hpp"
 
 #include <algorithm>
@@ -224,7 +225,7 @@ bool stripe_array::overlay_due() const
         {
             const auto& tree = entry.second.tree;
             return tree && tree->publication() == index_publication::deferred
-                   && tree->checkpoint_due(options_.checkpoint_run_target);
+                   && tree->checkpoint_due(options_.checkpoint_run_target, options_.checkpoint_page_target);
         }
     );
 }
@@ -526,6 +527,7 @@ void stripe_array::commit_round(std::uint64_t target)
 
 void stripe_array::wait_durable(std::uint64_t target, durability_wait_stats* waits)
 {
+    const io::path_timing::scope timing(io::path_timing::phase::durable);
     const auto start = std::chrono::steady_clock::now();
     // The FLUSH procedure (4.4): rounds of force, wait and capture until the target is covered. Batches
     // tagged above the target never hold it up, and a zone needs at most two rounds: a second one only for

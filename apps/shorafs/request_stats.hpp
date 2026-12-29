@@ -1,5 +1,7 @@
 #pragma once
 
+#include <tau/shora/io/path_timing.hpp>
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -40,6 +42,8 @@ struct request_sample
     // critical section ends at unlocked. The second starts at ready.
     std::uint64_t unlocked = 0, hinted = 0, again = 0;
     bool uring = false;
+    std::uint64_t intervening = 0;
+    io::path_timing path{};
 
     std::uint64_t queue_ns() const
     {
@@ -78,6 +82,8 @@ class request_stats
         std::uint64_t hints = 0, hint_ns = 0, hint_max_ns = 0, hint_1s = 0;
         std::uint64_t uring = 0;
         request_sample worst;
+        io::path_timing path{};
+        std::uint64_t intervening = 0;
 
         void add(request_sample s)
         {
@@ -117,6 +123,8 @@ class request_stats
                 worst = s;
             }
             ++count;
+            path.add(s.path);
+            intervening += s.intervening;
             uring += s.uring;
             errors += s.code != 0;
             interrupted += s.code == EINTR;
@@ -132,7 +140,7 @@ class request_stats
             total_1s += s.end - s.entered >= second;
         }
 
-        void append(std::ostream& out, std::string_view name, bool transport) const
+        void append(std::ostream& out, std::string_view name, bool transport, bool profile) const
         {
             const auto field = [&](std::string_view key, auto value)
             { out << ",\"request_" << name << '_' << key << "\":" << value; };
@@ -141,6 +149,17 @@ class request_stats
             {
                 field("uring", uring);
                 field("worst_uring", static_cast<unsigned>(worst.uring));
+            }
+            if (profile)
+            {
+                field("intervening", intervening);
+                field("worst_intervening", worst.intervening);
+                for (std::size_t i = 0; i < path.ns.size(); ++i)
+                {
+                    auto phase = std::string(io::path_timing::names[i]) + "_ns";
+                    field("path_" + phase, path.ns[i]);
+                    field("worst_path_" + phase, worst.path.ns[i]);
+                }
             }
             field("errors", errors);
             field("interrupted", interrupted);
@@ -183,18 +202,42 @@ class request_stats
     // counters continue unchanged. Never retain individual requests.
     friend struct request_timer;
     bool observed_ = false;
+    const bool profile_;
+    std::atomic<std::uint64_t> turns_{};
     std::atomic<unsigned> active_{};
     std::uint64_t generation_ = 0, started_ = 0, crossed_ = 0;
     series interval_{};
 
-    static void fields(std::ostream& out, const series& data, bool transport)
+    void fields(std::ostream& out, const series& data, bool transport) const
     {
-        data[0].append(out, "read", transport);
-        data[1].append(out, "write", transport);
-        data[2].append(out, "sync", transport);
+        data[0].append(out, "read", transport, profile_);
+        data[1].append(out, "write", transport, profile_);
+        data[2].append(out, "sync", transport, profile_);
     }
 
 public:
+    explicit request_stats(bool profile = false)
+        : profile_(profile)
+    {
+    }
+
+    bool profiling() const
+    {
+        return profile_;
+    }
+
+    // A ticket counts a successful acquisition by a measured caller.
+    // A contender already waiting at entry can acquire before this one.
+    std::uint64_t turns() const
+    {
+        return turns_.load(std::memory_order_relaxed);
+    }
+
+    std::uint64_t acquired_since(std::uint64_t start)
+    {
+        return turns_.fetch_add(1, std::memory_order_relaxed) - start;
+    }
+
     // Set once, before the admin thread and FUSE workers start.
     void enable_observation()
     {

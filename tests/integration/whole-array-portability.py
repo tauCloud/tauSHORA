@@ -96,11 +96,17 @@ def members_at(directory, layout):
     return [directory / f"{layout}-{n}.member" for n in range(4)]
 
 
-def prepare(cli, fs, transfer, root, layout, v3, stripe_stage):
-    members = [root / f"slot-{n}" for n in range(4)]
+def create_array(cli, members, layout, v9):
+    geometry = ("1", "12", "32", "4096") if v9 else ("1", "8", "16")
+    options = ("--format", "9", "--stripe-unit-kib", "64") if v9 else ()
     for member in members:
-        run(cli, "native-member-create", member, "1", "8", "16")
-    run(cli, "native-array-create", layout, "portable", "5", *members)
+        run(cli, "native-member-create", member, *geometry)
+    run(cli, "native-array-create", layout, "portable", "5", *options, *members)
+
+
+def prepare(cli, fs, transfer, root, layout, v3, stripe_stage, v9):
+    members = [root / f"slot-{n}" for n in range(4)]
+    create_array(cli, members, layout, v9)
     run(cli, "native-volume-create", "files", "3", *members)
     format_options = ("--format", "3") if v3 else ()
     run(fs, "mkfs", "files", *format_options, *members)
@@ -189,13 +195,15 @@ def identical(source, copy):
                 return True
 
 
-def read_only(cli, fs, point, members, layout, v3, changed=False):
+def read_only(cli, fs, point, members, layout, v3, v9, changed=False):
     with ExitStack() as stack:
         # An O_RDWR assembly would fail its exclusive flock even when run as root.
         for member in members:
             file = stack.enter_context(member.open("rb"))
             fcntl.flock(file, fcntl.LOCK_SH | fcntl.LOCK_NB)
         state = json.loads(run(cli, "native-inspect", *members))
+        require(state["format_version"] == (9 if v9 else 8) and state["layout"].lower() == layout,
+                "unexpected native version or layout")
         require(state["redundancy_restored"] and state["maintenance"] is None, "unhealthy import")
         result = run(fs, "check", "files", *members)
         if v3:
@@ -211,12 +219,10 @@ def read_only(cli, fs, point, members, layout, v3, changed=False):
                 raise RuntimeError("write accepted on read-only mount")
 
 
-def reject_mixed(cli, fs, members, root, layout):
+def reject_mixed(cli, fs, members, root, layout, v9):
     duplicate = root / "duplicate"
     foreign = [root / f"foreign-{n}" for n in range(4)]
-    for member in foreign:
-        run(cli, "native-member-create", member, "1", "8", "16")
-    run(cli, "native-array-create", layout, "portable", "5", *foreign)
+    create_array(cli, foreign, layout, v9)
     # Two valid independent commits at the same generation and incarnation.
     fork = [root / f"fork-{n}" for n in range(4)]
     for member, clone in zip(members, fork):
@@ -244,7 +250,7 @@ def reject_mixed(cli, fs, members, root, layout):
     print(f"{layout} rejected duplicate, foreign and divergent generation {states[0]}", flush=True)
 
 
-def verify(cli, fs, transfer, root, layout, v3, stripe_stage):
+def verify(cli, fs, transfer, root, layout, v3, stripe_stage, v9):
     originals = members_at(transfer, layout)
     members = [root / f"replacement-{n}" for n in range(4)]
     for member, index in zip(members, ORDER):
@@ -260,7 +266,7 @@ def verify(cli, fs, transfer, root, layout, v3, stripe_stage):
         run(fs, "mount", "files", root / "absent", "--read-only", *option, *members,
             reject="read-only mount")
     require(not scratch.exists(), "read-only probe created scratch")
-    read_only(cli, fs, point, members, layout, v3)
+    read_only(cli, fs, point, members, layout, v3, v9)
     require(all(identical(originals[n], member) for member, n in zip(members, ORDER)), "read-only mutation")
     directory = point / "nested"
     with mounted(fs, members[::-1], point, *NO_CACHE):
@@ -273,9 +279,9 @@ def verify(cli, fs, transfer, root, layout, v3, stripe_stage):
         (point / "attributes").write_text(json.dumps(attributes(item)))
         for path in (point / "attributes", directory, point):
             sync_path(path)
-    read_only(cli, fs, point, members[1:] + members[:1], layout, v3, True)
+    read_only(cli, fs, point, members[1:] + members[:1], layout, v3, v9, changed=True)
     print(f"{layout} read-only byte comparison, EROFS, cacheless update, fsync and remount passed", flush=True)
-    reject_mixed(cli, fs, members, root, layout)
+    reject_mixed(cli, fs, members, root, layout, v9)
 
 
 def main():
@@ -284,12 +290,14 @@ def main():
     parser.add_argument("--phase", choices=("prepare", "verify", "both"), default="both")
     parser.add_argument("--transfer", type=Path, help="new export directory on prepare, read-only input on verify")
     parser.add_argument("--format3", action="store_true", help="exercise persistent ownership, mode and timestamps")
+    parser.add_argument("--native-v9", action="store_true", help="use native v9 and 4 KiB member sectors")
     parser.add_argument("--stripe-stage", action="store_true", help="also discard the source's RAID staging file")
     args = parser.parse_args()
     if args.phase != "both" and not args.transfer:
         parser.error("--transfer is required across separate hosts")
     binaries = args.binaries.resolve(strict=True)
-    print(f"format={3 if args.format3 else 2} stripe_stage={int(args.stripe_stage)} order={ORDER}", flush=True)
+    print(f"native={9 if args.native_v9 else 8} format={3 if args.format3 else 2} "
+          f"stripe_stage={int(args.stripe_stage)} order={ORDER}", flush=True)
     with tempfile.TemporaryDirectory(prefix="portable-") as temp:
         transfer = args.transfer.resolve() if args.transfer else Path(temp) / "media"
         for action in (prepare, verify):
@@ -309,7 +317,7 @@ def main():
                     os.environ.update(HOME=str(home), XDG_CONFIG_HOME=str(home / ".config"),
                                       XDG_CACHE_HOME=str(home / ".cache"))
                     action(binaries / "shora", binaries / "shorafs", transfer, root, layout,
-                           args.format3, args.stripe_stage)
+                           args.format3, args.stripe_stage, args.native_v9)
     print(f"whole-array portability {args.phase} passed on {os.uname().nodename}")
 
 

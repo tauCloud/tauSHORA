@@ -8,6 +8,7 @@
 #include <filesystem>
 #include <iostream>
 #include <random>
+#include <utility>
 
 using namespace tau::shora;
 namespace fs = std::filesystem;
@@ -26,6 +27,7 @@ try
     // A separate trusted manifest, taken outside the timed interval.
     constexpr unsigned pages = 512;
     std::size_t bytes = 0;
+    alignas(page) std::array<std::uint8_t, page> buf{};
     auto reader = [&](std::uint64_t off, std::size_t n)
     {
         bytes += n;
@@ -34,8 +36,8 @@ try
         {
             if (direct)
             {
-                alignas(page) std::array<std::uint8_t, page> buf;
-                require(::pread(fd, buf.data(), page, off + i) == page, errc::io, "short snapshot read");
+                const auto count = ::pread(fd, buf.data(), page, off + i);
+                require(std::cmp_equal(count, page), errc::io, "short snapshot read");
                 std::copy(buf.begin(), buf.end(), out.begin() + i);
             }
             else
@@ -46,6 +48,7 @@ try
         return out;
     };
     std::vector<std::uint32_t> manifest;
+    manifest.reserve(pages);
     for (unsigned i = 0; i < pages; ++i)
     {
         manifest.push_back(crc32c(reader(i * page, page)));
@@ -110,7 +113,8 @@ try
                 std::cout << (direct ? "direct" : "synthetic") << ',' << rep + 1 << ',' << work << ',' << mode << ','
                           << lat.size() << ',' << s.hits << ',' << t.hits << ',' << t.writes << ',' << bytes << ','
                           << warm_bytes << ',' << s.evictions << ',' << s.resident_bytes << ',' << s.pinned_bytes << ','
-                          << lat[(lat.size() * 99 - 1) / 100] << ',' << warm << std::endl;
+                          << lat[(lat.size() * 99 - 1) / 100] << ',' << warm << '\n'
+                          << std::flush;
                 if (tier)
                 {
                     fs::remove(path);
@@ -126,6 +130,6 @@ try
 }
 catch (const std::exception& e)
 {
-    std::cerr << e.what() << std::endl;
+    std::cerr << e.what() << '\n';
     return 1;
 }

@@ -675,19 +675,44 @@ std::array<std::uint8_t, 60> shora_fs::tree_slot(std::uint32_t slot, stripe_arra
     return entry.bytes;
 }
 
+void shora_fs::claim_extent(tree_claims& claims, const extent& run)
+{
+    const auto zone = run.lba / zone_length_;
+    validate_extent(run, array_.report_volume_zone(volume_, zone));
+    const auto first = run.lba / sectors_;
+    const auto count = run.physical() / page;
+    if (claims.bits.empty())
+    {
+        // Start with the first occupied window, even for a sparse file
+        // high in the address space. All inodes share this same bitmap.
+        const auto pages = checked_mul(streams_.size(), zone_length_ / sectors_);
+        claims.start = first / window * window;
+        claims.bits.resize((std::min(pages, window) + 63) / 64);
+        tree_stats_.overlap_bitmap_bytes = claims.bits.size() * sizeof(std::uint64_t);
+        if (pages > window)
+        {
+            claims.ends.resize(streams_.size());
+        }
+    }
+    claim_pages(claims.bits, claims.start, first, count);
+    if (!claims.ends.empty())
+    {
+        // validate_extent confines every extent to one zone. Increasing
+        // disjoint intervals prove non-overlap across *all* owners in
+        // that zone. Once out of order, require an exact bitmap check.
+        auto& limit = claims.ends.at(zone);
+        limit = first >= limit ? first + count : UINT64_MAX;
+    }
+    live_.at(zone) += run.physical() / array_.block_size();
+}
+
 void shora_fs::load_tree(
     inode& item,
     std::uint32_t slot,
     const std::function<void(std::uint32_t)>& mark,
-    std::vector<std::uint64_t>& claimed
+    tree_claims& claims
 )
 {
-    if (claimed.empty() && slot != none)
-    {
-        const auto pages = checked_mul(streams_.size(), zone_length_ / sectors_);
-        claimed.resize((std::min(pages, window) + 63) / 64);
-        tree_stats_.overlap_bitmap_bytes = claimed.size() * sizeof(std::uint64_t);
-    }
     extent_tree tree{*this, item.info.ino};
     std::uint64_t end = 0;
     auto load = [&](auto&& self, std::uint32_t current, unsigned depth) -> unsigned
@@ -702,9 +727,7 @@ void shora_fs::load_tree(
         const auto left = self(self, run.left, depth + 1);
         require(run.offset >= end && run.end() <= item.info.size, errc::corrupt, "invalid logical tree extent");
         end = run.end();
-        validate_extent(run, array_.report_volume_zone(volume_, run.lba / zone_length_));
-        claim_pages(claimed, 0, run.lba / sectors_, run.physical() / page);
-        live_.at(run.lba / zone_length_) += run.physical() / array_.block_size();
+        claim_extent(claims, run);
         if (scan_)
         {
             std::vector<std::uint32_t> slots;
@@ -769,29 +792,32 @@ void shora_fs::load_tree(
     item.tree_root = slot;
 }
 
-// Physical overlap has to be checked across inodes too. A bitmap per
-// 256 GiB window caps this scratch space at 8 MiB even for sparse volumes.
-void shora_fs::validate_trees(bool bounded) const
+// Repeat the walk only for windows with unresolved claims. A zone may
+// straddle a window boundary, so check every window it intersects.
+void shora_fs::validate_trees(tree_claims claims, bool bounded) const
 {
+    if (claims.ends.empty())
+    {
+        return;
+    }
     const auto zone_pages = zone_length_ / sectors_;
     const auto pages = checked_mul(streams_.size(), zone_pages);
-    // The first window was checked during the structural walk. Skip any
-    // remaining window without live zones, especially on a sparse volume.
-    for (std::uint64_t start = window; start < pages; start += window)
+    for (std::uint64_t start = 0; start < pages; start += window)
     {
         const auto stop = std::min(pages, start + window);
         const auto first = start / zone_pages;
         const auto count = (stop - 1) / zone_pages + 1 - first;
-        if (std::ranges::none_of(std::span(live_).subspan(first, count), [](auto n) { return n != 0; }))
+        const auto ends = std::span(claims.ends).subspan(first, count);
+        if (start == claims.start || std::ranges::none_of(ends, [](auto n) { return n == UINT64_MAX; }))
         {
             continue;
         }
-        std::vector<std::uint64_t> bits((stop - start + 63) / 64);
+        std::ranges::fill(claims.bits, 0);
         const auto verify = [&](const inode& item)
         {
             walk_tree(
                 item,
-                [&](const extent& run) { claim_pages(bits, start, run.lba / sectors_, run.physical() / page); }
+                [&](const extent& run) { claim_pages(claims.bits, start, run.lba / sectors_, run.physical() / page); }
             );
         };
         if (bounded)
@@ -814,7 +840,7 @@ std::uint32_t shora_fs::migrate_tree(const inode& item, edit& tx, const std::fun
 {
     // In-order consumption of v2 records, post-order publication of shadow
     // pages. A batch boundary never leaves an allocated slot unpopulated.
-    auto it = item.data.begin();
+    auto it = item.extents().begin();
     auto build = [&](auto&& self, std::size_t count) -> std::pair<std::uint32_t, unsigned>
     {
         if (!count)
@@ -835,7 +861,7 @@ std::uint32_t shora_fs::migrate_tree(const inode& item, edit& tx, const std::fun
         }
         return {run.slot, run.height};
     };
-    return build(build, item.data.size()).first;
+    return build(build, item.extents().size()).first;
 }
 
 void shora_fs::release_tree(const inode& item, edit& tx) const
@@ -853,6 +879,61 @@ void shora_fs::walk_tree(const inode& item, const std::function<void(const exten
     stripe_array::pair_scan scan{transaction_, (high_ + 31ULL) / 32};
     tree.scan = &scan;
     tree.visit(item.tree_root, 0, UINT64_MAX, visit);
+}
+
+// Keep only unvisited branch roots between turns. Re-find the inode
+// under the guard and use the same verified slot loader for every node.
+bool shora_fs::audit_tree_step(reference_audit& audit, std::size_t budget) const
+{
+    static_assert(max_height <= std::tuple_size_v<decltype(audit.pending)>);
+    require(version_ == 3 && audit.scan.transaction == transaction_, errc::corrupt, "stale GC audit");
+    auto current = nodes_.lower_bound(audit.inode);
+    require(
+        !audit.count || (current != nodes_.end() && current->first == audit.inode),
+        errc::corrupt,
+        "missing GC audit owner"
+    );
+    const auto push = [&](std::uint32_t slot, unsigned depth)
+    {
+        if (slot != none)
+        {
+            require(depth < max_height && audit.count < audit.pending.size(), errc::corrupt, "extent tree too deep");
+            audit.pending[audit.count++] = {slot, depth};
+        }
+    };
+    for (; current != nodes_.end(); ++current)
+    {
+        const auto& [ino, item] = *current;
+        audit.inode = ino;
+        if (!audit.count)
+        {
+            if (!budget)
+            {
+                return false;
+            }
+            --budget;
+            require(item.extents().empty(), errc::corrupt, "unexpected legacy extents during GC audit");
+            audit.scan = {transaction_, (high_ + 31ULL) / 32};
+            push(item.tree_root, 0);
+        }
+        extent_tree tree{*this, ino};
+        tree.scan = &audit.scan;
+        while (audit.count)
+        {
+            if (!budget)
+            {
+                return false;
+            }
+            --budget;
+            require(++audit.visited <= high_, errc::corrupt, "excessive GC extent count");
+            const auto [slot, depth] = audit.pending[--audit.count];
+            const auto run = tree.get(slot);
+            audit.add(*this, ino, run);
+            push(run.right, depth + 1);
+            push(run.left, depth + 1);
+        }
+    }
+    return true;
 }
 
 bool shora_fs::tree_overlaps(const inode& item, std::uint64_t first, std::uint64_t end) const

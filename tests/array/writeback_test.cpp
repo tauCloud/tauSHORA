@@ -79,13 +79,14 @@ void native_queued_runs()
             check(static_cast<bool>(view->run(write)), "stage a sequential request");
             expected.insert(expected.end(), data.begin(), data.end());
         }
-        check(array.concurrency_stats().batches == (mixed ? 0 : 1), "choose a common staging size");
+        const auto expected_runs = mixed ? 0U : 1U;
+        check(array.concurrency_stats().batches == expected_runs, "choose a common staging size");
         volume_request flush;
         flush.op = volume_op::flush;
         check(static_cast<bool>(view->run(flush)), "flush the short final run");
         for (const auto* counter : counts)
         {
-            check(counter->large_runs == (mixed ? 0 : 1), "only coalesce when every adapter permits it");
+            check(counter->large_runs == expected_runs, "only coalesce when every adapter permits it");
             check(counter->written == expected.size() / 2, "transfer each shard exactly once");
         }
         auto crashed = rig.fork(power_cut_policy::drop_all);

@@ -4,9 +4,39 @@
 
 #include <chrono>
 #include <list>
+#include <tuple>
 
 namespace tau::shora
 {
+// An independent traversal of one committed namespace. The stack stores
+// only unvisited slot numbers and depths. It never pins an index page.
+struct shora_fs::reference_audit
+{
+    explicit reference_audit(const shora_fs& fs, evacuation_hints hints);
+    void add(const shora_fs& fs, std::uint64_t ino, const extent& run);
+    void finish();
+
+    std::vector<std::uint64_t> live;
+    evacuation_hints next;
+    // This ordering scratch is never a source of replay addresses.
+    using position = std::tuple<bool, std::uint64_t, std::uint64_t, std::uint64_t>;
+    std::vector<position> ordered;
+    std::size_t cap = 0;
+
+    std::size_t source = SIZE_MAX;
+    std::uint64_t generation = 0, inode = 0;
+    stripe_array::pair_scan scan;
+
+    struct branch
+    {
+        std::uint32_t slot;
+        unsigned depth;
+    };
+
+    std::array<branch, 48> pending{};
+    std::size_t count = 0, visited = 0;
+};
+
 // All operations, including the worker, use the filesystem owner's guard.
 // A slot is never overwritten while any acknowledged page still names it.
 struct shora_fs::staging
@@ -32,6 +62,12 @@ struct shora_fs::staging
     static constexpr std::size_t turn_bytes = 128_KiB;
 
     staging_statistics stats;
+    std::size_t audit_nodes = 0;
+    std::unique_ptr<reference_audit> audit;
+    // A steady stream of edits must not keep GC and the drain behind it
+    // from finishing. After this many discards, audit in a single turn.
+    static constexpr unsigned max_audit_discards = 4;
+    unsigned audit_discards = 0;
     pages dirty;
     fifo order;
     address previous{};

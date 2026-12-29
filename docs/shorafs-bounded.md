@@ -76,9 +76,11 @@ handles on different pages can evict the shared decoded page.
 
 1. The normal inode decoder walks the committed chain in strictly descending
    inode order. The existing slot claims, attribute and name links, extent
-   structure, checksums, data reads and live counts are all checked. Each
-   additional occupied 256 GiB physical window replays the chain independently
-   to check for physical overlap. The normal overlap bitmap uses up to 8 MiB.
+   structure, checksums, data reads and live counts are all checked.
+   [Physical overlap validation](shorafs-tree.md#physical-overlap-on-large-volumes)
+   reuses a bitmap of up to 8 MiB. Above 256 GiB, eight bytes per zone
+   track address order. Each additional window with unresolved claims
+   replays the inode chain independently.
 2. At most 4,096 sorted inode-to-slot anchors remain after open. On overflow
    the reader keeps every second anchor and doubles the stride. The stride
    counts live records, so deleted numbers can leave arbitrary gaps.

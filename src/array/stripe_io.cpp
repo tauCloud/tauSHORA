@@ -1,6 +1,7 @@
 #include <tau/shora/array/stripe_array.hpp>
 #include <tau/shora/array/translated_volume.hpp>
 #include <tau/shora/device/member_phase.hpp>
+#include <tau/shora/io/path_timing.hpp>
 #include "stripe_internal.hpp"
 
 #include <algorithm>
@@ -183,7 +184,15 @@ void stripe_array::manage_band(
         }
     }
     auto start = std::chrono::steady_clock::now();
-    batch.run();
+    if (op == zone_op::close)
+    {
+        const io::path_timing::scope timing(io::path_timing::phase::close);
+        batch.run();
+    }
+    else
+    {
+        batch.run();
+    }
     if (op == zone_op::reset && !devices.empty())
     {
         auto elapsed = std::chrono::steady_clock::now() - start;
@@ -543,6 +552,7 @@ void stripe_array::submit_write(
     bool finish
 )
 {
+    const io::path_timing::scope timing(io::path_timing::phase::submit);
     // The first write to a zone waiting for its recovery remap raises its priority and waits (5.4, S1-13).
     while (!try_submit_write(index, relative, bytes, lease, update, verification, fua, base, owner, finish))
     {
@@ -1501,6 +1511,7 @@ bool stripe_array::finish_own()
 
 bool stripe_array::progress(bool wait)
 {
+    const io::path_timing::scope timing(io::path_timing::phase::progress);
     auto& own = own_tickets();
     try
     {
@@ -1650,6 +1661,7 @@ bool stripe_array::progress(bool wait)
 
 void stripe_array::install_ready(std::uint32_t index)
 {
+    const io::path_timing::scope timing(io::path_timing::phase::install);
     auto& r = zones_[index];
     unsigned cold = 0;
     bool overlay_full = false;

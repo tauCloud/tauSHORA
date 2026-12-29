@@ -1,6 +1,7 @@
 #include <tau/shora/array/stripe_array.hpp>
 #include <tau/shora/array/translated_volume.hpp>
 #include <tau/shora/device/member_phase.hpp>
+#include <tau/shora/io/path_timing.hpp>
 #include "stripe_internal.hpp"
 
 #include <algorithm>
@@ -379,6 +380,7 @@ std::function<byte_buffer()> stripe_array::record_read(
 
 byte_buffer stripe_array::read_volume(const std::string& id, std::uint64_t lba, std::uint32_t blocks) const
 {
+    const io::path_timing::scope timing(io::path_timing::phase::read);
     const operation op(*this);
     // The volume map changes only in drained exclusive sections, which wait for this operation (6.2).
     const auto& extents = [&]() -> const std::vector<std::uint32_t>&

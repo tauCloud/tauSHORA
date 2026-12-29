@@ -4,6 +4,12 @@
 #include "../apps/shorafs/fair_requests.hpp"
 #include "../tests/support/v9.hpp"
 
+// An optional, separately supplied control header keeps historical
+// implementations out of the frontend and the ordinary benchmark.
+#ifdef TAU_SHORA_COMPARE_QUEUES
+#include "admission_control.hpp"
+#endif
+
 #include <algorithm>
 #include <array>
 #include <atomic>
@@ -35,6 +41,49 @@ constexpr auto b = policy::grace;
 using sequence = std::array<policy, 3>;
 constexpr std::array<sequence, 6> orders = {{{d, f, b}, {f, b, d}, {b, d, f}, {b, f, d}, {f, d, b}, {d, b, f}}};
 
+// Rebuild the owner from the same fixture for each call. In a paired
+// build each policy permutation runs twice in each version order.
+template <class Run>
+void schedule(Run run)
+{
+#ifdef TAU_SHORA_COMPARE_QUEUES
+    constexpr unsigned cycles = 4;
+#else
+    constexpr unsigned cycles = 1;
+#endif
+    for (unsigned round = 0; round < cycles * orders.size(); ++round)
+    {
+        for (auto mode : orders[round % orders.size()])
+        {
+            const auto grace = mode == policy::grace ? cli::fair_requests::poll : std::chrono::milliseconds{};
+            auto candidate = [&]
+            {
+                cli::fair_requests queue(grace);
+                run(round + 1, mode, queue);
+            };
+#ifdef TAU_SHORA_COMPARE_QUEUES
+            const bool first = (round + round / orders.size()) % 2 == 0;
+            for (bool control : {first, !first})
+            {
+                if (control)
+                {
+                    std::cout << "list,";
+                    cli::control_requests queue(grace);
+                    run(round + 1, mode, queue);
+                }
+                else
+                {
+                    std::cout << "stack,";
+                    candidate();
+                }
+            }
+#else
+            candidate();
+#endif
+        }
+    }
+}
+
 constexpr double micros(auto a, auto before)
 {
     return std::chrono::duration<double, std::micro>(a - before).count();
@@ -50,18 +99,18 @@ struct plain
     }
 };
 
-template <class Owner, class Execute>
+template <class Queue, class Owner, class Execute>
 void trial(
     std::string_view workload,
     std::string_view layout,
     unsigned round,
     policy mode,
+    Queue& gate,
     Owner& owner,
     std::size_t count,
     Execute execute
 )
 {
-    cli::fair_requests gate(mode == policy::grace ? cli::fair_requests::poll : std::chrono::milliseconds{});
     std::vector<timer::time_point> issued(count);
     std::vector<double> waited(count);
     std::vector<double> service(count);
@@ -138,16 +187,16 @@ void trial(
 
 void synthetic(std::string_view name, std::size_t count, std::array<unsigned, 4> delays)
 {
-    plain owner;
-    for (unsigned round = 0; round < orders.size(); ++round)
-    {
-        for (auto mode : orders[round])
+    schedule(
+        [&](unsigned round, policy mode, auto& gate)
         {
+            plain owner;
             trial(
                 name,
                 "none",
-                round + 1,
+                round,
                 mode,
+                gate,
                 owner,
                 count,
                 [&](std::size_t i)
@@ -161,7 +210,7 @@ void synthetic(std::string_view name, std::size_t count, std::array<unsigned, 4>
                 }
             );
         }
-    }
+    );
 }
 
 void label(byte_buffer& data, std::size_t i)
@@ -192,9 +241,8 @@ void filesystem(raid_layout layout)
     }
     for (bool mixed : {false, true})
     {
-        for (unsigned round = 0; round < orders.size(); ++round)
-        {
-            for (auto mode : orders[round])
+        schedule(
+            [&](unsigned round, policy mode, auto& gate)
             {
                 v9_rig rig(source);
                 array_options options;
@@ -211,8 +259,9 @@ void filesystem(raid_layout layout)
                 trial(
                     mixed ? "mixed-read" : "seq-read",
                     rig.metadata.config.name(),
-                    round + 1,
+                    round,
                     mode,
+                    gate,
                     owner,
                     mixed ? 512 : file_mib,
                     [&](std::size_t i)
@@ -237,7 +286,7 @@ void filesystem(raid_layout layout)
                     }
                 );
             }
-        }
+        );
     }
 }
 } // namespace
@@ -245,6 +294,9 @@ void filesystem(raid_layout layout)
 int main()
 try
 {
+#ifdef TAU_SHORA_COMPARE_QUEUES
+    std::cout << "queue,";
+#endif
     std::cout << std::unitbuf << std::fixed << std::setprecision(3)
               << "profile,layout,round,mode,count,iops,MiBps,peak,passes,displaced";
     for (const auto* p : {"wait", "hold", "callback", "qd"})
