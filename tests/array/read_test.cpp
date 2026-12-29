@@ -358,7 +358,8 @@ static void raid6_reordered_reads()
 // forward stream, reads every shard once and never prefetches in reverse.
 static void raid0_reordered_reads()
 {
-    constexpr auto unit = 32_KiB, stripe = 4 * unit;
+    constexpr auto unit = 32_KiB;
+    constexpr auto stripe = 4 * unit;
     constexpr std::size_t n = 48;
     auto rig = large_rig({raid_layout::stripe, 4});
     auto data = pattern(n * stripe, 13);

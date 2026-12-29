@@ -17,6 +17,7 @@
 #include "request_stats.hpp"
 
 #include <array>
+#include <atomic>
 #include <cerrno>
 #include <charconv>
 #include <cstdio>
@@ -44,7 +45,7 @@ struct mount_state
     shora_fs& fs;
     fs_maintenance maintenance;
     cli::file_refs refs{};
-    bool retry_reclaim = false; // Under the maintenance guard.
+    std::atomic<bool> retry_reclaim = false;
     fs_read_ahead window;
     cli::fair_requests* fair = nullptr;
     cli::request_stats* stats = nullptr;
@@ -348,6 +349,7 @@ void forget(mount_state& state, fuse_ino_t ino, std::uint64_t lookups) noexcept
     }
     catch (...)
     {
+        state.retry_reclaim = true;
     }
 }
 
@@ -1257,6 +1259,7 @@ fs_read_ahead::statistics serve(
         catch (...)
         {
             // The caller's final sync reports a failed filesystem.
+            std::cerr << "unlinked files stay for the next writable mount\n";
         }
     }
     fuse_remove_signal_handlers(session.get());
@@ -1303,7 +1306,9 @@ int main(int argc, char** argv)
         bool random_fills = false;
         bool recent_writes = false;
         bool no_stripes = false;
-        std::uint64_t stripe_cache = 0, read_inflight = 0, readahead_window = 0;
+        std::uint64_t stripe_cache = 0;
+        std::uint64_t read_inflight = 0;
+        std::uint64_t readahead_window = 0;
         std::uint32_t pages = 0;
         std::uint32_t format = 2;
         while (first < argc && std::string_view(argv[first]).starts_with("--"))

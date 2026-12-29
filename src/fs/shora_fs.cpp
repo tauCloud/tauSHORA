@@ -194,8 +194,8 @@ void shora_fs::forget_inode(std::uint64_t ino)
 std::string shora_fs::orphan_name(std::uint64_t ino)
 {
     std::array<char, 16> digits{};
-    const auto end = std::to_chars(digits.data(), digits.data() + digits.size(), ino, 16).ptr;
-    return {digits.data(), end};
+    const auto result = std::to_chars(digits.data(), digits.data() + digits.size(), ino, 16);
+    return {digits.data(), result.ptr};
 }
 
 bool shora_fs::valid_orphan(const file& f) const

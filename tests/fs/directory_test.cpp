@@ -505,8 +505,14 @@ void unlinked_files()
 {
     v9_rig rig({raid_layout::raid10, 4}, 12, 128_MiB, {4096, 512, 512, 0, 0});
     const std::string long_name(255, 'v');
-    const auto first = contents(48_KiB, 11), second = contents(20_KiB, 12), update = contents(8_KiB, 13);
-    std::uint64_t dir{}, removed{}, replaced{}, winner{}, live{};
+    const auto first = contents(48_KiB, 11);
+    const auto second = contents(20_KiB, 12);
+    const auto update = contents(8_KiB, 13);
+    std::uint64_t dir{};
+    std::uint64_t removed{};
+    std::uint64_t replaced{};
+    std::uint64_t winner{};
+    std::uint64_t live{};
     auto same = [](const shora_fs& fs, std::uint64_t ino, const byte_buffer& expected)
     { check(fs.read(ino, 0, expected.size()) == expected, "unlinked file contents changed"); };
     auto edited = first;
@@ -605,8 +611,10 @@ void unlinked_files()
 void interrupted_replacement()
 {
     v9_rig source({raid_layout::raid10, 4}, 12, 128_MiB, {4096, 512, 512, 0, 0});
-    const auto old = contents(16_KiB, 21), fresh = contents(12_KiB, 22);
-    std::uint64_t victim{}, winner{};
+    const auto old = contents(16_KiB, 21);
+    const auto fresh = contents(12_KiB, 22);
+    std::uint64_t victim{};
+    std::uint64_t winner{};
     {
         auto array = source.create(8);
         array->create_volume("view", 8);
@@ -618,7 +626,8 @@ void interrupted_replacement()
         fs.sync();
         array->checkpoint();
     }
-    unsigned before = 0, after = 0;
+    unsigned before = 0;
+    unsigned after = 0;
     for (std::uint64_t at = 0;; ++at)
     {
         auto live = source.fork(power_cut_policy::drop_all);
