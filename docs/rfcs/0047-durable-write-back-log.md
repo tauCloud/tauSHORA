@@ -1,7 +1,8 @@
 # RFC 0047 — Durable write-back log for shoraFS
 
-**Status** · Proposal for an opt-in mode. Stage 1 (Media) is implemented
-as a standalone library. The filesystem mode has not been measured.
+**Status** · Proposal for an opt-in mode. Stages 1 (Media) and 2 (Fence)
+are implemented. Only offline empty bindings are supported.
+The filesystem mode has not been measured.
 Sizes, limits, timings and gates below are design choices
 or unmeasured targets. Source references are relative to the repository at
 `506a0f8`.
@@ -23,8 +24,8 @@ detach restores HDD-only recovery.
 ## Stage 1 implementation
 
 [The media library](../../include/tau/shora/meta/write_log.hpp) is in
-`tau::shora::write_log`. It has no mount or CLI entry point. The rest of
-this RFC describes the proposed filesystem mode. The existing
+`tau::shora::write_log`. The [stage 2 fence](#hdd-fence-stage-2)
+uses it offline. The filesystem mode remains a proposal. The existing
 [durability contract](../durability.md) still applies to all mounts.
 
 ### Interface and limits
@@ -75,8 +76,9 @@ hosts remain caller obligations.
   4 KiB of ring space can be live, including pending frames.
 * The caller closes each group. There are no timers or sync waiters.
   Logical metadata is opaque, including any future extent references.
-  The filesystem interpreter, HDD fence, credit accounting and emergency
-  sweep belong to later stages. The optional sweep target is absent.
+  The offline fence is separate. The filesystem interpreter, credit
+  accounting and emergency sweep belong to later stages. The optional
+  sweep target is absent.
 * The floor stores one additional SHA-256 digest of its containing
   segment header when the end of F is inside a segment. It is zero at
   a boundary. This permits verification after the first frame in the
@@ -273,46 +275,80 @@ users of that instance (`include/tau/shora/cache/direct_file.hpp:43-54`,
 `include/tau/shora/device/device.hpp:81-94`,
 `src/array/stripe_volumes.cpp:20-50`).
 
-### HDD fence
+### HDD fence (stage 2)
 
-The filesystem already owns the leased `fs/<volume>` index. Its framed
-context contains the volume name, transaction, next inode, list head,
-slot counts and Format 3 root attributes. Old readers check the version
-and exact end of the context (`src/fs/format.cpp:38-55`,
-`src/fs/format.cpp:346-373`, `src/fs/format.cpp:547-583`). Use a new
-incompatible **context version 4** while bound. Decode its inner
-filesystem as Format 3 so internal tree and attribute paths keep their
-Format 3 semantics. Add the following fields to every context publication.
+[Offline bind and detach](../shorafs-operations.md#empty-write-log)
+use [write_log_fence](../../include/tau/shora/fs/write_log_fence.hpp).
+An empty binding excludes the entire native array. No mount uses the
+log. H, R, D and F are zero and there are no pins.
 
-* `REQUIRED`, array incarnation (from `stripe_array::identity()`,
-  `include/tau/shora/array/stripe_array.hpp:700-703`), exact volume ID,
-  fresh filesystem binding UUID, log-set UUID and never-reused random
-  128-bit epoch E. Include the native membership epoch, geometry digest,
-  log layout, single or mirror mode, roster generation and ordered
-  (ordinal, device UUID, hardware ID) roster.
-* H, absolute byte position immediately after H, chain digest at H,
-  R and digest at R. Zero uses the binding's genesis digest. Include a
-  fixed-capacity, canonical table of dirty-pin intervals as of H.
+The original proposal changed the v9 map feature mask and the filesystem
+context version together. That misses a writer. For example, after a
+partial certificate publication, `shora native-resume` can start store
+repair **before** it constructs a stripe array. A store client can also
+enroll a new member without decoding a map or an index. Either changes
+the checkpoint history underneath the binding. A version change in the
+filesystem alone would also leave raw reads, writes and resets available.
 
-Also set an incompatible native feature bit with the bound volume ID
-in the certified v9 map. Old native code rejects unknown bits
-(`src/array/stripe_format.cpp:136-146`). This closes the raw write
-and reset paths which can operate outside a mounted lease
-(`apps/shora/commands_array.cpp:339-350`,
-`apps/shora/commands_array.cpp:391-397`). New code gates all mutation
-on log-aware ownership. A bit/context mismatch is a recovery error.
+Use bit 2 (value 4) in the checkpoint **descriptor** feature word.
+The existing decoder accepts only 1 and 3 and propagates an unsupported
+feature from either certificate bank before selection. The fence
+uses 5 and prepared shards. Append one length-prefixed blob
+to that descriptor under the certificate CRC. Its fields are the u64
+pre-bind store sequence S, volume string, geometry digest blob, genesis
+chain digest blob and one or two ordered device identity strings. The
+descriptor already carries the array UUID, native roster and membership
+epoch. Only the private offline path accepts these features. Leave
+ordinary descriptors, the native map and Format 3 context unchanged.
+No arena, checkpoint budget or journal space is reserved on unbound
+arrays.
 
-Bind offline. Verify healthy membership and budgets, drain the old mode,
-flush and checkpoint. Initialize and verify both empty superblocks on
-each leg. Under exclusive native publication, install the feature and
-extended context **in the same checkpoint**, with H = R = 0. Suppress
-intermediate captures and journal exposure of either half. Checkpoint
-again to cover both certificate banks and verify all replicas before
-allowing logged mutations. Interruption leaves an ordinary volume or a
-required, possibly empty log. Finish the fence before use. The existing
-checkpoint path captures deferred indexes, barriers data and publishes
-pages before certification (`src/array/stripe_format.cpp:794-838`,
-`src/meta/checkpoint_store.cpp:818-870`).
+The stage 2 geometry digest covers the string `shoraFS-empty-log-v1`,
+incarnation string, S, u64 membership epoch, u8 layout, u32 native count
+and member strings, native root blob, recovered index context blob,
+volume string, u32 leg count and each identity string and u64 size.
+Use SHA-256. Take the first 16 bytes of SHA-256 over the digest followed
+by one byte, 1 through 5 respectively, for the filesystem, log set,
+epoch and two leg UUIDs. The random incarnation and monotone S give
+each binding a distinct epoch while permitting the same interrupted
+format to regenerate its first torn head. Detach advances S. Never
+restore an old image as current. Use the smaller leg, round down to
+whole blocks after the heads, take half the blocks rounded down up to
+8 MiB per segment and keep all whole segments.
+
+1. Reselect under the metadata writer leases. Take all data and log
+   writer leases. Use the native audit path without a recovery
+   checkpoint. Require an idle v9 array with exact membership and a
+   clean journal, pages, tails, physical pointers and stripes. Check
+   the leased Format 3 filesystem including its live data. An interrupted
+   fence may need certificate completion as described below.
+2. On first bind check checkpoint history and blank heads. Write
+   generation one with FUA in copy order, then leg order within each
+   copy. A retry before certification accepts a prefix of exact copies,
+   at most one zero-to-expected tear and blank remaining slots. Check
+   all slots before writing. Complete matching heads witness a previous
+   preflight even if the first certificate tore. Validate both heads on
+   every leg and inspect at genesis before publication.
+3. Carry the exact verified native root through S+1 and S+2 with the
+   binding. As in store repair, the native journal epoch, map pages
+   and index roots do not move. No native writer runs. Verify each
+   publication and both final banks on all members, including prepared
+   shards. An interrupted certificate phase may leave a newer sequence
+   on only some members. Require a complete matching predecessor and
+   all preparations before filling missing certificates. Flush readable
+   state before relying on it after a failed barrier.
+4. Detach requires the original complete empty heads. Publish S+3 and
+   S+4 with ordinary descriptors. The first ordinary certificate can
+   coexist with a fence in the opposite bank. Repeat detach to finish.
+   The log is untouched. Its heads identify the original cut even on
+   retry after the last certificate but before the reply.
+
+The [cut tests](../../tests/fs/write_log_fence_test.cpp) exercise both
+directions on simulated media. Neither transition authorizes a logged
+write. Before adding replay, extend the filesystem context to publish
+H, R, their anchors and pin state with the corresponding root changes.
+Keep the outer incompatibility fence throughout. Future detach must
+drain and verify the independent HDD view before removing it.
 
 ### Optane layout
 

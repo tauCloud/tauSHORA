@@ -24,13 +24,18 @@ stripe_array::stripe_array(
     }
     // A degraded store may have had no leases at assembly. Compare to a
     // fresh selection under the leases before trusting any in-memory root.
-    auto current = checkpoint_store::assemble(store_.devices_, false);
+    auto current = checkpoint_store::select(store_.devices_, false, request.log_transition);
     require(
         current.descriptor_ == store_.descriptor_ && current.payload_ == store_.payload_,
         errc::corrupt,
         "native audit checkpoint changed since assembly"
     );
-    current.audit_history();
+    // The fence checks both banks against the log under these leases.
+    // Its interrupted publication can leave the inactive bank torn.
+    if (!request.log_transition)
+    {
+        current.audit_history();
+    }
     store_.healthy_ = current.healthy_;
     store_.maintenance_ = std::move(current.maintenance_);
     request.report.checkpoint_errors = !store_.healthy() || store_.maintenance();

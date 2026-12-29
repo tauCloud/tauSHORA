@@ -245,6 +245,7 @@ struct store_descriptor
     std::uint32_t length = 0, checksum = 0;
     std::vector<std::uint32_t> shard_checksums;
     std::optional<byte_buffer> inline_payload;
+    byte_buffer fence;
     std::string incarnation;
     std::uint64_t epoch = 0, transition_sequence = 0;
     std::vector<std::string> previous_members;
@@ -258,7 +259,7 @@ byte_buffer encode_descriptor(const store_descriptor& d)
     e.u32(d.config.members);
     e.u64(d.sequence);
     e.u64(d.sequence - 1);
-    e.u64(d.inline_payload ? 3 : 1);
+    e.u64((d.inline_payload ? 3U : 1U) | (d.fence.empty() ? 0U : 4U));
     for (const auto& m : d.members)
     {
         e.string(m);
@@ -279,6 +280,10 @@ byte_buffer encode_descriptor(const store_descriptor& d)
     if (d.inline_payload)
     {
         e.blob(*d.inline_payload);
+    }
+    if (!d.fence.empty())
+    {
+        e.blob(d.fence);
     }
     return e.bytes;
 }
@@ -311,7 +316,7 @@ std::size_t differences(const std::vector<std::string>& a, const std::vector<std
     return n;
 }
 
-store_descriptor decode_descriptor(const byte_buffer& bytes)
+store_descriptor decode_descriptor(const byte_buffer& bytes, bool allow_log = true)
 {
     decoder r{bytes};
     store_descriptor d;
@@ -322,6 +327,14 @@ store_descriptor decode_descriptor(const byte_buffer& bytes)
     d.sequence = r.u64();
     require(d.sequence && r.u64() == d.sequence - 1, errc::corrupt, "invalid checkpoint generation");
     auto features = r.u64();
+    // Old readers propagate unsupported from either bank, even before
+    // selection. Keep this check ahead of any recoverable decode error.
+    const bool fenced = features == 5;
+    if (fenced)
+    {
+        require(allow_log, errc::unsupported, "shoraFS write log required. Finish offline bind or detach before use");
+        features &= ~4ULL;
+    }
     require(features == 1 || features == 3, errc::unsupported, "unsupported checkpoint descriptor features");
     require(!d.pool.empty() && d.pool.size() <= 128, errc::corrupt, "invalid pool identity");
     d.members = decode_members(r, d.config.members);
@@ -344,6 +357,11 @@ store_descriptor decode_descriptor(const byte_buffer& bytes)
             errc::corrupt,
             "invalid self-contained checkpoint"
         );
+    }
+    if (fenced)
+    {
+        d.fence = r.blob(checkpoint_store::page_size);
+        require(!d.fence.empty(), errc::corrupt, "missing write log binding");
     }
     r.end();
     require(d.incarnation.size() == 36, errc::corrupt, "invalid pool incarnation");
@@ -382,7 +400,7 @@ byte_buffer preparation(const byte_buffer& descriptor, std::uint32_t slot, const
     return frame(e.bytes);
 }
 
-std::optional<byte_buffer> read_certificate(const storage_device& dev, std::size_t bank)
+std::optional<byte_buffer> read_certificate(const storage_device& dev, std::size_t bank, bool allow_log = false)
 {
     try
     {
@@ -391,7 +409,7 @@ std::optional<byte_buffer> read_certificate(const storage_device& dev, std::size
         require(r.u8() == 2, errc::corrupt, "not a certificate");
         auto raw = r.blob(checkpoint_store::page_size);
         r.end();
-        auto d = decode_descriptor(raw);
+        auto d = decode_descriptor(raw, allow_log);
         require(d.sequence % 2 == bank, errc::corrupt, "misdirected certificate");
         require(
             std::find(d.members.begin(), d.members.end(), dev.identity()) != d.members.end(),
@@ -446,8 +464,8 @@ std::optional<byte_buffer> read_shard(
 
 void validate_job(const checkpoint_store::maintenance_state& j)
 {
-    auto a = decode_descriptor(j.base_descriptor);
-    auto b = decode_descriptor(j.next_descriptor);
+    auto a = decode_descriptor(j.base_descriptor, false);
+    auto b = decode_descriptor(j.next_descriptor, false);
     require(
         a.sequence < UINT64_MAX && b.sequence == a.sequence + 1 && a.pool == b.pool && a.incarnation == b.incarnation
             && a.config.layout == b.config.layout && a.config.members == b.config.members
@@ -690,6 +708,11 @@ bool checkpoint_store::shares_flush_domain(std::size_t slot, const storage_devic
 
 void checkpoint_store::commit(std::span<const std::uint8_t> payload)
 {
+    commit_image(payload, nullptr);
+}
+
+void checkpoint_store::commit_image(std::span<const std::uint8_t> payload, const byte_buffer* fence)
+{
     require(writable(), errc::read_only, "store requires healthy exclusive assembly before writes");
     stage_timer timer;
     commit_times times;
@@ -706,6 +729,11 @@ void checkpoint_store::commit(std::span<const std::uint8_t> payload)
         d.members = members_;
         d.previous_members = members_;
         d.incarnation = incarnation_;
+    }
+    if (fence)
+    {
+        require(checkpoint_pages_.empty(), errc::invalid, "write log fence cannot replace native pages");
+        d.fence = *fence;
     }
     d.sequence = checked_add(sequence_, 1);
     d.length = static_cast<std::uint32_t>(payload.size());
@@ -860,6 +888,19 @@ void checkpoint_store::commit(std::span<const std::uint8_t> payload)
             transfer_runs(io(), devices, runs, times, *members);
             timer.lap();
         }
+        if (fence)
+        {
+            // A retry can finish this certificate phase only if every
+            // shard was prepared under the identical descriptor.
+            for (std::size_t i = 0; i < devices.size(); ++i)
+            {
+                require(
+                    devices[i]->read(offset + page_size, prepared[i].size()) == prepared[i],
+                    errc::io,
+                    "write log preparation failed verification"
+                );
+            }
+        }
         phase(
             [&](storage_device& dev, std::size_t, member_times& sample, stage_timer& service)
             {
@@ -883,6 +924,15 @@ void checkpoint_store::commit(std::span<const std::uint8_t> payload)
 
 checkpoint_store checkpoint_store::assemble(std::vector<std::shared_ptr<storage_device>> devices, bool allow_writes)
 {
+    return select(std::move(devices), allow_writes, false);
+}
+
+checkpoint_store checkpoint_store::select(
+    std::vector<std::shared_ptr<storage_device>> devices,
+    bool allow_writes,
+    bool allow_log
+)
+{
     require(!devices.empty(), errc::unavailable, "no members supplied");
     std::map<std::string, std::shared_ptr<storage_device>> by_id;
     std::map<std::uint64_t, byte_buffer> candidates;
@@ -896,7 +946,7 @@ checkpoint_store checkpoint_store::assemble(std::vector<std::shared_ptr<storage_
         );
         for (std::size_t bank = 0; bank < 2; ++bank)
         {
-            if (auto raw = read_certificate(*dev, bank))
+            if (auto raw = read_certificate(*dev, bank, allow_log))
             {
                 auto d = decode_descriptor(*raw);
                 auto [it, inserted] = candidates.emplace(d.sequence, *raw);
@@ -1028,7 +1078,7 @@ checkpoint_store checkpoint_store::assemble(std::vector<std::shared_ptr<storage_
         {
             shards[i] = read_shard(*dev, raw, i, current);
         }
-        auto cert = read_certificate(*dev, current.sequence % 2);
+        auto cert = read_certificate(*dev, current.sequence % 2, allow_log);
         committed[i] = (current.inline_payload || shards[i]) && cert && *cert == raw;
         s.healthy_ &= committed[i] != 0;
     }
@@ -1093,6 +1143,71 @@ checkpoint_store checkpoint_store::assemble(std::vector<std::shared_ptr<storage_
         s.acquire_writers(s.members_);
     }
     return s;
+}
+
+byte_buffer checkpoint_store::log_fence() const
+{
+    return decode_descriptor(descriptor_).fence;
+}
+
+// A fence carries the identical native root forward. Check the descriptor
+// and every prepared shard, including those that assembly could reconstruct.
+// A cut can interrupt the final certificate phase. Finish only that phase,
+// under all leases, after the caller verified the complete predecessor.
+void checkpoint_store::verify_bank(std::uint64_t sequence, const byte_buffer& fence, bool finish)
+{
+    const auto bank = sequence % 2;
+    const auto devices = current_devices();
+    auto expected = decode_descriptor(descriptor_);
+    if (sequence != sequence_)
+    {
+        require(!finish && sequence == sequence_ - 1, errc::invalid, "unexpected checkpoint bank");
+        const auto prior = require_value(
+            read_certificate(*devices.front(), bank, true),
+            errc::corrupt,
+            "missing predecessor certificate"
+        );
+        expected.sequence = sequence;
+        expected.inline_payload = decode_descriptor(prior).inline_payload;
+        require(
+            !expected.inline_payload || *expected.inline_payload == payload_,
+            errc::corrupt,
+            "different native root"
+        );
+    }
+    expected.fence = fence;
+    const auto raw = encode_descriptor(expected);
+    const auto shards = encode_shards(config_, payload_);
+    std::vector<std::shared_ptr<storage_device>> missing;
+    for (std::uint32_t i = 0; i < devices.size(); ++i)
+    {
+        const auto& dev = devices[i];
+        require(
+            expected.inline_payload || read_shard(*dev, raw, i, expected) == shards[i],
+            errc::corrupt,
+            "invalid write log checkpoint preparation"
+        );
+        if (read_certificate(*dev, bank, true) != raw)
+        {
+            require(
+                finish && raw == descriptor_ && own_writers(members_),
+                errc::corrupt,
+                "incomplete write log checkpoint"
+            );
+            missing.push_back(dev);
+        }
+    }
+    if (!missing.empty())
+    {
+        auto cert = certificate(raw);
+        cert.resize(page_size);
+        for (const auto& dev : missing)
+        {
+            dev->write_durable(bank * bank_size, cert);
+        }
+        verify_bank(sequence, fence);
+        healthy_ = true;
+    }
 }
 
 // An invalid, nonblank certificate in every other bank could be a

@@ -96,6 +96,8 @@ int main(int argc, char** argv)
             {"write log media", write_log_media_tests},
             {"write log corruption", write_log_corruption_tests},
             {"write log cuts", write_log_cut_tests},
+            {"write log fence", write_log_fence_tests},
+            {"write log fence cuts", write_log_fence_cuts},
             {"store faults", store_faults},
             {"file zoned", file_zoned_tests},
             {"Linux guards", linux_guard_tests},

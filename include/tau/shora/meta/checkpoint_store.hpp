@@ -194,6 +194,15 @@ public:
 private:
     friend class paged_index;
     friend class stripe_array;
+    friend class write_log_fence;
+    static checkpoint_store select(
+        std::vector<std::shared_ptr<storage_device>> devices,
+        bool allow_writes,
+        bool allow_log
+    );
+    void commit_image(std::span<const std::uint8_t> payload, const byte_buffer* fence);
+    byte_buffer log_fence() const;
+    void verify_bank(std::uint64_t sequence, const byte_buffer& fence, bool finish = false);
     void audit_history() const;
 
     // True when a flush of metadata member `slot` also drains `data`'s earlier writes.

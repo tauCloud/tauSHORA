@@ -1,4 +1,5 @@
 #include <tau/shora/fs/shora_fs.hpp>
+#include <tau/shora/fs/write_log_fence.hpp>
 #include "../common/fs_growth.hpp"
 #include "../common/fs_roster.hpp"
 #include "commands.hpp"
@@ -248,6 +249,29 @@ void media(const invocation& in)
     require(result.clean(), errc::corrupt, "unresolved native media errors");
 }
 
+void log_transition(const invocation& in, const std::string& id, bool bind)
+{
+    const bool single = std::string_view(in.argv[4]) == "--single";
+    require(in.argc >= 7, errc::invalid, "expected two log files or --single FILE, then native members");
+    offline_set members(in, 6);
+    auto devices = open_zoned_members(members.paths, true);
+    write_log::devices logs{file_device::open(in.argv[single ? 5 : 4], true), nullptr};
+    if (!single)
+    {
+        logs[1] = file_device::open(in.argv[5], true);
+    }
+    if (bind)
+    {
+        using mode = write_log_fence::mode;
+        write_log_fence::bind(devices, id, logs, single ? mode::single : mode::mirror);
+    }
+    else
+    {
+        write_log_fence::detach(devices, id, logs);
+    }
+    std::cout << std::boolalpha << R"({"volume":)" << json_quote(id) << R"(,"bound":)" << bind << "}\n";
+}
+
 void filesystem(const invocation& in)
 {
     const std::string_view op = in.argv[2];
@@ -259,6 +283,15 @@ void filesystem(const invocation& in)
         std::cout << control_request(in.argv[3], args) << '\n';
         return;
     }
+    if (op == "log-create")
+    {
+        require(in.argc == 5, errc::invalid, "expected a new write log file and size in bytes");
+        const auto bytes = number(in.argv[4]);
+        require(bytes >= 6 * write_log::block_bytes, errc::bounds, "write log file too small");
+        const auto log = file_device::create(in.argv[3], bytes);
+        std::cout << R"({"identity":)" << json_quote(log->identity()) << R"(,"bytes":)" << bytes << "}\n";
+        return;
+    }
     if (op == "media")
     {
         media(in);
@@ -266,6 +299,11 @@ void filesystem(const invocation& in)
     }
     require(in.argc >= 5, errc::invalid, "expected a filesystem command and member list");
     const std::string id = in.argv[3];
+    if (op == "log-bind" || op == "log-detach")
+    {
+        log_transition(in, id, op == "log-bind");
+        return;
+    }
     if (op == "list" || op == "read")
     {
         bounded_output(in, id, op == "list");

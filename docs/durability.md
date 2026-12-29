@@ -6,8 +6,11 @@ page restates it for users and adds what failures do. Simulation backs every cla
 power-cut tests have not been run (see "Limits of the evidence").
 
 The [proposed durable write-back log](rfcs/0047-durable-write-back-log.md)
-has a standalone media library. No filesystem or CLI mount uses it.
-The HDD durability and volatile staging rules below are unchanged.
+supports [offline empty bindings](shorafs-operations.md#empty-write-log).
+While bound, the array refuses ordinary assembly, including read-only
+and degraded access. Keep every log leg until verified detach. No mount
+writes to the log. The HDD durability and volatile staging rules below
+apply to ordinary unbound arrays.
 
 ## Principles
 

@@ -31,6 +31,38 @@ distinguish destruction of every trace of a commit from a commit that never
 took place. See [RFC 0043](rfcs/0043-native-repair.md) and the
 [media fault tests](../tests/array/native_audit_test.cpp).
 
+## Empty write log
+
+[RFC 0047 stage 2](rfcs/0047-durable-write-back-log.md#hdd-fence-stage-2)
+is an offline compatibility test for Format 3 on a healthy native v9
+array in the write-back build. **Binding makes the entire array
+unavailable** until detach. This includes other volumes, read-only
+mounts, raw access, fsck, growth, repair and member replacement.
+There is no logged mount yet.
+
+```sh
+shora fs log-create log-a 33554432
+shora fs log-create log-b 33554432
+shora fs log-bind data log-a log-b a b c d
+shora fs log-detach data log-a log-b a b c d
+shora fs fsck data a b c d
+```
+
+Use new regular files on separate storage. The size is in bytes,
+excluding the file adapter headers, with a minimum of 24576. For a
+single log replace `log-a log-b` with `--single log-a` in both commands.
+There is no log-device redundancy in that mode. The adapters check
+identities and locks. The operator must ensure physical independence,
+disjoint storage and exclusive access across hosts.
+
+Finish all jobs, sync, unmount and stop other users first. Both
+transitions check the native media and the filesystem. After an
+interruption keep the array offline and repeat the same command with
+the same log files in the same order. Complete bind before detach.
+Detach requires all log copies at the original empty generation. There
+is no force option. Detach leaves the files intact. Use fresh files
+for a new binding.
+
 ## Low-memory inventory and range export
 
 For Format 3, `fs list` and `fs read` use the

@@ -704,6 +704,7 @@ public:
 
 private:
     friend class shora_fs;
+    friend class write_log_fence;
     friend class native_migration;
     friend class storage_pool;
     friend class block_volume;
@@ -1135,7 +1136,8 @@ private:
     struct audit_tag
     {
         native_media_audit& report;
-        bool repair;
+        bool repair = false;
+        bool log_transition = false;
     };
 
     stripe_array(audit_tag request, checkpoint_store store, std::vector<std::shared_ptr<zoned_device>> devices);

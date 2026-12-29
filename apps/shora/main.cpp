@@ -21,6 +21,8 @@ void print_help()
            "  fs admin SOCKET requests [begin]   Inspect a live request timing window or start a new one\n"
            "  fs admin SOCKET member-io          Read per-device operation times on Linux\n"
            "  fs admin SOCKET stripe-reads       Read RAID cache, prefetch and recovery counters\n"
+           "  fs log-create PATH BYTES   Create a blank write log file\n"
+           "  fs log-bind|log-detach ID (FILE FILE | --single FILE) MEMBERS...   Offline empty log only\n"
            "  fs media [--repair] MEMBERS...   Check or repair native replicas and data shards offline\n"
            "  fs list ID MEMBERS...   List Format 3 metadata with bounded namespace memory (JSON Lines)\n"
            "  fs read ID INO OFFSET BYTES MEMBERS...   Read an exact Format 3 range to standard output\n"

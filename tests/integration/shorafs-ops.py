@@ -11,8 +11,12 @@ import tempfile
 
 def exercise(bindir, array_format, version):
     with tempfile.TemporaryDirectory(prefix="shorafs-ops-") as root:
-        def run(*args, ok=True, program="shora"):
+        def run(*args, ok=True, program="shora", fenced=False):
             result = subprocess.run([bindir / program, *map(str, args)], cwd=root, capture_output=True, timeout=60)
+            if fenced:
+                assert result.returncode == 1 and b"write log required" in result.stderr, (args, result)
+                assert not result.stdout
+                return
             if result.returncode != (0 if ok else 1):
                 raise AssertionError((args, result.returncode, result.stdout, result.stderr))
             return result.stdout
@@ -20,9 +24,9 @@ def exercise(bindir, array_format, version):
         def fs(*args, **kwargs):
             return json.loads(run("fs", *args, **kwargs))
 
-        def snapshot():
+        def snapshot(extra=()):
             contents = []
-            for name in files:
+            for name in (*files, *extra):
                 with (Path(root) / name).open("rb") as f:
                     contents.append(hashlib.file_digest(f, "sha256").digest())
             return contents
@@ -70,6 +74,36 @@ def exercise(bindir, array_format, version):
             run("fs", "list", "data", *files, ok=False)
         assert snapshot() == before, "offline probes or no-op repair altered a member"
         target = ["grow", "data", "--metadata-pages", 128, "--zones", 9]
+        if array_format == 9 and version == 3:
+            logs = ["log-a", "log-b"]
+            for log in logs:
+                fs("log-create", log, 1 << 20)
+            run("fs", "log-bind", "data", *logs, *files[1:], ok=False)
+            assert snapshot() == before
+            assert fs("log-bind", "data", *logs, *files)["bound"]
+            (Path(root) / "block").write_bytes(bytes(4096))
+            run("native-member-create", "spare", 1, 16, 32, 4096)
+            bound = snapshot([*logs, "spare"])
+            for args in (("fs", "fsck", "data"), ("fs", "fsck", "data", "--repair"),
+                         ("fs", "list", "data"), ("fs", *target, "--apply"), ("fs", "media", "--repair"),
+                         ("native-read", "data", 0, 1), ("native-write", "data", 0, "block"),
+                         ("native-reset", "data", 0),
+                         ("native-replace", 0, "spare"), ("native-resume",),
+                         ("native-grow-volume", "data", 1), ("native-grow-pool", 1)):
+                run(*args, *files, fenced=True)
+            for flags in ([], ["--read-only"]):
+                # The assembly must refuse before trying to open /dev/fuse.
+                run("mount", "data", "absent", *flags, *files, program="shorafs", fenced=True)
+            run("check", "data", *files[1:], program="shorafs", fenced=True)
+            run("grow", "data", "--metadata-pages", 128, *files, program="shorafs", fenced=True)
+            run("fs", "log-detach", "data", *reversed(logs), *files, ok=False)
+            assert snapshot([*logs, "spare"]) == bound
+            assert not fs("log-detach", "data", *logs, *reversed(files))["bound"]
+            assert fs("fsck", "data", *files) == clean
+            fs("log-create", "single", 1 << 20)
+            for action in ("log-bind", "log-detach"):
+                assert fs(action, "data", "--single", "single", *files)["bound"] == (action == "log-bind")
+            before = snapshot()
         plan = fs(*target, *files)
         assert plan["changed"] and not plan["applied"]
         assert (plan["pool_zones"], plan["volume_zones"], plan["metadata_pages"]) == (8, 6, 96)
