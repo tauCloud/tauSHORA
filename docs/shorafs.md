@@ -438,6 +438,9 @@ slots cost additional metadata. The following slot examples and
 
 ### Linux kernel cache
 
+For new names, see the [small-file costs and benchmark](shorafs-small-files.md).
+Name caching helps repeated lookups. A first lookup of a distinct name can still miss.
+
 Add `--kernel-cache` before the members to try one-second name and
 attribute caching and retain regular file pages across opens.
 

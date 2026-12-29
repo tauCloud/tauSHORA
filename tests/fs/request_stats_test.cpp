@@ -241,7 +241,16 @@ void path_counters()
     fast.path.ns[static_cast<unsigned>(timing::phase::submit)] = 25;
     stats.record(request_op::write, slow);
     stats.record(request_op::write, fast);
+    stats.record(request_op::create, {10, 11, 15, 20, 34});
+    stats.record(request_op::create, {10, 0, 0, 0, 12, EINTR});
+    stats.record(request_op::release, fast);
     const auto json = summary(stats);
+    expect(json, "create_count", 2);
+    expect(json, "create_wait_ns", 12);
+    expect(json, "create_hold_ns", 14);
+    expect(json, "release_count", 1);
+    check(stats.snapshot(false, 0)->find("request_create") == std::string::npos, "metadata leaked into admin");
+    check(summary(request_stats{}).find("request_create") == std::string::npos, "metadata without path stats");
     expect(json, "write_path_close_ns", 20);
     expect(json, "write_worst_path_close_ns", 20);
     expect(json, "write_path_submit_ns", 25);

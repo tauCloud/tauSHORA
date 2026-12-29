@@ -14,11 +14,25 @@ import tarfile
 import tempfile
 import time
 
-from shorafs import mounted, require
+from shorafs import format_option, mounted, require
 
 protocol = import_module("shorafs-kernel-cache")
 prepare = import_module("shorafs-sync").prepare
-COUNT = 1024
+
+
+def prepare_large(binary, root, version):
+    members = [root / f"disk-{i}" for i in range(4)]
+
+    def run(*args):
+        subprocess.run(args, check=True, stdout=subprocess.DEVNULL, timeout=120)
+
+    for member in members:
+        run(binary / "shora", "native-member-create", member, "16", "12", "128", "4096")
+    run(binary / "shora", "native-array-create", "raid10", "small", "8",
+        "--format", "9", "--stripe-unit-kib", "64", *members)
+    run(binary / "shora", "native-volume-create", "files", "8", *members)
+    run(binary / "shorafs", "mkfs", "files", "--format", str(version), "--metadata-pages", "8192", *members)
+    return members
 
 
 def archive():
@@ -37,13 +51,19 @@ def archive():
 
 
 def exercise(binary, root, args):
-    members = prepare(binary, root, "raid10")
-    options = ["--kernel-cache", "--path-stats"]
+    if args.burst:
+        count, size = 20000, 4096
+        members = prepare_large(binary, root, args.format)
+        options = ["--path-stats"]
+    else:
+        count, size = 1024, 16384
+        members = prepare(binary, root, "raid10", args.format)
+        options = ["--kernel-cache", "--path-stats"]
     if args.stage:
         options.extend(["--stage", root / "stage", "4194304"])
     if args.pipeline_writes:
         options.append("--pipeline-writes")
-    files = {f"file-{i}": bytes([i % 251]) * 16384 for i in range(COUNT)}
+    files = {f"file-{i}": bytes([i % 251]) * size for i in range(count)}
     tree = archive()
     with tarfile.open(fileobj=io.BytesIO(tree)) as tar:
         expected = {**files, **{e.name: tar.extractfile(e).read() for e in tar if e.isfile()}}
@@ -70,7 +90,7 @@ def exercise(binary, root, args):
             start = time.perf_counter_ns()
             for name, data in files.items():
                 create(1, name, data)
-            measure("flat", COUNT, start)
+            measure("flat", count, start)
             start = time.perf_counter_ns()
             folders = {}
             with tarfile.open(fileobj=io.BytesIO(tree)) as tar:
@@ -81,11 +101,24 @@ def exercise(binary, root, args):
                     else:
                         parent, name = item.name.split("/")
                         create(folders[parent], name, tar.extractfile(item).read())
-            measure("tree", len(expected) - COUNT, start)
+            measure("tree", len(expected) - count, start)
             send(30, 1, bytes(16))  # FSYNCDIR
         counts = json.loads(trace.splitlines()[-1])
         n = counts["request_write_count"]
         require(n == len(expected) and not counts["request_write_errors"], "write count")
+        if args.burst:
+            require(not counts["budget_waits"] and counts["journal_transactions"] == 1, "early commit")
+            require(counts["commit_hard_bytes"] == 8 << 20, "large ring budget")
+            packets = {}
+            for line in trace.splitlines():
+                if line.startswith(b"packet "):
+                    _, op, total, *_ = line.split()
+                    packets[int(op)] = int(total)
+            require(packets[35] == packets[16] == packets[18] == n and packets[30] == 1, "packet totals")
+        else:
+            require(counts["commit_hard_bytes"] == 4 << 20, "small ring budget changed")
+        require(counts["request_create_count"] == counts["request_release_count"] == n, "metadata counts")
+        require(counts["inline_tails"] > n // 2, "resident tail extensions went through the queue")
         for field in ("wait_ns", "hold_ns", "path_submit_ns", "path_install_ns", "path_close_ns"):
             result[field[:-3] + "_us_per_write"] = counts["request_write_" + field] / n / 1000
         with protocol.dispatch(fs, members, "--kernel-cache", "--read-only") as send:
@@ -105,11 +138,14 @@ def exercise(binary, root, args):
             for name, data in files.items():
                 with (point / name).open("xb", buffering=0) as out:
                     require(out.write(data) == len(data), "short write")
-            measure("flat", COUNT, start)
+                    if name == "file-17":
+                        # A second process can read the complete first write before close or sync.
+                        require(subprocess.check_output(["cat", point / name]) == data, "invisible write")
+            measure("flat", count, start)
             start = time.perf_counter_ns()
             with tarfile.open(fileobj=io.BytesIO(tree)) as tar:
                 tar.extractall(point, filter="data")
-            measure("tree", len(expected) - COUNT, start)
+            measure("tree", len(expected) - count, start)
             require((point / "file-17").read_bytes() == files["file-17"], "read before sync")
             fd = os.open(point, os.O_DIRECTORY)
             try:
@@ -128,9 +164,15 @@ def exercise(binary, root, args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
+    format_option(parser)
     parser.add_argument("--dispatch", action="store_true")
+    parser.add_argument("--burst", action="store_true", help="20,000 direct 4 KiB writes on a large ring")
     parser.add_argument("--stage", action="store_true")
     parser.add_argument("--pipeline-writes", action="store_true")
     args = parser.parse_args()
+    if args.format == 4 and (args.stage or args.pipeline_writes):
+        parser.error("Format 4 requires ordinary writes")
+    if args.dispatch and args.burst:
+        os.environ["SHORAFS_DISPATCH_PROFILE"] = "1"
     with tempfile.TemporaryDirectory(prefix="shorafs-create-") as scratch:
         exercise(args.directory.resolve(), Path(scratch), args)

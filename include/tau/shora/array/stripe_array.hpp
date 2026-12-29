@@ -276,6 +276,7 @@ struct stripe_concurrency_stats
     // Installations that found an index page cold and released their locks to read it (R4): the
     // prefetch at admission missed it.
     std::uint64_t cold_retries = 0;
+    std::uint64_t inline_tails = 0; // indexed writes installed at admission without a member run
     // S1-12b: requests completed into staging, batches written, and of those the ones a FLUSH or FUA
     // forced. A FLUSH round forces the batches tagged at or below its target, waits for them, then
     // captures (4.4); `flush_rounds` is the most rounds one FLUSH took, and `flush_zone_rounds` the most
@@ -736,8 +737,8 @@ private:
         std::uint64_t generation = 0;
         zone_state state = zone_state::empty;
         std::uint32_t band = no_band;
-        // Once installed, immutable until replaced. A journal capture can retain
-        // the read view in O(1) while it validates scratch outside the zone lock.
+        // A retained snapshot or a scratch transfer requires an immutable
+        // view. Only an unshared tail may grow under the zone lock.
         std::shared_ptr<byte_buffer> tail_value;
 
         const byte_buffer& tail() const
@@ -921,7 +922,12 @@ private:
     };
     // The ticket's completion under L4 shared and its zone's lock.
     struct stage_transfer;
-    staged install(write_ticket& t, deferred_source source, stage_transfer& transfer);
+    staged install(
+        write_ticket& t,
+        deferred_source source,
+        stage_transfer& transfer,
+        std::span<const std::uint8_t> extension = {}
+    );
     struct prefetch_set;
     // Under the ticket's zone lock: what prefetch() reads, copied.
     prefetch_set prefetch_keys(const write_ticket& t) const;

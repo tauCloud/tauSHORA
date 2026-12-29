@@ -22,6 +22,14 @@ enum class request_op
     read,
     write,
     sync,
+    lookup,
+    getattr,
+    setattr,
+    create,
+    open,
+    release,
+    rename,
+    unlink,
     other
 };
 
@@ -194,6 +202,16 @@ class request_stats
         }
     };
 
+    // Lifetime-only metadata timing. Keep the read/write/sync admin
+    // windows and their acquisition counters independent.
+    struct metadata
+    {
+        std::uint64_t count = 0, wait = 0, hold = 0;
+    };
+
+    static constexpr std::array<std::string_view, 8>
+        names{"lookup", "getattr", "setattr", "create", "open", "release", "rename", "unlink"};
+    std::array<metadata, names.size()> metadata_{};
     using series = std::array<totals, 3>;
     std::mutex mutex_;
     series by_op_{};
@@ -251,6 +269,15 @@ public:
         {
             const std::scoped_lock lock(mutex_);
             const auto index = static_cast<std::size_t>(op);
+            if (op >= request_op::lookup)
+            {
+                auto& item = metadata_[index - static_cast<std::size_t>(request_op::lookup)];
+                const auto ready = sample.ready ? sample.ready : sample.end;
+                ++item.count;
+                item.wait += ready - sample.entered;
+                item.hold += sample.end - ready;
+                return;
+            }
             by_op_[index].add(sample);
             if (generation_)
             {
@@ -308,6 +335,12 @@ public:
     void append(std::ostream& out, bool transport = false) const
     {
         fields(out, by_op_, transport);
+        for (std::size_t i = 0; profile_ && i < names.size(); ++i)
+        {
+            const auto& item = metadata_[i];
+            out << ",\"request_" << names[i] << "_count\":" << item.count << ",\"request_" << names[i]
+                << "_wait_ns\":" << item.wait << ",\"request_" << names[i] << "_hold_ns\":" << item.hold;
+        }
     }
 };
 
@@ -322,7 +355,7 @@ struct request_timer
         , op(operation)
         , sample(initial)
     {
-        if (stats && stats->observed_)
+        if (stats && op < request_op::lookup && stats->observed_)
         {
             ++stats->active_;
         }
@@ -336,7 +369,7 @@ struct request_timer
         if (stats)
         {
             stats->record(op, sample);
-            if (stats->observed_)
+            if (op < request_op::lookup && stats->observed_)
             {
                 --stats->active_;
             }

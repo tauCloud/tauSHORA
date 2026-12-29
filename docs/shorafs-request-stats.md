@@ -58,8 +58,8 @@ member I/O engine is independent.
 All fields are integers. Prefix the suffixes below with `request_read_`,
 `request_write_` or `request_sync_`. The sync class covers fsync, fdatasync
 and directory fsync. A synchronous write stays in the write class and
-includes its internal durability work. Metadata calls, release, background
-maintenance and the final unmount sync have no independent samples here.
+includes its internal durability work. These windows exclude metadata,
+release, background maintenance and the final unmount sync.
 
 | Suffix | Meaning |
 | --- | --- |
@@ -91,7 +91,12 @@ The hint count measures attempts, including those that produced no hit.
 
 Use `--path-stats` in place of `--request-stats` for diagnostic runs.
 It includes the same lifetime counters and `requests begin` windows.
-The unprofiled JSON retains its existing fields. Each operation gains
+The unmount report also includes `request_OP_count`, `request_OP_wait_ns`
+and `request_OP_hold_ns` for lookup, getattr, setattr, create (including
+regular mknod), open, release, rename and unlink. Wait includes enrollment.
+Writable mounts add `inline_tails` (indexed tail writes installed at
+admission), `journal_transactions` and `commit_hard_bytes`.
+The unprofiled JSON retains its existing fields. Read, write and sync gain
 `intervening` and the phases below. Each also has a `worst_` field
 paired with the largest total callback time, including when that
 callback spent almost the entire interval waiting.

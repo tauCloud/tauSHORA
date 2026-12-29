@@ -112,14 +112,14 @@ struct sequence
     }
 };
 
-v9_rig seed(raid_layout layout)
+v9_rig seed(raid_layout layout, unsigned version = 3)
 {
     v9_rig base({layout, 4}, 12, 32_MiB, geometry);
     array_options options;
     options.journal_bytes = 4_MiB;
     auto a = base.create(8, unit, options);
     a->create_volume(volume, 8);
-    shora_fs fs(*a, volume, shora_fs::mode::format, 384, 3);
+    shora_fs fs(*a, volume, shora_fs::mode::format, 384, version);
     fs.create("log");
     fs.sync();
     return base;
@@ -173,29 +173,41 @@ void shared_sync(const v9_rig& base)
     );
 }
 
-void create_burst()
+void create_burst(unsigned version, bool large)
 {
-    v9_rig rig({raid_layout::raid10, 4}, 12, 32_MiB, geometry);
+    const unsigned count = large ? 20000 : 256;
+    const auto size = large ? 4_KiB : 16_KiB;
+    const auto stripes = count * size / 128_KiB;
+    const physical_geometry bigger{4096, 4096, 4096, 0, 0};
+    v9_rig rig({raid_layout::raid10, 4}, 12, large ? 128_MiB : 32_MiB, large ? bigger : geometry);
     const auto model = timed_members(rig);
-    auto a = rig.create(8, 64_KiB);
+    array_options options;
+    if (large)
+    {
+        options.commit_hard_bytes = 8_MiB;
+    }
+    auto a = rig.create(8, 64_KiB, options);
     a->create_volume(volume, 8);
-    shora_fs fs(*a, volume, shora_fs::mode::format, 384, 3);
+    shora_fs fs(*a, volume, shora_fs::mode::format, large ? 8192 : 384, version);
     const auto before = model->totals();
-    for (unsigned i = 0; i < 256; ++i)
+    for (unsigned i = 0; i < count; ++i)
     {
         const auto ino = fs.create("file" + std::to_string(i)).ino;
-        fs.write(ino, 0, byte_buffer(16_KiB, i));
+        fs.write(ino, 0, byte_buffer(size, i));
     }
     const auto io = model->totals() - before;
-    check(io.data_writes == 128 && !io.metadata_writes && !io.flushes, "sealed tails forced early publication");
+    check(a->concurrency_stats().inline_tails == count - stripes, "queued a resident tail extension");
+    check(io.data_writes == stripes * 4 && !io.metadata_writes && !io.flushes, "sealed tails forced early publication");
+    const auto prior = a->concurrency_stats().journal_transactions;
     fs.sync();
+    check(a->concurrency_stats().journal_transactions == prior + 1, "expected one shared journal commit");
     auto image = rig.fork(power_cut_policy::drop_all);
     auto recovered = image.open(false);
     shora_fs cold(*recovered, volume, shora_fs::mode::check);
-    for (unsigned i = 0; i < 256; ++i)
+    for (unsigned i = 0; i < count; ++i)
     {
         const auto file = cold.lookup("file" + std::to_string(i)).value();
-        check(cold.read(file.ino, 0, 16_KiB) == byte_buffer(16_KiB, i), "lost file after shared sync");
+        check(cold.read(file.ino, 0, size) == byte_buffer(size, i), "lost file after shared sync");
     }
 }
 
@@ -395,7 +407,11 @@ void shorafs_sync_tests()
             shared_sync(base);
         }
         scheduled_files();
-        create_burst();
+        for (auto version : {3U, 4U})
+        {
+            create_burst(version, false);
+            create_burst(version, true);
+        }
     }
 }
 
@@ -405,8 +421,10 @@ void shorafs_sync_cuts()
     {
         const auto base = seed(raid_layout::raid10);
         const auto sites = exercise(base, {}, true);
+        const auto history = seed(raid_layout::raid10, 4);
         const auto creates = create_cuts(base, {});
-        check(sites && creates, "empty sync trace");
+        const auto versioned = create_cuts(history, {});
+        check(sites && creates && versioned, "empty sync trace");
         for (auto kind :
              {fault_kind::crash_before,
               fault_kind::crash_after,
@@ -422,8 +440,12 @@ void shorafs_sync_cuts()
             {
                 create_cuts(base, fault_plan{event, kind, 511});
             }
+            for (std::size_t event = 0; event < versioned; ++event)
+            {
+                create_cuts(history, fault_plan{event, kind, 511});
+            }
         }
-        std::cout << "  " << creates << " small-file sites x 5 faults x 4 cache outcomes\n";
+        std::cout << "  " << creates + versioned << " small-file sites x 5 faults x 4 cache outcomes\n";
         std::cout << "  " << sites << " sync sites x 5 faults x 4 cache outcomes, healthy and degraded\n";
     }
 }

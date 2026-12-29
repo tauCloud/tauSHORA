@@ -1,4 +1,4 @@
-// Format 3 foreground cost. No tick, maintenance or explicit sync inside a file loop.
+// Single-client foreground cost, without FUSE, tick or maintenance.
 #include <tau/shora/device/timed_device.hpp>
 #include <tau/shora/fs/shora_fs.hpp>
 #include <tau/shora/io/engine.hpp>
@@ -19,14 +19,22 @@ constexpr auto volume = "files";
 constexpr unsigned members = 4, physical = 12, logical = 8;
 constexpr unsigned count = 1024;
 
+struct journal_io
+{
+    std::uint64_t writes = 0, bytes = 0;
+};
+
 struct trial
 {
     stripe_array& array;
     shora_fs& fs;
-    const timing_model* model;
+    const timing_model* model = nullptr;
+    const journal_io* journal = nullptr;
+    unsigned directories = 0;
 
     void measure(const char* label, unsigned n, auto operation) const
     {
+        const auto prior = journal ? *journal : journal_io{};
         const auto initial = array.concurrency_stats();
         const auto index = array.index_stats("fs/files");
         const auto work = fs.work_counters();
@@ -68,6 +76,23 @@ struct trial
         else
         {
             std::cout << ",,,,,";
+        }
+        if (directories)
+        {
+            std::cout << ',' << fs.format_version() << ',' << directories;
+            if (model)
+            {
+                const auto delta = model->totals() - before;
+                const auto writes = journal->writes - prior.writes;
+                const auto bytes = journal->bytes - prior.bytes;
+                std::cout << ',' << delta.data_write_bytes << ',' << writes << ',' << bytes << ','
+                          << delta.metadata_writes - writes << ',' << delta.metadata_write_bytes - bytes << ','
+                          << delta.fua_writes;
+            }
+            else
+            {
+                std::cout << ",,,,,,";
+            }
         }
         std::cout << '\n';
     }
@@ -132,22 +157,101 @@ void workload(stripe_array& array, const timing_model* model)
         }
     }
 }
-} // namespace
 
-int main(int argc, char** argv)
+// Measure the same short names and fanout as shorafs-create.py. A
+// separate barrier between phases keeps earlier work out of the next one.
+void matrix(
+    stripe_array& array,
+    const timing_model* model,
+    const journal_io& journal,
+    unsigned version,
+    unsigned n,
+    unsigned dirs
+)
 {
-    const bool files = argc == 2 && std::string_view(argv[1]) == "--files";
-    check(!per_request_durability && (argc == 1 || files), "usage in write-back mode: shora_fs_create [--files]");
-    std::cout << "backend,op,count,us_per_op,cpu_us_per_op,edits,scans,tail_hits,index_writes,waits,transactions,"
-                 "checkpoints,flush_ns,fua_ns";
-    for (auto name : io::path_timing::names)
+    array.create_volume(volume, logical);
+    shora_fs fs(array, volume, shora_fs::mode::format, 8192, version);
+    const trial run{array, fs, model, &journal, dirs};
+    std::vector<std::uint64_t> parents;
+    parents.reserve(dirs);
+    for (unsigned i = 0; i < dirs; ++i)
     {
-        std::cout << ',' << name << "_ns";
+        parents.push_back(fs.mkdir("d" + std::to_string(i)).ino);
     }
-    std::cout << ",data_writes,metadata_writes,flushes,reports,zone_commands\n";
+    const byte_buffer payload(4_KiB, 'x');
+    std::vector<std::string> names;
+    names.reserve(n);
+    for (unsigned i = 0; i < n; ++i)
+    {
+        names.push_back("f" + std::to_string(i));
+    }
+    const auto phase = [&](const char* label, auto operation)
+    { run.measure(label, n, [&](unsigned i) { operation(names[i], parents[i % dirs]); }); };
+    fs.sync();
+    phase("create", [&](const auto& name, auto parent) { fs.create(name, parent); });
+    fs.sync();
+    for (unsigned i = 0; i < n; ++i)
+    {
+        fs.unlink(names[i], parents[i % dirs]);
+    }
+    fs.sync();
+    const auto write = [&](const auto& name, auto parent)
+    {
+        const auto ino = fs.create(name, parent).ino;
+        fs.write(ino, 0, payload);
+    };
+    phase("write", write);
+    run.measure("barrier", 1, [&](unsigned) { fs.sync(); });
+    phase(
+        "stat",
+        [&](const auto& name, auto parent)
+        { check(fs.lookup(name, parent).value().size == payload.size(), "wrong size"); }
+    );
+    phase(
+        "read",
+        [&](const auto& name, auto parent)
+        {
+            const auto ino = fs.lookup(name, parent).value().ino;
+            check(fs.stat(ino) && fs.read(ino, 0, payload.size()) == payload, "bad read");
+            fs.touch_access(ino);
+        }
+    );
+    fs.sync();
+    phase("rename", [&](const auto& name, auto parent) { fs.rename(name, "r" + name, parent, parent); });
+    fs.sync();
+    phase("unlink", [&](const auto& name, auto parent) { fs.unlink("r" + name, parent); });
+    fs.sync();
+    phase(
+        "fsync",
+        [&](const auto& name, auto parent)
+        {
+            write(name, parent);
+            fs.sync();
+        }
+    );
+}
+
+void run(bool files, unsigned version = 3, unsigned n = 0, unsigned dirs = 0, unsigned budget = 4)
+{
+    constexpr physical_geometry large{4096, 4096, 4096, 0, 0};
+    const auto& shape = dirs ? large : geometry;
+    const auto metadata = dirs ? 128_MiB : 64_MiB;
     array_options options;
     options.schedule_reclamation = true;
     options.format_version = 9;
+    options.commit_hard_bytes = budget * 1_MiB;
+    journal_io journal;
+    const auto execute = [&](stripe_array& array, const timing_model* model)
+    {
+        if (dirs)
+        {
+            matrix(array, model, journal, version, n, dirs);
+        }
+        else
+        {
+            workload(array, model);
+        }
+    };
     if (files)
     {
         temp_directory scratch;
@@ -155,25 +259,74 @@ int main(int argc, char** argv)
         for (unsigned i = 0; i < members; ++i)
         {
             paths[i] = (scratch.path / std::to_string(i)).string();
-            file_zoned_device::create(paths[i], geometry, physical);
+            file_zoned_device::create(paths[i], shape, physical, metadata);
         }
         const auto disks = open_zoned_files(paths, true, true);
         options.io = std::make_shared<io::engine>(io::backend::threads);
         auto store = checkpoint_store::create(disks.metadata, layout, "create");
         stripe_array array(std::move(store), disks.data, logical, 64_KiB, false, options);
-        workload(array, nullptr);
+        execute(array, nullptr);
+        return;
     }
-    else
+    v9_rig rig(layout, physical, metadata, shape);
+    auto model = std::make_shared<timing_model>(members);
+    for (unsigned i = 0; i < members; ++i)
     {
-        v9_rig rig(layout, physical, 64_MiB, geometry);
-        auto model = std::make_shared<timing_model>(members);
-        for (unsigned i = 0; i < members; ++i)
-        {
-            auto disk = make_timed_member(model, i, rig.metadata.devices[i], rig.devices[i]);
-            rig.metadata.devices[i] = disk.metadata;
-            rig.devices[i] = disk.data;
-        }
-        auto array = rig.create(logical, 64_KiB, options);
-        workload(*array, model.get());
+        auto disk = make_timed_member(model, i, rig.metadata.devices[i], rig.devices[i]);
+        rig.metadata.devices[i] = disk.metadata;
+        rig.devices[i] = disk.data;
     }
+    auto array = rig.create(logical, 64_KiB, options);
+    const auto ring = array->journal_layout();
+    const auto first = checkpoint_store::media_size + ring.region_offset;
+    for (auto& device : rig.metadata.simulated)
+    {
+        device->observe_write = [&](auto offset, auto size)
+        {
+            if (offset >= first && offset < first + ring.region_bytes)
+            {
+                ++journal.writes;
+                journal.bytes += size;
+            }
+        };
+    }
+    execute(*array, model.get());
+}
+} // namespace
+
+int main(int argc, char** argv)
+{
+    const bool files = argc >= 2 && std::string_view(argv[1]) == "--files";
+    const auto first = files ? 2 : 1;
+    const bool all = argc == first + 2 && std::string_view(argv[first]) == "--matrix";
+    check(
+        !per_request_durability && (argc == first || all),
+        "usage in write-back mode: shora_fs_create [--files] [--matrix 4|8]"
+    );
+    std::cout << "backend,op,count,us_per_op,cpu_us_per_op,edits,scans,tail_hits,index_writes,waits,transactions,"
+                 "checkpoints,flush_ns,fua_ns";
+    for (auto name : io::path_timing::names)
+    {
+        std::cout << ',' << name << "_ns";
+    }
+    std::cout << ",data_writes,metadata_writes,flushes,reports,zone_commands";
+    if (all)
+    {
+        const std::string_view budget = argv[first + 1];
+        check(budget == "4" || budget == "8", "expected 4 or 8 MiB");
+        std::cout << ",format,dirs,data_bytes,journal_writes,journal_bytes,checkpoint_writes,checkpoint_bytes,fua\n";
+        for (auto version : {3U, 4U})
+        {
+            for (auto n : {1000U, 20000U})
+            {
+                for (auto dirs : {1U, 64U})
+                {
+                    run(files, version, n, dirs, budget == "4" ? 4 : 8);
+                }
+            }
+        }
+        return 0;
+    }
+    std::cout << '\n';
+    run(files);
 }

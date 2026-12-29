@@ -585,9 +585,12 @@ bool stripe_array::try_submit_write(
     try
     {
         operation::enter(*this);
-        // Taken before any lock (the pool has a lock of its own) and sized for the most it may need. A
-        // staged request writes into its zone's batch instead.
-        for (std::size_t m = 0; m < members && most != 0 && batch == 0; ++m)
+        // A fixed LBA cannot seal a stripe if the write ends before
+        // its boundary. Admission still checks the actual write pointer.
+        // An append with unknown position needs the worst-case buffers.
+        const bool seal =
+            relative == UINT64_MAX || bytes.size() >= stripe_size - relative * geometry_.block_size % stripe_size;
+        for (std::size_t m = 0; m < members && most && seal && batch == 0; ++m)
         {
             t->runs.push_back(sync_->runs.acquire(most));
         }
@@ -741,6 +744,26 @@ bool stripe_array::try_submit_write(
         const auto carried = tail.size();
         const auto total = carried + bytes.size();
         const auto full = total / stripe_size;
+        // No member I/O, earlier ticket or scratch transfer. Try the
+        // resident map edit under the locks already held. A cold or full
+        // overlay has changed nothing and takes the ordinary retry path.
+        if (update && !finish && !full && !r.first && !spool_)
+        {
+            const io::path_timing::scope timing(io::path_timing::phase::install);
+            queued = true; // as for a staged tail, failure now poisons
+            if (install(*t, deferred_source::resident, transfer, bytes) == staged::applied)
+            {
+                {
+                    const std::scoped_lock lock(sync_->pending);
+                    ++sync_->stats.inline_tails;
+                }
+                zone.unlock();
+                state.unlock();
+                end_tickets(t.release());
+                return true;
+            }
+            queued = false;
+        }
         // Only the first stripe can cross the boundary between a prior
         // tail and this request. Keep that fragment independent of r.last.
         byte_buffer joined;
@@ -1055,6 +1078,12 @@ bool stripe_array::try_submit_write(
     }
     catch (...)
     {
+        if (queued && t)
+        {
+            // An inline installation can fail after staging the map.
+            // Fence the array before another thread can capture it.
+            poisoned_ = true;
+        }
         if (new_tail && !queued)
         {
             release_tail(zones_[index]);
@@ -1770,7 +1799,12 @@ void stripe_array::install_ready(std::uint32_t index)
     }
 }
 
-stripe_array::staged stripe_array::install(write_ticket& t, deferred_source source, stage_transfer& transfer)
+stripe_array::staged stripe_array::install(
+    write_ticket& t,
+    deferred_source source,
+    stage_transfer& transfer,
+    std::span<const std::uint8_t> extension
+)
 {
     auto& r = zones_[t.zone];
     // The checksum overlay checks the committed stripe count, so the zone changes only after it. The map
@@ -1788,10 +1822,26 @@ stripe_array::staged stripe_array::install(write_ticket& t, deferred_source sour
     // slot the durable one does not reference (T2).
     auto& z = r.current;
     const auto before_length = z.tail().size();
-    const bool changes = !z.tail().empty() || !t.tail.empty();
+    const bool changes = !z.tail().empty() || !t.tail.empty() || !extension.empty();
     const auto full = t.sums.size();
     z.sealed = t.first + full;
-    z.replace_tail(std::move(t.tail));
+    if (extension.empty())
+    {
+        z.replace_tail(std::move(t.tail));
+    }
+    else
+    {
+        // New readers take their reference under this same lock. Keep
+        // any outstanding snapshot unchanged, including across a commit.
+        if (z.tail_value.use_count() != 1)
+        {
+            z.tail_value = std::make_shared<byte_buffer>(z.tail());
+        }
+        // The last snapshot may have ended on another thread without
+        // this lock. Order its reads before changing the bytes.
+        std::atomic_thread_fence(std::memory_order_acquire);
+        z.tail_value->insert(z.tail_value->end(), extension.begin(), extension.end());
+    }
     if (changes)
     {
         r.change_tail();

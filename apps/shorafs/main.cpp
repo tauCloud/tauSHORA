@@ -190,10 +190,14 @@ void callbacks<State>::request(fuse_req_t req, F fn, bool writes, interruption p
 {
     auto& state = *static_cast<State*>(fuse_req_userdata(req));
     auto* stats = op == cli::request_op::other ? nullptr : state.stats;
+    if (op >= cli::request_op::lookup && stats && !stats->profiling())
+    {
+        stats = nullptr;
+    }
     const auto entered = state.trace || stats ? monotonic_ns() : 0;
     cli::request_timer timer{stats, op, {entered, state.fair ? 0 : entered}};
     auto& sample = timer.sample;
-    const bool profile = stats && stats->profiling();
+    const bool profile = op < cli::request_op::lookup && stats && stats->profiling();
 #if FUSE_VERSION >= 318
     if (stats)
     {
@@ -340,7 +344,7 @@ void callbacks<State>::request(fuse_req_t req, F fn, bool writes, interruption p
             return;
         }
         state.start_trace(entered);
-        if constexpr (op == cli::request_op::other)
+        if constexpr (op >= cli::request_op::lookup)
         {
             fn(state);
         }
@@ -701,7 +705,7 @@ int client(int argc, char** argv)
 template <class State>
 void callbacks<State>::create_file(fuse_req_t req, fuse_ino_t parent, const char* name, mode_t mode, fuse_file_info* fi)
 {
-    request(
+    request<cli::request_op::create>(
         req,
         [&](State& state)
         {
@@ -960,7 +964,7 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
     };
     ops.lookup = [](fuse_req_t req, fuse_ino_t parent, const char* name)
     {
-        request(
+        request<cli::request_op::lookup>(
             req,
             [&](mount_state& state)
             {
@@ -984,10 +988,10 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
         );
     };
     ops.getattr = [](fuse_req_t req, fuse_ino_t ino, fuse_file_info*)
-    { request(req, [&](mount_state& state) { reply_attributes(state, req, ino); }); };
+    { request<cli::request_op::getattr>(req, [&](mount_state& state) { reply_attributes(state, req, ino); }); };
     ops.setattr = [](fuse_req_t req, fuse_ino_t ino, struct stat* st, int flags, fuse_file_info*)
     {
-        request(
+        request<cli::request_op::setattr>(
             req,
             [&](mount_state& state)
             {
@@ -1136,7 +1140,7 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
     };
     ops.open = [](fuse_req_t req, fuse_ino_t ino, fuse_file_info* fi)
     {
-        request(
+        request<cli::request_op::open>(
             req,
             [&](mount_state& state)
             {
@@ -1173,7 +1177,7 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
     };
     ops.release = [](fuse_req_t req, fuse_ino_t ino, fuse_file_info*)
     {
-        request(
+        request<cli::request_op::release>(
             req,
             [&](mount_state& state)
             {
@@ -1359,7 +1363,7 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
     ops.rename =
         [](fuse_req_t req, fuse_ino_t parent, const char* from, fuse_ino_t other, const char* to, unsigned flags)
     {
-        request(
+        request<cli::request_op::rename>(
             req,
             [&](mount_state& state)
             {
@@ -1431,7 +1435,7 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
     };
     ops.unlink = [](fuse_req_t req, fuse_ino_t parent, const char* name)
     {
-        request(
+        request<cli::request_op::unlink>(
             req,
             [&](mount_state& state)
             {
@@ -2395,6 +2399,14 @@ int main(int argc, char** argv)
             require(header.string() == "shoraFS", errc::corrupt, "missing shoraFS header");
             const auto version = header.u32();
             require(version >= 1 && version <= 4, errc::unsupported, "unknown shoraFS format");
+            // Large file-backed rings can coalesce more index keys
+            // before write admission forces a synchronous commit. Leave
+            // at least half the ring for framing and previous groups.
+            if (op == "mount" && !physical && !read_only && version >= 3
+                && source.journal_layout().region_bytes >= 16_MiB)
+            {
+                options.commit_hard_bytes = 8_MiB;
+            }
             if (version == 4)
             {
                 require(op == "mount", errc::unsupported, "Format 4 does not support growth or upgrade");
@@ -2566,6 +2578,11 @@ int main(int argc, char** argv)
                 {
                     std::cerr << R"(,"used":)" << p.used << R"(,"kept_history":)" << p.kept_history
                               << R"(,"reclaimable_history":)" << p.reclaimable_history;
+                }
+                if (frontend.stats && frontend.stats->profiling())
+                {
+                    std::cerr << R"(,"inline_tails":)" << io.inline_tails << R"(,"journal_transactions":)"
+                              << io.journal_transactions << R"(,"commit_hard_bytes":)" << options.commit_hard_bytes;
                 }
                 if (checkpoint_pages)
                 {

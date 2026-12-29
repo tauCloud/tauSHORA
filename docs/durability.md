@@ -188,7 +188,9 @@ Two timers and two size limits bound how long this usually lasts. None of them i
   checksums and one record per distinct pending index key. A seal retires its patch.
   Context patches and framing are checked separately when packing the transaction.
   In threaded mode the soft trigger is `commit_soft_bytes` (256 KiB). At
-  `commit_hard_bytes` (4 MiB), native data write admission waits for a commit.
+  `commit_hard_bytes` (4 MiB by default), native data write admission waits for a commit.
+  Writable shoraFS Format 3 and 4 mounts on file members use 8 MiB
+  when the journal region per member is at least 16 MiB.
   In inline mode the waiting thread runs it. Index-only edits retain their overlay limits.
 
 A commit flushes each data flush domain written since the last commit once, then writes the journal
@@ -217,12 +219,12 @@ volume issues no I/O and loses unflushed state, as power loss would.
 
 ### shoraFS small files
 
-For serialized Format 3 creates and single-extent first writes, recovery exposes a prefix
+For serialized Format 3 and 4 creates and single-extent first writes, recovery exposes a prefix
 of the edit order. Creation and the first write remain separate edits. An unsynced file
 can be absent, empty or complete. A successful file or directory sync covers every
-earlier edit. Correcting the pressure estimate can change which unsynced prefix survives
-and how much work reaches the next sync. It changes neither the recovery unit nor
-the rules for staged overwrites and multi-part writes.
+earlier edit. A larger [admission budget](shorafs-small-files.md) can retain more
+pending keys in memory, change which unsynced prefix survives and leave more work
+for the next sync. Staged overwrites and multi-part writes keep their existing rules.
 
 ### Translated block volumes
 

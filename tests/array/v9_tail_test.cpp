@@ -1,3 +1,4 @@
+#include <tau/shora/io/engine.hpp>
 #include "../support/cases.hpp"
 #include "../support/v9.hpp"
 
@@ -16,6 +17,108 @@ array_options inline_options()
     options.staging = false;
     options.journal_bytes = 4_MiB;
     return options;
+}
+
+std::unique_ptr<stripe_array> indexed_array(v9_rig& rig, const array_options& options)
+{
+    auto a = rig.create(2, 2048, options);
+    a->create_volume("v", 1);
+    a->create_index("v", "map", 16, 16, {});
+    return a;
+}
+
+// Ordinary reads copy the requested range under the zone lock. Retain
+// the actual snapshot instead, using an explicit instantiation here so
+// the array need not expose its private zone mapping to callers.
+std::shared_ptr<const byte_buffer> snapshot_tail(const stripe_array& array);
+
+template <auto snapshot>
+struct snapshot_reader
+{
+    friend std::shared_ptr<const byte_buffer> snapshot_tail(const stripe_array& array)
+    {
+        return (array.*snapshot)(0).tail_value;
+    }
+};
+template struct snapshot_reader<&stripe_array::snapshot>;
+
+void retained_tail()
+{
+    v9_rig rig({raid_layout::mirror, 2}, 6, 16_MiB, small);
+    auto a = indexed_array(rig, inline_options());
+    byte_buffer expected(sector, 11);
+    a->append(0, expected);
+    const auto reader = snapshot_tail(*a);
+    check(reader && *reader == expected, "reader took the original tail");
+    a->flush();
+    const auto commits = a->concurrency_stats().journal_transactions;
+    const stripe_array::index_update edit{"map", {}, {1}};
+    a->write_volume("v", 1, byte_buffer(sector, 22), {}, &edit);
+    check(a->concurrency_stats().inline_tails == 1, "resident indexed extension installed at admission");
+    check(*reader == expected, "indexed extension changed the retained tail");
+    a->flush();
+    check(a->concurrency_stats().journal_transactions == commits + 1, "commit the tail extension");
+    check(*reader == expected, "commit changed the retained tail");
+    expected.insert(expected.end(), sector, 22);
+    check(a->read_volume("v", 0, 2) == expected, "new reader missed the extension");
+}
+
+void queued_tail(bool seal)
+{
+    v9_rig rig({raid_layout::mirror, 2}, 6, 16_MiB, small);
+    auto options = inline_options();
+    options.io = std::make_shared<io::engine>(io::backend::simulated, 17);
+    auto a = indexed_array(rig, options);
+    // Leave a one-sector suffix in the earlier ticket, with or without
+    // a full stripe ahead of it. Only the synchronous write drives poll.
+    byte_buffer first((seal ? a->stripe_bytes() : 0) + sector, 31);
+    volume_request request;
+    request.op = volume_op::write;
+    request.data = first;
+    auto view = a->open_view();
+    view->submit(request);
+    check(!request.completed && a->report_volume_zone("v", 0).wp == 0, "earlier ticket still pending");
+    const stripe_array::index_update edit{"map", {}, {2}};
+    a->write_volume("v", first.size() / sector, byte_buffer(sector, 42), {}, &edit);
+    check(request.completed && request.result, "earlier ticket failed");
+    byte_buffer expected = first;
+    expected.insert(expected.end(), sector, 42);
+    const auto blocks = static_cast<std::uint32_t>(expected.size() / sector);
+    check(a->read_volume("v", 0, blocks) == expected, "indexed extension overtook the earlier ticket");
+    check(a->concurrency_stats().pipelined == 1, "indexed extension must join the zone FIFO");
+    a->flush();
+    auto cut = rig.fork(power_cut_policy::drop_all);
+    const auto cold = cut.open(false);
+    check(
+        cold->read_volume("v", 0, blocks) == expected && cold->index_context("map") == edit.context,
+        "lost queued data or index edit on restart"
+    );
+}
+
+void scratch_tail()
+{
+    v9_rig rig({raid_layout::mirror, 2}, 6, 16_MiB, small);
+    auto options = inline_options();
+    options.stripe_stage = std::make_shared<memory_device>(
+        std::make_shared<media_image>("scratch", 4_KiB),
+        std::make_shared<simulation_scheduler>()
+    );
+    auto a = indexed_array(rig, options);
+    byte_buffer expected(sector, 51);
+    a->append(0, expected);
+    const stripe_array::index_update edit{"map", {}, {3}};
+    a->write_volume("v", 1, byte_buffer(sector, 62), {}, &edit);
+    expected.insert(expected.end(), sector, 62);
+    check(a->read_volume("v", 0, 2) == expected, "live staged tail lost its prefix or extension");
+    check(options.stripe_stage->read(0, expected.size()) == expected, "scratch missed the indexed extension");
+    a->flush();
+    const auto stats = a->concurrency_stats();
+    check(
+        !stats.inline_tails && stats.stripe_stage_reads && !stats.stripe_stage_corrupt && !stats.stripe_stage_errors,
+        "commit must verify the queued scratch transfer"
+    );
+    auto cut = rig.fork(power_cut_policy::drop_all);
+    check(cut.open(false)->read_volume("v", 0, 2) == expected, "recover the extended tail without scratch");
 }
 
 void capacity_and_reuse()
@@ -219,6 +322,13 @@ void interrupted_checkpoint()
 
 void v9_tail_tests()
 {
+    retained_tail();
+    queued_tail(false);
+    queued_tail(true);
+    if (!per_request_durability)
+    {
+        scratch_tail();
+    }
     stale_slot();
     capacity_and_reuse();
     interrupted_checkpoint();
