@@ -584,6 +584,214 @@ void missing_sources(raid_config config)
     );
 }
 
+// Only leaves hold data checksums. Damage to a parent stops the walk
+// before it reaches them.
+void break_leaves(v9_rig& rig, unsigned copies)
+{
+    for (unsigned m = 0; m < copies; ++m)
+    {
+        for (const auto& [key, page] : rig.metadata.media[m]->pages)
+        {
+            const std::string_view bytes(reinterpret_cast<const char*>(page->data()), 64);
+            if (bytes.find("tauSHORA-index-page") == std::string_view::npos)
+            {
+                continue;
+            }
+            const auto payload = try_or_none([&] { return unframe(*page); });
+            if (!payload)
+            {
+                // Still damaged by an earlier step.
+                continue;
+            }
+            decoder d{*payload};
+            (void)d.string();
+            (void)d.u32();
+            (void)d.string();
+            (void)d.string();
+            (void)d.u32();
+            (void)d.u64();
+            if (!d.u8())
+            {
+                rig.metadata.media[m]->corrupt(key * unit + 137);
+            }
+        }
+    }
+}
+
+// Foreground writes share index nodes with the damaged pages. A repair
+// starts from the durable copy and must leave the pending edits alone.
+void newer_edits(raid_config config)
+{
+    v9_rig rig(config, 8, 32_MiB, geometry);
+    auto a = rig.create(6, unit);
+    const auto stripe = a->stripe_bytes();
+    std::map<std::uint32_t, byte_buffer> expected;
+    const auto write = [&](std::uint32_t zone, unsigned seed, bool fua)
+    {
+        const auto data = model(stripe, seed);
+        a->append(zone, data, fua);
+        auto& bytes = expected[zone];
+        bytes.insert(bytes.end(), data.begin(), data.end());
+    };
+    const auto verify = [&]
+    {
+        for (const auto& [zone, bytes] : expected)
+        {
+            const auto start = a->report_zones().at(zone).start;
+            check(a->read(start, bytes.size() / unit) == bytes, "repair kept newer edits");
+        }
+        check(!a->scrub_media().unrepairable, "every page keeps a source");
+    };
+    for (unsigned zone = 0; zone < 6; ++zone)
+    {
+        write(zone, zone, true);
+    }
+    a->checkpoint();
+    a->begin_maintenance(scrub, fast);
+    unsigned overlaps = 0;
+    for (unsigned i = 0; i < 1024 && a->maintenance_status(); ++i)
+    {
+        // The indexes are walked with the last zone. A foreground
+        // checkpoint also replaces pages, so damage them again just
+        // before each step until the walk has met them.
+        if (a->maintenance_status()->zone < 5 || overlaps == 2)
+        {
+            step(*a);
+            continue;
+        }
+        break_leaves(rig, 3);
+        for (unsigned zone = 0; zone < 5; ++zone)
+        {
+            write(zone, 100 + 5 * i + zone, false);
+        }
+        const auto before = a->maintenance_report().repaired_metadata;
+        step(*a);
+        overlaps += a->maintenance_report().repaired_metadata != before;
+    }
+    const auto report = a->maintenance_report();
+    const auto pages = report.counts.at(static_cast<std::size_t>(damage_kind::index_page));
+    check(
+        !a->maintenance_status() && report.resolved() && overlaps == 2 && report.repaired_metadata == pages,
+        "index pages repaired under writes"
+    );
+    verify();
+    a->flush();
+    a.reset();
+    rig.restart();
+    a = rig.open();
+    verify();
+}
+
+// Two valid copies of one map page disagree. Neither may replace the
+// other. The CRC-32C polynomial itself changes bits but no checksum.
+void conflicting_map(raid_config config)
+{
+    v9_rig rig(config, 8, 32_MiB, geometry);
+    auto a = rig.create(6, unit);
+    a->checkpoint();
+    auto& media = *rig.metadata.media[0];
+    std::vector<std::uint64_t> found;
+    for (const auto& [key, page] : media.pages)
+    {
+        const std::string_view bytes(reinterpret_cast<const char*>(page->data()), 64);
+        if (bytes.find("tauSHORA-native-page") != std::string_view::npos)
+        {
+            found.push_back(key * unit);
+        }
+    }
+    check(!found.empty(), "map pages reached");
+    for (auto offset : found)
+    {
+        auto page = media.read(offset, unit);
+        const auto sum = crc32c(page);
+        constexpr std::array<std::uint8_t, 5> polynomial{0xf1, 0x76, 0xec, 0x05, 0x01};
+        for (std::size_t i = 0; i < polynomial.size(); ++i)
+        {
+            page[2048 + i] ^= polynomial[i];
+        }
+        check(crc32c(page) == sum, "checksum preserved");
+        media.overwrite(offset, page);
+    }
+    rejects([&] { a->begin_maintenance(scrub, fast); });
+    const auto report = a->maintenance_report();
+    check(
+        !a->maintenance_status() && report.unrepairable && !report.repaired_metadata,
+        "conflicting map copies are never repaired"
+    );
+}
+
+// The final walk is the last chance to notice that no good map copy is
+// left. Then the job must fail instead of certifying its cached image.
+void source_lost_at_end(raid_config config)
+{
+    v9_rig base(config, 8, 32_MiB, geometry);
+    {
+        auto a = base.create(6, unit);
+        a->append(0, model(a->stripe_bytes(), 9), true);
+        a->checkpoint();
+    }
+    unsigned steps = 0;
+    for (const bool lose : {false, true})
+    {
+        v9_rig live(base);
+        auto a = live.open();
+        a->begin_maintenance(scrub, fast);
+        if (!lose)
+        {
+            for (; a->maintenance_status(); ++steps)
+            {
+                step(*a);
+            }
+            check(steps > 1 && a->maintenance_report().clean(), "reference scrub");
+            continue;
+        }
+        for (unsigned i = 1; i < steps; ++i)
+        {
+            step(*a);
+        }
+        check(a->maintenance_status().has_value(), "one step left");
+        break_pages(live, "tauSHORA-native-page", config.members);
+        try
+        {
+            step(*a);
+            check(false, "a lost map cannot be certified");
+        }
+        catch (const error& e)
+        {
+            check(e.code == errc::corrupt, "lost map reported");
+        }
+        const auto report = a->maintenance_report();
+        check(!report.resolved() && !report.repaired_metadata, "lost map earns no repair credit");
+    }
+}
+
+// The checkpoint that starts a job also replaces damaged map pages. A
+// bad write there leaves the old root and must not count as a repair.
+void damaged_start(raid_config config)
+{
+    v9_rig base(config, 8, 32_MiB, geometry);
+    base.create(6, unit)->checkpoint();
+    std::optional<std::size_t> event;
+    for (const bool fail : {false, true})
+    {
+        v9_rig live(base);
+        auto a = live.open();
+        break_pages(live, "tauSHORA-native-page", 1);
+        auto& dev = *live.metadata.simulated.back();
+        if (!fail)
+        {
+            dev.observe_write = [&](std::uint64_t, std::size_t) { event = live.metadata.scheduler->events - 1; };
+            a->begin_maintenance(scrub, fast);
+            check(event && a->maintenance_report().repaired_metadata, "map page replaced at start");
+            continue;
+        }
+        dev.silent = v9_device::damage{*event, 137};
+        rejects([&] { a->begin_maintenance(scrub, fast); });
+        const auto report = a->maintenance_report();
+        check(report.errors && !report.repaired_metadata, "failed start earns no repair credit");
+    }
+}
+
 void verify_metadata_cut(v9_rig& cold, const file_model& expected)
 {
     {
@@ -628,6 +836,10 @@ void metadata_repair_tests()
         unchanged_map(config);
         prepared_root(config);
         missing_sources(config);
+        newer_edits(config);
+        conflicting_map(config);
+        source_lost_at_end(config);
+        damaged_start(config);
         v9_rig rig(config, 8, 32_MiB, geometry);
         auto a = rig.create(6, unit);
         const auto expected = model(2 * a->stripe_bytes() + unit, 327);
