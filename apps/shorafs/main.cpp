@@ -8,6 +8,7 @@
 #include <tau/shora/fs/maintenance.hpp>
 #include <tau/shora/fs/read_ahead.hpp>
 #include <tau/shora/io/engine.hpp>
+#include "../common/scrub_json.hpp"
 #include "admin.hpp"
 #include "attributes.hpp"
 #include "band_close.hpp"
@@ -2485,6 +2486,10 @@ int main(int argc, char** argv)
             options.io = std::make_shared<io::engine>(physical ? io::backend::automatic : io::backend::threads);
         }
         stripe_array array(checkpoint_store::assemble(devices.metadata, writable), devices.data, options);
+        if (op == "check")
+        {
+            cli::scrub_diagnostics(std::cerr, array, argv[2], frontend.bounded);
+        }
         if (op == "mkfs" && format == 4)
         {
             require(array.format_version() == 9, errc::unsupported, "Format 4 requires native v9");

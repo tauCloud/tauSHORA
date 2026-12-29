@@ -983,6 +983,7 @@ void stripe_array::replay_journal(native_media_audit* report)
     {
         audit_journal(*report, found);
     }
+    replayed_end_ = found.merged.end_lsn;
     journal_loss_ = found.merged.loss;
     if (journal_loss_ && !options_.accept_journal_loss)
     {
@@ -1101,7 +1102,7 @@ void stripe_array::recovery_checkpoint()
     publish();
 }
 
-void stripe_array::scrub_tails() const
+void stripe_array::scrub_tails(scrub_report* report) const
 {
     // Zones whose tail changed since the durable checkpoint, starting from the referenced record.
     std::map<std::uint32_t, byte_buffer> replayed;
@@ -1109,7 +1110,12 @@ void stripe_array::scrub_tails() const
     {
         const auto& r = zones_[i];
         // Every member's copy of the referenced record, never compared with RAM bytes (N2).
-        auto base = r.referenced.length ? recover_tail(i, r.referenced, true) : byte_buffer{};
+        auto base = r.referenced.length ? recover_tail(i, r.referenced, true, report) : byte_buffer{};
+        if (report && r.referenced.length && base.empty())
+        {
+            report->complete &= !r.tail_changed;
+            continue;
+        }
         if (r.tail_changed)
         {
             replayed.emplace(i, std::move(base));

@@ -155,7 +155,12 @@ void native_maintenance_tests()
             ++band;
         }
         rig.media[0]->data->bytes[band * 32 * 512] ^= 1;
-        rejects([&] { finish_native_maintenance(*a); });
+        finish_native_maintenance(*a);
+        const auto report = a->maintenance_report();
+        check(
+            report.complete && report.errors == 1 && report.findings.front().member == 0 && !a->poisoned(),
+            "a media error completes scrub with a finding"
+        );
         a.reset();
         a = reopen_maintenance(rig);
         a->repair_zone(0);

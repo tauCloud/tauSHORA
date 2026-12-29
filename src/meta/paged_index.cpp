@@ -460,10 +460,15 @@ paged_index::index_node paged_index::read_node(
     const page_ref& r,
     std::uint8_t level,
     std::uint64_t prefix,
-    bool strict
+    bool strict,
+    scrub_report* report
 ) const
 {
     std::optional<index_node> node;
+    byte_buffer verified;
+    std::vector<std::uint32_t> bad;
+    bool conflict = false;
+    const auto offset = offset_ + static_cast<std::uint64_t>(r.slot) * page_size;
     const auto members = store_.config().members;
     // All replicas have the same checked page. Distribute cold metadata I/O
     // by logical path, which survives COW slot reuse. Scrub visits every copy.
@@ -474,12 +479,16 @@ paged_index::index_node paged_index::read_node(
         try
         {
             ++reads_;
-            auto bytes =
-                store_.read_auxiliary(member, offset_ + static_cast<std::uint64_t>(r.slot) * page_size, page_size);
+            auto bytes = store_.read_auxiliary(member, offset, page_size);
             auto candidate = decode(bytes, r, level, prefix);
             if (!node)
             {
                 node = candidate;
+                verified = std::move(bytes);
+            }
+            else if (verified != bytes)
+            {
+                conflict = true;
             }
             if (!strict)
             {
@@ -488,12 +497,34 @@ paged_index::index_node paged_index::read_node(
         }
         catch (const error&)
         {
-            if (strict)
+            if (report)
+            {
+                bad.push_back(member);
+            }
+            else if (strict)
             {
                 throw;
             }
         }
     }
+    if (report)
+    {
+        for (auto member : bad)
+        {
+            report->add({damage_kind::index_page, member, node && !conflict, offset});
+        }
+        if (conflict)
+        {
+            report->add({damage_kind::index_page, UINT32_MAX, false, offset});
+        }
+        if (!node || conflict)
+        {
+            // No trustworthy child links. Keep the siblings on the stack.
+            report->complete &= level == 0;
+            return {};
+        }
+    }
+    require(!conflict, errc::corrupt, "conflicting index replicas");
     return require_value(node, errc::unavailable, "no valid HDD copy of index page");
 }
 
@@ -914,14 +945,15 @@ void paged_index::apply(std::span<const index_change> input, std::optional<byte_
 std::uint64_t paged_index::visit_page(
     std::vector<page_visit>& pending,
     bool strict,
-    std::vector<std::uint64_t>& seen
+    std::vector<std::uint64_t>& seen,
+    scrub_report* report
 ) const
 {
     const auto [ref, level, prefix] = pending.back();
     auto mask = 1ULL << (ref.slot % 64);
     auto& word = seen[ref.slot / 64];
     require(!(word & mask), errc::corrupt, "index page is referenced more than once");
-    auto node = load(ref, level, prefix, strict);
+    auto node = report ? read_node(ref, level, prefix, true, report) : load(ref, level, prefix, strict);
     pending.pop_back();
     word |= mask;
     if (!level)
@@ -1056,7 +1088,7 @@ std::uint64_t paged_index::recover_leaves(std::span<page_visit> leaves) const
     return count;
 }
 
-bool paged_index::scrub_pages(scrub_cursor& cursor, std::size_t max_pages_per_step) const
+bool paged_index::scrub_pages(scrub_cursor& cursor, std::size_t max_pages_per_step, scrub_report* report) const
 {
     std::scoped_lock lock(mutex_);
     require(max_pages_per_step > 0, errc::invalid, "empty index scrub budget");
@@ -1070,6 +1102,10 @@ bool paged_index::scrub_pages(scrub_cursor& cursor, std::size_t max_pages_per_st
         cursor = {};
         cursor.owner_ = this;
         cursor.root_ = root_;
+        if (report)
+        {
+            cursor.report_ = *report;
+        }
         cursor.seen_.resize(bitmap_.size());
         if (root_.present())
         {
@@ -1078,17 +1114,28 @@ bool paged_index::scrub_pages(scrub_cursor& cursor, std::size_t max_pages_per_st
     }
     for (std::size_t i = 0; i < max_pages_per_step && !cursor.pending_.empty(); ++i)
     {
-        cursor.entries_ = checked_add(cursor.entries_, visit_page(cursor.pending_, true, cursor.seen_));
+        cursor.entries_ = checked_add(
+            cursor.entries_,
+            visit_page(cursor.pending_, true, cursor.seen_, report ? &cursor.report_ : nullptr)
+        );
     }
     if (!cursor.pending_.empty())
     {
         return false;
     }
-    require(
-        cursor.entries_ == entries_ && cursor.seen_ == bitmap_,
-        errc::corrupt,
-        "index allocation/root summary mismatch"
-    );
+    if (cursor.entries_ != entries_ || cursor.seen_ != bitmap_)
+    {
+        require(report, errc::corrupt, "index allocation/root summary mismatch");
+        if (cursor.report_.unrepairable == report->unrepairable)
+        {
+            cursor.report_.add({damage_kind::index_page, UINT32_MAX, false, offset_});
+        }
+        cursor.report_.complete = false;
+    }
+    if (report)
+    {
+        *report = std::move(cursor.report_);
+    }
     cursor = {};
     return true;
 }

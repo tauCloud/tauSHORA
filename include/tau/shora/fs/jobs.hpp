@@ -20,6 +20,7 @@ struct fs_job_status
     std::uint32_t zone = 0, zones = 0;
     std::uint64_t copied_bytes = 0;
     bool failed = false;
+    std::uint32_t repair_kib_per_second = 0;
 };
 
 // A non-owning view. The mount owner serializes each call with foreground
@@ -33,7 +34,7 @@ public:
     {
     }
 
-    void begin_scrub();
+    void begin_scrub(std::uint32_t repair_kib_per_second = 0);
     void begin_replacement(const std::map<std::uint32_t, stripe_replacement>& replacements);
     bool step(std::size_t max_bytes = 1_MiB);
     void pause(bool paused);

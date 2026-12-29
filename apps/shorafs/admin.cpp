@@ -3,6 +3,7 @@
 #include <tau/shora/device/linux_zoned.hpp>
 #include "../common/fs_growth.hpp"
 #include "../common/fs_roster.hpp"
+#include "../common/scrub_json.hpp"
 #include "member_stats.hpp"
 #include "request_stats.hpp"
 
@@ -101,9 +102,10 @@ std::string fs_admin::status()
     std::ostringstream out;
     out << std::boolalpha << R"({"volume":)" << json_quote(volume_) << R"(,"fs_format":)" << fs_.format_version()
         << R"(,"roster":)" << roster_json(array_.group_info()) << R"(,"job":)" << json_quote(name) << R"(,"paused":)"
-        << job.paused << R"(,"enrolling":)" << job.enrolling << R"(,"writable":)" << job.writable << R"(,"failed":)"
-        << job.failed << R"(,"zone":)" << job.zone << R"(,"zones":)" << job.zones << R"(,"copied_bytes":)"
-        << job.copied_bytes << R"(,"volume_zones":)" << zones.size() << R"(,"capacity_bytes":)"
+        << job.paused << R"(,"repair_kib_per_second":)" << job.repair_kib_per_second << R"(,"enrolling":)"
+        << job.enrolling << R"(,"writable":)" << job.writable << R"(,"failed":)" << job.failed << R"(,"zone":)"
+        << job.zone << R"(,"zones":)" << job.zones << R"(,"copied_bytes":)" << job.copied_bytes << R"(,"volume_zones":)"
+        << zones.size() << R"(,"capacity_bytes":)"
         << checked_mul(zones.size(), checked_mul(zones.front().capacity, array_.block_size()))
         << R"(,"metadata_pages":)" << index.total_pages << R"(,"dirty":)" << staging.dirty << R"(,"drained":)"
         << staging.drained << R"(,"live_bytes":)" << stats.live << R"(,"used_bytes":)" << stats.used
@@ -150,8 +152,9 @@ std::string fs_admin::command(const std::vector<std::string>& args)
         return std::move(*report);
     }
     const bool replace = op == "replace";
-    require(replace ? args.size() == 4 : op == "grow" || args.size() == 2, errc::invalid, "invalid argument count");
-    require(op == "status" || fs_.writable(), errc::read_only, "read-only filesystem");
+    const bool repair = op == "scrub-repair";
+    require(op == "grow" || args.size() == (replace ? 4U : repair ? 3U : 2U), errc::invalid, "invalid argument count");
+    require(op == "status" || op == "scrub-report" || fs_.writable(), errc::read_only, "read-only filesystem");
 
     // Resolve and open the candidate outside the guard. Its path may
     // traverse a FUSE mount. The array checks membership under the guard.
@@ -166,6 +169,12 @@ std::string fs_admin::command(const std::vector<std::string>& args)
     {
         return status();
     }
+    if (op == "scrub-report")
+    {
+        const auto report = array_.maintenance_report();
+        const auto owners = fs_.affected_files(report);
+        return scrub_json(report, &owners);
+    }
     if (op == "grow")
     {
         const growth_request request{std::span(args).subspan(2)};
@@ -178,9 +187,16 @@ std::string fs_admin::command(const std::vector<std::string>& args)
         jobs_.begin_replacement(targets);
         active_ = true;
     }
-    else if (op == "scrub")
+    else if (op == "scrub" || repair)
     {
-        jobs_.begin_scrub();
+        std::uint32_t rate = 0;
+        if (repair)
+        {
+            const auto* end = args[2].data() + args[2].size();
+            const auto [ptr, ec] = std::from_chars(args[2].data(), end, rate);
+            require(ec == std::errc{} && ptr == end && rate, errc::invalid, "expected a positive KiB/s rate");
+        }
+        jobs_.begin_scrub(rate);
         active_ = true;
     }
     else if (op == "cancel")
@@ -261,7 +277,7 @@ void fs_admin::run(std::stop_token stop)
             {
                 server_->poll();
             }
-            if (active_)
+            if (active_ && array_.maintenance_delay().count() == 0)
             {
                 const auto guard = maintenance_.acquire();
                 try

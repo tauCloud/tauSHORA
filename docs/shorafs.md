@@ -310,6 +310,14 @@ On a read-only mount, file and directory `fsync` check that the session
 is live and succeed without publishing a transaction. There are no dirty
 writes in that session. This does not flush any other writer.
 
+### Locating damage
+
+Without a write log or pending rebuild, `shorafs check` and `shora fs fsck` first
+scrub the whole array. On damage they write JSON to standard error, then run the usual
+filesystem check. The exit status still reflects that check. A readable file
+can have a damaged replica. See [mounted scrub](shorafs-operations.md#mounted-jobs)
+for the same report on a live volume.
+
 ### Checking or mounting a large Format 3 namespace read-only
 
 ```sh

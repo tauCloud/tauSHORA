@@ -5,10 +5,12 @@ Status: implemented experiment. Exact validation runs are listed in
 
 ## Persistent progress
 
-Native checkpoints may carry a `tauSHORA-native-maintenance` version-1 suffix
+Native checkpoints may carry a `tauSHORA-native-maintenance` version-3 suffix
 containing the operation (`scrub` or `rebalance`), membership epoch, next logical
-zone and pause flag. A maintenance suffix and a member-rebuild suffix are mutually
-exclusive in the active state. Decoding validates the kind, epoch, zone range and pause encoding.
+zone and pause flag. Scrub also saves the per-member repair rate, counts
+and up to 64 findings with completed-zone progress. The entire suffix fits in 4 KiB. A maintenance suffix
+and a member-rebuild suffix are mutually exclusive in the active state.
+Decoding validates the kind, epoch, zone range and pause encoding.
 Pool growth is rejected while a job is active. Member replacement instead
 preempts maintenance after persisting its enrollment intent, so a failed member
 cannot strand the array behind a maintenance job that cannot checkpoint.
@@ -58,9 +60,39 @@ writable members to checkpoint progress. Before completing the last zone, a
 scrub job also verifies each reachable page of every native-owned index on every
 member, bypassing the read cache. Each step visits at most
 `max(1, max_bytes / 4096)` pages of one tree. A changed root restarts that tree;
-reopening resumes at the durable zone boundary. A failed step poisons the current array
-object and retains the last durable job state. Reopen, repair the fault using the
-existing repair API, then resume or cancel.
+reopening resumes at the durable zone boundary. An invalidated scan drops its
+tentative findings. Media errors accumulate in `maintenance_report()` while
+independent checks continue. A failed publication still poisons the array.
+Completion drops the suffix and retains the report in memory until the next
+job or reassembly. Save the JSON printed by the completing command. It exits
+nonzero for unresolved damage, an abandoned repair or incomplete coverage.
+
+## Repairing sealed stripes
+
+Repair uses the scrub cursor to qualify a whole band before reserving one
+relocation spare. Clean bands and bands with any unrecoverable stripe stay
+in place. For each copy step, reread the source against its write pointers
+and protected checksums. Decode with bad shards absent, check the surviving
+redundancy, and compare every regenerated physical shard with its stored CRC
+before writing. A new unrecoverable error abandons scratch. Changes to the
+source band, generation or sealed count invalidate the work as for relocation.
+
+Write sequentially with the existing durable stripe writer and compare
+readback on every member. Close the spare between quanta. A second stepped
+pass requires every destination shard to verify without reconstruction.
+Install the replacement and advance the cursor in one protected checkpoint.
+The checkpoint's data barriers and page verification precede its certificate.
+Until that checkpoint commits the old band retains durable ownership. A cut
+leaves either the old mapping and an unfinished zone to rescan, or the new
+mapping and a released old band. In either case only an unowned, unpinned
+band can be reset. No copy cursor authorizes promotion after reopening.
+
+Each repair copy step writes at most one stripe unit per member. A positive
+rate in KiB/s charges that unit before each step, including the first after
+reopening. There is no accumulated credit. A call before the deadline returns
+without copying. The CLI waits outside the array locks and the mount skips
+the step until due. Scan, readback and checkpoint traffic are outside the
+rewrite rate. Zero selects a reporting scrub in the library.
 
 ## Relocation and promotion
 
@@ -92,11 +124,12 @@ does not invalidate a translated volume's logical address map.
 ## CLI and VM frontend
 
 ```
-taushora native-job-start scrub|rebalance FILE...
-taushora native-job-step FILE...
-taushora native-job-pause FILE...
-taushora native-job-resume FILE...
-taushora native-job-cancel FILE...
+shora native-job-start scrub|rebalance FILE...
+shora native-job-start repair KIB_PER_SEC FILE...
+shora native-job-step FILE...
+shora native-job-pause FILE...
+shora native-job-resume FILE...
+shora native-job-cancel FILE...
 ```
 
 Inspection reports the separate `maintenance` object. `native-job-step` keeps the

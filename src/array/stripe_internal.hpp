@@ -17,6 +17,29 @@
 // Internal to src/array; not a public header.
 namespace tau::shora
 {
+inline bool possible_journal_suffix(
+    const byte_buffer& bytes,
+    const journal_format::journal_descriptor& descriptor,
+    std::uint64_t next
+)
+{
+    // RFC 0023 4.2. Unused space can contain an older epoch's
+    // payload. For an invalid header require two independent matches
+    // so corruption of one identity field cannot mask the last write.
+    decoder d{bytes};
+    (void)d.u64();
+    (void)d.u64();
+    bool same = true;
+    for (auto byte : descriptor.incarnation)
+    {
+        same &= byte == d.u8();
+    }
+    const auto epoch = d.u64();
+    const auto lsn = d.u64();
+    const auto matches = same + (epoch == descriptor.epoch) + (lsn == next);
+    return matches == 3 || (matches == 2 && !journal_format::decode_header(bytes));
+}
+
 // Largest single member transfer and per-member copy budget.
 inline constexpr std::size_t max_io = 1_MiB;
 inline constexpr std::size_t member_transfer = 2_MiB;
@@ -282,6 +305,7 @@ struct stripe_array::zone_runtime
                 .version = current.tail_version,
                 .length = static_cast<std::uint32_t>(current.tail().size()),
                 .checksum = crc32c(current.tail()),
+                .stripe = static_cast<std::uint32_t>(current.sealed),
                 .slot = current.tail_slot,
             };
             tail_changed = false;

@@ -1,0 +1,523 @@
+#include <tau/shora/fs/jobs.hpp>
+#include "../support/cases.hpp"
+#include "../support/v9.hpp"
+
+#include <bit>
+#include <random>
+#include <thread>
+
+namespace tau::shora::test
+{
+namespace
+{
+constexpr physical_geometry geometry{4096, 32, 28, 0, 0};
+constexpr std::uint64_t unit = 4096;
+constexpr auto band_bytes = geometry.zone_blocks * geometry.block_size;
+constexpr auto scrub = stripe_maintenance_kind::scrub;
+constexpr auto fast = 1U << 20;
+constexpr std::array configs{
+    raid_config{raid_layout::raid10, 4},
+    raid_config{raid_layout::raid5, 4},
+    raid_config{raid_layout::raid6, 4},
+    raid_config{raid_layout::stripe, 4}
+};
+
+byte_buffer model(std::size_t bytes, unsigned seed)
+{
+    std::mt19937 rng(seed);
+    byte_buffer result(bytes);
+    for (auto& b : result)
+    {
+        b = static_cast<std::uint8_t>(rng());
+    }
+    return result;
+}
+
+void damage(v9_rig& rig, std::uint32_t band, unsigned stripe, unsigned mask)
+{
+    for (unsigned m = 0; m < rig.media.size(); ++m)
+    {
+        if ((mask >> m) & 1U)
+        {
+            rig.media[m]->corrupt(band * band_bytes + std::uint64_t{stripe} * unit + 73);
+        }
+    }
+}
+
+void step(stripe_array& a)
+{
+    std::this_thread::sleep_for(a.maintenance_delay());
+    a.step_maintenance(unit);
+}
+
+scrub_report finish(stripe_array& a)
+{
+    for (unsigned i = 0; i < 256 && a.maintenance_status(); ++i)
+    {
+        step(a);
+    }
+    check(!a.maintenance_status() && !a.poisoned(), "scrub repair did not finish");
+    return a.maintenance_report();
+}
+
+void erasures(raid_config config)
+{
+    v9_rig base(config, 5, 16_MiB, geometry);
+    const auto expected = model(3ULL * config.data_members() * unit + unit, 43);
+    {
+        auto a = base.create(4, unit);
+        a->append(0, expected, true);
+        a->checkpoint();
+    }
+    for (unsigned mask = 1; mask < 16; ++mask)
+    {
+        v9_rig live(base);
+        auto a = live.open();
+        const auto source = a->zone_bands()[0];
+        damage(live, source, 1, mask);
+        const auto count = static_cast<unsigned>(std::popcount(mask));
+        const bool possible = config.layout == raid_layout::raid10 ? !(mask & (mask >> 2)) : count <= config.parity();
+        a->begin_maintenance(scrub, fast);
+        const auto report = finish(*a);
+        check(
+            report.complete && report.errors == count && report.stripes == 3 && report.resolved() == possible,
+            "one outcome per damaged shard"
+        );
+        check(
+            (source != a->zone_bands()[0]) == possible && report.repaired_zones == static_cast<unsigned>(possible)
+                && report.repaired_shards == (possible ? count : 0) && report.unrepairable == (possible ? 0 : count),
+            "relocate only verified bands"
+        );
+        if (!possible)
+        {
+            check(a->scrub_media().unrepairable == count, "unrecoverable source unchanged");
+            for (const auto& dev : live.media)
+            {
+                check(
+                    std::ranges::count_if(dev->zones, [](const auto& z) { return z.wp != 0; }) == 1,
+                    "no scratch written for a rejected band"
+                );
+            }
+            continue;
+        }
+        a.reset();
+        live.restart();
+        a = live.open();
+        const auto promoted = a->zone_bands();
+        check(
+            a->scrub_media().clean() && a->read(0, expected.size() / unit) == expected,
+            "all copies and tail verify on cold assembly"
+        );
+        a->begin_maintenance(scrub, fast);
+        check(finish(*a).clean() && a->zone_bands() == promoted, "a repeated repair leaves clean bands alone");
+    }
+}
+
+void mixed_bands()
+{
+    // One spare, rotating parity. Zone zero has both a repairable erasure
+    // and a lost stripe. The following bands must still make progress.
+    v9_rig rig(configs[1], 6, 16_MiB, geometry);
+    const auto data = model(22ULL * 3 * unit, 13);
+    std::vector<std::uint32_t> before;
+    {
+        stripe_array array(rig.metadata.create(), rig.devices, 5, unit, true);
+        for (unsigned z = 0; z < 5; ++z)
+        {
+            array.append(z, data, true);
+        }
+        before = array.zone_bands();
+        damage(rig, before[0], 0, 1);
+        damage(rig, before[0], 1, 3);
+        for (unsigned z = 1; z < 5; ++z)
+        {
+            for (unsigned s = 0; s < 22; ++s)
+            {
+                damage(rig, before[z], s, 1U << ((s + 3) % 4));
+            }
+        }
+        array.begin_maintenance(scrub, fast);
+        for (unsigned n = 0; n < 256 && array.maintenance_status()->zone < 4; ++n)
+        {
+            step(array);
+        }
+        check(array.maintenance_status()->zone == 4, "durable progress through a full report");
+    }
+    rig.restart();
+    auto a = rig.open();
+    check(a->maintenance_report().repaired_shards == 66, "repair totals survive a restart beyond the detail cap");
+    const auto r = finish(*a);
+    check(
+        r.complete && !r.resolved() && r.findings.size() == scrub_report::limit && r.errors == 91 && r.unrepairable == 2
+            && r.repaired_shards == 88 && r.repaired_zones == 4
+            && r.counts[static_cast<std::size_t>(damage_kind::parity)] == 89,
+        "rotating parity and exact counts beyond the cap"
+    );
+    check(a->zone_bands()[0] == before[0] && a->scrub_media().errors == 3, "leave the whole lost band alone");
+    for (unsigned z = 1; z < 5; ++z)
+    {
+        check(a->read(a->report_zones()[z].start, data.size() / unit) == data, "all repaired bands match");
+    }
+}
+
+void interrupted_copy(raid_config config, bool destination)
+{
+    v9_rig rig(config, 5, 16_MiB, geometry);
+    auto a = rig.create(4, unit);
+    const auto expected = model(3 * a->stripe_bytes(), 227);
+    a->append(0, expected, true);
+    const auto source = a->zone_bands()[0];
+    damage(rig, source, 1, 1);
+    a->begin_maintenance(scrub, fast);
+    for (unsigned n = 0; n < 5; ++n)
+    {
+        step(*a);
+    }
+    const auto& zones = rig.media[0]->zones;
+    const auto spare = std::ranges::find_if(zones, [](const auto& z) { return z.wp == unit; });
+    check(spare != zones.end() && a->zone_bands()[0] == source, "only the first stripe is copied");
+    if (destination)
+    {
+        damage(rig, static_cast<std::uint32_t>(spare - zones.begin()), 0, 1);
+    }
+    else
+    {
+        // The second stripe became unreadable after the successful preflight.
+        damage(rig, source, 1, 6);
+    }
+    const auto report = finish(*a);
+    check(
+        report.failed_zones == 1 && !report.resolved() && !report.repaired_zones && a->zone_bands()[0] == source,
+        "a second failure cannot promote scratch"
+    );
+    if (!destination)
+    {
+        check(report.unrepairable == 3, "new source failures reported");
+        damage(rig, source, 1, 6);
+    }
+    a->begin_maintenance(scrub, fast);
+    check(
+        finish(*a).resolved() && a->read(0, expected.size() / unit) == expected && a->scrub_media().clean(),
+        "retry after abandoning a damaged copy"
+    );
+}
+
+void bounded_steps(raid_config config)
+{
+    v9_rig rig(config, 5, 16_MiB, geometry);
+    const auto io = std::make_shared<native_io_counts>();
+    for (auto& dev : rig.devices)
+    {
+        dev = std::make_shared<counted_zoned_device>(dev, io);
+    }
+    auto a = rig.create(4, unit);
+    const auto expected = model(3 * a->stripe_bytes(), 57);
+    a->append(0, expected, true);
+    const auto source = a->zone_bands()[0];
+    damage(rig, source, 0, 1);
+    for (bool reject : {true, false})
+    {
+        a->begin_maintenance(scrub, fast);
+        std::size_t copied = 0;
+        for (unsigned n = 0; n < 128 && a->maintenance_status(); ++n)
+        {
+            *io = {};
+            if (reject)
+            {
+                // Fail the immediate readback, after source verification.
+                io->before_write = [&] { io->bad_shard = true; };
+            }
+            step(*a);
+            check(
+                io->written <= config.members * unit && io->written + io->read <= 3ULL * config.members * unit
+                    && io->largest <= unit && io->commands <= config.members,
+                "one relocation quantum per step"
+            );
+            copied += io->written;
+        }
+        const auto r = a->maintenance_report();
+        check(
+            r.complete && r.resolved() != reject && r.failed_zones == static_cast<unsigned>(reject),
+            "readback failure leaves the source available for retry"
+        );
+        if (reject)
+        {
+            check(copied && a->zone_bands()[0] == source, "failed readback prevents publication");
+        }
+        else
+        {
+            check(
+                copied == 3ULL * config.members * unit && a->read(0, expected.size() / unit) == expected,
+                "successful repair writes exactly one band"
+            );
+        }
+    }
+}
+
+void pacing()
+{
+    using namespace std::chrono_literals;
+    v9_rig rig(configs[1], 5, 16_MiB, geometry);
+    auto a = rig.create(4, unit);
+    const auto data = model(3 * a->stripe_bytes(), 17);
+    a->append(0, data, true);
+    damage(rig, a->zone_bands()[0], 1, 8);
+    a->begin_maintenance(scrub, 100);
+    a->pause_maintenance(true);
+    a.reset();
+    rig.restart();
+    a = rig.open();
+    check(
+        a->maintenance_status()->repair_kib_per_second == 100 && a->maintenance_status()->paused,
+        "rate and pause survive restart"
+    );
+    a->pause_maintenance(false);
+    const auto start = std::chrono::steady_clock::now();
+    a->step_maintenance();
+    a->step_maintenance();
+    check(a->maintenance_delay() > 0ns, "no burst immediately after reopening");
+    check(a->read(0, data.size() / unit) == data, "foreground read while throttled");
+    check(finish(*a).repaired_shards == 1, "paced parity repair");
+    check(std::chrono::steady_clock::now() - start >= 120ms, "all three copied units charged to rate");
+}
+
+void invalidation()
+{
+    v9_rig rig(configs[1], 5, 16_MiB, geometry);
+    auto a = rig.create(4, unit);
+    auto data = model(3 * a->stripe_bytes(), 17);
+    a->append(0, data, true);
+    damage(rig, a->zone_bands()[0], 0, 1);
+    a->begin_maintenance(scrub, fast);
+    a->step_maintenance();
+    step(*a);
+    step(*a);
+    const auto more = model(a->stripe_bytes(), 48);
+    a->append(0, more, true);
+    data.insert(data.end(), more.begin(), more.end());
+    const auto report = finish(*a);
+    check(
+        report.resolved() && report.repaired_shards == 1 && report.stripes == 4,
+        "restart a changed source with one spare"
+    );
+    check(a->read(0, data.size() / unit) == data && a->scrub_media().clean(), "foreground append survives repair");
+}
+
+using file_model = std::map<std::string, byte_buffer>;
+
+void verify_files(stripe_array& a, const file_model& expected)
+{
+    const shora_fs fs(a, "files", shora_fs::mode::check);
+    check(fs.entry_count() == expected.size(), "no lost or extra files");
+    for (const auto& [name, data] : expected)
+    {
+        const auto file = fs.lookup(name);
+        check(file && file->size == data.size() && fs.read(file->ino, 0, data.size()) == data, "all file bytes");
+    }
+}
+
+void verify_cut(v9_rig& cold, std::uint32_t source, const file_model& expected)
+{
+    {
+        auto ro = cold.open(false);
+        verify_files(*ro, expected);
+        const auto job = ro->maintenance_status();
+        const bool promoted = ro->zone_bands()[0] != source;
+        if (job)
+        {
+            check(
+                job->repair_kib_per_second == fast && promoted == (job->zone > 0)
+                    && ro->maintenance_report().repaired_zones == static_cast<unsigned>(promoted),
+                "published repair progress matches ownership"
+            );
+        }
+        if (promoted)
+        {
+            const auto r = ro->scrub_media();
+            check(
+                !r.counts[static_cast<std::size_t>(damage_kind::data_shard)]
+                    && !r.counts[static_cast<std::size_t>(damage_kind::parity)],
+                "no damaged promoted shard"
+            );
+        }
+        else
+        {
+            for (const auto& dev : cold.media)
+            {
+                check(dev->zones[source].wp == 2 * unit, "old source was never reset before publication");
+            }
+        }
+    }
+    cold.restart();
+    auto store = checkpoint_store::assemble(cold.metadata.devices);
+    if (!store.healthy())
+    {
+        store.begin_repair();
+        complete_maintenance(store, checkpoint_store::bank_size);
+    }
+    stripe_array reopened(std::move(store), cold.devices);
+    if (!reopened.maintenance_status())
+    {
+        reopened.begin_maintenance(scrub, fast);
+    }
+    const auto resumed = finish(reopened);
+    check(resumed.resolved() && reopened.scrub_media().clean(), "repair resumes or repeats");
+    verify_files(reopened, expected);
+}
+
+} // namespace
+
+void scrub_repair_tests()
+{
+    for (auto config : configs)
+    {
+        erasures(config);
+        if (config.parity())
+        {
+            bounded_steps(config);
+            interrupted_copy(config, false);
+            interrupted_copy(config, true);
+        }
+    }
+    mixed_bands();
+    pacing();
+    invalidation();
+}
+
+void scrub_repair_cuts(unsigned layout)
+{
+    const auto config = configs.at(layout);
+    v9_rig base(config, 5, 16_MiB, geometry);
+    const file_model expected{
+        {"alpha", model(config.data_members() * unit, 153)},
+        {"beta", model((config.data_members() + 1) * unit, 299)}
+    };
+    std::uint32_t source = 0;
+    {
+        auto a = base.create(4, unit);
+        a->create_volume("files", 4);
+        {
+            shora_fs fs(*a, "files", shora_fs::mode::format, 128, 3);
+            for (const auto& [name, data] : expected)
+            {
+                fs.write(fs.create(name).ino, 0, data);
+            }
+            fs.sync();
+        }
+        a->checkpoint();
+        source = a->zone_bands()[0];
+        // Erase one half of each mirror pair, one data shard, or data plus Q.
+        damage(base, source, 0, layout == 0 ? 3U : layout == 1 ? 1U : 9U);
+    }
+    v9_rig reference(base);
+    auto control = reference.open();
+    const auto first = reference.metadata.scheduler->events;
+    control->begin_maintenance(scrub, fast);
+    check(finish(*control).repaired_zones == 1, "fault-free repair");
+    const auto last = reference.metadata.scheduler->events;
+    check(first < last && !reference.media[0]->zones[source].wp, "includes reclamation after publication");
+
+    for (auto site = first; site < last; ++site)
+    {
+        for (auto fault : {fault_kind::crash_before, fault_kind::crash_after, fault_kind::torn})
+        {
+            v9_rig live(base);
+            auto a = live.open();
+            live.metadata.scheduler->plan = fault_plan{site, fault, 511};
+            bool cut = false;
+            try
+            {
+                a->begin_maintenance(scrub, fast);
+                finish(*a);
+            }
+            catch (const power_cut_event&)
+            {
+                cut = true;
+            }
+            check(cut, "repair cut reached");
+            // Exhaust independent whole-member persist/drop combinations.
+            // Also let each data and metadata cache retain a different subset.
+            for (unsigned mask = 0; mask <= 16; ++mask)
+            {
+                auto cold =
+                    live.fork(mask == 16 ? power_cut_policy::random_subset : power_cut_policy::drop_all, site + 1);
+                for (unsigned m = 0; m < config.members; ++m)
+                {
+                    if ((mask >> m) & 1U)
+                    {
+                        live.metadata.simulated[m]->cut_into(*cold.metadata.media[m], power_cut_policy::persist_all, 0);
+                        live.simulated[m]->data.cut_into(*cold.media[m], power_cut_policy::persist_all, 0);
+                    }
+                }
+                verify_cut(cold, source, expected);
+            }
+        }
+    }
+    std::cout << "  " << 3ULL * 17 * (last - first) << " repair recoveries across " << last - first << " events "
+              << config.name() << '\n';
+}
+
+void scrub_repair_files()
+{
+    for (auto config : configs)
+    {
+        if (!config.parity())
+        {
+            continue;
+        }
+        v9_rig rig(config, 9, 32_MiB, geometry);
+        auto a = rig.create(7, unit);
+        a->create_volume("files", 7);
+        file_model files;
+        {
+            shora_fs fs(*a, "files", shora_fs::mode::format, 256, 3);
+            const auto stable = fs.create("stable").ino;
+            const auto changing = fs.create("changing").ino;
+            const auto other = fs.create("other").ino;
+            files["stable"] = model(a->stripe_bytes() * geometry.capacity_blocks, 7);
+            files["changing"] = model(8 * a->stripe_bytes(), 109);
+            files["other"] = model(4 * a->stripe_bytes(), 131);
+            fs.write(stable, 0, files.at("stable"));
+            fs.write(changing, 0, files.at("changing"));
+            fs.write(other, 0, files.at("other"));
+            fs.sync();
+            const auto old = a->zone_bands()[0];
+            damage(rig, old, 2, 1);
+            fs_jobs jobs(fs);
+            jobs.begin_scrub(fast);
+            check(!jobs.step() && jobs.status().repair_kib_per_second == fast, "mounted repair");
+            check(!jobs.step(unit), "reserve repair spare");
+            std::this_thread::sleep_for(a->maintenance_delay());
+            check(!jobs.step(unit), "first stripe copied");
+            const auto patch = model(unit, 383);
+            fs.write(changing, unit, patch);
+            std::ranges::copy(patch, files.at("changing").begin() + unit);
+            fs.sync();
+            check(fs.collect() && fs.stats().relocated, "GC between repair quanta");
+            for (unsigned n = 0; n < 256 && jobs.status().type != fs_job_status::kind::idle; ++n)
+            {
+                std::this_thread::sleep_for(a->maintenance_delay());
+                jobs.step(unit);
+                if (n < 4)
+                {
+                    const auto next = model(unit, 91 + n);
+                    fs.write(other, n * unit, next);
+                    std::ranges::copy(next, std::span(files.at("other")).subspan(n * unit).begin());
+                }
+            }
+            fs.sync();
+            const auto report = a->maintenance_report();
+            check(
+                report.resolved() && report.repaired_zones == 1 && a->zone_bands()[0] != old,
+                "repair published during collection and writes"
+            );
+            check(fs.affected_files(report).ranges.at(0).ino == stable, "repair finding still names its owner");
+        }
+        a.reset();
+        rig.restart();
+        auto ro = rig.open(false);
+        check(ro->scrub_media().clean(), "all cold shards after collection");
+        verify_files(*ro, files);
+    }
+}
+} // namespace tau::shora::test

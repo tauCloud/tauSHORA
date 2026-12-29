@@ -167,7 +167,12 @@ void stripe_array::prepare_tail_slots()
     }
 }
 
-byte_buffer stripe_array::recover_tail(std::uint32_t index, const tail_reference& tail, bool require_all) const
+byte_buffer stripe_array::recover_tail(
+    std::uint32_t index,
+    const tail_reference& tail,
+    bool require_all,
+    scrub_report* report
+) const
 {
     require(
         tail.length && tail.length < stripe_bytes() && tail.length % geometry_.block_size == 0 && tail.version,
@@ -176,6 +181,8 @@ byte_buffer stripe_array::recover_tail(std::uint32_t index, const tail_reference
     );
     const auto offset = tail_offset(index, tail.version, tail.slot);
     std::optional<byte_buffer> recovered;
+    std::vector<std::uint32_t> bad;
+    bool conflict = false;
     for (std::uint32_t member = 0; member < store_.config().members; ++member)
     {
         if (!require_all && pending_target(index, member))
@@ -204,17 +211,47 @@ byte_buffer stripe_array::recover_tail(std::uint32_t index, const tail_reference
         }
         catch (const error&)
         {
-            if (require_all)
+            if (report)
+            {
+                bad.push_back(member);
+            }
+            else if (require_all)
             {
                 throw;
             }
         }
         if (candidate)
         {
-            require(!recovered || *recovered == *candidate, errc::corrupt, "conflicting partial-stripe replicas");
+            conflict |= recovered && *recovered != *candidate;
             recovered = std::move(candidate);
         }
     }
+    if (report)
+    {
+        if (conflict)
+        {
+            bad.push_back(UINT32_MAX);
+        }
+        for (auto member : bad)
+        {
+            report->add(
+                {damage_kind::tail_copy,
+                 member,
+                 recovered && !conflict,
+                 offset,
+                 index,
+                 tail.stripe,
+                 tail.generation,
+                 tail.stripe * stripe_bytes(),
+                 tail.length}
+            );
+        }
+        if (!recovered || conflict)
+        {
+            return {};
+        }
+    }
+    require(!conflict, errc::corrupt, "conflicting partial-stripe replicas");
     return std::move(require_value(recovered, errc::unavailable, "no valid referenced partial-stripe replica"));
 }
 

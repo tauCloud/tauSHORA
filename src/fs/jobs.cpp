@@ -80,6 +80,7 @@ fs_job_status fs_jobs::status() const
         s.type = fs_job_status::kind::scrub;
         s.paused = m->paused;
         s.zone = m->zone;
+        s.repair_kib_per_second = m->repair_kib_per_second;
     }
     return s;
 }
@@ -95,12 +96,12 @@ void fs_jobs::drain()
     fs_.array_.drain_resets();
 }
 
-void fs_jobs::begin_scrub()
+void fs_jobs::begin_scrub(std::uint32_t repair_kib_per_second)
 {
     try
     {
         drain();
-        fs_.array_.begin_maintenance(stripe_maintenance_kind::scrub);
+        fs_.array_.begin_maintenance(stripe_maintenance_kind::scrub, repair_kib_per_second);
     }
     catch (...)
     {

@@ -1,4 +1,4 @@
-#include <tau/shora/fs/shora_fs.hpp>
+#include <tau/shora/fs/jobs.hpp>
 #include "../support/cases.hpp"
 #include "../support/v9.hpp"
 
@@ -427,6 +427,346 @@ void repair_cuts()
     std::cout << "  native offline repair cuts=" << sites << '\n';
 }
 } // namespace
+
+namespace
+{
+bool found(const scrub_report& report, damage_kind kind, std::uint32_t member, bool repairable)
+{
+    return std::ranges::any_of(
+        report.findings,
+        [&](const auto& f) { return f.kind == kind && f.member == member && f.repairable == repairable; }
+    );
+}
+
+void report_damage(raid_config config)
+{
+    sample s(config, 9, true);
+    auto& rig = s.rig;
+    auto a = rig.open(false);
+    check(a->scrub_media().clean(), "uncorrupted read-only replay");
+    const auto journal =
+        value_or_throw(journal_format::replica_slot(a->journal_layout().next_lsn, 0, journal_replicas(config)));
+    // Damage the selected root, one map, one checksum page, the referenced
+    // tail, the journal and two independent stripes after a warm read.
+    s.damage();
+    rig.metadata.media[0]->corrupt(s.root);
+    rig.metadata.media[journal]->corrupt(s.journal + 104);
+    rig.media[3]->corrupt(s.physical + 4096 + 19);
+    const auto report = a->scrub_media();
+    const bool redundant = config.parity() != 0;
+    const bool pq = config.layout == raid_layout::raid5 || config.layout == raid_layout::raid6;
+    check(
+        report.errors == 7 && report.stripes == s.data.size() / a->stripe_bytes(),
+        "all damaged copies across both stripes"
+    );
+    check(found(report, damage_kind::checkpoint_copy, 0, true), "checkpoint slot");
+    check(
+        found(report, damage_kind::index_page, 1, true) && found(report, damage_kind::index_page, 2, true),
+        "map and checksum replicas"
+    );
+    check(found(report, damage_kind::journal_copy, journal, redundant), "journal LSN and slot");
+    check(found(report, damage_kind::tail_copy, 3, true), "tail slot");
+    check(
+        found(report, damage_kind::data_shard, 0, redundant)
+            && found(report, pq ? damage_kind::parity : damage_kind::data_shard, 3, redundant),
+        "layout-aware data and parity slots"
+    );
+    check(!rig.metadata.scheduler->events && !a->poisoned(), "scrub writes nothing and remains usable");
+    if (redundant)
+    {
+        check(report.complete && a->read(0, s.data.size() / 4096) == s.data, "verified degraded payload");
+    }
+    // Leave all copies of a referenced tail unreadable, without losing
+    // the independent page and shard diagnoses.
+    for (unsigned m = 0; m < 3; ++m)
+    {
+        rig.metadata.media[m]->corrupt(aux + 181);
+    }
+    auto lost = a->scrub_media();
+    check(lost.errors == 10 && found(lost, damage_kind::tail_copy, 3, false), "no tail source on disk");
+}
+
+void report_erasures(raid_config config)
+{
+    sample s(config);
+    auto a = s.rig.open(false);
+    for (unsigned mask = 1; mask < 16; ++mask)
+    {
+        auto flip = [&]
+        {
+            for (unsigned m = 0; m < 4; ++m)
+            {
+                if ((mask >> m) & 1)
+                {
+                    s.rig.media[m]->corrupt(s.physical + 47);
+                }
+            }
+        };
+        flip();
+        const auto report = a->scrub_media();
+        const auto losses = static_cast<unsigned>(std::popcount(mask));
+        const bool good = config.layout == raid_layout::raid10 ? (mask & (mask >> 2)) == 0 : losses <= config.parity();
+        check(
+            report.complete && report.errors == losses && report.stripes == 2
+                && report.unrepairable == (good ? 0 : losses),
+            "every four-member erasure pattern"
+        );
+        for (const auto& f : report.findings)
+        {
+            check(f.zone == 0 && !f.stripe && ((mask >> f.member) & 1) && f.repairable == good, "shard location");
+        }
+        flip();
+    }
+}
+
+void report_metadata_loss(raid_config config)
+{
+    sample s(config);
+    auto a = s.rig.open(false);
+    for (auto& media : s.rig.metadata.media)
+    {
+        media->corrupt(s.root);
+        media->corrupt(s.map + 73);
+        media->corrupt(s.index + 105);
+    }
+    const auto report = a->scrub_media();
+    check(!report.complete && report.stripes == 2, "lost checksum pages prevent full verification");
+    for (unsigned m = 0; m < 4; ++m)
+    {
+        check(found(report, damage_kind::checkpoint_copy, m, false), "lost checkpoint");
+        check(found(report, damage_kind::index_page, m, false), "lost index");
+    }
+}
+
+void report_journal_gap(raid_config config)
+{
+    namespace jf = journal_format;
+    v9_rig rig(config, 8, 16_MiB, geometry);
+    auto a = rig.create(4, 4096);
+    a->append(0, byte_buffer(a->stripe_bytes(), 12), true);
+    a->checkpoint();
+    const auto layout = a->journal_layout();
+    const auto replicas = journal_replicas(config);
+    for (int n = 0; n < 6; ++n)
+    {
+        a->append(0, byte_buffer(4096, 81), true);
+    }
+    check(a->scrub_media().clean(), "six clean journal groups");
+    std::vector<std::uint64_t> offsets(4, aux + layout.region_offset);
+    for (unsigned group = 0; group < 6; ++group)
+    {
+        for (unsigned copy = 0; copy < replicas.replicas; ++copy)
+        {
+            const auto member = value_or_throw(jf::replica_slot(layout.next_lsn + group, copy, replicas));
+            auto& media = *rig.metadata.media[member];
+            auto& offset = offsets[member];
+            const auto header = jf::decode_header(media.read(offset, jf::block_bytes));
+            check(header && header->lsn == layout.next_lsn + group, "journal test placement");
+            if (!group || (group == 4 && !copy))
+            {
+                media.corrupt(offset + 33);
+            }
+            offset += jf::group_bytes(header->payload_bytes);
+        }
+    }
+    const auto report = a->scrub_media();
+    check(
+        report.errors == replicas.replicas + 1U && report.unrepairable == replicas.replicas + (replicas.replicas == 1)
+            && report.findings.back().object == layout.next_lsn + 4,
+        "find later damage after an entirely lost header"
+    );
+}
+
+void report_rotation()
+{
+    v9_rig rig(parity, 8, 16_MiB, geometry);
+    array_options options;
+    options.format_version = 9;
+    stripe_array a(rig.metadata.create(), rig.devices, 4, 4096, true, options);
+    a.append(0, byte_buffer(3 * a.stripe_bytes(), 37), true);
+    const auto base = a.zone_bands()[0] * geometry.zone_blocks * geometry.block_size;
+    rig.media[0]->corrupt(base + 4096);
+    rig.media[0]->corrupt(base + 8192);
+    const auto report = a.scrub_media();
+    check(
+        report.errors == 2 && report.findings[0].kind == damage_kind::parity
+            && report.findings[0].first == a.stripe_bytes() && report.findings[0].length == a.stripe_bytes()
+            && report.findings[1].kind == damage_kind::data_shard
+            && report.findings[1].first == 2 * a.stripe_bytes() + 8192,
+        "rotating parity and logical shard byte offsets"
+    );
+}
+
+void report_cuts(raid_config config)
+{
+    v9_rig base(config, 8, 16_MiB, geometry);
+    {
+        auto a = base.create(4, 4096);
+        a->append(0, byte_buffer(a->stripe_bytes(), 23), true);
+        a->append(1, byte_buffer(a->stripe_bytes(), 71), true);
+        a->begin_maintenance(stripe_maintenance_kind::scrub);
+        const auto band = a->zone_bands().front();
+        base.media[0]->corrupt(band * geometry.zone_blocks * geometry.block_size + 123);
+    }
+    v9_rig control(base);
+    auto job = control.open();
+    const auto first = control.metadata.scheduler->events;
+    job->step_maintenance(4096);
+    const auto end = control.metadata.scheduler->events;
+    check(end > first && job->maintenance_status()->zone == 1, "one zone checkpoint");
+    for (auto site = first; site < end; ++site)
+    {
+        for (const auto fault : {fault_kind::crash_before, fault_kind::crash_after})
+        {
+            v9_rig live(base);
+            auto a = live.open();
+            live.metadata.scheduler->plan = fault_plan{site, fault, 512};
+            bool cut = false;
+            try
+            {
+                a->step_maintenance(4096);
+            }
+            catch (const power_cut_event&)
+            {
+                cut = true;
+            }
+            check(cut, "interrupted scrub progress publication");
+            auto cold = live.fork(power_cut_policy::random_subset, site + 1);
+            const auto ro = cold.open(false);
+            const auto progress = ro->maintenance_status();
+            const auto report = ro->maintenance_report();
+            check(
+                progress && progress->zone <= 1 && !report.complete && report.errors == progress->zone
+                    && report.stripes == progress->zone,
+                "frontier and findings advance together"
+            );
+            if (report.errors)
+            {
+                check(found(report, damage_kind::data_shard, 0, config.parity() != 0), "durable diagnosis");
+            }
+        }
+    }
+    std::cout << "  " << 2 * (end - first) << " scrub progress cuts " << config.name() << '\n';
+}
+
+void report_limit()
+{
+    v9_rig rig(parity, 8, 16_MiB, geometry);
+    auto a = rig.create(4, 4096);
+    for (unsigned z = 0; z < 3; ++z)
+    {
+        a->append(z, byte_buffer(a->stripe_bytes() * 26, 1), true);
+        const auto base = a->zone_bands()[z] * geometry.zone_blocks * geometry.block_size;
+        for (unsigned stripe = 0; stripe < 26; ++stripe)
+        {
+            rig.media[0]->corrupt(base + std::uint64_t{stripe} * 4096);
+        }
+    }
+    const auto report = a->scrub_media();
+    check(
+        report.errors == 78 && report.findings.size() == scrub_report::limit && report.complete,
+        "exhausting detail space does not stop the scan"
+    );
+    a->begin_maintenance(stripe_maintenance_kind::scrub);
+    while (a->maintenance_status()->zone < 3)
+    {
+        a->step_maintenance(4096);
+    }
+    a.reset();
+    rig.restart();
+    a = rig.open();
+    const auto partial = a->maintenance_report();
+    check(
+        !partial.complete && partial.errors == 78 && partial.findings.size() == scrub_report::limit,
+        "a full sample and totals survive reopening"
+    );
+    while (!a->step_maintenance(4096))
+    {
+    }
+    const auto resumed = a->maintenance_report();
+    check(
+        resumed.complete && resumed.errors == 78 && resumed.stripes == 78
+            && resumed.findings.size() == scrub_report::limit,
+        "zone checkpoint retains findings on restart"
+    );
+}
+
+void report_files(raid_config config)
+{
+    v9_rig rig(config, 10, 24_MiB, geometry);
+    auto array = rig.create(6, 4096);
+    array->create_volume("other", 1);
+    array->create_volume("files", 4);
+    std::uint64_t id = 0;
+    const byte_buffer data(array->stripe_bytes() * 3, 73);
+    {
+        shora_fs fs(*array, "files", shora_fs::mode::format, 128, 3);
+        const auto dir = fs.mkdir("dir").ino;
+        id = fs.create("file", dir).ino;
+        fs.write(id, 8192, data);
+        fs.sync();
+        const auto bands = array->zone_bands();
+        const auto band = *std::ranges::find_if(bands, [](auto b) { return b != UINT32_MAX; });
+        rig.media[0]->corrupt(band * geometry.zone_blocks * geometry.block_size + 77);
+        const auto report = array->scrub_media();
+        const auto files = fs.affected_files(report);
+        check(files.complete && files.total == 1 && files.ranges.front().path == "/dir/file", "mounted owner");
+        const auto& r = files.ranges.front();
+        check(r.ino == id && r.first == 8192 && r.end == 12288, "sparse byte interval");
+        fs_jobs jobs(fs);
+        check(!array->maintenance_report().complete, "no scrub result before starting");
+        jobs.begin_scrub();
+        while (!jobs.step(4096))
+        {
+            check(!array->maintenance_report().complete, "unfinished coverage");
+        }
+        const auto mounted = array->maintenance_report();
+        check(
+            jobs.status().writable && mounted.complete && mounted.errors == 1
+                && fs.affected_files(mounted).ranges.front().ino == id,
+            "mounted job retains file attribution"
+        );
+        auto stale = report;
+        ++stale.findings.front().generation;
+        check(!fs.affected_files(stale).total, "no attribution across zone reuse");
+        if (config.parity())
+        {
+            check(fs.read(id, 8192, data.size()) == data, "all file bytes after reconstruction");
+        }
+    }
+    array.reset();
+    rig.restart();
+    auto ro = rig.open(false);
+    for (bool bounded : {false, true})
+    {
+        const auto owners = shora_fs::affected_files(*ro, "files", ro->scrub_media(), bounded);
+        check(
+            owners.complete && owners.total == 1 && owners.ranges.front().ino == id
+                && owners.ranges.front().first == 8192,
+            "checker attribution even for lost extents"
+        );
+    }
+}
+} // namespace
+
+void native_scrub_tests()
+{
+    for (const auto config :
+         {parity,
+          raid_config{raid_layout::raid6, 4},
+          raid_config{raid_layout::raid10, 4},
+          raid_config{raid_layout::stripe, 4}})
+    {
+        report_damage(config);
+        report_erasures(config);
+        report_files(config);
+        report_metadata_loss(config);
+        report_journal_gap(config);
+        report_cuts(config);
+    }
+    report_rotation();
+    report_limit();
+}
 
 void native_audit_tests()
 {

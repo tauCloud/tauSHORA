@@ -128,13 +128,35 @@ void native_parity_verification(unsigned layout)
         check(failure([&] { array.scrub(); }) == errc::corrupt, "scrub re-encodes and finds inconsistent parity");
         if (config.parity() == 2)
         {
+            const auto refuse_repair = [&]
+            {
+                const auto before = array.zone_bands();
+                array.begin_maintenance(stripe_maintenance_kind::scrub, 65536);
+                while (!array.step_maintenance(unit))
+                {
+                }
+                const auto report = array.maintenance_report();
+                check(
+                    report.unrepairable && !report.repaired_zones && array.zone_bands() == before,
+                    "inconsistent reconstruction cannot authorize a repair"
+                );
+            };
             // A degraded read reconstructs from k shards and checks the parity shard left over.
             const auto lost = damage(0, false);
             check(
                 failure([&] { (void)array.read(0, stripe_blocks); }) == errc::corrupt,
                 "a degraded read checks parity"
             );
+            refuse_repair();
             restore(0, lost);
+
+            // With only k survivors there is no spare parity check. The CRC
+            // of the missing second data shard must reject the reconstruction.
+            const auto second = damage(1, false);
+            const auto p = damage(2, false);
+            refuse_repair();
+            restore(1, second);
+            restore(2, p);
         }
         restore(parity_member, saved);
     }

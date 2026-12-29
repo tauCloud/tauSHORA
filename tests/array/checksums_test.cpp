@@ -81,19 +81,19 @@ void maintenance_index_replicas()
         {
             auto array = rig.open(0);
             rejects([&] { array->scrub(); });
-            rejects(
-                [&]
-                {
-                    while (!array->step_maintenance(4096))
-                    {
-                    }
-                }
+            while (!array->step_maintenance(4096))
+            {
+            }
+            const auto report = array->maintenance_report();
+            check(
+                report.complete && report.errors && !report.unrepairable && !array->poisoned(),
+                "maintenance reports the damaged page copies and completes"
             );
         }
         rig.restart();
         {
             auto array = rig.open(0);
-            check(array->maintenance_status().has_value(), "scrub failure keeps the durable job pending");
+            check(!array->maintenance_status(), "completed scrub retires the durable job");
         }
         std::copy(
             healthy.begin() + checkpoint_store::media_size,
@@ -102,6 +102,7 @@ void maintenance_index_replicas()
         );
         rig.restart();
         auto array = rig.open(0);
+        array->begin_maintenance(stripe_maintenance_kind::scrub);
         while (!array->step_maintenance(4096))
         {
         }

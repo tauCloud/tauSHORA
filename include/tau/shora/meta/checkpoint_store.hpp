@@ -1,6 +1,7 @@
 #pragma once
 #include <tau/shora/device/device.hpp>
 #include <tau/shora/io/engine.hpp>
+#include <tau/shora/meta/scrub.hpp>
 #include <tau/shora/raid/layout.hpp>
 
 #include <map>
@@ -207,6 +208,7 @@ private:
     void verify_bank(std::uint64_t sequence, const byte_buffer& fence, bool finish = false);
     void verify_bound_predecessor(const byte_buffer& fence) const;
     void audit_history() const;
+    void scrub_copies(scrub_report& report) const;
 
     // True when a flush of metadata member `slot` also drains `data`'s earlier writes.
     bool shares_flush_domain(std::size_t slot, const storage_device& data) const;

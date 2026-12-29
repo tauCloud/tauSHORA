@@ -1301,6 +1301,42 @@ void checkpoint_store::audit_history() const
     require(!damaged, errc::corrupt, "native audit cannot rule out a newer damaged checkpoint");
 }
 
+void checkpoint_store::scrub_copies(scrub_report& report) const
+{
+    // Retain selection's checks for conflicting certificates and stale rosters.
+    // Reconstructability requires an independent selection of the same root.
+    bool recoverable = false;
+    try
+    {
+        const auto selected = select(devices_, false, false);
+        recoverable = selected.descriptor_ == descriptor_ && selected.payload_ == payload_;
+        if (recoverable && selected.healthy())
+        {
+            return;
+        }
+    }
+    catch (const error&)
+    {
+        recoverable = false;
+    }
+    const auto root = decode_descriptor(descriptor_);
+    const auto expected = encode_shards(config_, payload_);
+    const auto before = report.errors;
+    for (std::uint32_t member = 0; member < members_.size(); ++member)
+    {
+        const auto dev = find_device(members_[member]);
+        if (!dev || read_certificate(*dev, sequence_ % 2, true) != descriptor_
+            || (!root.inline_payload && read_shard(*dev, descriptor_, member, root) != expected[member]))
+        {
+            report.add({damage_kind::checkpoint_copy, member, recoverable, sequence_});
+        }
+    }
+    if (before == report.errors)
+    {
+        report.add({damage_kind::checkpoint_copy, UINT32_MAX, false, sequence_});
+    }
+}
+
 void checkpoint_store::scrub() const
 {
     auto verified = assemble(devices_, false);

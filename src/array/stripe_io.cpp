@@ -99,8 +99,15 @@ byte_buffer stripe_array::read_stripe(
     }
     if (probe)
     {
-        probe->bad =
-            static_cast<std::uint32_t>(std::ranges::count_if(shards, [](const auto& shard) { return !shard; }));
+        probe->missing.clear();
+        for (std::uint32_t member = 0; member < shards.size(); ++member)
+        {
+            if (!shards[member])
+            {
+                probe->missing.push_back(member);
+            }
+        }
+        probe->bad = static_cast<std::uint32_t>(probe->missing.size());
     }
     if (require_all)
     {
@@ -2548,56 +2555,6 @@ void stripe_array::close()
         }
     }
     closed_ = true;
-}
-
-void stripe_array::scrub()
-{
-    exclusive_section section(*this);
-    require_live();
-    // Scrub checks durable state only, never uncommitted RAM bytes (4.7.4): it commits first, and no
-    // request completes until it ends.
-    bool pending = false;
-    {
-        const std::scoped_lock lock(sync_->pending);
-        pending = sync_->completed != sync_->durable;
-    }
-    if (pending)
-    {
-        try
-        {
-            commit_captured(section.state, true);
-        }
-        catch (...)
-        {
-            poison();
-            throw;
-        }
-    }
-    require(!rebuild_, errc::resource, "native member rebuild is incomplete");
-    store_.scrub();
-    if (format_version_ == native_format_version_v9)
-    {
-        scrub_map_pages();
-    }
-    if (journal_writer_)
-    {
-        // Every copy of every group of this epoch (4.7.4).
-        journal_writer_->scrub(store_, options_.journal_cache_bytes);
-    }
-    for (const auto& [id, item] : indexes_)
-    {
-        (void)id;
-        item.tree->scrub();
-    }
-    for (std::uint32_t index = 0; index < zone_count_; ++index)
-    {
-        const auto& z = zones_[index].current;
-        for (std::size_t i = 0; i < stripe_count(z); ++i)
-        {
-            (void)read_stripe(z, i, true);
-        }
-    }
-    scrub_tails();
 }
 
 void stripe_array::repair_zone(std::uint32_t index)

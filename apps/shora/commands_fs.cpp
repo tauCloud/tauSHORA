@@ -2,6 +2,7 @@
 #include <tau/shora/fs/write_log_fence.hpp>
 #include "../common/fs_growth.hpp"
 #include "../common/fs_roster.hpp"
+#include "../common/scrub_json.hpp"
 #include "commands.hpp"
 
 namespace tau::shora::cli
@@ -145,6 +146,7 @@ void check(offline_set& members, const std::string& id, bool repair)
     shora_fs::fsck_report report;
     {
         auto array = members.open();
+        scrub_diagnostics(std::cerr, array, id);
         report = shora_fs::fsck(array, id);
         if (repair && report.complete && report.planned)
         {

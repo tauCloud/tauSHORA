@@ -108,21 +108,7 @@ void stripe_array::audit_journal(native_media_audit& report, const journal_recov
             continue;
         }
         const auto bytes = store_.read_auxiliary(member, journal_.region_offset + positions[member], jf::block_bytes);
-        // RFC 0023 4.2. Unused space can contain an older epoch's
-        // payload. For an invalid header require two independent matches
-        // so corruption of one identity field cannot mask the last write.
-        decoder d{bytes};
-        (void)d.u64();
-        (void)d.u64();
-        bool same = true;
-        for (auto byte : descriptor.incarnation)
-        {
-            same &= byte == d.u8();
-        }
-        const auto epoch = d.u64();
-        const auto lsn = d.u64();
-        const auto matches = same + (epoch == descriptor.epoch) + (lsn == found.merged.end_lsn);
-        uncertain |= matches == 3 || (matches == 2 && !jf::decode_header(bytes));
+        uncertain |= possible_journal_suffix(bytes, descriptor, found.merged.end_lsn);
     }
     if (uncertain)
     {

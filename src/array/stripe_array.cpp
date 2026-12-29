@@ -553,7 +553,7 @@ stripe_zone_report stripe_array::report_zone(std::uint32_t index, std::uint64_t 
 {
     const auto v = view(index, 0, 0);
     const auto wp = v.zone.state == zone_state::full ? capacity_blocks() : v.valid / geometry_.block_size;
-    return {v.zone.generation, start, zone_blocks(), capacity_blocks(), checked_add(start, wp), v.zone.state};
+    return {v.zone.generation, start, zone_blocks(), capacity_blocks(), checked_add(start, wp), v.zone.state, index};
 }
 
 bool stripe_array::unchanged(std::uint32_t index, const zone_mapping& zone) const

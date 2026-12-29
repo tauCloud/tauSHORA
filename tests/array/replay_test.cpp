@@ -350,7 +350,11 @@ void native_journal_tests()
             array.journal_loss() && zone_bytes(array, 0) == byte_buffer(512, 41),
             "accept_journal_loss keeps the tail before the gap"
         );
-        array.scrub();
+        const auto report = array.scrub_media();
+        check(
+            !report.complete && report.unrepairable == 2 && report.findings.front().object == 2,
+            "scrub reports the accepted journal gap"
+        );
     }
 }
 
@@ -508,8 +512,8 @@ void native_journal_checkpoint_faults()
 }
 
 // Two tail writes in one epoch: the second is an append patch on the first's journaled tail, and
-// neither writes a tail slot (S1-7d). Cut at every event of the second: a read-only assembly scrubs
-// clean, the writable one's recovery checkpoint writes the tail to its slot (T2), and every later
+// neither writes a tail slot (S1-7d). Cut at every event of the second: read-only scrub checks
+// the recovered replicas, the writable recovery checkpoint writes the tail to its slot (T2), and every later
 // assembly, with or without a member, holds it.
 void native_journal_tail_faults()
 {
@@ -523,6 +527,21 @@ void native_journal_tail_faults()
         const byte_buffer x(512, 71);
         const byte_buffer y(512, 73);
         const byte_buffer z(512, 75);
+        // The two transactions each occupy one block per replica. Compare
+        // the actual post-cut images against a fault-free execution.
+        const auto rings = [](const native_rig& rig, const stripe_array& a)
+        {
+            std::vector<byte_buffer> result;
+            const auto offset = checkpoint_store::media_size + a.journal_layout().region_offset;
+            for (const auto& member : rig.metadata.media)
+            {
+                const auto bytes = std::span(member->bytes).subspan(offset, 2 * journal_format::block_bytes);
+                result.emplace_back(bytes.begin(), bytes.end());
+            }
+            return result;
+        };
+        std::vector<byte_buffer> before;
+        std::vector<byte_buffer> after;
         std::size_t first = 0;
         std::size_t last = 0;
         {
@@ -531,9 +550,11 @@ void native_journal_tail_faults()
             array->append(0, x);
             array->flush();
             first = control.metadata.scheduler->events;
+            before = rings(control, *array);
             array->append(0, y);
             array->flush();
             last = control.metadata.scheduler->events;
+            after = rings(control, *array);
         }
         check(last > first, "the second append writes");
         for (auto fault : faults)
@@ -566,7 +587,33 @@ void native_journal_tail_faults()
                         stripe_array ro(checkpoint_store::assemble(cut.metadata.devices, false), cut.devices);
                         const auto zone0 = zone_bytes(ro, 0);
                         check(zone0 == x || zone0 == joined(x, y), "a cut second append is all or nothing");
-                        ro.scrub();
+                        const auto report = ro.scrub_media();
+                        const auto actual = rings(cut, ro);
+                        const bool committed = zone0 != x;
+                        std::size_t damaged = 0;
+                        for (unsigned m = 0; m < config.members; ++m)
+                        {
+                            if (actual[m] != (committed ? after : before)[m])
+                            {
+                                ++damaged;
+                                check(
+                                    std::ranges::any_of(
+                                        report.findings,
+                                        [&](const auto& f)
+                                        {
+                                            return f.kind == damage_kind::journal_copy && f.member == m
+                                                   && f.object == ro.journal_layout().next_lsn + 1
+                                                   && f.repairable == committed;
+                                        }
+                                    ),
+                                    "missing or torn second replica"
+                                );
+                            }
+                        }
+                        check(
+                            report.errors == damaged && report.complete == (committed || !damaged),
+                            "replayed prefix and uncertain journal suffix"
+                        );
                     }
                     byte_buffer state;
                     for (int round = 0; round < 2; ++round)

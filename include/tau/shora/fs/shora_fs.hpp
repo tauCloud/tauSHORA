@@ -156,6 +156,28 @@ public:
         std::optional<history_options> history = {}
     );
     ~shora_fs();
+
+    struct scrub_files
+    {
+        struct range
+        {
+            std::size_t finding;
+            std::uint64_t ino, first, end;
+            std::string path;
+        };
+
+        std::vector<range> ranges;
+        std::uint64_t total = 0;
+        bool complete = true;
+    };
+
+    scrub_files affected_files(const scrub_report& report) const;
+    static scrub_files affected_files(
+        stripe_array& array,
+        const std::string& volume,
+        const scrub_report& report,
+        bool bounded = false
+    );
     shora_fs(shora_fs&&) = delete;
     shora_fs& operator=(shora_fs&&) = delete;
     shora_fs(const shora_fs&) = delete;
@@ -542,7 +564,8 @@ private:
         std::shared_ptr<void> lease,
         fsck_scan* scan,
         log_access log = log_access::ordinary,
-        std::optional<history_options> history = {}
+        std::optional<history_options> history = {},
+        bool metadata_only = false
     );
     // Tree reader for a single logged checkpoint. Inode roots are
     // supplied on demand from the visible view.
@@ -932,7 +955,7 @@ private:
     static bool valid_name(const std::string& name);
     static std::uint32_t first_run(const inode& item);
     std::uint32_t next_slot(std::uint64_t ino) const;
-    void load(read_index* bounded, log_access log);
+    void load(read_index* bounded, log_access log, bool metadata_only);
 
     inode decode_inode(
         std::uint32_t& slot,
@@ -977,7 +1000,7 @@ private:
         const catalogue* versions = nullptr
     ) const;
     void load_legacy(decoder& d);
-    void validate();
+    void validate(bool metadata_only);
     void validate_path(inode& item);
     void directory(std::uint64_t ino) const;
     static void encode_attributes(encoder& e, const file& f);

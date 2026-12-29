@@ -1,5 +1,8 @@
 #include <tau/shora/cache/direct_file.hpp>
+#include "../common/scrub_json.hpp"
 #include "commands.hpp"
+
+#include <thread>
 
 namespace tau::shora::cli
 {
@@ -142,7 +145,8 @@ void add_array_commands(std::vector<command>& commands)
             {
                 std::cout << "{\"kind\":"
                           << json_quote(job->kind == stripe_maintenance_kind::scrub ? "scrub" : "rebalance")
-                          << ",\"zone\":" << job->zone << ",\"zones_total\":" << array.report_zones().size()
+                          << R"(,"repair_kib_per_second":)" << job->repair_kib_per_second << ",\"zone\":" << job->zone
+                          << ",\"zones_total\":" << array.report_zones().size()
                           << ",\"paused\":" << (job->paused ? "true" : "false") << '}';
             }
             else
@@ -169,11 +173,19 @@ void add_array_commands(std::vector<command>& commands)
         {
             [[maybe_unused]] const auto& [command, argc, argv] = in;
             std::string kind = argv[2];
-            require(kind == "scrub" || kind == "rebalance", errc::invalid, "expected scrub or rebalance");
-            auto members = native_files(3, argc, argv, true);
+            const bool repair = kind == "repair";
+            require(
+                repair || kind == "scrub" || kind == "rebalance",
+                errc::invalid,
+                "expected scrub, repair or rebalance"
+            );
+            const auto rate = repair ? small_number(argv[3]) : 0;
+            require(!repair || (rate && argc >= 5), errc::invalid, "expected repair KIB_PER_SEC FILE...");
+            auto members = native_files(repair ? 4 : 3, argc, argv, true);
             stripe_array array(checkpoint_store::assemble(members.metadata), members.data);
             array.begin_maintenance(
-                kind == "scrub" ? stripe_maintenance_kind::scrub : stripe_maintenance_kind::rebalance
+                kind == "rebalance" ? stripe_maintenance_kind::rebalance : stripe_maintenance_kind::scrub,
+                rate
             );
             array.close();
         },
@@ -203,6 +215,12 @@ void add_array_commands(std::vector<command>& commands)
                 }
             }
             stripe_array array(std::move(store), members.data);
+            const auto original = array.maintenance_status();
+            const auto step = [&]
+            {
+                std::this_thread::sleep_for(array.maintenance_delay());
+                return array.step_maintenance();
+            };
             if (command == "native-job-pause")
             {
                 array.pause_maintenance(true);
@@ -217,7 +235,7 @@ void add_array_commands(std::vector<command>& commands)
                 {
                     array.pause_maintenance(false);
                 }
-                while (array.maintenance_status() && !array.step_maintenance())
+                while (array.maintenance_status() && !step())
                 {
                 }
             }
@@ -226,7 +244,7 @@ void add_array_commands(std::vector<command>& commands)
                 auto sequence = array.checkpoint_sequence();
                 do
                 {
-                    if (array.step_maintenance())
+                    if (step())
                     {
                         break;
                     }
@@ -237,6 +255,13 @@ void add_array_commands(std::vector<command>& commands)
                 } while (array.checkpoint_sequence() == sequence);
             }
             array.close();
+            if (original && original->kind == stripe_maintenance_kind::scrub && !array.maintenance_status()
+                && command != "native-job-cancel")
+            {
+                const auto report = array.maintenance_report();
+                std::cout << scrub_json(report) << '\n';
+                require(report.resolved(), errc::corrupt, "native scrub has unresolved damage");
+            }
         },
     });
     commands.push_back({
@@ -443,7 +468,9 @@ void add_array_commands(std::vector<command>& commands)
             [[maybe_unused]] const auto& [command, argc, argv] = in;
             auto members = native_files(2, argc, argv, false);
             stripe_array array(checkpoint_store::assemble(members.metadata, false), members.data);
-            array.scrub();
+            const auto report = array.scrub_media();
+            std::cout << scrub_json(report) << '\n';
+            require(report.clean(), errc::corrupt, "native scrub found damaged media");
         },
     });
 }

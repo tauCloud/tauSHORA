@@ -42,6 +42,7 @@ struct stripe_zone_report
     std::uint64_t generation = 0;
     std::uint64_t start = 0, length = 0, capacity = 0, wp = 0;
     zone_state state = zone_state::empty;
+    std::uint32_t logical = 0;
 };
 
 // Absolute targets, including any additional pool zones the owner needs.
@@ -93,6 +94,7 @@ struct stripe_maintenance
     std::uint64_t epoch = 0;
     std::uint32_t zone = 0; // Earlier logical zones completed durably.
     bool paused = false;
+    std::uint32_t repair_kib_per_second = 0; // Per member. Zero for a reporting scrub or rebalance.
 };
 
 // Array limits (RFC 0023 7.3). Creation records the journal entries in the native checkpoint; an
@@ -518,9 +520,14 @@ public:
     io::queue_counts queues_created();
     stripe_read_stats read_stats() const;
     // Commits first (a FLUSH), so it checks durable state only (4.7.4).
+    // Strict callers still get an exception after the pass.
     void scrub();
+    scrub_report scrub_media();
+    scrub_report maintenance_report() const;
     void repair_zone(std::uint32_t index);
-    void begin_maintenance(stripe_maintenance_kind kind);
+    void begin_maintenance(stripe_maintenance_kind kind, std::uint32_t repair_kib_per_second = 0);
+    // Wait outside the array and filesystem locks. A step before this expires does no copy I/O.
+    std::chrono::nanoseconds maintenance_delay() const;
     bool step_maintenance(std::size_t max_bytes = 1_MiB);
     void pause_maintenance(bool paused);
     void cancel_maintenance();
@@ -796,6 +803,7 @@ private:
 
     std::optional<rebuild_scan> rebuild_scan_;
     std::optional<stripe_maintenance> maintenance_;
+    scrub_report maintenance_report_{.complete = false, .findings = {}};
 
     // Scratch is never authoritative before the atomic mapping publication.
     // Restart discards this cursor and rechecks/recopies the unfinished zone.
@@ -807,9 +815,14 @@ private:
         bool verifying = false;
         std::string last_scrubbed_index{};
         paged_index::scrub_cursor index_cursor{};
+        scrub_report report{};
     };
 
     std::optional<maintenance_scan> maintenance_scan_;
+    std::chrono::steady_clock::time_point repair_due_{};
+    void pace_repair(std::uint32_t kib_per_second);
+    void abandon_repair(maintenance_scan& scan);
+    void copy_repair_stripe(const zone_mapping& source, maintenance_scan& scan);
     physical_geometry geometry_;
     std::uint32_t physical_zones_ = 0, unit_ = 0;
     // Defined in stripe_internal.hpp (RFC 0023 5.1).
@@ -1148,7 +1161,20 @@ private:
     {
         std::vector<std::uint64_t> pointers;
         std::uint32_t bad = 0;
+        std::vector<std::uint32_t> missing;
     };
+
+    stripe_probe probe_zone(const zone_mapping& zone) const;
+    void scrub_stripe(
+        const zone_mapping& zone,
+        std::size_t stripe,
+        stripe_probe& probe,
+        scrub_report& report,
+        std::vector<byte_buffer>* verified_shards = nullptr
+    ) const;
+    void scrub_metadata(scrub_report& report) const;
+    void scrub_journal(scrub_report& report) const;
+    std::uint64_t replayed_end_ = 0;
 
     struct audit_tag
     {
@@ -1333,14 +1359,19 @@ private:
     struct tail_reference
     {
         std::uint64_t generation = 0, version = 0;
-        std::uint32_t length = 0, checksum = 0;
+        std::uint32_t length = 0, checksum = 0, stripe = 0;
         std::uint32_t slot = no_band;
     };
 
-    byte_buffer recover_tail(std::uint32_t index, const tail_reference& tail, bool require_all = false) const;
+    byte_buffer recover_tail(
+        std::uint32_t index,
+        const tail_reference& tail,
+        bool require_all = false,
+        scrub_report* report = nullptr
+    ) const;
     // Scrub of tails (4.7.4, N2): the referenced slot of every zone on every member, then the zone's
     // committed journal patches applied to it must reproduce the committed tail.
-    void scrub_tails() const;
+    void scrub_tails(scrub_report* report = nullptr) const;
     byte_buffer encode_rebuild(const stripe_rebuild& job) const;
     stripe_rebuild decode_rebuild(decoder& decoder) const;
     byte_buffer encode_maintenance() const;

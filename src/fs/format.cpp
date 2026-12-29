@@ -49,7 +49,8 @@ shora_fs::shora_fs(
     std::shared_ptr<void> lease,
     fsck_scan* scan,
     log_access log,
-    std::optional<history_options> history
+    std::optional<history_options> history,
+    bool metadata_only
 )
     : bounded_(access == mode::bounded_check ? std::make_unique<read_index>() : nullptr)
     , scan_(scan)
@@ -148,7 +149,8 @@ shora_fs::shora_fs(
     }
     live_.assign(streams_.size(), 0);
     require(!bounded_ || (!writable_ && !scan_), errc::invalid, "invalid bounded read mode");
-    load(bounded_.get(), log);
+    require(!metadata_only || !writable_, errc::invalid, "damage attribution requires read-only metadata");
+    load(bounded_.get(), log, metadata_only);
     if (version_ < 3)
     {
         live_ = live_sectors();
@@ -668,7 +670,7 @@ shora_fs::inode shora_fs::decode_inode(
     return item;
 }
 
-void shora_fs::load(read_index* bounded, log_access log)
+void shora_fs::load(read_index* bounded, log_access log, bool metadata_only)
 {
     auto encoded = array_.index_context(index_);
     auto raw = unframe(encoded);
@@ -695,7 +697,7 @@ void shora_fs::load(read_index* bounded, log_access log)
     if (version_ == 1)
     {
         load_legacy(d);
-        validate();
+        validate(metadata_only);
         return;
     }
     require(
@@ -788,7 +790,7 @@ void shora_fs::load(read_index* bounded, log_access log)
         }
         if (version_ >= 3)
         {
-            load_tree(item, data, mark, claims, !writable_ && log != log_access::replay);
+            load_tree(item, data, mark, claims, !metadata_only && !writable_ && log != log_access::replay);
             if (bounded)
             {
                 counters_.live = checked_add(counters_.live, item.info.allocated);
@@ -814,7 +816,7 @@ void shora_fs::load(read_index* bounded, log_access log)
     if (catalogue_)
     {
         // History resolves unchanged names against the checked live indexes.
-        validate();
+        validate(metadata_only);
         if (scan_)
         {
             scan_->ino = 0;
@@ -858,7 +860,7 @@ void shora_fs::load(read_index* bounded, log_access log)
     }
     if (!catalogue_)
     {
-        validate();
+        validate(metadata_only);
     }
 }
 
@@ -947,7 +949,7 @@ void shora_fs::validate_path(inode& item)
     last->path = path_state::connected;
 }
 
-void shora_fs::validate()
+void shora_fs::validate(bool metadata_only)
 {
     std::map<std::uint64_t, std::uint64_t> ranges;
     for (auto& [ino, item] : nodes_)
@@ -981,6 +983,11 @@ void shora_fs::validate()
             if (scan_)
             {
                 scan_->slot = run.slot;
+            }
+            if (metadata_only)
+            {
+                validate_extent(run, array_.report_volume_zone(volume_, run.lba / zone_length_));
+                continue;
             }
             auto data = fetch(run);
             if (scan_)

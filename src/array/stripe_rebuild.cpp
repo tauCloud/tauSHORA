@@ -252,6 +252,7 @@ void stripe_array::begin_replacement(
     {
         store_.begin_replacement(metadata, encode_rebuild(job));
         maintenance_.reset();
+        maintenance_report_.complete = false;
         drop_scratch();
         leases_ = std::move(next_leases);
         rebuild_ = std::move(job);

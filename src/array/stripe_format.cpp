@@ -114,6 +114,7 @@ void stripe_array::decode()
     rebuild_.reset();
     rebuild_scan_.reset();
     maintenance_.reset();
+    maintenance_report_ = {.complete = false, .findings = {}};
     maintenance_scan_.reset();
     decoder d{store_.payload()};
     require(d.string() == "tauSHORA-native", errc::unsupported, "not a native array checkpoint");
@@ -199,8 +200,13 @@ void stripe_array::decode()
         require(length <= 512_KiB, errc::corrupt, "native tail exceeds record limit");
         require(length || checksum == crc32c(byte_buffer{}), errc::corrupt, "invalid empty tail checksum");
         // Replay reads the referenced record only if the journal does not replace it (4.6 step 5).
-        zones_[i].referenced =
-            {.generation = z.generation, .version = z.tail_version, .length = length, .checksum = checksum};
+        zones_[i].referenced = {
+            .generation = z.generation,
+            .version = z.tail_version,
+            .length = length,
+            .checksum = checksum,
+            .stripe = stripes
+        };
         if (version == native_format_version_v9)
         {
             z.tail_slot = d.u32();
@@ -310,6 +316,7 @@ void stripe_array::decode()
         annotation.end();
         maintenance_.reset();
     }
+    maintenance_report_.complete &= maintenance_.has_value();
     validate();
     for (auto& [id, item] : indexes_)
     {
@@ -358,6 +365,10 @@ stripe_checkpoint_budget stripe_array::checkpoint_budget_locked(std::uint32_t zo
     // per zone. The fixed 256 bytes cover both headers, directory counts and a maintenance job
     // (which may still be present when the store appends the replacement annotation).
     auto bytes = checked_add(256, checked_mul(zones, 200));
+    if (maintenance_ && maintenance_->kind == stripe_maintenance_kind::scrub)
+    {
+        bytes += 4_KiB; // Bounded findings carried with the durable zone frontier.
+    }
     // The mandatory checksum tree has no user context. Split its existing 8 KiB allowance between
     // its small fixed root and the store's maximum rebuild suffix, even before format creates it.
     // This keeps the v8 capacity boundary and charges the suffix exactly once.

@@ -379,8 +379,23 @@ Multiple metadata copies on one HDD do not add member-failure protection.
 Every sealed shard has a CRC32C recorded when its stripe is sealed and made durable with it. A read
 that finds a mismatch reconstructs the stripe from the other shards and checks the result against
 every other shard present; RAID0 fails the read. Damage beyond the redundancy is an explicit error
-(`errc::corrupt` or `errc::unavailable`). A read does not rewrite the damaged shard; scrub reports
-it, and `repair_zone` or a rebuild rewrites it.
+(`errc::corrupt` or `errc::unavailable`). Reads and reporting scrub leave the damaged shard in place.
+For explicit offline repair see [physical media checks](shorafs-operations.md#physical-media-first).
+
+A [repairing scrub](rfcs/0009-native-scrub-and-relocation-jobs.md#repairing-sealed-stripes)
+can relocate a damaged sealed band. It checks every stripe first. Reads bypass
+the stripe cache, exclude short or unreadable shards and reject bad CRCs.
+Reconstruction must agree with all surviving mirrors or parity and the stored
+CRC of every re-encoded shard. A stripe without a verified reconstruction
+leaves the whole source band mapped.
+
+The copy goes sequentially to a spare band. Each durable member write and
+readback precedes a separate verification pass. The normal checkpoint drains
+data before certifying the new mapping and scrub progress together. A cut
+before publication leaves the source authoritative and scratch disposable.
+During publication recovery selects the old or the new checkpoint. Only the
+new checkpoint releases the old band. Reset can follow once no reader pins
+it. A cut during reset leaves an orphan that reclamation can finish later.
 
 ### Lost journal transactions
 
@@ -419,7 +434,7 @@ damage) passes a normal read.
 
 The **stripe cache** keeps shards that a read already verified (RFC 0023 8). Media damage that happens
 after a shard was cached stays hidden from reads until the entry is evicted. Scrub bypasses the
-cache, so it finds the damage, but it does not evict the cached copy.
+cache. Reporting leaves the cached copy in place. Repair evicts the zone when its band changes.
 Tests that damage media between reads disable the cache (`stripe_cache_bytes = 0`).
 
 Writes are not read back by default (`stripe_verification::on_read`); a bad write is found by the
@@ -432,18 +447,44 @@ before the flush phase, all flushes complete before verification, and every
 replica is compared byte for byte before publishing. No gaps between runs are
 written. An I/O failure or mismatch poisons the store.
 
-**Scrub** (`stripe_array::scrub`, or the restartable maintenance scrub of RFC 0009) commits first, so
-it checks durable state only, and bypasses the stripe cache. It checks:
+**Scrub** (`stripe_array::scrub_media`) commits pending writes first and bypasses
+the stripe cache. It checks durable state across the array.
 
-- every copy of the checkpoint store's metadata;
-- every copy of every journal group of the current epoch;
-- every page of every embedded index;
-- every shard of every stripe against its CRC, then re-encodes parity and compares it;
-- every member's copy of each zone's referenced tail slot, plus the committed journal patches.
+- The selected checkpoint and its map replicas
+- Every copy of each committed journal group in the current epoch
+- Every reachable page of every embedded index
+- Each sealed shard against its CRC and the stripe against re-encoded redundancy
+- Each member's copy of the referenced tail slots and the committed journal patches
 
-Scrub stops at the first check that fails and throws (`errc::corrupt` or `errc::unavailable`), so
-it reports one failure per run, not every failure; it does not repair. It refuses to run while a member rebuild is
-incomplete. Degraded reads, rebuild, maintenance and remap copies also check parity.
+`shora native-scrub a b c d` opens file members read-only. It prints JSON and exits
+nonzero on damage or incomplete coverage. It counts failures by kind and saves the
+first 64 findings. `omitted` counts further failures. Member slots, logical zones
+and stripes start at zero. Unknown or inapplicable locations are null. `object`
+identifies the band, checkpoint sequence, journal LSN or auxiliary byte offset.
+For an unavailable checksum it holds the first checksum key of the stripe.
+
+`repairable` means the check found a verified source. Reconstructed shards must
+match their stored CRCs and agree with surviving redundancy. A conflict leaves
+the source uncertain. Independent checks continue after media errors. An
+unreadable subtree or suspected journal suffix can leave `complete` false.
+Assembly must succeed and no rebuild may be pending. The strict `scrub()` API
+throws after a failed pass. [Restartable scrub](rfcs/0009-native-scrub-and-relocation-jobs.md)
+checks each zone as it reaches it and checkpoints progress.
+
+For sealed data and parity repair on an unmounted array, supply all members
+and a positive per-member rewrite limit in KiB/s. For example, to use
+16 MiB/s per member, run the following commands.
+
+```sh
+shora native-job-start repair 16384 a b c d
+shora native-job-resume a b c d
+```
+
+Use the same resume command after interruption. The final JSON keeps the
+observed errors and reports `repaired_zones`, `repaired_shards` and
+`failed_zones` (abandoned copies). Check `resolved` and the exit status.
+Metadata findings remain for offline inspection. Run `native-scrub` again
+for an independent check.
 
 ## Limits of the evidence
 

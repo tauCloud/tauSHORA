@@ -352,7 +352,13 @@ private:
         std::uint64_t prefix
     ) const;
     void remember(const page_ref& ref, const index_node& node) const;
-    index_node read_node(const page_ref& ref, std::uint8_t level, std::uint64_t prefix, bool strict) const;
+    index_node read_node(
+        const page_ref& ref,
+        std::uint8_t level,
+        std::uint64_t prefix,
+        bool strict,
+        scrub_report* report = nullptr
+    ) const;
     // A reference is valid under mutex_ only until the next cache access.
     // A recursive operation must take a copy before visiting its child.
     const std::shared_ptr<const index_node>& cached(
@@ -407,7 +413,12 @@ private:
         index_transaction& tx
     );
     std::uint64_t recover_leaves(std::span<page_visit> leaves) const;
-    std::uint64_t visit_page(std::vector<page_visit>& pending, bool strict, std::vector<std::uint64_t>& seen) const;
+    std::uint64_t visit_page(
+        std::vector<page_visit>& pending,
+        bool strict,
+        std::vector<std::uint64_t>& seen,
+        scrub_report* report = nullptr
+    ) const;
     std::uint64_t walk(bool strict, std::vector<std::uint64_t>& seen) const;
 
 public:
@@ -420,8 +431,10 @@ public:
         std::vector<page_visit> pending_;
         std::vector<std::uint64_t> seen_;
         std::uint64_t entries_ = 0;
+        // Discard tentative findings when a concurrent publication changes the root.
+        scrub_report report_;
     };
 
-    bool scrub_pages(scrub_cursor& cursor, std::size_t max_pages_per_step) const;
+    bool scrub_pages(scrub_cursor& cursor, std::size_t max_pages_per_step, scrub_report* report = nullptr) const;
 };
 } // namespace tau::shora

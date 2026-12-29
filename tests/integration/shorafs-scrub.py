@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Diagnose and repair sealed shards through the job CLI or the mounted admin socket."""
+import argparse
+from contextlib import contextmanager
+import errno
+import json
+from pathlib import Path
+from random import Random
+from runpy import run_path
+from struct import pack
+import subprocess
+import tempfile
+import time
+
+from shorafs import mounted, require
+
+packets = run_path(str(Path(__file__).with_name("shorafs-log-dispatch.py")))
+
+
+def run(*args, status=0):
+    r = subprocess.run(list(map(str, args)), capture_output=True, timeout=60)
+    require(r.returncode == status, (args, r.stdout, r.stderr))
+    return r
+
+
+def exercise(binary, root, layout, dispatch):
+    cli, fs = binary / "shora", binary / "shorafs"
+    members = [root / name for name in "abcd"]
+    endpoint = root / "admin"
+    point = root / ("-" if dispatch else "mount")
+    point.mkdir()
+    for member in members:
+        run(cli, "native-member-create", member, 1, 16, 16, 4096)
+    run(cli, "native-array-create", layout, "pool", 8, "--format", 9, "--stripe-unit-kib", 4, *members)
+    run(cli, "native-volume-create", "files", 6, *members)
+    run(fs, "mkfs", "files", "--format", 3, "--metadata-pages", 128, *members)
+
+    @contextmanager
+    def mount():
+        flags = ["--admin", str(endpoint)]
+        if dispatch:
+            with packets["dispatch"](binary / "shorafs_dispatch", members) as send:
+                packets["initialize"](send)
+                yield send
+        else:
+            with mounted(fs, members, point, *flags):
+                deadline = time.monotonic() + 10
+                while not endpoint.is_socket():
+                    require(time.monotonic() < deadline, "admin socket did not appear")
+                    time.sleep(.01)
+                yield None
+
+    def admin(*args):
+        return json.loads(run(cli, "fs", "admin", endpoint, *args).stdout)
+
+    def finish_job():
+        deadline = time.monotonic() + 60
+        while admin("status")["job"] != "idle":
+            require(time.monotonic() < deadline, "scrub stalled")
+            time.sleep(.01)
+        return admin("scrub-report")
+
+    rng = Random(332)
+    model = {name: rng.randbytes(49152) for name in ("alpha", "beta", "healthy")}
+    with mount() as send:
+        for name, data in model.items():
+            if send:
+                handle = packets["create"](send, name.encode())
+                packets["write"](send, handle, 0, data)
+            else:
+                (point / name).write_bytes(data)
+        if send:
+            packets["sync"](send, handle)
+        else:
+            admin("sync")
+
+    # Each file begins at a stripe boundary on every layout. Locate the
+    # exact first shard in the data region without relying on a band number.
+    first = members[0]
+    raw = first.read_bytes()
+    with first.open("r+b") as f:
+        for name in ('alpha', 'beta'):
+            data = model[name]
+            pos = raw.rfind(data[:4096])
+            require(pos >= 16 << 20, "missing sealed test shard")
+            f.seek(pos)
+            f.write(bytes([raw[pos] ^ 1]))
+    damaged = first.read_bytes()
+
+    def verify(report, files):
+        require(report["complete"] and report["errors"] == 2 and not report["omitted"], report)
+        require(report["unrepairable"] == (2 if layout == "raid0" else 0), report)
+        require(all(r["member"] == 0 and r["kind"] == "data_shard" for r in report["findings"]), report)
+        if files:
+            rows = report["ranges"]
+            require({bytes.fromhex(r["path_hex"]).decode() for r in rows} == {"/alpha", "/beta"}, report)
+            require(len({r["ino"] for r in rows}) == 2 and all((r["first"], r["end"]) == (0, 4096)
+                                                              for r in rows), report)
+
+    verify(json.loads(run(cli, "native-scrub", *members, status=1).stdout), False)
+    checked = run(fs, "check", "files", *members, status=int(layout == "raid0"))
+    verify(json.loads(checked.stderr.splitlines()[0]), True)
+    fsck = run(cli, "fs", "fsck", "files", *members, status=int(layout == "raid0"))
+    verify(json.loads(fsck.stderr.splitlines()[0]), True)
+    require(json.loads(fsck.stdout)["clean"] == (layout != "raid0"), "logical status changed")
+    require(first.read_bytes() == damaged, "read-only diagnostics changed media")
+    if dispatch:
+        run(cli, "native-job-start", "scrub", *members)
+        verify(json.loads(run(cli, "native-job-resume", *members, status=1).stdout), False)
+        run(cli, "native-job-start", "repair", 0, *members, status=1)
+        run(cli, "native-job-start", "repair", 8192, *members)
+        run(cli, "native-job-pause", *members)
+        job = json.loads(run(cli, "native-inspect", *members).stdout)["maintenance"]
+        require(job["paused"] and job["repair_kib_per_second"] == 8192, job)
+        repaired = json.loads(run(cli, "native-job-resume", *members, status=int(layout == "raid0")).stdout)
+    with mount() as send:
+        if not send:
+            admin("scrub")
+            verify(finish_job(), True)
+            run(cli, "fs", "admin", endpoint, "scrub-repair", 0, status=1)
+            job = admin("scrub-repair", 64)
+            require(job["job"] == "scrub" and job["repair_kib_per_second"] == 64, job)
+            if layout != "raid0":
+                # Seal more stripes on the source while the repair is active.
+                extra = rng.randbytes(49152)
+                with (point / "healthy").open("ab") as f:
+                    require(f.write(extra) == len(extra), "short foreground write")
+                admin("sync")
+                model["healthy"] += extra
+            repaired = finish_job()
+        verify(repaired, not dispatch)
+        good = layout != "raid0"
+        require(repaired["resolved"] == good and repaired["repaired_shards"] == (2 if good else 0), repaired)
+        require(repaired["repaired_zones"] == int(good) and not repaired["failed_zones"], repaired)
+        for name, data in model.items():
+            lost = layout == "raid0" and name != "healthy"
+            if send:
+                handle = packets["opened"](send, name.encode())
+                if lost:
+                    send(15, handle[0], pack("QQIIQII", handle[1], 0, 4096, 0, 0, 0, 0), error=errno.EIO)
+                else:
+                    packets["compare"](send, handle, data)
+            elif lost:
+                try:
+                    (point / name).read_bytes()
+                except OSError as e:
+                    require(e.errno == errno.EIO, e)
+                else:
+                    raise AssertionError("RAID0 lost data read successfully")
+            else:
+                require((point / name).read_bytes() == data, "incorrect reconstructed data")
+    cold = json.loads(run(cli, "native-scrub", *members, status=int(not good)).stdout)
+    require(cold["errors"] == (0 if good else 2), cold)
+    run(cli, "native-job-start", "repair", 8192, *members)
+    again = json.loads(run(cli, "native-job-resume", *members, status=int(not good)).stdout)
+    require(again["errors"] == cold["errors"] and not again["repaired_zones"], again)
+    if not dispatch and good:
+        with mount():
+            for name, data in model.items():
+                require((point / name).read_bytes() == data, "incorrect cold file contents")
+    print("PASS", layout, "three files, repair and cold repeat", flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("bin", type=Path)
+    parser.add_argument("--dispatch", action="store_true")
+    args = parser.parse_args()
+    for raid in ("raid10", "raid5", "raid6", "raid0"):
+        with tempfile.TemporaryDirectory(prefix="scrub-") as tmp:
+            exercise(args.bin.resolve(), Path(tmp), raid, args.dispatch)

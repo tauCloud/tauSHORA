@@ -217,6 +217,7 @@ In a second terminal set `socket` to the absolute path printed above.
 shora fs admin "$socket" status
 shora fs admin "$socket" sync
 shora fs admin "$socket" scrub
+shora fs admin "$socket" scrub-report
 shora fs admin "$socket" pause
 shora fs admin "$socket" resume
 shora fs admin "$socket" cancel
@@ -227,8 +228,28 @@ zone, copy progress, write admission, failure flag, dirty staging and
 capacity. Inspect status before changing a job. Only a running or paused
 scrub can be cancelled. Scrub validates the **whole array**. A normal
 mount advances any existing unpaused job even without a socket. A read-only
-mount exposes status only. The client sends a command once. After a timeout,
+mount can inspect progress. The client sends a command once. After a timeout,
 inspect state before deciding whether a retry is appropriate.
+
+After `status` returns `idle`, save `scrub-report` before unmount. The
+[report](durability.md#what-normal-reads-check-and-what-scrub-checks) includes
+up to 64 intersections with live file extents on this volume. Each range names
+the finding, inode and byte interval `[first, end)`. Decode `path_hex` as raw
+path bytes when present. Parity covers a whole stripe. `ranges_omitted` counts
+additional matches. `files_complete` is false when findings were omitted or
+metadata prevented attribution. Resolving owners walks the current namespace
+under the mount lock on request. Overwrites or GC can remove earlier owners.
+Media findings alone leave the mount writable.
+
+`scrub` only reports. For sealed data and parity repair, use
+`shora fs admin "$socket" scrub-repair 16384` on a writable mount.
+The positive argument limits rewrite KiB/s per member. Status shows
+`job` as `scrub` and `repair_kib_per_second` retains the limit across
+pause and restart. Check `resolved` and `repaired_zones` in `scrub-report`.
+Metadata repair remains an [offline operation](#physical-media-first).
+
+The [mounted regression](../tests/integration/shorafs-scrub.py) runs with
+`python3 tests/integration/shorafs-scrub.py "$bin"` on disposable file members.
 
 Mounted growth uses the same arguments and absolute targets as offline
 growth. The worker serializes the plan or publication with filesystem I/O.
