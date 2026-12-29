@@ -374,6 +374,7 @@ stripe_array::staged stripe_array::stage_index(
         }
         return staged::full;
     }
+    const auto before = item.pending.size();
     for (const auto& change : changes)
     {
         item.pending.insert_or_assign(change.key, change.value);
@@ -384,7 +385,9 @@ stripe_array::staged stripe_array::stage_index(
         const std::scoped_lock lock(sync_->pending);
         item.live_root_bytes = item.root_header + context->size();
     }
-    complete();
+    // Capture writes one record per distinct key, even when an inode
+    // changes several times before the next commit.
+    complete((item.pending.size() - before) * journal_format::index_change_bytes);
     return staged::applied;
 }
 

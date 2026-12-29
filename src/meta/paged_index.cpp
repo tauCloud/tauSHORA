@@ -1401,32 +1401,33 @@ bool paged_index::stage(
     auto it = batch.nodes.find(key);
     if (it == batch.nodes.end())
     {
-        staged_node staged;
         // A batch that visits more nodes than the dirty limit could never be admitted, even into an
         // empty overlay; this also bounds the staging memory.
         require(batch.nodes.size() < batch.limit, errc::bounds, "index batch exceeds the dirty page limit");
         if (auto o = overlay_.find(key); o != overlay_.end())
         {
-            staged.entry = o->second;
+            // Copy the overlay page directly into the transaction.
+            it = batch.nodes.try_emplace(key, o->second).first;
         }
         else
         {
+            if (ref.present() && batch.resident && !cache_index_.contains(ref))
+            {
+                batch.cold = true;
+                return false;
+            }
+            it = batch.nodes.try_emplace(key).first;
+            auto& staged = it->second;
             staged.entry.node.level = level;
             staged.entry.node.prefix = prefix;
             if (ref.present())
             {
-                if (batch.resident && !cache_index_.contains(ref))
-                {
-                    batch.cold = true;
-                    return false;
-                }
                 staged.entry.node = load(ref, level, prefix);
             }
             staged.entry.base = ref;
             staged.added = true;
             ++batch.added;
         }
-        it = batch.nodes.emplace(key, staged).first;
     }
     auto& n = it->second.entry.node;
     bool changed = false;

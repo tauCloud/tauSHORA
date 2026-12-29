@@ -93,6 +93,11 @@ if has_config("shorafs") then
     end
 end
 if has_config("benchmarks") then
+    target("shora_fs_create")
+        set_kind("binary")
+        add_files("benchmarks/shorafs-create.cpp")
+        add_deps("tau_shora")
+        add_links("pthread")
     target("shora_fs_sync")
         set_kind("binary")
         add_files("benchmarks/shorafs-sync.cpp")

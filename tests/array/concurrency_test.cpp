@@ -1758,7 +1758,9 @@ void native_pipeline_interleavings()
     {
         auto options = write_through();
         options.queue_depth = 2;
-        options.commit_hard_bytes = 8_KiB;
+        // The stripe is 2 KiB. A seal retires its patch, so set the
+        // threshold within a stripe to exercise pressure on a live tail.
+        options.commit_hard_bytes = 1_KiB;
         hooked_array h(options);
         auto view = h.array->open_view();
         std::vector<volume_request> requests(6);

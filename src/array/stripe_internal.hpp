@@ -199,7 +199,8 @@ struct stripe_array::zone_runtime
     byte_buffer journal_tail;
     std::shared_ptr<stripe_spool::patch> staged_patch; // replaces journal_tail while staged
     std::vector<std::uint32_t> pending_sums;
-    std::uint32_t tail_crc = 0; // crc32c(current.tail()), kept at completion so a capture never hashes
+    std::uint64_t charged_bytes = 0; // this zone's contribution to pending journal bytes
+    std::uint32_t tail_crc = 0;      // crc32c(current.tail()), kept at completion so a capture never hashes
 
     // The lowest completion number held by a batch of the FIFO, staged or in flight, UINT64_MAX when none
     // (4.4, finding N1): derived on demand, never stored, so it cannot go stale. L5.
@@ -207,19 +208,19 @@ struct stripe_array::zone_runtime
     // The FIFO's staged batch, never submitted, which is always its last entry; null when there is none.
     write_ticket* staged_batch() const;
 
-    // The tail changed by a completion that started from `before` (the zone's state at admission):
-    // keeps journal_tail, tail_crc and tail_changed. A replaced tail is journaled whole.
-    void completed_tail(std::size_t before_length, bool replaced, std::uint32_t crc)
+    // The patch can already contain the entire prefix, even if the last
+    // capture predates a seal. Only a seal in this ticket starts a new patch.
+    void completed_tail(std::size_t prefix)
     {
         if (staged_patch)
         {
             // FUA, a full scratch device or an adapter failure. Rebuild the
             // entire pending delta from the read view, not just this write.
             staged_patch.reset();
-            const auto bytes = std::span(current.tail()).subspan(replaced ? 0 : committed_tail);
+            const auto bytes = std::span(current.tail()).subspan(tail_replaced() ? 0 : committed_tail);
             journal_tail.assign(bytes.begin(), bytes.end());
         }
-        else if (replaced)
+        else if (!prefix)
         {
             journal_tail = current.tail();
         }
@@ -227,11 +228,10 @@ struct stripe_array::zone_runtime
         {
             journal_tail.insert(
                 journal_tail.end(),
-                current.tail().begin() + static_cast<std::ptrdiff_t>(before_length),
+                current.tail().begin() + static_cast<std::ptrdiff_t>(prefix),
                 current.tail().end()
             );
         }
-        tail_crc = crc;
     }
 
     // True when the next zone_delta replaces the tail (4.3): stripes sealed or a new generation.
@@ -248,6 +248,7 @@ struct stripe_array::zone_runtime
         committed_band = current.band;
         committed_state = current.state;
         dirty = false;
+        charged_bytes = 0;
         journal_tail.clear();
         staged_patch.reset();
         pending_sums.clear();

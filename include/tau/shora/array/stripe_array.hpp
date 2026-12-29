@@ -940,7 +940,7 @@ private:
     std::uint64_t complete(std::uint64_t journal_bytes = 0, bool staged = false);
     // The zone's L5 is held (or L4 exclusively). Without `completes` (a batch's installation, whose
     // requests completed when they were staged), no completion number is taken.
-    std::uint64_t mark_dirty(std::uint32_t index, std::uint64_t journal_bytes = 0, bool completes = true);
+    std::uint64_t mark_dirty(std::uint32_t index, bool completes = true);
     // The capture cut's coverage (4.4): every completion up to it is represented in the zones' installed
     // state. L4 exclusive.
     std::uint64_t covered_cut(std::uint64_t cut) const;

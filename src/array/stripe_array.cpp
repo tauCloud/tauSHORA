@@ -638,9 +638,13 @@ std::uint64_t stripe_array::complete(std::uint64_t journal_bytes, bool staged)
     return ++s.completed;
 }
 
-std::uint64_t stripe_array::mark_dirty(std::uint32_t index, std::uint64_t journal_bytes, bool completes)
+std::uint64_t stripe_array::mark_dirty(std::uint32_t index, bool completes)
 {
     auto& r = zones_[index];
+    // A seal consumes the old patch. Charge exactly what a capture
+    // would take from this zone, including a patch on scratch storage.
+    const auto patch = r.staged_patch ? r.staged_patch->length : r.journal_tail.size();
+    const auto bytes = patch + r.pending_sums.size() * sizeof(std::uint32_t);
     const std::scoped_lock lock(sync_->pending);
     auto& s = *sync_;
     if (!r.dirty)
@@ -656,7 +660,9 @@ std::uint64_t stripe_array::mark_dirty(std::uint32_t index, std::uint64_t journa
     {
         s.dirty_since = std::chrono::steady_clock::now();
     }
-    s.journal_bytes += journal_bytes;
+    s.journal_bytes -= r.charged_bytes;
+    s.journal_bytes += bytes;
+    r.charged_bytes = bytes;
     return completes ? ++s.completed : s.completed;
 }
 

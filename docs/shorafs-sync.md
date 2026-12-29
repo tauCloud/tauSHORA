@@ -82,3 +82,47 @@ FLUSHes. Sync before rename doubled the FUAs. With warm split hints,
 virtual ms across eight batches. The same comparison for `mixed8`
 was 15 to zero reads and 310.826 to 89.259 virtual ms. Both kept
 the same barriers. Working set and CPU cost matter on a mount.
+
+## Small files without fsync
+
+Build [shora_fs_create](../benchmarks/shorafs-create.cpp) with the same
+options. Run it on simulated RAID10 members or pass `--files` for temporary
+regular files. CPU and wall times are means. Other columns are totals.
+Member counts are simulation only. Journal FLUSH and FUA times can be
+inside submit time. The loop excludes the following shared sync.
+
+With 64 KiB units, eight 16 KiB writes seal a stripe. After the first
+seal, admission used to count the growing tail repeatedly until commit.
+It also kept charging patches consumed by seals. The [pressure estimate](durability.md)
+now tracks live patches, shard checksums and distinct index keys.
+Tail CRCs extend over new bytes only.
+
+For 1,024 short names, compared with `1df0019`, automatic commits went
+from 13 to zero, member FLUSHes from 52 to zero and journal FUAs from
+26 to zero. Both runs issued 512 data writes, 20 member reports and no
+checkpoints. The final sync issued four FLUSHes and two FUAs in both.
+In three file-backed runs, journal FLUSH and FUA took 97–98% of the
+old foreground time. Median wall time fell from 4,041 to 60 µs/file,
+or 5,098 to 1,604 µs/file including sync. These depend on host storage.
+
+| In-memory workload | Median CPU µs/file before → after, six runs |
+|---|---:|
+| Create and write 16 KiB | 52.7 → 32.9 |
+| Including one shared sync | 53.0 → 46.8 |
+| Create empty, first 1,000 | 3.4 → 2.2 |
+| Add 9,000 to the same directory | 3.7 → 2.7 |
+| Unlink written files | 2.9 → 2.6 |
+
+Temporary counters in the combined loop found two native edits, five
+slot encodes, 6.34 staged radix pages (including checksums), no page
+encodes and two volume reports per file. Only one report scanned all
+zones in the loop. CRC input fell from 93,269 to 47,624 bytes/file.
+CPU timer samples in hardware CRC fell from 54/239 to 17/173.
+Empty creation touched three pages and encoded two slots. A separate
+first write to a precreated file encoded three slots. All four staging
+and pipeline combinations bypassed buffering for this extension.
+
+`python3 tests/integration/shorafs-create.py BIN_DIRECTORY --dispatch`
+times CREATE, WRITE and RELEASE plus a separate 256-file tar tree over
+libfuse pipes. Omit `--dispatch` for mounted extraction, directory sync,
+daemon loss and cold readback. Both accept `--stage` and `--pipeline-writes`.

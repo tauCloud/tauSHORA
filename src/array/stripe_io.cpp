@@ -759,7 +759,16 @@ bool stripe_array::try_submit_write(
             }
             return bytes.subspan(index * stripe_size - carried, stripe_size);
         };
-        const auto suffix = !full && carried ? std::span<const std::uint8_t>(joined) : bytes.last(total % stripe_size);
+        const auto save_tail = [&](byte_buffer& out)
+        {
+            if (!full && carried)
+            {
+                out = std::move(joined);
+                return;
+            }
+            const auto suffix = bytes.last(total % stripe_size);
+            out.assign(suffix.begin(), suffix.end());
+        };
         if (spool_ && full)
         {
             const std::scoped_lock lock(sync_->pending);
@@ -864,7 +873,7 @@ bool stripe_array::try_submit_write(
             if (b == nullptr && r.first == nullptr && full == 0)
             {
                 t->first = r.current.sealed;
-                t->tail.assign(suffix.begin(), suffix.end());
+                save_tail(t->tail);
                 (void)install(*t, deferred_source::resident, transfer);
                 completion = t->completion;
             }
@@ -947,7 +956,7 @@ bool stripe_array::try_submit_write(
                         b->slots += lent;
                     }
                 }
-                b->tail.assign(suffix.begin(), suffix.end());
+                save_tail(b->tail);
                 b->state_after = t->state_after;
                 if (verification == stripe_verification::on_commit)
                 {
@@ -971,7 +980,7 @@ bool stripe_array::try_submit_write(
                     submit_batch(*b);
                 }
             }
-            if (!suffix.empty())
+            if (total % stripe_size)
             {
                 r.tail_oldest = std::min(r.tail_oldest, completion);
             }
@@ -994,7 +1003,7 @@ bool stripe_array::try_submit_write(
                 submit_batch(*b);
             }
             encode(t->runs, 0, t->sums);
-            t->tail.assign(suffix.begin(), suffix.end());
+            save_tail(t->tail);
             if (full != 0)
             {
                 r.tail_oldest = UINT64_MAX; // the tail it sealed is in its stripes; its own completes at install
@@ -1788,8 +1797,10 @@ stripe_array::staged stripe_array::install(write_ticket& t, deferred_source sour
         r.change_tail();
     }
     z.state = t.state_after;
-    const bool replaced = r.tail_replaced();
-    const auto added = replaced ? z.tail().size() : z.tail().size() - before_length;
+    // FIFO installation preserves the previous tail verbatim until a
+    // stripe seals. Its CRC includes any prefix already committed.
+    const auto prefix = full ? 0 : before_length;
+    r.tail_crc = extend_crc32c(full ? 0 : r.tail_crc, std::span(z.tail()).subspan(prefix));
     if (full)
     {
         // A seal consumes the previous patch, including bytes not yet journaled.
@@ -1800,16 +1811,15 @@ stripe_array::staged stripe_array::install(write_ticket& t, deferred_source sour
     auto staged_result = stripe_spool::result::offline;
     if (spool_ && !t.fua && !per_request_durability && !z.tail().empty() && r.journal_tail.empty())
     {
-        transfer.offset = replaced ? 0 : r.committed_tail;
+        transfer.offset = r.tail_replaced() ? 0 : r.committed_tail;
         staged_result = spool_->reserve(r.staged_patch, z.tail().size() - transfer.offset);
     }
     if (staged_result == stripe_spool::result::offline || staged_result == stripe_spool::result::full)
     {
-        r.completed_tail(before_length, replaced, crc32c(z.tail()));
+        r.completed_tail(prefix);
     }
     else
     {
-        r.tail_crc = crc32c(z.tail());
         transfer.target = r.staged_patch;
         transfer.tail = z.tail_value;
     }
@@ -1824,7 +1834,7 @@ stripe_array::staged stripe_array::install(write_ticket& t, deferred_source sour
         std::fill(sync_->data_dirty.begin(), sync_->data_dirty.end(), true);
     }
     // A batch's requests completed when they were staged; its installation only makes them representable.
-    t.completion = mark_dirty(t.zone, added + full * devices_.size() * sizeof(std::uint32_t), !t.batch);
+    t.completion = mark_dirty(t.zone, !t.batch);
     if (staged_result != stripe_spool::result::offline)
     {
         const auto due = staged_result == stripe_spool::result::staged
@@ -2103,7 +2113,8 @@ void stripe_array::reset_mapping(std::uint32_t index)
     z.tail_value.reset();
     r.change_tail();
     r.pending_sums.clear();
-    r.completed_tail(0, true, 0);
+    r.tail_crc = 0;
+    r.completed_tail(0);
     release_tail(r);
     unmark_remap(index);
     reads_->forget(index); // the new generation misses them anyway; this frees them now

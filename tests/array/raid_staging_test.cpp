@@ -98,6 +98,28 @@ void stage_options()
     reject(scratch(page, "disk-0"), errc::invalid); // absent but still a member
 }
 
+// A patch on scratch storage still goes into the next journal commit,
+// so it must hold back writers like one kept in memory.
+void staged_pressure()
+{
+    if constexpr (per_request_durability)
+    {
+        return;
+    }
+    native_rig rig({raid_layout::raid10, 4}, 4096);
+    const scratch tier;
+    auto options = tier.options();
+    options.commit_hard_bytes = page;
+    stripe_array a(rig.metadata.create(), rig.devices, 2, page, false, options);
+    const byte_buffer tail(page, 23);
+    a.append(0, tail);
+    const auto first = a.concurrency_stats();
+    check(first.stripe_staged_bytes == page && !first.budget_waits, "the first patch fits the journal budget");
+    a.append(1, tail);
+    check(a.concurrency_stats().budget_waits == 1, "a staged patch counts as pending journal state");
+    check(replay(rig)[0] == tail, "the wait committed the staged patch");
+}
+
 void stage_contract(raid_config config)
 {
     native_rig rig(config, 4096);
@@ -553,6 +575,7 @@ void stage_faults(raid_config config)
 void native_raid_staging_tests()
 {
     stage_options();
+    staged_pressure();
     if (!per_request_durability)
     {
         patch_growth();

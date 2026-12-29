@@ -191,6 +191,11 @@ shora_fs::edit::edit(shora_fs& owner)
     , reserved(fs.reserved_slots())
 {
     fs.require_writable();
+    if (version == 3)
+    {
+        // Two keys each for an inode, its attributes and a first extent.
+        changes.reserve(6);
+    }
 }
 
 std::uint32_t shora_fs::edit::allocate()
@@ -247,6 +252,7 @@ void shora_fs::edit::put_inode(const inode& item, std::uint32_t link, std::uint3
 {
     const auto& f = item.info;
     encoder e;
+    e.bytes.reserve(64);
     e.u8(f.directory ? folder : regular);
     e.u64(f.ino);
     e.u64(f.size);
@@ -274,6 +280,7 @@ void shora_fs::edit::put_attributes(const inode& item, const file& updated)
         "bad attribute target"
     );
     encoder e;
+    e.bytes.reserve(64);
     e.u8(attribute);
     e.u64(updated.ino);
     e.u32(item.names.parts.front());
@@ -303,6 +310,7 @@ void shora_fs::edit::put_name(inode& item)
     for (std::size_t i = 0; i < count; ++i)
     {
         encoder e;
+        e.bytes.reserve(64);
         e.u8(continuation);
         e.u64(item.info.ino);
         e.u32(i + 1 == count ? none : parts[i + 1]);
@@ -354,6 +362,7 @@ byte_buffer shora_fs::context(
 ) const
 {
     encoder e;
+    e.bytes.reserve(96 + volume_.size());
     e.string("shoraFS");
     e.u32(log_points_ ? 4 : version);
     e.string(volume_);

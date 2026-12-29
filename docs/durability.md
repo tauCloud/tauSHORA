@@ -134,10 +134,12 @@ Two timers and two size limits bound how long this usually lasts. None of them i
 - **Spontaneous commit** (`commit_interval`, 5 s). Once a completed request has waited this long, a
   commit makes the installed state durable. It forces no batch: data still in a staged batch waits for
   the staging timer first. In inline mode the timer runs from `tick()`.
-- **Pending journal state.** In threaded mode the commit thread also commits once
-  `commit_soft_bytes` (256 KiB) of journal state is pending. In both modes a request waits at
-  admission while `commit_hard_bytes` (4 MiB) is pending, until a commit empties it; in inline mode
-  the waiting thread runs that commit itself.
+- **Pending journal state.** The pressure estimate counts live tail patches, pending shard
+  checksums and one record per distinct pending index key. A seal retires its patch.
+  Context patches and framing are checked separately when packing the transaction.
+  In threaded mode the soft trigger is `commit_soft_bytes` (256 KiB). At
+  `commit_hard_bytes` (4 MiB), native data write admission waits for a commit.
+  In inline mode the waiting thread runs it. Index-only edits retain their overlay limits.
 
 A commit flushes each data flush domain written since the last commit once, then writes the journal
 group to `parity() + 1` members with FUA. So a 4 KiB write without FLUSH issues no member flush. A
@@ -162,6 +164,15 @@ is zero, which disables this extra trigger.
 Starting a member replacement, rebuild or maintenance step, and `close()`, write every staged batch
 first. `close()` is the clean shutdown: it commits and checkpoints. Destroying an array, pool or block
 volume issues no I/O and loses unflushed state, as power loss would.
+
+### shoraFS small files
+
+For serialized Format 3 creates and single-extent first writes, recovery exposes a prefix
+of the edit order. Creation and the first write remain separate edits. An unsynced file
+can be absent, empty or complete. A successful file or directory sync covers every
+earlier edit. Correcting the pressure estimate can change which unsynced prefix survives
+and how much work reaches the next sync. It changes neither the recovery unit nor
+the rules for staged overwrites and multi-part writes.
 
 ### Translated block volumes
 

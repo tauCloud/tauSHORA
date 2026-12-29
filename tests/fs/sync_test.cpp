@@ -173,6 +173,115 @@ void shared_sync(const v9_rig& base)
     );
 }
 
+void create_burst()
+{
+    v9_rig rig({raid_layout::raid10, 4}, 12, 32_MiB, geometry);
+    const auto model = timed_members(rig);
+    auto a = rig.create(8, 64_KiB);
+    a->create_volume(volume, 8);
+    shora_fs fs(*a, volume, shora_fs::mode::format, 384, 3);
+    const auto before = model->totals();
+    for (unsigned i = 0; i < 256; ++i)
+    {
+        const auto ino = fs.create("file" + std::to_string(i)).ino;
+        fs.write(ino, 0, byte_buffer(16_KiB, i));
+    }
+    const auto io = model->totals() - before;
+    check(io.data_writes == 128 && !io.metadata_writes && !io.flushes, "sealed tails forced early publication");
+    fs.sync();
+    auto image = rig.fork(power_cut_policy::drop_all);
+    auto recovered = image.open(false);
+    shora_fs cold(*recovered, volume, shora_fs::mode::check);
+    for (unsigned i = 0; i < 256; ++i)
+    {
+        const auto file = cold.lookup("file" + std::to_string(i)).value();
+        check(cold.read(file.ino, 0, 16_KiB) == byte_buffer(16_KiB, i), "lost file after shared sync");
+    }
+}
+
+// Two 32 KiB stripes followed by an 8 KiB tail. The first seal
+// consumes its patch. The next tail crosses the budget at 24 KiB,
+// forcing a commit after CREATE 7 and before WRITE 7.
+std::size_t create_cuts(const v9_rig& base, std::optional<fault_plan> fault)
+{
+    constexpr std::array sizes{16_KiB, 16_KiB, 4_KiB, 4_KiB, 8_KiB, 8_KiB, 8_KiB, 4_KiB, 4_KiB};
+    v9_rig live(base);
+    array_options options;
+    // Six files with three slots each, one empty with two slots,
+    // four shard checksums and the live patch reach the limit exactly.
+    options.commit_hard_bytes = 24_KiB + 4 * sizeof(std::uint32_t) + 40 * journal_format::index_change_bytes;
+    auto a = live.open(true, options);
+    shora_fs fs(*a, volume, shora_fs::mode::mount);
+    auto& scheduler = *live.metadata.scheduler;
+    const auto start = scheduler.events;
+    if (fault)
+    {
+        scheduler.plan = *fault;
+        scheduler.plan->event += start;
+    }
+    std::size_t issued = 0;
+    std::size_t durable = 0;
+    try
+    {
+        for (unsigned i = 0; i < sizes.size(); ++i)
+        {
+            const auto ino = fs.create("f" + std::to_string(i)).ino;
+            const byte_buffer bytes(sizes[i], i + 1);
+            issued = 2 * i + 2;
+            fs.write(ino, 0, bytes);
+            if (i == 6)
+            {
+                durable = 13;
+            }
+            check(fs.read(ino, 0, bytes.size()) == bytes, "first write not visible");
+            check(a->concurrency_stats().budget_waits == (i >= 6 ? 1U : 0U), "wrong pending patch charge");
+        }
+        fs.sync();
+        durable = issued;
+        check(!fault, "missed create fault");
+    }
+    catch (const power_cut_event&)
+    {
+        check(fault && fault->fault != fault_kind::io_error, "unexpected create cut");
+    }
+    catch (const error& e)
+    {
+        if (!fault || fault->fault != fault_kind::io_error || e.code != errc::io)
+        {
+            throw;
+        }
+        check(a->poisoned(), "failed publication did not poison array");
+        rejects([&] { fs.sync(); });
+    }
+    for (auto policy :
+         {power_cut_policy::drop_all,
+          power_cut_policy::persist_all,
+          power_cut_policy::prefix,
+          power_cut_policy::random_subset})
+    {
+        auto image = live.fork(policy, start + issued);
+        auto recovered = image.open(false);
+        shora_fs cold(*recovered, volume, shora_fs::mode::check);
+        check(cold.lookup("log").has_value(), "lost seeded file");
+        const auto files = cold.entry_count() - 1;
+        const auto prefix = files == 7 ? 13U : files * 2;
+        check(
+            (!prefix || prefix == 13 || prefix == 18) && durable <= prefix && prefix <= issued,
+            "unexpected create prefix"
+        );
+        for (unsigned i = 0; i < files; ++i)
+        {
+            const auto file = cold.lookup("f" + std::to_string(i)).value();
+            const auto size = 2 * i + 2 <= prefix ? sizes.at(i) : 0;
+            check(
+                file.size == size && cold.read(file.ino, 0, sizes.at(i)) == byte_buffer(size, i + 1),
+                "torn or reordered first write"
+            );
+        }
+    }
+    return scheduler.events - start;
+}
+
 void check_barrier(const member_io_counters& delta, unsigned step, unsigned replicas)
 {
     if (!step)
@@ -286,6 +395,7 @@ void shorafs_sync_tests()
             shared_sync(base);
         }
         scheduled_files();
+        create_burst();
     }
 }
 
@@ -295,7 +405,8 @@ void shorafs_sync_cuts()
     {
         const auto base = seed(raid_layout::raid10);
         const auto sites = exercise(base, {}, true);
-        check(sites > 0, "empty sync trace");
+        const auto creates = create_cuts(base, {});
+        check(sites && creates, "empty sync trace");
         for (auto kind :
              {fault_kind::crash_before,
               fault_kind::crash_after,
@@ -307,7 +418,12 @@ void shorafs_sync_cuts()
             {
                 exercise(base, fault_plan{event, kind, 511}, true);
             }
+            for (std::size_t event = 0; event < creates; ++event)
+            {
+                create_cuts(base, fault_plan{event, kind, 511});
+            }
         }
+        std::cout << "  " << creates << " small-file sites x 5 faults x 4 cache outcomes\n";
         std::cout << "  " << sites << " sync sites x 5 faults x 4 cache outcomes, healthy and degraded\n";
     }
 }
