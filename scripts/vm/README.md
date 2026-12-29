@@ -338,6 +338,28 @@ This uses four new memory-backed zoned devices per layout. It checks
 exclusive Linux member access, direct staging, an overwrite after fsync,
 forced process exit, loss of both cache files and HDD-only reassembly.
 
+For the [95% occupancy test](../../docs/s6-full-v9.md), include
+`tests/integration/shorafs-full.py`, `benchmarks/hc620/s6full.py`,
+`shora` and `shorafs` in the disposable FUSE guest. Keep the repository
+paths or place both Python files in the same directory. The test creates
+four temporary file members for each layout and removes all three cache
+files before a reversed read-only import. No block devices are required.
+
+```sh
+python3 shorafs-full.py --bin /bin --layout raid10
+python3 shorafs-full.py --bin /bin --layout raid10 --crash
+```
+
+The second invocation kills its own writable FUSE daemon after the
+last successful sync and live-byte check. Both invocations verify
+every byte after reopening. Omit `--layout` to test all four layouts.
+Add `--timings` to emit a `TIMINGS` JSON record for each successful
+readback. It pairs the caller's interval summaries with a single
+quiescent callback window and the cold digest.
+An abrupt process exit leaves the operating system and its caches
+running. Actual power-loss tests require separate equipment and a
+separate procedure.
+
 To verify the separate [FUSE over io_uring transport](../../docs/shorafs-fuse-uring.md),
 include `shorafs-uring.py` and `shorafs.py` on a guest with libfuse
 3.18 or newer. Run `python3 shorafs-uring.py /bin --expect fallback`

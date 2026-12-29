@@ -7,10 +7,22 @@ recording (HM-SMR) disks, built with xmake and targeting Debian 13 first.
 
 **S5 and S6** · [Offline checks, repair and growth](docs/shorafs-operations.md)
 and [mounted maintenance](docs/shorafs-jobs.md) have passed software tests.
-The [S6 comparison](docs/s6-method.md) covers shoraFS with and without
-Optane, XFS, Btrfs and raw native RAID across four layouts. See the
-[physical test protocol](docs/s6-hardware.md) for geometry, conditioning,
-synchronization and recovery checks.
+The [four-drive S6 comparison](docs/s6-hardware.md) completed **336 jobs
+and 60 cold checks**. Each of the 112 cells has three verified runs.
+With Optane, shoraFS met both the S1.5 rate and P99 targets in
+[5 of 24 cells](docs/evidence/s6-hc620/comparison.zh-CN.md). Sequential
+writes and [long waits at depth](docs/evidence/s6-hc620/tails.zh-CN.md)
+remain open. The comparison uses a 32 GiB working set.
+
+A [RAID10 follow-up](docs/s6-hc620-paths.md) measured 74.54 and
+388.10 MiB/s before and after deferring zone CLOSE. FIFO admission
+reduced the largest sequential read from 11.0 s to 110 ms with grouped
+writes. These are single 4 GiB trials.
+
+The [four-drive RAID10 fill](docs/s6-full-v9.md) reached **23.949 TiB**
+of live data on native v9 with shoraFS Format 3, or 95% of usable capacity.
+Including 767 syncs, the fill averaged 329.37 MiB/s. The final 90–95%
+range averaged 229.01 MiB/s.
 
 **[Four-drive HC620 measurements](docs/hc620-batch.md) and [S2 experiments](docs/hc620-cmr.md)
 are recorded.** The write-back engine is implemented. The [completion queue

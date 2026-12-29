@@ -4,6 +4,10 @@
 [Earlier sync analysis](s6-sync-pairs.md) ·
 [Worker handoff experiment](s6-guard-turns.md)
 
+The [resumable reference audit](shorafs-maintenance.md#resumable-reference-checks)
+adds eight four-writer runs with the staging edit cache disabled.
+Those traces measure a different control and are reported separately.
+
 ## Cost sampling on small publications
 
 [64 traces with recovery logs](../benchmarks/results/s6-pace.zip) ·

@@ -38,12 +38,14 @@ def _counters(data):
 def _operations(data, queued=True, parallel=True):
     result = {}
     ring = "fuse_uring_depth" in data
+    profiled = "request_read_intervening" in data
     for op, prefix in zip(OPS, PREFIXES):
         count = data.get(prefix + "count")
         hints = prefix + "hints" in data
         require(count is not None and (not hints or (op == "read" and parallel and count)),
                 "missing callback count or unexpected hints")
         t = timing(data, op, count, queued, hints, ring)
+        require(("intervening" in t) == profiled, "partial path profile")
         for phase in ("wait", "hold", "hint"):
             # A smaller component of the worst callback and a larger
             # component peak must have been recorded on separate calls.
@@ -87,7 +89,8 @@ def _mount(stats):
     return operations
 
 
-def _sample(data, index, opening=None):
+def snapshot(data, index):
+    """Check a snapshot in isolation. A controller can still have work in flight."""
     _counters(data)
     fields = {k for k in data if not k.startswith(PREFIXES)}
     require(fields == HEADER | ({"fuse_uring_depth"} if "fuse_uring_depth" in data else set()),
@@ -95,17 +98,23 @@ def _sample(data, index, opening=None):
     require(data["window"] == index and not data["crossed"] and 0 < data["started_ns"] <= data["sampled_ns"],
             "invalid window boundary")
     counts = _operations(data)
+    for t in counts.values():
+        if t["count"]:
+            entered = t["worst_entered_ns"]
+            require(data["started_ns"] <= entered and entered + t["total_max_ns"] <= data["sampled_ns"],
+                    "callback outside window")
+    return counts
+
+
+def _sample(data, index, opening=None):
+    counts = snapshot(data, index)
     if opening is None:
         require(data["sampled_ns"] == data["started_ns"] and not data["in_flight"]
                 and not any(t["count"] for t in counts.values()), "nonempty opening snapshot")
     else:
         require(opening["started_ns"] == data["started_ns"]
+                and ("request_read_intervening" in opening) == ("request_read_intervening" in data)
                 and opening.get("fuse_uring_depth") == data.get("fuse_uring_depth"), "window changed")
-        for t in counts.values():
-            if t["count"]:
-                entered = t["worst_entered_ns"]
-                require(data["started_ns"] <= entered and entered + t["total_max_ns"] <= data["sampled_ns"],
-                        "callback outside window")
     return counts
 
 
@@ -158,7 +167,7 @@ class Windows:
         self._ready = True
 
 
-def audit(rows, stats, names):
+def audit(rows, stats, names, *, trailing_reads=0):
     """Return normalized counters by phase then operation, after full reconciliation."""
     require(isinstance(rows, list) and rows and isinstance(names, (list, tuple))
             and len(rows) == len(names), "incomplete window selection")
@@ -171,23 +180,48 @@ def audit(rows, stats, names):
                 and name == row["name"] and name not in result, "unexpected window sequence")
         begin, end = row["begin"], row["end"]
         _sample(begin, index)
-        require(last <= begin["started_ns"] and begin.get("fuse_uring_depth") == stats.get("fuse_uring_depth"),
-                "overlapping windows or changed transport")
+        require(last <= begin["started_ns"] and begin.get("fuse_uring_depth") == stats.get("fuse_uring_depth")
+                and ("request_read_intervening" in begin) == ("request_read_intervening" in stats),
+                "overlapping windows or changed transport or path profile")
         result[name] = _sample(end, index, begin)
         require(not end["in_flight"], "unfinished callbacks")
         last = end["sampled_ns"]
 
+    reconcile(lifetime, list(result.values()), last, trailing_reads=trailing_reads)
+    return result
+
+
+def reconcile(lifetime, windows, last, *, trailing_reads=0):
+    """Match validated quiescent snapshots, in order, to the unmount report."""
+    require(windows and type(trailing_reads) is int and trailing_reads >= 0, "invalid sample count")
     for op, total in lifetime.items():
-        parts = [part[op] for part in result.values()]
+        parts = [part[op] for part in windows]
         # request_stats replaces the worst only on a strictly larger
         # duration. Each window is quiescent before the next begins.
         worst = max(parts, key=lambda t: t["total_max_ns"])
+        # Some site profiles take a fixed number of independent 4 KiB
+        # samples after the last timed window. They are absent from the
+        # timed counters, but included in the unmount report.
+        sample = trailing_reads if op == "read" else 0
+        new_peak = sample and total["total_max_ns"] > worst["total_max_ns"]
+        if new_peak:
+            require(total["worst_entered_ns"] >= last, "sample peak precedes readback")
         for key, value in total.items():
             if key.startswith("worst_"):
+                if new_peak:
+                    continue
                 expected = worst[key]
             elif key.endswith("_max_ns"):
                 expected = max(t[key] for t in parts)
+                if sample:
+                    require(expected <= value, "missing measured peak")
+                    continue
             else:
                 expected = sum(t[key] for t in parts)
+                if key == "count":
+                    expected += sample
+                elif sample:
+                    require(value >= expected and (not key.endswith("_1s") or value - expected <= sample),
+                            "invalid sample totals")
+                    continue
             require(expected == value, "lifetime mismatch: " + op + " " + key)
-    return result

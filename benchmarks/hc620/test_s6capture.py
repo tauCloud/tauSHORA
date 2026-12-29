@@ -174,6 +174,13 @@ class Capture(unittest.TestCase):
                 capture.capture([self.path(text)], self.out)
             self.assertFalse(self.out.exists())
 
+    def test_baseline_excludes_tracing_before_redaction(self):
+        for option in ("member_io", "request_sync_count", "request_read_intervening", "request_write_path_close_ns"):
+            text = self.groups[0].replace(" FUSE {", ' FUSE {"' + option + '": 0, ', 1)
+            with self.subTest(option=option), self.assertRaises(capture.CaptureError):
+                capture.capture([self.path(text)], self.out)
+            self.assertFalse(self.out.exists())
+
     def test_conflicts_and_redaction(self):
         path = self.path(self.groups[0])
         with self.assertRaises(capture.CaptureError):

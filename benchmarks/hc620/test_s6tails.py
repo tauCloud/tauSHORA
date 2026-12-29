@@ -90,7 +90,10 @@ class Tails(unittest.TestCase):
         self.assertEqual((read["live_bytes"], read["written_bytes"]), (32 << 30, (32 << 30) + 36 * 4096))
         self.assertEqual((read["tier_hits"], read["tier_eligible"], read["tier_writes"]), (20, 100, 18))
         self.assertIsNone(rows[0]["tier_writes"])
-        self.assertIn("6/336", s6tails.render(self.out))
+        text = s6tails.render(self.out)
+        self.assertIn("6/336", text)
+        self.assertIn("有并发进展", text)
+        self.assertIn("| 顺读 | 1 | 0 |", text)
         self.replay()
         path = self.out / "tails.csv"
         path.write_text(path.read_text().replace("0.2,,0.5", "0.2,0,0.5", 1))

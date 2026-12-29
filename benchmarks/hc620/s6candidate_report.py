@@ -17,6 +17,9 @@ from s6guest import MIB, STACKS, require
 import s6matrix as matrix
 
 HINT = ("hints", "hint_ns", "hint_max_ns", "hint_1s", "worst_hint_ns")
+PATH = tuple(f"path_{p}_ns" for p in
+             ("publish", "read", "submit", "progress", "install", "close", "durable", "checkpoint"))
+PROFILE = (*PATH, "intervening")
 COUNTS = (*prior.COUNTS, "hints", "hint_1s")
 PAIRED = (*prior.PAIRED, "worst_hint_ns")
 KEYS = ("stack", "suite", "mode", "operation")
@@ -31,6 +34,10 @@ def timing(stats, op, count, fair, hints, ring=False):
     fields = set(prior.FIELDS) | (set(HINT) if hints else set())
     if ring:
         fields.update(("uring", "worst_uring"))
+    profiled = "intervening" in t
+    if profiled:
+        fields.update(PROFILE)
+        fields.update("worst_" + k for k in PROFILE)
     require(t.keys() == fields and all(type(v) is int and v >= 0 for v in t.values()),
             "unexpected request fields")
     for key in HINT:
@@ -48,6 +55,16 @@ def timing(stats, op, count, fair, hints, ring=False):
                 "unbalanced admission")
     for field in prior.TIMES:
         require(t["worst_" + field + "_ns"] <= t[field + "_ns"], "impossible worst callback")
+    if profiled:
+        for k in PROFILE:
+            require(t["worst_" + k] <= t[k] and (count > 1 or t["worst_" + k] == t[k]),
+                    "impossible paired path counter")
+        # Each callback owns disjoint phase intervals strictly inside hold.
+        # The callbacks other than the slowest must balance independently.
+        paired = sum(t["worst_" + k] for k in PATH)
+        other = sum(t[k] for k in PATH) - paired
+        require(paired <= t["worst_hold_ns"] and other <= t["hold_ns"] - t["worst_hold_ns"],
+                "path components exceed hold")
     stages = ("wait", "hold", "hint")
     maximum = t["total_max_ns"]
     require(maximum == sum(t["worst_" + k + "_ns"] for k in stages), "unpaired callback maximum")

@@ -106,7 +106,7 @@ class MemberWindows:
         return data
 
 
-def audit(record, names):
+def audit(record, names, *, trailing_reads=0):
     require(isinstance(record, dict) and set(record) == {"windows", "members", "stats"},
             "unexpected member trial")
     names = tuple(names)
@@ -114,7 +114,7 @@ def audit(record, names):
     final = stats.pop("member_io")
     check(final)
     windows = record["windows"]
-    requests.audit(windows, stats, names)
+    requests.audit(windows, stats, names, trailing_reads=trailing_reads)
     members = record["members"]
     require(isinstance(members, list) and len(members) == len(names), "wrong member window count")
     previous = None

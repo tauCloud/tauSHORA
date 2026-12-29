@@ -6,13 +6,14 @@ import subprocess
 import unittest
 from unittest.mock import patch
 
+from s6candidate_report import PROFILE
 from s6dispatch_report import FIELDS
 from s6windows import Windows, audit
 
 NAMES = ("seed", "read-qd32", "check", "idle")
 
 
-def example(mode=None, parallel=True, depth=4):
+def example(mode=None, parallel=True, depth=4, profile=False):
     # Window, operation, queue-inclusive wait, hold, hint, ring.
     # A later hinted read ties the original 30 ns maximum, but has a
     # different transport and phase breakdown. The earlier maximum wins.
@@ -25,6 +26,8 @@ def example(mode=None, parallel=True, depth=4):
             t = dict.fromkeys(FIELDS, 0)
             if depth:
                 t.update(uring=0, worst_uring=0)
+            if profile:
+                t.update({p + k: 0 for p in ("", "worst_") for k in PROFILE})
             for window, kind, wait, hold, hinted, ring in events:
                 if kind != op:
                     continue
@@ -38,10 +41,15 @@ def example(mode=None, parallel=True, depth=4):
                              worst_hold_ns=hold, worst_entered_ns=window*1000 + 10)
                     if depth:
                         t["worst_uring"] = ring
+                    if profile:
+                        t.update(worst_intervening=window, worst_path_submit_ns=hold - 1)
                     if "hints" in t:
                         t["worst_hint_ns"] = hint
                 if depth:
                     t["uring"] += ring
+                if profile:
+                    t["intervening"] += window
+                    t["path_submit_ns"] += hold - 1
                 t["count"] += 1
                 t["wait_ns"] += wait
                 t["queue_ns"] += q
@@ -70,6 +78,33 @@ def example(mode=None, parallel=True, depth=4):
 
 
 class Audit(unittest.TestCase):
+    def test_path_components(self):
+        rows, stats = example(profile=True)
+        parts = audit(rows, stats, NAMES)
+        reads = parts["read-qd32"]["read"]
+        self.assertEqual(reads["intervening"], 4)
+        self.assertEqual(reads["worst_intervening"], 2)
+        self.assertEqual(reads["path_submit_ns"], 36)
+        self.assertEqual(reads["worst_path_submit_ns"], 17)
+        for k, value in (("path_close_ns", 2), ("worst_path_submit_ns", 19),
+                         ("worst_intervening", 5), ("path_read_ns", -1)):
+            broken = deepcopy(rows)
+            broken[1]["end"]["request_read_" + k] = value
+            with self.assertRaises(RuntimeError):
+                audit(broken, stats, NAMES)
+        prior, baseline = example()
+        for part in ("begin", "end"):
+            broken = deepcopy(rows)
+            broken[-1][part] = prior[-1][part]
+            with self.assertRaises(RuntimeError):
+                audit(broken, stats, NAMES)
+        with self.assertRaises(RuntimeError):
+            audit(rows, baseline, NAMES)
+        without_sync = {k: v for k, v in stats.items() if not k.startswith("request_sync_")}
+        without_sync.update({k: v for k, v in baseline.items() if k.startswith("request_sync_")})
+        with self.assertRaises(RuntimeError):
+            audit(rows, without_sync, NAMES)
+
     def test_modes_and_idle(self):
         for mode in (None, "fair", "adaptive"):
             for depth in (0, 4):

@@ -8,6 +8,22 @@ separate acceptance criteria.
 
 ## Archived results
 
+The campaign finished on December 26 at 21:18 UTC. All 60 groups
+passed reverse assembly and readback. All 336 timed jobs count toward
+112 three-run cells. Against S1.5, T1 met both performance criteria
+in 5 of 24 cells. T1 was faster than HDD-only shoraFS in 16 cells and
+improved both rate and P99 in 9. The two native filesystem controls
+each passed all eight sequential rate comparisons.
+
+The [RAID10 diagnostic](s6-hc620-paths.md) measured member CLOSE
+inside write callbacks and counted guard acquisitions during each
+wait. It also checked a sample of each file after cache removal.
+This was one 4 GiB pass per configuration, with path timers enabled.
+
+The 32 GiB protocol here and the [full-drive run](s6-full-v9.md)
+use different geometries, conditioning and sample sizes. Do not pool
+their observations.
+
 The [progress table](evidence/s6-hc620/report.md) identifies the current
 coverage. See [measured jobs](evidence/s6-hc620/jobs.csv) for each
 repetition, [reverse assembly](evidence/s6-hc620/cold.csv) for cold
@@ -149,7 +165,11 @@ attempts in chronological order. A text or gzip file can end with one
 incomplete group. A later attempt may repeat that group. The importer
 rejects a second attempt at an already verified group, missing interior
 stages, changed geometry or options, mismatched samples and inconsistent
-counters. The last incomplete line of a live file is ignored.
+counters. Before redaction it also rejects request and member timing
+fields, including zero counts, and nonzero scheduling options such as
+`gc_audit_nodes` or `checkpoint_page_target`. Keep instrumented runs in
+their own [path reports](s6-hc620-paths.md). The last incomplete line
+of a live file is ignored.
 
 ```sh
 python3 benchmarks/hc620/s6capture.py "$first" "$retry" --output preview
@@ -260,3 +280,13 @@ lasting that entire time across all requests is inconsistent with this
 model. Shorter device pauses, starvation of one callback and delayed
 completion delivery remain possible. The [timing windows](shorafs-request-stats.md)
 can help separate these effects in a dedicated run.
+
+Over all three repetitions, 103 of 336 jobs had a maximum total
+latency of at least one second. Among the shoraFS jobs this happened
+on **every** sequential read, QD32 random read and QD32 random write
+(24 each), and on none of the sequential writes or QD1 jobs. The bound
+above was positive for 22, 12 and 5 of the 24 jobs respectively. The
+longest total delay was 116,476.079 ms on the second RAID6 HDD-only
+sequential read. At least 16,133 other requests could be established
+as starting and completing within its completion interval under those
+assumptions. The original jobs did not capture individual FUSE waits.

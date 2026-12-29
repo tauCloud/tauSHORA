@@ -30,7 +30,8 @@ METADATA_PAGES = 393216
 NON_BASELINE = ("join_raid6_reads", "nearby_mirror_reads", "parallel_reads", "read_ahead_bytes",
                 "stage_tree_cache", "tier_recent_writes", "append_window_bytes", "align_append_window",
                 "retain_read_hints", "bounded", "defer_band_close",
-                "fuse_uring_depth", "fair_requests", "adaptive_requests")
+                "fuse_uring_depth", "fair_requests", "adaptive_requests", "gc_audit_nodes",
+                "checkpoint_page_target")
 COLD_FIELDS = """bytes transaction extents segments plan_bytes windows live_bytes read_bytes
 logical_jumps ordered_jumps index_cache_pages index_used_pages index_recovery_reads index_check_reads
 assembly_ms metadata_ms payload_ms elapsed_ms""".split()
@@ -241,6 +242,9 @@ def collect(reader, key, *, instrumented=False):
         require(isinstance(fuse, dict) and "workers" in fuse and "stripe_capacity" in fuse)
         if not instrumented:
             require(all(fuse.get(k, 0) == 0 for k in NON_BASELINE))
+            # Even zero-valued timing fields indicate an instrumented
+            # mount. After normalization the extra work would be invisible.
+            require("member_io" not in fuse and not any(k.startswith("request_") for k in fuse))
     if t1:
         require(reader.take("REMOVED") == "all three Optane scratch files")
     tree = cold_tree(reader, sample) if fs else dict.fromkeys(COLD_COLUMNS)

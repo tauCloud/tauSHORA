@@ -1,6 +1,12 @@
 # Development roadmap
 
-**Highest priority — [native RAID v9 full-drive support](#native-raid-v9).**
+**2026-12-27 · [Native RAID v9 full-drive support](#native-raid-v9).**
+The [four-drive RAID10 test](s6-full-v9.md) reached 95% of the physical
+array's usable capacity. The 23.949 TiB fill averaged 329.37 MiB/s,
+including 767 syncs. The 90–95% range averaged 229.01 MiB/s. Qualification
+of other layouts, sustained GC under pressure and physical power
+interruption remain open.
+
 [Native v9 and shoraFS format 3](native-v9.md) reached the last logical
 zone on all four sparse HC620 geometries. All four also recovered
 [51,628 simultaneously assigned bands](native-v9-capacity.md#complete-ownership-and-reset-replay).
@@ -10,14 +16,20 @@ and checked all 211,468,288 entries. The
 [four-layout recovery tests](native-v9-dense-layouts.md#full-geometry-on-all-four-layouts)
 validated every reachable page and sampled user data after an interrupted
 checkpoint. Redundant layouts also recovered with missing members.
-The prefix data was generated on demand. Physical full-drive
-qualification remains open.
+The prefix data in these simulations was generated on demand.
 
 **2026-12-26 · S5 software operations and S6 comparison.**
 [Offline checks, repairs and growth](shorafs-operations.md) and
 [mounted jobs](shorafs-jobs.md) passed software tests. The
-[four-drive campaign](s6-hardware.md) follows the [S6 matrix](s6-method.md).
-Track verified groups, three-run performance and hardware qualification separately.
+[four-drive campaign](s6-hardware.md) completed the [S6 matrix](s6-method.md)
+with 60 verified groups and 336 timed jobs. Against the S1.5 controls,
+T1 met the rate criterion in 12 of 24 cells, P99 in 10, and both in 5.
+Native XFS and Btrfs each met eight of eight sequential rate targets.
+The [three-run comparison](evidence/s6-hc620/comparison.zh-CN.md) uses
+32 GiB per file. A [separate RAID10 diagnostic](s6-hc620-paths.md)
+measured the time in zone CLOSE and the number of callbacks acquiring
+the guard while an earlier arrival waited. The [two-guest handoff](whole-array-portability.md)
+now covers v8 and v9. Physical recovery still needs on-site tests.
 The [72 Linux zoned trials](s6-zoned-results.md) isolate close and
 report counts and measure callback waits on four simulated members.
 
@@ -345,7 +357,8 @@ lock wait, collection, drain and barrier times. Its final concurrent run
 had 18 writes over one second, all with eight writers, and no slow syncs.
 Serial throughput regressed and the longest write took 3.23 s. Investigate
 queueing before callback entry and compare identical initial fragmentation
-before enabling these policies by default. Whole-device occupancy remains open.
+before enabling these policies by default. The [full-volume fill](s6-full-v9.md)
+uses one writer. A sustained, multi-writer GC test at that scale remains open.
 The [four-layout recovery tests](evidence/s4-optimized.log) include Linux
 null_blk and staged GC in simulation. Physical power testing remains open.
 
@@ -372,7 +385,7 @@ release, durability, sanitizer and mounted tests.
 | Partial stripes | [Protected journal](rfcs/0040-raid-stripe-staging.md), [four-layout model and faults](raid-staging.md) | Physical Optane comparison. Equal sync intervals gave the same modeled HDD traffic. Keep off by default. |
 | Format 3 | [Growth and restartable upgrade](rfcs/0041-shorafs-format3.md), [tree measurements](shorafs-tree.md), [attributes](shorafs-attributes.md), [bounded read-only access](shorafs-bounded.md) | Default stays at format 2. Writable namespace memory still grows with inode count. Bounded read-only access trades repeated scans for lower memory use. Growth requires a free suffix. Use [v9](native-v9.md) for volumes beyond the v8 limit. |
 | Whole sets | [Two independent boots](whole-array-portability.md) across four layouts and both writable formats, including missing caches and conflicting sets | A physical transfer between two hosts and a real power interruption are separate tests. |
-| Foreground I/O | [Dispatch and read-ahead](shorafs-frontend.md), [long sequential runs](shorafs-sequential.md), [four HC620 drives](shorafs-admission.md) | Transactions still serialize. The 95% hardware workload uses a bounded format 2 volume. Validate the new format and optional RAID tier independently on hardware. |
+| Foreground I/O | [Dispatch and read-ahead](shorafs-frontend.md), [long sequential runs](shorafs-sequential.md), [20 GiB Format 2 pressure](shorafs-admission.md), [full-volume Format 3 fill](s6-full-v9.md) | Transactions still serialize. Isolate the effect of each staging tier and repeat concurrent GC on a physically filled array. |
 
 1. **RAID partial stripes on Optane.** Add optional staging below shoraFS,
    distinct from its file cache. Combine short writes, bypass staging for
