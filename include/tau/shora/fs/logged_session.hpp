@@ -54,7 +54,14 @@ public:
     struct drain_result
     {
         std::uint64_t edits = 0, appends = 0, pages = 0;
+        std::uint64_t carried = 0;
+        bool remap = false;
     };
+
+    // Commit pending requests. Service at most one remap quantum or
+    // one verified edit with at most max_pages HDD pages. A zero result
+    // means idle. Force ignores batching and heat, including after ENOSPC.
+    drain_result drain_step(std::size_t max_pages, bool force = false);
 
     // Commit the visible cut and install it in verified native batches.
     // Release consumed frames after each verified checkpoint. Stay bound.

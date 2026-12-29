@@ -47,7 +47,7 @@ def exercise(bindir, root, offline):
             require(source.read_bytes() == data, "ordinary remount lost synced bytes")
     run(fs, "check", "files", *disks)
     for log in logs:
-        run(cli, "fs", "log-create", log, 65536)
+        run(cli, "fs", "log-create", log, 131072)
     run(cli, "fs", "log-bind", "files", *logs, *disks)
     before = snapshot()
     run(helper, "seed" if offline else "publish")
@@ -62,6 +62,13 @@ def exercise(bindir, root, offline):
     run(helper, "verify")
     run(helper, "verify")
     require(before == snapshot(), "inline replay or refused operation changed an HDD")
+    run(helper, "step")
+    run(helper, "verify")
+    run(helper, "verify")
+    run(cli, "fs", "log-detach", "files", *logs, *disks, refusal=b"write log needs drain")
+    if not offline:
+        run(fs, "mount", "files", point, "--read-only", *disks, refusal=b"write log required")
+        require(not point.is_mount(), "mounted with a carried page")
     run(helper, "drain")
     run(helper, "verify")
     run(helper, "wrap")

@@ -362,6 +362,16 @@ void dirty_set::write(key id, std::uint64_t lsn, std::uint64_t now_ms, std::opti
     s.root = s.edit(s.root, i, false);
 }
 
+void dirty_set::restore(const page& value)
+{
+    auto& s = *impl_;
+    require(value.user_lsn && value.user_lsn <= value.lsn && !s.lookup(value.id), errc::invalid, "bad dirty copy");
+    write(value.id, value.lsn, value.last_ms, value.first_ms);
+    const auto i = s.lookup(value.id);
+    s.nodes[i].value = value;
+    s.root = s.edit(s.root, i, false);
+}
+
 bool dirty_set::carry(key id, std::uint64_t source_lsn, std::uint64_t copy_lsn)
 {
     auto i = impl_->lookup(id);
@@ -425,7 +435,8 @@ dirty_set::pack dirty_set::select(const request& turn)
     // Look past this segment. A hot or pinned prefix can otherwise
     // prevent even an overdue page in the next segment from running.
     auto ready = s.unpinned(s.pins);
-    bool stripe = ready.cold >= fill && p.ticket_pages >= fill;
+    const auto limit = std::min(p.ticket_pages, turn.max_pages);
+    bool stripe = ready.cold >= fill && limit >= fill;
     bool triggered = ready.count && (force || ready.due <= turn.now_ms || stripe);
     if (!turn.sweep && !result.cleaning && !triggered)
     {
@@ -453,12 +464,12 @@ dirty_set::pack dirty_set::select(const request& turn)
     }
 
     auto& pages = result.write;
-    auto count = std::min(pages.size(), p.ticket_pages);
-    if (count >= fill)
+    auto count = std::min(pages.size(), limit);
+    if (count >= fill && (!turn.drain || turn.max_pages == SIZE_MAX))
     {
         count -= (count - fill) % p.stripe_pages;
     }
-    else if (!partial)
+    else if (count < fill && !partial)
     {
         count = 0;
     }

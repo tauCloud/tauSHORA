@@ -72,6 +72,9 @@ public:
         bool sweep = false;
         bool drain = false;
         bool clock_uncertain = false;
+        // A caller may lower the ticket for this turn. A forced turn
+        // can spend the remainder on a partial stripe.
+        std::size_t max_pages = SIZE_MAX;
     };
 
     struct pack
@@ -94,6 +97,8 @@ public:
 
     // Supply the recorded first dirty time when replay starts mid-life.
     void write(key id, std::uint64_t lsn, std::uint64_t now_ms, std::optional<std::uint64_t> first_ms = {});
+    // Reconstruct a surviving copy whose source is below the replay floor.
+    void restore(const page& value);
     bool carry(key id, std::uint64_t source_lsn, std::uint64_t copy_lsn);
     // After durable placement, or invalidation by a truncate or deletion.
     bool erase(key id, std::uint64_t source_lsn);

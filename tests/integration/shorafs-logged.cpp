@@ -14,18 +14,25 @@ int main(int argc, char** argv)
         const std::string_view phase(argv[1]);
         const bool publish = phase == "publish" || phase == "seed";
         const bool drain = phase == "drain";
+        const bool step = phase == "step";
         const bool wrap = phase == "wrap";
-        check(publish || drain || wrap || phase == "verify" || phase == "reused", "unknown fixture phase");
+        check(publish || drain || step || wrap || phase == "verify" || phase == "reused", "unknown fixture phase");
         const std::vector<std::string> paths{"a", "b", "c", "d"};
-        const bool writable = publish || drain || wrap;
+        const bool writable = publish || drain || step || wrap;
         const auto members = open_zoned_files(paths, writable);
         const write_log::devices logs{file_device::open("first", writable), file_device::open("second", writable)};
         using mode = logged_session::mode;
         logged_session fs(members, "files", logs, writable ? mode::writable : mode::read_only);
+        if (step)
+        {
+            const auto result = fs.drain_step(1, true);
+            check(result.edits == 1 && result.pages == 1 && result.carried == 1, "expected a partial placement");
+            check(fs.stats().committed > fs.stats().applied, "released the carried page");
+        }
         if (drain)
         {
             const auto result = fs.drain();
-            check(result.edits == 1 && result.appends == 1 && result.pages == 2, "wrong drain batch");
+            check(result.edits == 1 && result.appends == 1 && result.pages == 1, "wrong drain batch");
         }
         auto f = fs.lookup("source");
         if (publish)

@@ -13,8 +13,11 @@ requires the HDD base and the log. Loss of a single-device log can lose
 acknowledged changes even on RAID6. A known current mirror survivor
 permits read-only copy-out. Explicit drain commits the visible prefix
 and installs it in verified HDD checkpoints. Each checkpoint records
-the exact replay and required log anchors with its mappings. Keep the
-log until offline detach verifies both banks. No FUSE mount writes
+the exact replay and required log anchors with its mappings.
+A [budgeted step](rfcs/0047-durable-write-back-log.md#budgeted-drain-stage-4-subset)
+can leave pages in the log. It commits any forward copies on every leg
+before advancing the HDD replay point. Keep the log until offline
+detach verifies both banks. No FUSE mount writes
 to the log. The HDD durability and volatile staging rules below apply
 to ordinary unbound arrays.
 

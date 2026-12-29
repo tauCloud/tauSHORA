@@ -2,7 +2,7 @@
 
 **Status** · Proposal for an opt-in mode. Stages 1 (Media) and 2 (Fence)
 are implemented. [Inline replay](#inline-replay-stage-3-subset) and
-[explicit drain](#explicit-drain-stage-4-subset) are library-only
+[drain with retention](#budgeted-drain-stage-4-subset) are library-only
 subsets of stages 3 and 4. No hardware qualification or throughput results.
 Sizes, limits, timings and gates below are design choices
 or unmeasured targets. Source references are relative to the repository at
@@ -365,14 +365,15 @@ log and replay (H, D] before exposing the session or repairing heads.
 Read base data as needed to check preserved bytes. See the
 [verification boundary](../durability.md#bound-log-verification).
 This subset rejects writes above 64 KiB. There is no direct path,
-GC, staging, CARRY or budgeted drain.
+GC, staging or dirty pin support.
 
-Each frame starts with one metadata item. Use the media integer and
-string encoding. Store u32 version 1, u64 inode and parent, name,
+Each user frame starts with one metadata item. Use the media integer and
+string encoding. Store u32 version 2, u64 inode and parent, name,
 u8 directory flag, u64 size and Format 3 attributes. These describe
 the result, or the expected old entry for removal.
 WRITE and SETATTR add u64 previous size. WRITE adds u64 resolved offset
-and byte count. Append complete page items in ascending offset order,
+and byte count. End the metadata with one u64 previous storage LSN per
+page, zero for a clean page. Append complete images in offset order,
 including a replacement for a dirty SETATTR cut through a page.
 Namespace edits instead add the signed Unix nanoseconds used for parent
 mtime and ctime as u64 bits. RENAME adds u64 source parent, source name
@@ -398,15 +399,14 @@ below still requires direct references and their barrier tests.
 Call `logged_session::drain()` under the same serialization as sync.
 It commits V and installs through D. Reconstruct each batch from the
 checked base and whole frames, in order. Retain the lowest EOF and
-pack surviving images by inode and offset. Age and page charges start
-again on first use in a new batch. A logged truncate boundary can now
-refer to a clean base page. Verify its prefix and zero suffix.
+pack surviving images by inode and offset. Skip versions superseded
+or killed in the required suffix. Retain dirty age across batch cuts.
 
 * Reserve the largest eligible single-zone span for the backlog, with
   one empty zone left over. Check active, open and partial-tail limits.
   End a batch before a frame would exceed one indexed ticket or 64
   consecutive native checksum keys (at most two radix paths). A single
-  frame must fit. Charge one page per distinct dirty page per batch.
+  frame must fit. Charge each distinct dirty page until publication.
 * Charge two slots per create, name continuations on create or rename,
   and 25 slots per new dirty page or shrink. Keep charges through
   deletion. Bound the entire dense high-water tree including reservations
@@ -424,8 +424,7 @@ refer to a clean base page. Verify its prefix and zero suffix.
   Publish F = H with the existing two head phases. Keep the slot
   containing a partial segment and its header digest. No body bytes
   are reused during the drain scan. Recompute credits from the new
-  base and any remaining frames. A full ring can always drain without
-  copying a frame. No sweep reserve is needed in this subset.
+  base and any remaining frames. Full drain uses no copies.
 * A cut leaves the previous checkpoint or a certified new root.
   Before completing a partial certificate fan-out verify the bound
   predecessor, every preparation and the selected graph. If F trails H,
@@ -475,6 +474,81 @@ On both volumes the log added 49,152 bytes per open before reuse
 and 32,768 now. It added 49,152 bytes per batch in both cases.
 These are simulator byte counts. Recovery still scales with metadata
 and the protected log. A shrink or deletion can retire many extents.
+
+### Budgeted drain (stage 4 subset)
+
+Call `logged_session::drain_step(max_pages, force)` between requests.
+It syncs V first. A positive budget limits HDD payload pages. The result
+counts edits, appends, pages and copies. A remap turn sets `remap`.
+Zero work means wait. Use `force = true` for progress regardless of age
+or stripe fill. A clean ENOSPC also requests pressure relief. Ordinary
+`drain()` ignores retention and never needs copy space.
+
+[Dirty selection](../shorafs-dirty-set.md) considers current versions in
+the oldest prefix. Prefer cold, then oldest. Leave trailing deferred
+frames in place. Copy live pages blocking the cut, preserving the user
+LSN and age. CARRY metadata holds u32 version 2, u64 source storage LSN,
+u64 last user time in milliseconds, u32 rewrite count and u8 hot flag.
+One page follows. A backward clock makes pages eligible. Replay can
+lose promotion history if the first surviving user write replaced a
+consumed version. Its first-dirty deadline still holds.
+
+* Reserve one HDD page and 25 slots once per dirty lifetime. Keep the
+  charge through replacement or copying. The first image above a new H
+  inherits it. Retain charges for killed pages until the cut passes them.
+* For each frame with N current pages reserve N−1 single-page copies
+  before success. Charge both frame counts and actual space on each leg,
+  including the partially occupied floor segment, PAD and headers.
+  Optional copies use only surplus. Without surplus shorten the cut to
+  fit the ticket. If one atomic frame exceeds the budget, install at
+  least one survivor and copy the excess. These copies each have just
+  one page. A retry sees fewer survivors in the original frame. Forced
+  steps therefore finish even with no space for another user record.
+  This replaces the proposed fixed sweep reserve for the unpinned
+  subset. Pins would break the one-placeable-page argument.
+* Commit copies before HDD publication. Persist K and the resulting D as
+  H and R. Open verifies the span and commits read back new bytes. A step
+  checks the prefix on every leg against those exact anchors. Retain the
+  visible suffix in RAM and recompute clipping and credits. Only release
+  after the same checkpoint, graph and pack checks as explicit drain.
+  A cut before H replays a copy against its source. After H the copy or
+  a later partial update can be the first surviving image of a hole.
+  Accept a missing predecessor only below or at H with the replacement
+  covered by R. Comparing its preserved bytes to the stale HDD mapping
+  would reject a valid crash image.
+
+One call commits at most one 16 MiB pending group. It may fold the
+pre-bind journal once. It runs one 1 MiB remap quantum per member or
+one indexed edit. Check at most 128 source frames (at most 18 MiB per
+leg including rollover, plus the floor header), copy at most 16 pages
+and release once. The visible and replay views each reserve space for
+16,384 frame summaries with up to 17 predecessors each and hold at
+most 1,310 dirty pages. The base has at most 32,768 slots. Native
+reports cover at most 65,535 zones.
+Deletion, shrink, proof reads and checkpoint work can still reach the
+metadata or extent limits. Device and scheduler latency have no fixed
+upper bound.
+
+Run `shora_tests "write log steps"` and `shora_tests "step cuts"`.
+In the release simulator a one-page turn with 16,384 overwrites read
+1,224,704 log bytes and took 1,143 µs. With two legs, a full pending
+group, 128 maximum-size frames and 16 copies, a one-page turn took
+16,399 µs and 578 simulated events. The same turn took 27,183 µs
+with other filters running. These are samples on a shared host.
+
+For a two-member mirror and one 768 KiB log, issue 800 synced requests
+one simulated millisecond apart. Repeat four hot writes then one
+scattered write. Service every 40 requests and charge a final full
+drain. Member writes include metadata. Extra log writes count CARRY
+bodies, rollover and commit heads. Exclude detach and flushes.
+
+| Service | HDD pages | Member writes | Hot placements | Copies | Extra log writes | Longest hot span (requests) |
+|---|---:|---:|---:|---:|---:|---:|
+| Full | 240 | 412 | 80 | 0 | 0 | 40 |
+| 12-page step | 176 | 430 | 16 | 68 | 104 | 520 |
+
+Retention reduced payload but increased member writes. The extra final
+checkpoint matters. This trace shows no member command saving.
 
 ### Optane layout
 
@@ -923,7 +997,9 @@ fit test holds no space (`src/fs/staging.cpp:17-76`,
 `src/meta/paged_index.cpp:1512-1576`). The new mode needs a stronger
 invariant. On healthy unchanged media, every admitted mutation can be
 synced and eventually drained after unpin **without later ENOSPC**.
-Use these conservative admission tests.
+Use these conservative admission tests for the pinned design.
+[Unpinned steps](#budgeted-drain-stage-4-subset) can instead force
+placement at a frame boundary.
 
 1. **Ring.** Charge direct writes for metadata and extent lists only.
    Charge on each leg for whole occupied segments, pending

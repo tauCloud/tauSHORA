@@ -1,9 +1,9 @@
 # Dirty page retention and write-back selection
 
 [`dirty_set`](../include/tau/shora/fs/dirty_set.hpp) is an in-memory policy
-for the proposed shoraFS durable log. It stores page identities and version
-information. It does no I/O and is not connected to a mount. Existing sync,
-recovery and cache behaviour is unchanged.
+used by [budgeted drain](rfcs/0047-durable-write-back-log.md#budgeted-drain-stage-4-subset)
+in the library-only log session. It stores page identities and version
+information. It does no I/O. The mount still uses volatile staging.
 
 ## Contract
 
@@ -13,7 +13,8 @@ Offsets are aligned byte offsets. The caller supplies millisecond timestamps
 on a common clock. An overwrite keeps the first dirty time and replaces the
 user and storage LSNs. A successful `carry` changes only the storage LSN.
 A stale source LSN makes `carry` or `erase` return false. Supply the recorded
-first dirty time when the original write predates replay.
+first dirty time when the original write predates replay. Use `restore`
+for a copy whose source was consumed before replay.
 
 Pin and unpin use half-open byte ranges rounded out to 4 KiB. Length
 `UINT64_MAX` includes future growth. The sorted interval table coalesces
@@ -34,6 +35,8 @@ Set `sweep` to advance even without a trigger. Bound a sweep by a fixed
 target and stop there, so copies beyond it cannot circulate within the
 same sweep. A prefix exceeding `prefix_pages` live pages fails as a unit.
 Size that limit for at least one whole segment or propose a shorter cut.
+`max_pages` can lower the ticket for one call. A forced drain with
+this limit may end on a partial stripe.
 
 * A close rewrite increments a saturating count. Each decay interval
   from the first dirty time halves the count, even under continuous
