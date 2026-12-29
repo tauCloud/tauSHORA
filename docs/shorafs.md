@@ -10,6 +10,10 @@ For new sparse HC620-sized arrays select `--format 9` at array creation
 and `--format 3` when formatting the filesystem. Existing arrays and
 filesystems keep their versions on ordinary mounts.
 
+[RFC 0048](rfcs/0048-shorafs-snapshots.md) proposes read-only filesystem
+snapshots and file clones. Only the ownership model runs in the test
+suite. The mount does not support either operation.
+
 ## Build and run
 
 On Linux with xmake, pkg-config, the libfuse3 development package and a working
