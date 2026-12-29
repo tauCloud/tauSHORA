@@ -2,6 +2,7 @@
 #include <tau/shora/array/stripe_array.hpp>
 #include <tau/shora/cache/file_cache.hpp>
 #include <tau/shora/fs/split_cache.hpp>
+#include <tau/shora/meta/write_log.hpp>
 
 #include <array>
 #include <condition_variable>
@@ -350,6 +351,8 @@ private:
     friend class fs_maintenance;
     friend class fs_jobs;
     friend class logged_session;
+    friend class write_log_fence;
+    std::optional<write_log::recovery_points> log_points_;
     // The mount owner serializes admission and job slices with the same lock.
     void require_writable() const;
     bool enrolling_ = false, job_failed_ = false, stop_waiters_ = false;
@@ -425,7 +428,8 @@ private:
         std::uint32_t metadata_pages,
         std::uint32_t format_version,
         std::shared_ptr<void> lease,
-        fsck_scan* scan
+        fsck_scan* scan,
+        bool logged = false
     );
     void finish_slot(decoder& d, std::uint32_t slot = none) const;
 
@@ -600,6 +604,7 @@ private:
     std::uint64_t tree_end(const inode& item, std::uint64_t offset) const;
     byte_buffer read_tree(const inode& item, std::uint64_t first, std::uint64_t end) const;
     byte_buffer read_tree_blocks(std::uint64_t lba, std::size_t size) const;
+    std::uint32_t logged_tree(edit& tx, const inode& item, std::uint64_t clip, std::span<const append> pages) const;
     void replace_tree(
         inode& item,
         std::uint64_t first,
@@ -757,7 +762,7 @@ private:
     static bool valid_name(const std::string& name);
     static std::uint32_t first_run(const inode& item);
     std::uint32_t next_slot(std::uint64_t ino) const;
-    void load(read_index* bounded);
+    void load(read_index* bounded, bool logged);
     inode decode_inode(
         std::uint32_t& slot,
         std::uint64_t& previous,

@@ -124,7 +124,7 @@ void banks(const v9_rig& rig, bool bound)
             (void)d.u64();
             const auto features = d.u64();
             check(
-                bound ? features == 5 : features == 1 || features == 3,
+                bound ? features == 9 : features == 1 || features == 3,
                 "old checkpoint reader would select the wrong mode"
             );
         }

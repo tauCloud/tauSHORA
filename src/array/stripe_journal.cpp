@@ -235,7 +235,7 @@ void stripe_array::commit_captured(std::unique_lock<ranked_shared_mutex>& state,
     // checkpoint can always capture. The check runs here, under L4 exclusive, against exactly the state
     // the transaction captures; changes staged after the capture belong to the next one (S1-11).
     const concurrency::publication priority(*this);
-    if (!journal_writer_ || journal_writer_->checkpoint_due() || overlay_due())
+    if (checkpoint_only_ || !journal_writer_ || journal_writer_->checkpoint_due() || overlay_due())
     {
         publish();
         return;

@@ -245,7 +245,7 @@ struct store_descriptor
     std::uint32_t length = 0, checksum = 0;
     std::vector<std::uint32_t> shard_checksums;
     std::optional<byte_buffer> inline_payload;
-    byte_buffer fence;
+    byte_buffer fence, receipt;
     std::string incarnation;
     std::uint64_t epoch = 0, transition_sequence = 0;
     std::vector<std::string> previous_members;
@@ -259,7 +259,7 @@ byte_buffer encode_descriptor(const store_descriptor& d)
     e.u32(d.config.members);
     e.u64(d.sequence);
     e.u64(d.sequence - 1);
-    e.u64((d.inline_payload ? 3U : 1U) | (d.fence.empty() ? 0U : 4U));
+    e.u64(!d.fence.empty() ? 9U : !d.receipt.empty() ? 17U : d.inline_payload ? 3U : 1U);
     for (const auto& m : d.members)
     {
         e.string(m);
@@ -284,6 +284,10 @@ byte_buffer encode_descriptor(const store_descriptor& d)
     if (!d.fence.empty())
     {
         e.blob(d.fence);
+    }
+    if (!d.receipt.empty())
+    {
+        e.blob(d.receipt);
     }
     return e.bytes;
 }
@@ -329,11 +333,16 @@ store_descriptor decode_descriptor(const byte_buffer& bytes, bool allow_log = tr
     auto features = r.u64();
     // Old readers propagate unsupported from either bank, even before
     // selection. Keep this check ahead of any recoverable decode error.
-    const bool fenced = features == 5;
+    const bool fenced = features == 9;
+    const bool detached = features == 17;
+    if (detached)
+    {
+        features = 1;
+    }
     if (fenced)
     {
         require(allow_log, errc::unsupported, "shoraFS write log required. Finish offline bind or detach before use");
-        features &= ~4ULL;
+        features = 1;
     }
     require(features == 1 || features == 3, errc::unsupported, "unsupported checkpoint descriptor features");
     require(!d.pool.empty() && d.pool.size() <= 128, errc::corrupt, "invalid pool identity");
@@ -362,6 +371,11 @@ store_descriptor decode_descriptor(const byte_buffer& bytes, bool allow_log = tr
     {
         d.fence = r.blob(checkpoint_store::page_size);
         require(!d.fence.empty(), errc::corrupt, "missing write log binding");
+    }
+    if (detached)
+    {
+        d.receipt = r.blob(checkpoint_store::page_size);
+        require(!d.receipt.empty(), errc::corrupt, "missing detach receipt");
     }
     r.end();
     require(d.incarnation.size() == 36, errc::corrupt, "invalid pool incarnation");
@@ -735,6 +749,14 @@ void checkpoint_store::commit_image(std::span<const std::uint8_t> payload, const
         require(checkpoint_pages_.empty(), errc::invalid, "write log fence cannot replace native pages");
         d.fence = *fence;
     }
+    // Ordinary publications forget the receipt. A bound native edit
+    // inherits the fence unless this is the offline context conversion.
+    d.receipt = detaching_;
+    if (!d.receipt.empty())
+    {
+        d.fence.clear();
+    }
+    const bool transition = fence || !d.fence.empty() || !d.receipt.empty();
     d.sequence = checked_add(sequence_, 1);
     d.length = static_cast<std::uint32_t>(payload.size());
     d.checksum = crc32c(payload);
@@ -749,7 +771,7 @@ void checkpoint_store::commit_image(std::span<const std::uint8_t> payload, const
     auto cert = certificate(descriptor);
     // A whole protected root that fits in the certificate sector needs no
     // separate prepared shard. Torn copies fail the outer frame checksum.
-    if (!checkpoint_pages_.empty() && cert.size() + sizeof(std::uint32_t) + payload.size() <= page_size)
+    if (!transition && !checkpoint_pages_.empty() && cert.size() + sizeof(std::uint32_t) + payload.size() <= page_size)
     {
         d.inline_payload.emplace(payload.begin(), payload.end());
         descriptor = encode_descriptor(d);
@@ -888,7 +910,7 @@ void checkpoint_store::commit_image(std::span<const std::uint8_t> payload, const
             transfer_runs(io(), devices, runs, times, *members);
             timer.lap();
         }
-        if (fence)
+        if (transition)
         {
             // A retry can finish this certificate phase only if every
             // shard was prepared under the identical descriptor.
@@ -905,6 +927,10 @@ void checkpoint_store::commit_image(std::span<const std::uint8_t> payload, const
             [&](storage_device& dev, std::size_t, member_times& sample, stage_timer& service)
             {
                 dev.write_durable(offset, cert);
+                if (transition)
+                {
+                    require(dev.read(offset, page_size) == cert, errc::io, "write log certificate failed verification");
+                }
                 sample.certificate_ns = service.lap();
             }
         );
@@ -1150,8 +1176,38 @@ byte_buffer checkpoint_store::log_fence() const
     return decode_descriptor(descriptor_).fence;
 }
 
-// A fence carries the identical native root forward. Check the descriptor
-// and every prepared shard, including those that assembly could reconstruct.
+byte_buffer checkpoint_store::detach_receipt() const
+{
+    return decode_descriptor(descriptor_).receipt;
+}
+
+// A native edit can change every root. A partial certificate fan-out
+// still requires a complete, bound predecessor on this same roster.
+void checkpoint_store::verify_bound_predecessor(const byte_buffer& fence) const
+{
+    const auto bank = (sequence_ - 1) % 2;
+    const auto devices = current_devices();
+    const auto raw =
+        require_value(read_certificate(*devices.front(), bank, true), errc::corrupt, "missing predecessor");
+    const auto prior = decode_descriptor(raw);
+    require(
+        prior.sequence == sequence_ - 1 && prior.fence == fence && prior.members == members_
+            && prior.incarnation == incarnation_ && prior.epoch == epoch_,
+        errc::corrupt,
+        "wrong bound predecessor"
+    );
+    for (std::uint32_t i = 0; i < devices.size(); ++i)
+    {
+        require(
+            read_certificate(*devices[i], bank, true) == raw && read_shard(*devices[i], raw, i, prior),
+            errc::corrupt,
+            "incomplete bound predecessor"
+        );
+    }
+}
+
+// Check the selected root or its duplicate on an adjacent bank during
+// offline bind or detach. Verify even shards assembly could reconstruct.
 // A cut can interrupt the final certificate phase. Finish only that phase,
 // under all leases, after the caller verified the complete predecessor.
 void checkpoint_store::verify_bank(std::uint64_t sequence, const byte_buffer& fence, bool finish)
@@ -1168,7 +1224,13 @@ void checkpoint_store::verify_bank(std::uint64_t sequence, const byte_buffer& fe
             "missing predecessor certificate"
         );
         expected.sequence = sequence;
-        expected.inline_payload = decode_descriptor(prior).inline_payload;
+        const auto previous = decode_descriptor(prior);
+        expected.inline_payload = previous.inline_payload;
+        if (!expected.receipt.empty())
+        {
+            require(previous.receipt == expected.receipt, errc::corrupt, "different detach receipts");
+        }
+        expected.receipt = previous.receipt;
         require(
             !expected.inline_payload || *expected.inline_payload == payload_,
             errc::corrupt,
@@ -1596,6 +1658,7 @@ void checkpoint_store::begin_maintenance(
     require(replacements.size() <= config_.parity(), errc::invalid, "replacement exceeds failure budget");
     auto next = decode_descriptor(descriptor_);
     next.inline_payload.reset();
+    next.receipt.clear();
     next.sequence = checked_add(sequence_, 1);
     auto candidates = devices_;
     std::set<std::string> target_ids(members_.begin(), members_.end());

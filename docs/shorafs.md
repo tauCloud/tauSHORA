@@ -20,7 +20,8 @@ implementation.
 
 The [inline log session](rfcs/0047-durable-write-back-log.md#inline-replay-stage-3-subset)
 is a separate library experiment. An attached log prevents ordinary
-mounts. A committed session cannot yet be drained or detached.
+mounts. Call `logged_session::drain()`, close the session and complete
+[offline detach](shorafs-operations.md#write-log) before mounting.
 
 ## Build and run
 

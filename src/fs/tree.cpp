@@ -1136,6 +1136,79 @@ byte_buffer shora_fs::read_tree(const inode& item, std::uint64_t first, std::uin
     return out;
 }
 
+// One inode of a logged edit. Cut all islands from the original mapping
+// before inserting anything. A clipped last page keeps its physical CRC
+// even when the recorded EOF subsequently grew.
+std::uint32_t shora_fs::logged_tree(
+    edit& tx,
+    const inode& item,
+    std::uint64_t clip,
+    std::span<const append> pages
+) const
+{
+    const auto ino = item.info.ino;
+    extent_tree tree{*this, ino};
+    auto head = item.tree_root;
+    std::vector<extent> added;
+    // walk_tree reads the old root independently of rotations in tree.
+    walk_tree(
+        item,
+        [&](const extent& run)
+        {
+            const auto first = std::ranges::partition_point(
+                pages,
+                [&](const append& piece) { return piece.logical + piece.bytes.size() <= run.offset; }
+            );
+            if (run.end() <= clip && (first == pages.end() || first->logical >= run.end()))
+            {
+                return;
+            }
+            head = tree.erase(head, run.offset);
+            auto pos = run.offset;
+            const auto end = std::min(clip, run.end());
+            auto source = tree.retire(run, tx, pos < end);
+            auto keep = [&](std::uint64_t stop)
+            {
+                if (pos < stop)
+                {
+                    extent part{pos, stop - pos, run.lba + (pos - run.offset) / array_.block_size(), run.generation};
+                    extent_tree::store(tx, part, tree.slice(run, source, part));
+                    added.push_back(part);
+                }
+            };
+            for (auto it = first; it != pages.end() && it->logical < end; ++it)
+            {
+                keep(it->logical);
+                pos = it->logical + it->bytes.size();
+            }
+            keep(end);
+        }
+    );
+    for (const auto& piece : pages)
+    {
+        const auto length = std::min<std::uint64_t>(piece.bytes.size(), item.info.size - piece.logical);
+        extent run{
+            piece.logical,
+            length,
+            piece.lba,
+            array_.report_volume_zone(volume_, piece.lba / zone_length_).generation
+        };
+        extent_tree::states cuts{0};
+        extent_tree::extend(cuts, piece.logical, piece.bytes);
+        extent_tree::store(tx, run, cuts);
+        added.push_back(run);
+    }
+    for (const auto& run : added)
+    {
+        head = tree.insert(head, run);
+    }
+    for (const auto& [slot, run] : tree.dirty)
+    {
+        tx.put_tree(ino, run);
+    }
+    return head;
+}
+
 void shora_fs::replace_tree(
     inode& item,
     std::uint64_t first,

@@ -18,7 +18,7 @@ namespace codec = wl::format_v1;
 wl::binding configuration(
     const checkpoint_store& store,
     const std::string& volume,
-    const byte_buffer& context,
+    const stripe_array& array,
     const wl::devices& logs,
     std::uint64_t base,
     const std::string& lost_identity = {},
@@ -30,7 +30,7 @@ wl::binding configuration(
     config.volume = volume;
     config.legs = logs[1] || lost_bytes ? 2 : 1;
     encoder e;
-    e.string("shoraFS-empty-log-v1");
+    e.string("shoraFS-inline-log-v2");
     e.string(store.incarnation());
     e.u64(base);
     e.u64(store.membership_epoch());
@@ -40,8 +40,14 @@ wl::binding configuration(
     {
         e.string(id);
     }
-    e.blob(store.payload());
-    e.blob(context);
+    // Neither the checkpoint nor the index context survives a drain.
+    e.u32(array.block_size());
+    e.u64(array.stripe_bytes());
+    const auto zones = array.report_volume(volume);
+    e.u64(zones.size());
+    e.u64(zones.front().length);
+    e.u64(zones.front().capacity);
+    e.u64(array.index_limit("fs/" + volume));
     e.string(volume);
     e.u32(config.legs);
     auto size = UINT64_MAX;
@@ -229,7 +235,7 @@ std::unique_ptr<stripe_array> write_log_fence::open(
     const auto fence = store.log_fence();
     decoder d{fence};
     const auto base = d.u64();
-    require(base && base < store.sequence() && store.sequence() - base == 2, errc::invalid, "incomplete binding");
+    require(base && base < store.sequence() && store.sequence() - base >= 2, errc::invalid, "incomplete binding");
     std::string lost;
     if (lost_leg_bytes)
     {
@@ -241,38 +247,149 @@ std::unique_ptr<stripe_array> write_log_fence::open(
         const auto first = d.string();
         lost = logs[0] ? d.string() : first;
     }
-    config = configuration(
-        store,
-        volume,
-        array->index_context("fs/" + volume),
-        logs,
-        base,
-        lost,
-        lost_leg_bytes.value_or(0)
-    );
+    config = configuration(store, volume, *array, logs, base, lost, lost_leg_bytes.value_or(0));
     require(fence == manifest(base, config), errc::invalid, "wrong volume, array or write log roster");
     if (writable)
     {
         require(
-            store.healthy() && !report.journal_errors && members.metadata.size() == store.members().size()
+            !report.journal_errors && members.metadata.size() == store.members().size()
                 && members.data.size() == store.members().size(),
             errc::resource,
             "write log needs a healthy native roster"
         );
         array->audit_replicas(report, false);
         array->audit_stripes(report);
-        report.complete = true;
-        require(report.clean(), errc::corrupt, "write log requires clean native media and journal");
-        store.verify_bank(base + 1, fence);
-        store.verify_bank(base + 2, fence);
-        // After process death a failed final bind barrier can still
-        // look complete. Secure both banks before the first log write.
-        for (const auto& device : members.metadata)
+        // A submitted stripe may have advanced a physical pointer
+        // before its checkpoint. Verify all committed shards. Native
+        // remap must run before another append to that band.
+        require(
+            !report.uncorrectable && !report.replica_errors && !report.shard_errors,
+            errc::corrupt,
+            "damaged write log base"
+        );
+        if (store.sequence() == base + 2)
         {
-            device->flush();
+            require(store.healthy(), errc::resource, "finish write log binding");
         }
+        array->checkpoint_only_ = true;
+        array->find_remaps();
     }
     return array;
+}
+
+// Only after validating the base, both anchors and the entire suffix.
+// Persist even readable certificates following a failed final barrier.
+void write_log_fence::resume(stripe_array& array, bool empty)
+{
+    auto& store = array.store_;
+    const auto fence = store.log_fence();
+    if (empty)
+    {
+        store.verify_bank(store.sequence() - 1, fence);
+    }
+    for (const auto& device : store.devices_)
+    {
+        device->flush();
+    }
+    if (!store.healthy())
+    {
+        store.verify_bound_predecessor(fence);
+    }
+    store.verify_bank(store.sequence(), fence, true);
+    require(array.writable(), errc::resource, "write log needs healthy native members");
+}
+
+void write_log_fence::verify(stripe_array& array)
+{
+    auto& store = array.store_;
+    store.verify_bank(store.sequence(), store.log_fence());
+    native_media_audit report{};
+    array.audit_replicas(report, false);
+    array.audit_stripes(report);
+    report.complete = true;
+    require(report.clean(), errc::corrupt, "write log checkpoint failed verification");
+}
+
+write_log::binding write_log_fence::detach_drained(shora_fs& fs, const wl::devices& logs)
+{
+    auto& array = fs.array_;
+    auto& store = array.store_;
+    const auto fence = store.log_fence();
+    const auto receipt = store.detach_receipt();
+    // The first ordinary certificate removes both the dependency
+    // and the context extension. Keep a receipt until the next
+    // ordinary edit so retries can identify both final banks.
+    const bool converting = fs.log_points_.has_value();
+    require(converting == !fence.empty(), errc::invalid, "invalid detach state");
+    decoder d{converting ? fence : receipt};
+    const auto origin = d.u64();
+    const auto target = converting ? checked_add(store.sequence(), 2) : d.u64();
+    require(
+        origin && origin < store.sequence() && store.sequence() <= target
+            && (converting || target - store.sequence() <= 1),
+        errc::corrupt,
+        "bad detach sequence"
+    );
+    const auto config = configuration(store, fs.volume_, array, logs, origin);
+    const auto required = manifest(origin, config);
+    require(!converting || fence == required, errc::invalid, "wrong write log binding");
+    const auto checked = wl::inspect(config, logs, fs.log_points_);
+    const auto& head = checked.selected;
+    require(
+        !head.floor.lsn
+            && (!converting
+                || (fs.log_points_->applied == head.committed && fs.log_points_->required == head.committed)),
+        errc::invalid,
+        "write log needs drain"
+    );
+    for (unsigned leg = 0; leg < config.legs; ++leg)
+    {
+        require(
+            checked.generations[leg][0] == head.generation && checked.generations[leg][1] == head.generation,
+            errc::corrupt,
+            "incomplete write log heads"
+        );
+    }
+    encoder record;
+    record.u64(origin);
+    record.u64(target);
+    record.blob(codec::common_digest(config, head));
+    require(converting || receipt == record.bytes, errc::invalid, "different detached write log");
+    for (const auto& device : store.devices_)
+    {
+        device->flush();
+    }
+    if (!store.healthy())
+    {
+        if (store.sequence() == target)
+        {
+            store.verify_bank(target - 1, {});
+        }
+        else
+        {
+            store.verify_bound_predecessor(required);
+        }
+    }
+    store.verify_bank(store.sequence(), fence, true);
+    store.detaching_ = std::move(record.bytes);
+    if (converting)
+    {
+        array.checkpoint_only_ = true;
+        fs.writable_ = true;
+        fs.log_points_.reset();
+        shora_fs::edit(fs).publish();
+        array.flush();
+        verify(array);
+    }
+    if (store.sequence() < target)
+    {
+        const auto payload = store.payload();
+        store.commit_image(payload, nullptr);
+    }
+    store.verify_bank(target - 1, {});
+    store.verify_bank(target, {});
+    const shora_fs ordinary(array, fs.volume_, shora_fs::mode::check, 0, 3, fs.lease_, nullptr);
+    return config;
 }
 
 write_log::binding write_log_fence::transition(
@@ -322,16 +439,19 @@ write_log::binding write_log_fence::transition(
     // separately below, after matching the log and previous generation.
     report.checkpoint_errors = 0;
     require(report.clean(), errc::corrupt, "write log requires clean native media and journal");
-    const shora_fs fs(array, volume, shora_fs::mode::check);
+    shora_fs fs(array, volume, shora_fs::mode::check, 0, 3, {}, nullptr, true);
     const auto index = "fs/" + volume;
     require(
         fs.format_version() == 3 && array.indexes_.at(index).owner == volume,
         errc::unsupported,
         "write log requires shoraFS Format 3"
     );
-    const auto context = array.index_context(index);
-    auto at = [&](std::uint64_t base) { return configuration(store, volume, context, logs, base); };
+    auto at = [&](std::uint64_t base) { return configuration(store, volume, array, logs, base); };
     const auto fence = store.log_fence();
+    if (!binding && (fs.log_points_ || !store.detach_receipt().empty()))
+    {
+        return detach_drained(fs, logs);
+    }
     auto base = store.sequence();
     if (!fence.empty())
     {

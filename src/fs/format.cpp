@@ -33,7 +33,8 @@ shora_fs::shora_fs(
     std::uint32_t metadata_pages,
     std::uint32_t format_version,
     std::shared_ptr<void> lease,
-    fsck_scan* scan
+    fsck_scan* scan,
+    bool logged
 )
     : bounded_(access == mode::bounded_check ? std::make_unique<read_index>() : nullptr)
     , scan_(scan)
@@ -107,7 +108,7 @@ shora_fs::shora_fs(
     }
     live_.assign(streams_.size(), 0);
     require(!bounded_ || (!writable_ && !scan_), errc::invalid, "invalid bounded read mode");
-    load(bounded_.get());
+    load(bounded_.get(), logged);
     if (version_ != 3)
     {
         live_ = live_sectors();
@@ -354,7 +355,7 @@ byte_buffer shora_fs::context(
 {
     encoder e;
     e.string("shoraFS");
-    e.u32(version);
+    e.u32(log_points_ ? 4 : version);
     e.string(volume_);
     e.u64(checked_add(transaction_, 1));
     e.u64(next);
@@ -369,6 +370,15 @@ byte_buffer shora_fs::context(
             entry.attrs = *updated_root;
         }
         encode_attributes(e, entry);
+    }
+    if (log_points_)
+    {
+        for (const auto& point : {log_points_->applied, log_points_->required})
+        {
+            e.u64(point.lsn);
+            e.u64(point.end);
+            e.blob(point.chain);
+        }
     }
     return frame(e.bytes);
 }
@@ -544,7 +554,7 @@ shora_fs::inode shora_fs::decode_inode(
     return item;
 }
 
-void shora_fs::load(read_index* bounded)
+void shora_fs::load(read_index* bounded, bool logged)
 {
     auto encoded = array_.index_context(index_);
     auto raw = unframe(encoded);
@@ -552,6 +562,11 @@ void shora_fs::load(read_index* bounded)
     decoder d{raw};
     require(d.string() == "shoraFS", errc::corrupt, "wrong filesystem");
     version_ = d.u32();
+    const bool anchored = logged && version_ == 4;
+    if (anchored)
+    {
+        version_ = 3;
+    }
     require(!bounded || version_ == 3, errc::unsupported, "bounded reader requires Format 3");
     require(!scan_ || !scan_->ordered || version_ == 3, errc::unsupported, "ordered verification requires Format 3");
     require(d.string() == volume_, errc::corrupt, "wrong volume");
@@ -579,6 +594,19 @@ void shora_fs::load(read_index* bounded)
     if (version_ == 3)
     {
         decode_attributes(d, root_info_);
+    }
+    if (anchored)
+    {
+        auto anchor = [&]
+        {
+            write_log::anchor point{d.u64(), d.u64()};
+            const auto digest = d.blob(point.chain.size());
+            require(digest.size() == point.chain.size(), errc::corrupt, "invalid log anchor");
+            std::ranges::copy(digest, point.chain.begin());
+            return point;
+        };
+        log_points_ = write_log::recovery_points{anchor(), anchor()};
+        require(log_points_->applied.lsn, errc::corrupt, "invalid logged context");
     }
     d.end();
     if (scan_ && stats.entries != std::uint64_t{high_} * 2)

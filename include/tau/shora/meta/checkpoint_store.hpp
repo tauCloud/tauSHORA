@@ -202,7 +202,10 @@ private:
     );
     void commit_image(std::span<const std::uint8_t> payload, const byte_buffer* fence);
     byte_buffer log_fence() const;
+    byte_buffer detach_receipt() const;
+    byte_buffer detaching_; // Only for the two final offline checkpoints.
     void verify_bank(std::uint64_t sequence, const byte_buffer& fence, bool finish = false);
+    void verify_bound_predecessor(const byte_buffer& fence) const;
     void audit_history() const;
 
     // True when a flush of metadata member `slot` also drains `data`'s earlier writes.

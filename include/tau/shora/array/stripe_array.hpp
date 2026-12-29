@@ -705,6 +705,7 @@ public:
 private:
     friend class shora_fs;
     friend class write_log_fence;
+    friend class logged_session;
     friend class native_migration;
     friend class storage_pool;
     friend class block_volume;
@@ -993,6 +994,11 @@ private:
 
     std::map<std::string, index_state> indexes_;
     void configure_overlay_limits();
+
+    std::uint32_t index_dirty_limit(const std::string& id) const
+    {
+        return index(id).tree->dirty_limit_;
+    }
     struct root_reservation;
     stripe_checkpoint_budget checkpoint_budget_locked(std::uint32_t zones) const;
     void check_checkpoint_budget(std::uint32_t zones) const; // L4 and L8 held
@@ -1003,6 +1009,8 @@ private:
     std::atomic<std::uint64_t> journal_commits_{0}; // journal transactions this object committed
     // One past every LSN replay saw; the next checkpoint starts its epoch there (4.6 step 3).
     std::uint64_t replayed_lsn_end_ = 0;
+    // Offline logged drains always certify a complete checkpoint.
+    bool checkpoint_only_ = false;
     // The writer of the current epoch; null until this object's first durable checkpoint (J4).
     std::unique_ptr<journal> journal_writer_;
     bool journal_loss_ = false;

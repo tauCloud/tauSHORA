@@ -6,13 +6,15 @@ page restates it for users and adds what failures do. Simulation backs every cla
 power-cut tests have not been run (see "Limits of the evidence").
 
 The experimental [inline log session](rfcs/0047-durable-write-back-log.md#inline-replay-stage-3-subset)
-is library-only. While [bound](shorafs-operations.md#empty-write-log),
+is library-only. While [bound](shorafs-operations.md#write-log),
 the array refuses ordinary assembly, including read-only and degraded
 access. Session sync commits a complete prefix on every log leg. Recovery
 requires the HDD base and the log. Loss of a single-device log can lose
 acknowledged changes even on RAID6. A known current mirror survivor
-permits read-only copy-out. **There is no drain or detach after a
-nonempty commit.** Use disposable arrays only. No FUSE mount writes
+permits read-only copy-out. Explicit drain commits the visible prefix
+and installs it in verified HDD checkpoints. Each checkpoint records
+the exact replay and required log anchors with its mappings. Keep the
+log until offline detach verifies both banks. No FUSE mount writes
 to the log. The HDD durability and volatile staging rules below apply
 to ordinary unbound arrays.
 

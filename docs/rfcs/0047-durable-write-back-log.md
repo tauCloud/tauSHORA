@@ -1,10 +1,9 @@
 # RFC 0047 — Durable write-back log for shoraFS
 
 **Status** · Proposal for an opt-in mode. Stages 1 (Media) and 2 (Fence)
-are implemented. [Inline replay](#inline-replay-stage-3-subset) is a
-library-only subset of stage 3. Use disposable arrays. **A nonempty
-commit prevents detach. There is no drain yet.**
-The filesystem mode has not been measured.
+are implemented. [Inline replay](#inline-replay-stage-3-subset) and
+[explicit drain](#explicit-drain-stage-4-subset) are library-only
+subsets of stages 3 and 4. No hardware qualification or throughput results.
 Sizes, limits, timings and gates below are design choices
 or unmeasured targets. Source references are relative to the repository at
 `506a0f8`.
@@ -279,7 +278,7 @@ users of that instance (`include/tau/shora/cache/direct_file.hpp:43-54`,
 
 ### HDD fence (stage 2)
 
-[Offline bind and detach](../shorafs-operations.md#empty-write-log)
+[Offline bind and detach](../shorafs-operations.md#write-log)
 use [write_log_fence](../../include/tau/shora/fs/write_log_fence.hpp).
 A binding excludes the entire native array from ordinary assembly.
 On first bind H, R, D and F are zero and there are no pins.
@@ -292,23 +291,22 @@ enroll a new member without decoding a map or an index. Either changes
 the checkpoint history underneath the binding. A version change in the
 filesystem alone would also leave raw reads, writes and resets available.
 
-Use bit 2 (value 4) in the checkpoint **descriptor** feature word.
-The existing decoder accepts only 1 and 3 and propagates an unsupported
-feature from either certificate bank before selection. The fence
-uses 5 and prepared shards. Append one length-prefixed blob
-to that descriptor under the certificate CRC. Its fields are the u64
+Use feature word 9 in the checkpoint **descriptor** with prepared
+shards. Older readers reject this feature in either certificate bank
+before selection. The earlier feature 5 is unsupported. Append one
+length-prefixed blob under the certificate CRC. Its fields are the u64
 pre-bind store sequence S, volume string, geometry digest blob, genesis
 chain digest blob and one or two ordered device identity strings. The
 descriptor already carries the array UUID, native roster and membership
-epoch. Only the private fence and replay paths accept these features. Leave
-ordinary descriptors, the native map and Format 3 context unchanged.
-No arena, checkpoint budget or journal space is reserved on unbound
-arrays.
+epoch. Only the private fence and replay paths accept feature 9.
 
-The stage 2 geometry digest covers the string `shoraFS-empty-log-v1`,
+The geometry digest covers the string `shoraFS-inline-log-v2`,
 incarnation string, S, u64 membership epoch, u8 layout, u32 native count
-and member strings, native root blob, recovered index context blob,
-volume string, u32 leg count and each identity string and u64 size.
+and member strings, u32 block bytes, u64 stripe bytes, u64 volume zone
+count, u64 zone length and capacity in sectors, u64 filesystem index
+key limit, volume string, u32 leg count and each identity string and
+u64 size. Exclude the native root, journal epoch, write pointers and
+index context. They can all change during write-back.
 Use SHA-256. Take the first 16 bytes of SHA-256 over the digest followed
 by one byte, 1 through 5 respectively, for the filesystem, log set,
 epoch and two leg UUIDs. The random incarnation and monotone S give
@@ -339,7 +337,7 @@ whole blocks after the heads, take half the blocks rounded down up to
    on only some members. Require a complete matching predecessor and
    all preparations before filling missing certificates. Flush readable
    state before relying on it after a failed barrier.
-4. Detach requires the original complete empty heads. Publish S+3 and
+4. For an empty log require both original heads on each leg. Publish S+3 and
    S+4 with ordinary descriptors. The first ordinary certificate can
    coexist with a fence in the opposite bank. Repeat detach to finish.
    The log is untouched. Its heads identify the original cut even on
@@ -352,26 +350,20 @@ directions on simulated media. Finish both banks before admitting writes.
 
 Use [logged_session](../../include/tau/shora/fs/logged_session.hpp)
 with the volume, members and ordered log devices. Serialize calls.
-Writable open requires healthy members, both bound checkpoint banks at
-S+1 and S+2 and every configured log leg. Flush the verified certificates
-at open in case an earlier process saw a failed barrier. Read-only
+Writable open requires healthy members, a complete bind and every
+configured log leg. Recheck the selected checkpoint under leases and
+flush readable certificates before reusing a bank. Read-only
 copy-out accepts a reconstructible degraded HDD set. For a known current
 mirror survivor leave the missing ordinal empty and supply its original
 size in bytes. Stage 2 hashes both sizes but stores only the identities.
 Recompute and match the binding including that size. Never infer a
 single-device writer from absence.
 
-The HDD root and recovered Format 3 context are immutable. The binding
-already certifies the exact genesis anchor for H = R = F = 0. Check the
-filesystem including its data and replay (0, D] before exposing the
-session or repairing heads. Every open reads all file data, and a writable
-open also audits every stripe, so open time grows with the stored data.
-Replace both with a bounded check before a mount uses this mode. A context extension is needed **before the
-first HDD prefix publication**, when H or R can change. Direct appends
-also need a persistent binding independent of the changing native
-checkpoint payload, including recovery checkpoints. This subset rejects
-writes above 64 KiB before admission. There is no writable native
-recovery, GC, reset, staging or ring release.
+Before the first publication the binding certifies genesis for H = R = F = 0.
+Check the filesystem including its data and replay (H, D] before exposing
+the session or repairing heads. Writable open audits all stripes.
+This subset rejects writes above 64 KiB. There is no direct path, GC,
+staging or ring release.
 
 Each frame starts with one metadata item. Use the media integer and
 string encoding. Store u32 version 1, u64 inode and parent, name,
@@ -387,13 +379,8 @@ the current next inode. Retain the lowest base EOF after shrink.
 
 The same interpreter prepares visibility and reconstructs credits on
 restart. Limit the session to 16,384 frames and the available ring.
-Close a full pending group before retrying admission. Charge two slots
-per create, name continuations on create or rename, 25 slots per new
-dirty page and 25 per shrink. Budget one data page per new dirty page
-from empty zones, leaving one empty zone aside. A replacement inherits
-its charge. Never return credits for deletions. These limits fund
-fill-once sync, with no claim of a publishable HDD edit yet. Exhaustion
-returns ENOSPC without losing the ability to sync earlier admissions.
+Close a full pending group before retrying admission. Refuse an
+unfunded mutation with ENOSPC before changing V.
 
 Sync publishes the whole visible prefix on every log leg without an
 HDD barrier. Destruction discards the pending suffix. Keep all devices.
@@ -401,6 +388,60 @@ The [cut tests](../../tests/fs/logged_session_test.cpp) use a separate
 namespace and byte-vector model. The [file test](../../tests/integration/shorafs-logged.py)
 checks process restart and ordinary refusal. The full stage 3 gate
 below still requires direct references and their barrier tests.
+
+### Explicit drain (stage 4 subset)
+
+Call `logged_session::drain()` under the same serialization as sync.
+It commits V and installs through D. Reconstruct each batch from the
+checked base and whole frames, in order. Retain the lowest EOF and
+pack surviving images by inode and offset. Age and page charges start
+again on first use in a new batch. A logged truncate boundary can now
+refer to a clean base page. Verify its prefix and zero suffix.
+
+* Reserve the largest eligible single-zone span for the backlog, with
+  one empty zone left over. Check active, open and partial-tail limits.
+  End a batch before a frame would exceed one indexed ticket or 64
+  consecutive native checksum keys (at most two radix paths). A single
+  frame must fit. Charge one page per distinct dirty page per batch.
+* Charge two slots per create, name continuations on create or rename,
+  and 25 slots per new dirty page or shrink. Keep charges through
+  deletion. Bound the entire dense high-water tree including reservations
+  to the dirty limit, two copies plus a spare path in the arena and
+  32,768 slot pairs. This can refuse writes on a large existing tree.
+  The extended root fits the existing 8 KiB reservation.
+* Fold pre-bind journal state before the first ticket. Use native
+  checkpoints for all bound publications, including remaps. Each batch
+  uses one indexed append or a metadata-only edit and flush. Context
+  version 4 has Format 3 fields followed by H then R, each a u64 LSN,
+  u64 end and digest blob. Set H to the batch end and R to D. Verify
+  certificates, native replicas, stripes and the reloaded filesystem
+  before advancing. Keep F at zero.
+* A cut leaves the previous checkpoint or a certified new root.
+  Before completing a partial certificate fan-out verify the bound
+  predecessor, every preparation and the selected graph. Remap advanced
+  physical pointers before resuming appends. No publication needs a
+  free log frame.
+
+Close the session before offline detach. Require H = R = D and complete
+heads on all legs. One checkpoint restores the Format 3 context and
+removes the fence. Copy that root to the other bank and verify both.
+Ordinary descriptor feature 17 carries a retry receipt with u64 S,
+u64 final store sequence and the common head digest blob. It has no
+log dependency and the next ordinary publication drops it. Retry
+interrupted detach with the same devices.
+
+In the [simulator](../../tests/fs/logged_session_test.cpp), 64 synced
+4 KiB writes scattered across eight files became one 256 KiB append.
+10,000 synced overwrites of one page became one 4 KiB append. Both
+used a two-member mirror and one log leg. Each drain issued 26 member
+writes including two data writes. Detach added 14. Counts exclude
+flushes and log I/O.
+
+Every open reads all file data. Every writable open and every drained
+batch also audits all stripes and rereads the filesystem, so their time
+grows with the stored data rather than with the logged changes. The
+counts above exclude these reads. Replace them with checks bounded by
+the changed ranges before a mount uses this mode.
 
 ### Optane layout
 

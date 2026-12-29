@@ -31,16 +31,15 @@ distinguish destruction of every trace of a commit from a commit that never
 took place. See [RFC 0043](rfcs/0043-native-repair.md) and the
 [media fault tests](../tests/array/native_audit_test.cpp).
 
-## Empty write log
+## Write log
 
-[RFC 0047 stage 2](rfcs/0047-durable-write-back-log.md#hdd-fence-stage-2)
-is an offline compatibility test for Format 3 on a healthy native v9
-array in the write-back build. **Binding blocks ordinary assembly
-of the entire array** until detach. This includes other volumes,
-read-only mounts, raw access, fsck, growth, repair and replacement.
+[Offline bind and detach](rfcs/0047-durable-write-back-log.md#hdd-fence-stage-2)
+require Format 3 on a healthy native v9 array in the write-back build.
+**Binding blocks ordinary assembly of the entire array** until detach.
+This includes other volumes, read-only mounts, raw access, fsck,
+growth, repair and replacement.
 Only the experimental [inline session](rfcs/0047-durable-write-back-log.md#inline-replay-stage-3-subset)
-can use the bound filesystem. A nonempty commit prevents detach.
-Use disposable arrays. There is no logged FUSE mount.
+can use the bound filesystem. There is no logged FUSE mount.
 
 ```sh
 shora fs log-create log-a 33554432
@@ -61,14 +60,16 @@ Finish all jobs, sync, unmount and stop other users first. Both
 transitions check the native media and the filesystem. After an
 interruption keep the array offline and repeat the same command with
 the same log files in the same order. Complete bind before detach.
-Detach requires all log copies at the original empty generation. There
-is no force option. Detach leaves the files intact. Use fresh files
-for a new binding.
+After logged writes, call `logged_session::drain()` and close the
+session before detach. A cut during drain requires reopening the
+session and repeating drain. Detach checks that every log leg agrees
+and the HDD base covers the complete log. There is no force option.
+Detach leaves the files intact. Use fresh files for a new binding.
 
 The [process regression](../tests/integration/shorafs-logged.py) needs
 the test helper, CLI and frontend in the same binary directory.
-It mounts before binding and checks refusal after a logged sync.
-Use `--offline` to skip the two ordinary mounts.
+It checks refusal while bound and compares an ordinary mount after
+drain and detach. Use `--offline` to skip the ordinary mounts.
 
 ```sh
 python3 tests/integration/shorafs-logged.py "$bin"

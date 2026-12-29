@@ -62,13 +62,29 @@ def exercise(bindir, root, offline):
     run(helper, "verify")
     run(helper, "verify")
     require(before == snapshot(), "inline replay or refused operation changed an HDD")
-    print("PASS RAID10 v9 Format 3 logged restart, HDD identity and ordinary fence")
+    run(helper, "drain")
+    run(helper, "verify")
+    run(fs, "check", "files", *disks, refusal=b"write log required")
+    run(cli, "fs", "log-detach", "files", *logs, *disks)
+    run(fs, "check", "files", *disks)
+    run(cli, "fs", "fsck", "files", *disks)
+    if not offline:
+        expected = bytearray(data)
+        expected[4095:4097] = bytes([71, 71])
+        with mounted(fs, disks[::-1], point, "--read-only"):
+            require(os.listdir(point) == ["destination"], "wrong detached namespace")
+            destination = point / "destination"
+            attrs = destination.stat()
+            require(attrs.st_mode & 0o7777 == 0o640, "wrong detached mode")
+            require(attrs.st_mtime_ns == 1_700_000_000_123_456_789, "wrong detached mtime")
+            require(destination.read_bytes() == expected, "wrong detached contents")
+    print("PASS RAID10 v9 Format 3 logged restart, drain and ordinary detach")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bindir", type=Path)
-    parser.add_argument("--offline", action="store_true", help="skip the two unbound FUSE mounts")
+    parser.add_argument("--offline", action="store_true", help="skip the ordinary FUSE mounts")
     args = parser.parse_args()
     with tempfile.TemporaryDirectory(prefix="shorafs-logged-") as root:
         exercise(args.bindir.resolve(), Path(root), args.offline)

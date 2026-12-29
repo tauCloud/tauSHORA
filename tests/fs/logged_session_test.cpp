@@ -28,14 +28,17 @@ struct images
         bool mirror,
         std::size_t bytes = 192_KiB,
         std::uint64_t capacity = 60,
-        raid_config config = {raid_layout::mirror, 2}
+        raid_config config = {raid_layout::mirror, 2},
+        std::uint32_t sector = 4096,
+        std::uint32_t arena = 32,
+        std::uint32_t active = 4
     )
-        : rig(config, 7, 16_MiB, {4096, 64, capacity, 2, 4})
+        : rig(config, 7, 16_MiB, {sector, std::bit_ceil(capacity), capacity, 2, active})
     {
         {
-            auto array = rig.create(5, 4096);
+            auto array = rig.create(5, sector);
             array->create_volume("vol", 5);
-            shora_fs fs(*array, "vol", shora_fs::mode::format, 32, 3);
+            shora_fs fs(*array, "vol", shora_fs::mode::format, arena, 3);
             fs.write(fs.create("base").ino, 4096, byte_buffer(5_KiB, 77));
             fs.sync();
             initial = {fs.stat(1).value(), fs.stat(2).value()};
@@ -188,6 +191,12 @@ struct model
     void verify(const session& fs) const
     {
         check(fs.stats().visible == lsn && fs.stats().next_inode == next, "incorrect replay counters");
+        verify_entries(fs);
+    }
+
+    template <class Filesystem>
+    void verify_entries(const Filesystem& fs) const
+    {
         std::size_t count = 1;
         for (std::uint64_t ino = 1; ino <= next; ++ino)
         {
@@ -417,6 +426,7 @@ void refusals()
     {
         session fs(group, "vol", logs, mode::read_only);
         fails(errc::read_only, [&] { fs.create("new"); });
+        fails(errc::read_only, [&] { fs.drain(); });
     }
     {
         session fs(group, "vol", logs, mode::writable);
@@ -457,6 +467,21 @@ void refusals()
     {
         const session fs(group, "vol", logs, mode::read_only);
         check(fs.stats().committed == 4 && fs.read(2, 4101, 1) == byte_buffer(1), "failed commit became visible");
+    }
+    {
+        images interrupted(disk, policy::drop_all);
+        {
+            session fs(interrupted.members(), "vol", interrupted.devices(), mode::writable);
+            auto& scheduler = *interrupted.rig.metadata.scheduler;
+            scheduler.plan = fault_plan{scheduler.events, fault_kind::io_error};
+            fails(errc::io, [&] { fs.drain(); });
+            fails(errc::io, [&] { fs.stats(); });
+            fails(errc::io, [&] { fs.drain(); });
+            fails(errc::io, [&] { fs.create("blocked"); });
+            check(!interrupted.logs[0]->try_acquire_writer(), "lost log lease after failed drain");
+        }
+        session fs(interrupted.members(), "vol", interrupted.devices(), mode::writable);
+        check(fs.drain().edits == 1 && fs.stats().applied == 4, "failed drain lost prefix");
     }
     // Valid media checksums cannot legitimize a duplicate CREATE. Reject
     // the logical history before repairing even one bad head.
@@ -528,6 +553,16 @@ void degraded_copy()
     }
 }
 
+void ordinary(const images& disk, const model& expected)
+{
+    const auto members = disk.members();
+    stripe_array array(checkpoint_store::assemble(members.metadata, false), members.data);
+    check(shora_fs::fsck(array, "vol").clean(), "detached checker failed");
+    const shora_fs fs(array, "vol", shora_fs::mode::check);
+    check(fs.format_version() == 3, "detach did not restore Format 3");
+    expected.verify_entries(fs);
+}
+
 void data_credits()
 {
     const images base(false, 256_KiB, 8);
@@ -535,20 +570,39 @@ void data_credits()
     {
         session fs(disk.members(), "vol", disk.devices(), mode::writable);
         fs.create("full");
-        check(fs.stats().free_pages == 24, "evacuation zone lent");
-        fs.write(3, 0, byte_buffer(64_KiB, 16));
+        check(fs.stats().free_pages == 8, "wrong contiguous append budget");
+        fails(errc::no_space, [&] { fs.write(3, 0, byte_buffer(64_KiB, 16)); });
+        for (unsigned i = 0; i < 2; ++i)
+        {
+            fs.append(3, byte_buffer(32_KiB, 16));
+            fs.drain();
+        }
         fs.append(3, byte_buffer(32_KiB, 8));
         check(!fs.stats().free_pages && fs.stats().free_slots >= 25, "wrong exhausted resource");
         fails(errc::no_space, [&] { fs.append(3, byte_buffer(1)); });
-        fs.write(3, 0, byte_buffer(1, 19));
+        fs.write(3, 64_KiB, byte_buffer(1, 19));
         fs.sync();
     }
-    const images cold(disk, policy::drop_all);
-    const session fs(cold.members(), "vol", cold.devices(), mode::read_only);
+    images cold(disk, policy::drop_all);
     byte_buffer expected(64_KiB, 16);
     expected.resize(96_KiB, 8);
-    expected[0] = 19;
-    check(!fs.stats().free_pages && fs.read(3, 0, 100_KiB) == expected, "full data budget lost accepted writes");
+    expected[64_KiB] = 19;
+    {
+        session fs(cold.members(), "vol", cold.devices(), mode::writable);
+        check(!fs.stats().free_pages && fs.read(3, 0, 100_KiB) == expected, "full data budget lost accepted writes");
+        fs.drain();
+        check(fs.stats().free_pages == 6, "evacuation zone lent");
+        fs.append(3, byte_buffer(24_KiB, 21));
+        fails(errc::no_space, [&] { fs.append(3, byte_buffer(1)); });
+        fs.drain();
+        check(!fs.stats().free_pages, "evacuation zone borrowed after drain");
+    }
+    fence::detach(cold.members(), "vol", cold.devices());
+    expected.resize(120_KiB, 21);
+    const auto array = cold.rig.open(false);
+    check(shora_fs::fsck(*array, "vol").clean(), "full checker failed");
+    const shora_fs fs(*array, "vol", shora_fs::mode::check);
+    check(fs.read(3, 0, 128_KiB) == expected, "full volume lost data");
 }
 
 // Logged pages past a shorter EOF must not return when the file grows
@@ -574,6 +628,13 @@ void dirty_shrink()
     }
     const images cold(disk, policy::drop_all);
     expected.verify(session(cold.members(), "vol", cold.devices(), mode::read_only));
+    {
+        session fs(cold.members(), "vol", cold.devices(), mode::writable);
+        fs.drain();
+        expected.verify(fs);
+    }
+    fence::detach(cold.members(), "vol", cold.devices());
+    ordinary(cold, expected);
 }
 
 void group_limit()
@@ -639,21 +700,384 @@ void exhaustion(bool slots)
         fs.sync();
     }
     const images cold(disk, policy::drop_all);
-    session fs(cold.members(), "vol", cold.devices(), mode::writable);
-    const auto opened = fs.stats();
-    check(
-        opened.committed == full.visible && opened.next_inode == full.next_inode && opened.free_slots == full.free_slots
-            && opened.free_pages == full.free_pages && opened.free_frames == full.free_frames,
-        "lost admission credits"
-    );
-    check(fs.read(3, 0, 128_KiB) == byte_buffer(slots ? 64_KiB : 4096, 13), "accepted prefix not syncable");
-    if (!slots)
     {
-        fails(errc::no_space, [&] { fs.unlink("ok"); });
+        session fs(cold.members(), "vol", cold.devices(), mode::writable);
+        const auto opened = fs.stats();
+        check(
+            opened.committed == full.visible && opened.next_inode == full.next_inode
+                && opened.free_slots == full.free_slots && opened.free_pages == full.free_pages
+                && opened.free_frames == full.free_frames,
+            "lost admission credits"
+        );
+        check(fs.read(3, 0, 128_KiB) == byte_buffer(slots ? 64_KiB : 4096, 13), "accepted prefix not syncable");
+        if (!slots)
+        {
+            fails(errc::no_space, [&] { fs.unlink("ok"); });
+            fs.sync();
+        }
+        fs.drain();
+        check(fs.stats().applied == full.visible, "full log did not drain");
+    }
+    fence::detach(cold.members(), "vol", cold.devices());
+    stripe_array array(checkpoint_store::assemble(cold.members().metadata, false), cold.members().data);
+    check(shora_fs::fsck(array, "vol").clean(), "full log checker failed");
+    const shora_fs ordinary_fs(array, "vol", shora_fs::mode::check);
+    check(ordinary_fs.read(3, 0, 128_KiB) == byte_buffer(slots ? 64_KiB : 4096, 13), "full log lost data");
+}
+
+// Fill the metadata reservation with real inode and attribute pairs.
+// Leave enough log and data space that only the arena can refuse.
+void dense_arena()
+{
+    const images disk(false, 2_MiB);
+    model expected(disk);
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return 101 + expected.lsn; });
+        while (fs.stats().free_slots >= 2)
+        {
+            const auto name = std::to_string(expected.next);
+            fs.create(name);
+            expected.add(name, 1, false, {0, 0, 0600});
+        }
+        check(fs.stats().free_pages && expected.lsn > 100, "small arena fixture");
+        fails(errc::no_space, [&] { fs.create("overflow"); });
         fs.sync();
     }
+    const images cold(disk, policy::drop_all);
+    {
+        session fs(cold.members(), "vol", cold.devices(), mode::writable);
+        const auto result = fs.drain();
+        check(result.edits == 1 && !result.appends, "split dense metadata batch");
+        fails(errc::no_space, [&] { fs.write(2, 0, byte_buffer(1)); });
+        expected.verify(fs);
+    }
+    fence::detach(cold.members(), "vol", cold.devices());
+    ordinary(cold, expected);
+}
+
+void split_extents(raid_config layout)
+{
+    const images disk(true, 1_MiB, 96, layout, 4096, 128);
+    model m(disk);
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return 101 + m.lsn; });
+        for (std::size_t i = 0; i < 3; ++i)
+        {
+            const byte_buffer bytes(64_KiB, static_cast<std::uint8_t>(70 + i));
+            fs.write(2, i * 64_KiB, bytes);
+            m.write(2, i * 64_KiB, bytes);
+        }
+        check(fs.drain().appends == 1, "did not form a long run");
+    }
+    const images stale(disk, policy::drop_all);
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return 101 + m.lsn; });
+        for (const auto offset : std::array<std::size_t, 3>{130_KiB, 4094, 63_KiB})
+        {
+            const byte_buffer bytes(17, 89);
+            fs.write(2, offset, bytes);
+            m.write(2, offset, bytes);
+        }
+        fs.truncate(2, 170_KiB + 23);
+        m.resize(2, 170_KiB + 23);
+        fs.truncate(2, 192_KiB);
+        m.resize(2, 192_KiB);
+        const std::string name(255, 'a');
+        fs.rename("base", name);
+        m.move(2, 1, name);
+        fs.create("gone");
+        m.add("gone", 1, false, {0, 0, 0600});
+        fs.unlink("gone");
+        m.remove(3);
+        fs.drain();
+        m.verify(fs);
+    }
+    rejects([&] { session(disk.members(), "vol", stale.devices(), mode::writable); });
+    rejects([&] { fence::detach(disk.members(), "vol", stale.devices()); });
+    {
+        const session fs(disk.members(), "vol", {disk.logs[0], nullptr}, mode::read_only, disk.logs[1]->size());
+        m.verify(fs);
+    }
+    fence::detach(disk.members(), "vol", disk.devices());
+    ordinary(disk, m);
+    stripe_array array(checkpoint_store::assemble(disk.members().metadata), disk.members().data);
+    shora_fs fs(array, "vol", shora_fs::mode::mount);
+    check(fs.create("later").ino == m.next, "detach recycled a committed inode");
+    fs.sync();
+}
+
+void placements(bool hot)
+{
+    const images disk(false, hot ? 88_MiB : 1_MiB, 96, {raid_layout::mirror, 2}, 4096, 160);
+    constexpr unsigned files = 8;
+    const auto count = hot ? 10000U : 64U;
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        for (unsigned i = 0; i < (hot ? 1 : files); ++i)
+        {
+            fs.create(std::to_string(i));
+        }
+        for (unsigned i = 0; i < count; ++i)
+        {
+            const auto n = hot ? 0U : (i * 37) % count;
+            fs.write(3 + n % files, n / files * 8_KiB, byte_buffer(4096, static_cast<std::uint8_t>(i)));
+            fs.sync();
+        }
+    }
+    const auto& trace = disk.rig.metadata.scheduler->trace;
+    auto writes = [&]
+    { return std::ranges::count_if(trace, [](const auto& event) { return event.ends_with(":advance-wp"); }); };
+    auto member_writes = [&]
+    {
+        return std::ranges::count_if(
+            trace,
+            [](const auto& event)
+            {
+                return event.starts_with("disk-")
+                       && (event.find(":write:") != std::string::npos || event.find(":fua:") != std::string::npos);
+            }
+        );
+    };
+    const auto before = writes();
+    const auto initial = member_writes();
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        check(member_writes() == initial, "restart wrote member data");
+        const auto result = fs.drain();
+        const auto physical = writes() - before;
+        std::cout << count << (hot ? " hot" : " scattered") << " 4 KiB writes, " << result.pages << " pages, "
+                  << result.appends << " indexed append, " << physical << " member data writes, "
+                  << member_writes() - initial << " total drain writes";
+        check(result.appends == 1 && result.pages == (hot ? 1 : count) && physical == 2, "wrong pack");
+        check(!fs.drain().edits, "repeated drain duplicated data");
+    }
+    const auto drained = member_writes();
+    fence::detach(disk.members(), "vol", disk.devices());
+    std::cout << ", " << member_writes() - drained << " detach writes\n";
+    stripe_array array(checkpoint_store::assemble(disk.members().metadata, false), disk.members().data);
+    check(shora_fs::fsck(array, "vol").clean(), "bad packed graph");
+    const shora_fs fs(array, "vol", shora_fs::mode::check);
+    for (unsigned i = hot ? count - 1 : 0; i < count; ++i)
+    {
+        const auto n = hot ? 0U : (i * 37) % count;
+        check(
+            fs.read(3 + n % files, n / files * 8_KiB, 4096) == byte_buffer(4096, static_cast<std::uint8_t>(i)),
+            "wrong packed bytes"
+        );
+    }
+}
+
+void install(images& disk, const model& expected)
+{
+    session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return 100 + expected.lsn; });
+    fs.append(7, byte_buffer(3, 91));
+    expected.verify(fs);
+    const auto result = fs.drain();
+    check(result.edits == 2 && result.appends == 2 && fs.stats().applied == expected.lsn, "wrong batch cuts");
+    expected.verify(fs);
+}
+
+void finish(images& disk, const model& acknowledged, const model& pending, bool detach)
+{
+    if (!detach)
+    {
+        // A cut in drain's initial sync can expose either entire group.
+        // Later cuts have exactly the same view across both HDD roots.
+        std::uint64_t seen = 0;
+        for (unsigned i = 0; i < 2; ++i)
+        {
+            const session fs(disk.members(), "vol", disk.devices(), mode::read_only);
+            const auto lsn = fs.stats().committed;
+            check(!i || lsn == seen, "second restart changed prefix");
+            seen = lsn;
+            (lsn == acknowledged.lsn ? acknowledged : pending).verify(fs);
+        }
+        auto m = seen == acknowledged.lsn ? acknowledged : pending;
+        {
+            session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return 101 + m.lsn; });
+            m.verify(fs);
+            const auto at = m.data.at(7).size();
+            check(fs.append(7, byte_buffer(17, 31)) == at, "append skipped or duplicated on resume");
+            m.write(7, at, byte_buffer(17, 31));
+            fs.sync();
+        }
+        {
+            session fs(disk.members(), "vol", disk.devices(), mode::writable);
+            m.verify(fs);
+            fs.drain();
+            m.verify(fs);
+        }
+        fence::detach(disk.members(), "vol", disk.devices());
+        const images cold(disk, policy::drop_all);
+        ordinary(cold, m);
+        return;
+    }
+    for (unsigned i = 0; i < 2; ++i)
+    {
+        try
+        {
+            ordinary(disk, pending);
+        }
+        catch (const error& e)
+        {
+            check(e.code == errc::unsupported, "lost both ordinary and fenced images");
+            try
+            {
+                const session fs(disk.members(), "vol", disk.devices(), mode::read_only);
+                pending.verify(fs);
+            }
+            catch (const error& fenced)
+            {
+                // First ordinary certificate coexists with the opposite
+                // fence. Only a retry of offline detach may finish it.
+                check(fenced.code == errc::invalid, "bad intermediate detach");
+            }
+        }
+    }
+    fence::detach(disk.members(), "vol", disk.devices());
+    const images cold(disk, policy::drop_all);
+    ordinary(cold, pending);
+    ordinary(cold, pending);
 }
 } // namespace
+
+void logged_drain_tests()
+{
+    if (per_request_durability)
+    {
+        return;
+    }
+    dense_arena();
+    for (auto layout : {raid_layout::raid5, raid_layout::raid6, raid_layout::raid10})
+    {
+        split_extents({layout, 4});
+    }
+    placements(false);
+    placements(true);
+    const images disk(true, 512_KiB);
+    model m(disk);
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return 101 + m.lsn; });
+        fs.truncate(2, 4101);
+        m.resize(2, 4101);
+        fs.truncate(2, 10_KiB);
+        m.resize(2, 10_KiB);
+        const auto clipped = fs.drain();
+        check(clipped.edits == 1 && !clipped.pages, "clean boundary copied");
+        m.verify(fs);
+        fs.write(2, 4107, byte_buffer(5, 44));
+        m.write(2, 4107, byte_buffer(5, 44));
+        fs.drain();
+        fs.create("victim");
+        m.add("victim", 1, false, {0, 0, 0600});
+        fs.write(3, 0, byte_buffer(13, 90));
+        m.write(3, 0, byte_buffer(13, 90));
+        fs.drain();
+        fs.rename("base", "victim");
+        m.move(2, 1, "victim");
+        fs.create("base");
+        m.add("base", 1, false, {0, 0, 0600});
+        fs.sync();
+    }
+    rejects([&] { fence::detach(disk.members(), "vol", disk.devices()); });
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        m.verify(fs);
+        check(!fs.drain().pages, "rename copied data");
+    }
+    fence::detach(disk.members(), "vol", disk.devices());
+    ordinary(disk, m);
+}
+
+void logged_drain_cuts(bool mirror, bool detach)
+{
+    if (per_request_durability)
+    {
+        return;
+    }
+    // 512-byte stripes give a ticket eight pages. Cross the boundary
+    // inside a log group, then clip a dirty page of the first batch.
+    // One active stream also forces a retry on an advanced physical
+    // pointer to remap the already populated band.
+    images seeded(mirror, 256_KiB, 128, {raid_layout::mirror, 2}, 512, 32, 2);
+    history expected(seeded);
+    exercise(seeded, expected);
+    // The first batch ends exactly at this older, otherwise valid head.
+    const images earlier(seeded, policy::drop_all);
+    bool checked_required = false;
+    auto m = expected.cuts.back();
+    {
+        session fs(seeded.members(), "vol", seeded.devices(), mode::writable, {}, [&] { return 101 + m.lsn; });
+        fs.write(7, 8192, byte_buffer(16_KiB, 55));
+        m.write(7, 8192, byte_buffer(16_KiB, 55));
+        fs.truncate(5, 4097);
+        m.resize(5, 4097);
+        fs.truncate(5, 12_KiB);
+        m.resize(5, 12_KiB);
+        fs.sync();
+    }
+    auto pending = m;
+    pending.write(7, pending.data.at(7).size(), byte_buffer(3, 91));
+    if (detach)
+    {
+        install(seeded, pending);
+    }
+    const images base(seeded, policy::drop_all);
+    auto run = [&](images& disk)
+    {
+        if (detach)
+        {
+            fence::detach(disk.members(), "vol", disk.devices());
+        }
+        else
+        {
+            install(disk, pending);
+        }
+    };
+    images control(base, policy::drop_all);
+    run(control);
+    const auto events = control.rig.metadata.scheduler->events;
+    check(events > 0, "no logged events");
+    std::cout << events << " sites, " << events * 16 << " images\n";
+    for (std::size_t site = 0; site < events; ++site)
+    {
+        for (auto fault : {fault_kind::crash_before, fault_kind::crash_after, fault_kind::torn, fault_kind::dropped})
+        {
+            images live(base, policy::drop_all);
+            auto& scheduler = *live.rig.metadata.scheduler;
+            constexpr std::array<std::size_t, 6> tears{7, 128, 511, 1024, 4095, 8180};
+            scheduler.plan = fault_plan{site, fault, tears[site % tears.size()]};
+            try
+            {
+                run(live);
+                check(false, "missed drain cut");
+            }
+            catch (const power_cut_event&)
+            {
+                check(scheduler.events == site + 1, "wrong drain cut");
+            }
+            for (auto how : {policy::drop_all, policy::persist_all, policy::prefix, policy::random_subset})
+            {
+                images cold(live, how, site * 59 + 13);
+                if (!detach && !checked_required)
+                {
+                    const session fs(cold.members(), "vol", cold.devices(), mode::read_only);
+                    if (fs.stats().applied == expected.ack)
+                    {
+                        // H alone would accept this rollback. R must reject it.
+                        fails(
+                            errc::corrupt,
+                            [&] { session(cold.members(), "vol", earlier.devices(), mode::read_only); }
+                        );
+                        checked_required = true;
+                    }
+                }
+                finish(cold, m, pending, detach);
+            }
+        }
+    }
+    check(detach || checked_required, "no intermediate HDD root observed");
+}
 
 void logged_session_cuts(bool mirror)
 {

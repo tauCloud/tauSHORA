@@ -6,7 +6,7 @@ namespace tau::shora
 {
 // RFC 0047, inline replay. The owner serializes requests and supplies
 // exclusive, stable media. Destroying a session discards its unsynced suffix.
-// There is no drain or detach after the first nonempty commit.
+// Drain before closing the session for offline write_log_fence::detach.
 class logged_session
 {
 public:
@@ -51,9 +51,18 @@ public:
     std::uint64_t append(std::uint64_t ino, std::span<const std::uint8_t> bytes);
     void sync();
 
+    struct drain_result
+    {
+        std::uint64_t edits = 0, appends = 0, pages = 0;
+    };
+
+    // Commit the visible cut and install it in verified native batches.
+    // Leaves the binding in place. No log space is released.
+    drain_result drain();
+
     struct statistics
     {
-        std::uint64_t visible = 0, committed = 0, next_inode = 0;
+        std::uint64_t visible = 0, committed = 0, applied = 0, next_inode = 0;
         std::uint64_t free_slots = 0, free_pages = 0, free_frames = 0;
     };
 
