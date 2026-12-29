@@ -45,15 +45,29 @@ def mounted(binary, members, point, *options, trace=None, stats=None):
                 daemon.wait()
 
 
+def bind_log(cli, members, version, logged, *, size=4 << 20, legs=2):
+    if not logged:
+        return []
+    require(version == 3, "--logged requires --format 3")
+    logs = [members[0].with_name(f"write-log-{i}") for i in range(legs)]
+    quiet = dict(check=True, stdout=subprocess.DEVNULL, timeout=90)
+    for log in logs:
+        subprocess.run([cli, "fs", "log-create", log, str(size)], **quiet)
+    single = ["--single"] if legs == 1 else []
+    subprocess.run([cli, "fs", "log-bind", "files", *single, *logs, *members], **quiet)
+    return [arg for log in logs for arg in ("--write-log", str(log))]
+
+
 def format_option(parser, default=3):
+    parser.add_argument("--logged", action="store_true", help="bind a mirrored log on native v9 Format 3")
     parser.add_argument("--format", type=int, choices=(3, 4), default=default)
 
 
-def native_options(version):
-    return ["--format", "9"] if version == 4 else []
+def native_options(version, logged=False):
+    return ["--format", "9"] if logged or version == 4 else []
 
 
-def run(directory, layout, version):
+def run(directory, layout, version, logged):
     cli, fs = directory / "shora", directory / "shorafs"
     root = Path(tempfile.mkdtemp(prefix="shorafs-"))
     point = root / "mount"
@@ -61,10 +75,11 @@ def run(directory, layout, version):
     members = [root / f"disk-{i}" for i in range(4)]
     for member in members:
         subprocess.run([cli, "native-member-create", member, "4", "8", "16"], check=True, stdout=subprocess.DEVNULL)
-    subprocess.run([cli, "native-array-create", layout, "prototype", "5", *native_options(version), *members], check=True)
+    subprocess.run([cli, "native-array-create", layout, "prototype", "5", *native_options(version, logged), *members], check=True)
     subprocess.run([cli, "native-volume-create", "files", "4" if version == 4 else "3", *members], check=True)
     arena = ["--metadata-pages", "512"] if layout == "raid10" else []
     subprocess.run([fs, "mkfs", "files", "--format", str(version), *arena, *members], check=True)
+    logs = bind_log(cli, members, version, logged)
     expected = bytearray(bytes(range(256))*800)
     temp, dest = point / "temp", point / "saved"
     source = point / "incoming" / "sub"
@@ -94,8 +109,8 @@ def run(directory, layout, version):
         require(rejected.returncode > 0 and not point.is_mount(), "invalid random tier accepted")
     staging = [] if version == 4 else ["--pipeline-writes", "--stage", scratch, "131072",
                                         "--tier-direct", "--tier", tier]
-    with mounted(fs, members, point, *staging, "--merge-flushes", "--early-writeback", "--pace-resets",
-                 "--cache-bytes", "262144") as daemon:
+    options = logs or [*staging, "--merge-flushes", "--early-writeback", "--pace-resets"]
+    with mounted(fs, members, point, *options, "--cache-bytes", "262144") as daemon:
         dest.write_bytes(b"old target")
         temp.write_bytes(expected)
         with temp.open("ab", buffering=0) as f:
@@ -112,7 +127,12 @@ def run(directory, layout, version):
         finally:
             os.close(fd)
         require(os.listdir(point) == ["saved"] and dest.read_bytes() == expected, "rename or data mismatch")
-        require(cache("stats")["capacity"] == 262144, "cache size option")
+        stats = cache("stats")
+        require(stats["capacity"] == 262144, "cache size option")
+        if logs:
+            require(stats["log_capacity_bytes"] >= stats["log_occupied_bytes"] > 0 and
+                    stats["log_dirty_bytes"] >= stats["log_retained_bytes"] >= 0 and
+                    stats["log_pinned_bytes"] == 0 and stats["log_batches"] >= 0, stats)
         cache("drop")
         for _ in range(3):
             with dest.open("rb", buffering=0) as f:
@@ -154,18 +174,21 @@ def run(directory, layout, version):
             require(failed.returncode > 0, "accepted oversize selection, out-of-bounds range or directory")
         require(cache("stats")["pinned"] == 4096, "failed selection displaced an existing pin")
         gc = json.loads(subprocess.check_output([fs, "gc", dest]))
-        require(gc["resets"] > 0 and gc["relocated"] > 0 and gc["pinned"] == 4096, "live GC")
+        require(gc["pinned"] == 4096, "collection dropped pin")
+        if not logs:  # Coalescing can leave no garbage to collect.
+            require(gc["resets"] > 0 and gc["relocated"] > 0, "live GC")
         require(dest.read_bytes() == expected, "post-GC content")
         daemon.kill()
         require(daemon.wait(timeout=10) == -9, "daemon did not stop")
     empty_tier = dict(enabled=False, slots=0, hits=0, misses=0, writes=0, errors=0, corrupt=0,
                       eligible=0, eligible_hits=0)
-    if version != 4:
+    if version != 4 and not logs:
         random_tier(fs, members, point, scratch, tier, root, dest, huge, cache, expected, empty_tier)
     tier.unlink()
-    subprocess.run([fs, "check", "files", "--index-cache-pages", "65536", *members], check=True)
+    check_options = logs or ["--index-cache-pages", "65536"]
+    subprocess.run([fs, "check", "files", *check_options, *members], check=True)
     timing = root / "requests"
-    missing = [] if version == 4 else ["--tier", tier]
+    missing = logs if logs or version == 4 else ["--tier", tier]
     with timing.open("xb") as trace, mounted(fs, members, point, "--manual-only", *missing,
                                               "--trace-requests", trace=trace):
         require(not tier.exists(), "mount silently created a replacement tier")
@@ -214,7 +237,7 @@ def run(directory, layout, version):
         require(dest.read_bytes() == b"short", "truncate leaked old bytes")
         dest.unlink()
         require(not os.listdir(point), "unlink failed")
-    subprocess.run([fs, "check", "files", *members], check=True)
+    subprocess.run([fs, "check", "files", *logs, *members], check=True)
     rows = [line.split() for line in timing.read_text().splitlines() if line.startswith("IO ")]
     require(len(rows) >= 2, "missing trace rows")
     for row, op, begin, end in ((rows[-2], "W", start, written), (rows[-1], "S", written, synced)):
@@ -225,7 +248,8 @@ def run(directory, layout, version):
         require(0 <= drain + barrier <= done - locked and (op == "S") == bool(barrier), "trace sync")
     require(not os.path.ismount(point), "still mounted")
     shutil.rmtree(root)
-    print(f"PASS {layout} Format {version} FUSE paced resets, early writeback, cache ioctl, GC, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink")
+    print(f"PASS {layout} Format {version} logged={logged} cache ioctl, nested move, 96 siblings, "
+          "4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink")
 
 
 def random_tier(fs, members, point, scratch, tier, root, dest, huge, cache, expected, empty_tier):
@@ -648,12 +672,15 @@ if __name__ == "__main__":
     parser.add_argument("--legacy", type=Path, help="optional format 1 shorafs executable")
     format_option(parser, default=2)
     args = parser.parse_args()
+    if args.logged and args.format == 2:
+        args.format = 3
     if args.legacy:
         legacy_readonly(args.bin.resolve(strict=True), args.legacy.resolve(strict=True))
-    if args.format != 4:
+    if args.format != 4 and not args.logged:
         stripe_staging(args.bin.resolve(strict=True))
         for layout in ("raid10", "raid6"):
             layout_reads(args.bin.resolve(strict=True), layout)
-    idle_collection(args.bin.resolve(strict=True), args.format)
+    if not args.logged:
+        idle_collection(args.bin.resolve(strict=True), args.format)
     for layout in ("raid0", "raid10", "raid5", "raid6"):
-        run(args.bin.resolve(strict=True), layout, args.format)
+        run(args.bin.resolve(strict=True), layout, args.format, args.logged)

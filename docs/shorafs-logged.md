@@ -90,3 +90,52 @@ follows from these counts.
 * Keeping hot data can increase log traffic and pauses. The 768 KiB
   mixed run copied 68 pages in 102 extra log writes. At 32 MiB the
   longest append service took 5,428 µs versus 492 µs for merged full.
+
+## Mounted request path over pipes
+
+Build `shorafs_dispatch` and run
+`python3 tests/integration/shorafs-log-dispatch.py "$bin" --bench`.
+[Three rounds](evidence/shorafs-log-dispatch.csv), alternating which
+configuration runs first. Fresh native v9 RAID10 file members and
+Format 3 per configuration per round. One FUSE worker. Seed 4701 plus
+round number. Compare ordinary write-back with one 4 MiB log file.
+Both paths use the same host filesystem. Other tests shared the host
+and storage during these runs.
+
+Each row gives the median of the three trial medians in milliseconds
+per operation, then the median total seconds for 100 operations
+including clean exit and, where bound, explicit drain. Exclude setup
+and open. Include pipe round trips and one file sync per operation.
+
+| Workload | Ordinary ms | Logged ms | Ordinary total s | Logged total s |
+|---|---:|---:|---:|---:|
+| Random aligned 4 KiB overwrite of a 256 KiB file | 106.2 | 361.2 | 23.04 | 60.05 |
+| Create, write 4 KiB, sync and release | 65.3 | 308.7 | 10.39 | 50.24 |
+| Append 512 bytes at EOF | 60.7 | 235.9 | 8.53 | 34.62 |
+
+The log lost on all three. Even the fastest logged trial had a slower
+median than the slowest ordinary trial for each workload. The log
+requires multiple persistence barriers on the same storage here.
+The largest individual create took 10.35 s. With 100 samples the
+reported p99 column is the maximum. These runs preceded the immediate
+worker wakeup at 70% ring occupancy. They do not establish performance
+with separate Optane and HM-SMR devices or a kernel mount.
+
+## Real mount with a fast log
+
+FUSE mount on Linux 6.18 (WSL2). Members are regular files on a shared
+hard disk with ext4. The log is one 64 MiB file on tmpfs, a stand-in for
+a device with very fast barriers. It is not durable and shows only what
+the HDD path costs a request. Up to 400 operations, one fdatasync or
+fsync each. One run, median / p99 in µs.
+
+| Operation | ext4 on the same disk | Ordinary mount | Log on tmpfs |
+|---|---:|---:|---:|
+| Random 4 KiB overwrite | 7,755 / 43,912 | 49,084 / 465,593 | 71 / 784,956 |
+| Append 512 bytes | 24,638 / 95,762 | 57,800 / 164,950 | 72 / 227 |
+| Create and write 4 KiB | 32,604 / 77,880 | 66,181 / 1,051,242 | 204 / 674,281 |
+
+The median no longer waits for the hard disk. The tail does. While the
+worker installs a batch every request except a covered sync waits for
+it, up to 2.5 s here. Foreground work must continue during HDD barriers
+before this mount can be recommended.

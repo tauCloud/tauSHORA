@@ -2,8 +2,9 @@
 
 [`dirty_set`](../include/tau/shora/fs/dirty_set.hpp) is an in-memory policy
 used by [budgeted drain](rfcs/0047-durable-write-back-log.md#budgeted-drain-stage-4-subset)
-in the library-only log session. It stores page identities and version
-information. It does no I/O. The mount still uses volatile staging.
+in `logged_session` and the Format 3 `--write-log` mount. It stores page
+identities and version information. It does no I/O. The interval API is
+tested in memory. The mount has no durable dirty pins yet.
 
 ## Contract
 

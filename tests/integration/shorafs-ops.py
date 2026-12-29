@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 
 
-def exercise(bindir, array_format, version):
+def exercise(bindir, array_format, version, logged):
     with tempfile.TemporaryDirectory(prefix="shorafs-ops-") as root:
         def run(*args, ok=True, program="shora", fenced=False):
             result = subprocess.run([bindir / program, *map(str, args)], cwd=root, capture_output=True, timeout=60)
@@ -84,6 +84,16 @@ def exercise(bindir, array_format, version):
             (Path(root) / "block").write_bytes(bytes(4096))
             run("native-member-create", "spare", 1, 16, 32, 4096)
             bound = snapshot([*logs, "spare"])
+            if logged:
+                flags = ["--write-log", logs[0], "--write-log", logs[1]]
+                assert b"format=3" in run("check", "data", *flags, *files, program="shorafs")
+                for invalid in (flags[:2], flags[2:] + flags[:2], flags + flags[:2], [*flags, "--bounded"]):
+                    run("check", "data", *invalid, *files, program="shorafs", ok=False)
+                for invalid in (["--stage", "scratch", 65536], ["--pipeline-writes"], ["--tier", "tier"],
+                                ["--admin", "/absent"], ["--read-only", "--drain-log"]):
+                    run("mount", "data", "absent", *flags, *invalid, *files, program="shorafs", ok=False)
+                assert not (Path(root) / "scratch").exists()
+                assert snapshot([*logs, "spare"]) == bound
             for args in (("fs", "fsck", "data"), ("fs", "fsck", "data", "--repair"),
                          ("fs", "list", "data"), ("fs", *target, "--apply"), ("fs", "media", "--repair"),
                          ("native-read", "data", 0, 1), ("native-write", "data", 0, "block"),
@@ -105,6 +115,11 @@ def exercise(bindir, array_format, version):
                 assert fs(action, "data", "--single", "single", *files)["bound"] == (action == "log-bind")
             before = snapshot()
         if version == 4:
+            fs("log-create", "refused", 1 << 20)
+            clean_log = snapshot(["refused"])
+            run("fs", "log-bind", "data", "--single", "refused", *files, ok=False)
+            run("mount", "data", "absent", "--write-log", "refused", *files, program="shorafs", ok=False)
+            assert snapshot(["refused"]) == clean_log
             run("fs", *target, *files, ok=False)
             run("fs", *target, "--apply", *files, ok=False)
             assert snapshot() == before and not state["kept_history_bytes"] and not state["used_bytes"]
@@ -167,9 +182,14 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bindir", type=Path)
     parser.add_argument("--format", type=int, choices=(3, 4))
+    parser.add_argument("--logged", action="store_true", help="exercise bound read-only check and mount refusals")
     args = parser.parse_args()
+    if args.logged:
+        if args.format == 4:
+            parser.error("--logged requires --format 3")
+        args.format = 3
     for version in ([args.format] if args.format else [2, 3, 4]):
-        exercise(args.bindir.resolve(), min(version + 6, 9), version)
+        exercise(args.bindir.resolve(), min(version + 6, 9), version, args.logged)
 
 
 if __name__ == "__main__":

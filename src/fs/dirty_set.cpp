@@ -307,6 +307,11 @@ std::size_t dirty_set::size() const
     return impl_->nodes[impl_->root].total.count;
 }
 
+std::size_t dirty_set::hot_pages() const
+{
+    return size() - impl_->nodes[impl_->root].total.cold;
+}
+
 std::size_t dirty_set::pinned_pages() const
 {
     return impl_->pinned_count;

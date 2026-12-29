@@ -1,0 +1,379 @@
+#include "logged_state.hpp"
+
+namespace tau::shora
+{
+void logged_session::check() const
+{
+    const auto& s = *state_;
+    s.live();
+    const shora_fs checked(
+        *s.array,
+        s.config.volume,
+        shora_fs::mode::check,
+        0,
+        3,
+        s.base->lease_,
+        nullptr,
+        shora_fs::log_access::audit
+    );
+}
+
+bool logged_session::directory_empty(std::uint64_t ino) const
+{
+    require(state_->get(ino).info.directory, errc::invalid, "not a directory");
+    return state_->empty(ino);
+}
+
+std::vector<std::uint64_t> logged_session::orphans() const
+{
+    state_->live();
+    std::vector<std::uint64_t> result;
+    for (const auto& [key, ino] : state_->names)
+    {
+        if (key.first != shora_fs::unlinked)
+        {
+            break;
+        }
+        result.push_back(ino);
+    }
+    return result;
+}
+
+void logged_session::reclaim(std::uint64_t ino)
+{
+    auto& s = *state_;
+    s.writable();
+    const auto& f = s.get(ino).info;
+    require(f.parent == shora_fs::unlinked && ino != root, errc::invalid, "expected orphan");
+    s.submit({op::unlink, f});
+}
+
+void logged_session::exchange(std::uint64_t first, std::uint64_t second)
+{
+    auto& s = *state_;
+    s.writable();
+    const auto& a = s.get(first).info;
+    const auto& b = s.get(second).info;
+    require(first != root && second != root && a.parent && b.parent, errc::invalid, "expected two linked entries");
+    if (first == second)
+    {
+        return;
+    }
+    state::transaction tx{op::rename, a};
+    tx.source = a.parent;
+    tx.from = a.name;
+    tx.victim = second;
+    tx.exchange = true;
+    tx.result.parent = b.parent;
+    tx.result.name = b.name;
+    tx.result.attrs.ctime_ns = tx.time = s.now();
+    s.submit(tx);
+}
+
+void logged_session::touch_access(std::uint64_t ino)
+{
+    auto& s = *state_;
+    s.live();
+    if (!s.writer || !s.nodes.contains(ino))
+    {
+        return;
+    }
+    auto f = s.get(ino).info;
+    auto& a = f.attrs;
+    const auto now = s.now();
+    constexpr std::int64_t day = 86'400'000'000'000LL;
+    if (a.atime_ns <= a.mtime_ns || a.atime_ns <= a.ctime_ns || (now >= INT64_MIN + day && a.atime_ns <= now - day))
+    {
+        a.atime_ns = now;
+        s.submit({op::setattr, f, f.size});
+    }
+}
+
+void logged_session::state::inode::mask(std::uint64_t start, std::uint64_t end)
+{
+    auto it = holes.lower_bound(start);
+    if (it != holes.begin() && std::prev(it)->second >= start)
+    {
+        --it;
+    }
+    while (it != holes.end() && it->first <= end)
+    {
+        start = std::min(start, it->first);
+        end = std::max(end, it->second);
+        it = holes.erase(it);
+    }
+    holes.emplace_hint(it, start, end);
+}
+
+std::uint64_t logged_session::state::inode::next_boundary(std::uint64_t pos, bool& hole) const
+{
+    const auto after = holes.upper_bound(pos);
+    hole = after != holes.begin() && std::prev(after)->second > pos;
+    if (hole)
+    {
+        return std::prev(after)->second;
+    }
+    return after == holes.end() ? UINT64_MAX : after->first;
+}
+
+bool logged_session::state::mapped(const inode& node, std::uint64_t offset) const
+{
+    bool hole = false;
+    node.next_boundary(offset, hole);
+    return !hole && offset < node.base_end && base->tree_mapping(base->nodes_.at(node.info.ino), offset);
+}
+
+// Count the union of visible mappings and new pages, even for a sparse
+// punch spanning terabytes. Never walk the unallocated pages in a gap.
+std::uint64_t logged_session::state::allocated(const inode& node, std::uint64_t start, std::uint64_t end) const
+{
+    std::uint64_t bytes = 0;
+    const auto limit = std::min(end, node.base_end);
+    for (auto pos = start; pos < limit;)
+    {
+        bool hole = false;
+        const auto stop = std::min(limit, node.next_boundary(pos, hole));
+        if (!hole)
+        {
+            base->walk_tree(
+                base->nodes_.at(node.info.ino),
+                [&](const auto& run)
+                { bytes += aligned(std::min(stop, run.end()) - std::max(pos, run.offset) + page - 1); },
+                pos,
+                stop
+            );
+        }
+        pos = stop;
+    }
+    for (auto it = node.pages.lower_bound(start); it != node.pages.end() && it->first < end; ++it)
+    {
+        if (!mapped(node, it->first))
+        {
+            bytes += page;
+        }
+    }
+    valid(bytes <= node.info.allocated);
+    return bytes;
+}
+
+std::optional<std::uint64_t> logged_session::seek(
+    std::uint64_t ino,
+    std::uint64_t offset,
+    shora_fs::seek_target target
+) const
+{
+    const auto& s = *state_;
+    const auto& node = s.get(ino);
+    require(!node.info.directory, errc::invalid, "not a regular file");
+    const auto size = node.info.size;
+    if (offset >= size)
+    {
+        return {};
+    }
+    using kind = shora_fs::seek_target;
+    while (offset < size)
+    {
+        bool hole = false;
+        auto stop = std::min(size, node.next_boundary(offset, hole));
+        auto image = node.pages.lower_bound(aligned(offset));
+        if (image != node.pages.end() && image->first <= offset)
+        {
+            const auto end = image->first + image->second.length;
+            hole = offset >= end;
+            stop = hole ? image->first + page : end;
+        }
+        else
+        {
+            if (image != node.pages.end())
+            {
+                stop = std::min(stop, image->first);
+            }
+            if (!hole && offset < node.base_end)
+            {
+                stop = std::min(stop, node.base_end);
+                const auto data = s.base->seek(ino, offset, kind::data);
+                hole = data != offset;
+                const auto next = hole ? data : s.base->seek(ino, offset, kind::hole);
+                stop = std::min(stop, next.value_or(stop));
+            }
+            else
+            {
+                hole = true;
+            }
+        }
+        if (hole == (target == kind::hole))
+        {
+            return offset;
+        }
+        valid(stop > offset);
+        offset = stop;
+    }
+    return target == kind::hole ? std::optional(size) : std::nullopt;
+}
+
+void logged_session::punch_hole(std::uint64_t ino, std::uint64_t offset, std::uint64_t length)
+{
+    auto& s = *state_;
+    s.writable();
+    require(length, errc::invalid, "empty punch");
+    require(offset <= INT64_MAX && length <= INT64_MAX - offset, errc::bounds, "file offset overflow");
+    const auto& node = s.get(ino);
+    const auto end = std::min(node.info.size, offset + length);
+    using kind = shora_fs::seek_target;
+    if (seek(ino, offset, kind::data).value_or(end) >= end)
+    {
+        return;
+    }
+    state::transaction tx{op::setattr, node.info, node.info.size, offset, end - offset};
+    tx.result.attrs.ctime_ns = tx.result.attrs.mtime_ns = s.now();
+    tx.result.attrs.mode &= ~06000U;
+    std::vector<byte_buffer> images;
+    std::vector<std::uint64_t> offsets;
+    // Only partial pages with surviving data need replacement images.
+    for (auto pos : {aligned(offset), aligned(end - 1)})
+    {
+        const auto first = std::max(pos, offset);
+        const auto stop = std::min(pos + page, end);
+        if ((!offsets.empty() && offsets.back() == pos) || seek(ino, first, kind::data).value_or(stop) >= stop)
+        {
+            continue;
+        }
+        if (first == pos && (stop == pos + page || stop == node.info.size))
+        {
+            continue;
+        }
+        auto& image = images.emplace_back(s.read(node, pos, page));
+        image.resize(page);
+        std::ranges::fill(std::span(image).subspan(first - pos, stop - first), 0);
+        offsets.push_back(pos);
+    }
+    s.submit(tx, images, offsets);
+}
+
+void logged_session::zero_range(std::uint64_t ino, std::uint64_t offset, std::uint64_t length, bool keep_size)
+{
+    state_->writable();
+    require(length, errc::invalid, "empty zero range");
+    require(offset <= INT64_MAX && length <= INT64_MAX - offset, errc::bounds, "file offset overflow");
+    require(!keep_size || offset + length <= state_->get(ino).info.size, errc::unsupported, "allocation beyond EOF");
+    require(length <= 8_MiB, errc::unsupported, "zero range exceeds one write window");
+    if (length <= max_write())
+    {
+        write(ino, offset, byte_buffer(length));
+        return;
+    }
+    // ZERO_RANGE must allocate the entire range as one edit. For a
+    // range larger than a frame use the ordinary Format 3 operation
+    // between two barriers with H = R = D = V and no pending overlay.
+    auto& s = *state_;
+    require(!s.get(ino).info.directory, errc::invalid, "not a regular file");
+    require(s.records.empty(), errc::no_space, "large zero range needs a drained log");
+    s.prepare_native();
+    try
+    {
+        s.base->zero_range(ino, offset, length, keep_size);
+    }
+    catch (const error& e)
+    {
+        if (e.code == errc::no_space)
+        {
+            s.finish_native();
+        }
+        throw;
+    }
+    const auto& info = s.base->nodes_.at(ino).info;
+    s.nodes.at(ino) = state::inode{info, info.size};
+    s.finish_native();
+}
+
+std::size_t logged_session::copy_range(
+    std::uint64_t source,
+    std::uint64_t from,
+    std::uint64_t dest,
+    std::uint64_t to,
+    std::size_t length
+)
+{
+    state_->writable();
+    const auto& input = state_->get(source).info;
+    require(!input.directory && !state_->get(dest).info.directory, errc::invalid, "not a regular file");
+    require(from <= INT64_MAX && to <= INT64_MAX, errc::bounds, "file offset overflow");
+    if (from >= input.size || !length)
+    {
+        return 0;
+    }
+    const auto count = std::min<std::uint64_t>(length, input.size - from);
+    require(count <= INT64_MAX - to, errc::bounds, "file offset overflow");
+    require(source != dest || std::max(from, to) - std::min(from, to) >= count, errc::invalid, "overlapping copy");
+    const auto bytes = read(source, from, std::min(count, max_write()));
+    write(dest, to, bytes);
+    return bytes.size();
+}
+
+std::size_t logged_session::max_write() const
+{
+    const auto& s = *state_;
+    const auto blocks = s.config.segment_bytes / page;
+    // Even after draining, the partial floor segment might have no
+    // space. Fund N images plus N-1 copies in the next whole segment(s).
+    const auto images =
+        std::min({s.ticket_pages, blocks - 2, (blocks + (s.config.segments - 2) * ((blocks - 1) / 2 * 2)) / 3});
+    return images > 1 ? std::min(inline_limit, (images - 1) * page) : 0;
+}
+
+shora_fs::statistics logged_session::usage() const
+{
+    const auto& s = *state_;
+    s.live();
+    auto usage = s.base->stats();
+    usage.live = 0;
+    for (const auto& [ino, node] : s.nodes)
+    {
+        usage.live += node.info.allocated;
+    }
+    usage.used = usage.live;
+    usage.free_files = s.space.free_slots / 2;
+    usage.files = s.nodes.size() + usage.free_files;
+    const auto free = usage.capacity - std::min(usage.capacity, usage.used);
+    const auto appendable = std::min(s.space.free_pages, s.space.free_slots / 25) * page;
+    usage.reserve = free - std::min(free, appendable);
+    return usage;
+}
+
+// With no overlay or outstanding copies the ordinary Format 3
+// allocator owns every reference. Preserve H, R and the fence.
+void logged_session::state::prepare_native()
+{
+    writable();
+    require(records.empty(), errc::resource, "native edit needs a drained log");
+    failed = true;
+    if (array->journal_layout().epoch != array->store_.sequence())
+    {
+        array->recovery_checkpoint();
+    }
+    while (array->pending_remaps())
+    {
+        array->step_remap(1_MiB);
+    }
+    base->writable_ = true;
+    base->history_.resize(8192);
+}
+
+void logged_session::state::finish_native()
+{
+    array->flush();
+    write_log_fence::verify_checkpoint(*array);
+    credits();
+    limit_frames();
+    failed = false;
+}
+
+bool logged_session::collect()
+{
+    auto& s = *state_;
+    s.prepare_native();
+    const auto progress = s.base->collect();
+    s.finish_native();
+    return progress;
+}
+} // namespace tau::shora

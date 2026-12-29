@@ -2,8 +2,9 @@
 
 **Status** · Proposal for an opt-in mode. Stages 1 (Media) and 2 (Fence)
 are implemented. [Inline replay](#inline-replay-stage-3-subset) and
-[drain with retention](#budgeted-drain-stage-4-subset) are library-only
-subsets of stages 3 and 4. No hardware qualification or throughput results.
+[drain with retention](#budgeted-drain-stage-4-subset) back an experimental
+[Format 3 mount](#mounted-service). Dirty pins, direct references and
+leg replacement remain proposals. No hardware qualification.
 Sizes, limits, timings and gates below are design choices
 or unmeasured targets. Source references are relative to the repository at
 `506a0f8`.
@@ -367,19 +368,22 @@ Check the native history and filesystem graph, verify the protected
 log and replay (H, D] before exposing the session or repairing heads.
 Read base data as needed to check preserved bytes. See the
 [verification boundary](../durability.md#bound-log-verification).
-This subset rejects writes above 64 KiB. There is no direct path,
-GC, staging or dirty pin support.
+The inline limit is 64 KiB per transaction. The mount negotiates smaller
+requests when required by the ring or the native ticket.
 
 Each user frame starts with one metadata item. Use the media integer and
-string encoding. Store u32 version 2, u64 inode and parent, name,
+string encoding. Store u32 version 3, u64 inode and parent, name,
 u8 directory flag, u64 size and Format 3 attributes. These describe
 the result, or the expected old entry for removal.
-WRITE and SETATTR add u64 previous size. WRITE adds u64 resolved offset
-and byte count. End the metadata with one u64 previous storage LSN per
-page, zero for a clean page. Append complete images in offset order,
+WRITE and SETATTR add u64 previous size, offset and byte count.
+A nonzero SETATTR count punches a hole. Mask whole base pages and
+replace any surviving partial edges in that same transaction. End the
+metadata with one u64 previous storage LSN per page, zero for a clean
+page. Append complete images in offset order,
 including a replacement for a dirty SETATTR cut through a page.
 Namespace edits instead add the signed Unix nanoseconds used for parent
-mtime and ctime as u64 bits. RENAME adds u64 source parent, source name
+mtime and ctime as u64 bits and u8 keep-victim and exchange flags.
+RENAME adds u64 source parent, source name
 and u64 expected victim (zero for absence). Creation consumes exactly
 the current next inode. Retain the lowest base EOF after shrink.
 
@@ -510,8 +514,9 @@ copy reserve. Clean from 70% down to 50%. At 95% include hot pages.
 [Dirty selection](../shorafs-dirty-set.md) considers current versions in
 the oldest prefix. Prefer cold, then oldest. Leave trailing deferred
 frames in place. Copy live pages blocking the cut, preserving the user
-LSN and age. CARRY metadata holds u32 version 2, u64 source storage LSN,
-u64 last user time in milliseconds, u32 rewrite count and u8 hot flag.
+LSN and age. CARRY metadata holds u32 version 3, u64 source storage LSN,
+u64 last user time in milliseconds, u32 rewrite count, u8 hot flag and
+u64 visible length. Preserve a clipped page across growth and write-back.
 One page follows. A backward clock makes pages eligible. Replay can
 lose promotion history if the first surviving user write replaced a
 consumed version. Its first-dirty deadline still holds.
@@ -570,6 +575,34 @@ and 800 hot and scattered writes took 164 HDD pages and 272 member
 writes at the default budget. The earlier 12-page policy took 176
 pages and 430 writes. Random overwrites used more payload pages with
 the new budget. No RAID+XFS comparison has been made for these traces.
+
+### Mounted service
+
+[Mount and detach](../shorafs-operations.md#write-log) use the existing
+regular-file log adapter. Refuse incompatible options before opening
+writable media. Require funding for an unaligned 4 KiB write before
+head repair. Split larger application writes at the negotiated FUSE
+limit. Each request has one admission decision. There is no direct
+sequential path. A ZERO_RANGE too large for one frame first drains,
+then issues one ordinary allocation and verifies its checkpoint before
+returning. GC likewise runs only at an empty, still bound cut.
+
+The [owner](../../apps/shorafs/logged_mount.cpp) commits V before
+starting each step. A 10 ms poll shortens to 1 ms after progress.
+At 70% ring occupancy a request also wakes the worker immediately.
+While the worker owns the session no request can advance V. File and
+directory sync can acknowledge this durable cut during an HDD barrier.
+Other waiting requests run before another step. One step limits the
+work, with no wall-time guarantee on a stalled device.
+A clean ENOSPC refusal forces a step and retries the same resolved
+edit. After exhausting the prefix, try collection and retry on progress.
+Fail closed on ambiguous I/O.
+
+The [packet test](../../tests/integration/shorafs-log-dispatch.py)
+interrupts log and native barriers. Reopen read-only and writable,
+compare every synced byte and check ordinary recovery after detach.
+SIGKILL does not simulate volatile media loss. Keep the separate
+simulator cuts and hardware qualification gates.
 
 ### Optane layout
 
@@ -715,12 +748,11 @@ uses `tx.next` and advances it independently of the allocated slot
   parent IDs, names, expected entries or absence, object IDs, types,
   victim and resulting inode and parent attributes as applicable.
   Rename including victim removal is one frame. Dirty pages and policy
-  follow the source inode. Removal kills the victim's pages and pins,
-  including on name reuse. Retain directory snapshot preservation,
-  cycle/type checks and the FUSE EBUSY rule for open victims
-  (`src/fs/directory.cpp:300-308`, `src/fs/shora_fs.cpp:193-205`,
-  `src/fs/shora_fs.cpp:217-272`, `src/fs/attributes.cpp:156-183`,
-  `apps/shorafs/main.cpp:850-905`). The namespace
+  follow the source inode. Format 3 keeps referenced victims as
+  parent-zero orphans through release. Reclaim kills their pages and
+  pins. Writable restart reclaims abandoned orphans after replay.
+  Exchange both links in one frame. Preserve directory snapshots
+  and both parent-chain checks. The namespace
   edit itself needs no HDD publication. A sync covering earlier direct
   writes still waits for their data barrier.
 * **PIN/UNPIN** change interval policy. **CARRY** contains a complete
@@ -1107,8 +1139,9 @@ the mount with EIO and preserves the log for recovery.
 
 ### Dirty pins on an open file
 
-Keep the 128-byte v1 `fs_control` and `_IOWR('S', 0xb4, fs_control)`.
-Append actions 6 `pin_dirty`, 7 `unpin_dirty`, 8 `dirty_stats`. Retain
+The mount reports log counters in the 232-byte v2 `fs_control` using
+`_IOWR('S', 0xb4, fs_control)`. The earlier v1 had grown to 152 bytes.
+Proposed actions 6 `pin_dirty` and 7 `unpin_dirty` remain reserved. Retain
 size, version and regular-file checks. Existing pin and unpin select
 clean cache pages and pin/prefetch can drain staging
 (`include/tau/shora/fs/control.hpp:9-42`,

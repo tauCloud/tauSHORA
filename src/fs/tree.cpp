@@ -1163,6 +1163,7 @@ std::uint32_t shora_fs::logged_tree(
     edit& tx,
     const inode& item,
     std::uint64_t clip,
+    const std::map<std::uint64_t, std::uint64_t>& holes,
     std::span<const append> pages,
     std::vector<extent>& added
 ) const
@@ -1172,6 +1173,27 @@ std::uint32_t shora_fs::logged_tree(
     const extent_tree original{*this, ino};
     auto head = item.tree_root;
     const auto begin = added.size();
+    // A rewrite can cover part of an earlier punch. Remove the union
+    // from the old tree, then insert only the surviving images.
+    auto cuts = holes;
+    for (const auto& piece : pages)
+    {
+        auto& end = cuts[piece.logical];
+        end = std::max(end, piece.logical + piece.bytes.size());
+    }
+    for (auto it = cuts.begin(); it != cuts.end();)
+    {
+        auto next = std::next(it);
+        if (next != cuts.end() && next->first <= it->second)
+        {
+            it->second = std::max(it->second, next->second);
+            cuts.erase(next);
+        }
+        else
+        {
+            ++it;
+        }
+    }
     // Probe the old root independently of rotations in the edit. A
     // single run may intersect several islands and the clipping point.
     std::uint64_t visited = 0;
@@ -1182,10 +1204,8 @@ std::uint32_t shora_fs::logged_tree(
             return;
         }
         visited = run.end();
-        const auto first = std::ranges::partition_point(
-            pages,
-            [&](const append& piece) { return piece.logical + piece.bytes.size() <= run.offset; }
-        );
+        const auto first =
+            std::ranges::partition_point(cuts, [&](const auto& span) { return span.second <= run.offset; });
         head = tree.erase(head, run.offset);
         auto pos = run.offset;
         const auto end = std::min(clip, run.end());
@@ -1199,25 +1219,25 @@ std::uint32_t shora_fs::logged_tree(
                 added.push_back(part);
             }
         };
-        for (auto it = first; it != pages.end() && it->logical < end; ++it)
+        for (auto it = first; it != cuts.end() && it->first < end; ++it)
         {
-            keep(it->logical);
-            pos = it->logical + it->bytes.size();
+            keep(it->first);
+            pos = it->second;
         }
         keep(end);
     };
-    for (const auto& piece : pages)
+    for (const auto& [start, stop] : cuts)
     {
-        if (piece.logical >= clip)
+        if (start >= clip)
         {
             break;
         }
-        original.visit(item.tree_root, piece.logical, piece.logical + piece.bytes.size(), cut);
+        original.visit(item.tree_root, start, stop, cut);
     }
     original.visit(item.tree_root, clip, UINT64_MAX, cut);
     for (const auto& piece : pages)
     {
-        const auto length = std::min<std::uint64_t>(piece.bytes.size(), item.info.size - piece.logical);
+        const auto length = std::min(piece.visible, item.info.size - piece.logical);
         extent run{
             piece.logical,
             length,

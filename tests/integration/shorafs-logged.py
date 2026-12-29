@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Ordinary mounts around a library-only logged session on disposable files."""
+"""Ordinary mounts around a logged session on disposable files."""
 import argparse
 import hashlib
 import os

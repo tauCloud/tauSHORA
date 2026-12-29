@@ -757,6 +757,7 @@ private:
         edit& tx,
         const inode& item,
         std::uint64_t clip,
+        const std::map<std::uint64_t, std::uint64_t>& holes,
         std::span<const append> pages,
         std::vector<extent>& added
     ) const;

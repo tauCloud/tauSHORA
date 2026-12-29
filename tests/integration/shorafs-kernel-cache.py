@@ -19,19 +19,19 @@ import sys
 import tempfile
 import time
 
-from shorafs import format_option, mounted, native_options, require
+from shorafs import bind_log, format_option, mounted, native_options, require
 
 PAGE = 4096
 CACHE = "--kernel-cache"
 NO_OPEN_OPTION = "--no-open"
 
 
-def format_volume(binary, root, version=3):
+def format_volume(binary, root, version=3, logged=False):
     members = [root / f"member-{i}" for i in range(4)]
     quiet = dict(check=True, stdout=subprocess.DEVNULL, timeout=60)
     for member in members:
         subprocess.run([binary / "shora", "native-member-create", member, "4", "8", "16"], **quiet)
-    subprocess.run([binary / "shora", "native-array-create", "raid10", "test", "5", *native_options(version), *members], **quiet)
+    subprocess.run([binary / "shora", "native-array-create", "raid10", "test", "5", *native_options(version, logged), *members], **quiet)
     subprocess.run([binary / "shora", "native-volume-create", "files", "4" if version == 4 else "3", *members], **quiet)
     subprocess.run([binary / "shorafs", "mkfs", "files", "--format", str(version), *members], **quiet)
     return members
@@ -45,10 +45,15 @@ def opcodes(log):
 # Linux fuse.h protocol 7.38. Feed the actual request loop over pipes
 # using the test target's fuse_session_custom_io transport.
 @contextmanager
-def dispatch(fs, members, *options, trace=None, crash=False):
+def dispatch(fs, members, *options, trace=None, crash=False, barrier=None):
     with tempfile.TemporaryFile() as log:
+        extra = {}
+        if barrier:
+            link, channel = barrier
+            extra = dict(pass_fds=(channel.fileno(),), env=dict(os.environ, SHORAFS_TEST_BARRIER=str(link),
+                                                             SHORAFS_TEST_SOCKET=str(channel.fileno())))
         proc = subprocess.Popen([fs, "mount", "files", "-", *options, *members],
-                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log)
+                                stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, **extra)
         seq = 0
 
         def receive():
@@ -63,14 +68,14 @@ def dispatch(fs, members, *options, trace=None, crash=False):
                     length = unpack_from("I", buf)[0]
             return bytes(buf)
 
-        def request(op, ino, data=b"", error=0, invalidate=None, uid=None):
+        def request(op, ino, data=b"", error=0, invalidate=None, uid=None, wait=True):
             nonlocal seq
             seq += 1
             sender = os.getuid() if uid is None else uid
             header = pack("IIQQIIII", 40 + len(data), op, seq, ino, sender, os.getgid(), os.getpid(), 0)
             proc.stdin.write(header + data)
             proc.stdin.flush()
-            if op in (2, 42):  # FORGET, BATCH_FORGET
+            if not wait or op in (2, 42):  # FORGET, BATCH_FORGET
                 return
             if invalidate is not None:
                 notice = receive()
@@ -84,6 +89,7 @@ def dispatch(fs, members, *options, trace=None, crash=False):
 
         try:
             request.pid = proc.pid
+            request.reply_ready = lambda: bool(select.select([proc.stdout], [], [], 0)[0])
             yield request
             if crash:
                 proc.kill()
@@ -222,10 +228,10 @@ def dispatch_handles(fs, members, workers, version, *extra, support=NO_OPEN | NO
     require(json.loads(trace.splitlines()[-1])["syncs"] == 2, "per-handle range sync")
 
 
-def dispatch_test(fs, members, root, workers, version):
+def dispatch_test(fs, members, root, workers, version, logs):
     create = pack("IIII", os.O_RDWR, stat.S_IFREG | 0o600, 0, 0)
     open_dir = pack("II", os.O_RDONLY | os.O_DIRECTORY, 0)
-    opts = ["--workers", str(workers)]
+    opts = ["--workers", str(workers), *logs]
 
     def open_reply(buf):
         return unpack_from("QI", buf)
@@ -262,7 +268,7 @@ def dispatch_test(fs, members, root, workers, version):
         require(open_reply(send(14, a, bytes(8)))[1] == 1, "default read-only OPEN")
         require(open_reply(send(27, 1, open_dir))[1] == 0, "default read-only OPENDIR")
 
-    stage = ["--stage", root / "stage", "131072", "--pipeline-writes"] if version == 3 else []
+    stage = ["--stage", root / "stage", "131072", "--pipeline-writes"] if version == 3 and not logs else []
     with dispatch(fs, members, CACHE, *opts, *stage) as send:
         flags = initialize(send)
         require(flags & (PLUS | AUTO) == PLUS | AUTO and not flags & (WRITEBACK | ATOMIC), "INIT flags")
@@ -308,7 +314,10 @@ def dispatch_test(fs, members, root, workers, version):
         # A pending append reports its visible size immediately, but the
         # worker still has to publish the timestamps.
         send(4, a, pack("I84x", 8))
-        send(16, a, write(fh, b"p" * (32 * PAGE)))
+        # A logged connection negotiates at most 64 KiB per packet.
+        chunk = (16 if logs else 32) * PAGE
+        for offset in range(0, 32 * PAGE, chunk):
+            send(16, a, write(fh, b"p" * chunk, offset=offset))
         appended = send(3, a, bytes(16))
         require(unpack_from("Q", appended, 24)[0] == 32 * PAGE, "append size")
         for _ in range(50):
@@ -320,7 +329,7 @@ def dispatch_test(fs, members, root, workers, version):
                 (appended[:12] == bytes(12) or appended == published), "append publication")
         sub = unpack_from("Q", send(9, 1, pack("II", 0o700, 0) + b"sub\0"))[0]
 
-    for bounded in ([[], ["--bounded"]] if version == 3 else [[]]):
+    for bounded in ([[], ["--bounded"]] if version == 3 and not logs else [[]]):
         with dispatch(fs, members, CACHE, *opts, "--read-only", *bounded) as send:
             flags = initialize(send)
             require(bool(flags & PLUS) == (not bounded), "bounded plus negotiation")
@@ -434,7 +443,7 @@ def dispatch_test(fs, members, root, workers, version):
         send(16, gone, write(open_reply(entry[128:])[0], b"z" * PAGE))
         send(10, 1, b"gone\0")
         send(16, live, write(0, b"s" * PAGE, flags=os.O_RDWR | os.O_DSYNC))
-    for mode in (["--read-only", "--bounded"] if version == 3 else ["--read-only"], []):
+    for mode in (["--read-only", "--bounded"] if version == 3 and not logs else ["--read-only"], []):
         with dispatch(fs, members, CACHE, NO_OPEN_OPTION, *opts, *mode) as send:
             initialize(send)
             require(unpack_from("Q", send(1, 1, b"gone\0"))[0] == 0, "orphan name restored")
@@ -447,9 +456,9 @@ def dispatch_test(fs, members, root, workers, version):
             else:
                 require(free == before_cleanup + 1, "orphan recovery after SIGKILL")
                 send(3, gone, bytes(16), errno.ENOENT)
-    dispatch_handles(fs, members, workers, version)
-    dispatch_handles(fs, members, workers, version, NO_OPEN_OPTION, support=NO_OPENDIR)
-    dispatch_handles(fs, members, workers, version, NO_OPEN_OPTION, "--read-ahead", "65536")
+    dispatch_handles(fs, members, workers, version, *logs)
+    dispatch_handles(fs, members, workers, version, *logs, NO_OPEN_OPTION, support=NO_OPENDIR)
+    dispatch_handles(fs, members, workers, version, *logs, NO_OPEN_OPTION, "--read-ahead", "65536")
     legacy = root / "format2"
     legacy.mkdir()
     dispatch_handles(fs, format_volume(fs.parent, legacy, 2), workers, 2, NO_OPEN_OPTION)
@@ -868,17 +877,17 @@ def writable_counts(fs, members, point, opts, log):
         wait_for_space(point, base)
 
 
-def mounted_test(fs, members, root, workers, zero_open, version):
+def mounted_test(fs, members, root, workers, zero_open, version, logs):
     point = root / "mount"
     point.mkdir()
-    opts = [CACHE, "--workers", str(workers)]
+    opts = [CACHE, "--workers", str(workers), *logs]
     if zero_open:
         opts.append(NO_OPEN_OPTION)
     print(f"mount {' '.join(opts)}", flush=True)
     log = root / "requests"
     writable_counts(fs, members, point, opts, log)
     window = [] if zero_open else ["--read-ahead", "65536"]
-    stage = ["--stage", root / "stage", "131072", "--pipeline-writes"] if version == 3 else []
+    stage = ["--stage", root / "stage", "131072", "--pipeline-writes"] if version == 3 and not logs else []
     with mounted(fs, members, point, *opts, *stage, *window) as daemon:
         expected = contents(fs, point, zero_open)
         namespace(point)
@@ -901,8 +910,8 @@ def mounted_test(fs, members, root, workers, zero_open, version):
             require(daemon.wait(timeout=10) == -9, "SIGKILL")
     if stage:
         (root / "stage").unlink()
-    subprocess.run([fs, "check", "files", *members], check=True, timeout=120)
-    for mode in (["--read-only", "--bounded"] if version == 3 else ["--read-only"], []):
+    subprocess.run([fs, "check", "files", *logs, *members], check=True, timeout=120)
+    for mode in (["--read-only", "--bounded"] if version == 3 and not logs else ["--read-only"], []):
         with log.open("wb") as out, mounted(fs, members[::-1], point, *opts, *mode, "--fuse-debug", stats=out):
             if mode:
                 before_cleanup = os.statvfs(point).f_bfree
@@ -958,13 +967,14 @@ if __name__ == "__main__":
             sys.exit("mounted test requires /dev/fuse")
         if not args.inside:
             os.execvp("unshare", ["unshare", "--map-root-user", "--mount", "--propagation", "private",
-                                  sys.executable, __file__, "--inside", "--format", str(args.format), "--bin-dir", str(binary)])
+                                  sys.executable, __file__, "--inside", *(["--logged"] if args.logged else []), "--format", str(args.format), "--bin-dir", str(binary)])
     for workers in (1, 4):
         for zero_open in ([False] if args.dispatch else [False, True]):
             with tempfile.TemporaryDirectory(prefix="shorafs-kernel-") as tmp:
                 root = Path(tmp)
-                members = format_volume(binary, root, args.format)
+                members = format_volume(binary, root, args.format, args.logged)
+                logs = bind_log(binary / "shora", members, args.format, args.logged)
                 if args.dispatch:
-                    dispatch_test(binary / "shorafs_dispatch", members, root, workers, args.format)
+                    dispatch_test(binary / "shorafs_dispatch", members, root, workers, args.format, logs)
                 else:
-                    mounted_test(binary / "shorafs", members, root, workers, zero_open, args.format)
+                    mounted_test(binary / "shorafs", members, root, workers, zero_open, args.format, logs)

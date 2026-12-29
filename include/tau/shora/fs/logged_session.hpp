@@ -30,7 +30,8 @@ public:
         const write_log::devices& logs,
         mode access,
         std::optional<std::uint64_t> lost_leg_bytes = {},
-        std::function<std::int64_t()> now = shora_fs::unix_ns
+        std::function<std::int64_t()> now = shora_fs::unix_ns,
+        std::size_t minimum_write = 0
     );
     ~logged_session();
     logged_session(const logged_session&) = delete;
@@ -43,9 +44,35 @@ public:
 
     file create(const std::string& name, std::uint64_t parent = root, std::optional<attributes> initial = {});
     file mkdir(const std::string& name, std::uint64_t parent = root, std::optional<attributes> initial = {});
-    void unlink(const std::string& name, std::uint64_t parent = root);
+    void unlink(const std::string& name, std::uint64_t parent = root, bool keep = false);
+    std::vector<std::uint64_t> orphans() const;
+    void reclaim(std::uint64_t ino);
     void rmdir(const std::string& name, std::uint64_t parent = root);
-    void rename(const std::string& from, const std::string& to, std::uint64_t parent = root, std::uint64_t dest = root);
+    void rename(
+        const std::string& from,
+        const std::string& to,
+        std::uint64_t parent = root,
+        std::uint64_t dest = root,
+        bool keep = false
+    );
+    void exchange(std::uint64_t first, std::uint64_t second);
+    void touch_access(std::uint64_t ino);
+    bool directory_empty(std::uint64_t ino) const;
+    std::optional<std::uint64_t> seek(std::uint64_t ino, std::uint64_t offset, shora_fs::seek_target target) const;
+    void punch_hole(std::uint64_t ino, std::uint64_t offset, std::uint64_t length);
+    void zero_range(std::uint64_t ino, std::uint64_t offset, std::uint64_t length, bool keep_size);
+    std::size_t copy_range(
+        std::uint64_t source,
+        std::uint64_t from,
+        std::uint64_t dest,
+        std::uint64_t to,
+        std::size_t length
+    );
+    shora_fs::statistics usage() const;
+    bool collect();
+    // Maximum arbitrary-offset request funded by the ticket and an
+    // otherwise empty ring, including a partially held floor segment.
+    std::size_t max_write() const;
     void set_attributes(std::uint64_t ino, const attribute_change& update);
     void truncate(std::uint64_t ino, std::uint64_t size);
     void write(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes);
@@ -73,12 +100,16 @@ public:
     // Check all native replicas and stripes, the base filesystem and
     // the committed log under the writer leases. Does not drain or sync.
     void audit();
+    // Verify all mapped base data after replay, including hidden bytes.
+    void check() const;
 
     struct statistics
     {
         std::uint64_t visible = 0, committed = 0, applied = 0, next_inode = 0;
         std::uint64_t free_slots = 0, free_pages = 0, free_frames = 0;
         std::uint64_t reserved_pages = 0, reserved_copies = 0;
+        std::uint64_t ring_bytes = 0, occupied_bytes = 0;
+        std::uint64_t dirty_bytes = 0, retained_bytes = 0, pinned_bytes = 0;
     };
 
     statistics stats() const;

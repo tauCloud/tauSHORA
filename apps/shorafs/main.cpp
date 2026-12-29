@@ -15,6 +15,7 @@
 #include "file_refs.hpp"
 #include "history.hpp"
 #include "kernel_cache.hpp"
+#include "logged_mount.hpp"
 #include "member_stats.hpp"
 #include "request_stats.hpp"
 
@@ -44,10 +45,13 @@ using namespace tau::shora;
 using cli::band_close_mode;
 using cli::monotonic_ns;
 
-struct mount_state
+template <class Fs>
+struct session_state
 {
-    shora_fs& fs;
-    fs_maintenance maintenance;
+    static constexpr bool logged = std::is_same_v<Fs, cli::logged_mount>;
+    using owner = std::conditional_t<logged, cli::log_maintenance, fs_maintenance>;
+    Fs& fs;
+    owner maintenance;
     cli::fs_admin* admin = nullptr;
     cli::history_control history{};
     cli::file_refs refs{};
@@ -112,6 +116,16 @@ struct mount_state
     std::uint64_t entered = 0, acquired = 0;
     shora_fs::statistics before{};
 
+    void start_trace(std::uint64_t start)
+    {
+        if (trace)
+        {
+            entered = start;
+            acquired = monotonic_ns();
+            before = fs.work_counters();
+        }
+    }
+
     void finish(fuse_req_t req, char op) const
     {
         if (!trace)
@@ -143,7 +157,7 @@ enum class interruption
     finish_close
 };
 
-void reclaim_unlinked(mount_state& state) noexcept;
+void reclaim_unlinked(auto& state) noexcept;
 
 struct read_range
 {
@@ -152,16 +166,29 @@ struct read_range
     std::size_t length = 0;
 };
 
-template <cli::request_op op = cli::request_op::other, class F>
-void request(
-    fuse_req_t req,
-    F fn,
-    bool writes = false,
-    interruption policy = interruption::allowed,
-    read_range range = {}
-) noexcept
+// Instantiate the same FUSE operations for ordinary and logged volumes.
+template <class State>
+struct callbacks
 {
-    auto& state = *static_cast<mount_state*>(fuse_req_userdata(req));
+    template <cli::request_op op = cli::request_op::other, class F>
+    static void request(
+        fuse_req_t req,
+        F fn,
+        bool writes = false,
+        interruption policy = interruption::allowed,
+        read_range range = {}
+    ) noexcept;
+    static void create_file(fuse_req_t req, fuse_ino_t parent, const char* name, mode_t mode, fuse_file_info* fi);
+    template <bool plus>
+    static void read_directory(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, fuse_file_info* fi);
+    static fuse_lowlevel_ops operations(bool plus);
+};
+
+template <class State>
+template <cli::request_op op, class F>
+void callbacks<State>::request(fuse_req_t req, F fn, bool writes, interruption policy, read_range range) noexcept
+{
+    auto& state = *static_cast<State*>(fuse_req_userdata(req));
     auto* stats = op == cli::request_op::other ? nullptr : state.stats;
     const auto entered = state.trace || stats ? monotonic_ns() : 0;
     cli::request_timer timer{stats, op, {entered, state.fair ? 0 : entered}};
@@ -194,6 +221,11 @@ void request(
         const auto acquire = [&](const auto& on_head)
         {
             const auto before = profile ? stats->turns() : 0;
+            if constexpr (State::logged && op == cli::request_op::sync)
+            {
+                on_head();
+                return state.maintenance.acquire(true);
+            }
             auto guard =
                 state.fair ? state.fair->acquire(state.maintenance, interrupted, on_head) : state.maintenance.acquire();
             if (profile && guard.owns_lock())
@@ -214,13 +246,27 @@ void request(
         {
             sample.locked = sample.ready = monotonic_ns();
         }
+        if constexpr (State::logged && op == cli::request_op::sync)
+        {
+            if (state.maintenance.covered())
+            {
+                state.start_trace(entered);
+                state.fs.sync(true);
+                state.finish(req, 'S');
+                sample.reply = fuse_reply_err(req, 0);
+                return;
+            }
+        }
         if (writes && state.fs.writable())
         {
             // Enrollment can release hold. Wait before resolving a handle
             // or taking any references into the inode graph.
             sample.ready = 0;
-            fs_jobs(state.fs).wait_writable(hold);
-            if (state.retry_reclaim)
+            if constexpr (!State::logged)
+            {
+                fs_jobs(state.fs).wait_writable(hold);
+            }
+            if (state.retry_reclaim && !(State::logged && op == cli::request_op::sync))
             {
                 reclaim_unlinked(state);
             }
@@ -230,7 +276,7 @@ void request(
             }
         }
         state.fs.require_live();
-        if constexpr (op == cli::request_op::read)
+        if constexpr (op == cli::request_op::read && !State::logged)
         {
             if (state.parallel_reads && range.offset >= 0 && range.length == 4_KiB)
             {
@@ -293,12 +339,7 @@ void request(
             reject(EINTR);
             return;
         }
-        if (state.trace)
-        {
-            state.entered = entered;
-            state.acquired = monotonic_ns();
-            state.before = state.fs.work_counters();
-        }
+        state.start_trace(entered);
         if constexpr (op == cli::request_op::other)
         {
             fn(state);
@@ -349,7 +390,7 @@ void request(
     }
 }
 
-fuse_entry_param entry(const mount_state& state, const shora_fs::file& f)
+fuse_entry_param entry(const auto& state, const shora_fs::file& f)
 {
     fuse_entry_param e{};
     e.ino = f.ino;
@@ -357,12 +398,12 @@ fuse_entry_param entry(const mount_state& state, const shora_fs::file& f)
     // inode numbers cannot recur within this FUSE connection.
     e.generation = 1;
     e.attr = attributes(state.fs, f);
-    e.entry_timeout = state.kernel_cache ? mount_state::lifetime : 0;
+    e.entry_timeout = state.kernel_cache ? state.lifetime : 0;
     e.attr_timeout = state.attribute_timeout(f);
     return e;
 }
 
-void reply_attributes(mount_state& state, fuse_req_t req, fuse_ino_t ino)
+void reply_attributes(auto& state, fuse_req_t req, fuse_ino_t ino)
 {
     if (auto file = state.fs.stat(ino))
     {
@@ -376,7 +417,7 @@ void reply_attributes(mount_state& state, fuse_req_t req, fuse_ino_t ino)
 // Free unlinked files without kernel references. The caller holds the
 // maintenance guard. A failure, such as during native enrollment, keeps
 // the file for the next modifying request or the next writable mount.
-void reclaim_unlinked(mount_state& state) noexcept
+void reclaim_unlinked(auto& state) noexcept
 {
     state.retry_reclaim = false;
     std::vector<std::uint64_t> ready;
@@ -399,7 +440,14 @@ void reclaim_unlinked(mount_state& state) noexcept
             const auto group = std::span(ready).last(std::min<std::size_t>(16, ready.size()));
             try
             {
-                state.fs.reclaim_batch(group);
+                if constexpr (requires { state.fs.reclaim_batch(group); })
+                {
+                    state.fs.reclaim_batch(group);
+                }
+                else
+                {
+                    break;
+                }
             }
             catch (...)
             {
@@ -430,7 +478,7 @@ void reclaim_unlinked(mount_state& state) noexcept
     }
 }
 
-void forget(mount_state& state, std::span<const fuse_forget_data> items) noexcept
+void forget(auto& state, std::span<const fuse_forget_data> items) noexcept
 {
     try
     {
@@ -455,7 +503,7 @@ void forget(mount_state& state, std::span<const fuse_forget_data> items) noexcep
     }
 }
 
-void release(mount_state& state, fuse_ino_t ino)
+void release(auto& state, fuse_ino_t ino)
 {
     if (state.no_open)
     {
@@ -470,7 +518,7 @@ void release(mount_state& state, fuse_ino_t ino)
 
 // The lookup reference must exist before the kernel can send FORGET.
 template <class Reply>
-int reply_entry(mount_state& state, const shora_fs::file& file, Reply reply)
+int reply_entry(auto& state, const shora_fs::file& file, Reply reply)
 {
     const auto e = entry(state, file);
     const bool counted = !file.directory && state.fs.writable();
@@ -486,12 +534,12 @@ int reply_entry(mount_state& state, const shora_fs::file& file, Reply reply)
     return rc;
 }
 
-fs_control control(shora_fs& fs, fuse_ino_t ino, const fs_control& in)
+fs_control control(auto& fs, fuse_ino_t ino, const fs_control& in)
 {
     using op = fs_control::operation;
     using action = shora_fs::selection;
     auto file = fs.stat(ino);
-    require(in.version == 1 && file && !file->directory, errc::invalid, "invalid control request");
+    require(in.version == fs_control{}.version && file && !file->directory, errc::invalid, "invalid control request");
     std::optional<std::uint64_t> length;
     if (in.length != UINT64_MAX)
     {
@@ -525,8 +573,13 @@ fs_control control(shora_fs& fs, fuse_ino_t ino, const fs_control& in)
     }
     auto c = fs.cache_stats();
     auto s = fs.stats();
+    fs_log_stats log;
+    if constexpr (requires { fs.log_stats(); })
+    {
+        log = fs.log_stats();
+    }
     return {
-        1,
+        in.version,
         in.action,
         in.offset,
         in.length,
@@ -545,7 +598,8 @@ fs_control control(shora_fs& fs, fuse_ino_t ino, const fs_control& in)
         s.reclaimed,
         s.used,
         s.kept_history,
-        s.reclaimable_history
+        s.reclaimable_history,
+        log
     };
 }
 
@@ -638,15 +692,18 @@ int client(int argc, char** argv)
               << R"(,"volume":)" << msg.volume << R"(,"live":)" << msg.live << R"(,"written":)" << msg.written
               << R"(,"reserve":)" << msg.reserve << R"(,"resets":)" << msg.resets << R"(,"relocated":)" << msg.relocated
               << R"(,"reclaimed":)" << msg.reclaimed << R"(,"used":)" << msg.used << R"(,"kept_history":)"
-              << msg.kept_history << R"(,"reclaimable_history":)" << msg.reclaimable_history << "}\n";
+              << msg.kept_history << R"(,"reclaimable_history":)" << msg.reclaimable_history;
+    cli::report_log(std::cout, msg.log);
+    std::cout << "}\n";
     return 0;
 }
 
-void create_file(fuse_req_t req, fuse_ino_t parent, const char* name, mode_t mode, fuse_file_info* fi)
+template <class State>
+void callbacks<State>::create_file(fuse_req_t req, fuse_ino_t parent, const char* name, mode_t mode, fuse_file_info* fi)
 {
     request(
         req,
-        [&](mount_state& state)
+        [&](State& state)
         {
             if (std::strlen(name) > shora_fs::max_name)
             {
@@ -677,7 +734,7 @@ void create_file(fuse_req_t req, fuse_ino_t parent, const char* name, mode_t mod
 // A directory view can outlive the name or even its inode. Keep its
 // original dirent and cookie, but a zero nodeid tells Linux to skip dcache
 // population and the lookup reference for a stale name or a dot entry.
-fuse_entry_param directory_entry(const mount_state& state, fuse_ino_t parent, const shora_fs::directory_entry& file)
+fuse_entry_param directory_entry(const auto& state, fuse_ino_t parent, const shora_fs::directory_entry& file)
 {
     if (file.name != "." && file.name != "..")
     {
@@ -693,12 +750,13 @@ fuse_entry_param directory_entry(const mount_state& state, fuse_ino_t parent, co
     return e;
 }
 
+template <class State>
 template <bool plus>
-void read_directory(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, fuse_file_info* fi)
+void callbacks<State>::read_directory(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, fuse_file_info* fi)
 {
     request(
         req,
-        [&](mount_state& state)
+        [&](State& state)
         {
             if (off < 0)
             {
@@ -795,8 +853,10 @@ void read_directory(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, fuse
     );
 }
 
-fuse_lowlevel_ops operations(bool plus)
+template <class State>
+fuse_lowlevel_ops callbacks<State>::operations(bool plus)
 {
+    using mount_state = State;
     fuse_lowlevel_ops ops{};
     ops.ioctl = [](fuse_req_t req,
                    fuse_ino_t ino,
@@ -829,7 +889,14 @@ fuse_lowlevel_ops operations(bool plus)
                 {
                     try
                     {
-                        state.history.execute(state.fs, state.admin, input);
+                        if constexpr (State::logged)
+                        {
+                            return fuse_reply_err(req, EOPNOTSUPP);
+                        }
+                        else
+                        {
+                            state.history.execute(state.fs, state.admin, input);
+                        }
                     }
                     catch (const error& e)
                     {
@@ -1572,32 +1639,43 @@ void begin_report(const frontend_options& frontend, const array_options& options
     std::cerr << out.str();
 }
 
+template <class Fs>
 fs_read_ahead::statistics serve(
-    shora_fs& fs,
-    stripe_array& array,
+    Fs& fs,
+    stripe_array* array,
     const std::string& volume,
     const char* directory,
     const frontend_options& options,
     bool physical
 )
 {
-    mount_state state{.fs = fs, .maintenance = fs_maintenance(fs), .window = fs_read_ahead(options.read_ahead)};
+    using mount_state = session_state<Fs>;
+    mount_state state{
+        .fs = fs,
+        .maintenance = typename mount_state::owner(fs),
+        .window = fs_read_ahead(options.read_ahead)
+    };
     state.trace = options.trace;
     state.fair = options.fair.get();
     state.stats = options.stats.get();
     state.parallel_reads = options.parallel_reads;
-    cli::fs_admin service(
-        fs,
-        state.maintenance,
-        array,
-        volume,
-        physical,
-        options.admin,
-        directory,
-        state.stats,
-        options.members.get(),
-        options.uring_depth
-    );
+    std::optional<cli::fs_admin> service;
+    if constexpr (!mount_state::logged)
+    {
+        service.emplace(
+            fs,
+            state.maintenance,
+            *array,
+            volume,
+            physical,
+            options.admin,
+            directory,
+            state.stats,
+            options.members.get(),
+            options.uring_depth
+        );
+        state.admin = &*service;
+    }
 #if FUSE_VERSION >= 312
     std::unique_ptr<fuse_loop_config, decltype(&fuse_loop_cfg_destroy)> pool(
         options.workers > 1 ? fuse_loop_cfg_create() : nullptr,
@@ -1612,11 +1690,10 @@ fs_read_ahead::statistics serve(
 #else
     require(options.workers == 1, errc::invalid, "--workers requires libfuse 3.12 or newer");
 #endif
-    state.admin = &service;
     state.kernel_cache = options.kernel_cache;
     state.allow_no_open = !options.read_ahead && (!fs.writable() || (options.no_open && fs.format_version() >= 3));
     // A bounded stat can scan the inode chain and walk an extent tree.
-    auto ops = operations(options.kernel_cache && !options.bounded);
+    auto ops = callbacks<mount_state>::operations(options.kernel_cache && !options.bounded);
     char name[] = "shorafs";
     std::string flags = fs.writable() ? "-odefault_permissions" : "-odefault_permissions,ro";
     if (options.fuse_debug)
@@ -1630,10 +1707,20 @@ fs_read_ahead::statistics serve(
     }
 #endif
     state.uring = options.uring_depth != 0;
-    ops.destroy = [](void* data) { static_cast<mount_state*>(data)->admin->stop_sampling(); };
+    if (service)
+    {
+        ops.destroy = [](void* data) { static_cast<mount_state*>(data)->admin->stop_sampling(); };
+    }
     ops.init = [](void* data, fuse_conn_info* conn)
     {
         auto& mount = *static_cast<mount_state*>(data);
+        if constexpr (mount_state::logged)
+        {
+            if (mount.fs.writable())
+            {
+                conn->max_write = std::min<unsigned>(conn->max_write, mount.fs.max_write());
+            }
+        }
 #if FUSE_VERSION >= 318
         // Preserve the existing worker and buffer bounds even if a
         // process-wide libfuse environment option requests extra queues.
@@ -1696,7 +1783,10 @@ fs_read_ahead::statistics serve(
                     std::cerr << "shorafs: could not reclaim " << left << " unlinked files\n";
                 }
             }
-            service.start();
+            if (service)
+            {
+                service->start();
+            }
         }
         catch (...)
         {
@@ -1711,7 +1801,10 @@ fs_read_ahead::statistics serve(
 #else
         result = fuse_session_loop(session.get());
 #endif
-        service.stop_sampling();
+        if (service)
+        {
+            service->stop_sampling();
+        }
         replies.reset();
         fuse_session_unmount(session.get());
         try
@@ -1731,7 +1824,10 @@ fs_read_ahead::statistics serve(
         }
     }
     fuse_remove_signal_handlers(session.get());
-    service.finish();
+    if (service)
+    {
+        service->finish();
+    }
     require(result == 0, errc::io, "FUSE mount or request loop failed");
     return state.window.stats();
 }
@@ -1764,6 +1860,8 @@ int main(int argc, char** argv)
         bool pace_resets = false;
         frontend_options frontend;
         file_writeback_options writeback;
+        std::vector<std::string> logs;
+        bool drain_log = false;
         std::string tier;
         std::string scratch;
         std::uint64_t scratch_bytes = 0;
@@ -1827,6 +1925,16 @@ int main(int argc, char** argv)
             {
                 require(!frontend.bounded, errc::invalid, "duplicate --bounded");
                 frontend.bounded = true;
+            }
+            else if ((op == "mount" || op == "check") && option == "--write-log" && first < argc)
+            {
+                require(logs.size() < 2 && argv[first][0], errc::invalid, "expected one or two --write-log files");
+                logs.emplace_back(argv[first++]);
+            }
+            else if (op == "mount" && option == "--drain-log")
+            {
+                require(!drain_log, errc::invalid, "duplicate --drain-log");
+                drain_log = true;
             }
             else if (op != "mount")
             {
@@ -2091,6 +2199,7 @@ int main(int argc, char** argv)
             else if (option == "--tier" && first < argc)
             {
                 tier = argv[first++];
+                require(!tier.empty(), errc::invalid, "expected tier path");
             }
             else
             {
@@ -2187,11 +2296,13 @@ int main(int argc, char** argv)
             errc::invalid,
             "usage: shorafs mkfs ID [--linux] [--format 2|3|4] [--history-seconds N] [--metadata-pages N] MEMBERS... "
             "or shorafs grow ID [--linux] --metadata-pages N MEMBERS... "
-            "or shorafs upgrade ID [--linux] MEMBERS... or shorafs check ID [--linux] [--bounded] [--index-cache-pages "
+            "or shorafs upgrade ID [--linux] MEMBERS... or shorafs check ID [--linux] "
+            "[--write-log FILE [--write-log FILE]] [--bounded] [--index-cache-pages "
             "N] "
             "MEMBERS... "
             "or shorafs mount ID "
-            "DIRECTORY [--linux] [--read-only [--bounded]] [--admin SOCKET] [--tier FILE] [--tier-direct] "
+            "DIRECTORY [--linux] [--write-log FILE [--write-log FILE] [--drain-log]] [--read-only [--bounded]] "
+            "[--admin SOCKET] [--tier FILE] [--tier-direct] "
             "[--tier-random] "
             "[--index-cache-pages N] [--split-cache-bytes N] [--stage NEW_FILE BYTES] [--stage-tree-cache] "
             "[--gc-audit-nodes N] [--checkpoint-page-target N] "
@@ -2213,6 +2324,42 @@ int main(int argc, char** argv)
         const auto inspection = frontend.bounded ? shora_fs::mode::bounded_check : shora_fs::mode::check;
         std::vector<std::string> paths(argv + first, argv + argc);
         array_options options;
+        require(
+            !drain_log || (!logs.empty() && writable),
+            errc::invalid,
+            "--drain-log needs a writable --write-log mount"
+        );
+        if (!logs.empty())
+        {
+            require(
+                !batch_appends && scratch.empty() && stripe_scratch.empty() && tier.empty() && !merge_flushes
+                    && !writeback.early && !pace_resets && !checkpoint_pages
+                    && frontend.band_close.requested == band_close_mode::automatic,
+                errc::invalid,
+                "--write-log excludes staging, external tiers and native write scheduling"
+            );
+            require(
+                !frontend.bounded && !frontend.parallel_reads && !frontend.nearby_mirror_reads
+                    && !frontend.join_raid6_reads && !index_pages && !split_bytes && !no_stripes && !native_reads
+                    && !frontend.members && frontend.admin.empty(),
+                errc::invalid,
+                "--write-log excludes --bounded, native read tuning, --member-stats and --admin"
+            );
+            auto devices = open_members(paths, physical, writable);
+            cli::logged_mount fs(devices, argv[2], logs, writable, cache_bytes, automatic);
+            if (op == "check")
+            {
+                fs.check();
+                std::cout << "shoraFS check passed, entries=" << fs.entries() << ", format=3\n";
+                return 0;
+            }
+            serve(fs, nullptr, argv[2], argv[3], frontend, physical);
+            fs.finish(drain_log);
+            begin_report(frontend, options);
+            fs.report(std::cerr);
+            std::cerr << "}\n";
+            return 0;
+        }
         // Offline changes may retire a journal during writable assembly,
         // before the filesystem can validate its own metadata.
         options.require_clean_history = op == "upgrade" || op == "grow" || op == "mkfs";
@@ -2304,7 +2451,7 @@ int main(int argc, char** argv)
                 {
                     frontend.members->start(probe.data);
                 }
-                serve(reader, source, argv[2], argv[3], frontend, physical);
+                serve(reader, &source, argv[2], argv[3], frontend, physical);
                 if (frontend.bounded || frontend.stats || frontend.nearby_mirror_reads || frontend.join_raid6_reads
                     || frontend.members || native_reads || no_stripes)
                 {
@@ -2407,7 +2554,7 @@ int main(int argc, char** argv)
                 {
                     frontend.members->start(devices.data);
                 }
-                const auto window = serve(fs, array, argv[2], argv[3], frontend, physical);
+                const auto window = serve(fs, &array, argv[2], argv[3], frontend, physical);
                 fs.sync();
                 auto s = fs.staging_stats();
                 auto p = fs.stats();

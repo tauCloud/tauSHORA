@@ -9,7 +9,7 @@ import stat
 import subprocess
 import tempfile
 
-from shorafs import format_option, mounted, native_options, require
+from shorafs import bind_log, format_option, mounted, native_options, require
 
 
 def snapshot(path):
@@ -27,13 +27,13 @@ def denied(operation):
     raise RuntimeError("permission check bypassed")
 
 
-def pending_write(fs, root, members, point):
+def pending_write(fs, root, members, point, logs):
     path = point / "pending"
     moved = point / "moved"
     scratch = root / "staged"
     size = 128 * 1024
-    with mounted(fs, members, point, "--pipeline-writes", "--append-window-mib", "2",
-                 "--stage", scratch, str(4 << 20)):
+    options = logs or ["--pipeline-writes", "--append-window-mib", "2", "--stage", scratch, str(4 << 20)]
+    with mounted(fs, members, point, *options):
         with path.open("xb", buffering=0) as f:
             fd = f.fileno()
             for count in (size, 4096):
@@ -46,8 +46,9 @@ def pending_write(fs, root, members, point):
                 os.fsync(fd)
                 require(snapshot(path)[2] == 0o750, "sync restored old mode")
         path.rename(moved)
-    scratch.unlink()
-    with mounted(fs, members[::-1], point, "--read-only"):
+    if not logs:
+        scratch.unlink()
+    with mounted(fs, members[::-1], point, *logs, "--read-only"):
         require(snapshot(moved)[2] == 0o750, "cache loss restored old mode")
         require(moved.read_bytes() == bytes([1]) * 4096 + bytes([32]) * (size - 4096),
                 "cache loss changed overwritten content")
@@ -240,7 +241,7 @@ def bounded_export(cli, fs, members, point):
 
 
 
-def run(directory, version):
+def run(directory, version, logged):
     cli, fs = directory / "shora", directory / "shorafs"
     with tempfile.TemporaryDirectory(prefix="shorafs-attrs-") as tmp:
         root = Path(tmp)
@@ -250,17 +251,18 @@ def run(directory, version):
         for member in members:
             subprocess.run([cli, "native-member-create", member, "4", "8", "16"], check=True,
                            stdout=subprocess.DEVNULL)
-        subprocess.run([cli, "native-array-create", "raid10", "prototype", "5", *native_options(version), *members], check=True)
+        subprocess.run([cli, "native-array-create", "raid10", "prototype", "5", *native_options(version, logged), *members], check=True)
         subprocess.run([cli, "native-volume-create", "files", "4" if version == 4 else "3", *members], check=True)
         subprocess.run([fs, "mkfs", "files", "--format", str(version), *members], check=True)
-        with mounted(fs, members, point) as daemon:
+        logs = bind_log(cli, members, version, logged)
+        with mounted(fs, members, point, *logs) as daemon:
             directory_snapshots(point)
             expected = exercise(point)
             daemon.kill()
             require(daemon.wait(timeout=10) == -9, "expected daemon kill")
-        subprocess.run([fs, "check", "files", *members], check=True)
+        subprocess.run([fs, "check", "files", *logs, *members], check=True)
         final = point / "target" / "renamed"
-        with mounted(fs, members[::-1], point, "--read-only"):
+        with mounted(fs, members[::-1], point, *logs, "--read-only"):
             for path, attrs in expected.items():
                 require(snapshot(path) == attrs, f"attributes changed on remount for {path}")
             require(final.read_bytes() == b"payl", "remount content")
@@ -278,12 +280,13 @@ def run(directory, version):
                 require(exc.errno == errno.EROFS, "wrong error changing read-only metadata")
             else:
                 raise RuntimeError("chmod on read-only mount succeeded")
-        with mounted(fs, members[::-1], point):
+        with mounted(fs, members[::-1], point, *logs):
             require(snapshot(final) == expected[final], "metadata changed after read-only mount")
             require(final.read_bytes() == b"payl", "read-write remount content")
         if version == 3:
-            pending_write(fs, root, members, point)
-            bounded_export(cli, fs, members, point)
+            pending_write(fs, root, members, point, logs)
+            if not logs:
+                bounded_export(cli, fs, members, point)
     print(f"shoraFS Format {version} FUSE attributes passed")
 
 
@@ -292,4 +295,4 @@ if __name__ == "__main__":
     parser.add_argument("--bin-dir", type=Path, required=True)
     format_option(parser)
     args = parser.parse_args()
-    run(args.bin_dir.resolve(), args.format)
+    run(args.bin_dir.resolve(), args.format, args.logged)

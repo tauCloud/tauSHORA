@@ -13,7 +13,7 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from shorafs import format_option, native_options
+from shorafs import bind_log, format_option, native_options
 
 
 def require(ok, what):
@@ -191,13 +191,15 @@ def run(binaries, layout, options, seconds):
         quiet = dict(check=True, stdout=subprocess.DEVNULL, timeout=60)
         for member in members:
             subprocess.run([cli, "native-member-create", member, "4", "12", "16"], **quiet)
-        subprocess.run([cli, "native-array-create", layout, "prototype", "6", *native_options(options.format), *members], **quiet)
+        subprocess.run([cli, "native-array-create", layout, "prototype", "6", *native_options(options.format, options.logged), *members], **quiet)
         subprocess.run([cli, "native-volume-create", "files", "6", *members], **quiet)
         subprocess.run([fs, "mkfs", "files", "--format", str(options.format), *members], **quiet)
 
+        logs = bind_log(cli, members, options.format, options.logged)
+
         def flags(n):
             stage = ["--pipeline-writes", "--stage", root / f"stage-{n}", "4194304"] if options.stage else []
-            return stage + ["--workers", str(options.workers)] + (["--fair-requests"] if options.fair else [])
+            return logs + stage + ["--workers", str(options.workers)] + (["--fair-requests"] if options.fair else [])
 
         payload = os.urandom(3 * 2**20)
         with (root / "daemon.log").open("ab") as log:
@@ -226,9 +228,9 @@ def run(binaries, layout, options, seconds):
                 daemon.wait(timeout=10)
                 for f in held:
                     f.close()
-            subprocess.run([fs, "check", "files", *members], **quiet)
-            modes = [["--read-only"]]
-            if options.format == 3:
+            subprocess.run([fs, "check", "files", *logs, *members], **quiet)
+            modes = [[*logs, "--read-only"]]
+            if options.format == 3 and not logs:
                 subprocess.run([fs, "check", "files", "--bounded", *members], **quiet)
                 modes.append(["--read-only", "--bounded"])
             for extra in modes:
@@ -240,7 +242,7 @@ def run(binaries, layout, options, seconds):
                     require(os.listdir(point) == ["keep"] and keep.read_bytes() == b"other", "recovered names")
                     require(keep.stat().st_nlink == 1, "recovered link count")
                     settled(point, base)
-        subprocess.run([fs, "check", "files", *members], **quiet)
+        subprocess.run([fs, "check", "files", *logs, *members], **quiet)
         print(f"{layout}: {replaced} replacements against {opens} opens, unlinked files recovered", flush=True)
 
 
@@ -254,5 +256,7 @@ if __name__ == "__main__":
     parser.add_argument("--seconds", type=float, default=4)
     format_option(parser)
     args = parser.parse_args()
+    if args.logged and args.stage:
+        parser.error("--stage cannot be used with --logged")
     for name in args.layout or ["raid10"]:
         run(args.bin.resolve(), name, args, args.seconds)

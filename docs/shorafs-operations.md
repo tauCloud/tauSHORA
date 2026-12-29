@@ -38,20 +38,26 @@ require Format 3 on a healthy native v9 array in the write-back build.
 **Binding blocks ordinary assembly of the entire array** until detach.
 This includes other volumes, read-only mounts, raw access, fsck,
 growth, repair and replacement.
-Only the experimental [inline session](rfcs/0047-durable-write-back-log.md#inline-replay-stage-3-subset)
-can use the bound filesystem. There is no logged FUSE mount.
+Use `--write-log FILE` once per leg in binding order, also with
+`--read-only` and `check`. The mount requires the complete log roster.
 
 ```sh
 shora fs log-create log-a 33554432
 shora fs log-create log-b 33554432
 shora fs log-bind data log-a log-b a b c d
+shorafs mount data mnt --write-log log-a --write-log log-b --drain-log a b c d
+# After unmount
+shorafs check data --write-log log-a --write-log log-b a b c d
 shora fs log-detach data log-a log-b a b c d
 shora fs fsck data a b c d
 ```
 
 Use new regular files on separate storage. The size is in bytes,
-excluding the file adapter headers, with a minimum of 24576. For a
-single log replace `log-a log-b` with `--single log-a` in both commands.
+excluding the file adapter headers, with a media minimum of 24576.
+A writable mount also needs room for an unaligned 4 KiB request and
+its reserved copy. The small ring test uses 131072 bytes. For one leg
+pass `--single log-a` to bind and detach, and `--write-log log-a` to
+mount and check.
 There is no log-device redundancy in that mode. The adapters check
 identities and locks. The operator must ensure physical independence,
 disjoint storage and exclusive access across hosts.
@@ -60,10 +66,10 @@ Finish all jobs, sync, unmount and stop other users first. Both
 transitions check the native media and the filesystem. After an
 interruption keep the array offline and repeat the same command with
 the same log files in the same order. Complete bind before detach.
-After logged writes, call `logged_session::drain()` and close the
-session before detach. A cut during drain requires reopening the
-session and repeating drain. Detach checks that every log leg agrees
-and the HDD base covers the complete log. There is no force option.
+Ordinary unmount leaves the committed suffix on the log. To empty it,
+mount writable with `--drain-log` and unmount cleanly. Repeat after an
+interruption. Both modes stay bound. Detach requires agreement across
+legs and a complete HDD base. There is no force option.
 Detach leaves the files intact. Use fresh files for a new binding.
 
 The [process regression](../tests/integration/shorafs-logged.py) needs

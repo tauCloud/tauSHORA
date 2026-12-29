@@ -6,7 +6,7 @@ page restates it for users and adds what failures do. Simulation backs every cla
 power-cut tests have not been run (see "Limits of the evidence").
 
 The experimental [inline log session](rfcs/0047-durable-write-back-log.md#inline-replay-stage-3-subset)
-is library-only. While [bound](shorafs-operations.md#write-log),
+backs Format 3 mounts with `--write-log`. While [bound](shorafs-operations.md#write-log),
 the array refuses ordinary assembly, including read-only and degraded
 access. Session sync commits a complete prefix on every log leg. Recovery
 requires the HDD base and the log. Loss of a single-device log can lose
@@ -17,8 +17,12 @@ the exact replay and required log anchors with its mappings.
 A [budgeted step](rfcs/0047-durable-write-back-log.md#budgeted-drain-stage-4-subset)
 can leave pages in the log. It commits any forward copies on every leg
 before advancing the HDD replay point. Keep the log until offline
-detach verifies both banks. No FUSE mount writes
-to the log. The HDD durability and volatile staging rules below apply
+detach verifies both banks. File and directory sync, O_SYNC and
+O_DSYNC commit through the visible change on all legs. No additional
+HDD flush is required. A clean unmount commits and stays bound, even
+when `--drain-log` installs the whole prefix. After daemon loss, supply
+the same legs in binding order, including for read-only replay.
+The HDD durability and volatile staging rules below apply
 to ordinary unbound arrays.
 
 ## Bound log verification

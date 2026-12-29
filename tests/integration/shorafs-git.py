@@ -20,6 +20,8 @@ import tempfile
 import threading
 import time
 
+from shorafs import bind_log, format_option
+
 
 MIB = 1 << 20
 SEED = 0x53484F52
@@ -96,6 +98,7 @@ def format_members(cmd, args, root):
         "--stripe-unit-kib", "64", *members)
     cmd(args.shora, "native-volume-create", "files", "40", *members)
     cmd(args.shorafs, "mkfs", "files", "--format", args.format, "--metadata-pages", "1024", *members)
+    args.write_log = bind_log(args.shora, members, args.format, args.logged)
     return members
 
 
@@ -112,7 +115,7 @@ def mounted(cmd, args, point, members, phase, crash=False):
             cmd("umount", *(["-l"] if lazy else []), point)
 
     flags = ["--stage", point.parent / f"stage-{phase}", str(16 * MIB)] if args.stage else []
-    command = [args.shorafs, "mount", "files", point, *flags, *members]
+    command = [args.shorafs, "mount", "files", point, *args.write_log, *flags, *members]
     with (cmd.log / f"daemon-{phase}.log").open("a+") as log:
         offset = log.tell()
         daemon = cmd.start(command, stdout=log, stderr=log)
@@ -150,7 +153,7 @@ def mounted(cmd, args, point, members, phase, crash=False):
                     output = log.read()
                     cmd.record(dict(command=list(map(str, command)), exit_code=daemon.returncode, stderr=output))
                     raise RuntimeError(f"mount exited {daemon.returncode}: {output}")
-    report = cmd(args.shorafs, "check", "files", *members)
+    report = cmd(args.shorafs, "check", "files", *args.write_log, *members)
     require(f"format={args.format}" in report.stdout, "wrong format")
     cmd.counts["checks"] += 1
 
@@ -360,8 +363,10 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=3, help="number of serial pushes")
     parser.add_argument("--log", type=Path, metavar="DIR", help="retain command, update and daemon logs")
     parser.add_argument("--baseline", action="store_true", help="use a local directory without mounting")
-    parser.add_argument("--format", type=int, choices=(3, 4), default=3)
+    format_option(parser)
     args = parser.parse_args()
+    if args.logged and (args.stage or args.baseline):
+        parser.error("--logged requires a mount without --stage")
     if not args.baseline:
         if not (args.shora and args.shorafs):
             parser.error("supply paths to shora and shorafs or use --baseline")
@@ -370,7 +375,7 @@ if __name__ == "__main__":
     if args.rounds < 1:
         parser.error("--rounds must be positive")
     summary = dict(kernel=platform.release(), git=None, layout=args.layout, format=args.format,
-                   options=dict(baseline=args.baseline, stage=args.stage, rounds=args.rounds, seed=SEED),
+                   options=dict(baseline=args.baseline, stage=args.stage, logged=args.logged, rounds=args.rounds, seed=SEED),
                    counts=Counter(failures=0, retries=0, mounts=0, kills=0, checks=0), passed=False)
     try:
         with tempfile.TemporaryDirectory(prefix="shorafs-git-") as root, \

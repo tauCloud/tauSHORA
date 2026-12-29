@@ -9,7 +9,7 @@ import subprocess
 import tempfile
 import threading
 
-from shorafs import format_option, mounted, require
+from shorafs import bind_log, format_option, mounted, require
 
 PAGE = 4096
 DATA_MEMBERS = {"raid0": 4, "raid10": 2, "raid5": 3, "raid6": 2}
@@ -47,19 +47,20 @@ def appenders(point):
         return dict(pool.map(writer, range(3)))
 
 
-def exercise(directory, layout, version):
+def exercise(directory, layout, version, logged):
     fs = directory / "shorafs"
     with tempfile.TemporaryDirectory(prefix="shorafs-sync-") as work:
         root = Path(work)
         point = root / "mount"
         point.mkdir()
         members = prepare(directory, root, layout, version)
+        logs = bind_log(directory / "shora", members, version, logged)
         expected = {}
         for barrier in ("file", "directory"):
             scratch = root / barrier
-            stage = ["--stage", scratch, "1048576"] if version == 3 else []
-            with mounted(fs, members, point, "--workers", "4", "--checkpoint-page-target", "8",
-                         *stage) as daemon:
+            stage = ["--stage", scratch, "1048576"] if version == 3 and not logs else []
+            scheduling = logs or ["--checkpoint-page-target", "8", *stage]
+            with mounted(fs, members, point, "--workers", "4", *scheduling) as daemon:
                 if barrier == "file":
                     # Make the first sync checkpoint the namespace with a
                     # full stripe. Follow it with a tail-only journal commit.
@@ -96,8 +97,8 @@ def exercise(directory, layout, version):
                         os.close(fd)
             if stage:
                 scratch.unlink()
-            subprocess.run([fs, "check", "files", *members], check=True, timeout=90)
-            with mounted(fs, members, point, "--read-only"):
+            subprocess.run([fs, "check", "files", *logs, *members], check=True, timeout=90)
+            with mounted(fs, members, point, *logs, "--read-only"):
                 require(not (point / "pending").exists(), "old name survived directory sync")
                 for name, data in expected.items():
                     require((point / name).read_bytes() == data, f"{layout} {barrier} sync lost {name}")
@@ -110,4 +111,4 @@ if __name__ == "__main__":
     format_option(parser)
     args = parser.parse_args()
     for raid in DATA_MEMBERS:
-        exercise(args.directory.resolve(), raid, args.format)
+        exercise(args.directory.resolve(), raid, args.format, args.logged)

@@ -1,0 +1,179 @@
+#pragma once
+#include <tau/shora/fs/dirty_set.hpp>
+#include <tau/shora/fs/logged_session.hpp>
+#include "../meta/write_log_format.hpp"
+#include "names.hpp"
+
+#include <bit>
+#include <numeric>
+#include <ranges>
+
+namespace tau::shora
+{
+namespace logged_detail
+{
+namespace wl = write_log;
+using op = wl::operation;
+using items = std::span<const wl::item>;
+constexpr auto page = wl::block_bytes;
+constexpr std::size_t max_frames = 16384;
+constexpr std::size_t step_frames = 128;
+constexpr std::size_t step_copies = logged_session::inline_limit / page;
+constexpr std::size_t max_dirty = paged_index::max_deferred_changes / 2 / 25;
+
+inline std::uint64_t millis(std::int64_t ns)
+{
+    return static_cast<std::uint64_t>(std::max<std::int64_t>(ns, 0)) / 1000000;
+}
+
+inline std::uint64_t aligned(std::uint64_t offset)
+{
+    return offset / page * page;
+}
+
+inline void valid(bool condition)
+{
+    require(condition, errc::corrupt, "invalid shoraFS log transaction");
+}
+
+inline bool zero(std::span<const std::uint8_t> bytes)
+{
+    return std::ranges::all_of(bytes, [](auto b) { return !b; });
+}
+} // namespace logged_detail
+
+using namespace logged_detail;
+
+struct logged_session::state
+{
+    struct dirty
+    {
+        byte_buffer bytes;
+        std::uint32_t crc;
+        std::uint64_t since, lsn, user_lsn;
+        std::uint64_t length = page;
+    };
+
+    struct inode
+    {
+        file info;
+        std::uint64_t base_end = 0;
+        std::map<std::uint64_t, dirty> pages{};
+        // Disjoint page-aligned masks over the base. New images take precedence.
+        std::map<std::uint64_t, std::uint64_t> holes{};
+        void mask(std::uint64_t start, std::uint64_t end);
+        std::uint64_t next_boundary(std::uint64_t pos, bool& hole) const;
+    };
+
+    // Only the transaction's logical result crosses the media boundary.
+    // Namespace edits set both parent times to the same recorded instant.
+    struct transaction
+    {
+        op type;
+        file result;
+        std::uint64_t old_size = 0, offset = 0, length = 0;
+        std::uint64_t source = 0, victim = 0;
+        std::string from{};
+        std::int64_t time = 0;
+        bool keep = false, exchange = false;
+
+        // The predecessor may be hidden by this very after-image when
+        // an HDD cut falls between two partial writes.
+        std::vector<std::uint64_t> previous{};
+
+        byte_buffer encode() const;
+        static transaction decode(op type, items frame);
+    };
+
+    using key = std::pair<std::uint64_t, std::string>;
+    std::unique_ptr<stripe_array> array;
+    std::unique_ptr<shora_fs> base;
+    std::unique_ptr<wl::writer> writer;
+    wl::binding config;
+    wl::devices logs;
+    std::uint64_t destination = 0, ticket_pages = 0, packed = 0;
+
+    // Verified anchors and the information needed to rebase the suffix
+    // without rereading its payloads. One predecessor per complete image.
+    struct record
+    {
+        wl::anchor point{};
+        std::vector<std::uint64_t> previous{};
+        std::uint64_t slots = 0, shrink = 0, clip = 0;
+        unsigned survivors = 0;
+        std::uint64_t hole_end = 0;
+
+        std::size_t fresh(std::uint64_t through) const
+        {
+            return std::ranges::count_if(previous, [&](auto source) { return source <= through; });
+        }
+    };
+
+    std::vector<record> records;
+    std::uint64_t floor_end = 0, head_end = 0;
+    std::uint64_t copies = 0, last_ms = 0;
+    std::uint64_t capacity_slots = 0, capacity_pages = 0;
+    std::unique_ptr<dirty_set> heat;
+    bool pressure = false;
+    std::function<std::int64_t()> now;
+    std::map<std::uint64_t, inode> nodes;
+    std::map<key, std::uint64_t> names;
+    // Last modifying frame, including victims that no longer have a
+    // visible name. At a cut only entries newer than H stay in the overlay.
+    std::map<std::uint64_t, std::uint64_t> touched;
+
+    struct saved_view
+    {
+        std::uint64_t rewound = 0;
+        file root_info;
+        decltype(nodes) entries;
+        decltype(touched) changes;
+    };
+
+    statistics space;
+    mutable bool failed = false;
+
+    void remove_entries(const decltype(touched)& changes, saved_view* save = nullptr);
+    wl::recovery_points reset(saved_view* save = nullptr);
+    wl::recovery_points credits();
+    void reserve();
+    void limit_frames();
+    std::uint64_t copy_slots(std::uint64_t end) const;
+    void fund(std::size_t images) const;
+    void retire(std::uint64_t ino, std::uint64_t offset, const dirty& value, bool replacing);
+    void carry(items frame);
+    dirty_set::pack select(std::size_t budget, bool force);
+    drain_result drain(std::size_t budget, bool force);
+    void filter(const dirty_set& latest, std::uint64_t through);
+    void verify_pack() const;
+    void verify_edit(shora_fs::edit& tx, const byte_buffer& context, std::span<const std::uint8_t> pack) const;
+    void publish(const wl::anchor& applied, const wl::anchor& required, drain_result& result);
+    void copy_pages(wl::writer& media, const dirty_set::pack& plan);
+    void install_step(wl::writer& media, const dirty_set::pack& plan, drain_result& result);
+    void install_all(wl::writer& media, drain_result& result);
+    void rebase(saved_view& visible, drain_result& result);
+    void live() const;
+    void writable() const;
+    const inode& get(std::uint64_t ino) const;
+    std::uint64_t find(const key& name) const;
+    bool empty(std::uint64_t ino) const;
+    byte_buffer read(const inode& node, std::uint64_t offset, std::size_t length) const;
+    file add(bool directory, const key& name, std::optional<attributes> initial);
+    void remove(bool directory, const key& name, bool keep = false);
+    bool mapped(const inode& node, std::uint64_t offset) const;
+
+    std::uint64_t allocated(const inode& node, std::uint64_t start, std::uint64_t end) const;
+    void submit(
+        transaction tx,
+        const std::vector<byte_buffer>& images = {},
+        std::span<const std::uint64_t> offsets = {}
+    );
+    void apply(std::uint64_t lsn, op type, items frame);
+    void namespace_edit(transaction tx, items frame);
+    void content(transaction tx, items frame);
+    void admit(op type, items frame, std::uint64_t slots, std::vector<std::uint64_t> previous = {});
+    void prepare_native();
+    void finish_native();
+    void sync();
+};
+} // namespace tau::shora

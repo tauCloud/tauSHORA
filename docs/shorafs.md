@@ -24,10 +24,32 @@ Use the ordinary write path. Format 4 refuses append batching,
 pipelining, file and stripe staging, the external cache tier, bounded
 readers, write-back log binding, growth and upgrade.
 
-The [inline log session](rfcs/0047-durable-write-back-log.md#inline-replay-stage-3-subset)
-is a separate library experiment. An attached log prevents ordinary
-mounts. Call `logged_session::drain()`, close the session and complete
-[offline detach](shorafs-operations.md#write-log) before mounting.
+## Format 3 write log
+
+[Bind a log](shorafs-operations.md#write-log) on native v9, then add
+`--write-log FILE` for each leg in order to `mount` or `check`.
+Read-only and writable opens replay the committed suffix. Sync commits
+on every leg. Keep the log files through restart. A single leg can
+lose acknowledged writes on device failure regardless of RAID level.
+Clean unmount leaves the log bound. Add `--drain-log` at writable mount
+to install the remaining changes on disk at clean unmount.
+
+The [worker](rfcs/0047-durable-write-back-log.md#mounted-service)
+targets batches of 64 cold pages or a 30 s deadline. It can retain
+rewritten pages for up to 30 minutes, with a 60 s idle limit. Pressure
+can force earlier placement. See the
+[packet timings](shorafs-logged.md#mounted-request-path-over-pipes).
+Use `shorafs cache stats FILE` for live counters, also printed on exit.
+Dirty, retained (hot) and pinned bytes count whole pages.
+Occupied bytes include pending records and the held floor segment
+prefix. Batch, page, copy, background batch and space retry counts
+cover this mount. Dirty pins are unavailable,
+so `log_pinned_bytes` is zero. Existing `cache pin` selects clean RAM
+copies only. Content changes invalidate them.
+
+Use the normal FUSE cache, worker and request statistics options.
+Staging, external tiers, native I/O tuning, bounded reads, member
+statistics and the admin socket are unavailable with the log.
 
 ## Build and run
 
@@ -637,8 +659,9 @@ exchange and unsupported operations.
   still holding such a file. On format 2 both operations return EBUSY
   while the old file is open. The [regression](../tests/integration/shorafs-unlink.py)
   covers concurrent opens and process loss.
-- Open directories share [paged listing snapshots](shorafs-directory.md)
-  until the namespace changes. A long-lived handle can retain every old
+- Ordinary mounts share [paged listing snapshots](shorafs-directory.md)
+  until the namespace changes. The logged mount copies a complete
+  listing for each open directory handle. A long-lived handle can retain every old
   name if changes span all pages. Formats 1 and 2 keep all extent records
   in RAM.
 - Direct FUSE I/O is the default. Ordinary writes may be volatile.
@@ -674,6 +697,20 @@ done
 unshare --map-root-user --mount --propagation private \
     python3 "$t/shorafs-version-history.py" "$bin"
 ```
+
+For a bound mirrored log run the eight common commands above with
+`f=3` and `--logged` on each. The offline operations test also checks
+refusals against byte snapshots. For libfuse packets without a mount,
+build `shorafs_dispatch` and run
+
+```sh
+python3 tests/integration/shorafs-kernel-cache.py --bin-dir "$bin" --logged --dispatch
+python3 tests/integration/shorafs-log-dispatch.py "$bin"
+python3 tests/integration/shorafs-log-dispatch.py "$bin" --bench
+```
+
+Use `--case namespace`, `--case background_commit`, `--case crashes`, `--case pressure` or
+`--case layouts` to split the log packet tests.
 
 Without a mount, use `--offline` on the history fixture for the
 read-only CLI and checker. Use `--dispatch` on the history and kernel

@@ -431,6 +431,15 @@ void fails(errc expected, F call)
 
 void refusals()
 {
+    {
+        const images tiny(false, 24_KiB);
+        const auto before = tiny.rig.metadata.scheduler->events;
+        fails(
+            errc::unsupported,
+            [&] { session(tiny.members(), "vol", tiny.devices(), mode::writable, {}, shora_fs::unix_ns, 4_KiB); }
+        );
+        check(tiny.rig.metadata.scheduler->events == before, "repaired heads before checking mount request size");
+    }
     const images base(true);
     images disk(base, policy::drop_all);
     const auto group = disk.members();
@@ -2152,6 +2161,195 @@ void widest_step()
     ordinary(disk, m);
 }
 
+// Mix punched and clipped base data, dirty edges and holes that
+// survive both a one-page cut and a restart. Model only visible bytes.
+void sparse_steps()
+{
+    const images disk(true, 2_MiB, 512, {raid_layout::mirror, 2}, 4096, 256);
+    byte_buffer data(4_KiB);
+    data.resize(9_KiB, 77);
+    std::mt19937 rng(4703); // NOLINT(bugprone-random-generator-seed) Reproducible trace.
+    for (unsigned group = 0; group < 16; ++group)
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        auto verify = [&]
+        { check(fs.stat(2)->size == data.size() && fs.read(2, 0, 128_KiB) == data, "wrong sparse view"); };
+        verify();
+        for (unsigned i = 0; i < 12; ++i)
+        {
+            const auto first = rng() % 64_KiB;
+            const auto length = 1 + rng() % 16_KiB;
+            switch (rng() % 4)
+            {
+                case 0:
+                    fs.truncate(2, first);
+                    data.resize(first);
+                    break;
+                case 1:
+                    fs.punch_hole(2, first, length);
+                    if (first < data.size())
+                    {
+                        std::ranges::fill(std::span(data).subspan(first, std::min(length, data.size() - first)), 0);
+                    }
+                    break;
+                default:
+                {
+                    const byte_buffer bytes(length, static_cast<std::uint8_t>(rng()));
+                    fs.write(2, first, bytes);
+                    data.resize(std::max(data.size(), first + length));
+                    std::ranges::copy(bytes, std::span(data).subspan(first).begin());
+                    break;
+                }
+            }
+            verify();
+        }
+        fs.sync();
+        fs.drain_step(1, true);
+        verify();
+        if (group % 2)
+        {
+            fs.drain();
+            verify();
+        }
+    }
+}
+
+// One step can only take a prefix of these pages. The punches after
+// them stay in the overlay and must keep hiding the checkpointed data.
+void suffix_holes()
+{
+    const images disk(true, 2_MiB, 512, {raid_layout::mirror, 2}, 4096, 256);
+    byte_buffer data(256_KiB, 19);
+    std::uint64_t allocated = 0;
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        const auto verify = [&] { check(fs.read(2, 0, SIZE_MAX) == data, "punch lost by a step"); };
+        const auto punch = [&](std::uint64_t first, std::uint64_t length)
+        {
+            fs.punch_hole(2, first, length);
+            std::ranges::fill(std::span(data).subspan(first, length), 0);
+            verify();
+        };
+        const auto put = [&](std::uint64_t first, std::uint8_t value)
+        {
+            fs.write(2, first, byte_buffer(9, value));
+            std::ranges::fill(std::span(data).subspan(first, 9), value);
+            verify();
+        };
+        for (std::uint64_t at = 0; at < data.size(); at += 64_KiB)
+        {
+            fs.write(2, at, std::span(data).subspan(at, 64_KiB));
+        }
+        fs.drain();
+        for (unsigned i = 0; i < 24; ++i)
+        {
+            put(128_KiB + i * 4_KiB, static_cast<std::uint8_t>(i + 1));
+        }
+        shora_fs::attribute_change change;
+        change.mode = 06755;
+        fs.set_attributes(2, change);
+        punch(16_KiB, 24_KiB);
+        check(fs.stat(2)->attrs.mode == 0755, "punch kept setuid");
+        put(20_KiB + 100, 88);
+        // Cover only the rewritten page inside the wider hole again.
+        punch(20_KiB, 4_KiB);
+        punch(40_KiB, 8_KiB);
+        fs.sync();
+        const auto before = fs.stats();
+        const auto step = fs.drain_step(1, true);
+        check(step.edits && fs.stats().applied + 4 < before.visible, "no punch left after the cut");
+        verify();
+        check(fs.seek(2, 16_KiB, shora_fs::seek_target::data) == 48_KiB, "holes were not joined");
+        const auto old = fs.stat(2)->allocated;
+        put(28_KiB, 5);
+        check(fs.stat(2)->allocated == old + 4_KiB, "hidden data counted as allocated");
+        while (fs.drain_step(1, true).edits)
+        {
+            verify();
+        }
+        fs.drain();
+        verify();
+        allocated = fs.stat(2)->allocated;
+    }
+    const session cold(disk.members(), "vol", disk.devices(), mode::read_only);
+    check(cold.read(2, 0, SIZE_MAX) == data && cold.stat(2)->allocated == allocated, "wrong punched file");
+    check(allocated == data.size() - 28_KiB, "punch did not free its pages");
+    cold.check();
+}
+
+void exchange_cycles()
+{
+    const images disk(false, 1_MiB, 128, {raid_layout::mirror, 2}, 4096, 128);
+    session fs(disk.members(), "vol", disk.devices(), mode::writable);
+    const auto a = fs.mkdir("a").ino;
+    const auto b = fs.mkdir("b", a).ino;
+    const auto c = fs.mkdir("c", b).ino;
+    const auto prior = fs.stats().visible;
+    fails(errc::invalid, [&] { fs.exchange(a, c); });
+    fails(errc::invalid, [&] { fs.exchange(c, a); });
+    check(fs.stats().visible == prior && fs.lookup("c", b)->ino == c, "refused exchange changed a name");
+    fs.exchange(b, 2);
+    check(fs.lookup("base")->ino == b && fs.lookup("b", a)->ino == 2 && fs.lookup("c", b)->ino == c, "wrong exchange");
+}
+
+void mounted_operations()
+{
+    const images disk(true, 1_MiB, 128, {raid_layout::mirror, 2}, 4096, 128);
+    const auto open = [&](mode access) { return session(disk.members(), "vol", disk.devices(), access); };
+    using target = shora_fs::seek_target;
+    byte_buffer expected(24_KiB, 91);
+    {
+        auto fs = open(mode::writable);
+        auto file = fs.create("file").ino;
+        fs.write(file, 0, expected);
+        fs.exchange(2, file);
+        fs.rename("base", "file", 1, 1, true);
+        fs.write(2, 0, byte_buffer{1, 2});
+        fs.sync();
+    }
+    const auto verify = [&](const session& fs)
+    {
+        const auto ino = fs.lookup("file")->ino;
+        check(!fs.lookup("base") && fs.list().size() == 1 && ino == 3, "wrong exchange");
+        check(fs.orphans() == std::vector<std::uint64_t>{2} && fs.read(2, 0, 2) == byte_buffer{1, 2}, "lost victim");
+        check(fs.read(ino, 0, expected.size()) == expected, "lost file contents");
+    };
+    {
+        auto fs = open(mode::writable);
+        verify(fs);
+        fs.drain();
+        fs.punch_hole(3, 13, 16_KiB);
+        std::ranges::fill(std::span(expected).subspan(13, 16_KiB), 0);
+        fs.write(3, 8_KiB, byte_buffer{71});
+        expected[8_KiB] = 71;
+        fs.truncate(3, 20_KiB + 7);
+        expected.resize(20_KiB + 7);
+        fs.truncate(3, 24_KiB);
+        expected.resize(24_KiB);
+        fs.sync();
+        check(fs.seek(3, 0, target::hole) == 13 && fs.seek(3, 4_KiB, target::data) == 8_KiB, "wrong punch");
+        while (fs.drain_step(1, true).edits)
+        {
+            verify(fs);
+        }
+    }
+    {
+        auto fs = open(mode::read_only);
+        verify(fs);
+        check(fs.stat(3)->allocated == 16_KiB, "wrong allocation after punch");
+    }
+    {
+        auto fs = open(mode::writable);
+        fs.reclaim(2);
+        fs.drain();
+        fs.zero_range(3, 0, 96_KiB, false);
+        fs.sync();
+    }
+    auto fs = open(mode::read_only);
+    check(fs.orphans().empty() && !fs.stat(2) && fs.read(3, 0, 96_KiB) == byte_buffer(96_KiB), "native zero");
+    fs.check();
+}
+
 void bad_copy()
 {
     const images disk(true);
@@ -2164,11 +2362,12 @@ void bad_copy()
     {
         wl::writer writer(disk.binding, disk.devices());
         encoder e;
-        e.u32(2);
+        e.u32(3);
         e.u64(1);
         e.u64(0);
         e.u32(0);
         e.u8(0);
+        e.u64(4096);
         const byte_buffer stale(4096, 13);
         const std::array frame{
             wl::item{wl::item_type::metadata, e.bytes},
@@ -2196,13 +2395,14 @@ void uncovered_source(bool copy)
     {
         wl::writer writer(disk.binding, disk.devices());
         encoder e;
-        e.u32(2);
+        e.u32(3);
         if (copy)
         {
             e.u64(1);
             e.u64(0);
             e.u32(0);
             e.u8(0);
+            e.u64(4096);
         }
         else
         {
@@ -2696,6 +2896,10 @@ void logged_session_tests()
     {
         return;
     }
+    sparse_steps();
+    suffix_holes();
+    exchange_cycles();
+    mounted_operations();
     refusals();
     degraded_copy();
     data_credits();

@@ -36,7 +36,7 @@ inline std::int64_t stat_ns(timespec t)
     return t.tv_sec < 0 ? (t.tv_sec + 1) * second + (t.tv_nsec - second) : t.tv_sec * second + t.tv_nsec;
 }
 
-inline struct stat attributes(const shora_fs& fs, const shora_fs::file& f)
+inline struct stat attributes(const auto& fs, const shora_fs::file& f)
 {
     struct stat out{};
     out.st_ino = f.ino;
@@ -63,7 +63,7 @@ inline struct stat attributes(const shora_fs& fs, const shora_fs::file& f)
 }
 
 inline std::optional<shora_fs::attributes> creation_attributes(
-    const shora_fs& fs,
+    const auto& fs,
     const fuse_ctx& caller,
     fuse_ino_t parent,
     mode_t mode,

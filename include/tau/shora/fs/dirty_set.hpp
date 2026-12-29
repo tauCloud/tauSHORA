@@ -95,6 +95,7 @@ public:
     ~dirty_set();
 
     std::size_t size() const;
+    std::size_t hot_pages() const;
     std::size_t pinned_pages() const;
     std::optional<page> find(key id, std::uint64_t now_ms) const;
 
