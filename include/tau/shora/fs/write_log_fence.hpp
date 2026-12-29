@@ -4,6 +4,8 @@
 
 namespace tau::shora
 {
+class stripe_array;
+
 // RFC 0047 stage 2. Supply the whole offline array and ordered, exclusive
 // log devices. A missing mirror leg must never select single-device mode.
 class write_log_fence
@@ -24,6 +26,15 @@ public:
     static void detach(const zoned_file_set& members, const std::string& volume, const write_log::devices& logs);
 
 private:
+    friend class logged_session;
+    static std::unique_ptr<stripe_array> open(
+        const zoned_file_set& members,
+        const std::string& volume,
+        const write_log::devices& logs,
+        bool writable,
+        std::optional<std::uint64_t> lost_leg_bytes,
+        write_log::binding& config
+    );
     static write_log::binding transition(
         const zoned_file_set& members,
         const std::string& volume,

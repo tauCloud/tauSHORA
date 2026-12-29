@@ -1,0 +1,66 @@
+#pragma once
+#include <tau/shora/fs/shora_fs.hpp>
+#include <tau/shora/fs/write_log_fence.hpp>
+
+namespace tau::shora
+{
+// RFC 0047, inline replay. The owner serializes requests and supplies
+// exclusive, stable media. Destroying a session discards its unsynced suffix.
+// There is no drain or detach after the first nonempty commit.
+class logged_session
+{
+public:
+    using file = shora_fs::file;
+    using attributes = shora_fs::attributes;
+    using attribute_change = shora_fs::attribute_change;
+    static constexpr auto root = shora_fs::root;
+    static constexpr std::size_t inline_limit = 64_KiB;
+    enum class mode
+    {
+        writable,
+        read_only
+    };
+
+    // For a known current mirror survivor only, leave the lost ordinal
+    // empty and supply its original device size. Requires read_only.
+    logged_session(
+        const zoned_file_set& members,
+        const std::string& volume,
+        const write_log::devices& logs,
+        mode access,
+        std::optional<std::uint64_t> lost_leg_bytes = {},
+        std::function<std::int64_t()> now = shora_fs::unix_ns
+    );
+    ~logged_session();
+    logged_session(const logged_session&) = delete;
+    logged_session& operator=(const logged_session&) = delete;
+
+    std::optional<file> stat(std::uint64_t ino) const;
+    std::optional<file> lookup(const std::string& name, std::uint64_t parent = root) const;
+    std::vector<file> list(std::uint64_t parent = root) const;
+    byte_buffer read(std::uint64_t ino, std::uint64_t offset, std::size_t length) const;
+
+    file create(const std::string& name, std::uint64_t parent = root, std::optional<attributes> initial = {});
+    file mkdir(const std::string& name, std::uint64_t parent = root, std::optional<attributes> initial = {});
+    void unlink(const std::string& name, std::uint64_t parent = root);
+    void rmdir(const std::string& name, std::uint64_t parent = root);
+    void rename(const std::string& from, const std::string& to, std::uint64_t parent = root, std::uint64_t dest = root);
+    void set_attributes(std::uint64_t ino, const attribute_change& update);
+    void truncate(std::uint64_t ino, std::uint64_t size);
+    void write(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes);
+    std::uint64_t append(std::uint64_t ino, std::span<const std::uint8_t> bytes);
+    void sync();
+
+    struct statistics
+    {
+        std::uint64_t visible = 0, committed = 0, next_inode = 0;
+        std::uint64_t free_slots = 0, free_pages = 0, free_frames = 0;
+    };
+
+    statistics stats() const;
+
+private:
+    struct state;
+    std::unique_ptr<state> state_;
+};
+} // namespace tau::shora

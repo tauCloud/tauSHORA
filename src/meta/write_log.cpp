@@ -153,17 +153,20 @@ inspection recover(
         errc::corrupt,
         "log does not cover required interval"
     );
+    // When replaying, grow the writer index only as the visitor
+    // accepts frames. Its admission limits also bound recovery RAM.
+    auto* index = visit ? nullptr : retained;
     for (const auto& device : media)
     {
         if (device)
         {
-            codec::scan(config, *device, older ? *older : selected, selected, points, {}, retained);
-            retained = nullptr;
+            codec::scan(config, *device, older ? *older : selected, selected, points, {}, index);
+            index = nullptr;
         }
     }
     if (visit)
     {
-        codec::scan(config, *(media[0] ? media[0] : media[1]), selected, selected, points, visit);
+        codec::scan(config, *(media[0] ? media[0] : media[1]), selected, selected, points, visit, retained);
     }
     return result;
 }
@@ -367,14 +370,20 @@ void format(const binding& config, const devices& media)
     install(config, io, head{1, {}, zero, zero}, true);
 }
 
-writer::writer(binding config, devices media, std::optional<recovery_points> base, bool verify_writes)
+writer::writer(
+    binding config,
+    devices media,
+    std::optional<recovery_points> base,
+    bool verify_writes,
+    const visitor& replay
+)
     : config_(std::move(config))
     , media_(std::move(media))
     , leases_(acquire(config_, media_))
     , io_(std::make_unique<mirror_io>(media_))
     , verify_writes_(verify_writes)
 {
-    auto current = recover(config_, media_, base, {}, &retained_);
+    auto current = recover(config_, media_, base, replay, &retained_);
     // A previous process may have seen a failed FUA. Make the verified
     // image durable before relying on it during repair or segment reuse.
     io_->run([](storage_device& device, std::uint32_t) { device.flush(); });

@@ -1,7 +1,9 @@
 # RFC 0047 — Durable write-back log for shoraFS
 
 **Status** · Proposal for an opt-in mode. Stages 1 (Media) and 2 (Fence)
-are implemented. Only offline empty bindings are supported.
+are implemented. [Inline replay](#inline-replay-stage-3-subset) is a
+library-only subset of stage 3. Use disposable arrays. **A nonempty
+commit prevents detach. There is no drain yet.**
 The filesystem mode has not been measured.
 Sizes, limits, timings and gates below are design choices
 or unmeasured targets. Source references are relative to the repository at
@@ -25,7 +27,7 @@ detach restores HDD-only recovery.
 
 [The media library](../../include/tau/shora/meta/write_log.hpp) is in
 `tau::shora::write_log`. The [stage 2 fence](#hdd-fence-stage-2)
-uses it offline. The filesystem mode remains a proposal. The existing
+uses it offline. The inline session uses it for sync and restart. The existing
 [durability contract](../durability.md) still applies to all mounts.
 
 ### Interface and limits
@@ -76,8 +78,8 @@ hosts remain caller obligations.
   4 KiB of ring space can be live, including pending frames.
 * The caller closes each group. There are no timers or sync waiters.
   Logical metadata is opaque, including any future extent references.
-  The offline fence is separate. The filesystem interpreter, credit
-  accounting and emergency sweep belong to later stages. The optional
+  The offline fence is separate. The filesystem interpreter and credit
+  accounting are outside the media library. The optional
   sweep target is absent.
 * The floor stores one additional SHA-256 digest of its containing
   segment header when the end of F is inside a segment. It is zero at
@@ -279,8 +281,8 @@ users of that instance (`include/tau/shora/cache/direct_file.hpp:43-54`,
 
 [Offline bind and detach](../shorafs-operations.md#empty-write-log)
 use [write_log_fence](../../include/tau/shora/fs/write_log_fence.hpp).
-An empty binding excludes the entire native array. No mount uses the
-log. H, R, D and F are zero and there are no pins.
+A binding excludes the entire native array from ordinary assembly.
+On first bind H, R, D and F are zero and there are no pins.
 
 The original proposal changed the v9 map feature mask and the filesystem
 context version together. That misses a writer. For example, after a
@@ -298,7 +300,7 @@ to that descriptor under the certificate CRC. Its fields are the u64
 pre-bind store sequence S, volume string, geometry digest blob, genesis
 chain digest blob and one or two ordered device identity strings. The
 descriptor already carries the array UUID, native roster and membership
-epoch. Only the private offline path accepts these features. Leave
+epoch. Only the private fence and replay paths accept these features. Leave
 ordinary descriptors, the native map and Format 3 context unchanged.
 No arena, checkpoint budget or journal space is reserved on unbound
 arrays.
@@ -344,11 +346,61 @@ whole blocks after the heads, take half the blocks rounded down up to
    retry after the last certificate but before the reply.
 
 The [cut tests](../../tests/fs/write_log_fence_test.cpp) exercise both
-directions on simulated media. Neither transition authorizes a logged
-write. Before adding replay, extend the filesystem context to publish
-H, R, their anchors and pin state with the corresponding root changes.
-Keep the outer incompatibility fence throughout. Future detach must
-drain and verify the independent HDD view before removing it.
+directions on simulated media. Finish both banks before admitting writes.
+
+### Inline replay (stage 3 subset)
+
+Use [logged_session](../../include/tau/shora/fs/logged_session.hpp)
+with the volume, members and ordered log devices. Serialize calls.
+Writable open requires healthy members, both bound checkpoint banks at
+S+1 and S+2 and every configured log leg. Flush the verified certificates
+at open in case an earlier process saw a failed barrier. Read-only
+copy-out accepts a reconstructible degraded HDD set. For a known current
+mirror survivor leave the missing ordinal empty and supply its original
+size in bytes. Stage 2 hashes both sizes but stores only the identities.
+Recompute and match the binding including that size. Never infer a
+single-device writer from absence.
+
+The HDD root and recovered Format 3 context are immutable. The binding
+already certifies the exact genesis anchor for H = R = F = 0. Check the
+filesystem including its data and replay (0, D] before exposing the
+session or repairing heads. Every open reads all file data, and a writable
+open also audits every stripe, so open time grows with the stored data.
+Replace both with a bounded check before a mount uses this mode. A context extension is needed **before the
+first HDD prefix publication**, when H or R can change. Direct appends
+also need a persistent binding independent of the changing native
+checkpoint payload, including recovery checkpoints. This subset rejects
+writes above 64 KiB before admission. There is no writable native
+recovery, GC, reset, staging or ring release.
+
+Each frame starts with one metadata item. Use the media integer and
+string encoding. Store u32 version 1, u64 inode and parent, name,
+u8 directory flag, u64 size and Format 3 attributes. These describe
+the result, or the expected old entry for removal.
+WRITE and SETATTR add u64 previous size. WRITE adds u64 resolved offset
+and byte count. Append complete page items in ascending offset order,
+including a replacement for a dirty SETATTR cut through a page.
+Namespace edits instead add the signed Unix nanoseconds used for parent
+mtime and ctime as u64 bits. RENAME adds u64 source parent, source name
+and u64 expected victim (zero for absence). Creation consumes exactly
+the current next inode. Retain the lowest base EOF after shrink.
+
+The same interpreter prepares visibility and reconstructs credits on
+restart. Limit the session to 16,384 frames and the available ring.
+Close a full pending group before retrying admission. Charge two slots
+per create, name continuations on create or rename, 25 slots per new
+dirty page and 25 per shrink. Budget one data page per new dirty page
+from empty zones, leaving one empty zone aside. A replacement inherits
+its charge. Never return credits for deletions. These limits fund
+fill-once sync, with no claim of a publishable HDD edit yet. Exhaustion
+returns ENOSPC without losing the ability to sync earlier admissions.
+
+Sync publishes the whole visible prefix on every log leg without an
+HDD barrier. Destruction discards the pending suffix. Keep all devices.
+The [cut tests](../../tests/fs/logged_session_test.cpp) use a separate
+namespace and byte-vector model. The [file test](../../tests/integration/shorafs-logged.py)
+checks process restart and ordinary refusal. The full stage 3 gate
+below still requires direct references and their barrier tests.
 
 ### Optane layout
 

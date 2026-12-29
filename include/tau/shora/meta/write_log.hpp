@@ -130,7 +130,15 @@ public:
     // Verify before bringing lagging or torn heads into agreement.
     // The leased devices must not silently change images. Diagnostic
     // verification also rechecks the old heads and reads back new writes.
-    writer(binding config, devices media, std::optional<recovery_points> base = {}, bool verify_writes = false);
+    // Replay under the writer leases. A rejected transaction stops open
+    // before any flush or head repair. Discard the view on any failure.
+    writer(
+        binding config,
+        devices media,
+        std::optional<recovery_points> base = {},
+        bool verify_writes = false,
+        const visitor& replay = {}
+    );
     ~writer();
     writer(const writer&) = delete;
     writer& operator=(const writer&) = delete;

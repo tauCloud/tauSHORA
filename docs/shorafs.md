@@ -14,6 +14,10 @@ filesystems keep their versions on ordinary mounts.
 snapshots and file clones. Only the ownership model runs in the test
 suite. The mount does not support either operation.
 
+The [inline log session](rfcs/0047-durable-write-back-log.md#inline-replay-stage-3-subset)
+is a separate library experiment. An attached log prevents ordinary
+mounts. A committed session cannot yet be drained or detached.
+
 ## Build and run
 
 On Linux with xmake, pkg-config, the libfuse3 development package and a working

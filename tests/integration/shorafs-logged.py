@@ -1,0 +1,78 @@
+#!/usr/bin/env python3
+"""Ordinary mounts around a library-only logged session on disposable files."""
+import argparse
+import hashlib
+import os
+from pathlib import Path
+import subprocess
+import tempfile
+
+from shorafs import mounted, require
+
+
+def exercise(bindir, root, offline):
+    cli, fs = bindir / "shora", bindir / "shorafs"
+    helper = bindir / "shora_test_logged_session"
+    disks = [root / name for name in "abcd"]
+    logs = [root / name for name in ("first", "second")]
+    point = root / "mnt"
+    point.mkdir()
+
+    def run(*args, refusal=None):
+        result = subprocess.run(list(map(str, args)), cwd=root, capture_output=True, timeout=60)
+        if refusal is None:
+            require(result.returncode == 0, (args, result.stderr))
+        else:
+            require(result.returncode == 1 and refusal in result.stderr, (args, result.stderr))
+
+    def snapshot():
+        def digest(path):
+            with path.open("rb") as f:
+                return hashlib.file_digest(f, "sha256").digest()
+        return [digest(path) for path in disks]
+
+    for disk in disks:
+        run(cli, "native-member-create", disk, 1, 16, 32, 4096)
+    run(cli, "native-array-create", "raid10", "logged", 8, "--format", 9, *disks)
+    run(cli, "native-volume-create", "files", 6, *disks)
+    run(fs, "mkfs", "files", "--format", 3, "--metadata-pages", 96, *disks)
+    if not offline:
+        source = point / "source"
+        data = bytes([19]) * 8192
+        with mounted(fs, disks, point):
+            with source.open("xb", buffering=0) as f:
+                f.write(data)
+                os.fsync(f.fileno())
+        with mounted(fs, disks[::-1], point, "--read-only"):
+            require(source.read_bytes() == data, "ordinary remount lost synced bytes")
+    run(fs, "check", "files", *disks)
+    for log in logs:
+        run(cli, "fs", "log-create", log, 1 << 20)
+    run(cli, "fs", "log-bind", "files", *logs, *disks)
+    before = snapshot()
+    run(helper, "seed" if offline else "publish")
+    for roster in (disks, disks[1:]):
+        for flags in ([], ["--read-only"], ["--read-only", "--bounded"]):
+            run(fs, "mount", "files", point, *flags, *roster, refusal=b"write log required")
+            require(not point.is_mount(), "mounted the stale base")
+        run(fs, "check", "files", *roster, refusal=b"write log required")
+        run(cli, "fs", "list", "files", *roster, refusal=b"write log required")
+        run(cli, "native-read", "files", 0, 1, *roster, refusal=b"write log required")
+    run(cli, "fs", "log-detach", "files", *logs, *disks, refusal=b"write log is not empty")
+    run(helper, "verify")
+    run(helper, "verify")
+    require(before == snapshot(), "inline replay or refused operation changed an HDD")
+    print("PASS RAID10 v9 Format 3 logged restart, HDD identity and ordinary fence")
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("bindir", type=Path)
+    parser.add_argument("--offline", action="store_true", help="skip the two unbound FUSE mounts")
+    args = parser.parse_args()
+    with tempfile.TemporaryDirectory(prefix="shorafs-logged-") as root:
+        exercise(args.bindir.resolve(), Path(root), args.offline)
+
+
+if __name__ == "__main__":
+    main()

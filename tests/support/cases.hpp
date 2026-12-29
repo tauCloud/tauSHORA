@@ -18,6 +18,8 @@ void write_log_corruption_tests();
 void write_log_cut_tests();
 void write_log_fence_tests();
 void write_log_fence_cuts();
+void logged_session_tests();
+void logged_session_cuts(bool mirror);
 void store_faults();
 void corrupt_store_tests();
 void maintenance_tests();

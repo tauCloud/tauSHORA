@@ -347,6 +347,7 @@ public:
 private:
     friend class fs_maintenance;
     friend class fs_jobs;
+    friend class logged_session;
     // The mount owner serializes admission and job slices with the same lock.
     void require_writable() const;
     bool enrolling_ = false, job_failed_ = false, stop_waiters_ = false;

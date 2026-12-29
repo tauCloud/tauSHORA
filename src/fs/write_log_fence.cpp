@@ -20,13 +20,15 @@ wl::binding configuration(
     const std::string& volume,
     const byte_buffer& context,
     const wl::devices& logs,
-    std::uint64_t base
+    std::uint64_t base,
+    const std::string& lost_identity = {},
+    std::uint64_t lost_bytes = 0
 )
 {
     wl::binding config{};
     config.array = journal_incarnation(store.incarnation());
     config.volume = volume;
-    config.legs = logs[1] ? 2 : 1;
+    config.legs = logs[1] || lost_bytes ? 2 : 1;
     encoder e;
     e.string("shoraFS-empty-log-v1");
     e.string(store.incarnation());
@@ -42,14 +44,14 @@ wl::binding configuration(
     e.blob(context);
     e.string(volume);
     e.u32(config.legs);
-    auto size = logs[0]->size();
+    auto size = UINT64_MAX;
     for (std::size_t i = 0; i < config.legs; ++i)
     {
-        const auto& dev = *logs[i];
-        config.roster[i].identity = dev.identity();
-        e.string(dev.identity());
-        e.u64(dev.size());
-        size = std::min(size, dev.size());
+        const auto bytes = logs[i] ? logs[i]->size() : lost_bytes;
+        config.roster[i].identity = logs[i] ? logs[i]->identity() : lost_identity;
+        e.string(config.roster[i].identity);
+        e.u64(bytes);
+        size = std::min(size, bytes);
     }
     config.geometry = codec::sha256({e.bytes});
     auto id = [&](std::uint8_t tag)
@@ -63,7 +65,7 @@ wl::binding configuration(
     config.log_set = id(2);
     config.epoch = id(3);
     config.roster[0].id = id(4);
-    if (logs[1])
+    if (config.legs == 2)
     {
         config.roster[1].id = id(5);
     }
@@ -93,6 +95,26 @@ wl::head empty_head(const wl::binding& config)
 {
     const auto zero = codec::genesis(config);
     return {1, {}, zero, zero};
+}
+
+void check_devices(const zoned_file_set& members, const checkpoint_store& store, const wl::devices& logs)
+{
+    for (std::size_t i = 0; i < logs.size(); ++i)
+    {
+        if (!logs[i])
+        {
+            continue;
+        }
+        const auto* domain = logs[i]->flush_domain();
+        auto aliases = [&](const auto& member) { return domain && domain == member->flush_domain(); };
+        require(
+            !logs[i]->identity().empty() && logs[i]->identity().size() <= 128
+                && !store.knows_device(logs[i]->identity()) && !std::ranges::any_of(members.metadata, aliases)
+                && !std::ranges::any_of(members.data, aliases) && (!i || !logs[0] || !aliases(logs[0])),
+            errc::invalid,
+            "invalid or aliased write log device"
+        );
+    }
 }
 
 // Only a zero-to-genesis tear is a candidate for finishing format.
@@ -173,6 +195,86 @@ void write_log_fence::detach(const zoned_file_set& members, const std::string& v
     transition(members, volume, logs, false);
 }
 
+// Keep the audit assembly private. In particular, a writable *log*
+// must never cause the normal native recovery checkpoint at this cut.
+std::unique_ptr<stripe_array> write_log_fence::open(
+    const zoned_file_set& members,
+    const std::string& volume,
+    const wl::devices& logs,
+    bool writable,
+    std::optional<std::uint64_t> lost_leg_bytes,
+    wl::binding& config
+)
+{
+    require(!per_request_durability, errc::unsupported, "write log requires the write-back build");
+    require(
+        lost_leg_bytes ? !writable && *lost_leg_bytes && (logs[0] == nullptr) != (logs[1] == nullptr)
+                       : logs[0] != nullptr,
+        errc::invalid,
+        "expected the log roster or a known mirror survivor"
+    );
+    auto selected = checkpoint_store::select(members.metadata, writable, true);
+    require(!selected.log_fence().empty(), errc::invalid, "no write log binding");
+    native_media_audit report{};
+    auto array =
+        std::unique_ptr<stripe_array>(new stripe_array({report, writable, true}, std::move(selected), members.data));
+    auto& store = array->store_;
+    require(
+        array->format_version() == 9 && !store.maintenance() && !report.uncorrectable
+            && array->has_index("fs/" + volume) && array->indexes_.at("fs/" + volume).owner == volume,
+        errc::corrupt,
+        "write log needs an intact native v9 base"
+    );
+    check_devices(members, store, logs);
+    const auto fence = store.log_fence();
+    decoder d{fence};
+    const auto base = d.u64();
+    require(base && base < store.sequence() && store.sequence() - base == 2, errc::invalid, "incomplete binding");
+    std::string lost;
+    if (lost_leg_bytes)
+    {
+        // The original sizes are part of the geometry digest. Never
+        // substitute the surviving device's size for the missing one.
+        (void)d.string();
+        (void)d.blob();
+        (void)d.blob();
+        const auto first = d.string();
+        lost = logs[0] ? d.string() : first;
+    }
+    config = configuration(
+        store,
+        volume,
+        array->index_context("fs/" + volume),
+        logs,
+        base,
+        lost,
+        lost_leg_bytes.value_or(0)
+    );
+    require(fence == manifest(base, config), errc::invalid, "wrong volume, array or write log roster");
+    if (writable)
+    {
+        require(
+            store.healthy() && !report.journal_errors && members.metadata.size() == store.members().size()
+                && members.data.size() == store.members().size(),
+            errc::resource,
+            "write log needs a healthy native roster"
+        );
+        array->audit_replicas(report, false);
+        array->audit_stripes(report);
+        report.complete = true;
+        require(report.clean(), errc::corrupt, "write log requires clean native media and journal");
+        store.verify_bank(base + 1, fence);
+        store.verify_bank(base + 2, fence);
+        // After process death a failed final bind barrier can still
+        // look complete. Secure both banks before the first log write.
+        for (const auto& device : members.metadata)
+        {
+            device->flush();
+        }
+    }
+    return array;
+}
+
 write_log::binding write_log_fence::transition(
     const zoned_file_set& members,
     const std::string& volume,
@@ -201,6 +303,7 @@ write_log::binding write_log_fence::transition(
         errc::unsupported,
         "write log requires an idle native v9 array"
     );
+    check_devices(members, store, logs);
     std::array<std::shared_ptr<void>, 2> leases{};
     for (std::size_t i = 0; i < logs.size(); ++i)
     {
@@ -208,15 +311,6 @@ write_log::binding write_log_fence::transition(
         {
             continue;
         }
-        const auto* domain = logs[i]->flush_domain();
-        auto aliases = [&](const auto& member) { return domain && domain == member->flush_domain(); };
-        require(
-            !logs[i]->identity().empty() && logs[i]->identity().size() <= 128
-                && !store.knows_device(logs[i]->identity()) && !std::ranges::any_of(members.metadata, aliases)
-                && !std::ranges::any_of(members.data, aliases) && (!i || !aliases(logs[0])),
-            errc::invalid,
-            "invalid or aliased write log device"
-        );
         leases[i] = logs[i]->try_acquire_writer();
         require(leases[i] != nullptr, errc::resource, "write log device unavailable");
     }
