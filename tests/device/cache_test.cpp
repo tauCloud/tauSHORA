@@ -403,6 +403,41 @@ void file_zoned_flush_tests()
         check(file->read(4096, 1536) != byte_buffer(1536), "unflushed data reaches the file without fsync");
     }
     check(file_zoned_device::open(path)->flush_count() == 0, "a read-only open issues no fsync");
+
+    // A volatile change of condition must leave both pointer slots
+    // untouched, even on the first CLOSE after a whole-file barrier.
+    {
+        auto member = file_zoned_device::open(path, true, true, true);
+        const auto records = [&]
+        {
+            std::ifstream raw(path, std::ios::binary);
+            raw.seekg(slots);
+            byte_buffer copy(16_KiB);
+            raw.read(reinterpret_cast<char*>(copy.data()), copy.size());
+            check(raw.good(), "read pointer records");
+            return copy;
+        };
+        member->write(5632, byte_buffer(512, 12));
+        const auto pending = records();
+        member->manage_zone(0, zone_op::close);
+        check(records() == pending, "CLOSE rewrote the pending pointer");
+        member->flush();
+        const auto count = member->flush_count();
+        member->manage_zone(0, zone_op::open);
+        member->manage_zone(1, zone_op::open);
+        rejects([&] { member->manage_zone(3, zone_op::open); });
+        member->manage_zone(0, zone_op::close);
+        member->manage_zone(1, zone_op::close);
+        member->flush();
+        check(records() == pending && member->flush_count() == count, "volatile zone state dirtied a member");
+    }
+    auto saved = file_zoned_device::open(path);
+    auto zones = saved->report_zones();
+    check(
+        zones[0].state == zone_state::closed && zones[0].wp == 6144 && zones[1].state == zone_state::empty
+            && saved->read(5632, 512) == byte_buffer(512, 12),
+        "reopen after volatile CLOSE"
+    );
 }
 
 void file_zoned_retire_tests()

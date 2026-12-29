@@ -86,6 +86,7 @@ struct shora_fs::extent_tree
     mutable std::optional<std::unordered_map<std::uint32_t, extent>> original{};
 
     stripe_array::pair_scan* scan = nullptr;
+    write_edge* edge = nullptr;
 
     // Read the height without copying an entire resident node on every
     // AVL ascent. Callers consume the pointer before mutating the overlay.
@@ -277,16 +278,26 @@ struct shora_fs::extent_tree
     byte_buffer checked(const extent& run, const states& cuts, std::size_t first, std::size_t last) const
     {
         fs.validate_extent(run, fs.array_.report_volume_zone(fs.volume_, run.lba / fs.zone_length_));
+        // A partial page and its retained neighbour can need the same
+        // interval. Reuse only the exact range before any intervening
+        // publication. Both callers still check the current proof below.
+        const auto read = [&](std::uint64_t lba, std::size_t size)
+        {
+            if (edge && edge->transaction == fs.transaction_ && edge->lba == lba && edge->bytes.size() == size)
+            {
+                return std::move(edge->bytes);
+            }
+            return fs.read_tree_blocks(lba, size);
+        };
         if (run.proof == none)
         {
-            auto bytes = fs.read_tree_blocks(run.lba, run.physical());
+            auto bytes = read(run.lba, run.physical());
             require(crc32c(bytes) == run.crc, errc::corrupt, "bad tree extent checksum");
             fs.split_.remember(run.lba / fs.sectors_, run.generation, bytes);
             return bytes;
         }
         const auto start = boundary(run, first);
-        auto bytes =
-            fs.read_tree_blocks(run.lba + (start - run.offset) / fs.array_.block_size(), boundary(run, last) - start);
+        auto bytes = read(run.lba + (start - run.offset) / fs.array_.block_size(), boundary(run, last) - start);
         for (auto i = first; i < last; ++i)
         {
             auto part = std::span(bytes).subspan(boundary(run, i) - start, boundary(run, i + 1) - boundary(run, i));
@@ -1123,10 +1134,11 @@ byte_buffer shora_fs::read_tree_blocks(std::uint64_t lba, std::size_t size) cons
     return bytes;
 }
 
-byte_buffer shora_fs::read_tree(const inode& item, std::uint64_t first, std::uint64_t end) const
+byte_buffer shora_fs::read_tree(const inode& item, std::uint64_t first, std::uint64_t end, write_edge* edge) const
 {
     byte_buffer out;
     extent_tree tree{*this, item.info.ino};
+    tree.edge = edge;
     tree.visit(
         item.tree_root,
         first,
@@ -1146,10 +1158,15 @@ byte_buffer shora_fs::read_tree(const inode& item, std::uint64_t first, std::uin
                 return;
             }
             out.resize(end - first);
+            const auto from = extent_tree::boundary(run, left);
             std::ranges::copy(
-                std::span(bytes).subspan(start - extent_tree::boundary(run, left), stop - start),
+                std::span(bytes).subspan(start - from, stop - start),
                 std::span(out).subspan(start - first).begin()
             );
+            if (edge && bytes.size() <= region_size)
+            {
+                *edge = {transaction_, run.lba + (from - run.offset) / array_.block_size(), std::move(bytes)};
+            }
         }
     );
     out.resize(end - first); // Also covers an entirely sparse request.
@@ -1338,7 +1355,8 @@ void shora_fs::replace_tree(
     std::span<const append> plan,
     std::span<const std::uint8_t> payload,
     const attribute_change* attrs,
-    std::size_t draining
+    std::size_t draining,
+    write_edge* edge
 )
 {
     if (catalogue_ && first % page)
@@ -1359,6 +1377,7 @@ void shora_fs::replace_tree(
     tx.reserved -= draining;
     const auto ino = item.info.ino;
     extent_tree tree{*this, ino};
+    tree.edge = edge;
     auto head = item.tree_root;
     inode updated{item.info, item.slot, item.names, {}};
     updated.info.size = size;

@@ -751,7 +751,16 @@ private:
     bool tree_overlaps(const inode& item, std::uint64_t first, std::uint64_t end) const;
     std::optional<extent> tree_mapping(const inode& item, std::uint64_t offset) const;
     std::uint64_t tree_end(const inode& item, std::uint64_t offset) const;
-    byte_buffer read_tree(const inode& item, std::uint64_t first, std::uint64_t end) const;
+
+    // One checksum interval borrowed by the alignment and split steps
+    // of the same write. Placement can run GC between those steps.
+    struct write_edge
+    {
+        std::uint64_t transaction = 0, lba = 0;
+        byte_buffer bytes;
+    };
+
+    byte_buffer read_tree(const inode& item, std::uint64_t first, std::uint64_t end, write_edge* edge = nullptr) const;
     byte_buffer read_tree_blocks(std::uint64_t lba, std::size_t size) const;
     std::uint32_t logged_tree(
         edit& tx,
@@ -770,7 +779,8 @@ private:
         std::span<const append> plan,
         std::span<const std::uint8_t> payload,
         const attribute_change* attrs = nullptr,
-        std::size_t draining = 0
+        std::size_t draining = 0,
+        write_edge* edge = nullptr
     );
 
     static constexpr std::uint32_t slots_per_page = 24;
@@ -875,7 +885,7 @@ private:
         std::span<const std::uint8_t> data
     );
     file_cache::file snapshot(std::uint64_t ino) const;
-    byte_buffer uncached(std::uint64_t ino, std::uint64_t offset, std::size_t length) const;
+    byte_buffer uncached(std::uint64_t ino, std::uint64_t offset, std::size_t length, write_edge* edge = nullptr) const;
     void changed(inode& item);
     // Only a tree staging pack can publish a shorter, single-zone prefix.
     std::vector<append> place(std::span<const std::uint8_t> bytes, stream kind, bool prefix = false);
@@ -988,7 +998,8 @@ private:
         std::uint64_t size,
         std::span<const append> plan,
         std::span<const std::uint8_t> payload,
-        std::size_t draining = 0
+        std::size_t draining = 0,
+        write_edge* edge = nullptr
     );
 };
 

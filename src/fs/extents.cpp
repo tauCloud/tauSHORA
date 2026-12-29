@@ -97,7 +97,7 @@ byte_buffer shora_fs::fetch_range(const extent& run, std::size_t first, std::siz
     return bytes;
 }
 
-byte_buffer shora_fs::uncached(std::uint64_t ino, std::uint64_t offset, std::size_t length) const
+byte_buffer shora_fs::uncached(std::uint64_t ino, std::uint64_t offset, std::size_t length, write_edge* edge) const
 {
     require(nodes_.contains(ino) && !nodes_.at(ino).info.directory, errc::invalid, "not a regular file");
     const auto& item = nodes_.at(ino);
@@ -108,7 +108,7 @@ byte_buffer shora_fs::uncached(std::uint64_t ino, std::uint64_t offset, std::siz
     const auto end = offset + std::min<std::uint64_t>(length, item.info.size - offset);
     if (format_version() >= 3)
     {
-        return read_tree(item, offset, end);
+        return read_tree(item, offset, end, edge);
     }
     byte_buffer out(end - offset);
     auto it = item.extents().upper_bound(offset);
@@ -144,12 +144,13 @@ void shora_fs::replace(
     std::uint64_t size,
     std::span<const append> plan,
     std::span<const std::uint8_t> payload,
-    std::size_t draining
+    std::size_t draining,
+    write_edge* edge
 )
 {
     if (format_version() >= 3)
     {
-        replace_tree(item, first, end, size, plan, payload, nullptr, draining);
+        replace_tree(item, first, end, size, plan, payload, nullptr, draining, edge);
         return;
     }
     edit tx(*this);
@@ -439,11 +440,12 @@ void shora_fs::write_through(
     const auto last = offset + bytes.size();
     const auto end = (last + page - 1) / page * page;
     byte_buffer aligned;
+    write_edge edge;
     if (first != offset || last != end)
     {
         aligned.resize(end - first);
-        auto prefix = uncached(ino, first, offset - first);
-        auto suffix = uncached(ino, last, end - last);
+        auto prefix = uncached(ino, first, offset - first, &edge);
+        auto suffix = uncached(ino, last, end - last, &edge);
         std::ranges::copy(prefix, aligned.begin());
         std::ranges::copy(bytes, std::span(aligned).subspan(offset - first).begin());
         std::ranges::copy(suffix, std::span(aligned).subspan(last - first).begin());
@@ -479,7 +481,8 @@ void shora_fs::write_through(
         const auto visible = std::min(end, std::max(last, tree_end(item, end - page)));
         plan.back().visible = plan.back().bytes.size() - (end - visible);
     }
-    replace(item, first, end, std::max(item.info.size, last), plan, bytes, draining);
+    auto* interval = edge.bytes.empty() ? nullptr : &edge;
+    replace(item, first, end, std::max(item.info.size, last), plan, bytes, draining, interval);
     for (auto i = start_region; i <= last_region; ++i)
     {
         history_[bucket(ino, i)] = {ino, i, clock_ + 1, overwrite && recent(ino, i)};

@@ -16,8 +16,8 @@ struct file_writeback_options
 
 // Persistent, regular-file-backed physical-zone emulator. One file contains
 // member identity, conventional metadata/log space, pointer journals and data.
-// Writes and explicit open/close issue no fsync: their pointer records become
-// durable with the next flush. Reset and finish are durable on completion.
+// Writes buffer pointer records until flush. Explicit open and close are
+// volatile. Reset and finish are durable on completion.
 class file_zoned_device final : public zoned_device
 {
 public:

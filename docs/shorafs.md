@@ -263,6 +263,9 @@ This mount uses the lab RAID10 read budgets.
 
 ## RAID staging and dispatch
 
+See [small synchronous writes](shorafs-barriers.md) for the member
+commands, barrier counts and measurements on ordinary v9 mounts.
+
 A separate `--stripe-stage NEW_FILE BYTES` on a write-back mount stages
 partial stripes in the native RAID layer. It can run alone or alongside
 `--stage` for file overwrites. Use a new, distinct file for each, separate

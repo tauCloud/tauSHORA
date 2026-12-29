@@ -300,9 +300,9 @@ void file_zoned_device::load_pointers()
             }
         }
         require(versions_[index], errc::corrupt, "both zone pointer copies invalid");
-        // Open state is volatile, as on a ZBC drive at power-on. A power cut can keep
-        // any subset of unflushed open/close records, so trusting them could exceed
-        // max_open and refuse unrelated zone commands.
+        // Write records can name open zones long after CLOSE. Open state
+        // is volatile, as on a ZBC drive at power-on. Restoring it could
+        // exceed max_open and refuse unrelated zone commands.
         auto& zone = zones_[index];
         if (zone.state == zone_state::implicit_open || zone.state == zone_state::explicit_open)
         {
@@ -492,15 +492,20 @@ void file_zoned_device::manage_zone(std::uint32_t index, zone_op operation)
         {
             return;
         }
+        if (!retires)
+        {
+            // OPEN and CLOSE only change volatile resource accounting.
+            // load_pointers() already recovers an open pointer as closed
+            // or empty. Keep the last write's slot and flush mark intact.
+            zones_[index] = next;
+            return;
+        }
     }
     // A reset or finish is durable on completion: everything written before it is flushed first, then its
     // record. Both fsyncs run without the lock, which only covers the pointers and the record's write.
     try
     {
-        if (retires)
-        {
-            flush();
-        }
+        flush();
         std::uint64_t version = 0;
         {
             const std::scoped_lock lock(mutex_);
@@ -510,15 +515,12 @@ void file_zoned_device::manage_zone(std::uint32_t index, zone_op operation)
             }
             version = publish(index, next);
         }
-        if (retires)
+        file_->flush();
+        // Durable now, unless a later record of the zone replaced it meanwhile.
+        const std::scoped_lock lock(mutex_);
+        if (versions_[index] == version)
         {
-            file_->flush();
-            // Durable now, unless a later record of the zone replaced it meanwhile.
-            const std::scoped_lock lock(mutex_);
-            if (versions_[index] == version)
-            {
-                unflushed_[index].reset();
-            }
+            unflushed_[index].reset();
         }
     }
     catch (const error& e)

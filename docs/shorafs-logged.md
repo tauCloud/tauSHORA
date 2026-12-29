@@ -135,6 +135,10 @@ fsync each. One run, median / p99 in µs.
 | Append 512 bytes | 24,638 / 95,762 | 57,800 / 164,950 | 72 / 227 |
 | Create and write 4 KiB | 32,604 / 77,880 | 66,181 / 1,051,242 | 204 / 674,281 |
 
+All four members and the ext4 control share that disk, so the ordinary
+mount pays for [barriers](shorafs-barriers.md) that separate drives would
+run in parallel. It is not a comparison with RAID on four drives.
+
 The median no longer waits for the hard disk. The tail does. While the
 worker installs a batch every request except a covered sync waits for
 it, up to 2.5 s here. Foreground work must continue during HDD barriers

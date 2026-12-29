@@ -209,6 +209,8 @@ public:
     mutable std::uint64_t read_bytes = 0, reads = 0;
     std::uint64_t write_bytes = 0;
     std::function<void(std::uint64_t, std::size_t)> observe_write{};
+    // Allow member delays to overlap outside the shared scheduler lock.
+    std::function<void()> before_barrier{};
 
     // The device reports success for this write but stores a flipped bit.
     struct damage
@@ -313,11 +315,19 @@ public:
 
     void write_fua(std::uint64_t offset, std::span<const std::uint8_t> data) override
     {
+        if (before_barrier)
+        {
+            before_barrier();
+        }
         submit(offset, data, true);
     }
 
     void flush() override
     {
+        if (before_barrier)
+        {
+            before_barrier();
+        }
         const std::scoped_lock lock(scheduler_->mutex);
         image_->bounds(0, 0);
         const auto fault = begin(":flush");
@@ -341,6 +351,12 @@ public:
         {
             throw power_cut_event();
         }
+    }
+
+    bool dirty() const
+    {
+        const std::scoped_lock lock(scheduler_->mutex);
+        return !cache_.empty();
     }
 
     void cut_into(v9_media& target, power_cut_policy policy, std::uint64_t seed) const
