@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Diagnose and repair sealed shards through the job CLI or the mounted admin socket."""
+"""Diagnose and repair sealed shards and metadata through the job CLI or the mounted admin socket."""
 import argparse
 from contextlib import contextmanager
 import errno
@@ -227,8 +227,29 @@ def exercise(binary, root, layout, dispatch):
             run(cli, "native-job-start", "repair", 8192, *members)
             run(cli, "native-job-resume", *members)
             run(cli, "native-scrub", *members)
+        # Damage one member's index pages, including the current tree
+        # and retired generations. Only reachable copies count.
+        image = first.read_bytes()
+        with first.open("r+b") as f:
+            for pos in range(8192, 16 << 20, 4096):
+                if b"tauSHORA-index-page" in image[pos:pos + 64]:
+                    f.seek(pos + 137)
+                    f.write(bytes([image[pos + 137] ^ 1]))
+        report = json.loads(run(cli, "native-scrub", *members, status=1).stdout)
+        require(report["errors"] and all(r["kind"] == "index_page" for r in report["findings"]), report)
+        if dispatch:
+            run(cli, "native-job-start", "repair", 8192, *members)
+            repaired = json.loads(run(cli, "native-job-resume", *members).stdout)
         with mount() as send:
+            if not send:
+                admin("scrub-repair", 8192)
+                repaired = finish_job()
+                admin("scrub")
+                clean = finish_job()
+                require(not clean["errors"] and clean["complete"], clean)
+            require(repaired["resolved"] and repaired["repaired_metadata"] == report["errors"], repaired)
             compare(send)
+        run(cli, "native-scrub", *members)
     print("PASS", layout, "three files, scrub, reads and cold repeat", flush=True)
 
 

@@ -726,7 +726,7 @@ void checkpoint_store::commit(std::span<const std::uint8_t> payload)
     commit_image(payload, nullptr);
 }
 
-void checkpoint_store::commit_image(std::span<const std::uint8_t> payload, const byte_buffer* fence)
+void checkpoint_store::commit_image(std::span<const std::uint8_t> payload, const byte_buffer* fence, bool verify)
 {
     require(writable(), errc::read_only, "store requires healthy exclusive assembly before writes");
     stage_timer timer;
@@ -757,7 +757,7 @@ void checkpoint_store::commit_image(std::span<const std::uint8_t> payload, const
     {
         d.fence.clear();
     }
-    const bool transition = fence || !d.fence.empty() || !d.receipt.empty();
+    const bool verify_root = verify || fence || !d.fence.empty() || !d.receipt.empty();
     d.sequence = checked_add(sequence_, 1);
     d.length = static_cast<std::uint32_t>(payload.size());
     d.checksum = crc32c(payload);
@@ -914,7 +914,7 @@ void checkpoint_store::commit_image(std::span<const std::uint8_t> payload, const
             transfer_runs(io(), devices, runs, times, *members);
             timer.lap();
         }
-        if (transition && !d.inline_payload)
+        if (verify_root && !d.inline_payload)
         {
             // A retry can finish this certificate phase only if every
             // shard was prepared under the identical descriptor.
@@ -923,7 +923,7 @@ void checkpoint_store::commit_image(std::span<const std::uint8_t> payload, const
                 require(
                     devices[i]->read(offset + page_size, prepared[i].size()) == prepared[i],
                     errc::io,
-                    "write log preparation failed verification"
+                    "checkpoint preparation failed verification"
                 );
             }
         }
@@ -931,9 +931,13 @@ void checkpoint_store::commit_image(std::span<const std::uint8_t> payload, const
             [&](storage_device& dev, std::size_t, member_times& sample, stage_timer& service)
             {
                 dev.write_durable(offset, cert);
-                if (transition)
+                if (verify_root)
                 {
-                    require(dev.read(offset, page_size) == cert, errc::io, "write log certificate failed verification");
+                    require(
+                        dev.read(offset, page_size) == cert,
+                        errc::io,
+                        "checkpoint certificate failed verification"
+                    );
                 }
                 sample.certificate_ns = service.lap();
             }

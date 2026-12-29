@@ -436,6 +436,42 @@ During publication recovery selects the old or the new checkpoint. Only the
 new checkpoint releases the old band. Reset can follow once no reader pins
 it. A cut during reset leaves an orphan that reclamation can finish later.
 
+### Repairing metadata copies
+
+Repair publishes a fresh checkpoint. Each replacement page is written to
+space outside the selected checkpoint, flushed and compared with readback
+on every member. Data barriers precede publication. The old references
+remain live until a certificate for the new root is durable. A cut before
+that leaves the old root and its journal. A cut during certification can
+select the new root with fewer certificates. Resume completes a degraded
+checkpoint before continuing the job.
+
+- **Checkpoint copies.** Reselect the root from media and require the same
+  descriptor and checked payload. The offline command first completes any
+  same-roster checkpoint repair in the other bank. Repair publications
+  check prepared shards before certification and read back each certificate.
+  A small root can be carried in the certificate itself.
+- **Journal copies.** The offline command checks history and replays before
+  writable recovery can fold the log. Require a CRC-valid source for each
+  committed group and agreement among valid copies. The checkpoint includes
+  the resulting state and starts a new epoch. Only then can writers reuse
+  the rings. An uncertain history blocks offline repair.
+- **Index pages.** A format 9 map page needs a replica matching the
+  certified CRC and the decoded map. Write the alternate slot even for an
+  unchanged page. For an embedded tree, reread the path from its durable
+  root, checking page identities, parent CRCs and replica agreement. Copy
+  one path through the normal index reserve, retaining newer staged edits.
+  Restart the walk at the new root.
+- **Tail copies.** Check the record, zone, generation, version, length and
+  data CRC. Surviving copies must agree. Write the verified bytes with a
+  new version in an unreferenced slot. A newer staged tail, seal or reset
+  already supersedes the reference.
+
+A failed verification cannot authorize a replacement. If the first job
+checkpoint did not commit, start repair again. The report counts damaged
+copies superseded by the new references, even when a single publication
+retired several of them.
+
 ### Lost journal transactions
 
 If the journal proves that an acknowledged transaction is missing (a surviving header records a later
@@ -514,8 +550,8 @@ Assembly must succeed and no rebuild may be pending. The strict `scrub()` API
 throws after a failed pass. [Restartable scrub](rfcs/0009-native-scrub-and-relocation-jobs.md)
 checks each zone as it reaches it and checkpoints progress.
 
-For sealed data and parity repair on an unmounted array, supply all members
-and a positive per-member rewrite limit in KiB/s. For example, to use
+For repair on an unmounted array, supply all members and a positive
+per-member band rewrite limit in KiB/s. For example, to use
 16 MiB/s per member, run the following commands.
 
 ```sh
@@ -524,10 +560,9 @@ shora native-job-resume a b c d
 ```
 
 Use the same resume command after interruption. The final JSON keeps the
-observed errors and reports `repaired_zones`, `repaired_shards` and
-`failed_zones` (abandoned copies). Check `resolved` and the exit status.
-Metadata findings remain for offline inspection. Run `native-scrub` again
-for an independent check.
+observed errors and reports `repaired_zones`, `repaired_shards`,
+`repaired_metadata` and `failed_zones` (abandoned copies). Check `resolved`
+and the exit status. Run `native-scrub` again for an independent check.
 
 ## Limits of the evidence
 

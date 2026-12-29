@@ -94,6 +94,15 @@ without copying. The CLI waits outside the array locks and the mount skips
 the step until due. Scan, readback and checkpoint traffic are outside the
 rewrite rate. Zero selects a reporting scrub in the library.
 
+## Repairing metadata
+
+The job's first checkpoint replaces damaged checkpoint and committed
+journal copies. Refresh damaged map pages even when their bytes have not
+changed. Zone steps can publish a new tail reference. Each embedded index
+step can stage one verified path and publish it before continuing the walk.
+Persist the count of superseded copies with each change of root. A restart
+rescans any unfinished tree. See [copy selection and crash ordering](../durability.md#repairing-metadata-copies).
+
 ## Read repair
 
 A read records the member and stripe under a short queue lock. A failed

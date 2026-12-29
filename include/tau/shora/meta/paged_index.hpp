@@ -283,6 +283,7 @@ private:
     };
 
     std::optional<std::vector<page_visit>> repair_;
+    bool stage_repair(const page_visit& damaged, scrub_report& copies);
     index_publication publication_ = index_publication::immediate;
     std::uint32_t dirty_limit_ = default_dirty_page_limit;
     std::map<node_key, overlay_node> overlay_;
@@ -435,6 +436,11 @@ public:
         scrub_report report_;
     };
 
-    bool scrub_pages(scrub_cursor& cursor, std::size_t max_pages_per_step, scrub_report* report = nullptr) const;
+    bool scrub_pages(
+        scrub_cursor& cursor,
+        std::size_t max_pages_per_step,
+        scrub_report* report = nullptr,
+        page_visit* damaged = nullptr
+    ) const;
 };
 } // namespace tau::shora

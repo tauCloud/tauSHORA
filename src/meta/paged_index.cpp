@@ -1088,7 +1088,63 @@ std::uint64_t paged_index::recover_leaves(std::span<page_visit> leaves) const
     return count;
 }
 
-bool paged_index::scrub_pages(scrub_cursor& cursor, std::size_t max_pages_per_step, scrub_report* report) const
+// Re-read the entire path from the durable root, bypassing the cache.
+// A foreground overlay already owns all its ancestors. Never replace
+// those newer edits with the contents of their durable bases.
+bool paged_index::stage_repair(const page_visit& damaged, scrub_report& copies)
+{
+    const std::scoped_lock lock(mutex_);
+    require(publication_ == index_publication::deferred && !pending_, errc::invalid, "repair needs an idle index");
+    std::map<node_key, overlay_node> path;
+    auto ref = root_;
+    std::uint64_t prefix = 0;
+    for (auto level = height_;; --level)
+    {
+        auto node = read_node(ref, level, prefix, true, &copies);
+        if (copies.unrepairable)
+        {
+            return false;
+        }
+        const node_key key{level, prefix};
+        if (!overlay_.contains(key))
+        {
+            path.emplace(key, overlay_node{node, ref, {}});
+        }
+        if (level == damaged.level)
+        {
+            require(ref == damaged.ref, errc::corrupt, "scrub path changed");
+            break;
+        }
+        const auto child = (damaged.prefix >> (6 * (level - damaged.level - 1))) & 63;
+        ref = node.children[child];
+        prefix = (prefix << 6) | child;
+    }
+    if (!copies.errors)
+    {
+        return false;
+    }
+    if (path.size() + overlay_pages_ > pages_ - used_ || path.size() + dirty_count() > dirty_limit_)
+    {
+        // The reserve holds one complete path on a clean tree. Flush
+        // foreground changes first and requalify against the new root.
+        require(dirty_count(), errc::no_space, "no index repair path reserve");
+        copies = {};
+        return true;
+    }
+    for (const auto& [key, entry] : path)
+    {
+        count_overlay(entry, true);
+    }
+    overlay_.merge(path);
+    return true;
+}
+
+bool paged_index::scrub_pages(
+    scrub_cursor& cursor,
+    std::size_t max_pages_per_step,
+    scrub_report* report,
+    page_visit* damaged
+) const
 {
     std::scoped_lock lock(mutex_);
     require(max_pages_per_step > 0, errc::invalid, "empty index scrub budget");
@@ -1114,10 +1170,20 @@ bool paged_index::scrub_pages(scrub_cursor& cursor, std::size_t max_pages_per_st
     }
     for (std::size_t i = 0; i < max_pages_per_step && !cursor.pending_.empty(); ++i)
     {
+        const auto visit = cursor.pending_.back();
+        const auto before = cursor.report_.errors;
+        const auto lost = cursor.report_.unrepairable;
         cursor.entries_ = checked_add(
             cursor.entries_,
             visit_page(cursor.pending_, true, cursor.seen_, report ? &cursor.report_ : nullptr)
         );
+        if (damaged && cursor.report_.errors != before && cursor.report_.unrepairable == lost)
+        {
+            // The caller can copy one path and publish it immediately.
+            // Start the next pass from the new root after publication.
+            *damaged = visit;
+            return false;
+        }
     }
     if (!cursor.pending_.empty())
     {

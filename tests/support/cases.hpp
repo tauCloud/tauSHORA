@@ -37,6 +37,8 @@ void native_v9_map_tests();
 void native_v9_recovery_tests();
 void native_audit_tests();
 void native_scrub_tests();
+void metadata_repair_tests();
+void metadata_repair_cuts(unsigned layout);
 void scrub_repair_tests();
 void scrub_repair_cuts(unsigned layout, bool background = false);
 void read_repair_tests();

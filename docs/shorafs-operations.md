@@ -254,12 +254,12 @@ metadata prevented attribution. Resolving owners walks the current namespace
 under the mount lock on request. Overwrites or GC can remove earlier owners.
 Media findings alone leave the mount writable.
 
-`scrub` only reports. For sealed data and parity repair, use
-`shora fs admin "$socket" scrub-repair 16384` on a writable mount.
-The positive argument limits rewrite KiB/s per member. Status shows
-`job` as `scrub` and `repair_kib_per_second` retains the limit across
-pause and restart. Check `resolved` and `repaired_zones` in `scrub-report`.
-Metadata repair remains an [offline operation](#physical-media-first).
+`scrub` only reports. Use `shora fs admin "$socket" scrub-repair 16384`
+on a writable mount to repair sealed bands and [metadata copies](durability.md#repairing-metadata-copies).
+The positive argument limits band rewrites in KiB/s per member. Status
+shows `job` as `scrub` and `repair_kib_per_second` retains the limit across
+pause and restart. Check `resolved`, `repaired_zones` and `repaired_metadata`
+in `scrub-report`. A degraded assembly needs [offline repair](#physical-media-first).
 
 The [mounted regression](../tests/integration/shorafs-scrub.py) runs with
 `python3 tests/integration/shorafs-scrub.py "$bin"` on disposable file members.

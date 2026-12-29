@@ -211,6 +211,7 @@ class v9_device final : public storage_device
     }
 
 public:
+    bool fail_reads = false;
     mutable std::uint64_t read_bytes = 0, reads = 0;
     std::uint64_t write_bytes = 0;
     std::function<void()> before_write{};
@@ -270,6 +271,7 @@ public:
     {
         require(n <= member_transfer, errc::bounds, "oversized sparse I/O");
         const std::scoped_lock lock(scheduler_->mutex);
+        require(!fail_reads, errc::io, "injected sparse member read failure");
         auto out = image_->read(offset, n);
         read_bytes += n;
         ++reads;

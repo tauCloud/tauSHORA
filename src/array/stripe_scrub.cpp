@@ -276,8 +276,12 @@ void stripe_array::scrub_journal(scrub_report& report) const
     report.interrupted += journal_loss_ ? 0 : recent;
 }
 
-void stripe_array::scrub_metadata(scrub_report& report) const
+void stripe_array::scrub_metadata(scrub_report& report, std::vector<std::uint8_t>* refresh) const
 {
+    if (refresh)
+    {
+        refresh->resize(durable_map_.directory.size());
+    }
     store_.scrub_copies(report);
     for (std::uint32_t page = 0; page < durable_map_.directory.size(); ++page)
     {
@@ -296,9 +300,14 @@ void stripe_array::scrub_metadata(scrub_report& report) const
                 bad.push_back(m);
             }
         }
+        const bool repairable = bad.size() < devices_.size() && !conflict;
+        if (refresh && repairable && !bad.empty())
+        {
+            (*refresh)[page] = 1;
+        }
         for (auto m : bad)
         {
-            report.add({damage_kind::index_page, m, bad.size() < devices_.size() && !conflict, offset});
+            report.add({damage_kind::index_page, m, repairable, offset});
         }
     }
     scrub_journal(report);

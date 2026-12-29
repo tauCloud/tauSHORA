@@ -35,6 +35,8 @@ struct scrub_report
     std::uint64_t errors = 0, unrepairable = 0, stripes = 0;
     // The original findings remain visible after a successful relocation.
     std::uint64_t repaired_zones = 0, repaired_shards = 0, failed_zones = 0;
+    // Metadata replicas superseded by a verified checkpoint.
+    std::uint64_t repaired_metadata = 0;
     // Journal findings within the last transaction before a checkpoint has
     // replaced the replayed log. A power cut during its write leaves the same
     // traces, so they are listed but are not evidence of damaged media.
@@ -56,7 +58,7 @@ struct scrub_report
 
     bool resolved() const
     {
-        return complete && !failed_zones && errors == repaired_shards + interrupted;
+        return complete && !failed_zones && errors == repaired_shards + repaired_metadata + interrupted;
     }
 
     bool clean() const

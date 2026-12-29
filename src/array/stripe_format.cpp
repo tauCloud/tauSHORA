@@ -745,7 +745,7 @@ stripe_journal_layout stripe_array::journal_layout() const
 // The commit lock and L4 exclusive are held (or the object is not shared yet), across the checkpoint's
 // I/O: no request completes meanwhile, and the index captures exist only inside this call, so none is
 // pending when a request stages a change (S1-7e, S1-11).
-void stripe_array::publish()
+void stripe_array::publish(std::span<const std::uint8_t> refresh, bool verify)
 {
     const io::path_timing::scope timing(io::path_timing::phase::checkpoint);
     const concurrency::publication priority(*this);
@@ -829,7 +829,7 @@ void stripe_array::publish()
         // A checkpoint after replay starts its epoch past every LSN replay saw (4.6 step 3).
         journal_.next_lsn =
             journal_writer_ ? journal_writer_->next_lsn() : std::max(journal_.next_lsn, replayed_lsn_end_);
-        payload = format_version_ == native_format_version_v9 ? capture_map(map, pages) : encode();
+        payload = format_version_ == native_format_version_v9 ? capture_map(map, pages, refresh) : encode();
     }
     catch (...)
     {
@@ -844,13 +844,15 @@ void stripe_array::publish()
         // flush before its certificate; every other written data domain is flushed here first.
         data_barrier(true);
         drained_at = std::chrono::steady_clock::now();
-        if (!pages.empty())
+        const bool check_root = verify || (maintenance_ && maintenance_->repair_kib_per_second);
+        const auto commit = [&] { store_.commit_image(payload, nullptr, check_root); };
+        if (pages.empty())
         {
-            store_.publish_with_pages(pages, [&] { store_.commit(payload); });
+            commit();
         }
         else
         {
-            store_.commit(payload);
+            store_.publish_with_pages(pages, commit);
         }
         for (const auto& c : captured)
         {

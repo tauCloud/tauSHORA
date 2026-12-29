@@ -10,19 +10,20 @@ byte_buffer stripe_array::encode_maintenance() const
     const auto& job = require_value(maintenance_, errc::invalid, "no native maintenance job");
     encoder e;
     e.string("tauSHORA-native-maintenance");
-    e.u32(4);
+    e.u32(5);
     e.u8(static_cast<std::uint8_t>(job.kind));
     e.u64(job.epoch);
     e.u32(job.zone);
     e.u8(job.paused);
     if (job.kind == stripe_maintenance_kind::scrub)
     {
-        // Only completed zones. In-flight observations are discarded with
-        // the cursor if a reset or a crash invalidates the scan.
+        // Only completed zones and certified metadata replacements.
+        // A reset or crash discards any in-flight observations.
         const auto& report = maintenance_report_;
         e.u32(job.repair_kib_per_second);
         e.u64(report.repaired_zones);
         e.u64(report.repaired_shards);
+        e.u64(report.repaired_metadata);
         e.u64(report.failed_zones);
         e.u64(report.interrupted);
         e.u8(report.complete);
@@ -52,7 +53,7 @@ byte_buffer stripe_array::encode_maintenance() const
 void stripe_array::decode_maintenance(decoder& d)
 {
     require(
-        d.string() == "tauSHORA-native-maintenance" && d.u32() == 4,
+        d.string() == "tauSHORA-native-maintenance" && d.u32() == 5,
         errc::unsupported,
         "unknown native maintenance annotation"
     );
@@ -69,6 +70,7 @@ void stripe_array::decode_maintenance(decoder& d)
         job.repair_kib_per_second = d.u32();
         report.repaired_zones = d.u64();
         report.repaired_shards = d.u64();
+        report.repaired_metadata = d.u64();
         report.failed_zones = d.u64();
         report.interrupted = d.u64();
         const auto complete = d.u8();
@@ -81,12 +83,16 @@ void stripe_array::decode_maintenance(decoder& d)
             count = d.u64();
             report.errors = checked_add(report.errors, count);
         }
+        const auto shards = checked_add(report.counts[0], report.counts[1]);
         require(
             report.interrupted <= report.counts[static_cast<std::size_t>(damage_kind::journal_copy)]
-                && report.unrepairable <= report.errors && report.repaired_shards <= report.errors - report.unrepairable
+                && report.unrepairable <= report.errors && report.repaired_shards <= shards
+                && report.repaired_metadata <= report.errors - shards - report.interrupted
+                && report.repaired_metadata + report.repaired_shards <= report.errors - report.unrepairable
                 && report.repaired_zones <= job.zone && report.failed_zones <= job.zone - report.repaired_zones
                 && (job.repair_kib_per_second
-                    || (!report.repaired_zones && !report.repaired_shards && !report.failed_zones)),
+                    || (!report.repaired_zones && !report.repaired_shards && !report.failed_zones
+                        && !report.repaired_metadata)),
             errc::corrupt,
             "invalid scrub counters"
         );
@@ -127,19 +133,65 @@ scrub_report stripe_array::maintenance_report() const
     return report;
 }
 
+void stripe_array::start_repair(
+    checkpoint_store store,
+    std::vector<std::shared_ptr<zoned_device>> devices,
+    std::uint32_t kib_per_second
+)
+{
+    require(kib_per_second, errc::invalid, "repair needs a positive rate");
+    // Take all leases and verify history before J4 can retire the old log.
+    native_media_audit history;
+    stripe_array array(audit_tag{history, true}, std::move(store), std::move(devices));
+    require(!history.uncorrectable, errc::corrupt, "uncertain journal history");
+    auto& target = array.store_;
+    scrub_report initial;
+    if (!target.healthy() || target.maintenance())
+    {
+        if (!target.maintenance())
+        {
+            target.scrub_copies(initial);
+            require(!initial.unrepairable, errc::corrupt, "cannot verify checkpoint source");
+            target.begin_repair();
+        }
+        while (!target.step_maintenance(checkpoint_store::bank_size))
+        {
+        }
+        target.scrub();
+    }
+    array.start_maintenance(stripe_maintenance_kind::scrub, kib_per_second, std::move(initial));
+    array.close();
+}
+
 void stripe_array::begin_maintenance(stripe_maintenance_kind kind, std::uint32_t repair_kib_per_second)
+{
+    start_maintenance(kind, repair_kib_per_second, {});
+}
+
+void stripe_array::start_maintenance(stripe_maintenance_kind kind, std::uint32_t rate, scrub_report initial)
 {
     const exclusive_section section(*this, true);
     require_mutable();
     require(kind <= stripe_maintenance_kind::rebalance, errc::invalid, "unknown native maintenance kind");
-    require(!repair_kib_per_second || kind == stripe_maintenance_kind::scrub, errc::invalid, "repair requires scrub");
+    require(!rate || kind == stripe_maintenance_kind::scrub, errc::invalid, "repair requires scrub");
     require(can_write(), errc::read_only, "native maintenance needs writable members");
     require(!rebuild_ && !maintenance_ && !store_.maintenance(), errc::resource, "another native job is active");
-    scrub_report initial;
+    std::vector<std::uint8_t> refresh;
     if (kind == stripe_maintenance_kind::scrub)
     {
         // Check the current epoch before publishing the job retires it.
-        scrub_metadata(initial);
+        scrub_metadata(initial, rate ? &refresh : nullptr);
+        if (rate)
+        {
+            if (initial.unrepairable || !initial.complete)
+            {
+                initial.complete = false;
+                maintenance_report_ = std::move(initial);
+                throw error(errc::corrupt, "no verified metadata source for repair");
+            }
+            // These counts become visible with the replacement certificate.
+            initial.repaired_metadata = initial.errors - initial.interrupted;
+        }
     }
     else
     {
@@ -149,7 +201,7 @@ void stripe_array::begin_maintenance(stripe_maintenance_kind kind, std::uint32_t
     // An operator job takes the single spare from speculative read repair.
     drop_scratch();
     sync_->job_reconciled = false;
-    maintenance_ = stripe_maintenance{kind, store_.membership_epoch(), 0, false, repair_kib_per_second};
+    maintenance_ = stripe_maintenance{kind, store_.membership_epoch(), 0, false, rate};
     repair_due_ = {};
     {
         const std::scoped_lock lock(sync_->pending);
@@ -162,10 +214,11 @@ void stripe_array::begin_maintenance(stripe_maintenance_kind kind, std::uint32_t
     maintenance_report_ = std::move(initial);
     try
     {
-        publish();
+        publish(refresh);
     }
     catch (...)
     {
+        maintenance_report_.repaired_metadata = 0;
         poison();
         throw;
     }
@@ -338,6 +391,7 @@ bool stripe_array::advance_maintenance(stripe_maintenance& job, std::size_t max_
 {
     scrub_report empty;
     auto& previous = background ? empty : maintenance_report_;
+    const auto confirmed_metadata = maintenance_report_.repaired_metadata;
     try
     {
         auto index = job.zone;
@@ -437,9 +491,34 @@ bool stripe_array::advance_maintenance(stripe_maintenance& job, std::size_t max_
                 return false;
             }
             const auto pages = std::max<std::size_t>(1, max_bytes / paged_index::page_size);
-            if (tree->second.tree->scrub_pages(scan.index_cursor, pages, &scan.report))
+            auto& index_tree = *tree->second.tree;
+            paged_index::page_visit damaged;
+            if (index_tree.scrub_pages(scan.index_cursor, pages, &scan.report, repair ? &damaged : nullptr))
             {
                 scan.last_scrubbed_index = tree->first;
+            }
+            else if (damaged.ref.present())
+            {
+                // Discard the tentative walk. Only the path rechecked in
+                // this step is part of the durable report. A concurrent
+                // foreground checkpoint can change the root between steps.
+                scrub_report copies;
+                if (index_tree.stage_repair(damaged, copies))
+                {
+                    scan.index_cursor = {};
+                    for (auto* out : {&maintenance_report_, &scan.report})
+                    {
+                        for (const auto& finding : copies.findings)
+                        {
+                            out->add(finding);
+                        }
+                        const auto extra = copies.errors - copies.findings.size();
+                        out->errors += extra;
+                        out->counts[static_cast<std::size_t>(damage_kind::index_page)] += extra;
+                        out->repaired_metadata += copies.errors;
+                    }
+                    publish();
+                }
             }
             return true;
         };
@@ -562,7 +641,20 @@ bool stripe_array::advance_maintenance(stripe_maintenance& job, std::size_t max_
         // walk took several quanta. Empty-zone batching can advance index.
         if (const auto& ref = zones_[scan.zone].referenced; ref.length)
         {
-            (void)recover_tail(scan.zone, ref, true, scrub ? &scan.report : nullptr);
+            const auto before = scan.report.errors;
+            const auto tail = recover_tail(scan.zone, ref, true, scrub ? &scan.report : nullptr);
+            if (repair && !tail.empty() && scan.report.errors != before)
+            {
+                auto& zone = zones_[scan.zone];
+                if (!zone.tail_changed)
+                {
+                    require(zone.current.tail() == tail, errc::corrupt, "tail differs from its verified source");
+                    zone.change_tail();
+                }
+                // A newer staged tail (including a seal or reset) already
+                // retires the reference. Never restore old bytes over it.
+                scan.report.repaired_metadata += scan.report.errors - before;
+            }
         }
         if (scrub)
         {
@@ -578,11 +670,20 @@ bool stripe_array::advance_maintenance(stripe_maintenance& job, std::size_t max_
             // The source band stays durably owned until this publication commits (B1).
             install_repair(index, scan);
         }
+        std::vector<std::uint8_t> refresh;
         if (finished)
         {
             if (scrub)
             {
-                scrub_metadata(maintenance_report_);
+                auto& report = maintenance_report_;
+                const auto before = report.errors;
+                const auto lost = report.unrepairable;
+                scrub_metadata(report, repair ? &refresh : nullptr);
+                if (repair)
+                {
+                    require(report.unrepairable == lost, errc::corrupt, "lost metadata source during scrub");
+                    report.repaired_metadata += report.errors - before;
+                }
             }
             else
             {
@@ -599,11 +700,14 @@ bool stripe_array::advance_maintenance(stripe_maintenance& job, std::size_t max_
             job.zone = index + 1;
         }
         maintenance_scan_.reset();
-        publish();
+        publish(refresh, repair);
         return finished;
     }
     catch (...)
     {
+        // A failed readback can leave the certificate outcome uncertain.
+        // Only recovery can give credit for this step in that case.
+        maintenance_report_.repaired_metadata = confirmed_metadata;
         poison();
         throw;
     }

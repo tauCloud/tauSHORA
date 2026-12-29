@@ -463,6 +463,14 @@ public:
     // temporarily retain the preceding generation as well (J7).
     static constexpr std::uint32_t v9_overlay_pages = 16384;
 
+    // Start an offline repairing scrub before writable recovery folds
+    // the journal. The first job checkpoint also starts the new epoch.
+    static void start_repair(
+        checkpoint_store store,
+        std::vector<std::shared_ptr<zoned_device>> devices,
+        std::uint32_t kib_per_second
+    );
+
     // Assemble without ordinary writable recovery. No repair write before
     // preflight. An invalid root, journal loss or unavailable source can throw.
     static native_media_audit audit_media(
@@ -837,6 +845,7 @@ private:
 
     std::optional<maintenance_scan> maintenance_scan_;
     std::chrono::steady_clock::time_point repair_due_{};
+    void start_maintenance(stripe_maintenance_kind kind, std::uint32_t rate, scrub_report initial);
     void pace_repair(std::uint32_t kib_per_second);
     void abandon_repair(maintenance_scan& scan);
     void install_repair(std::uint32_t index, const maintenance_scan& scan);
@@ -1192,7 +1201,7 @@ private:
         scrub_report& report,
         std::vector<byte_buffer>* verified_shards = nullptr
     ) const;
-    void scrub_metadata(scrub_report& report) const;
+    void scrub_metadata(scrub_report& report, std::vector<std::uint8_t>* refresh = nullptr) const;
     void scrub_journal(scrub_report& report) const;
     std::uint64_t replayed_end_ = 0;
 
@@ -1233,7 +1242,11 @@ private:
 
     map_image durable_map_;
     std::uint64_t map_region_offset() const;
-    byte_buffer capture_map(map_capture& capture, std::vector<checkpoint_store::auxiliary_page>& pages) const;
+    byte_buffer capture_map(
+        map_capture& capture,
+        std::vector<checkpoint_store::auxiliary_page>& pages,
+        std::span<const std::uint8_t> refresh
+    ) const;
     void recover_map(decoder& root);
     void repair_map_pages(std::uint32_t member);
     void scrub_map_pages() const;
@@ -1242,7 +1255,7 @@ private:
     void decode();
     void validate() const;
     // Commits the in-place state as a checkpoint; the live band owners become durable.
-    void publish();
+    void publish(std::span<const std::uint8_t> refresh = {}, bool verify = false);
     // Reads every available member's shard in parallel and decodes, checking the shard CRCs (`sums`, one per
     // member, when the caller has them; looked up otherwise) and, when degraded, parity (5.5). `have`, if not
     // empty, holds per member a shard the caller already read and verified (moved from) or an empty buffer;

@@ -196,6 +196,11 @@ void add_array_commands(std::vector<command>& commands)
             const auto rate = repair ? small_number(argv[3]) : 0;
             require(!repair || (rate && argc >= 5), errc::invalid, "expected repair KIB_PER_SEC FILE...");
             auto members = native_files(repair ? 4 : 3, argc, argv, true);
+            if (repair)
+            {
+                stripe_array::start_repair(checkpoint_store::assemble(members.metadata), members.data, rate);
+                return;
+            }
             stripe_array array(checkpoint_store::assemble(members.metadata), members.data);
             array.begin_maintenance(
                 kind == "rebalance" ? stripe_maintenance_kind::rebalance : stripe_maintenance_kind::scrub,

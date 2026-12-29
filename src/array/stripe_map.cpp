@@ -50,7 +50,11 @@ byte_buffer stripe_array::map_page(const map_image& image, std::uint32_t page) c
     return std::move(e.bytes);
 }
 
-byte_buffer stripe_array::capture_map(map_capture& capture, std::vector<checkpoint_store::auxiliary_page>& pages) const
+byte_buffer stripe_array::capture_map(
+    map_capture& capture,
+    std::vector<checkpoint_store::auxiliary_page>& pages,
+    std::span<const std::uint8_t> refresh
+) const
 {
     auto& image = capture.image;
     image.bytes = encode();
@@ -83,7 +87,8 @@ byte_buffer stripe_array::capture_map(map_capture& capture, std::vector<checkpoi
         };
         // Identical bytes may retain an older page. Never use CRC equality
         // as a change detector. Enrolling a new roster refreshes every page.
-        if (old && image.membership == durable_map_.membership && std::ranges::equal(chunk(image), chunk(durable_map_)))
+        if (old && (i >= refresh.size() || !refresh[i]) && image.membership == durable_map_.membership
+            && std::ranges::equal(chunk(image), chunk(durable_map_)))
         {
             image.directory.push_back(*old);
         }

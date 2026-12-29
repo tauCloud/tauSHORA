@@ -365,7 +365,349 @@ void verify_cut(v9_rig& cold, std::uint32_t source, const file_model& expected)
     verify_files(reopened, expected);
 }
 
+void check_caches(v9_rig& live, std::size_t site, const auto& verify)
+{
+    // Exhaust independent whole-member persist/drop combinations.
+    // Also let each data and metadata cache retain a different subset.
+    for (unsigned mask = 0; mask <= 16; ++mask)
+    {
+        auto cold = live.fork(mask == 16 ? power_cut_policy::random_subset : power_cut_policy::drop_all, site + 1);
+        for (unsigned m = 0; m < live.media.size(); ++m)
+        {
+            if ((mask >> m) & 1U)
+            {
+                live.metadata.simulated[m]->cut_into(*cold.metadata.media[m], power_cut_policy::persist_all, 0);
+                live.simulated[m]->data.cut_into(*cold.media[m], power_cut_policy::persist_all, 0);
+            }
+        }
+        verify(cold);
+    }
+}
+
+void break_pages(v9_rig& rig, std::string_view magic, unsigned copies)
+{
+    for (unsigned m = 0; m < copies; ++m)
+    {
+        bool found = false;
+        for (const auto& [key, page] : rig.metadata.media[m]->pages)
+        {
+            const std::string_view bytes(reinterpret_cast<const char*>(page->data()), 64);
+            if (bytes.find(magic) != std::string_view::npos)
+            {
+                rig.metadata.media[m]->corrupt(key * unit + 137);
+                found = true;
+            }
+        }
+        check(found, "metadata fault reached");
+    }
+}
+
+void break_log(v9_rig& rig, stripe_array& a, raid_config config, unsigned copies)
+{
+    const auto layout = a.journal_layout();
+    a.append(4, byte_buffer(unit, 75), true);
+    a.append(5, byte_buffer(unit, 77), true);
+    for (unsigned copy = 0; copy < copies; ++copy)
+    {
+        const auto m = value_or_throw(journal_format::replica_slot(layout.next_lsn, copy, journal_replicas(config)));
+        rig.metadata.media[m]->corrupt(
+            checkpoint_store::media_size + layout.region_offset + journal_format::header_bytes + 1
+        );
+    }
+}
+
+void check_metadata(const scrub_report& r)
+{
+    check(r.resolved() && !r.interrupted && r.errors == r.repaired_metadata, "metadata repairs accounted for");
+    for (auto kind :
+         {damage_kind::index_page, damage_kind::tail_copy, damage_kind::checkpoint_copy, damage_kind::journal_copy})
+    {
+        check(r.counts[static_cast<std::size_t>(kind)] > 0, "each metadata kind reported");
+    }
+}
+
+void unchanged_map(raid_config config)
+{
+    // A normal checkpoint retains unchanged map chunks. Damage enough
+    // of them to exceed the bounded detail list and reopen mid-job.
+    v9_rig rig(config, 2504, 128_MiB, geometry);
+    auto a = rig.create(2500, unit);
+    break_pages(rig, "tauSHORA-native-page", 3);
+    const auto observed = a->scrub_media();
+    check(observed.errors > scrub_report::limit && !observed.unrepairable, "map exceeds detail budget");
+    a->begin_maintenance(scrub, fast);
+    a.reset();
+    rig.restart();
+    a = rig.open();
+    const auto report = finish(*a);
+    check(
+        report.resolved() && report.repaired_metadata == observed.errors
+            && report.findings.size() == scrub_report::limit && a->scrub_media().clean(),
+        "all damaged map pages replaced across restart"
+    );
+}
+
+void prepared_root(raid_config config)
+{
+    v9_rig rig(config, 8, 32_MiB, geometry);
+    array_options options;
+    options.format_version = 8;
+    options.journal_bytes = 4_MiB;
+    {
+        stripe_array a(rig.metadata.create(), rig.devices, 6, unit, false, options);
+        a.checkpoint();
+        const auto offset = a.journal_layout().epoch % 2 * checkpoint_store::bank_size;
+        rig.metadata.media[0]->corrupt(offset + checkpoint_store::page_size + 37);
+    }
+    rig.restart();
+    stripe_array::start_repair(checkpoint_store::assemble(rig.metadata.devices), rig.devices, fast);
+    auto a = rig.open();
+    const auto r = finish(*a);
+    check(
+        r.resolved() && r.repaired_metadata == 1 && r.findings.at(0).kind == damage_kind::checkpoint_copy
+            && a->scrub_media().clean(),
+        "repair prepared checkpoint shard"
+    );
+}
+
+// The drive can acknowledge a write with a flipped bit. Damage a
+// replacement page, then (independently) the certificate itself.
+void damaged_publication(const v9_rig& base, const byte_buffer& expected)
+{
+    std::optional<std::size_t> page;
+    std::optional<std::size_t> certificate;
+    for (unsigned pass = 0; pass < 3; ++pass)
+    {
+        v9_rig live(base);
+        auto a = live.open();
+        a->begin_maintenance(scrub, fast);
+        break_pages(live, "tauSHORA-tail", 3);
+        const auto sequence = a->journal_layout().epoch;
+        step(*a);
+        auto& dev = *live.metadata.simulated.back();
+        if (!pass)
+        {
+            dev.observe_write = [&](std::uint64_t offset, std::size_t)
+            {
+                auto& event = offset >= checkpoint_store::media_size ? page : certificate;
+                event = live.metadata.scheduler->events - 1;
+            };
+            step(*a);
+            check(page && certificate && *page < *certificate, "new pages precede certification");
+            continue;
+        }
+        dev.silent = v9_device::damage{pass == 1 ? *page : *certificate, 137};
+        rejects([&] { step(*a); });
+        const auto report = a->maintenance_report();
+        check(!report.resolved() && !report.repaired_metadata, "silent damage earns no repair credit");
+        a.reset();
+        live.restart();
+        auto ro = live.open(false);
+        check(ro->read(0, expected.size() / unit) == expected, "old or new tail survives failed publication");
+        if (pass == 1)
+        {
+            check(
+                ro->journal_layout().epoch == sequence && ro->scrub_media().errors == 3,
+                "failed page leaves the last good tail referenced"
+            );
+        }
+    }
+}
+
+void missing_sources(raid_config config)
+{
+    v9_rig base(config, 8, 32_MiB, geometry);
+    const auto expected = model(2ULL * config.data_members() * unit + unit, 545);
+    {
+        auto a = base.create(6, unit);
+        a->append(0, expected, true);
+        a->checkpoint();
+    }
+    damaged_publication(base, expected);
+    for (auto kind : {damage_kind::checkpoint_copy, damage_kind::journal_copy, damage_kind::index_page})
+    {
+        v9_rig live(base);
+        auto a = live.open();
+        if (kind == damage_kind::journal_copy)
+        {
+            break_log(live, *a, config, journal_replicas(config).replicas);
+        }
+        else if (kind == damage_kind::checkpoint_copy)
+        {
+            for (auto& member : live.metadata.media)
+            {
+                member->corrupt(a->journal_layout().epoch % 2 * checkpoint_store::bank_size);
+            }
+        }
+        else
+        {
+            break_pages(live, "tauSHORA-native-page", config.members);
+        }
+        const auto before = live.metadata.scheduler->events;
+        rejects([&] { a->begin_maintenance(scrub, fast); });
+        check(
+            live.metadata.scheduler->events == before && !a->maintenance_status()
+                && a->maintenance_report().unrepairable,
+            "unverified history cannot start a repair"
+        );
+    }
+    for (const auto* magic : {"tauSHORA-tail", "tauSHORA-index-page"})
+    {
+        v9_rig live(base);
+        auto a = live.open();
+        a->begin_maintenance(scrub, fast);
+        step(*a);
+        break_pages(live, magic, config.members);
+        const auto report = finish(*a);
+        check(
+            !report.resolved() && report.unrepairable >= config.members && !report.repaired_metadata,
+            "losing the last source cannot authorize a rewrite from the cache"
+        );
+        check(a->scrub_media().unrepairable >= config.members, "lost replicas remain visible");
+    }
+    // Writes still succeed. The failed member cannot verify the new
+    // pages and the old certificate must remain authoritative.
+    v9_rig live(base);
+    auto a = live.open();
+    a->begin_maintenance(scrub, fast);
+    const auto sequence = a->journal_layout().epoch;
+    live.metadata.simulated[0]->fail_reads = true;
+    step(*a);
+    rejects([&] { step(*a); });
+    check(!a->maintenance_report().resolved(), "readback failed");
+    a.reset();
+    live.restart();
+    auto ro = live.open(false);
+    check(
+        ro->journal_layout().epoch == sequence && ro->read(0, expected.size() / unit) == expected,
+        "unverified replacement was never selected"
+    );
+}
+
+void verify_metadata_cut(v9_rig& cold, const file_model& expected)
+{
+    {
+        const auto ro = cold.open(false);
+        verify_files(*ro, expected);
+        for (unsigned z = 4; z < 6; ++z)
+        {
+            check(
+                ro->read(ro->report_zones().at(z).start, 1) == byte_buffer(unit, z == 4 ? 75 : 77),
+                "replayed tails after crash"
+            );
+        }
+    }
+    cold.restart();
+    auto store = checkpoint_store::assemble(cold.metadata.devices);
+    if (!store.healthy() || store.maintenance())
+    {
+        if (!store.maintenance())
+        {
+            store.begin_repair();
+        }
+        complete_maintenance(store, checkpoint_store::bank_size);
+    }
+    stripe_array a(std::move(store), cold.devices);
+    if (!a.maintenance_status())
+    {
+        a.begin_maintenance(scrub, fast);
+    }
+    check(finish(a).resolved() && a.scrub_media().clean(), "metadata repair resumes or repeats");
+    verify_files(a, expected);
+}
 } // namespace
+
+void metadata_repair_tests()
+{
+    for (auto config : configs)
+    {
+        if (!config.parity())
+        {
+            continue;
+        }
+        unchanged_map(config);
+        prepared_root(config);
+        missing_sources(config);
+        v9_rig rig(config, 8, 32_MiB, geometry);
+        auto a = rig.create(6, unit);
+        const auto expected = model(2 * a->stripe_bytes() + unit, 327);
+        a->append(0, expected, true);
+        a->checkpoint();
+        break_log(rig, *a, config, journal_replicas(config).replicas - 1);
+        rig.metadata.media[0]->corrupt(a->journal_layout().epoch % 2 * checkpoint_store::bank_size);
+        break_pages(rig, "tauSHORA-native-page", 3);
+        a->begin_maintenance(scrub, fast);
+        break_pages(rig, "tauSHORA-index-page", 3);
+        break_pages(rig, "tauSHORA-tail", 3);
+        check_metadata(finish(*a));
+        check(
+            a->scrub_media().clean() && a->read(0, expected.size() / unit) == expected,
+            "only good replica preserved"
+        );
+        a->begin_maintenance(scrub, fast);
+        check(finish(*a).clean(), "metadata repair is idempotent");
+    }
+}
+
+void metadata_repair_cuts(unsigned layout)
+{
+    const auto config = configs.at(layout);
+    v9_rig base(config, 8, 32_MiB, geometry);
+    const file_model expected{
+        {"alpha", model(config.data_members() * unit, 153)},
+        {"beta", model((config.data_members() + 1) * unit, 299)}
+    };
+    {
+        auto a = base.create(6, unit);
+        a->create_volume("files", 4);
+        {
+            shora_fs fs(*a, "files", shora_fs::mode::format, 128, 3);
+            for (const auto& [name, data] : expected)
+            {
+                fs.write(fs.create(name).ino, 0, data);
+            }
+            fs.sync();
+        }
+        a->checkpoint();
+        break_log(base, *a, config, 1);
+        base.metadata.media[0]->corrupt(a->journal_layout().epoch % 2 * checkpoint_store::bank_size);
+        break_pages(base, "tauSHORA-native-page", 1);
+        break_pages(base, "tauSHORA-index-page", 1);
+        break_pages(base, "tauSHORA-tail", 1);
+    }
+    const auto repair = [](v9_rig& live)
+    {
+        stripe_array::start_repair(checkpoint_store::assemble(live.metadata.devices), live.devices, fast);
+        auto a = live.open();
+        check_metadata(finish(*a));
+        check(a->scrub_media().clean(), "clean after offline repair");
+    };
+    v9_rig reference(base);
+    repair(reference);
+    const auto last = reference.metadata.scheduler->events;
+    check(last > 0, "metadata publication writes");
+    for (std::size_t site = 0; site < last; ++site)
+    {
+        for (auto fault : {fault_kind::crash_before, fault_kind::crash_after, fault_kind::torn})
+        {
+            v9_rig live(base);
+            live.metadata.scheduler->plan = fault_plan{site, fault, 511};
+            bool cut = false;
+            try
+            {
+                repair(live);
+            }
+            catch (const power_cut_event&)
+            {
+                cut = true;
+            }
+            check(cut, "metadata repair cut reached");
+            check_caches(live, site, [&](v9_rig& cold) { verify_metadata_cut(cold, expected); });
+        }
+    }
+    std::cout << "  " << 3ULL * 17 * last << " metadata recoveries across " << last << " events " << config.name()
+              << '\n';
+}
 
 void scrub_repair_tests()
 {
@@ -450,22 +792,7 @@ void scrub_repair_cuts(unsigned layout, bool background)
                 cut = true;
             }
             check(cut, "repair cut reached");
-            // Exhaust independent whole-member persist/drop combinations.
-            // Also let each data and metadata cache retain a different subset.
-            for (unsigned mask = 0; mask <= 16; ++mask)
-            {
-                auto cold =
-                    live.fork(mask == 16 ? power_cut_policy::random_subset : power_cut_policy::drop_all, site + 1);
-                for (unsigned m = 0; m < config.members; ++m)
-                {
-                    if ((mask >> m) & 1U)
-                    {
-                        live.metadata.simulated[m]->cut_into(*cold.metadata.media[m], power_cut_policy::persist_all, 0);
-                        live.simulated[m]->data.cut_into(*cold.media[m], power_cut_policy::persist_all, 0);
-                    }
-                }
-                verify_cut(cold, source, expected);
-            }
+            check_caches(live, site, [&](v9_rig& cold) { verify_cut(cold, source, expected); });
         }
     }
     std::cout << "  " << 3ULL * 17 * (last - first) << " repair recoveries across " << last - first << " events "
@@ -525,6 +852,12 @@ void scrub_repair_files(bool background)
             std::ranges::copy(patch, files.at("changing").begin() + unit);
             fs.sync();
             check(fs.collect() && fs.stats().relocated, "GC between repair quanta");
+            if (!background)
+            {
+                fs.sync();
+                a->checkpoint();
+                break_pages(rig, "tauSHORA-index-page", 1);
+            }
             const auto pending = [&]
             { return background ? a->read_repair_pending() : jobs.status().type != fs_job_status::kind::idle; };
             for (unsigned n = 0; n < 256 && pending(); ++n)
@@ -555,7 +888,10 @@ void scrub_repair_files(bool background)
             else
             {
                 const auto report = a->maintenance_report();
-                check(report.resolved() && report.repaired_zones == 1, "completed scrub");
+                check(
+                    report.resolved() && report.repaired_zones == 1 && report.repaired_metadata,
+                    "completed mixed scrub"
+                );
                 check(fs.affected_files(report).ranges.at(0).ino == stable, "repair finding still names its owner");
             }
         }

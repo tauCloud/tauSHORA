@@ -8,28 +8,8 @@ namespace tau::shora::test
 // Included after the storage fixtures in main.cpp.
 void control_socket_tests()
 {
-    auto pattern = (std::filesystem::temp_directory_path() / "taushora-control-XXXXXX").string();
-    auto* directory = mkdtemp(pattern.data());
-    check(directory != nullptr, "private control directory");
-
-    struct directory_cleanup
-    {
-        std::string path;
-
-        explicit directory_cleanup(std::string directory)
-            : path(std::move(directory))
-        {
-        }
-
-        directory_cleanup(const directory_cleanup&) = delete;
-        directory_cleanup& operator=(const directory_cleanup&) = delete;
-
-        ~directory_cleanup()
-        {
-            std::filesystem::remove_all(path);
-        }
-    } cleanup{directory};
-
+    const temp_directory temporary;
+    const auto* directory = temporary.path.c_str();
     const auto path = std::string(directory) + "/admin";
     auto identity = [](const std::vector<std::string>& args) { return args.at(0); };
     rejects([&] { control_server server("relative", identity); });
@@ -234,28 +214,8 @@ void live_pool_lease_tests()
 
 void control_concurrency_tests()
 {
-    auto pattern = (std::filesystem::temp_directory_path() / "taushora-cas-XXXXXX").string();
-    auto* directory = mkdtemp(pattern.data());
-    check(directory != nullptr, "concurrent control directory");
-
-    struct directory_cleanup
-    {
-        std::string path;
-
-        explicit directory_cleanup(std::string directory)
-            : path(std::move(directory))
-        {
-        }
-
-        directory_cleanup(const directory_cleanup&) = delete;
-        directory_cleanup& operator=(const directory_cleanup&) = delete;
-
-        ~directory_cleanup()
-        {
-            std::filesystem::remove_all(path);
-        }
-    } cleanup{directory};
-
+    const temp_directory temporary;
+    const auto* directory = temporary.path.c_str();
     const auto path = std::string(directory) + "/admin";
     std::uint64_t sequence = 0;
     std::thread::id owner;

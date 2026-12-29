@@ -201,7 +201,7 @@ private:
         bool allow_writes,
         bool allow_log
     );
-    void commit_image(std::span<const std::uint8_t> payload, const byte_buffer* fence);
+    void commit_image(std::span<const std::uint8_t> payload, const byte_buffer* fence, bool verify = false);
     byte_buffer log_fence() const;
     byte_buffer detach_receipt() const;
     byte_buffer detaching_; // Only for the two final offline checkpoints.
