@@ -12,16 +12,50 @@ int main(int argc, char** argv)
     {
         check(argc == 2, "expected fixture phase");
         const std::string_view phase(argv[1]);
+        const std::vector<std::string> paths{"a", "b", "c", "d"};
+        using mode = logged_session::mode;
+        if (phase == "batch" || phase == "finish")
+        {
+            const auto members = open_zoned_files(paths, true);
+            const write_log::devices logs{file_device::open("left", true), file_device::open("right", true)};
+            logged_session fs(members, "files", logs, mode::writable, {}, [] { return 1000; });
+            if (phase == "batch")
+            {
+                // Two 64 KiB data units per stripe. Earlier wraps may
+                // have left a partial tail on the destination.
+                const auto tail = (32 - fs.stats().free_pages % 32) % 32;
+                const auto ino = fs.create("scatter").ino;
+                fs.write(ino, 0, byte_buffer(1, 3));
+                fs.write(ino, 0, byte_buffer(1, 4));
+                for (unsigned i = 1; i <= 64; ++i)
+                {
+                    fs.write(ino, i * 8_KiB, byte_buffer(4096, static_cast<std::uint8_t>(i)));
+                    if (i == 63)
+                    {
+                        check(!fs.drain_step().edits, "early scatter drain");
+                    }
+                }
+                const auto step = fs.drain_step();
+                check(step.pages == 64 - tail && step.carried == 1, "wrong scatter batch");
+            }
+            else
+            {
+                const auto ino = fs.lookup("scatter").value().ino;
+                check(fs.read(ino, 0, 1) == byte_buffer(1, 4), "lost hot page after restart");
+                const auto left = fs.stats().reserved_pages;
+                check(left && left <= 32 && fs.drain().pages == left, "wrong final scatter placement");
+                fs.audit();
+            }
+            return 0;
+        }
         const bool publish = phase == "publish" || phase == "seed";
         const bool drain = phase == "drain";
         const bool step = phase == "step";
         const bool wrap = phase == "wrap";
         check(publish || drain || step || wrap || phase == "verify" || phase == "reused", "unknown fixture phase");
-        const std::vector<std::string> paths{"a", "b", "c", "d"};
         const bool writable = publish || drain || step || wrap;
         const auto members = open_zoned_files(paths, writable);
         const write_log::devices logs{file_device::open("first", writable), file_device::open("second", writable)};
-        using mode = logged_session::mode;
         logged_session fs(members, "files", logs, writable ? mode::writable : mode::read_only);
         if (step)
         {

@@ -54,6 +54,9 @@ public:
         unsigned low_percent = 50;
         unsigned high_percent = 70;
         unsigned critical_percent = 85;
+        // Cold backlog needed to start work, independent of alignment
+        // and of a smaller service budget on an individual turn.
+        std::size_t batch_pages = 1;
         std::size_t stripe_pages = 32;
         std::size_t ticket_pages = 256;
         std::size_t prefix_pages = 2048;

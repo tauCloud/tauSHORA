@@ -35,7 +35,7 @@ def exercise(bindir, root, offline):
         run(cli, "native-member-create", disk, 1, 16, 32, 4096)
     run(cli, "native-array-create", "raid10", "logged", 8, "--format", 9, *disks)
     run(cli, "native-volume-create", "files", 6, *disks)
-    run(fs, "mkfs", "files", "--format", 3, "--metadata-pages", 96, *disks)
+    run(fs, "mkfs", "files", "--format", 3, "--metadata-pages", 256, *disks)
     if not offline:
         source = point / "source"
         data = bytes([19]) * 8192
@@ -89,7 +89,26 @@ def exercise(bindir, root, offline):
             require(attrs.st_mode & 0o7777 == 0o640, "wrong detached mode")
             require(attrs.st_mtime_ns == 1_700_000_000_123_456_789, "wrong detached mtime")
             require(destination.read_bytes() == expected, "wrong detached contents")
-    print("PASS RAID10 v9 Format 3 logged restart, repeated wrap, drain and ordinary detach")
+    # A larger second binding can hold a whole cold batch and its hot copy.
+    logs = [root / name for name in ("left", "right")]
+    for log in logs:
+        run(cli, "fs", "log-create", log, 4194304)
+    run(cli, "fs", "log-bind", "files", *logs, *disks)
+    run(helper, "batch")
+    run(fs, "mount", "files", point, "--read-only", *disks, refusal=b"write log required")
+    run(cli, "fs", "log-detach", "files", *logs, *disks, refusal=b"write log needs drain")
+    run(helper, "finish")
+    run(cli, "fs", "log-detach", "files", *logs, *disks)
+    run(cli, "fs", "fsck", "files", *disks)
+    if not offline:
+        scatter = bytearray(64 * 8192 + 4096)
+        scatter[0] = 4
+        for i in range(1, 65):
+            scatter[i * 8192:i * 8192 + 4096] = bytes([i]) * 4096
+        with mounted(fs, disks[::-1], point, "--read-only"):
+            require((point / "scatter").read_bytes() == scatter, "wrong batch, holes or hot page")
+            require((point / "destination").read_bytes() == expected, "unrelated file changed")
+    print("PASS RAID10 v9 Format 3 logged restart, repeated wrap, cold batch and ordinary detach")
 
 
 def main():

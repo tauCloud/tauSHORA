@@ -1,4 +1,4 @@
-#include <tau/shora/fs/shora_fs.hpp>
+#include <tau/shora/fs/logged_session.hpp>
 #include <tau/shora/fs/write_log_fence.hpp>
 #include "../meta/write_log_format.hpp"
 #include "../meta/write_log_hash.hpp"
@@ -77,7 +77,12 @@ wl::binding configuration(
     }
     require(size >= 6 * wl::block_bytes, errc::bounds, "write log needs two heads and two segments");
     const auto blocks = size / wl::block_bytes - 2;
-    const auto segment = std::min<std::uint64_t>(blocks / 2, wl::max_segment_bytes / wl::block_bytes);
+    // A partial floor holds a whole segment. Prefer four slots, but
+    // leave room for a header and two maximum unaligned inline writes
+    // (17 images plus one framing block each) before splitting further.
+    constexpr auto pair = 1 + 2 * (logged_session::inline_limit / wl::block_bytes + 2);
+    const auto slots = blocks >= 4 * pair ? 4 : 2;
+    const auto segment = std::min<std::uint64_t>(blocks / slots, wl::max_segment_bytes / wl::block_bytes);
     config.segment_bytes = static_cast<std::uint32_t>(segment * wl::block_bytes);
     config.segments = blocks / segment;
     return config;
@@ -290,6 +295,12 @@ void write_log_fence::resume(stripe_array& array, bool empty)
     if (!store.healthy())
     {
         store.verify_bound_predecessor(fence);
+        // A self-contained certificate has no separate preparation on
+        // the lagging member. Require every replica of the selected
+        // graph before completing an interrupted fan-out.
+        native_media_audit report{};
+        array.audit_replicas(report, false);
+        require(!report.replica_errors, errc::corrupt, "incomplete bound checkpoint replicas");
     }
     store.verify_bank(store.sequence(), fence, true);
     require(array.writable(), errc::resource, "write log needs healthy native members");

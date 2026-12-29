@@ -80,7 +80,11 @@ struct dirty_set::implementation
             errc::invalid,
             "invalid write-back watermarks"
         );
-        require(p.stripe_pages && p.ticket_pages && p.prefix_pages, errc::invalid, "empty write-back geometry");
+        require(
+            p.batch_pages && p.stripe_pages && p.ticket_pages && p.prefix_pages,
+            errc::invalid,
+            "empty write-back geometry"
+        );
         nodes.reserve(limit + 1);
         nodes.emplace_back(); // empty subtree and sentinel for the LSN list
     }
@@ -436,8 +440,9 @@ dirty_set::pack dirty_set::select(const request& turn)
     // prevent even an overdue page in the next segment from running.
     auto ready = s.unpinned(s.pins);
     const auto limit = std::min(p.ticket_pages, turn.max_pages);
-    bool stripe = ready.cold >= fill && limit >= fill;
-    bool triggered = ready.count && (force || ready.due <= turn.now_ms || stripe);
+    const auto target = std::max(fill, std::min(p.batch_pages, p.ticket_pages));
+    const bool batch = ready.cold >= target && limit >= fill;
+    bool triggered = ready.count && (force || ready.due <= turn.now_ms || batch);
     if (!turn.sweep && !result.cleaning && !triggered)
     {
         s.cleaning = false;

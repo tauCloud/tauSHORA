@@ -238,7 +238,7 @@ struct model
             if (!covered)
             {
                 cold += !p.hot;
-                run |= force || due || cold + turn.tail_pages >= 4;
+                run |= force || due || cold >= 6;
             }
             if (p.lsn <= turn.through)
             {
@@ -304,6 +304,7 @@ void randomized()
          .low_percent = 40,
          .high_percent = 65,
          .critical_percent = 90,
+         .batch_pages = 6,
          .stripe_pages = 4,
          .ticket_pages = 7}
     );

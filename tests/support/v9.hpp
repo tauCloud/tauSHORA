@@ -166,6 +166,10 @@ class v9_device final : public storage_device
             data = damaged;
         }
         write_bytes += data.size();
+        if (observe_write)
+        {
+            observe_write(offset, data.size());
+        }
         if (fua)
         {
             discard(offset, data.size());
@@ -204,6 +208,7 @@ class v9_device final : public storage_device
 public:
     mutable std::uint64_t read_bytes = 0, reads = 0;
     std::uint64_t write_bytes = 0;
+    std::function<void(std::uint64_t, std::size_t)> observe_write{};
 
     // The device reports success for this write but stores a flipped bit.
     struct damage

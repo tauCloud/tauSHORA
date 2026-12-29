@@ -36,13 +36,16 @@ graph and log bytes proportional to the backlog.
 
 Each drain batch publishes its mappings and exact log dependencies
 together. The native checkpoint flushes and compares every new index,
-map and tail page on every member before certification. Drain checks
-the preparations and certificates, context, counts, changed slot pairs,
+map and tail page on every member before certification. Each certificate
+contains the whole root or identifies prepared shards. Drain checks all
+certificates and any preparations, context, counts, changed slot pairs,
 inode links, changed tree paths, checksums and placement. It reads all
 shards of newly sealed stripes and all copies of the new tail, checking
 the append including EOF padding. Only then can the two log head phases
 release space. A writable restart with a lagging floor repeats the
 last pack check and completes the checkpoint before releasing it.
+Before filling missing certificates it also checks the complete bound
+predecessor and the selected root's metadata replicas.
 An interrupted append can also require native remap of the committed
 part of its band before the next drain.
 

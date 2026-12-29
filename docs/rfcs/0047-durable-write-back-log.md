@@ -292,13 +292,14 @@ the checkpoint history underneath the binding. A version change in the
 filesystem alone would also leave raw reads, writes and resets available.
 
 Use feature word 9 in the checkpoint **descriptor** with prepared
-shards. Older readers reject this feature in either certificate bank
-before selection. The earlier feature 5 is unsupported. Append one
+shards and 11 for a self-contained root (feature 3 plus the fence bit).
+Older readers reject either word in either certificate bank before
+selection. The earlier feature 5 is unsupported. Append one
 length-prefixed blob under the certificate CRC. Its fields are the u64
 pre-bind store sequence S, volume string, geometry digest blob, genesis
 chain digest blob and one or two ordered device identity strings. The
 descriptor already carries the array UUID, native roster and membership
-epoch. Only the private fence and replay paths accept feature 9.
+epoch. Only the private fence and replay paths accept 9 and 11.
 
 The geometry digest covers the string `shoraFS-inline-log-v2`,
 incarnation string, S, u64 membership epoch, u8 layout, u32 native count
@@ -313,8 +314,10 @@ epoch and two leg UUIDs. The random incarnation and monotone S give
 each binding a distinct epoch while permitting the same interrupted
 format to regenerate its first torn head. Detach advances S. Never
 restore an old image as current. Use the smaller leg, round down to
-whole blocks after the heads, take half the blocks rounded down up to
-8 MiB per segment and keep all whole segments.
+whole blocks after the heads and divide by four if each segment can
+hold a header and two maximum inline frames (37 blocks). Otherwise
+divide by two. Round down, cap at 8 MiB and keep all whole segments.
+This limits space held behind a partial floor in small rings.
 
 1. Reselect under the metadata writer leases. Take all data and log
    writer leases. Use the native audit path without a recovery
@@ -382,8 +385,9 @@ the current next inode. Retain the lowest base EOF after shrink.
 
 The same interpreter prepares visibility and reconstructs credits on
 restart. Limit (H, V] to 16,384 frames and the available ring.
-The frame count resets at each installed batch. LSNs, byte positions
-and generations keep increasing across laps. Stop before overflow.
+An installed batch returns only the consumed frame credits. The suffix
+and any copies still count. LSNs, byte positions and generations keep
+increasing across laps. Stop before overflow.
 Close a full pending group before retrying admission. Refuse an
 unfunded mutation with ENOSPC before changing V.
 
@@ -391,7 +395,8 @@ Sync publishes the whole visible prefix on every log leg without an
 HDD barrier. Destruction discards the pending suffix. Keep all devices.
 The [cut tests](../../tests/fs/logged_session_test.cpp) use a separate
 namespace and byte-vector model. The [file test](../../tests/integration/shorafs-logged.py)
-checks process restart and ordinary refusal. The full stage 3 gate
+checks process restart, ordinary refusal and detached bytes after
+a cold batch with a retained hot page. The full stage 3 gate
 below still requires direct references and their barrier tests.
 
 ### Explicit drain (stage 4 subset)
@@ -420,6 +425,12 @@ or killed in the required suffix. Retain dirty age across batch cuts.
   u64 end and digest blob. Append the last pack's volume LBA in sectors
   and padded byte length as u64s and its CRC32C as u32. Use zeros for
   a metadata-only edit. Set H to the batch end and R to D.
+* For a native edit with changed checkpoint pages, put the complete
+  protected root before the fence blob in each 4 KiB certificate if it
+  fits. No separate shard can be overwritten under an old certificate,
+  so omit invalidation and preparation. Compare the flushed CoW pages
+  on every member before publishing any certificate. Read back every
+  certificate. Larger roots, bind and detach still use preparations.
 * Verify the checkpoint and changed graph and read back the pack.
   Publish F = H with the existing two head phases. Keep the slot
   containing a partial segment and its header digest. No body bytes
@@ -427,15 +438,19 @@ or killed in the required suffix. Retain dirty age across batch cuts.
   base and any remaining frames. Full drain uses no copies.
 * A cut leaves the previous checkpoint or a certified new root.
   Before completing a partial certificate fan-out verify the bound
-  predecessor, every preparation and the selected graph. If F trails H,
-  writable recovery checks the still-protected chain and repeats the
-  last pack check before completing certificates and publishing F.
+  predecessor, any preparations and all selected metadata replicas.
+  A lagging certificate alone cannot prove receipt of the new CoW pages.
+  If F trails H, writable recovery checks the still-protected chain and
+  repeats the last pack check before completing certificates and
+  publishing F.
   That check covers every shard and tail copy of the pack. The commit
-  already compared all copies of index, map and journal pages before the
-  certificates, so recovery needs one good copy of each. A copy damaged
-  later is left to `audit()` and detach, which both report it.
+  already compared all new pages before certification. With complete
+  certificates recovery can use one good metadata copy. Both `audit()`
+  and detach check the others.
   The coordinates are needed because the consumed logical frames do
   not identify their HDD placement. At most one batch can await release.
+  Steps cannot share a checkpoint under this rule. It describes only
+  the last pack and each step may release its own prefix.
   Remap advanced physical pointers before resuming appends.
 
 Close the session before offline detach. Require F = H = R = D and complete
@@ -449,13 +464,13 @@ interrupted detach with the same devices.
 In the [simulator](../../tests/fs/logged_session_test.cpp), 64 synced
 4 KiB writes scattered across eight files became one 256 KiB append.
 10,000 synced overwrites of one page became one 4 KiB append. Both
-used a two-member mirror and one log leg. Each drain issued 26 member
+used a two-member mirror and one log leg. Each drain issued 18 member
 writes including two data writes. Detach added 14. Counts exclude
 flushes and log I/O.
 
 With a 768 KiB log, each of 20 rounds synced 32 writes to four hot
 pages and eight writes to distinct scattered pages, then drained.
-The 800 writes became 240 pages in 20 appends and 422 HDD member
+The 800 writes became 240 pages in 20 appends and 338 HDD member
 writes including 40 data writes. Hot pages were written once per round.
 There were no CARRY frames. Floor updates added 40 log head writes to
 the 1,600 for user commits.
@@ -467,8 +482,8 @@ data reads, excluding the log. Run `shora_tests "write log drain"`.
 
 | Volume | Background | Open before (B) | Open now (B) | Batch before (B) | Batch now (B) |
 |---|---|---:|---:|---:|---:|
-| 2.5 MiB | 256 KiB | 6,877,184 | 5,988,352 | 1,773,568 | 602,112 |
-| 40 MiB | 4 MiB | 18,874,368 | 6,057,984 | 17,649,664 | 610,304 |
+| 2.5 MiB | 256 KiB | 6,877,184 | 4,440,064 | 1,773,568 | 77,824 |
+| 40 MiB | 4 MiB | 18,874,368 | 4,509,696 | 17,649,664 | 86,016 |
 
 On both volumes the log added 49,152 bytes per open before reuse
 and 32,768 now. It added 49,152 bytes per batch in both cases.
@@ -479,10 +494,18 @@ and the protected log. A shrink or deletion can retire many extents.
 
 Call `logged_session::drain_step(max_pages, force)` between requests.
 It syncs V first. A positive budget limits HDD payload pages. The result
-counts edits, appends, pages and copies. A remap turn sets `remap`.
+counts edits, appends, pages, copies and overlay visits. A remap turn sets `remap`.
 Zero work means wait. Use `force = true` for progress regardless of age
 or stripe fill. A clean ENOSPC also requests pressure relief. Ordinary
 `drain()` ignores retention and never needs copy space.
+
+The default budget and cold target are 64 pages. Wait for that many
+cold pages across the log, capped at the native ticket, and enough to
+finish a stripe. A smaller call budget limits placement. A 30 s cold
+deadline, pressure or an uncertain clock can start a short batch. With
+no dirty pages a metadata prefix can run immediately.
+Use the maximum occupancy of the ring, HDD pages, slots, frames and
+copy reserve. Clean from 70% down to 50%. At 95% include hot pages.
 
 [Dirty selection](../shorafs-dirty-set.md) considers current versions in
 the oldest prefix. Prefer cold, then oldest. Leave trailing deferred
@@ -516,6 +539,13 @@ consumed version. Its first-dirty deadline still holds.
   Accept a missing predecessor only below or at H with the replacement
   covered by R. Comparing its preserved bytes to the stale HDD mapping
   would reject a valid crash image.
+* Track the last modifying LSN per inode, including parents and victims.
+  Save only these visible entries, remove their names together and
+  rewind them to H. Replay the prefix, then restore the entries against
+  the new base. Drop keys last changed at or below the cut. Handle the
+  root separately. Open still walks the namespace. The step test visits
+  two non-root keys then one at 100, 1,000 and 16,383 files (slot limit).
+  Ordered lookups and work on the remaining frames still apply.
 
 One call commits at most one 16 MiB pending group. It may fold the
 pre-bind journal once. It runs one 1 MiB remap quantum per member or
@@ -530,25 +560,16 @@ metadata or extent limits. Device and scheduler latency have no fixed
 upper bound.
 
 Run `shora_tests "write log steps"` and `shora_tests "step cuts"`.
-In the release simulator a one-page turn with 16,384 overwrites read
-1,224,704 log bytes and took 1,143 µs. With two legs, a full pending
+In a release run a one-page turn with 16,384 overwrites read
+1,224,704 log bytes and took 1,120 µs. With two legs, a full pending
 group, 128 maximum-size frames and 16 copies, a one-page turn took
-16,399 µs and 578 simulated events. The same turn took 27,183 µs
-with other filters running. These are samples on a shared host.
+16,018 µs and 566 simulated events. These are samples on a shared host.
 
-For a two-member mirror and one 768 KiB log, issue 800 synced requests
-one simulated millisecond apart. Repeat four hot writes then one
-scattered write. Service every 40 requests and charge a final full
-drain. Member writes include metadata. Extra log writes count CARRY
-bodies, rollover and commit heads. Exclude detach and flushes.
-
-| Service | HDD pages | Member writes | Hot placements | Copies | Extra log writes | Longest hot span (requests) |
-|---|---:|---:|---:|---:|---:|---:|
-| Full | 240 | 412 | 80 | 0 | 0 | 40 |
-| 12-page step | 176 | 430 | 16 | 68 | 104 | 520 |
-
-Retention reduced payload but increased member writes. The extra final
-checkpoint matters. This trace shows no member command saving.
+In the [write-back comparison](../shorafs-logged.md), a 768 KiB log
+and 800 hot and scattered writes took 164 HDD pages and 272 member
+writes at the default budget. The earlier 12-page policy took 176
+pages and 430 writes. Random overwrites used more payload pages with
+the new budget. No RAID+XFS comparison has been made for these traces.
 
 ### Optane layout
 
@@ -950,14 +971,15 @@ operations (`src/fs/staging.cpp:946-959`,
 `include/tau/shora/fs/maintenance.hpp:91-151`).
 
 * Track first dirty time, last user write and a decaying rewrite count
-  per page. A second write within 10 s promotes a page. Batch ordinary
-  pages after 1 s or when a stripe is ready. Keep hot pages until 60 s
-  idle or 30 min since first dirtied, whichever comes first. Sync and
+  per page. A second write within 10 s promotes a page. Use the
+  [cold batch and deadline](#budgeted-drain-stage-4-subset) above.
+  Keep hot pages until 60 s idle or 30 min since first dirtied,
+  whichever comes first. Sync and
   CARRY never refresh age. Persist first-dirty time in page records.
   On clock uncertainty after reboot make unpinned pages eligible.
   Eligibility schedules work, it gives no wall-clock completion bound.
 * Use the higher of ring occupancy and reserved capacity utilization.
-  At 70% start pressure cleaning to 50%, cold and oldest first. At 85%
+  At 70% start pressure cleaning to 50%, cold and oldest first. At 95%
   stop retaining unpinned hot pages. Hard reservation checks override
   timers. Sweep the oldest prefix so cold pages behind a hot one make
   progress. Coalesce only at write-back. Each acknowledged version

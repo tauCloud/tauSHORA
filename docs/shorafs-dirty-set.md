@@ -29,7 +29,7 @@ whole-frame prefix, the occupied pages in the current stripe tail and both
 pressure percentages. A zero result in `through` means wait. Otherwise
 `write` and `carry` partition all current versions through that LSN. Both
 lists can be empty when every version in the prefix is obsolete.
-Readiness considers the entire index so a later stripe or timeout can
+Readiness considers the entire index so a later batch or timeout can
 start a carry-only turn.
 Set `sweep` to advance even without a trigger. Bound a sweep by a fixed
 target and stop there, so copies beyond it cannot circulate within the
@@ -43,7 +43,12 @@ this limit may end on a partial stripe.
   writes. A user write evaluates promotion. A falling count alone
   never ends retention. Idle time or maximum age makes a hot page
   eligible even while it remains in the hot placement group.
-* A stripe of cold pages, a deadline or pressure wakes the writer. Use
+* Wait for enough cold pages to finish the tail and reach `batch_pages`
+  (capped at the ticket size). Both thresholds count the same backlog.
+  A smaller turn budget must still cover the tail. The standalone
+  default of one page leaves stripe fill in control. The log session
+  [uses 64 pages and a 30 s deadline](shorafs-logged.md).
+* A deadline or pressure can start a smaller batch. Use
   the greater of ring and reservation use. Cleaning starts at the high
   watermark and stops at or below the low one. At critical pressure,
   on explicit drain or with an uncertain clock all unpinned pages qualify.
@@ -144,7 +149,7 @@ maximum number of distinct dirty pages.
 | mixed | age | 151,990,272 | 417 | 600,875,008 | 64,004,096 | 1,714,480 | 3,399,680 | 186 |
 | mixed | hot | 133,926,912 | 387 | 639,852,544 | 102,981,632 | 1,810,000 | 3,522,560 | 191 |
 
-## Starting policy
+## Standalone simulation policy
 
 For a rewrite-heavy workload start with promotion on the second write
 within 10 s, a 60 s decay interval, 60 s idle and a 30 min first-dirty
@@ -155,9 +160,9 @@ cost of 38,977,536 extra log bytes.
 
 For independent uniform writes use age batching. Retention saved only
 225,280 HDD bytes for 217,989,120 more log bytes. For new files batching
-alone gave the entire command reduction. Start with a 1 s cold timeout
-or a ready stripe, using the array's stripe width and ticket limit. Here
-they were 32 and 256 pages. Servicing every 32 writes instead of 128
+alone gave the entire command reduction. This simulation used a 1 s
+cold timeout or a ready stripe, with 32 pages per stripe and a 256-page
+ticket. Servicing every 32 writes instead of 128
 raised the create count from 512 to 2,048 commands.
 
 On Zipf, hot retention saved 84,037,632 HDD bytes but raised commands
@@ -168,9 +173,9 @@ and the circular trace still needed one command. Reducing the idle
 limit to 1 s alone gave 127,909,888 HDD bytes and 295,591,936 carry
 bytes on Zipf.
 
-Keep the proposed 70% start, 50% stop and 85% critical watermarks for
-initial testing. These traces do not establish optimal watermarks, the
-30 min limit or sustainable device rates.
+The simulated watermarks were 70% start, 50% stop and 85% critical.
+These traces omit native checkpoint costs. See the
+[logged session measurements](shorafs-logged.md) for its defaults.
 
 ## Reproduction
 

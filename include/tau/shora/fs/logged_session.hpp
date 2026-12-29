@@ -15,6 +15,7 @@ public:
     using attribute_change = shora_fs::attribute_change;
     static constexpr auto root = shora_fs::root;
     static constexpr std::size_t inline_limit = 64_KiB;
+    static constexpr std::size_t batch_pages = 64;
     enum class mode
     {
         writable,
@@ -56,12 +57,14 @@ public:
         std::uint64_t edits = 0, appends = 0, pages = 0;
         std::uint64_t carried = 0;
         bool remap = false;
+        // Non-root overlay keys rewound and live inodes rebased by a step.
+        std::uint64_t rewound = 0, rebased = 0;
     };
 
     // Commit pending requests. Service at most one remap quantum or
     // one verified edit with at most max_pages HDD pages. A zero result
     // means idle. Force ignores batching and heat, including after ENOSPC.
-    drain_result drain_step(std::size_t max_pages, bool force = false);
+    drain_result drain_step(std::size_t max_pages = batch_pages, bool force = false);
 
     // Commit the visible cut and install it in verified native batches.
     // Release consumed frames after each verified checkpoint. Stay bound.
@@ -75,6 +78,7 @@ public:
     {
         std::uint64_t visible = 0, committed = 0, applied = 0, next_inode = 0;
         std::uint64_t free_slots = 0, free_pages = 0, free_frames = 0;
+        std::uint64_t reserved_pages = 0, reserved_copies = 0;
     };
 
     statistics stats() const;

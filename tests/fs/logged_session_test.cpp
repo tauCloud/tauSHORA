@@ -1021,10 +1021,102 @@ void interrupted_verification()
     check(!wl::inspect(disk.binding, before.devices()).selected.floor.lsn, "released damaged append");
 }
 
+// An intact predecessor on a lagging member does not prove that it
+// received the new CoW pages. Never fill in just its missing certificate.
+void stale_replica()
+{
+    const images disk(false);
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        fs.write(2, 0, byte_buffer(1, 44));
+        fs.drain();
+        fs.rename("base", "new");
+        fs.sync();
+    }
+    const images prior(disk, policy::drop_all);
+    std::vector<std::uint64_t> pages;
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        disk.rig.metadata.simulated[1]->observe_write = [&](auto at, auto size)
+        {
+            for (auto end = at + size; at >= checkpoint_store::media_size && at < end; at += 4096)
+            {
+                pages.push_back(at);
+            }
+        };
+        fs.drain();
+        disk.rig.metadata.simulated[1]->observe_write = {};
+    }
+    auto mixed = disk.members();
+    mixed.metadata[1] = prior.members().metadata[1];
+    rejects([&] { session(mixed, "vol", prior.devices(), mode::writable); });
+    check(wl::inspect(disk.binding, prior.devices()).selected.floor.lsn == 1, "released with a stale replica");
+    // The slots of the new pages can also hold nothing valid at all.
+    check(!pages.empty(), "no new metadata pages");
+    for (const auto at : pages)
+    {
+        prior.rig.metadata.media[1]->corrupt(at + 100);
+    }
+    rejects([&] { session(mixed, "vol", prior.devices(), mode::writable); });
+    check(wl::inspect(disk.binding, prior.devices()).selected.floor.lsn == 1, "released with a damaged replica");
+    for (unsigned missing = 0; missing < 2; ++missing)
+    {
+        auto group = disk.members();
+        group.metadata.erase(group.metadata.begin() + missing);
+        group.data.erase(group.data.begin() + missing);
+        fails(errc::unsupported, [&] { checkpoint_store::assemble(group.metadata, false); });
+        const session fs(group, "vol", disk.devices(), mode::read_only);
+        check(fs.lookup("new") && fs.read(2, 0, 1) == byte_buffer(1, 44), "lost inline certificate");
+    }
+}
+
+// A large v9 directory cannot fit in a certificate. Check the original
+// preparation and invalidation path too, including a damaged shard at F.
+void large_root()
+{
+    constexpr unsigned zones = 26000;
+    v9_rig rig({raid_layout::mirror, 2}, zones + 4, 128_MiB, {4096, 8, 8, 0, 0});
+    {
+        array_options options{};
+        options.journal_bytes = 4_MiB;
+        auto array = rig.create(zones, 4096, options);
+        array->create_volume("vol", 5);
+        const shora_fs fs(*array, "vol", shora_fs::mode::format, 32, 3);
+    }
+    rig.restart();
+    const zoned_file_set members{rig.metadata.devices, rig.devices};
+    const auto leg =
+        std::make_shared<memory_device>(std::make_shared<media_image>("log", 256_KiB), rig.metadata.scheduler);
+    const wl::devices logs{leg, nullptr};
+    const auto binding = fence::bind(members, "vol", logs, fence::mode::single);
+    std::uint64_t preparation = 0;
+    {
+        session fs(members, "vol", logs, mode::writable);
+        const auto ino = fs.create("file").ino;
+        fs.drain();
+        fs.write(ino, 0, byte_buffer(1, 42));
+        fs.sync();
+        rig.metadata.simulated.front()->observe_write = [&](auto at, auto)
+        {
+            if (at < checkpoint_store::media_size && at % checkpoint_store::bank_size == 4096)
+            {
+                preparation = at;
+            }
+        };
+        check(fs.drain_step(1, true).pages == 1 && preparation, "missing large-root preparation");
+    }
+    const auto end = wl::inspect(binding, logs).selected;
+    auto& replica = *rig.metadata.media.front();
+    replica.corrupt(preparation + 200);
+    rejects([&] { session(members, "vol", logs, mode::writable); });
+    check(wl::inspect(binding, logs).selected == end, "repaired over missing preparation");
+    replica.corrupt(preparation + 200);
+    fence::detach(members, "vol", logs);
+}
+
 // Every member write of a drain silently stores one flipped bit, first
-// while the session runs and then after a cut just before F moves. Only
-// a write that the same drain replaces may pass. The log keeps all
-// acknowledged writes until every remaining byte is known to be intact.
+// while the session runs and then after a cut just before F moves.
+// No write in this self-contained checkpoint replaces another.
 void silent_damage(std::size_t length, raid_config config, std::uint32_t sector)
 {
     images base(false, 256_KiB, 128, config, sector, 32, 2);
@@ -1051,7 +1143,7 @@ void silent_damage(std::size_t length, raid_config config, std::uint32_t sector)
     {
         std::size_t event, member;
         std::uint64_t offset;
-        bool data, replaced;
+        bool data;
     };
 
     std::vector<target> targets;
@@ -1080,20 +1172,22 @@ void silent_damage(std::size_t length, raid_config config, std::uint32_t sector)
                 {i,
                  static_cast<std::size_t>(event[5] - '0'),
                  std::stoull(std::string(event.substr(colon + 1))),
-                 trace[i - 1].ends_with(":advance-wp"),
-                 false}
+                 trace[i - 1].ends_with(":advance-wp")}
             );
         }
     }
-    for (auto& a : targets)
+    check(release && !targets.empty(), "missing drain writes");
+    for (const auto& t : targets)
     {
-        a.replaced = std::ranges::any_of(
-            targets,
-            [&](const auto& b)
-            { return b.event > a.event && b.member == a.member && b.offset == a.offset && b.data == a.data; }
+        check(
+            std::ranges::none_of(
+                targets,
+                [&](const auto& b)
+                { return b.event > t.event && b.member == t.member && b.offset == t.offset && b.data == t.data; }
+            ),
+            "redundant certificate invalidation"
         );
     }
-    check(release && std::ranges::count(targets, true, &target::replaced) == config.members, "unexpected drain writes");
 
     for (const auto& t : targets)
     {
@@ -1104,12 +1198,6 @@ void silent_damage(std::size_t length, raid_config config, std::uint32_t sector)
                 auto fs = open(disk);
                 auto& device = t.data ? disk.rig.simulated[t.member]->data : *disk.rig.metadata.simulated[t.member];
                 device.silent = v9_device::damage{t.event, byte};
-                if (t.replaced)
-                {
-                    fs->drain();
-                    fs->audit();
-                    continue;
-                }
                 rejects([&] { fs->drain(); });
                 fails(errc::io, [&] { fs->sync(); });
             }
@@ -1134,10 +1222,6 @@ void silent_damage(std::size_t length, raid_config config, std::uint32_t sector)
     std::size_t refused = 0;
     for (const auto& t : targets)
     {
-        if (t.replaced)
-        {
-            continue;
-        }
         const images disk(cut, policy::drop_all);
         (t.data ? disk.rig.media : disk.rig.metadata.media)[t.member]->corrupt(t.offset + 200);
         // The pack and the native root are checked on every member and
@@ -1171,7 +1255,7 @@ void silent_damage(std::size_t length, raid_config config, std::uint32_t sector)
     // Three pages precede this pack in its zone.
     const bool tail = (12_KiB + (length + 4095) / 4096 * 4096) % (config.data_members() * std::size_t{sector});
     const std::size_t data = std::ranges::count(targets, true, &target::data) ? 1 : 0;
-    check(refused == config.members * (1 + data + tail), "missed a damaged part of the pack");
+    check(refused == config.members * (data + tail), "missed a damaged part of the pack");
     open(cut);
     check(floor(cut) == m.lsn, "writable open left the floor behind");
     fence::detach(cut.members(), "vol", cut.devices());
@@ -1428,6 +1512,167 @@ void finish(images& disk, const model& acknowledged, const model& pending, bool 
     ordinary(cold, pending);
 }
 
+// A restart replays the suffix with every zone closed. It can select
+// a larger span, but the charges and the slot and frame credits must agree.
+void check_credits(const images& disk, const session& fs)
+{
+    const auto live = fs.stats();
+    const auto cold = session(disk.members(), "vol", disk.devices(), mode::read_only).stats();
+    check(
+        live.applied == cold.applied && live.visible == cold.visible && live.free_frames == cold.free_frames
+            && live.free_slots == cold.free_slots && live.free_pages <= cold.free_pages
+            && live.reserved_pages == cold.reserved_pages && live.reserved_copies == cold.reserved_copies,
+        "a step changed the credits"
+    );
+}
+
+void step_namespace()
+{
+    const images disk(false, 96_MiB, 256, {raid_layout::mirror, 2}, 4096, 2200);
+    session fs(disk.members(), "vol", disk.devices(), mode::writable);
+    const auto limit = 1 + fs.stats().free_slots / 2;
+    check(limit == 16383, "not at the slot pair limit");
+    std::uint64_t files = 1;
+    for (const auto target : std::array<std::uint64_t, 3>{100, 1000, limit})
+    {
+        while (files < target)
+        {
+            fs.create(std::to_string(++files));
+        }
+        fs.drain();
+        if (target == limit)
+        {
+            fails(errc::no_space, [&] { fs.create("overflow"); });
+        }
+        // Metadata-only frames fit even at the slot ceiling. Cut just
+        // before a change to a different file, then consume the suffix.
+        for (unsigned i = 0; i < 128; ++i)
+        {
+            fs.set_attributes(2, {});
+        }
+        fs.set_attributes(3, {});
+        const auto first = fs.drain_step(1, true);
+        check(first.edits && first.rewound == 2 && first.rebased == 2, "step visited unrelated inodes");
+        check_credits(disk, fs);
+        const auto last = fs.drain_step(1, true);
+        check(last.edits && last.rewound == 1 && last.rebased == 1, "step retained historical touches");
+        check(fs.list().size() == files && fs.stats().applied == fs.stats().visible, "lost untouched names");
+        std::cout << files << " files, rewind/rebase " << first.rewound << '/' << first.rebased << " then "
+                  << last.rewound << '/' << last.rebased << '\n';
+    }
+}
+
+// Cross the batch threshold with a hot predecessor. A later file edit
+// and a replacement belong to the suffix, even though both are visible.
+void batch_cuts(bool mirror)
+{
+    const images disk(mirror, 2_MiB, 256, {raid_layout::mirror, 2}, 4096, 256);
+    history start(disk);
+    auto& m = start.cuts.front();
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return 101 + m.lsn; });
+        fs.mkdir("d");
+        m.add("d", 1, true, {0, 0, 0700});
+        fs.create("source");
+        m.add("source", 1, false, {0, 0, 0600});
+        fs.create("victim", 3);
+        m.add("victim", 3, false, {0, 0, 0600});
+        for (unsigned i = 0; i < 2; ++i)
+        {
+            fs.write(2, 0, byte_buffer(1, 55));
+            m.write(2, 0, {55});
+        }
+        for (unsigned i = 0; i < 64; ++i)
+        {
+            const byte_buffer data(4096, static_cast<std::uint8_t>(i));
+            fs.write(4, i * 4_KiB, data);
+            m.write(4, i * 4_KiB, data);
+            if (i == 62)
+            {
+                check(!fs.drain_step().edits, "short batch paid for a checkpoint");
+                check_credits(disk, fs);
+            }
+        }
+        fs.write(2, 8192, byte_buffer(1, 71));
+        m.write(2, 8192, {71});
+        fs.rename("source", "victim", 1, 3);
+        m.move(4, 3, "victim");
+        fs.create("source");
+        m.add("source", 1, false, {0, 0, 0600});
+        fs.sync();
+    }
+    start.ack = m.lsn;
+    auto copy = m;
+    ++copy.lsn;
+    start.cuts.push_back(copy);
+    auto run = [](images& live, history& want)
+    {
+        session fs(live.members(), "vol", live.devices(), mode::writable, {}, [] { return 1000; });
+        const auto step = fs.drain_step();
+        check(step.pages == 64 && step.carried == 1 && fs.stats().applied == want.ack - 3, "wrong cold batch");
+        want.cuts.back().verify(fs);
+        check_credits(live, fs);
+    };
+    images control(disk, policy::drop_all);
+    run(control, start);
+    const auto events = control.rig.metadata.scheduler->events;
+    std::cout << events << " batch sites, " << events * 16 << " images\n";
+    enumerate(
+        disk,
+        start,
+        events,
+        run,
+        [](images& cold, const history& want)
+        {
+            auto final = want.cuts.front();
+            {
+                session fs(cold.members(), "vol", cold.devices(), mode::writable);
+                want.verify(fs);
+                final.lsn = fs.stats().committed;
+                fs.drain();
+                final.verify(fs);
+            }
+            fence::detach(cold.members(), "vol", cold.devices());
+            ordinary(cold, final);
+        }
+    );
+}
+
+// The tiny rings in random_steps force pressure first. Give a random
+// stream room to cross the cold target and compare every selected cut.
+void random_batches()
+{
+    const images disk(true, 4_MiB, 512, {raid_layout::mirror, 2}, 4096, 512);
+    model m(disk);
+    std::mt19937 rng(47); // NOLINT(bugprone-random-generator-seed) Reproducible trace.
+    unsigned batches = 0;
+    unsigned waits = 0;
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return 101 + m.lsn; });
+        for (unsigned i = 0; i < 600; ++i)
+        {
+            const auto offset = rng() % 256 * 4096;
+            const byte_buffer value(1 + rng() % 4096, static_cast<std::uint8_t>(i));
+            fs.write(2, offset, value);
+            m.write(2, offset, value);
+            if (i % 20 == 19)
+            {
+                const auto step = fs.drain_step();
+                m.lsn += step.carried;
+                batches += step.pages == 64;
+                waits += !step.edits;
+                m.verify(fs);
+                check_credits(disk, fs);
+            }
+        }
+        check(batches && waits, "random stream missed cold batching");
+        fs.drain();
+        m.verify(fs);
+    }
+    fence::detach(disk.members(), "vol", disk.devices());
+    ordinary(disk, m);
+}
+
 // Independently timestamp user requests. Internal copies advance the
 // media sequence, but must not change any visible byte or timestamp.
 void random_steps(bool mirror)
@@ -1457,15 +1702,7 @@ void random_steps(bool mirror)
             m.lsn += result.carried;
             carried += result.carried;
             m.verify(fs);
-            // Rebased credits must match an independent replay. That one
-            // finds every zone closed and may choose an emptier one.
-            const auto live = fs.stats();
-            const auto cold = session(disk.members(), "vol", disk.devices(), mode::read_only).stats();
-            check(
-                live.applied == cold.applied && live.visible == cold.visible && live.free_frames == cold.free_frames
-                    && live.free_slots == cold.free_slots && live.free_pages <= cold.free_pages,
-                "a step changed the credits"
-            );
+            check_credits(disk, fs);
         };
         for (unsigned i = 0; i < 16; ++i)
         {
@@ -1554,7 +1791,8 @@ void partial_stripes()
     const images disk(false, 192_KiB, 128, {raid_layout::raid5, 4}, 512, 32, 2, 0, false, 2048);
     model m(disk);
     {
-        session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return 101 + m.lsn; });
+        std::int64_t delay = 0;
+        session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return 101 + m.lsn + delay; });
         // The initial file occupies two pages. Three pages fill two
         // physical stripes. Start the next stripe on a forced turn.
         for (unsigned i = 0; i < 4; ++i)
@@ -1563,12 +1801,52 @@ void partial_stripes()
             fs.write(2, i * 8_KiB, value);
             m.write(2, i * 8_KiB, value);
             constexpr std::array<unsigned, 4> expected{1, 1, 0, 2};
+            delay = i == 0 || i == 3 ? 30'000'000'000 : 0;
             check(fs.drain_step(2, i == 1).pages == expected[i], "misaligned stripe budget");
+            delay = 0;
             m.verify(fs);
         }
     }
     fence::detach(disk.members(), "vol", disk.devices());
     ordinary(disk, m);
+}
+
+// Isolate the high watermark for each short resource. With a roomy
+// ring and arena the same request rate should hit the age limit first.
+void batch_triggers()
+{
+    auto run = [](std::size_t bytes, std::uint64_t capacity, std::uint32_t arena)
+    {
+        const images disk(false, bytes, capacity, {raid_layout::mirror, 2}, 4096, arena);
+        std::int64_t now = 0;
+        session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return now; });
+        const auto start = fs.stats();
+        const auto ring = disk.binding.segment_bytes * disk.binding.segments;
+        for (unsigned count = 1; count <= 30; ++count)
+        {
+            fs.write(2, count * 8_KiB, byte_buffer(4096, 42));
+            fs.sync();
+            const auto head = wl::inspect(disk.binding, disk.devices()).selected;
+            const bool high = count * 100ULL >= 70 * start.free_pages || count * 2500ULL >= 70 * start.free_slots
+                              || head.committed.end * 100 >= 70 * ring;
+            const auto step = fs.drain_step();
+            if (high)
+            {
+                check(count < 30 && step.pages == count, "ignored early pressure");
+                check_credits(disk, fs);
+                return count;
+            }
+            check(!step.edits, "premature short batch");
+            now += 1'000'000'000;
+        }
+        check(fs.drain_step().pages == 30, "cold timeout failed to batch");
+        check_credits(disk, fs);
+        return 30U;
+    };
+    check(run(128_KiB, 512, 256) < 30, "missing ring pressure");
+    check(run(4_MiB, 16, 256) < 30, "missing page pressure");
+    check(run(4_MiB, 512, 32) < 30, "missing slot pressure");
+    check(run(4_MiB, 512, 256) == 30, "missing age trigger");
 }
 
 void step_age()
@@ -1583,6 +1861,9 @@ void step_age()
         fs.write(2, 2, byte_buffer(1, 18));
         check(!fs.drain_step(1).edits, "early hot placement");
         fs.write(2, 20_KiB, byte_buffer(1, 9));
+        now = 30'999'999'999;
+        check(!fs.drain_step(1).edits, "one stripe triggered a checkpoint");
+        ++now;
         const auto result = fs.drain_step(1);
         check(result.pages == 1 && result.carried == 1 && fs.stats().applied == 3, "failed cold selection");
     }
@@ -1608,9 +1889,12 @@ void step_age()
         {
             now += 10000000000;
             fs.write(2, 0, byte_buffer(1, 55));
-            if (i && i % 5 == 0)
+            if (i % 5 == 2)
             {
                 fs.write(2, 20_KiB, byte_buffer(1, 44));
+            }
+            if (i && i % 5 == 0)
+            {
                 const auto result = fs.drain_step(2);
                 check(result.pages == (i == 180 ? 2U : 1U), "wrong first-dirty deadline");
             }
@@ -1703,8 +1987,9 @@ void backlog_step()
     check(fs.read(2, 0, 4096) == byte_buffer(4096, 255), "lost hot data after prefix step");
 }
 
-void step_measurement(bool retain)
+std::ptrdiff_t step_measurement(std::size_t budget)
 {
+    const bool retain = budget != 0;
     const images disk(false, 768_KiB, 256, {raid_layout::mirror, 2}, 4096, 160);
     model m(disk);
     const auto& trace = disk.rig.metadata.scheduler->trace;
@@ -1725,7 +2010,7 @@ void step_measurement(bool retain)
         {
             const auto before = trace.size();
             const auto start = std::chrono::steady_clock::now();
-            const auto result = step ? fs.drain_step(12) : fs.drain();
+            const auto result = step ? fs.drain_step(budget) : fs.drain();
             const auto elapsed =
                 std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() - start);
             if (step == retain)
@@ -1771,6 +2056,7 @@ void step_measurement(bool retain)
                 }
             );
             m.verify(fs);
+            check_credits(disk, fs);
         };
         for (unsigned round = 0; round < 20; ++round)
         {
@@ -1800,15 +2086,16 @@ void step_measurement(bool retain)
                    && (event.find(":write:") != std::string::npos || event.find(":fua:") != std::string::npos);
         }
     );
-    std::cout << (retain ? "step" : "full") << ": " << pages << " HDD pages, " << members << " member writes, "
-              << copies << " CARRY, " << log_writes << " extra log writes, " << intervals << " hot placements, longest "
+    std::cout << "budget " << budget << ", " << pages << " HDD pages, " << members << " member writes, " << copies
+              << " CARRY, " << log_writes << " extra log writes, " << intervals << " hot placements, longest "
               << longest << " requests, max " << max_events << " events, " << max_us << " us\n";
     check(
-        retain ? pages < 240 && longest > 40 && copies : pages == 240 && longest == 40 && !copies,
+        retain ? pages == 164 && intervals == 4 && longest == 800 && copies : pages == 240 && longest == 40 && !copies,
         "no hot retention"
     );
     fence::detach(disk.members(), "vol", disk.devices());
     ordinary(disk, m);
+    return members;
 }
 
 // An unaligned maximum inline request spans 17 pages. With a one-page
@@ -2044,10 +2331,12 @@ void step_cuts(bool mirror, bool tight)
     start.cuts.push_back(copy);
     auto run = [](images& live, history& want)
     {
-        session fs(live.members(), "vol", live.devices(), mode::writable, {}, [&] { return 101 + want.ack; });
+        auto now = 101 + static_cast<std::int64_t>(want.ack);
+        session fs(live.members(), "vol", live.devices(), mode::writable, {}, [&] { return now; });
         if (want.cuts.size() == 3)
         {
             fs.set_attributes(2, {});
+            now += 30'000'000'000;
         }
         const auto step = fs.drain_step(1);
         check(step.carried == 1 && step.pages == 1 && step.edits == 1, "expected one copy and one placement");
@@ -2105,10 +2394,16 @@ void logged_step_tests()
 {
     if (!per_request_durability)
     {
+        stale_replica();
+        large_root();
+        step_namespace();
+        random_batches();
         backlog_step();
-        step_measurement(false);
-        step_measurement(true);
+        const auto full = step_measurement(0);
+        check(step_measurement(12) < full, "narrow steps increased member writes");
+        check(step_measurement(session::batch_pages) < full, "default steps increased member writes");
         partial_stripes();
+        batch_triggers();
         step_age();
         widest_step();
         bad_copy();
@@ -2126,6 +2421,7 @@ void logged_step_cuts(bool mirror)
 {
     if (!per_request_durability)
     {
+        batch_cuts(mirror);
         step_cuts(mirror, false);
         step_cuts(mirror, true);
     }

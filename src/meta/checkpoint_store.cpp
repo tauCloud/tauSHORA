@@ -259,7 +259,8 @@ byte_buffer encode_descriptor(const store_descriptor& d)
     e.u32(d.config.members);
     e.u64(d.sequence);
     e.u64(d.sequence - 1);
-    e.u64(!d.fence.empty() ? 9U : !d.receipt.empty() ? 17U : d.inline_payload ? 3U : 1U);
+    const auto features = d.inline_payload ? 3U : 1U;
+    e.u64(!d.fence.empty() ? features | 8U : !d.receipt.empty() ? 17U : features);
     for (const auto& m : d.members)
     {
         e.string(m);
@@ -333,7 +334,7 @@ store_descriptor decode_descriptor(const byte_buffer& bytes, bool allow_log = tr
     auto features = r.u64();
     // Old readers propagate unsupported from either bank, even before
     // selection. Keep this check ahead of any recoverable decode error.
-    const bool fenced = features == 9;
+    const bool fenced = features == 9 || features == 11;
     const bool detached = features == 17;
     if (detached)
     {
@@ -342,7 +343,7 @@ store_descriptor decode_descriptor(const byte_buffer& bytes, bool allow_log = tr
     if (fenced)
     {
         require(allow_log, errc::unsupported, "shoraFS write log required. Finish offline bind or detach before use");
-        features = 1;
+        features -= 8;
     }
     require(features == 1 || features == 3, errc::unsupported, "unsupported checkpoint descriptor features");
     require(!d.pool.empty() && d.pool.size() <= 128, errc::corrupt, "invalid pool identity");
@@ -771,7 +772,10 @@ void checkpoint_store::commit_image(std::span<const std::uint8_t> payload, const
     auto cert = certificate(descriptor);
     // A whole protected root that fits in the certificate sector needs no
     // separate prepared shard. Torn copies fail the outer frame checksum.
-    if (!transition && !checkpoint_pages_.empty() && cert.size() + sizeof(std::uint32_t) + payload.size() <= page_size)
+    // Native edits can carry a fence too. Offline bind and detach still
+    // prepare both banks. Neither the pages nor their checks move.
+    if (d.receipt.empty() && !checkpoint_pages_.empty()
+        && cert.size() + sizeof(std::uint32_t) + payload.size() <= page_size)
     {
         d.inline_payload.emplace(payload.begin(), payload.end());
         descriptor = encode_descriptor(d);
@@ -910,7 +914,7 @@ void checkpoint_store::commit_image(std::span<const std::uint8_t> payload, const
             transfer_runs(io(), devices, runs, times, *members);
             timer.lap();
         }
-        if (transition)
+        if (transition && !d.inline_payload)
         {
             // A retry can finish this certificate phase only if every
             // shard was prepared under the identical descriptor.
@@ -1199,7 +1203,8 @@ void checkpoint_store::verify_bound_predecessor(const byte_buffer& fence) const
     for (std::uint32_t i = 0; i < devices.size(); ++i)
     {
         require(
-            read_certificate(*devices[i], bank, true) == raw && read_shard(*devices[i], raw, i, prior),
+            read_certificate(*devices[i], bank, true) == raw
+                && (prior.inline_payload || read_shard(*devices[i], raw, i, prior)),
             errc::corrupt,
             "incomplete bound predecessor"
         );
