@@ -1018,6 +1018,163 @@ void interrupted_verification()
     check(!wl::inspect(disk.binding, before.devices()).selected.floor.lsn, "released damaged append");
 }
 
+// Every member write of a drain silently stores one flipped bit, first
+// while the session runs and then after a cut just before F moves. Only
+// a write that the same drain replaces may pass. The log keeps all
+// acknowledged writes until every remaining byte is known to be intact.
+void silent_damage(std::size_t length, raid_config config, std::uint32_t sector)
+{
+    images base(false, 256_KiB, 128, config, sector, 32, 2);
+    model m(base);
+    {
+        session fs(base.members(), "vol", base.devices(), mode::writable, {}, [&] { return 101 + m.lsn; });
+        fs.write(2, 4096, byte_buffer(700, 3));
+        m.write(2, 4096, byte_buffer(700, 3));
+        fs.drain();
+        fs.create("new");
+        m.add("new", 1, false, {0, 0, 0600});
+        fs.write(3, 0, byte_buffer(length, 9));
+        m.write(3, 0, byte_buffer(length, 9));
+        fs.sync();
+    }
+    const images start(base, policy::drop_all);
+    const auto floor = [](const images& disk) { return wl::inspect(disk.binding, disk.devices()).selected.floor.lsn; };
+    const auto before = floor(start);
+    check(before < m.lsn, "nothing left to drain");
+    auto open = [](const images& disk)
+    { return std::make_unique<session>(disk.members(), "vol", disk.devices(), mode::writable); };
+
+    struct target
+    {
+        std::size_t event, member;
+        std::uint64_t offset;
+        bool data, replaced;
+    };
+
+    std::vector<target> targets;
+    std::size_t release = 0;
+    {
+        const images control(start, policy::drop_all);
+        auto fs = open(control);
+        const auto& trace = control.rig.metadata.scheduler->trace;
+        const auto first = trace.size();
+        fs->drain();
+        for (auto i = first; i < trace.size(); ++i)
+        {
+            const std::string_view event(trace[i]);
+            if (event.starts_with("log-0:fua:") && !release)
+            {
+                release = i;
+            }
+            const auto colon = event.rfind(':');
+            const bool writes =
+                event.find(":write:") != std::string_view::npos || event.find(":fua:") != std::string_view::npos;
+            if (!event.starts_with("disk-") || !writes)
+            {
+                continue;
+            }
+            targets.push_back(
+                {i,
+                 static_cast<std::size_t>(event[5] - '0'),
+                 std::stoull(std::string(event.substr(colon + 1))),
+                 trace[i - 1].ends_with(":advance-wp"),
+                 false}
+            );
+        }
+    }
+    for (auto& a : targets)
+    {
+        a.replaced = std::ranges::any_of(
+            targets,
+            [&](const auto& b)
+            { return b.event > a.event && b.member == a.member && b.offset == a.offset && b.data == a.data; }
+        );
+    }
+    check(release && std::ranges::count(targets, true, &target::replaced) == config.members, "unexpected drain writes");
+
+    for (const auto& t : targets)
+    {
+        for (const std::size_t byte : {0, 200})
+        {
+            const images disk(start, policy::drop_all);
+            {
+                auto fs = open(disk);
+                auto& device = t.data ? disk.rig.simulated[t.member]->data : *disk.rig.metadata.simulated[t.member];
+                device.silent = v9_device::damage{t.event, byte};
+                if (t.replaced)
+                {
+                    fs->drain();
+                    fs->audit();
+                    continue;
+                }
+                rejects([&] { fs->drain(); });
+                fails(errc::io, [&] { fs->sync(); });
+            }
+            check(floor(disk) == before, "released log space above a damaged write");
+            m.verify(session(disk.members(), "vol", disk.devices(), mode::read_only));
+        }
+    }
+
+    const images live(start, policy::drop_all);
+    try
+    {
+        auto fs = open(live);
+        live.rig.metadata.scheduler->plan = fault_plan{release, fault_kind::crash_before};
+        fs->drain();
+        check(false, "missed floor cut");
+    }
+    catch (const power_cut_event&)
+    {
+    }
+    const images cut(live, policy::drop_all);
+    rejects([&] { fence::detach(cut.members(), "vol", cut.devices()); });
+    std::size_t refused = 0;
+    for (const auto& t : targets)
+    {
+        if (t.replaced)
+        {
+            continue;
+        }
+        const images disk(cut, policy::drop_all);
+        (t.data ? disk.rig.media : disk.rig.metadata.media)[t.member]->corrupt(t.offset + 200);
+        // The pack and the native root are checked on every member and
+        // certificates are completed. The commit already compared all
+        // copies of an index or journal page, so opening uses a good one
+        // and leaves the damaged one to the full audit.
+        try
+        {
+            open(disk);
+        }
+        catch (const error&)
+        {
+            ++refused;
+            check(floor(disk) == before, "released log space above a damaged checkpoint");
+            m.verify(session(disk.members(), "vol", disk.devices(), mode::read_only));
+            continue;
+        }
+        check(!t.data && t.offset != 4096, "missed a damaged shard");
+        auto audit = [&] { open(disk)->audit(); };
+        if (t.offset)
+        {
+            rejects(audit);
+            rejects([&] { fence::detach(disk.members(), "vol", disk.devices()); });
+        }
+        else
+        {
+            audit();
+        }
+        m.verify(session(disk.members(), "vol", disk.devices(), mode::read_only));
+    }
+    // Three pages precede this pack in its zone.
+    const bool tail = (12_KiB + (length + 4095) / 4096 * 4096) % (config.data_members() * std::size_t{sector});
+    const std::size_t data = std::ranges::count(targets, true, &target::data) ? 1 : 0;
+    check(refused == config.members * (1 + data + tail), "missed a damaged part of the pack");
+    open(cut);
+    check(floor(cut) == m.lsn, "writable open left the floor behind");
+    fence::detach(cut.members(), "vol", cut.devices());
+    ordinary(cut, m);
+}
+
 void mixed_writes()
 {
     const images disk(false, 768_KiB, 256, {raid_layout::mirror, 2}, 4096, 160);
@@ -1279,6 +1436,12 @@ void logged_drain_tests()
     read_cost(2048);
     delayed_damage();
     interrupted_verification();
+    for (const std::size_t length : {1U, 4097U, 21504U})
+    {
+        silent_damage(length, {raid_layout::mirror, 2}, 512);
+        silent_damage(length, {raid_layout::raid5, 3}, 4096);
+        silent_damage(length, {raid_layout::raid6, 5}, 4096);
+    }
     mixed_writes();
     for (bool mirror : {false, true})
     {

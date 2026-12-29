@@ -158,6 +158,13 @@ class v9_device final : public storage_device
         const std::scoped_lock lock(scheduler_->mutex);
         image_->bounds(offset, data.size());
         const auto fault = begin((fua ? ":fua:" : ":write:") + std::to_string(offset));
+        byte_buffer damaged;
+        if (silent && silent->event + 1 == scheduler_->events)
+        {
+            damaged.assign(data.begin(), data.end());
+            damaged[silent->byte % damaged.size()] ^= 1;
+            data = damaged;
+        }
         write_bytes += data.size();
         if (fua)
         {
@@ -197,6 +204,14 @@ class v9_device final : public storage_device
 public:
     mutable std::uint64_t read_bytes = 0, reads = 0;
     std::uint64_t write_bytes = 0;
+
+    // The device reports success for this write but stores a flipped bit.
+    struct damage
+    {
+        std::size_t event = 0, byte = 0;
+    };
+
+    std::optional<damage> silent{};
 
     v9_device(std::shared_ptr<v9_media> image, std::shared_ptr<simulation_scheduler> scheduler)
         : image_(std::move(image))

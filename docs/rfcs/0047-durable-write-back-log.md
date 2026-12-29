@@ -431,6 +431,10 @@ refer to a clean base page. Verify its prefix and zero suffix.
   predecessor, every preparation and the selected graph. If F trails H,
   writable recovery checks the still-protected chain and repeats the
   last pack check before completing certificates and publishing F.
+  That check covers every shard and tail copy of the pack. The commit
+  already compared all copies of index, map and journal pages before the
+  certificates, so recovery needs one good copy of each. A copy damaged
+  later is left to `audit()` and detach, which both report it.
   The coordinates are needed because the consumed logical frames do
   not identify their HDD placement. At most one batch can await release.
   Remap advanced physical pointers before resuming appends.
