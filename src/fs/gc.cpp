@@ -1,3 +1,4 @@
+#include "history.hpp"
 #include "staging.hpp"
 
 #include <algorithm>
@@ -114,6 +115,10 @@ std::vector<std::uint64_t> shora_fs::live_sectors(evacuation_hints* next) const
             audit.live.at(run.lba / zone_length_) += run.physical() / array_.block_size();
         }
     }
+    if (catalogue_)
+    {
+        audit_keeps(audit.live);
+    }
     if (next)
     {
         audit.finish();
@@ -204,6 +209,7 @@ shora_fs::statistics shora_fs::stats() const
     {
         history_usage(result, zones);
     }
+    result.used = result.live + result.kept_history;
     for (const auto& z : zones)
     {
         result.capacity += z.capacity * array_.block_size();
@@ -213,7 +219,7 @@ shora_fs::statistics shora_fs::stats() const
     {
         auto zone = zones.front().capacity * array_.block_size();
         result.reserve =
-            std::min(result.capacity - result.written, zone * reserve_zones(result.capacity - result.live, zone));
+            std::min(result.capacity - result.written, zone * reserve_zones(result.capacity - result.used, zone));
     }
     return result;
 }
@@ -267,7 +273,7 @@ std::optional<shora_fs::append> shora_fs::borrow(
     bool prefix
 )
 {
-    if (zones.size() < 20 || bytes.size() > std::max(run_bytes, append_limit_))
+    if (catalogue_ || zones.size() < 20 || bytes.size() > std::max(run_bytes, append_limit_))
     {
         return {};
     }
@@ -402,7 +408,7 @@ std::vector<shora_fs::append> shora_fs::place(std::span<const std::uint8_t> byte
         if (!attempt && streams_.size() >= 20)
         {
             auto zone = zones.front().capacity * array_.block_size();
-            auto free = zone * zones.size() - counters_.live;
+            auto free = zone * zones.size() - counters_.live - counters_.kept_history;
             keep = reserve_zones(free - std::min<std::uint64_t>(bytes.size(), free), zone);
         }
         std::vector<std::size_t> same;
@@ -461,7 +467,7 @@ std::vector<shora_fs::append> shora_fs::place(std::span<const std::uint8_t> byte
             ++counters_.pressure;
             auto space = stats();
             const auto budget = space.capacity - floor * (space.capacity / streams_.size());
-            if (bytes.size() > budget || space.live > budget - bytes.size())
+            if (bytes.size() > budget || space.used > budget - bytes.size())
             {
                 break;
             }
@@ -579,7 +585,7 @@ bool shora_fs::maintain_for(std::uint64_t pending, gc_trigger trigger)
         lead = std::max(lead, std::min<std::uint64_t>(pending, append_limit_));
     }
     const auto ordinary = space.capacity - space.written - space.reserve;
-    if (space.live >= space.written || ordinary > lead)
+    if (space.used >= space.written || ordinary > lead)
     {
         return false;
     }
@@ -839,6 +845,7 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
         std::uint32_t link;
         std::size_t dest;
         bool hot;
+        catalogue::undo* held = nullptr;
     };
 
     std::vector<reference> moves;
@@ -959,6 +966,18 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
     {
         ++counters_.gc_full_plans;
         pending.clear();
+        if (catalogue_)
+        {
+            for (auto key : catalogue_->pins)
+            {
+                auto& u = catalogue_->records.at(key);
+                const auto dest = target.at(u.run.lba / zone_length_);
+                if (!u.hole && dest != n)
+                {
+                    moves.push_back({u.ino, &u.run, none, dest, false, &u});
+                }
+            }
+        }
         for (auto& [ino, item] : nodes_)
         {
             if (item.tree_root != none)
@@ -987,15 +1006,33 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
             }
         }
     }
-    // Pack by temperature within each target and read in physical
-    // order inside each class. Slot identities and links remain stable.
-    std::ranges::sort(moves, {}, [](const reference& r) { return std::tuple{r.dest, r.hot, r.run->lba}; });
+    // Read live data in physical order within each temperature class.
+    // Pack kept runs by file and offset, preserving their distinct deaths.
+    std::ranges::sort(
+        moves,
+        {},
+        [](const reference& r)
+        {
+            return std::tuple{
+                r.dest,
+                r.hot,
+                r.held != nullptr,
+                r.held ? r.owner : 0,
+                r.held ? r.run->offset : r.run->lba
+            };
+        }
+    );
     counters_.gc_plan_us += std::chrono::duration_cast<std::chrono::microseconds>(timer::now() - planning).count();
     for (std::size_t at = 0; at < moves.size();)
     {
         auto dest = moves[at].dest;
         auto& pos = zones[dest].wp;
         edit tx(*this);
+        if (tx.versions)
+        {
+            tx.versions->relocating = true;
+        }
+        bool verify_pack = false;
         byte_buffer pack;
         std::vector<extent> replacements;
         auto begin = at;
@@ -1010,11 +1047,11 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
         {
             total += moves[end++].run->physical();
         }
-        if (end - begin > ordinary_moves)
+        if (catalogue_ || end - begin > ordinary_moves)
         {
             // Probe the actual destination keys and mappings before
-            // issuing any I/O. Keep the original prefix on a tight
-            // index. publish() independently checks the final edit.
+            // issuing any I/O. Each record changes exactly one pair.
+            // A dispersed kept pack may need several smaller switches.
             edit probe(*this);
             auto cursor = pos;
             for (auto i = begin; i < end; ++i)
@@ -1022,14 +1059,29 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
                 auto next = *moves[i].run;
                 next.lba = cursor;
                 next.generation = zones[dest].generation;
-                probe.put_tree(moves[i].owner, next);
+                if (moves[i].held)
+                {
+                    auto moved = *moves[i].held;
+                    moved.run = next;
+                    catalogue::put_undo(probe, moved);
+                }
+                else
+                {
+                    probe.put_tree(moves[i].owner, next);
+                }
                 cursor += next.physical() / array_.block_size();
             }
-            if (!array_.index_batch_fits(index_, probe.changes))
+            while (!array_.index_batch_fits(index_, std::span(probe.changes).first(2 * (end - begin))))
             {
-                while (end - begin > ordinary_moves)
+                require(end > begin + 1, errc::no_space, "GC mapping exceeds the clean index budget");
+                const auto count = catalogue_ ? (end - begin) / 2 : ordinary_moves;
+                while (end - begin > count)
                 {
                     total -= moves[--end].run->physical();
+                }
+                if (!catalogue_)
+                {
+                    break;
                 }
             }
         }
@@ -1092,7 +1144,16 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
                 next.generation = zones[dest].generation;
                 pack.insert(pack.end(), part.begin(), part.end());
                 data = data.subspan(part.size());
-                if (format_version() >= 3)
+                if (ref.held)
+                {
+                    auto moved = *ref.held;
+                    tx.versions->protect(moved, false);
+                    moved.run = next;
+                    tx.versions->protect(moved, true);
+                    catalogue::put_undo(tx, moved);
+                    verify_pack = true;
+                }
+                else if (format_version() >= 3)
                 {
                     tx.put_tree(ref.owner, next);
                 }
@@ -1111,7 +1172,24 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
         }
         const append piece{pos, pack};
         const auto publishing = timer::now();
-        if (pack.size() > run_bytes && append_limit_ <= run_bytes)
+        if (verify_pack)
+        {
+            // Leave only unreferenced bytes on any failure before the
+            // switch. Verify the destination as well as every source.
+            for (std::size_t off = 0; off < pack.size(); off += run_bytes)
+            {
+                array_.write_volume(
+                    volume_,
+                    pos + off / array_.block_size(),
+                    std::span(pack).subspan(off, std::min(run_bytes, pack.size() - off)),
+                    lease_
+                );
+            }
+            array_.flush();
+            require(read_tree_blocks(pos, pack.size()) == pack, errc::corrupt, "kept relocation mismatch");
+            tx.publish();
+        }
+        else if (pack.size() > run_bytes && append_limit_ <= run_bytes)
         {
             std::vector<append> chunks;
             for (std::size_t off = 0; off < pack.size(); off += run_bytes)
@@ -1133,9 +1211,21 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
         for (std::size_t i = 0; i < replacements.size(); ++i)
         {
             auto& run = *moves[begin + i].run;
-            account(run, false);
-            run = std::move(replacements[i]);
-            account(run, true);
+            if (auto* held = moves[begin + i].held)
+            {
+                catalogue_->account(*this, *held, false);
+                const auto sectors = run.physical() / array_.block_size();
+                live_[run.lba / zone_length_] -= sectors;
+                run = std::move(replacements[i]);
+                live_[dest] += sectors;
+                catalogue_->account(*this, *held, true);
+            }
+            else
+            {
+                account(run, false);
+                run = std::move(replacements[i]);
+                account(run, true);
+            }
         }
         pos += pack.size() / array_.block_size();
         counters_.relocated += pack.size();

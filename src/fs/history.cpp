@@ -20,7 +20,7 @@ shora_fs::history_options shora_fs::history_policy() const
 std::vector<shora_fs::history_point> shora_fs::list_points() const
 {
     std::vector<history_point> out;
-    for (const auto& p : history().points)
+    for (const auto& p : history().points | std::views::values)
     {
         out.push_back(p.info);
     }
@@ -33,7 +33,7 @@ shora_fs::history_point shora_fs::sample(std::int64_t now_ns)
     edit tx(*this);
     auto& c = *tx.versions;
     history_point info{checked_add(transaction_, 1), now_ns};
-    c.points.push_back({info, next_, {none, none, none, info.id}});
+    c.points.emplace(info.id, catalogue::point{info, next_, {none, none, none, info.id}});
     c.sampled = now_ns;
     c.changed = false;
     // No deferred windows. The barrier also covers all preceding writes.
@@ -58,40 +58,60 @@ std::optional<shora_fs::history_point> shora_fs::sample_if_due(std::int64_t now_
     return sample(now_ns);
 }
 
-bool shora_fs::catalogue::evict(edit& tx)
+shora_fs::history_delta::history_delta(catalogue& current)
+    : old(current)
+    , cursor(old.expires.begin())
 {
-    if (points.empty() || points.front().link.slot == none)
+    kept_bytes = old.kept_bytes;
+    kept_crc = old.kept_crc;
+    recorded_slots = old.recorded_slots;
+    cached = old.cached;
+    policy = old.policy;
+    sampled = old.sampled;
+    changed = old.changed;
+}
+
+bool shora_fs::history_delta::evict(edit& tx)
+{
+    const auto it = old.points.upper_bound(through);
+    if (it == old.points.end())
     {
         return false;
     }
-    const auto cut = points.front().info.id;
-    tx.released.push_back(points.front().link.slot);
-    points.erase(points.begin());
-    const auto expired = [&](const links& link)
+    through = it->first;
+    tx.released.push_back(it->second.link.slot);
+    cached -= weights.contains(through) ? weights.at(through) : it->second.weight;
+    --recorded_slots;
+    return true;
+}
+
+bool shora_fs::history_delta::prune(edit& tx)
+{
+    while (administrative() && cursor != old.expires.end() && std::get<1>(*cursor)
+           && pins.contains(std::get<2>(*cursor)))
     {
-        if (link.last != cut)
-        {
-            return false;
-        }
-        if (link.slot != none)
-        {
-            tx.released.push_back(link.slot);
-        }
-        return true;
-    };
-    std::erase_if(
-        prior,
-        [&](const image& i)
-        {
-            if (!expired(i.link))
-            {
-                return false;
-            }
-            tx.release_name(i.names);
-            return true;
-        }
-    );
-    std::erase_if(records, [&](const undo& u) { return expired(u.link); });
+        ++cursor;
+    }
+    if (cursor == old.expires.end() || (std::get<0>(*cursor) > through && old.points.contains(std::get<0>(*cursor))))
+    {
+        return false;
+    }
+    const auto& [cut, data, key] = *cursor++;
+    if (data)
+    {
+        drop_undos.insert(key);
+        tx.released.push_back(old.records.at(key).link.slot);
+        --recorded_slots;
+    }
+    else
+    {
+        drop_images.insert(key);
+        const auto& i = old.prior.at(key);
+        tx.released.push_back(i.link.slot);
+        tx.release_name(i.names);
+        recorded_slots -= i.slots();
+    }
+    ++tx.fs.counters_.history_pruned;
     return true;
 }
 
@@ -101,140 +121,97 @@ void shora_fs::edit::remember(const file& before)
     {
         return;
     }
-    versions->changed = true;
-    if (versions->points.empty())
+    auto& delta = *versions;
+    delta.changed = true;
+    const auto& old = delta.old;
+    if (old.points.empty())
     {
         return;
     }
-    const auto& p = versions->points.back();
-    if (before.ino >= p.high)
+    const auto& p = old.points.rbegin()->second;
+    if (before.ino >= p.high || p.info.id <= delta.through)
     {
         return;
     }
-    for (const auto& entry : std::views::reverse(versions->prior))
+    ++fs.counters_.history_probes;
+    const auto it = old.by_inode.upper_bound({before.ino, p.info.id});
+    if (it == old.by_inode.end() || it->first != before.ino)
     {
-        if (entry.death <= p.info.id)
-        {
-            break;
-        }
-        if (entry.info.ino == before.ino)
-        {
-            return;
-        }
+        const auto death = checked_add(fs.transaction_, 1);
+        delta.prior.try_emplace({death, before.ino}, catalogue::image{before, death, {none, none, none, p.info.id}});
     }
-    versions->prior.push_back({before, checked_add(fs.transaction_, 1), {none, none, none, p.info.id}});
 }
 
 void shora_fs::edit::displace(const inode& item, std::uint64_t first, std::uint64_t end, bool writing)
 {
-    if (!versions->points.empty() && item.info.ino < versions->points.back().high)
+    if (!versions->old.keeps.empty()
+        || (!versions->old.points.empty() && item.info.ino < versions->old.points.rbegin()->second.high))
     {
-        const auto begin = versions->records.size();
         versions->capture(*this, item, first, end, writing);
-        versions->prepare(*this, begin);
+        versions->prepare(*this);
     }
 }
 
-// At any position the readers still following the head are exactly the
-// named cuts below their rounded EOF and newer than every covering death.
-// Sweep the endpoints once. No per-page table or per-cut copy of the
-// blocked intervals, even on a sparse truncate.
-void shora_fs::catalogue::capture(edit& tx, const inode& item, std::uint64_t first, std::uint64_t end, bool writing)
+// A before-image represents all cuts since the preceding change. Their
+// EOFs and following pages are identical. Query the newest reader above
+// each position and split at every possible change of reader set. Seek
+// directly between mapped runs on shrink, even for very sparse files.
+void shora_fs::history_delta::capture(edit& tx, const inode& item, std::uint64_t first, std::uint64_t end, bool writing)
 {
     const auto ino = item.info.ino;
-    const auto& old = *tx.fs.catalogue_;
-
-    struct boundary
-    {
-        std::vector<std::uint64_t> starts, stops, eof;
-    };
-
-    std::map<std::uint64_t, boundary> edges;
-    std::set<std::uint64_t> readers;
-    auto previous = old.prior.rbegin();
-    const auto* f = &item.info;
-    for (const auto& p : std::views::reverse(points))
-    {
-        if (ino >= p.high)
-        {
-            break;
-        }
-        while (previous != old.prior.rend() && previous->death > p.info.id)
-        {
-            if (previous->info.ino == ino)
-            {
-                f = &previous->info;
-            }
-            ++previous;
-        }
-        if (f->parent && first < f->size)
-        {
-            readers.insert(p.info.id);
-            edges[std::min(end, (f->size + page - 1) / page * page)].eof.push_back(p.info.id);
-        }
-    }
-    if (readers.empty())
-    {
-        return;
-    }
-    const auto limit = edges.rbegin()->first;
-    for (const auto& u : old.records)
-    {
-        if (u.ino == ino && u.death > *readers.begin() && u.run.offset < limit && u.run.end() > first)
-        {
-            edges[std::max(first, u.run.offset)].starts.push_back(u.death);
-            edges[std::min(limit, u.run.offset + u.run.physical())].stops.push_back(u.death);
-        }
-    }
     const auto death = checked_add(tx.fs.transaction_, 1);
+    const auto fresh = prior.find({death, ino});
+    const auto floor = old.points.empty() ? UINT64_MAX : old.points.begin()->first;
     auto pos = first;
-    std::set<std::uint64_t> covering{0};
-    for (const auto& [at, event] : edges)
+    auto save = [&](std::uint64_t stop, const extent* run)
     {
-        const auto lower = *covering.rbegin();
-        for (auto id : event.stops)
+        if (!run && !writing)
         {
-            covering.erase(id);
+            pos = stop;
         }
-        covering.insert(event.starts.begin(), event.starts.end());
-        const auto next = *covering.rbegin();
-        const bool split = readers.upper_bound(lower) != readers.upper_bound(next)
-                           || std::ranges::any_of(event.eof, [&](auto id) { return id > lower; });
-        if (split && pos < at && *readers.rbegin() > lower)
+        while (pos < stop)
         {
-            const links link{none, none, none, *readers.rbegin()};
-            auto holes = [&](std::uint64_t stop)
+            auto at = std::min(stop, pos + 8_MiB);
+            auto cut = old.sampled_files.latest(ino, pos);
+            old.sampled_files.split(ino, pos, at);
+            if (fresh != prior.end() && pos < item.info.size)
             {
-                while (writing && pos < stop)
-                {
-                    const auto n = std::min<std::uint64_t>(stop - pos, 8_MiB);
-                    records.push_back({ino, death, {pos, n}, true, link});
-                    pos += n;
-                }
-            };
-            tx.fs.visit_range(
-                item,
-                pos,
-                at,
-                [&](const extent& run)
-                {
-                    holes(run.offset);
-                    auto part = tx.fs.history_slice(ino, run, std::max(pos, run.offset), at);
-                    pos = part.offset + part.physical();
-                    records.push_back({ino, death, std::move(part), false, link});
-                }
-            );
-            holes(at);
-        }
-        if (split)
-        {
+                cut = fresh->second.link.last;
+                at = std::min(at, (item.info.size + page - 1) / page * page);
+            }
+            old.held_files.split(ino, pos, at);
+            old.displaced.split(ino, pos, at);
+            const auto lower = old.displaced.covering(ino, pos, UINT64_MAX, &tx.fs.counters_);
+            const bool held = old.held_files.latest(ino, pos) > lower;
+            if (cut < floor || cut <= lower)
+            {
+                cut = 0;
+            }
+            if (cut || held)
+            {
+                auto part = run ? tx.fs.history_slice(ino, *run, pos, at) : extent{pos, at - pos};
+                records.emplace(
+                    stamp{death, pos},
+                    undo{ino, death, std::move(part), !run, {none, none, none, cut}, held}
+                );
+            }
             pos = at;
         }
-        for (auto id : event.eof)
+    };
+    tx.fs.visit_range(
+        item,
+        first,
+        end,
+        [&](const extent& run)
         {
-            readers.erase(id);
+            if (pos < run.offset)
+            {
+                save(run.offset, nullptr);
+            }
+            save(std::min(end, run.offset + run.physical()), &run);
         }
-    }
+    );
+    save(end, nullptr);
 }
 
 // A retained prefix must not share a physical page with an undo. A punch
@@ -298,7 +275,7 @@ void shora_fs::replace_edges(
 
 void shora_fs::visit_history(const std::function<void(const extent&)>& visit) const
 {
-    for (const auto& u : catalogue_->records)
+    for (const auto& u : catalogue_->records | std::views::values)
     {
         if (!u.hole && u.run.generation == array_.report_volume_zone(volume_, u.run.lba / zone_length_).generation)
         {
@@ -309,13 +286,15 @@ void shora_fs::visit_history(const std::function<void(const extent&)>& visit) co
 
 void shora_fs::history_usage(statistics& result, std::span<const stripe_zone_report> zones) const
 {
-    result.history_slots = catalogue_->slots();
-    for (const auto& u : catalogue_->records)
+    result.history_slots = catalogue_->recorded_slots;
+    for (std::size_t i = 0; i < zones.size(); ++i)
     {
-        if (!u.hole && u.run.generation == zones[u.run.lba / zone_length_].generation)
+        const auto& bill = catalogue_->payload[i];
+        if (zones[i].generation == bill.generation)
         {
-            result.reclaimable_history += u.run.physical();
+            result.reclaimable_history += bill.bytes;
         }
     }
+    result.reclaimable_history -= result.kept_history;
 }
 } // namespace tau::shora

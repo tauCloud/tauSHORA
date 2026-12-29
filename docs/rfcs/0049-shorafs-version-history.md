@@ -1,9 +1,9 @@
 # RFC 0049 — File version history for shoraFS
 
-Accepted. Format 4 on native v9 implements sampled, best-effort
-history in the [library](../../include/tau/shora/fs/shora_fs.hpp).
-The model also covers keeps. No history command, ioctl, daemon timer
-or FUSE view is assigned. The ordinary mount refuses Format 4.
+Accepted. Format 4 on native v9 implements sampled history and file
+and directory keeps in the [library](../../include/tau/shora/fs/shora_fs.hpp).
+No history command, ioctl, daemon timer or FUSE view is assigned.
+The ordinary mount refuses Format 4.
 
 ## Recommendation
 
@@ -42,10 +42,12 @@ Start with an hourly sample while active, skipping unchanged intervals.
 Record wall time and ID. Offer exact IDs and a time search returning the
 actual sampled point at or before the request. Show gaps and clock
 ambiguity. Require an explicit ID for promotion. Never interpolate.
-A manual point or keep-now cuts the interval immediately. A sample
-drains pending writes, records the watermark and cut in a metadata
-edit and flushes before advertising its ID. There is no promise of
-an image for each write, sync, or short-lived file.
+A manual point restarts the interval. A private keep of the head
+leaves the sampling clock alone so activity outside its scope cannot
+lose a scheduled point. A sample drains pending writes, records the
+watermark and cut in a metadata edit and flushes before advertising
+its ID. There is no promise of an image for each write, sync, or
+short-lived file.
 
 For each inode and logical page, find the **smallest death D greater
 than P** covering that page. Use its old mapping, explicit hole or
@@ -198,9 +200,8 @@ created and deleted between points has no sampled name.
 
 ## Keep and release
 
-Offer `keep now SCOPE`, `keep POINT SCOPE`, list by ID and
-`release ID`. Scope is a named file, directory with all descendants,
-or the volume. Freeze membership at P. Include ancestor path metadata,
+Keep a named file or a directory with all descendants.
+Freeze membership at P. Include ancestor path metadata,
 excluding unrelated siblings, and root attributes. Store a private
 manifest of these inode images with the keep. It contains no LBAs.
 Once a cached point expires a file keep needs no ongoing history for
@@ -213,11 +214,12 @@ cannot change the selection.
    scope still enumerable. Do not promote guessed, expired or redacted
    names. A keep created now already follows every unchanged live page.
 2. Walk all selected files and holes. Verify every selected mapping,
-   including live pieces, through the uncached reader. Return **all**
-   unavailable ranges grouped by path, inode and cause, including
-   disjoint failures. Stream a large report under the guard. An
-   interrupted scan or untrustworthy namespace reports incomplete
-   verification. Any failure publishes no keep.
+   including live pieces, bypassing filesystem caches. The array
+   can serve verified stripes. Return **all** unavailable ranges
+   grouped by path, inode and cause, including
+   disjoint failures. The library accumulates the report in memory.
+   An interrupted scan or untrustworthy namespace raises an error.
+   Any failure publishes no keep.
 3. Preflight the manifest, newly protected physical union and evacuation
    plan. Publish the descriptor, exact point, manifest links and
    accounting together. For large manifests build unreachable pairs
@@ -229,17 +231,16 @@ cannot change the selection.
    must retain the old selection or fail before publication. A release
    removes only its descriptor and private manifest, recomputes the
    union, invalidates its handles and flushes before success. Serialize
-   with in-flight reads. Revoked handles return ESTALE. No data write,
+   with in-flight reads. Revoked handles raise `unavailable`. No data write,
    new slot or free zone is required. Other keeps still hold their
    pieces. A released point can remain cached. After a lost reply list
    IDs before retrying. Releasing an absent ID is harmless. Release
    needs only metadata admission and its barrier, even if ordinary
    writes have stopped. It never needs to build another manifest.
 
-A volume keep includes the entire named namespace and all readable
-contents at P. It excludes hidden files, the catalogue and free space.
-Creation can hold the guard for a full data scan. It provides no
-additional redundancy or promise that future writes will fit.
+Root is excluded. Creation holds the guard for a full scan of the
+selected data. It provides no additional redundancy or promise that
+future writes will fit.
 
 ## Atomicity and bounds
 
@@ -265,18 +266,20 @@ Links are u32. IDs, offsets, times, generations and transactions are
 | Undo, including hole | tag, inode, offset, death, LBA, generation, u32 visible bytes and CRC, prev/next (57 bytes). Zero physical fields for a hole | 1 |
 | Inode before-image or manifest entry | type, inode, size, parent, death or keep ID, prev/next, detail link, u8 name length, 14 name bytes. Detail has tag, owner link, continuation link, 36 attribute bytes and 8 name bytes | 2 plus 1 per additional 47 name bytes |
 | Point | tag, cut, time, next inode, prev/next | 1 |
-| Keep | tag, ID, cut, time, scope type and root inode, manifest head and count, prev/next | 1 plus manifest |
+| Keep | tag, ID, cut, scope inode, time, u8 directory flag, manifest head and count, prev/next, u32 manifest CRC | 1 plus manifest |
 
 The framed context starts with the Format 3 fields, version 4. After
-root attributes store u32 cache slots, u64 period in ns, i64 last cut
-time (initially mkfs time), u8 changed, u32 cache slots in use, then
-four (head, count) u32 pairs for points, images, undo and keeps.
-Null is UINT32_MAX. The keep pair must be null and zero. Decoders
-require an exact frame, canonical padding and disjoint slot claims.
+root attributes store u64 kept bytes, u32 kept checksum, u32 selected
+cache slots, u32 cache limit, u64 period in ns, i64 last sample time
+(initially mkfs time), u8 changed, u32 total private slots, then four
+(head, count) u32 pairs for points, images, undo and keeps. Null is
+UINT32_MAX. Decoders require an exact frame, canonical padding and
+disjoint slot claims.
 Only creation advances the watermark, once per edit. Mkfs is
 transaction 1. A sample cannot share a transaction with a creation.
-For each selected undo the inode image must have been saved after
-the cut and by the undo's death, even for a now hidden handle.
+For a cached point selecting an undo, its inode image must have been
+saved after the cut and by the undo's death, even for a now hidden
+handle. A keep has its own manifest even after that image expires.
 
 Lists run oldest first. Tags 8, 9 and 10 denote point, data and hole.
 A distinct hole tag avoids interpreting a zero address as a hole.
@@ -285,7 +288,14 @@ at the sampled EOF. Tags 11 and 12 denote file and directory images,
 13 detail, 14 continuation. Detail and continuation owner links name
 the image slot. A continuation adds its one-based u32 ordinal after
 the next link. The root image is directory 1 with parent 1 and name
-`/`. Reserve 15 and 16 for keeps and manifests. Refuse either.
+`/`. Tag 15 denotes a keep. Tags 16 and 17 denote manifest files
+and directories in inode order, using the same detail and continuation
+layout. A [CRC32C](../../src/fs/history_keep.cpp) binds each scope to
+its ordered inode images. Sum CRC32Cs of distinct protected markers
+including holes, deaths and placement modulo 2³². Weight each by the
+CRC32C of inode, death and offset with the low bit set. Plain XOR
+would miss an exchange of two valid addresses and their data CRCs.
+Pair CRCs alone cannot bind the manifest to its scope.
 
 Keep intrusive lists outside the namespace. Derive the payload charges
 from reachable records at mount. One global undo list and a metadata
@@ -349,23 +359,53 @@ a gap raises `io`. A lookup can return no entry. A read never updates
 access time. As for Format 3 the writable owner calls `reclaim` on
 orphans after the last reference or during writable recovery.
 
-The [writer](../../src/fs/history.cpp) sweeps covering deaths and
-sampled EOFs. FIFO eviction permits pruning by the **last** selecting
-cut, recomputed on load. This implementation prunes in the same edit.
-It copies the checked catalogue per edit and builds temporary range
-maps. RAM and scan time grow with the cache. Open checks each point's
-namespace. No persistent accelerator. One edit records undos for one
-inode, so `reclaim_batch` takes a single orphan here. More than 256 new undo records
-with sufficient free space use unreachable batches of 128 before
-publication. A refused batch or final edit can leave free pairs and
-advance the transaction. There is no admission guarantee at full
-allocation. The final edit must fit the native overlay.
+[`keep(point, ino)`](../../src/fs/history_keep.cpp) returns either a
+descriptor or all missing ranges grouped by absolute path and inode.
+Zero selects the current head and uses the publication transaction as
+a private cut. No point is added. `list_keeps()` returns ascending IDs.
+`open_keep(id)` offers the same read-only operations, including the
+ancestor path. Neither expiry of the source nor later changes to
+membership affect it. `release(id)` detaches the manifest and removes
+its protection in one durable edit. Keep and release can scan the
+retained union. One edit records undos for one inode, so
+`reclaim_batch` takes a single orphan here.
 
+The [writer](../../src/fs/history.cpp) stages new nodes, removed keys,
+link patches and counters privately. Install them without allocation
+only after publication. The [indexes](../../src/fs/history_index.cpp)
+use ordered keys by inode. Follow at most 29 jumps to find a covering
+EOF and probe 12 aligned block sizes for a covering death. Split at
+reader and mapping boundaries. Tree searches are logarithmic. Open
+reverses namespace changes once and sweeps deaths and cut events in
+order. Statistics use per-zone generation and byte totals.
+
+FIFO eviction subtracts each point's last-reader charge. Retire up
+to 32 unselected records per ordinary edit plus slots actually needed.
+Rebuild pending work from the chains after a crash. On a tight index
+retry a live batch without optional pruning and disposable captures
+before issuing data. More than 256 new undo or manifest pairs with
+space to spare use unreachable batches of at most 128. A shadow undo
+batch spans at most four aligned radix leaves so scattered free slots
+cannot exhaust a small overlay. A refused final edit can leave reusable
+pairs and advance the transaction. Live and protected changes must
+still fit the native overlay.
+
+`stats().used` includes live and distinct displaced kept bytes.
+`kept_history` reports the latter. `reclaimable_history` includes
+current-generation unprotected payload pending pruning. The collector
+uses least-live selection with kept bytes included and no reserve loans.
+It packs separate markers by file and offset, flushes and reads back
+each pack containing kept data before publishing the new locations.
+Before reset it resolves the manifests again through the reader.
+
+A writable open checks the placement of kept data but does not read
+it, so its cost does not grow with the bytes kept. Reads of the keep,
+relocation and the checker verify the contents.
 [Checking](../../src/fs/history_format.cpp) counts stale and
-unreadable cache records separately. Neither pins a zone. A live
-failure, invalid metadata or conflicting ownership fails the check.
+unreadable cache records separately. Neither pins a zone. Missing
+kept data, invalid metadata or conflicting ownership fail the check.
 Format 4 refuses repair, bounded and ordered readers, growth and
-upgrade. Live evacuation and victim selection are unchanged.
+upgrade. No optional quota or background compactor is implemented.
 
 ### Sizes and write cost
 
@@ -418,8 +458,8 @@ current mappings and native zone reports.
 
 * W is the sum of written prefixes, L live data including orphans,
   K the distinct displaced bytes selected by one or more keeps.
-  B is still-present data selected only by cached points. Count a
-  page shared with the head in L once. Count overlapping keeps once.
+  B is still-present unprotected history including pending pruning.
+  Count a page shared with the head in L once. Count overlapping keeps once.
   Never charge a hole, a stale generation or an abandoned append as K.
 * `df` used is L + K. Compute [statfs](../../apps/shorafs/main.cpp)
   free blocks as (capacity − L − K) / 4096. Bound available blocks by
@@ -626,9 +666,13 @@ Run `shora_tests "shoraFS history"` for Format 4. The
 and 1,000 cold recoveries with a 40-slot cache. Isolated pages allow
 independent slot counting. Another 96 reset rounds track lost bytes
 by generation. A separate test replaces each of the 2,048 pages in
-one 8 MiB extent. The [cut matrix](../../tests/fs/history_cut_test.cpp)
-crosses 94 sites in 19 cases with four faults and four cache policies
-(1,504 recoveries). Index publication in RAM has only two sides.
+one 8 MiB extent. Another 1,000 cold steps exercise file and directory
+keeps with an independent bill by written page identity. These include
+102 promotions, 6 refusals, 85 releases, 115 point expirations and 55
+zone resets. The [cut matrix](../../tests/fs/history_cut_test.cpp)
+crosses 131 sites in 25 cases with four faults and four cache policies
+(2,096 recoveries), including manifest batches, release, pruning and
+mixed relocation. Index publication in RAM has only two sides.
 Member writes exercise tears and drops. The
 [fixtures](../../tests/fs/history_test.cpp) include damaged metadata
 with valid pair CRCs, a full arena and Format 3 encoding checks.
@@ -647,21 +691,36 @@ one sync. The point itself costs one slot and a separate barrier.
 
 Each operation used two commands in Format 3 and in Format 4 with
 or without a point. Without a point no history slots were allocated.
-Format 4 adds 57 context bytes. This warm tail-only case says nothing
+Format 4 adds 73 context bytes. This warm tail-only case says nothing
 about boundary reads, media bytes, wide edits or checkpoint frequency.
 
-Copying and rescanning the catalogue on each edit is not good enough
-for a mount. In a separate run with 1,000 files on a shared host, the
-first aligned overwrite after a point took about 10 us in Format 3,
-42 us with 3,000 history slots, 210 us with 9,000 and 900 us with
-24,000. Make the per-edit work independent of the retained history
-before stage 6.
+The [records test](../../tests/fs/history_test.cpp) times the first
+aligned 4 KiB overwrite on each of 256 different files. Use 1,000
+files on a simulated v9 mirror, 16 KiB stripe unit, 2,048 arena pages
+and a 32,000-slot cache. Each round starts at the stated slot count,
+then adds three samples and overwrites 999 files. Exclude sampling
+and sync. These are medians of three release run medians in µs on a
+shared host. The Format 3 control measured 4.176 before and 5.525 after.
+
+| Prior Format 4 slots | Catalogue copy | Indexed delta |
+|---:|---:|---:|
+| 0 | 10.685 | 10.149 |
+| 3,000 | 39.758 | 8.467 |
+| 9,000 | 107.990 | 13.138 |
+| 24,000 | 387.696 | 15.033 |
+
+The regression checks work independently of time. At each of nine
+levels the 999 overwrites average exactly 14 probes of the image
+and covering-death indexes and at most four list records per edit.
+The counts exclude comparisons within ordered indexes, allocation,
+the live tree and device work. They imply no latency bound.
 
 Run `python3 tests/integration/shorafs-version-history.py BIN` with
 `shora`, `shorafs` and `shora_test_history` in BIN. The
 [fixture](../../tests/integration/shorafs-version-history.py) checks
-Format 4 restart, checker and mount refusal on disposable members,
-then mounts Format 3. Use `--offline` to skip the live mounts.
+Format 4 keep, release, restart, checker and mount refusal on
+disposable members, then mounts Format 3 for overwrite, GC, space
+accounting and recovery. Use `--offline` to skip the live mounts.
 
 | Stage | Exit test |
 |---|---|

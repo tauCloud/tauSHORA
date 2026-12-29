@@ -239,7 +239,7 @@ shora_fs::edit::edit(shora_fs& owner)
     }
     if (fs.catalogue_)
     {
-        versions = std::make_unique<catalogue>(*fs.catalogue_);
+        versions = std::make_unique<history_delta>(*fs.catalogue_);
     }
 }
 
@@ -247,7 +247,10 @@ std::uint32_t shora_fs::edit::allocate()
 {
     if (versions && released.empty() && !remaining && high == fs.limit_)
     {
-        versions->evict(*this);
+        if (!versions->prune(*this))
+        {
+            versions->evict(*this);
+        }
     }
     if (!released.empty())
     {
@@ -465,13 +468,10 @@ byte_buffer shora_fs::context(
 void shora_fs::edit::publish(std::span<const append> plan, bool append_group)
 {
     const io::path_timing::scope timing(io::path_timing::phase::publish);
-    if (versions)
-    {
-        versions->store(*this);
-    }
     // Native completion runs after the device write. A change set that
     // cannot fit even a clean overlay must never enter that queue.
-    if (version >= 3 && (!plan.empty() || versions) && !fs.array_.index_batch_fits(fs.index_, changes))
+    if (versions ? !versions->store(*this)
+                 : version >= 3 && !plan.empty() && !fs.array_.index_batch_fits(fs.index_, changes))
     {
         throw staging::edit_too_wide{};
     }
@@ -524,7 +524,7 @@ void shora_fs::edit::publish(std::span<const append> plan, bool append_group)
     if (versions)
     {
         fs.array_.test_point("history.after");
-        fs.catalogue_.swap(versions);
+        versions->commit(fs);
     }
     if (root_attributes)
     {

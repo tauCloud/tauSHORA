@@ -25,15 +25,29 @@ int main(int argc, char** argv)
         {
             const auto ino = fs.create("source").ino;
             fs.write(ino, 0, original);
-            fs.sample(10);
+            const auto first = fs.sample(10);
+            const auto live = fs.keep(0, ino).kept.value();
             fs.write(ino, 1_MiB - 1, byte_buffer{7, 8});
             fs.rename("source", "dest");
             fs.sample(20);
+            check(fs.keep(first.id, ino).kept.has_value(), "promote original file");
             fs.unlink("dest");
+            fs.release(live.id);
             fs.sync();
         }
         const auto cuts = fs.list_points();
         check(cuts.size() == 2 && fs.list().empty(), "catalogue or live tree");
+        const auto keeps = fs.list_keeps();
+        check(
+            keeps.size() == 1 && keeps.front().point == cuts.front().id && fs.stats().kept_history == original.size()
+                && fs.stats().used == original.size(),
+            "wrong surviving keep"
+        );
+        const auto saved = fs.open_keep(keeps.front().id);
+        check(
+            saved.lookup("/source")->ino == 2 && !saved.lookup("/dest") && saved.read(2, 0, SIZE_MAX) == original,
+            "lost kept file"
+        );
         const auto first = fs.open_point(cuts.front().id);
         const auto second = fs.open_point(cuts.back().id);
         auto expected = original;

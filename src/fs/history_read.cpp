@@ -7,9 +7,9 @@ namespace tau::shora
 {
 const shora_fs::catalogue::point& shora_fs::catalogue::find(std::uint64_t id) const
 {
-    const auto it = std::ranges::lower_bound(points, id, {}, [](const point& p) { return p.info.id; });
-    require(it != points.end() && it->info.id == id, errc::unavailable, "expired history point");
-    return *it;
+    const auto it = points.find(id);
+    require(it != points.end(), errc::unavailable, "expired history point");
+    return it->second;
 }
 
 shora_fs::catalogue::namespace_map shora_fs::catalogue::names(const shora_fs& fs, const point& cut) const
@@ -22,7 +22,7 @@ shora_fs::catalogue::namespace_map shora_fs::catalogue::names(const shora_fs& fs
             out.emplace(ino, item.info);
         }
     }
-    for (const auto& entry : std::views::reverse(prior))
+    for (const auto& entry : std::views::reverse(prior) | std::views::values)
     {
         if (entry.death <= cut.info.id)
         {
@@ -42,7 +42,7 @@ shora_fs::catalogue::namespace_map shora_fs::catalogue::names(const shora_fs& fs
 shora_fs::catalogue::selection shora_fs::catalogue::select(const namespace_map& entries, std::uint64_t id) const
 {
     selection out;
-    for (const auto& u : records)
+    for (const auto& u : records | std::views::values)
     {
         const auto it = entries.find(u.ino);
         const auto start = u.run.offset;
@@ -128,10 +128,10 @@ void shora_fs::catalogue::walk(
     head(end);
 }
 
-shora_fs::catalogue::namespace_map shora_fs::catalogue::describe(const shora_fs& fs, std::uint64_t id) const
+shora_fs::catalogue::namespace_map shora_fs::catalogue::describe(const shora_fs& fs, std::uint64_t id, bool saved) const
 {
-    auto entries = names(fs, find(id));
-    auto ranges = select(entries, id);
+    auto entries = this->entries(fs, id, saved);
+    auto ranges = select(entries, saved ? kept(id).info.point : id);
     for (auto& [ino, f] : entries)
     {
         f.allocated = 0;
@@ -150,14 +150,88 @@ shora_fs::catalogue::namespace_map shora_fs::catalogue::describe(const shora_fs&
     return entries;
 }
 
+// Undo the namespace once in descending cut order. Only a changed edge
+// can introduce a cycle, duplicate name or missing parent. Remove all
+// outgoing names in a group before installing either side of an exchange.
+void shora_fs::catalogue::validate_names(const shora_fs& fs) const
+{
+    std::map<std::uint64_t, const file*> names{{root, &fs.root_info_}};
+    std::set<key> children;
+    for (const auto& [ino, item] : fs.nodes_)
+    {
+        if (item.info.parent)
+        {
+            names.emplace(ino, &item.info);
+            children.emplace(item.info.parent, item.info.name);
+        }
+    }
+    auto it = prior.rbegin();
+    auto remove = [&](const file& f)
+    {
+        children.erase({f.parent, f.name});
+        names.erase(f.ino);
+    };
+    for (const auto& [id, p] : std::views::reverse(points))
+    {
+        const auto begin = it;
+        while (it != prior.rend() && it->second.death > id)
+        {
+            auto found = names.find(it->second.info.ino);
+            if (found != names.end())
+            {
+                remove(*found->second);
+            }
+            ++it;
+        }
+        std::vector<std::uint64_t> gone;
+        while (!names.empty() && names.rbegin()->first >= p.high)
+        {
+            gone.push_back(names.rbegin()->first);
+            remove(*names.rbegin()->second);
+        }
+        for (auto entry = begin; entry != it; ++entry)
+        {
+            const auto& f = entry->second.info;
+            require(
+                children.emplace(f.parent, f.name).second && names.emplace(f.ino, &f).second,
+                errc::corrupt,
+                "duplicate historical inode or name"
+            );
+        }
+        for (auto ino : gone)
+        {
+            const auto child = children.lower_bound({ino, {}});
+            require(child == children.end() || child->first != ino, errc::corrupt, "missing historical parent");
+        }
+        for (auto entry = begin; entry != it; ++entry)
+        {
+            const auto& f = entry->second.info;
+            auto at = f.parent;
+            for (std::size_t depth = 0; at != root; ++depth)
+            {
+                require(
+                    depth < names.size() && names.contains(at) && names.at(at)->directory,
+                    errc::corrupt,
+                    "cycle or invalid historical parent"
+                );
+                if (!f.directory)
+                {
+                    break;
+                }
+                at = names.at(at)->parent;
+            }
+        }
+    }
+}
+
 void shora_fs::catalogue::validate(const shora_fs& fs)
 {
     if (!points.empty())
     {
-        const auto& latest = points.back();
+        const auto& latest = points.rbegin()->second;
         require(latest.info.time_ns == sampled, errc::corrupt, "bad history clock");
         require(
-            changed || (latest.high == fs.next_ && (prior.empty() || prior.back().death < latest.info.id)),
+            changed || (latest.high == fs.next_ && (prior.empty() || prior.rbegin()->second.death < latest.info.id)),
             errc::corrupt,
             "inconsistent history change flag"
         );
@@ -167,103 +241,177 @@ void shora_fs::catalogue::validate(const shora_fs& fs)
     {
         types.emplace(ino, item.info.directory);
     }
-    std::map<std::uint64_t, std::vector<std::uint64_t>> deaths;
-    std::uint64_t last = 0;
-    auto check_death = [&](std::uint64_t death)
+    std::multimap<std::uint64_t, const hold*> events;
+    for (const auto& [id, k] : keeps)
     {
-        const auto p = std::ranges::lower_bound(points, death, {}, [](const point& cut) { return cut.info.id; });
+        events.emplace(k.info.point, &k);
+        for (const auto& [ino, i] : k.members)
+        {
+            require(
+                types.emplace(ino, i.info.directory).first->second == i.info.directory,
+                errc::corrupt,
+                "keep changed inode type"
+            );
+        }
+    }
+    const auto bytes = kept_bytes;
+    const auto crc = kept_crc;
+    kept_bytes = kept_crc = 0;
+    std::size_t bill = points.size();
+    auto preceding = [&](std::uint64_t death) -> point*
+    {
         require(
-            death >= last && death <= fs.transaction_ && p != points.begin()
-                && (p == points.end() || p->info.id != death),
+            death > 1 && death <= fs.transaction_ && !points.contains(death) && !keeps.contains(death)
+                && !events.contains(death),
             errc::corrupt,
             "invalid history death"
         );
-        last = death;
-        return std::prev(p);
+        auto p = points.lower_bound(death);
+        return p == points.begin() ? nullptr : &std::prev(p)->second;
     };
-    for (auto& i : prior)
+    for (auto& [key, i] : prior)
     {
-        const auto p = check_death(i.death);
-        auto& times = deaths[i.info.ino];
+        const auto ino = i.info.ino;
         require(
-            i.info.ino < p->high && (times.empty() || times.back() < p->info.id)
-                && types.emplace(i.info.ino, i.info.directory).first->second == i.info.directory,
+            types.emplace(ino, i.info.directory).first->second == i.info.directory,
             errc::corrupt,
-            "invalid or unselected before-image"
+            "inode changed type"
         );
-        times.push_back(i.death);
-        i.link.last = p->info.id;
+        if (auto* p = preceding(i.death))
+        {
+            auto next = by_inode.upper_bound({ino, p->info.id});
+            require(
+                ino < p->high && (next == by_inode.end() || next->first != ino),
+                errc::corrupt,
+                "invalid or unselected before-image"
+            );
+            i.link.last = p->info.id;
+            p->weight += i.slots();
+            bill += i.slots();
+        }
+        by_inode.emplace(ino, i.death);
+        expires.emplace(i.link.last, false, key);
     }
-    last = 0;
+    validate_names(fs);
+    // Replay reader and displacement boundaries once, in death order.
+    // An unlinked file can still have named readers behind its orphan.
+    auto event = events.begin();
+    auto image_at = prior.begin();
+    auto advance = [&](std::uint64_t death)
+    {
+        while (event != events.end() && event->first < death)
+        {
+            for (const auto& [ino, i] : event->second->members)
+            {
+                held_files.add(i.info, event->first);
+            }
+            ++event;
+        }
+        while (image_at != prior.end() && image_at->second.death <= death)
+        {
+            const auto& i = image_at++->second;
+            if (i.link.last)
+            {
+                sampled_files.add(i.info, i.link.last);
+            }
+        }
+    };
+    std::uint64_t last = 0;
     std::uint64_t end = 0;
     std::uint64_t owner = 0;
-    for (const auto& u : records)
+    for (auto& [key, u] : records)
     {
         if (u.death != last)
         {
+            last = u.death;
             end = 0;
             owner = u.ino;
         }
-        const auto p = check_death(u.death);
         require(
-            u.ino == owner && u.ino < p->high && u.run.offset >= end && types.contains(u.ino) && !types.at(u.ino),
+            owner == u.ino && u.run.offset >= end && (!types.contains(owner) || !types.at(owner)),
             errc::corrupt,
             "misdirected or overlapping undo"
         );
-        end = u.run.end();
-    }
-    for (const auto& p : points)
-    {
-        const auto entries = names(fs, p);
-        std::set<key> children;
-        std::map<std::uint64_t, path_state> path{{root, path_state::connected}};
-        auto selected = select(entries, p.info.id);
-        for (const auto& [ino, f] : entries)
+        end = u.run.offset + u.run.physical();
+        advance(u.death);
+        if (auto* p = preceding(u.death); p && owner < p->high)
         {
-            require(children.emplace(f.parent, f.name).second, errc::corrupt, "duplicate history name");
-            auto at = ino;
-            while (path[at] != path_state::connected)
+            const auto next = by_inode.upper_bound({owner, p->info.id});
+            if (next != by_inode.end() && next->first == owner)
             {
-                require(path[at] == path_state::unseen, errc::corrupt, "cycle in history");
-                path[at] = path_state::visiting;
-                at = entries.at(at).parent;
-                require(entries.contains(at) && entries.at(at).directory, errc::corrupt, "invalid historical parent");
+                const auto& i = prior.at({next->second, owner});
+                require(i.death <= u.death || i.info.size <= u.run.offset, errc::corrupt, "late before-image");
             }
-            for (at = ino; path[at] == path_state::visiting; at = entries.at(at).parent)
+            else if (auto head = fs.nodes_.find(owner); head != fs.nodes_.end())
             {
-                path[at] = path_state::connected;
-            }
-            if (!f.directory)
-            {
-                const auto& ranges = selected[ino];
-                if (!ranges.empty())
-                {
-                    // The first content edit also saves the named inode.
-                    // For a hidden handle the unlink saved it earlier.
-                    const auto& times = deaths[ino];
-                    const auto image_at = std::ranges::upper_bound(times, p.info.id);
-                    for (const auto& [offset, u] : ranges)
-                    {
-                        require(
-                            image_at != times.end() && *image_at <= u->death,
-                            errc::corrupt,
-                            "undo without an inode before-image"
-                        );
-                        records.at(u - records.data()).link.last = p.info.id;
-                    }
-                }
-                if (f.size % page)
-                {
-                    walk(fs, f, ranges, f.size - 1, f.size, [](const extent&, auto, auto) {});
-                }
+                require(
+                    !head->second.info.parent || head->second.info.size <= u.run.offset,
+                    errc::corrupt,
+                    "missing before-image"
+                );
             }
         }
+        const auto cut = sampled_files.latest(owner, u.run.offset);
+        const auto lower = displaced.covering(owner, u.run.offset);
+        const bool held = held_files.latest(owner, u.run.offset) > lower;
+        if (held || cut > lower)
+        {
+            auto stop = end;
+            sampled_files.split(owner, u.run.offset, stop);
+            held_files.split(owner, u.run.offset, stop);
+            displaced.split(owner, u.run.offset, stop);
+            require(stop == end, errc::corrupt, "undo crosses a reader boundary");
+            u.link.last = cut > lower ? cut : 0;
+            if (held)
+            {
+                protect(u, true);
+                pins.insert(key);
+            }
+            else
+            {
+                ++points.at(cut).weight;
+                ++bill;
+            }
+        }
+        displaced.update(u, true);
+        if (!held)
+        {
+            expires.emplace(u.link.last, true, key);
+        }
+        account(fs, u, true);
     }
-    require(
-        std::ranges::all_of(records, [](const undo& u) { return u.link.last != 0; }),
-        errc::corrupt,
-        "unselected undo"
-    );
+    advance(UINT64_MAX);
+    require(kept_bytes == bytes && kept_crc == crc, errc::corrupt, "bad kept ownership");
+    for (const auto& [id, k] : keeps)
+    {
+        k.verify(*this, fs);
+    }
+    require(bill == cached, errc::corrupt, "incorrect history cache charge");
+    for (const auto& [key, i] : prior)
+    {
+        if (i.link.last)
+        {
+            check_tail(fs, i.info, i.link.last);
+        }
+    }
+}
+
+void shora_fs::catalogue::check_tail(const shora_fs& fs, const file& f, std::uint64_t cut) const
+{
+    if (f.size % page)
+    {
+        const auto pos = f.size - 1;
+        const auto death = displaced.covering(f.ino, pos, cut);
+        if (death != UINT64_MAX)
+        {
+            const auto& u = std::prev(records.upper_bound({death, pos}))->second;
+            require(u.hole || u.run.end() <= f.size, errc::corrupt, "undo crosses historical EOF");
+        }
+        else if (auto head = fs.nodes_.find(f.ino); head != fs.nodes_.end())
+        {
+            require(fs.tree_end(head->second, pos / page * page) <= f.size, errc::corrupt, "live mapping crosses EOF");
+        }
+    }
 }
 
 std::optional<shora_fs::history_gap::cause> shora_fs::history_payload(const extent& run, byte_buffer& data) const
@@ -337,11 +485,19 @@ std::vector<shora_fs::history_gap> shora_fs::catalogue::read(
     return gaps;
 }
 
-shora_fs::history_view::history_view(const shora_fs& fs, std::uint64_t id)
+shora_fs::history_view::history_view(const shora_fs& fs, std::uint64_t id, bool kept)
     : fs_(fs)
     , id_(id)
+    , kept_(kept)
 {
-    fs_.history().find(id_);
+    if (kept_)
+    {
+        fs_.history().kept(id_);
+    }
+    else
+    {
+        fs_.history().find(id_);
+    }
 }
 
 shora_fs::history_view shora_fs::open_point(std::uint64_t id) const
@@ -351,14 +507,14 @@ shora_fs::history_view shora_fs::open_point(std::uint64_t id) const
 
 std::optional<shora_fs::file> shora_fs::history_view::stat(std::uint64_t ino) const
 {
-    const auto entries = fs_.history().describe(fs_, id_);
+    const auto entries = fs_.history().describe(fs_, id_, kept_);
     const auto it = entries.find(ino);
     return it == entries.end() ? std::nullopt : std::optional(it->second);
 }
 
 std::vector<shora_fs::file> shora_fs::history_view::list(std::uint64_t parent) const
 {
-    const auto entries = fs_.history().describe(fs_, id_);
+    const auto entries = fs_.history().describe(fs_, id_, kept_);
     require(entries.contains(parent) && entries.at(parent).directory, errc::invalid, "not a historical directory");
     std::vector<file> out;
     for (const auto& [ino, f] : entries)
@@ -374,7 +530,7 @@ std::vector<shora_fs::file> shora_fs::history_view::list(std::uint64_t parent) c
 
 std::optional<shora_fs::file> shora_fs::history_view::lookup(std::string_view path) const
 {
-    const auto entries = fs_.history().describe(fs_, id_);
+    const auto entries = fs_.history().describe(fs_, id_, kept_);
     require(path.starts_with('/'), errc::invalid, "expected absolute path");
     const auto* current = &entries.at(root);
     while (path.size() > 1)
@@ -408,7 +564,7 @@ std::vector<shora_fs::history_gap> shora_fs::history_view::scan(
 ) const
 {
     const auto& c = fs_.history();
-    const auto entries = c.names(fs_, c.find(id_));
+    const auto entries = c.entries(fs_, id_, kept_);
     require(entries.contains(ino) && !entries.at(ino).directory, errc::invalid, "not a historical file");
     const auto& f = entries.at(ino);
     if (offset >= f.size || !length)
@@ -420,7 +576,7 @@ std::vector<shora_fs::history_gap> shora_fs::history_view::scan(
     {
         output->resize(n);
     }
-    auto selected = c.select(entries, id_);
+    auto selected = c.select(entries, kept_ ? c.kept(id_).info.point : id_);
     return c.read(fs_, f, selected[ino], offset, offset + n, output);
 }
 

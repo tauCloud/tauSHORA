@@ -93,7 +93,8 @@ public:
         friend class shora_fs;
         const shora_fs& fs_;
         std::uint64_t id_;
-        history_view(const shora_fs& fs, std::uint64_t id);
+        bool kept_;
+        history_view(const shora_fs& fs, std::uint64_t id, bool kept = false);
         std::vector<history_gap> scan(
             std::uint64_t ino,
             std::uint64_t offset,
@@ -114,6 +115,34 @@ public:
     history_view open_point(std::uint64_t id) const;
     history_point sample(std::int64_t now_ns);
     std::optional<history_point> sample_if_due(std::int64_t now_ns);
+
+    struct history_keep
+    {
+        std::uint64_t id, point, ino;
+        std::int64_t time_ns;
+        bool directory;
+        bool operator==(const history_keep&) const = default;
+    };
+
+    struct keep_failure
+    {
+        std::uint64_t ino;
+        std::string path;
+        std::vector<history_gap> gaps;
+        bool operator==(const keep_failure&) const = default;
+    };
+
+    struct keep_result
+    {
+        std::optional<history_keep> kept;
+        std::vector<keep_failure> missing;
+    };
+
+    // A zero point cuts the named head. Root (whole volume) is excluded.
+    keep_result keep(std::uint64_t point, std::uint64_t ino);
+    std::vector<history_keep> list_keeps() const;
+    history_view open_keep(std::uint64_t id) const;
+    void release(std::uint64_t id);
 
     shora_fs(
         stripe_array& array,
@@ -156,7 +185,7 @@ public:
         std::uint64_t transaction = 0, inodes = 0, extents = 0, data_bytes = 0;
         std::uint64_t live_slots = 0, free_slots = 0, planned = 0, repaired = 0;
         std::uint64_t history_slots = 0, points = 0, images = 0, undos = 0;
-        std::uint64_t stale_records = 0, unreadable_records = 0;
+        std::uint64_t stale_records = 0, unreadable_records = 0, keeps = 0, kept_history = 0;
         std::vector<std::string> findings;
 
         bool clean() const
@@ -346,7 +375,8 @@ public:
         std::uint64_t capacity = 0, live = 0, written = 0, reserve = 0;
         std::uint64_t files = 0;
         std::uint64_t free_files = 0;
-        std::uint64_t history_slots = 0, reclaimable_history = 0;
+        std::uint64_t history_slots = 0, reclaimable_history = 0, kept_history = 0, used = 0;
+        std::uint64_t history_probes = 0, history_splices = 0, history_pruned = 0;
         std::uint64_t hot_bytes = 0, cold_bytes = 0, mixed_bytes = 0;
         std::uint64_t loans = 0, borrowed_bytes = 0;
         std::uint64_t placement_scans = 0, tail_hits = 0;
@@ -622,9 +652,11 @@ private:
     };
 
     struct catalogue;
+    struct history_delta;
     std::unique_ptr<catalogue> catalogue_;
     const catalogue& history() const;
     std::optional<history_gap::cause> history_payload(const extent& run, byte_buffer& data) const;
+    void audit_keeps(std::vector<std::uint64_t>& live) const;
     void history_usage(statistics& result, std::span<const stripe_zone_report> zones) const;
     void replace_edges(
         inode& item,
@@ -647,7 +679,7 @@ private:
     {
         explicit edit(shora_fs& owner);
         ~edit();
-        std::unique_ptr<catalogue> versions;
+        std::unique_ptr<history_delta> versions;
         void remember(const file& before);
         void displace(const inode& item, std::uint64_t first, std::uint64_t end, bool writing);
         shora_fs& fs;

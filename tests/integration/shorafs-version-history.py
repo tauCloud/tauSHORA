@@ -57,7 +57,7 @@ def library(bindir, root):
         require(probe.returncode and b"unknown shoraFS format" in probe.stderr, probe.stderr)
         require(not point.is_mount(), "unexpected Format 4 mount")
     require(image() == before, "read-only verification or refused mount changed media")
-    print("PASS Format 4 history restart, read-only check and mount refusal")
+    print("PASS Format 4 keep and release, restart, read-only check and mount refusal")
 
 
 def exercise(bindir, root):
@@ -126,8 +126,24 @@ def exercise(bindir, root):
             os.fsync(held.fileno())
             require(held.read() == marker[:17] + bytes(page - 17), "stale bytes after growth")
         sync(new)
+    # Reopen before measuring so a late orphan release cannot change
+    # the free block count during collection.
+    with mounted(fs, members, point):
+        churn = new / "churn"
+        churn.write_bytes(original)
+        sync(churn)
+        baseline = os.statvfs(point).f_bfree
+        for value in (91, 92):
+            with churn.open("r+b", buffering=0) as f:
+                block = bytes([value]) * page
+                require(os.pwrite(f.fileno(), block, page) == page, "short GC overwrite")
+                os.fsync(f.fileno())
+            subprocess.run([fs, "gc", churn], check=True, timeout=240)
+            require(os.statvfs(point).f_bfree == baseline, "GC charged displaced pages")
+        sync(new)
     with mounted(fs, members, point, "--read-only"):
         require(not target.exists() and path.read_bytes() == b"replacement", "orphan reappeared")
+        require(churn.read_bytes() == original[:page] + block + original[2 * page:], "GC changed live bytes")
     print("PASS Format 3 live edges, GC, clipped tail, rename, name reuse and cold recovery")
 
 

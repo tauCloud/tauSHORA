@@ -16,9 +16,11 @@ suite. The mount does not support either operation.
 
 [Format 4](rfcs/0049-shorafs-version-history.md#library-implementation)
 is a library experiment on native v9. An administrator can sample and
-read old versions. Deleted names and contents can remain readable.
-GC can discard cached data. A read across lost bytes fails. The
-checker understands Format 4. FUSE mounts, deferred writes, write-back
+read old versions and keep a file or a directory with its descendants.
+Deleted names and contents can remain readable. GC can discard cached
+data. A read across lost bytes fails. A keep requires complete data,
+survives point expiry and counts as used space until released.
+The checker understands Format 4. FUSE mounts, deferred writes, write-back
 log binding and upgrade are unavailable on these volumes.
 
 The [inline log session](rfcs/0047-durable-write-back-log.md#inline-replay-stage-3-subset)

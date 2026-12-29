@@ -28,13 +28,60 @@ struct image
     tree head;
     std::map<std::uint64_t, tree> points;
     std::size_t slots = 1;
+    std::uint64_t kept = 0;
+    bool directory = false, emptied = false;
 
     bool matches(const shora_fs& fs) const
     {
+        if (directory)
+        {
+            const auto keeps = fs.list_keeps();
+            if (fs.entry_count() != (emptied ? 1 : 129) || fs.stats().history_slots != slots
+                || keeps.size() != (kept ? 1 : 0) || fs.stats().kept_history != (kept && emptied ? 128 * page : 0)
+                || fs.list_points().size() != points.size())
+            {
+                return false;
+            }
+            if (!kept)
+            {
+                return true;
+            }
+            if (keeps.front().id != kept || !keeps.front().directory || keeps.front().ino != 2)
+            {
+                return false;
+            }
+            const auto view = fs.open_keep(kept);
+            if (view.list(2).size() != 128)
+            {
+                return false;
+            }
+            for (unsigned i = 0; i < 128; ++i)
+            {
+                if (view.read(3 + i, 0, page) != byte_buffer(page, i))
+                {
+                    return false;
+                }
+            }
+            return true;
+        }
         if (fs.entry_count() != head.size() || fs.stats().history_slots != slots
             || fs.list_points().size() != points.size())
         {
             return false;
+        }
+        const auto keeps = fs.list_keeps();
+        if (keeps.size() != (kept ? 1 : 0) || fs.stats().kept_history != (kept ? page : 0))
+        {
+            return false;
+        }
+        if (kept)
+        {
+            const auto view = fs.open_keep(keeps.front().id);
+            if (keeps.front().id != kept || keeps.front().point != points.begin()->first || view.list().size() != 1
+                || view.stat(3) || view.read(2, 0, SIZE_MAX) != byte_buffer(3 * page, 4))
+            {
+                return false;
+            }
         }
         for (const auto& [ino, file] : head)
         {
@@ -112,7 +159,13 @@ enum class operation
     unlink,
     evict,
     shadow,
-    reset
+    reset,
+    keep,
+    release,
+    kept_move,
+    manifest,
+    revoke,
+    prune
 };
 
 struct scenario
@@ -127,6 +180,47 @@ struct scenario
         auto a = base.create(8, 16_KiB);
         a->create_volume(vol, 8);
         shora_fs fs(*a, vol, mode::format, 384, 4, shora_fs::history_options{op == operation::evict ? 4U : 1024U});
+        if (op >= operation::manifest)
+        {
+            const auto dir = fs.mkdir("dir").ino;
+            for (unsigned i = 0; i < 128; ++i)
+            {
+                fs.write(fs.create(std::to_string(i), dir).ino, 0, byte_buffer(page, i));
+            }
+            before.directory = true;
+            before.slots = 0;
+            if (op == operation::manifest)
+            {
+                after = before;
+                // Mkfs, mkdir, 128 creates and writes, three shadow
+                // batches, then the descriptor publication.
+                after.kept = 262;
+                after.slots = 261;
+            }
+            else
+            {
+                before.kept = fs.keep(0, dir).kept.value().id;
+                for (unsigned i = 0; i < 128; ++i)
+                {
+                    fs.unlink(std::to_string(i), dir);
+                }
+                before.emptied = true;
+                before.slots = 261 + 128;
+                after = before;
+                after.kept = 0;
+                after.slots = 128;
+                if (op == operation::prune)
+                {
+                    fs.release(before.kept);
+                    before = after;
+                    after.slots -= 31;
+                    after.points.emplace(392, tree{});
+                }
+            }
+            fs.sync();
+            a->checkpoint();
+            return;
+        }
         const auto x = fs.create("x").ino;
         auto& data = before.head[x].data;
         before.head[x].name = "x";
@@ -158,6 +252,11 @@ struct scenario
         const auto y = fs.create("y").ino;
         fs.write(y, 0, byte_buffer(page, 8));
         before.head[y] = {"y", byte_buffer(page, 8)};
+        if (op == operation::kept_move)
+        {
+            // Garbage in the original zone alongside live and kept pages.
+            fs.write(y, 0, byte_buffer(page, 8));
+        }
         const auto id = fs.sample(1).id;
         before.points[id] = before.head;
         if (op == operation::write_hidden || op == operation::reclaim)
@@ -166,11 +265,16 @@ struct scenario
             before.head[x].name.clear();
             before.slots += 4;
         }
-        if (op == operation::reset || op == operation::evict)
+        if (op == operation::reset || op == operation::evict || op >= operation::keep)
         {
             fs.write(x, page, byte_buffer(page, 7));
             std::ranges::fill(std::span(data).subspan(page, page), 7);
             before.slots += 3;
+        }
+        if (op == operation::release || op == operation::kept_move)
+        {
+            before.kept = fs.keep(id, x).kept.value().id;
+            before.slots += 5;
         }
         fs.sync();
         a->checkpoint();
@@ -240,6 +344,19 @@ struct scenario
                 after.points[id + 2] = after.head;
                 after.slots = 1;
                 break;
+            case operation::keep:
+                after.kept = id + 2;
+                after.slots += 5;
+                break;
+            case operation::release:
+                after.kept = 0;
+                after.slots -= 5;
+                break;
+            case operation::manifest:
+            case operation::revoke:
+            case operation::prune:
+            case operation::kept_move:
+                break;
             case operation::reset:
                 after.points.at(id).at(x).missing = {{page, 2 * page, gap::cause::reset}};
                 break;
@@ -295,6 +412,22 @@ struct scenario
             case operation::unlink:
             case operation::shadow:
                 fs.unlink("x");
+                break;
+            case operation::manifest:
+                check(fs.keep(0, 2).kept.has_value(), "directory keep failed");
+                break;
+            case operation::prune:
+                fs.sample(7);
+                break;
+            case operation::keep:
+                check(fs.keep(before.points.begin()->first, 2).kept.has_value(), "promotion failed");
+                break;
+            case operation::revoke:
+            case operation::release:
+                fs.release(before.kept);
+                break;
+            case operation::kept_move:
+                check(fs.collect() && fs.stats().relocated >= 3 * page, "no mixed relocation");
                 break;
             case operation::reset:
                 check(fs.collect(), "expected victim");
@@ -371,25 +504,11 @@ void shorafs_history_cuts()
 {
     std::size_t total = 0;
     for (auto op :
-         {operation::sample,
-          operation::split,
-          operation::checkpoint,
-          operation::stripes,
-          operation::append,
-          operation::hole,
-          operation::rename,
-          operation::attributes,
-          operation::punch,
-          operation::shrink,
-          operation::exchange,
-          operation::replace,
-          operation::orphan,
-          operation::write_hidden,
-          operation::reclaim,
-          operation::unlink,
-          operation::evict,
-          operation::shadow,
-          operation::reset})
+         {operation::sample,   operation::split,     operation::checkpoint, operation::stripes,      operation::append,
+          operation::hole,     operation::rename,    operation::attributes, operation::punch,        operation::shrink,
+          operation::exchange, operation::replace,   operation::orphan,     operation::write_hidden, operation::reclaim,
+          operation::unlink,   operation::evict,     operation::shadow,     operation::reset,        operation::keep,
+          operation::release,  operation::kept_move, operation::manifest,   operation::revoke,       operation::prune})
     {
         scenario s(op);
         const auto sites = s.run({});
