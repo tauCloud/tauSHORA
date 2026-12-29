@@ -350,6 +350,47 @@ stripe_array::stripe_array(
     }
 }
 
+// A private reader for one logged append. The volume graph and
+// checksum roots are immutable until checkpoint, and no old band can
+// be recycled by an append. The caller pins remap sources separately.
+// In particular do not share an issuer queue with the writer's flush.
+stripe_array::stripe_array(const stripe_array& source, const std::string& volume, const std::string& index)
+    : devices_(source.devices_)
+    , all_devices_(source.all_devices_)
+    , geometry_(source.geometry_)
+    , physical_zones_(source.physical_zones_)
+    , unit_(source.unit_)
+    , sync_(std::make_unique<concurrency>())
+    , rotate_(source.rotate_)
+    , format_version_(source.format_version_)
+{
+    source.require_live();
+    require(source.checkpoint_only_ && !source.rebuild_ && !source.maintenance_, errc::invalid, "unstable read view");
+    store_.allow_writes_ = false;
+    store_.config_ = source.store_.config_;
+    store_.devices_ = source.store_.devices_;
+    store_.members_ = source.store_.members_;
+    store_.incarnation_ = source.store_.incarnation_;
+    store_.sequence_ = source.store_.sequence_;
+    (void)store_.io();
+    reads_ = std::make_shared<read_state>(options_, unit_, store_.config().members);
+    resize_zones(source.zone_count_);
+    bands_.reset(physical_zones_, 0);
+    const auto& zones = volumes_[volume] = source.volume(volume);
+    for (auto i : zones)
+    {
+        const auto& z = mapping(i) = source.snapshot(i);
+        if (z.band != no_band)
+        {
+            value_or_throw(bands_.adopt(z.band, i));
+        }
+    }
+    for (const auto& key : {std::string(checksum_index), index})
+    {
+        indexes_[key].tree.reset(new paged_index(store_, *source.index(key).tree));
+    }
+}
+
 // Issues no I/O (7.4): the commit thread finishes the commit it is in, if any, and exits. A shared
 // array_options::io engine outlives the array, so the array drops its devices' queues: the engine must
 // not pin closed members (their worker threads and file locks).

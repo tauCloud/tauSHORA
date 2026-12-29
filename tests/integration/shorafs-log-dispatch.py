@@ -8,12 +8,14 @@ import os
 from pathlib import Path
 from random import Random
 from runpy import run_path
+import select
 import socket
 import stat
 from statistics import median
 from struct import pack, unpack_from
 import subprocess
 import tempfile
+from threading import Thread
 import time
 
 from shorafs import bind_log, require
@@ -165,6 +167,142 @@ def background_commit():
     print("PASS fsync during a background commit", flush=True)
 
 
+def groups():
+    """Queue synchronous writes behind a held log commit. Replies can arrive in any order."""
+    with volume(args.bindir, 1) as (mount, member, detach):
+        with mount("--drain-log") as send:
+            create(send)
+        parent, child = socket.socketpair()
+        parent.settimeout(60)
+        link = member.with_name("log-barrier")
+        expected = bytes(range(1, 25))
+        barriers = []
+        with parent, child:
+            with mount("--workers", "4", barrier=(link, child)) as send:
+                child.close()
+                file = opened(send, flags=os.O_RDWR | os.O_DSYNC)
+                link.symlink_to(member.with_name("write-log-0"))
+                pending = {write(send, file, 0, expected[:1], wait=False)}
+                require(parent.recv(1) == b"B", "missing synchronous commit")
+                # All remaining tiny requests and replies fit in their pipes.
+                for offset in range(1, len(expected)):
+                    pending.add(write(send, file, offset, expected[offset:offset+1], wait=False))
+                require(not send.reply_ready(), "write replied before its commit")
+
+                def resume():
+                    while True:
+                        barriers.append(1)
+                        os.write(parent.fileno(), b"R")
+                        if not parent.recv(1):
+                            return
+
+                pump = Thread(target=resume, daemon=True)
+                pump.start()
+                while pending:
+                    reply = send.receive()
+                    size, code, seq, written = unpack_from("IiQI", reply)
+                    require((size, code, written) == (24, 0, 1), "bad grouped write reply")
+                    pending.remove(seq)
+                link.unlink()
+                compare(send, file, expected)
+            pump.join()
+        # One body flush and two head flushes per single-leg commit.
+        require(len(barriers) % 3 == 0 and 6 <= len(barriers) < 3 * len(expected), barriers)
+        with mount("--read-only") as send:
+            compare(send, opened(send), expected)
+        print("PASS", len(expected), "synchronous writes in", len(barriers) // 3, "commits", flush=True)
+
+
+def overlap():
+    """Hold every fsync on one member. No foreground reply may need its completion."""
+    with volume(args.bindir) as (mount, member, detach):
+        rng = Random(args.seed)
+        expected = bytearray(rng.randbytes(80 * PAGE))
+        with mount("--drain-log") as send:
+            file = create(send)
+            for pos in range(0, len(expected), 65536):
+                write(send, file, pos, expected[pos:pos+65536])
+        parent, child = socket.socketpair()
+        parent.settimeout(60)
+        link = member.with_name("barrier")
+        created = {}
+        with parent, child, mount("--cache-bytes", "0", barrier=(link, child), crash=True) as send:
+            file = opened(send, flags=os.O_RDWR)
+            link.symlink_to(member)
+            for pos in range(0, 64 * PAGE, 65536):
+                data = rng.randbytes(65536)
+                write(send, file, pos, data)
+                expected[pos:pos+65536] = data
+
+            def opendir():
+                return unpack_from("Q", send(27, 1, pack("II", os.O_DIRECTORY, 0)))[0]
+
+            def listing(handle):
+                return send(28, 1, pack("QQIIQII", handle, 0, PAGE, 0, 0, 0, 0))
+
+            count = 0
+            deadline = time.monotonic() + 120
+            while not log_stats(send, file)[9]:
+                require(time.monotonic() < deadline, "worker did not finish")
+                if not select.select([parent], [], [], .05)[0]:
+                    continue
+                require(parent.recv(1) == b"B", "missing barrier notification")
+                count += 1
+                # Both an old sealed mapping and data in the submitted pack.
+                compare(send, file, expected)
+                send(17, 1)
+                old, same = opendir(), opendir()
+                names = listing(old)
+                name = f"new{count}".encode()
+                tmp = create(send, b"tmp", os.O_RDWR | os.O_DSYNC)
+                data = rng.randbytes(PAGE)
+                write(send, tmp, 0, data)
+                send(12, 1, pack("Q", 1) + b"tmp\0" + name + b"\0")
+                created[name] = data
+                compare(send, opened(send, name), data)
+                gone = create(send, b"gone")
+                write(send, gone, 0, b"old")
+                send(10, 1, b"gone\0")
+                send(1, 1, b"gone\0", error=errno.ENOENT)
+                compare(send, gone, b"old")
+                new = opendir()
+                require(listing(old) == listing(same) == names and name not in names, "unstable handles")
+                current = listing(new)
+                require(name in current and b"gone" not in current and b"tmp" not in current, "stale listing")
+                for view in (old, same, new):
+                    send(29, 1, pack("QIIQ", view, os.O_DIRECTORY, 0, 0))
+                pos = count * PAGE - 3
+                write(send, file, pos, data[:9])
+                expected[pos:pos+9] = data[:9]
+                # Clip a dirty boundary, grow across discarded pages
+                # and punch both a partial and a whole page.
+                if count == 1:
+                    for size in (60 * PAGE + 5, 65 * PAGE):
+                        send(4, file[0], pack("I12xQ64x", 8, size))
+                    expected[60*PAGE+5:] = bytes(5*PAGE-5)
+                    send(43, file[0], pack("QQQII", file[1], 31*PAGE+17, 2*PAGE, 3, 0))
+                    expected[31*PAGE+17:33*PAGE+17] = bytes(2*PAGE)
+                write(send, file, len(expected), data[:51])
+                expected.extend(data[:51])
+                sync(send, file)
+                send(30, 1, bytes(16))
+                compare(send, file, expected)
+                require(log_stats(send, file)[9] == 0, "worker crossed held barrier")
+                os.write(parent.fileno(), b"R")
+            link.unlink()
+            require(count >= 2, ("too few barriers", count))
+            compare(send, file, expected)
+        for opts in (["--read-only"], ["--drain-log"], ["--read-only"]):
+            with mount(*opts) as send:
+                compare(send, opened(send), expected)
+                for name, data in created.items():
+                    compare(send, opened(send, name), data)
+                for name in (b"tmp", b"gone"):
+                    send(1, 1, name + b"\0", error=errno.ENOENT)
+        detach()
+        print("PASS foreground across", count, "member barriers, replay and detach", flush=True)
+
+
 def crashes():
     rng = Random(args.seed)
     with volume(args.bindir) as (mount, member, detach):
@@ -199,8 +337,8 @@ def crashes():
                     write(send, scratch, len(appended), suffix)
                     appended.extend(suffix)
                     require(parent.recv(1) == b"B", "missing native barrier")
-                    # The worker holds the session inside fsync on a
-                    # native member. This must return without unblocking it.
+                    # The worker is inside fsync on a native member.
+                    # Both syncs must return without unblocking it.
                     sync(send, file)
                     send(30, 1, bytes(16))
                 else:
@@ -329,23 +467,88 @@ def measure(legs, trial):
             compare(send, opened(send), expected)
 
 
+def delayed():
+    """Start each 40-request burst at a real member barrier, with space to finish it."""
+    print("workload samples median_us p99_us max_us barriers")
+    for kind in ("overwrite", "create", "append"):
+        rng = Random(args.seed)
+        samples, barriers = [], []
+        for trial in range(args.rounds):
+            with volume(args.bindir, 1) as (mount, member, detach):
+                expected = bytearray(rng.randbytes(64 * PAGE))
+                with mount("--drain-log") as send:
+                    create(send, b"driver")
+                    file = create(send)
+                    for pos in range(0, len(expected), 65536):
+                        write(send, file, pos, expected[pos:pos+65536])
+                parent, child = socket.socketpair()
+                parent.settimeout(60)
+                link = member.with_name("delay")
+                with parent, child:
+                    with mount("--drain-log", barrier=(link, child)) as send:
+                        child.close()
+                        driver = opened(send, b"driver", os.O_RDWR)
+                        file = opened(send, flags=os.O_RDWR)
+                        link.symlink_to(member)
+                        for pos in range(0, len(expected), 65536):
+                            write(send, driver, pos, expected[pos:pos+65536])
+                        require(parent.recv(1) == b"B", "no worker barrier")
+
+                        def resume():
+                            while True:
+                                time.sleep(.020)
+                                barriers.append(1)
+                                os.write(parent.fileno(), b"R")
+                                if not parent.recv(1):
+                                    return
+
+                        pump = Thread(target=resume, daemon=True)
+                        pump.start()
+                        created = {}
+                        for i in range(40):
+                            pos = rng.randrange(64) * PAGE if kind == "overwrite" else len(expected)
+                            data = rng.randbytes(512 if kind == "append" else PAGE)
+                            name = str(i).encode()
+                            start = time.perf_counter_ns()
+                            target = create(send, name) if kind == "create" else file
+                            write(send, target, 0 if kind == "create" else pos, data)
+                            sync(send, target)
+                            if kind == "create":
+                                send(18, target[0], pack("QIIQ", target[1], os.O_RDWR, 0, 0))
+                            samples.append((time.perf_counter_ns() - start) / 1000)
+                            if kind == "create":
+                                created[name] = data
+                            else:
+                                expected[pos:pos+len(data)] = data
+                    pump.join()
+                with mount("--read-only") as send:
+                    compare(send, opened(send), expected)
+                    for name, data in created.items():
+                        compare(send, opened(send, name), data)
+        print(f"{kind} {len(samples)} {median(samples):.1f} {sorted(samples)[int(.99*len(samples))]:.1f} "
+              f"{max(samples):.1f} {len(barriers)}", flush=True)
+
+
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bindir", type=Path)
+    parser.add_argument("--delayed", action="store_true")
     parser.add_argument("--bench", action="store_true")
-    parser.add_argument("--case", choices=("namespace", "background_commit", "crashes", "pressure", "layouts"))
+    parser.add_argument("--case", choices=("namespace", "background_commit", "groups", "overlap", "crashes", "pressure", "layouts"))
     parser.add_argument("--seed", type=int, default=4701)
     parser.add_argument("--cuts", type=int, default=6)
     parser.add_argument("--rounds", type=int, default=3)
     parser.add_argument("--count", type=int, default=100)
     args = parser.parse_args()
     args.bindir = args.bindir.resolve()
-    if args.bench:
+    if args.delayed:
+        delayed()
+    elif args.bench:
         print("trial legs workload median_us p99_us foreground_ms through_exit_ms batches", flush=True)
         for trial in range(args.rounds):
             for legs in ((1, 0) if trial % 2 else (0, 1)):
                 measure(legs, trial)
     else:
-        for test in (namespace, background_commit, crashes, pressure, layouts):
+        for test in (namespace, background_commit, groups, overlap, crashes, pressure, layouts):
             if not args.case or args.case == test.__name__:
                 test()

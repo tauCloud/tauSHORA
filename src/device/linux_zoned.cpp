@@ -732,7 +732,8 @@ public:
 
     byte_buffer read(std::uint64_t offset, std::size_t count) const override
     {
-        std::scoped_lock lock(state_->mutex);
+        // Like zoned reads, pread uses only immutable geometry and
+        // the pinned fd. A writer can be flushing a different CoW page.
         bounds(offset, count, size());
         return read_bytes(
             state_->fd,

@@ -5,6 +5,7 @@
 #include "names.hpp"
 
 #include <bit>
+#include <deque>
 #include <numeric>
 #include <ranges>
 
@@ -58,9 +59,12 @@ struct logged_session::state
     {
         file info;
         std::uint64_t base_end = 0;
+        std::uint32_t tree_root = shora_fs::none;
         std::map<std::uint64_t, dirty> pages{};
         // Disjoint page-aligned masks over the base. New images take precedence.
         std::map<std::uint64_t, std::uint64_t> holes{};
+        // Outstanding clip records for this inode, in storage order.
+        std::uint64_t first_clip = 0, last_clip = 0;
         void mask(std::uint64_t start, std::uint64_t end);
         std::uint64_t next_boundary(std::uint64_t pos, bool& hole) const;
     };
@@ -81,13 +85,22 @@ struct logged_session::state
         // an HDD cut falls between two partial writes.
         std::vector<std::uint64_t> previous{};
 
+        std::uint64_t installing = 0;
         byte_buffer encode() const;
         static transaction decode(op type, items frame);
     };
 
     using key = std::pair<std::uint64_t, std::string>;
-    std::unique_ptr<stripe_array> array;
-    std::unique_ptr<shora_fs> base;
+    std::shared_ptr<stripe_array> array;
+    std::shared_ptr<shora_fs> base;
+    // Only the installer mutates the physical graph. The foreground
+    // dereferences reader instead until the verified switch.
+    std::unique_ptr<state> installer;
+    shora_fs* reader = nullptr;
+    std::uint64_t installing = 0;
+    shora_fs::statistics disk_usage{};
+    std::uint64_t visible_bytes = 0;
+    const shora_fs& physical(const inode& node) const;
     std::unique_ptr<wl::writer> writer;
     wl::binding config;
     wl::devices logs;
@@ -99,8 +112,8 @@ struct logged_session::state
     {
         wl::anchor point{};
         std::vector<std::uint64_t> previous{};
-        std::uint64_t slots = 0, shrink = 0, clip = 0;
-        unsigned survivors = 0;
+        std::uint64_t slots = 0, next_clip = 0, clip = 0;
+        unsigned survivors = 0, transferred = 0;
         std::uint64_t hole_end = 0;
 
         std::size_t fresh(std::uint64_t through) const
@@ -109,12 +122,12 @@ struct logged_session::state
         }
     };
 
-    std::vector<record> records;
+    std::deque<record> records;
     std::uint64_t floor_end = 0, head_end = 0;
     std::uint64_t copies = 0, last_ms = 0;
     std::uint64_t capacity_slots = 0, capacity_pages = 0;
     std::unique_ptr<dirty_set> heat;
-    bool pressure = false;
+    bool pressure = false, busy = false;
     std::function<std::int64_t()> now;
     std::map<std::uint64_t, inode> nodes;
     std::map<key, std::uint64_t> names;
@@ -122,19 +135,10 @@ struct logged_session::state
     // visible name. At a cut only entries newer than H stay in the overlay.
     std::map<std::uint64_t, std::uint64_t> touched;
 
-    struct saved_view
-    {
-        std::uint64_t rewound = 0;
-        file root_info;
-        decltype(nodes) entries;
-        decltype(touched) changes;
-    };
-
     statistics space;
     mutable bool failed = false;
 
-    void remove_entries(const decltype(touched)& changes, saved_view* save = nullptr);
-    wl::recovery_points reset(saved_view* save = nullptr);
+    wl::recovery_points reset();
     wl::recovery_points credits();
     void reserve();
     void limit_frames();
@@ -143,15 +147,21 @@ struct logged_session::state
     void retire(std::uint64_t ino, std::uint64_t offset, const dirty& value, bool replacing);
     void carry(items frame);
     dirty_set::pack select(std::size_t budget, bool force);
-    drain_result drain(std::size_t budget, bool force);
-    void filter(const dirty_set& latest, std::uint64_t through);
+    drain_result drain(std::size_t budget, bool force, std::unique_lock<std::mutex>* guard = nullptr);
+    void filter(const std::function<bool(dirty_set::key, std::uint64_t)>& selected);
     void verify_pack() const;
     void verify_edit(shora_fs::edit& tx, const byte_buffer& context, std::span<const std::uint8_t> pack) const;
     void publish(const wl::anchor& applied, const wl::anchor& required, drain_result& result);
     void copy_pages(wl::writer& media, const dirty_set::pack& plan);
-    void install_step(wl::writer& media, const dirty_set::pack& plan, drain_result& result);
+    void member_work(
+        std::unique_lock<std::mutex>* guard,
+        const std::function<void()>& run,
+        const std::function<void()>& finish = {}
+    );
+    void install_step(const dirty_set::pack& plan, drain_result& result, std::unique_lock<std::mutex>* guard);
+    void replay_step(wl::head prefix, const wl::anchor& required, const dirty_set::pack& plan, drain_result& result);
     void install_all(wl::writer& media, drain_result& result);
-    void rebase(saved_view& visible, drain_result& result);
+    void rebase(const dirty_set::pack& plan, drain_result& result, bool background);
     void live() const;
     void writable() const;
     const inode& get(std::uint64_t ino) const;

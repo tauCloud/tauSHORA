@@ -1,12 +1,16 @@
 #include <tau/shora/fs/logged_session.hpp>
+#include "../../apps/shorafs/log_group.hpp"
 #include "../support/cases.hpp"
 #include "../support/v9.hpp"
 
 #include <bit>
 #include <chrono>
+#include <future>
 #include <iostream>
 #include <random>
+#include <ranges>
 #include <set>
+#include <thread>
 
 namespace tau::shora::test
 {
@@ -210,6 +214,12 @@ struct model
     {
         check(fs.stats().visible == lsn && fs.stats().next_inode == next, "incorrect replay counters");
         check(fs.stats().free_frames + (lsn - fs.stats().applied) == 16384, "lost backlog credits");
+        std::uint64_t live = 0;
+        for (const auto& f : std::views::values(files))
+        {
+            live += f.allocated;
+        }
+        check(fs.usage().live == live && fs.usage().used == live, "wrong visible usage");
         verify_entries(fs);
     }
 
@@ -2453,6 +2463,340 @@ void damaged_leg(unsigned leg)
     check(!wl::inspect(disk.binding, disk.devices()).selected.floor.lsn, "released a damaged source");
 }
 
+// Run after selection and before the simulator assigns a persistence
+// site to each member write. A nested cut must stop both operations.
+void overlap_cuts(bool mirror)
+{
+    const images disk(mirror, 1_MiB, 128, {raid_layout::mirror, 2}, 4096, 128);
+    history start(disk);
+    auto& first = start.cuts.front();
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return 101 + first.lsn; });
+        const byte_buffer bytes(8192, 12);
+        fs.write(2, 0, bytes);
+        first.write(2, 0, bytes);
+        fs.sync();
+    }
+    start.ack = first.lsn;
+    auto run = [](images& live, history& want)
+    {
+        auto m = want.cuts.front();
+        session fs(live.members(), "vol", live.devices(), mode::writable, {}, [&] { return 101 + m.lsn; });
+        const auto cut = m.lsn;
+        ++m.lsn; // The second page has to be copied before this one-page step.
+        want.cuts.push_back(m);
+        std::mutex mutex;
+        std::unique_lock guard(mutex);
+        auto commit = [&]
+        {
+            check(!guard.owns_lock(), "member write held the request lock");
+            const std::scoped_lock request(mutex);
+            check(fs.stats().committed == m.lsn && fs.stats().applied < cut, "unexpected in-flight head");
+            const byte_buffer byte{static_cast<std::uint8_t>(m.lsn)};
+            // Alternate the installed page and the forward copy.
+            const auto offset = (m.lsn % 2) * 4096 + m.lsn;
+            fs.write(2, offset, byte);
+            m.write(2, offset, byte);
+            if (m.lsn >= cut + 3)
+            {
+                check(fs.stats().reserved_pages == 3, "lost in-flight charge or recharged a copy");
+            }
+            want.cuts.push_back(m);
+            fs.sync();
+            want.ack = m.lsn;
+        };
+        for (auto& device : live.rig.metadata.simulated)
+        {
+            device->before_write = commit;
+        }
+        for (auto& device : live.rig.simulated)
+        {
+            device->data.before_write = commit;
+        }
+        const auto step = fs.background_step(guard, 1, true);
+        check(guard.owns_lock() && step.pages == 1 && step.carried == 1 && m.lsn > cut + 5, "short overlap");
+        check(fs.stats().applied == cut, "step included a racing frame");
+        m.verify(fs);
+        check_credits(live, fs);
+    };
+    images control(disk, policy::drop_all);
+    auto reference = start;
+    run(control, reference);
+    const auto events = control.rig.metadata.scheduler->events;
+    std::cout << reference.cuts.size() - 2 << " overlapping commits, " << events << " sites, " << events * 16
+              << " images\n";
+    enumerate(
+        disk,
+        start,
+        events,
+        run,
+        [](images& cold, const history& want)
+        {
+            const session reader(cold.members(), "vol", cold.devices(), mode::read_only);
+            want.verify(reader);
+            session fs(cold.members(), "vol", cold.devices(), mode::writable);
+            want.verify(fs);
+            const auto selected = fs.stats().committed;
+            check(selected == reader.stats().committed, "head repair changed overlap cut");
+            fs.drain();
+            std::ranges::find(want.cuts, selected, &model::lsn)->verify(fs);
+        }
+    );
+}
+
+// Both owners must fence after ambiguity, even if the other owner
+// has just completed a successful barrier on different media.
+void overlap_error(bool log_failure)
+{
+    const images disk(true, 1_MiB);
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        fs.write(2, 0, byte_buffer(4096, 33));
+        fs.sync();
+        std::mutex mutex;
+        std::unique_lock guard(mutex);
+        bool entered = false;
+        auto& callback = disk.rig.metadata.simulated.front()->before_write;
+        callback = [&]
+        {
+            if (std::exchange(entered, true))
+            {
+                return;
+            }
+            const std::scoped_lock request(mutex);
+            fs.write(2, 0, byte_buffer(4096, 44));
+            auto& scheduler = *disk.rig.metadata.scheduler;
+            if (log_failure)
+            {
+                scheduler.plan = fault_plan{scheduler.events, fault_kind::io_error};
+                fails(errc::io, [&] { fs.sync(); });
+            }
+            else
+            {
+                fs.sync();
+                scheduler.plan = fault_plan{scheduler.events, fault_kind::io_error};
+            }
+        };
+        fails(errc::io, [&] { fs.background_step(guard, 1, true); });
+        callback = {};
+        check(entered && guard.owns_lock(), "failed step lost ownership");
+        fails(errc::io, [&] { fs.sync(); });
+        fails(errc::io, [&] { fs.stat(2); });
+        fails(errc::io, [&] { fs.create("after"); });
+    }
+    const images cold(disk, policy::drop_all);
+    session fs(cold.members(), "vol", cold.devices(), mode::writable);
+    check(fs.read(2, 0, 4096) == byte_buffer(4096, log_failure ? 33 : 44), "lost acknowledged group");
+    fs.drain();
+}
+
+void group_commit(bool fail)
+{
+    const images disk(true, 1_MiB);
+    cli::log_group group;
+    std::mutex mutex;
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        auto guard = group.acquire(mutex);
+        fs.write(2, 0, byte_buffer{7});
+        group.sync(fs, mutex);
+        check(wl::inspect(disk.binding, disk.devices()).selected.generation == 2, "lone writer deferred");
+        const auto sync = [&]
+        {
+            try
+            {
+                group.sync(fs, mutex);
+                return !fail && fs.stats().committed == 7;
+            }
+            catch (const error& e)
+            {
+                return fail && e.code == errc::io;
+            }
+        };
+        fs.write(2, 1, byte_buffer{8});
+        std::vector<std::future<bool>> clients;
+        for (unsigned i = 2; i < 7; ++i)
+        {
+            clients.push_back(
+                std::async(
+                    std::launch::async,
+                    [&, i]
+                    {
+                        const auto lock = group.acquire(mutex);
+                        fs.write(2, i, byte_buffer{9});
+                        return sync();
+                    }
+                )
+            );
+        }
+        while (group.queued() != clients.size())
+        {
+            std::this_thread::yield();
+        }
+        if (fail)
+        {
+            auto& scheduler = *disk.rig.metadata.scheduler;
+            scheduler.plan = fault_plan{scheduler.events, fault_kind::io_error};
+        }
+        const auto done = sync();
+        guard.unlock();
+        check(done, "leader saw wrong group outcome");
+        for (auto& client : clients)
+        {
+            check(client.get(), "waiter saw wrong group outcome");
+        }
+    }
+    const auto head = wl::inspect(disk.binding, disk.devices()).selected;
+    check(head.generation == (fail ? 2U : 3U), "wrong number of commits");
+    const session reader(disk.members(), "vol", disk.devices(), mode::read_only);
+    const byte_buffer expected = fail ? byte_buffer{7, 0, 0, 0, 0, 0, 0} : byte_buffer{7, 8, 9, 9, 9, 9, 9};
+    check(reader.read(2, 0, 7) == expected, "partial sync group");
+}
+
+// Consume one truncate and leave a second pending across later steps.
+// Each switch restores the old EOF of the new base, so the pending clip
+// has to stay on the inode's list or a later extension exposes old data.
+void pending_clip()
+{
+    const images disk(true, 4_MiB, 512, {raid_layout::mirror, 2}, 4096, 512);
+    model m(disk);
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return 101 + m.lsn; });
+        const auto write = [&](std::uint64_t offset, std::size_t size, std::uint8_t value)
+        {
+            const byte_buffer data(size, value);
+            fs.write(2, offset, data);
+            m.write(2, offset, data);
+        };
+        const auto truncate = [&](std::uint64_t size)
+        {
+            fs.truncate(2, size);
+            m.resize(2, size);
+        };
+        write(0, 60_KiB, 55);
+        fs.drain();
+        truncate(40_KiB);
+        for (std::uint8_t i = 0; i < 4; ++i)
+        {
+            write(i * 4_KiB, 4096, i);
+        }
+        truncate(20_KiB);
+        const auto clip = m.lsn;
+        truncate(48_KiB);
+        fs.sync();
+        std::mutex mutex;
+        std::unique_lock guard(mutex);
+        unsigned before = 0;
+        while (fs.stats().applied < fs.stats().committed)
+        {
+            fs.background_step(guard, 1, true);
+            before += fs.stats().applied < clip;
+            m.verify(fs);
+        }
+        check(before > 1, "no step kept the clip pending");
+    }
+    fence::detach(disk.members(), "vol", disk.devices());
+    ordinary(disk, m);
+}
+
+// Hold the first metadata write in each step. The second thread uses
+// the ordinary request mutex, including on cold reads and tree lookups.
+void random_overlap()
+{
+    const images disk(true, 4_MiB, 512, {raid_layout::mirror, 2}, 4096, 512);
+    model m(disk);
+    std::mt19937 rng(481); // NOLINT(bugprone-random-generator-seed) Reproducible trace.
+    std::mutex mutex;
+    for (unsigned round = 0; round < 48; ++round)
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return 101 + m.lsn; });
+        std::unique_lock guard(mutex);
+        m.verify(fs);
+        auto write = [&](auto ino)
+        {
+            const auto offset = rng() % 60000;
+            const byte_buffer data(1 + rng() % 5000, static_cast<std::uint8_t>(rng()));
+            fs.write(ino, offset, data);
+            m.write(ino, offset, data);
+        };
+        // Later steps start from trees and clips that an earlier step in
+        // the same session replaced. Reopening would rebuild both.
+        for (unsigned step = 0; step < 4; ++step)
+        {
+            write(2U);
+            const auto before = fs.stats().visible;
+            bool entered = false;
+            auto& callback = disk.rig.metadata.simulated.front()->before_write;
+            callback = [&]
+            {
+                if (std::exchange(entered, true))
+                {
+                    return;
+                }
+                check(!guard.owns_lock(), "overlap still serialized");
+                std::async(
+                    std::launch::async,
+                    [&]
+                    {
+                        const std::scoped_lock request(mutex);
+                        m.lsn = fs.stats().visible;
+                        m.verify(fs);
+                        for (unsigned j = 0; j < 6; ++j)
+                        {
+                            const auto file = fs.lookup("temp");
+                            const auto ino = file && rng() % 2 ? file->ino : 2;
+                            const auto op = rng() % 8;
+                            if (op < 4)
+                            {
+                                write(ino);
+                            }
+                            else if (op < 6)
+                            {
+                                const auto size = rng() % 65536;
+                                fs.truncate(ino, size);
+                                m.resize(ino, size);
+                            }
+                            else if (!file)
+                            {
+                                fs.create("temp");
+                                m.add("temp", 1, false, {0, 0, 0600});
+                            }
+                            else if (op == 6)
+                            {
+                                fs.unlink("temp");
+                                m.remove(file->ino);
+                            }
+                            else
+                            {
+                                fs.rename("temp", "old");
+                                m.move(file->ino, 1, "old");
+                            }
+                            m.verify(fs);
+                            if (rng() % 2)
+                            {
+                                fs.sync();
+                            }
+                        }
+                    }
+                ).get();
+            };
+            const auto result = fs.background_step(guard, 1 + rng() % 8, true);
+            callback = {};
+            check(entered && result.edits && fs.stats().applied <= before, "missing concurrent step");
+            fs.sync();
+            m.verify(fs);
+            check_credits(disk, fs);
+        }
+        if (round % 6 == 5)
+        {
+            fs.drain();
+            m.verify(fs);
+        }
+    }
+    fence::detach(disk.members(), "vol", disk.devices());
+    ordinary(disk, m);
+}
+
 void step_cuts(bool mirror, bool tight)
 {
     const images disk(mirror, tight ? 128_KiB : 192_KiB, tight ? 4 : 60);
@@ -2614,6 +2958,13 @@ void logged_step_tests()
         covered_page();
         random_steps(false);
         random_steps(true);
+        pending_clip();
+        random_overlap();
+        for (bool fail : {false, true})
+        {
+            overlap_error(fail);
+            group_commit(fail);
+        }
     }
 }
 
@@ -2621,6 +2972,7 @@ void logged_step_cuts(bool mirror)
 {
     if (!per_request_durability)
     {
+        overlap_cuts(mirror);
         batch_cuts(mirror);
         step_cuts(mirror, false);
         step_cuts(mirror, true);

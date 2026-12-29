@@ -544,6 +544,9 @@ private:
         log_access log = log_access::ordinary,
         std::optional<history_options> history = {}
     );
+    // Tree reader for a single logged checkpoint. Inode roots are
+    // supplied on demand from the visible view.
+    shora_fs(stripe_array& reader, const shora_fs& source);
     void finish_slot(decoder& d, std::uint32_t slot = none) const;
 
     struct reference_audit;

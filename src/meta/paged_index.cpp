@@ -40,6 +40,22 @@ static std::uint8_t radix_height(std::uint64_t limit)
     return static_cast<std::uint8_t>((std::bit_width(limit - 1) ? std::bit_width(limit - 1) - 1 : 0) / 6);
 }
 
+paged_index::paged_index(checkpoint_store& store, const paged_index& source)
+    : store_(store)
+    , offset_(source.offset_)
+    , identity_(source.identity_)
+    , key_limit_(source.key_limit_)
+    , pages_(source.pages_)
+    , used_(source.used_)
+    , height_(source.height_)
+    , root_(source.root_)
+    , cache_limit_(source.cache_limit_)
+    , overlay_(source.overlay_)
+    , overlay_pages_(source.overlay_pages_)
+{
+    require(!source.pending_ && !source.poisoned_, errc::io, "unstable index read root");
+}
+
 void paged_index::geometry()
 {
     require(

@@ -5,7 +5,11 @@ namespace tau::shora
 byte_buffer logged_session::state::transaction::encode() const
 {
     encoder e;
-    e.u32(3);
+    e.u32(installing ? 4 : 3);
+    if (installing)
+    {
+        e.u64(installing);
+    }
     e.u64(result.ino);
     e.u64(result.parent);
     e.string(result.name);
@@ -41,8 +45,14 @@ logged_session::state::transaction logged_session::state::transaction::decode(op
 {
     valid(!frame.empty() && frame.front().type == wl::item_type::metadata && type <= op::rename);
     decoder d{frame.front().bytes};
-    require(d.u32() == 3, errc::unsupported, "unknown shoraFS log record");
+    const auto version = d.u32();
+    require(version == 3 || version == 4, errc::unsupported, "unknown shoraFS log record");
     transaction tx{type, {}};
+    if (version == 4)
+    {
+        tx.installing = d.u64();
+        valid(tx.installing && frame.size() > 1 && (type == op::write || type == op::setattr));
+    }
     auto& f = tx.result;
     f.ino = d.u64();
     f.parent = d.u64();
@@ -152,27 +162,9 @@ logged_session::logged_session(
 
 logged_session::~logged_session() = default;
 
-// Drop all changed names before restoring any of them. A replacement
-// can span two directories and either name may already be reused.
-void logged_session::state::remove_entries(const decltype(touched)& changes, saved_view* save)
-{
-    for (auto ino : std::views::keys(changes))
-    {
-        if (auto entry = nodes.extract(ino))
-        {
-            const auto& f = entry.mapped().info;
-            valid(names.erase({f.parent, f.name}) == 1);
-            if (save)
-            {
-                save->entries.insert(std::move(entry));
-            }
-        }
-    }
-}
-
-// Start from the checked physical graph. Only open visits the entire
-// namespace. Leave unchanged neighbours in place for link and path checks.
-wl::recovery_points logged_session::state::reset(saved_view* save)
+// The private interpreter starts at H and returns to the published
+// graph after each turn. Remove all changed names before restoring any.
+wl::recovery_points logged_session::state::reset()
 {
     if (!base)
     {
@@ -180,24 +172,27 @@ wl::recovery_points logged_session::state::reset(saved_view* save)
             new shora_fs(*array, config.volume, shora_fs::mode::check, 0, 3, {}, nullptr, shora_fs::log_access::replay)
         );
         require(base->format_version() == 3, errc::unsupported, "write log requires shoraFS Format 3");
+    }
+    if (nodes.empty())
+    {
         for (const auto& [ino, item] : base->nodes_)
         {
             touched.emplace(ino, 0);
         }
     }
-    if (save)
-    {
-        save->root_info = std::move(nodes.at(root).info);
-    }
     nodes.insert_or_assign(root, inode{base->root_info_});
-    remove_entries(touched, save);
+    for (auto ino : std::views::keys(touched))
+    {
+        if (auto entry = nodes.extract(ino))
+        {
+            const auto& f = entry.mapped().info;
+            visible_bytes -= f.allocated;
+            valid(names.erase({f.parent, f.name}) == 1);
+        }
+    }
     decltype(touched) orphans;
     for (auto ino : std::views::keys(touched))
     {
-        if (save)
-        {
-            ++save->rewound;
-        }
         if (auto it = base->nodes_.find(ino); it != base->nodes_.end())
         {
             const auto& f = it->second.info;
@@ -206,21 +201,34 @@ wl::recovery_points logged_session::state::reset(saved_view* save)
                 orphans.emplace(ino, 0);
                 continue;
             }
-            nodes.emplace(ino, inode{f, f.size});
+            nodes.emplace(ino, inode{f, f.size, it->second.tree_root});
+            visible_bytes += f.allocated;
             valid(names.emplace(key{f.parent, f.name}, ino).second);
         }
-    }
-    if (save)
-    {
-        save->changes = std::move(touched);
     }
     touched = std::move(orphans);
     return credits();
 }
 
+// Materialize just the old tree roots actually requested during a
+// checkpoint. Namespace, EOF and dirty data always come from V.
+const shora_fs& logged_session::state::physical(const inode& node) const
+{
+    if (!reader)
+    {
+        return *base;
+    }
+    auto& item = reader->nodes_[node.info.ino];
+    item.info.ino = node.info.ino;
+    item.info.size = node.base_end;
+    item.tree_root = node.tree_root;
+    return *reader;
+}
+
 wl::recovery_points logged_session::state::credits()
 {
     const auto& fs = *base;
+    disk_usage = fs.stats();
     const auto zero = wl::format_v1::genesis(config);
     const auto points = fs.log_points_.value_or(wl::recovery_points{zero, zero});
     space = {};
@@ -228,7 +236,6 @@ wl::recovery_points logged_session::state::credits()
     space.next_inode = fs.next_;
     space.free_frames = max_frames;
     records.clear();
-    records.reserve(max_frames);
     copies = 0;
     packed = 0;
     reserve();
@@ -336,7 +343,11 @@ void logged_session::state::limit_frames()
     };
     if (writer)
     {
-        limit(writer->durable().generation, 1);
+        // Allow a separate commit and release for each new frame.
+        // Existing frames still need a release, pending ones both.
+        const auto remaining = UINT64_MAX - writer->durable().generation;
+        const auto held = backlog + (space.visible - space.committed);
+        space.free_frames = std::min(space.free_frames, remaining > held ? (remaining - held) / 2 : 0);
     }
     limit(base->transaction_, 1);
     limit(array->store_.sequence(), 4);
@@ -448,6 +459,7 @@ void logged_session::audit()
 {
     auto& s = *state_;
     s.writable();
+    require(!s.busy, errc::resource, "write-back in progress");
     s.failed = true;
     write_log_fence::verify(*s.array);
     const shora_fs checked(
@@ -729,7 +741,12 @@ void logged_session::state::fund(std::size_t images) const
 
 void logged_session::state::retire(std::uint64_t ino, std::uint64_t offset, const dirty& value, bool replacing)
 {
-    auto& count = records.at(value.lsn - space.applied - 1).survivors;
+    auto& entry = records.at(value.lsn - space.applied - 1);
+    if (replacing && value.lsn > installing)
+    {
+        ++entry.transferred;
+    }
+    auto& count = entry.survivors;
     valid(count != 0);
     --count;
     copies -= count != 0;
@@ -772,6 +789,7 @@ void logged_session::state::carry(items frame)
         if (!mapped(node, offset))
         {
             node.info.allocated += page;
+            visible_bytes += page;
         }
         node.pages.emplace(
             offset,
@@ -852,7 +870,7 @@ dirty_set::pack logged_session::state::select(std::size_t budget, bool force)
     {
         auto through = space.applied;
         std::size_t pages = 0;
-        for (const auto& entry : std::span(records).first(std::min(step_frames, records.size())))
+        for (const auto& entry : records | std::views::take(step_frames))
         {
             const auto count = entry.survivors;
             if (pages && count && pages + count > turn.max_pages + extra)
@@ -902,7 +920,7 @@ dirty_set::pack logged_session::state::select(std::size_t budget, bool force)
 // The logical prefix includes the new sizes, names and clipping points.
 // Leave a hole or an old mapping for every skipped version. Its durable
 // replacement, deletion or truncate is part of the required suffix.
-void logged_session::state::filter(const dirty_set& latest, std::uint64_t through)
+void logged_session::state::filter(const std::function<bool(dirty_set::key, std::uint64_t)>& selected)
 {
     for (auto ino : std::views::keys(touched))
     {
@@ -916,10 +934,8 @@ void logged_session::state::filter(const dirty_set& latest, std::uint64_t throug
             [&](const auto& entry)
             {
                 const auto offset = entry.first;
-                const auto current = latest.find({ino, offset}, 0);
-                if (current && current->lsn <= through)
+                if (selected({ino, offset}, entry.second.lsn))
                 {
-                    valid(current->lsn == entry.second.lsn);
                     ++packed;
                     return false;
                 }
@@ -927,6 +943,7 @@ void logged_session::state::filter(const dirty_set& latest, std::uint64_t throug
                 {
                     valid(node.info.allocated >= page);
                     node.info.allocated -= page;
+                    visible_bytes -= page;
                 }
                 return true;
             }
@@ -940,14 +957,29 @@ logged_session::drain_result logged_session::drain_step(std::size_t max_pages, b
     return state_->drain(max_pages, force);
 }
 
+logged_session::drain_result logged_session::background_step(
+    std::unique_lock<std::mutex>& guard,
+    std::size_t max_pages,
+    bool force
+)
+{
+    require(guard.owns_lock() && max_pages, errc::invalid, "invalid background step");
+    return state_->drain(max_pages, force, &guard);
+}
+
 logged_session::drain_result logged_session::drain()
 {
     return state_->drain(0, true);
 }
 
-logged_session::drain_result logged_session::state::drain(std::size_t budget, bool force)
+logged_session::drain_result logged_session::state::drain(
+    std::size_t budget,
+    bool force,
+    std::unique_lock<std::mutex>* guard
+)
 {
     writable();
+    require(!busy, errc::resource, "write-back in progress");
     sync();
     drain_result result;
     if (space.applied == space.committed)
@@ -959,47 +991,45 @@ logged_session::drain_result logged_session::state::drain(std::size_t budget, bo
     {
         return result;
     }
-    // Keep the leases throughout. The interpreter runs without an
-    // appender. Any failure, including ambiguous publication, fences it.
-    auto media = std::move(writer);
+    pressure = false;
     try
     {
-        if (array->journal_layout().epoch != array->store_.sequence())
-        {
-            array->recovery_checkpoint();
-        }
-        while (array->pending_remaps())
-        {
-            array->step_remap(1_MiB);
-            if (budget)
-            {
-                writer = std::move(media);
-                result.remap = true;
-                return result;
-            }
-        }
         if (budget)
         {
-            install_step(*media, plan, result);
+            busy = true;
+            install_step(plan, result, guard);
+            busy = false;
         }
         else
         {
+            installer.reset();
+            if (array->journal_layout().epoch != array->store_.sequence())
+            {
+                array->recovery_checkpoint();
+            }
+            while (array->pending_remaps())
+            {
+                array->step_remap(1_MiB);
+            }
+            auto media = std::move(writer);
             install_all(*media, result);
+            writer = std::move(media);
         }
-        pressure = false;
         if (!heat->size())
         {
             last_ms = 0;
         }
+        limit_frames();
     }
     catch (...)
     {
-        writer = std::move(media);
+        if (guard && !guard->owns_lock())
+        {
+            guard->lock();
+        }
         failed = true;
         throw;
     }
-    writer = std::move(media);
-    limit_frames();
     return result;
 }
 
@@ -1028,31 +1058,66 @@ void logged_session::state::copy_pages(wl::writer& media, const dirty_set::pack&
     space.committed = media.commit().lsn;
 }
 
-// The composed values do not change. Restart the clipping masks at
-// the new physical EOFs. The first suffix image in each dirty lifetime
-// inherits the original page and slot charge, even if it is a copy.
-void logged_session::state::rebase(saved_view& visible, drain_result& result)
+// Keep the visible graph throughout. A selected page can already
+// have been removed, clipped or replaced by a request above the cut.
+void logged_session::state::rebase(const dirty_set::pack& plan, drain_result& result, bool background)
 {
-    remove_entries(visible.changes);
-    nodes.at(root).info = std::move(visible.root_info);
-    for (auto& [ino, node] : visible.entries)
+    for (const auto& p : plan.write)
     {
-        ++result.rebased;
-        const auto it = base->nodes_.find(ino);
-        node.base_end = it == base->nodes_.end() ? 0 : it->second.info.size;
-        node.holes.clear();
-        valid(names.emplace(key{node.info.parent, node.info.name}, ino).second);
-    }
-    nodes.merge(visible.entries);
-    valid(visible.entries.empty());
-    std::erase_if(visible.changes, [&](const auto& entry) { return entry.second <= space.applied; });
-    touched = std::move(visible.changes);
-    for (const auto& entry : records)
-    {
-        if (entry.shrink && nodes.contains(entry.shrink))
+        if (heat->erase(p.id, p.lsn))
         {
-            auto& node = nodes.at(entry.shrink);
-            if (entry.hole_end)
+            valid(nodes.at(p.id.ino).pages.erase(p.id.offset) == 1);
+        }
+    }
+    const auto& work = *installer;
+    // A charge lives at the last record in a replacement chain.
+    // Even a killed image holds its charge until that record leaves.
+    auto pages = capacity_pages - space.free_pages;
+    auto slots = capacity_slots - space.free_slots;
+    const auto count = plan.through - space.applied;
+    for (std::uint64_t i = 0; i < count; ++i)
+    {
+        const auto& entry = records.at(i);
+        const auto released = entry.previous.size() - entry.transferred;
+        pages -= released;
+        slots -= entry.slots + 25 * released;
+        copies -= entry.survivors ? entry.survivors - 1 : 0;
+    }
+    capacity_pages = work.capacity_pages;
+    capacity_slots = work.capacity_slots;
+    const auto remaining = records.size() - count;
+    valid(work.space.free_frames >= remaining && capacity_pages >= pages && capacity_slots >= slots);
+    space.free_frames = work.space.free_frames - remaining;
+    space.free_pages = capacity_pages - pages;
+    space.free_slots = capacity_slots - slots;
+    disk_usage = work.disk_usage;
+    destination = work.destination;
+
+    // The synchronous diagnostic path checks every overlay key. Only
+    // the prefix's keys can have a different base in the background.
+    const auto& changes = background ? work.touched : touched;
+    result.rewound = changes.size();
+    for (auto ino : std::views::keys(changes))
+    {
+        auto it = nodes.find(ino);
+        if (it == nodes.end())
+        {
+            continue;
+        }
+        ++result.rebased;
+        auto& node = it->second;
+        const auto old = base->nodes_.find(ino);
+        node.base_end = old == base->nodes_.end() ? 0 : old->second.info.size;
+        node.tree_root = old == base->nodes_.end() ? shora_fs::none : old->second.tree_root;
+        node.holes.clear();
+        for (auto lsn = node.first_clip; lsn;)
+        {
+            const auto& entry = records.at(lsn - space.applied - 1);
+            if (lsn <= plan.through)
+            {
+                node.first_clip = entry.next_clip;
+            }
+            else if (entry.hole_end)
             {
                 node.mask(entry.clip, entry.hole_end);
             }
@@ -1060,37 +1125,34 @@ void logged_session::state::rebase(saved_view& visible, drain_result& result)
             {
                 node.base_end = std::min(node.base_end, entry.clip);
             }
+            lsn = entry.next_clip;
         }
-        const auto pages = entry.fresh(space.applied);
-        const auto slots = entry.slots + 25 * pages;
-        valid(space.free_frames && pages <= space.free_pages && slots <= space.free_slots);
-        --space.free_frames;
-        space.free_pages -= pages;
-        space.free_slots -= slots;
-        copies += entry.survivors ? entry.survivors - 1 : 0;
+    }
+    for (auto ino : std::views::keys(work.touched))
+    {
+        if (auto it = touched.find(ino); it != touched.end() && it->second <= plan.through)
+        {
+            touched.erase(it);
+        }
+    }
+    while (space.applied < plan.through)
+    {
+        records.pop_front();
+        ++space.applied;
     }
 }
 
-void logged_session::state::install_step(wl::writer& media, const dirty_set::pack& plan, drain_result& result)
+// Never consult V, the live writer or its dirty index in this phase.
+void logged_session::state::replay_step(
+    wl::head prefix,
+    const wl::anchor& required,
+    const dirty_set::pack& plan,
+    drain_result& result
+)
 {
-    const auto count = plan.through - space.applied;
-    const auto cut = records.at(count - 1).point;
-    copy_pages(media, plan);
-    result.carried = plan.carry.size();
-    const auto required = media.durable().committed;
-    const auto next = space.next_inode;
-    saved_view visible;
-    auto latest = std::move(heat);
-    auto suffix = std::move(records);
-    const auto points = reset(&visible);
-    result.rewound = visible.rewound;
-
-    // Open checked the entire span. Subsequent commits flush and read
-    // back every new byte on both legs. These immutable anchors let us
-    // recheck the exact source prefix without scanning through D again.
-    auto prefix = media.durable();
+    const auto points = reset();
+    const auto cut = prefix.committed;
     valid(points.applied == prefix.floor && cut.lsn == plan.through);
-    prefix.committed = cut;
     for (unsigned leg = 0; leg < config.legs; ++leg)
     {
         wl::visitor replay;
@@ -1100,23 +1162,135 @@ void logged_session::state::install_step(wl::writer& media, const dirty_set::pac
         }
         wl::format_v1::scan(config, *logs[leg], prefix, prefix, {prefix.floor, cut}, replay);
     }
-    filter(*latest, cut.lsn);
+    std::map<dirty_set::key, std::uint64_t> chosen;
+    for (const auto& p : plan.write)
+    {
+        chosen.emplace(p.id, p.lsn);
+    }
+    filter(
+        [&](auto id, auto lsn)
+        {
+            auto it = chosen.find(id);
+            return it != chosen.end() && it->second == lsn;
+        }
+    );
     valid(packed == plan.write.size());
     publish(cut, required, result);
     const auto recovered = credits();
     valid(recovered.applied == cut && recovered.required == required);
-    media.release(cut);
+}
 
-    for (const auto& p : plan.write)
+// Build and retire the independent read path outside the request
+// guard. Switch only between requests. A cold read may need both the
+// old checksum tree and the old file tree until the very last barrier.
+void logged_session::state::member_work(
+    std::unique_lock<std::mutex>* guard,
+    const std::function<void()>& run,
+    const std::function<void()>& finish
+)
+{
+    if (!guard)
     {
-        valid(latest->erase(p.id, p.lsn) && visible.entries.at(p.id.ino).pages.erase(p.id.offset) == 1);
+        run();
+        if (finish)
+        {
+            finish();
+        }
+        return;
     }
-    suffix.erase(suffix.begin(), suffix.begin() + static_cast<std::ptrdiff_t>(count));
-    records = std::move(suffix);
-    heat = std::move(latest);
-    space.next_inode = next;
-    space.committed = space.visible = required.lsn;
-    rebase(visible, result);
+    guard->unlock();
+    {
+        stripe_array snapshot(*array, config.volume, base->index_);
+        shora_fs view(snapshot, *base);
+        std::vector<band_pin> pins;
+        if (array->pending_remaps())
+        {
+            for (auto zone : array->remap_zones())
+            {
+                pins.emplace_back(array->bands_, array->mapping(zone).band);
+            }
+        }
+        guard->lock();
+        live();
+        reader = &view;
+        guard->unlock();
+        try
+        {
+            run();
+        }
+        catch (...)
+        {
+            guard->lock();
+            reader = nullptr;
+            throw;
+        }
+        guard->lock();
+        reader = nullptr;
+        live();
+        if (finish)
+        {
+            finish();
+        }
+        // Unpin remap sources and destroy caches and zone tables off-lock.
+        guard->unlock();
+    }
+    guard->lock();
+    live();
+}
+
+void logged_session::state::install_step(
+    const dirty_set::pack& plan,
+    drain_result& result,
+    std::unique_lock<std::mutex>* guard
+)
+{
+    // Commit every dependency before freezing R. Until release, F
+    // protects this exact prefix even when D advances on both legs.
+    const bool remap = array->pending_remaps();
+    auto prefix = writer->durable();
+    prefix.committed = records.at(plan.through - space.applied - 1).point;
+    if (!remap)
+    {
+        auto media = std::move(writer);
+        copy_pages(*media, plan);
+        writer = std::move(media);
+        result.carried = plan.carry.size();
+        installing = plan.through;
+    }
+    const auto required = writer->durable().committed;
+    if (array->journal_layout().epoch != array->store_.sequence())
+    {
+        member_work(guard, [&] { array->recovery_checkpoint(); });
+    }
+    if (remap)
+    {
+        member_work(guard, [&] { array->step_remap(1_MiB); });
+        result.remap = true;
+        return;
+    }
+    member_work(
+        guard,
+        [&]
+        {
+            if (!installer)
+            {
+                installer = std::make_unique<state>();
+                installer->base = base;
+                installer->array = array;
+                installer->config = config;
+                installer->logs = logs;
+            }
+            installer->replay_step(prefix, required, plan, result);
+        },
+        [&]
+        {
+            installing = 0;
+            sync();
+            rebase(plan, result, guard != nullptr);
+            writer->release(prefix.committed);
+            limit_frames();
+        }
+    );
 }
 
 // Explicit drain retains its single verification pass and needs no
@@ -1152,7 +1326,18 @@ void logged_session::state::install_all(wl::writer& media, drain_result& result)
             apply(point.lsn, type, frame);
             if (next != batches.end() && point.lsn == *next)
             {
-                filter(*latest, point.lsn);
+                filter(
+                    [&](auto id, auto lsn)
+                    {
+                        auto current = latest->find(id, 0);
+                        if (!current || current->lsn > point.lsn)
+                        {
+                            return false;
+                        }
+                        valid(current->lsn == lsn);
+                        return true;
+                    }
+                );
                 publish(point, target, result);
                 for (auto ino : std::views::keys(touched))
                 {
@@ -1182,7 +1367,9 @@ void logged_session::state::admit(op type, items frame, std::uint64_t slots, std
 {
     const auto count = static_cast<unsigned>(previous.size());
     record entry{{}, std::move(previous), slots, 0, 0, count};
-    const auto pages = entry.fresh(space.applied);
+    // A submitted page and its first replacement need separate
+    // destinations. All other versions still inherit their charge.
+    const auto pages = entry.fresh(std::max(space.applied, installing));
     slots += 25 * pages;
     require(
         space.free_frames && slots <= space.free_slots && pages <= space.free_pages && count <= ticket_pages,
@@ -1192,21 +1379,32 @@ void logged_session::state::admit(op type, items frame, std::uint64_t slots, std
     if (writer)
     {
         fund(frame.size() - 1);
-        try
-        {
-            entry.point = writer->append(type, frame);
-        }
-        catch (const error& e)
-        {
-            if (e.code != errc::resource)
-            {
-                throw;
-            }
-            sync();
-            entry.point = writer->append(type, frame);
-        }
     }
     records.push_back(std::move(entry));
+    try
+    {
+        if (writer)
+        {
+            try
+            {
+                records.back().point = writer->append(type, frame);
+            }
+            catch (const error& e)
+            {
+                if (e.code != errc::resource)
+                {
+                    throw;
+                }
+                sync();
+                records.back().point = writer->append(type, frame);
+            }
+        }
+    }
+    catch (...)
+    {
+        records.pop_back();
+        throw;
+    }
     copies += count ? count - 1 : 0;
     --space.free_frames;
     space.free_slots -= slots;
@@ -1235,6 +1433,10 @@ void logged_session::state::submit(
             }
             const auto it = pages.find(offset);
             tx.previous.push_back(it == pages.end() ? 0 : it->second.lsn);
+            if (tx.previous.back() && tx.previous.back() <= installing)
+            {
+                tx.installing = installing;
+            }
             const auto since =
                 it == pages.end() ? std::bit_cast<std::uint64_t>(tx.result.attrs.ctime_ns) : it->second.since;
             frame.push_back({wl::item_type::page, image, tx.result.ino, offset, space.visible + 1, since});
@@ -1272,6 +1474,13 @@ void logged_session::state::apply(std::uint64_t lsn, op type, items frame)
         return;
     }
     auto tx = transaction::decode(type, frame);
+    if (tx.installing)
+    {
+        valid(
+            tx.installing < lsn
+            && std::ranges::any_of(tx.previous, [&](auto source) { return source && source <= tx.installing; })
+        );
+    }
     // Reserve tracking entries before admission, then install without
     // allocating. A refused operation leaves no bookkeeping behind.
     decltype(touched) changes;
@@ -1490,6 +1699,7 @@ void logged_session::state::namespace_edit(transaction tx, items frame)
         {
             retire(found, offset, value, false);
         }
+        visible_bytes -= nodes.at(found).info.allocated;
         nodes.erase(found);
         names.erase(target);
     }
@@ -1531,7 +1741,7 @@ byte_buffer logged_session::state::read(const inode& node, std::uint64_t offset,
                 if (!hole && offset < node.base_end)
                 {
                     const auto n = std::min(next, node.base_end) - offset;
-                    const auto bytes = base->read(node.info.ino, offset, n);
+                    const auto bytes = physical(node).read(node.info.ino, offset, n);
                     require(bytes.size() == n, errc::io, "short shoraFS base read");
                     std::ranges::copy(bytes, dest.begin());
                 }
@@ -1712,11 +1922,15 @@ void logged_session::state::content(transaction tx, items frame)
         }
         const auto source = tx.previous.at(replacement.size());
         const bool consumed = source && source <= space.applied;
+        bool hidden = false;
         if (consumed)
         {
-            // R proves this exact image was already durable and checked
-            // before H hid its predecessor. The old HDD bytes can be a hole.
-            valid(it == node.pages.end() && base->log_points_ && space.visible < base->log_points_->required.lsn);
+            valid(!writer && it == node.pages.end() && base->log_points_);
+            hidden = space.visible < base->log_points_->required.lsn;
+            // Above R only an explicit overlap with this exact cut
+            // can name a consumed source. It was installed, so verify
+            // the preserved bytes below against the real mapping.
+            valid(hidden || (tx.installing == space.applied && mapped(node, at)));
         }
         else if (it == node.pages.end())
         {
@@ -1730,7 +1944,7 @@ void logged_session::state::content(transaction tx, items frame)
         // prefix nor stale padding at EOF may enter the composed view.
         const auto first = writing || punching ? std::max(at, tx.offset) - at : f.size - at;
         const auto last = writing || punching ? std::min(page, tx.offset + tx.length - at) : page;
-        if (!writer && !consumed && (first || last < page))
+        if (!writer && !hidden && (first || last < page))
         {
             auto previous = read(node, at, page);
             previous.resize(page);
@@ -1765,9 +1979,20 @@ void logged_session::state::content(transaction tx, items frame)
         masked.mask(first_hole, end_hole);
     }
     admit(tx.type, frame, shrink || punching ? 25 : 0, std::move(tx.previous));
+    if (shrink || first_hole < end_hole)
+    {
+        if (node.first_clip)
+        {
+            records.at(node.last_clip - space.applied - 1).next_clip = space.visible;
+        }
+        else
+        {
+            node.first_clip = space.visible;
+        }
+        node.last_clip = space.visible;
+    }
     if (first_hole < end_hole)
     {
-        records.back().shrink = f.ino;
         records.back().clip = first_hole;
         records.back().hole_end = end_hole;
         node.holes.swap(masked.holes);
@@ -1780,7 +2005,6 @@ void logged_session::state::content(transaction tx, items frame)
     }
     if (shrink)
     {
-        records.back().shrink = f.ino;
         records.back().clip = f.size;
         node.base_end = std::min(node.base_end, f.size);
         const auto first = node.pages.lower_bound(f.size);
@@ -1809,6 +2033,7 @@ void logged_session::state::content(transaction tx, items frame)
         }
     }
     node.pages.merge(replacement);
+    visible_bytes = visible_bytes - old.allocated + f.allocated;
     node.info = std::move(f);
 }
 } // namespace tau::shora

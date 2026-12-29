@@ -353,7 +353,8 @@ directions on simulated media. Finish both banks before admitting writes.
 ### Inline replay (stage 3 subset)
 
 Use [logged_session](../../include/tau/shora/fs/logged_session.hpp)
-with the volume, members and ordered log devices. Serialize calls.
+with the volume, members and ordered log devices. Serialize requests
+with the same mutex passed to `background_step`.
 Writable open requires healthy members, a complete bind and every
 configured log leg. Recheck the selected checkpoint under leases and
 flush readable certificates before reusing a bank. Read-only
@@ -381,6 +382,10 @@ replace any surviving partial edges in that same transaction. End the
 metadata with one u64 previous storage LSN per page, zero for a clean
 page. Append complete images in offset order,
 including a replacement for a dirty SETATTR cut through a page.
+When replacing a page being installed, use version 4 and insert the
+u64 installation cut K immediately after the version. At least one
+nonzero predecessor must be at or below K, and K precedes this frame.
+Keep the previous LSN and dirty age for replay from the old checkpoint.
 Namespace edits instead add the signed Unix nanoseconds used for parent
 mtime and ctime as u64 bits and u8 keep-victim and exchange flags.
 RENAME adds u64 source parent, source name
@@ -522,8 +527,9 @@ lose promotion history if the first surviving user write replaced a
 consumed version. Its first-dirty deadline still holds.
 
 * Reserve one HDD page and 25 slots once per dirty lifetime. Keep the
-  charge through replacement or copying. The first image above a new H
-  inherits it. Retain charges for killed pages until the cut passes them.
+  charge through replacement or copying, except for the first rewrite
+  of a submitted image. That costs another page and 25 slots. Retain
+  charges for killed pages until the cut passes them.
 * For each frame with N current pages reserve N−1 single-page copies
   before success. Charge both frame counts and actual space on each leg,
   including the partially occupied floor segment, PAD and headers.
@@ -541,25 +547,26 @@ consumed version. Its first-dirty deadline still holds.
   after the same checkpoint, graph and pack checks as explicit drain.
   A cut before H replays a copy against its source. After H the copy or
   a later partial update can be the first surviving image of a hole.
-  Accept a missing predecessor only below or at H with the replacement
-  covered by R. Comparing its preserved bytes to the stale HDD mapping
-  would reject a valid crash image.
+  A missing predecessor at or below H is allowed through R. Comparing
+  preserved bytes against the stale mapping there would reject a valid
+  crash image. Above R the only exception is a version 4 replacement
+  naming exactly H. Its predecessor was placed. Require a mapping and
+  check all preserved bytes against the composed base. With the old H
+  the original image is still in the chain and must match as usual.
 * Track the last modifying LSN per inode, including parents and victims.
-  Save only these visible entries, remove their names together and
-  rewind them to H. Replay the prefix, then restore the entries against
-  the new base. Drop keys last changed at or below the cut. Handle the
-  root separately. Open still walks the namespace. The step test visits
-  two non-root keys then one at 100, 1,000 and 16,383 files (slot limit).
-  Ordered lookups and work on the remaining frames still apply.
+  A private interpreter resets its changed keys to H, removing their
+  names together before restoring any. It checks the prefix on every
+  leg and packs only selected (inode, offset, storage LSN) triples.
+  The visible namespace and dirty set stay in place.
 
-One call commits at most one 16 MiB pending group. It may fold the
-pre-bind journal once. It runs one 1 MiB remap quantum per member or
-one indexed edit. Check at most 128 source frames (at most 18 MiB per
-leg including rollover, plus the floor header), copy at most 16 pages
-and release once. The visible and replay views each reserve space for
-16,384 frame summaries with up to 17 predecessors each and hold at
-most 1,310 dirty pages. The base has at most 32,768 slots. Native
-reports cover at most 65,535 zones.
+A synchronous step commits at most one 16 MiB pending user group.
+It may fold the pre-bind journal once. It runs one 1 MiB remap quantum
+per member or one indexed edit. Check at most 128 source frames
+(at most 18 MiB per leg including rollover, plus the floor header),
+copy at most 16 pages and release once. Each view holds at most
+16,384 frame summaries with up to 17 predecessors each and at most
+1,310 dirty pages. The base has at most 32,768 slots. Native reports
+cover at most 65,535 zones.
 Deletion, shrink, proof reads and checkpoint work can still reach the
 metadata or extent limits. Device and scheduler latency have no fixed
 upper bound.
@@ -587,22 +594,68 @@ sequential path. A ZERO_RANGE too large for one frame first drains,
 then issues one ordinary allocation and verifies its checkpoint before
 returning. GC likewise runs only at an empty, still bound cut.
 
-The [owner](../../apps/shorafs/logged_mount.cpp) commits V before
-starting each step. A 10 ms poll shortens to 1 ms after progress.
-At 70% ring occupancy a request also wakes the worker immediately.
-While the worker owns the session no request can advance V. File and
-directory sync can acknowledge this durable cut during an HDD barrier.
-Other waiting requests run before another step. One step limits the
-work, with no wall-time guarantee on a stalled device.
-A clean ENOSPC refusal forces a step and retries the same resolved
-edit. After exhausting the prefix, try collection and retry on progress.
-Fail closed on ambiguous I/O.
+The [owner](../../apps/shorafs/logged_mount.cpp) polls every 10 ms,
+1 ms after progress. Wake early at 70% ring occupancy, 64 dirty pages
+or low page or slot credits. One worker calls `background_step`.
+
+1. Under the request mutex commit V, select K, commit forward copies
+   and freeze R at that D. All surviving pages through K now have
+   either a placement or a newer storage LSN. Keep F fixed. Appends,
+   PAD, copies and pending groups above R still pay against this floor.
+   Every later log commit preserves F. No copy can follow a racing kill.
+2. Outside the mutex build a reader with its own I/O queue, caches,
+   zone mappings, tails and the old file and checksum index roots.
+   Switch readers under the mutex between requests. The installer
+   alone mutates the physical graph. Run replay, HDD publication, flush,
+   verification and capacity accounting outside the mutex. One CoW
+   checkpoint preserves the old roots. Use separate reader lifetimes
+   for a journal fold, remap or edit. Pin old bands through a remap.
+   Reads and partial writes resolve V first and use the old roots for
+   missing bytes. They can still wait for their own verified reads and
+   serialize other callbacks while doing so.
+3. Under the mutex switch back, commit any pending group, remove only
+   exact installed versions and rebase changed roots. Replay outstanding
+   shrink and hole masks on those inodes. Each frame counts charges it
+   transferred to successors. Subtract only untransferred charges and
+   remaining copy obligations of the retired frames. Publish F = K on
+   every leg with the **current** D, which can exceed R. No later HDD
+   checkpoint starts before release. Destroy the reader off-lock.
+4. Fence on uncertain log I/O or failed installation or verification.
+   A foreground failure can leave an already submitted HDD cut durable.
+   Check both owners before release. Reassemble from the certified H
+   and its required R, replay through the selected D and repair lagging
+   heads as for explicit drain. Never roll D back to R.
+
+The worker holds the mutex for log I/O, including up to one 16 MiB
+user group at either end. Selection and retirement visit at most 128
+frames, 64 placements at the default budget, 16 copies and the changed
+inode keys, including any initial orphans. Ordered lookups and clips
+on these inodes still apply. Clips can span the 16,384-frame backlog.
+First interpreter setup walks the namespace outside the mutex. Reader
+setup scales with zones and any pre-bind index overlay. Statfs uses
+cached capacity and incremental visible allocation. Directory opens
+share one listing per unchanged directory. Construction and last
+release scale with its size.
+
+A [sync group](../../apps/shorafs/log_group.hpp) takes a fixed count of
+WRITE callbacks already waiting at the request mutex. Yield for that
+many admissions and commit the visible prefix once. Check D against
+each caller's cut before replying. No timer or extra handoff for a
+lone writer. Already covered syncs need no commit. Group size, space
+pressure or a finishing checkpoint can split a burst.
+
+An unfunded operation waits for the current step, then retries the
+same resolved edit. Admit barriers during this wait. Force a step on
+continued refusal and try collection after exhausting the prefix.
+A synchronous step still checks all outstanding overlay keys. Large
+ZERO_RANGE and GC need exclusive native allocation and a drained log.
+These paths can stall requests on member barriers.
 
 The [packet test](../../tests/integration/shorafs-log-dispatch.py)
-interrupts log and native barriers. Reopen read-only and writable,
-compare every synced byte and check ordinary recovery after detach.
-SIGKILL does not simulate volatile media loss. Keep the separate
-simulator cuts and hardware qualification gates.
+holds member barriers while serving requests and compares bytes after
+restart and detach. Simulator cuts commit a replacement before each
+member write and drop caches at each persistence site. SIGKILL alone
+does not simulate volatile media loss.
 
 ### Optane layout
 
@@ -1030,18 +1083,11 @@ operations (`src/fs/staging.cpp:946-959`,
   For example, on four-member RAID10 with 64 KiB units, 32 one-page
   files can fill a 128 KiB stripe in one append if their combined index
   edit fits (`src/raid/layout.cpp:26-29`, `docs/s6-hardware.md:44-49`).
-* Give the log committer priority over copying. Close groups after
-  100 µs or 1 MiB, closing immediately for a lone sync. Give
-  the HDD writer one pack or GC slice per turn, alternating under space
-  pressure. Never hold the sequencer across HDD reads, writes, resets
-  or barriers. Use immutable frame references and a separate base lock.
-  A reader or partial-page writer needing disk drops the sequencer,
-  reads under the base lock and retries if the view changed. This
-  requires releasing the outer mount guard as well. A sync waiter
-  holds neither lock during I/O. Space waiters drop both locks and
-  queue in order. Bound copy traffic per turn and wake the worker even
-  under continuous arrivals. Record queue and service latency separately.
-  Small unaligned writes can still wait for verified HDD data.
+* Use the [mounted service](#mounted-service) locking and group rules
+  for inline writes. A shared base lock held for checkpoint I/O would
+  stall even an unrelated cache miss. Private read roots avoid that
+  dependency. Bound copy traffic per turn and record queue and service
+  latency separately.
 
 ### Space is reserved before success
 

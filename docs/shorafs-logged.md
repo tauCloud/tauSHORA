@@ -139,7 +139,51 @@ All four members and the ext4 control share that disk, so the ordinary
 mount pays for [barriers](shorafs-barriers.md) that separate drives would
 run in parallel. It is not a comparison with RAID on four drives.
 
-The median no longer waits for the hard disk. The tail does. While the
-worker installs a batch every request except a covered sync waits for
-it, up to 2.5 s here. Foreground work must continue during HDD barriers
-before this mount can be recommended.
+This run predates concurrent installation. Requests other than covered
+syncs could wait up to 2.5 s for the worker. Two alternating rounds of
+the same script then compared `ebaa277` with the concurrent worker, 400
+operations each and other work on the host. p99 in ms, both rounds:
+
+| Operation | Serialized worker | Concurrent worker |
+|---|---:|---:|
+| Random 4 KiB overwrite | 767, 422 | 365, 399 |
+| Append 512 bytes | 425, 0.19 | 0.25, 0.24 |
+| Create and write 4 KiB | 486, 460 | 375, 354 |
+
+Medians stayed below 0.4 ms on both. The largest operations still took
+0.3 to 0.6 s with the concurrent worker. It retried 63 operations per
+round for lack of log credits, which wait for a batch on the hard disk.
+
+## Concurrent installation over pipes
+
+Build `shorafs_dispatch`, `shorafs` and `shora`. Run
+`python3 tests/integration/shorafs-log-dispatch.py "$bin" --delayed --rounds 3`.
+Compare `e9269fc` and the concurrent worker on fresh RAID10 file
+members and one 4 MiB log, all on the same shared disk. One FUSE
+worker. Delay each fsync on one member by 20 ms starting after open.
+Begin each burst of 40 requests at the worker's first held barrier
+for a separate 64-page file. The worker can finish during the burst.
+
+Time each operation through file sync. Create includes a 4 KiB write
+and release. Overwrites are aligned in a 256 KiB file. Append writes
+512 bytes at EOF. Verify contents on reopen. Exclude setup, drain and
+reopen. One run per version, 120 samples per row. Times in ms.
+
+| Workload | Before p50 | p99 | Max | After p50 | p99 | Max |
+|---|---:|---:|---:|---:|---:|---:|
+| 4 KiB overwrite | 336.1 | 2,058.2 | 3,027.8 | 376.1 | 5,468.9 | 11,152.0 |
+| Create | 616.1 | 6,862.4 | 10,092.3 | 222.1 | 697.7 | 838.9 |
+| Append | 395.7 | 2,775.7 | 3,859.7 | 279.6 | 1,144.9 | 3,254.6 |
+
+The member hit 17, 23 and 15 delayed barriers before the change and
+18, 18 and 15 after, including drain. The overwrite tail got worse
+here but not in the mounted rounds above.
+Creates and appends got faster in this run. Builds, tests and parts
+of the two runs overlapped. A log commit still needs three barriers
+on the shared storage. These timings do not isolate the injected
+delay or establish a win over RAID+XFS.
+
+With `--case overlap` the earlier binary timed out on a request at a
+held member barrier. The concurrent worker served requests at all
+three held barriers and passed restart and detach. This checks lock
+independence. Device contention and cold reads still matter.

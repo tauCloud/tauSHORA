@@ -37,7 +37,10 @@ to install the remaining changes on disk at clean unmount.
 The [worker](rfcs/0047-durable-write-back-log.md#mounted-service)
 targets batches of 64 cold pages or a 30 s deadline. It can retain
 rewritten pages for up to 30 minutes, with a 60 s idle limit. Pressure
-can force earlier placement. See the
+can force earlier placement. Requests continue during background HDD
+checkpoints. A cold read, log commit, space refusal, large ZERO_RANGE
+or explicit GC can still stall the request queue. Concurrent writes
+already queued at sync can share a log commit. See the
 [packet timings](shorafs-logged.md#mounted-request-path-over-pipes).
 Use `shorafs cache stats FILE` for live counters, also printed on exit.
 Dirty, retained (hot) and pinned bytes count whole pages.
@@ -666,8 +669,8 @@ exchange and unsupported operations.
   while the old file is open. The [regression](../tests/integration/shorafs-unlink.py)
   covers concurrent opens and process loss.
 - Ordinary mounts share [paged listing snapshots](shorafs-directory.md)
-  until the namespace changes. The logged mount copies a complete
-  listing for each open directory handle. A long-lived handle can retain every old
+  until the namespace changes. Logged handles share a complete listing
+  until that directory changes. A long-lived handle can retain every old
   name if changes span all pages. Formats 1 and 2 keep all extent records
   in RAM.
 - Direct FUSE I/O is the default. Ordinary writes may be volatile.
@@ -715,8 +718,10 @@ python3 tests/integration/shorafs-log-dispatch.py "$bin"
 python3 tests/integration/shorafs-log-dispatch.py "$bin" --bench
 ```
 
-Use `--case namespace`, `--case background_commit`, `--case crashes`, `--case pressure` or
-`--case layouts` to split the log packet tests.
+Split the packet tests with `--case` and one of `namespace`,
+`background_commit`, `groups`, `overlap`, `crashes`, `pressure` or `layouts`.
+The logged RAID10 case in `shorafs.py` also exercises four synchronous
+writers through rename, truncation, daemon loss and remount.
 
 [Random sequences](shorafs-model.md) of all operations with power cuts
 compare every format with an independent model.
@@ -814,7 +819,8 @@ entry, acquisition of the maintenance lock and the end of service just
 before logging and replying. The other values are per-request deltas
 under that lock. GC time includes foreground relocation, GC barriers
 and logical resets. A sync drain can include GC, so the two durations
-overlap. The final barrier is the sync's array flush. Work that runs
+overlap. The final barrier is the sync's array flush. On a logged mount it
+covers the callback's own group wait and log sync. Work that runs
 on the worker while a request is waiting is outside the foreground
 counters. Buffered lines may be lost on termination. Trace rows alone
 cannot recover the kernel or client portions of queueing. The

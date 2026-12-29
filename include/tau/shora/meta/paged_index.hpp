@@ -336,6 +336,9 @@ private:
     void format(bool whole_auxiliary);
     void recover(std::span<const std::uint8_t> bytes);
     friend class stripe_array;
+    // Root and replay overlay for lookups through one concurrent CoW
+    // checkpoint. No allocator, publisher or shared mutable cache.
+    paged_index(checkpoint_store& store, const paged_index& source);
     friend class native_migration;
     // Native write-size policy (stripe_array's write limits): the changes of one contiguous run.
     static constexpr std::size_t max_contiguous_changes = 1024;

@@ -16,7 +16,10 @@ and installs it in verified HDD checkpoints. Each checkpoint records
 the exact replay and required log anchors with its mappings.
 A [budgeted step](rfcs/0047-durable-write-back-log.md#budgeted-drain-stage-4-subset)
 can leave pages in the log. It commits any forward copies on every leg
-before advancing the HDD replay point. Keep the log until offline
+before advancing the HDD replay point. Later syncs can commit while
+the checkpoint is in flight. They keep the old reuse floor. After
+verification, releasing the installed prefix preserves the newest
+committed end, including those syncs. Keep the log until offline
 detach verifies both banks. File and directory sync, O_SYNC and
 O_DSYNC commit through the visible change on all legs. No additional
 HDD flush is required. A clean unmount commits and stays bound, even

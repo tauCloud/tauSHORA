@@ -93,6 +93,15 @@ public:
     // means idle. Force ignores batching and heat, including after ENOSPC.
     drain_result drain_step(std::size_t max_pages = batch_pages, bool force = false);
 
+    // Single maintenance owner. Enter and return holding the same
+    // guard as every request. Only normal requests (including sync)
+    // may run while this drops the guard for member work.
+    drain_result background_step(
+        std::unique_lock<std::mutex>& guard,
+        std::size_t max_pages = batch_pages,
+        bool force = false
+    );
+
     // Commit the visible cut and install it in verified native batches.
     // Release consumed frames after each verified checkpoint. Stay bound.
     drain_result drain();

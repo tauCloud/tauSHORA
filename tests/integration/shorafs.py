@@ -67,6 +67,53 @@ def native_options(version, logged=False):
     return ["--format", "9"] if logged or version == 4 else []
 
 
+def concurrent_log(point, cache):
+    """Cross a batch with four synchronous writers, then leave a synced suffix for SIGKILL."""
+    directory = point / "clients"
+    directory.mkdir()
+    before = cache("stats")["log_background_batches"]
+
+    def writer(i):
+        path = directory / str(i)
+        tmp = directory / f".{i}"
+        expected = bytearray()
+        fd = os.open(tmp, os.O_CREAT | os.O_EXCL | os.O_RDWR | os.O_DSYNC, 0o600)
+        try:
+            for j in range(24):
+                page = bytes([1 + i * 24 + j]) * 4096
+                require(os.write(fd, page) == len(page), "short synchronous write")
+                expected.extend(page)
+                if j == 12:
+                    tmp.rename(path)
+                    require(path.name in os.listdir(directory), "stale directory snapshot")
+                if j % 8 == 7:
+                    require(os.pread(fd, len(expected), 0) == expected, "changed during write-back")
+            os.ftruncate(fd, len(expected) - 31)
+            del expected[-31:]
+            require(os.pwrite(fd, b"tail", 4094) == 4, "short page split")
+            expected[4094:4098] = b"tail"
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        return path, expected
+
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        files = dict(pool.map(writer, range(4)))
+    deadline = time.monotonic() + 60
+    while cache("stats")["log_background_batches"] == before:
+        require(time.monotonic() < deadline, "no background batch")
+        time.sleep(.05)
+    fd = os.open(directory, os.O_DIRECTORY)
+    try:
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    require(set(directory.iterdir()) == set(files), "concurrent rename")
+    for path, expected in files.items():
+        require(path.read_bytes() == expected, "bad foreground bytes")
+    return files
+
+
 def run(directory, layout, version, logged):
     cli, fs = directory / "shora", directory / "shorafs"
     root = Path(tempfile.mkdtemp(prefix="shorafs-"))
@@ -110,7 +157,9 @@ def run(directory, layout, version, logged):
     staging = [] if version == 4 else ["--pipeline-writes", "--stage", scratch, "131072",
                                         "--tier-direct", "--tier", tier]
     options = logs or [*staging, "--merge-flushes", "--early-writeback", "--pace-resets"]
-    with mounted(fs, members, point, *options, "--cache-bytes", "262144") as daemon:
+    parallel = logs and layout == "raid10"
+    workers = ["--workers", "4"] if parallel else []
+    with mounted(fs, members, point, *options, *workers, "--cache-bytes", "262144") as daemon:
         dest.write_bytes(b"old target")
         temp.write_bytes(expected)
         with temp.open("ab", buffering=0) as f:
@@ -178,6 +227,7 @@ def run(directory, layout, version, logged):
         if not logs:  # Coalescing can leave no garbage to collect.
             require(gc["resets"] > 0 and gc["relocated"] > 0, "live GC")
         require(dest.read_bytes() == expected, "post-GC content")
+        clients = concurrent_log(point, cache) if parallel else {}
         daemon.kill()
         require(daemon.wait(timeout=10) == -9, "daemon did not stop")
     empty_tier = dict(enabled=False, slots=0, hits=0, misses=0, writes=0, errors=0, corrupt=0,
@@ -197,6 +247,13 @@ def run(directory, layout, version, logged):
         require(dest.read_bytes() == expected and not temp.exists(), "remount mismatch")
         require(dest.read_bytes() == expected and cache("stats")["resident"] == 0, "manual-only mount")
         require(not source.exists() and set(os.listdir(tree)) == {*names, huge.name}, "tree recovery")
+        if clients:
+            directory = point / "clients"
+            require(set(directory.iterdir()) == set(clients), "lost parallel directory updates")
+            for path, data in clients.items():
+                require(path.read_bytes() == data, "lost synchronous write")
+                path.unlink()
+            directory.rmdir()
         require(huge.stat().st_size == far + 4 and huge.stat().st_blocks * 512 < 5 * 2**20, "sparse accounting")
         with huge.open("r+b", buffering=0) as f:
             require(os.pread(f.fileno(), len(dense), 0) == dense, "dense extent recovery")

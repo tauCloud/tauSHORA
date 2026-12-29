@@ -2,6 +2,7 @@
 
 #include <tau/shora/fs/control.hpp>
 #include <tau/shora/fs/logged_session.hpp>
+#include "log_group.hpp"
 
 #include <condition_variable>
 #include <ostream>
@@ -22,8 +23,16 @@ class logged_mount
     file_cache cache_;
     using file = shora_fs::file;
     using listing = std::vector<shora_fs::directory_entry>;
-    std::map<std::pair<std::uint64_t, std::uint64_t>, listing> directories_;
+    using view = std::shared_ptr<const listing>;
+    std::map<std::pair<std::uint64_t, std::uint64_t>, view> directories_;
+    std::map<std::uint64_t, view> current_;
+    std::mutex mutex_;
+    log_group group_;
+    std::condition_variable_any wake_;
+    bool serving_ = false, waiting_ = false;
+    bool await_step();
     shora_fs::statistics counters_{};
+    static inline thread_local std::uint64_t thread_barrier_ns = 0;
     std::uint64_t batches_ = 0, pages_ = 0, copies_ = 0, retries_ = 0, background_ = 0;
 
     file_cache::file snapshot(std::uint64_t ino);
@@ -48,7 +57,7 @@ class logged_mount
                 {
                     throw;
                 }
-                if (!step(true))
+                if (!await_step() && !step(true))
                 {
                     if (collected || !session_.collect())
                     {
@@ -109,7 +118,11 @@ public:
 
     auto work_counters() const
     {
-        return counters_;
+        // Group waiters overlap. Charge a trace row only for time
+        // spent in sync on the current callback thread.
+        shora_fs::statistics result{};
+        result.barrier_ns = thread_barrier_ns;
+        return result;
     }
 
     auto stats() const
@@ -189,33 +202,34 @@ public:
         std::optional<std::uint64_t> length = {}
     );
     void collect_batch();
-    void sync(bool covered = false);
+    void sync();
     void finish(bool drain);
     fs_log_stats log_stats() const;
     void report(std::ostream& out) const;
 };
 
-// Serialize every access except barriers already covered on every leg.
-// No request can change V while the worker owns the session.
+// A single sequencer for foreground edits and log barriers. The
+// installer borrows it only to freeze a cut and retire that cut.
 class log_maintenance
 {
     logged_mount& fs_;
-    std::mutex mutex_;
-    std::condition_variable_any wake_;
-    bool serving_ = false;
     bool pressure_ = false;
-    std::size_t waiting_ = 0;
     std::exception_ptr failure_;
     std::jthread worker_;
     void run(std::stop_token stop);
 
 public:
     explicit log_maintenance(logged_mount& fs);
-    std::unique_lock<std::mutex> acquire(bool barrier = false);
+    std::unique_lock<std::mutex> acquire(bool barrier = false, bool write = false);
 
-    bool covered() const
+    struct write_queue
     {
-        return serving_;
-    }
+        log_maintenance& owner;
+
+        auto acquire()
+        {
+            return owner.acquire(false, true);
+        }
+    };
 };
 } // namespace tau::shora::cli

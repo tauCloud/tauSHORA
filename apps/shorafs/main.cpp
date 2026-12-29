@@ -111,10 +111,10 @@ struct session_state
         }
     }
 
-    // Updated under the maintenance guard. A trace row ends just before
-    // the reply. It never includes work from the background thread.
-    std::uint64_t entered = 0, acquired = 0;
-    shora_fs::statistics before{};
+    // A logged request can yield the guard while waiting for space or
+    // a group. Keep the start of its trace on this callback thread.
+    static inline thread_local std::uint64_t entered = 0, acquired = 0;
+    static inline thread_local shora_fs::statistics before{};
 
     void start_trace(std::uint64_t start)
     {
@@ -230,8 +230,18 @@ void callbacks<State>::request(fuse_req_t req, F fn, bool writes, interruption p
                 on_head();
                 return state.maintenance.acquire(true);
             }
-            auto guard =
-                state.fair ? state.fair->acquire(state.maintenance, interrupted, on_head) : state.maintenance.acquire();
+            const auto enter = [&](auto& owner)
+            { return state.fair ? state.fair->acquire(owner, interrupted, on_head) : owner.acquire(); };
+            std::unique_lock<std::mutex> guard;
+            if constexpr (State::logged && op == cli::request_op::write)
+            {
+                cli::log_maintenance::write_queue queue{state.maintenance};
+                guard = enter(queue);
+            }
+            else
+            {
+                guard = enter(state.maintenance);
+            }
             if (profile && guard.owns_lock())
             {
                 sample.intervening += stats->acquired_since(before);
@@ -249,17 +259,6 @@ void callbacks<State>::request(fuse_req_t req, F fn, bool writes, interruption p
         if (stats)
         {
             sample.locked = sample.ready = monotonic_ns();
-        }
-        if constexpr (State::logged && op == cli::request_op::sync)
-        {
-            if (state.maintenance.covered())
-            {
-                state.start_trace(entered);
-                state.fs.sync(true);
-                state.finish(req, 'S');
-                sample.reply = fuse_reply_err(req, 0);
-                return;
-            }
         }
         if (writes && state.fs.writable())
         {
@@ -1907,7 +1906,7 @@ int main(int argc, char** argv)
                     errc::invalid,
                     "expected one positive --history-seconds within signed nanosecond range"
                 );
-                history.emplace().period_ns = seconds * 1'000'000'000;
+                history = shora_fs::history_options{.period_ns = seconds * 1'000'000'000};
             }
             else if ((op == "mkfs" || op == "grow") && option == "--metadata-pages" && first < argc)
             {

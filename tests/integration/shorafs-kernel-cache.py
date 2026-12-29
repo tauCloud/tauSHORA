@@ -75,7 +75,9 @@ def dispatch(fs, members, *options, trace=None, crash=False, barrier=None):
             header = pack("IIQQIIII", 40 + len(data), op, seq, ino, sender, os.getgid(), os.getpid(), 0)
             proc.stdin.write(header + data)
             proc.stdin.flush()
-            if not wait or op in (2, 42):  # FORGET, BATCH_FORGET
+            if not wait:
+                return seq
+            if op in (2, 42):  # FORGET, BATCH_FORGET
                 return
             if invalidate is not None:
                 notice = receive()
@@ -89,6 +91,7 @@ def dispatch(fs, members, *options, trace=None, crash=False, barrier=None):
 
         try:
             request.pid = proc.pid
+            request.receive = receive
             request.reply_ready = lambda: bool(select.select([proc.stdout], [], [], 0)[0])
             yield request
             if crash:

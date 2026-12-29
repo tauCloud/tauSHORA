@@ -45,17 +45,22 @@ logged_mount::logged_mount(
 void logged_mount::open_directory(std::uint64_t ino, std::uint64_t handle)
 {
     const auto self = require_value(stat(ino), errc::invalid, "missing directory");
-    listing entries{{ino, true, "."}, {self.parent, true, ".."}};
-    for (auto& f : session_.list(ino))
+    auto& current = current_[ino];
+    if (!current)
     {
-        entries.push_back({f.ino, f.directory, std::move(f.name)});
+        listing entries{{ino, true, "."}, {self.parent, true, ".."}};
+        for (auto& f : session_.list(ino))
+        {
+            entries.push_back({f.ino, f.directory, std::move(f.name)});
+        }
+        current = std::make_shared<const listing>(std::move(entries));
     }
-    directories_.emplace(std::pair{ino, handle}, std::move(entries));
+    directories_.emplace(std::pair{ino, handle}, current);
 }
 
 void logged_mount::read_directory(std::uint64_t ino, std::uint64_t handle, std::uint64_t offset, listing& out) const
 {
-    const auto& entries = directories_.at({ino, handle});
+    const auto& entries = *directories_.at({ino, handle});
     auto page = std::span(entries).subspan(std::min(offset, entries.size()));
     page = page.first(std::min<std::size_t>(page.size(), 64));
     out.assign(page.begin(), page.end());
@@ -72,6 +77,7 @@ logged_mount::file logged_mount::create(
     std::optional<shora_fs::attributes> attrs
 )
 {
+    current_.erase(parent);
     return mutate([&] { return session_.create(name, parent, attrs); });
 }
 
@@ -81,16 +87,23 @@ logged_mount::file logged_mount::mkdir(
     std::optional<shora_fs::attributes> attrs
 )
 {
+    current_.erase(parent);
     return mutate([&] { return session_.mkdir(name, parent, attrs); });
 }
 
 void logged_mount::rmdir(const std::string& name, std::uint64_t parent)
 {
+    current_.erase(parent);
+    if (const auto old = lookup(name, parent))
+    {
+        current_.erase(old->ino);
+    }
     mutate([&] { session_.rmdir(name, parent); });
 }
 
 void logged_mount::unlink(const std::string& name, std::uint64_t parent, bool keep)
 {
+    current_.erase(parent);
     const auto old = lookup(name, parent);
     mutate([&] { session_.unlink(name, parent, keep); });
     if (old && !keep)
@@ -107,7 +120,17 @@ void logged_mount::rename(
     bool keep
 )
 {
+    current_.erase(parent);
+    current_.erase(dest);
+    if (const auto file = lookup(from, parent); file && file->directory)
+    {
+        current_.erase(file->ino);
+    }
     const auto old = lookup(to, dest);
+    if (old)
+    {
+        current_.erase(old->ino);
+    }
     mutate([&] { session_.rename(from, to, parent, dest, keep); });
     if (old && !keep && (from != to || parent != dest))
     {
@@ -117,6 +140,14 @@ void logged_mount::rename(
 
 void logged_mount::exchange(std::uint64_t first, std::uint64_t second)
 {
+    for (auto ino : {first, second})
+    {
+        current_.erase(ino);
+        if (const auto f = stat(ino))
+        {
+            current_.erase(f->parent);
+        }
+    }
     mutate([&] { session_.exchange(first, second); });
 }
 
@@ -200,6 +231,7 @@ void logged_mount::zero_range(std::uint64_t ino, std::uint64_t offset, std::uint
 {
     if (length > max_write_ && length <= 8_MiB)
     {
+        await_step();
         account(session_.drain());
     }
     mutate([&] { session_.zero_range(ino, offset, length, keep_size); });
@@ -264,18 +296,25 @@ bool logged_mount::step(bool force)
 
 void logged_mount::collect_batch()
 {
+    await_step();
     account(session_.drain());
     session_.collect();
 }
 
-void logged_mount::sync(bool covered)
+void logged_mount::sync()
 {
     const auto start = monotonic_ns();
-    if (!covered)
+    if (waiting_)
     {
         session_.sync();
     }
-    counters_.barrier_ns += monotonic_ns() - start;
+    else
+    {
+        group_.sync(session_, mutex_);
+    }
+    const auto elapsed = monotonic_ns() - start;
+    counters_.barrier_ns += elapsed;
+    thread_barrier_ns += elapsed;
     ++counters_.syncs;
 }
 
@@ -336,28 +375,43 @@ log_maintenance::log_maintenance(logged_mount& fs)
     }
 }
 
-std::unique_lock<std::mutex> log_maintenance::acquire(bool barrier)
+// Only an unfunded edit or an explicit native operation needs the
+// worker to finish. Keep its resolved arguments stable across the
+// wait by admitting just barriers until this callback has resumed.
+bool logged_mount::await_step()
 {
-    std::unique_lock lock(mutex_);
-    if (!barrier && serving_)
+    if (!serving_)
     {
-        ++waiting_;
-        wake_.wait(lock, [&] { return !serving_; });
-        --waiting_;
+        return false;
+    }
+    waiting_ = true;
+    wake_.wait(mutex_, [&] { return !serving_; });
+    waiting_ = false;
+    wake_.notify_all();
+    require_live();
+    return true;
+}
+
+std::unique_lock<std::mutex> log_maintenance::acquire(bool barrier, bool write)
+{
+    auto lock = write ? fs_.group_.acquire(fs_.mutex_) : std::unique_lock(fs_.mutex_);
+    if (!barrier && fs_.waiting_)
+    {
+        fs_.wake_.wait(lock, [&] { return !fs_.waiting_; });
     }
     if (failure_)
     {
         std::rethrow_exception(failure_);
     }
-    // Wake immediately between requests on a burst. A barrier may
-    // bypass a running step and must not inspect its private session.
-    if (!serving_ && fs_.writable() && !pressure_)
+    if (!fs_.serving_ && fs_.writable() && !pressure_)
     {
         const auto s = fs_.session_.stats();
-        if (s.visible != s.applied && s.occupied_bytes >= s.ring_bytes / 10 * 7)
+        if (s.visible != s.applied
+            && (s.occupied_bytes >= s.ring_bytes / 10 * 7 || s.dirty_bytes >= logged_session::batch_pages * 4_KiB
+                || s.free_pages < 17 || s.free_slots < 425))
         {
             pressure_ = true;
-            wake_.notify_one();
+            fs_.wake_.notify_one();
         }
     }
     return lock;
@@ -365,37 +419,32 @@ std::unique_lock<std::mutex> log_maintenance::acquire(bool barrier)
 
 void log_maintenance::run(std::stop_token stop)
 {
-    std::unique_lock lock(mutex_);
+    std::unique_lock lock(fs_.mutex_);
     bool more = false;
     while (!stop.stop_requested())
     {
-        wake_.wait_for(lock, stop, std::chrono::milliseconds(more ? 1 : 10), [&] { return pressure_; });
+        fs_.wake_.wait_for(lock, stop, std::chrono::milliseconds(more ? 1 : 10), [&] { return pressure_; });
         pressure_ = false;
-        if (stop.stop_requested() || waiting_)
+        if (stop.stop_requested() || fs_.waiting_ || fs_.group_.gathering())
         {
             continue;
         }
         try
         {
-            fs_.session_.sync();
-            serving_ = true;
-            lock.unlock();
-            const auto before = fs_.batches_;
-            more = fs_.step(false);
-            fs_.background_ += fs_.batches_ - before;
-            lock.lock();
-            serving_ = false;
-            wake_.notify_all();
+            fs_.serving_ = true;
+            const auto result = fs_.session_.background_step(lock);
+            fs_.account(result);
+            fs_.background_ += result.edits;
+            more = result.edits || result.remap;
         }
         catch (...)
         {
-            if (!lock.owns_lock())
-            {
-                lock.lock();
-            }
             failure_ = std::current_exception();
-            serving_ = false;
-            wake_.notify_all();
+        }
+        fs_.serving_ = false;
+        fs_.wake_.notify_all();
+        if (failure_)
+        {
             return;
         }
     }

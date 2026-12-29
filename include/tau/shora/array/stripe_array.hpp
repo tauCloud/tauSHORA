@@ -707,6 +707,9 @@ private:
     friend class shora_fs;
     friend class write_log_fence;
     friend class logged_session;
+    // Under the bound volume lease, while the only other operations
+    // are reads. Retire before another checkpoint can reuse CoW pages.
+    stripe_array(const stripe_array& source, const std::string& volume, const std::string& index);
     friend class native_migration;
     friend class storage_pool;
     friend class block_volume;

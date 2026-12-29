@@ -172,6 +172,21 @@ shora_fs::shora_fs(
     );
 }
 
+shora_fs::shora_fs(stripe_array& reader, const shora_fs& source)
+    : version_(source.version_)
+    , array_(reader)
+    , volume_(source.volume_)
+    , index_(source.index_)
+    , writable_(false)
+    , sectors_(source.sectors_)
+    , high_(source.high_)
+    , transaction_(source.transaction_)
+    , zone_length_(source.zone_length_)
+    , zone_capacity_bytes_(source.zone_capacity_bytes_)
+    , streams_(source.streams_.size(), stream::unknown)
+{
+}
+
 shora_fs::~shora_fs() = default;
 shora_fs::edit::~edit() = default;
 

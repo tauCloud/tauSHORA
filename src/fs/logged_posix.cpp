@@ -6,6 +6,7 @@ void logged_session::check() const
 {
     const auto& s = *state_;
     s.live();
+    require(!s.busy, errc::resource, "write-back in progress");
     const shora_fs checked(
         *s.array,
         s.config.volume,
@@ -120,7 +121,12 @@ bool logged_session::state::mapped(const inode& node, std::uint64_t offset) cons
 {
     bool hole = false;
     node.next_boundary(offset, hole);
-    return !hole && offset < node.base_end && base->tree_mapping(base->nodes_.at(node.info.ino), offset);
+    if (hole || offset >= node.base_end)
+    {
+        return false;
+    }
+    const auto& fs = physical(node);
+    return fs.tree_mapping(fs.nodes_.at(node.info.ino), offset).has_value();
 }
 
 // Count the union of visible mappings and new pages, even for a sparse
@@ -135,8 +141,9 @@ std::uint64_t logged_session::state::allocated(const inode& node, std::uint64_t 
         const auto stop = std::min(limit, node.next_boundary(pos, hole));
         if (!hole)
         {
-            base->walk_tree(
-                base->nodes_.at(node.info.ino),
+            const auto& fs = physical(node);
+            fs.walk_tree(
+                fs.nodes_.at(node.info.ino),
                 [&](const auto& run)
                 { bytes += aligned(std::min(stop, run.end()) - std::max(pos, run.offset) + page - 1); },
                 pos,
@@ -191,9 +198,9 @@ std::optional<std::uint64_t> logged_session::seek(
             if (!hole && offset < node.base_end)
             {
                 stop = std::min(stop, node.base_end);
-                const auto data = s.base->seek(ino, offset, kind::data);
+                const auto data = s.physical(node).seek(ino, offset, kind::data);
                 hole = data != offset;
-                const auto next = hole ? data : s.base->seek(ino, offset, kind::hole);
+                const auto next = hole ? data : s.physical(node).seek(ino, offset, kind::hole);
                 stop = std::min(stop, next.value_or(stop));
             }
             else
@@ -282,7 +289,8 @@ void logged_session::zero_range(std::uint64_t ino, std::uint64_t offset, std::ui
         throw;
     }
     const auto& info = s.base->nodes_.at(ino).info;
-    s.nodes.at(ino) = state::inode{info, info.size};
+    s.visible_bytes = s.visible_bytes - s.nodes.at(ino).info.allocated + info.allocated;
+    s.nodes.at(ino) = state::inode{info, info.size, s.base->nodes_.at(ino).tree_root};
     s.finish_native();
 }
 
@@ -325,12 +333,8 @@ shora_fs::statistics logged_session::usage() const
 {
     const auto& s = *state_;
     s.live();
-    auto usage = s.base->stats();
-    usage.live = 0;
-    for (const auto& [ino, node] : s.nodes)
-    {
-        usage.live += node.info.allocated;
-    }
+    auto usage = s.disk_usage;
+    usage.live = s.visible_bytes;
     usage.used = usage.live;
     usage.free_files = s.space.free_slots / 2;
     usage.files = s.nodes.size() + usage.free_files;
@@ -345,7 +349,8 @@ shora_fs::statistics logged_session::usage() const
 void logged_session::state::prepare_native()
 {
     writable();
-    require(records.empty(), errc::resource, "native edit needs a drained log");
+    require(records.empty() && !busy, errc::resource, "native edit needs a drained log");
+    installer.reset();
     failed = true;
     if (array->journal_layout().epoch != array->store_.sequence())
     {
@@ -363,6 +368,14 @@ void logged_session::state::finish_native()
 {
     array->flush();
     write_log_fence::verify_checkpoint(*array);
+    // Native allocation can run GC and move other files too.
+    for (auto& [ino, node] : nodes)
+    {
+        if (ino != root)
+        {
+            node.tree_root = base->nodes_.at(ino).tree_root;
+        }
+    }
     credits();
     limit_frames();
     failed = false;

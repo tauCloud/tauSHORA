@@ -155,6 +155,10 @@ class v9_device final : public storage_device
 
     void submit(std::uint64_t offset, std::span<const std::uint8_t> data, bool fua)
     {
+        if (before_write)
+        {
+            before_write();
+        }
         const std::scoped_lock lock(scheduler_->mutex);
         image_->bounds(offset, data.size());
         const auto fault = begin((fua ? ":fua:" : ":write:") + std::to_string(offset));
@@ -208,6 +212,7 @@ class v9_device final : public storage_device
 public:
     mutable std::uint64_t read_bytes = 0, reads = 0;
     std::uint64_t write_bytes = 0;
+    std::function<void()> before_write{};
     std::function<void(std::uint64_t, std::size_t)> observe_write{};
     // Allow member delays to overlap outside the shared scheduler lock.
     std::function<void()> before_barrier{};
