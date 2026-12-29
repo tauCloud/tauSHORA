@@ -490,6 +490,10 @@ power interruption remains a separate attended procedure.
 
 ## Mounted file comparison
 
+For deterministic [shoraFS sync costs](../docs/shorafs-sync.md), run
+`shora_fs_sync` with no arguments. It uses simulated members and reports
+one CSV row per operation, including the journal and checkpoint commands.
+
 The [S6 file workload](hc620/s6files.py) measures small files, metadata,
 synced appends and renames, overwrites, concurrent streams and tree
 extraction on a prepared directory. See the [run sheet](../docs/s6-files.md)

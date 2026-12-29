@@ -83,6 +83,11 @@ if has_config("shorafs") then
         add_links("pthread")
 end
 if has_config("benchmarks") then
+    target("shora_fs_sync")
+        set_kind("binary")
+        add_files("benchmarks/shorafs-sync.cpp")
+        add_deps("tau_shora")
+        add_links("pthread")
     target("shora_fs_dirty_set")
         set_kind("binary")
         add_files("benchmarks/shorafs-dirty-set.cpp")

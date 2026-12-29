@@ -1,0 +1,314 @@
+#include <tau/shora/device/timed_device.hpp>
+#include <tau/shora/fs/shora_fs.hpp>
+#include <tau/shora/io/engine.hpp>
+#include "../support/cases.hpp"
+#include "../support/v9.hpp"
+
+namespace tau::shora::test
+{
+namespace
+{
+constexpr auto volume = "files";
+constexpr auto unit = 16_KiB;
+constexpr physical_geometry geometry{4096, 1024, 1024, 0, 0};
+
+// Exercise the mounted file adapter and its threaded queues. Count a
+// range write or its conservative fsync fallback as one persistence point.
+void scheduled_files()
+{
+    temp_directory scratch;
+    std::array<std::string, 4> paths;
+    for (unsigned i = 0; i < paths.size(); ++i)
+    {
+        paths[i] = (scratch.path / std::to_string(i)).string();
+        file_zoned_device::create(paths[i], geometry, 12);
+    }
+    const auto disks = open_zoned_files(paths, true, true);
+    auto barriers = [&]
+    {
+        std::uint64_t count = 0;
+        for (const auto& member : disks.data)
+        {
+            const auto& file = static_cast<const file_zoned_device&>(*member);
+            count += file.range_writes() + file.flush_count();
+        }
+        return count;
+    };
+    array_options options;
+    options.format_version = 9;
+    options.checkpoint_page_target = 8;
+    options.io = std::make_shared<io::engine>(io::backend::threads);
+    auto store = checkpoint_store::create(disks.metadata, {raid_layout::raid10, 4}, "sync");
+    stripe_array array(std::move(store), disks.data, 8, 64_KiB, false, options);
+    array.create_volume(volume, 8);
+    shora_fs fs(array, volume, shora_fs::mode::format, 512, 3);
+    for (unsigned i = 0; i < 128; ++i)
+    {
+        fs.create("entry-" + std::to_string(i));
+    }
+    const auto ino = fs.create("large").ino;
+    const auto prior = array.concurrency_stats().full_checkpoints;
+    fs.write(ino, 0, byte_buffer(array.stripe_bytes(), 1));
+    fs.sync();
+    check(array.concurrency_stats().full_checkpoints == prior + 1, "checkpoint with file-backed stripe");
+    const auto before = barriers();
+    fs.write(ino, array.stripe_bytes(), byte_buffer(4_KiB, 2));
+    fs.sync();
+    check(barriers() - before == 2, "file-backed tail needs only the mirror pair");
+}
+
+auto timed_members(v9_rig& rig)
+{
+    auto model = std::make_shared<timing_model>(rig.metadata.config.members);
+    for (unsigned i = 0; i < model->members(); ++i)
+    {
+        auto disk = make_timed_member(model, i, rig.metadata.devices[i], rig.devices[i]);
+        rig.metadata.devices[i] = disk.metadata;
+        rig.devices[i] = disk.data;
+    }
+    return model;
+}
+
+// The same file crosses a checkpoint, a tail-only commit and a new seal.
+// Each append is a single edit. No later sync may repair a missing barrier.
+struct sequence
+{
+    std::array<std::size_t, 4> ends;
+    byte_buffer expected;
+    unsigned ack = 0;
+
+    explicit sequence(std::size_t stripe)
+        : ends{0, stripe, stripe + 4_KiB, stripe * 2}
+        , expected(stripe * 2)
+    {
+        for (std::size_t i = 0; i < expected.size(); ++i)
+        {
+            expected[i] = static_cast<std::uint8_t>(1 + i / 4_KiB);
+        }
+    }
+
+    void step(shora_fs& fs, std::uint64_t ino)
+    {
+        const auto offset = ends.at(ack);
+        fs.write(ino, offset, std::span(expected).subspan(offset, ends.at(ack + 1) - offset));
+        fs.sync();
+        ++ack;
+    }
+
+    void verify(v9_rig& image) const
+    {
+        auto a = image.open(false);
+        shora_fs cold(*a, volume, shora_fs::mode::check);
+        const auto saved = cold.lookup("log");
+        check(
+            saved && saved->size >= ends.at(ack) && saved->size <= ends.at(std::min(ack + 1, 3U)),
+            "lost sync or exposed a later append"
+        );
+        check(
+            std::ranges::find(ends, saved->size) != ends.end()
+                && std::ranges::equal(cold.read(saved->ino, 0, saved->size), std::span(expected).first(saved->size)),
+            "partial or corrupt append after sync"
+        );
+    }
+};
+
+v9_rig seed(raid_layout layout)
+{
+    v9_rig base({layout, 4}, 12, 32_MiB, geometry);
+    array_options options;
+    options.journal_bytes = 4_MiB;
+    auto a = base.create(8, unit, options);
+    a->create_volume(volume, 8);
+    shora_fs fs(*a, volume, shora_fs::mode::format, 384, 3);
+    fs.create("log");
+    fs.sync();
+    return base;
+}
+
+void shared_sync(const v9_rig& base)
+{
+    v9_rig live(base);
+    const auto model = timed_members(live);
+    auto a = live.open();
+    shora_fs fs(*a, volume, shora_fs::mode::mount);
+    fs.enable_staging(
+        std::make_shared<memory_device>(
+            std::make_shared<media_image>("stage", 128_KiB),
+            std::make_shared<simulation_scheduler>()
+        )
+    );
+    const auto first = fs.create("first").ino;
+    const auto second = fs.create("second").ino;
+    const auto log = fs.lookup("log").value().ino;
+    fs.sync();
+    const auto replicas = base.metadata.config.parity() + 1;
+    auto before = model->totals();
+    for (auto ino : {first, second, log})
+    {
+        fs.write(ino, 0, byte_buffer(4_KiB, 1));
+    }
+    fs.sync();
+    fs.sync();
+    fs.sync();
+    const auto grouped = model->totals() - before;
+    check(grouped.fua_writes == replicas && grouped.commands == replicas, "three files share one tail commit");
+
+    before = model->totals();
+    fs.rename("first", "saved");
+    fs.sync();
+    check((model->totals() - before).fua_writes == replicas, "directory sync after rename needs a new commit");
+    fs.write(first, 0, byte_buffer(4_KiB, 2));
+    fs.write(second, 0, byte_buffer(4_KiB, 3));
+    check(fs.staging_stats().dirty == 8_KiB, "expected two dirty files");
+    fs.sync();
+    auto cut = live.fork(power_cut_policy::drop_all);
+    auto recovered = cut.open(false);
+    shora_fs cold(*recovered, volume, shora_fs::mode::check);
+    check(
+        !cold.lookup("first") && cold.lookup("saved").value().ino == first
+            && cold.read(first, 0, 4_KiB) == byte_buffer(4_KiB, 2)
+            && cold.read(second, 0, 4_KiB) == byte_buffer(4_KiB, 3)
+            && cold.read(log, 0, 4_KiB) == byte_buffer(4_KiB, 1),
+        "sync must cover every earlier staged file"
+    );
+}
+
+void check_barrier(const member_io_counters& delta, unsigned step, unsigned replicas)
+{
+    if (!step)
+    {
+        check(
+            delta.data_writes == 4 && delta.flushes == 8 && delta.dirty_flushes == 8 && !delta.fua_writes,
+            "checkpoint must flush data with pages and persist the certificate"
+        );
+        return;
+    }
+    check(delta.fua_writes == replicas && delta.metadata_writes == replicas, "one FUA per journal replica");
+    if (step == 1)
+    {
+        check(!delta.data_writes && !delta.flushes, "tail re-flushed data covered by the checkpoint");
+    }
+    else
+    {
+        check(
+            delta.data_writes == 4 && delta.flushes == 4 && delta.dirty_flushes == 4,
+            "new stripe needs every data barrier"
+        );
+    }
+}
+
+std::size_t exercise(const v9_rig& base, std::optional<fault_plan> fault, bool shared)
+{
+    v9_rig live(base);
+    const auto model = shared ? timed_members(live) : nullptr;
+    sequence writes(base.metadata.config.data_members() * unit);
+    array_options options;
+    options.schedule_reclamation = true;
+    options.test_hook = [&](const char* point, std::uint64_t)
+    { return !writes.ack && std::string_view(point) == "checkpoint.near"; };
+    auto a = live.open(true, options);
+    shora_fs fs(*a, volume, shora_fs::mode::mount);
+    const auto ino = fs.lookup("log").value().ino;
+    auto& scheduler = *live.metadata.scheduler;
+    const auto start = scheduler.events;
+    if (fault)
+    {
+        scheduler.plan = *fault;
+        scheduler.plan->event += start;
+    }
+    try
+    {
+        const auto prior = a->concurrency_stats();
+        for (unsigned i = 0; i < 3; ++i)
+        {
+            const auto before = model ? model->totals() : member_io_counters{};
+            writes.step(fs, ino);
+            if (fault)
+            {
+                continue;
+            }
+            check(
+                a->concurrency_stats().full_checkpoints == prior.full_checkpoints + 1,
+                "only the first sync checkpoints"
+            );
+            if (model)
+            {
+                check_barrier(model->totals() - before, i, base.metadata.config.parity() + 1);
+                const auto commands = model->totals().commands;
+                fs.sync();
+                check(model->totals().commands == commands, "clean directory sync issued I/O");
+            }
+            auto cut = live.fork(power_cut_policy::drop_all);
+            writes.verify(cut);
+        }
+        check(!fault, "missed sync fault");
+    }
+    catch (const power_cut_event&)
+    {
+        check(fault && fault->fault != fault_kind::io_error, "unexpected power cut");
+    }
+    catch (const error& e)
+    {
+        if (!fault || fault->fault != fault_kind::io_error || e.code != errc::io)
+        {
+            throw;
+        }
+        check(a->poisoned(), "failed sync did not poison array");
+        rejects([&] { fs.sync(); });
+    }
+    if (fault)
+    {
+        for (auto policy :
+             {power_cut_policy::drop_all,
+              power_cut_policy::persist_all,
+              power_cut_policy::prefix,
+              power_cut_policy::random_subset})
+        {
+            auto cut = live.fork(policy, fault->event + 17);
+            writes.verify(cut);
+            cut.restart({static_cast<unsigned>(fault->event % 4)});
+            writes.verify(cut);
+        }
+    }
+    return scheduler.events - start;
+}
+} // namespace
+
+void shorafs_sync_tests()
+{
+    if constexpr (!per_request_durability)
+    {
+        for (auto layout : {raid_layout::stripe, raid_layout::raid10, raid_layout::raid5, raid_layout::raid6})
+        {
+            const auto base = seed(layout);
+            exercise(base, {}, true);
+            exercise(base, {}, false); // independent metadata and data caches
+            shared_sync(base);
+        }
+        scheduled_files();
+    }
+}
+
+void shorafs_sync_cuts()
+{
+    if constexpr (!per_request_durability)
+    {
+        const auto base = seed(raid_layout::raid10);
+        const auto sites = exercise(base, {}, true);
+        check(sites > 0, "empty sync trace");
+        for (auto kind :
+             {fault_kind::crash_before,
+              fault_kind::crash_after,
+              fault_kind::torn,
+              fault_kind::dropped,
+              fault_kind::io_error})
+        {
+            for (std::size_t event = 0; event < sites; ++event)
+            {
+                exercise(base, fault_plan{event, kind, 511}, true);
+            }
+        }
+        std::cout << "  " << sites << " sync sites x 5 faults x 4 cache outcomes, healthy and degraded\n";
+    }
+}
+} // namespace tau::shora::test

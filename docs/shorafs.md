@@ -543,8 +543,9 @@ exchange and unsupported operations.
   in RAM.
 - Direct FUSE I/O bypasses the page cache. Ordinary writes may be volatile.
   Use file fsync, rename, then fsync the affected directories for durable
-  replacement. With staging, sync drains pending updates before the native
-  barrier. Several updates can share an extent transaction. A crash can
+  replacement. A [file or directory sync](shorafs-sync.md) covers all
+  earlier changes, including staged updates to other files. Several
+  updates can share an extent transaction. A crash can
   preserve only parts of unsynced writes. The checker reads all mapped data
   and never repairs media. Writable format 3 mounts defer data verification
   to reads. Older formats also read mapped data during mount.

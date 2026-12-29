@@ -88,14 +88,9 @@ void stripe_array::data_barrier(bool skip_metadata)
     {
         const std::scoped_lock lock(sync_->pending);
         dirty = sync_->data_dirty;
-        for (std::size_t i = 0; i < dirty.size(); ++i)
-        {
-            const bool skipped = devices_[i] && skip_metadata && store_.shares_flush_domain(i, *devices_[i]);
-            if (!skipped)
-            {
-                sync_->data_dirty[i] = false;
-            }
-        }
+        // A checkpoint flushes the shared domains itself before certification.
+        // It holds L4 exclusive through publication and poisons on failure.
+        std::fill(sync_->data_dirty.begin(), sync_->data_dirty.end(), false);
     }
     std::vector<io::request_timing> samples(
         options_.data_flush_observer || options_.data_flush_phases ? devices_.size() : 0

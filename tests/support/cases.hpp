@@ -135,6 +135,8 @@ void four_member_power_cuts();
 void shorafs_tests();
 void shorafs_posix_tests();
 void shorafs_cut_tests();
+void shorafs_sync_tests();
+void shorafs_sync_cuts();
 void shorafs_gc_tests();
 void shorafs_staging_tests();
 void shorafs_dirty_set_tests();
