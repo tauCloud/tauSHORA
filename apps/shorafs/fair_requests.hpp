@@ -127,7 +127,16 @@ public:
     {
     }
 
-    template <class Owner, class Interrupted, class Head = decltype([] {})>
+    // A lambda type as the default argument can take the symbol of one of
+    // the caller's own lambdas under GCC 13.
+    struct no_head
+    {
+        void operator()() const
+        {
+        }
+    };
+
+    template <class Owner, class Interrupted, class Head = no_head>
     std::unique_lock<std::mutex> acquire(Owner& owner, Interrupted interrupted, Head head = {})
     {
         waiter turn(*this);
