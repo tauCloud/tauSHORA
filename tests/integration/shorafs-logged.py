@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Ordinary mounts around a logged session on disposable files."""
 import argparse
+import errno
 import hashlib
+import json
 import os
 from pathlib import Path
 import subprocess
 import tempfile
+import time
 
-from shorafs import mounted, require
+from shorafs import bind_log, mounted, require
 
 
 def exercise(bindir, root, offline):
@@ -111,11 +114,89 @@ def exercise(bindir, root, offline):
     print("PASS RAID10 v9 Format 3 logged restart, repeated wrap, cold batch and ordinary detach")
 
 
+def space(bindir, root, ordinary):
+    cli, fs = bindir / "shora", bindir / "shorafs"
+    disks = [root / name for name in "abcd"]
+    point = root / "mnt"
+    point.mkdir()
+
+    def run(*args):
+        subprocess.run(list(map(str, args)), check=True, stdout=subprocess.DEVNULL, timeout=120)
+
+    def populate():
+        for i in range(18000):
+            (point / str(i)).touch(exist_ok=False)
+
+    for disk in disks:
+        run(cli, "native-member-create", disk, 1, 16, 64, 4096)
+    run(cli, "native-array-create", "raid10", "logged", 8, "--format", 9, *disks)
+    run(cli, "native-volume-create", "files", 6, *disks)
+    run(fs, "mkfs", "files", "--format", 3, "--metadata-pages", 2048, *disks)
+    if ordinary:
+        with mounted(fs, disks, point):
+            populate()
+    logs = bind_log(cli, disks, 3, True, size=64 << 20)
+    with mounted(fs, disks, point, *logs):
+        if not ordinary:
+            populate()
+        (point / "17999").rename(point / "last")
+        (point / "0").unlink()
+        with (point / "data").open("xb", buffering=0) as f:
+            f.write(b"x" * 4096)
+            os.fsync(f.fileno())
+    # The final unmount can now install five full zones and most of the creates.
+    with mounted(fs, disks, point, *logs, "--drain-log", shutdown_timeout=180):
+        require(len(os.listdir(point)) == 18000 and (point / "last").exists(), "lost names on restart")
+        stats = os.statvfs(point)
+        require(stats.f_bavail == stats.f_blocks * 5 // 6 - 1, stats)
+
+        def counters():
+            report = json.loads(subprocess.check_output([fs, "cache", "stats", point / "data"]))
+            return report["log_batches"], report["log_retries"]
+
+        with (point / "data").open("ab", buffering=0) as f:
+            longest = (0, 0)
+            boundary = stats.f_blocks // 6
+            for page in range(1, stats.f_bavail + 1):
+                if page == boundary:
+                    batches, retries = counters()
+                start = time.perf_counter_ns()
+                require(f.write(b"y" * 4096) == 4096, "short append")
+                elapsed = time.perf_counter_ns() - start
+                longest = max(longest, (elapsed, page))
+                if page == boundary:
+                    done, waits = counters()
+                    print(f"page {page} {elapsed/1000:.1f} us, {done-batches} batches, {waits-retries} retries")
+            print(f"slowest page {longest[1]} {longest[0]/1000:.1f} us", flush=True)
+            try:
+                f.write(b"z" * 4096)
+            except OSError as exc:
+                require(exc.errno == errno.ENOSPC, exc)
+            else:
+                raise AssertionError("borrowed the evacuation zone")
+            os.fsync(f.fileno())
+        require(os.statvfs(point).f_bavail == 0, "available space after ENOSPC")
+    run(cli, "fs", "log-detach", "files", *logs[1::2], *disks)
+    run(cli, "fs", "fsck", "files", *disks)
+    with mounted(fs, disks, point, "--read-only"):
+        require(set(os.listdir(point)) == {"data", "last"} | {str(i) for i in range(1, 17999)}, "detached names")
+        require((point / "data").read_bytes() == b"x" * 4096 + b"y" * (stats.f_bavail * 4096), "detached data")
+    print("PASS 18,000 files", "before bind" if ordinary else "after bind", stats.f_bavail, "appended pages")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bindir", type=Path)
     parser.add_argument("--offline", action="store_true", help="skip the ordinary FUSE mounts")
+    parser.add_argument("--space", action="store_true", help="mount large namespaces and fill to statfs")
     args = parser.parse_args()
+    if args.space:
+        if args.offline:
+            parser.error("--space needs FUSE")
+        for ordinary in (False, True):
+            with tempfile.TemporaryDirectory(prefix="shorafs-space-") as root:
+                space(args.bindir.resolve(), Path(root), ordinary)
+        return
     with tempfile.TemporaryDirectory(prefix="shorafs-logged-") as root:
         exercise(args.bindir.resolve(), Path(root), args.offline)
 

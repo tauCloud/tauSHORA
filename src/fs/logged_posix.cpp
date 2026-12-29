@@ -339,8 +339,10 @@ shora_fs::statistics logged_session::usage() const
     usage.free_files = s.space.free_slots / 2;
     usage.files = s.nodes.size() + usage.free_files;
     const auto free = usage.capacity - std::min(usage.capacity, usage.used);
-    const auto appendable = std::min(s.space.free_pages, s.space.free_slots / 25) * page;
-    usage.reserve = free - std::min(free, appendable);
+    // A new page already counts in visible_bytes. A replacement
+    // needs a second location until its old mapping can be retired.
+    const auto held = s.disk_usage.used + (s.capacity_pages - s.space.free_pages) * page;
+    usage.reserve = std::min(free, usage.reserve + (held - std::min(held, usage.used)));
     return usage;
 }
 

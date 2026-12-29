@@ -38,8 +38,9 @@ The [worker](rfcs/0047-durable-write-back-log.md#mounted-service)
 targets batches of 64 cold pages or a 30 s deadline. It can retain
 rewritten pages for up to 30 minutes, with a 60 s idle limit. Pressure
 can force earlier placement. Requests continue during background HDD
-checkpoints. A cold read, log commit, space refusal, large ZERO_RANGE
-or explicit GC can still stall the request queue. Concurrent writes
+checkpoints. The backlog can span zones. A request short of credits
+yields to funded requests and retries after each worker turn. A cold
+read, log commit, large ZERO_RANGE or GC can still stall the queue. Concurrent writes
 already queued at sync can share a log commit. See the
 [packet timings](shorafs-logged.md#mounted-request-path-over-pipes).
 Use `shorafs cache stats FILE` for live counters, also printed on exit.
@@ -742,7 +743,14 @@ python3 tests/integration/shorafs-log-dispatch.py "$bin" --bench
 ```
 
 Split the packet tests with `--case` and one of `namespace`,
-`background_commit`, `groups`, `overlap`, `crashes`, `pressure` or `layouts`.
+`background_commit`, `groups`, `overlap`, `crashes`, `credits`, `segment`,
+`pressure` or `layouts`. The `credits` case holds a member barrier through
+three zone crossings, then waits one checkpoint for slots. The `segment`
+case needs two checkpoints to release a log segment.
+
+With FUSE, run `python3 tests/integration/shorafs-logged.py "$bin" --space`
+for 18,000 files created before and after binding. It reports the first
+zone crossing and the slowest append, fills to statfs and checks detach.
 The logged RAID10 case in `shorafs.py` also exercises four synchronous
 writers through rename, truncation, daemon loss and remount.
 

@@ -641,6 +641,62 @@ struct shora_fs::extent_tree
         return balance(run);
     }
 
+    // Join along the taller spine. The result grows by at most one
+    // level above the taller input, so each ascent needs one balance.
+    std::uint32_t join(std::uint32_t left, extent pivot, std::uint32_t right)
+    {
+        const auto l = height(left);
+        const auto r = height(right);
+        if (l > r + 1)
+        {
+            auto run = get(left);
+            run.right = join(run.right, pivot, right);
+            return balance(run);
+        }
+        if (r > l + 1)
+        {
+            auto run = get(right);
+            run.left = join(left, pivot, run.left);
+            return balance(run);
+        }
+        pivot.left = left;
+        pivot.right = right;
+        return save(pivot);
+    }
+
+    // Keep crossing runs on the inside of the cut. Each split visits
+    // one path. On ascent the sibling is at most one level shorter
+    // than the piece being joined to it. Extra join descents are paid
+    // by increases in the heights of the two accumulating pieces.
+    std::pair<std::uint32_t, std::uint32_t> split(std::uint32_t slot, std::uint64_t at, bool first)
+    {
+        if (slot == none)
+        {
+            return {none, none};
+        }
+        const auto run = get(slot);
+        if (first ? run.end() <= at : run.offset < at)
+        {
+            const auto [left, right] = split(run.right, at, first);
+            return {join(run.left, run, left), right};
+        }
+        const auto [left, right] = split(run.left, at, first);
+        return {left, join(right, run, run.right)};
+    }
+
+    std::uint32_t drop(std::uint32_t slot, std::uint64_t first, std::uint64_t end)
+    {
+        const auto [left, rest] = split(slot, first, true);
+        const auto right = split(rest, end, false).second;
+        if (left == none || right == none)
+        {
+            return left == none ? right : left;
+        }
+        extent pivot;
+        const auto tail = take_min(right, pivot);
+        return join(left, pivot, tail);
+    }
+
     std::uint32_t erase(std::uint32_t slot, std::uint64_t offset)
     {
         auto run = get(slot);
@@ -1214,7 +1270,7 @@ std::uint32_t shora_fs::logged_tree(
     // Probe the old root independently of rotations in the edit. A
     // single run may intersect several islands and the clipping point.
     std::uint64_t visited = 0;
-    auto cut = [&](const extent& run)
+    auto cut = [&](const extent& run, bool detached)
     {
         if (run.offset < visited)
         {
@@ -1223,7 +1279,14 @@ std::uint32_t shora_fs::logged_tree(
         visited = run.end();
         const auto first =
             std::ranges::partition_point(cuts, [&](const auto& span) { return span.second <= run.offset; });
-        head = tree.erase(head, run.offset);
+        if (detached)
+        {
+            tree.dirty.erase(run.slot);
+        }
+        else
+        {
+            head = tree.erase(head, run.offset);
+        }
         auto pos = run.offset;
         const auto end = std::min(clip, run.end());
         auto source = tree.retire(run, tx, pos < end);
@@ -1243,15 +1306,36 @@ std::uint32_t shora_fs::logged_tree(
         }
         keep(end);
     };
+    // A long punch or suffix may retire the entire file. Bound writes
+    // by the two boundary paths even though freeing still visits every
+    // retired run. Six isolated page budgets cover a split and rejoin.
+    auto remove = [&](std::uint64_t start, std::uint64_t stop)
+    {
+        bool detached = false;
+        original.visit(
+            item.tree_root,
+            start,
+            stop,
+            [&](const extent& run)
+            {
+                if (!detached && run.offset >= visited && stop - start >= 6 * page)
+                {
+                    head = tree.drop(head, start, stop);
+                    detached = true;
+                }
+                cut(run, detached);
+            }
+        );
+    };
     for (const auto& [start, stop] : cuts)
     {
         if (start >= clip)
         {
             break;
         }
-        original.visit(item.tree_root, start, stop, cut);
+        remove(start, stop);
     }
-    original.visit(item.tree_root, clip, UINT64_MAX, cut);
+    remove(clip, UINT64_MAX);
     for (const auto& piece : pages)
     {
         const auto length = std::min(piece.visible, item.info.size - piece.logical);
@@ -1261,7 +1345,26 @@ std::uint32_t shora_fs::logged_tree(
             piece.lba,
             array_.report_volume_zone(volume_, piece.lba / zone_length_).generation
         };
+        // Sequential write-back can span many small tickets. Extend
+        // the preceding mapping from its verified prefix states, just
+        // as for an ordinary append. This replaces a single erase and
+        // insert within the isolated page budget.
         extent_tree::states cuts{0};
+        if (pages.size() == 1 && holes.empty() && piece.logical && piece.logical == clip)
+        {
+            const auto prev = tree.overlap(head, clip - 1, clip);
+            if (prev && prev->end() == clip && prev->length + piece.bytes.size() <= max_run
+                && prev->lba / zone_length_ == piece.lba / zone_length_ && prev->generation == run.generation
+                && prev->lba + prev->physical() / array_.block_size() == piece.lba)
+            {
+                head = tree.erase(head, prev->offset);
+                cuts = tree.retire(*prev, tx, true).cuts;
+                tx.logged_prefix_crc = cuts.back();
+                run.offset = prev->offset;
+                run.lba = prev->lba;
+                run.length += prev->length;
+            }
+        }
         extent_tree::extend(cuts, piece.logical, piece.bytes);
         extent_tree::store(tx, run, cuts);
         added.push_back(run);
@@ -1327,7 +1430,22 @@ void shora_fs::check_logged_tree(const inode& item, edit& tx, std::span<const st
         require(run.offset >= first && run.end() <= end, errc::corrupt, "invalid logged interval");
         validate_extent(run, array_.report_volume_zone(volume_, run.lba / zone_length_));
         const auto cuts = tree.proofs(run, [&](auto proof) { tx.modified.erase(proof); });
-        if (run.lba >= log_pack_.lba && run.lba - log_pack_.lba < pack.size() / array_.block_size())
+        if (run.lba < log_pack_.lba && log_pack_.lba - run.lba < run.physical() / array_.block_size())
+        {
+            const auto prefix = (log_pack_.lba - run.lba) * array_.block_size();
+            const auto bytes = run.physical() - prefix;
+            require(tx.logged_prefix_crc && bytes <= pack.size(), errc::corrupt, "invalid logged extension");
+            extent_tree::states actual{0, *tx.logged_prefix_crc};
+            extent_tree::extend(actual, run.offset + prefix, pack.first(bytes));
+            const auto suffix = std::span(actual).subspan(1);
+            require(
+                cuts.size() > suffix.size() && std::ranges::equal(std::span(cuts).last(suffix.size()), suffix),
+                errc::corrupt,
+                "invalid extended checksums"
+            );
+            tx.logged_prefix_crc.reset();
+        }
+        else if (run.lba >= log_pack_.lba && run.lba - log_pack_.lba < pack.size() / array_.block_size())
         {
             const auto offset = (run.lba - log_pack_.lba) * array_.block_size();
             require(run.physical() <= pack.size() - offset, errc::corrupt, "logged run exceeds append");

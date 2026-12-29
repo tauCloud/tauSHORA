@@ -28,6 +28,33 @@ the same legs in binding order, including for read-only replay.
 The HDD durability and volatile staging rules below apply
 to ordinary unbound arrays.
 
+## Bound log space
+
+Admission reserves one append page per dirty page, three filesystem
+slots for a new mapping or 25 for a rewrite, 25 per shrink or punch,
+two per create and any new name parts. A replacement racing placement
+needs its own rewrite reservation. Other replacements inherit the cost.
+
+One eligible append stream can fill successive zones using the same
+open, active and tail slots. Leave one empty zone and withhold the
+ordinary extra GC reserve from new charges. A later increase in that
+target cannot revoke a promise. Recovery and explicit drain can split
+a frame at a zone end by committing its excess images on every log
+leg before publishing the new HDD checkpoint.
+
+The full Format 3 arena supplies slots. The 65,536-key edit limit applies
+to changed pairs, including AVL paths, rotations, proofs and links.
+[Radix and copy bounds](rfcs/0047-durable-write-back-log.md#edit-bounds)
+fund a minimum step before append. Larger batches split at frame
+boundaries or carry excess images under the same recovery rules.
+Recovery reconstructs these credits before accepting writes.
+
+Available bytes deduct the evacuation reserve and outstanding page
+charges from ordinary free data space. File slots are a separate limit.
+On empty media with sufficient metadata and one page-aligned sequential
+writer, allow up to three zones for a shrinking evacuation reserve
+and less than one whole request at the end of the stream.
+
 ## Bound log verification
 
 Bind, offline detach and an explicit `logged_session::audit()` on a

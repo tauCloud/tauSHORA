@@ -393,7 +393,10 @@ and u64 expected victim (zero for absence). Creation consumes exactly
 the current next inode. Retain the lowest base EOF after shrink.
 
 The same interpreter prepares visibility and reconstructs credits on
-restart. Limit (H, V] to 16,384 frames and the available ring.
+restart. For S segments of B blocks limit frames plus reserved copies
+to (S−1) × floor((B−1)/2), clamped to [16,384, 1,048,576]. This allows
+a partial floor and counts two blocks per single image. A 4 GiB leg
+has 521,730 credits. Check actual ring space separately.
 An installed batch returns only the consumed frame credits. The suffix
 and any copies still count. LSNs, byte positions and generations keep
 increasing across laps. Stop before overflow.
@@ -416,17 +419,29 @@ checked base and whole frames, in order. Retain the lowest EOF and
 pack surviving images by inode and offset. Skip versions superseded
 or killed in the required suffix. Retain dirty age across batch cuts.
 
-* Reserve the largest eligible single-zone span for the backlog, with
-  one empty zone left over. Check active, open and partial-tail limits.
-  End a batch before a frame would exceed one indexed ticket or 64
-  consecutive native checksum keys (at most two radix paths). A single
-  frame must fit. Charge each distinct dirty page until publication.
-* Charge two slots per create, name continuations on create or rename,
-  and 25 slots per new dirty page or shrink. Keep charges through
-  deletion. Bound the entire dense high-water tree including reservations
-  to the dirty limit, two copies plus a spare path in the arena and
-  32,768 slot pairs. This can refuse writes on a large existing tree.
-  The extended root fits the existing 8 KiB reservation.
+* Count all unwritten pages except one empty evacuation zone if the
+  first append can start. Prefer the longest eligible partial zone.
+  Check array-wide open, active and native tail limits. A closed zone
+  needs an open slot, an empty one also needs an active slot. At the
+  tail limit only continue an existing tail. Finishing that zone leaves
+  each slot available for the next. Use one stream, without resets.
+  Withhold any additional ordinary GC reserve from fresh charges.
+  Recompute after publication. A delete can raise that target without
+  invalidating existing reservations on replay.
+* Stop at the zone end, one indexed ticket or 64 consecutive native
+  checksum keys (at most two radix paths). If a frame straddles the
+  end, use the same funded forward copies as for a short ticket. Run
+  forced steps until the remainder fits one span before scanning for
+  full drain. Extend a contiguous predecessor from its old CRC up to
+  8 MiB within a zone and generation. Verify the proofs and the pack.
+* Reserve from all 24 slots per arena page, including reusable holes.
+  Charge two slots per create, name continuations on create or rename,
+  and 25 slots per mapped rewrite, shrink or punch. A new mapping
+  cannot split a run. Allow three slots for its node and up to two
+  missing proof records on extension of a migrated 1 MiB predecessor.
+  Existing proof slots are reusable within the edit. Keep charges
+  through deletion. The extended root fits the 8 KiB reservation.
+  Apply the [edit bounds](#edit-bounds) before admission and packing.
 * Fold pre-bind journal state before the first ticket. Use native
   checkpoints for all bound publications, including remaps. Each batch
   uses one indexed append or a metadata-only edit and flush. Context
@@ -444,7 +459,8 @@ or killed in the required suffix. Retain dirty age across batch cuts.
   Publish F = H with the existing two head phases. Keep the slot
   containing a partial segment and its header digest. No body bytes
   are reused during the drain scan. Recompute credits from the new
-  base and any remaining frames. Full drain uses no copies.
+  base and any remaining frames. If a single frame exceeds the edit
+  bound, run forced steps through it before the full drain scan.
 * A cut leaves the previous checkpoint or a certified new root.
   Before completing a partial certificate fan-out verify the bound
   predecessor, any preparations and all selected metadata replicas.
@@ -479,7 +495,7 @@ flushes and log I/O.
 
 With a 768 KiB log, each of 20 rounds synced 32 writes to four hot
 pages and eight writes to distinct scattered pages, then drained.
-The 800 writes became 240 pages in 20 appends and 338 HDD member
+The 800 writes became 240 pages in 20 appends and 322 HDD member
 writes including 40 data writes. Hot pages were written once per round.
 There were no CARRY frames. Floor updates added 40 log head writes to
 the 1,600 for user commits.
@@ -499,6 +515,61 @@ and 32,768 now. It added 49,152 bytes per batch in both cases.
 These are simulator byte counts. Recovery still scales with metadata
 and the protected log. A shrink or deletion can retire many extents.
 
+### Edit bounds
+
+Count changed slot pairs separately from allocations. Charge two per
+affected non-root inode including parents and the next surviving link
+after a removal, plus new name continuations. Free slots are reconstructed
+from reachability. Releases change the context counts and need no radix
+writes. The largest arena has 402,653,184 slots. AVL height 41 needs
+433,494,436 nodes by the minimum-node recurrence. With h = 40 charge
+each image 6h + 25 pairs for one erase, three inserts and their proofs.
+An erase changes at most three nodes per level. Insertion rotations
+stay on the insertion path. For a hole or EOF cut allow 26h + 24.
+Two splits cost at most 9h each, removing the minimum and joining cost
+at most 6h, and two edge inserts cost 2h. Each split follows one path.
+Extra join descents charge increases in the two resulting heights.
+Six or more adjacent pages can pay for the same split and join.
+Retirement still visits each removed run. Cap the mapping charge by
+the file's allocated pages. Each run and its proofs fit in one slot
+per mapped page. Later images can add at most one page each.
+
+When consecutive frames of one file start on pages beyond the old
+EOF, every surviving insert follows the right spine in increasing
+order. Charge one path for the group and one slot per new page.
+Allow another 3h + 12 pairs to erase and extend a contiguous predecessor.
+A CARRY can land after later edits and still pays the isolated-page cost.
+
+For S slots the dense radix has ceil(S/32) leaves, then ceil(children/64)
+per level to the root. Bound high water by the greater of the old high
+and live plus charged slots. A second bound uses seven slots per existing
+or created inode plus installed and charged data pages. Use the tighter
+bound. For M changed pairs require 2M ≤ 65,536 keys. Sum the smaller of M
+and the dense count at each resulting level. For root creates with
+no free holes or initial orphans only the consecutive new slots change.
+At each level of span W count ceil(new/W) − floor(old/W) pages instead.
+The sum must fit the index dirty limit and the arena space outside the
+old dense tree. Leave one spare path after publication. Recheck the
+exact batch before submission.
+
+Fund a whole frame with at least one surviving image if any. Reserve
+single-image publication at the tail for mandatory copies. While those
+copies are outstanding, check their largest page cost against the new
+high water after each admission. Check optional copies at selection.
+Shorten a pack before the first unfunded frame, copying excess images
+of a wide first frame. Rebuild the same bounds from H and the protected
+suffix on restart. Reusing slots before extending high water keeps
+each prefix within its original bound even when earlier frames split.
+
+Report ordinary data capacity less the evacuation reserve and installed
+plus outstanding pages. Charge replacements until publication, without
+charging new data twice. Report short-file slots separately. For an empty
+volume with enough metadata, a single sequential stream of page writes
+can fill all but the last empty zone after write-back. The ordinary
+reserve can initially withhold up to three more zones. Fixed larger
+requests can strand less than one request at the end. Metadata exhaustion,
+other writers, open limits and unreclaimed garbage can stop writes earlier.
+
 ### Budgeted drain (stage 4 subset)
 
 Call `logged_session::drain_step(max_pages, force)` between requests.
@@ -506,7 +577,7 @@ It syncs V first. A positive budget limits HDD payload pages. The result
 counts edits, appends, pages, copies and overlay visits. A remap turn sets `remap`.
 Zero work means wait. Use `force = true` for progress regardless of age
 or stripe fill. A clean ENOSPC also requests pressure relief. Ordinary
-`drain()` ignores retention and never needs copy space.
+`drain()` ignores retention and uses only already funded copies.
 
 The default budget and cold target are 64 pages. Wait for that many
 cold pages across the log, capped at the native ticket, and enough to
@@ -526,9 +597,9 @@ One page follows. A backward clock makes pages eligible. Replay can
 lose promotion history if the first surviving user write replaced a
 consumed version. Its first-dirty deadline still holds.
 
-* Reserve one HDD page and 25 slots once per dirty lifetime. Keep the
-  charge through replacement or copying, except for the first rewrite
-  of a submitted image. That costs another page and 25 slots. Retain
+* Reserve one HDD page and the corresponding slot cost once per dirty
+  lifetime. Transfer both through replacement or copying. The first rewrite
+  of a submitted image costs another page and 25 slots. Retain
   charges for killed pages until the cut passes them.
 * For each frame with N current pages reserve N−1 single-page copies
   before success. Charge both frame counts and actual space on each leg,
@@ -561,12 +632,12 @@ consumed version. Its first-dirty deadline still holds.
 
 A synchronous step commits at most one 16 MiB pending user group.
 It may fold the pre-bind journal once. It runs one 1 MiB remap quantum
-per member or one indexed edit. Check at most 128 source frames
-(at most 18 MiB per leg including rollover, plus the floor header),
-copy at most 16 pages and release once. Each view holds at most
-16,384 frame summaries with up to 17 predecessors each and at most
-1,310 dirty pages. The base has at most 32,768 slots. Native reports
-cover at most 65,535 zones.
+per member or one indexed edit. Check at most 128 frames or 2,048
+namespace-only frames, subject to the same edit bounds. One namespace
+frame fits one block. Copy at most 16 pages and release once. Each
+frame has up to 17 predecessors. Dirty pages cannot exceed the frame
+and copy budget, ring blocks or one third of the slot count. Native
+reports cover at most 65,535 zones.
 Deletion, shrink, proof reads and checkpoint work can still reach the
 metadata or extent limits. Device and scheduler latency have no fixed
 upper bound.
@@ -595,8 +666,10 @@ then issues one ordinary allocation and verifies its checkpoint before
 returning. GC likewise runs only at an empty, still bound cut.
 
 The [owner](../../apps/shorafs/logged_mount.cpp) polls every 10 ms,
-1 ms after progress. Wake early at 70% ring occupancy, 64 dirty pages
-or low page or slot credits. One worker calls `background_step`.
+1 ms after progress. Wake early at 70% ring, frame, page or slot use,
+64 dirty pages or a namespace head with at least 128 pending frames.
+Force placement when outstanding charges leave fewer than 17 pages
+or 425 slots. One worker calls `background_step`.
 
 1. Under the request mutex commit V, select K, commit forward copies
    and freeze R at that D. All surviving pages through K now have
@@ -627,10 +700,10 @@ or low page or slot credits. One worker calls `background_step`.
    heads as for explicit drain. Never roll D back to R.
 
 The worker holds the mutex for log I/O, including up to one 16 MiB
-user group at either end. Selection and retirement visit at most 128
-frames, 64 placements at the default budget, 16 copies and the changed
+user group at either end. Selection and retirement visit the bounded
+prefix, 64 placements at the default budget, 16 copies and the changed
 inode keys, including any initial orphans. Ordered lookups and clips
-on these inodes still apply. Clips can span the 16,384-frame backlog.
+on these inodes still apply. Clips can span the frame backlog.
 First interpreter setup walks the namespace outside the mutex. Reader
 setup scales with zones and any pre-bind index overlay. Statfs uses
 cached capacity and incremental visible allocation. Directory opens
@@ -644,9 +717,19 @@ each caller's cut before replying. No timer or extra handoff for a
 lone writer. Already covered syncs need no commit. Group size, space
 pressure or a finishing checkpoint can split a burst.
 
-An unfunded operation waits for the current step, then retries the
-same resolved edit. Admit barriers during this wait. Force a step on
-continued refusal and try collection after exhausting the prefix.
+Funded requests need zero member turns. On a clean refusal release the
+guard and ask the worker for one turn. Keep serving funded requests.
+Give waiters the first retry after each turn, before starting another.
+Repeat lookup, check for open victims and resolve append offsets again.
+Only a pre-admission refusal can restart a callback. Count waits and
+successful collection retries in `log_retries`.
+
+After any in-flight turn, let N count remaining frames plus reserved
+copies. Without competing edits at most N forced edits suffice. Each
+retires at least one frame and can add only copies already paid for by
+that frame. Stop at the first sufficient turn. Releasing a segment may
+take several edits. Remap adds separate turns. Try collection once at
+an empty cut. There is no time bound or fixed turn bound under contention.
 A synchronous step still checks all outstanding overlay keys. Large
 ZERO_RANGE and GC need exclusive native allocation and a drained log.
 These paths can stall requests on member barriers.
@@ -1149,17 +1232,16 @@ placement at a frame boundary.
    for resize. Rotations update existing nodes. Account for those
    changed keys too (`src/fs/tree.cpp:545-592`,
    `src/fs/format.cpp:245-315`). Never budget future frees twice.
-5. **Publishability.** At bind certify a fallback edit for one logical
-   operation with data carried forward if necessary, and a separate
+5. **Publishability.** Before admission certify a fallback edit for one
+   logical operation with data carried forward if necessary, and a separate
    one-page drain. Bound changed slot pairs including AVL ancestors,
    rotations, links, proofs and attributes. For large shrink use an AVL
    split at EOF and retire the detached subtree by traversal without
    rewriting it. Size the reservation by the changed paths.
    If no bound is established, reject the operation before logging it.
-   For a conservative radix test let L be root-to-leaf pages and M the
-   fallback's maximum changed pairs. Allow 2M keys, at most M×L dirty
-   pages (each pair shares a leaf), and M×L free CoW pages plus L after
-   budgeting the dense high-water tree including reserved slots.
+   Apply the [edit bounds](#edit-bounds) to the old and new roots.
+   Limiting the entire arena to one edit makes an ordinary large
+   volume permanently unwritable on binding.
    Check actual per-index dirty limits, context and checkpoint budgets
    including the full pin table, native checksum paths and journal or
    checkpoint fallback. Reject insufficient geometry. Recheck each

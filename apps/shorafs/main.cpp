@@ -347,18 +347,29 @@ void callbacks<State>::request(fuse_req_t req, F fn, bool writes, interruption p
             return;
         }
         state.start_trace(entered);
-        if constexpr (op >= cli::request_op::lookup)
+        const auto invoke = [&]
         {
-            fn(state);
+            if constexpr (op >= cli::request_op::lookup)
+            {
+                fn(state);
+            }
+            else
+            {
+                std::optional<io::path_timing::capture> capture;
+                if (profile)
+                {
+                    capture.emplace(sample.path);
+                }
+                sample.reply = fn(state, reject);
+            }
+        };
+        if constexpr (State::logged)
+        {
+            state.maintenance.request(hold, invoke);
         }
         else
         {
-            std::optional<io::path_timing::capture> capture;
-            if (profile)
-            {
-                capture.emplace(sample.path);
-            }
-            sample.reply = fn(state, reject);
+            invoke();
         }
     }
     catch (const error& e)

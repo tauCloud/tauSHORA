@@ -79,6 +79,16 @@ public:
     std::uint64_t append(std::uint64_t ino, std::span<const std::uint8_t> bytes);
     void sync();
 
+    // Only a clean pre-admission refusal may restart a callback.
+    // No handle, inode or name lookup survives the wait.
+    struct retry : error
+    {
+        explicit retry(const char* reason)
+            : error(errc::no_space, reason)
+        {
+        }
+    };
+
     struct drain_result
     {
         std::uint64_t edits = 0, appends = 0, pages = 0;
@@ -122,6 +132,7 @@ public:
     };
 
     statistics stats() const;
+    bool needs_service() const;
 
 private:
     struct state;

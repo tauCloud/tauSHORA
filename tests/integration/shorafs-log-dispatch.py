@@ -51,7 +51,7 @@ def volume(binary, legs=2, size=4 << 20, layout=None):
                 yield send
 
         def detach():
-            call(cli, "fs", "log-detach", "files", *logs[1::2], *members)
+            call(cli, "fs", "log-detach", "files", *(["--single"] if legs == 1 else []), *logs[1::2], *members)
             logs.clear()
             call(binary / "shorafs", "check", "files", *members)
 
@@ -68,9 +68,9 @@ def opened(send, name=b"file", flags=os.O_RDONLY):
     return ino, unpack_from("Q", send(14, ino, pack("II", flags, 0)))[0]
 
 
-def write(send, handle, offset, data, **kwargs):
+def write(send, handle, offset, data, *, flags=os.O_RDWR, **kwargs):
     ino, fh = handle
-    reply = send(16, ino, pack("QQIIQII", fh, offset, len(data), 0, 0, os.O_RDWR, 0) + data, **kwargs)
+    reply = send(16, ino, pack("QQIIQII", fh, offset, len(data), 0, 0, flags, 0) + data, **kwargs)
     if kwargs:
         return reply
     require(unpack_from("I", reply)[0] == len(data), "short write")
@@ -366,13 +366,131 @@ def crashes():
             compare(send, opened(send, b"scratch"), appended)
 
 
+def resume_writes(send, parent, pending, start):
+    deadline = start + 60
+    barriers = 0
+    while True:
+        time.sleep(.020)
+        barriers += 1
+        os.write(parent.fileno(), b"R")
+        while not send.reply_ready() and not select.select([parent], [], [], .005)[0]:
+            require(time.monotonic() < deadline, "credit wait stalled")
+        if send.reply_ready():
+            break
+        require(parent.recv(1) == b"B", "worker stopped")
+    replies = sorted(unpack_from("IiQI", send.receive()) for _ in pending)
+    require(replies == [(24, 0, request, PAGE) for request in pending], ("bad retry replies", replies))
+    elapsed = time.monotonic() - start
+    require(barriers >= 2 and elapsed >= .020 * barriers, (barriers, elapsed))
+    return barriers, elapsed
+
+
+def credits():
+    """Exhaust slot credits while holding the first 64-page checkpoint."""
+    with volume(args.bindir, 1, 64 << 20) as (mount, member, detach):
+        with mount("--drain-log") as send:
+            create(send)
+        parent, child = socket.socketpair()
+        parent.settimeout(60)
+        link = member.with_name("slow-member")
+        expected = bytearray()
+        with parent, child, mount("--workers", "4", barrier=(link, child), crash=True) as send:
+            file = opened(send, flags=os.O_RDWR)
+            link.symlink_to(member)
+
+            def append(pages):
+                data = bytes([len(expected) // PAGE % 251]) * (pages * PAGE)
+                write(send, file, len(expected), data)
+                expected.extend(data)
+
+            for _ in range(4):
+                append(16)
+            require(parent.recv(1) == b"B", "worker missed the cold target")
+            # 256 arena pages, 24 slots each. Two slots for the file and
+            # three per new page. Cross three zone ends without a retry.
+            limit = (256 * 24 - 2) // 3
+            start = time.monotonic()
+            while len(expected) < limit * PAGE:
+                append(min(16, limit - len(expected) // PAGE))
+            sync(send, file)
+            funded = time.monotonic() - start
+            before = log_stats(send, file)
+            require(before[0] == len(expected) and before[3] < before[4] and not any(before[5:]), before)
+            require(not unpack_from("Q", send(17, 1), 32)[0], "loose slot fixture")
+            start = time.monotonic()
+            pending = [write(send, file, 0, b"z" * PAGE, flags=os.O_RDWR | os.O_APPEND, wait=False)
+                       for _ in range(2)]
+            while log_stats(send, file)[8] < len(pending):
+                require(time.monotonic() - start < 60, "missing refusals")
+            # A waiting request must not stop a funded replacement or
+            # access to V. The replacement inherits an unsubmitted page.
+            write(send, file, 512 * PAGE, b"y" * PAGE)
+            expected[512*PAGE:513*PAGE] = b"y" * PAGE
+            # Resolve O_APPEND again after an intervening sparse growth.
+            expected.extend(bytes(PAGE))
+            send(4, file[0], pack("I12xQ64x", 8, len(expected)))
+            sync(send, file)
+            require(read(send, file, 512 * PAGE, PAGE) == b"y" * PAGE, "stale page while waiting")
+            require(not send.reply_ready(), "unfunded write acknowledged")
+            barriers, elapsed = resume_writes(send, parent, pending, start)
+            expected.extend(b"z" * (len(pending) * PAGE))
+            sync(send, file)
+            after = log_stats(send, file)
+            require(after[5:] == (1, 64, 0, len(pending), 1), ("waited past first funded turn", after))
+        with mount("--drain-log") as send:
+            compare(send, opened(send), expected)
+        detach()
+        with mount("--read-only") as send:
+            compare(send, opened(send), expected)
+        print(f"PASS {limit-64} pages in {funded:.3f}s with zero batches, two refusals, "
+              f"one batch, {barriers} delayed barriers, {elapsed:.3f}s", flush=True)
+
+
+def segment():
+    """The first 64 pages retire half a segment. Only the next 64 free space."""
+    # Two heads and four segments. Header and create leave exactly 128
+    # two-block frames in the first. The others each have a spare block.
+    with volume(args.bindir, 1, (2 + 4 * 258) * PAGE) as (mount, member, detach):
+        with mount("--drain-log") as send:
+            create(send)
+        parent, child = socket.socketpair()
+        parent.settimeout(60)
+        link = member.with_name("slow-member")
+        expected = bytearray()
+        with parent, child, mount("--workers", "4", barrier=(link, child), crash=True) as send:
+            file = opened(send, flags=os.O_RDWR)
+            link.symlink_to(member)
+            for i in range(512):
+                data = bytes([i % 251]) * PAGE
+                write(send, file, len(expected), data)
+                expected.extend(data)
+                if i == 63:
+                    require(parent.recv(1) == b"B", "worker missed the cold target")
+            before = log_stats(send, file)
+            require(before[4] - before[3] == PAGE and not any(before[5:]), before)
+            start = time.monotonic()
+            pending = write(send, file, len(expected), b"z" * PAGE, wait=False)
+            while not log_stats(send, file)[8]:
+                require(time.monotonic() - start < 60, "no ring refusal")
+            barriers, elapsed = resume_writes(send, parent, [pending], start)
+            expected.extend(b"z" * PAGE)
+            sync(send, file)
+            after = log_stats(send, file)
+            require(after[5:] == (2, 128, 0, 2, 2), ("waited past segment release", after))
+        with mount("--drain-log") as send:
+            compare(send, opened(send), expected)
+        detach()
+        print(f"PASS one segment, two batches, {barriers} delayed barriers, {elapsed:.3f}s", flush=True)
+
+
 def pressure():
     with volume(args.bindir, 1, 131072) as (mount, member, detach):
         trace = bytearray()
         expected = bytearray()
         with mount(trace=trace) as send:
             file = create(send)
-            blocks = unpack_from("Q", send(17, 1))[0]
+            blocks, _, available = unpack_from("QQQ", send(17, 1))
+            require(available == blocks * 5 // 6, ("wrong evacuation reserve", available, blocks))
             for i in range(blocks + 1):
                 page = bytes([i % 251]) * PAGE
                 code = write(send, file, len(expected), page, error=None)
@@ -383,7 +501,7 @@ def pressure():
             else:
                 raise AssertionError("disk never filled")
             # The sixth zone is the empty evacuation reserve.
-            require(i == blocks * 5 // 6, ("premature ENOSPC", i, blocks))
+            require(i == available, ("premature ENOSPC", i, available))
             require(unpack_from("Q", send(17, 1), 16)[0] == 0, "statfs after full disk")
             sync(send, file)
             compare(send, file, expected)
@@ -534,7 +652,7 @@ if __name__ == "__main__":
     parser.add_argument("bindir", type=Path)
     parser.add_argument("--delayed", action="store_true")
     parser.add_argument("--bench", action="store_true")
-    parser.add_argument("--case", choices=("namespace", "background_commit", "groups", "overlap", "crashes", "pressure", "layouts"))
+    parser.add_argument("--case", choices=("namespace", "background_commit", "groups", "overlap", "crashes", "credits", "segment", "pressure", "layouts"))
     parser.add_argument("--seed", type=int, default=4701)
     parser.add_argument("--cuts", type=int, default=6)
     parser.add_argument("--rounds", type=int, default=3)
@@ -549,6 +667,6 @@ if __name__ == "__main__":
             for legs in ((1, 0) if trial % 2 else (0, 1)):
                 measure(legs, trial)
     else:
-        for test in (namespace, background_commit, groups, overlap, crashes, pressure, layouts):
+        for test in (namespace, background_commit, groups, overlap, crashes, credits, segment, pressure, layouts):
             if not args.case or args.case == test.__name__:
                 test()

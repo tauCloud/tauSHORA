@@ -22,6 +22,7 @@ void logged_session_tests();
 void logged_session_cuts(bool mirror);
 void logged_drain_tests();
 void logged_step_tests();
+void logged_arena_tests();
 void logged_step_cuts(bool mirror);
 void logged_drain_cuts(bool mirror, bool detach);
 void store_faults();

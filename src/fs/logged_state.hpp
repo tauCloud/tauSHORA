@@ -17,10 +17,39 @@ namespace wl = write_log;
 using op = wl::operation;
 using items = std::span<const wl::item>;
 constexpr auto page = wl::block_bytes;
-constexpr std::size_t max_frames = 16384;
+
+inline std::uint64_t frame_limit(const wl::binding& config)
+{
+    // A one-page frame or CARRY occupies two blocks. Discount one
+    // partial floor. Byte and copy funding still check exact positions.
+    const auto pairs = (config.segment_bytes / page - 1) / 2;
+    return std::clamp<std::uint64_t>((config.segments - 1) * pairs, 16384, 1 << 20);
+}
+
 constexpr std::size_t step_frames = 128;
+constexpr std::size_t namespace_frames = wl::max_segment_bytes / page;
+// A new mapping cannot split an old run. Even extending a migrated
+// 1 MiB predecessor can add at most two missing proof records.
+constexpr unsigned new_slots = 3, rewrite_slots = 25;
+
+struct image_charge
+{
+    unsigned total = 0, fresh = 0;
+
+    void add(unsigned slots, bool inherited)
+    {
+        total += slots;
+        fresh += inherited ? 0 : slots;
+    }
+};
+
 constexpr std::size_t step_copies = logged_session::inline_limit / page;
-constexpr std::size_t max_dirty = paged_index::max_deferred_changes / 2 / 25;
+// Height 41 requires F(43) - 1 nodes, more than the largest arena.
+// One AVL erase (including rotations), two retained runs with proofs
+// and one incoming run. A long cut uses two splits and a join instead.
+constexpr std::uint64_t tree_height = 40;
+constexpr std::uint64_t image_pairs = 6 * tree_height + 25;
+constexpr std::uint64_t range_pairs = 26 * tree_height + 24;
 
 inline std::uint64_t millis(std::int64_t ns)
 {
@@ -53,6 +82,7 @@ struct logged_session::state
         std::uint32_t crc;
         std::uint64_t since, lsn, user_lsn;
         std::uint64_t length = page;
+        unsigned slots = new_slots;
     };
 
     struct inode
@@ -104,7 +134,8 @@ struct logged_session::state
     std::unique_ptr<wl::writer> writer;
     wl::binding config;
     wl::devices logs;
-    std::uint64_t destination = 0, ticket_pages = 0, packed = 0;
+    std::uint64_t destination = 0, span_pages = 0, ticket_pages = 0, packed = 0;
+    std::uint64_t soft_reserve = 0, zone_pages = 0;
 
     // Verified anchors and the information needed to rebase the suffix
     // without rereading its payloads. One predecessor per complete image.
@@ -113,14 +144,52 @@ struct logged_session::state
         wl::anchor point{};
         std::vector<std::uint64_t> previous{};
         std::uint64_t slots = 0, next_clip = 0, clip = 0;
-        unsigned survivors = 0, transferred = 0;
+        unsigned survivors = 0, transferred = 0, image_slots = 0;
         std::uint64_t hole_end = 0;
+        std::uint64_t before = 0, after = 0, metadata = 0;
+        std::uint64_t ino = 0, mapped_pages = 0;
+        bool appending = false;
+
+        std::uint64_t tree_pairs(unsigned images, bool continuing = false) const
+        {
+            if (appending && images)
+            {
+                // Sorted inserts after EOF only touch the existing right
+                // spine. Allow one predecessor erase and its proofs if
+                // the entire append extends a physically adjacent run.
+                return std::min(mapped_pages, images + (continuing ? 0 : 4 * tree_height + 12));
+            }
+            // Only a shrink or punch carries a separate slot charge
+            // on a content frame. Image charges follow previous[].
+            const auto cut = ino && slots ? range_pairs : 0;
+            return std::min(mapped_pages, cut + image_pairs * images);
+        }
 
         std::size_t fresh(std::uint64_t through) const
         {
             return std::ranges::count_if(previous, [&](auto source) { return source <= through; });
         }
     };
+
+    // Consecutive edits on one file publish just one inode pair and
+    // one resulting tree. Keep the path bound as well as the page cap.
+    struct edit_size
+    {
+        std::uint64_t pairs = 0, previous = 0, tree = 0;
+        bool appending = false;
+        void add(const record& entry);
+    };
+
+    // Snapshot at H. Admission must not inspect the changing physical
+    // graph or acquire a member lock while the installer is running.
+    struct arena
+    {
+        std::uint64_t pages, levels, dirty, high, slots, files, next, orphans;
+        bool fits(std::uint64_t before, std::uint64_t after, std::uint64_t pairs, bool contiguous = false) const;
+    } index{};
+
+    std::uint64_t carry_pairs = 0;
+    std::uint64_t ceiling(std::uint64_t slots, std::uint64_t pages, bool create) const;
 
     std::deque<record> records;
     std::uint64_t floor_end = 0, head_end = 0;
@@ -142,6 +211,7 @@ struct logged_session::state
     wl::recovery_points credits();
     void reserve();
     void limit_frames();
+    bool low_credits() const;
     std::uint64_t copy_slots(std::uint64_t end) const;
     void fund(std::size_t images) const;
     void retire(std::uint64_t ino, std::uint64_t offset, const dirty& value, bool replacing);
@@ -181,7 +251,15 @@ struct logged_session::state
     void apply(std::uint64_t lsn, op type, items frame);
     void namespace_edit(transaction tx, items frame);
     void content(transaction tx, items frame);
-    void admit(op type, items frame, std::uint64_t slots, std::vector<std::uint64_t> previous = {});
+    void admit(
+        op type,
+        items frame,
+        std::uint64_t slots,
+        std::uint64_t metadata,
+        const file* data = nullptr,
+        std::vector<std::uint64_t> previous = {},
+        image_charge charge = {}
+    );
     void prepare_native();
     void finish_native();
     void sync();

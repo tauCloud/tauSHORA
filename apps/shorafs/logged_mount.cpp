@@ -78,7 +78,7 @@ logged_mount::file logged_mount::create(
 )
 {
     current_.erase(parent);
-    return mutate([&] { return session_.create(name, parent, attrs); });
+    return session_.create(name, parent, attrs);
 }
 
 logged_mount::file logged_mount::mkdir(
@@ -88,7 +88,7 @@ logged_mount::file logged_mount::mkdir(
 )
 {
     current_.erase(parent);
-    return mutate([&] { return session_.mkdir(name, parent, attrs); });
+    return session_.mkdir(name, parent, attrs);
 }
 
 void logged_mount::rmdir(const std::string& name, std::uint64_t parent)
@@ -98,14 +98,14 @@ void logged_mount::rmdir(const std::string& name, std::uint64_t parent)
     {
         current_.erase(old->ino);
     }
-    mutate([&] { session_.rmdir(name, parent); });
+    session_.rmdir(name, parent);
 }
 
 void logged_mount::unlink(const std::string& name, std::uint64_t parent, bool keep)
 {
     current_.erase(parent);
     const auto old = lookup(name, parent);
-    mutate([&] { session_.unlink(name, parent, keep); });
+    session_.unlink(name, parent, keep);
     if (old && !keep)
     {
         cache_.retire(old->ino);
@@ -131,7 +131,7 @@ void logged_mount::rename(
     {
         current_.erase(old->ino);
     }
-    mutate([&] { session_.rename(from, to, parent, dest, keep); });
+    session_.rename(from, to, parent, dest, keep);
     if (old && !keep && (from != to || parent != dest))
     {
         cache_.retire(old->ino);
@@ -148,12 +148,12 @@ void logged_mount::exchange(std::uint64_t first, std::uint64_t second)
             current_.erase(f->parent);
         }
     }
-    mutate([&] { session_.exchange(first, second); });
+    session_.exchange(first, second);
 }
 
 void logged_mount::reclaim(std::uint64_t ino)
 {
-    mutate([&] { session_.reclaim(ino); });
+    session_.reclaim(ino);
     cache_.retire(ino);
 }
 
@@ -161,7 +161,7 @@ void logged_mount::touch_access(std::uint64_t ino)
 {
     try
     {
-        mutate([&] { session_.touch_access(ino); });
+        session_.touch_access(ino);
     }
     catch (const error& e)
     {
@@ -176,7 +176,7 @@ void logged_mount::touch_access(std::uint64_t ino)
 
 void logged_mount::set_attributes(std::uint64_t ino, const shora_fs::attribute_change& change)
 {
-    mutate([&] { session_.set_attributes(ino, change); });
+    session_.set_attributes(ino, change);
     if (change.size)
     {
         cache_.invalidate(ino);
@@ -185,7 +185,7 @@ void logged_mount::set_attributes(std::uint64_t ino, const shora_fs::attribute_c
 
 void logged_mount::truncate(std::uint64_t ino, std::uint64_t size)
 {
-    mutate([&] { session_.truncate(ino, size); });
+    session_.truncate(ino, size);
     cache_.invalidate(ino);
 }
 
@@ -217,13 +217,13 @@ byte_buffer logged_mount::read(std::uint64_t ino, std::uint64_t offset, std::siz
 
 void logged_mount::write(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes)
 {
-    mutate([&] { session_.write(ino, offset, bytes); });
+    session_.write(ino, offset, bytes);
     cache_.invalidate(ino);
 }
 
 void logged_mount::punch_hole(std::uint64_t ino, std::uint64_t offset, std::uint64_t length)
 {
-    mutate([&] { session_.punch_hole(ino, offset, length); });
+    session_.punch_hole(ino, offset, length);
     cache_.invalidate(ino);
 }
 
@@ -231,10 +231,13 @@ void logged_mount::zero_range(std::uint64_t ino, std::uint64_t offset, std::uint
 {
     if (length > max_write_ && length <= 8_MiB)
     {
-        await_step();
+        if (serving_)
+        {
+            throw logged_session::retry("native zero range during write-back");
+        }
         account(session_.drain());
     }
-    mutate([&] { session_.zero_range(ino, offset, length, keep_size); });
+    session_.zero_range(ino, offset, length, keep_size);
     cache_.invalidate(ino);
 }
 
@@ -246,7 +249,7 @@ std::size_t logged_mount::copy_range(
     std::size_t length
 )
 {
-    const auto count = mutate([&] { return session_.copy_range(source, from, dest, to, length); });
+    const auto count = session_.copy_range(source, from, dest, to, length);
     if (count)
     {
         cache_.invalidate(dest);
@@ -287,16 +290,12 @@ void logged_mount::account(const logged_session::drain_result& result)
     copies_ += result.carried;
 }
 
-bool logged_mount::step(bool force)
-{
-    const auto result = session_.drain_step(logged_session::batch_pages, force);
-    account(result);
-    return result.edits || result.remap;
-}
-
 void logged_mount::collect_batch()
 {
-    await_step();
+    if (serving_)
+    {
+        throw logged_session::retry("collection during write-back");
+    }
     account(session_.drain());
     session_.collect();
 }
@@ -304,14 +303,7 @@ void logged_mount::collect_batch()
 void logged_mount::sync()
 {
     const auto start = monotonic_ns();
-    if (waiting_)
-    {
-        session_.sync();
-    }
-    else
-    {
-        group_.sync(session_, mutex_);
-    }
+    group_.sync(session_, mutex_);
     const auto elapsed = monotonic_ns() - start;
     counters_.barrier_ns += elapsed;
     thread_barrier_ns += elapsed;
@@ -375,44 +367,60 @@ log_maintenance::log_maintenance(logged_mount& fs)
     }
 }
 
-// Only an unfunded edit or an explicit native operation needs the
-// worker to finish. Keep its resolved arguments stable across the
-// wait by admitting just barriers until this callback has resumed.
-bool logged_mount::await_step()
+// Leave the guard to the worker and to any still-funded callbacks.
+// Hand the result of each turn back to all refused callers before
+// allowing another turn or letting new requests spend the credits.
+bool log_maintenance::advance(std::unique_lock<std::mutex>& guard, bool& collected)
 {
-    if (!serving_)
+    const auto s = fs_.session_.stats();
+    if (!fs_.serving_ && s.visible == s.applied)
     {
-        return false;
+        if (collected || !fs_.session_.collect())
+        {
+            return false;
+        }
+        collected = true;
+        ++fs_.retries_;
     }
-    waiting_ = true;
-    wake_.wait(mutex_, [&] { return !serving_; });
-    waiting_ = false;
-    wake_.notify_all();
-    require_live();
+    else
+    {
+        const auto before = turns_;
+        ++waiting_;
+        ++fs_.retries_;
+        fs_.wake_.notify_all();
+        fs_.wake_.wait(guard, [&] { return turns_ != before; });
+        if (!--resuming_)
+        {
+            fs_.wake_.notify_all();
+        }
+        if (failure_)
+        {
+            std::rethrow_exception(failure_);
+        }
+    }
     return true;
 }
 
 std::unique_lock<std::mutex> log_maintenance::acquire(bool barrier, bool write)
 {
     auto lock = write ? fs_.group_.acquire(fs_.mutex_) : std::unique_lock(fs_.mutex_);
-    if (!barrier && fs_.waiting_)
+    if (!barrier)
     {
-        fs_.wake_.wait(lock, [&] { return !fs_.waiting_; });
+        // Retirement can publish credits just before off-lock reader
+        // destruction. Leave these for requests already waiting.
+        fs_.wake_.wait(
+            lock,
+            [&] { return !resuming_ && (!waiting_ || !fs_.serving_ || fs_.session_.stats().applied == started_); }
+        );
     }
     if (failure_)
     {
         std::rethrow_exception(failure_);
     }
-    if (!fs_.serving_ && fs_.writable() && !pressure_)
+    if (!fs_.serving_ && fs_.writable() && !pressure_ && fs_.session_.needs_service())
     {
-        const auto s = fs_.session_.stats();
-        if (s.visible != s.applied
-            && (s.occupied_bytes >= s.ring_bytes / 10 * 7 || s.dirty_bytes >= logged_session::batch_pages * 4_KiB
-                || s.free_pages < 17 || s.free_slots < 425))
-        {
-            pressure_ = true;
-            fs_.wake_.notify_one();
-        }
+        pressure_ = true;
+        fs_.wake_.notify_all();
     }
     return lock;
 }
@@ -423,16 +431,22 @@ void log_maintenance::run(std::stop_token stop)
     bool more = false;
     while (!stop.stop_requested())
     {
-        fs_.wake_.wait_for(lock, stop, std::chrono::milliseconds(more ? 1 : 10), [&] { return pressure_; });
+        fs_.wake_.wait_for(
+            lock,
+            stop,
+            std::chrono::milliseconds(more ? 1 : 10),
+            [&] { return !resuming_ && (waiting_ || pressure_); }
+        );
         pressure_ = false;
-        if (stop.stop_requested() || fs_.waiting_ || fs_.group_.gathering())
+        if (stop.stop_requested() || resuming_ || (!waiting_ && fs_.group_.gathering()))
         {
             continue;
         }
         try
         {
+            started_ = fs_.session_.stats().applied;
             fs_.serving_ = true;
-            const auto result = fs_.session_.background_step(lock);
+            const auto result = fs_.session_.background_step(lock, logged_session::batch_pages, waiting_ != 0);
             fs_.account(result);
             fs_.background_ += result.edits;
             more = result.edits || result.remap;
@@ -442,6 +456,8 @@ void log_maintenance::run(std::stop_token stop)
             failure_ = std::current_exception();
         }
         fs_.serving_ = false;
+        ++turns_;
+        resuming_ = std::exchange(waiting_, 0);
         fs_.wake_.notify_all();
         if (failure_)
         {

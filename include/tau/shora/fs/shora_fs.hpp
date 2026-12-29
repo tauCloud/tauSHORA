@@ -717,6 +717,8 @@ private:
         std::size_t remaining, reserved;
         bool packed_writeback = false;
         std::optional<attributes> root_attributes;
+        // Only the first run in an indexed append can extend an old run.
+        std::optional<std::uint32_t> logged_prefix_crc;
         std::map<std::uint32_t, std::size_t> modified;
         std::vector<std::uint32_t> released;
         std::map<std::size_t, std::uint64_t> retired_sectors;

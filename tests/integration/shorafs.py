@@ -20,7 +20,7 @@ def require(ok, what):
 
 
 @contextmanager
-def mounted(binary, members, point, *options, trace=None, stats=None):
+def mounted(binary, members, point, *options, trace=None, stats=None, shutdown_timeout=30):
     daemon = subprocess.Popen([binary, "mount", "files", point, *options, *members], stdout=trace, stderr=stats)
     stopped = False
     try:
@@ -38,7 +38,7 @@ def mounted(binary, members, point, *options, trace=None, stats=None):
                 subprocess.run(["fusermount3", "-u", point], check=True)
             else:
                 subprocess.run(["umount", point], check=True)
-            require(daemon.wait(timeout=30) == (-9 if stopped else 0), "mount loop failed")
+            require(daemon.wait(timeout=shutdown_timeout) == (-9 if stopped else 0), "mount loop failed")
         finally:
             if daemon.poll() is None:
                 daemon.kill()

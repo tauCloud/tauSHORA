@@ -187,3 +187,42 @@ With `--case overlap` the earlier binary timed out on a request at a
 held member barrier. The concurrent worker served requests at all
 three held barriers and passed restart and detach. This checks lock
 independence. Device contention and cold reads still matter.
+
+## Waits for write-back credits
+
+Create 18,000 files over pipes, rename one, remove one and sync a new
+4 KiB file. Restart and append one page per request without sync.
+RAID10, six 512-page zones, 2,048 metadata pages and two 64 MiB logs.
+The original 46.86 s append at page 512 crossed 100 checkpoints. The
+batch counter advanced from 15 to 115, the background count from one
+to two and installed pages from zero to 512. Foreground retries ran
+the other 99 checkpoints under the request mutex.
+
+With 20 ms added per barrier on one member, the single-zone version
+took 79.60 s there. It still had 5.9 MB of ring space. F advanced from
+6,144 to 18,515 over 101 checkpoints and 210 new barrier notices.
+There were 11,859 namespace frames ahead of the data. At 128 frames
+per step that took 92 namespace edits, one mixed edit and eight more
+data edits. Each placed page spent exactly the space it returned until
+the entire zone filled. The old slot charge would also have run out
+after 525 pages.
+
+The restart floors differed (4,224 before and 6,273 after), but ring
+occupancy just before page 512 was identical at 52,801,536 bytes.
+With multi-zone credits that append took 95 µs with no retry or
+completed batch. The maximum of the first 1,024 appends was 7.50 ms.
+In a separate fill without added delay all 2,559 available pages fit.
+Reusing log segments still cost two waits, with a 3.12 s maximum.
+Run the `credits` and `segment` packet cases for controlled waits.
+
+Repeating the synced `--delayed --rounds 3` run above, 120 samples
+per row, gave the following times in ms. The same shared disk held
+members and log. Other tests and builds overlapped, especially after
+the change. All three p99s got worse. The counts establish progress
+under pressure. These timings give no evidence of faster sync.
+
+| Operation | Single zone p50 | p99 | Max | Multi-zone p50 | p99 | Max |
+|---|---:|---:|---:|---:|---:|---:|
+| Overwrite | 182.2 | 386.7 | 1,367.1 | 309.0 | 1,539.4 | 1,601.2 |
+| Create | 167.4 | 404.5 | 704.2 | 343.7 | 1,312.1 | 1,800.9 |
+| Append | 197.9 | 1,389.2 | 1,714.1 | 329.6 | 2,057.8 | 2,157.0 |

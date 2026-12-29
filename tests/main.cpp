@@ -106,6 +106,7 @@ int main(int argc, char** argv)
             {"write log replay", logged_session_tests},
             {"write log drain", logged_drain_tests},
             {"write log steps", logged_step_tests},
+            {"write log arena limits", logged_arena_tests},
             {"write log single step cuts", [] { logged_step_cuts(false); }},
             {"write log mirror step cuts", [] { logged_step_cuts(true); }},
             {"write log single drain cuts", [] { logged_drain_cuts(false, false); }},

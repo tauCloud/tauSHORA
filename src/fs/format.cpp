@@ -777,7 +777,7 @@ void shora_fs::load(read_index* bounded, log_access log, bool metadata_only)
     // Only the initial, immutable chain walk can share this weak
     // reference across inodes. Every slot still passes mark and CRC.
     stripe_array::pair_scan chain{transaction_, (high_ + 31ULL) / 32};
-    chain.sequential.emplace();
+    chain.sequential = stripe_array::pair_scan::last_leaf{};
     for (auto slot = head_; slot != none;)
     {
         auto parsed = decode_inode(slot, previous, mark, &chain);

@@ -117,6 +117,7 @@ logged_session::logged_session(
     require(max_write() >= minimum_write, errc::unsupported, "write log cannot fund the minimum unaligned request");
     dirty_set::policy options;
     options.batch_pages = batch_pages;
+    options.prefix_pages = step_frames * (step_copies + 1);
     options.batch_ms = 30000;
     options.critical_percent = 95;
     // The next common boundary can span multiple physical stripes
@@ -124,7 +125,10 @@ logged_session::logged_session(
     const auto stripe = s.array->stripe_bytes();
     options.stripe_pages = stripe / std::gcd(stripe, page);
     options.ticket_pages = std::max<std::size_t>(1, s.ticket_pages);
-    s.heat = std::make_unique<dirty_set>(max_dirty, options);
+    const auto limit = std::min<std::uint64_t>(
+        {frame_limit(s.config), s.index.slots / new_slots, s.config.segment_bytes * s.config.segments / page}
+    );
+    s.heat = std::make_unique<dirty_set>(limit, options);
     const wl::visitor replay = [&](const auto& point, op type, items frame)
     {
         s.apply(point.lsn, type, frame);
@@ -234,9 +238,9 @@ wl::recovery_points logged_session::state::credits()
     space = {};
     space.applied = space.committed = space.visible = points.applied.lsn;
     space.next_inode = fs.next_;
-    space.free_frames = max_frames;
+    space.free_frames = frame_limit(config);
     records.clear();
-    copies = 0;
+    copies = carry_pairs = 0;
     packed = 0;
     reserve();
     capacity_slots = space.free_slots;
@@ -244,46 +248,82 @@ wl::recovery_points logged_session::state::credits()
     return points;
 }
 
+void logged_session::state::edit_size::add(const record& entry)
+{
+    pairs += entry.metadata;
+    if (entry.ino && entry.ino == previous)
+    {
+        pairs -= 2 + tree;
+    }
+    else
+    {
+        tree = 0;
+        appending = false;
+    }
+    previous = entry.ino;
+    tree = std::min(entry.mapped_pages, tree + entry.tree_pairs(entry.survivors, appending));
+    appending = entry.appending && entry.survivors;
+    pairs += tree;
+}
+
+// One leaf per 32 slot pairs, then one parent per 64 children.
+// Every visited page might need a new image. Old pages remain live
+// until certification. The resulting tree must leave one spare path.
+bool logged_session::state::arena::fits(
+    std::uint64_t before,
+    std::uint64_t after,
+    std::uint64_t pairs,
+    bool contiguous
+) const
+{
+    if (pairs > paged_index::max_deferred_changes / 2)
+    {
+        return false;
+    }
+    auto first = contiguous ? before : 0;
+    std::uint64_t old = 0;
+    std::uint64_t dense = 0;
+    std::uint64_t changed = 0;
+    for (unsigned i = 0; i < levels; ++i)
+    {
+        const auto fanout = i ? 64U : 32U;
+        before = (before + fanout - 1) / fanout;
+        after = (after + fanout - 1) / fanout;
+        old += before;
+        dense += after;
+        first /= fanout;
+        changed += std::min(after - first, pairs);
+    }
+    return changed <= dirty && old + changed <= pages && dense + levels <= pages;
+}
+
+// Allocation uses released slots and the free bitmap before growing.
+// Even if all pages fragment, a run plus its proof slots uses at most
+// one slot per page. The second bound matters on small, mostly empty
+// arenas where charging 25 slots per page greatly overstates growth.
+std::uint64_t logged_session::state::ceiling(std::uint64_t slots, std::uint64_t pages, bool create) const
+{
+    const auto files = index.files + (space.next_inode - index.next) + create;
+    const auto data = disk_usage.live / page + (capacity_pages - space.free_pages) + pages;
+    return std::max(index.high, std::min(index.slots - space.free_slots + slots, 7 * files + data));
+}
+
 void logged_session::state::reserve()
 {
+    static_assert(std::uint64_t{paged_index::max_pages} * shora_fs::slots_per_page < 433494436);
     const auto& fs = *base;
-    // Bound the *entire* dense high-water tree, even if a shrink
-    // changes every AVL link. Allow both old and new radix images,
-    // plus the index's spare path. Every slot is a pair in one leaf.
     const auto stats = array->index_stats(fs.index_);
-    const auto levels = stats.height + 1U;
-    const auto limit = std::min(array->index_dirty_limit(fs.index_), (stats.total_pages - levels) / 2);
-    auto fits = [&](std::uint64_t slots)
-    {
-        auto count = slots;
-        std::uint64_t pages = 0;
-        for (unsigned i = 0; i < levels; ++i)
-        {
-            count = (count + (i ? 63 : 31)) / (i ? 64 : 32);
-            pages += count;
-        }
-        return pages <= limit;
+    index = {
+        stats.total_pages,
+        stats.height + 1U,
+        array->index_dirty_limit(fs.index_),
+        fs.high_,
+        fs.limit_,
+        fs.nodes_.size(),
+        fs.next_,
+        fs.log_points_ ? 0 : touched.size()
     };
-    std::uint64_t low = 0;
-    auto high = std::min<std::uint64_t>(fs.limit_, paged_index::max_deferred_changes / 2);
-    while (low < high)
-    {
-        const auto mid = (low + high + 1) / 2;
-        if (fits(mid))
-        {
-            low = mid;
-        }
-        else
-        {
-            high = mid - 1;
-        }
-    }
-    if (fs.high_ > low)
-    {
-        space.free_frames = 0;
-        return;
-    }
-    space.free_slots = fs.free_.size() + low - fs.high_;
+    space.free_slots = fs.free_.size() + fs.limit_ - fs.high_;
 
     // A contiguous run of at most 64 checksum keys touches at most
     // two paths, even with a carried partial stripe. Native v9 reserves
@@ -296,36 +336,57 @@ void logged_session::state::reserve()
                    / page;
     const auto zones = array->report_volume(config.volume);
     const auto empty = std::ranges::count(zones, zone_state::empty, &stripe_zone_report::state);
+    // A hard floor survives any replay. Withhold the extra dynamic
+    // GC target from new charges only. Deletes can raise it after an
+    // older promise was made, even during recovery.
+    zone_pages = fs.zone_capacity_bytes_ / page;
+    disk_usage.reserve = std::max(disk_usage.reserve, fs.zone_capacity_bytes_);
+    soft_reserve = disk_usage.reserve / page - zone_pages;
+    span_pages = 0;
     if (!empty)
     {
         return;
     }
-    // Select one append stream for this backlog. All batches must fit
-    // without a reset, even if none of their overwritten pages die.
+    // Finish partial zones first. Completing any eligible one frees
+    // an active slot, leaves an open slot available and removes its
+    // tail. Then every other zone can follow serially in that slot.
+    auto opened = [](zone_state state)
+    { return state == zone_state::implicit_open || state == zone_state::explicit_open; };
     unsigned active = 0;
     unsigned open = 0;
     for (const auto& z : array->report_zones())
     {
         active += z.state != zone_state::empty && z.state != zone_state::full;
-        open += z.state == zone_state::implicit_open || z.state == zone_state::explicit_open;
+        open += opened(z.state);
     }
     const auto layout = array->journal_layout();
+    std::uint64_t total = 0;
+    bool partial = false;
     for (const auto& z : zones)
     {
+        if (z.state == zone_state::full)
+        {
+            continue;
+        }
         const auto used = z.wp - z.start;
-        const bool opened = z.state == zone_state::implicit_open || z.state == zone_state::explicit_open;
-        if (z.state == zone_state::full || (!opened && open >= layout.logical_max_open)
-            || (!used && (empty <= 1 || active >= layout.logical_max_active))
+        const auto pages = (z.capacity - used) / fs.sectors_;
+        total += pages;
+        // Keep at least the span promised to install_all even if
+        // aligning a stripe has just made a shorter tail eligible.
+        if ((span_pages && (!used || (partial && pages <= span_pages)))
+            || (!opened(z.state) && open >= layout.logical_max_open)
+            || (z.state == zone_state::empty && (empty <= 1 || active >= layout.logical_max_active))
             || (array->active_tails_ >= array->tail_limit() && !(used * array->block_size() % stripe)))
         {
             continue;
         }
-        const auto pages = (z.capacity - used) / fs.sectors_;
-        if (pages > space.free_pages)
-        {
-            destination = z.wp;
-            space.free_pages = pages;
-        }
+        destination = z.wp;
+        span_pages = pages;
+        partial = used != 0;
+    }
+    if (span_pages)
+    {
+        space.free_pages = total - zone_pages;
     }
 }
 
@@ -391,6 +452,7 @@ logged_session::statistics logged_session::stats() const
     state_->live();
     auto result = state_->space;
     result.reserved_pages = state_->capacity_pages - result.free_pages;
+    result.free_pages -= std::min(state_->soft_reserve, result.free_pages);
     result.reserved_copies = state_->copies;
     const auto& s = *state_;
     const auto segment = s.config.segment_bytes;
@@ -402,6 +464,30 @@ logged_session::statistics logged_session::stats() const
     result.pinned_bytes = s.heat->pinned_pages() * page;
     result.retained_bytes = s.heat->hot_pages() * page;
     return result;
+}
+
+// If an ordinary maximum write could be short, do not wait for
+// age or a full stripe to start replenishing the missing resource.
+bool logged_session::state::low_credits() const
+{
+    return (space.free_pages < capacity_pages && space.free_pages <= soft_reserve + step_copies)
+           || (space.free_slots < capacity_slots && space.free_slots < (step_copies + 1) * rewrite_slots);
+}
+
+bool logged_session::needs_service() const
+{
+    const auto s = stats();
+    const auto& view = *state_;
+    if (s.visible == s.applied)
+    {
+        return false;
+    }
+    const auto frames = frame_limit(view.config);
+    return s.occupied_bytes * 10 >= s.ring_bytes * 7 || (frames - s.free_frames + s.reserved_copies) * 10 >= frames * 7
+           || s.reserved_pages * 3 >= s.free_pages * 7
+           || (view.capacity_slots - s.free_slots) * 10 >= view.capacity_slots * 7
+           || s.dirty_bytes >= batch_pages * page || view.low_credits()
+           || (view.records.size() >= step_frames && !view.records.front().ino);
 }
 
 std::optional<logged_session::file> logged_session::stat(std::uint64_t ino) const
@@ -579,7 +665,7 @@ void logged_session::state::verify_edit(
             next += fs.sectors_;
         }
     }
-    valid(tx.modified.empty() && (next - destination) * array->block_size() == pack.size());
+    valid(!tx.logged_prefix_crc && tx.modified.empty() && (next - destination) * array->block_size() == pack.size());
 }
 
 void logged_session::state::publish(const wl::anchor& applied, const wl::anchor& required, drain_result& result)
@@ -676,7 +762,7 @@ void logged_session::state::publish(const wl::anchor& applied, const wl::anchor&
         tx.put_inode(item, fs.next_slot(ino), item.tree_root);
     }
     tx.head = fs.next_slot(UINT64_MAX);
-    valid(bytes.size() <= ticket_pages * page && array->index_batch_fits(fs.index_, tx.changes));
+    valid(bytes.size() <= std::min(span_pages, ticket_pages) * page && array->index_batch_fits(fs.index_, tx.changes));
     fs.log_pack_ = {bytes.empty() ? 0 : destination, bytes.size(), crc32c(bytes)};
     valid(tx.remaining + tx.released.size() <= tx.high);
     const auto live_slots = static_cast<std::uint32_t>(tx.high - tx.remaining - tx.released.size());
@@ -745,6 +831,8 @@ void logged_session::state::retire(std::uint64_t ino, std::uint64_t offset, cons
     if (replacing && value.lsn > installing)
     {
         ++entry.transferred;
+        valid(entry.image_slots >= value.slots);
+        entry.image_slots -= value.slots;
     }
     auto& count = entry.survivors;
     valid(count != 0);
@@ -786,7 +874,8 @@ void logged_session::state::carry(items frame)
     if (fresh)
     {
         valid(source <= space.applied && base->log_points_ && space.visible < base->log_points_->required.lsn);
-        if (!mapped(node, offset))
+        const bool existing = mapped(node, offset);
+        if (!existing)
         {
             node.info.allocated += page;
             visible_bytes += page;
@@ -799,7 +888,8 @@ void logged_session::state::carry(items frame)
                 image.dirty_since,
                 space.visible + 1,
                 image.user_lsn,
-                length
+                length,
+                existing ? rewrite_slots : new_slots
             }
         );
         if (heat)
@@ -831,7 +921,9 @@ void logged_session::state::carry(items frame)
         }
     }
     touched[image.inode] = space.visible + 1;
-    admit(op::carry, frame, 0, {source});
+    image_charge charge;
+    charge.add(node.pages.at(offset).slots, !fresh);
+    admit(op::carry, frame, 0, 2, &node.info, {source}, charge);
 }
 
 dirty_set::pack logged_session::state::select(std::size_t budget, bool force)
@@ -851,18 +943,18 @@ dirty_set::pack logged_session::state::select(std::size_t budget, bool force)
     turn.now_ms = millis(now());
     turn.ring_percent = percent(used, bytes);
     turn.reserved_percent = std::max(
-        {percent(capacity_pages - space.free_pages, capacity_pages),
+        {percent(capacity_pages - space.free_pages, capacity_pages - std::min(space.free_pages, soft_reserve)),
          percent(capacity_slots - space.free_slots, capacity_slots),
          percent(copies, available),
-         percent(max_frames - space.free_frames + copies, max_frames)}
+         percent(frame_limit(config) - space.free_frames + copies, frame_limit(config))}
     );
     const auto stripe = array->stripe_bytes();
     const auto period = stripe / std::gcd(stripe, page);
     turn.tail_pages = destination % base->zone_length_ / base->sectors_ % period;
-    turn.max_pages = std::min(budget, ticket_pages);
+    turn.max_pages = std::min({budget, ticket_pages, span_pages});
     turn.drain = force || pressure;
     turn.clock_uncertain = turn.now_ms < last_ms;
-    turn.sweep = !dirty;
+    turn.sweep = !dirty || (!records.front().ino && records.size() >= step_frames);
     // Look ahead for colder neighbours only while their copies are
     // funded. On a full ring a single indivisible frame may exceed the
     // budget. Its other survivors have their own reserved copy slots.
@@ -870,11 +962,39 @@ dirty_set::pack logged_session::state::select(std::size_t budget, bool force)
     {
         auto through = space.applied;
         std::size_t pages = 0;
-        for (const auto& entry : records | std::views::take(step_frames))
+        edit_size width;
+        // A segment of one-block namespace edits can otherwise need
+        // sixteen member checkpoints before the first byte is reusable.
+        bool names_only = true;
+        bool contiguous = index.high == index.slots - capacity_slots && !index.orphans;
+        for (const auto& entry : records | std::views::take(namespace_frames))
         {
+            names_only &= !entry.ino;
+            if (!names_only && through - space.applied >= step_frames)
+            {
+                break;
+            }
             const auto count = entry.survivors;
             if (pages && count && pages + count > turn.max_pages + extra)
             {
+                break;
+            }
+            width.add(entry);
+            // Without free slots, an uninterrupted prefix of creates
+            // under root only appends consecutive pairs. All other
+            // namespace operations change at least one existing pair.
+            contiguous &= names_only && entry.metadata == entry.slots;
+            const auto high = contiguous ? index.high + width.pairs : entry.after;
+            if (!index.fits(index.high, high, width.pairs, contiguous))
+            {
+                if (through == space.applied)
+                {
+                    // Even an isolated frame can exceed the dirty
+                    // limit. Its other images have funded copies.
+                    valid(count > 1);
+                    turn.max_pages = 1;
+                    ++through;
+                }
                 break;
             }
             pages += count;
@@ -900,7 +1020,13 @@ dirty_set::pack logged_session::state::select(std::size_t budget, bool force)
             plan.carry.erase(tail, plan.carry.end());
         }
     }
-    if (plan.carry.size() > spare)
+    const auto high = ceiling(0, 0, false);
+    auto unfunded = [&](const dirty_set::page& p)
+    {
+        const auto mapped = get(p.id.ino).info.allocated / page;
+        return !index.fits(high, high, 2 + std::min(mapped, image_pairs));
+    };
+    if (plan.carry.size() > spare || std::ranges::any_of(plan.carry, unfunded))
     {
         // At most one frame can now exceed the budget. Placing at least
         // one of its survivors pays for every other copy before H moves.
@@ -986,7 +1112,7 @@ logged_session::drain_result logged_session::state::drain(
     {
         return result;
     }
-    auto plan = budget ? select(budget, force) : dirty_set::pack{};
+    auto plan = budget ? select(budget, force || (guard && low_credits())) : dirty_set::pack{};
     if (budget && !plan.through)
     {
         return result;
@@ -1011,9 +1137,32 @@ logged_session::drain_result logged_session::state::drain(
             {
                 array->step_remap(1_MiB);
             }
-            auto media = std::move(writer);
-            install_all(*media, result);
-            writer = std::move(media);
+            // Use the same funded one-image turn for any indivisible
+            // frame too wide to install whole. Its copies are singletons.
+            auto wide = std::ranges::find_if(
+                records | std::views::reverse,
+                [&](const record& entry)
+                { return !index.fits(entry.before, entry.after, entry.metadata + entry.tree_pairs(entry.survivors)); }
+            );
+            // Crossing a zone can also split one atomic frame. Use
+            // funded steps until the suffix fits a single destination.
+            const auto last = wide == records.rend() ? space.applied : wide->point.lsn;
+            if (space.applied < last || capacity_pages - space.free_pages > span_pages)
+            {
+                while (space.applied < last || capacity_pages - space.free_pages > span_pages)
+                {
+                    install_step(select(ticket_pages, true), result, nullptr);
+                }
+                installer.reset();
+            }
+            // The actual pre-edit high water can be much lower than
+            // the reservation. A forced turn can finish without copies.
+            if (!records.empty())
+            {
+                auto media = std::move(writer);
+                install_all(*media, result);
+                writer = std::move(media);
+            }
         }
         if (!heat->size())
         {
@@ -1080,7 +1229,7 @@ void logged_session::state::rebase(const dirty_set::pack& plan, drain_result& re
         const auto& entry = records.at(i);
         const auto released = entry.previous.size() - entry.transferred;
         pages -= released;
-        slots -= entry.slots + 25 * released;
+        slots -= entry.slots + entry.image_slots;
         copies -= entry.survivors ? entry.survivors - 1 : 0;
     }
     capacity_pages = work.capacity_pages;
@@ -1091,7 +1240,10 @@ void logged_session::state::rebase(const dirty_set::pack& plan, drain_result& re
     space.free_pages = capacity_pages - pages;
     space.free_slots = capacity_slots - slots;
     disk_usage = work.disk_usage;
+    index = work.index;
     destination = work.destination;
+    span_pages = work.span_pages;
+    soft_reserve = work.soft_reserve;
 
     // The synchronous diagnostic path checks every overlay key. Only
     // the prefix's keys can have a different base in the background.
@@ -1254,7 +1406,7 @@ void logged_session::state::install_step(
         auto media = std::move(writer);
         copy_pages(*media, plan);
         writer = std::move(media);
-        result.carried = plan.carry.size();
+        result.carried += plan.carry.size();
         installing = plan.through;
     }
     const auto required = writer->durable().committed;
@@ -1293,21 +1445,27 @@ void logged_session::state::install_step(
     );
 }
 
-// Explicit drain retains its single verification pass and needs no
-// copies. Split only before whole frames, using the funded ticket size.
+// Pack the remaining whole frames in one verification pass. A batch
+// may share paths, but never needs that sharing to fit.
 void logged_session::state::install_all(wl::writer& media, drain_result& result)
 {
     std::vector<std::uint64_t> batches;
     auto through = space.applied;
     std::size_t pages = 0;
+    edit_size width;
+    auto before = index.high;
     for (const auto& entry : records)
     {
         pages += entry.fresh(through);
-        if (pages > ticket_pages)
+        width.add(entry);
+        if (pages > ticket_pages || !index.fits(before, entry.after, width.pairs))
         {
             through = entry.point.lsn - 1;
             batches.push_back(through);
             pages = entry.previous.size();
+            width = {};
+            width.add(entry);
+            before = entry.before;
         }
     }
     const auto start = media.durable();
@@ -1363,14 +1521,46 @@ void logged_session::state::install_all(wl::writer& media, drain_result& result)
 // All replacement nodes and payloads exist before append. The media
 // writer charges actual frame, segment and PAD bytes atomically. Only
 // non-allocating installation remains once it has assigned the LSN.
-void logged_session::state::admit(op type, items frame, std::uint64_t slots, std::vector<std::uint64_t> previous)
+void logged_session::state::admit(
+    op type,
+    items frame,
+    std::uint64_t slots,
+    std::uint64_t metadata,
+    const file* data,
+    std::vector<std::uint64_t> previous,
+    image_charge charge
+)
 {
     const auto count = static_cast<unsigned>(previous.size());
     record entry{{}, std::move(previous), slots, 0, 0, count};
     // A submitted page and its first replacement need separate
     // destinations. All other versions still inherit their charge.
     const auto pages = entry.fresh(std::max(space.applied, installing));
-    slots += 25 * pages;
+    entry.image_slots = charge.total;
+    slots += charge.fresh;
+    entry.metadata = metadata + (records.empty() ? 2 * index.orphans : 0);
+    if (data)
+    {
+        entry.ino = data->ino;
+        entry.mapped_pages = data->allocated / page;
+        entry.appending = type == op::write && frame[1].offset >= nodes.at(entry.ino).info.size;
+    }
+    entry.before = ceiling(0, 0, false);
+    entry.after = ceiling(slots, pages, type == op::create || type == op::mkdir);
+    // A mandatory copy can land after every previous frame. Until the
+    // last multi-image frame leaves, keep its one-page fallback funded
+    // even if later writes grow the file or consume more arena space.
+    auto tail = copies ? carry_pairs : 0;
+    if (count)
+    {
+        tail = std::max(tail, 2 + std::min(image_pairs, entry.mapped_pages));
+    }
+    require(
+        index.fits(entry.before, entry.after, entry.metadata + entry.tree_pairs(count ? 1 : 0))
+            && ((!copies && count <= 1) || index.fits(entry.after, entry.after, tail)),
+        writer ? errc::no_space : errc::corrupt,
+        "shoraFS log edit exceeds checkpoint budget"
+    );
     require(
         space.free_frames && slots <= space.free_slots && pages <= space.free_pages && count <= ticket_pages,
         writer ? errc::no_space : errc::corrupt,
@@ -1378,6 +1568,7 @@ void logged_session::state::admit(op type, items frame, std::uint64_t slots, std
     );
     if (writer)
     {
+        require(!pages || space.free_pages - pages >= soft_reserve, errc::no_space, "reserved GC space");
         fund(frame.size() - 1);
     }
     records.push_back(std::move(entry));
@@ -1405,6 +1596,7 @@ void logged_session::state::admit(op type, items frame, std::uint64_t slots, std
         records.pop_back();
         throw;
     }
+    carry_pairs = tail;
     copies += count ? count - 1 : 0;
     --space.free_frames;
     space.free_slots -= slots;
@@ -1445,6 +1637,7 @@ void logged_session::state::submit(
     }
     const auto bytes = tx.encode();
     frame.front().bytes = bytes;
+    const auto before = space.visible;
     try
     {
         apply(space.visible + 1, tx.type, frame);
@@ -1453,11 +1646,12 @@ void logged_session::state::submit(
     {
         // A tree lookup for allocation accounting also reads media.
         // Only a clean pre-admission refusal may leave the view usable.
-        if (e.code == errc::no_space)
+        if (e.code == errc::no_space && space.visible == before)
         {
             pressure = true;
+            throw retry(e.what());
         }
-        else if (e.code != errc::invalid)
+        if (e.code != errc::invalid || space.visible != before)
         {
             failed = true;
         }
@@ -1678,7 +1872,10 @@ void logged_session::state::namespace_edit(transaction tx, items frame)
             valid(found == ino && f.attrs == old.attrs && f.directory == (tx.type == op::rmdir) && empty(ino));
         }
     }
-    admit(tx.type, frame, slots);
+    // A removed inode pays for the next surviving link instead.
+    // Root attributes and the free counts are in the context.
+    const std::uint64_t changed = 1U + (parent > root) + (tx.source > root) + (tx.victim != 0);
+    admit(tx.type, frame, slots, 2 * changed + slots - (creating ? 2 : 0));
     auto stamp = [&](std::uint64_t dir)
     {
         auto& attrs = nodes.at(dir).info.attrs;
@@ -1783,6 +1980,15 @@ void logged_session::write(std::uint64_t ino, std::uint64_t offset, std::span<co
     if (bytes.empty())
     {
         return;
+    }
+    // No checkpoint or collection can fund growth beyond the hard
+    // limit, even if it reclaims every dead page. Keep overwrites and
+    // growth within a partial last page eligible.
+    if (aligned(offset) >= node.info.size)
+    {
+        const auto limit = s.disk_usage.capacity / page - s.zone_pages;
+        const auto growth = (end - 1) / page - offset / page + 1;
+        require(s.visible_bytes / page + growth <= limit, errc::no_space, "shoraFS data full");
     }
     state::transaction tx{op::write, node.info, node.info.size, offset, bytes.size()};
     auto& f = tx.result;
@@ -1900,6 +2106,7 @@ void logged_session::state::content(transaction tx, items frame)
     {
         f.allocated -= allocated(node, first_hole, end_hole);
     }
+    image_charge charge;
     decltype(node.pages) replacement;
     for (const auto& item : frame.subspan(1))
     {
@@ -1916,7 +2123,11 @@ void logged_session::state::content(transaction tx, items frame)
             && item.user_lsn == space.visible + 1 && item.bytes.size() == page
         );
         const auto it = node.pages.find(at);
-        if (it == node.pages.end() && !mapped(node, at))
+        const bool inherited = it != node.pages.end() && it->second.lsn > installing;
+        const bool existing = it != node.pages.end() || mapped(node, at);
+        const auto cost = inherited ? it->second.slots : existing ? rewrite_slots : new_slots;
+        charge.add(cost, inherited);
+        if (!existing)
         {
             f.allocated += page;
         }
@@ -1965,7 +2176,8 @@ void logged_session::state::content(transaction tx, items frame)
                 item.dirty_since,
                 space.visible + 1,
                 space.visible + 1,
-                length
+                length,
+                cost
             }
         );
         at += page;
@@ -1978,7 +2190,7 @@ void logged_session::state::content(transaction tx, items frame)
         masked.holes = node.holes;
         masked.mask(first_hole, end_hole);
     }
-    admit(tx.type, frame, shrink || punching ? 25 : 0, std::move(tx.previous));
+    admit(tx.type, frame, shrink || punching ? rewrite_slots : 0, 2, &f, std::move(tx.previous), charge);
     if (shrink || first_hole < end_hole)
     {
         if (node.first_clip)

@@ -29,46 +29,13 @@ class logged_mount
     std::mutex mutex_;
     log_group group_;
     std::condition_variable_any wake_;
-    bool serving_ = false, waiting_ = false;
-    bool await_step();
+    bool serving_ = false;
     shora_fs::statistics counters_{};
     static inline thread_local std::uint64_t thread_barrier_ns = 0;
     std::uint64_t batches_ = 0, pages_ = 0, copies_ = 0, retries_ = 0, background_ = 0;
 
     file_cache::file snapshot(std::uint64_t ino);
-    bool step(bool force);
     void account(const logged_session::drain_result& result);
-
-    // Retry only the refused logical operation. No reply, handle change
-    // or second resolution of O_APPEND is inside this loop.
-    template <class F>
-    auto mutate(F fn)
-    {
-        bool collected = false;
-        for (;;)
-        {
-            try
-            {
-                return fn();
-            }
-            catch (const error& e)
-            {
-                if (e.code != errc::no_space)
-                {
-                    throw;
-                }
-                if (!await_step() && !step(true))
-                {
-                    if (collected || !session_.collect())
-                    {
-                        throw;
-                    }
-                    collected = true;
-                }
-                ++retries_;
-            }
-        }
-    }
 
 public:
     logged_mount(
@@ -214,6 +181,9 @@ class log_maintenance
 {
     logged_mount& fs_;
     bool pressure_ = false;
+    std::uint64_t turns_ = 0, started_ = 0;
+    unsigned waiting_ = 0, resuming_ = 0;
+    bool advance(std::unique_lock<std::mutex>& guard, bool& collected);
     std::exception_ptr failure_;
     std::jthread worker_;
     void run(std::stop_token stop);
@@ -221,6 +191,29 @@ class log_maintenance
 public:
     explicit log_maintenance(logged_mount& fs);
     std::unique_lock<std::mutex> acquire(bool barrier = false, bool write = false);
+
+    // Retry at the callback boundary. An intervening edit may
+    // change the lookup result, append offset or orphan decision.
+    template <class F>
+    void request(std::unique_lock<std::mutex>& guard, F invoke)
+    {
+        bool collected = false;
+        for (;;)
+        {
+            try
+            {
+                invoke();
+                return;
+            }
+            catch (const logged_session::retry&)
+            {
+                if (!advance(guard, collected))
+                {
+                    throw;
+                }
+            }
+        }
+    }
 
     struct write_queue
     {

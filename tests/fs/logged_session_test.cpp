@@ -40,13 +40,21 @@ struct images
         std::uint32_t active = 4,
         std::size_t background = 0,
         bool orphan = false,
-        std::uint32_t unit = 0
+        std::uint32_t unit = 0,
+        unsigned files = 0,
+        unsigned indexes = 0
     )
-        : rig(config, 7, 16_MiB, {sector, std::bit_ceil(capacity), capacity, 2, active})
+        : rig(config, 7, capacity > 2048 ? 256_MiB : 16_MiB, {sector, std::bit_ceil(capacity), capacity, 2, active})
     {
         {
             auto array = rig.create(5, unit ? unit : sector);
             array->create_volume("vol", 5);
+            // All indexes share one overlay budget. More of them lower
+            // the dirty page limit of each.
+            for (unsigned i = 0; i < indexes; ++i)
+            {
+                array->create_index("vol", "spare" + std::to_string(i), 64, 4, {});
+            }
             shora_fs fs(*array, "vol", shora_fs::mode::format, arena, 3);
             fs.write(fs.create("base").ino, 4096, byte_buffer(5_KiB, 77));
             if (background)
@@ -56,6 +64,10 @@ struct images
                 {
                     fs.write(ino, offset, byte_buffer(64_KiB, 51));
                 }
+            }
+            for (unsigned i = 0; i < files; ++i)
+            {
+                fs.create(std::to_string(i));
             }
             if (orphan)
             {
@@ -612,21 +624,16 @@ void ordinary(const images& disk, const model& expected)
 
 void data_credits()
 {
-    const images base(false, 256_KiB, 8);
+    const images base(false, 1_MiB, 8, {raid_layout::mirror, 2}, 4096, 32, 2);
     images disk(base, policy::drop_all);
     {
         session fs(disk.members(), "vol", disk.devices(), mode::writable);
         fs.create("full");
-        check(fs.stats().free_pages == 8, "wrong contiguous append budget");
-        fails(errc::no_space, [&] { fs.write(3, 0, byte_buffer(64_KiB, 16)); });
-        for (unsigned i = 0; i < 2; ++i)
-        {
-            fs.append(3, byte_buffer(32_KiB, 16));
-            fs.drain();
-        }
+        check(fs.stats().free_pages == 30, "stranded tail or empty zones");
+        fs.write(3, 0, byte_buffer(64_KiB, 16));
         fs.append(3, byte_buffer(32_KiB, 8));
-        check(!fs.stats().free_pages && fs.stats().free_slots >= 25, "wrong exhausted resource");
-        fails(errc::no_space, [&] { fs.append(3, byte_buffer(1)); });
+        check(fs.stats().free_pages == 6, "lost remaining append budget");
+        fails(errc::no_space, [&] { fs.append(3, byte_buffer(28_KiB)); });
         fs.write(3, 64_KiB, byte_buffer(1, 19));
         fs.sync();
     }
@@ -636,12 +643,20 @@ void data_credits()
     expected[64_KiB] = 19;
     {
         session fs(cold.members(), "vol", cold.devices(), mode::writable);
-        check(!fs.stats().free_pages && fs.read(3, 0, 100_KiB) == expected, "full data budget lost accepted writes");
-        fs.drain();
-        check(fs.stats().free_pages == 6, "evacuation zone lent");
+        check(fs.stats().free_pages == 6 && fs.read(3, 0, 100_KiB) == expected, "multi-zone replay");
+        // The first frame exceeds the initial six-page tail and one
+        // complete zone. Fund every page before releasing any segment.
         fs.append(3, byte_buffer(24_KiB, 21));
+        check(!fs.stats().free_pages && fs.stats().free_slots >= 25, "wrong exhausted resource");
         fails(errc::no_space, [&] { fs.append(3, byte_buffer(1)); });
-        fs.drain();
+        fs.sync();
+        const auto split = fs.drain_step(64, true);
+        check(split.pages == 6 && split.carried == 10, "wrong first tail split");
+        check(!fs.stats().free_pages && fs.stats().reserved_pages == 24, "evacuation zone lent");
+    }
+    {
+        session fs(cold.members(), "vol", cold.devices(), mode::writable);
+        check(fs.drain().pages == 24, "lost charges across restart");
         check(!fs.stats().free_pages, "evacuation zone borrowed after drain");
     }
     fence::detach(cold.members(), "vol", cold.devices());
@@ -812,14 +827,20 @@ void damaged_body()
 
 void exhaustion(bool slots)
 {
-    const images base(false, slots ? 1_MiB : 32_KiB);
+    const images base(false, slots ? 8_MiB : 32_KiB, 60, {raid_layout::mirror, 2}, 4096, slots ? 128 : 32);
     images disk(base, policy::drop_all);
     session::statistics full{};
+    unsigned padding = 0;
     {
         session fs(disk.members(), "vol", disk.devices(), mode::writable);
         fs.create("ok");
         if (slots)
         {
+            while (fs.stats().free_slots >= 50)
+            {
+                fs.create(std::to_string(++padding));
+            }
+            fs.drain();
             fs.write(3, 0, byte_buffer(64_KiB, 13));
             fails(errc::no_space, [&] { fs.append(3, byte_buffer(64_KiB, 14)); });
             check(fs.read(3, 0, 128_KiB) == byte_buffer(64_KiB, 13), "short append after slot refusal");
@@ -831,7 +852,11 @@ void exhaustion(bool slots)
             check(!fs.lookup("lost"), "namespace changed on ring refusal");
         }
         full = fs.stats();
-        check(full.visible == 2 && !full.committed && full.next_inode == 4, "ENOSPC changed prefix");
+        check(
+            full.visible == 2 + padding && full.committed == (slots ? 1 + padding : 0)
+                && full.next_inode == 4 + padding,
+            "ENOSPC changed prefix"
+        );
         fs.sync();
     }
     const images cold(disk, policy::drop_all);
@@ -1545,40 +1570,446 @@ void check_credits(const images& disk, const session& fs)
     );
 }
 
-void step_namespace()
+// The same bound must work if ordinary allocation already passed the
+// former logged ceiling. A scattered edit here cannot assume every
+// radix leaf can be replaced in the remaining CoW space.
+void ordinary_arena()
 {
-    const images disk(false, 96_MiB, 256, {raid_layout::mirror, 2}, 4096, 2200);
-    session fs(disk.members(), "vol", disk.devices(), mode::writable);
-    const auto limit = 1 + fs.stats().free_slots / 2;
-    check(limit == 16383, "not at the slot pair limit");
-    std::uint64_t files = 1;
-    for (const auto target : std::array<std::uint64_t, 3>{100, 1000, limit})
+    const images disk(true, 2_MiB, 4096, {raid_layout::mirror, 2}, 4096, 2048, 4, 6_MiB, false, 0, 20000);
+    byte_buffer expected(6_MiB, 51);
+    const byte_buffer patch(64_KiB, 93);
     {
-        while (files < target)
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        check(fs.list().size() == 20002 && fs.stats().free_frames == 16384, "large binding disabled admission");
+        fs.write(3, 8191, patch);
+        std::ranges::copy(patch, expected.begin() + 8191);
+        fs.sync();
+    }
+    for (bool step : {false, true})
+    {
+        const images copy(disk, policy::drop_all);
         {
-            fs.create(std::to_string(++files));
+            session fs(copy.members(), "vol", copy.devices(), mode::writable);
+            const auto result = step ? fs.drain_step(64, true) : fs.drain();
+            check(result.carried && result.edits && (step || result.pages == 17), "unfunded wide frame");
+            check(fs.read(3, 0, expected.size()) == expected, "wrong split frame");
+        }
+        const images cold(copy, policy::drop_all);
+        {
+            session fs(cold.members(), "vol", cold.devices(), mode::writable);
+            check(fs.read(3, 0, expected.size()) == expected, "lost wide frame on restart");
+            fs.drain();
+            for (unsigned i = 0; i < 64; ++i)
+            {
+                fs.append(3, byte_buffer(4096, 42));
+            }
+            const auto appended = fs.drain_step(64, true);
+            check(appended.pages == 64 && !appended.carried, "charged an AVL path per append");
+            fs.rename("19999", std::string(255, 'r'));
+            fs.unlink("0");
+            const auto ino = fs.create("new").ino;
+            fs.write(ino, 0, patch);
+            fs.drain();
+        }
+        fence::detach(cold.members(), "vol", cold.devices());
+        stripe_array array(checkpoint_store::assemble(cold.members().metadata, false), cold.members().data);
+        const shora_fs fs(array, "vol", shora_fs::mode::check);
+        check(fs.read(3, 0, expected.size()) == expected && fs.list().size() == 20002, "large detach failed");
+        check(fs.read(3, expected.size(), 256_KiB) == byte_buffer(256_KiB, 42), "lost appended suffix");
+        check(
+            fs.lookup(std::string(255, 'r')) && !fs.lookup("0")
+                && fs.read(fs.lookup("new")->ino, 0, patch.size()) == patch,
+            "lost changes above old ceiling"
+        );
+    }
+}
+
+// Separate publication could grow this tree to over 18,000 slots
+// before the last write. One pack from the actual 8,000-slot base
+// fits the whole group and leaves no suffix for explicit drain.
+void shared_paths()
+{
+    const images disk(false, 8_MiB, 4096, {raid_layout::mirror, 2}, 4096, 1024, 4, 4_MiB, false, 64_KiB, 4000);
+    session fs(disk.members(), "vol", disk.devices(), mode::writable);
+    for (std::size_t i = 0; i < 26; ++i)
+    {
+        fs.write(3, i * 64_KiB, byte_buffer(64_KiB, 21));
+    }
+    const auto result = fs.drain();
+    check(result.edits == 1 && !result.carried && result.pages == 416, "split affordable edit");
+    check(fs.read(3, 0, 26 * 64_KiB) == byte_buffer(26 * 64_KiB, 21), "wrong shared paths");
+}
+
+// Simulate one reusable open and active slot, including a native tail.
+// The soft target falls as data becomes live. The last zone never lends.
+void serial_zones()
+{
+    v9_rig rig({raid_layout::mirror, 2}, 44, 64_MiB, {4096, 8, 8, 1, 2});
+    {
+        auto array = rig.create(40, 8192);
+        array->create_volume("vol", 40);
+        const shora_fs fs(*array, "vol", shora_fs::mode::format, 256, 3);
+    }
+    rig.restart();
+    const zoned_file_set members{rig.metadata.devices, rig.devices};
+    auto media = std::make_shared<v9_media>("log", 4096_MiB);
+    const wl::devices logs{std::make_shared<v9_device>(media, rig.metadata.scheduler), nullptr};
+    fence::bind(members, "vol", logs, fence::mode::single);
+    const byte_buffer data(39 * 32_KiB, 17);
+    {
+        session fs(members, "vol", logs, mode::writable);
+        check(fs.stats().free_frames == 510ULL * 1023, "small frame index on a 4 GiB log");
+        check(fs.stats().free_pages == 36ULL * 8 && fs.usage().reserve == 4 * 32_KiB, "lost soft GC reserve");
+        fs.create("serial");
+        for (unsigned i = 0; i < 18; ++i)
+        {
+            fs.append(2, byte_buffer(64_KiB, 17));
+        }
+        fs.sync();
+        check(!fs.stats().free_pages && fs.stats().reserved_pages == 36ULL * 8, "overcommitted GC space");
+        fails(errc::no_space, [&] { fs.append(2, byte_buffer(1)); });
+        check(fs.drain_step(1, true).pages == 1, "did not open partial stripe");
+    }
+    {
+        session fs(members, "vol", logs, mode::writable);
+        check(fs.stats().reserved_pages == 36ULL * 8 - 1, "lost promise after reopen");
+        fs.drain();
+        for (const std::size_t pages : {16U, 8U})
+        {
+            check(fs.stats().free_pages == pages, "wrong reserve after placement");
+            fs.append(2, byte_buffer(pages * 4096, 17));
+            fs.drain();
+        }
+        fails(errc::no_space, [&] { fs.write(2, 0, byte_buffer(4096)); });
+        check(!fs.stats().free_pages && fs.read(2, 0, data.size()) == data, "serial placement failed");
+    }
+    fence::detach(members, "vol", logs);
+    const auto array = rig.open(false);
+    const auto zones = array->report_volume("vol");
+    check(
+        std::ranges::count(zones, zone_state::full, &stripe_zone_report::state) == 39
+            && std::ranges::count(zones, zone_state::empty, &stripe_zone_report::state) == 1,
+        "used evacuation zone"
+    );
+    const shora_fs fs(*array, "vol", shora_fs::mode::check);
+    check(fs.read(2, 0, data.size()) == data, "wrong detached stream");
+}
+
+// Reservations belong to the array. Closing a zone on another
+// volume returns an open slot but keeps its active and tail slots.
+void foreign_zones(bool tails)
+{
+    const unsigned count = tails ? 1024 : 1;
+    const auto zones = count + 5;
+    v9_rig rig({raid_layout::mirror, 2}, zones + 4, 128_MiB, {4096, 8, 8, 1, tails ? 1030U : 2U});
+    {
+        auto array = rig.create(zones, 8192);
+        array->create_volume("other", count);
+        array->create_volume("vol", 5);
+        for (unsigned i = 0; i < count; ++i)
+        {
+            array->append_volume("other", i, byte_buffer(4096, 19));
+            array->manage_volume("other", i, zone_op::close);
+        }
+        array->checkpoint();
+        const shora_fs fs(*array, "vol", shora_fs::mode::format, 32, 3);
+    }
+    rig.restart();
+    const zoned_file_set members{rig.metadata.devices, rig.devices};
+    const auto leg =
+        std::make_shared<memory_device>(std::make_shared<media_image>("log", 256_KiB), rig.metadata.scheduler);
+    const wl::devices logs{leg, nullptr};
+    fence::bind(members, "vol", logs, fence::mode::single);
+    {
+        session fs(members, "vol", logs, mode::writable);
+        check(!fs.stats().free_pages, "spent another volume's active or tail slot");
+        fs.create("empty");
+        fails(errc::no_space, [&] { fs.append(2, byte_buffer(1)); });
+        check(fs.drain().edits == 1, "blocked a metadata edit");
+    }
+    fence::detach(members, "vol", logs);
+}
+
+void available_space()
+{
+    const images disk(false, 32_MiB, 262144, {raid_layout::mirror, 2}, 4096, 2200, 4, 0, false, 64_KiB);
+    session fs(disk.members(), "vol", disk.devices(), mode::writable);
+    auto available = [&]
+    {
+        const auto usage = fs.usage();
+        return usage.capacity - usage.used - usage.reserve;
+    };
+    const auto start = available();
+    check(start == 4ULL * 1024_MiB - 8192 && start == fs.stats().free_pages * 4096, "stranded empty zones");
+    const auto ino = fs.create("new").ino;
+    check(available() == start, "creation spent data pages");
+    fs.write(ino, 0, byte_buffer(1, 4));
+    check(available() == start - 4096, "charged a new page twice");
+    fs.write(2, 4096, byte_buffer(1, 6));
+    fs.write(2, 4096, byte_buffer(1, 7));
+    check(available() == start - 8192, "wrong replacement charge");
+    fs.sync();
+    check(available() == start - 8192, "sync released append charge");
+    fs.drain();
+    check(available() == start - 4096, "retained replacement charge");
+    fs.unlink("new");
+    check(available() == start - 4096, "borrowed pending removal");
+    fs.drain();
+    check(available() == start, "failed to release removed data");
+
+    // Exceed the old dirty index and reservation limits together.
+    // Numerous short steps should still produce one sequential run.
+    const auto file = fs.create("stream").ino;
+    const auto slots = fs.stats().free_slots;
+    for (unsigned i = 0; i < 100; ++i)
+    {
+        fs.append(file, byte_buffer(64_KiB, 17));
+    }
+    const byte_buffer expected(100 * 64_KiB, 17);
+    fs.sync();
+    check(fs.stats().reserved_pages == 1600 && available() == start - expected.size(), "large backlog");
+    while (fs.stats().applied < fs.stats().visible)
+    {
+        check(fs.drain_step(64, true).edits == 1, "stalled stream");
+        check(available() == start - expected.size(), "step charged pages twice");
+    }
+    check(fs.stats().free_slots + 12 >= slots, "one mapping per ticket");
+    const images cold(disk, policy::drop_all);
+    const session reopened(cold.members(), "vol", cold.devices(), mode::read_only);
+    check(reopened.read(file, 0, expected.size()) == expected, "wrong sequential proofs");
+}
+
+// Install a random mixture of islands and cuts in a fragmented tree.
+// Compare with the independent byte and allocation model at every site.
+void range_cuts(bool mirror)
+{
+    const images seed(mirror, 768_KiB, 256, {raid_layout::mirror, 2}, 4096, 128);
+    history expected(seed);
+    auto& m = expected.cuts.front();
+    {
+        session fs(seed.members(), "vol", seed.devices(), mode::writable, {}, [&] { return 101 + m.lsn; });
+        std::mt19937 rng(7047); // NOLINT(bugprone-random-generator-seed) Reproducible cuts.
+        auto write = [&](std::size_t pos)
+        {
+            const byte_buffer value(1 + rng() % 4096, static_cast<std::uint8_t>(rng()));
+            fs.write(2, pos, value);
+            m.write(2, pos, value);
+        };
+        for (std::size_t i = 0; i < 48; ++i)
+        {
+            write(i * 8192);
         }
         fs.drain();
-        if (target == limit)
+        fs.punch_hole(2, 64_KiB, 128_KiB);
+        std::ranges::fill(std::span(m.data.at(2)).subspan(64_KiB, 128_KiB), 0);
+        std::erase_if(m.pages.at(2), [](auto n) { return n >= 16 && n < 48; });
+        m.files.at(2).allocated = m.pages.at(2).size() * 4096;
+        m.stamp(2, m.tick());
+        for (unsigned i = 0; i < 12; ++i)
         {
-            fails(errc::no_space, [&] { fs.create("overflow"); });
+            if (rng() % 4 == 0)
+            {
+                const auto length = 200_KiB + rng() % 100_KiB;
+                fs.truncate(2, length);
+                m.resize(2, length);
+            }
+            else
+            {
+                write(rng() % 310_KiB);
+            }
         }
-        // Metadata-only frames fit even at the slot ceiling. Cut just
-        // before a change to a different file, then consume the suffix.
-        for (unsigned i = 0; i < 128; ++i)
-        {
-            fs.set_attributes(2, {});
-        }
-        fs.set_attributes(3, {});
-        const auto first = fs.drain_step(1, true);
-        check(first.edits && first.rewound == 2 && first.rebased == 2, "step visited unrelated inodes");
-        check_credits(disk, fs);
-        const auto last = fs.drain_step(1, true);
-        check(last.edits && last.rewound == 1 && last.rebased == 1, "step retained historical touches");
-        check(fs.list().size() == files && fs.stats().applied == fs.stats().visible, "lost untouched names");
-        std::cout << files << " files, rewind/rebase " << first.rewound << '/' << first.rebased << " then "
-                  << last.rewound << '/' << last.rebased << '\n';
+        fs.sync();
+        m.verify(fs);
+        expected.ack = m.lsn;
     }
+    auto run = [](images& disk, history&)
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        check(fs.drain_step(64, true).edits == 1, "missing range installation");
+    };
+    images control(seed, policy::drop_all);
+    run(control, expected);
+    const auto events = control.rig.metadata.scheduler->events;
+    std::cout << events << " range sites, " << events * 16 << " images\n";
+    enumerate(
+        seed,
+        expected,
+        events,
+        run,
+        [](images& disk, const history& want)
+        {
+            {
+                session fs(disk.members(), "vol", disk.devices(), mode::writable);
+                want.verify(fs);
+                fs.drain();
+                want.verify(fs);
+            }
+            fence::detach(disk.members(), "vol", disk.devices());
+            ordinary(disk, want.cuts.front());
+        }
+    );
+}
+
+// One active zone. The first ticket leaves four of its six pages
+// on the log. Recover on either side of its copy commit and of the
+// second checkpoint, which must use the next zone.
+void zone_cuts(bool mirror)
+{
+    const images seed(mirror, 256_KiB, 4, {raid_layout::mirror, 2}, 4096, 32, 2);
+    history expected(seed);
+    {
+        auto& m = expected.cuts.front();
+        session fs(seed.members(), "vol", seed.devices(), mode::writable, {}, [&] { return 101 + m.lsn; });
+        const byte_buffer value(24_KiB, 71);
+        fs.write(2, 0, value);
+        m.write(2, 0, value);
+        fs.sync();
+        expected.ack = m.lsn;
+        auto copied = m;
+        copied.lsn += 4;
+        expected.cuts.push_back(copied);
+    }
+    auto run = [](images& disk, history& want)
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        const auto result = fs.drain();
+        check(result.pages == 6 && result.carried == 4 && result.appends == 2, "wrong cross-zone drain");
+        want.cuts.back().verify(fs);
+    };
+    images control(seed, policy::drop_all);
+    run(control, expected);
+    const auto events = control.rig.metadata.scheduler->events;
+    std::cout << events << " zone sites, " << events * 16 << " images\n";
+    enumerate(
+        seed,
+        expected,
+        events,
+        run,
+        [](images& disk, const history& want)
+        {
+            {
+                session fs(disk.members(), "vol", disk.devices(), mode::writable);
+                want.verify(fs);
+                fs.drain();
+                want.cuts.back().verify(fs);
+                check(fs.stats().free_pages == 8, "failed to recover zone charges");
+            }
+            fence::detach(disk.members(), "vol", disk.devices());
+            ordinary(disk, want.cuts.back());
+        }
+    );
+}
+
+// Reproduce the stalled append after restart. The acknowledged prefix
+// ends in a long run of creates. No placement can reach data yet.
+void namespace_backlog()
+{
+    const images disk(false, 64_MiB, 512, {raid_layout::mirror, 2}, 4096, 2048);
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        for (unsigned i = 1; i < 18000; ++i)
+        {
+            fs.create(std::to_string(i));
+            if (i == 6144)
+            {
+                fs.drain();
+            }
+        }
+        fs.write(2, 0, byte_buffer(4096, 77));
+        fs.sync();
+    }
+    images cold(disk, policy::drop_all);
+    constexpr auto length = 600 * 4_KiB;
+    {
+        session fs(cold.members(), "vol", cold.devices(), mode::writable);
+        check(fs.needs_service() && fs.stats().applied == 6144, "did not work ahead after restart");
+        std::mutex mutex;
+        std::unique_lock guard(mutex);
+        bool entered = false;
+        auto& hook = cold.rig.metadata.simulated.front()->before_write;
+        hook = [&]
+        {
+            if (std::exchange(entered, true))
+            {
+                return;
+            }
+            check(!guard.owns_lock(), "installer kept the request guard");
+            std::async(
+                std::launch::async,
+                [&]
+                {
+                    const std::scoped_lock request(mutex);
+                    for (unsigned i = 1; i < 600; ++i)
+                    {
+                        fs.write(2, i * 4_KiB, byte_buffer(4096, 77));
+                    }
+                    fs.sync();
+                    check(fs.stats().applied == 6144 && fs.stats().reserved_pages == 600, "waited for metadata");
+                }
+            ).get();
+        };
+        const auto result = fs.background_step(guard);
+        hook = {};
+        check(entered && !result.pages && fs.stats().applied == 8192, "short namespace prefix");
+    }
+    {
+        session fs(cold.members(), "vol", cold.devices(), mode::writable);
+        fs.drain();
+    }
+    fence::detach(cold.members(), "vol", cold.devices());
+    const auto array = cold.rig.open(false);
+    const shora_fs fs(*array, "vol", shora_fs::mode::check);
+    check(fs.list().size() == 18000 && fs.read(2, 0, length) == byte_buffer(length, 77), "lost mixed backlog");
+}
+
+void step_namespace()
+{
+    images disk(false, 96_MiB, 256, {raid_layout::mirror, 2}, 4096, 2200);
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        // Two thousand 255-byte names cost five more slots each. The
+        // 16,000-frame group then exceeds the 65,536-key limit by itself.
+        const auto limit = 1 + (fs.stats().free_slots - 10000) / 2;
+        check(limit == 21399, "logged mount lost ordinary slots");
+        std::uint64_t files = 1;
+        for (const auto target : std::array<std::uint64_t, 4>{100, 1000, 17000, limit})
+        {
+            while (files < target)
+            {
+                auto name = std::to_string(++files);
+                if (files > 15000 && files <= 17000)
+                {
+                    name.resize(255, 'x');
+                }
+                fs.create(name);
+            }
+            const auto result = fs.drain();
+            check(target != 17000 || result.edits > 1, "oversized group did not split");
+            if (target == limit)
+            {
+                fails(errc::no_space, [&] { fs.create("overflow"); });
+            }
+            // Metadata-only frames fit even at the slot ceiling. Cut just
+            // before a change to a different file, then consume the suffix.
+            for (unsigned i = 0; i < 128; ++i)
+            {
+                fs.set_attributes(2, {});
+            }
+            fs.set_attributes(3, {});
+            const auto first = fs.drain_step(1, true);
+            check(first.edits && first.rewound == 2 && first.rebased == 2, "step visited unrelated inodes");
+            check_credits(disk, fs);
+            const auto last = fs.drain_step(1, true);
+            check(last.edits && last.rewound == 1 && last.rebased == 1, "step retained historical touches");
+            check(fs.list().size() == files && fs.stats().applied == fs.stats().visible, "lost untouched names");
+            std::cout << files << " files, rewind/rebase " << first.rewound << '/' << first.rebased << " then "
+                      << last.rewound << '/' << last.rebased << '\n';
+        }
+    }
+    fence::detach(disk.members(), "vol", disk.devices());
+    const auto array = disk.rig.open(false);
+    const shora_fs ordinary_fs(*array, "vol", shora_fs::mode::check);
+    check(ordinary_fs.list().size() == 21399 && !ordinary_fs.stats().free_files, "wrong detached slot count");
 }
 
 // Cross the batch threshold with a hot predecessor. A later file edit
@@ -1836,22 +2267,27 @@ void batch_triggers()
 {
     auto run = [](std::size_t bytes, std::uint64_t capacity, std::uint32_t arena)
     {
-        const images disk(false, bytes, capacity, {raid_layout::mirror, 2}, 4096, arena);
+        const auto mapped = arena == 32 ? 256_KiB : 0;
+        const images disk(false, bytes, capacity, {raid_layout::mirror, 2}, 4096, arena, 4, mapped);
         std::int64_t now = 0;
         session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return now; });
         const auto start = fs.stats();
         const auto ring = disk.binding.segment_bytes * disk.binding.segments;
         for (unsigned count = 1; count <= 30; ++count)
         {
-            fs.write(2, count * 8_KiB, byte_buffer(4096, 42));
+            fs.write(mapped ? 3 : 2, count * 8_KiB, byte_buffer(4096, 42));
             fs.sync();
             const auto head = wl::inspect(disk.binding, disk.devices()).selected;
-            const bool high = count * 100ULL >= 70 * start.free_pages || count * 2500ULL >= 70 * start.free_slots
+            const bool high = count * 100ULL >= 70 * start.free_pages
+                              || (start.free_slots - fs.stats().free_slots) * 100 >= 70 * start.free_slots
                               || head.committed.end * 100 >= 70 * ring;
             const auto step = fs.drain_step();
             if (high)
             {
-                check(count < 30 && step.pages == count, "ignored early pressure");
+                check(
+                    count < 30 && step.pages == std::min<std::uint64_t>(count, capacity - 2),
+                    "ignored early pressure"
+                );
                 check_credits(disk, fs);
                 return count;
             }
@@ -1863,7 +2299,7 @@ void batch_triggers()
         return 30U;
     };
     check(run(128_KiB, 512, 256) < 30, "missing ring pressure");
-    check(run(4_MiB, 16, 256) < 30, "missing page pressure");
+    check(run(4_MiB, 8, 256) < 30, "missing page pressure");
     check(run(4_MiB, 512, 32) < 30, "missing slot pressure");
     check(run(4_MiB, 512, 256) == 30, "missing age trigger");
 }
@@ -2167,6 +2603,88 @@ void widest_step()
         m.resize(2, 8192);
         fs.drain();
     }
+    fence::detach(disk.members(), "vol", disk.devices());
+    ordinary(disk, m);
+}
+
+// Accept requests until the log refuses. Every accepted prefix must
+// remain drainable, whole or one page at a time, live or after a cut.
+// Scattered small extents make the index the first limit.
+void tight_arenas(std::uint32_t arena, unsigned seed, unsigned indexes)
+{
+    const images base(false, 16_MiB, 4096, {raid_layout::mirror, 2}, 4096, arena, 4, 0, false, 64_KiB, 0, indexes);
+    images disk(base, policy::drop_all);
+    model m(disk);
+    std::mt19937 rng(seed);
+    unsigned refused = 0;
+    std::uint64_t accepted = 0;
+    for (unsigned lap = 0; lap < 6; ++lap)
+    {
+        {
+            session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return 101 + m.lsn; });
+            for (unsigned i = 0, full = 0; i < 1200 && full < 12; ++i)
+            {
+                auto it = std::next(m.data.begin(), static_cast<std::ptrdiff_t>(rng() % m.data.size()));
+                const auto ino = it->first;
+                const auto op = rng() % 16;
+                const auto offset = std::size_t{rng() % 256} * 4096;
+                const byte_buffer value(1 + rng() % (op ? 4096 : 60000), static_cast<std::uint8_t>(i + lap));
+                try
+                {
+                    if (op == 1 && m.files.size() < 40)
+                    {
+                        const auto name = "f" + std::to_string(m.next);
+                        fs.create(name);
+                        m.add(name, 1, false, {0, 0, 0600});
+                    }
+                    else if (op == 2 && m.files.at(ino).size != offset)
+                    {
+                        fs.truncate(ino, offset);
+                        m.resize(ino, offset);
+                    }
+                    else
+                    {
+                        fs.write(ino, offset, value);
+                        m.write(ino, offset, value);
+                    }
+                }
+                catch (const error& e)
+                {
+                    if (e.code != errc::no_space)
+                    {
+                        throw;
+                    }
+                    ++refused;
+                    ++full;
+                }
+            }
+            accepted += fs.stats().visible - fs.stats().applied;
+            if (lap % 3 == 0)
+            {
+                m.lsn += fs.drain().carried;
+                m.verify(fs);
+                continue;
+            }
+            fs.sync();
+        }
+        const images cold(disk, policy::drop_all);
+        {
+            // Mandatory copies belong to this fork only.
+            auto fork = m;
+            session fs(cold.members(), "vol", cold.devices(), mode::writable, {}, [&] { return 101 + fork.lsn; });
+            fork.lsn += fs.drain().carried;
+            fork.verify(fs);
+        }
+        session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return 101 + m.lsn; });
+        for (unsigned turn = 0; fs.stats().applied < fs.stats().visible; ++turn)
+        {
+            check(turn < 20000, "accepted requests never drain");
+            m.lsn += fs.drain_step(1, true).carried;
+        }
+        m.verify(fs);
+    }
+    std::cout << arena << " pages, seed " << seed << ", " << accepted << " accepted, " << refused << " refused\n";
+    check(refused && accepted > 100, "the index never became the limit");
     fence::detach(disk.members(), "vol", disk.devices());
     ordinary(disk, m);
 }
@@ -2815,7 +3333,7 @@ void step_cuts(bool mirror, bool tight)
                 const byte_buffer value(16_KiB, static_cast<std::uint8_t>(i));
                 fs.write(2, 0, value);
                 m.write(2, 0, value);
-                fs.drain();
+                m.lsn += fs.drain().carried;
             }
             while (fs.stats().free_slots >= 52)
             {
@@ -2941,6 +3459,13 @@ void logged_step_tests()
         stale_replica();
         large_root();
         step_namespace();
+        namespace_backlog();
+        ordinary_arena();
+        shared_paths();
+        serial_zones();
+        foreign_zones(false);
+        foreign_zones(true);
+        available_space();
         random_batches();
         backlog_step();
         const auto full = step_measurement(0);
@@ -2968,10 +3493,28 @@ void logged_step_tests()
     }
 }
 
+void logged_arena_tests()
+{
+    if (!per_request_durability)
+    {
+        for (const auto arena : {32U, 48U, 64U, 96U, 160U})
+        {
+            for (unsigned seed = 0; seed < 2; ++seed)
+            {
+                tight_arenas(arena, 53 + seed, 0);
+            }
+        }
+        tight_arenas(256, 53, 24);
+        tight_arenas(512, 54, 24);
+    }
+}
+
 void logged_step_cuts(bool mirror)
 {
     if (!per_request_durability)
     {
+        zone_cuts(mirror);
+        range_cuts(mirror);
         overlap_cuts(mirror);
         batch_cuts(mirror);
         step_cuts(mirror, false);
