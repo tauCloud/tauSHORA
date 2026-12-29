@@ -194,6 +194,11 @@ std::size_t shora_fs::reserve_zones(std::uint64_t free, std::uint64_t zone) cons
 shora_fs::statistics shora_fs::stats() const
 {
     auto result = counters_;
+    // Names, extent records and checksums share the inode arena. Count
+    // additional short empty files after outstanding writeback credits.
+    const auto slots = free_.size() + (limit_ - high_);
+    result.free_files = (slots - std::min(slots, reserved_slots())) / (version_ == 3 ? 2 : 1);
+    result.files = 1 + entry_count() + result.free_files;
     auto zones = array_.report_volume(volume_);
     for (const auto& z : zones)
     {

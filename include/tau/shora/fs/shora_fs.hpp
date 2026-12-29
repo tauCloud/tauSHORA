@@ -54,6 +54,7 @@ public:
     };
 
     static constexpr std::uint64_t root = 1;
+    static constexpr unsigned max_name = UINT8_MAX;
     // Parent of files without a name. Never a valid inode number.
     static constexpr std::uint64_t unlinked = 0;
     shora_fs(
@@ -197,6 +198,8 @@ public:
         std::uint64_t dest = root,
         bool keep = false
     );
+    // Swap the names and parents of two linked inodes in one edit.
+    void exchange(std::uint64_t first, std::uint64_t second);
     void unlink(const std::string& name, std::uint64_t parent = root, bool keep = false);
     std::vector<std::uint64_t> orphans() const;
     void reclaim(std::uint64_t ino);
@@ -219,6 +222,23 @@ public:
     ) const;
     byte_buffer read(std::uint64_t ino, std::uint64_t offset, std::size_t length) const;
     void write(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes);
+    enum class seek_target
+    {
+        data,
+        hole
+    };
+    // Includes volatile writes. No result corresponds to ENXIO, including a start at EOF.
+    std::optional<std::uint64_t> seek(std::uint64_t ino, std::uint64_t offset, seek_target target) const;
+    void punch_hole(std::uint64_t ino, std::uint64_t offset, std::uint64_t length);
+    void zero_range(std::uint64_t ino, std::uint64_t offset, std::uint64_t length, bool keep_size);
+    // Copies at most 1 MiB with the buffering of write(). Continue a short copy at the returned byte count.
+    std::size_t copy_range(
+        std::uint64_t source,
+        std::uint64_t from,
+        std::uint64_t dest,
+        std::uint64_t to,
+        std::size_t length
+    );
     void sync();
 
     // Exclusive, disposable scratch. Never replayed. Drained by sync().
@@ -259,6 +279,8 @@ public:
         std::uint64_t append_batches = 0, append_calls = 0, append_bytes = 0;
         std::uint64_t syncs = 0, drain_ns = 0, barrier_ns = 0, max_drain_ns = 0, max_barrier_ns = 0;
         std::uint64_t capacity = 0, live = 0, written = 0, reserve = 0;
+        std::uint64_t files = 0;
+        std::uint64_t free_files = 0;
         std::uint64_t hot_bytes = 0, cold_bytes = 0, mixed_bytes = 0;
         std::uint64_t loans = 0, borrowed_bytes = 0;
         std::uint64_t placement_scans = 0, tail_hits = 0;
@@ -331,7 +353,8 @@ private:
     std::condition_variable job_change_;
     byte_buffer enrollment_context_;
     static constexpr std::uint32_t none = UINT32_MAX;
-    static constexpr unsigned max_name = UINT8_MAX, inline_name = 22, more_name = 47;
+    static constexpr unsigned inline_name = 22;
+    static constexpr unsigned more_name = 47;
     static constexpr std::uint64_t page = 4096, run_bytes = 1_MiB;
 
     struct ordered_reads

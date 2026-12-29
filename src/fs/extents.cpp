@@ -171,8 +171,8 @@ void shora_fs::replace(
     if (begin != records.begin() && first != end)
     {
         const auto& last = std::prev(begin)->second;
-        merge = !plan.empty() && plan.front().logical == UINT64_MAX && last.end() == first
-                && last.length + plan.front().bytes.size() <= run_bytes
+        merge = !plan.empty() && plan.front().logical == UINT64_MAX && payload.size() == end - first
+                && last.end() == first && last.length + plan.front().bytes.size() <= run_bytes
                 && last.lba + last.physical() / array_.block_size() == plan.front().lba
                 && last.lba / zone_length_ == plan.front().lba / zone_length_;
         if (last.end() > first || merge)
@@ -223,7 +223,8 @@ void shora_fs::replace(
             }
         }
     }
-    auto offset = first;
+    // A hole punch only supplies the surviving page at the right edge.
+    auto offset = plan.empty() || plan.front().logical != UINT64_MAX ? first : end - payload.size();
     for (const auto& piece : plan)
     {
         // A packed publication has one sequential physical range, with
@@ -322,6 +323,85 @@ void shora_fs::truncate(std::uint64_t ino, std::uint64_t size)
         // explicit visible length is readable, even after a sparse extension.
         replace(item, size, UINT64_MAX, size, {}, {});
     }
+}
+
+void shora_fs::punch_hole(std::uint64_t ino, std::uint64_t offset, std::uint64_t length)
+{
+    require_writable();
+    require(length, errc::invalid, "empty punch");
+    require(offset <= INT64_MAX && length <= INT64_MAX - offset, errc::bounds, "file offset overflow");
+    const auto data = seek(ino, offset, seek_target::data);
+    if (!data || *data >= offset + length)
+    {
+        return;
+    }
+    drain_append();
+    drain_staged(ino);
+    auto& item = nodes_.at(ino);
+    const auto last = std::min(offset + length, item.info.size);
+    const auto end = (last + page - 1) / page * page;
+    // A left prefix can keep its physical page with a shorter visible
+    // length, as in truncate. A suffix must start on a page boundary.
+    // Publish its checked bytes and the entire gap in the same edit.
+    if (last != end && seek(ino, last, seek_target::data).value_or(UINT64_MAX) < end)
+    {
+        const auto start = end - page;
+        auto edge = uncached(ino, start, page);
+        edge.resize(page);
+        const auto first = std::max(offset, start);
+        std::ranges::fill(std::span(edge).subspan(first - start, last - first), 0);
+        if (!can_defer_bytes(page))
+        {
+            drain_staged();
+        }
+        const auto plan = place(edge, stream::hot);
+        replace(item, std::min(start, offset), end, item.info.size, plan, edge);
+        return;
+    }
+    replace(item, offset, end, item.info.size, {}, {});
+}
+
+void shora_fs::zero_range(std::uint64_t ino, std::uint64_t offset, std::uint64_t length, bool keep_size)
+{
+    require_writable();
+    require(length, errc::invalid, "empty zero range");
+    require(offset <= INT64_MAX && length <= INT64_MAX - offset, errc::bounds, "file offset overflow");
+    const auto info = require_value(stat(ino), errc::invalid, "missing inode");
+    require(!info.directory, errc::invalid, "not a regular file");
+    // ZERO_RANGE allocates even over holes. Bound the payload of this
+    // single edit and never claim an allocation hidden beyond EOF.
+    require(!keep_size || offset + length <= info.size, errc::unsupported, "allocation beyond EOF");
+    require(length <= 8_MiB, errc::unsupported, "zero range exceeds one write window");
+    drain_append();
+    drain_staged();
+    write_through(ino, offset, byte_buffer(length));
+}
+
+std::size_t shora_fs::copy_range(
+    std::uint64_t source,
+    std::uint64_t from,
+    std::uint64_t dest,
+    std::uint64_t to,
+    std::size_t length
+)
+{
+    require_writable();
+    const auto input = require_value(stat(source), errc::invalid, "missing source");
+    const auto output = require_value(stat(dest), errc::invalid, "missing destination");
+    require(!input.directory && !output.directory, errc::invalid, "not a regular file");
+    require(from <= INT64_MAX && to <= INT64_MAX, errc::bounds, "file offset overflow");
+    if (from >= input.size || !length)
+    {
+        return 0;
+    }
+    const auto count = std::min<std::uint64_t>(length, input.size - from);
+    require(count <= INT64_MAX - to, errc::bounds, "file offset overflow");
+    require(source != dest || std::max(from, to) - std::min(from, to) >= count, errc::invalid, "overlapping copy");
+    // One bounded read and one ordinary write, so a long copy joins the
+    // same write windows as a program copying the bytes itself.
+    const auto bytes = read(source, from, std::min(count, run_bytes));
+    write(dest, to, bytes);
+    return bytes.size();
 }
 
 std::size_t shora_fs::bucket(std::uint64_t ino, std::uint64_t region) const

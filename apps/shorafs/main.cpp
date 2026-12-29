@@ -26,6 +26,7 @@
 #include <sstream>
 
 #include <fcntl.h>
+#include <linux/falloc.h>
 #include <linux/magic.h>
 #include <sys/statvfs.h>
 #include <sys/vfs.h>
@@ -52,6 +53,20 @@ struct mount_state
     bool parallel_reads = false;
     std::uint64_t handle = 0;
     bool trace = false;
+
+    // FALLOCATE and COPY_FILE_RANGE carry handles but no open flags.
+    static constexpr std::uint64_t synchronous = 1ULL << 63;
+
+    void open_file(fuse_ino_t ino, fuse_file_info* fi)
+    {
+        fi->fh = ++handle;
+        if (fi->flags & (O_SYNC | O_DSYNC))
+        {
+            fi->fh |= synchronous;
+        }
+        fi->direct_io = 1;
+        refs.add_open(ino);
+    }
 
     // Updated under the maintenance guard. A trace row ends just before
     // the reply. It never includes work from the background thread.
@@ -278,6 +293,9 @@ void request(
                 break;
             case errc::read_only:
                 code = EROFS;
+                break;
+            case errc::unsupported:
+                code = EOPNOTSUPP;
                 break;
             default:
                 break;
@@ -532,6 +550,38 @@ int client(int argc, char** argv)
     return 0;
 }
 
+void create_file(fuse_req_t req, fuse_ino_t parent, const char* name, mode_t mode, fuse_file_info* fi)
+{
+    request(
+        req,
+        [&](mount_state& state)
+        {
+            if (std::strlen(name) > shora_fs::max_name)
+            {
+                return fuse_reply_err(req, ENAMETOOLONG);
+            }
+            if (state.fs.lookup(name, parent))
+            {
+                return fuse_reply_err(req, EEXIST);
+            }
+            auto attrs = creation_attributes(state.fs, *fuse_req_ctx(req), parent, mode, false);
+            const auto file = state.fs.create(name, parent, attrs);
+            if (!fi)
+            {
+                return reply_entry(state, file, [&](const auto& e) { return fuse_reply_entry(req, &e); });
+            }
+            state.open_file(file.ino, fi);
+            const int rc = reply_entry(state, file, [&](const auto& e) { return fuse_reply_create(req, &e, fi); });
+            if (rc < 0)
+            {
+                release(state, file.ino);
+            }
+            return rc;
+        },
+        true
+    );
+}
+
 fuse_lowlevel_ops operations()
 {
     fuse_lowlevel_ops ops{};
@@ -597,6 +647,10 @@ fuse_lowlevel_ops operations()
             req,
             [&](mount_state& state)
             {
+                if (std::strlen(name) > shora_fs::max_name)
+                {
+                    return fuse_reply_err(req, ENAMETOOLONG);
+                }
                 auto file = state.fs.lookup(name, parent);
                 if (!file)
                 {
@@ -655,6 +709,10 @@ fuse_lowlevel_ops operations()
             req,
             [&](mount_state& state)
             {
+                if (std::strlen(name) > shora_fs::max_name)
+                {
+                    return fuse_reply_err(req, ENAMETOOLONG);
+                }
                 if (state.fs.lookup(name, parent))
                 {
                     return fuse_reply_err(req, EEXIST);
@@ -776,30 +834,15 @@ fuse_lowlevel_ops operations()
             }
         );
     };
-    ops.create = [](fuse_req_t req, fuse_ino_t parent, const char* name, mode_t mode, fuse_file_info* fi)
+    ops.create = create_file;
+    ops.mknod = [](fuse_req_t req, fuse_ino_t parent, const char* name, mode_t mode, dev_t)
     {
-        request(
-            req,
-            [&](mount_state& state)
-            {
-                if (state.fs.lookup(name, parent))
-                {
-                    return fuse_reply_err(req, EEXIST);
-                }
-                auto attrs = creation_attributes(state.fs, *fuse_req_ctx(req), parent, mode, false);
-                const auto file = state.fs.create(name, parent, attrs);
-                fi->fh = ++state.handle;
-                fi->direct_io = 1;
-                state.refs.add_open(file.ino);
-                const int rc = reply_entry(state, file, [&](const auto& e) { return fuse_reply_create(req, &e, fi); });
-                if (rc < 0)
-                {
-                    release(state, file.ino);
-                }
-                return rc;
-            },
-            true
-        );
+        if (!S_ISREG(mode) && (mode & S_IFMT))
+        {
+            fuse_reply_err(req, EOPNOTSUPP);
+            return;
+        }
+        create_file(req, parent, name, mode, nullptr);
     };
     ops.open = [](fuse_req_t req, fuse_ino_t ino, fuse_file_info* fi)
     {
@@ -823,9 +866,7 @@ fuse_lowlevel_ops operations()
                     state.window.invalidate(ino);
                     state.fs.truncate_zero(ino);
                 }
-                fi->fh = ++state.handle;
-                fi->direct_io = 1;
-                state.refs.add_open(ino);
+                state.open_file(ino, fi);
                 int rc = fuse_reply_open(req, fi);
                 if (rc < 0)
                 {
@@ -900,12 +941,95 @@ fuse_lowlevel_ops operations()
                 }
                 state.window.invalidate(ino);
                 state.fs.write(ino, off, {reinterpret_cast<const std::uint8_t*>(buf), n});
-                if (fi->flags & (O_SYNC | O_DSYNC))
+                if ((fi->fh & mount_state::synchronous) || (fi->flags & (O_SYNC | O_DSYNC)))
                 {
                     state.fs.sync();
                 }
                 state.finish(req, 'W');
                 return fuse_reply_write(req, n);
+            },
+            true
+        );
+    };
+    ops.lseek = [](fuse_req_t req, fuse_ino_t ino, off_t off, int whence, fuse_file_info*)
+    {
+        request(
+            req,
+            [&](mount_state& state)
+            {
+                if (whence != SEEK_DATA && whence != SEEK_HOLE)
+                {
+                    return fuse_reply_err(req, EINVAL);
+                }
+                using target = shora_fs::seek_target;
+                const auto pos = state.fs.seek(ino, off, whence == SEEK_DATA ? target::data : target::hole);
+                return pos ? fuse_reply_lseek(req, static_cast<off_t>(*pos)) : fuse_reply_err(req, ENXIO);
+            }
+        );
+    };
+    ops.fallocate = [](fuse_req_t req, fuse_ino_t ino, int mode, off_t offset, off_t length, fuse_file_info* fi)
+    {
+        request(
+            req,
+            [&](mount_state& state)
+            {
+                if (offset < 0 || length <= 0)
+                {
+                    return fuse_reply_err(req, EINVAL);
+                }
+                state.window.invalidate(ino);
+                switch (mode)
+                {
+                    case FALLOC_FL_PUNCH_HOLE | FALLOC_FL_KEEP_SIZE:
+                        state.fs.punch_hole(ino, offset, length);
+                        break;
+                    case FALLOC_FL_ZERO_RANGE:
+                    case FALLOC_FL_ZERO_RANGE | FALLOC_FL_KEEP_SIZE:
+                        state.fs.zero_range(ino, offset, length, mode & FALLOC_FL_KEEP_SIZE);
+                        break;
+                    default:
+                        // A CoW write needs fresh append space. Writing zeros
+                        // here cannot guarantee a subsequent allocation.
+                        return fuse_reply_err(req, EOPNOTSUPP);
+                }
+                if (fi->fh & mount_state::synchronous)
+                {
+                    state.fs.sync();
+                }
+                return fuse_reply_err(req, 0);
+            },
+            true
+        );
+    };
+    ops.copy_file_range = [](fuse_req_t req,
+                             fuse_ino_t source,
+                             off_t from,
+                             fuse_file_info*,
+                             fuse_ino_t dest,
+                             off_t to,
+                             fuse_file_info* out,
+                             size_t length,
+                             int flags)
+    {
+        request(
+            req,
+            [&](mount_state& state)
+            {
+                if (from < 0 || to < 0 || flags)
+                {
+                    return fuse_reply_err(req, EINVAL);
+                }
+                state.window.invalidate(dest);
+                const auto copied = state.fs.copy_range(source, from, dest, to, length);
+                if (copied)
+                {
+                    state.fs.touch_access(source);
+                    if (out->fh & mount_state::synchronous)
+                    {
+                        state.fs.sync();
+                    }
+                }
+                return fuse_reply_write(req, copied);
             },
             true
         );
@@ -917,7 +1041,16 @@ fuse_lowlevel_ops operations()
             req,
             [&](mount_state& state)
             {
-                if (flags & ~RENAME_NOREPLACE)
+                if (std::strlen(from) > shora_fs::max_name || std::strlen(to) > shora_fs::max_name)
+                {
+                    return fuse_reply_err(req, ENAMETOOLONG);
+                }
+                if ((flags & ~(RENAME_NOREPLACE | RENAME_EXCHANGE | RENAME_WHITEOUT))
+                    || ((flags & RENAME_EXCHANGE) && flags != RENAME_EXCHANGE))
+                {
+                    return fuse_reply_err(req, EINVAL);
+                }
+                if (flags & RENAME_WHITEOUT)
                 {
                     return fuse_reply_err(req, EOPNOTSUPP);
                 }
@@ -928,7 +1061,16 @@ fuse_lowlevel_ops operations()
                 }
                 bool keep = false;
                 auto victim = state.fs.lookup(to, other);
-                if (victim && flags)
+                if (flags == RENAME_EXCHANGE)
+                {
+                    if (!victim)
+                    {
+                        return fuse_reply_err(req, ENOENT);
+                    }
+                    state.fs.exchange(source->ino, victim->ino);
+                    return fuse_reply_err(req, 0);
+                }
+                if (victim && flags == RENAME_NOREPLACE)
                 {
                     return fuse_reply_err(req, EEXIST);
                 }
@@ -998,6 +1140,8 @@ fuse_lowlevel_ops operations()
     // The on-disk inode stores one name. EPERM is the documented error of
     // link() on a filesystem without hard links, so callers can copy.
     ops.link = [](fuse_req_t req, fuse_ino_t, fuse_ino_t, const char*) { fuse_reply_err(req, EPERM); };
+    ops.symlink = [](fuse_req_t req, const char*, fuse_ino_t, const char*) { fuse_reply_err(req, EPERM); };
+    ops.readlink = [](fuse_req_t req, fuse_ino_t) { fuse_reply_err(req, EINVAL); };
     ops.forget = [](fuse_req_t req, fuse_ino_t ino, std::uint64_t lookups)
     {
         auto& state = *static_cast<mount_state*>(fuse_req_userdata(req));
@@ -1047,7 +1191,9 @@ fuse_lowlevel_ops operations()
                 stats.f_blocks = usage.capacity / stats.f_frsize;
                 stats.f_bfree = free / stats.f_frsize;
                 stats.f_bavail = (free - std::min(free, usage.reserve)) / stats.f_frsize;
-                stats.f_namemax = 255;
+                stats.f_files = usage.files;
+                stats.f_ffree = stats.f_favail = usage.free_files;
+                stats.f_namemax = shora_fs::max_name;
                 return fuse_reply_statfs(req, &stats);
             }
         );

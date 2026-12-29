@@ -141,7 +141,8 @@ void shora_fs::validate_bounded(read_index& index)
         checked += keys.size();
         after = *keys.rbegin();
     }
-    free_ = {};
+    // statfs still needs the count after the read-only validation scratch is gone.
+    free_ = {{}, free_.size()};
 }
 
 shora_fs::bounded_reader::bounded_reader(stripe_array& array, std::string volume)

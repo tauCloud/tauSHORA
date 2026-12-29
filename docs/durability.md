@@ -56,6 +56,9 @@ The HDD durability and volatile staging rules below are unchanged.
    flushing the HDD array. Failed drains cannot acknowledge durability.
    The only index of dirty pages is in process memory. An interrupted
    mount loses unpublished pages even if the Optane file remains intact.
+   A [shoraFS range operation](shorafs-posix.md#publication-and-recovery)
+   on an O_SYNC or O_DSYNC destination also waits for the HDD barrier.
+   A short copy covers only the bytes reported by that call.
 
 ## Terms
 

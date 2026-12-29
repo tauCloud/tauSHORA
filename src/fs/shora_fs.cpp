@@ -377,6 +377,61 @@ void shora_fs::rename(
     names_->insert(item.info, std::move(spare));
 }
 
+void shora_fs::exchange(std::uint64_t first, std::uint64_t second)
+{
+    edit tx(*this);
+    require(nodes_.contains(first) && nodes_.contains(second), errc::invalid, "missing exchange entry");
+    auto& a = nodes_.at(first);
+    auto& b = nodes_.at(second);
+    require(a.info.parent && b.info.parent, errc::invalid, "cannot exchange unnamed files");
+    if (first == second)
+    {
+        return;
+    }
+    const auto check_parent = [&](const file& f, std::uint64_t parent)
+    {
+        if (f.directory)
+        {
+            for (auto p = parent; p != root; p = nodes_.at(p).info.parent)
+            {
+                require(p != f.ino, errc::invalid, "cannot move a directory into itself");
+            }
+        }
+    };
+    check_parent(a.info, b.info.parent);
+    check_parent(b.info, a.info.parent);
+    preserve_directory(a.info.parent, a.info.name);
+    preserve_directory(b.info.parent, b.info.name);
+
+    // Keep both inode numbers, extent roots and pending writes in place.
+    // Recycle both sets of name slots before assigning either new name.
+    inode left{a.info, a.slot, {}, {}};
+    inode right{b.info, b.slot, {}, {}};
+    std::swap(left.info.name, right.info.name);
+    std::swap(left.info.parent, right.info.parent);
+    if (version_ == 3)
+    {
+        left.info.attrs.ctime_ns = right.info.attrs.ctime_ns = unix_ns();
+    }
+    auto spare_left = names_->prepare(left.info, true);
+    auto spare_right = names_->prepare(right.info, true);
+    tx.release_name(a.names);
+    tx.release_name(b.names);
+    tx.put_name(left);
+    tx.put_name(right);
+    tx.put_inode(left, next_slot(first), first_run(a));
+    tx.put_inode(right, next_slot(second), first_run(b));
+    publish_namespace(tx, a.info.parent, b.info.parent);
+    names_->erase(a.info);
+    names_->erase(b.info);
+    a.info = std::move(left.info);
+    b.info = std::move(right.info);
+    a.names = left.names;
+    b.names = right.names;
+    names_->insert(a.info, std::move(spare_left));
+    names_->insert(b.info, std::move(spare_right));
+}
+
 void shora_fs::sync()
 {
     require_writable();

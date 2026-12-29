@@ -34,8 +34,11 @@ payload is part of the framed index context.
 The index transaction publishes a file's data mapping and content timestamps
 together. A namespace transaction publishes the affected directory timestamps
 with the link edits. A rename changes the inode's ctime and retains its
-ownership, permissions, atime and mtime. GC relocation preserves all six
-fields. The [durability rules](durability.md) apply to metadata. Use file
+ownership, permissions, atime and mtime. An exchange updates both inode
+ctimes and the affected directories in one transaction. Hole punching,
+zeroing and range copies use the regular content edit policy on the
+destination. GC relocation preserves all six fields.
+The [durability rules](durability.md) apply to metadata. Use file
 and directory fsync for durable changes.
 
 ## FUSE policy

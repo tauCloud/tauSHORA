@@ -511,6 +511,10 @@ and the [NAS simulation](shorafs-pacing.md). Linux members reject
 
 ## Limits and durability
 
+See the [Linux operation and errno table](shorafs-posix.md) for sparse
+seeks, hole punching, zero ranges, short range copies, atomic name
+exchange and unsupported operations.
+
 - No symbolic links or xattrs. An inode stores one name, so hard links
   are outside the current formats. `link` returns EPERM and `st_nlink`
   is 1 for every named file. Tools that treat a failed link as a request

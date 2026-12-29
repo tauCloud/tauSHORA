@@ -172,6 +172,7 @@ int main(int argc, char** argv)
             {"native power-cut policies", native_power_cut_policies},
             {"four-member software cuts", four_member_power_cuts},
             {"shoraFS transactions", shorafs_tests},
+            {"shoraFS POSIX", shorafs_posix_tests},
             {"shoraFS cuts", shorafs_cut_tests},
             {"shoraFS GC and cache", shorafs_gc_tests},
             {"shoraFS staging", shorafs_staging_tests},

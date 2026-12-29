@@ -952,6 +952,91 @@ std::uint64_t shora_fs::tree_end(const inode& item, std::uint64_t offset) const
     return run ? run->end() : 0;
 }
 
+std::optional<std::uint64_t> shora_fs::seek(std::uint64_t ino, std::uint64_t offset, seek_target target) const
+{
+    require_live();
+    const auto cold = bounded_ ? cold_inode(*bounded_, ino) : std::nullopt;
+    require(cold || nodes_.contains(ino), errc::invalid, "missing inode");
+    const auto& item = cold ? *cold : nodes_.at(ino);
+    require(!item.info.directory, errc::invalid, "not a regular file");
+    const auto size = visible(item.info).size;
+    if (offset >= size)
+    {
+        return {};
+    }
+
+    // Find the next mapping or advance over the union of adjacent mappings.
+    // A dirty page can fill a hole before the extent edit reaches the HDDs.
+    extent_tree tree{*this, ino};
+    while (offset < size)
+    {
+        auto next = size;
+        auto end = offset;
+        const auto consider = [&](std::uint64_t start, std::uint64_t stop)
+        {
+            if (start > offset)
+            {
+                next = std::min(next, start);
+            }
+            else
+            {
+                end = std::max(end, stop);
+            }
+        };
+        auto slot = item.tree_root;
+        for (unsigned depth = 0; slot != none; ++depth)
+        {
+            require(depth < max_height, errc::corrupt, "extent tree too deep");
+            const auto run = tree.get(slot);
+            consider(run.offset, run.end());
+            if (end > offset)
+            {
+                break;
+            }
+            slot = run.offset > offset ? run.left : run.right;
+        }
+        if (item.legacy)
+        {
+            const auto& runs = item.extents();
+            const auto after = runs.upper_bound(offset);
+            if (after != runs.begin())
+            {
+                end = std::max(end, std::prev(after)->second.end());
+            }
+            if (after != runs.end())
+            {
+                next = after->first;
+            }
+        }
+        if (stage_)
+        {
+            const auto it = stage_->dirty.lower_bound({ino, offset / page * page});
+            if (it != stage_->dirty.end() && it->first.first == ino)
+            {
+                consider(it->first.second, it->first.second + page);
+            }
+        }
+        if (append_ino_ == ino && !appending_.empty())
+        {
+            consider(window_offset_, window_offset_ + appending_.size());
+        }
+        if (target == seek_target::data)
+        {
+            if (end > offset)
+            {
+                return offset;
+            }
+            return next < size ? std::optional(next) : std::nullopt;
+        }
+        if (end == offset)
+        {
+            return offset;
+        }
+        offset = end;
+    }
+    return size;
+}
+
 std::function<void()> shora_fs::prepare_read_hint(std::uint64_t ino, std::uint64_t offset, std::size_t length) const
 try
 {
@@ -1185,7 +1270,10 @@ void shora_fs::replace_tree(
         checksums.reserve(payload.size() / page);
     }
     const auto incoming = added.size();
-    auto offset = first;
+    // A hole punch may replace a wide range with just its final partial
+    // page. Ordinary contiguous writes fill the whole replacement range.
+    const auto start = end - payload.size();
+    auto offset = start;
     for (std::size_t i = 0; i < plan.size();)
     {
         const auto& piece = plan[i];
@@ -1222,7 +1310,7 @@ void shora_fs::replace_tree(
                 run.length += prev->length;
             }
         }
-        const auto data = packed ? piece.bytes : payload.subspan(offset - first, count);
+        const auto data = packed ? piece.bytes : payload.subspan(offset - start, count);
         const auto before = checksums.size();
         if (split_.enabled())
         {
