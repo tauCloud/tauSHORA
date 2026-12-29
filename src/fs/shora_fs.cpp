@@ -2,6 +2,7 @@
 #include "staging.hpp"
 
 #include <algorithm>
+#include <charconv>
 #include <chrono>
 
 namespace tau::shora
@@ -190,23 +191,100 @@ void shora_fs::forget_inode(std::uint64_t ino)
     }
 }
 
-void shora_fs::remove(const std::string& name, std::uint64_t parent, bool is_dir)
+std::string shora_fs::orphan_name(std::uint64_t ino)
+{
+    std::array<char, 16> digits{};
+    const auto end = std::to_chars(digits.data(), digits.data() + digits.size(), ino, 16).ptr;
+    return {digits.data(), end};
+}
+
+bool shora_fs::valid_orphan(const file& f) const
+{
+    return version_ == 3 && f.parent == unlinked && !f.directory && f.name == orphan_name(f.ino);
+}
+
+// The file keeps its inode record, data and attribute slot. Its new name
+// always fits inline, so this needs no free metadata slot.
+shora_fs::inode shora_fs::put_orphan(edit& tx, std::uint64_t ino) const
+{
+    const auto& item = nodes_.at(ino);
+    inode out{item.info, item.slot, {}, {}};
+    out.info.name = orphan_name(ino);
+    out.info.parent = unlinked;
+    out.info.attrs.ctime_ns = unix_ns();
+    out.names.attrs = item.names.attrs;
+    auto parts = item.names;
+    parts.attrs = none;
+    tx.release_name(parts);
+    tx.put_inode(out, next_slot(ino), first_run(item));
+    return out;
+}
+
+std::vector<std::uint64_t> shora_fs::orphans() const
+{
+    std::vector<std::uint64_t> out;
+    if (bounded_)
+    {
+        auto previous = next_;
+        for (auto slot = head_; slot != none;)
+        {
+            const auto item = decode_inode(slot, previous);
+            if (item.info.parent == unlinked)
+            {
+                out.push_back(item.info.ino);
+            }
+        }
+        return out;
+    }
+    for (auto it = names_->lower_bound({unlinked, {}}); it.get() && it.get()->parent == unlinked; it.advance())
+    {
+        out.push_back(it.get()->ino);
+    }
+    return out;
+}
+
+void shora_fs::reclaim(std::uint64_t ino)
+{
+    drain_append();
+    edit tx(*this);
+    const auto it = nodes_.find(ino);
+    require(it != nodes_.end() && it->second.info.parent == unlinked, errc::invalid, "file still has a name");
+    detach(tx, ino, nullptr);
+    tx.publish();
+    names_->erase(it->second.info);
+    forget_inode(ino);
+}
+
+void shora_fs::remove(const std::string& name, std::uint64_t parent, bool is_dir, bool keep)
 {
     preserve_directory(parent, name);
     drain_append();
     edit tx(*this);
     const auto f = require_value(lookup(name, parent), errc::invalid, "missing entry");
     require(f.directory == is_dir, errc::invalid, "wrong entry type");
-    const auto& entry = nodes_.at(f.ino).info;
+    auto& item = nodes_.at(f.ino);
+    const auto& entry = item.info;
+    if (keep)
+    {
+        require(!is_dir && format_version() == 3, errc::unsupported, "keeping an unlinked file requires format 3");
+        auto orphan = put_orphan(tx, f.ino);
+        auto spare = names_->prepare(orphan.info, true);
+        publish_namespace(tx, parent);
+        names_->erase(item.info);
+        item.info = std::move(orphan.info);
+        item.names = orphan.names;
+        names_->insert(item.info, std::move(spare));
+        return;
+    }
     detach(tx, f.ino, nullptr);
     publish_namespace(tx, parent);
     names_->erase(entry);
     forget_inode(f.ino);
 }
 
-void shora_fs::unlink(const std::string& name, std::uint64_t parent)
+void shora_fs::unlink(const std::string& name, std::uint64_t parent, bool keep)
 {
-    remove(name, parent, false);
+    remove(name, parent, false, keep);
 }
 
 void shora_fs::rmdir(const std::string& name, std::uint64_t parent)
@@ -214,7 +292,13 @@ void shora_fs::rmdir(const std::string& name, std::uint64_t parent)
     remove(name, parent, true);
 }
 
-void shora_fs::rename(const std::string& from, const std::string& to, std::uint64_t parent, std::uint64_t dest)
+void shora_fs::rename(
+    const std::string& from,
+    const std::string& to,
+    std::uint64_t parent,
+    std::uint64_t dest,
+    bool keep
+)
 {
     preserve_directory(parent, from);
     preserve_directory(dest, to);
@@ -246,9 +330,20 @@ void shora_fs::rename(const std::string& from, const std::string& to, std::uint6
     }
     auto link = next_slot(f.ino);
     auto spare = names_->prepare(moved.info, true);
+    std::optional<inode> orphan;
+    decltype(spare) orphan_spare;
     if (victim)
     {
         require(victim->directory == f.directory, errc::invalid, "incompatible rename");
+    }
+    if (victim && keep && !f.directory)
+    {
+        require(format_version() == 3, errc::unsupported, "keeping a replaced file requires format 3");
+        orphan = put_orphan(tx, victim->ino);
+        orphan_spare = names_->prepare(orphan->info, true);
+    }
+    else if (victim)
+    {
         if (link == nodes_.at(victim->ino).slot)
         {
             link = next_slot(victim->ino);
@@ -261,8 +356,18 @@ void shora_fs::rename(const std::string& from, const std::string& to, std::uint6
     publish_namespace(tx, parent, dest);
     if (victim)
     {
-        names_->erase(nodes_.at(victim->ino).info);
-        forget_inode(victim->ino);
+        auto& old = nodes_.at(victim->ino);
+        names_->erase(old.info);
+        if (orphan)
+        {
+            old.info = std::move(orphan->info);
+            old.names = orphan->names;
+            names_->insert(old.info, std::move(orphan_spare));
+        }
+        else
+        {
+            forget_inode(victim->ino);
+        }
     }
     // Reacquire the source after a possible leaf merge. Its file object
     // stays in place, but neither its old name nor its parent may be indexed.

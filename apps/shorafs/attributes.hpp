@@ -55,7 +55,7 @@ inline struct stat attributes(const shora_fs& fs, const shora_fs::file& f)
         out.st_gid = getgid();
         out.st_mode = f.directory ? S_IFDIR | 0700 : S_IFREG | 0600;
     }
-    out.st_nlink = f.directory ? 2 : 1;
+    out.st_nlink = f.directory ? 2 : f.parent == shora_fs::unlinked ? 0 : 1;
     out.st_size = static_cast<off_t>(f.size);
     out.st_blksize = 4096;
     out.st_blocks = static_cast<blkcnt_t>(f.allocated / 512);

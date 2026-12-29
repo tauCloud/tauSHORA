@@ -116,7 +116,11 @@ void shora_fs::validate_bounded(read_index& index)
                     errc::corrupt,
                     "bad file"
                 );
-                if (connected != f.parent)
+                if (f.parent == unlinked)
+                {
+                    require(valid_orphan(f), errc::corrupt, "bad unlinked file");
+                }
+                else if (connected != f.parent)
                 {
                     connect(f.parent);
                     connected = f.parent;

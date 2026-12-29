@@ -489,10 +489,180 @@ void interrupted_rename()
         verify(cold, shora_fs::root, 1, expected);
     }
 }
+
+byte_buffer contents(std::size_t size, std::uint32_t seed)
+{
+    std::mt19937 random(seed);
+    byte_buffer out(size);
+    std::ranges::generate(out, [&] { return static_cast<std::uint8_t>(random()); });
+    return out;
+}
+
+// Removed and replaced files stay usable by inode number, survive GC and a
+// remount without a name, and give their space back exactly once.
+void unlinked_files()
+{
+    v9_rig rig({raid_layout::raid10, 4}, 12, 128_MiB, {4096, 512, 512, 0, 0});
+    const std::string long_name(255, 'v');
+    const auto first = contents(48_KiB, 11), second = contents(20_KiB, 12), update = contents(8_KiB, 13);
+    std::uint64_t dir{}, removed{}, replaced{}, winner{}, live{};
+    auto same = [](const shora_fs& fs, std::uint64_t ino, const byte_buffer& expected)
+    { check(fs.read(ino, 0, expected.size()) == expected, "unlinked file contents changed"); };
+    auto edited = first;
+    std::ranges::copy(update, edited.begin() + 4096);
+    {
+        auto array = rig.create(8);
+        array->create_volume("view", 8);
+        shora_fs fs(*array, "view", shora_fs::mode::format, 384, 3);
+        dir = fs.mkdir("dir").ino;
+        winner = fs.create("new", dir).ino;
+        fs.write(winner, 0, second);
+        live = fs.stats().live;
+        removed = fs.create(long_name, dir).ino;
+        replaced = fs.create("target").ino;
+        fs.write(removed, 0, first);
+        fs.write(replaced, 0, first);
+        fs.open_directory(dir, 1);
+        const auto before = snapshot(fs, dir);
+
+        fs.unlink(long_name, dir, true);
+        fs.rename("new", "target", dir, shora_fs::root, true);
+        verify(fs, dir, 1, before);
+        check(!fs.lookup(long_name, dir) && fs.lookup("target")->ino == winner, "name did not switch");
+        check(fs.directory_empty(dir) && fs.list().size() == 2, "unlinked file is still listed");
+        check(fs.orphans() == std::vector{removed, replaced}, "missing unlinked files");
+        same(fs, removed, first);
+        fs.write(replaced, 4096, update);
+        same(fs, replaced, edited);
+        same(fs, winner, second);
+        rejects([&] { fs.reclaim(winner); });
+        rejects([&] { fs.unlink("dir", shora_fs::root, true); });
+        rejects([&] { (void)fs.lookup("2", shora_fs::unlinked); });
+        rejects([&] { fs.create("x", shora_fs::unlinked); });
+        rejects([&] { fs.rename("target", "x", shora_fs::root, shora_fs::unlinked); });
+        // The old name is free at once and leads to another inode.
+        const auto again = fs.create(long_name, dir).ino;
+        check(again != removed, "inode number reused");
+        fs.unlink(long_name, dir);
+        fs.close_directory(dir, 1);
+        fs.rmdir("dir");
+        while (fs.collect())
+        {
+        }
+        same(fs, removed, first);
+        same(fs, replaced, edited);
+        fs.sync();
+        array->checkpoint();
+    }
+    rig.restart();
+    {
+        auto array = rig.open(false);
+        for (auto access : {shora_fs::mode::check, shora_fs::mode::bounded_check})
+        {
+            shora_fs cold(*array, "view", access);
+            auto found = cold.orphans();
+            std::ranges::sort(found);
+            check(found == std::vector{removed, replaced}, "unlinked files lost on remount");
+            check(!cold.lookup(long_name) && cold.lookup("target")->ino == winner, "recovered names");
+            same(cold, removed, first);
+            same(cold, replaced, edited);
+        }
+    }
+    rig.restart();
+    {
+        auto array = rig.open();
+        shora_fs fs(*array, "view", shora_fs::mode::mount);
+        for (auto ino : fs.orphans())
+        {
+            fs.reclaim(ino);
+            check(!fs.stat(ino), "reclaimed file remains");
+            rejects([&] { fs.reclaim(ino); });
+        }
+        check(fs.orphans().empty() && fs.stats().live == live, "space was not reclaimed");
+        fs.sync();
+        array->checkpoint();
+    }
+    rig.restart();
+    auto array = rig.open(false);
+    shora_fs cold(*array, "view", shora_fs::mode::check);
+    check(cold.orphans().empty() && cold.stats().live == live, "reclaimed space returned");
+    same(cold, winner, second);
+
+    v9_rig old({raid_layout::raid10, 4}, 12, 128_MiB, {4096, 512, 512, 0, 0});
+    auto legacy = old.create(8);
+    legacy->create_volume("view", 8);
+    shora_fs fs(*legacy, "view", shora_fs::mode::format, 384, 2);
+    fs.create("a");
+    fs.create("b");
+    rejects([&] { fs.unlink("a", shora_fs::root, true); });
+    rejects([&] { fs.rename("a", "b", shora_fs::root, shora_fs::root, true); });
+    check(fs.list().size() == 2, "rejected removal changed format 2");
+}
+
+// Every cut leaves either both old names or the new name plus one
+// unlinked file. The replaced contents are never lost or exposed.
+void interrupted_replacement()
+{
+    v9_rig source({raid_layout::raid10, 4}, 12, 128_MiB, {4096, 512, 512, 0, 0});
+    const auto old = contents(16_KiB, 21), fresh = contents(12_KiB, 22);
+    std::uint64_t victim{}, winner{};
+    {
+        auto array = source.create(8);
+        array->create_volume("view", 8);
+        shora_fs fs(*array, "view", shora_fs::mode::format, 384, 3);
+        victim = fs.create("ref").ino;
+        winner = fs.create("ref.lock").ino;
+        fs.write(victim, 0, old);
+        fs.write(winner, 0, fresh);
+        fs.sync();
+        array->checkpoint();
+    }
+    unsigned before = 0, after = 0;
+    for (std::uint64_t at = 0;; ++at)
+    {
+        auto live = source.fork(power_cut_policy::drop_all);
+        auto array = live.open();
+        shora_fs fs(*array, "view", shora_fs::mode::mount);
+        auto& scheduler = *live.metadata.scheduler;
+        scheduler.plan = fault_plan{scheduler.events + at, fault_kind::crash_before, 32};
+        bool interrupted = false;
+        try
+        {
+            fs.rename("ref.lock", "ref", shora_fs::root, shora_fs::root, true);
+            fs.sync();
+            fs.reclaim(victim);
+            fs.sync();
+        }
+        catch (const power_cut_event&)
+        {
+            interrupted = true;
+        }
+        if (!interrupted)
+        {
+            break;
+        }
+        auto cut = live.fork(power_cut_policy::drop_all);
+        auto opened = cut.open(false);
+        shora_fs cold(*opened, "view", shora_fs::mode::check);
+        const bool switched = !cold.lookup("ref.lock");
+        ++(switched ? after : before);
+        const auto name = cold.lookup("ref");
+        check(name && name->ino == (switched ? winner : victim), "replacement was not atomic");
+        check(cold.read(winner, 0, fresh.size()) == fresh, "new contents lost");
+        if (cold.stat(victim))
+        {
+            check(cold.read(victim, 0, old.size()) == old, "old contents lost");
+        }
+        check(cold.orphans().size() == (switched && cold.stat(victim) ? 1U : 0U), "unlinked file accounting");
+    }
+    check(before && after, "cuts must cover both sides of the replacement");
+}
 } // namespace
 
 void shorafs_directory_tests()
 {
+    unlinked_files();
+    interrupted_replacement();
     exercise(2);
     exercise(3);
     name_pages(2);

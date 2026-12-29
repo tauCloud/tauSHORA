@@ -116,6 +116,17 @@ Format 2 migration also needs its legacy in-memory extent map and temporary
 workspace. These limits preclude inferring full-drive readiness from the
 larger maximum extent size alone.
 
+## Unlinked files
+
+A removed or replaced file that is still referenced keeps its inode, data
+and attribute slot. The transaction that switches the name also sets its
+parent to 0 and its name to its own inode number in hexadecimal. Inode 0
+does not exist, so no lookup or listing can reach the record. The checkers
+accept parent 0 only for a regular file with exactly that name. Inode
+numbers are never reused. A second transaction frees the file after its
+last reference. A crash in between leaves the record for the next writable
+mount. GC moves its data like that of any other file.
+
 ## Metadata growth
 
 The arena supplies 24 slots per page and 48 keys per page, with a maximum

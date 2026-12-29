@@ -473,10 +473,23 @@ and the [NAS simulation](shorafs-pacing.md). Linux members reject
 
 ## Limits and durability
 
-- No links or xattrs. Formats 1 and 2 report the mounting user's IDs,
-  directory mode 0700 and file mode 0600. Only format 3 persists these
-  attributes. Unlink and replacement of an open file return EBUSY.
-  Open directories share [paged listing snapshots](shorafs-directory.md)
+- No symbolic links or xattrs. An inode stores one name, so hard links
+  are outside the current formats. `link` returns EPERM and `st_nlink`
+  is 1 for every named file. Tools that treat a failed link as a request
+  to copy keep working. See the [Git workload test](shorafs-git.md).
+- Formats 1 and 2 report the mounting user's IDs, directory mode 0700
+  and file mode 0600. Only format 3 persists these attributes.
+- On a writable format 3 mount, unlink and rename switch the name at once
+  even while the old file is open. Existing handles keep the old file,
+  with a link count of 0. Its space returns after the last close and the
+  kernel's last lookup reference. After a crash the file has no name and
+  the next writable mount frees it. A read-only mount hides it and leaves
+  its space allocated. An `O_PATH` descriptor alone keeps a replaced file
+  but not an unlinked one. Builds that predate this rule reject a volume
+  still holding such a file. On format 2 both operations return EBUSY
+  while the old file is open. The [regression](../tests/integration/shorafs-unlink.py)
+  covers concurrent opens and process loss.
+- Open directories share [paged listing snapshots](shorafs-directory.md)
   until the namespace changes. A long-lived handle can retain every old
   name if changes span all pages. Formats 1 and 2 keep all extent records
   in RAM.

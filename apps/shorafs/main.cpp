@@ -11,6 +11,7 @@
 #include "admin.hpp"
 #include "attributes.hpp"
 #include "fair_requests.hpp"
+#include "file_refs.hpp"
 #include "member_stats.hpp"
 #include "request_stats.hpp"
 
@@ -40,7 +41,7 @@ struct mount_state
 {
     shora_fs& fs;
     fs_maintenance maintenance;
-    std::map<fuse_ino_t, unsigned> open;
+    cli::file_refs refs{};
     fs_read_ahead window;
     cli::fair_requests* fair = nullptr;
     cli::request_stats* stats = nullptr;
@@ -301,14 +302,69 @@ void reply_attributes(mount_state& state, fuse_req_t req, fuse_ino_t ino)
     fuse_reply_err(req, ENOENT);
 }
 
+// Free unlinked files without kernel references. The caller holds the
+// maintenance guard. A failure keeps the files for the next attempt, or
+// for the next writable mount.
+void reclaim_unlinked(mount_state& state) noexcept
+{
+    try
+    {
+        for (const auto ino : state.refs.reclaimable())
+        {
+            const auto file = state.fs.stat(ino);
+            if (file && file->parent == shora_fs::unlinked)
+            {
+                state.fs.reclaim(ino);
+            }
+            state.refs.reclaimed(ino);
+        }
+    }
+    catch (...)
+    {
+    }
+}
+
+void forget(mount_state& state, fuse_ino_t ino, std::uint64_t lookups) noexcept
+{
+    try
+    {
+        if (state.refs.forget(ino, lookups))
+        {
+            const auto hold = state.maintenance.acquire();
+            state.fs.require_live();
+            reclaim_unlinked(state);
+        }
+    }
+    catch (...)
+    {
+    }
+}
+
 void release(mount_state& state, fuse_ino_t ino)
 {
     state.window.invalidate(ino);
-    auto it = state.open.find(ino);
-    if (it != state.open.end() && !--it->second)
+    if (state.refs.close(ino))
     {
-        state.open.erase(it);
+        reclaim_unlinked(state);
     }
+}
+
+// The lookup reference must exist before the kernel can send FORGET.
+template <class Reply>
+int reply_entry(mount_state& state, const shora_fs::file& file, Reply reply)
+{
+    const auto e = entry(state.fs, file);
+    const bool counted = !file.directory && state.fs.writable();
+    if (counted)
+    {
+        state.refs.add_lookup(file.ino);
+    }
+    const int rc = reply(e);
+    if (rc < 0 && counted && state.refs.forget(file.ino, 1))
+    {
+        reclaim_unlinked(state);
+    }
+    return rc;
 }
 
 fs_control control(shora_fs& fs, fuse_ino_t ino, const fs_control& in)
@@ -533,8 +589,7 @@ fuse_lowlevel_ops operations()
                 {
                     return fuse_reply_err(req, ENOENT);
                 }
-                auto e = entry(state.fs, *file);
-                return fuse_reply_entry(req, &e);
+                return reply_entry(state, *file, [&](const auto& e) { return fuse_reply_entry(req, &e); });
             }
         );
     };
@@ -719,14 +774,14 @@ fuse_lowlevel_ops operations()
                     return fuse_reply_err(req, EEXIST);
                 }
                 auto attrs = creation_attributes(state.fs, *fuse_req_ctx(req), parent, mode, false);
-                auto e = entry(state.fs, state.fs.create(name, parent, attrs));
+                const auto file = state.fs.create(name, parent, attrs);
                 fi->fh = ++state.handle;
                 fi->direct_io = 1;
-                ++state.open[e.ino];
-                int rc = fuse_reply_create(req, &e, fi);
+                state.refs.add_open(file.ino);
+                const int rc = reply_entry(state, file, [&](const auto& e) { return fuse_reply_create(req, &e, fi); });
                 if (rc < 0)
                 {
-                    release(state, e.ino);
+                    release(state, file.ino);
                 }
                 return rc;
             },
@@ -742,7 +797,9 @@ fuse_lowlevel_ops operations()
                 auto file = state.fs.stat(ino);
                 if (!file)
                 {
-                    return fuse_reply_err(req, ENOENT);
+                    // The name was removed or replaced after LOOKUP. This
+                    // makes the kernel resolve the path once more.
+                    return fuse_reply_err(req, ESTALE);
                 }
                 if (file->directory)
                 {
@@ -755,7 +812,7 @@ fuse_lowlevel_ops operations()
                 }
                 fi->fh = ++state.handle;
                 fi->direct_io = 1;
-                ++state.open[ino];
+                state.refs.add_open(ino);
                 int rc = fuse_reply_open(req, fi);
                 if (rc < 0)
                 {
@@ -772,8 +829,8 @@ fuse_lowlevel_ops operations()
             req,
             [&](mount_state& state)
             {
-                release(state, ino);
                 fuse_reply_err(req, 0);
+                release(state, ino);
             },
             false,
             interruption::finish_close
@@ -856,6 +913,7 @@ fuse_lowlevel_ops operations()
                 {
                     return fuse_reply_err(req, ENOENT);
                 }
+                bool keep = false;
                 auto victim = state.fs.lookup(to, other);
                 if (victim && flags)
                 {
@@ -871,12 +929,24 @@ fuse_lowlevel_ops operations()
                     {
                         return fuse_reply_err(req, ENOTEMPTY);
                     }
-                    if (state.open.contains(victim->ino))
+                    // An open can already have resolved the old name. Keep
+                    // the file for its lookup references as well.
+                    keep = !victim->directory && state.refs.referenced(victim->ino);
+                    if (keep && state.fs.format_version() != 3)
                     {
-                        return fuse_reply_err(req, EBUSY);
+                        if (state.refs.opened(victim->ino))
+                        {
+                            return fuse_reply_err(req, EBUSY);
+                        }
+                        keep = false;
                     }
                 }
-                state.fs.rename(from, to, parent, other);
+                state.fs.rename(from, to, parent, other, keep);
+                if (keep)
+                {
+                    state.refs.add_unlinked(victim->ino);
+                    reclaim_unlinked(state);
+                }
                 return fuse_reply_err(req, 0);
             },
             true
@@ -897,15 +967,38 @@ fuse_lowlevel_ops operations()
                 {
                     return fuse_reply_err(req, EISDIR);
                 }
-                if (state.open.contains(file->ino))
+                const bool keep = state.refs.opened(file->ino);
+                if (keep && state.fs.format_version() != 3)
                 {
                     return fuse_reply_err(req, EBUSY);
                 }
-                state.fs.unlink(name, parent);
+                state.fs.unlink(name, parent, keep);
+                if (keep)
+                {
+                    state.refs.add_unlinked(file->ino);
+                }
                 return fuse_reply_err(req, 0);
             },
             true
         );
+    };
+    // The on-disk inode stores one name. EPERM is the documented error of
+    // link() on a filesystem without hard links, so callers can copy.
+    ops.link = [](fuse_req_t req, fuse_ino_t, fuse_ino_t, const char*) { fuse_reply_err(req, EPERM); };
+    ops.forget = [](fuse_req_t req, fuse_ino_t ino, std::uint64_t lookups)
+    {
+        auto& state = *static_cast<mount_state*>(fuse_req_userdata(req));
+        fuse_reply_none(req);
+        forget(state, ino, lookups);
+    };
+    ops.forget_multi = [](fuse_req_t req, size_t count, fuse_forget_data* items)
+    {
+        auto& state = *static_cast<mount_state*>(fuse_req_userdata(req));
+        for (const auto& item : std::span(items, count))
+        {
+            forget(state, item.ino, item.nlookup);
+        }
+        fuse_reply_none(req);
     };
     ops.fsync = [](fuse_req_t req, fuse_ino_t, int, fuse_file_info*)
     {
@@ -1050,7 +1143,7 @@ fs_read_ahead::statistics serve(
     bool physical
 )
 {
-    mount_state state{fs, fs_maintenance(fs), {}, fs_read_ahead(options.read_ahead)};
+    mount_state state{.fs = fs, .maintenance = fs_maintenance(fs), .window = fs_read_ahead(options.read_ahead)};
     state.trace = options.trace;
     state.fair = options.fair.get();
     state.stats = options.stats.get();
@@ -1108,6 +1201,20 @@ fs_read_ahead::statistics serve(
     int result = -1;
     if (mounted)
     {
+        if (fs.writable() && fs.format_version() == 3)
+        {
+            // Files that lost their name before an unclean shutdown.
+            const auto hold = state.maintenance.acquire();
+            for (const auto ino : fs.orphans())
+            {
+                state.refs.add_unlinked(ino);
+            }
+            reclaim_unlinked(state);
+            if (const auto left = state.refs.reclaimable().size())
+            {
+                std::cerr << "shorafs: could not reclaim " << left << " unlinked files\n";
+            }
+        }
         try
         {
             service.start();
@@ -1126,6 +1233,16 @@ fs_read_ahead::statistics serve(
         result = fuse_session_loop(session.get());
 #endif
         fuse_session_unmount(session.get());
+        try
+        {
+            const auto hold = state.maintenance.acquire();
+            state.refs.clear();
+            reclaim_unlinked(state);
+        }
+        catch (...)
+        {
+            // The caller's final sync reports a failed filesystem.
+        }
     }
     fuse_remove_signal_handlers(session.get());
     service.finish();

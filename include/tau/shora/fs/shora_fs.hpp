@@ -54,6 +54,8 @@ public:
     };
 
     static constexpr std::uint64_t root = 1;
+    // Parent of files without a name. Never a valid inode number.
+    static constexpr std::uint64_t unlinked = 0;
     shora_fs(
         stripe_array& array,
         std::string volume,
@@ -185,8 +187,19 @@ public:
     void touch_access(std::uint64_t ino);
     file create(const std::string& name, std::uint64_t parent = root, std::optional<attributes> initial = {});
     file mkdir(const std::string& name, std::uint64_t parent = root, std::optional<attributes> initial = {});
-    void rename(const std::string& from, const std::string& to, std::uint64_t parent = root, std::uint64_t dest = root);
-    void unlink(const std::string& name, std::uint64_t parent = root);
+    // With keep, a removed or replaced regular file loses its name in the
+    // same transaction but stays accessible by inode number until reclaim().
+    // Requires format 3. A crash leaves it listed by orphans().
+    void rename(
+        const std::string& from,
+        const std::string& to,
+        std::uint64_t parent = root,
+        std::uint64_t dest = root,
+        bool keep = false
+    );
+    void unlink(const std::string& name, std::uint64_t parent = root, bool keep = false);
+    std::vector<std::uint64_t> orphans() const;
+    void reclaim(std::uint64_t ino);
     void rmdir(const std::string& name, std::uint64_t parent = root);
     void truncate(std::uint64_t ino, std::uint64_t size);
 
@@ -762,7 +775,10 @@ private:
     void commit_attributes(std::uint64_t ino, const attributes& attrs);
     void publish_namespace(edit& tx, std::uint64_t parent, std::uint64_t other = 0);
     file add(const std::string& name, std::uint64_t parent, bool is_dir, std::optional<attributes> initial);
-    void remove(const std::string& name, std::uint64_t parent, bool is_dir);
+    void remove(const std::string& name, std::uint64_t parent, bool is_dir, bool keep = false);
+    static std::string orphan_name(std::uint64_t ino);
+    bool valid_orphan(const file& f) const;
+    inode put_orphan(edit& tx, std::uint64_t ino) const;
     void detach(edit& tx, std::uint64_t ino, inode* moving);
     static constexpr std::size_t proof_limit = 64_MiB;
     std::size_t proof_bytes_ = 0;

@@ -746,6 +746,12 @@ void shora_fs::validate_path(inode& item)
     {
         return;
     }
+    if (item.info.parent == unlinked)
+    {
+        require(valid_orphan(item.info), errc::corrupt, "bad unlinked file");
+        item.path = path_state::connected;
+        return;
+    }
     auto* last = &item;
     for (;;)
     {
