@@ -257,16 +257,12 @@ std::unique_ptr<stripe_array> write_log_fence::open(
             errc::resource,
             "write log needs a healthy native roster"
         );
-        array->audit_replicas(report, false);
-        array->audit_stripes(report);
-        // A submitted stripe may have advanced a physical pointer
-        // before its checkpoint. Verify all committed shards. Native
-        // remap must run before another append to that band.
-        require(
-            !report.uncorrectable && !report.replica_errors && !report.shard_errors,
-            errc::corrupt,
-            "damaged write log base"
-        );
+        // Recovery already checks the reachable graph and journal.
+        // Do not read unrelated payload or scrub redundant copies here.
+        for (const auto& [id, item] : array->indexes_)
+        {
+            require(item.tree->membership_ready(), errc::resource, "incomplete native index membership");
+        }
         if (store.sequence() == base + 2)
         {
             require(store.healthy(), errc::resource, "finish write log binding");
@@ -299,11 +295,23 @@ void write_log_fence::resume(stripe_array& array, bool empty)
     require(array.writable(), errc::resource, "write log needs healthy native members");
 }
 
-void write_log_fence::verify(stripe_array& array)
+void write_log_fence::verify_checkpoint(stripe_array& array)
 {
     auto& store = array.store_;
     store.verify_bank(store.sequence(), store.log_fence());
+}
+
+void write_log_fence::verify(stripe_array& array)
+{
+    verify_checkpoint(array);
     native_media_audit report{};
+    journal_reader reader(
+        array.store_,
+        array.journal_descriptor(),
+        array.journal_.region_offset,
+        array.options_.journal_cache_bytes
+    );
+    array.audit_journal(report, reader.recover());
     array.audit_replicas(report, false);
     array.audit_stripes(report);
     report.complete = true;
@@ -336,7 +344,7 @@ write_log::binding write_log_fence::detach_drained(shora_fs& fs, const wl::devic
     const auto checked = wl::inspect(config, logs, fs.log_points_);
     const auto& head = checked.selected;
     require(
-        !head.floor.lsn
+        head.floor == head.committed
             && (!converting
                 || (fs.log_points_->applied == head.committed && fs.log_points_->required == head.committed)),
         errc::invalid,
@@ -439,7 +447,7 @@ write_log::binding write_log_fence::transition(
     // separately below, after matching the log and previous generation.
     report.checkpoint_errors = 0;
     require(report.clean(), errc::corrupt, "write log requires clean native media and journal");
-    shora_fs fs(array, volume, shora_fs::mode::check, 0, 3, {}, nullptr, true);
+    shora_fs fs(array, volume, shora_fs::mode::check, 0, 3, {}, nullptr, shora_fs::log_access::audit);
     const auto index = "fs/" + volume;
     require(
         fs.format_version() == 3 && array.indexes_.at(index).owner == volume,

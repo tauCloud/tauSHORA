@@ -719,7 +719,8 @@ void shora_fs::load_tree(
     inode& item,
     std::uint32_t slot,
     const std::function<void(std::uint32_t)>& mark,
-    tree_claims& claims
+    tree_claims& claims,
+    bool check_data
 )
 {
     extent_tree tree{*this, item.info.ino};
@@ -780,7 +781,7 @@ void shora_fs::load_tree(
         else
         {
             auto cuts = tree.proofs(run, mark);
-            if (!writable_)
+            if (check_data)
             {
                 tree.checked(run, cuts, 0, cuts.size() - 1);
             }
@@ -884,7 +885,12 @@ void shora_fs::release_tree(const inode& item, edit& tx) const
     tree.visit(item.tree_root, 0, UINT64_MAX, [&](const extent& run) { tree.retire(run, tx, false); });
 }
 
-void shora_fs::walk_tree(const inode& item, const std::function<void(const extent&)>& visit) const
+void shora_fs::walk_tree(
+    const inode& item,
+    const std::function<void(const extent&)>& visit,
+    std::uint64_t first,
+    std::uint64_t end
+) const
 {
     // Under the volume lease, a full walk invokes only read-only visitors.
     // No shortcut survives a visitor failure, the next inode, a GC move,
@@ -892,7 +898,7 @@ void shora_fs::walk_tree(const inode& item, const std::function<void(const exten
     extent_tree tree{*this, item.info.ino};
     stripe_array::pair_scan scan{transaction_, (high_ + 31ULL) / 32};
     tree.scan = &scan;
-    tree.visit(item.tree_root, 0, UINT64_MAX, visit);
+    tree.visit(item.tree_root, first, end, visit);
 }
 
 // Keep only unvisited branch roots between turns. Re-find the inode
@@ -1157,47 +1163,58 @@ std::uint32_t shora_fs::logged_tree(
     edit& tx,
     const inode& item,
     std::uint64_t clip,
-    std::span<const append> pages
+    std::span<const append> pages,
+    std::vector<extent>& added
 ) const
 {
     const auto ino = item.info.ino;
     extent_tree tree{*this, ino};
+    const extent_tree original{*this, ino};
     auto head = item.tree_root;
-    std::vector<extent> added;
-    // walk_tree reads the old root independently of rotations in tree.
-    walk_tree(
-        item,
-        [&](const extent& run)
+    const auto begin = added.size();
+    // Probe the old root independently of rotations in the edit. A
+    // single run may intersect several islands and the clipping point.
+    std::uint64_t visited = 0;
+    auto cut = [&](const extent& run)
+    {
+        if (run.offset < visited)
         {
-            const auto first = std::ranges::partition_point(
-                pages,
-                [&](const append& piece) { return piece.logical + piece.bytes.size() <= run.offset; }
-            );
-            if (run.end() <= clip && (first == pages.end() || first->logical >= run.end()))
-            {
-                return;
-            }
-            head = tree.erase(head, run.offset);
-            auto pos = run.offset;
-            const auto end = std::min(clip, run.end());
-            auto source = tree.retire(run, tx, pos < end);
-            auto keep = [&](std::uint64_t stop)
-            {
-                if (pos < stop)
-                {
-                    extent part{pos, stop - pos, run.lba + (pos - run.offset) / array_.block_size(), run.generation};
-                    extent_tree::store(tx, part, tree.slice(run, source, part));
-                    added.push_back(part);
-                }
-            };
-            for (auto it = first; it != pages.end() && it->logical < end; ++it)
-            {
-                keep(it->logical);
-                pos = it->logical + it->bytes.size();
-            }
-            keep(end);
+            return;
         }
-    );
+        visited = run.end();
+        const auto first = std::ranges::partition_point(
+            pages,
+            [&](const append& piece) { return piece.logical + piece.bytes.size() <= run.offset; }
+        );
+        head = tree.erase(head, run.offset);
+        auto pos = run.offset;
+        const auto end = std::min(clip, run.end());
+        auto source = tree.retire(run, tx, pos < end);
+        auto keep = [&](std::uint64_t stop)
+        {
+            if (pos < stop)
+            {
+                extent part{pos, stop - pos, run.lba + (pos - run.offset) / array_.block_size(), run.generation};
+                extent_tree::store(tx, part, tree.slice(run, source, part));
+                added.push_back(part);
+            }
+        };
+        for (auto it = first; it != pages.end() && it->logical < end; ++it)
+        {
+            keep(it->logical);
+            pos = it->logical + it->bytes.size();
+        }
+        keep(end);
+    };
+    for (const auto& piece : pages)
+    {
+        if (piece.logical >= clip)
+        {
+            break;
+        }
+        original.visit(item.tree_root, piece.logical, piece.logical + piece.bytes.size(), cut);
+    }
+    original.visit(item.tree_root, clip, UINT64_MAX, cut);
     for (const auto& piece : pages)
     {
         const auto length = std::min<std::uint64_t>(piece.bytes.size(), item.info.size - piece.logical);
@@ -1212,7 +1229,7 @@ std::uint32_t shora_fs::logged_tree(
         extent_tree::store(tx, run, cuts);
         added.push_back(run);
     }
-    for (const auto& run : added)
+    for (const auto& run : std::span(added).subspan(begin))
     {
         head = tree.insert(head, run);
     }
@@ -1254,6 +1271,43 @@ shora_fs::extent shora_fs::history_slice(
         part.crc = tree.slice(run, source, part).back();
     }
     return part;
+}
+
+// The old graph was validated on open. Only descend through changed
+// links. An unchanged subtree contributes its previously checked height.
+void shora_fs::check_logged_tree(const inode& item, edit& tx, std::span<const std::uint8_t> pack) const
+{
+    const extent_tree tree{*this, item.info.ino};
+    auto check =
+        [&](auto&& self, std::uint32_t slot, std::uint64_t first, std::uint64_t end, unsigned depth) -> unsigned
+    {
+        if (!tx.modified.erase(slot))
+        {
+            return tree.height(slot);
+        }
+        require(depth < max_height && !item.info.directory, errc::corrupt, "invalid logged tree");
+        const auto run = tree.get(slot);
+        require(run.offset >= first && run.end() <= end, errc::corrupt, "invalid logged interval");
+        validate_extent(run, array_.report_volume_zone(volume_, run.lba / zone_length_));
+        const auto cuts = tree.proofs(run, [&](auto proof) { tx.modified.erase(proof); });
+        if (run.lba >= log_pack_.lba && run.lba - log_pack_.lba < pack.size() / array_.block_size())
+        {
+            const auto offset = (run.lba - log_pack_.lba) * array_.block_size();
+            require(run.physical() <= pack.size() - offset, errc::corrupt, "logged run exceeds append");
+            extent_tree::states actual{0};
+            extent_tree::extend(actual, run.offset, pack.subspan(offset, run.physical()));
+            require(actual == cuts, errc::corrupt, "invalid logged checksums");
+        }
+        const auto left = self(self, run.left, first, run.offset, depth + 1);
+        const auto right = self(self, run.right, run.end(), end, depth + 1);
+        require(
+            left <= right + 1 && right <= left + 1 && run.height == 1 + std::max(left, right),
+            errc::corrupt,
+            "invalid logged AVL height"
+        );
+        return run.height;
+    };
+    check(check, item.tree_root, 0, item.info.size, 0);
 }
 
 void shora_fs::replace_tree(

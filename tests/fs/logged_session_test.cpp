@@ -31,7 +31,9 @@ struct images
         raid_config config = {raid_layout::mirror, 2},
         std::uint32_t sector = 4096,
         std::uint32_t arena = 32,
-        std::uint32_t active = 4
+        std::uint32_t active = 4,
+        std::size_t background = 0,
+        bool orphan = false
     )
         : rig(config, 7, 16_MiB, {sector, std::bit_ceil(capacity), capacity, 2, active})
     {
@@ -40,6 +42,19 @@ struct images
             array->create_volume("vol", 5);
             shora_fs fs(*array, "vol", shora_fs::mode::format, arena, 3);
             fs.write(fs.create("base").ino, 4096, byte_buffer(5_KiB, 77));
+            if (background)
+            {
+                const auto ino = fs.create("background").ino;
+                for (std::size_t offset = 0; offset < background; offset += 64_KiB)
+                {
+                    fs.write(ino, offset, byte_buffer(64_KiB, 51));
+                }
+            }
+            if (orphan)
+            {
+                fs.write(fs.create("open").ino, 0, byte_buffer(9_KiB, 33));
+                fs.unlink("open", shora_fs::root, true);
+            }
             fs.sync();
             initial = {fs.stat(1).value(), fs.stat(2).value()};
         }
@@ -191,6 +206,7 @@ struct model
     void verify(const session& fs) const
     {
         check(fs.stats().visible == lsn && fs.stats().next_inode == next, "incorrect replay counters");
+        check(fs.stats().free_frames + (lsn - fs.stats().applied) == 16384, "lost backlog credits");
         verify_entries(fs);
     }
 
@@ -250,7 +266,7 @@ struct history
 void exercise(images& disk, history& expected)
 {
     auto m = expected.cuts.front();
-    std::int64_t clock = 100;
+    std::int64_t clock = 100 + static_cast<std::int64_t>(m.lsn);
     session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return ++clock; });
     auto& scheduler = *disk.rig.metadata.scheduler;
     const auto opened = scheduler.events;
@@ -360,8 +376,13 @@ void recover(images& cold, const history& expected)
     }
 }
 
-template <class Run>
-void enumerate(const images& base, const history& start, std::size_t events, Run run)
+void enumerate(
+    const images& base,
+    const history& start,
+    std::size_t events,
+    void (*run)(images&, history&),
+    void (*verify)(images&, const history&) = recover
+)
 {
     for (std::size_t site = 0; site < events; ++site)
     {
@@ -385,7 +406,7 @@ void enumerate(const images& base, const history& start, std::size_t events, Run
             for (auto how : {policy::drop_all, policy::persist_all, policy::prefix, policy::random_subset})
             {
                 images cold(live, how, site * 59 + 13);
-                recover(cold, expected);
+                verify(cold, expected);
             }
         }
     }
@@ -427,6 +448,7 @@ void refusals()
         session fs(group, "vol", logs, mode::read_only);
         fails(errc::read_only, [&] { fs.create("new"); });
         fails(errc::read_only, [&] { fs.drain(); });
+        fails(errc::read_only, [&] { fs.audit(); });
     }
     {
         session fs(group, "vol", logs, mode::writable);
@@ -435,6 +457,8 @@ void refusals()
         rejects([&] { fs.create(".."); });
         fs.mkdir("p");
         fs.mkdir("q", 3);
+        fs.audit();
+        check(fs.stats().visible == 2 && !fs.stats().committed, "audit published pending writes");
         rejects([&] { fs.rename("p", "cycle", 1, 4); });
         rejects([&] { fs.rmdir("p"); });
         rejects([&] { fs.rename("base", "p"); });
@@ -560,6 +584,7 @@ void ordinary(const images& disk, const model& expected)
     check(shora_fs::fsck(array, "vol").clean(), "detached checker failed");
     const shora_fs fs(array, "vol", shora_fs::mode::check);
     check(fs.format_version() == 3, "detach did not restore Format 3");
+    check(fs.orphans().empty(), "kept a file without a name");
     expected.verify_entries(fs);
 }
 
@@ -635,6 +660,94 @@ void dirty_shrink()
     }
     fence::detach(cold.members(), "vol", cold.devices());
     ordinary(cold, expected);
+}
+
+// Removing a file changes the link of the next higher inode, even when
+// nothing else touched that one. The first pack also has to free a file
+// that lost its name before the log was bound.
+void untouched_links()
+{
+    const images disk(false, 256_KiB, 128, {raid_layout::mirror, 2}, 4096, 32, 4, 0, true);
+    model expected(disk);
+    expected.next = 4;
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return 101 + expected.lsn; });
+        for (const auto* name : {"a", "b", "c", "d", "e"})
+        {
+            const auto ino = fs.create(name).ino;
+            expected.add(name, 1, false, {0, 0, 0600});
+            fs.write(ino, 0, byte_buffer(17, 5));
+            expected.write(ino, 0, byte_buffer(17, 5));
+        }
+        fs.drain();
+        for (const auto* name : {"b", "c", "e"})
+        {
+            const auto ino = fs.lookup(name).value().ino;
+            fs.unlink(name);
+            expected.remove(ino);
+            fs.drain();
+            expected.verify(fs);
+            const images cold(disk, policy::drop_all);
+            expected.verify(session(cold.members(), "vol", cold.devices(), mode::read_only));
+        }
+    }
+    fence::detach(disk.members(), "vol", disk.devices());
+    ordinary(disk, expected);
+}
+
+// Leave both slots full of valid old frames. The next append will
+// overwrite the first header, even on the smallest two-segment logs.
+void wrap(const images& disk, model& m, unsigned laps)
+{
+    session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return 101 + m.lsn; });
+    const auto count = disk.binding.segments * (disk.binding.segment_bytes / 4096 - 1);
+    for (unsigned lap = 0; lap < laps; ++lap)
+    {
+        for (std::uint64_t i = 0; i < count; ++i)
+        {
+            fs.set_attributes(2, {});
+            m.files.at(2).attrs.ctime_ns = m.tick();
+        }
+        fails(errc::no_space, [&] { fs.set_attributes(2, {}); });
+        check(fs.drain().edits == 1, "metadata lap did not drain");
+        const auto head = wl::inspect(disk.binding, disk.devices()).selected;
+        check(head.floor == head.committed && head.floor.lsn == m.lsn, "floor did not advance");
+        m.verify(fs);
+    }
+}
+
+void reuse(bool mirror)
+{
+    const images disk(mirror, 48_KiB);
+    model m(disk);
+    wrap(disk, m, 12);
+    const images old(disk, policy::drop_all);
+    for (unsigned lap = 0; lap < 32; ++lap)
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return 101 + m.lsn; });
+        m.verify(fs);
+        for (unsigned i = 0; i < 4; ++i)
+        {
+            const auto offset = 4090 + (i * 47 + lap) % 200;
+            const byte_buffer bytes(1, static_cast<std::uint8_t>(lap + i));
+            fs.write(2, offset, bytes);
+            m.write(2, offset, bytes);
+        }
+        fs.sync();
+        if (!lap)
+        {
+            images stale(disk, policy::drop_all);
+            stale.logs[0]->write_fua(12_KiB, old.logs[0]->read(12_KiB, 4096));
+            rejects([&] { session(stale.members(), "vol", stale.devices(), mode::writable); });
+            m.verify(session(old.members(), "vol", disk.devices(), mode::read_only));
+        }
+        check(fs.drain().pages <= 2 && fs.stats().applied == m.lsn, "wrapped pack did not drain");
+        m.verify(fs);
+    }
+    rejects([&] { session(disk.members(), "vol", old.devices(), mode::read_only); });
+    rejects([&] { session(old.members(), "vol", disk.devices(), mode::read_only); });
+    fence::detach(disk.members(), "vol", disk.devices());
+    ordinary(disk, m);
 }
 
 void group_limit()
@@ -806,6 +919,150 @@ void split_extents(raid_config layout)
     fs.sync();
 }
 
+void read_cost(std::uint64_t capacity)
+{
+    const images disk(false, 192_KiB, capacity, {raid_layout::mirror, 2}, 4096, 160, 4, capacity * 2048);
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        fs.write(2, 0, byte_buffer(4096, 41));
+        fs.drain();
+        fs.write(2, 0, byte_buffer(31, 42));
+        fs.sync();
+    }
+    const images cold(disk, policy::drop_all);
+    auto total = [&]
+    {
+        std::uint64_t bytes = 0;
+        for (const auto& device : cold.rig.metadata.simulated)
+        {
+            bytes += device->read_bytes;
+        }
+        for (const auto& device : cold.rig.simulated)
+        {
+            bytes += device->data.read_bytes;
+        }
+        return bytes;
+    };
+    // Use the same byte counters on both sides of the binding.
+    const auto& source = cold.logs.front();
+    auto media = std::make_shared<v9_media>(source->identity(), source->size());
+    media->overwrite(0, source->read(0, source->size()));
+    const auto log = std::make_shared<v9_device>(media, cold.rig.metadata.scheduler);
+    session fs(cold.members(), "vol", {log, nullptr}, mode::writable);
+    const auto opened = total();
+    const auto log_opened = log->read_bytes;
+    check(fs.drain().pages == 1, "wrong measured drain");
+    const auto batch = total() - opened;
+    std::cout << capacity * 5 * 4096 << " volume bytes, HDD reads " << opened << " open, " << batch
+              << " drain, log reads " << log_opened << " open, " << log->read_bytes - log_opened << " drain\n";
+    std::uint64_t data = 0;
+    for (const auto& device : cold.rig.simulated)
+    {
+        data += device->data.read_bytes;
+    }
+    check(data <= 16_KiB && batch < 768_KiB, "unrelated file read during recovery or drain");
+    fs.audit();
+    check(total() - opened - batch > capacity * 2048, "full audit skipped background");
+}
+
+void delayed_damage()
+{
+    const images disk(false);
+    // The original 5 KiB extent is the only data on the members.
+    for (const auto& member : disk.rig.media)
+    {
+        member->corrupt(member->pages.begin()->first * 4096);
+    }
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        fs.write(fs.create("new").ino, 0, byte_buffer(17, 35));
+        fs.drain();
+        check(fs.read(3, 0, 17) == byte_buffer(17, 35), "unrelated drain lost data");
+        rejects([&] { fs.audit(); });
+        fails(errc::io, [&] { fs.sync(); });
+    }
+    {
+        const session fs(disk.members(), "vol", disk.devices(), mode::read_only);
+        rejects([&] { fs.read(2, 4096, 1); });
+        fails(errc::io, [&] { fs.read(3, 0, 1); });
+    }
+    rejects([&] { fence::detach(disk.members(), "vol", disk.devices()); });
+}
+
+void interrupted_verification()
+{
+    const images disk(true);
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        fs.write(fs.create("partial").ino, 0, byte_buffer(17, 99));
+        fs.sync();
+    }
+    const images before(disk, policy::drop_all);
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        fs.drain();
+    }
+    // Recreate the cut immediately before F. Damage only the hidden
+    // padding on one member. Even a correct mirror read cannot free it.
+    const auto& member = disk.rig.media.front();
+    const auto& original = before.rig.media.front();
+    for (const auto& [number, bytes] : member->pages)
+    {
+        if (!original->pages.contains(number))
+        {
+            member->corrupt(number * 4096 + 4095);
+            break;
+        }
+    }
+    rejects([&] { session(disk.members(), "vol", before.devices(), mode::writable); });
+    check(!wl::inspect(disk.binding, before.devices()).selected.floor.lsn, "released damaged append");
+}
+
+void mixed_writes()
+{
+    const images disk(false, 768_KiB, 256, {raid_layout::mirror, 2}, 4096, 160);
+    model m(disk);
+    const auto& trace = disk.rig.metadata.scheduler->trace;
+    const auto first = trace.size();
+    std::uint64_t appends = 0;
+    std::uint64_t pages = 0;
+    for (unsigned round = 0; round < 20; ++round)
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return 101 + m.lsn; });
+        m.verify(fs);
+        for (unsigned i = 0; i < 40; ++i)
+        {
+            const auto offset = i % 5 ? (i % 5 - 1) * 4096 : (4 + (round * 8 + i / 5) * 37 % 160) * 8192;
+            const byte_buffer bytes(4096, static_cast<std::uint8_t>(m.lsn));
+            fs.write(2, offset, bytes);
+            m.write(2, offset, bytes);
+            fs.sync();
+        }
+        const auto result = fs.drain();
+        pages += result.pages;
+        appends += result.appends;
+        m.verify(fs);
+    }
+    std::size_t data = 0;
+    std::size_t writes = 0;
+    std::size_t heads = 0;
+    for (const auto& event : std::span(trace).subspan(first))
+    {
+        heads += event.starts_with("log-0:fua:");
+        data += event.ends_with(":advance-wp");
+        writes += event.starts_with("disk-")
+                  && (event.find(":write:") != std::string::npos || event.find(":fua:") != std::string::npos);
+    }
+    const auto head = wl::inspect(disk.binding, disk.devices()).selected;
+    check(head.committed.lsn == 800 && head.floor == head.committed, "unexpected extra log frames");
+    check(heads == 2 * (800 + appends), "wrong number of commit or floor phases");
+    check(appends == 20 && pages == 240 && data == 40, "wrong mixed placement");
+    std::cout << "800 mixed writes, " << pages << " pages, " << appends << " appends, " << data
+              << " member data writes, " << writes << " HDD writes\n";
+    fence::detach(disk.members(), "vol", disk.devices());
+    ordinary(disk, m);
+}
+
 void placements(bool hot)
 {
     const images disk(false, hot ? 88_MiB : 1_MiB, 96, {raid_layout::mirror, 2}, 4096, 160);
@@ -875,6 +1132,77 @@ void install(images& disk, const model& expected)
     const auto result = fs.drain();
     check(result.edits == 2 && result.appends == 2 && fs.stats().applied == expected.lsn, "wrong batch cuts");
     expected.verify(fs);
+}
+
+// Exhaust the last writable zone and leave less than one page's
+// metadata credit. Neither a remap nor a retry may need a new ticket.
+void last_page_cuts(bool mirror)
+{
+    const images seed(mirror, 48_KiB, 4);
+    history expected(seed);
+    auto& m = expected.cuts.front();
+    {
+        session fs(seed.members(), "vol", seed.devices(), mode::writable, {}, [&] { return 101 + m.lsn; });
+        for (unsigned i = 0; i < 13; ++i)
+        {
+            const byte_buffer bytes(1, static_cast<std::uint8_t>(i));
+            fs.write(2, 4098, bytes);
+            m.write(2, 4098, bytes);
+            fs.drain();
+        }
+        while (fs.stats().free_slots >= 27)
+        {
+            auto name = std::to_string(m.next);
+            if (fs.stats().free_slots >= 32)
+            {
+                name.resize(255, 'x');
+            }
+            fs.create(name);
+            m.add(name, 1, false, {0, 0, 0600});
+            fs.drain();
+        }
+        check(fs.stats().free_pages == 1, "expected last writable page");
+        fs.write(2, 4098, byte_buffer(1, 94));
+        m.write(2, 4098, {94});
+        fs.sync();
+        expected.ack = m.lsn;
+        check(!fs.stats().free_pages && fs.stats().free_slots < 2, "loose last page fixture");
+    }
+    auto run = [](images& disk, history& want)
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        want.verify(fs);
+        check(fs.drain().pages == 1, "missing last page");
+    };
+    images control(seed, policy::drop_all);
+    run(control, expected);
+    const auto events = control.rig.metadata.scheduler->events;
+    std::cout << events << " last page sites, " << events * 16 << " images\n";
+    enumerate(
+        seed,
+        expected,
+        events,
+        run,
+        [](images& disk, const history& want)
+        {
+            auto final = want.cuts.front();
+            for (unsigned i = 0; i < 2; ++i)
+            {
+                session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return 101 + final.lsn; });
+                want.verify(fs);
+                check(!fs.stats().free_pages, "last page charged twice or not at all");
+                if (i)
+                {
+                    fs.set_attributes(2, {});
+                    final.files.at(2).attrs.ctime_ns = final.tick();
+                    fs.drain();
+                    final.verify(fs);
+                }
+            }
+            fence::detach(disk.members(), "vol", disk.devices());
+            ordinary(disk, final);
+        }
+    );
 }
 
 void finish(images& disk, const model& acknowledged, const model& pending, bool detach)
@@ -947,6 +1275,24 @@ void logged_drain_tests()
     {
         return;
     }
+    read_cost(128);
+    read_cost(2048);
+    delayed_damage();
+    interrupted_verification();
+    mixed_writes();
+    for (bool mirror : {false, true})
+    {
+        reuse(mirror);
+    }
+    {
+        const images disk(false, 4_MiB);
+        model m(disk);
+        wrap(disk, m, 17);
+        check(m.lsn > 16384, "short lifetime regression");
+        m.verify(session(disk.members(), "vol", disk.devices(), mode::writable));
+        fence::detach(disk.members(), "vol", disk.devices());
+        ordinary(disk, m);
+    }
     dense_arena();
     for (auto layout : {raid_layout::raid5, raid_layout::raid6, raid_layout::raid10})
     {
@@ -995,12 +1341,17 @@ void logged_drain_cuts(bool mirror, bool detach)
     {
         return;
     }
+    if (!detach)
+    {
+        last_page_cuts(mirror);
+    }
     // 512-byte stripes give a ticket eight pages. Cross the boundary
     // inside a log group, then clip a dirty page of the first batch.
     // One active stream also forces a retry on an advanced physical
     // pointer to remap the already populated band.
     images seeded(mirror, 256_KiB, 128, {raid_layout::mirror, 2}, 512, 32, 2);
     history expected(seeded);
+    wrap(seeded, expected.cuts.front(), 3);
     exercise(seeded, expected);
     // The first batch ends exactly at this older, otherwise valid head.
     const images earlier(seeded, policy::drop_all);
@@ -1038,6 +1389,54 @@ void logged_drain_cuts(bool mirror, bool detach)
     run(control);
     const auto events = control.rig.metadata.scheduler->events;
     check(events > 0, "no logged events");
+    if (!detach)
+    {
+        // The first log A is the pending user group. Interrupt the
+        // first floor update before A and after A, then cut recovery
+        // itself before proceeding with the next write and drain.
+        const auto& trace = control.rig.metadata.scheduler->trace;
+        const auto commit = std::ranges::find(trace, "log-0:fua:0");
+        check(commit != trace.end(), "missing initial sync");
+        const auto floor = std::find(commit + 1, trace.end(), "log-0:fua:0");
+        check(floor != trace.end(), "missing floor phase");
+        for (auto fault : {fault_kind::crash_before, fault_kind::crash_after})
+        {
+            images live(base, policy::drop_all);
+            const auto site = static_cast<std::size_t>(floor - trace.begin());
+            live.rig.metadata.scheduler->plan = fault_plan{site, fault};
+            try
+            {
+                run(live);
+                check(false, "missed floor cut");
+            }
+            catch (const power_cut_event&)
+            {
+                check(live.rig.metadata.scheduler->events == site + 1, "wrong floor cut");
+            }
+            const images interrupted(live, policy::drop_all);
+            history committed(interrupted);
+            committed.cuts = {pending};
+            committed.ack = pending.lsn;
+            auto resume = [](images& disk, history& want)
+            {
+                const session fs(disk.members(), "vol", disk.devices(), mode::writable);
+                want.verify(fs);
+                const auto head = wl::inspect(disk.binding, disk.devices());
+                check(head.selected.floor.lsn == fs.stats().applied, "writable open left F behind");
+            };
+            images repaired(interrupted, policy::drop_all);
+            resume(repaired, committed);
+            const auto repairs = repaired.rig.metadata.scheduler->events;
+            std::cout << repairs << " floor recovery sites, " << repairs * 16 << " images\n";
+            enumerate(
+                interrupted,
+                committed,
+                repairs,
+                resume,
+                [](images& disk, const history& want) { finish(disk, want.cuts.front(), want.cuts.front(), false); }
+            );
+        }
+    }
     std::cout << events << " sites, " << events * 16 << " images\n";
     for (std::size_t site = 0; site < events; ++site)
     {
@@ -1086,8 +1485,11 @@ void logged_session_cuts(bool mirror)
         return;
     }
     const images base(mirror);
-    images control(base, policy::drop_all);
     history complete(base);
+    wrap(base, complete.cuts.front(), 3);
+    complete.ack = complete.cuts.front().lsn;
+    const auto wrapped = complete;
+    images control(base, policy::drop_all);
     exercise(control, complete);
     const auto& trace = control.rig.metadata.scheduler->trace;
     const auto first = std::ranges::find(trace, "log-0:fua:0");
@@ -1095,7 +1497,7 @@ void logged_session_cuts(bool mirror)
     const auto head = std::find(first + 1, trace.end(), "log-0:fua:0");
     check(head != trace.end(), "missing second commit");
     const auto events = trace.size();
-    history start(base);
+    auto start = wrapped;
     images split(base, policy::drop_all);
     const auto site = static_cast<std::size_t>(head - trace.begin());
     recover(control, complete);
@@ -1120,7 +1522,7 @@ void logged_session_cuts(bool mirror)
     const auto repair_events = repaired.rig.metadata.scheduler->events;
     check(repair_events > 2 + base.binding.legs, "missing head repair");
     std::cout << "log events " << events << ", recovery events " << repair_events << '\n';
-    enumerate(base, history(base), events, exercise);
+    enumerate(base, wrapped, events, exercise);
     enumerate(split, start, repair_events, reopen);
 }
 
@@ -1134,6 +1536,7 @@ void logged_session_tests()
     degraded_copy();
     data_credits();
     dirty_shrink();
+    untouched_links();
     group_limit();
     damaged_body();
     exhaustion(false);

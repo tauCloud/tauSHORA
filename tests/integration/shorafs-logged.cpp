@@ -14,9 +14,10 @@ int main(int argc, char** argv)
         const std::string_view phase(argv[1]);
         const bool publish = phase == "publish" || phase == "seed";
         const bool drain = phase == "drain";
-        check(publish || drain || phase == "verify", "unknown fixture phase");
+        const bool wrap = phase == "wrap";
+        check(publish || drain || wrap || phase == "verify" || phase == "reused", "unknown fixture phase");
         const std::vector<std::string> paths{"a", "b", "c", "d"};
-        const bool writable = publish || drain;
+        const bool writable = publish || drain || wrap;
         const auto members = open_zoned_files(paths, writable);
         const write_log::devices logs{file_device::open("first", writable), file_device::open("second", writable)};
         using mode = logged_session::mode;
@@ -51,7 +52,26 @@ int main(int argc, char** argv)
             check(dest->attrs.mode == 0640 && dest->attrs.mtime_ns == 1'700'000'000'123'456'789, "wrong attributes");
             byte_buffer expected(8192, 19);
             expected[4095] = expected[4096] = 71;
+            if (phase == "reused")
+            {
+                expected[7001] = 193;
+            }
             check(fs.read(dest->ino, 0, 8193) == expected, "wrong replayed contents");
+            if (wrap)
+            {
+                for (unsigned i = 0; i < 24; ++i)
+                {
+                    expected[7001] = static_cast<std::uint8_t>(170 + i);
+                    fs.write(dest->ino, 7001, byte_buffer(1, expected[7001]));
+                    logged_session::attribute_change change{};
+                    change.mtime_ns = dest->attrs.mtime_ns;
+                    fs.set_attributes(dest->ino, change);
+                    fs.sync();
+                    check(fs.drain().pages == 1 && fs.stats().free_frames == 16384, "lost ring credit");
+                    check(fs.read(dest->ino, 0, 8192) == expected, "lost wrapped write");
+                }
+                fs.audit();
+            }
         }
     }
     catch (const std::exception& e)

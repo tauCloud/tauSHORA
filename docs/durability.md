@@ -18,6 +18,46 @@ log until offline detach verifies both banks. No FUSE mount writes
 to the log. The HDD durability and volatile staging rules below apply
 to ordinary unbound arrays.
 
+## Bound log verification
+
+Bind, offline detach and an explicit `logged_session::audit()` on a
+writable session check native replicas, stripes including parity and
+all mapped filesystem data. Audit leaves pending log writes pending.
+
+Open checks the checkpoint and journal, rebuilds the native and
+filesystem allocators, validates ownership, counts, extent trees,
+proof chains, zone generations and address bounds, and verifies the
+protected log on each supplied leg. Replay checks base bytes needed
+by partial updates. Recovery still reads metadata proportional to the
+graph and log bytes proportional to the backlog.
+
+Each drain batch publishes its mappings and exact log dependencies
+together. The native checkpoint flushes and compares every new index,
+map and tail page on every member before certification. Drain checks
+the preparations and certificates, context, counts, changed slot pairs,
+inode links, changed tree paths, checksums and placement. It reads all
+shards of newly sealed stripes and all copies of the new tail, checking
+the append including EOF padding. Only then can the two log head phases
+release space. A writable restart with a lagging floor repeats the
+last pack check and completes the checkpoint before releasing it.
+An interrupted append can also require native remap of the committed
+part of its band before the next drain.
+
+Damage to older file bytes or their checksum proofs can first surface
+on a verified read, a partial overwrite or an extent split. Native reads
+can reconstruct a bad shard. A bad redundant metadata or tail copy,
+unread mirror, parity or unreferenced file data in a live stripe may
+only be detected by a full audit or detach while still referenced.
+Superseded data need never be read. A failed verification fences the
+session. Keep the log and reassemble.
+
+Unchanged ranges retain their previous durable mappings and checksums.
+An edit can discard a range only after a durable replacement, shrink
+or removal covers it. Reads never substitute old HDD bytes for missing
+log data. Under the device assumptions below, deferring a scrub cannot
+lose an acknowledged change on a crash. Independent damage beyond
+the redundancy budget can still make data unrecoverable.
+
 ## Principles
 
 1. HDD members are the durable authority for array identity, membership, volume allocation, layout,

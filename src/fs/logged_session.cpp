@@ -1,5 +1,6 @@
 #include <tau/shora/fs/logged_session.hpp>
 #include "../meta/write_log_format.hpp"
+#include "names.hpp"
 
 #include <bit>
 
@@ -70,11 +71,15 @@ struct logged_session::state
     std::function<std::int64_t()> now;
     std::map<std::uint64_t, inode> nodes;
     std::map<key, std::uint64_t> names;
+    std::set<std::uint64_t> touched;
     statistics space;
     mutable bool failed = false;
 
     wl::recovery_points reset();
     void reserve();
+    void limit_frames();
+    void verify_pack() const;
+    void verify_edit(shora_fs::edit& tx, const byte_buffer& context, std::span<const std::uint8_t> pack) const;
     void publish(const wl::anchor& applied, const wl::anchor& required, drain_result& result);
     bool starts_pack(const inode& node, std::uint64_t offset, std::size_t count) const;
     void live() const;
@@ -187,19 +192,27 @@ logged_session::logged_session(
     if (access == mode::writable)
     {
         s.writer = std::make_unique<wl::writer>(s.config, logs, points, true, replay);
-        valid(!s.writer->durable().floor.lsn);
+        if (s.writer->durable().floor != points.applied)
+        {
+            s.verify_pack();
+        }
         write_log_fence::resume(*s.array, !s.space.visible);
+        // A checkpoint may have reached only part of the roster before
+        // the cut. Finish and verify every certificate before catching F
+        // up to H, even when there is nothing left to replay.
+        s.writer->release(points.applied);
     }
     else if (lost_leg_bytes)
     {
         const auto leg = logs[0] ? 0U : 1U;
-        valid(!wl::inspect_survivor(s.config, leg, logs[leg], points, replay).selected.floor.lsn);
+        wl::inspect_survivor(s.config, leg, logs[leg], points, replay);
     }
     else
     {
-        valid(!wl::inspect(s.config, logs, points, replay).selected.floor.lsn);
+        wl::inspect(s.config, logs, points, replay);
     }
     s.space.committed = s.space.visible;
+    s.limit_frames();
 }
 
 logged_session::~logged_session() = default;
@@ -208,30 +221,52 @@ logged_session::~logged_session() = default;
 // The same reconstruction runs after each durable batch and on restart.
 wl::recovery_points logged_session::state::reset()
 {
-    base.reset();
-    base.reset(new shora_fs(*array, config.volume, shora_fs::mode::check, 0, 3, {}, nullptr, true));
+    if (!base)
+    {
+        base.reset(
+            new shora_fs(*array, config.volume, shora_fs::mode::check, 0, 3, {}, nullptr, shora_fs::log_access::replay)
+        );
+        require(base->format_version() == 3, errc::unsupported, "write log requires shoraFS Format 3");
+        for (const auto& [ino, item] : base->nodes_)
+        {
+            touched.insert(ino);
+        }
+    }
     const auto& fs = *base;
-    require(fs.format_version() == 3, errc::unsupported, "write log requires shoraFS Format 3");
     const auto zero = wl::format_v1::genesis(config);
     const auto points = fs.log_points_.value_or(wl::recovery_points{zero, zero});
-    nodes.clear();
-    names.clear();
-    nodes.emplace(root, inode{fs.root_info_});
-    for (const auto& [ino, entry] : fs.nodes_)
+    // Rewind just the overlay. Drop all changed names before restoring
+    // any of them, including both sides of a replacement.
+    nodes.insert_or_assign(root, inode{fs.root_info_});
+    for (auto ino : touched)
     {
-        const auto& f = entry.info;
-        if (f.parent != shora_fs::unlinked)
+        if (auto it = nodes.find(ino); it != nodes.end())
         {
+            const auto& f = it->second.info;
+            names.erase({f.parent, f.name});
+            nodes.erase(it);
+        }
+    }
+    std::set<std::uint64_t> orphans;
+    for (auto ino : touched)
+    {
+        if (auto it = fs.nodes_.find(ino); it != fs.nodes_.end())
+        {
+            const auto& f = it->second.info;
+            if (f.parent == shora_fs::unlinked)
+            {
+                orphans.insert(ino);
+                continue;
+            }
             nodes.emplace(ino, inode{f, f.size});
             names.emplace(key{f.parent, f.name}, ino);
         }
     }
+    touched.swap(orphans);
     space = {};
     space.applied = space.committed = space.visible = points.applied.lsn;
     space.next_inode = fs.next_;
-    constexpr auto max_frames = 16384;
-    valid(space.applied <= max_frames);
-    space.free_frames = max_frames - space.applied;
+    space.free_frames = 16384;
     cuts.clear();
     cuts.reserve(space.free_frames);
     pack_start = space.visible;
@@ -274,8 +309,7 @@ void logged_session::state::reserve()
             high = mid - 1;
         }
     }
-    if (fs.high_ > low || fs.transaction_ >= UINT64_MAX - space.free_frames
-        || array->store_.sequence() >= UINT64_MAX - space.free_frames - 4)
+    if (fs.high_ > low)
     {
         space.free_frames = 0;
         return;
@@ -324,6 +358,22 @@ void logged_session::state::reserve()
             space.free_pages = pages;
         }
     }
+}
+
+// Reserve an edit per outstanding frame, one for detach and native
+// checkpoints for folding, remap and both detach banks. Apply this to
+// new admissions only. A recovery checkpoint must never block replay.
+void logged_session::state::limit_frames()
+{
+    const auto backlog = space.visible - space.applied;
+    auto limit = [&](std::uint64_t counter, std::uint64_t extra)
+    {
+        const auto remaining = UINT64_MAX - counter;
+        const auto held = backlog + extra;
+        space.free_frames = std::min(space.free_frames, remaining > held ? remaining - held : 0);
+    };
+    limit(base->transaction_, 1);
+    limit(array->store_.sequence(), 4);
 }
 
 bool logged_session::state::starts_pack(const inode& node, std::uint64_t offset, std::size_t count) const
@@ -426,6 +476,132 @@ void logged_session::sync()
     state_->sync();
 }
 
+void logged_session::audit()
+{
+    auto& s = *state_;
+    s.writable();
+    s.failed = true;
+    write_log_fence::verify(*s.array);
+    const shora_fs checked(
+        *s.array,
+        s.config.volume,
+        shora_fs::mode::check,
+        0,
+        3,
+        s.base->lease_,
+        nullptr,
+        shora_fs::log_access::audit
+    );
+    const auto head = wl::inspect(s.config, s.logs, checked.log_points_);
+    valid(head.selected == s.writer->durable());
+    for (unsigned i = 0; i < s.config.legs; ++i)
+    {
+        for (auto generation : head.generations[i])
+        {
+            valid(generation == head.selected.generation);
+        }
+    }
+    s.failed = false;
+}
+
+// Check every shard of every newly sealed stripe without using the read
+// cache. Include the previous partial stripe and the new replicated tail.
+// The context CRC covers the exact append, including all EOF padding.
+void logged_session::state::verify_pack() const
+{
+    const auto& pack = base->log_pack_;
+    if (!pack.bytes)
+    {
+        valid(!pack.lba && !pack.crc);
+        return;
+    }
+    const auto zone = pack.lba / base->zone_length_;
+    valid(
+        zone < base->streams_.size() && pack.lba % base->sectors_ == 0 && pack.bytes % page == 0
+        && pack.bytes <= ticket_pages * page
+    );
+    const auto index = array->volumes_.at(config.volume).at(zone);
+    const auto& z = array->mapping(index);
+    const auto start = (pack.lba % base->zone_length_) * array->block_size();
+    valid(array->valid_bytes(z) == checked_add(start, pack.bytes));
+    const auto stripe = array->stripe_bytes();
+    const auto sealed = array->stripe_count(z);
+    if (sealed)
+    {
+        for (const auto& device : array->devices_)
+        {
+            valid(device->report_zone(z.band).wp == sealed * array->unit_);
+        }
+    }
+    auto skip = start % stripe;
+    std::uint32_t crc = 0;
+    for (auto i = start / stripe; i < sealed; ++i)
+    {
+        const auto bytes = array->read_stripe(z, i, true);
+        crc = extend_crc32c(crc, std::span(bytes).subspan(skip));
+        skip = 0;
+    }
+    if (!z.tail().empty())
+    {
+        const auto bytes = array->encode_tail(index, z.generation, z.tail_version, z.tail());
+        const auto offset = array->tail_offset(index, z.tail_version, z.tail_slot);
+        for (std::uint32_t i = 0; i < array->devices_.size(); ++i)
+        {
+            valid(array->store_.read_auxiliary(i, offset, bytes.size()) == bytes);
+        }
+        crc = extend_crc32c(crc, std::span(z.tail()).subspan(skip));
+    }
+    valid(crc == pack.crc);
+}
+
+// The native checkpoint compares every newly written CoW page on every
+// member before certification. Check the corresponding logical changes
+// through the published root as well, including their reachability.
+void logged_session::state::verify_edit(
+    shora_fs::edit& tx,
+    const byte_buffer& context,
+    std::span<const std::uint8_t> pack
+) const
+{
+    write_log_fence::verify_checkpoint(*array);
+    const auto& fs = *base;
+    valid(array->index_context(fs.index_) == context && array->index_stats(fs.index_).entries == fs.high_ * 2ULL);
+    for (const auto& [slot, pos] : tx.modified)
+    {
+        const auto pair = array->index_get_pair(fs.index_, slot * 2ULL);
+        valid(pair && pair->front() == tx.changes.at(pos).value && pair->back() == tx.changes.at(pos + 1).value);
+    }
+    auto next = destination;
+    for (auto ino : touched)
+    {
+        if (!nodes.contains(ino))
+        {
+            continue;
+        }
+        const auto& expected = fs.nodes_.at(ino);
+        auto slot = expected.slot;
+        auto previous = fs.next_;
+        const auto item = fs.decode_inode(slot, previous, [&](auto n) { tx.modified.erase(n); });
+        const auto& a = item.info;
+        const auto& b = expected.info;
+        valid(
+            a.ino == ino && a.attrs == b.attrs && a.size == b.size && a.directory == b.directory && a.parent == b.parent
+            && a.name == b.name && slot == fs.next_slot(ino) && item.tree_root == expected.tree_root
+        );
+        fs.check_logged_tree(item, tx, pack);
+        for (const auto& [offset, value] : nodes.at(ino).pages)
+        {
+            const auto run = fs.tree_mapping(item, offset);
+            valid(
+                run && run->lba + (offset - run->offset) / array->block_size() == next
+                && run->end() >= std::min(offset + page, a.size)
+            );
+            next += fs.sectors_;
+        }
+    }
+    valid(tx.modified.empty() && (next - destination) * array->block_size() == pack.size());
+}
+
 void logged_session::state::publish(const wl::anchor& applied, const wl::anchor& required, drain_result& result)
 {
     auto& fs = *base;
@@ -434,54 +610,63 @@ void logged_session::state::publish(const wl::anchor& applied, const wl::anchor&
     shora_fs::edit tx(fs);
     tx.next = space.next_inode;
     tx.put_root(nodes.at(root).info);
-    for (const auto& [ino, old] : fs.nodes_)
+    auto live_bytes = fs.counters_.live;
+    // Mutate only the private base. An exception fences the session.
+    // A deletion also changes the next surviving higher inode's link.
+    for (auto ino : touched)
     {
+        auto it = fs.nodes_.find(ino);
+        if (it == fs.nodes_.end())
+        {
+            continue;
+        }
+        const auto& old = it->second;
+        live_bytes -= old.info.allocated;
+        fs.names_->erase(old.info);
         if (!nodes.contains(ino))
         {
             fs.release_tree(old, tx);
             tx.release_name(old.names);
             tx.released.push_back(old.slot);
+            fs.nodes_.erase(it);
+            if (auto higher = nodes.upper_bound(ino); higher != nodes.end())
+            {
+                touched.insert(higher->first);
+            }
         }
     }
 
-    // Ascending inode order builds the descending on-disk chain.
-    // The final name and parent links can cover several namespace edits.
     byte_buffer bytes;
     bytes.reserve(packed * page);
-    auto link = shora_fs::none;
-    for (const auto& [ino, node] : nodes)
+    std::vector<shora_fs::extent> placed;
+    for (auto ino : touched)
     {
-        if (ino == root)
+        if (!nodes.contains(ino))
         {
             continue;
         }
-        const auto found = fs.nodes_.find(ino);
-        shora_fs::inode item;
+        const auto& node = nodes.at(ino);
+        auto [it, fresh] = fs.nodes_.try_emplace(ino);
+        auto& item = it->second;
+        const bool renamed = !fresh && item.info.name != node.info.name;
+        const auto old_size = item.info.size;
         item.info = node.info;
-        bool changed = true;
-        if (found == fs.nodes_.end())
+        live_bytes += item.info.allocated;
+        valid(fs.names_->load(item.info));
+        if (fresh)
         {
             item.slot = tx.allocate();
+        }
+        if (renamed)
+        {
+            tx.release_name(item.names);
+            item.names = {};
+        }
+        if (fresh || renamed)
+        {
             tx.put_name(item);
         }
-        else
-        {
-            const auto& old = found->second;
-            item.slot = old.slot;
-            item.tree_root = old.tree_root;
-            if (item.info.name == old.info.name)
-            {
-                item.names = old.names;
-                changed = link != fs.next_slot(ino) || item.info.parent != old.info.parent
-                          || item.info.size != old.info.size || item.info.attrs != old.info.attrs;
-            }
-            else
-            {
-                tx.release_name(old.names);
-                tx.put_name(item);
-            }
-        }
-        if (!node.pages.empty() || (found != fs.nodes_.end() && node.base_end < found->second.info.size))
+        if (!node.pages.empty() || node.base_end < old_size)
         {
             std::vector<shora_fs::append> plan;
             for (const auto& [offset, value] : node.pages)
@@ -501,17 +686,16 @@ void logged_session::state::publish(const wl::anchor& applied, const wl::anchor&
                     );
                 }
             }
-            item.tree_root = fs.logged_tree(tx, item, node.base_end, plan);
-            changed = true;
+            item.tree_root = fs.logged_tree(tx, item, node.base_end, plan, placed);
         }
-        if (changed)
-        {
-            tx.put_inode(item, link, item.tree_root);
-        }
-        link = item.slot;
+        tx.put_inode(item, fs.next_slot(ino), item.tree_root);
     }
-    tx.head = link;
+    tx.head = fs.next_slot(UINT64_MAX);
     valid(bytes.size() <= ticket_pages * page && array->index_batch_fits(fs.index_, tx.changes));
+    fs.log_pack_ = {bytes.empty() ? 0 : destination, bytes.size(), crc32c(bytes)};
+    valid(tx.remaining + tx.released.size() <= tx.high);
+    const auto live_slots = static_cast<std::uint32_t>(tx.high - tx.remaining - tx.released.size());
+    const auto context = fs.context(tx.version, tx.next, tx.head, tx.high, live_slots, tx.root_attributes);
     if (bytes.empty())
     {
         tx.publish();
@@ -524,7 +708,13 @@ void logged_session::state::publish(const wl::anchor& applied, const wl::anchor&
         result.pages += bytes.size() / page;
     }
     array->flush();
-    write_log_fence::verify(*array);
+    for (const auto& run : placed)
+    {
+        fs.account(run, true);
+    }
+    valid(fs.counters_.live == live_bytes && fs.high_ - fs.free_.size() == live_slots);
+    verify_edit(tx, context, bytes);
+    verify_pack();
     ++result.edits;
 }
 
@@ -544,7 +734,8 @@ logged_session::drain_result logged_session::drain()
     try
     {
         auto cuts = std::move(s.cuts);
-        const auto target = writer->durable().committed;
+        const auto start = writer->durable();
+        const auto target = start.committed;
         cuts.push_back(target.lsn);
         auto next = cuts.begin();
         auto points = s.reset();
@@ -574,11 +765,15 @@ logged_session::drain_result logged_session::drain()
                     s.publish(point, target, result);
                     const auto recovered = s.reset();
                     valid(recovered.applied == point && recovered.required == target);
+                    // Only the heads change during this scan. No body
+                    // bytes can be reused until the owner admits again.
+                    writer->release(point);
                     ++next;
                 }
             }
         );
-        valid(checked.selected == writer->durable() && next == cuts.end() && s.space.applied == target.lsn);
+        valid(checked.selected == start && next == cuts.end() && writer->durable().floor == target);
+        s.limit_frames();
     }
     catch (...)
     {
@@ -668,7 +863,18 @@ void logged_session::state::apply(std::uint64_t lsn, op type, items frame)
 {
     valid(lsn == space.visible + 1);
     auto tx = transaction::decode(type, frame);
-    if (type == op::write || type == op::setattr)
+    // Reserve tracking entries before admission, then install without
+    // allocating. A refused operation leaves no bookkeeping behind.
+    decltype(touched) changes;
+    const bool data = type == op::write || type == op::setattr;
+    for (auto ino : {tx.result.ino, data ? root : tx.result.parent, tx.source, tx.victim})
+    {
+        if (ino > root && !touched.contains(ino))
+        {
+            changes.insert(ino);
+        }
+    }
+    if (data)
     {
         content(std::move(tx), frame);
     }
@@ -676,6 +882,7 @@ void logged_session::state::apply(std::uint64_t lsn, op type, items frame)
     {
         namespace_edit(std::move(tx), frame);
     }
+    touched.merge(changes);
 }
 
 logged_session::file logged_session::state::add(bool directory, const key& name, std::optional<attributes> initial)
@@ -962,37 +1169,34 @@ void logged_session::set_attributes(std::uint64_t ino, const attribute_change& u
     s.submit(tx, images);
 }
 
-// Count base pages surviving a shrink, then dirty pages in holes. A
-// replacement for a clipped final base page still occupies just one page.
+// Start with the visible allocation and subtract only the discarded
+// suffix. A clipped final page remains allocated, even after regrowth.
 std::uint64_t logged_session::state::allocation(const inode& node, std::uint64_t size) const
 {
-    const auto limit = std::min(size, node.base_end);
-    std::uint64_t bytes = 0;
-    if (limit)
+    const auto first = aligned(size + page - 1);
+    std::uint64_t removed = 0;
+    if (first < node.base_end)
     {
         base->walk_tree(
             base->nodes_.at(node.info.ino),
             [&](const auto& run)
             {
-                if (run.offset < limit)
-                {
-                    bytes += aligned(std::min(limit, run.end()) - run.offset + page - 1);
-                }
-            }
+                const auto length = std::min(node.base_end, run.end()) - std::max(first, run.offset);
+                removed += aligned(length + page - 1);
+            },
+            first,
+            node.base_end
         );
     }
-    for (const auto& [offset, value] : node.pages)
+    for (auto it = node.pages.lower_bound(first); it != node.pages.end(); ++it)
     {
-        if (offset >= size)
+        if (it->first >= node.base_end || !base->tree_mapping(base->nodes_.at(node.info.ino), it->first))
         {
-            break;
-        }
-        if (offset >= limit || !base->tree_mapping(base->nodes_.at(node.info.ino), offset))
-        {
-            bytes += page;
+            removed += page;
         }
     }
-    return bytes;
+    valid(removed <= node.info.allocated);
+    return node.info.allocated - removed;
 }
 
 void logged_session::state::content(transaction tx, items frame)

@@ -47,7 +47,7 @@ def exercise(bindir, root, offline):
             require(source.read_bytes() == data, "ordinary remount lost synced bytes")
     run(fs, "check", "files", *disks)
     for log in logs:
-        run(cli, "fs", "log-create", log, 1 << 20)
+        run(cli, "fs", "log-create", log, 65536)
     run(cli, "fs", "log-bind", "files", *logs, *disks)
     before = snapshot()
     run(helper, "seed" if offline else "publish")
@@ -64,6 +64,9 @@ def exercise(bindir, root, offline):
     require(before == snapshot(), "inline replay or refused operation changed an HDD")
     run(helper, "drain")
     run(helper, "verify")
+    run(helper, "wrap")
+    run(helper, "reused")
+    run(helper, "reused")
     run(fs, "check", "files", *disks, refusal=b"write log required")
     run(cli, "fs", "log-detach", "files", *logs, *disks)
     run(fs, "check", "files", *disks)
@@ -71,6 +74,7 @@ def exercise(bindir, root, offline):
     if not offline:
         expected = bytearray(data)
         expected[4095:4097] = bytes([71, 71])
+        expected[7001] = 193
         with mounted(fs, disks[::-1], point, "--read-only"):
             require(os.listdir(point) == ["destination"], "wrong detached namespace")
             destination = point / "destination"
@@ -78,7 +82,7 @@ def exercise(bindir, root, offline):
             require(attrs.st_mode & 0o7777 == 0o640, "wrong detached mode")
             require(attrs.st_mtime_ns == 1_700_000_000_123_456_789, "wrong detached mtime")
             require(destination.read_bytes() == expected, "wrong detached contents")
-    print("PASS RAID10 v9 Format 3 logged restart, drain and ordinary detach")
+    print("PASS RAID10 v9 Format 3 logged restart, repeated wrap, drain and ordinary detach")
 
 
 def main():

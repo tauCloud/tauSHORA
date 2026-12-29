@@ -416,6 +416,22 @@ private:
     friend class logged_session;
     friend class write_log_fence;
     std::optional<write_log::recovery_points> log_points_;
+
+    // Repeat the last pack's physical verification if power failed
+    // after certification but before publication of the log floor.
+    struct log_pack
+    {
+        std::uint64_t lba = 0, bytes = 0;
+        std::uint32_t crc = 0;
+    };
+
+    log_pack log_pack_;
+    enum class log_access
+    {
+        ordinary,
+        audit,
+        replay
+    };
     // The mount owner serializes admission and job slices with the same lock.
     void require_writable() const;
     bool enrolling_ = false, job_failed_ = false, stop_waiters_ = false;
@@ -492,7 +508,7 @@ private:
         std::uint32_t format_version,
         std::shared_ptr<void> lease,
         fsck_scan* scan,
-        bool logged = false,
+        log_access log = log_access::ordinary,
         std::optional<history_options> history = {}
     );
     void finish_slot(decoder& d, std::uint32_t slot = none) const;
@@ -685,18 +701,31 @@ private:
         inode& item,
         std::uint32_t slot,
         const std::function<void(std::uint32_t)>& mark,
-        tree_claims& claims
+        tree_claims& claims,
+        bool check_data
     );
     void validate_trees(tree_claims claims, bool bounded) const;
     std::uint32_t migrate_tree(const inode& item, edit& tx, const std::function<void()>& flush_batch);
     void release_tree(const inode& item, edit& tx) const;
-    void walk_tree(const inode& item, const std::function<void(const extent&)>& visit) const;
+    void walk_tree(
+        const inode& item,
+        const std::function<void(const extent&)>& visit,
+        std::uint64_t first = 0,
+        std::uint64_t end = UINT64_MAX
+    ) const;
     bool tree_overlaps(const inode& item, std::uint64_t first, std::uint64_t end) const;
     std::optional<extent> tree_mapping(const inode& item, std::uint64_t offset) const;
     std::uint64_t tree_end(const inode& item, std::uint64_t offset) const;
     byte_buffer read_tree(const inode& item, std::uint64_t first, std::uint64_t end) const;
     byte_buffer read_tree_blocks(std::uint64_t lba, std::size_t size) const;
-    std::uint32_t logged_tree(edit& tx, const inode& item, std::uint64_t clip, std::span<const append> pages) const;
+    std::uint32_t logged_tree(
+        edit& tx,
+        const inode& item,
+        std::uint64_t clip,
+        std::span<const append> pages,
+        std::vector<extent>& added
+    ) const;
+    void check_logged_tree(const inode& item, edit& tx, std::span<const std::uint8_t> pack) const;
     void replace_tree(
         inode& item,
         std::uint64_t first,
@@ -854,7 +883,7 @@ private:
     static bool valid_name(const std::string& name);
     static std::uint32_t first_run(const inode& item);
     std::uint32_t next_slot(std::uint64_t ino) const;
-    void load(read_index* bounded, bool logged);
+    void load(read_index* bounded, log_access log);
     inode decode_inode(
         std::uint32_t& slot,
         std::uint64_t& previous,

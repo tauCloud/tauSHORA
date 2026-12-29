@@ -26,7 +26,17 @@ shora_fs::shora_fs(
     std::uint32_t format_version,
     std::optional<history_options> history
 )
-    : shora_fs(array, std::move(volume), access, metadata_pages, format_version, {}, nullptr, false, history)
+    : shora_fs(
+          array,
+          std::move(volume),
+          access,
+          metadata_pages,
+          format_version,
+          {},
+          nullptr,
+          log_access::ordinary,
+          history
+      )
 {
 }
 
@@ -38,7 +48,7 @@ shora_fs::shora_fs(
     std::uint32_t format_version,
     std::shared_ptr<void> lease,
     fsck_scan* scan,
-    bool logged,
+    log_access log,
     std::optional<history_options> history
 )
     : bounded_(access == mode::bounded_check ? std::make_unique<read_index>() : nullptr)
@@ -138,7 +148,7 @@ shora_fs::shora_fs(
     }
     live_.assign(streams_.size(), 0);
     require(!bounded_ || (!writable_ && !scan_), errc::invalid, "invalid bounded read mode");
-    load(bounded_.get(), logged);
+    load(bounded_.get(), log);
     if (version_ < 3)
     {
         live_ = live_sectors();
@@ -441,6 +451,9 @@ byte_buffer shora_fs::context(
             e.u64(point.end);
             e.blob(point.chain);
         }
+        e.u64(log_pack_.lba);
+        e.u64(log_pack_.bytes);
+        e.u32(log_pack_.crc);
     }
     if (versions)
     {
@@ -638,7 +651,7 @@ shora_fs::inode shora_fs::decode_inode(
     return item;
 }
 
-void shora_fs::load(read_index* bounded, bool logged)
+void shora_fs::load(read_index* bounded, log_access log)
 {
     auto encoded = array_.index_context(index_);
     auto raw = unframe(encoded);
@@ -646,7 +659,7 @@ void shora_fs::load(read_index* bounded, bool logged)
     decoder d{raw};
     require(d.string() == "shoraFS", errc::corrupt, "wrong filesystem");
     version_ = d.u32();
-    const bool anchored = logged && version_ == logged_context;
+    const bool anchored = log != log_access::ordinary && version_ == logged_context;
     if (anchored)
     {
         version_ = 3;
@@ -694,6 +707,7 @@ void shora_fs::load(read_index* bounded, bool logged)
             return point;
         };
         log_points_ = write_log::recovery_points{anchor(), anchor()};
+        log_pack_ = {d.u64(), d.u64(), d.u32()};
         require(log_points_->applied.lsn, errc::corrupt, "invalid logged context");
     }
     if (version_ == 4)
@@ -753,7 +767,7 @@ void shora_fs::load(read_index* bounded, bool logged)
         }
         if (version_ >= 3)
         {
-            load_tree(item, data, mark, claims);
+            load_tree(item, data, mark, claims, !writable_ && log != log_access::replay);
             if (bounded)
             {
                 counters_.live = checked_add(counters_.live, item.info.allocated);

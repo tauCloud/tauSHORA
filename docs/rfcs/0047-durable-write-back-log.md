@@ -360,10 +360,12 @@ Recompute and match the binding including that size. Never infer a
 single-device writer from absence.
 
 Before the first publication the binding certifies genesis for H = R = F = 0.
-Check the filesystem including its data and replay (H, D] before exposing
-the session or repairing heads. Writable open audits all stripes.
-This subset rejects writes above 64 KiB. There is no direct path, GC,
-staging or ring release.
+Check the native history and filesystem graph, verify the protected
+log and replay (H, D] before exposing the session or repairing heads.
+Read base data as needed to check preserved bytes. See the
+[verification boundary](../durability.md#bound-log-verification).
+This subset rejects writes above 64 KiB. There is no direct path,
+GC, staging, CARRY or budgeted drain.
 
 Each frame starts with one metadata item. Use the media integer and
 string encoding. Store u32 version 1, u64 inode and parent, name,
@@ -378,7 +380,9 @@ and u64 expected victim (zero for absence). Creation consumes exactly
 the current next inode. Retain the lowest base EOF after shrink.
 
 The same interpreter prepares visibility and reconstructs credits on
-restart. Limit the session to 16,384 frames and the available ring.
+restart. Limit (H, V] to 16,384 frames and the available ring.
+The frame count resets at each installed batch. LSNs, byte positions
+and generations keep increasing across laps. Stop before overflow.
 Close a full pending group before retrying admission. Refuse an
 unfunded mutation with ENOSPC before changing V.
 
@@ -413,16 +417,25 @@ refer to a clean base page. Verify its prefix and zero suffix.
   checkpoints for all bound publications, including remaps. Each batch
   uses one indexed append or a metadata-only edit and flush. Context
   version 5 has Format 3 fields followed by H then R, each a u64 LSN,
-  u64 end and digest blob. Set H to the batch end and R to D. Verify
-  certificates, native replicas, stripes and the reloaded filesystem
-  before advancing. Keep F at zero.
+  u64 end and digest blob. Append the last pack's volume LBA in sectors
+  and padded byte length as u64s and its CRC32C as u32. Use zeros for
+  a metadata-only edit. Set H to the batch end and R to D.
+* Verify the checkpoint and changed graph and read back the pack.
+  Publish F = H with the existing two head phases. Keep the slot
+  containing a partial segment and its header digest. No body bytes
+  are reused during the drain scan. Recompute credits from the new
+  base and any remaining frames. A full ring can always drain without
+  copying a frame. No sweep reserve is needed in this subset.
 * A cut leaves the previous checkpoint or a certified new root.
   Before completing a partial certificate fan-out verify the bound
-  predecessor, every preparation and the selected graph. Remap advanced
-  physical pointers before resuming appends. No publication needs a
-  free log frame.
+  predecessor, every preparation and the selected graph. If F trails H,
+  writable recovery checks the still-protected chain and repeats the
+  last pack check before completing certificates and publishing F.
+  The coordinates are needed because the consumed logical frames do
+  not identify their HDD placement. At most one batch can await release.
+  Remap advanced physical pointers before resuming appends.
 
-Close the session before offline detach. Require H = R = D and complete
+Close the session before offline detach. Require F = H = R = D and complete
 heads on all legs. One checkpoint restores the Format 3 context and
 removes the fence. Copy that root to the other bank and verify both.
 Ordinary descriptor feature 17 carries a retry receipt with u64 S,
@@ -437,11 +450,27 @@ used a two-member mirror and one log leg. Each drain issued 26 member
 writes including two data writes. Detach added 14. Counts exclude
 flushes and log I/O.
 
-Every open reads all file data. Every writable open and every drained
-batch also audits all stripes and rereads the filesystem, so their time
-grows with the stored data rather than with the logged changes. The
-counts above exclude these reads. Replace them with checks bounded by
-the changed ranges before a mount uses this mode.
+With a 768 KiB log, each of 20 rounds synced 32 writes to four hot
+pages and eight writes to distinct scattered pages, then drained.
+The 800 writes became 240 pages in 20 appends and 422 HDD member
+writes including 40 data writes. Hot pages were written once per round.
+There were no CARRY frames. Floor updates added 40 log head writes to
+the 1,600 for user commits.
+
+For the same mirror with a 192 KiB log, reopen writable after syncing
+a 31-byte overwrite of one installed page, then drain it. The background
+file occupies half a zone. Counts include both members' metadata and
+data reads, excluding the log. Run `shora_tests "write log drain"`.
+
+| Volume | Background | Open before (B) | Open now (B) | Batch before (B) | Batch now (B) |
+|---|---|---:|---:|---:|---:|
+| 2.5 MiB | 256 KiB | 6,877,184 | 5,988,352 | 1,773,568 | 602,112 |
+| 40 MiB | 4 MiB | 18,874,368 | 6,057,984 | 17,649,664 | 610,304 |
+
+On both volumes the log added 49,152 bytes per open before reuse
+and 32,768 now. It added 49,152 bytes per batch in both cases.
+These are simulator byte counts. Recovery still scales with metadata
+and the protected log. A shrink or deletion can retire many extents.
 
 ### Optane layout
 

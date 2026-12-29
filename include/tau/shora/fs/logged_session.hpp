@@ -57,8 +57,12 @@ public:
     };
 
     // Commit the visible cut and install it in verified native batches.
-    // Leaves the binding in place. No log space is released.
+    // Release consumed frames after each verified checkpoint. Stay bound.
     drain_result drain();
+
+    // Check all native replicas and stripes, the base filesystem and
+    // the committed log under the writer leases. Does not drain or sync.
+    void audit();
 
     struct statistics
     {
