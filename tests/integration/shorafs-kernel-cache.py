@@ -19,7 +19,7 @@ import sys
 import tempfile
 import time
 
-from shorafs import mounted, require
+from shorafs import format_option, mounted, native_options, require
 
 PAGE = 4096
 CACHE = "--kernel-cache"
@@ -31,8 +31,8 @@ def format_volume(binary, root, version=3):
     quiet = dict(check=True, stdout=subprocess.DEVNULL, timeout=60)
     for member in members:
         subprocess.run([binary / "shora", "native-member-create", member, "4", "8", "16"], **quiet)
-    subprocess.run([binary / "shora", "native-array-create", "raid10", "test", "5", *members], **quiet)
-    subprocess.run([binary / "shora", "native-volume-create", "files", "3", *members], **quiet)
+    subprocess.run([binary / "shora", "native-array-create", "raid10", "test", "5", *native_options(version), *members], **quiet)
+    subprocess.run([binary / "shora", "native-volume-create", "files", "4" if version == 4 else "3", *members], **quiet)
     subprocess.run([binary / "shorafs", "mkfs", "files", "--format", str(version), *members], **quiet)
     return members
 
@@ -63,10 +63,11 @@ def dispatch(fs, members, *options, trace=None, crash=False):
                     length = unpack_from("I", buf)[0]
             return bytes(buf)
 
-        def request(op, ino, data=b"", error=0, invalidate=None):
+        def request(op, ino, data=b"", error=0, invalidate=None, uid=None):
             nonlocal seq
             seq += 1
-            header = pack("IIQQIIII", 40 + len(data), op, seq, ino, os.getuid(), os.getgid(), os.getpid(), 0)
+            sender = os.getuid() if uid is None else uid
+            header = pack("IIQQIIII", 40 + len(data), op, seq, ino, sender, os.getgid(), os.getpid(), 0)
             proc.stdin.write(header + data)
             proc.stdin.flush()
             if op in (2, 42):  # FORGET, BATCH_FORGET
@@ -221,7 +222,7 @@ def dispatch_handles(fs, members, workers, version, *extra, support=NO_OPEN | NO
     require(json.loads(trace.splitlines()[-1])["syncs"] == 2, "per-handle range sync")
 
 
-def dispatch_test(fs, members, root, workers):
+def dispatch_test(fs, members, root, workers, version):
     create = pack("IIII", os.O_RDWR, stat.S_IFREG | 0o600, 0, 0)
     open_dir = pack("II", os.O_RDONLY | os.O_DIRECTORY, 0)
     opts = ["--workers", str(workers)]
@@ -261,8 +262,8 @@ def dispatch_test(fs, members, root, workers):
         require(open_reply(send(14, a, bytes(8)))[1] == 1, "default read-only OPEN")
         require(open_reply(send(27, 1, open_dir))[1] == 0, "default read-only OPENDIR")
 
-    with dispatch(fs, members, CACHE, *opts, "--stage", root / "stage", "131072",
-                  "--pipeline-writes") as send:
+    stage = ["--stage", root / "stage", "131072", "--pipeline-writes"] if version == 3 else []
+    with dispatch(fs, members, CACHE, *opts, *stage) as send:
         flags = initialize(send)
         require(flags & (PLUS | AUTO) == PLUS | AUTO and not flags & (WRITEBACK | ATOMIC), "INIT flags")
         require(unpack_from("QQQ", send(1, 1, b"missing\0")) == (0, 0, 1), "negative TTL")
@@ -276,7 +277,7 @@ def dispatch_test(fs, members, root, workers):
         require(changed[:12] == bytes(12) and unpack_from("I", changed, 76)[0] & 0o6000, "set-ID TTL")
         send(16, a, write(fh, b"b" * PAGE))
         staged = send(3, a, bytes(16))
-        require(staged[:12] == bytes(12) and not unpack_from("I", staged, 76)[0] & 0o6000, "staged mode or TTL")
+        require(unpack_from("QI", staged) == (int(not stage), 0) and not unpack_from("I", staged, 76)[0] & 0o6000, "staged mode or TTL")
         send(20, a, pack("QII", fh, 0, 0))
         require(unpack_from("Q", send(3, a, bytes(16)))[0] == 1, "drained attributes uncached")
         send(16, a, write(fh, b"c" * PAGE, True), invalidate=a)
@@ -290,7 +291,7 @@ def dispatch_test(fs, members, root, workers):
         require(flags == 0, "writable snapshots shared")
         listing = dict(entries(send(44, 1, read(view))))
         require(listing[b"."][0] == listing[b".."][0] == 0 and
-                listing[b"a"][:6] == (a, a, 3, 1, 1, 0), "plus dot entries, cookies or staged TTL")
+                listing[b"a"][:6] == (a, a, 3, 1, 1, int(not stage)), "plus dot entries, cookies or staged TTL")
         # Just too short for the last record. FORGET below must balance exactly.
         short = dict(entries(send(44, 1, read(view, 159, 3))))
         require(not short, "partial plus record")
@@ -319,7 +320,7 @@ def dispatch_test(fs, members, root, workers):
                 (appended[:12] == bytes(12) or appended == published), "append publication")
         sub = unpack_from("Q", send(9, 1, pack("II", 0o700, 0) + b"sub\0"))[0]
 
-    for bounded in ([], ["--bounded"]):
+    for bounded in ([[], ["--bounded"]] if version == 3 else [[]]):
         with dispatch(fs, members, CACHE, *opts, "--read-only", *bounded) as send:
             flags = initialize(send)
             require(bool(flags & PLUS) == (not bounded), "bounded plus negotiation")
@@ -433,7 +434,7 @@ def dispatch_test(fs, members, root, workers):
         send(16, gone, write(open_reply(entry[128:])[0], b"z" * PAGE))
         send(10, 1, b"gone\0")
         send(16, live, write(0, b"s" * PAGE, flags=os.O_RDWR | os.O_DSYNC))
-    for mode in (["--read-only", "--bounded"], []):
+    for mode in (["--read-only", "--bounded"] if version == 3 else ["--read-only"], []):
         with dispatch(fs, members, CACHE, NO_OPEN_OPTION, *opts, *mode) as send:
             initialize(send)
             require(unpack_from("Q", send(1, 1, b"gone\0"))[0] == 0, "orphan name restored")
@@ -446,9 +447,9 @@ def dispatch_test(fs, members, root, workers):
             else:
                 require(free == before_cleanup + 1, "orphan recovery after SIGKILL")
                 send(3, gone, bytes(16), errno.ENOENT)
-    dispatch_handles(fs, members, workers, 3)
-    dispatch_handles(fs, members, workers, 3, NO_OPEN_OPTION, support=NO_OPENDIR)
-    dispatch_handles(fs, members, workers, 3, NO_OPEN_OPTION, "--read-ahead", "65536")
+    dispatch_handles(fs, members, workers, version)
+    dispatch_handles(fs, members, workers, version, NO_OPEN_OPTION, support=NO_OPENDIR)
+    dispatch_handles(fs, members, workers, version, NO_OPEN_OPTION, "--read-ahead", "65536")
     legacy = root / "format2"
     legacy.mkdir()
     dispatch_handles(fs, format_volume(fs.parent, legacy, 2), workers, 2, NO_OPEN_OPTION)
@@ -867,7 +868,7 @@ def writable_counts(fs, members, point, opts, log):
         wait_for_space(point, base)
 
 
-def mounted_test(fs, members, root, workers, zero_open):
+def mounted_test(fs, members, root, workers, zero_open, version):
     point = root / "mount"
     point.mkdir()
     opts = [CACHE, "--workers", str(workers)]
@@ -877,8 +878,8 @@ def mounted_test(fs, members, root, workers, zero_open):
     log = root / "requests"
     writable_counts(fs, members, point, opts, log)
     window = [] if zero_open else ["--read-ahead", "65536"]
-    with mounted(fs, members, point, *opts, "--stage", root / "stage", "131072",
-                 "--pipeline-writes", *window) as daemon:
+    stage = ["--stage", root / "stage", "131072", "--pipeline-writes"] if version == 3 else []
+    with mounted(fs, members, point, *opts, *stage, *window) as daemon:
         expected = contents(fs, point, zero_open)
         namespace(point)
         # Force directory and file data, then leave an orphan at the cut.
@@ -898,9 +899,10 @@ def mounted_test(fs, members, root, workers, zero_open):
                 recovered = b"q" * PAGE + b"p" * (31 * PAGE)
             daemon.kill()
             require(daemon.wait(timeout=10) == -9, "SIGKILL")
-    (root / "stage").unlink()
+    if stage:
+        (root / "stage").unlink()
     subprocess.run([fs, "check", "files", *members], check=True, timeout=120)
-    for mode in (["--read-only", "--bounded"], []):
+    for mode in (["--read-only", "--bounded"] if version == 3 else ["--read-only"], []):
         with log.open("wb") as out, mounted(fs, members[::-1], point, *opts, *mode, "--fuse-debug", stats=out):
             if mode:
                 before_cleanup = os.statvfs(point).f_bfree
@@ -945,6 +947,7 @@ if __name__ == "__main__":
     parser.add_argument("--dispatch", action="store_true", help="no mount, requires shorafs_dispatch")
     parser.add_argument("--unlink-cost", action="store_true", help="time unlink and FORGET over dispatch pipes")
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
+    format_option(parser)
     args = parser.parse_args()
     binary = args.bin_dir.resolve()
     if args.unlink_cost:
@@ -955,13 +958,13 @@ if __name__ == "__main__":
             sys.exit("mounted test requires /dev/fuse")
         if not args.inside:
             os.execvp("unshare", ["unshare", "--map-root-user", "--mount", "--propagation", "private",
-                                  sys.executable, __file__, "--inside", "--bin-dir", str(binary)])
+                                  sys.executable, __file__, "--inside", "--format", str(args.format), "--bin-dir", str(binary)])
     for workers in (1, 4):
         for zero_open in ([False] if args.dispatch else [False, True]):
             with tempfile.TemporaryDirectory(prefix="shorafs-kernel-") as tmp:
                 root = Path(tmp)
-                members = format_volume(binary, root)
+                members = format_volume(binary, root, args.format)
                 if args.dispatch:
-                    dispatch_test(binary / "shorafs_dispatch", members, root, workers)
+                    dispatch_test(binary / "shorafs_dispatch", members, root, workers, args.format)
                 else:
-                    mounted_test(binary / "shorafs", members, root, workers, zero_open)
+                    mounted_test(binary / "shorafs", members, root, workers, zero_open, args.format)

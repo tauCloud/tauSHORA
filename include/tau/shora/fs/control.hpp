@@ -1,5 +1,6 @@
 #pragma once
 
+#include <array>
 #include <cstdint>
 
 #include <sys/ioctl.h>
@@ -24,12 +25,13 @@ struct fs_control
     std::uint64_t offset = 0, length = UINT64_MAX;
     std::uint64_t capacity = 0, resident = 0, pinned = 0, hits = 0, misses = 0, promotions = 0;
     std::uint64_t volume = 0, live = 0, written = 0, reserve = 0, resets = 0, relocated = 0, reclaimed = 0;
+    std::uint64_t used = 0, kept_history = 0, reclaimable_history = 0;
 };
 
-static_assert(sizeof(fs_control) == 128);
+static_assert(sizeof(fs_control) == 152);
 inline constexpr unsigned fs_ioctl = _IOWR('S', 0xb4, fs_control);
 
-// An output-only command separate from the existing 128-byte ABI. The
+// An output-only command separate from the cache controls. The
 // regular file identifies a mount, never a per-inode statistics scope.
 struct fs_tier_stats
 {
@@ -40,4 +42,32 @@ struct fs_tier_stats
 
 static_assert(sizeof(fs_tier_stats) == 72);
 inline constexpr unsigned fs_tier_ioctl = _IOR('S', 0xb5, fs_tier_stats);
+
+// Restricted ioctl on the mount root. Input data is the absolute path
+// within the volume. Output is raw bytes for read or newline-delimited
+// JSON. Fetch the remainder of a report with next and its returned token.
+struct fs_history_control
+{
+    enum class operation : std::uint32_t
+    {
+        points,
+        point,
+        list,
+        stat,
+        read,
+        missing,
+        keep,
+        keeps,
+        release,
+        next
+    };
+    operation action = operation::points;
+    std::uint32_t kept = 0;
+    std::uint64_t id = 0, offset = 0, length = 0, token = 0;
+    std::uint32_t size = 0, failed = 0;
+    std::array<char, 12288> data{};
+};
+
+static_assert(sizeof(fs_history_control) == 12336);
+inline constexpr unsigned fs_history_ioctl = _IOWR('S', 0xb6, fs_history_control);
 } // namespace tau::shora

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Run a Git workload on disposable Format 3 file members or in a local directory."""
+"""Run a Git workload on disposable Format 3 or 4 file members or in a local directory."""
 
 import argparse
 from collections import Counter
@@ -95,7 +95,7 @@ def format_members(cmd, args, root):
     cmd(args.shora, "native-array-create", args.layout, "git", "40", "--format", "9",
         "--stripe-unit-kib", "64", *members)
     cmd(args.shora, "native-volume-create", "files", "40", *members)
-    cmd(args.shorafs, "mkfs", "files", "--format", "3", "--metadata-pages", "1024", *members)
+    cmd(args.shorafs, "mkfs", "files", "--format", args.format, "--metadata-pages", "1024", *members)
     return members
 
 
@@ -151,7 +151,7 @@ def mounted(cmd, args, point, members, phase, crash=False):
                     cmd.record(dict(command=list(map(str, command)), exit_code=daemon.returncode, stderr=output))
                     raise RuntimeError(f"mount exited {daemon.returncode}: {output}")
     report = cmd(args.shorafs, "check", "files", *members)
-    require("format=3" in report.stdout, "expected Format 3")
+    require(f"format={args.format}" in report.stdout, "wrong format")
     cmd.counts["checks"] += 1
 
 
@@ -360,6 +360,7 @@ if __name__ == "__main__":
     parser.add_argument("--rounds", type=int, default=3, help="number of serial pushes")
     parser.add_argument("--log", type=Path, metavar="DIR", help="retain command, update and daemon logs")
     parser.add_argument("--baseline", action="store_true", help="use a local directory without mounting")
+    parser.add_argument("--format", type=int, choices=(3, 4), default=3)
     args = parser.parse_args()
     if not args.baseline:
         if not (args.shora and args.shorafs):
@@ -368,7 +369,7 @@ if __name__ == "__main__":
         args.shorafs = args.shorafs.resolve()
     if args.rounds < 1:
         parser.error("--rounds must be positive")
-    summary = dict(kernel=platform.release(), git=None, layout=args.layout, format=3,
+    summary = dict(kernel=platform.release(), git=None, layout=args.layout, format=args.format,
                    options=dict(baseline=args.baseline, stage=args.stage, rounds=args.rounds, seed=SEED),
                    counts=Counter(failures=0, retries=0, mounts=0, kills=0, checks=0), passed=False)
     try:

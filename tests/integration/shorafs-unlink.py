@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Remove and replace open files on mounted Format 3 volumes.
+"""Remove and replace open files on mounted Format 3 or 4 volumes.
 
 Uses fresh, disposable regular-file members only.
 """
@@ -12,6 +12,8 @@ import threading
 import time
 from contextlib import contextmanager
 from pathlib import Path
+
+from shorafs import format_option, native_options
 
 
 def require(ok, what):
@@ -189,9 +191,9 @@ def run(binaries, layout, options, seconds):
         quiet = dict(check=True, stdout=subprocess.DEVNULL, timeout=60)
         for member in members:
             subprocess.run([cli, "native-member-create", member, "4", "12", "16"], **quiet)
-        subprocess.run([cli, "native-array-create", layout, "prototype", "6", *members], **quiet)
+        subprocess.run([cli, "native-array-create", layout, "prototype", "6", *native_options(options.format), *members], **quiet)
         subprocess.run([cli, "native-volume-create", "files", "6", *members], **quiet)
-        subprocess.run([fs, "mkfs", "files", "--format", "3", *members], **quiet)
+        subprocess.run([fs, "mkfs", "files", "--format", str(options.format), *members], **quiet)
 
         def flags(n):
             stage = ["--pipeline-writes", "--stage", root / f"stage-{n}", "4194304"] if options.stage else []
@@ -225,8 +227,11 @@ def run(binaries, layout, options, seconds):
                 for f in held:
                     f.close()
             subprocess.run([fs, "check", "files", *members], **quiet)
-            subprocess.run([fs, "check", "files", "--bounded", *members], **quiet)
-            for extra in (["--read-only"], ["--read-only", "--bounded"]):
+            modes = [["--read-only"]]
+            if options.format == 3:
+                subprocess.run([fs, "check", "files", "--bounded", *members], **quiet)
+                modes.append(["--read-only", "--bounded"])
+            for extra in modes:
                 with mounted(fs, members, point, *extra, log=log):
                     require(os.listdir(point) == ["keep"] and keep.read_bytes() == b"other", "read-only recovery")
                     require(used(point) >= base + len(payload), "read-only mount changed the volume")
@@ -247,6 +252,7 @@ if __name__ == "__main__":
     parser.add_argument("--workers", type=int, default=4)
     parser.add_argument("--fair", action="store_true", help="use the fair request queue")
     parser.add_argument("--seconds", type=float, default=4)
+    format_option(parser)
     args = parser.parse_args()
     for name in args.layout or ["raid10"]:
         run(args.bin.resolve(), name, args, args.seconds)

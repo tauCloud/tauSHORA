@@ -42,16 +42,18 @@ shora_fs::history_point shora_fs::sample(std::int64_t now_ns)
     return info;
 }
 
-std::optional<shora_fs::history_point> shora_fs::sample_if_due(std::int64_t now_ns)
+std::optional<shora_fs::history_point> shora_fs::sample_if_due(std::int64_t now_ns, std::uint64_t elapsed_ns)
 {
     require_writable();
     const auto& c = history();
-    if (!c.changed || now_ns < c.sampled
-        || static_cast<std::uint64_t>(now_ns) - static_cast<std::uint64_t>(c.sampled) < c.policy.period_ns)
+    const bool due =
+        now_ns >= c.sampled
+        && static_cast<std::uint64_t>(now_ns) - static_cast<std::uint64_t>(c.sampled) >= c.policy.period_ns;
+    if (!c.changed || (!due && elapsed_ns < c.policy.period_ns))
     {
         return {};
     }
-    if (c.points.empty() && !free_.size() && high_ == limit_)
+    if (c.points.empty() && c.expires.empty() && !free_.size() && high_ == limit_)
     {
         return {};
     }

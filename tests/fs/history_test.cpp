@@ -1030,6 +1030,92 @@ void pressure()
     check(fs.collections() && !fs.stats().kept_history, "release did not restore append space");
 }
 
+// Fill every pair while the disposable cache competes for the same
+// arena. A first mapping must be able to reuse the last cached pair.
+void competing_allocations()
+{
+    auto rig = fresh();
+    auto a = format(rig);
+    shora_fs fs(*a, vol, mode::format, 32, 4);
+    const auto ino = fs.create("first").ino;
+    for (unsigned i = 1; i < 383; ++i)
+    {
+        if (i % 7 == 0)
+        {
+            fs.sample(i);
+        }
+        fs.create(std::to_string(i));
+    }
+    fs.write(ino, 0, byte_buffer(page, 4));
+    fs.write(ino, 2 * page, byte_buffer(page, 5));
+    check(fs.list_points().empty() && !fs.stats().history_slots, "cache displaced live metadata");
+    rejects([&] { fs.create("overflow"); });
+    fs.unlink("1");
+    fs.create("again");
+    fs.unlink("2");
+    fs.sample(100);
+    fs.unlink("3");
+    const auto hour = fs.history_policy().period_ns;
+    check(!fs.sample_if_due(-1, hour - 1), "early sample during a clock rollback");
+    check(fs.sample_if_due(-1, hour)->time_ns == -1, "clock rollback stopped sampling");
+    check(!fs.sample_if_due(INT64_MAX, 2 * hour), "suspend manufactured unchanged samples");
+    fs.sync();
+    auto copy = rig.fork(power_cut_policy::drop_all);
+    auto b = copy.open(false);
+    shora_fs cold(*b, vol, mode::check);
+    check(cold.read(ino, 2 * page, page) == byte_buffer(page, 5) && cold.lookup("again"), "full arena recovery");
+}
+
+// Median service time for the first edit per file, excluding the
+// sample and final sync. Each operation starts with a fresh mirror.
+void operation_costs(unsigned variant)
+{
+    for (const auto* op : {"create", "overwrite", "append", "unlink"})
+    {
+        auto rig = fresh();
+        auto a = format(rig);
+        shora_fs fs(*a, vol, mode::format, 384, variant ? 4 : 3);
+        const byte_buffer data(page, 9);
+        std::array<std::int64_t, 256> times{};
+        const std::string_view name(op);
+        if (name != "create")
+        {
+            for (unsigned i = 0; i < times.size(); ++i)
+            {
+                fs.write(fs.create(std::to_string(i)).ino, 0, data);
+            }
+        }
+        fs.sync();
+        if (variant == 2)
+        {
+            fs.sample(42);
+        }
+        for (unsigned i = 0; i < times.size(); ++i)
+        {
+            const auto path = std::to_string(i);
+            const auto start = std::chrono::steady_clock::now();
+            if (name == "create")
+            {
+                fs.create(path);
+            }
+            else if (name == "unlink")
+            {
+                fs.unlink(path);
+            }
+            else
+            {
+                fs.write(i + 2, name == "append" ? page : 0, data);
+            }
+            times[i] =
+                std::chrono::duration_cast<std::chrono::nanoseconds>(std::chrono::steady_clock::now() - start).count();
+        }
+        fs.sync();
+        std::ranges::sort(times);
+        std::cout << "  operation=" << name << " variant=" << variant << " median_ns=" << times[times.size() / 2]
+                  << " history_slots=" << fs.stats().history_slots << '\n';
+    }
+}
+
 void costs()
 {
     for (unsigned op = 0; op < 4; ++op)
@@ -1085,6 +1171,11 @@ void costs()
 
 void shorafs_history_tests()
 {
+    competing_allocations();
+    for (unsigned i = 0; i < 3; ++i)
+    {
+        operation_costs(i);
+    }
     scale(3);
     scale(4);
     rollback();

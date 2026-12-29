@@ -9,13 +9,13 @@ import subprocess
 import tempfile
 import threading
 
-from shorafs import mounted, require
+from shorafs import format_option, mounted, require
 
 PAGE = 4096
 DATA_MEMBERS = {"raid0": 4, "raid10": 2, "raid5": 3, "raid6": 2}
 
 
-def prepare(directory, root, layout):
+def prepare(directory, root, layout, version):
     cli, fs = directory / "shora", directory / "shorafs"
     members = [root / f"disk-{i}" for i in range(4)]
 
@@ -26,7 +26,7 @@ def prepare(directory, root, layout):
         call(cli, "native-member-create", member, "4", "12", "64", "4096")
     call(cli, "native-array-create", layout, "sync", "8", "--format", "9", "--stripe-unit-kib", "64", *members)
     call(cli, "native-volume-create", "files", "8", *members)
-    call(fs, "mkfs", "files", "--format", "3", "--metadata-pages", "512", *members)
+    call(fs, "mkfs", "files", "--format", str(version), "--metadata-pages", "512", *members)
     return members
 
 
@@ -47,18 +47,19 @@ def appenders(point):
         return dict(pool.map(writer, range(3)))
 
 
-def exercise(directory, layout):
+def exercise(directory, layout, version):
     fs = directory / "shorafs"
     with tempfile.TemporaryDirectory(prefix="shorafs-sync-") as work:
         root = Path(work)
         point = root / "mount"
         point.mkdir()
-        members = prepare(directory, root, layout)
+        members = prepare(directory, root, layout, version)
         expected = {}
         for barrier in ("file", "directory"):
             scratch = root / barrier
+            stage = ["--stage", scratch, "1048576"] if version == 3 else []
             with mounted(fs, members, point, "--workers", "4", "--checkpoint-page-target", "8",
-                         "--stage", scratch, "1048576") as daemon:
+                         *stage) as daemon:
                 if barrier == "file":
                     # Make the first sync checkpoint the namespace with a
                     # full stripe. Follow it with a tail-only journal commit.
@@ -93,7 +94,8 @@ def exercise(directory, layout):
                         require(daemon.wait(timeout=10) == -9, "writer did not exit")
                     finally:
                         os.close(fd)
-            scratch.unlink()
+            if stage:
+                scratch.unlink()
             subprocess.run([fs, "check", "files", *members], check=True, timeout=90)
             with mounted(fs, members, point, "--read-only"):
                 require(not (point / "pending").exists(), "old name survived directory sync")
@@ -105,6 +107,7 @@ def exercise(directory, layout):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("directory", type=Path)
+    format_option(parser)
     args = parser.parse_args()
     for raid in DATA_MEMBERS:
-        exercise(args.directory.resolve(), raid)
+        exercise(args.directory.resolve(), raid, args.format)

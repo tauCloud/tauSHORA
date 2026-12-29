@@ -15,13 +15,14 @@ snapshots and file clones. Only the ownership model runs in the test
 suite. The mount does not support either operation.
 
 [Format 4](rfcs/0049-shorafs-version-history.md#library-implementation)
-is a library experiment on native v9. An administrator can sample and
+supports [version history](#version-history) on native v9. An administrator can sample and
 read old versions and keep a file or a directory with its descendants.
 Deleted names and contents can remain readable. GC can discard cached
 data. A read across lost bytes fails. A keep requires complete data,
 survives point expiry and counts as used space until released.
-The checker understands Format 4. FUSE mounts, deferred writes, write-back
-log binding and upgrade are unavailable on these volumes.
+Use the ordinary write path. Format 4 refuses append batching,
+pipelining, file and stripe staging, the external cache tier, bounded
+readers, write-back log binding, growth and upgrade.
 
 The [inline log session](rfcs/0047-durable-write-back-log.md#inline-replay-stage-3-subset)
 is a separate library experiment. An attached log prevents ordinary
@@ -34,9 +35,9 @@ On Linux with xmake, pkg-config, the libfuse3 development package and a working
 FUSE mount environment, build the optional frontend and native CLI together.
 
 ```sh
-xmake f -m release --shorafs=y
-xmake shora
-xmake shorafs
+xmake f -P . -m release --shorafs=y
+xmake -P . shora
+xmake -P . shorafs
 bin="build/linux/x86_64/release"
 python3 tests/integration/shorafs.py "$bin"
 ```
@@ -67,6 +68,62 @@ close open files and run `fusermount3 -u PATH`. The first terminal will then
 check the unmounted filesystem. To remount, use the same mount command and
 member files. Do not repeat mkfs or write to the backing volume with another
 frontend. A second format on an initialized root is rejected.
+
+## Version history
+
+Use native v9. Allocate at least four logical zones for keeps. On a
+fresh volume, run `shorafs mkfs files --format 4 MEMBERS...`. Add
+`--history-seconds N` at mkfs to change the one-hour period. Mount
+normally. Deleted contents and names can remain readable. Protect
+access to the member files as well as the mount.
+
+A writable mount samples changed state once per interval. A manual
+point starts a new interval. A keep of the current version leaves
+the timer alone. A point covers requests received and applied by
+the daemon. Sync dirty mappings and flush application buffers first
+if their contents must be included. There is no history directory.
+
+Run the mount and history commands as UID 0 for administrator access.
+The usual FUSE mount-owner restriction still applies. The daemon checks
+the caller on every history ioctl, including reads of files they own.
+Use the mount root for MOUNT and an absolute path inside the volume.
+POINT and KEEP are decimal IDs from the corresponding commands.
+
+```sh
+shorafs history point MOUNT
+shorafs history points MOUNT
+shorafs history list MOUNT POINT /work
+shorafs history stat MOUNT POINT /work/file
+shorafs history read MOUNT POINT /work/file 0 4096
+shorafs history missing MOUNT POINT /work/file
+shorafs history keep MOUNT POINT /work/file
+shorafs history keep MOUNT now /work
+shorafs history keeps MOUNT
+shorafs history copy MOUNT keep:KEEP /work/file NEW_FILE
+shorafs history release MOUNT KEEP
+```
+
+Use either a point or `keep:KEEP` for list, stat, read, missing and
+copy. For an unmounted volume replace MOUNT with `--offline files`
+and append the members, as in `shorafs history points --offline files
+MEMBERS...`. Offline and read-only mounts refuse point, keep and release.
+
+Reports use one JSON object per line. Names and paths are hexadecimal
+bytes. Read writes raw bytes at the requested offset and length.
+Discard its output on error. Copy publishes a new private file after
+reading and syncing all bytes, then syncs its directory. An existing
+destination is never replaced. Missing verifies the file and reports
+lost byte ranges with an exclusive end and cause. A read across a
+gap fails with EIO. An expired point or released keep gives ESTALE.
+
+A directory keep freezes membership and contents. The root cannot be
+kept. Promotion checks every file and fails as a unit on loss. Only
+release removes the guarantee. `df` includes displaced kept data once.
+`shorafs cache stats FILE` reports `live`, `kept_history`, their sum
+`used` and `reclaimable_history` in bytes. Filesystem status reports
+the same fields with a `_bytes` suffix. Cached points expire under
+metadata pressure and their data can be lost on a zone reset. Keeps
+need space for their manifests, displaced data and evacuation.
 
 ## Linux HM-SMR and Optane
 
@@ -308,7 +365,7 @@ A final root change activates format 3. After interruption check the
 reported format and rerun the command. There is no in-place downgrade.
 An ordinary mount never converts the format.
 
-Format 3 uses an on-disk extent tree, runs of up to 8 MiB and checksums
+Formats 3 and 4 use an on-disk extent tree, runs of up to 8 MiB and checksums
 at 64 KiB boundaries for new long runs. Lookups load tree paths on
 demand. Mount scans metadata for ownership, ordering and overlaps.
 The [overlap check](shorafs-tree.md#physical-overlap-on-large-volumes)
@@ -346,8 +403,8 @@ slots cost additional metadata. The following slot examples and
 - A deleted or overwritten extent releases its append space when GC resets
   its zone. The allocator separates recently rewritten regions from cold data.
   On volumes with at least four zones the evacuation target varies from one
-  to four zones. With at least 20 zones the allocator may lend up to half
-  the last zone if a different victim still fits in one contiguous
+  to four zones. Except on Format 4, volumes of at least 20 zones may
+  lend up to half the last zone if a different victim still fits in one contiguous
   tail. With the pipeline enabled, a partially filled source can
   qualify if all its live and unwritten sectors together fit in
   half a zone.
@@ -373,7 +430,7 @@ before completion. FUSE writeback caching stays off. For mapped writes,
 sync the mapped file itself before relying on a directory barrier.
 See [coherence and limits](shorafs-posix.md#kernel-cache).
 
-For frequent reopens on writable Format 3, try `--kernel-cache --no-open`
+For frequent reopens on writable formats 3 and 4, try `--kernel-cache --no-open`
 without `--read-ahead`. On Linux with NO_OPEN_SUPPORT a warm open, read
 and close can then stay in the kernel. Unlink can cost an extra orphan
 edit. Reopened files use a barrier for successful fallocate and ordinary
@@ -566,8 +623,8 @@ exchange and unsupported operations.
   is 1 for every named file. Tools that treat a failed link as a request
   to copy keep working. See the [Git workload test](shorafs-git.md).
 - Formats 1 and 2 report the mounting user's IDs, directory mode 0700
-  and file mode 0600. Only format 3 persists these attributes.
-- On a writable format 3 mount, unlink and rename switch the name at once
+  and file mode 0600. Formats 3 and 4 persist these attributes.
+- On writable format 3 and 4 mounts, unlink and rename switch the name at once
   even while the old file is open. Existing handles keep the old file,
   with a link count of 0. Its space returns after the last close and the
   kernel's last lookup reference. After a crash the file has no name and
@@ -590,12 +647,37 @@ exchange and unsupported operations.
   earlier changes, including staged updates to other files. Several
   updates can share an extent transaction. A crash can
   preserve only parts of unsynced writes. The checker reads all mapped data
-  and never repairs media. Writable format 3 mounts defer data verification
+  and never repairs media. Writable format 3 and 4 mounts defer data verification
   to reads. Older formats also read mapped data during mount.
 - The native RAID engine runs in the application. FUSE provides the kernel
   filesystem interface. The separate ublk lab exports block devices.
 
 ## Verification
+
+Run the common suites with the release binaries in `bin`. The history
+fixture also needs `shora_test_history`. It uses a private mount
+namespace with the invoking user mapped to UID 0.
+
+```sh
+set -e
+t=tests/integration
+for f in 3 4; do
+    python3 "$t/shorafs.py" "$bin" --format "$f"
+    for suite in posix attributes kernel-cache; do
+        python3 "$t/shorafs-$suite.py" --bin-dir "$bin" --format "$f"
+    done
+    python3 "$t/shorafs-ops.py" "$bin" --format "$f"
+    python3 "$t/shorafs-unlink.py" --bin "$bin" --format "$f"
+    python3 "$t/shorafs-sync.py" "$bin" --format "$f"
+    python3 "$t/shorafs-git.py" "$bin/shora" "$bin/shorafs" --format "$f"
+done
+unshare --map-root-user --mount --propagation private \
+    python3 "$t/shorafs-version-history.py" "$bin"
+```
+
+Without a mount, use `--offline` on the history fixture for the
+read-only CLI and checker. Use `--dispatch` on the history and kernel
+cache tests with the `shorafs_dispatch` target for libfuse over pipes.
 
 [Staging tests](../tests/fs/staging_test.cpp) cover partial updates,
 pressure, corruption, interrupted multi-page writes, failed drains and

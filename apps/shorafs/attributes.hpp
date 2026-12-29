@@ -40,7 +40,7 @@ inline struct stat attributes(const shora_fs& fs, const shora_fs::file& f)
 {
     struct stat out{};
     out.st_ino = f.ino;
-    if (fs.format_version() == 3)
+    if (fs.format_version() >= 3)
     {
         out.st_uid = f.attrs.uid;
         out.st_gid = f.attrs.gid;
@@ -70,7 +70,7 @@ inline std::optional<shora_fs::attributes> creation_attributes(
     bool directory
 )
 {
-    if (fs.format_version() != 3)
+    if (fs.format_version() < 3)
     {
         return {};
     }

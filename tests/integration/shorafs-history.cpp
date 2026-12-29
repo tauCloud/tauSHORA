@@ -15,10 +15,24 @@ int main(int argc, char** argv)
         check(argc == 2, "expected fixture phase");
         const std::string_view phase(argv[1]);
         const bool seed = phase == "seed";
-        check(seed || phase == "verify", "unknown fixture phase");
+        const bool future = phase == "future";
+        const bool writable = seed || future;
+        check(writable || phase == "verify", "unknown fixture phase");
         const std::vector<std::string> names{"disk-0", "disk-1", "disk-2", "disk-3"};
-        const auto members = open_zoned_files(names, seed);
-        stripe_array array(checkpoint_store::assemble(members.metadata, seed), members.data);
+        const auto members = open_zoned_files(names, writable);
+        stripe_array array(checkpoint_store::assemble(members.metadata, writable), members.data);
+        if (future)
+        {
+            // As if the wall clock went back by decades after a point.
+            shora_fs::history_options options;
+            options.period_ns = 1'000'000'000;
+            shora_fs fs(array, "files", mode::format, 0, 4, options);
+            fs.create("before");
+            fs.sample(INT64_MAX);
+            fs.create("after");
+            fs.sync();
+            return 0;
+        }
         shora_fs fs(array, "files", seed ? mode::format : mode::check, 0, 4);
         const byte_buffer original(2_MiB, 19);
         if (seed)

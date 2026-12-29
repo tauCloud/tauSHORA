@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <ranges>
 
 namespace tau::shora
 {
@@ -20,6 +21,25 @@ const shora_fs::catalogue::hold& shora_fs::catalogue::kept(std::uint64_t id) con
     const auto it = keeps.find(id);
     require(it != keeps.end(), errc::unavailable, "released history keep");
     return it->second;
+}
+
+std::string shora_fs::keep_path(std::uint64_t id) const
+{
+    const auto& k = history().kept(id);
+    std::vector<std::string_view> parts;
+    for (auto at = k.info.ino; at != root;)
+    {
+        const auto& f = k.members.at(at).info;
+        parts.push_back(f.name);
+        at = f.parent;
+    }
+    std::string path;
+    for (const auto name : std::views::reverse(parts))
+    {
+        path += '/';
+        path += name;
+    }
+    return path;
 }
 
 shora_fs::history_view shora_fs::open_keep(std::uint64_t id) const

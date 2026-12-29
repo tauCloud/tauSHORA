@@ -79,9 +79,11 @@ void status(offline_set& members, const std::string& id)
               << R"(,"redundancy_restored":)" << array.redundancy_restored() << R"(,"rebuilding":)"
               << array.rebuild_status().has_value() << R"(,"maintenance":)" << array.maintenance_status().has_value()
               << R"(,"zones":)" << array.report_volume(id).size() << R"(,"capacity_bytes":)" << space.capacity
-              << R"(,"live_bytes":)" << space.live << R"(,"written_bytes":)" << space.written << R"(,"reserve_bytes":)"
-              << space.reserve << R"(,"inodes":)" << fs.entry_count() << R"(,"metadata_pages":)" << index.total_pages
-              << R"(,"used_pages":)" << index.used_pages << "}\n";
+              << R"(,"live_bytes":)" << space.live << R"(,"used_bytes":)" << space.used << R"(,"kept_history_bytes":)"
+              << space.kept_history << R"(,"reclaimable_history_bytes":)" << space.reclaimable_history
+              << R"(,"written_bytes":)" << space.written << R"(,"reserve_bytes":)" << space.reserve << R"(,"inodes":)"
+              << fs.entry_count() << R"(,"metadata_pages":)" << index.total_pages << R"(,"used_pages":)"
+              << index.used_pages << "}\n";
 }
 
 void list_entry(const shora_fs::file& file)

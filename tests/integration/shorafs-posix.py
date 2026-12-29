@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Linux syscall checks in a temporary directory or a private Format 3 mount."""
+"""Linux syscall checks in a temporary directory or a private Format 3 or 4 mount."""
 import argparse
 import ctypes
 import errno
@@ -12,7 +12,7 @@ import subprocess
 import sys
 import tempfile
 
-from shorafs import mounted, require
+from shorafs import format_option, mounted, native_options, require
 
 LIBC = ctypes.CDLL(None, use_errno=True)
 PAGE = 4096
@@ -224,7 +224,7 @@ def exercise(root, baseline):
     return expected
 
 
-def run(binary):
+def run(binary, version):
     cli, fs = binary / "shora", binary / "shorafs"
     with tempfile.TemporaryDirectory(prefix="shorafs-posix-") as tmp:
         root = Path(tmp)
@@ -234,15 +234,15 @@ def run(binary):
         quiet = dict(check=True, stdout=subprocess.DEVNULL, timeout=60)
         for member in members:
             subprocess.run([cli, "native-member-create", member, "4", "8", "16"], **quiet)
-        subprocess.run([cli, "native-array-create", "raid10", "prototype", "5", *members], **quiet)
-        subprocess.run([cli, "native-volume-create", "files", "3", *members], **quiet)
-        subprocess.run([fs, "mkfs", "files", "--format", "3", *members], **quiet)
+        subprocess.run([cli, "native-array-create", "raid10", "prototype", "5", *native_options(version), *members], **quiet)
+        subprocess.run([cli, "native-volume-create", "files", "4" if version == 4 else "3", *members], **quiet)
+        subprocess.run([fs, "mkfs", "files", "--format", str(version), *members], **quiet)
         with mounted(fs, members, point, "--read-ahead", "65536") as daemon:
             expected = exercise(point, False)
             daemon.kill()
             require(daemon.wait(timeout=10) == -9, "daemon kill")
         subprocess.run([fs, "check", "files", *members], **quiet)
-        with mounted(fs, members[::-1], point, "--read-only", "--bounded"):
+        with mounted(fs, members[::-1], point, "--read-only", *(["--bounded"] if version == 3 else [])):
             require((point / "ranges").read_bytes() == expected, "range recovery")
             require((point / "copy").read_bytes() == bytes(9) + expected, "copy recovery")
             require((point / ("x" * 255) / "child").is_file() and (point / "sticky/target").is_file(),
@@ -258,6 +258,7 @@ if __name__ == "__main__":
     where.add_argument("--baseline", type=Path, help="parent for a disposable local test directory")
     where.add_argument("--bin-dir", type=Path, help="directory containing shora and shorafs")
     parser.add_argument("--inside", action="store_true", help=argparse.SUPPRESS)
+    format_option(parser)
     args = parser.parse_args()
     if args.baseline:
         with tempfile.TemporaryDirectory(dir=args.baseline, prefix="posix-") as tmp:
@@ -268,6 +269,6 @@ if __name__ == "__main__":
     elif not args.inside:
         # Only the invoking user is mapped. The host mount table is never modified.
         os.execvp("unshare", ["unshare", "--map-root-user", "--mount", "--propagation", "private",
-                              sys.executable, __file__, "--inside", "--bin-dir", str(args.bin_dir.resolve())])
+                              sys.executable, __file__, "--inside", "--format", str(args.format), "--bin-dir", str(args.bin_dir.resolve())])
     else:
-        run(args.bin_dir.resolve())
+        run(args.bin_dir.resolve(), args.format)

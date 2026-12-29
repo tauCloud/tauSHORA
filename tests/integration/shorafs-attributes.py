@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Format 3 permission and timestamp checks with disposable file members."""
+"""Format 3 or 4 permission and timestamp checks with disposable file members."""
 import argparse
 import errno
 import json
@@ -9,7 +9,7 @@ import stat
 import subprocess
 import tempfile
 
-from shorafs import mounted, require
+from shorafs import format_option, mounted, native_options, require
 
 
 def snapshot(path):
@@ -240,7 +240,7 @@ def bounded_export(cli, fs, members, point):
 
 
 
-def run(directory):
+def run(directory, version):
     cli, fs = directory / "shora", directory / "shorafs"
     with tempfile.TemporaryDirectory(prefix="shorafs-attrs-") as tmp:
         root = Path(tmp)
@@ -250,9 +250,9 @@ def run(directory):
         for member in members:
             subprocess.run([cli, "native-member-create", member, "4", "8", "16"], check=True,
                            stdout=subprocess.DEVNULL)
-        subprocess.run([cli, "native-array-create", "raid10", "prototype", "5", *members], check=True)
-        subprocess.run([cli, "native-volume-create", "files", "3", *members], check=True)
-        subprocess.run([fs, "mkfs", "files", "--format", "3", *members], check=True)
+        subprocess.run([cli, "native-array-create", "raid10", "prototype", "5", *native_options(version), *members], check=True)
+        subprocess.run([cli, "native-volume-create", "files", "4" if version == 4 else "3", *members], check=True)
+        subprocess.run([fs, "mkfs", "files", "--format", str(version), *members], check=True)
         with mounted(fs, members, point) as daemon:
             directory_snapshots(point)
             expected = exercise(point)
@@ -281,12 +281,15 @@ def run(directory):
         with mounted(fs, members[::-1], point):
             require(snapshot(final) == expected[final], "metadata changed after read-only mount")
             require(final.read_bytes() == b"payl", "read-write remount content")
-        pending_write(fs, root, members, point)
-        bounded_export(cli, fs, members, point)
-    print("shoraFS Format 3 FUSE attributes passed")
+        if version == 3:
+            pending_write(fs, root, members, point)
+            bounded_export(cli, fs, members, point)
+    print(f"shoraFS Format {version} FUSE attributes passed")
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
     parser.add_argument("--bin-dir", type=Path, required=True)
-    run(parser.parse_args().bin_dir.resolve())
+    format_option(parser)
+    args = parser.parse_args()
+    run(args.bin_dir.resolve(), args.format)

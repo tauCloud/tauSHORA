@@ -6,12 +6,20 @@
 #include "member_stats.hpp"
 #include "request_stats.hpp"
 
+#include <ctime>
 #include <filesystem>
 
 namespace tau::shora::cli
 {
 namespace
 {
+std::uint64_t boot_ns()
+{
+    timespec now{};
+    require(clock_gettime(CLOCK_BOOTTIME, &now) == 0, errc::io, "cannot read suspend-aware clock");
+    return static_cast<std::uint64_t>(now.tv_sec) * 1'000'000'000 + now.tv_nsec;
+}
+
 std::uint32_t member_slot(const std::string& text)
 {
     std::uint32_t slot = 0;
@@ -60,6 +68,7 @@ fs_admin::fs_admin(
     {
         const auto guard = maintenance_.acquire();
         const auto job = jobs_.status();
+        sampling_ = fs_.format_version() == 4;
         active_ = job.type != fs_job_status::kind::idle && !job.paused;
     }
 }
@@ -84,7 +93,7 @@ std::string fs_admin::status()
 {
     const auto job = jobs_.status();
     const auto staging = fs_.staging_stats();
-    const auto stats = fs_.work_counters();
+    const auto stats = fs_.stats();
     using kind = fs_job_status::kind;
     const auto* const name = job.type == kind::idle ? "idle" : job.type == kind::scrub ? "scrub" : "rebuild";
     const auto zones = array_.report_volume(volume_);
@@ -97,8 +106,9 @@ std::string fs_admin::status()
         << job.copied_bytes << R"(,"volume_zones":)" << zones.size() << R"(,"capacity_bytes":)"
         << checked_mul(zones.size(), checked_mul(zones.front().capacity, array_.block_size()))
         << R"(,"metadata_pages":)" << index.total_pages << R"(,"dirty":)" << staging.dirty << R"(,"drained":)"
-        << staging.drained << R"(,"live_bytes":)" << stats.live << R"(,"syncs":)" << stats.syncs << R"(,"resets":)"
-        << stats.resets << '}';
+        << staging.drained << R"(,"live_bytes":)" << stats.live << R"(,"used_bytes":)" << stats.used
+        << R"(,"kept_history_bytes":)" << stats.kept_history << R"(,"reclaimable_history_bytes":)"
+        << stats.reclaimable_history << R"(,"syncs":)" << stats.syncs << R"(,"resets":)" << stats.resets << '}';
     return out.str();
 }
 
@@ -194,11 +204,57 @@ std::string fs_admin::command(const std::vector<std::string>& args)
     return status();
 }
 
+void fs_admin::stop_sampling() noexcept
+{
+    sampling_ = false;
+}
+
+shora_fs::history_point fs_admin::sample()
+{
+    require(sampling_, errc::read_only, "history sampling is disabled");
+    const auto now = boot_ns();
+    auto point = fs_.sample(shora_fs::unix_ns());
+    last_sample_ = now;
+    return point;
+}
+
+void fs_admin::tick()
+{
+    const auto guard = maintenance_.acquire();
+    // DESTROY may have arrived while waiting for the foreground.
+    if (!sampling_ || !jobs_.status().writable)
+    {
+        return;
+    }
+    const auto now = boot_ns();
+    try
+    {
+        if (fs_.sample_if_due(shora_fs::unix_ns(), now - last_sample_))
+        {
+            last_sample_ = now;
+        }
+    }
+    catch (const error& e)
+    {
+        // A full index can refuse the point. Never hide a failed barrier.
+        fs_.require_live();
+        if (e.code != errc::no_space)
+        {
+            throw;
+        }
+    }
+}
+
 void fs_admin::run(std::stop_token stop)
 {
     using namespace std::chrono_literals;
     try
     {
+        using clock = std::chrono::steady_clock;
+        std::condition_variable_any wake;
+        std::mutex mutex;
+        std::unique_lock sleep(mutex);
+        auto next = clock::now();
         while (!stop.stop_requested())
         {
             if (server_)
@@ -220,11 +276,16 @@ void fs_admin::run(std::stop_token stop)
                     failure_ = std::current_exception();
                 }
             }
-            if (!server_ && !active_)
+            if (sampling_ && clock::now() >= next)
+            {
+                tick();
+                next = clock::now() + 250ms;
+            }
+            if (!server_ && !active_ && !sampling_)
             {
                 return;
             }
-            std::this_thread::sleep_for(active_ ? 1ms : 10ms);
+            wake.wait_for(sleep, stop, active_ ? 1ms : server_ ? 10ms : 250ms, [] { return false; });
         }
     }
     catch (...)
@@ -235,7 +296,11 @@ void fs_admin::run(std::stop_token stop)
 
 void fs_admin::start()
 {
-    if (active_ || server_)
+    if (sampling_)
+    {
+        last_sample_ = boot_ns();
+    }
+    if (active_ || server_ || sampling_)
     {
         worker_ = std::jthread([this](std::stop_token stop) { run(stop); });
     }

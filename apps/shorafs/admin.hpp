@@ -3,6 +3,8 @@
 #include <tau/shora/fs/jobs.hpp>
 #include <tau/shora/fs/maintenance.hpp>
 
+#include <atomic>
+
 namespace tau::shora::cli
 {
 class request_stats;
@@ -28,6 +30,9 @@ public:
     );
     void start();
     void finish();
+    void stop_sampling() noexcept;
+    // Caller holds the foreground guard.
+    shora_fs::history_point sample();
 
 private:
     shora_fs& fs_;
@@ -42,7 +47,10 @@ private:
     std::unique_ptr<control_server> server_;
     std::exception_ptr failure_;
     bool active_ = false;
+    std::atomic<bool> sampling_ = false;
+    std::uint64_t last_sample_ = 0;
     std::jthread worker_;
+    void tick();
     void run(std::stop_token stop);
     std::string command(const std::vector<std::string>& args);
     std::string status();

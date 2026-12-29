@@ -45,7 +45,15 @@ def mounted(binary, members, point, *options, trace=None, stats=None):
                 daemon.wait()
 
 
-def run(directory, layout):
+def format_option(parser, default=3):
+    parser.add_argument("--format", type=int, choices=(3, 4), default=default)
+
+
+def native_options(version):
+    return ["--format", "9"] if version == 4 else []
+
+
+def run(directory, layout, version):
     cli, fs = directory / "shora", directory / "shorafs"
     root = Path(tempfile.mkdtemp(prefix="shorafs-"))
     point = root / "mount"
@@ -53,10 +61,10 @@ def run(directory, layout):
     members = [root / f"disk-{i}" for i in range(4)]
     for member in members:
         subprocess.run([cli, "native-member-create", member, "4", "8", "16"], check=True, stdout=subprocess.DEVNULL)
-    subprocess.run([cli, "native-array-create", layout, "prototype", "5", *members], check=True)
-    subprocess.run([cli, "native-volume-create", "files", "3", *members], check=True)
+    subprocess.run([cli, "native-array-create", layout, "prototype", "5", *native_options(version), *members], check=True)
+    subprocess.run([cli, "native-volume-create", "files", "4" if version == 4 else "3", *members], check=True)
     arena = ["--metadata-pages", "512"] if layout == "raid10" else []
-    subprocess.run([fs, "mkfs", "files", *arena, *members], check=True)
+    subprocess.run([fs, "mkfs", "files", "--format", str(version), *arena, *members], check=True)
     expected = bytearray(bytes(range(256))*800)
     temp, dest = point / "temp", point / "saved"
     source = point / "incoming" / "sub"
@@ -84,8 +92,10 @@ def run(directory, layout):
         rejected = subprocess.run([fs, "mount", "files", point, "--tier-random", *bad, *members],
                                   capture_output=True, timeout=30)
         require(rejected.returncode > 0 and not point.is_mount(), "invalid random tier accepted")
-    with mounted(fs, members, point, "--pipeline-writes", "--stage", scratch, "131072", "--tier-direct", "--merge-flushes", "--early-writeback", "--pace-resets",
-                 "--cache-bytes", "262144", "--tier", tier) as daemon:
+    staging = [] if version == 4 else ["--pipeline-writes", "--stage", scratch, "131072",
+                                        "--tier-direct", "--tier", tier]
+    with mounted(fs, members, point, *staging, "--merge-flushes", "--early-writeback", "--pace-resets",
+                 "--cache-bytes", "262144") as daemon:
         dest.write_bytes(b"old target")
         temp.write_bytes(expected)
         with temp.open("ab", buffering=0) as f:
@@ -148,44 +158,15 @@ def run(directory, layout):
         require(dest.read_bytes() == expected, "post-GC content")
         daemon.kill()
         require(daemon.wait(timeout=10) == -9, "daemon did not stop")
-    require(scratch.stat().st_size == 131072 + 8192, "missing direct staging file")
-    scratch.unlink()
-    results = root / "random-tier"
-    with results.open("xb") as stats, mounted(fs, members, point, "--tier", tier, "--tier-direct",
-                                              "--tier-random", "--cache-bytes", "4096",
-                                              "--index-cache-pages", "8192", stats=stats):
-        empty_tier = dict(enabled=False, slots=0, hits=0, misses=0, writes=0, errors=0, corrupt=0,
-                          eligible=0, eligible_hits=0)
-        before = cache("tier")
-        require(before == dict(empty_tier, enabled=True, slots=64), "fresh tier counters")
-        for invalid in ([dest, "0", "1"], [tree]):
-            rejected = subprocess.run([fs, "cache", "tier", *invalid], capture_output=True)
-            require(rejected.returncode and not rejected.stdout, "tier query accepted a range or directory")
-        with dest.open("rb", buffering=0) as f:
-            for offset in (0, 32768, 0):
-                require(os.pread(f.fileno(), 4096, offset) == expected[offset:offset + 4096], "random tier data")
-            replay = cache("tier")
-            require(replay == dict(before, eligible=3, eligible_hits=1, hits=1, writes=2),
-                    "cold reads must count despite missing proofs")
-            require(json.loads(subprocess.check_output([fs, "cache", "tier", huge])) == replay,
-                    "tier query should be mount-wide and read-only")
-            require(os.pread(f.fileno(), 4096, 0) == expected[:4096], "promoting tier hit")
-            hot = cache("tier")
-            require(hot == dict(replay, eligible=4, eligible_hits=2, hits=2), "tier replay delta")
-            require(os.pread(f.fileno(), 4096, 0) == expected[:4096], "RAM hit")
-            require(os.pread(f.fileno(), 8192, 0) == expected[:8192], "multi-page tier bypass")
-            require(cache("tier") == hot and cache("stats")["hits"] > 0, "RAM and large reads excluded")
-            cache("prefetch", 32768, 4096)
-            final = cache("tier")
-            require(final == dict(hot, hits=3), "manual tier hit excluded from eligible hits")
-    counters = json.loads(results.read_text().splitlines()[-1])
-    require(counters["tier_hits"] > 0 and counters["tier_writes"] >= 2
-            and counters["tier_misses"] == counters["tier_corrupt"] == counters["tier_errors"] == 0,
-            "cold random admission or verified replay failed")
+    empty_tier = dict(enabled=False, slots=0, hits=0, misses=0, writes=0, errors=0, corrupt=0,
+                      eligible=0, eligible_hits=0)
+    if version != 4:
+        random_tier(fs, members, point, scratch, tier, root, dest, huge, cache, expected, empty_tier)
     tier.unlink()
     subprocess.run([fs, "check", "files", "--index-cache-pages", "65536", *members], check=True)
     timing = root / "requests"
-    with timing.open("xb") as trace, mounted(fs, members, point, "--manual-only", "--tier", tier,
+    missing = [] if version == 4 else ["--tier", tier]
+    with timing.open("xb") as trace, mounted(fs, members, point, "--manual-only", *missing,
                                               "--trace-requests", trace=trace):
         require(not tier.exists(), "mount silently created a replacement tier")
         require(cache("tier") == empty_tier, "a missing tier must be visible as disabled")
@@ -213,12 +194,16 @@ def run(directory, layout):
         archive.rmdir()
         (point / "incoming").rmdir()
         with dest.open("rb") as busy:
-            try:
+            if version >= 3:
                 dest.unlink()
-            except OSError as exc:
-                require(exc.errno == errno.EBUSY, "unexpected busy unlink error")
+                require(not dest.exists() and os.fstat(busy.fileno()).st_nlink == 0, "linked orphan")
             else:
-                raise RuntimeError("open inode removed")
+                try:
+                    dest.unlink()
+                except OSError as exc:
+                    require(exc.errno == errno.EBUSY, "unexpected busy unlink error")
+                else:
+                    raise RuntimeError("open inode removed")
             require(busy.read() == expected, "busy inode changed")
         with dest.open("wb", buffering=0) as file:
             start = time.monotonic_ns()
@@ -240,7 +225,42 @@ def run(directory, layout):
         require(0 <= drain + barrier <= done - locked and (op == "S") == bool(barrier), "trace sync")
     require(not os.path.ismount(point), "still mounted")
     shutil.rmtree(root)
-    print(f"PASS {layout} FUSE staging, paced resets, early writeback, cache ioctl, GC, tier loss, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink")
+    print(f"PASS {layout} Format {version} FUSE paced resets, early writeback, cache ioctl, GC, nested move, 96 siblings, 4 MiB+ dense, 4 GiB+ sparse, fsync, replace, fsyncdir, SIGKILL, check, remount, truncate, unlink")
+
+
+def random_tier(fs, members, point, scratch, tier, root, dest, huge, cache, expected, empty_tier):
+    require(scratch.stat().st_size == 131072 + 8192, "missing direct staging file")
+    scratch.unlink()
+    results = root / "random-tier"
+    with results.open("xb") as stats, mounted(fs, members, point, "--tier", tier, "--tier-direct",
+                                              "--tier-random", "--cache-bytes", "4096",
+                                              "--index-cache-pages", "8192", stats=stats):
+        before = cache("tier")
+        require(before == dict(empty_tier, enabled=True, slots=64), "fresh tier counters")
+        for invalid in ([dest, "0", "1"], [huge.parent]):
+            rejected = subprocess.run([fs, "cache", "tier", *invalid], capture_output=True)
+            require(rejected.returncode and not rejected.stdout, "tier query accepted a range or directory")
+        with dest.open("rb", buffering=0) as f:
+            for offset in (0, 32768, 0):
+                require(os.pread(f.fileno(), 4096, offset) == expected[offset:offset + 4096], "random tier data")
+            replay = cache("tier")
+            require(replay == dict(before, eligible=3, eligible_hits=1, hits=1, writes=2),
+                    "cold reads must count despite missing proofs")
+            require(json.loads(subprocess.check_output([fs, "cache", "tier", huge])) == replay,
+                    "tier query should be mount-wide and read-only")
+            require(os.pread(f.fileno(), 4096, 0) == expected[:4096], "promoting tier hit")
+            hot = cache("tier")
+            require(hot == dict(replay, eligible=4, eligible_hits=2, hits=2), "tier replay delta")
+            require(os.pread(f.fileno(), 4096, 0) == expected[:4096], "RAM hit")
+            require(os.pread(f.fileno(), 8192, 0) == expected[:8192], "multi-page tier bypass")
+            require(cache("tier") == hot and cache("stats")["hits"] > 0, "RAM and large reads excluded")
+            cache("prefetch", 32768, 4096)
+            final = cache("tier")
+            require(final == dict(hot, hits=3), "manual tier hit excluded from eligible hits")
+    counters = json.loads(results.read_text().splitlines()[-1])
+    require(counters["tier_hits"] > 0 and counters["tier_writes"] >= 2
+            and counters["tier_misses"] == counters["tier_corrupt"] == counters["tier_errors"] == 0,
+            "cold random admission or verified replay failed")
 
 
 def stripe_staging(directory):
@@ -539,7 +559,7 @@ def layout_reads(directory, layout):
         print(f"PASS {layout} {flag}, aligned append and default cold remount")
 
 
-def idle_collection(directory):
+def idle_collection(directory, version):
     """Leave two half-dead zones and wait without a manual GC request."""
     cli, fs = directory / "shora", directory / "shorafs"
     with tempfile.TemporaryDirectory(prefix="shorafs-idle-") as work:
@@ -549,9 +569,9 @@ def idle_collection(directory):
         members = [root / f"disk-{i}" for i in range(4)]
         for m in members:
             subprocess.run([cli, "native-member-create", m, "1", "8", "16"], check=True, stdout=subprocess.DEVNULL)
-        subprocess.run([cli, "native-array-create", "raid10", "idle", "5", *members], check=True)
+        subprocess.run([cli, "native-array-create", "raid10", "idle", "5", *native_options(version), *members], check=True)
         subprocess.run([cli, "native-volume-create", "files", "4", *members], check=True)
-        subprocess.run([fs, "mkfs", "files", *members], check=True)
+        subprocess.run([fs, "mkfs", "files", "--format", str(version), *members], check=True)
         target = point / "data"
         with mounted(fs, members, point):
             def stats():
@@ -626,12 +646,14 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bin", type=Path)
     parser.add_argument("--legacy", type=Path, help="optional format 1 shorafs executable")
+    format_option(parser, default=2)
     args = parser.parse_args()
     if args.legacy:
         legacy_readonly(args.bin.resolve(strict=True), args.legacy.resolve(strict=True))
-    stripe_staging(args.bin.resolve(strict=True))
-    for layout in ("raid10", "raid6"):
-        layout_reads(args.bin.resolve(strict=True), layout)
-    idle_collection(args.bin.resolve(strict=True))
+    if args.format != 4:
+        stripe_staging(args.bin.resolve(strict=True))
+        for layout in ("raid10", "raid6"):
+            layout_reads(args.bin.resolve(strict=True), layout)
+    idle_collection(args.bin.resolve(strict=True), args.format)
     for layout in ("raid0", "raid10", "raid5", "raid6"):
-        run(args.bin.resolve(strict=True), layout)
+        run(args.bin.resolve(strict=True), layout, args.format)

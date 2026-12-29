@@ -104,26 +104,31 @@ def exercise(bindir, array_format, version):
             for action in ("log-bind", "log-detach"):
                 assert fs(action, "data", "--single", "single", *files)["bound"] == (action == "log-bind")
             before = snapshot()
-        plan = fs(*target, *files)
-        assert plan["changed"] and not plan["applied"]
-        assert (plan["pool_zones"], plan["volume_zones"], plan["metadata_pages"]) == (8, 6, 96)
-        assert (plan["target_pool_zones"], plan["target_volume_zones"], plan["target_metadata_pages"]) == (10, 9, 128)
-        assert plan["target_capacity_bytes"] == 18 << 20 and plan["capacity_bytes"] == 12 << 20
-        for options in ((), ("--apply",), ("--zones", 5), ("--zones", 99), ("--zones", -1),
-                        ("--zones", 2**32), ("--zones", 8, "--zones", 9), ("--metadata-pages", 95),
-                        ("--metadata-pages", 2**32), ("--pages", 97), ("--zones", 10, "--apply", "--apply")):
-            run("fs", "grow", "data", *options, "--apply", *files, ok=False)
-        run("fs", *target, "--apply", *files[1:], ok=False)
-        assert snapshot() == before, "plan or refusal altered a member"
-        assert fs(*target, "--apply", *files) == dict(plan, applied=True)
-        expanded = fs("status", "data", *files)
-        assert expanded["zones"] == 9 and expanded["metadata_pages"] == 128
-        assert expanded["capacity_bytes"] == plan["target_capacity_bytes"]
-        assert fs("fsck", "data", *files) == clean
-        before = snapshot()
-        again = fs(*target, "--apply", *reversed(files))
-        assert not again["changed"] and not again["applied"] and snapshot() == before
-        assert fs("grow", "data", "--zones", 0, "--metadata-pages", 128, *files) == again
+        if version == 4:
+            run("fs", *target, *files, ok=False)
+            run("fs", *target, "--apply", *files, ok=False)
+            assert snapshot() == before and not state["kept_history_bytes"] and not state["used_bytes"]
+        else:
+            plan = fs(*target, *files)
+            assert plan["changed"] and not plan["applied"]
+            assert (plan["pool_zones"], plan["volume_zones"], plan["metadata_pages"]) == (8, 6, 96)
+            assert (plan["target_pool_zones"], plan["target_volume_zones"], plan["target_metadata_pages"]) == (10, 9, 128)
+            assert plan["target_capacity_bytes"] == 18 << 20 and plan["capacity_bytes"] == 12 << 20
+            for options in ((), ("--apply",), ("--zones", 5), ("--zones", 99), ("--zones", -1),
+                            ("--zones", 2**32), ("--zones", 8, "--zones", 9), ("--metadata-pages", 95),
+                            ("--metadata-pages", 2**32), ("--pages", 97), ("--zones", 10, "--apply", "--apply")):
+                run("fs", "grow", "data", *options, "--apply", *files, ok=False)
+            run("fs", *target, "--apply", *files[1:], ok=False)
+            assert snapshot() == before, "plan or refusal altered a member"
+            assert fs(*target, "--apply", *files) == dict(plan, applied=True)
+            expanded = fs("status", "data", *files)
+            assert expanded["zones"] == 9 and expanded["metadata_pages"] == 128
+            assert expanded["capacity_bytes"] == plan["target_capacity_bytes"]
+            assert fs("fsck", "data", *files) == clean
+            before = snapshot()
+            again = fs(*target, "--apply", *reversed(files))
+            assert not again["changed"] and not again["applied"] and snapshot() == before
+            assert fs("grow", "data", "--zones", 0, "--metadata-pages", 128, *files) == again
         # Seal full native stripes on the neighbouring volume, then damage
         # one physical copy. The filesystem itself must remain unchanged.
         payload = bytes(range(256)) * 4096
@@ -153,16 +158,18 @@ def exercise(bindir, array_format, version):
         assert run("native-read", "blank", 0, 256, *files) == payload
         assert fs("fsck", "data", *files) == clean
         print(f"PASS RAID10 v{array_format} offline media audit, single-shard repair and second cold check")
-        print(f"PASS RAID10 v{array_format} Format {version} atomic growth, invalid targets and idempotent retry")
+        if version != 4:
+            print(f"PASS RAID10 v{array_format} Format {version} atomic growth, invalid targets and idempotent retry")
         print(f"PASS RAID10 v{array_format} Format {version} offline status, fsck, busy owner and no-op repair")
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bindir", type=Path)
+    parser.add_argument("--format", type=int, choices=(3, 4))
     args = parser.parse_args()
-    for version in (2, 3):
-        exercise(args.bindir.resolve(), version + 6, version)
+    for version in ([args.format] if args.format else [2, 3, 4]):
+        exercise(args.bindir.resolve(), min(version + 6, 9), version)
 
 
 if __name__ == "__main__":

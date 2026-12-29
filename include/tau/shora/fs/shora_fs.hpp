@@ -114,7 +114,9 @@ public:
     std::vector<history_point> list_points() const;
     history_view open_point(std::uint64_t id) const;
     history_point sample(std::int64_t now_ns);
-    std::optional<history_point> sample_if_due(std::int64_t now_ns);
+    // An owner can also supply elapsed time since mount or the last
+    // successful sample, whichever was later, on a suspend-aware clock.
+    std::optional<history_point> sample_if_due(std::int64_t now_ns, std::uint64_t elapsed_ns = 0);
 
     struct history_keep
     {
@@ -141,6 +143,7 @@ public:
     // A zero point cuts the named head. Root (whole volume) is excluded.
     keep_result keep(std::uint64_t point, std::uint64_t ino);
     std::vector<history_keep> list_keeps() const;
+    std::string keep_path(std::uint64_t id) const;
     history_view open_keep(std::uint64_t id) const;
     void release(std::uint64_t id);
 
@@ -282,7 +285,7 @@ public:
     file mkdir(const std::string& name, std::uint64_t parent = root, std::optional<attributes> initial = {});
     // With keep, a removed or replaced regular file loses its name in the
     // same transaction but stays accessible by inode number until reclaim().
-    // Requires format 3. A crash leaves it listed by orphans().
+    // Requires format 3 or later. A crash leaves it listed by orphans().
     void rename(
         const std::string& from,
         const std::string& to,

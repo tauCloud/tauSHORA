@@ -13,6 +13,7 @@
 #include "band_close.hpp"
 #include "fair_requests.hpp"
 #include "file_refs.hpp"
+#include "history.hpp"
 #include "kernel_cache.hpp"
 #include "member_stats.hpp"
 #include "request_stats.hpp"
@@ -47,6 +48,8 @@ struct mount_state
 {
     shora_fs& fs;
     fs_maintenance maintenance;
+    cli::fs_admin* admin = nullptr;
+    cli::history_control history{};
     cli::file_refs refs{};
     std::atomic<bool> retry_reclaim = false;
     fs_read_ahead window;
@@ -386,7 +389,7 @@ void reclaim_unlinked(mount_state& state) noexcept
         state.retry_reclaim = true;
         return;
     }
-    if (state.no_open && ready.size() > 1)
+    if (state.no_open && state.fs.format_version() == 3 && ready.size() > 1)
     {
         // One chain patch per run. Bound the number of trees retired
         // together, and fall back to individual edits on failure.
@@ -539,7 +542,10 @@ fs_control control(shora_fs& fs, fuse_ino_t ino, const fs_control& in)
         s.reserve,
         s.resets,
         s.relocated,
-        s.reclaimed
+        s.reclaimed,
+        s.used,
+        s.kept_history,
+        s.reclaimable_history
     };
 }
 
@@ -631,7 +637,8 @@ int client(int argc, char** argv)
               << R"(,"hits":)" << msg.hits << R"(,"misses":)" << msg.misses << R"(,"promotions":)" << msg.promotions
               << R"(,"volume":)" << msg.volume << R"(,"live":)" << msg.live << R"(,"written":)" << msg.written
               << R"(,"reserve":)" << msg.reserve << R"(,"resets":)" << msg.resets << R"(,"relocated":)" << msg.relocated
-              << R"(,"reclaimed":)" << msg.reclaimed << "}\n";
+              << R"(,"reclaimed":)" << msg.reclaimed << R"(,"used":)" << msg.used << R"(,"kept_history":)"
+              << msg.kept_history << R"(,"reclaimable_history":)" << msg.reclaimable_history << "}\n";
     return 0;
 }
 
@@ -801,6 +808,43 @@ fuse_lowlevel_ops operations(bool plus)
                    size_t size,
                    size_t out)
     {
+        if (cmd == fs_history_ioctl)
+        {
+            if (fuse_req_ctx(req)->uid != 0)
+            {
+                fuse_reply_err(req, EPERM);
+                return;
+            }
+            if (ino != shora_fs::root || (flags & FUSE_IOCTL_UNRESTRICTED) || size != sizeof(fs_history_control)
+                || out != size)
+            {
+                fuse_reply_err(req, EINVAL);
+                return;
+            }
+            fs_history_control input;
+            std::memcpy(&input, data, size);
+            request(
+                req,
+                [&](mount_state& state)
+                {
+                    try
+                    {
+                        state.history.execute(state.fs, state.admin, input);
+                    }
+                    catch (const error& e)
+                    {
+                        if (e.code == errc::unavailable)
+                        {
+                            return fuse_reply_err(req, ESTALE);
+                        }
+                        throw;
+                    }
+                    return fuse_reply_ioctl(req, 0, &input, sizeof(input));
+                },
+                cli::changes_history(input.action)
+            );
+            return;
+        }
         request(
             req,
             [&](mount_state& state)
@@ -887,7 +931,7 @@ fuse_lowlevel_ops operations(bool plus)
                     return;
                 }
                 const bool resize = flags & FUSE_SET_ATTR_SIZE;
-                const bool persistent = state.fs.format_version() == 3;
+                const bool persistent = state.fs.format_version() >= 3;
                 if (!persistent && (!resize || (flags & (FUSE_SET_ATTR_MODE | FUSE_SET_ATTR_UID | FUSE_SET_ATTR_GID))))
                 {
                     fuse_reply_err(req, EOPNOTSUPP);
@@ -1221,7 +1265,7 @@ fuse_lowlevel_ops operations(bool plus)
                     return fuse_reply_err(req, EOPNOTSUPP);
                 }
                 cli::attribute_replies::batch pending;
-                if (state.replies && state.fs.format_version() == 3)
+                if (state.replies && state.fs.format_version() >= 3)
                 {
                     pending.push_back({req, source, 0});
                 }
@@ -1298,7 +1342,7 @@ fuse_lowlevel_ops operations(bool plus)
                     // An open can already have resolved the old name. Keep
                     // the file for its lookup references as well.
                     keep = !victim->directory && state.refs.referenced(victim->ino);
-                    if (keep && state.fs.format_version() != 3)
+                    if (keep && state.fs.format_version() < 3)
                     {
                         if (state.refs.opened(victim->ino))
                         {
@@ -1334,7 +1378,7 @@ fuse_lowlevel_ops operations(bool plus)
                     return fuse_reply_err(req, EISDIR);
                 }
                 const bool keep = state.no_open ? state.refs.referenced(file->ino) : state.refs.opened(file->ino);
-                if (keep && state.fs.format_version() != 3)
+                if (keep && state.fs.format_version() < 3)
                 {
                     return fuse_reply_err(req, EBUSY);
                 }
@@ -1409,7 +1453,7 @@ fuse_lowlevel_ops operations(bool plus)
                 const auto usage = state.fs.stats();
                 // Allocation is copy-on-write. Dead extents are reclaimable
                 // and the GC reserve is not immediately available to users.
-                const auto free = usage.capacity - std::min(usage.capacity, usage.live);
+                const auto free = usage.capacity - std::min(usage.capacity, usage.used);
                 struct statvfs stats{};
                 stats.f_bsize = stats.f_frsize = 4096;
                 stats.f_blocks = usage.capacity / stats.f_frsize;
@@ -1568,8 +1612,9 @@ fs_read_ahead::statistics serve(
 #else
     require(options.workers == 1, errc::invalid, "--workers requires libfuse 3.12 or newer");
 #endif
+    state.admin = &service;
     state.kernel_cache = options.kernel_cache;
-    state.allow_no_open = !options.read_ahead && (!fs.writable() || (options.no_open && fs.format_version() == 3));
+    state.allow_no_open = !options.read_ahead && (!fs.writable() || (options.no_open && fs.format_version() >= 3));
     // A bounded stat can scan the inode chain and walk an extent tree.
     auto ops = operations(options.kernel_cache && !options.bounded);
     char name[] = "shorafs";
@@ -1585,6 +1630,7 @@ fs_read_ahead::statistics serve(
     }
 #endif
     state.uring = options.uring_depth != 0;
+    ops.destroy = [](void* data) { static_cast<mount_state*>(data)->admin->stop_sampling(); };
     ops.init = [](void* data, fuse_conn_info* conn)
     {
         auto& mount = *static_cast<mount_state*>(data);
@@ -1636,7 +1682,7 @@ fs_read_ahead::statistics serve(
             {
                 state.replies = &replies.emplace(session.get());
             }
-            if (fs.writable() && fs.format_version() == 3)
+            if (fs.writable() && fs.format_version() >= 3)
             {
                 // Files that lost their name before an unclean shutdown.
                 const auto hold = state.maintenance.acquire();
@@ -1665,6 +1711,7 @@ fs_read_ahead::statistics serve(
 #else
         result = fuse_session_loop(session.get());
 #endif
+        service.stop_sampling();
         replies.reset();
         fuse_session_unmount(session.get());
         try
@@ -1695,6 +1742,10 @@ int main(int argc, char** argv)
     try
     {
         const std::string_view op = argc > 1 ? argv[1] : "";
+        if (op == "history")
+        {
+            return cli::history_client(argc, argv);
+        }
         if (op == "cache" || op == "gc")
         {
             return client(argc, argv);
@@ -1732,6 +1783,7 @@ int main(int argc, char** argv)
         std::uint64_t readahead_window = 0;
         std::uint32_t pages = 0;
         std::uint32_t format = 2;
+        std::optional<shora_fs::history_options> history;
         while (first < argc && std::string_view(argv[first]).starts_with("--"))
         {
             std::string_view option = argv[first++];
@@ -1742,8 +1794,18 @@ int main(int argc, char** argv)
             else if (op == "mkfs" && option == "--format" && first < argc)
             {
                 auto value = number(argv[first++]);
-                require(value == 2 || value == 3, errc::invalid, "expected --format 2 or --format 3");
+                require(value >= 2 && value <= 4, errc::invalid, "expected --format 2, 3 or 4");
                 format = static_cast<std::uint32_t>(value);
+            }
+            else if (op == "mkfs" && option == "--history-seconds" && first < argc)
+            {
+                const auto seconds = number(argv[first++]);
+                require(
+                    !history && seconds && seconds <= INT64_MAX / 1'000'000'000,
+                    errc::invalid,
+                    "expected one positive --history-seconds within signed nanosecond range"
+                );
+                history.emplace().period_ns = seconds * 1'000'000'000;
             }
             else if ((op == "mkfs" || op == "grow") && option == "--metadata-pages" && first < argc)
             {
@@ -2035,6 +2097,7 @@ int main(int argc, char** argv)
                 throw error(errc::invalid, "unknown or incomplete mount option");
             }
         }
+        require(!history || format == 4, errc::invalid, "--history-seconds requires --format 4");
         require(!frontend.no_open || frontend.kernel_cache, errc::invalid, "--no-open requires --kernel-cache");
         require(
             !frontend.bounded || (op == "check" || read_only),
@@ -2122,7 +2185,7 @@ int main(int argc, char** argv)
             (op == "mkfs" || op == "check" || op == "mount" || op == "upgrade" || (op == "grow" && pages))
                 && argc > first,
             errc::invalid,
-            "usage: shorafs mkfs ID [--linux] [--format 2|3] [--metadata-pages N] MEMBERS... "
+            "usage: shorafs mkfs ID [--linux] [--format 2|3|4] [--history-seconds N] [--metadata-pages N] MEMBERS... "
             "or shorafs grow ID [--linux] --metadata-pages N MEMBERS... "
             "or shorafs upgrade ID [--linux] MEMBERS... or shorafs check ID [--linux] [--bounded] [--index-cache-pages "
             "N] "
@@ -2184,7 +2247,18 @@ int main(int argc, char** argv)
             decoder header{bytes};
             require(header.string() == "shoraFS", errc::corrupt, "missing shoraFS header");
             const auto version = header.u32();
-            require(version >= 1 && version <= 3, errc::unsupported, "unknown shoraFS format");
+            require(version >= 1 && version <= 4, errc::unsupported, "unknown shoraFS format");
+            if (version == 4)
+            {
+                require(op == "mount", errc::unsupported, "Format 4 does not support growth or upgrade");
+                require(source.format_version() == 9, errc::unsupported, "Format 4 requires native v9");
+                require(!frontend.bounded, errc::unsupported, "Format 4 does not support --bounded");
+                require(
+                    !batch_appends && scratch.empty() && stripe_scratch.empty() && tier.empty(),
+                    errc::unsupported,
+                    "Format 4 does not support staging, append batching, pipelining or --tier"
+                );
+            }
             require(!audit_nodes || version == 3, errc::invalid, "--gc-audit-nodes requires Format 3");
             require(!cache_edits || version == 3, errc::invalid, "--stage-tree-cache requires Format 3");
             require(
@@ -2253,6 +2327,11 @@ int main(int argc, char** argv)
             options.io = std::make_shared<io::engine>(physical ? io::backend::automatic : io::backend::threads);
         }
         stripe_array array(checkpoint_store::assemble(devices.metadata, writable), devices.data, options);
+        if (op == "mkfs" && format == 4)
+        {
+            require(array.format_version() == 9, errc::unsupported, "Format 4 requires native v9");
+            std::cerr << "shorafs: history enabled. Deleted names and contents can remain readable.\n";
+        }
         if (op == "mount" && writable && array.rebuild_status())
         {
             while (!fs_jobs::prepare_mount_step(array, argv[2]))
@@ -2273,7 +2352,8 @@ int main(int argc, char** argv)
                 : writable   ? shora_fs::mode::mount
                              : inspection,
                 op == "mkfs" ? pages : 0,
-                format
+                format,
+                history
             );
             if (op == "grow")
             {
@@ -2335,6 +2415,11 @@ int main(int argc, char** argv)
                 const auto tree = fs.tree_stats();
                 auto r = external ? external->stats() : record_cache::statistics{};
                 begin_report(frontend, options);
+                if (fs.format_version() == 4)
+                {
+                    std::cerr << R"(,"used":)" << p.used << R"(,"kept_history":)" << p.kept_history
+                              << R"(,"reclaimable_history":)" << p.reclaimable_history;
+                }
                 if (checkpoint_pages)
                 {
                     std::cerr << R"(,"checkpoint_page_target":)" << checkpoint_pages;

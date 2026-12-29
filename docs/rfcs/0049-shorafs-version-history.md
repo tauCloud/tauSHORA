@@ -2,8 +2,9 @@
 
 Accepted. Format 4 on native v9 implements sampled history and file
 and directory keeps in the [library](../../include/tau/shora/fs/shora_fs.hpp).
-No history command, ioctl, daemon timer or FUSE view is assigned.
-The ordinary mount refuses Format 4.
+The [ordinary mount and CLI](../shorafs.md#version-history) support
+the durable write path, automatic sampling and administrator commands.
+Old versions have no entries in the mounted namespace.
 
 ## Recommendation
 
@@ -39,9 +40,8 @@ ID and still refers to P. Stop before wrap. GC, repair and catalogue
 edits advance the transaction without producing file versions.
 
 Start with an hourly sample while active, skipping unchanged intervals.
-Record wall time and ID. Offer exact IDs and a time search returning the
-actual sampled point at or before the request. Show gaps and clock
-ambiguity. Require an explicit ID for promotion. Never interpolate.
+Record wall time and ID. Use exact IDs for lookup and promotion.
+Wall times can repeat or go backwards. Defer time search.
 A manual point restarts the interval. A private keep of the head
 leaves the sampling clock alone so activity outside its scope cannot
 lose a scheduled point. A sample drains pending writes, records the
@@ -150,9 +150,9 @@ numbers as identity. A file deleted before P stays absent. A file
 created and deleted between points has no sampled name.
 
 * List points, then resolve each component of an old absolute path in
-  that point's checked parent/name map. Also search a path across the
-  catalogue and return matching point and inode IDs. Renaming a
-  directory changes one parent edge for its descendants. Save both
+  that point's checked parent/name map. Defer cross-point search.
+  Renaming a directory changes one parent edge for its descendants.
+  Save both
   victims of exchange, and the replaced target and both parents of a
   rename in the same edit as the name switch. Recreating a name issues
   a different ID. Validate unique names, types, connectivity and cycles.
@@ -186,17 +186,13 @@ created and deleted between points has no sampled name.
   or retry through a newer mapping. Only known holes read as zeros.
   The unit of failure is the independently verifiable slice. A bad
   whole CRC makes its entire visible range unavailable.
-  List a file as complete after full verification, partial for some
-  loss, gone if all data ranges are lost. Empty and all-hole files
-  are complete. An evicted point is unavailable as a whole (ESTALE).
-  Distinguish unchecked, excluded and corrupt metadata from verified
-  results. Status is as of the scan. Recheck on every read.
-* Restore by copying into a new file or a writable current file.
-  Prefer a private temporary file, verified reads, ordinary writes,
-  fsync, rename and directory sync. Stop on gaps before replacement.
-  Direct copy to an existing inode can leave a written prefix on error.
-  Recheck the source between chunks or keep it first. There is no
-  alias to old storage.
+  Only a full verification can report a complete file. Empty and
+  all-hole files are complete. An evicted point is unavailable as a
+  whole (ESTALE). Status is as of the scan. Recheck on every read.
+* Copy out to a new file only. Use a private temporary file, verified
+  reads, ordinary writes, fsync, rename without replacement and directory
+  sync. Recheck the source between chunks. Expiry, release or loss
+  can stop a copy before publication. Restore in place is out of scope.
 
 ## Keep and release
 
@@ -343,12 +339,18 @@ before publication. Freed pairs remain well formed below high water.
 
 The caller serializes the trusted administrator API with all live
 operations. Use `mode::format`, version 4 and optional `history_options`.
-`sample(now_ns)` takes a manual point. `sample_if_due(now_ns)` uses
-signed Unix nanoseconds. It skips backwards time, unchanged intervals
-and a full arena with no point to evict. A manual cut restarts the
-period. No catch-up samples. Both calls return only after the array
-barrier. Deferred file windows are refused. The existing log fence
-and logged session require Format 3.
+`sample(now_ns)` takes a manual point. `sample_if_due(now_ns, elapsed_ns)`
+uses signed Unix nanoseconds and an optional elapsed interval. The
+writable mount checks the persisted wall-time deadline under the
+foreground guard. A backwards clock could postpone it indefinitely.
+Also allow one period of CLOCK_BOOTTIME since mount or the last point,
+including suspend. Skip unchanged intervals and a full arena with no
+disposable slots. No catch-up series. A manual cut restarts the period.
+A point needs a metadata edit and the array barrier. Neither a timer
+check nor a cut walks the namespace or verifies file contents. Stop
+scheduling on FUSE DESTROY or loop exit before unmount cleanup.
+Deferred file windows are refused. The existing log fence and logged
+session require Format 3.
 
 `list_points()` returns ascending volume-local IDs and wall times.
 `open_point(id)` borrows the filesystem and checks expiration on
@@ -562,11 +564,14 @@ traces before enabling it by default.
 ## Recovery, policy and operations
 
 **Privacy.** Deleted content can remain readable. Warn at mkfs
-and expose history status on mount. Make enumeration, reads, keeps,
-purge and policy administrative initially. Check historical path
-search and read permissions too. Never grant access based on owning
-the replacement path. Enforce ordinary destination permissions on
-restore. Keep history outside the live name tree.
+and expose history accounting on mount. Require UID 0 for the offline
+reader and every [history ioctl](../../include/tau/shora/fs/control.hpp)
+on the mount root. File ownership confers no access. One reply carries
+up to 12 KiB. Revalidate each read under the guard. A second oversized
+report supersedes an unfinished report and its cursor returns ESTALE.
+Keep history outside the live name tree.
+
+The following privacy controls are future work.
 
 * A persistent volume switch stops sampling and new keeps. Existing
   keeps remain protected until released. A per-inode exclusion
@@ -694,7 +699,25 @@ or without a point. Without a point no history slots were allocated.
 Format 4 adds 73 context bytes. This warm tail-only case says nothing
 about boundary reads, media bytes, wide edits or checkpoint frequency.
 
-The [records test](../../tests/fs/history_test.cpp) times the first
+The same [records test](../../tests/fs/history_test.cpp) times the
+first edit of 256 short names on a fresh simulated v9 mirror per row
+and column. It uses 384 arena pages, a 16 KiB stripe unit and aligned
+4 KiB writes. Create starts empty. The other rows start with one page
+per file. Times in µs are medians of five release run medians on a
+shared host. Exclude setup, sampling and sync.
+
+| Operation | Format 3 | Format 4, no point | Format 4, one point |
+|---|---:|---:|---:|
+| Create | 1.556 | 1.387 | 1.380 |
+| Overwrite | 4.381 | 4.661 | 8.046 |
+| Append | 4.641 | 5.144 | 6.790 |
+| Unlink | 1.317 | 1.569 | 4.314 |
+
+The 256 creates share a single prior parent image. Unlink after a
+point also retains the old file metadata and mapping for each name.
+These library times exclude FUSE and physical media.
+
+A separate measurement in the records test times the first
 aligned 4 KiB overwrite on each of 256 different files. Use 1,000
 files on a simulated v9 mirror, 16 KiB stripe unit, 2,048 arena pages
 and a 32,000-slot cache. Each round starts at the stated slot count,
@@ -718,9 +741,12 @@ the live tree and device work. They imply no latency bound.
 Run `python3 tests/integration/shorafs-version-history.py BIN` with
 `shora`, `shorafs` and `shora_test_history` in BIN. The
 [fixture](../../tests/integration/shorafs-version-history.py) checks
-Format 4 keep, release, restart, checker and mount refusal on
-disposable members, then mounts Format 3 for overwrite, GC, space
-accounting and recovery. Use `--offline` to skip the live mounts.
+keeps, restart, checker and option refusals on disposable members.
+Use UID 0 for both mounted formats, concurrent points, four random
+daemon kills and disk exhaustion with and without a keep. Compare every
+surviving cut against independent copies bounded by the writes racing
+its request. Use `--offline` for the library and CLI only or `--dispatch`
+with `shorafs_dispatch` to send libfuse packets without mounting.
 
 | Stage | Exit test |
 |---|---|
@@ -729,7 +755,7 @@ accounting and recovery. Use `--offline` to skip the live mounts.
 | 3. Sample and undo on a private library writer | Cut every split, metadata edit, orphan transition, shadow batch and eviction. Compare path and data after recovery. |
 | 4. Keep, release and accounting | Cut before and after acknowledgements. Exercise partial promotion, exhaustion, optional quota and release with zero free slots. |
 | 5. GC and administration | Extend GC and fsck fault matrices through packed moves, audit restart, reset, reuse, growth, member loss and repair. Cross torn and dropped writes with volatile-cache policies. |
-| 6. Mounted views and restore | Race reads against reset and revocation. Test EROFS, denied paths, purge, exact EIO, copy-out and crash recovery. Measure metadata traffic and sync tails against history off. |
+| 6. Mount and administrator commands | Race reads against reset and release. Test EROFS, EPERM, exact EIO, copy-out and crash recovery. Measure metadata traffic and sync tails against history off. |
 
 ### Owner decisions
 
