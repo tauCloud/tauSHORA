@@ -137,6 +137,8 @@ void file_zoned_retire_tests();
 void native_power_cut_policies();
 void four_member_power_cuts();
 void shorafs_tests();
+void shorafs_whole_tests();
+void shorafs_whole_run(int argc, char** argv);
 void shorafs_posix_tests();
 void shorafs_cut_tests();
 void shorafs_sync_tests();

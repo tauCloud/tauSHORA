@@ -715,6 +715,9 @@ python3 tests/integration/shorafs-log-dispatch.py "$bin" --bench
 Use `--case namespace`, `--case background_commit`, `--case crashes`, `--case pressure` or
 `--case layouts` to split the log packet tests.
 
+[Random sequences](shorafs-model.md) of all operations with power cuts
+compare every format with an independent model.
+
 Without a mount, use `--offline` on the history fixture for the
 read-only CLI and checker. Use `--dispatch` on the history and kernel
 cache tests with the `shorafs_dispatch` target for libfuse over pipes.

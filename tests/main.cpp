@@ -39,6 +39,11 @@ int main(int argc, char** argv)
 #endif
     try
     {
+        if (argc > 1 && std::string_view(argv[1]) == "--whole")
+        {
+            shorafs_whole_run(argc, argv);
+            return 0;
+        }
         const std::vector<std::pair<const char*, std::function<void()>>> cases{
             {"pool balance faults mirror complete", [] { pool_balance_faults(0, false); }},
             {"pool balance faults mirror cancel", [] { pool_balance_faults(0, true); }},
@@ -185,6 +190,7 @@ int main(int argc, char** argv)
             {"native power-cut policies", native_power_cut_policies},
             {"four-member software cuts", four_member_power_cuts},
             {"shoraFS transactions", shorafs_tests},
+            {"shoraFS whole model", shorafs_whole_tests},
             {"shoraFS POSIX", shorafs_posix_tests},
             {"shoraFS cuts", shorafs_cut_tests},
             {"shoraFS sync commands", shorafs_sync_tests},
