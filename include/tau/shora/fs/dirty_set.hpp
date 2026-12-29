@@ -1,0 +1,115 @@
+#pragma once
+
+#include <tau/shora/base/base.hpp>
+
+#include <compare>
+#include <memory>
+
+namespace tau::shora
+{
+// One serialized, committed view per binding. The owner supplies times in
+// milliseconds and complete transactions in LSN order, including copies.
+class dirty_set
+{
+public:
+    static constexpr std::uint64_t page_size = 4_KiB;
+
+    struct key
+    {
+        std::uint64_t ino = 0;
+        std::uint64_t offset = 0;
+        auto operator<=>(const key&) const = default;
+    };
+
+    struct page
+    {
+        key id{};
+        std::uint64_t lsn = 0;
+        std::uint64_t user_lsn = 0;
+        std::uint64_t first_ms = 0;
+        std::uint64_t last_ms = 0;
+        std::uint32_t rewrites = 0;
+        bool hot = false;
+
+        bool operator==(const page&) const = default;
+    };
+
+    struct interval
+    {
+        std::uint64_t ino = 0;
+        std::uint64_t begin = 0;
+        std::uint64_t end = 0;
+        auto operator<=>(const interval&) const = default;
+    };
+
+    struct policy
+    {
+        std::uint64_t batch_ms = 1000;
+        std::uint64_t promote_ms = 10000;
+        std::uint64_t decay_ms = 60000;
+        std::uint64_t idle_ms = 60000;
+        std::uint64_t max_age_ms = 1800000;
+        std::uint32_t promote_rewrites = 1;
+        bool retain_hot = true;
+        unsigned low_percent = 50;
+        unsigned high_percent = 70;
+        unsigned critical_percent = 85;
+        std::size_t stripe_pages = 32;
+        std::size_t ticket_pages = 256;
+        std::size_t prefix_pages = 2048;
+        std::size_t pin_intervals = 128;
+        std::size_t pinned_pages = UINT32_MAX;
+    };
+
+    struct request
+    {
+        // Last LSN of the oldest segment, or another whole-frame prefix.
+        std::uint64_t through = 0;
+        std::uint64_t now_ms = 0;
+        unsigned ring_percent = 0;
+        unsigned reserved_percent = 0;
+        std::size_t tail_pages = 0; // already occupied
+        bool sweep = false;
+        bool drain = false;
+        bool clock_uncertain = false;
+    };
+
+    struct pack
+    {
+        bool cleaning = false;
+        // Zero means wait. Otherwise every live page through this LSN
+        // appears exactly once, even on a carry-only or metadata turn.
+        std::uint64_t through = 0;
+        std::vector<page> write;
+        std::vector<page> carry;
+    };
+
+    explicit dirty_set(std::size_t capacity);
+    dirty_set(std::size_t capacity, const policy& options);
+    ~dirty_set();
+
+    std::size_t size() const;
+    std::size_t pinned_pages() const;
+    std::optional<page> find(key id, std::uint64_t now_ms) const;
+
+    // Supply the recorded first dirty time when replay starts mid-life.
+    void write(key id, std::uint64_t lsn, std::uint64_t now_ms, std::optional<std::uint64_t> first_ms = {});
+    bool carry(key id, std::uint64_t source_lsn, std::uint64_t copy_lsn);
+    // After durable placement, or invalidation by a truncate or deletion.
+    bool erase(key id, std::uint64_t source_lsn);
+
+    // Half-open byte ranges rounded out. UINT64_MAX extends through future EOF.
+    void pin(key start, std::uint64_t length = UINT64_MAX);
+    void unpin(key start, std::uint64_t length = UINT64_MAX);
+    bool pinned(key id) const;
+    std::span<const interval> pins() const;
+
+    // Updates hysteresis only. A sweep requests progress even without a
+    // ready stripe. Recheck LSNs and pins under the sequencer before use.
+    pack select(const request& turn);
+
+private:
+    struct implementation;
+    std::unique_ptr<implementation> impl_;
+};
+} // namespace tau::shora

@@ -175,6 +175,7 @@ int main(int argc, char** argv)
             {"shoraFS cuts", shorafs_cut_tests},
             {"shoraFS GC and cache", shorafs_gc_tests},
             {"shoraFS staging", shorafs_staging_tests},
+            {"shoraFS dirty set", shorafs_dirty_set_tests},
             {"shoraFS recent writes", shorafs_recent_write_tests},
             {"shoraFS read ahead", fs_read_ahead_tests},
             {"shoraFS attributes", filesystem_attributes},
