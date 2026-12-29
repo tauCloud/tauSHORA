@@ -484,6 +484,8 @@ def layout_reads(directory, layout):
             require(result.returncode > 0 and not point.is_mount(), "invalid layout read option accepted")
 
         reject("mount", "files", point, flag)
+        reject("mount", "files", point, "--pipeline-writes", "--defer-band-close")
+        reject("check", "files", "--no-defer-band-close")
         subprocess.run([fs, "upgrade", "files", *members], check=True)
         reject("mount", "files", point, flag, flag)
         reject("mount", "files", point, other)
@@ -492,7 +494,8 @@ def layout_reads(directory, layout):
         reject("check", "files", flag)
         expected = b"".join(bytes([i]) * 4096 for i in range(256))
         file = point / "data"
-        for i, flags in enumerate((["--workers", "4", "--parallel-reads"], ["--read-only", "--read-ahead", "65536"])):
+        for i, flags in enumerate((["--workers", "4", "--parallel-reads", "--pipeline-writes"],
+                                   ["--read-only", "--read-ahead", "65536"])):
             log = root / f"{layout}-{i}"
             with log.open("xb") as out, mounted(fs, members, point, flag, *flags, stats=out):
                 if not i:
@@ -508,6 +511,8 @@ def layout_reads(directory, layout):
                         off = (stripe ^ 1) * step
                         require(os.pread(handle.fileno(), step, off) == expected[off:off + step], "reordered read")
             counts = json.loads(log.read_text().splitlines()[-1])
+            require(counts["band_close_auto"] == counts["immediate_band_close"] == 1
+                    and "defer_band_close" not in counts, "file members changed CLOSE default")
             require(counts.get(flag[2:].replace("-", "_")) == 1 and other[2:].replace("-", "_") not in counts,
                     "unexpected layout read policy")
         # The first file occupies 1 MiB of an 8 MiB logical zone. A 6 MiB
@@ -522,6 +527,8 @@ def layout_reads(directory, layout):
                     require(handle.write(buf) == len(expected), "short boundary append")
                 os.fsync(handle.fileno())
         counts = json.loads(log.read_text().splitlines()[-1])
+        require(counts["defer_band_close"] == 1 and counts["band_close_auto"] == 0,
+                "explicit deferred CLOSE on file members")
         require(counts["align_append_window"] == 1 and counts["append_window_bytes"] == 6 * len(expected)
                 and counts["append_bytes"] == 8 * len(expected) and 3 <= counts["append_batches"] <= 8,
                 f"unexpected {layout} aligned append stats {counts['append_bytes']} / {counts['append_batches']}")

@@ -1,9 +1,11 @@
 #include <tau/shora/fs/shora_fs.hpp>
 #include <tau/shora/io/engine.hpp>
+#include "../../apps/shorafs/band_close.hpp"
 #include "../support/cases.hpp"
 #include "../support/v9.hpp"
 
 #include <future>
+#include <sstream>
 
 namespace tau::shora::test
 {
@@ -558,28 +560,41 @@ void retained_band()
             auto z = array->report_volume_zone("v", index);
             array->write_volume("v", z.wp, bytes, lease, &edit, default_stripe_verification, fua);
         };
+        const auto exhausted = [&](unsigned index)
+        {
+            try
+            {
+                write(index);
+            }
+            catch (const error& e)
+            {
+                return e.code == errc::resource && !array->poisoned();
+            }
+            return false;
+        };
         write(0);
         opened(rig, limit == 4);
         rejects([&] { array->write_volume("v", 0, bytes, {}, &edit); });
         rejects([&] { array->write_volume("v", 0, bytes, lease, &edit); });
+        opened(rig, limit == 4);
         write(0);
         opened(rig, limit == 4);
         write(1);
         opened(rig, limit == 4);
         if (limit == 2)
         {
-            rejects([&] { write(2); });
+            check(exhausted(2), "no physical headroom still charges logical opens");
             array->flush();
             continue;
         }
         write(2);
-        rejects([&] { write(3); });
+        check(exhausted(3), "logical open budget exhausted");
         array->manage_volume("v", 0, zone_op::close, lease);
         write(3);
         opened(rig, 1);
         array->manage_volume("v", 3, zone_op::close, lease);
         opened(rig, 0);
-        rejects([&] { write(4); });
+        check(exhausted(4), "closed zones still charge the active budget");
         write(3);
         array->manage_volume("v", 3, zone_op::reset, lease);
         opened(rig, 0);
@@ -831,12 +846,91 @@ byte_buffer stage_pages(shora_fs& fs, std::uint64_t ino, byte_buffer expected, u
 }
 
 // No RESET, OPEN or FINISH commands in these small, partially filled bands.
-std::size_t pack_closes(const v9_rig& rig, std::size_t first)
+std::size_t member_closes(const v9_rig& rig, std::size_t first)
 {
     return std::ranges::count_if(
         std::span(rig.metadata.scheduler->trace).subspan(first),
         [](const auto& s) { return s.ends_with(":zone-management"); }
     );
+}
+
+void mount_band_close()
+{
+    using cli::band_close_mode;
+    using cli::band_close_policy;
+    const auto fallback = [](bool pipeline, unsigned format, unsigned native)
+    {
+        band_close_policy policy;
+        policy.resolve(true, pipeline, format, native);
+        check(!policy.deferred, "ineligible Linux mount kept immediate CLOSE");
+        policy.requested = band_close_mode::deferred;
+        rejects([&] { policy.resolve(true, pipeline, format, native); });
+    };
+    fallback(false, 3, 9);
+    fallback(true, 2, 9);
+    fallback(true, 3, 8);
+    if (per_request_durability)
+    {
+        fallback(true, 3, 9);
+        return;
+    }
+
+    // Three full-stripe appends fit in one band. With no other writer
+    // or timer, only sync can end the deferred stream.
+    byte_buffer data(3_MiB);
+    for (unsigned i = 0; i < 3; ++i)
+    {
+        std::ranges::fill(std::span(data).subspan(i * 1_MiB, 1_MiB), static_cast<std::uint8_t>(i + 1));
+    }
+    auto run = [&](bool physical, band_close_mode request, bool defer)
+    {
+        v9_rig rig({raid_layout::raid10, 4}, 12, 256_MiB, {4096, 1024, 1024, 4, 8});
+        auto array = rig.create(8);
+        array->create_volume("v", 8);
+        shora_fs fs(*array, "v", mode::format, 0, 3);
+        band_close_policy policy{request};
+        policy.resolve(physical, true, fs.format_version(), array->format_version());
+        std::ostringstream report;
+        policy.append(report);
+        const std::string field = defer ? R"(,"defer_band_close":1)" : R"(,"immediate_band_close":1)";
+        check(
+            report.str() == field + R"(,"band_close_auto":)" + (request == band_close_mode::automatic ? "1" : "0"),
+            "wrong mount CLOSE policy"
+        );
+        fs.enable_append_batching(true, 0, policy.deferred);
+        const auto ino = fs.create("probe").ino;
+        fs.sync();
+        const auto& trace = rig.metadata.scheduler->trace;
+        const auto first = trace.size();
+        for (std::size_t offset = 0; offset < data.size(); offset += 1_MiB)
+        {
+            fs.write(ino, offset, std::span(data).subspan(offset, 1_MiB));
+        }
+        check(member_closes(rig, first) == (defer ? 0U : 12U), "CLOSE during appends");
+        const auto sync = trace.size();
+        fs.sync();
+        check(member_closes(rig, first) == (defer ? 4U : 12U), "CLOSE after sync");
+        const auto flush = sync + (defer ? 4 : 0);
+        for (unsigned i = 0; i < 4; ++i)
+        {
+            check(!defer || trace.at(sync + i).ends_with(":zone-management"), "CLOSE before data flush");
+            check(trace.at(flush + i).ends_with(":flush"), "flush every member");
+            check(
+                std::ranges::count(rig.media[i]->zones, zone_state::closed, &physical_zone::state) == 1,
+                "sync closed the partial band on each member"
+            );
+        }
+        check(trace.at(flush + 4).find(":fua:") != std::string::npos, "journal FUA follows data flush");
+        auto cut = rig.fork(power_cut_policy::drop_all);
+        auto restart = cut.open(false, cold());
+        shora_fs recovered(*restart, "v", mode::check);
+        check(recovered.read(ino, 0, data.size()) == data, "cold pipeline contents");
+    };
+    run(true, band_close_mode::automatic, true);
+    run(true, band_close_mode::immediate, false);
+    run(true, band_close_mode::deferred, true);
+    run(false, band_close_mode::automatic, false);
+    run(false, band_close_mode::deferred, true);
 }
 
 // One worker turn followed by a sync drain. Drop both staging devices
@@ -866,11 +960,11 @@ void packed_band()
         {
             check(fs.writeback_step(), "first proactive drain");
             check(fs.staging_stats().packed_runs == (scattered ? 1U : 0U), "only scattered ranges are packed");
-            check(pack_closes(rig, first) == (scattered && defer ? 0U : 4U), "worker CLOSE policy");
+            check(member_closes(rig, first) == (scattered && defer ? 0U : 4U), "worker CLOSE policy");
         }
         fs.sync();
         auto cut = rig.fork(power_cut_policy::drop_all);
-        check(pack_closes(rig, first) == 4 * closes, "CLOSE count after drain");
+        check(member_closes(rig, first) == 4 * closes, "CLOSE count after drain");
         const auto stats = fs.staging_stats();
         check(!stats.dirty && stats.packed_ranges == (scattered ? pages : 0), "complete packed drain");
         for (const auto& missing : checksum_losses(config))
@@ -950,7 +1044,7 @@ void packed_cuts()
             return std::size_t{};
         }
         check(!fault, "packed fault did not fire");
-        check(pack_closes(rig, first) == 4, "one deferred CLOSE per drive");
+        check(member_closes(rig, first) == 4, "one deferred CLOSE per drive");
         return scheduler.events - first;
     };
     v9_rig control(base);
@@ -1060,6 +1154,7 @@ void retained_cuts()
 
 void shorafs_v9_tests()
 {
+    mount_band_close();
     overlap_windows(false);
     overlap_windows(true);
     if (!per_request_durability)

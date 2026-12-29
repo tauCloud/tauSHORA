@@ -71,6 +71,9 @@ The four modes ran once in order. Each row adds to the preceding row.
 | Group | [`--append-window-mib 8 --align-append-window`](shorafs-append-groups.md) |
 | Fair | [`--fair-requests`](s6-fair-requests.md) |
 
+On current builds pass `--no-defer-band-close` for Base only.
+The original build used immediate CLOSE by default.
+
 fio 3.39 ran one direct libaio job at a time with no ramp. Each file
 received a full sequential write with end sync, a full sequential
 read (1 MiB, QD16), then 30 seconds each of random read and write

@@ -30,6 +30,11 @@ member intervals include the ramp.
 | defer | Enable deferred band close only |
 | group | Defer close, fair admission, parallel reads, nearby mirror reads on RAID10 and grouped appends up to 8 MiB (6 MiB on RAID5). T1 also admits recent writes and caches staged tree edits |
 
+The `explicit-close` profile passes `--no-defer-band-close` for base and
+`--defer-band-close` for defer and group. Older records have no profile
+field and used the old immediate default for base. The verifier checks
+each set against its own flags and rejects mixed profiles.
+
 The two stacks are HDD only and T1 with 767 clean slots and two
 16 MiB stages on tmpfs. Both use a 256 KiB file cache, a 4 MiB
 split cache and 1,024 index cache pages. The defer pair isolates a

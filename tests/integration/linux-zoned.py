@@ -182,6 +182,12 @@ def main():
         from shorafs import mounted, require
         fs = args.shorafs_only.resolve(strict=True)
 
+        def close_policy(counts, deferred, automatic):
+            require(counts["band_close_auto"] == int(automatic)
+                    and counts.get("defer_band_close") == (1 if deferred else None)
+                    and counts.get("immediate_band_close") == (None if deferred else 1),
+                    "wrong member CLOSE policy")
+
         def device_sample(sample, previous=None):
             require(set(sample) == {"begin_ns", "inputs", "end_ns"} and
                     0 < sample["begin_ns"] <= sample["end_ns"] and len(sample["inputs"]) == 4,
@@ -220,8 +226,11 @@ def main():
                 tier = Path(work) / "clean"
                 run("cache-file-create", tier, 128)
                 close = ["--defer-band-close"]
+                immediate = ["--no-defer-band-close"]
                 pipeline = ["--pipeline-writes"]
-                invalid = [close, close * 2 + pipeline, close + pipeline + ["--read-only"]]
+                invalid = [close, close + ["--batch-appends"], close + pipeline + ["--read-only"],
+                           close * 2 + pipeline, immediate * 2 + pipeline,
+                           close + immediate + pipeline, immediate + close + pipeline]
                 if version == 8:
                     invalid.append(close + pipeline)
                 for flags in invalid:
@@ -229,8 +238,6 @@ def main():
                                               capture_output=True, timeout=15)
                     require(rejected.returncode == 1 and b"--defer-band-close" in rejected.stderr
                             and not point.is_mount(), "invalid deferred CLOSE accepted")
-                if version == 9:
-                    pipeline += close
                 for flags in (["--member-stats"], ["--linux", "--member-stats", "--member-stats"]):
                     bad = subprocess.run([fs, "mount", "files", point, *flags, *members],
                                          capture_output=True, timeout=15)
@@ -257,6 +264,11 @@ def main():
                                 require(output.write(buf) == len(buf), "short deferred-CLOSE append")
                                 expected.extend(buf[:])
                             os.fsync(output.fileno())
+                            if layout == "raid10":
+                                synced = device_sample(snapshot(), opening)
+                                for start, end in zip(opening["inputs"], synced["inputs"]):
+                                    require(end["zone_close"]["calls"] - start["zone_close"]["calls"] == 1,
+                                            "expected one CLOSE per member through sync")
                     else:
                         file.write_bytes(expected)
                     conflict = subprocess.run([fs, "check", "files", "--linux", *members], capture_output=True)
@@ -285,10 +297,10 @@ def main():
                     spool.unlink()
                 members.reverse()
                 subprocess.run([fs, "check", "files", "--linux", *members], check=True)
-                parallel = [*pipeline, "--workers", "4", "--parallel-reads", "--request-stats"] if version == 9 else []
+                parallel = ["--workers", "4", "--parallel-reads", "--request-stats"] if version == 9 else []
                 report = Path(work) / "read.log"
                 with report.open("xb") as log, mounted(fs, members, point, "--linux", "--member-stats",
-                                                       *parallel, stats=log):
+                                                       *pipeline, *parallel, stats=log):
                     if parallel:
                         with file.open("rb", buffering=0) as src, ThreadPoolExecutor(4) as pool:
                             offsets = range(1048576, 3 * 1048576, 65536)
@@ -299,19 +311,26 @@ def main():
                     require(data[4096:] == expected[4096:] and data[:4096] in (expected[:4096], b"z" * 4096),
                             "committed bytes lost without T1")
                 counts = json.loads(report.read_text().splitlines()[-1])
+                close_policy(counts, version == 9, True)
                 reads = device_sample(counts["member_io"])
                 require(any(m["data_read"]["bytes"] for m in reads["inputs"]), "no Linux reads measured")
                 if parallel:
-                    require(counts["defer_band_close"] == 1 and "append_window_bytes" not in counts,
-                            "wrong deferred CLOSE settings")
+                    require("append_window_bytes" not in counts, "unexpected append window")
                     require(counts["request_read_hints"] > 0 and counts["request_read_errors"] == 0,
                             "no successful Linux hint path")
-                if version == 9 and layout == "raid10":
+                if version == 9:
+                    for flags, deferred, automatic in (([], False, True), (pipeline + immediate, False, False),
+                                                       (pipeline + close, True, False)):
+                        with report.open("wb") as log, mounted(fs, members, point, "--linux", *flags, stats=log):
+                            require(file.read_bytes() == data, "changed data across CLOSE policies")
+                        close_policy(json.loads(report.read_text().splitlines()[-1]), deferred, automatic)
                     readonly = Path(work) / "ro.log"
                     with readonly.open("xb") as log, mounted(fs, members, point, "--linux", "--read-only",
                                                             "--member-stats", stats=log):
                         require(file.read_bytes() == data, "changed member timing readback")
-                    ro = device_sample(json.loads(readonly.read_text().splitlines()[-1])["member_io"])
+                    counts = json.loads(readonly.read_text().splitlines()[-1])
+                    close_policy(counts, False, True)
+                    ro = device_sample(counts["member_io"])
                     require(any(m["data_read"]["bytes"] for m in ro["inputs"]) and
                             all(not m[op]["calls"] for m in ro["inputs"] for op in
                                 ("metadata_write", "metadata_fua", "data_write", "data_fua", "zone_reset")),

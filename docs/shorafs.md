@@ -203,12 +203,16 @@ Two independent controls for writable Format 3 require `--pipeline-writes`.
 appends in a 2 to 8 MiB window. Adding
 [`--align-append-window`](shorafs-append-groups.md#ending-a-window-on-a-zone-or-stripe-boundary)
 can end a group early at a request boundary. It requires an explicit
-window and reports `align_append_window` when enabled. With native v9,
-[`--defer-band-close`](shorafs-band-close.md) can keep the last band
-open between requests. These options default to off. On clean unmount the daemon
-reports `append_window_bytes` and `defer_band_close` only for enabled
-options. Check `append_batches` and `append_bytes` to see how much data
-actually used grouping.
+window and reports `align_append_window` when enabled. Grouping is off
+by default. The daemon reports `append_window_bytes` only with a window.
+Check `append_batches` and `append_bytes` to see how much data used grouping.
+
+On writable Format 3 mounts over native v9, `--linux --pipeline-writes`
+enables [deferred member CLOSE](shorafs-band-close.md) by default.
+Use `--no-defer-band-close` for the previous schedule. File members
+default to immediate CLOSE. An explicit `--defer-band-close` works on
+either adapter and requires a writable Format 3 pipeline on native v9.
+Check sync for delayed CLOSE errors.
 
 ### Checkpoints and GC
 

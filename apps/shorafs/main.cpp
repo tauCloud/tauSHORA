@@ -10,6 +10,7 @@
 #include <tau/shora/io/engine.hpp>
 #include "admin.hpp"
 #include "attributes.hpp"
+#include "band_close.hpp"
 #include "fair_requests.hpp"
 #include "file_refs.hpp"
 #include "member_stats.hpp"
@@ -35,6 +36,7 @@ namespace
 {
 using namespace tau::shora;
 
+using cli::band_close_mode;
 using cli::monotonic_ns;
 
 struct mount_state
@@ -1076,6 +1078,7 @@ zoned_file_set open_members(
 
 struct frontend_options
 {
+    cli::band_close_policy band_close;
     bool trace = false;
     bool parallel_reads = false;
     bool retain_read_hints = false;
@@ -1095,6 +1098,7 @@ void begin_report(const frontend_options& frontend)
 {
     std::ostringstream out;
     out << R"({"workers":)" << frontend.workers;
+    frontend.band_close.append(out);
     if (frontend.uring_depth)
     {
         out << R"(,"fuse_uring_depth":)" << frontend.uring_depth;
@@ -1278,7 +1282,6 @@ int main(int argc, char** argv)
         bool merge_flushes = false;
         bool batch_appends = false;
         bool pipeline = false;
-        bool defer_band_close = false;
         bool align_window = false;
         std::size_t append_window = 0;
         bool pace_resets = false;
@@ -1367,10 +1370,15 @@ int main(int argc, char** argv)
                 batch_appends = true;
                 pipeline = pipeline || option == "--pipeline-writes";
             }
-            else if (op == "mount" && option == "--defer-band-close")
+            else if (option == "--defer-band-close" || option == "--no-defer-band-close")
             {
-                require(!defer_band_close, errc::invalid, "duplicate --defer-band-close");
-                defer_band_close = true;
+                require(
+                    frontend.band_close.requested == band_close_mode::automatic,
+                    errc::invalid,
+                    "specify only one of --defer-band-close and --no-defer-band-close"
+                );
+                frontend.band_close.requested =
+                    option == "--defer-band-close" ? band_close_mode::deferred : band_close_mode::immediate;
             }
             else if (op == "mount" && option == "--align-append-window")
             {
@@ -1573,8 +1581,9 @@ int main(int argc, char** argv)
             errc::invalid,
             "both --fair-requests and --adaptive-requests require --workers 2..32"
         );
+        const bool writable_pipeline = op == "mount" && pipeline && !read_only;
         require(
-            !defer_band_close || (pipeline && !read_only),
+            frontend.band_close.requested != band_close_mode::deferred || writable_pipeline,
             errc::invalid,
             "--defer-band-close requires writable --pipeline-writes"
         );
@@ -1649,7 +1658,8 @@ int main(int argc, char** argv)
             "[--gc-audit-nodes N] [--checkpoint-page-target N] "
             "[--stripe-stage "
             "NEW_FILE BYTES] "
-            "[--batch-appends|--pipeline-writes [--append-window-mib N [--align-append-window]] [--defer-band-close]] "
+            "[--batch-appends|--pipeline-writes [--append-window-mib N [--align-append-window]]] "
+            "[--defer-band-close|--no-defer-band-close] "
             "[--tier-recent-writes] "
             "[--pace-resets] [--trace-requests] [--request-stats|--path-stats] [--member-stats] [--workers N] "
             "[--fuse-uring-depth "
@@ -1715,11 +1725,7 @@ int main(int argc, char** argv)
                 errc::invalid,
                 "--tier-recent-writes requires writable Format 3"
             );
-            require(
-                !defer_band_close || (version == 3 && source.format_version() == 9),
-                errc::invalid,
-                "--defer-band-close requires Format 3 on native v9"
-            );
+            frontend.band_close.resolve(physical, writable_pipeline, version, source.format_version());
             require(!append_window || version == 3, errc::invalid, "--append-window-mib requires writable Format 3");
             if (version == 1 || read_only)
             {
@@ -1828,7 +1834,7 @@ int main(int argc, char** argv)
                 }
                 if (batch_appends)
                 {
-                    fs.enable_append_batching(pipeline, append_window, defer_band_close, align_window);
+                    fs.enable_append_batching(pipeline, append_window, frontend.band_close.deferred, align_window);
                 }
                 if (frontend.members)
                 {
@@ -1845,10 +1851,6 @@ int main(int argc, char** argv)
                 if (checkpoint_pages)
                 {
                     std::cerr << R"(,"checkpoint_page_target":)" << checkpoint_pages;
-                }
-                if (defer_band_close)
-                {
-                    std::cerr << R"(,"defer_band_close":1)";
                 }
                 if (align_window)
                 {

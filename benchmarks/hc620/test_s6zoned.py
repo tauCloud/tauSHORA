@@ -31,6 +31,7 @@ class Zoned(unittest.TestCase):
             self.assertEqual("--nearby-mirror-reads" in flags, mode == "group" and layout == "raid10")
             self.assertEqual("--stage-tree-cache" in flags, mode == "group" and stack.endswith("t1"))
             self.assertEqual("--defer-band-close" in flags, mode != "base")
+            self.assertEqual("--no-defer-band-close" in flags, mode == "base")
             if mode == "group":
                 window = flags[flags.index("--append-window-mib") + 1]
                 self.assertEqual(window, "6" if layout == "raid5" else "8")
@@ -55,6 +56,32 @@ class Zoned(unittest.TestCase):
                                  count)
         with self.assertRaisesRegex(RuntimeError, "three"):
             report.summary(rows)
+
+    def test_explicit_close(self):
+        root = Path(__file__).resolve().parents[1]
+        base = next(archive.records(root / "results" / "s6-zoned.jsonl.gz"))
+        key = [(base["layout"], base["stack"], "base", base["rep"])]
+        report.audit([base], key)
+        base["options"].append("--no-defer-band-close")
+        with self.assertRaises(RuntimeError):
+            report.audit([base], key)
+        base.update(profile="explicit-close")
+        base["stats"].update(band_close_auto=0, immediate_band_close=1)
+        report.audit([base], key)
+        group = deepcopy(self.smoke)
+        group.update(profile="explicit-close")
+        group["stats"].update(band_close_auto=0)
+        report.audit([group], self.expected)
+        with self.assertRaises(RuntimeError):
+            report.audit([group, self.smoke], self.expected * 2)
+        for change in (lambda r: r["options"].remove("--no-defer-band-close"),
+                       lambda r: r["stats"].update(band_close_auto=1),
+                       lambda r: r["stats"].update(defer_band_close=1),
+                       lambda r: r["stats"].pop("immediate_band_close")):
+            copy = deepcopy(base)
+            change(copy)
+            with self.subTest(change=change), self.assertRaises(RuntimeError):
+                report.audit([copy], key)
 
     def test_corruption(self):
         for change in (lambda r: r.update(cold_order=[0, 1, 2, 3]),

@@ -25,19 +25,31 @@ def selected(args):
 
 def audit(cases, expected):
     require(expected and len(cases) == len(expected), "wrong Linux trial count")
+    explicit = "profile" in cases[0]
+    fields = RECORD | {"profile"} if explicit else RECORD
     phases, devices = [], []
     for rec, key in zip(cases, expected, strict=True):
         layout, stack, mode, rep = key
-        require(rec.keys() == RECORD and type(rec["rep"]) is int
+        require(rec.keys() == fields and type(rec["rep"]) is int
                 and (rec["layout"], rec["stack"], rec["mode"], rec["rep"]) == key, "unexpected trial")
         flags = zoned.options(layout, stack, mode)
+        stats = rec["stats"].copy()
+        if explicit:
+            require(rec["profile"] == zoned.PROFILE and stats.get("band_close_auto") == 0,
+                    "wrong explicit CLOSE policy")
+            require(stats.get("immediate_band_close") == 1 if mode == "base" else "immediate_band_close" not in stats,
+                    "wrong immediate CLOSE setting")
+        else:
+            # The archived base runs predate both the opt-out and automatic selection.
+            require("band_close_auto" not in stats and "immediate_band_close" not in stats, "mixed CLOSE profiles")
+            if mode == "base":
+                flags.remove("--no-defer-band-close")
         require(rec["volume"] == zoned.volume(layout) and rec["options"] == flags, "wrong Linux configuration")
         require(rec["builds"].keys() == {"shora", "shorafs", "fio"} and all(map(report.digest, rec["builds"].values()))
                 and rec["kernel"] and all(rec[k] == cases[0][k] for k in ("builds", "kernel", "fio_version")),
                 "different binaries or kernel")
         evidence = {key: rec[key] for key in ("windows", "members", "stats")}
         rows = member.audit(evidence, sequence.NAMES)
-        stats = rec["stats"].copy()
         final = stats.pop("member_io")["inputs"]
         require(not any(op["failures"] for device in final for op in device.values()), "failed member attempts")
         require(stats["stage_tree_cache"] == int("--stage-tree-cache" in flags), "wrong edit cache")

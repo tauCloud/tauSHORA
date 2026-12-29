@@ -8,9 +8,24 @@ Deferring CLOSE reduced the phase to 0.278 s and the number of member
 CLOSE operations from 16,352 to 96. The three-round comparison used
 the original schedule throughout.
 
-Use `--pipeline-writes --defer-band-close` on a writable Format 3 mount
-over native v9. The default keeps the previous CLOSE schedule. This
-experiment needs no append window or additional payload buffer.
+## Mount policy
+
+With neither CLOSE flag, a writable `--linux --pipeline-writes` mount
+of Format 3 on native v9 defers member CLOSE. Other mounts, including
+file emulators, default to immediate CLOSE. The pipeline remains opt-in
+and requires a write-back build. Deferral needs no append window or
+additional payload buffer.
+
+Use `--no-defer-band-close` for the previous schedule. An explicit
+`--defer-band-close` accepts either adapter and fails without a writable
+Format 3 pipeline on native v9. Specify either flag at most once and
+never together.
+
+The exit report includes `defer_band_close` or `immediate_band_close`
+with value 1. `band_close_auto` is 1 when neither flag was given and
+0 for an explicit choice. These fields describe the mount policy.
+Individual tickets can still close immediately. Use
+[`--member-stats`](linux-member-timing.md) to count Linux member commands.
 
 ## Where a write waits
 
@@ -55,8 +70,9 @@ and member snapshots together to distinguish these costs.
   and journal or checkpoint publication. A concurrent later ticket may
   have taken over the band. FLUSH still covers its original completion
   cut. All member writes, checksums, FUA and flush semantics are unchanged.
-  A failed deferred CLOSE fails the operation that drains it and poisons
-  the array. A successful write alone offers no new durability guarantee.
+  A failed deferred CLOSE poisons the array and fails the operation
+  that drains it. The error can surface on a later write, fsync or
+  shutdown. A successful write alone offers no new durability guarantee.
 * Clean shutdown must call sync and close as usual. Destruction issues no
   extra I/O. Recovery uses the persisted mapping and physical write
   pointers with the existing remap rules. The slot is volatile.

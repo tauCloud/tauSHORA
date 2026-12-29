@@ -16,6 +16,7 @@ from s6member import MemberWindows
 import s6sequence as sequence
 
 MODES = ("base", "defer", "group")
+PROFILE = "explicit-close"
 ZONES = 24
 BLOCK = 4096
 
@@ -34,7 +35,9 @@ def options(layout, stack, mode):
     result = ["--linux", "--member-stats", *sequence.options(stack, profile)]
     if layout != "raid10" and "--nearby-mirror-reads" in result:
         result.remove("--nearby-mirror-reads")
-    if mode == "defer":
+    if mode == "base":
+        result.append("--no-defer-band-close")
+    elif mode == "defer":
         result.append("--defer-band-close")
     if mode == "group" and stack == candidate.T1:
         result.append("--stage-tree-cache")
@@ -111,7 +114,8 @@ def capture(cli, fs, scratch, layout, stack, mode, round_text, *, stripe_reads=F
         with guest.mounted(fs, cold, root / "mnt", ["--linux", "--read-only"], None) as path:
             after = guest.digest(path)
         require(data["before"] == after, "Linux remount mismatch")
-        record = dict(layout=layout, stack=stack, mode=mode, rep=rep, options=flags, volume=volume(layout),
+        record = dict(layout=layout, stack=stack, mode=mode, rep=rep, profile=PROFILE,
+                      options=flags, volume=volume(layout),
                       builds=builds, kernel=os.uname().release, fio_version=run("fio", "--version").strip(),
                       cold_order=cold_order, after=after, **data, **samples)
     print("S6R" if stripe_reads else "S6L", json.dumps(record, separators=(",", ":"), allow_nan=False), flush=True)
