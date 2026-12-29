@@ -466,7 +466,11 @@ For an unavailable checksum it holds the first checksum key of the stripe.
 `repairable` means the check found a verified source. Reconstructed shards must
 match their stored CRCs and agree with surviving redundancy. A conflict leaves
 the source uncertain. Independent checks continue after media errors. An
-unreadable subtree or suspected journal suffix can leave `complete` false.
+unreadable subtree can leave `complete` false. `interrupted` counts missing
+copies of the last transaction in a journal that no checkpoint has replaced
+since assembly, or remains of an unfinished one. A power cut leaves such
+traces, and damage there looks the same. They are listed but do not fail
+the scrub. Read errors, conflicting copies and earlier groups do.
 Assembly must succeed and no rebuild may be pending. The strict `scrub()` API
 throws after a failed pass. [Restartable scrub](rfcs/0009-native-scrub-and-relocation-jobs.md)
 checks each zone as it reaches it and checkpoints progress.

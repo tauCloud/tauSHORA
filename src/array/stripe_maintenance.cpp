@@ -10,7 +10,7 @@ byte_buffer stripe_array::encode_maintenance() const
     const auto& job = require_value(maintenance_, errc::invalid, "no native maintenance job");
     encoder e;
     e.string("tauSHORA-native-maintenance");
-    e.u32(3);
+    e.u32(4);
     e.u8(static_cast<std::uint8_t>(job.kind));
     e.u64(job.epoch);
     e.u32(job.zone);
@@ -24,6 +24,7 @@ byte_buffer stripe_array::encode_maintenance() const
         e.u64(report.repaired_zones);
         e.u64(report.repaired_shards);
         e.u64(report.failed_zones);
+        e.u64(report.interrupted);
         e.u8(report.complete);
         e.u64(report.stripes);
         e.u64(report.unrepairable);
@@ -51,7 +52,7 @@ byte_buffer stripe_array::encode_maintenance() const
 void stripe_array::decode_maintenance(decoder& d)
 {
     require(
-        d.string() == "tauSHORA-native-maintenance" && d.u32() == 3,
+        d.string() == "tauSHORA-native-maintenance" && d.u32() == 4,
         errc::unsupported,
         "unknown native maintenance annotation"
     );
@@ -69,6 +70,7 @@ void stripe_array::decode_maintenance(decoder& d)
         report.repaired_zones = d.u64();
         report.repaired_shards = d.u64();
         report.failed_zones = d.u64();
+        report.interrupted = d.u64();
         const auto complete = d.u8();
         require(complete <= 1, errc::corrupt, "invalid scrub coverage");
         report.complete = complete;
@@ -80,7 +82,8 @@ void stripe_array::decode_maintenance(decoder& d)
             report.errors = checked_add(report.errors, count);
         }
         require(
-            report.unrepairable <= report.errors && report.repaired_shards <= report.errors - report.unrepairable
+            report.interrupted <= report.counts[static_cast<std::size_t>(damage_kind::journal_copy)]
+                && report.unrepairable <= report.errors && report.repaired_shards <= report.errors - report.unrepairable
                 && report.repaired_zones <= job.zone && report.failed_zones <= job.zone - report.repaired_zones
                 && (job.repair_kib_per_second
                     || (!report.repaired_zones && !report.repaired_shards && !report.failed_zones)),

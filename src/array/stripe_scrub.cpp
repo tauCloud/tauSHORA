@@ -139,13 +139,22 @@ void stripe_array::scrub_journal(scrub_report& report) const
     std::vector<std::uint64_t> latest(devices_.size());
     std::vector<std::uint64_t> searched(devices_.size());
     std::vector<std::uint64_t> previous(devices_.size(), desc.next_lsn - 1);
+    // Each member receives a transaction in one write. Only the last one can
+    // be short on some members after a cut. A read error is never such a trace.
+    std::uint64_t recent = 0;
+    bool ended = false;
     for (auto lsn = desc.next_lsn; lsn < end; ++lsn)
     {
         std::optional<jf::group_header> source;
         byte_buffer payload;
         std::uint64_t size = 0;
         bool conflict = false;
+        bool unreadable = false;
         std::vector<std::uint32_t> bad;
+        if (std::exchange(ended, false))
+        {
+            recent = 0;
+        }
         for (std::uint32_t copy = 0; copy < desc.replicas.replicas; ++copy)
         {
             const auto m = value_or_throw(jf::replica_slot(lsn, copy, desc.replicas));
@@ -159,6 +168,7 @@ void stripe_array::scrub_journal(scrub_report& report) const
             for (pos = std::max(pos, offset); pos <= latest[m] && pos < desc.region_bytes; pos += jf::block_bytes)
             {
                 raw = try_or_none([&] { return read(pos, jf::block_bytes); });
+                unreadable |= !raw;
                 const auto h = raw ? jf::decode_header(*raw) : jf::decode_header({});
                 if (h && jf::check_header(*h, desc, m) && h->lsn >= lsn
                     && jf::group_bytes(h->payload_bytes) <= desc.region_bytes - pos)
@@ -187,6 +197,7 @@ void stripe_array::scrub_journal(scrub_report& report) const
                 const auto rest = try_or_none([&] { return read(offset + jf::block_bytes, bytes - jf::block_bytes); });
                 if (!rest)
                 {
+                    unreadable = true;
                     bad.push_back(m);
                     continue;
                 }
@@ -220,7 +231,9 @@ void stripe_array::scrub_journal(scrub_report& report) const
         for (auto m : bad)
         {
             report.add({damage_kind::journal_copy, m, source && !conflict, lsn});
+            recent += source && !conflict && !unreadable;
         }
+        ended = source && source->txn_end();
         for (std::uint32_t copy = 0; copy < desc.replicas.replicas; ++copy)
         {
             const auto m = value_or_throw(jf::replica_slot(lsn, copy, desc.replicas));
@@ -250,12 +263,17 @@ void stripe_array::scrub_journal(scrub_report& report) const
         }
         const auto raw =
             try_or_none([&] { return store_.read_auxiliary(m, journal_.region_offset + offsets[m], jf::block_bytes); });
-        if (journal_loss_ || (raw && possible_journal_suffix(*raw, desc, end)))
+        const bool suffix = raw && possible_journal_suffix(*raw, desc, end);
+        if (journal_loss_ || suffix)
         {
-            report.complete = false;
+            report.complete &= !journal_loss_;
             report.add({damage_kind::journal_copy, m, false, end});
+            // An unfinished transaction follows every complete one.
+            recent = ended ? 1 : recent + 1;
+            ended = false;
         }
     }
+    report.interrupted += journal_loss_ ? 0 : recent;
 }
 
 void stripe_array::scrub_metadata(scrub_report& report) const

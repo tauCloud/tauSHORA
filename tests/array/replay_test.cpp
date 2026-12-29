@@ -611,7 +611,7 @@ void native_journal_tail_faults()
                             }
                         }
                         check(
-                            report.errors == damaged && report.complete == (committed || !damaged),
+                            report.errors == damaged && report.interrupted == damaged && report.clean(),
                             "replayed prefix and uncertain journal suffix"
                         );
                     }

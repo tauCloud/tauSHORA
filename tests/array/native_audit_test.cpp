@@ -486,6 +486,58 @@ void report_damage(raid_config config)
     check(lost.errors == 10 && found(lost, damage_kind::tail_copy, 3, false), "no tail source on disk");
 }
 
+// Before a checkpoint replaces a replayed log, one short copy of its last
+// transaction is what a power cut leaves. The same loss any earlier is damage.
+void report_interrupted_journal(raid_config config)
+{
+    namespace jf = journal_format;
+    v9_rig rig(config, 8, 16_MiB, geometry);
+    const auto replicas = journal_replicas(config);
+    constexpr unsigned transactions = 6;
+    std::uint64_t first = 0;
+    std::vector<std::uint64_t> offsets;
+    {
+        auto a = rig.create(4, 4096);
+        a->checkpoint();
+        const auto layout = a->journal_layout();
+        first = layout.next_lsn;
+        offsets.assign(config.members, aux + layout.region_offset);
+        for (unsigned n = 0; n < transactions; ++n)
+        {
+            a->append(0, byte_buffer(4096, 81), true);
+        }
+    }
+    rig.restart();
+    for (unsigned n = 0; n < transactions; ++n)
+    {
+        for (unsigned copy = 0; copy < replicas.replicas; ++copy)
+        {
+            const auto m = value_or_throw(jf::replica_slot(first + n, copy, replicas));
+            const auto header = jf::decode_header(rig.metadata.media[m]->read(offsets[m], jf::block_bytes));
+            check(header && header->lsn == first + n && header->txn_end(), "one group per transaction");
+            v9_rig bad(rig);
+            bad.metadata.media[m]->corrupt(offsets[m] + jf::header_bytes + 1);
+            offsets[m] += jf::group_bytes(header->payload_bytes);
+            auto a = bad.open(false);
+            const auto report = a->scrub_media();
+            const bool last = n + 1 == transactions;
+            check(
+                report.errors == 1 && report.complete && found(report, damage_kind::journal_copy, m, true),
+                "one damaged journal copy"
+            );
+            check(report.interrupted == last && report.clean() == last, "only the last transaction can be interrupted");
+            if (last)
+            {
+                a->scrub();
+            }
+            else
+            {
+                rejects([&] { a->scrub(); });
+            }
+        }
+    }
+}
+
 void report_erasures(raid_config config)
 {
     sample s(config);
@@ -759,6 +811,10 @@ void native_scrub_tests()
     {
         report_damage(config);
         report_erasures(config);
+        if (config.parity())
+        {
+            report_interrupted_journal(config);
+        }
         report_files(config);
         report_metadata_loss(config);
         report_journal_gap(config);

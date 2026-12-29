@@ -11,10 +11,10 @@ inline std::string scrub_json(const scrub_report& report, const shora_fs::scrub_
     const auto number = [](std::uint32_t n) { return n == UINT32_MAX ? "null" : std::to_string(n); };
     std::ostringstream out;
     out << std::boolalpha << R"({"complete":)" << report.complete << R"(,"stripes":)" << report.stripes
-        << R"(,"errors":)" << report.errors << R"(,"unrepairable":)" << report.unrepairable << R"(,"omitted":)"
-        << report.errors - report.findings.size() << R"(,"repaired_zones":)" << report.repaired_zones
-        << R"(,"repaired_shards":)" << report.repaired_shards << R"(,"failed_zones":)" << report.failed_zones
-        << R"(,"resolved":)" << report.resolved() << R"(,"counts":{)";
+        << R"(,"errors":)" << report.errors << R"(,"unrepairable":)" << report.unrepairable << R"(,"interrupted":)"
+        << report.interrupted << R"(,"omitted":)" << report.errors - report.findings.size() << R"(,"repaired_zones":)"
+        << report.repaired_zones << R"(,"repaired_shards":)" << report.repaired_shards << R"(,"failed_zones":)"
+        << report.failed_zones << R"(,"resolved":)" << report.resolved() << R"(,"counts":{)";
     for (std::size_t i = 0; i < names.size(); ++i)
     {
         out << (i ? "," : "") << json_quote(names[i]) << ':' << report.counts[i];
