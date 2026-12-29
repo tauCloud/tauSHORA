@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Exercise shoraFS kernel caching on file members, or dispatch packets without a mount."""
 import argparse
+from collections import Counter
 from contextlib import contextmanager
 import ctypes
 import errno
@@ -8,6 +9,7 @@ import json
 import mmap
 import os
 from pathlib import Path
+import re
 import select
 import stat
 from struct import pack, unpack_from
@@ -22,21 +24,26 @@ PAGE = 4096
 CACHE = "--kernel-cache"
 
 
-def format_volume(binary, root):
+def format_volume(binary, root, version=3):
     members = [root / f"member-{i}" for i in range(4)]
     quiet = dict(check=True, stdout=subprocess.DEVNULL, timeout=60)
     for member in members:
         subprocess.run([binary / "shora", "native-member-create", member, "4", "8", "16"], **quiet)
     subprocess.run([binary / "shora", "native-array-create", "raid10", "test", "5", *members], **quiet)
     subprocess.run([binary / "shora", "native-volume-create", "files", "3", *members], **quiet)
-    subprocess.run([binary / "shorafs", "mkfs", "files", "--format", "3", *members], **quiet)
+    subprocess.run([binary / "shorafs", "mkfs", "files", "--format", str(version), *members], **quiet)
     return members
+
+
+def opcodes(log):
+    # Count incoming packets, including ENOSYS replies supplied by libfuse.
+    return Counter(re.findall(r"opcode: (\w+) \(", log.decode()))
 
 
 # Linux fuse.h protocol 7.38. Feed the actual request loop over pipes
 # using the test target's fuse_session_custom_io transport.
 @contextmanager
-def dispatch(fs, members, *options):
+def dispatch(fs, members, *options, trace=None):
     with tempfile.TemporaryFile() as log:
         proc = subprocess.Popen([fs, "mount", "files", "-", *options, *members],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log)
@@ -76,6 +83,9 @@ def dispatch(fs, members, *options):
             yield request
             proc.stdin.close()
             require(proc.wait(timeout=60) == 0, "dispatch exit")
+            if trace is not None:
+                log.seek(0)
+                trace.extend(log.read())
         except BaseException:
             if proc.poll() is None:
                 proc.kill()
@@ -88,9 +98,67 @@ def dispatch(fs, members, *options):
             proc.stdout.close()
 
 
+NO_OPEN, NO_OPENDIR = 1 << 17, 1 << 24
+PLUS, AUTO, WRITEBACK, ATOMIC = 1 << 13, 1 << 14, 1 << 16, 1 << 3
+
+
+def initialize(send, support=NO_OPEN | NO_OPENDIR):
+    offered = PLUS | AUTO | WRITEBACK | ATOMIC | (1 << 5) | support
+    return unpack_from("I", send(26, 0, pack("IIII48x", 7, 38, 1 << 17, offered)), 12)[0]
+
+
+def reclaimed(send, ino):
+    # FORGET has no reply. A different worker can take GETATTR first.
+    for _ in range(100):
+        error = send(3, ino, bytes(16), error=None)
+        if error:
+            break
+        time.sleep(.01)
+    require(error == -errno.ENOENT, f"inode {ino} not reclaimed")
+
+
+def probes(send, ino, fh):
+    send(25, ino, pack("QIIQ", fh, 0, 0, 0), errno.ENOSYS)  # FLUSH
+    send(22, ino, bytes(8) + b"security.capability\0", errno.ENOSYS)
+    send(34, ino, pack("II", os.R_OK, 0), errno.ENOSYS)  # ACCESS
+
+
+def dispatch_handles(fs, members, workers, version):
+    trace = bytearray()
+    with dispatch(fs, members, CACHE, "--workers", str(workers), "--fuse-debug", trace=trace) as send:
+        initialize(send)
+        create = pack("IIII", os.O_RDWR, stat.S_IFREG | 0o600, 0, 0)
+        entry = send(35, 1, create + b"held\0")
+        ino = unpack_from("Q", entry)[0]
+        writer = unpack_from("Q", entry, 128)[0]
+        reader, flags = unpack_from("QI", send(14, ino, bytes(8)))
+        require(reader and flags == 2, "read-only OPEN on a writable mount")
+        probes(send, ino, reader)
+        # FALLOCATE has no flags from open(2). Only the second handle
+        # should trigger a barrier before the final unmount sync.
+        synchronous = unpack_from("Q", send(14, ino, pack("II", os.O_RDWR | os.O_DSYNC, 0)))[0]
+        for fh, flags in ((writer, os.O_RDWR), (synchronous, os.O_RDWR | os.O_DSYNC)):
+            send(43, ino, pack("QQQII", fh, 0, PAGE, 16, 0))
+            send(18, ino, pack("QIIQ", fh, flags, 0, 0))
+        if version == 2:
+            send(10, 1, b"held\0", errno.EBUSY)
+            send(18, ino, pack("QIIQ", reader, 0, 0, 0))
+            send(10, 1, b"held\0")
+        else:
+            send(10, 1, b"held\0")
+            require(send(15, ino, pack("QQIIQII", reader, 0, PAGE, 0, 0, 0, 0)) == bytes(PAGE),
+                    "unlinked reader lost data")
+            send(18, ino, pack("QIIQ", reader, 0, 0, 0))
+            require(unpack_from("I", send(3, ino, bytes(16)), 80)[0] == 0, "lost CREATE reference")
+        send(2, ino, pack("Q", 1))
+        reclaimed(send, ino)
+    counts = opcodes(trace)
+    require(all(counts[op] == 1 for op in ("FLUSH", "GETXATTR", "ACCESS", "CREATE")) and
+            counts["OPEN"] == 2 and counts["RELEASE"] == 3, f"dispatch counts {counts}")
+    require(json.loads(trace.splitlines()[-1])["syncs"] == 2, "per-handle range sync")
+
+
 def dispatch_test(fs, members, root, workers):
-    plus, auto, writeback, atomic = 1 << 13, 1 << 14, 1 << 16, 1 << 3
-    init = pack("IIII48x", 7, 38, 1 << 17, plus | auto | writeback | atomic | (1 << 5))
     create = pack("IIII", os.O_RDWR, stat.S_IFREG | 0o600, 0, 0)
     open_dir = pack("II", os.O_RDONLY | os.O_DIRECTORY, 0)
     opts = ["--workers", str(workers)]
@@ -113,20 +181,27 @@ def dispatch_test(fs, members, root, workers):
 
     # The same build must keep its original negotiation and reply bytes.
     with dispatch(fs, members, *opts) as send:
-        flags = unpack_from("I", send(26, 0, init), 12)[0]
-        require(not flags & (plus | auto | writeback), "default capabilities changed")
+        flags = initialize(send)
+        require(not flags & (PLUS | AUTO | WRITEBACK), "default capabilities changed")
         send(1, 1, b"absent\0", errno.ENOENT)
         entry = send(35, 1, create + b"a\0")
         require(entry[16:40] == bytes(24) and open_reply(entry[128:])[1] == 1, "default CREATE flags")
         a = unpack_from("Q", entry)[0]
         require(send(3, a, bytes(16))[:12] == bytes(12), "default GETATTR timeout")
-        require(open_reply(send(14, a, bytes(8)))[1] == 1, "default OPEN flags")
+        fh, flags = open_reply(send(14, a, bytes(8)))
+        require(flags == 1, "default OPEN flags")
+        probes(send, a, fh)
         require(open_reply(send(27, 1, open_dir))[1] == 0, "default OPENDIR flags")
+
+    with dispatch(fs, members, *opts, "--read-only") as send:
+        initialize(send)
+        require(open_reply(send(14, a, bytes(8)))[1] == 1, "default read-only OPEN")
+        require(open_reply(send(27, 1, open_dir))[1] == 0, "default read-only OPENDIR")
 
     with dispatch(fs, members, CACHE, *opts, "--stage", root / "stage", "131072",
                   "--pipeline-writes") as send:
-        flags = unpack_from("I", send(26, 0, init), 12)[0]
-        require(flags & (plus | auto) == plus | auto and not flags & (writeback | atomic), "INIT flags")
+        flags = initialize(send)
+        require(flags & (PLUS | AUTO) == PLUS | AUTO and not flags & (WRITEBACK | ATOMIC), "INIT flags")
         require(unpack_from("QQQ", send(1, 1, b"missing\0")) == (0, 0, 1), "negative TTL")
         entry = send(1, 1, b"a\0")
         a, generation, name_ttl, attr_ttl = unpack_from("QQQQ", entry)
@@ -163,13 +238,7 @@ def dispatch_test(fs, members, root, workers):
         require(old[b"a"][:2] == (0, a) and old[b"b"][:2] == (0, b), "stale plus entry")
         require(unpack_from("I", send(3, b, bytes(16)), 16 + 64)[0] == 0, "open victim link count")
         send(2, b, pack("Q", 1))
-        # FORGET has no reply. A different worker can take GETATTR first.
-        for _ in range(100):
-            error = send(3, b, bytes(16), error=None)
-            if error:
-                break
-            time.sleep(.01)
-        require(error == -errno.ENOENT, "last FORGET did not reclaim victim")
+        reclaimed(send, b)
         require(unpack_from("Q", send(1, 1, b"b\0"))[0] == a, "replacement lookup")
         send(20, a, pack("QII", fh, 0, 0))
         # A pending append reports its visible size immediately, but the
@@ -185,13 +254,48 @@ def dispatch_test(fs, members, root, workers):
                 break
         require(unpack_from("Q", published)[0] == 1 and
                 (appended[:12] == bytes(12) or appended == published), "append publication")
+        sub = unpack_from("Q", send(9, 1, pack("II", 0o700, 0) + b"sub\0"))[0]
 
     for bounded in ([], ["--bounded"]):
         with dispatch(fs, members, CACHE, *opts, "--read-only", *bounded) as send:
-            flags = unpack_from("I", send(26, 0, init), 12)[0]
-            require(bool(flags & plus) == (not bounded), "bounded plus negotiation")
-            require(open_reply(send(27, 1, open_dir))[1] & 8, "missing directory cache flag")
-            require(unpack_from("QQ", send(1, 1, b"b\0"), 16) == (1, 1), "read-only TTL")
+            flags = initialize(send)
+            require(bool(flags & PLUS) == (not bounded), "bounded plus negotiation")
+            entry = send(1, 1, b"b\0")
+            require(unpack_from("QQ", entry, 16) == (1, 1), "read-only TTL")
+            send(14, a, bytes(8), errno.ENOSYS)
+            require(send(15, a, read(0)) == b"p" * PAGE, "handleless READ")
+            send(20, a, bytes(16))
+            probes(send, a, 0)
+            send(27, 1, open_dir, errno.ENOSYS)
+            listing = send(28, 1, read(0))
+            require(unpack_from("Q", listing, 64)[0] in (a, sub), "handleless READDIR")
+            require(len(send(28, sub, read(0))) == 64, "empty subdirectory")
+            require(send(28, 1, read(0, PAGE, 2)) == listing[64:], "resumed directory cookie")
+            if not bounded:
+                require(dict(entries(send(44, 1, read(0))))[b"b"][0] == a, "handleless READDIRPLUS")
+
+    # Each capability is independent. Never turn ENOSYS into an application
+    # error on an older kernel, or merge two read-ahead streams.
+    for support, extra in [(0, []), (NO_OPEN, []), (NO_OPENDIR, []),
+                           (NO_OPEN | NO_OPENDIR, ["--read-ahead", "65536"])]:
+        with dispatch(fs, members, CACHE, *opts, "--read-only", *extra) as send:
+            initialize(send, support)
+            if support & NO_OPEN and not extra:
+                send(14, a, bytes(8), errno.ENOSYS)
+            else:
+                fh, flags = open_reply(send(14, a, bytes(8)))
+                require(fh and flags == 2, "read-only OPEN fallback")
+                send(18, a, pack("QIIQ", fh, 0, 0, 0))
+            if support & NO_OPENDIR:
+                send(27, 1, open_dir, errno.ENOSYS)
+            else:
+                view, flags = open_reply(send(27, 1, open_dir))
+                require(view and flags == 10, "read-only OPENDIR fallback")
+                send(29, 1, pack("QIIQ", view, os.O_DIRECTORY, 0, 0))
+    dispatch_handles(fs, members, workers, 3)
+    legacy = root / "format2"
+    legacy.mkdir()
+    dispatch_handles(fs, format_volume(fs.parent, legacy, 2), workers, 2)
     print(f"PASS libfuse dispatch --workers {workers}", flush=True)
 
 
@@ -445,10 +549,73 @@ def namespace(point):
     sync(point)
 
 
+def measure(log, label, count, cycle, cold=False, **expected):
+    before = opcodes(log.read_bytes())
+    for i in range(count):
+        cycle(i)
+    # Linux queues RELEASE asynchronously. Keep it in the right interval.
+    deadline = time.monotonic() + 5
+    while True:
+        seen = opcodes(log.read_bytes()) - before
+        if seen["RELEASE"] >= expected.get("RELEASE", 0) or time.monotonic() >= deadline:
+            break
+        time.sleep(.01)
+    print(f"{label} x{count} {dict(sorted(seen.items()))}", flush=True)
+    for op in ("OPEN", "READ", "CREATE", "WRITE", "RELEASE", "FLUSH", "GETXATTR", "ACCESS", "FSYNC"):
+        if cold and op == "READ":
+            continue  # The write-through cache may already hold the pages.
+        if cold and op in ("FLUSH", "GETXATTR"):
+            require(seen[op] <= 1, f"repeated {op}")
+            continue
+        require(seen[op] == expected.get(op, 0), f"{label} {op} count {seen[op]}")
+
+
+def warm_reads(log, path, data, readonly):
+    def cycle(_):
+        with opened(path, os.O_RDONLY) as fd:
+            require(os.read(fd, len(data)) == data, "warm reopen")
+
+    # Prime the name, pages and the connection-wide ENOSYS responses.
+    measure(log, "first open/read/close", 1, cycle, cold=True, OPEN=1, RELEASE=int(not readonly))
+    require(os.access(path, os.R_OK), "access")
+    first = opcodes(log.read_bytes())
+    require(first["FLUSH"] <= 1 and first["GETXATTR"] <= 1 and not first["ACCESS"],
+            f"cold probes {first}")
+    handles = 0 if readonly else 8
+    measure(log, "read-only reopen" if readonly else "writable reopen", 8, cycle,
+            OPEN=handles, RELEASE=handles)
+
+
+def writable_counts(fs, members, point, opts, log):
+    data = b"w" * (4 * PAGE)
+    paths = [point / f"count-{i}" for i in range(9)]
+
+    def create(i):
+        with opened(paths[i], os.O_WRONLY | os.O_CREAT | os.O_EXCL) as fd:
+            require(os.write(fd, data) == len(data), "short create write")
+
+    with log.open("wb") as out, mounted(fs, members, point, *opts, "--fuse-debug", stats=out):
+        base = os.statvfs(point).f_bfree
+        measure(log, "first create/write/close", 1, lambda _: create(8), cold=True, CREATE=1, WRITE=1, RELEASE=1)
+        measure(log, "create/write/close", 8, create, CREATE=8, WRITE=8, RELEASE=8)
+        warm_reads(log, paths[0], data, False)
+        with opened(paths[0], os.O_RDONLY) as held:
+            for path in paths:
+                path.unlink()
+            require(os.fstat(held).st_nlink == 0 and os.read(held, len(data)) == data, "unlinked reader")
+            require(os.statvfs(point).f_bfree < base, "reclaimed before last close")
+        deadline = time.monotonic() + 15
+        while os.statvfs(point).f_bfree != base:
+            require(time.monotonic() < deadline, "unlinked files not reclaimed")
+            time.sleep(.02)
+
+
 def mounted_test(fs, members, root, workers):
     point = root / "mount"
     point.mkdir()
     opts = [CACHE, "--workers", str(workers)]
+    log = root / "requests"
+    writable_counts(fs, members, point, opts, log)
     with mounted(fs, members, point, *opts, "--stage", root / "stage", "131072",
                  "--pipeline-writes", "--read-ahead", "65536") as daemon:
         expected = contents(fs, point)
@@ -468,10 +635,15 @@ def mounted_test(fs, members, root, workers):
     (root / "stage").unlink()
     subprocess.run([fs, "check", "files", *members], check=True, timeout=120)
     for mode in (["--read-only", "--bounded"], []):
-        with mounted(fs, members[::-1], point, *opts, *mode):
+        with log.open("wb") as out, mounted(fs, members[::-1], point, *opts, *mode, "--fuse-debug", stats=out):
+            if mode:
+                warm_reads(log, point / "data", expected, True)
             for _ in range(2):
                 require(set(os.listdir(point)) == {"data", "source", "left", "append"} and
                         os.listdir(point / "left") == ["new"], "namespace after remount")
+            if mode:
+                seen = opcodes(log.read_bytes())
+                require(seen["OPENDIR"] == 1 and not seen["RELEASEDIR"], f"directory probes {seen}")
             with observe(point / "append") as check:
                 check(b"q" * PAGE + b"p" * (31 * PAGE))
             with observe(point / "data") as check:
@@ -488,9 +660,9 @@ def mounted_test(fs, members, root, workers):
 
     # One cold page and one O_DIRECT read. Reopening must not discard the page.
     report = root / "report"
-    with report.open("wb") as log, mounted(fs, members, point, *opts, "--read-only", "--request-stats", stats=log):
-        for _ in range(8):
-            require((point / "source").read_bytes() == b"s" * PAGE, "warm reopen")
+    with report.open("wb") as out, mounted(fs, members, point, *opts, "--read-only", "--request-stats",
+                                           "--fuse-debug", stats=out):
+        warm_reads(report, point / "source", b"s" * PAGE, True)
         with opened(point / "source", os.O_RDONLY | os.O_DIRECT) as fd, mmap.mmap(-1, PAGE) as buf:
             require(os.preadv(fd, [buf], 0) == PAGE and buf[:] == b"s" * PAGE, "direct read")
     stats = json.loads(report.read_text().splitlines()[-1])

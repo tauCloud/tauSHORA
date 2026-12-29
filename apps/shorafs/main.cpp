@@ -55,6 +55,10 @@ struct mount_state
     std::uint64_t handle = 0;
     bool trace = false;
     bool kernel_cache = false;
+    bool read_ahead = false;
+    bool no_open = false;
+    bool no_opendir = false;
+    fuse_ino_t shared_directory = 0;
     bool uring = false;
     cli::attribute_replies* replies = nullptr;
 
@@ -641,6 +645,19 @@ void read_directory(fuse_req_t req, fuse_ino_t ino, size_t size, off_t off, fuse
             {
                 return fuse_reply_err(req, EINVAL);
             }
+            // With no OPENDIR there is no RELEASEDIR either. Keep at most
+            // one immutable view (or bounded cursor) under the guard. A
+            // different stream can resume from its ordinal cookie alone.
+            if (state.no_opendir && state.shared_directory != ino)
+            {
+                if (state.shared_directory)
+                {
+                    state.fs.close_directory(state.shared_directory, 0);
+                    state.shared_directory = 0;
+                }
+                state.fs.open_directory(ino, 0);
+                state.shared_directory = ino;
+            }
             std::vector<char> buf(size);
             std::size_t used = 0;
             std::vector<shora_fs::directory_entry> files;
@@ -898,6 +915,10 @@ fuse_lowlevel_ops operations(bool plus)
             req,
             [&](mount_state& state)
             {
+                if (state.no_opendir)
+                {
+                    return fuse_reply_err(req, ENOSYS);
+                }
                 auto self = state.fs.stat(ino);
                 if (!self)
                 {
@@ -956,6 +977,10 @@ fuse_lowlevel_ops operations(bool plus)
             req,
             [&](mount_state& state)
             {
+                if (state.no_open)
+                {
+                    return fuse_reply_err(req, ENOSYS);
+                }
                 auto file = state.fs.stat(ino);
                 if (!file)
                 {
@@ -1352,6 +1377,7 @@ struct frontend_options
 {
     cli::band_close_policy band_close;
     bool kernel_cache = false;
+    bool fuse_debug = false;
     bool trace = false;
     bool parallel_reads = false;
     bool retain_read_hints = false;
@@ -1467,10 +1493,15 @@ fs_read_ahead::statistics serve(
     require(options.workers == 1, errc::invalid, "--workers requires libfuse 3.12 or newer");
 #endif
     state.kernel_cache = options.kernel_cache;
+    state.read_ahead = options.read_ahead != 0;
     // A bounded stat can scan the inode chain and walk an extent tree.
     auto ops = operations(options.kernel_cache && !options.bounded);
     char name[] = "shorafs";
     std::string flags = fs.writable() ? "-odefault_permissions" : "-odefault_permissions,ro";
+    if (options.fuse_debug)
+    {
+        flags += ",debug";
+    }
 #if FUSE_VERSION >= 318
     if (options.uring_depth)
     {
@@ -1480,7 +1511,7 @@ fs_read_ahead::statistics serve(
     state.uring = options.uring_depth != 0;
     ops.init = [](void* data, fuse_conn_info* conn)
     {
-        const auto& mount = *static_cast<mount_state*>(data);
+        auto& mount = *static_cast<mount_state*>(data);
 #if FUSE_VERSION >= 318
         // Preserve the existing worker and buffer bounds even if a
         // process-wide libfuse environment option requests extra queues.
@@ -1499,6 +1530,19 @@ fs_read_ahead::statistics serve(
 #else
             conn->want &= ~(FUSE_CAP_WRITEBACK_CACHE | FUSE_CAP_ATOMIC_O_TRUNC);
 #endif
+            // ENOSYS disables the operation for the entire connection.
+            // Writers need per-handle sync flags, open counts and directory
+            // snapshots. Read-ahead also needs distinct handles and RELEASE.
+            if (!mount.fs.writable())
+            {
+#if FUSE_VERSION >= 318
+                mount.no_open = !mount.read_ahead && fuse_get_feature_flag(conn, FUSE_CAP_NO_OPEN_SUPPORT);
+                mount.no_opendir = fuse_get_feature_flag(conn, FUSE_CAP_NO_OPENDIR_SUPPORT);
+#else
+                mount.no_open = !mount.read_ahead && (conn->capable & FUSE_CAP_NO_OPEN_SUPPORT);
+                mount.no_opendir = conn->capable & FUSE_CAP_NO_OPENDIR_SUPPORT;
+#endif
+            }
         }
     };
     std::array<char*, 3> argv{name, flags.data(), nullptr};
@@ -1554,6 +1598,10 @@ fs_read_ahead::statistics serve(
         try
         {
             const auto hold = state.maintenance.acquire();
+            if (state.shared_directory)
+            {
+                fs.close_directory(state.shared_directory, 0);
+            }
             state.refs.clear();
             reclaim_unlinked(state);
         }
@@ -1809,6 +1857,10 @@ int main(int argc, char** argv)
             {
                 frontend.trace = true;
             }
+            else if (option == "--fuse-debug")
+            {
+                frontend.fuse_debug = true;
+            }
             else if (op == "mount" && option == "--nearby-mirror-reads")
             {
                 require(!frontend.nearby_mirror_reads, errc::invalid, "duplicate --nearby-mirror-reads");
@@ -2007,7 +2059,8 @@ int main(int argc, char** argv)
             "[--batch-appends|--pipeline-writes [--append-window-mib N [--align-append-window]]] "
             "[--defer-band-close|--no-defer-band-close] "
             "[--tier-recent-writes] "
-            "[--pace-resets] [--trace-requests] [--request-stats|--path-stats] [--member-stats] [--workers N] "
+            "[--pace-resets] [--kernel-cache] [--fuse-debug] [--trace-requests] [--request-stats|--path-stats] "
+            "[--member-stats] [--workers N] "
             "[--fuse-uring-depth "
             "N] "
             "[--fair-requests|--adaptive-requests] [--read-ahead BYTES|--parallel-reads [--retain-read-hints]] "

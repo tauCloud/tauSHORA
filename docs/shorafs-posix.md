@@ -50,6 +50,35 @@ Positive and negative lookups and stable attributes have a one-second
 timeout. The following rules rely on all namespace and content edits
 going through this mount.
 
+On a read-only mount the first OPEN can return ENOSYS when Linux offers
+NO_OPEN_SUPPORT. [Linux](https://github.com/torvalds/linux/blob/v6.18/fs/fuse/file.c)
+then keeps pages, uses handle zero and omits subsequent OPEN and RELEASE.
+The immutable namespace holds the data for the mount lifetime. No unlink
+or reclamation can run, so read-only mounts need no daemon lookup counts.
+`--read-ahead` still needs distinct file handles.
+NO_OPENDIR_SUPPORT works independently. The daemon keeps one read-only
+directory view or bounded cursor and resumes by cookie after a switch.
+Without either capability the corresponding handles work as before.
+
+Both choices apply to the whole connection. A writable mount keeps OPEN
+even for readers. FALLOCATE and COPY_FILE_RANGE need the destination
+handle to distinguish synchronous writes. Format 2 needs open counts to
+refuse removal. On Format 3, [file_refs](../apps/shorafs/file_refs.hpp)
+holds open victims through both the last RELEASE and the final FORGET.
+[Linux](https://github.com/torvalds/linux/blob/v6.18/fs/fuse/inode.c)
+returns the inode's remaining lookup count on eviction. Unmount drops
+all references and the next writable mount retries orphan cleanup.
+Writable directory handles keep distinct snapshots across edits.
+
+For a warm name, attributes and pages, expect OPEN and RELEASE on a
+writable mount and neither on a read-only mount with zero-message opens.
+A new name can need LOOKUP before CREATE, WRITE and RELEASE. A missing
+FLUSH handler already returns ENOSYS. Linux remembers this after one
+probe per connection. FOPEN_NOFLUSH would also skip kernel writeback
+error checks. [GETXATTR](https://codebrowser.dev/linux/linux/fs/fuse/xattr.c.html)
+also stops after ENOSYS, including probes for `security.capability`.
+`default_permissions` keeps ACCESS checks in Linux.
+
 | Change | Coherence rule |
 |---|---|
 | Create, mknod, mkdir, unlink, rmdir, rename, replacement and exchange | [Linux](https://github.com/torvalds/linux/blob/v6.18/fs/fuse/dir.c) updates dentries and expires parent attributes and affected ctimes. Unlink and replacement drop the victim's link count. Format 3 open victims retain their pages and report zero links. |
@@ -129,16 +158,22 @@ bounded traversal and reclamation accounting.
 
 The [cache regression](../tests/integration/shorafs-kernel-cache.py) runs
 with one and four workers on disposable file-backed RAID10 members.
-The optional dispatch target uses libfuse 3.14 custom I/O over pipes
+The optional dispatch target uses libfuse custom I/O over pipes
 and needs no mount. The second test needs the mount environment below.
-It keeps cached and direct handles and a shared mapping across edits by
+It counts incoming opcodes with `--fuse-debug` on Linux with both
+zero-message capabilities, checks mapped and direct I/O across edits by
 another process, kills the daemon after sync and checks both remounts.
+Run the [16 KiB comparison](../benchmarks/shorafs-small-files.py) separately
+without debugging. It uses private temporary directories and no fsync.
+For read-only comparisons, use `--existing --files N` with two directories
+each containing only N regular 16 KiB files. This skips creation.
 
 ```sh
 bin=local/bld/linux/x86_64/release
 xmake -P . -j 6 shorafs_dispatch
 python3 tests/integration/shorafs-kernel-cache.py --bin-dir "$bin" --dispatch
 python3 tests/integration/shorafs-kernel-cache.py --bin-dir "$bin"
+python3 benchmarks/shorafs-small-files.py "$mnt" "$reference"
 ```
 
 Run the [native tests](../tests/fs/posix_test.cpp) and
