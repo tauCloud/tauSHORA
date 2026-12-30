@@ -374,7 +374,10 @@ stripe_array::stripe_array(const stripe_array& source, const std::string& volume
     store_.incarnation_ = source.store_.incarnation_;
     store_.sequence_ = source.store_.sequence_;
     (void)store_.io();
-    reads_ = std::make_shared<read_state>(options_, unit_, store_.config().members);
+    // Same roster and cache keys on both sides of a logged checkpoint.
+    // Keep verified shards and the scan cursors across reader switches.
+    reads_ = source.reads_;
+    options_.retain_single_shards = source.options_.retain_single_shards;
     resize_zones(source.zone_count_);
     bands_.reset(physical_zones_, 0);
     const auto& zones = volumes_[volume] = source.volume(volume);

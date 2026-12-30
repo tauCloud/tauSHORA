@@ -183,16 +183,14 @@ ssize_t dispatch_fua(int fd, const iovec* data, int count, off_t offset, int fla
 extern "C" int dispatch_sync(int) asm("__wrap_fsync");
 extern "C" int real_sync(int) asm("__real_fsync");
 
-int dispatch_sync(int fd)
+extern "C" ssize_t dispatch_read(int, void*, size_t, off_t) asm("__wrap_pread");
+extern "C" ssize_t real_read(int, void*, size_t, off_t) asm("__real_pread");
+
+namespace
 {
-    using tau::shora::cli::trace_wait;
-    if (trace_leg)
-    {
-        struct stat file{};
-        const bool log = !::fstat(fd, &file) && file.st_dev == leg.st_dev && file.st_ino == leg.st_ino;
-        trace_wait(log ? "log" : "member");
-    }
-    if (const auto* path = std::getenv("SHORAFS_TEST_BARRIER"))
+bool wait_for_driver(int fd, const char* variable)
+{
+    if (const auto* path = std::getenv(variable))
     {
         struct stat target{};
         struct stat file{};
@@ -202,7 +200,7 @@ int dispatch_sync(int fd)
             const auto* env = std::getenv("SHORAFS_TEST_SOCKET");
             if (env)
             {
-                trace_wait("delay");
+                tau::shora::cli::trace_wait("delay");
                 const std::string_view value(env);
                 int socket = -1;
                 const auto parsed = std::from_chars(value.data(), value.data() + value.size(), socket);
@@ -212,14 +210,37 @@ int dispatch_sync(int fd)
                     if (::read(socket, &reply, 1) != 1)
                     {
                         errno = EIO;
-                        return -1;
+                        return false;
                     }
-                    trace_wait("resume");
+                    tau::shora::cli::trace_wait("resume");
                 }
             }
         }
     }
-    const auto result = fail_member(fd, "flush") ? -1 : real_sync(fd);
+    return true;
+}
+} // namespace
+
+ssize_t dispatch_read(int fd, void* bytes, size_t size, off_t offset)
+{
+    // Stop a full data shard only, leaving index lookups alone.
+    if (size == 65536 && !wait_for_driver(fd, "SHORAFS_TEST_READ"))
+    {
+        return -1;
+    }
+    return real_read(fd, bytes, size, offset);
+}
+
+int dispatch_sync(int fd)
+{
+    using tau::shora::cli::trace_wait;
+    if (trace_leg)
+    {
+        struct stat file{};
+        const bool log = !::fstat(fd, &file) && file.st_dev == leg.st_dev && file.st_ino == leg.st_ino;
+        trace_wait(log ? "log" : "member");
+    }
+    const auto result = !wait_for_driver(fd, "SHORAFS_TEST_BARRIER") || fail_member(fd, "flush") ? -1 : real_sync(fd);
     const auto saved = errno;
     trace_wait("flushed");
     errno = saved;

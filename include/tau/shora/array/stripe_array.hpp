@@ -1349,11 +1349,13 @@ private:
     // `held`, the caller holds L4 (shared or exclusive) and the snapshot takes only the zone locks.
     byte_buffer read_locked(std::uint64_t lba, std::uint32_t blocks, bool held = false) const;
     void read_segment(std::uint32_t index, std::uint64_t start, std::span<std::uint8_t> out, bool held) const;
+    void enable_logged_reads(std::size_t point_bytes);
     std::function<void()> prepare_shard_hint(
         const std::string& id,
         std::uint64_t generation,
         std::uint64_t lba,
-        std::size_t bytes
+        std::size_t bytes,
+        const stripe_array* logged_view = nullptr
     ) const;
     // The member part of a zone read: bytes [offset, offset + out.size()) of sealed stripes, from the cache or
     // the members in one parallel batch together with the stripes [ahead, ahead_end) read ahead; a stripe

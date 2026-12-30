@@ -156,6 +156,43 @@ public:
         truncate(ino, 0);
     }
 
+    std::function<void()> prepare_read_hint(std::uint64_t ino, std::uint64_t offset, std::size_t length) const
+    {
+        // Match file_cache's whole-page loads on either side of an
+        // unaligned request. One side may already be pinned or dirty.
+        constexpr auto page = file_cache::page_size;
+        const auto prepare = [&](auto number) -> std::function<void()>
+        {
+            if (cache_.may_hit(ino, number))
+            {
+                return {};
+            }
+            return session_.prepare_read_hint(ino, number * page, length);
+        };
+        auto first = prepare(offset / page);
+        if (offset % page)
+        {
+            if (auto last = prepare(offset / page + 1))
+            {
+                if (!first)
+                {
+                    return last;
+                }
+                return [first = std::move(first), last = std::move(last)]
+                {
+                    first();
+                    last();
+                };
+            }
+        }
+        return first;
+    }
+
+    auto read_stats() const
+    {
+        return session_.read_stats();
+    }
+
     byte_buffer read(std::uint64_t ino, std::uint64_t offset, std::size_t length);
     void write(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes);
     void punch_hole(std::uint64_t ino, std::uint64_t offset, std::uint64_t length);

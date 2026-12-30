@@ -792,6 +792,7 @@ private:
         std::uint64_t end = UINT64_MAX
     ) const;
     bool tree_overlaps(const inode& item, std::uint64_t first, std::uint64_t end) const;
+    std::function<void()> tree_read_hint(const inode& item, std::uint64_t offset, stripe_array* logged) const;
     std::optional<extent> tree_mapping(const inode& item, std::uint64_t offset) const;
     std::uint64_t tree_end(const inode& item, std::uint64_t offset) const;
 

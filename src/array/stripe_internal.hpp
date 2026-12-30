@@ -1004,6 +1004,7 @@ struct stripe_array::read_state
         std::uint32_t crc = 0;
         byte_buffer bytes;
         admission policy = admission::demand;
+        bool point = false; // A logged point request selected this shard.
     };
 
     // A sequential stream (8): `next` is the array byte where its next read starts, `ahead` how far its
@@ -1033,7 +1034,8 @@ struct stripe_array::read_state
         const key& k,
         std::uint32_t crc,
         std::span<const std::uint8_t> bytes,
-        admission policy = admission::demand
+        admission policy = admission::demand,
+        bool point = false
     );
     void forget(std::uint32_t zone);
     void clear();
@@ -1067,6 +1069,9 @@ struct stripe_array::read_state
     };
 
     std::array<flight, 32> warming{};
+    // Bound sessions keep unlocked fills off the installer's queues.
+    std::unique_ptr<io::engine> logged_fills;
+    std::size_t point_bytes = 0;
     std::list<entry> lru; // most recent first
     std::unordered_map<key, std::list<entry>::iterator, key_hash> index;
     std::size_t held = 0, limit = 0;

@@ -19,6 +19,7 @@ void write_log_cut_tests();
 void write_log_fence_tests();
 void write_log_fence_cuts();
 void logged_session_tests();
+void logged_read_tests();
 void logged_session_cuts(bool mirror);
 void logged_drain_tests();
 void logged_step_tests();

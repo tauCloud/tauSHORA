@@ -45,13 +45,15 @@ def opcodes(log):
 # Linux fuse.h protocol 7.38. Feed the actual request loop over pipes
 # using the test target's fuse_session_custom_io transport.
 @contextmanager
-def dispatch(fs, members, *options, trace=None, crash=False, barrier=None):
+def dispatch(fs, members, *options, trace=None, crash=False, barrier=None, read_barrier=None):
     with tempfile.TemporaryFile() as log:
         extra = {}
-        if barrier:
-            link, channel = barrier
-            extra = dict(pass_fds=(channel.fileno(),), env=dict(os.environ, SHORAFS_TEST_BARRIER=str(link),
-                                                             SHORAFS_TEST_SOCKET=str(channel.fileno())))
+        if barrier or read_barrier:
+            link, channel = barrier or read_barrier
+            key = "SHORAFS_TEST_READ" if read_barrier else "SHORAFS_TEST_BARRIER"
+            env = dict(os.environ, SHORAFS_TEST_SOCKET=str(channel.fileno()))
+            env[key] = str(link)
+            extra = dict(pass_fds=(channel.fileno(),), env=env)
         proc = subprocess.Popen([fs, "mount", "files", "-", *options, *members],
                                 stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=log, **extra)
         seq = 0

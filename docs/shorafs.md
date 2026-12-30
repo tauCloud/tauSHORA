@@ -39,9 +39,9 @@ targets batches of 64 cold pages or a 30 s deadline. It can retain
 rewritten pages for up to 30 minutes, with a 60 s idle limit. Pressure
 can force earlier placement. Requests continue during background HDD
 checkpoints. The backlog can span zones. A request short of credits
-yields to funded requests and retries after each worker turn. A cold
-read, log commit, large ZERO_RANGE or GC can still stall the queue. Concurrent writes
-already queued at sync can share a log commit. See the
+yields to funded requests and retries after each worker turn. Large
+reads, log commits, large ZERO_RANGE or GC can still stall the queue.
+Concurrent writes already queued at sync can share a log commit. See the
 [packet timings](shorafs-logged.md#mounted-request-path-over-pipes).
 Use `shorafs cache stats FILE` for live counters, also printed on exit.
 Dirty, retained (hot) and pinned bytes count whole pages.
@@ -52,8 +52,12 @@ so `log_pinned_bytes` is zero. Existing `cache pin` selects clean RAM
 copies only. Content changes invalidate them.
 
 Use the normal FUSE cache, worker and request statistics options.
-Staging, external tiers, native I/O tuning, bounded reads, member
-statistics and the admin socket are unavailable with the log.
+With multiple workers and no FUSE read-ahead, a writable log mount
+[unlocks for cold 4 KiB fills](shorafs-parallel-reads.md#write-log-mounts)
+even on the first miss. Use `--no-parallel-reads` for serialized reads.
+Staging, external tiers, native cache tuning, `--retain-read-hints`,
+bounded reads, member statistics and the admin socket are unavailable
+with the log.
 
 ## Build and run
 
@@ -272,7 +276,7 @@ have separate budgets.
 
 Demand and read-ahead complete together. `--no-stripe-cache` disables
 both native caching and read-ahead. It conflicts with these options.
-On ordinary writable Format 3 and 4 mounts, a demand for one aligned
+On writable Format 3 and 4 mounts, a demand for one aligned
 shard can leave the verified bytes in this cache for the next page.
 This also applies after a [parallel fill](shorafs-parallel-reads.md).
 
@@ -746,6 +750,7 @@ refusals against byte snapshots. For libfuse packets without a mount,
 build `shorafs_dispatch` and run
 
 ```sh
+python3 tests/integration/shorafs-reads.py "$bin" --logged --dispatch
 python3 tests/integration/shorafs-kernel-cache.py --bin-dir "$bin" --logged --dispatch
 python3 tests/integration/shorafs-log-dispatch.py "$bin"
 python3 tests/integration/shorafs-log-dispatch.py "$bin" --bench

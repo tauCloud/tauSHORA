@@ -1274,8 +1274,21 @@ try
     {
         return {};
     }
-    const auto run = tree_mapping(it->second, offset);
-    if (!run || run->end() < offset + page)
+    return tree_read_hint(it->second, offset, nullptr);
+}
+catch (const error&)
+{
+    return {};
+}
+catch (const std::bad_alloc&)
+{
+    return {};
+}
+
+std::function<void()> shora_fs::tree_read_hint(const inode& item, std::uint64_t offset, stripe_array* logged) const
+{
+    const auto run = tree_mapping(item, offset);
+    if (!run || (!logged && run->end() < offset + page))
     {
         return {};
     }
@@ -1285,20 +1298,36 @@ try
     const auto i = extent_tree::region(*run, offset);
     const auto start = run->proof == none ? run->offset : extent_tree::boundary(*run, i);
     const auto end = run->proof == none ? run->offset + run->physical() : extent_tree::boundary(*run, i + 1);
-    return array_.prepare_shard_hint(
-        volume_,
-        run->generation,
-        run->lba + (start - run->offset) / array_.block_size(),
-        end - start
-    );
-}
-catch (const error&)
-{
-    return {};
-}
-catch (const std::bad_alloc&)
-{
-    return {};
+    const auto lba = run->lba + (start - run->offset) / array_.block_size();
+    if (!logged)
+    {
+        return array_.prepare_shard_hint(volume_, run->generation, lba, end - start);
+    }
+    // A logged pack can start in the middle of a shard. Cover the
+    // complete proof interval, including a clipped physical last page.
+    std::vector<std::function<void()>> fills;
+    for (auto at = start; at < end;)
+    {
+        const auto sector = lba + (at - start) / array_.block_size();
+        const auto within = (sector % zone_length_) * array_.block_size() % array_.unit_;
+        const auto n = std::min(end - at, array_.unit_ - within);
+        if (auto fill = logged->prepare_shard_hint(volume_, run->generation, sector, n, &array_))
+        {
+            fills.push_back(std::move(fill));
+        }
+        at += n;
+    }
+    if (fills.empty())
+    {
+        return {};
+    }
+    return [fills = std::move(fills)]
+    {
+        for (const auto& fill : fills)
+        {
+            fill();
+        }
+    };
 }
 
 byte_buffer shora_fs::read_tree_blocks(std::uint64_t lba, std::size_t size) const

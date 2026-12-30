@@ -161,6 +161,11 @@ logged_session::logged_session(
         s.floor_end = head.floor.end;
         s.head_end = head.committed.end;
     }
+    if (access == mode::writable)
+    {
+        // An unaligned page can span two proof intervals.
+        s.array->enable_logged_reads(2 * shora_fs::region_size);
+    }
     s.space.committed = s.space.visible;
     s.limit_frames();
 }
@@ -2196,6 +2201,41 @@ byte_buffer logged_session::state::read(const inode& node, std::uint64_t offset,
         throw;
     }
     return out;
+}
+
+std::function<void()> logged_session::prepare_read_hint(
+    std::uint64_t ino,
+    std::uint64_t offset,
+    std::size_t length
+) const
+try
+{
+    const auto& s = *state_;
+    if (!s.writer || length != page || offset % page)
+    {
+        return {};
+    }
+    state::inode clean{};
+    const auto& node = s.view(ino, clean);
+    bool hole = false;
+    node.next_boundary(offset, hole);
+    if (node.info.directory || offset >= node.info.size || offset >= node.base_end || hole
+        || node.pages.contains(offset))
+    {
+        return {};
+    }
+    // Only consult the current physical view under the guard. Neither
+    // its tree nor the installer's temporary reader may escape.
+    const auto& fs = s.physical(node);
+    return fs.tree_read_hint(fs.nodes_.at(ino), offset, s.array.get());
+}
+catch (const error&)
+{
+    return {};
+}
+catch (const std::bad_alloc&)
+{
+    return {};
 }
 
 byte_buffer logged_session::read(std::uint64_t ino, std::uint64_t offset, std::size_t length) const

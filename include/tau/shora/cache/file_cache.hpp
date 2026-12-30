@@ -73,10 +73,11 @@ public:
     void clear();
     statistics stats() const;
 
-private:
-    friend class shora_fs;
     // False positives only suppress speculative I/O. Never load or promote.
     bool may_hit(std::uint64_t id, std::uint64_t number) const;
+
+private:
+    friend class shora_fs;
     void remember_write(
         std::uint64_t id,
         std::uint64_t number,

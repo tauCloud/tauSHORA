@@ -91,7 +91,7 @@ if has_config("shorafs") then
             add_packages("pkgconfig::fuse3")
             add_links("pthread")
             add_ldflags("-Wl,--wrap=fuse_session_mount", "-Wl,--wrap=fuse_session_unmount", "-Wl,--wrap=fsync",
-                        "-Wl,--wrap=pwrite", "-Wl,--wrap=pwritev2", {force = true})
+                        "-Wl,--wrap=pread", "-Wl,--wrap=pwrite", "-Wl,--wrap=pwritev2", {force = true})
     end
 end
 if has_config("benchmarks") then

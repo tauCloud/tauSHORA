@@ -285,7 +285,7 @@ void callbacks<State>::request(fuse_req_t req, F fn, bool writes, interruption p
             }
         }
         state.fs.require_live();
-        if constexpr (op == cli::request_op::read && !State::logged)
+        if constexpr (op == cli::request_op::read)
         {
             if (state.parallel_reads && range.offset >= 0 && range.length == 4_KiB
                 && (!state.queued_only || state.readers.load(std::memory_order_relaxed) > 1))
@@ -297,8 +297,8 @@ void callbacks<State>::request(fuse_req_t req, F fn, bool writes, interruption p
                 }
                 if (auto hint = state.fs.prepare_read_hint(range.ino, range.offset, range.length))
                 {
-                    // No inode, handle, cache pointer or stripe pin crosses
-                    // this boundary. The hint serves no user data.
+                    // No inode or handle crosses this boundary. A logged
+                    // hint can pin a band but never serves user data.
                     if (stats)
                     {
                         sample.ready = 0;
@@ -2418,7 +2418,7 @@ int main(int argc, char** argv)
                 "--write-log excludes staging, external tiers and native write scheduling"
             );
             require(
-                !frontend.bounded && !frontend.parallel_reads && !no_parallel && !frontend.nearby_mirror_reads
+                !frontend.bounded && !frontend.retain_read_hints && !frontend.nearby_mirror_reads
                     && !frontend.join_raid6_reads && !index_pages && !split_bytes && !no_stripes && !native_reads
                     && !frontend.members && frontend.admin.empty(),
                 errc::invalid,
@@ -2432,9 +2432,18 @@ int main(int argc, char** argv)
                 std::cout << "shoraFS check passed, entries=" << fs.entries() << ", format=3\n";
                 return 0;
             }
+            // A log sync may arrive behind the very first cold read.
+            // Drop the guard for that miss too, even at depth one.
+            frontend.parallel_reads = can_overlap && !no_parallel;
             serve(fs, nullptr, argv[2], argv[3], frontend, physical);
             fs.finish(drain_log);
             begin_report(frontend, options);
+            if (frontend.stats && frontend.stats->profiling())
+            {
+                const auto reads = fs.read_stats();
+                std::cerr << R"(,"stripe_member_reads":)" << reads.member_reads << R"(,"stripe_cache_hits":)"
+                          << reads.cache_hits;
+            }
             fs.report(std::cerr);
             std::cerr << "}\n";
             return 0;

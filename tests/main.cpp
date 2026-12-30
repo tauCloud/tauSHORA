@@ -104,6 +104,7 @@ int main(int argc, char** argv)
             {"write log fence", write_log_fence_tests},
             {"write log fence cuts", write_log_fence_cuts},
             {"write log replay", logged_session_tests},
+            {"write log reads", logged_read_tests},
             {"write log drain", logged_drain_tests},
             {"write log steps", logged_step_tests},
             {"write log read repair", logged_repair_tests},

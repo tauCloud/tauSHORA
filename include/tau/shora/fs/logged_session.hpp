@@ -48,6 +48,14 @@ public:
         std::uint64_t offset,
         std::vector<shora_fs::directory_entry>& out
     ) const;
+    // Prepare under the request guard. Run once outside it and discard
+    // before session close. A fill serves no file bytes. Always reacquire
+    // the guard and read the current visible file, even after success.
+    [[nodiscard]] std::function<void()> prepare_read_hint(
+        std::uint64_t ino,
+        std::uint64_t offset,
+        std::size_t length
+    ) const;
     byte_buffer read(std::uint64_t ino, std::uint64_t offset, std::size_t length) const;
 
     file create(const std::string& name, std::uint64_t parent = root, std::optional<attributes> initial = {});
