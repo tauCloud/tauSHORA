@@ -121,6 +121,43 @@ reported p99 column is the maximum. These runs preceded the immediate
 worker wakeup at 70% ring occupancy. They do not establish performance
 with separate Optane and HM-SMR devices or a kernel mount.
 
+## Buffered writes
+
+Run on disposable files with four workers. The second run requires
+FUSE. Use a memory-backed temporary directory to measure CPU without
+storage latency.
+
+```sh
+python3 tests/integration/shorafs-log-dispatch.py "$bin" --buffered --rounds 3
+python3 tests/integration/shorafs-log-dispatch.py "$bin" --buffered --mounted --rounds 3
+```
+
+Compare two 64 MiB log legs with a 64 MiB file stage. Overwrite a
+4 MiB file in four random permutations at depths 1 and 32. Extend a
+new file by 32 MiB at depth 1 with 64 KiB packets or 1 MiB mounted
+writes. Times are µs per write. Daemon CPU includes all threads.
+Sync and packet collection columns are cumulative. Collection drains
+and can run GC. Both runs check every byte after read-only reopen.
+The mounted run kills the daemon after sync, before unmount.
+
+[Five packet rounds](evidence/shorafs-log-buffered.csv) alternated
+the [first overlay build](#logged-open-profile) and the update. A test adapter mapped the scratch files to
+Linux memfds, reporting one link for each. Reads, writes and barriers
+used the file adapter. Median daemon CPU per write before sync fell
+from 62.13 to 49.98 µs at depth 1, from 40.53 to 33.78 µs at depth 32
+and from 243.11 to 206.04 µs sequentially. Stage used 15.04, 6.08 and
+127.83 µs in the updated runs. These results exclude kernel FUSE.
+
+[Three separate instrumented rounds](evidence/shorafs-log-profile.csv)
+count the measured mount through collection and close. CPU columns
+use the calling thread clock. Publication includes verification, tree
+edits and member append. Write includes mapping and encoding. Step
+replay excludes explicit drain. Guard and summed waiter times are
+elapsed. Early wakes exclude credit requests and timer polls.
+Log counts include both legs and release. Copy bytes count linked
+memcpy and memmove calls of at least 4 KiB, excluding inlined and
+kernel copies. The write columns restrict counts to admission.
+
 ## Real mount with a fast log
 
 FUSE mount on Linux 6.18 (WSL2). Members are regular files on a shared
@@ -234,6 +271,20 @@ Use sparse simulated RAID10 members, a 64 KiB strip and one 4 GiB
 log. The benchmark wraps the actual request mutex. Sum held intervals
 and exclude time acquiring it and time unlocked.
 
+### Buffered requests
+
+Run `shora_fs_log_scale buffered 64`. Repeat with 128 and 256.
+Force installation after each burst of that many pages. Count log
+writes, barriers, edits and pages over 16 MiB. CPU includes installation.
+Guard times per request separate foreground calls and worker turns.
+The simulator runs them serially.
+
+In three alternating runs, median CPU per random 4 KiB write fell
+from 35.82 µs on the first overlay build at 64 pages to 26.09 µs at 128. Log writes
+fell from 4,360 to 396 and barriers from 320 to 160. Request guard
+time fell from 3.30 to 2.30 µs per write. Worker guard time rose from
+2.97 to 5.48 µs. At 256 pages it reached 6.44 µs.
+
 ### Synced requests
 
 Run `shora_fs_log_scale sync 1000`. Hold the first member barrier of
@@ -330,14 +381,15 @@ and proof outside the guard.
 ### Logged open profile
 
 Instrument the `shora_fs_log_scale extents 1000000` driver across
-the parent, log scale and the updated tree walk. Run the three
+the parent (fdd425b), the first build with the sparse overlay
+(`overlay` in the CSVs, never published) and the updated tree walk. Run the three
 processes together in [two batches](evidence/shorafs-log-open.csv)
 on a shared host. Each time is a median over four fresh opens of
 the same clean fixture per process. Split process CPU at fence
 open and base reset. Sample PCs and scalar operator new call sites
 on a separate open with the session on the stack.
 
-| Per open | fdd425b | c5a5b82 | Updated |
+| Per open | fdd425b | Overlay | Updated |
 |---|---:|---:|---:|
 | Wall ms, batches 1 / 2 | 671 / 411 | 680 / 420 | 552 / 334 |
 | Fence CPU ms | 203 / 114 | 192 / 115 | 189 / 111 |
@@ -348,7 +400,7 @@ on a separate open with the session on the stack.
 | Ownership map searches | 0 | 1,000,000 | 1,000,000 |
 
 All three loaded a million nodes, zero proof slots and 32,730
-index pages. Of 273 CPU samples on c5a5b82, 57 landed in
+index pages. Of 273 CPU samples on the overlay build, 57 landed in
 `decoder::u8` and 21 in hardware CRC.
 Both older versions allocated a pair of CRC endpoints per
 mapping even when unused. Check the proof requirement directly,
@@ -381,7 +433,7 @@ Each cell gives median / p99 in ms. The remainder subtracts the
 callback's log fsyncs and the part of guard acquisition spent behind
 worker log fsyncs. It includes transport and scheduling.
 
-| Operation | fdd425b | c5a5b82 | Parent remainder | Child remainder |
+| Operation | fdd425b | Overlay | Parent remainder | Child remainder |
 |---|---:|---:|---:|---:|
 | Overwrite | 176.2 / 727.5 | 169.4 / 1,051.4 | 0.73 / 16.67 | 0.44 / 13.69 |
 | Create | 177.4 / 611.0 | 255.6 / 727.3 | 0.65 / 3.86 | 0.68 / 49.71 |

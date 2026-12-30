@@ -222,6 +222,7 @@ public:
 class log_maintenance
 {
     logged_mount& fs_;
+    std::size_t batch_pages_ = logged_session::batch_pages;
     bool pressure_ = false;
     std::uint64_t turns_ = 0, started_ = 0;
     unsigned waiting_ = 0, resuming_ = 0;

@@ -7,7 +7,7 @@ void base_tests()
 {
     byte_buffer vector{'1', '2', '3', '4', '5', '6', '7', '8', '9'};
     check(crc32c(vector) == 0xe3069283, "CRC32C known vector");
-    byte_buffer unaligned(160);
+    byte_buffer unaligned(65536 + 7);
     std::mt19937 crc_input(77); // NOLINT(bugprone-random-generator-seed): fixed seeds reproduce failures
     for (auto& byte : unaligned)
     {
@@ -15,7 +15,7 @@ void base_tests()
     }
     for (unsigned offset = 0; offset < 8; ++offset)
     {
-        for (unsigned size = 0; size <= 143; ++size)
+        auto verify = [&](unsigned size)
         {
             auto input = std::span(unaligned).subspan(offset, size);
             std::uint32_t crc = UINT32_MAX;
@@ -33,6 +33,14 @@ void base_tests()
                 "incremental extent CRC32C matches contiguous bytes"
             );
             check(crc32c(input) == ~crc, "CRC32C preserves the on-disk checksum across unaligned word boundaries");
+        };
+        for (unsigned size = 0; size <= 143; ++size)
+        {
+            verify(size);
+        }
+        for (auto size : {4079U, 4080U, 4081U, 4096U, 8159U, 8160U, 8161U, 65536U})
+        {
+            verify(size);
         }
     }
     auto record = frame(vector);

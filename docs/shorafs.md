@@ -35,13 +35,15 @@ Clean unmount leaves the log bound. Add `--drain-log` at writable mount
 to install the remaining changes on disk at clean unmount.
 
 The [worker](rfcs/0047-durable-write-back-log.md#mounted-service)
-targets batches of 64 cold pages or a 30 s deadline. It can retain
-rewritten pages for up to 30 minutes, with a 60 s idle limit. Pressure
-can force earlier placement. Requests continue during background HDD
-checkpoints. The backlog can span zones. A request short of credits
-yields to funded requests and retries after each worker turn. Large
-reads, log commits, large ZERO_RANGE or GC can still stall the queue.
-Concurrent writes already queued at sync can share a log commit. See the
+installs up to 64 pages per turn, or 128 on rings of at least 6 MiB.
+A timer can start placement at 64 cold pages or the 30 s deadline.
+The worker can retain rewritten pages for up to 30 minutes, with a
+60 s idle limit. Pressure can force earlier placement. Requests continue
+during background HDD checkpoints. The backlog can span zones. A
+request short of credits yields to funded requests and retries after
+each worker turn. Large reads, log commits, large ZERO_RANGE or GC can
+still stall the queue. Concurrent writes already queued at sync can
+share a log commit. See the
 [packet timings](shorafs-logged.md#mounted-request-path-over-pipes).
 Use `shorafs cache stats FILE` for live counters, also printed on exit.
 Dirty, retained (hot) and pinned bytes count whole pages.
@@ -760,7 +762,8 @@ Split the packet tests with `--case` and one of `namespace`,
 `background_commit`, `groups`, `overlap`, `crashes`, `credits`, `segment`,
 `pressure` or `layouts`. The `credits` case holds a member barrier through
 three zone crossings, then waits one checkpoint for slots. The `segment`
-case needs two checkpoints to release a log segment.
+case needs two checkpoints to release a log segment. For CPU per
+write and queued load see the [buffered checks](shorafs-logged.md#buffered-writes).
 
 With FUSE, run `python3 tests/integration/shorafs-logged.py "$bin" --extents`
 for two interleaved sparse files, truncate, regrowth, process loss,

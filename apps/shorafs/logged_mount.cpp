@@ -326,6 +326,12 @@ log_maintenance::log_maintenance(logged_mount& fs)
 {
     if (fs.writable())
     {
+        // Double the budget only when the frames and copy reserve
+        // together fit in a quarter ring. Leave room for racing writes.
+        if (fs.session_.stats().ring_bytes / 4 >= 2 * batch_pages_ * 3 * 4_KiB)
+        {
+            batch_pages_ *= 2;
+        }
         worker_ = std::jthread([this](std::stop_token stop) { run(stop); });
     }
 }
@@ -383,7 +389,7 @@ std::unique_lock<std::mutex> log_maintenance::acquire(bool barrier, bool write)
     {
         std::rethrow_exception(failure_);
     }
-    if (!fs_.serving_ && fs_.writable() && !pressure_ && fs_.session_.needs_service())
+    if (!fs_.serving_ && fs_.writable() && !pressure_ && fs_.session_.needs_service(batch_pages_))
     {
         pressure_ = true;
         fs_.wake_.notify_all();
@@ -413,11 +419,12 @@ void log_maintenance::run(std::stop_token stop)
             started_ = fs_.session_.stats().applied;
             fs_.serving_ = true;
             trace_wait("turn");
-            const auto result = fs_.session_.background_step(lock, logged_session::batch_pages, waiting_ != 0);
+            const auto result = fs_.session_.background_step(lock, batch_pages_, waiting_ != 0);
             trace_wait("done");
             fs_.account(result);
             fs_.background_ += result.edits;
-            more = result.edits || result.remap || fs_.session_.read_repair_pending();
+            more = ((result.edits || result.remap) && fs_.session_.needs_service(batch_pages_))
+                   || fs_.session_.read_repair_pending();
         }
         catch (...)
         {

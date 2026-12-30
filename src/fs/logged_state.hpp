@@ -274,14 +274,10 @@ struct logged_session::state
     bool mapped(const inode& node, std::uint64_t offset) const;
 
     std::uint64_t allocated(const inode& node, std::uint64_t start, std::uint64_t end);
-    void submit(
-        transaction tx,
-        const std::vector<byte_buffer>& images = {},
-        std::span<const std::uint64_t> offsets = {}
-    );
-    void apply(std::uint64_t lsn, op type, items frame);
+    void submit(transaction tx, std::span<byte_buffer> images = {}, std::span<const std::uint64_t> offsets = {});
+    void apply(std::uint64_t lsn, op type, items frame, std::span<byte_buffer> images = {});
     void namespace_edit(transaction tx, items frame);
-    void content(transaction tx, items frame);
+    void content(transaction tx, items frame, std::span<byte_buffer> images);
     void admit(
         op type,
         items frame,

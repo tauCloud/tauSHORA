@@ -71,7 +71,9 @@ hosts remain caller obligations.
   4 KiB multiples. Each device must fit 8192 bytes plus the ring. The
   larger device's surplus is unused. Bound a pending group to 16 MiB
   including PAD and headers, and a frame to 4096 items and the space
-  after one segment header. Inspection streams one frame at a time.
+  after one segment header. Inspection reads ahead up to 256 KiB
+  within a protected segment. Finish a split frame or PAD before
+  advancing. Verify each frame before delivery.
   Writable open indexes the verified frames above F on the first leg.
   Each append adds its anchor and the segment header digest needed for
   release. Drop entries only after F is durable. At most one entry per
@@ -87,9 +89,11 @@ hosts remain caller obligations.
   segment has been released. The slot containing a partial segment stays
   occupied, including any PAD needed to reach the next frame.
 * Each nonempty commit or release publishes a separate generation.
-  A commit writes the body and flushes on each leg. Wait for both legs
-  before writing A with FUA, then wait for every A before writing B
-  with FUA. A release needs only the head phases. Both legs must report
+  A commit writes the body and flushes on each leg. Adjacent frames
+  in one segment can share a body transfer and readback up to 128 KiB.
+  Wait for both legs before writing A with FUA, then wait for every
+  A before writing B with FUA. A release needs only the head phases.
+  Both legs must report
   `independent_member_io()` for parallel dispatch. Queue the second leg
   to one worker. If the first leg finishes before the worker starts,
   the caller takes the queued work. Drain the current phase on error.
@@ -634,12 +638,13 @@ consumed version. Its first-dirty deadline still holds.
 
 A synchronous step commits at most one 16 MiB pending user group.
 It may fold the pre-bind journal once. It runs one 1 MiB remap quantum
-per member or one indexed edit. Check at most 128 frames or 2,048
-namespace-only frames, subject to the same edit bounds. One namespace
-frame fits one block. Copy at most 16 pages and release once. Each
-frame has up to 17 predecessors. Dirty pages cannot exceed the frame
-and copy budget, ring blocks or one third of the slot count. Native
-reports cover at most 65,535 zones.
+per member or one indexed edit. Check up to 128 frames or one per
+page of a larger ticket, with at most 2,176 predecessor entries.
+A namespace-only prefix can span 2,048 frames, subject to the same
+edit bounds. One namespace frame fits one block. Copy at most 16
+pages and release once. Each frame has up to 17 predecessors. Dirty
+pages cannot exceed the frame and copy budget, ring blocks or one
+third of the slot count. Native reports cover at most 65,535 zones.
 Deletion, shrink, proof reads and checkpoint work can still reach the
 metadata or extent limits. Device and scheduler latency have no fixed
 upper bound.
@@ -668,8 +673,11 @@ then issues one ordinary allocation and verifies its checkpoint before
 returning. GC likewise runs only at an empty, still bound cut.
 
 The [owner](../../apps/shorafs/logged_mount.cpp) polls every 10 ms,
-1 ms after progress. Wake early at 70% ring, frame, page or slot use,
-64 dirty pages or a namespace head with at least 128 pending frames.
+1 ms after progress with more work above the wake threshold. Use
+a 64-page budget, doubled when 128 pages at three blocks each fit
+in a quarter ring. Wake early at that many cold pages, 70% ring,
+frame, page or slot use, or 128 pending frames with a namespace head.
+The periodic poll still commits pending writes and checks deadlines.
 Force placement when outstanding charges leave fewer than 17 pages
 or 425 slots. One worker calls `background_step`.
 

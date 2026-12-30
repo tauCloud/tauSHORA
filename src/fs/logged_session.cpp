@@ -559,7 +559,7 @@ bool logged_session::state::low_credits() const
            || (space.free_slots < capacity_slots && space.free_slots < (step_copies + 1) * rewrite_slots);
 }
 
-bool logged_session::needs_service() const
+bool logged_session::needs_service(std::size_t cold_pages) const
 {
     const auto s = stats();
     const auto& view = *state_;
@@ -571,7 +571,7 @@ bool logged_session::needs_service() const
     return s.occupied_bytes * 10 >= s.ring_bytes * 7 || (frames - s.free_frames + s.reserved_copies) * 10 >= frames * 7
            || s.reserved_pages * 3 >= s.free_pages * 7
            || (view.capacity_slots - s.free_slots) * 10 >= view.capacity_slots * 7
-           || s.dirty_bytes >= batch_pages * page || view.low_credits()
+           || (s.dirty_bytes - s.retained_bytes) / page >= cold_pages || view.low_credits()
            || (view.records.size() >= step_frames && !view.records.front().ino);
 }
 
@@ -756,9 +756,13 @@ void logged_session::state::verify_edit(
             && a.name == b.name && slot == fs.next_slot(ino) && item.tree_root == expected.tree_root
         );
         fs.check_logged_tree(item, tx, pack);
+        std::optional<shora_fs::extent> run;
         for (const auto& [offset, value] : nodes.at(ino).pages)
         {
-            const auto run = fs.tree_mapping(item, offset);
+            if (!run || offset >= run->end())
+            {
+                run = fs.tree_mapping(item, offset);
+            }
             valid(
                 run && run->lba + (offset - run->offset) / array->block_size() == next
                 && run->end() >= std::min(offset + value.length, a.size)
@@ -1125,6 +1129,10 @@ dirty_set::pack logged_session::state::select(std::size_t budget, bool force)
     {
         auto through = space.applied;
         std::size_t pages = 0;
+        // A wider ticket can take more single-page frames. Bound replay
+        // even when replacements have killed most of the prefix.
+        const auto frames = std::max(step_frames, turn.max_pages);
+        std::size_t images = 0;
         edit_size width;
         // A segment of one-block namespace edits can otherwise need
         // sixteen member checkpoints before the first byte is reusable.
@@ -1133,7 +1141,8 @@ dirty_set::pack logged_session::state::select(std::size_t budget, bool force)
         for (const auto& entry : records | std::views::take(namespace_frames))
         {
             names_only &= !entry.ino;
-            if (!names_only && through - space.applied >= step_frames)
+            images += entry.previous.size();
+            if (!names_only && (through - space.applied >= frames || images > step_frames * (step_copies + 1)))
             {
                 break;
             }
@@ -1798,11 +1807,14 @@ void logged_session::state::admit(
 
 void logged_session::state::submit(
     transaction tx,
-    const std::vector<byte_buffer>& images,
+    std::span<byte_buffer> images,
     std::span<const std::uint64_t> offsets
 )
 {
-    std::vector<wl::item> frame{{wl::item_type::metadata, {}}};
+    std::vector<wl::item> frame;
+    frame.reserve(images.size() + 1);
+    frame.push_back({wl::item_type::metadata, {}});
+    tx.previous.reserve(images.size());
     if (!images.empty())
     {
         const auto existing = nodes.find(tx.result.ino);
@@ -1834,7 +1846,7 @@ void logged_session::state::submit(
     const auto before = space.visible;
     try
     {
-        apply(space.visible + 1, tx.type, frame);
+        apply(space.visible + 1, tx.type, frame, images);
     }
     catch (const error& e)
     {
@@ -1853,7 +1865,7 @@ void logged_session::state::submit(
     }
 }
 
-void logged_session::state::apply(std::uint64_t lsn, op type, items frame)
+void logged_session::state::apply(std::uint64_t lsn, op type, items frame, std::span<byte_buffer> images)
 {
     valid(lsn == space.visible + 1);
     if (type == op::carry)
@@ -1889,7 +1901,7 @@ void logged_session::state::apply(std::uint64_t lsn, op type, items frame)
         }
         if (data)
         {
-            content(std::move(tx), frame);
+            content(std::move(tx), frame, images);
         }
         else
         {
@@ -2273,17 +2285,22 @@ void logged_session::write(std::uint64_t ino, std::uint64_t offset, std::span<co
     f.attrs.ctime_ns = f.attrs.mtime_ns = s.now();
     f.attrs.mode &= ~06000U;
     std::vector<byte_buffer> images;
+    images.reserve(1 + (end - 1 - aligned(offset)) / page);
     for (auto at = aligned(offset); at < end; at += page)
     {
         const auto start = std::max(offset, at);
         const auto n = std::min(at + page, end) - start;
-        auto& image = images.emplace_back();
-        if (n != page)
+        const auto part = bytes.subspan(start - offset, n);
+        if (n == page)
         {
-            image = s.read(node, at, page);
+            images.emplace_back(part.begin(), part.end());
         }
-        image.resize(page);
-        std::ranges::copy(bytes.subspan(start - offset, n), std::span(image).subspan(start - at).begin());
+        else
+        {
+            auto& image = images.emplace_back(s.read(node, at, page));
+            image.resize(page);
+            std::ranges::copy(part, image.data() + (start - at));
+        }
     }
     s.submit(tx, images);
 }
@@ -2331,7 +2348,7 @@ void logged_session::set_attributes(std::uint64_t ino, const attribute_change& u
     s.submit(tx, images);
 }
 
-void logged_session::state::content(transaction tx, items frame)
+void logged_session::state::content(transaction tx, items frame, std::span<byte_buffer> images)
 {
     auto& f = tx.result;
     valid(nodes.contains(f.ino));
@@ -2402,7 +2419,10 @@ void logged_session::state::content(transaction tx, items frame)
         );
         const auto it = node.pages.find(at);
         const bool inherited = it != node.pages.end() && it->second.lsn > installing;
-        const bool existing = it != node.pages.end() || mapped(node, at);
+        // The visible allocation counts whole pages. A dense file has
+        // no holes to distinguish from rewrites, even during placement.
+        const bool dense = old.allocated == aligned(old.size + page - 1);
+        const bool existing = it != node.pages.end() || (dense && at < old.size) || mapped(node, at);
         const auto cost = inherited ? it->second.slots : existing ? rewrite_slots : new_slots;
         charge.add(cost, inherited);
         if (!existing)
@@ -2446,10 +2466,15 @@ void logged_session::state::content(transaction tx, items frame)
         const bool clipped = punching && (last == page || tx.offset + tx.length == f.size);
         const auto length = clipped ? first : std::min(page, f.size - at);
         valid(length && zero(item.bytes.subspan(length)));
+        // A foreground frame borrows the image allocation until append.
+        // Moving the vector preserves that span. Replay borrows media
+        // buffers only for the duration of the visitor and needs a copy.
+        auto bytes =
+            images.empty() ? byte_buffer(item.bytes.begin(), item.bytes.end()) : std::move(images[replacement.size()]);
         replacement.emplace(
             at,
             dirty{
-                {item.bytes.begin(), item.bytes.end()},
+                std::move(bytes),
                 crc32c(item.bytes),
                 item.dirty_since,
                 space.visible + 1,

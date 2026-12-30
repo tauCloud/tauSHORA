@@ -407,7 +407,8 @@ void enumerate(
     const history& start,
     std::size_t events,
     void (*run)(images&, history&),
-    void (*verify)(images&, const history&) = recover
+    void (*verify)(images&, const history&) = recover,
+    std::size_t extra_tear = 0
 )
 {
     for (std::size_t site = 0; site < events; ++site)
@@ -419,7 +420,8 @@ void enumerate(
             auto expected = start;
             auto& scheduler = *live.rig.metadata.scheduler;
             constexpr std::array<std::size_t, 6> tears{7, 128, 511, 1024, 4095, 8180};
-            scheduler.plan = fault_plan{site, fault, tears[site % tears.size()]};
+            const auto tear = extra_tear && site % 2 ? extra_tear : tears[site % tears.size()];
+            scheduler.plan = fault_plan{site, fault, tear};
             try
             {
                 run(live, expected);
@@ -2157,6 +2159,87 @@ void step_namespace()
     check(ordinary_fs.list().size() == 21399 && !ordinary_fs.stats().free_files, "wrong detached slot count");
 }
 
+// A synced page, then one buffered group across both segment and
+// transfer boundaries. Check every persistence site through release.
+void buffered_cuts()
+{
+    const images disk(true, 2_MiB, 256, {raid_layout::mirror, 2}, 4096, 256, 4, 0, false, 16_KiB);
+    history start(disk);
+    auto& first = start.cuts.front();
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return 101 + first.lsn; });
+        const byte_buffer data(4096, 77);
+        fs.write(2, 0, data);
+        first.write(2, 0, data);
+        fs.sync();
+    }
+    start.ack = first.lsn;
+    auto run = [](images& live, history& want)
+    {
+        auto m = want.cuts.front();
+        session fs(live.members(), "vol", live.devices(), mode::writable, {}, [&] { return 101 + m.lsn; });
+        for (unsigned i = 1; i < 160; ++i)
+        {
+            const byte_buffer data(4096, static_cast<std::uint8_t>(i));
+            fs.write(2, i * 4_KiB, data);
+            m.write(2, i * 4_KiB, data);
+        }
+        want.cuts.push_back(m);
+        fs.sync();
+        want.ack = m.lsn;
+        std::mutex mutex;
+        std::unique_lock guard(mutex);
+        const auto step = fs.background_step(guard, 256, true);
+        check(step.pages == 160 && step.appends == 1 && !step.carried, "split adjacent buffered writes");
+        check(fs.stats().applied == m.lsn, "short buffered retirement");
+        m.verify(fs);
+    };
+    images control(disk, policy::drop_all);
+    auto reference = start;
+    run(control, reference);
+    const auto& trace = control.rig.metadata.scheduler->trace;
+    const auto bodies = std::ranges::count_if(trace, [](const auto& e) { return e.starts_with("log-0:write:"); });
+    check(bodies <= 13, "one body write per frame");
+    std::cout << bodies << " buffered body writes per leg, " << trace.size() << " sites, " << trace.size() * 16
+              << " images\n";
+    enumerate(
+        disk,
+        start,
+        trace.size(),
+        run,
+        [](images& cold, const history& want)
+        {
+            for (unsigned lost = 0; lost < 3; ++lost)
+            {
+                auto logs = cold.devices();
+                std::optional<std::uint64_t> bytes;
+                if (lost)
+                {
+                    bytes = logs[lost - 1]->size();
+                    logs[lost - 1].reset();
+                }
+                const session fs(cold.members(), "vol", logs, mode::read_only, bytes);
+                want.verify(fs);
+            }
+        },
+        64_KiB + 511 // Tear inside the ninth frame of a joined body.
+    );
+}
+
+void retained_writes()
+{
+    const images disk(true, 8_MiB, 512, {raid_layout::mirror, 2}, 4096, 256);
+    session fs(disk.members(), "vol", disk.devices(), mode::writable);
+    for (unsigned i = 0; i < 64; ++i)
+    {
+        fs.write(2, i * 4_KiB, byte_buffer(4096, 11));
+        fs.write(2, i * 4_KiB, byte_buffer(4096, 12));
+    }
+    check(fs.stats().retained_bytes == 64 * 4_KiB && !fs.needs_service(), "hot pages requested an idle turn");
+    fs.sync();
+    check(!fs.drain_step().edits, "early hot placement");
+}
+
 // Cross the batch threshold with a hot predecessor. A later file edit
 // and a replacement belong to the suffix, even though both are visible.
 void batch_cuts(bool mirror)
@@ -3614,6 +3697,7 @@ void logged_step_tests()
         foreign_zones(false);
         foreign_zones(true);
         available_space();
+        retained_writes();
         random_batches();
         backlog_step();
         const auto full = step_measurement(0);
@@ -3664,6 +3748,10 @@ void logged_step_cuts(bool mirror)
         zone_cuts(mirror);
         range_cuts(mirror);
         overlap_cuts(mirror);
+        if (mirror)
+        {
+            buffered_cuts();
+        }
         batch_cuts(mirror);
         step_cuts(mirror, false);
         step_cuts(mirror, true);

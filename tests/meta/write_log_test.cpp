@@ -524,7 +524,7 @@ public:
     byte_buffer read(std::uint64_t offset, std::size_t length) const override
     {
         ++reads;
-        if (offset == bad_read)
+        if (offset <= bad_read && bad_read - offset < length)
         {
             require(!eio, errc::io, "injected log read EIO");
             --length;
@@ -724,13 +724,19 @@ void short_io()
     wl::anchor first;
     {
         wl::writer log(config, media);
+        small(log, "previous");
         first = small(log, "one");
         log.commit();
     }
+    faulty->reads = 0;
+    check(
+        wl::inspect(config, media).selected.committed == first && faulty->reads == 3,
+        "two heads and one protected segment read"
+    );
     for (bool eio : {false, true})
     {
         faulty->eio = eio;
-        for (auto offset : {0, 1, 2, 3})
+        for (auto offset : {0, 1, 2, 3, 4})
         {
             faulty->bad_read = offset * block;
             rejects([&] { wl::writer log(config, media); });

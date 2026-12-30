@@ -3,6 +3,7 @@
 #include "write_log_hash.hpp"
 
 #include <algorithm>
+#include <cstring>
 
 namespace tau::shora::write_log::format_v1
 {
@@ -271,62 +272,87 @@ frame_fields parse_header(const binding& config, const anchor& previous, std::ui
     return fields;
 }
 
-anchor read_frame(
-    const binding& config,
-    const storage_device& device,
-    const anchor& previous,
-    std::uint64_t end,
-    digest& header_hash,
-    const visitor& visit
-)
+// Read ahead within the protected part of one segment. Finish a
+// straddling frame or PAD without rereading its checked header.
+// Item views expire before the next refill.
+struct segment_reader
 {
-    auto position = previous.end;
-    auto read = [&](std::size_t length)
+    const binding& config;
+    const storage_device& device;
+    std::uint64_t end;
+    byte_buffer data{};
+    bytes remaining{};
+
+    bytes peek(std::uint64_t position, std::size_t length)
     {
         require(length <= end - position, errc::corrupt, "log frame exceeds head");
-        auto data = read_exact(device, physical(config, position), length);
-        position += length;
-        return data;
-    };
-    byte_buffer pad;
-    auto block = read(block_bytes);
-    if (previous.end % config.segment_bytes && decoder{block}.u64() == pad_magic)
-    {
-        auto length = config.segment_bytes - previous.end % config.segment_bytes;
-        require(length < end - previous.end, errc::corrupt, "log padding reaches head");
-        pad = padding(length);
-        require(std::ranges::equal(block, bytes(pad).first(block_bytes)), errc::corrupt, "log padding header");
-        if (length > block_bytes)
+        if (remaining.size() < length)
         {
-            require(
-                std::ranges::equal(read(length - block_bytes), bytes(pad).subspan(block_bytes)),
-                errc::corrupt,
-                "log padding"
-            );
+            const auto left = config.segment_bytes - position % config.segment_bytes;
+            require(length <= left, errc::corrupt, "log frame exceeds segment");
+            if (remaining.empty())
+            {
+                const auto window = std::min<std::uint64_t>(std::max<std::size_t>(256_KiB, length), end - position);
+                data = read_exact(device, physical(config, position), std::min(left, window));
+            }
+            else
+            {
+                const auto offset = physical(config, position) + remaining.size();
+                const auto tail = read_exact(device, offset, length - remaining.size());
+                data.erase(data.begin(), data.begin() + static_cast<std::ptrdiff_t>(data.size() - remaining.size()));
+                data.insert(data.end(), tail.begin(), tail.end());
+            }
+            remaining = data;
         }
-        block = read(block_bytes);
+        return remaining.first(length);
     }
-    if ((position - block_bytes) % config.segment_bytes == 0)
+
+    void consume(std::size_t length)
     {
-        auto segment = (position - block_bytes) / config.segment_bytes;
-        require(block == segment_header(config, segment, previous), errc::corrupt, "log segment header");
+        remaining = remaining.subspan(length);
+    }
+};
+
+anchor read_frame(segment_reader& input, const anchor& previous, digest& header_hash, const visitor& visit)
+{
+    const auto& config = input.config;
+    auto position = previous.end;
+    auto block = input.peek(position, block_bytes);
+    std::size_t skip = 0;
+    if (position % config.segment_bytes && decoder{block}.u64() == pad_magic)
+    {
+        skip = config.segment_bytes - position % config.segment_bytes;
+        require(skip < input.end - position, errc::corrupt, "log padding reaches head");
+        require(std::ranges::equal(input.peek(position, skip), padding(skip)), errc::corrupt, "log padding");
+        input.consume(skip);
+        position += skip;
+        block = input.peek(position, block_bytes);
+    }
+    if (position % config.segment_bytes == 0)
+    {
+        const auto segment = position / config.segment_bytes;
+        require(
+            std::ranges::equal(block, segment_header(config, segment, previous)),
+            errc::corrupt,
+            "log segment header"
+        );
         header_hash = sha256({block});
-        block = read(block_bytes);
+        input.consume(block_bytes);
+        position += block_bytes;
+        block = input.peek(position, block_bytes);
     }
-    auto fields = parse_header(config, previous, position - block_bytes, block);
-    require(fields.length > pad.size(), errc::corrupt, "unnecessary log padding");
-    if (fields.length > block_bytes)
-    {
-        auto tail = read(fields.length - block_bytes);
-        block.insert(block.end(), tail.begin(), tail.end());
-    }
-    bytes frame = block;
+    const auto fields = parse_header(config, previous, position, block);
+    require(fields.length > skip, errc::corrupt, "unnecessary log padding");
+    const auto frame = input.peek(position, fields.length);
+    input.consume(fields.length);
+    position += fields.length;
     auto body = frame.subspan(header_bytes, fields.payload);
     auto gap =
         frame.subspan(header_bytes + fields.payload, fields.length - trailer_bytes - header_bytes - fields.payload);
+    static constexpr std::array<std::uint8_t, block_bytes> zeros{};
     decoder trailer{frame.last(trailer_bytes)};
     require(
-        std::ranges::all_of(gap, [](auto byte) { return byte == 0; }) && trailer.u32() == fields.length
+        std::memcmp(gap.data(), zeros.data(), gap.size()) == 0 && trailer.u32() == fields.length
             && trailer.u64() == previous.lsn + 1 && trailer.u64() == end_magic,
         errc::corrupt,
         "invalid log body or trailer"
@@ -466,38 +492,70 @@ anchor encode(
         static_cast<std::uint32_t>(length),
         static_cast<std::uint32_t>(items.size())
     };
-    encoder frame{frame_header(config, previous, position, fields)};
-    frame.bytes.reserve(length);
+    const auto prefix = frame_header(config, previous, position, fields);
     encoder headers;
     headers.bytes.reserve(44 * items.size());
-    for (const auto& value : items)
-    {
-        put_item(frame, headers, value);
-    }
-    frame.bytes.resize(length - trailer_bytes);
-    frame.u32(fields.length);
-    frame.u64(lsn);
-    frame.u64(end_magic);
-    // The frame header includes its predecessor and absolute position.
-    // Recovery regenerates any intervening PAD and segment header.
-    auto chain = sha256({bytes(frame.bytes).first(header_bytes), headers.bytes});
-    put(frame, chain);
 
-    // No partial admission on allocation failure.
-    if (pending.capacity() - pending.size() < 3)
+    // Adjacent small frames share the body write and its readback. Never
+    // join across a segment. Reserve before borrowing the previous buffer.
+    constexpr auto batch = 128_KiB;
+    const bool join = !starts_segment && !pending.empty() && pending.back().size() + length <= batch;
+    if (!join && pending.capacity() - pending.size() < 3)
     {
         pending.reserve(2 * pending.size() + 3);
     }
-    auto header_hash = retained.empty() ? durable.floor_header : retained.back().second;
-    if (end % config.segment_bytes == 0)
+    encoder frame;
+    if (join)
     {
-        header_hash = {};
+        pending.back().reserve(std::min<std::size_t>(batch, config.segment_bytes - block_bytes));
+        frame.bytes.swap(pending.back());
     }
-    else if (starts_segment)
+    else
     {
-        header_hash = sha256({header});
+        frame.bytes.reserve(length);
     }
-    retained.emplace_back(anchor{lsn, end, chain}, header_hash);
+    const auto start = frame.bytes.size();
+    try
+    {
+        put(frame, prefix);
+        for (const auto& value : items)
+        {
+            put_item(frame, headers, value);
+        }
+        frame.bytes.resize(start + length - trailer_bytes);
+        frame.u32(fields.length);
+        frame.u64(lsn);
+        frame.u64(end_magic);
+        // The frame header includes its predecessor and absolute position.
+        // Recovery regenerates any intervening PAD and segment header.
+        const auto chain = sha256({prefix, headers.bytes});
+        put(frame, chain);
+
+        auto header_hash = retained.empty() ? durable.floor_header : retained.back().second;
+        if (end % config.segment_bytes == 0)
+        {
+            header_hash = {};
+        }
+        else if (starts_segment)
+        {
+            header_hash = sha256({header});
+        }
+        retained.emplace_back(anchor{lsn, end, chain}, header_hash);
+    }
+    catch (...)
+    {
+        if (join)
+        {
+            frame.bytes.resize(start);
+            pending.back().swap(frame.bytes);
+        }
+        throw;
+    }
+    if (join)
+    {
+        pending.back().swap(frame.bytes);
+        return retained.back().first;
+    }
     if (skip)
     {
         pending.push_back(std::move(pad));
@@ -528,6 +586,7 @@ void scan(
         require(intact(header) && sha256({header}) == header_hash, errc::corrupt, "wrong log floor segment");
     }
 
+    segment_reader input{config, device, selected.committed.end};
     const visitor skip;
     for (;;)
     {
@@ -553,14 +612,7 @@ void scan(
             require(point == selected.committed, errc::corrupt, "log does not reach committed head");
             return;
         }
-        point = read_frame(
-            config,
-            device,
-            point,
-            selected.committed.end,
-            header_hash,
-            point.lsn >= points.applied.lsn ? visit : skip
-        );
+        point = read_frame(input, point, header_hash, point.lsn >= points.applied.lsn ? visit : skip);
     }
 }
 } // namespace tau::shora::write_log::format_v1

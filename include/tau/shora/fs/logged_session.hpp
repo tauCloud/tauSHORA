@@ -164,7 +164,7 @@ public:
     }
 
     statistics stats() const;
-    bool needs_service() const;
+    bool needs_service(std::size_t cold_pages = batch_pages) const;
 
 private:
     shora_fs::tree_statistics open_tree_{};

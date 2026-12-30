@@ -1,8 +1,10 @@
 #!/usr/bin/env python3
 """Logged FUSE replay, pressure and per-operation wall time on disposable file members."""
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager, nullcontext
 import csv
+import ctypes
 import errno
 import json
 import os
@@ -20,7 +22,7 @@ from threading import Thread
 import time
 from unittest.mock import patch
 
-from shorafs import bind_log, require
+from shorafs import bind_log, mounted, require
 
 transport = run_path(str(Path(__file__).with_name("shorafs-kernel-cache.py")))
 dispatch, initialize = transport["dispatch"], transport["initialize"]
@@ -28,7 +30,7 @@ PAGE = 4096
 
 
 @contextmanager
-def volume(binary, legs=2, size=4 << 20, layout=None):
+def volume(binary, legs=2, size=4 << 20, layout=None, large=False):
     with tempfile.TemporaryDirectory(prefix="shorafs-log-") as tmp:
         members = [Path(tmp) / name for name in "abcd"]
         cli = binary / "shora"
@@ -38,16 +40,25 @@ def volume(binary, legs=2, size=4 << 20, layout=None):
 
         # The multi-layout check uses the same geometry as shorafs.py.
         geometry = (4, 8, 16) if layout else (1, 16, 32, 4096)
+        if large:
+            geometry = (16, 16, 64, 4096)
         for path in members:
             call(cli, "native-member-create", path, *geometry)
-        call(cli, "native-array-create", layout or "raid10", "test", 5 if layout else 8, "--format", 9, *members)
+        unit = ["--stripe-unit-kib", 64] if large else []
+        call(cli, "native-array-create", layout or "raid10", "test", 5 if layout else 8, "--format", 9, *unit, *members)
         call(cli, "native-volume-create", "files", 3 if layout else 6, *members)
-        arena = [] if layout else ["--metadata-pages", 256]
+        arena = [] if layout else ["--metadata-pages", 1024 if large else 256]
         call(binary / "shorafs", "mkfs", "files", "--format", 3, *arena, *members)
         logs = bind_log(cli, members, 3, bool(legs), size=size, legs=legs)
 
         @contextmanager
-        def mount(*opts, **kwargs):
+        def mount(*opts, kernel=False, **kwargs):
+            if kernel:
+                point = Path(tmp) / "mnt"
+                point.mkdir(exist_ok=True)
+                with mounted(binary / "shorafs", members, point, *logs, *opts, **kwargs) as daemon:
+                    yield daemon
+                return
             with dispatch(binary / "shorafs_dispatch", members, *logs, *opts, **kwargs) as send:
                 initialize(send)
                 yield send
@@ -588,6 +599,109 @@ def layouts():
         print("PASS", layout, "large file, sparse tail, collection and truncate", flush=True)
 
 
+def daemon_clock(pid):
+    # The process clock includes the dispatch threads and maintenance.
+    clock = ctypes.c_int()
+    require(ctypes.CDLL(None).clock_getcpuclockid(pid, ctypes.byref(clock)) == 0, "daemon clock")
+    return lambda: time.clock_gettime_ns(clock.value)
+
+
+def mounted_writes(binary, mount, path, opts, depth, writes, expected, legs):
+    with mount("--workers", "4", *opts, kernel=True) as daemon:
+        cpu = daemon_clock(daemon.pid)
+        with path.open("r+b", buffering=0) as f, ThreadPoolExecutor(max_workers=depth) as pool:
+            def issue(pair):
+                at, data = pair
+                require(os.pwrite(f.fileno(), data, at) == len(data), "short pwrite")
+
+            start_cpu = cpu()
+            start = time.monotonic_ns()
+            if depth == 1:
+                for pair in writes:
+                    issue(pair)
+            else:
+                # Complete each permutation before reusing an offset.
+                for i in range(0, len(writes), 1024):
+                    list(pool.map(issue, writes[i:i+1024]))
+            elapsed = time.monotonic_ns() - start
+            written = cpu() - start_cpu
+            os.fsync(f.fileno())
+            synced = cpu() - start_cpu
+        stats = json.loads(subprocess.check_output([binary / "shorafs", "cache", "stats", path])) if legs else {}
+        daemon.kill()
+        daemon.wait(timeout=30)
+    with mount("--read-only", kernel=True):
+        require(path.read_bytes() == expected, "wrong file after fsync and SIGKILL")
+    return (elapsed, written, synced), stats
+
+
+def packet_writes(mount, opts, depth, writes, expected, legs):
+    trace = bytearray()
+    with mount("--workers", "4", *opts, trace=trace) as send:
+        file = opened(send, flags=os.O_RDWR)
+        cpu = daemon_clock(send.pid)
+        pending = set()
+
+        def receive():
+            length, code, seq, written = unpack_from("IiQI", send.receive())
+            require((length, code, written) == (24, 0, len(writes[0][1])), "bad queued reply")
+            pending.remove(seq)
+
+        start_cpu = cpu()
+        start = time.monotonic_ns()
+        for i, (at, data) in enumerate(writes):
+            if i % 1024 == 0:
+                while pending:
+                    receive()
+            pending.add(write(send, file, at, data, wait=False))
+            if len(pending) == depth:
+                receive()
+        while pending:
+            receive()
+        elapsed = time.monotonic_ns() - start
+        written = cpu() - start_cpu
+        sync(send, file)
+        synced = cpu() - start_cpu
+        if legs:
+            retries = log_stats(send, file)[8]
+            require(log_stats(send, file, collect=True)[0] == 0, "incomplete drain")
+        drained = cpu() - start_cpu
+    stats = json.loads(trace.splitlines()[-1])
+    if legs:
+        stats["log_retries"] = retries  # Exclude waiting for explicit collection.
+    with mount("--read-only") as send:
+        compare(send, opened(send), expected)
+    return (elapsed, written, synced, drained), stats
+
+
+def buffered(binary, legs, depth, sequential, trial, kernel=False):
+    rng = Random(args.seed + trial)
+    size = (1 << 20 if kernel else 65536) if sequential else PAGE
+    count = (32 << 20) // size if sequential else 4096
+    expected = bytearray(0 if sequential else 1024 * PAGE)
+    with volume(binary, legs, 64 << 20, large=True) as (mount, member, detach):
+        path = member.with_name("mnt") / "file"
+        with mount(*(["--drain-log"] if legs else []), kernel=kernel) as handle:
+            if kernel:
+                require(path.write_bytes(expected) == len(expected), "short seed")
+            else:
+                file = create(handle)
+                for start in range(0, len(expected), 65536):
+                    write(handle, file, start, bytes(65536))
+        opts = [] if legs else ["--stage", str(member.with_name("stage")), str(64 << 20)]
+        offsets = range(count) if sequential else [i for _ in range(4) for i in rng.sample(range(1024), 1024)]
+        writes = [(i * size, rng.randbytes(size)) for i in offsets]
+        for at, data in writes:
+            expected[at:at+size] = data
+        if kernel:
+            times, stats = mounted_writes(binary, mount, path, opts, depth, writes, expected, legs)
+        else:
+            times, stats = packet_writes(mount, opts, depth, writes, expected, legs)
+        print(trial, legs, depth, size, count, *(round(t / count / 1000, 2) for t in times),
+              *(stats.get("log_" + key, 0) for key in ("retries", "background_batches", "batches", "pages", "copies")),
+              flush=True)
+
+
 def measure(legs, trial):
     rng = Random(args.seed + trial)
     with volume(args.bindir, legs) as (mount, member, detach):
@@ -755,6 +869,8 @@ if __name__ == "__main__":
     parser.add_argument("--delayed", action="store_true")
     parser.add_argument("--wait-trace", type=Path, help="write per-request waits for --delayed to CSV")
     parser.add_argument("--hold", action="store_true", help="hold the first barrier through all 40 replies")
+    parser.add_argument("--buffered", action="store_true")
+    parser.add_argument("--mounted", action="store_true", help="run --buffered through a real mount and SIGKILL")
     parser.add_argument("--bench", action="store_true")
     parser.add_argument("--case", choices=("namespace", "background_commit", "groups", "overlap", "crashes", "credits", "segment", "pressure", "layouts"))
     parser.add_argument("--seed", type=int, default=4701)
@@ -763,7 +879,16 @@ if __name__ == "__main__":
     parser.add_argument("--count", type=int, default=100)
     args = parser.parse_args()
     args.bindir = args.bindir.resolve()
-    if args.wait_trace:
+    if args.mounted and not args.buffered:
+        parser.error("--mounted requires --buffered")
+    if args.buffered:
+        drain = "" if args.mounted else " drain_cpu_us"
+        print(f"trial legs depth bytes ops wall_us cpu_us sync_cpu_us{drain} retries background batches pages copies")
+        for trial in range(args.rounds):
+            for legs in (2, 0):
+                for depth, sequential in ((1, False), (32, False), (1, True)):
+                    buffered(args.bindir, legs, depth, sequential, trial, args.mounted)
+    elif args.wait_trace:
         with args.wait_trace.open("w", newline="") as output:
             delayed(csv.writer(output, lineterminator="\n"))
     elif args.delayed or args.hold:

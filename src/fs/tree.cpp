@@ -1407,7 +1407,12 @@ std::uint32_t shora_fs::logged_tree(
 {
     const auto ino = item.info.ino;
     extent_tree tree{*this, ino};
-    const extent_tree original{*this, ino};
+    const extent_tree prior{*this, ino};
+    if (pages.size() > 1)
+    {
+        tree.original.emplace();
+        prior.original.emplace();
+    }
     auto head = item.tree_root;
     const auto begin = added.size();
     // A rewrite can cover part of an earlier punch. Remove the union
@@ -1441,8 +1446,13 @@ std::uint32_t shora_fs::logged_tree(
             return;
         }
         visited = run.end();
-        const auto first =
-            std::ranges::partition_point(cuts, [&](const auto& span) { return span.second <= run.offset; });
+        // The cuts are disjoint. Only the immediate predecessor can
+        // cross the start. A linear walk per run makes large packs quadratic.
+        auto first = cuts.lower_bound(run.offset);
+        if (first != cuts.begin() && std::prev(first)->second > run.offset)
+        {
+            --first;
+        }
         if (detached)
         {
             tree.dirty.erase(run.slot);
@@ -1476,7 +1486,7 @@ std::uint32_t shora_fs::logged_tree(
     auto remove = [&](std::uint64_t start, std::uint64_t stop)
     {
         bool detached = false;
-        original.visit(
+        prior.visit(
             item.tree_root,
             start,
             stop,

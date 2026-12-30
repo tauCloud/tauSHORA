@@ -6,8 +6,10 @@
 
 #include <atomic>
 #include <chrono>
+#include <ctime>
 #include <future>
 #include <numeric>
+#include <random>
 
 #include <malloc.h>
 
@@ -224,6 +226,74 @@ struct fixture
                   << times[count - 1 - count / 100] << " max " << times.back() << '\n';
     }
 
+    // Use the same stream for each budget. Finish each burst before
+    // starting the next, counting both publication and retirement.
+    void buffered(unsigned budget, bool sequential)
+    {
+        build(2, false, "buffered");
+        session fs(members, "bench", logs, session::mode::writable);
+        constexpr unsigned pages = 1024;
+        const unsigned width = sequential ? 16 : 1;
+        const unsigned count = 4 * pages / width;
+        const byte_buffer payload(width * page, 11);
+        std::vector<unsigned> offsets(count);
+        std::iota(offsets.begin(), offsets.end(), 0U);
+        if (!sequential)
+        {
+            for (unsigned i = 0; i < pages; i += 16)
+            {
+                fs.write(2, i * page, byte_buffer(16 * page, 3));
+            }
+            fs.drain();
+            std::mt19937 rng(4701); // NOLINT(bugprone-random-generator-seed): repeat each budget
+            for (auto part = std::span(offsets); !part.empty(); part = part.subspan(pages))
+            {
+                std::iota(part.begin(), part.begin() + pages, 0U);
+                std::ranges::shuffle(part.first(pages), rng);
+            }
+        }
+        std::uint64_t writes = 0;
+        std::uint64_t barriers = 0;
+        std::uint64_t batches = 0;
+        std::uint64_t placed = 0;
+        std::int64_t foreground = 0;
+        leg->observe_write = [&](auto, auto) { ++writes; };
+        leg->before_barrier = [&] { ++barriers; };
+        std::mutex mutex;
+        watched = mutex.native_handle();
+        held = 0;
+        const auto start = std::clock();
+        for (unsigned i = 0; i < count; ++i)
+        {
+            const auto before = held;
+            {
+                std::unique_lock guard(mutex);
+                fs.write(sequential ? 3 : 2, offsets[i] * payload.size(), payload);
+            }
+            foreground += held - before;
+            if ((i + 1) * width % budget == 0)
+            {
+                std::unique_lock guard(mutex);
+                while (fs.stats().applied != fs.stats().visible)
+                {
+                    const auto step = fs.background_step(guard, budget, true);
+                    check(step.edits || step.remap, "buffered step stalled");
+                    batches += step.edits;
+                    placed += step.pages;
+                }
+            }
+        }
+        const auto cpu = std::clock() - start;
+        watched = nullptr;
+        leg->observe_write = {};
+        leg->before_barrier = {};
+        check(placed == std::uint64_t{count} * width && foreground && held > foreground, "short buffered fixture");
+        std::cout << "bytes " << payload.size() << " ops " << count << " budget " << budget << " log_writes " << writes
+                  << " log_barriers " << barriers << " batches " << batches << " pages " << placed << " cpu_ns/op "
+                  << cpu * 1'000'000'000LL / CLOCKS_PER_SEC / count << " request_guard_ns/op " << foreground / count
+                  << " worker_guard_ns/op " << (held - foreground) / count << '\n';
+    }
+
     void scale(unsigned count, bool extents)
     {
         build(count, extents);
@@ -347,13 +417,22 @@ int wrap_unlock(pthread_mutex_t* mutex)
 int main(int argc, char** argv)
 try
 {
-    check(argc == 3, "usage: shora_fs_log_scale files|extents|sync COUNT or ownership TB");
+    check(argc == 3, "usage: shora_fs_log_scale files|extents|sync COUNT, buffered PAGES or ownership TB");
     const std::string_view mode(argv[1]);
     const auto count = std::stoul(argv[2]);
     if (mode == "ownership")
     {
         check(count && count <= 100, "bad volume size");
         ownership(count);
+        return 0;
+    }
+    if (mode == "buffered")
+    {
+        check(count == 64 || count == 128 || count == 256, "bad page budget");
+        for (bool sequential : {false, true})
+        {
+            fixture{}.buffered(static_cast<unsigned>(count), sequential);
+        }
         return 0;
     }
     if (mode == "sync")
