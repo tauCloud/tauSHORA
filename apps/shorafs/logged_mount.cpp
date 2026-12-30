@@ -1,6 +1,7 @@
 #include "logged_mount.hpp"
 
 #include <tau/shora/device/file_device.hpp>
+#include "../common/scrub_json.hpp"
 #include "request_stats.hpp"
 
 namespace tau::shora::cli
@@ -320,6 +321,7 @@ void logged_mount::finish(bool drain)
         {
             account(session_.drain());
         }
+        session_.close();
     }
 }
 
@@ -356,6 +358,7 @@ void logged_mount::report(std::ostream& out) const
 {
     out << R"(,"syncs":)" << counters_.syncs << R"(,"barrier_ns":)" << counters_.barrier_ns;
     report_log(out, log_stats());
+    out << R"(,"read_repair":)" << read_repair_json(session_.read_stats(), session_.stats().members);
 }
 
 log_maintenance::log_maintenance(logged_mount& fs)
@@ -449,7 +452,7 @@ void log_maintenance::run(std::stop_token stop)
             const auto result = fs_.session_.background_step(lock, logged_session::batch_pages, waiting_ != 0);
             fs_.account(result);
             fs_.background_ += result.edits;
-            more = result.edits || result.remap;
+            more = result.edits || result.remap || fs_.session_.read_repair_pending();
         }
         catch (...)
         {

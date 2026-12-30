@@ -366,6 +366,7 @@ stripe_array::stripe_array(const stripe_array& source, const std::string& volume
 {
     source.require_live();
     require(source.checkpoint_only_ && !source.rebuild_ && !source.maintenance_, errc::invalid, "unstable read view");
+    sync_->repair_target = &source.sync_->repairs;
     store_.allow_writes_ = false;
     store_.config_ = source.store_.config_;
     store_.devices_ = source.store_.devices_;

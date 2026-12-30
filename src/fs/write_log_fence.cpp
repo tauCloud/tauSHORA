@@ -280,14 +280,13 @@ std::unique_ptr<stripe_array> write_log_fence::open(
 
 // Only after validating the base, both anchors and the entire suffix.
 // Persist even readable certificates following a failed final barrier.
-void write_log_fence::resume(stripe_array& array, bool empty)
+void write_log_fence::resume(stripe_array& array)
 {
     auto& store = array.store_;
     const auto fence = store.log_fence();
-    if (empty)
-    {
-        store.verify_bank(store.sequence() - 1, fence);
-    }
+    // Even at genesis the inactive bank can hold a torn repair or
+    // a different predecessor. Open requires a complete second bind
+    // checkpoint. A later partial publication still needs its predecessor.
     for (const auto& device : store.devices_)
     {
         device->flush();
@@ -338,8 +337,8 @@ write_log::binding write_log_fence::detach_drained(shora_fs& fs, const wl::devic
     // The first ordinary certificate removes both the dependency
     // and the context extension. Keep a receipt until the next
     // ordinary edit so retries can identify both final banks.
-    const bool converting = fs.log_points_.has_value();
-    require(converting == !fence.empty(), errc::invalid, "invalid detach state");
+    const bool converting = !fence.empty();
+    require(converting || !fs.log_points_, errc::invalid, "invalid detach state");
     decoder d{converting ? fence : receipt};
     const auto origin = d.u64();
     const auto target = converting ? checked_add(store.sequence(), 2) : d.u64();
@@ -357,7 +356,9 @@ write_log::binding write_log_fence::detach_drained(shora_fs& fs, const wl::devic
     require(
         head.floor == head.committed
             && (!converting
-                || (fs.log_points_->applied == head.committed && fs.log_points_->required == head.committed)),
+                || (fs.log_points_
+                        ? fs.log_points_->applied == head.committed && fs.log_points_->required == head.committed
+                        : head == empty_head(config))),
         errc::invalid,
         "write log needs drain"
     );
@@ -467,7 +468,11 @@ write_log::binding write_log_fence::transition(
     );
     auto at = [&](std::uint64_t base) { return configuration(store, volume, array, logs, base); };
     const auto fence = store.log_fence();
-    if (!binding && (fs.log_points_ || !store.detach_receipt().empty()))
+    // A native repair can advance the checkpoint before the first
+    // filesystem edit. Use the receipt protocol for that cut too.
+    if (!binding
+        && (fs.log_points_ || !store.detach_receipt().empty()
+            || (!fence.empty() && array.journal_layout().epoch == store.sequence())))
     {
         return detach_drained(fs, logs);
     }

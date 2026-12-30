@@ -31,9 +31,9 @@ void stripe_array::read_damage(const zone_mapping& source, std::size_t stripe, s
     const auto now = std::chrono::steady_clock::now();
     // The read's operation keeps the roster stable. Never take a job or
     // commit lock here, including when the caller holds L4 shared.
-    const bool enabled = !leases_.empty() && !checkpoint_only_ && !journal_loss_ && !rebuild_ && !closed_
+    const bool enabled = (!leases_.empty() || sync_->repair_target) && !journal_loss_ && !rebuild_ && !closed_
                          && options_.read_repair_kib_per_second;
-    auto& q = sync_->repairs;
+    auto& q = sync_->repair_target ? *sync_->repair_target : sync_->repairs;
     const std::scoped_lock lock(q.mutex);
     auto entries = std::span(q.queue).first(q.size);
     auto entry = std::ranges::find(entries, location, &repairs::entry::source);
@@ -145,7 +145,7 @@ void stripe_array::step_read_repair()
         return;
     }
     const exclusive_section section(*this, std::try_to_lock);
-    if (!section.admitted || !q.pending || maintenance_ || rebuild_ || !can_write() || checkpoint_only_)
+    if (!section.admitted || !q.pending || maintenance_ || rebuild_ || !can_write())
     {
         return;
     }
@@ -178,10 +178,15 @@ void stripe_array::step_read_repair()
             }
             q.cleanup = false;
         }
-        if (!q.size)
+        // A logged reader can still enqueue through its independent view.
+        // Only this worker retires entries or changes the front location.
         {
-            q.pending = false;
-            return;
+            const std::scoped_lock lock(q.mutex);
+            if (!q.size)
+            {
+                q.pending = q.failing != q.certified;
+                return;
+            }
         }
         const auto& key = q.queue.front().source;
         const auto& z = mapping(key.zone);

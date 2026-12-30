@@ -105,7 +105,8 @@ public:
 
     // Single maintenance owner. Enter and return holding the same
     // guard as every request. Only normal requests (including sync)
-    // may run while this drops the guard for member work.
+    // may run while this drops the guard for member work. An idle
+    // turn can advance one native read repair step.
     drain_result background_step(
         std::unique_lock<std::mutex>& guard,
         std::size_t max_pages = batch_pages,
@@ -115,6 +116,12 @@ public:
     // Commit the visible cut and install it in verified native batches.
     // Release consumed frames after each verified checkpoint. Stay bound.
     drain_result drain();
+
+    // After stopping the worker, commit the log and persist any new
+    // failing slots. Discard unfinished repairs on destruction.
+    void close();
+    bool read_repair_pending() const;
+    stripe_read_stats read_stats() const;
 
     // Check all native replicas and stripes, the base filesystem and
     // the committed log under the writer leases. Does not drain or sync.
@@ -129,6 +136,7 @@ public:
         std::uint64_t reserved_pages = 0, reserved_copies = 0;
         std::uint64_t ring_bytes = 0, occupied_bytes = 0;
         std::uint64_t dirty_bytes = 0, retained_bytes = 0, pinned_bytes = 0;
+        std::uint32_t members = 0;
     };
 
     statistics stats() const;

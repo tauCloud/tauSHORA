@@ -240,6 +240,8 @@ assembly. Read repair runs independently of the operator job.
 Check a `failing` member and replace it if necessary. The
 [read error limit](durability.md#media-damage) suspends band repair.
 To clear slot zero, run `shora fs admin "$socket" clear-failing 0`.
+Write-log mounts have no control socket. Drain and detach the log, then
+clear the flag on an ordinary mount.
 Unmounted, check `shora native-inspect a b c d` and use
 `shora native-clear-failing 0 a b c d`. Run a repairing scrub after
 clearing all affected slots to cover discarded work.

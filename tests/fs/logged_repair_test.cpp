@@ -1,0 +1,494 @@
+#include <tau/shora/fs/logged_session.hpp>
+#include "../support/cases.hpp"
+#include "../support/v9.hpp"
+
+#include <future>
+
+namespace tau::shora::test
+{
+namespace
+{
+using namespace std::chrono_literals;
+using mode = logged_session::mode;
+using policy = power_cut_policy;
+constexpr std::array repair_layouts{raid_layout::raid10, raid_layout::raid5, raid_layout::raid6};
+constexpr physical_geometry geometry{4096, 8, 8, 0, 0};
+constexpr auto unit = 4_KiB;
+
+struct disk
+{
+    v9_rig rig;
+    std::array<std::shared_ptr<memory_device>, 2> legs{};
+    write_log::binding binding;
+    byte_buffer expected;
+    std::vector<std::uint32_t> bands;
+
+    explicit disk(raid_layout layout, unsigned stripes = 2, unsigned zones = 5)
+        : rig({layout, 4}, zones + 2, 24_MiB, geometry)
+    {
+        {
+            auto a = rig.create(zones, unit);
+            a->create_volume("vol", zones);
+            shora_fs fs(*a, "vol", shora_fs::mode::format, 128, 3);
+            expected.resize(stripes * a->stripe_bytes());
+            for (std::size_t i = 0; i < expected.size(); ++i)
+            {
+                expected[i] = static_cast<std::uint8_t>(i / unit + 7 * i + 23);
+            }
+            fs.write(fs.create("file").ino, 0, expected);
+            fs.sync();
+            bands = a->zone_bands();
+        }
+        rig.restart();
+        for (unsigned i = 0; i < legs.size(); ++i)
+        {
+            auto image = std::make_shared<media_image>("log-" + std::to_string(i), 256_KiB);
+            legs[i] = std::make_shared<memory_device>(image, rig.metadata.scheduler);
+        }
+        binding = write_log_fence::bind(members(), "vol", logs());
+    }
+
+    disk(const disk& live, policy how, std::size_t seed = 0)
+        : rig(live.rig.fork(how, seed))
+        , binding(live.binding)
+        , expected(live.expected)
+        , bands(live.bands)
+    {
+        for (unsigned i = 0; i < legs.size(); ++i)
+        {
+            auto image = live.legs[i]->crash_image(how, device_seed(seed, 2, i));
+            legs[i] = std::make_shared<memory_device>(image, rig.metadata.scheduler);
+        }
+    }
+
+    zoned_file_set members() const
+    {
+        return {rig.metadata.devices, rig.devices};
+    }
+
+    write_log::devices logs() const
+    {
+        return {legs[0], legs[1]};
+    }
+
+    void damage(unsigned member = 0, unsigned stripe = 0, unsigned zone = 0)
+    {
+        rig.media[member]->corrupt((geometry.zone_blocks * bands.at(zone) + stripe) * unit + 17);
+    }
+
+    void verify(const logged_session& fs) const
+    {
+        check(fs.read(2, 0, expected.size() + 1) == expected, "wrong logged file after repair");
+    }
+
+    void detach()
+    {
+        write_log_fence::detach(members(), "vol", logs());
+        write_log_fence::detach(members(), "vol", logs());
+        auto a = rig.open(false);
+        check(a->scrub_media().clean(), "damage after detach");
+        const shora_fs fs(*a, "vol", shora_fs::mode::check);
+        check(fs.read(2, 0, expected.size() + 1) == expected, "wrong detached file after repair");
+    }
+};
+
+void step(logged_session& fs, std::unique_lock<std::mutex>& guard)
+{
+    const auto result = fs.background_step(guard);
+    check(guard.owns_lock() && !result.edits && !result.carried, "repair advanced the log");
+}
+
+void finish(logged_session& fs, std::unique_lock<std::mutex>& guard)
+{
+    for (unsigned n = 0; n < 128 && fs.read_repair_pending(); ++n)
+    {
+        step(fs, guard);
+        std::this_thread::sleep_for(300us);
+    }
+    check(!fs.read_repair_pending(), "logged repair stalled");
+}
+
+void partial_copy(disk& d, logged_session& fs, std::unique_lock<std::mutex>& guard)
+{
+    const auto& data = d.rig.simulated[0]->data;
+    const auto start = data.write_bytes;
+    step(fs, guard);
+    step(fs, guard);
+    check(data.write_bytes == start, "scan or reservation wrote data");
+    std::this_thread::sleep_for(1ms);
+    step(fs, guard);
+    check(data.write_bytes == start + unit, "expected one scratch stripe");
+}
+
+// A read on the old view while new stripes are installed must reach the
+// owner's queue. Seal again after the first scratch write, then supersede
+// the damaged page in the log while the new band is being certified.
+void overlap(raid_layout layout)
+{
+    disk d(layout);
+    const auto stripe = d.expected.size() / 2;
+    {
+        logged_session fs(d.members(), "vol", d.logs(), mode::writable);
+        fs.create("marker");
+        fs.drain();
+    }
+    d.damage();
+    {
+        logged_session fs(d.members(), "vol", d.logs(), mode::writable);
+        std::mutex mutex;
+        std::unique_lock guard(mutex);
+        const auto append = [&](std::uint8_t value)
+        {
+            const byte_buffer data(stripe, value);
+            fs.append(2, data);
+            d.expected.insert(d.expected.end(), data.begin(), data.end());
+            fs.sync();
+        };
+        append(41);
+        bool observed = false;
+        auto& barrier = d.rig.metadata.simulated[0]->before_barrier;
+        barrier = [&]
+        {
+            check(!guard.owns_lock(), "install barrier held guard");
+            if (!std::exchange(observed, true))
+            {
+                std::async(
+                    std::launch::async,
+                    [&]
+                    {
+                        std::unique_lock request(mutex);
+                        check(fs.stats().applied == 1, "published before checkpoint");
+                        d.verify(fs);
+                        check(fs.read_stats().repair_depth == 1, "lost snapshot finding");
+                        rejects([&] { fs.background_step(request); });
+                    }
+                ).get();
+            }
+        };
+        check(fs.background_step(guard, 64, true).edits == 1 && observed, "missed install window");
+        barrier = {};
+        partial_copy(d, fs, guard);
+        append(52);
+        check(fs.background_step(guard, 64, true).edits == 1, "forced placement lost priority");
+        const auto applied = fs.stats().applied;
+        const auto replace = [&](std::uint8_t value)
+        {
+            fs.write(2, 0, byte_buffer(unit, value));
+            std::fill_n(d.expected.begin(), unit, value);
+            fs.sync();
+        };
+        replace(66);
+        bool committed = false;
+        barrier = [&]
+        {
+            check(!guard.owns_lock(), "repair barrier held guard");
+            if (!std::exchange(committed, true))
+            {
+                std::async(
+                    std::launch::async,
+                    [&]
+                    {
+                        std::unique_lock request(mutex);
+                        d.verify(fs);
+                        replace(77);
+                        d.verify(fs);
+                        rejects([&] { fs.background_step(request); });
+                    }
+                ).get();
+            }
+        };
+        finish(fs, guard);
+        barrier = {};
+        check(committed && fs.read_stats().repairs[0].repaired == 1, "missing concurrent repair checkpoint");
+        check(fs.stats().applied == applied && fs.stats().committed == applied + 2, "repair consumed replacement");
+        d.verify(fs);
+        fs.audit();
+    }
+    disk cold(d, policy::drop_all);
+    {
+        logged_session fs(cold.members(), "vol", cold.logs(), mode::writable);
+        cold.verify(fs);
+        fs.drain();
+        fs.audit();
+    }
+    cold.detach();
+}
+
+void reset(raid_layout layout)
+{
+    disk d(layout, 8);
+    d.damage();
+    {
+        logged_session fs(d.members(), "vol", d.logs(), mode::writable);
+        std::mutex mutex;
+        std::unique_lock guard(mutex);
+        d.verify(fs);
+        partial_copy(d, fs, guard);
+        const byte_buffer patch(d.expected.size() / 2, 119);
+        fs.write(2, 0, patch);
+        std::ranges::copy(patch, d.expected.begin());
+        fs.drain();
+        check(fs.collect() && fs.usage().relocated && fs.usage().resets, "GC did not evacuate source");
+        fs.append(2, patch);
+        d.expected.insert(d.expected.end(), patch.begin(), patch.end());
+        fs.drain();
+        check(d.rig.media[0]->zones.at(d.bands[0]).wp, "source band was not reused");
+        finish(fs, guard);
+        const auto r = fs.read_stats().repairs[0];
+        check(r.dropped == 1 && !r.repaired, "stale scratch accepted");
+        d.verify(fs);
+        fs.audit();
+    }
+    d.detach();
+}
+
+void failures(raid_layout layout)
+{
+    disk d(layout, 8);
+    d.damage();
+    {
+        const logged_session fs(d.members(), "vol", d.logs(), mode::read_only);
+        d.verify(fs);
+        check(!fs.read_repair_pending() && fs.read_stats().repairs[0].dropped, "read-only queued repair");
+    }
+    {
+        logged_session fs(d.members(), "vol", d.logs(), mode::writable);
+        d.verify(fs);
+        fs.close();
+        check(fs.read_stats().repair_depth == 1 && !fs.read_stats().repairs[0].repaired, "close drained repair");
+        rejects([&] { fs.write(2, 0, byte_buffer{1}); });
+    }
+    std::mutex mutex;
+    std::unique_lock guard(mutex);
+    {
+        disk bad(d, policy::drop_all);
+        logged_session fs(bad.members(), "vol", bad.logs(), mode::writable);
+        bad.verify(fs);
+        for (auto member : {0U, 1U, 2U})
+        {
+            bad.damage(member, 1);
+        }
+        finish(fs, guard);
+        const auto r = fs.read_stats().repairs[0];
+        check(r.unrepairable == 1 && !r.repaired && !bad.rig.simulated[0]->data.write_bytes, "copied lost band");
+    }
+    for (bool shutdown : {false, true})
+    {
+        disk live(d, policy::drop_all);
+        {
+            logged_session fs(live.members(), "vol", live.logs(), mode::writable);
+            live.verify(fs);
+            for (unsigned i = 1; i < stripe_array::read_failure_limit; ++i)
+            {
+                live.damage(0, i);
+            }
+            step(fs, guard);
+            check(fs.read_stats().repairs[0].failing, "scan did not suspend failing member");
+            if (!shutdown)
+            {
+                finish(fs, guard);
+                check(fs.read_stats().repairs[0].dropped == 1, "suspended repair not retired");
+            }
+            fs.close();
+            check(!live.rig.simulated[0]->data.write_bytes, "wrote to failing member");
+        }
+        disk cold(live, policy::drop_all);
+        logged_session fs(cold.members(), "vol", cold.logs(), mode::writable);
+        cold.verify(fs);
+        const auto r = fs.read_stats().repairs[0];
+        check(r.failing && r.dropped && !r.queued && !fs.read_repair_pending(), "forgot failing slot");
+    }
+}
+
+// A member acknowledges a certificate write but stores damaged bytes.
+// Every published step must notice before the next one builds on it.
+void damaged_certificate(raid_layout layout)
+{
+    disk base(layout);
+    base.damage();
+    const auto run = [](disk& live)
+    {
+        logged_session fs(live.members(), "vol", live.logs(), mode::writable);
+        std::mutex mutex;
+        std::unique_lock guard(mutex);
+        live.verify(fs);
+        finish(fs, guard);
+        check(fs.read_stats().repairs[0].repaired == 1, "no repair");
+    };
+    std::vector<std::size_t> events;
+    disk control(base, policy::drop_all);
+    {
+        auto& dev = *control.rig.metadata.simulated.back();
+        logged_session fs(control.members(), "vol", control.logs(), mode::writable);
+        std::mutex mutex;
+        std::unique_lock guard(mutex);
+        control.verify(fs);
+        dev.observe_write = [&](std::uint64_t, std::size_t)
+        { events.push_back(control.rig.metadata.scheduler->events - 1); };
+        finish(fs, guard);
+        dev.observe_write = {};
+    }
+    check(!events.empty(), "repair wrote no metadata");
+    for (const auto event : events)
+    {
+        disk live(base, policy::drop_all);
+        live.rig.metadata.simulated.back()->silent = v9_device::damage{event, 137};
+        rejects([&] { run(live); });
+        disk cold(live, policy::drop_all);
+        logged_session fs(cold.members(), "vol", cold.logs(), mode::writable);
+        // One bad copy may remain on the media. Reads use the others.
+        cold.verify(fs);
+        fs.drain();
+        cold.verify(fs);
+    }
+}
+
+void overflow()
+{
+    constexpr auto count = stripe_array::repair_queue_limit + 1;
+    disk d(raid_layout::raid5, count * 8, count + 3);
+    logged_session fs(d.members(), "vol", d.logs(), mode::writable);
+    for (unsigned zone = 0; zone < count; ++zone)
+    {
+        d.damage(zone % 3, 0, zone);
+    }
+    d.verify(fs);
+    const auto stats = fs.read_stats();
+    check(stats.repair_depth == count - 1 && stats.repairs[(count - 1) % 3].dropped == 1, "wrong overflow");
+}
+
+// Cross the first repair at genesis, then a repair with H < R and a
+// concurrent log commit. The selected head determines whether a cut
+// inside that sync exposed the last byte. No earlier byte is optional.
+void cuts(raid_layout layout, bool pending)
+{
+    disk base(layout);
+    if (pending)
+    {
+        logged_session fs(base.members(), "vol", base.logs(), mode::writable);
+        fs.write(2, unit, byte_buffer(2 * unit, 89));
+        std::fill_n(base.expected.begin() + unit, 2 * unit, 89);
+        check(fs.drain_step(1, true).carried == 1, "missing protected forward copy");
+    }
+    base.damage();
+    if (layout != raid_layout::raid5)
+    {
+        base.damage(layout == raid_layout::raid6 ? 3 : 1);
+    }
+    const auto head = write_log::inspect(base.binding, base.logs()).selected;
+    const auto run = [&](disk& live, bool& ack)
+    {
+        logged_session fs(live.members(), "vol", live.logs(), mode::writable);
+        std::mutex mutex;
+        std::unique_lock guard(mutex);
+        live.verify(fs);
+        auto& barrier = live.rig.metadata.simulated[0]->before_barrier;
+        barrier = [&]
+        {
+            check(!guard.owns_lock(), "foreground blocked on repair");
+            if (pending && !ack)
+            {
+                std::async(
+                    std::launch::async,
+                    [&]
+                    {
+                        const std::scoped_lock request(mutex);
+                        fs.write(2, 0, byte_buffer{113});
+                        fs.sync();
+                        ack = true;
+                    }
+                ).get();
+            }
+        };
+        finish(fs, guard);
+        barrier = {};
+        check(fs.read_stats().repairs[0].repaired == 1 && ack == pending, "no repair publication");
+        check(!live.rig.media[0]->zones.at(live.bands[0]).wp, "source not reclaimed");
+    };
+    disk control(base, policy::drop_all);
+    bool committed = false;
+    run(control, committed);
+    const auto sites = control.rig.metadata.scheduler->events;
+    if (!pending)
+    {
+        control.detach();
+    }
+    for (std::size_t site = 0; site < sites; ++site)
+    {
+        for (auto fault : {fault_kind::crash_before, fault_kind::crash_after, fault_kind::torn, fault_kind::dropped})
+        {
+            disk live(base, policy::drop_all);
+            auto& scheduler = *live.rig.metadata.scheduler;
+            scheduler.plan = fault_plan{site, fault, 127};
+            bool ack = false;
+            try
+            {
+                run(live, ack);
+                check(false, "missed repair cut");
+            }
+            catch (const power_cut_event&)
+            {
+                check(scheduler.events == site + 1, "wrong repair cut");
+            }
+            for (auto how : {policy::drop_all, policy::persist_all, policy::prefix, policy::random_subset})
+            {
+                disk cold(live, how, site * 73 + 11);
+                rejects([&] { cold.rig.open(false); });
+                const auto recovered = write_log::inspect(cold.binding, cold.logs()).selected;
+                const auto end = recovered.committed.lsn;
+                check(
+                    recovered.floor == head.floor && end >= head.committed.lsn + ack
+                        && end <= head.committed.lsn + pending,
+                    "repair moved floor or lost sync"
+                );
+                if (end > head.committed.lsn)
+                {
+                    cold.expected[0] = 113;
+                }
+                for (auto access : {mode::read_only, mode::writable})
+                {
+                    logged_session fs(cold.members(), "vol", cold.logs(), access);
+                    check(fs.stats().applied == head.floor.lsn && fs.stats().committed == end, "wrong replay cut");
+                    cold.verify(fs);
+                    if (access == mode::writable)
+                    {
+                        std::mutex mutex;
+                        std::unique_lock guard(mutex);
+                        finish(fs, guard);
+                        fs.drain();
+                        cold.verify(fs);
+                        fs.audit();
+                    }
+                }
+            }
+        }
+    }
+    std::cout << "  " << sites << " sites, " << sites * 16 << " images " << (pending ? "with suffix" : "at genesis")
+              << '\n';
+}
+} // namespace
+
+void logged_repair_tests()
+{
+    if (!per_request_durability)
+    {
+        for (auto layout : repair_layouts)
+        {
+            overlap(layout);
+            reset(layout);
+            failures(layout);
+            damaged_certificate(layout);
+        }
+        overflow();
+    }
+}
+
+void logged_repair_cuts(unsigned layout)
+{
+    if (!per_request_durability)
+    {
+        cuts(repair_layouts.at(layout), false);
+        cuts(repair_layouts.at(layout), true);
+    }
+}
+} // namespace tau::shora::test

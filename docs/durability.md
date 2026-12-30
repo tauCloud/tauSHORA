@@ -431,8 +431,16 @@ the damage in place. For offline repair see [physical media checks](shorafs-oper
 On an ordinary writable array, reads queue suspect bands without waiting for
 repair. Up to 16 distinct zones can wait, including the one being copied.
 Entries identify the generation and band. A reset or move makes an entry
-stale. A full queue drops new entries. Read-only assemblies, rebuild and
-write-log mounts do not run read repair.
+stale. A full queue drops new entries. Read-only assemblies and rebuilds do
+not run read repair.
+
+On a write-log mount, the write-back worker repairs between complete
+installs when no batch is ready. Requests keep running on the previous
+checkpoint and synced writes do not wait for members. A repair moves only
+a sealed band. The log heads, the applied position and every file mapping
+stay unchanged, so replay finds newer log contents where it expects them.
+Each published step rereads its checkpoint certificates like an install.
+Metadata copies are left to a repairing scrub.
 
 The worker uses the same checks, spare and publication order as repairing
 scrub below. A clean retry needs no rewrite. A failed copy leaves the source

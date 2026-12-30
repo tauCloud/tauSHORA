@@ -603,6 +603,12 @@ bool stripe_array::advance_maintenance(stripe_maintenance& job, std::size_t max_
         {
             using outcome = concurrency::repair_queue::outcome;
             auto& q = sync_->repairs;
+            if (q.failing)
+            {
+                // A logged reader can suspend repair during verification.
+                // The next turn discards scratch and records the flag.
+                return false;
+            }
             auto result =
                 scan.report.unrepairable || scan.report.failed_zones ? outcome::unrepairable : outcome::dropped;
             if (scan.scratch != no_band)

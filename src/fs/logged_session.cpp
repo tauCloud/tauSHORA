@@ -141,7 +141,7 @@ logged_session::logged_session(
         {
             s.verify_pack();
         }
-        write_log_fence::resume(*s.array, !s.space.visible);
+        write_log_fence::resume(*s.array);
         // A checkpoint may have reached only part of the roster before
         // the cut. Finish and verify every certificate before catching F
         // up to H, even when there is nothing left to replay.
@@ -423,7 +423,7 @@ void logged_session::state::live() const
 void logged_session::state::writable() const
 {
     live();
-    require(writer != nullptr, errc::read_only, "read-only logged session");
+    require(writer && !array->closed_, errc::read_only, "read-only or closed logged session");
 }
 
 const logged_session::state::inode& logged_session::state::get(std::uint64_t ino) const
@@ -455,6 +455,7 @@ logged_session::statistics logged_session::stats() const
     result.free_pages -= std::min(state_->soft_reserve, result.free_pages);
     result.reserved_copies = state_->copies;
     const auto& s = *state_;
+    result.members = s.array->store_.config().members;
     const auto segment = s.config.segment_bytes;
     const auto floor = s.writer ? s.writer->durable().floor.end : s.floor_end;
     const auto end = s.writer ? s.writer->durable().committed.end : s.head_end;
@@ -539,6 +540,24 @@ void logged_session::state::sync()
 void logged_session::sync()
 {
     state_->sync();
+}
+
+void logged_session::close()
+{
+    auto& s = *state_;
+    require(!s.busy, errc::resource, "write-back in progress");
+    s.sync();
+    s.array->close();
+}
+
+bool logged_session::read_repair_pending() const
+{
+    return state_->array->read_repair_pending();
+}
+
+stripe_read_stats logged_session::read_stats() const
+{
+    return state_->array->read_stats();
 }
 
 void logged_session::audit()
@@ -1108,18 +1127,44 @@ logged_session::drain_result logged_session::state::drain(
     require(!busy, errc::resource, "write-back in progress");
     sync();
     drain_result result;
-    if (space.applied == space.committed)
-    {
-        return result;
-    }
-    auto plan = budget ? select(budget, force || (guard && low_credits())) : dirty_set::pack{};
-    if (budget && !plan.through)
-    {
-        return result;
-    }
-    pressure = false;
+    const bool backlog = space.applied != space.committed;
+    auto plan = backlog && budget ? select(budget, force || (guard && low_credits())) : dirty_set::pack{};
     try
     {
+        if (!backlog || (budget && !plan.through))
+        {
+            if (guard && !force && array->read_repair_pending())
+            {
+                // Only between complete installs, including verification,
+                // rebase and release. Move the current physical band only.
+                // H, R, the log heads and every file mapping stay put.
+                busy = true;
+                member_work(
+                    guard,
+                    [&]
+                    {
+                        const auto before = array->store_.sequence();
+                        if (array->pending_remaps())
+                        {
+                            array->step_remap(1_MiB);
+                            result.remap = true;
+                        }
+                        else
+                        {
+                            array->step_read_repair();
+                        }
+                        if (array->store_.sequence() != before)
+                        {
+                            write_log_fence::verify_checkpoint(*array);
+                        }
+                    }
+                );
+                busy = false;
+                limit_frames();
+            }
+            return result;
+        }
+        pressure = false;
         if (budget)
         {
             busy = true;

@@ -28,7 +28,7 @@ public:
 
 private:
     friend class logged_session;
-    static void resume(stripe_array& array, bool empty);
+    static void resume(stripe_array& array);
     static void verify_checkpoint(stripe_array& array);
     static void verify(stripe_array& array);
     static write_log::binding detach_drained(shora_fs& fs, const write_log::devices& logs);

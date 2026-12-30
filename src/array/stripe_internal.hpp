@@ -484,6 +484,10 @@ struct stripe_array::concurrency
         void discard();
     } repairs;
 
+    // A logged read view outlives no worker turn. Its owner keeps the
+    // roster and leases fixed and receives findings under the queue lock.
+    repair_queue* repair_target = nullptr;
+
     // L8 (journal_pending) and what it guards.
     ranked_mutex pending{lock_rank::journal_pending};
     // Large index contexts admitted but not yet installed. Concurrent writes to the same index
