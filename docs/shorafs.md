@@ -796,7 +796,27 @@ python3 tests/integration/shorafs-kernel-cache.py --bin-dir "$bin" --logged --di
 python3 tests/integration/shorafs-log-scrub.py "$bin" --dispatch
 python3 tests/integration/shorafs-log-dispatch.py "$bin"
 python3 tests/integration/shorafs-log-dispatch.py "$bin" --bench
+python3 tests/integration/shorafs-log-fuzz.py "$bin"
 ```
+
+The last one sends random concurrent requests to a small logged volume
+and compares every reply with a model of the tree. It fills some of the
+volumes, kills the daemon and requires the replayed tree to equal some
+prefix of the request order that includes everything a sync has
+acknowledged. It also detaches, checks and rebinds the log. A longer
+run on a memory disk is much faster:
+
+```sh
+TMPDIR=/dev/shm python3 tests/integration/shorafs-log-fuzz.py "$bin" \
+    --seed 1000 --runs 2000 --steps 1500 --jobs 4 --seconds 1200 --out .
+```
+
+Some configurations add a delay to each device barrier through
+`SHORAFS_TEST_DELAY` (microseconds). Otherwise a memory disk finishes an
+installation before any request can overlap it. A failure leaves its
+trace in `--out`. `--replay TRACE` repeats it and `--reduce TRACE` looks
+for a shorter one. Concurrent requests can take another order in each
+run, so a trace need not fail every time.
 
 Split the packet tests with `--case` and one of `namespace`,
 `background_commit`, `groups`, `overlap`, `crashes`, `credits`, `segment`,

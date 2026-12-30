@@ -15,6 +15,7 @@
 #include <mutex>
 #include <string>
 #include <string_view>
+#include <thread>
 
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -128,6 +129,17 @@ bool fail_member(int fd, const char* op)
 }
 
 const bool measure = std::getenv("SHORAFS_DISPATCH_PROFILE") != nullptr;
+// Stretch every device barrier. On a memory disk the installer would
+// otherwise finish before a second request can arrive.
+const auto barrier_delay = []() noexcept
+{
+    unsigned us = 0;
+    if (const auto* value = std::getenv("SHORAFS_TEST_DELAY"))
+    {
+        std::from_chars(value, value + std::strlen(value), us);
+    }
+    return std::chrono::microseconds(us);
+}();
 const char* const trace_leg = std::getenv("SHORAFS_TRACE_LEG");
 thread_local unsigned long long packet = 0;
 const auto leg = []() noexcept
@@ -219,6 +231,7 @@ bool wait_for_driver(int fd, const char* variable)
 // A fenced inline certificate replaces the second flush with FUA.
 ssize_t dispatch_fua(int fd, const iovec* data, int count, off_t offset, int flags)
 {
+    std::this_thread::sleep_for(barrier_delay);
     return !wait_for_driver(fd, "SHORAFS_TEST_BARRIER") || fail_member(fd, "fua")
                ? -1
                : real_fua(fd, data, count, offset, flags);
@@ -236,6 +249,7 @@ ssize_t dispatch_read(int fd, void* bytes, size_t size, off_t offset)
 
 int dispatch_sync(int fd)
 {
+    std::this_thread::sleep_for(barrier_delay);
     using tau::shora::cli::trace_wait;
     if (trace_leg)
     {
