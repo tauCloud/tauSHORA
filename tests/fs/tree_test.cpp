@@ -869,7 +869,7 @@ void corruption()
         rejects([&] { shora_fs::bounded_reader reader(array, "vol"); });
         modify(half, false);
     }
-    auto corrupt = [&](std::uint32_t slot, std::size_t offset, std::uint8_t delta, bool proof = false)
+    auto corrupt = [&](std::uint32_t slot, std::size_t offset, std::uint8_t delta, std::uint64_t bad_crc_ino = 0)
     {
         std::array<paged_index::index_change, 2> original{};
         byte_buffer raw;
@@ -898,14 +898,25 @@ void corruption()
         auto lease = array.acquire_volume("vol");
         array.index_apply("vol", "fs/vol", damaged, {}, lease);
         lease.reset();
-        if (proof)
+        for (auto access : {mode::mount, mode::read_only, mode::bounded_read_only})
         {
-            shora_fs fs(array, "vol", mode::mount);
-            rejects([&] { fs.read(2, 23, 1); });
-        }
-        else
-        {
-            rejects([&] { shora_fs fs(array, "vol", mode::mount); });
+            if (bad_crc_ino)
+            {
+                shora_fs fs(array, "vol", access);
+                try
+                {
+                    fs.read(bad_crc_ino, 23, 1);
+                    check(false, "served a byte with a bad extent CRC");
+                }
+                catch (const error& e)
+                {
+                    check(e.code == errc::corrupt, "wrong error for a bad extent CRC");
+                }
+            }
+            else
+            {
+                rejects([&] { shora_fs fs(array, "vol", access); });
+            }
         }
         rejects([&] { shora_fs fs(array, "vol", mode::check); });
         rejects([&] { shora_fs::bounded_reader reader(array, "vol"); });
@@ -928,7 +939,8 @@ void corruption()
     corrupt(2, 58, 16);      // invalid checksum shift
     corrupt(3, 1, 1);        // wrong proof owner
     corrupt(3, 9, 1);        // invalid checkpoint count
-    corrupt(3, 10, 1, true); // invalid partial checksum with intact payload and full CRC
+    corrupt(3, 10, 1, 2);    // invalid partial checksum with intact payload and full CRC
+    corrupt(6, 41, 1, 3);    // invalid whole-run CRC with intact native shards
     corrupt(6, 25, 32);      // physical alias with identical content across inodes
     shora_fs restored(array, "vol", mode::check);
     check(restored.stats().live == 132_KiB, "restore tree after fault injection");

@@ -149,6 +149,7 @@ not establish a clean media history.
 
 ```sh
 shora fs status data a b c d
+shorafs check data a b c d
 shora fs fsck data a b c d
 shora fs fsck data --repair a b c d
 ```
@@ -159,6 +160,11 @@ excludes unwritable zone tails. Live bytes count allocated file data. Written
 bytes also include discarded data awaiting collection. Reserve is the current
 GC estimate. Use `native-inspect` to examine a volume if its filesystem
 metadata prevents opening the namespace.
+
+`shorafs check` verifies the filesystem and reads all mapped file data,
+including retained history on Format 4. Use it for a full check after
+moving or recovering a set. A read-only mount of Format 3 or 4 checks
+metadata at startup and verifies file contents as they are read.
 
 `fsck` scans all reachable records and file contents. Its JSON includes the
 transaction, inode and extent counts, and the first findings. A nonzero exit

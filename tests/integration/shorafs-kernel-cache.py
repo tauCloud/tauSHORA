@@ -448,6 +448,8 @@ def dispatch_test(fs, members, root, workers, version, logs):
         send(16, gone, write(open_reply(entry[128:])[0], b"z" * PAGE))
         send(10, 1, b"gone\0")
         send(16, live, write(0, b"s" * PAGE, flags=os.O_RDWR | os.O_DSYNC))
+    # Include the hidden orphan before writable recovery frees it.
+    subprocess.run([fs.with_name("shorafs"), "check", "files", *logs, *members], check=True, timeout=120)
     for mode in (["--read-only", "--bounded"] if version == 3 and not logs else ["--read-only"], []):
         with dispatch(fs, members, CACHE, NO_OPEN_OPTION, *opts, *mode) as send:
             initialize(send)

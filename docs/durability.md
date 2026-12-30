@@ -559,6 +559,13 @@ that operation. The default assembly policy above is unchanged.
 
 ## What normal reads check, and what scrub checks
 
+Format 3 and 4 mounts check the namespace, extent trees, physical ownership
+and checksum proofs before serving requests. Read-only and writable mounts
+both verify file contents on access. A short read checks its enclosing CRC
+interval, or the entire run for a migrated mapping with only a whole-run
+CRC. A successful mount can leave unreadable file data undiscovered.
+Use `shorafs check` or `shora fs fsck` to check all file contents.
+
 A **normal read** reads the data shards it needs and checks each against its CRC.
 Only a degraded read needs the other shards (RFC 0023 5.5). A shard that matches its CRC holds the bytes that were sealed, and
 the contract promises only those. Damage that leaves the CRC matching (probability 2⁻³² for random

@@ -64,7 +64,7 @@ public:
     // parallel. A metadata fsync also drains the same file's data view.
     bool independent_member_io() const override
     {
-        return scheduled_;
+        return scheduled_ || !write_enabled();
     }
 
     const void* flush_domain() const override

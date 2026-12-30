@@ -103,8 +103,8 @@ external cache participates in recovery.
 After native checkpoint selection and journal replay, validate the context
 and walk every reachable record. Verify ownership, namespace connectivity,
 logical bounds, zone generation, write pointers and physical non-overlap.
-Writable mount validates metadata before serving requests and checks data
-on access. Check and read-only mount additionally verify file contents.
+Read-only and writable mounts validate metadata before serving requests
+and check data on access. The checker verifies all file contents.
 Unreachable records below the high-water mark are reusable.
 
 An open file keeps its tree root. Lookup loads nodes on demand from the

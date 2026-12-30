@@ -400,8 +400,8 @@ It packs separate markers by file and offset, flushes and reads back
 each pack containing kept data before publishing the new locations.
 Before reset it resolves the manifests again through the reader.
 
-A writable open checks the placement of kept data but does not read
-it, so its cost does not grow with the bytes kept. Reads of the keep,
+Read-only and writable mounts check the placement of kept data without
+reading its contents. Reads of the keep,
 relocation and the checker verify the contents.
 [Checking](../../src/fs/history_format.cpp) counts stale and
 unreadable cache records separately. Neither pins a zone. Missing
@@ -598,7 +598,8 @@ connectivity and unique slot ownership, cut ordering, scope and EOF,
 per-cut logical non-overlap and full namespace checks. Validate the
 first successor even for holes and missing pieces. Check physical
 overlap in windows across all current-generation records and live
-data. Verify all live and retained data on check and read-only open.
+data. Verify all live and retained data on check. Mounts verify contents
+on access.
 Report stale or unreadable cache ranges separately. Unreadable cache
 payload alone cannot veto a reset. Missing kept bytes, ambiguous
 ownership, invalid links or mismatched accounting block mutation and

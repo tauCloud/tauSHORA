@@ -754,6 +754,7 @@ private:
     friend class block_volume;
     friend class volume_view;
     using pair_scan = paged_index::pair_scan;
+    std::shared_ptr<const void> begin_index_scan(const std::string& id, std::size_t pages) const;
     std::optional<paged_index::index_pair> scan_index_pair(
         const std::string& id,
         std::uint64_t first,

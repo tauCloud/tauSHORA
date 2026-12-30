@@ -590,6 +590,18 @@ void batch::complete(request& r) noexcept
     e.completed = true;
     --e.owner->outstanding_;
     e.owner->failed_ = e.owner->failed_ || !r.result;
+    if (e.owner->visit_)
+    {
+        try
+        {
+            (*e.owner->visit_)(static_cast<std::size_t>(&e - e.owner->entries_.data()));
+        }
+        catch (...)
+        {
+            e.owner->failure_ = std::current_exception();
+            e.owner->visit_ = nullptr;
+        }
+    }
 }
 
 // A recorded cut ends the batch; run() quiesces the engine before the exception leaves it.
@@ -677,9 +689,15 @@ void batch::run(timing* elapsed)
     }
 }
 
-void batch::run_each()
+void batch::run_each(const std::function<void(std::size_t)>& visit)
 {
     each_ = true;
+    visit_ = visit ? &visit : nullptr;
     run();
+    visit_ = nullptr;
+    if (failure_)
+    {
+        std::rethrow_exception(failure_);
+    }
 }
 } // namespace tau::shora::io

@@ -344,6 +344,12 @@ On a read-only mount, file and directory `fsync` check that the session
 is live and succeed without publishing a transaction. There are no dirty
 writes in that session. This does not flush any other writer.
 
+Format 3 and 4 mounts validate the namespace, extent ownership and checksum
+proofs before serving requests. Both read-only and writable mounts verify
+file contents on access, including kept versions in Format 4. If redundancy
+cannot recover damaged data, reading the affected range returns `EIO`.
+Use `shorafs check` for a full scan before use.
+
 ### Locating damage
 
 Without a write log or pending rebuild, `shorafs check` and `shora fs fsck` first
@@ -360,8 +366,8 @@ shorafs mount files /mnt/view --read-only --bounded --workers 4 a b c d
 ```
 
 Use [`--bounded`](shorafs-bounded.md) for an occasional read when keeping all
-inode and name records in memory would be expensive. Both commands check
-the live data before returning or serving requests. A mount requires
+inode and name records in memory would be expensive. The check reads all
+live data. The mount verifies file data on demand and requires
 `--read-only` explicitly. Omit file cache settings, external caches,
 read-ahead and write scheduling. Native page and stripe caches have
 separate budgets. The daemon reports `bounded` as 1 at unmount.
@@ -558,6 +564,8 @@ The limit applies independently to the filesystem metadata tree and the
 native checksum tree from the first recovery read. Each defaults to 64
 decoded pages. Values from 1 through 65,536 are accepted. This RAM
 budget is independent of file pages, stripe read-ahead and Optane.
+Format 3 can also hold [verified records during open](shorafs-open.md).
+That temporary allocation ends when the filesystem walk returns.
 
 On a writable Format 3 mount, [`--split-cache-bytes 67108864`](s6-split-cache.md)
 reserves up to 64 MiB of volatile per-page checksums. Small overwrites can
@@ -725,12 +733,16 @@ exchange and unsupported operations.
   earlier changes, including staged updates to other files. Several
   updates can share an extent transaction. A crash can
   preserve only parts of unsynced writes. The checker reads all mapped data
-  and never repairs media. Writable format 3 and 4 mounts defer data verification
+  and never repairs media. Format 3 and 4 mounts defer data verification
   to reads. Older formats also read mapped data during mount.
 - The native RAID engine runs in the application. FUSE provides the kernel
   filesystem interface. The separate ublk lab exports block devices.
 
 ## Verification
+
+Run `python3 tests/integration/shorafs-open.py "$bin"` to test fragmented
+remounts and RAID10 data loss on file members. Add `--dispatch` with
+`shorafs_dispatch` built to run the same cases over pipes without a mount.
 
 Run the common suites with the release binaries in `bin`. The history
 fixture also needs `shora_test_history`. It uses a private mount

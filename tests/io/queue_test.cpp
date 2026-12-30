@@ -443,6 +443,33 @@ void batch_quiesces_on_cut()
     }
 }
 
+void completion_failure()
+{
+    io::engine engine(io::backend::simulated, 42);
+    auto& q = engine.queue_for(memory("m0", std::make_shared<simulation_scheduler>()));
+    std::array<std::array<std::uint8_t, 512>, 4> pages{};
+    io::batch batch(engine);
+    for (auto& bytes : pages)
+    {
+        batch.add_read(q, 0, bytes);
+    }
+    unsigned visits = 0;
+    rejects(
+        [&]
+        {
+            batch.run_each(
+                [&](std::size_t i)
+                {
+                    ++visits;
+                    check(batch.result(i) && engine.trace().size() == pages.size() + 1, "verify on first completion");
+                    throw error(errc::corrupt, "failed verification");
+                }
+            );
+        }
+    );
+    check(visits == 1 && engine.trace().size() == 2 * pages.size(), "failed visitor joins remaining reads");
+}
+
 // release() drops a device's queue and the engine's references to it.
 void engine_release()
 {
@@ -507,6 +534,7 @@ void io_queue_tests()
     simulated_backend();
     automatic_backend();
     batch_quiesces_on_cut();
+    completion_failure();
     engine_release();
     engine_member_release();
 }

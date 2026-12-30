@@ -37,7 +37,7 @@ storage while carrying out the normal allocation, checksum and commit work.
 Each policy starts from its own copy of the same durable image. The probe
 disables the stripe cache, assembles writable, mounts, reads 1024 random
 pages, then writes 1024 random pages with a nonzero pattern, syncs and
-checkpoints. These probes use seed 42. A separate cold read-only assembly
+checkpoints. These probes use seed 42. A separate cold open in check mode
 with the default cache checks every extent and the final overwrite after
 each trial. The last validation is outside all timed phases.
 

@@ -176,8 +176,9 @@ written bytes. Reset and reclaim counters can therefore start above zero.
    See the [20 GiB occupancy runs](s6-staged-pairs.md) for forced GC.
 4. Cleanly unmount, check both stages, remove the three cache files,
    reverse member order and reassemble without external caches.
-   The final mount is writable to avoid the full checker's second
-   whole-media payload pass. The verifier opens the file read-only.
+   The frozen build used a writable mount to avoid a second full data
+   pass. Current Format 3 read-only mounts also verify data on access.
+   The verifier opens the file read-only.
    Read and compare all modified bytes plus 256 evenly spaced 8 MiB
    groups, counting overlaps once. An exact size check, expected page
    generations and a digest over the selected bytes accompany the

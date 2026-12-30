@@ -196,6 +196,10 @@ private:
     friend class paged_index;
     friend class stripe_array;
     friend class write_log_fence;
+    // Sorted, unique slots in an auxiliary arena. An empty span means
+    // the run failed or was short. The owner verifies and retries by page.
+    using page_reader = std::function<void(std::size_t, std::uint32_t, std::span<const std::uint8_t>)>;
+    std::size_t read_pages(std::uint64_t base, std::span<const std::uint32_t> slots, const page_reader& visit);
     static checkpoint_store select(
         std::vector<std::shared_ptr<storage_device>> devices,
         bool allow_writes,

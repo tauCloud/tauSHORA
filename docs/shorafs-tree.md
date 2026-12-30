@@ -1,7 +1,7 @@
 # shoraFS extent tree measurements
 
 [Format 3](rfcs/0041-shorafs-format3.md) retains an extent root per file
-and reads AVL nodes through the native paged index. On writable mount it
+and reads AVL nodes through the native paged index. On mount it
 checks every reachable metadata record, including CRC checkpoints, then
 verifies file bytes on access. The read-only checker also reads every live
 data extent. A 4 KiB lookup inside a new large extent checks the enclosing

@@ -8,6 +8,7 @@
 
 #include <chrono>
 #include <exception>
+#include <functional>
 #include <memory>
 #include <mutex>
 #include <span>
@@ -274,7 +275,10 @@ public:
     void run(timing* elapsed = nullptr);
     // Like run(), but submits every request whatever fails and throws only for a cut: each request's
     // outcome is result(i), in the order added (S1-15: a read falls back per shard).
-    void run_each();
+    // An optional visitor runs on the submitter during reap, with the
+    // completed entry's index. Do not issue I/O from it. A thrown
+    // exception stops visits and propagates after joining every request.
+    void run_each(const std::function<void(std::size_t)>& visit = {});
 
     const status& result(std::size_t i) const
     {
@@ -303,6 +307,8 @@ private:
     std::size_t outstanding_ = 0;
     bool failed_ = false; // some completed request failed
     bool ran_ = false;
+    const std::function<void(std::size_t)>* visit_ = nullptr;
+    std::exception_ptr failure_;
     bool each_ = false; // run_each(): a failure stops nothing
 };
 } // namespace tau::shora::io

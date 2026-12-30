@@ -25,7 +25,11 @@ public:
         check,
         // Format 3 only. Full check, then on-demand lookups. Use directory
         // handles (descending inode order) instead of materializing list().
-        bounded_check
+        bounded_check,
+        // Mounts check the same metadata as a writable open. Formats 3
+        // and 4 verify file data on demand. Bounded access is Format 3 only.
+        read_only,
+        bounded_read_only
     };
 
     // Format 3 stores numeric IDs, permission bits and signed Unix nanoseconds.
@@ -775,7 +779,7 @@ private:
 
     void claim_extent(tree_claims& claims, const extent& run, bool live = true);
     void load_history(decoder& d);
-    void check_history(const std::function<void(std::uint32_t)>& mark, tree_claims& claims);
+    void check_history(const std::function<void(std::uint32_t)>& mark, tree_claims& claims, bool verify_data);
     void visit_history(const std::function<void(const extent&)>& visit) const;
     void load_tree(
         inode& item,
@@ -977,7 +981,7 @@ private:
     static bool valid_name(const std::string& name);
     static std::uint32_t first_run(const inode& item);
     std::uint32_t next_slot(std::uint64_t ino) const;
-    void load(read_index* bounded, log_access log, bool metadata_only, std::span<const stripe_zone_report> zones);
+    void load(mode access, log_access log, bool metadata_only, std::span<const stripe_zone_report> zones);
 
     inode decode_inode(
         std::uint32_t& slot,

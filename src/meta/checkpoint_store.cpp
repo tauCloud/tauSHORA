@@ -1446,6 +1446,86 @@ byte_buffer checkpoint_store::read_auxiliary(std::uint32_t member, std::uint64_t
     return dev->read_range(media_size + offset, length);
 }
 
+// The two native map slots alternate. CoW can also leave small holes
+// between index pages. Bound the total transfer to twice the requested
+// pages, and never interpret any bytes from a gap.
+std::size_t checkpoint_store::read_pages(
+    std::uint64_t base,
+    std::span<const std::uint32_t> slots,
+    const page_reader& visit
+)
+{
+    const auto devices = current_devices();
+    std::vector<std::uint32_t> present;
+    for (std::uint32_t i = 0; i < devices.size(); ++i)
+    {
+        if (devices[i])
+        {
+            present.push_back(i);
+        }
+    }
+    require(!present.empty(), errc::unavailable, "no metadata replicas available");
+    const auto capacity = auxiliary_size();
+    require(
+        !slots.empty() && base <= capacity && slots.back() < (capacity - base) / page_size,
+        errc::bounds,
+        "auxiliary page out of bounds"
+    );
+
+    struct run
+    {
+        std::size_t first, end;
+        std::uint32_t member;
+        io::buffer bytes;
+    };
+
+    auto& engine = io();
+    std::size_t next = 0;
+    std::size_t turn = 0;
+    std::size_t pages = 0;
+    while (next < slots.size())
+    {
+        std::vector<run> runs;
+        io::batch batch(engine);
+        std::size_t remaining = 4_MiB / page_size;
+        while (next < slots.size() && runs.size() < 32)
+        {
+            const auto start = next;
+            const auto first = slots[start];
+            auto end = start + 1;
+            while (end < slots.size()
+                   && slots[end] - first < std::min<std::size_t>(2 * (end - start + 1), 1_MiB / page_size))
+            {
+                ++end;
+            }
+            const auto length = slots[end - 1] - first + 1;
+            if (length > remaining)
+            {
+                break;
+            }
+            const auto member = present[turn++ % present.size()];
+            auto& part = runs.emplace_back(run{start, end, member, io::buffer(length * page_size)});
+            batch.add_read(engine.queue_for(devices[member]), media_size + base + first * page_size, part.bytes.span());
+            remaining -= length;
+            next = end;
+        }
+        batch.run_each(
+            [&](std::size_t i)
+            {
+                const auto& part = runs[i];
+                const auto bytes = batch.result(i) ? part.bytes.span() : std::span<const std::uint8_t>{};
+                pages += bytes.size() / page_size;
+                for (auto j = part.first; j < part.end; ++j)
+                {
+                    const auto offset = (slots[j] - slots[part.first]) * page_size;
+                    visit(j, part.member, bytes.empty() ? bytes : bytes.subspan(offset, page_size));
+                }
+            }
+        );
+    }
+    return pages;
+}
+
 void checkpoint_store::write_auxiliary(std::uint64_t offset, std::span<const std::uint8_t> bytes)
 {
     require(writable(), errc::read_only, "auxiliary write needs every member writable");

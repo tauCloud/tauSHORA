@@ -53,6 +53,7 @@ void scrub_repair_files(bool background);
 void native_v9_rebuild_tests();
 void v9_tail_tests();
 void shorafs_v9_tests();
+void shorafs_open_tests();
 void shorafs_job_tests();
 void shorafs_read_hint_tests();
 void shorafs_request_stats_tests();

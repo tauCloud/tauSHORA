@@ -428,6 +428,7 @@ void corruptions()
         a->flush();
         const auto events = rig.metadata.scheduler->events;
         rejects([&] { shora_fs fs(*a, vol, mode::mount); });
+        rejects([&] { shora_fs fs(*a, vol, mode::read_only); });
         rejects([&] { shora_fs fs(*a, vol, mode::check); });
         check(
             !shora_fs::fsck(*a, vol).complete && rig.metadata.scheduler->events == events,
@@ -782,7 +783,7 @@ void unavailable_keep()
     );
 }
 
-// Opening for writing checks where kept data lives, not its contents.
+// Mounts check the placement of kept data before serving reads.
 // The checker and every read of the keep still find a damaged copy.
 void unread_keep()
 {
@@ -815,12 +816,20 @@ void unread_keep()
         }
         return n;
     };
+    for (auto access : {mode::mount, mode::read_only, mode::check})
     {
         auto cold = rig.fork(power_cut_policy::drop_all);
-        auto a = cold.open();
+        auto a = cold.open(access == mode::mount);
         const auto before = bytes(cold);
-        shora_fs fs(*a, vol, mode::mount);
-        check(bytes(cold) - before < 1_MiB, "writable open read kept data");
+        shora_fs fs(*a, vol, access);
+        if (access == mode::check)
+        {
+            check(fs.tree_stats().payload_read == size + size / 2 && bytes(cold) > before, "short history check");
+        }
+        else
+        {
+            check(!fs.tree_stats().payload_read && bytes(cold) == before, "mount read live or kept data");
+        }
         check(fs.open_keep(id).read(ino, 0, 1) == byte_buffer(1, 33), "lost kept data");
     }
     // The first appended run is kept now. Damage it on both members.
@@ -829,15 +838,19 @@ void unread_keep()
     {
         media->corrupt(media->pages.begin()->first * page);
     }
+    for (auto access : {mode::read_only, mode::mount})
     {
-        auto a = bad.open();
-        shora_fs fs(*a, vol, mode::mount);
+        bad.restart();
+        auto a = bad.open(access == mode::mount);
+        shora_fs fs(*a, vol, access);
         check(fs.read(ino, 0, 1) == byte_buffer(1, 34), "damaged keep blocked the live file");
         const auto view = fs.open_keep(id);
         check(!view.missing(ino).empty(), "damaged keep reported as complete");
         rejects([&] { view.read(ino, 0, page); });
     }
+    bad.restart();
     auto a = bad.open(false);
+    rejects([&] { shora_fs fs(*a, vol, mode::check); });
     check(!shora_fs::fsck(*a, vol).clean(), "checker missed damaged kept data");
 }
 

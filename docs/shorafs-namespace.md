@@ -42,8 +42,9 @@ mount in the same process.
 Subtracting the fixed baseline in the largest RW rows gives about
 384 bytes per short entry, including directories, and 946 bytes per
 long entry in this build. These are empirical averages on one ABI.
-RW also initializes the write history and file cache. RO uses check
-mode and verifies the payload during mount. RW verifies it on access.
+RW also initializes the write history and file cache. The benchmark's RO
+rows use `mode::check` and include a full payload check. Ordinary read-only
+and writable mounts verify the payload on access.
 
 The [loader](../src/fs/format.cpp) retains an inode for every live record.
 Both loaders above duplicated the name in the parent/name key. Each

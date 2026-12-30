@@ -739,6 +739,18 @@ paged_index::pair_scan::shortcut* paged_index::scan_slot(pair_scan& scan, std::u
     }
 }
 
+struct paged_index::open_scan
+{
+    struct leaf
+    {
+        std::uint64_t mask;
+        std::array<index_payload, 64> values;
+    };
+
+    page_ref root;
+    std::map<std::uint64_t, leaf> leaves;
+};
+
 std::optional<paged_index::index_payload> paged_index::lookup(
     std::uint64_t key,
     index_payload* next,
@@ -753,7 +765,7 @@ std::optional<paged_index::index_payload> paged_index::lookup(
         require(key + 1 < key_limit_, errc::bounds, "second index key out of range");
         require((key & 63) != 63, errc::invalid, "index pair crosses a leaf");
     }
-    const auto extract = [&](const index_node& leaf) -> std::optional<index_payload>
+    const auto extract = [&](const auto& leaf) -> std::optional<index_payload>
     {
         auto slot = static_cast<unsigned>(key & 63);
         if (!(leaf.mask & (1ULL << slot)))
@@ -774,6 +786,16 @@ std::optional<paged_index::index_payload> paged_index::lookup(
     // lock covers each probe. A weak handle never pins a page or names
     // its physical slot after eviction or a CoW generation change.
     const auto wanted = key >> 6;
+    // A scan authenticates complete paths from one durable root. Every
+    // changed key (including deletions) has a leaf in the replay overlay.
+    if (auto open = opening_.lock(); open && open->root == root_ && !overlay_.contains({0, wanted}))
+    {
+        if (const auto it = open->leaves.find(wanted); it != open->leaves.end())
+        {
+            ++hits_;
+            return extract(it->second);
+        }
+    }
     auto* entry = scan ? scan_slot(*scan, wanted) : nullptr;
     if (entry)
     {
@@ -977,113 +999,139 @@ std::uint64_t paged_index::walk(bool strict, std::vector<std::uint64_t>& seen) c
     {
         pending.push_back({root_, height_, 0});
     }
+    if (!strict)
+    {
+        return read_level(pending, seen, nullptr);
+    }
+    // Strict scrub still reads and compares every replica.
     std::uint64_t count = 0;
-    // Internal pages discover the paths. Read leaves in physical order
-    // within a bounded window even when COW has shuffled all logical keys.
-    // Keep strict scrubs on the all-replica walker.
-    std::vector<page_visit> leaves;
-    constexpr std::size_t window = 65536;
     while (!pending.empty())
     {
-        if (strict || pending.back().level)
-        {
-            count = checked_add(count, visit_page(pending, strict, seen));
-        }
-        else
-        {
-            const auto slot = pending.back().ref.slot;
-            const auto bit = 1ULL << (slot % 64);
-            auto& word = seen[slot / 64];
-            require(!(word & bit), errc::corrupt, "index page is referenced more than once");
-            word |= bit;
-            leaves.push_back(pending.back());
-            pending.pop_back();
-        }
-        if (leaves.size() == window || (pending.empty() && !leaves.empty()))
-        {
-            count = checked_add(count, recover_leaves(leaves));
-            leaves.clear();
-        }
+        count = checked_add(count, visit_page(pending, true, seen));
     }
     return count;
 }
 
-std::uint64_t paged_index::recover_leaves(std::span<page_visit> leaves) const
+std::shared_ptr<const paged_index::open_scan> paged_index::begin_scan(std::size_t limit)
 {
-    // Use certified slot order even when devices were discovered in a
-    // different order. A known missing member must not turn every window
-    // assigned to that slot into hundreds of individual replica reads.
-    const auto& members = store_.members();
-    std::vector<std::uint32_t> present;
-    present.reserve(members.size());
-    for (std::uint32_t i = 0; i < members.size(); ++i)
+    const std::scoped_lock lock(mutex_);
+    if (poisoned_ || !root_.present() || used_ <= cache_limit_ || used_ > limit || used_ < 32)
     {
-        if (store_.knows_device(members[i]))
-        {
-            present.push_back(i);
-        }
+        return {};
     }
-    require(!present.empty(), errc::unavailable, "no index replicas available");
-    std::sort(leaves.begin(), leaves.end(), [](const auto& a, const auto& b) { return a.ref.slot < b.ref.slot; });
-    std::uint64_t count = 0;
-    while (!leaves.empty())
+    if (auto scan = opening_.lock(); scan && scan->root == root_)
     {
-        const auto first = leaves.front().ref.slot;
-        std::size_t n = 1;
-        // Bound read amplification to 2x and each transfer to 1 MiB.
-        while (n < leaves.size() && leaves[n].ref.slot - first < std::min<std::size_t>(2 * (n + 1), 1_MiB / page_size))
+        return scan;
+    }
+    try
+    {
+        auto scan = std::make_shared<open_scan>();
+        scan->root = root_;
+        std::vector<std::uint64_t> seen(bitmap_.size());
+        std::array start{page_visit{root_, height_, 0}};
+        read_level(start, seen, scan.get());
+        opening_ = scan;
+        return scan;
+    }
+    catch (const std::bad_alloc&)
+    {
+        // The normal path needs no scan storage.
+        return {};
+    }
+}
+
+// Only checked parents contribute to the next level. Bound even a full
+// 64-way expansion to 65,536 references at a time. A wide level drains
+// in sorted windows before collecting more children at that depth.
+std::uint64_t paged_index::read_level(
+    std::span<page_visit> level,
+    std::vector<std::uint64_t>& seen,
+    open_scan* scan
+) const
+{
+    std::sort(level.begin(), level.end(), [](const auto& a, const auto& b) { return a.ref.slot < b.ref.slot; });
+    std::uint64_t count = 0;
+    while (!level.empty())
+    {
+        const auto n = level.front().level ? std::min<std::size_t>(level.size(), 1024) : level.size();
+        const auto group = level.first(n);
+        std::vector<std::uint32_t> slots;
+        slots.reserve(n);
+        for (const auto& page : group)
         {
-            ++n;
+            const auto slot = page.ref.slot;
+            const auto bit = 1ULL << (slot % 64);
+            auto& word = seen[slot / 64];
+            require(!(word & bit), errc::corrupt, "index page is referenced more than once");
+            word |= bit;
+            slots.push_back(slot);
         }
-        byte_buffer bytes;
-        if (n > 1)
+        std::vector<page_visit> children;
+        auto accept = [&](const page_visit& page, const index_node& node)
         {
-            try
+            if (!scan)
             {
-                const std::size_t pages = leaves[n - 1].ref.slot - first + 1;
-                bytes = store_.read_auxiliary(
-                    present[(first / (1_MiB / page_size)) % present.size()],
-                    offset_ + static_cast<std::uint64_t>(first) * page_size,
-                    pages * page_size
-                );
-                reads_ += pages;
-                if (bytes.size() != pages * page_size)
+                remember(page.ref, node);
+            }
+            if (!node.level)
+            {
+                count = checked_add(count, std::popcount(node.mask));
+                if (scan)
                 {
-                    bytes.clear();
+                    scan->leaves.emplace(node.prefix, open_scan::leaf{node.mask, node.values});
                 }
+                return;
             }
-            catch (const error&)
+            for (auto mask = node.mask; mask; mask &= mask - 1)
             {
-                // A failed extent still falls back to verified per-page replica reads.
-                bytes.clear();
-            }
-        }
-        for (const auto& [ref, level, prefix] : leaves.first(n))
-        {
-            if (!bytes.empty())
-            {
-                // A corrupt page falls through to a verified replica.
-                const auto node = try_or_none(
-                    [&]
-                    {
-                        return decode(
-                            std::span(bytes).subspan(static_cast<std::size_t>(ref.slot - first) * page_size, page_size),
-                            ref,
-                            level,
-                            prefix
-                        );
-                    }
+                const auto child = static_cast<unsigned>(std::countr_zero(mask));
+                children.push_back(
+                    {node.children[child], static_cast<std::uint8_t>(node.level - 1), (node.prefix << 6) | child}
                 );
+            }
+        };
+        std::vector<std::size_t> failed;
+        reads_ += store_.read_pages(
+            offset_,
+            slots,
+            [&](std::size_t i, std::uint32_t, std::span<const std::uint8_t> bytes)
+            {
+                const auto& [ref, depth, prefix] = group[i];
+                const auto node = try_or_none([&] { return decode(bytes, ref, depth, prefix); });
                 if (node)
                 {
-                    remember(ref, *node);
-                    count += std::popcount(node->mask);
-                    continue;
+                    accept(group[i], *node);
+                }
+                else
+                {
+                    failed.push_back(i);
                 }
             }
-            count += std::popcount(load(ref, level, prefix).mask);
+        );
+        // Retry only after every member has joined. In particular, a
+        // device need not allow two simultaneous reads on one handle.
+        for (auto i : failed)
+        {
+            const auto& page = group[i];
+            try
+            {
+                accept(page, read_node(page.ref, page.level, page.prefix, false));
+            }
+            catch (const error& e)
+            {
+                // Speculation cannot reject an unused or shadowed page.
+                // A needed path still has to verify on demand.
+                if (!scan || e.code != errc::unavailable)
+                {
+                    throw;
+                }
+            }
         }
-        leaves = leaves.subspan(n);
+        if (!children.empty())
+        {
+            count = checked_add(count, read_level(children, seen, scan));
+        }
+        level = level.subspan(n);
     }
     return count;
 }

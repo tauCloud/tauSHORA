@@ -498,6 +498,7 @@ def stripe_staging(directory):
         require(counts["stage_tree_cache"] and counts["edit_hits"] and counts["edit_misses"] and counts["packed_runs"] >= 2
                 and not counts["dirty"], "no checked path reuse during packed writes")
         stage.unlink()
+        check_format(3)
         with mounted(fs, list(reversed(members)), point, "--read-only"):
             require((point / "window").read_bytes() == expected, "packed edits lost without staging")
         print("PASS packed edit reuse, staged sync, scratch loss and HDD-only recovery")
@@ -520,6 +521,7 @@ def stripe_staging(directory):
                 "published pages missing or corrupt in the clean tier")
         stage.unlink()
         tier.unlink()
+        check_format(3)
         with mounted(fs, list(reversed(members)), point, "--read-only"):
             require((point / "window").read_bytes() == expected, "published writes lost without caches")
         print("PASS staged overwrite admission, clean hits and HDD-only recovery")
@@ -555,6 +557,7 @@ def stripe_staging(directory):
                     and stats["request_read_total_max_ns"] ==
                     sum(stats[f"request_read_worst_{k}_ns"] for k in ("wait", "hold", "hint")),
                     "parallel read accounting")
+            check_format(3)
             with mounted(fs, list(reversed(members)), point, "--read-only"):
                 require((point / "window").read_bytes() == expected, "parallel read interfered with sync")
         print("PASS parallel hints with and without retention, ordinary and FIFO readmission, racing writes and cold remount")

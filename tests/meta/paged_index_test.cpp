@@ -135,6 +135,7 @@ static void degraded_leaf_runs()
     std::uint64_t first_leaf = 0;
     const auto reopen = [&](const std::vector<unsigned>& present, fault failure)
     {
+        std::mutex mutex;
         std::size_t singles = 0;
         std::set<unsigned> readers;
         bool injected = false;
@@ -145,13 +146,14 @@ static void degraded_leaf_runs()
             auto dev = std::make_shared<parallel_metadata_device>(rig.media[slot]);
             dev->on_auxiliary_read = [&, slot](std::uint64_t at, std::size_t& len)
             {
+                const std::scoped_lock lock(mutex);
                 if (len == page)
                 {
                     ++singles;
                     return;
                 }
                 const auto window = (at - base) / 1_MiB;
-                check(!readers.empty() || !window, "missing first bulk leaf window");
+                // Completion order across member queues is arbitrary.
                 check(
                     len > page && len <= 1_MiB && slot == present[window % present.size()],
                     "bulk leaf read not striped over present members"
@@ -227,9 +229,60 @@ static void degraded_leaf_runs()
     rejects([&] { paged_index index(checkpoint_store::assemble(rig.devices, false)); });
 }
 
+// One publication fills consecutive slots with leaves, two parents and
+// the root. Leave just the last copy intact, then lose that copy too.
+static void damage_each_page()
+{
+    constexpr unsigned leaves = 64;
+    test_rig rig({raid_layout::raid10, 4}, checkpoint_store::media_size + 128 * 4_KiB);
+    std::array<paged_index::index_change, leaves> changes{};
+    for (unsigned i = 0; i < leaves; ++i)
+    {
+        changes[i] = {std::uint64_t{i} * 128, index_value(i)};
+    }
+    {
+        paged_index index(rig.create(), leaves * 128ULL, 128);
+        index.apply(changes);
+        check(index.stats().used_pages == leaves + 3, "three levels for replica damage");
+    }
+    for (unsigned page = 0; page < leaves + 3; ++page)
+    {
+        const auto at = checkpoint_store::media_size + page * 4_KiB;
+        for (unsigned i = 0; i < 3; ++i)
+        {
+            rig.media[i]->bytes.at(at) ^= 1;
+        }
+        rig.restart();
+        {
+            paged_index index(checkpoint_store::assemble(rig.devices, false), 128);
+            for (const auto& change : changes)
+            {
+                check(index.get(change.key) == change.value, "missing records after replica fallback");
+            }
+        }
+        rig.media.back()->bytes.at(at) ^= 1;
+        rig.restart();
+        bool unavailable = false;
+        try
+        {
+            paged_index index(checkpoint_store::assemble(rig.devices, false), 128);
+        }
+        catch (const error& e)
+        {
+            unavailable = e.code == errc::unavailable;
+        }
+        check(unavailable, "no valid replica must fail assembly as unavailable");
+        for (auto& media : rig.media)
+        {
+            media->bytes.at(at) ^= 1;
+        }
+    }
+}
+
 void cold_metadata_replica_distribution()
 {
     degraded_leaf_runs();
+    damage_each_page();
     test_rig rig({raid_layout::raid5, 4}, checkpoint_store::media_size + std::size_t{128} * paged_index::page_size);
     {
         paged_index index(rig.create(), 4096, 128, 1);

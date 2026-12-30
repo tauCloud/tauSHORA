@@ -605,7 +605,7 @@ void shora_fs::history_delta::prepare(edit& tx)
     fs.array_.flush();
 }
 
-void shora_fs::check_history(const std::function<void(std::uint32_t)>& mark, tree_claims& claims)
+void shora_fs::check_history(const std::function<void(std::uint32_t)>& mark, tree_claims& claims, bool verify_data)
 {
     auto& c = *catalogue_;
     std::array<std::uint8_t, 60> scratch{};
@@ -824,9 +824,9 @@ void shora_fs::check_history(const std::function<void(std::uint32_t)>& mark, tre
             validate_extent(u.run, array_.report_volume_zone(volume_, u.run.lba / zone_length_));
             live_[u.run.lba / zone_length_] += u.run.physical() / array_.block_size();
         }
-        // A writable open must not read everything ever kept. Reads, GC
-        // and the checker verify the contents.
-        if (!writable_)
+        // Mounts validate ownership and pins above. History reads verify
+        // each selected run, including unchanged ranges from the live tree.
+        if (verify_data)
         {
             byte_buffer bytes;
             auto failure = history_payload(u.run, bytes);

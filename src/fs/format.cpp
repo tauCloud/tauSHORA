@@ -53,14 +53,16 @@ shora_fs::shora_fs(
     std::optional<history_options> history,
     bool metadata_only
 )
-    : bounded_(access == mode::bounded_check ? std::make_unique<read_index>() : nullptr)
+    : bounded_(
+          access == mode::bounded_check || access == mode::bounded_read_only ? std::make_unique<read_index>() : nullptr
+      )
     , scan_(scan)
     , version_(format_version)
     , array_(array)
     , volume_(std::move(volume))
     , index_("fs/" + volume_)
     , lease_(lease ? std::move(lease) : array.acquire_volume(volume_))
-    , writable_(access != mode::check && !bounded_)
+    , writable_(access == mode::mount || access == mode::format)
     , sectors_(page / array.block_size())
     , names_(bounded_ ? nullptr : std::make_unique<name_index>())
 {
@@ -151,7 +153,7 @@ shora_fs::shora_fs(
     live_.assign(streams_.size(), 0);
     require(!bounded_ || (!writable_ && !scan_), errc::invalid, "invalid bounded read mode");
     require(!metadata_only || !writable_, errc::invalid, "damage attribution requires read-only metadata");
-    load(bounded_.get(), log, metadata_only, zones);
+    load(access, log, metadata_only, zones);
     if (version_ < 3)
     {
         live_ = live_sectors();
@@ -161,7 +163,7 @@ shora_fs::shora_fs(
             entry.second.version = transaction_;
         }
     }
-    if (access != mode::check && !bounded_)
+    if (writable_)
     {
         history_.resize(8192);
         configure_cache(16_MiB);
@@ -703,8 +705,10 @@ shora_fs::inode shora_fs::decode_inode(
     return item;
 }
 
-void shora_fs::load(read_index* bounded, log_access log, bool metadata_only, std::span<const stripe_zone_report> zones)
+void shora_fs::load(mode access, log_access log, bool metadata_only, std::span<const stripe_zone_report> zones)
 {
+    auto* bounded = bounded_.get();
+    const bool verify_data = (access == mode::check || access == mode::bounded_check) && log != log_access::replay;
     auto encoded = array_.index_context(index_);
     auto raw = unframe(encoded);
     require(!scan_ || frame(raw) == encoded, errc::corrupt, "trailing filesystem context bytes");
@@ -786,6 +790,13 @@ void shora_fs::load(read_index* bounded, log_access log, bool metadata_only, std
     {
         counts_ = std::make_unique<subtree_counts>();
     }
+    // Inodes, AVL nodes and proof chains share the same radix leaves.
+    // Read those pages in physical order, then follow the links in the
+    // original validation order. Drop both working sets on every exit.
+    const bool batch = version_ == 3 && !bounded && !scan_ && live;
+    const auto records = batch ? array_.begin_index_scan(index_, 65536) : nullptr;
+    const bool check_data = verify_data && !metadata_only;
+    const auto sums = batch && check_data ? array_.begin_index_scan(stripe_array::checksum_index, 16384) : nullptr;
     free_.prepare(high_);
     std::ranges::fill(free_.words, UINT64_MAX);
     if (high_ % 64)
@@ -827,7 +838,7 @@ void shora_fs::load(read_index* bounded, log_access log, bool metadata_only, std
         }
         if (version_ >= 3)
         {
-            load_tree(item, data, mark, claims, !metadata_only && !writable_ && log != log_access::replay);
+            load_tree(item, data, mark, claims, check_data);
             counters_.live = checked_add(counters_.live, item.info.allocated);
             item.version = transaction_;
             continue;
@@ -856,7 +867,7 @@ void shora_fs::load(read_index* bounded, log_access log, bool metadata_only, std
         {
             scan_->ino = 0;
         }
-        check_history(mark, claims);
+        check_history(mark, claims, verify_data);
     }
     if (counts_)
     {

@@ -498,7 +498,20 @@ void name_pages(unsigned format)
                 const auto before = cold->index_stats("fs/pages");
                 shora_fs checked(*cold, "pages", shora_fs::mode::check);
                 const auto after = cold->index_stats("fs/pages");
-                check(after.cached_pages <= 2 && after.reads > before.reads + 100, "random model missed eviction");
+                check(after.cached_pages <= 2, "random model exceeded cache limit");
+                if (format == 3)
+                {
+                    const auto reads = after.reads - before.reads;
+                    check(reads >= after.used_pages && reads <= 2ULL * after.used_pages, "repeated cold index scan");
+                    // The scan is gone. Exercise eviction again on the
+                    // same tree, with the original two-page limit.
+                    for (std::uint64_t key = 0; key < after.entries; key += 64)
+                    {
+                        check(cold->index_get_pair("fs/pages", key).has_value(), "missing slot after scan");
+                    }
+                }
+                const auto start = format == 3 ? after.reads : before.reads;
+                check(cold->index_stats("fs/pages").reads > start + 100, "random model missed eviction");
                 compare(checked);
                 if (cut)
                 {

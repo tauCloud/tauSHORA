@@ -2554,7 +2554,8 @@ int main(int argc, char** argv)
                     errc::invalid,
                     "cache options require a writable filesystem"
                 );
-                shora_fs reader(source, argv[2], inspection);
+                const auto access = frontend.bounded ? shora_fs::mode::bounded_read_only : shora_fs::mode::read_only;
+                shora_fs reader(source, argv[2], access);
                 if (!frontend.bounded)
                 {
                     reader.configure_cache(cache_bytes, automatic);

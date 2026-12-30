@@ -170,6 +170,7 @@ int main(int argc, char** argv)
             {"read repair cuts RAID6", [] { scrub_repair_cuts(2, true); }},
             {"native v9 rebuild", native_v9_rebuild_tests},
             {"native v9 tails", v9_tail_tests},
+            {"shoraFS open batches", shorafs_open_tests},
             {"shoraFS v9", shorafs_v9_tests},
             {"shoraFS jobs", shorafs_job_tests},
             {"shoraFS read hints", shorafs_read_hint_tests},

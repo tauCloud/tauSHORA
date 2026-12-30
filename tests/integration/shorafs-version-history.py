@@ -326,6 +326,8 @@ def dispatch_test(bindir, root):
         require(old and new and old != new, "reused report token")
         part(9, old, errno.ESTALE)
         part(9, new)
+    # The read-only session below samples one keep. Check every retained run.
+    subprocess.run([fs, "check", "files", *members], check=True, timeout=240)
     with dispatch(daemon, members, "--read-only") as send:
         history = start(send)
         require(history(7) == [live, tree] and history(0)[-1]["id"] == last, "lost acknowledged history")
@@ -339,6 +341,7 @@ def dispatch_test(bindir, root):
         send(35, 1, create + b"after-cut\0")
         send(38, 0)  # DESTROY, then leave the transport open for another interval.
         time.sleep(1.4)
+    subprocess.run([fs, "check", "files", *members], check=True, timeout=240)
     with dispatch(daemon, members, "--read-only") as send:
         require(start(send)(0)[-1] == final, "sampled during clean unmount")
     work = root / "clock"

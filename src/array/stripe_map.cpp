@@ -154,6 +154,8 @@ void stripe_array::recover_map(decoder& root)
         "invalid native map geometry"
     );
     image.directory.reserve(count);
+    std::vector<std::uint32_t> slots;
+    slots.reserve(count);
     for (std::uint32_t i = 0; i < count; ++i)
     {
         map_reference ref{root.u64(), root.u32(), root.u32()};
@@ -163,6 +165,7 @@ void stripe_array::recover_map(decoder& root)
             "invalid native map page reference"
         );
         image.directory.push_back(ref);
+        slots.push_back(ref.slot);
     }
     require(
         root.bytes.size() - root.pos <= checkpoint_store::max_payload_suffix,
@@ -170,51 +173,53 @@ void stripe_array::recover_map(decoder& root)
         "oversized enrollment suffix"
     );
     image.bytes.resize(length);
-    // A cold mount reads the referenced slot pairs in order in <=1 MiB
-    // windows. A bad or missing copy falls back to one page on another
-    // member. Never look at the inactive slot for a substitute generation.
-    constexpr std::uint32_t window = 1_MiB / pair_bytes;
+    // Never use the inactive slot as a substitute generation. Retry a
+    // failed run one page at a time, including its original member.
     const auto members = store_.config().members;
-    for (std::uint32_t i = 0; i < count; i += window)
+
+    struct retry
     {
-        const auto stop = std::min(count, i + window);
-        const auto first = image.directory[i].slot;
-        const auto bytes = (image.directory[stop - 1].slot - first + 1) * page_size;
-        const auto initial = (i / window) % members;
-        auto group =
-            try_or_none([&] { return store_.read_auxiliary(initial, page_offset(image.offset, first), bytes); });
-        for (std::uint32_t page = i; page < stop; ++page)
+        std::uint32_t page, initial, attempt;
+    };
+
+    std::vector<retry> failed;
+    store_.read_pages(
+        image.offset,
+        slots,
+        [&](std::size_t index, std::uint32_t initial, std::span<const std::uint8_t> bytes)
         {
-            const auto slot = image.directory[page].slot;
-            bool found = false;
-            for (std::uint32_t attempt = 0; attempt < members; ++attempt)
+            const auto page = static_cast<std::uint32_t>(index);
+            try
             {
-                try
-                {
-                    if (!attempt && group && group->size() == bytes)
-                    {
-                        decode_map_page(image, page, std::span(*group).subspan((slot - first) * page_size, page_size));
-                    }
-                    else
-                    {
-                        auto copy = store_.read_auxiliary(
-                            (initial + attempt) % members,
-                            page_offset(image.offset, slot),
-                            page_size
-                        );
-                        decode_map_page(image, page, copy);
-                    }
-                    found = true;
-                    break;
-                }
-                catch (const error&)
-                {
-                    // An unreadable or misdirected page cannot witness this root.
-                    continue;
-                }
+                decode_map_page(image, page, bytes);
             }
-            require(found, errc::unavailable, "no valid replica for native map page");
+            catch (const error&)
+            {
+                failed.push_back({page, initial, bytes.empty() ? 0U : 1U});
+            }
         }
+    );
+    for (auto [page, initial, attempt] : failed)
+    {
+        for (; attempt < members; ++attempt)
+        {
+            try
+            {
+                const auto copy = store_.read_auxiliary(
+                    (initial + attempt) % members,
+                    page_offset(image.offset, slots[page]),
+                    page_size
+                );
+                decode_map_page(image, page, copy);
+                break;
+            }
+            catch (const error&)
+            {
+                // An unreadable or misdirected page cannot witness this root.
+                continue;
+            }
+        }
+        require(attempt < members, errc::unavailable, "no valid replica for native map page");
     }
     durable_map_ = std::move(image);
 }

@@ -4,7 +4,9 @@ For a one-pass inventory or occasional file export, a caller can hold a
 `shora_fs::bounded_reader`. It uses the existing exclusive volume lease and
 performs a full live-data check before returning any records. No scratch
 storage, persistent index, file count limit or format change is required.
-The same reader backs the optional `shora_fs::mode::bounded_check` interface.
+The reader uses `shora_fs::mode::bounded_check`. A read-only mount with
+`--bounded` uses `bounded_read_only` to run the same metadata checks and
+verify file contents on demand.
 Ordinary mounts, checks and repairs retain their existing namespace maps.
 
 Use [`shora fs list` and `shora fs read`](shorafs-operations.md#low-memory-inventory-and-range-export)
@@ -31,7 +33,7 @@ Format 2. It cannot publish or repair anything.
 
 ## Paged directories
 
-In `bounded_check`, use `open_directory`, `read_directory` and
+In either bounded mode, use `open_directory`, `read_directory` and
 `close_directory` in place of the whole-directory `list` call. Each open
 handle owns its position in the immutable inode chain and up to 64 child
 slot numbers. The volume shares one decoded page. Names are returned in
@@ -76,7 +78,8 @@ handles on different pages can evict the shared decoded page.
 
 1. The normal inode decoder walks the committed chain in strictly descending
    inode order. The existing slot claims, attribute and name links, extent
-   structure, checksums, data reads and live counts are all checked.
+   structure, checksum proofs and live counts are all checked.
+   Only `bounded_check` also reads every live extent during open.
    [Physical overlap validation](shorafs-tree.md#physical-overlap-on-large-volumes)
    reuses a bitmap of up to 8 MiB. Above 256 GiB, eight bytes per zone
    track address order. Each additional window with unresolved claims

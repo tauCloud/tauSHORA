@@ -413,7 +413,12 @@ private:
         std::span<const index_change> changes,
         index_transaction& tx
     );
-    std::uint64_t recover_leaves(std::span<page_visit> leaves) const;
+    // A filesystem open can revisit every leaf in arbitrary slot order.
+    // Keep only the opaque records for this walk, outside the decoded LRU.
+    struct open_scan;
+    std::weak_ptr<const open_scan> opening_;
+    std::shared_ptr<const open_scan> begin_scan(std::size_t limit);
+    std::uint64_t read_level(std::span<page_visit> level, std::vector<std::uint64_t>& seen, open_scan* scan) const;
     std::uint64_t visit_page(
         std::vector<page_visit>& pending,
         bool strict,
