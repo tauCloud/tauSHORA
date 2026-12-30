@@ -1287,7 +1287,17 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
                     pending.push_back({req, ino, n});
                 }
                 state.window.invalidate(ino);
-                state.fs.write(ino, off, {reinterpret_cast<const std::uint8_t*>(buf), n});
+                const std::span bytes{reinterpret_cast<const std::uint8_t*>(buf), n};
+                if constexpr (mount_state::logged)
+                {
+                    const bool buffered = state.kernel_cache && !(fi->flags & (O_DIRECT | O_SYNC | O_DSYNC))
+                                          && !(fi->fh & mount_state::synchronous);
+                    state.fs.write(ino, off, bytes, buffered);
+                }
+                else
+                {
+                    state.fs.write(ino, off, bytes);
+                }
                 // Direct and write-through requests include file flags.
                 // Mapped writeback can omit them.
                 if ((fi->fh & mount_state::synchronous) || (fi->flags & (O_SYNC | O_DSYNC))
@@ -2431,7 +2441,7 @@ int main(int argc, char** argv)
                 errc::invalid,
                 "--write-log excludes --bounded, native read tuning, --member-stats and --admin"
             );
-            auto devices = open_members(paths, physical, writable);
+            auto devices = open_members(paths, physical, writable, op == "mount");
             cli::logged_mount fs(devices, argv[2], logs, writable, cache_bytes, automatic);
             if (op == "check")
             {

@@ -2,6 +2,7 @@
 #include "stripe_internal.hpp"
 
 #include <algorithm>
+#include <numeric>
 
 namespace tau::shora
 {
@@ -69,7 +70,43 @@ byte_buffer stripe_array::capture_map(
     encoder root;
     root.string("tauSHORA-native");
     root.u32(native_format_version_v9);
-    root.u32(1);
+    // Directory v2 can place unrelated changed chunks side by side.
+    // Even slots retired by this capture stay busy until certification.
+    image.pooled = checkpoint_only_ || durable_map_.pooled;
+    std::vector<std::uint32_t> available;
+    if (image.pooled)
+    {
+        std::vector<bool> used(map_region_size(physical_zones_) / page_size);
+        for (const auto& old : durable_map_.directory)
+        {
+            used.at(old.slot) = true;
+        }
+        using run = std::pair<std::uint32_t, std::uint32_t>;
+        std::vector<run> free;
+        for (std::uint32_t i = 0; i < used.size();)
+        {
+            if (used[i])
+            {
+                ++i;
+                continue;
+            }
+            const auto start = i;
+            while (i < used.size() && !used[i])
+            {
+                ++i;
+            }
+            free.emplace_back(i - start, start);
+        }
+        std::ranges::sort(free, std::greater{}, &run::first);
+        for (auto [length, start] : free)
+        {
+            for (std::uint32_t j = 0; j < length && available.size() < count; ++j)
+            {
+                available.push_back(start + j);
+            }
+        }
+    }
+    root.u32(image.pooled ? 2 : 1);
     root.u32(physical_zones_);
     root.u64(image.offset);
     root.u64(image.membership);
@@ -94,7 +131,7 @@ byte_buffer stripe_array::capture_map(
         }
         else
         {
-            const auto slot = old ? (old->slot ^ 1U) : 2 * i;
+            const auto slot = image.pooled ? available.at(capture.writes.size()) : old ? (old->slot ^ 1U) : 2 * i;
             image.directory.push_back({generation, slot, 0});
             auto& bytes = capture.writes.emplace_back(map_page(image, i));
             image.directory.back().checksum = crc32c(bytes);
@@ -137,8 +174,10 @@ void stripe_array::decode_map_page(map_image& image, std::uint32_t page, std::sp
 
 void stripe_array::recover_map(decoder& root)
 {
-    require(root.u32() == 1, errc::unsupported, "unsupported native map directory");
+    const auto version = root.u32();
+    require(version == 1 || version == 2, errc::unsupported, "unsupported native map directory");
     map_image image;
+    image.pooled = version == 2;
     image.physical_zones = root.u32();
     image.offset = root.u64();
     image.membership = root.u64();
@@ -156,14 +195,17 @@ void stripe_array::recover_map(decoder& root)
     image.directory.reserve(count);
     std::vector<std::uint32_t> slots;
     slots.reserve(count);
+    std::vector<bool> used(arena / page_size);
     for (std::uint32_t i = 0; i < count; ++i)
     {
         map_reference ref{root.u64(), root.u32(), root.u32()};
         require(
-            ref.generation && ref.generation <= store_.sequence() && ref.slot / 2 == i,
+            ref.generation && ref.generation <= store_.sequence() && ref.slot < used.size() && !used[ref.slot]
+                && (image.pooled || ref.slot / 2 == i),
             errc::corrupt,
             "invalid native map page reference"
         );
+        used[ref.slot] = true;
         image.directory.push_back(ref);
         slots.push_back(ref.slot);
     }
@@ -172,6 +214,15 @@ void stripe_array::recover_map(decoder& root)
         errc::corrupt,
         "oversized enrollment suffix"
     );
+    // read_pages coalesces physical neighbours. The authenticated
+    // page number and retry destination remain in directory order.
+    std::vector<std::uint32_t> order(count);
+    std::iota(order.begin(), order.end(), 0U);
+    std::ranges::sort(order, {}, [&](auto i) { return image.directory[i].slot; });
+    for (std::size_t i = 0; i < count; ++i)
+    {
+        slots[i] = image.directory[order[i]].slot;
+    }
     image.bytes.resize(length);
     // Never use the inactive slot as a substitute generation. Retry a
     // failed run one page at a time, including its original member.
@@ -188,7 +239,7 @@ void stripe_array::recover_map(decoder& root)
         slots,
         [&](std::size_t index, std::uint32_t initial, std::span<const std::uint8_t> bytes)
         {
-            const auto page = static_cast<std::uint32_t>(index);
+            const auto page = order[index];
             try
             {
                 decode_map_page(image, page, bytes);
@@ -207,7 +258,7 @@ void stripe_array::recover_map(decoder& root)
             {
                 const auto copy = store_.read_auxiliary(
                     (initial + attempt) % members,
-                    page_offset(image.offset, slots[page]),
+                    page_offset(image.offset, image.directory[page].slot),
                     page_size
                 );
                 decode_map_page(image, page, copy);

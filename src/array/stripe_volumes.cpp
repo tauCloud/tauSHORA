@@ -417,6 +417,38 @@ byte_buffer stripe_array::read_volume(const std::string& id, std::uint64_t lba, 
     return out;
 }
 
+// Bound publications checkpoint directly. There is no translated map
+// entry per payload block, nor a journal transaction to pack. Charge
+// the actual queue and buffer footprint and a contiguous checksum range
+// starting at the last key of a leaf (and of each parent).
+std::size_t stripe_array::logged_write_limit() const
+{
+    const auto stripe = stripe_bytes();
+    const auto& sums = *index(checksum_index).tree;
+    for (std::size_t bytes = 32_MiB; bytes >= 4_KiB; bytes /= 2)
+    {
+        const auto cost = ticket_budget(bytes, stripe, unit_, devices_.size());
+        const auto keys = cost.run / unit_ * checksum_slots();
+        if (cost.held > options_.writeback_bytes || cost.slots > options_.queue_depth
+            || keys > paged_index::max_deferred_changes)
+        {
+            continue;
+        }
+        std::size_t pages = 0;
+        auto last = keys - 1;
+        for (unsigned i = 0; i <= sums.height_; ++i)
+        {
+            last = (last + 63) / 64;
+            pages += 1 + last;
+        }
+        if (pages <= sums.dirty_limit_)
+        {
+            return bytes;
+        }
+    }
+    return 0;
+}
+
 // The normal indexed limit reserves one map entry per translated 4 KiB
 // block. A preflighted shoraFS extent edit is independent of that ratio.
 // Bound the actual edit and the worst case (including a carried tail) for
@@ -424,6 +456,10 @@ byte_buffer stripe_array::read_volume(const std::string& id, std::uint64_t lba, 
 // would be exceeded, keep the existing data-prefix pipeline.
 bool stripe_array::single_append_ticket(const index_update& update, std::size_t size) const
 {
+    if (checkpoint_only_ && size <= logged_write_limit())
+    {
+        return true;
+    }
     if (!update.append_group || !update.pipeline || format_version_ != native_format_version_v9 || size > 8_MiB
         || update.changes.size() > paged_index::max_contiguous_changes)
     {

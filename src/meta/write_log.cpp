@@ -419,7 +419,7 @@ void writer::publish(head next)
             }
         }
     }
-    if (!pending_.empty())
+    if (next.committed != head_.committed)
     {
         // FUA need not drain cached writes. Both bodies must survive
         // before either leg can advertise the new end.
@@ -446,7 +446,10 @@ void writer::publish(head next)
         );
     }
     install(config_, *io_, next, verify_writes_);
-    pending_.clear();
+    if (next.committed != head_.committed)
+    {
+        pending_.clear();
+    }
     head_ = next;
     failed_ = false;
 }
@@ -466,11 +469,14 @@ anchor writer::commit()
 void writer::release(const anchor& point)
 {
     require(!failed_, errc::io, "log writer fenced");
-    require(
-        pending_.empty() && point.lsn >= head_.floor.lsn && point.lsn <= head_.committed.lsn,
-        errc::invalid,
-        "invalid log release"
-    );
+    require(pending_.empty(), errc::invalid, "pending log group");
+    release_committed(point);
+}
+
+void writer::release_committed(const anchor& point)
+{
+    require(!failed_, errc::io, "log writer fenced");
+    require(point.lsn >= head_.floor.lsn && point.lsn <= head_.committed.lsn, errc::invalid, "invalid log release");
     if (point == head_.floor)
     {
         return;

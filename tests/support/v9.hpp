@@ -214,6 +214,7 @@ public:
     bool fail_reads = false;
     mutable std::uint64_t read_bytes = 0, reads = 0;
     std::uint64_t write_bytes = 0;
+    std::function<void(std::uint64_t, std::span<const std::uint8_t>)> observe_read{};
     std::function<void()> before_write{};
     std::function<void(std::uint64_t, std::size_t)> observe_write{};
     // Allow member delays to overlap outside the shared scheduler lock.
@@ -286,6 +287,10 @@ public:
                     std::span(out).subspan(start - offset).begin()
                 );
             }
+        }
+        if (observe_read)
+        {
+            observe_read(offset, out);
         }
         return out;
     }

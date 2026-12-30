@@ -455,6 +455,10 @@ dirty_set::pack dirty_set::select(const request& turn)
     }
 
     result.through = turn.through;
+    if (!turn.sort_writes)
+    {
+        result.write.reserve(std::min(limit, size()));
+    }
     bool partial = force || result.cleaning;
     for (auto i = s.nodes[0].next; i && s.nodes[i].value.lsn <= turn.through; i = s.nodes[i].next)
     {
@@ -497,11 +501,14 @@ dirty_set::pack dirty_set::select(const request& turn)
         result.carry.insert(result.carry.end(), excess, pages.end());
         pages.resize(count);
     }
-    std::sort(
-        pages.begin(),
-        pages.end(),
-        [](const page& a, const page& b) { return std::tie(a.hot, a.id) < std::tie(b.hot, b.id); }
-    );
+    if (turn.sort_writes)
+    {
+        std::sort(
+            pages.begin(),
+            pages.end(),
+            [](const page& a, const page& b) { return std::tie(a.hot, a.id) < std::tie(b.hot, b.id); }
+        );
+    }
     std::sort(
         result.carry.begin(),
         result.carry.end(),

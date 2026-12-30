@@ -7,6 +7,183 @@ The [CSV](evidence/shorafs-logged.csv) includes a baseline using the
 same driver and write counters with the merged library at `d542c02`.
 Budget 0 drains fully. Both builds also ran 12 and 64-page steps.
 
+## Combined RAID10 loads
+
+Run `shora_fs_log_load MODE 32768 4096` for each mode below.
+The [driver](../benchmarks/shorafs-log-load.cpp) uses four sparse RAID10
+members, 64 KiB units and one 4 GiB log (4,286,578,688 ring bytes).
+[Counts and times](evidence/shorafs-log-load.csv) compare `0b406e5`
+with both changes. The table uses the first run of each, including
+final drain. The stream
+has 16 clients appending 1 MiB apiece. The earlier session splits
+each request into 64 KiB frames. The fsync case uses one client and
+syncs every MiB. Random writes replace 4 KiB pages in a 4 MiB file.
+
+| Mode | Host rate before / combined | Member model rate before / combined | Commands/GiB before / combined | Flushes/GiB before / combined |
+|---|---:|---:|---:|---:|
+| stream, MiB/s | 78.3 / 889.8 | 3.36 / 122.09 | 219,757 / 8,345 | 16,390 / 126 |
+| random, pages/s | 26,624 / 119,087 | 1,738 / 142,539 | 81,988 / 899 | 16,385 / 128 |
+| mixed, MiB/s | 76.5 / 661.5 | 2.95 / 42.97 | 238,102 / 14,918 | 16,424 / 651 |
+| fsync, MiB/s | 87.1 / 696.4 | 3.34 / 9.74 | 220,620 / 57,785 | 16,390 / 4,160 |
+
+Host rates and waits use elapsed time on a shared simulator host.
+The [member model](../include/tau/shora/device/timed_device.hpp)
+excludes CPU and log latency. Commands include flush and FUA.
+The stream added 126 FUA commands/GiB. Neither rate predicts mounted
+performance. The session test uses zero-filled buffers and bypasses FUSE,
+mount pacing and log group gathering.
+
+Mixed adds eight random overwrites and one 4 KiB write followed by
+session sync per MiB of stream, on two separate files. Both writers
+can lead the stream by 16 MiB. Counts use stream GiB. Random throughput
+was 612 / 5,292 pages/s. Synced write p50, p99 and maximum were
+0.138 / 47.82 / 647.80 ms before and 0.010 / 31.37 / 72.18 ms combined.
+The longest standalone random request took 99.74 / 26.04 ms.
+
+The stream wrote 135 MiB to the log in 505 turns with no packed data.
+Its longest turn took 60.64 ms and its longest append took 72.69 ms.
+The mixed run still saw a 205.39 ms append. A retry waits for one
+turn and can recur. A covering sync can also wait for queued data.
+
+A second combined run gave 904.4 MiB/s streaming, 128,018 random
+pages/s (21.07 ms maximum), 674.3 MiB/s mixed and 705.1 MiB/s with
+fsync. Mixed synced writes took 0.010 / 30.99 / 74.63 ms. The longest
+mixed append took 229.52 ms.
+
+In a separate file-backed packet run (`--case latency --rounds 1`),
+100 O_DSYNC samples gave a 702 ms median and 2,361 ms maximum.
+
+The installation and direct-append measurements below come from
+the two separate changes.
+
+## Scattered installation
+
+Run `shora_fs_log_scale install 16384` and `shora_fs_log_scale install 1000000`.
+Four simulated RAID10 members, 64 KiB units, 256 MiB physical zones,
+one 4 GiB log leg. Start with one file of single-page extents separated
+by one-page holes. Overwrite 32 pages and drain. Shuffle the offsets
+(seed 4701) before each successive burst of distinct 4 KiB overwrites.
+Measure after sync through release of the last frame. Force placement
+with the old mounted budget of 128 pages at `279b25d` and the current
+worker budget after. A burst can take several checkpoints.
+
+[Counts by member](evidence/shorafs-log-install.csv) include total reads,
+writes and bytes. Below are commands per member, averaged over four
+members. Writes are data / tail / checksums / native map / filesystem
+radix / certificate. FUA is included in the certificate count. These
+roots fit inline. There were no invalidations, preparations, journal
+writes, separate proof writes or checksum lookup reads.
+
+Tree reads are radix leaves / branches for replay and editing. Check
+reads are the same paths for changed pairs and reachability after
+certification. Readback is CoW comparisons / certificates / tail copies
+/ sealed data. Each old certificate was read twice. CoW comparisons
+include changed tails. All member reads reconcile with the device
+counters. The last column is elapsed time on the four-disk model.
+
+| Extents | Pages | Build | Edits | Writes | Flush/FUA | Tree | Check | Readback | Model ms |
+|---|---:|---|---:|---|---|---|---|---|---:|
+| 16k | 64 | before | 1 | 1/0/2/1/1/1 | 2/0 | 426/8.5 | 190/7.25 | 4/2/0/2 | 12,580.1 |
+| 16k | 64 | after | 1 | 1/0/1/1/1/1 | 1/1 | 0/0 | 0/0 | 3/1/0/1 | 85.4 |
+| 16k | 128 | before | 1 | 1/0/1/1/1/1 | 2/0 | 786.5/16.5 | 293/8.25 | 3/2/0/4 | 20,571.3 |
+| 16k | 128 | after | 1 | 1/0/1/1/1/1 | 1/1 | 0/0 | 0/0 | 3/1/0/1 | 88.2 |
+| 16k | 512 | before | 4 | 4/0/6/4/4/4 | 8/0 | 3271/59 | 1177/35.5 | 14/8/0/16 | 85,504.3 |
+| 16k | 512 | after | 1 | 1/0/1/1/2/1 | 1/1 | 0/0 | 0/0 | 4/1/0/1 | 109.6 |
+| 16k | 2048 | before | 16 | 16/0/24/16/16/16 | 32/0 | 13407.5/254 | 4920.5/146.5 | 56/32/0/64 | 359,227.4 |
+| 16k | 2048 | after | 1 | 2/0/1/1/3/1 | 1/1 | 0/0 | 0/0 | 5/1/0/2 | 148.8 |
+| 16k | 8192 | before | 64 | 64/0/70/64/81/64 | 128/0 | 63335.75/1049.25 | 24076/590.75 | 215/128/0/256 | 1,672,867.4 |
+| 16k | 8192 | after | 1 | 8/0/1/1/3/1 | 1/1 | 0/0 | 0/0 | 5/1/0/8 | 250.4 |
+| 1M | 64 | before | 5 | 2/4/4/5/78/5 | 10/0 | 1285/649.5 | 691.5/342 | 91/10/4/2 | 74,648.6 |
+| 1M | 64 | after | 1 | 1/0/1/1/1/1 | 1/1 | 0/0 | 0/0 | 3/1/0/1 | 87.4 |
+| 1M | 128 | before | 10 | 4/9/8/10/10/10 | 20/0 | 2654/1396.25 | 1427.75/726.25 | 37/20/9/4 | 154,168.7 |
+| 1M | 128 | after | 1 | 1/0/1/1/1/1 | 1/1 | 0/0 | 0/0 | 3/1/0/1 | 92.4 |
+| 1M | 512 | before | 40 | 16/38/24/40/40/40 | 80/0 | 10386.25/5358 | 5599.25/2810 | 142/80/38/16 | 597,577.3 |
+| 1M | 512 | after | 1 | 1/0/1/1/4/1 | 1/1 | 0/0 | 0/0 | 6/1/0/1 | 142.2 |
+| 1M | 2048 | before | 158 | 64/153/96/158/158/158 | 316/0 | 41847.5/21786.75 | 22539/11406 | 565/316/153/64 | 2,408,092.7 |
+| 1M | 2048 | after | 1 | 2/0/1/1/10/1 | 1/1 | 0/0 | 0/0 | 12/1/0/2 | 270.0 |
+| 1M | 8192 | before | 631 | 256/611/300/631/631/631 | 1262/0 | 167702.75/87359 | 90279/45911.75 | 2173/1262/611/256 | 9,646,751.0 |
+| 1M | 8192 | after | 1 | 8/0/1/1/31/1 | 1/1 | 0/0 | 0/0 | 33/1/0/8 | 475.9 |
+
+For 8,192 pages the model gives 4.90 to 32,718 pages/s at 16,384
+extents and 0.85 to 17,214 at one million. The old 64-page file index
+cache repeatedly evicted paths. At one million extents the old edit
+bound also stopped most turns at 13 pages. The new cache holds both
+working sets. Each complete singleton rewrite changes its own logical
+slot without rotating the tree. A 32 MiB turn still writes 30.4 MiB of
+replicated metadata **per member** at one million extents.
+
+Here the old ticket stopped at 1,024 translated pages or 64 checksum
+keys, before the worker and index limits. The worker can now use
+8,192 pages and 8,208 predecessors. The native ticket charges the
+actual checksum paths, queue slots and member buffers. The file
+index can exceed 4,096 dirty nodes within the shared 16,384-node
+budget. The 65,536-key limit, free CoW space, zone end, 16 copies
+and exact segment funding still apply. An 8,192-page burst of mapped
+rewrites alone needs 204,800 reserved filesystem slots. The fixtures
+allow 12,288 metadata pages plus one per 12 starting extents.
+
+The [model](../include/tau/shora/device/timed_device.hpp) charges
+240 MiB/s, 8 ms per seek, 4.2 ms per dirty flush or FUA and 0.1 ms per
+command. It excludes CPU, log I/O, admission, open, drive caches and
+foreground contention. The ratios depend strongly on cache misses.
+The longest observed worker mutex hold was 6.51 ms (5.38 ms on the
+million-extent run), measured separately in wall time with a synced
+backlog. Pending log commits can hold the mutex longer.
+
+The shared member flush orders data, pointers and checked CoW pages
+before certification. The inline certificate needs its own FUA or
+durable-write fallback. The log still needs both durable head phases
+on every leg after verification. See the
+[limits and ordering](rfcs/0047-durable-write-back-log.md#explicit-drain-stage-4-subset).
+The pooled native map directory stays at version 2 after detach.
+Older readers that require version 1 cannot open it.
+
+Run `python3 tests/integration/shorafs-log-dispatch.py "$bin" --case backlog`.
+Queue 2,048 scattered pages behind a held member barrier, then hold
+the next checkpoint while replacing 100 selected pages, one write
+and sync per request. All completed without a retry or a completed
+backlog checkpoint. On file members with one file log, median / p99 /
+maximum were 225.6 / 374.1 / 412.5 ms. A control below the cold
+threshold cycling through 32 pages took 233.6 / 397.0 / 485.8 ms.
+One run checks progress under a stalled barrier. The times include
+log I/O, transport and scheduling.
+
+## Direct appends
+
+Full pages of a [large write](rfcs/0047-durable-write-back-log.md#large-writes)
+go to the native zone FIFO. The WRITE frame holds the ordered locations
+and CRC states. Installation folds adjacent spans into Format 3 mappings
+and packs only surviving inline images. A sync covering these references
+includes the array checkpoint. Other commits need only the log barriers.
+
+Run `shora_tests "write log direct"` for simulator command counts and
+`shora_tests "write log reference cuts"` for the crash matrix. Run
+`tests/integration/shorafs-log-dispatch.py BINDIR --case stream` for
+32 MiB streams at depth 16 or add `--stream-mib 64`. Use
+`tests/integration/shorafs-logged.py BINDIR --stream` for mounted
+SIGKILL, restart, drain and detach.
+
+One packet run per size on shared file storage, four RAID10 members,
+64 KiB units, 4 MiB per leg. Rates include the final sync in MiB/s.
+
+| Stream | Stage | Single | Mirror |
+|---|---:|---:|---:|
+| 32 MiB direct | 38.2 | 27.6 | 23.3 |
+| 32 MiB buffered | 38.2 | 33.6 | 27.9 |
+| 64 MiB direct | 41.6 | 40.3 | 24.2 |
+| 64 MiB buffered | 43.6 | 39.0 | 34.1 |
+
+The simulator issued four 512 KiB member writes per MiB in both
+modes for 1 MiB requests. Median over three 32 MiB runs through sync
+was 176 MiB/s with staging and 270 MiB/s with one log leg.
+
+`--case latency --rounds 1` queues a 4 KiB O_DSYNC overwrite on a
+second file after each burst of sixteen 64 KiB buffered writes.
+A sync can close a prefix containing both files. On the same file
+storage, 100 samples with one leg gave median / p99 of 610 / 3,055 ms
+before and 427 / 1,322 ms after. The packet harness uses the maximum
+as p99 at this count. These runs do not predict device latency.
+
 ## Cost of one edit
 
 Two-member v9 mirror, 4 KiB stripes, one log leg. Force 1, 1, 8, 32
@@ -28,8 +205,8 @@ down as follows. Certificate writes include invalidations.
 One cold page filled a stripe and could trigger all 14 metadata writes.
 Bound edits checkpoint directly. Packing the complete root into each
 certificate saves four commands when it fits. Eight pages still cost
-12 writes. Both 32 and 64 cost 14. Use 64 (256 KiB), the full ticket
-here, as the default budget and cold target. Keep stripe alignment
+12 writes. Both 32 and 64 cost 14. That experiment used 64 pages
+(256 KiB) as the budget and cold target. Keep stripe alignment
 separate. The 30 s deadline gives a sparse stream time to accumulate
 30 pages at one per second and spans the 10 s promotion window. It is a
 scheduling choice. Sync already made the writes durable.

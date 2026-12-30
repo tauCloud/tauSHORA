@@ -35,6 +35,7 @@ class logged_mount
     log_group group_;
     std::condition_variable_any wake_;
     bool serving_ = false;
+    std::uint64_t stream_until_ = 0;
     shora_fs::statistics counters_{};
     static inline thread_local std::uint64_t thread_barrier_ns = 0;
     std::uint64_t batches_ = 0, pages_ = 0, copies_ = 0, retries_ = 0, background_ = 0;
@@ -194,7 +195,7 @@ public:
     }
 
     byte_buffer read(std::uint64_t ino, std::uint64_t offset, std::size_t length);
-    void write(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes);
+    void write(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes, bool buffered);
     void punch_hole(std::uint64_t ino, std::uint64_t offset, std::uint64_t length);
     void zero_range(std::uint64_t ino, std::uint64_t offset, std::uint64_t length, bool keep_size);
     std::size_t copy_range(
@@ -222,7 +223,6 @@ public:
 class log_maintenance
 {
     logged_mount& fs_;
-    std::size_t batch_pages_ = logged_session::batch_pages;
     bool pressure_ = false;
     std::uint64_t turns_ = 0, started_ = 0;
     unsigned waiting_ = 0, resuming_ = 0;

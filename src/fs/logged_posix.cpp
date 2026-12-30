@@ -346,7 +346,7 @@ void logged_session::zero_range(std::uint64_t ino, std::uint64_t offset, std::ui
     require(offset <= INT64_MAX && length <= INT64_MAX - offset, errc::bounds, "file offset overflow");
     require(!keep_size || offset + length <= state_->info(ino).size, errc::unsupported, "allocation beyond EOF");
     require(length <= 8_MiB, errc::unsupported, "zero range exceeds one write window");
-    if (length <= max_write())
+    if (length <= std::min(max_write(), inline_limit))
     {
         write(ino, offset, byte_buffer(length));
         return;
@@ -392,7 +392,7 @@ std::size_t logged_session::copy_range(
     const auto count = std::min<std::uint64_t>(length, input.size - from);
     require(count <= INT64_MAX - to, errc::bounds, "file offset overflow");
     require(source != dest || std::max(from, to) - std::min(from, to) >= count, errc::invalid, "overlapping copy");
-    const auto bytes = read(source, from, std::min(count, max_write()));
+    const auto bytes = read(source, from, std::min({count, max_write(), inline_limit}));
     write(dest, to, bytes);
     return bytes.size();
 }
@@ -405,6 +405,10 @@ std::size_t logged_session::max_write() const
     // space. Fund N images plus N-1 copies in the next whole segment(s).
     const auto images =
         std::min({s.ticket_pages, blocks - 2, (blocks + (s.config.segments - 2) * ((blocks - 1) / 2 * 2)) / 3});
+    if (images > inline_limit / page)
+    {
+        return std::min(direct_limit, (direct_spans - 1) * s.zone_pages * page);
+    }
     return images > 1 ? std::min(inline_limit, (images - 1) * page) : 0;
 }
 
@@ -420,7 +424,8 @@ shora_fs::statistics logged_session::usage() const
     const auto free = usage.capacity - std::min(usage.capacity, usage.used);
     // A new page already counts in visible_bytes. A replacement
     // needs a second location until its old mapping can be retired.
-    const auto held = s.disk_usage.used + (s.capacity_pages - s.space.free_pages) * page;
+    // Uninstalled references, even hidden ones, are still owners.
+    const auto held = s.disk_usage.used + (s.referenced + s.capacity_pages - s.space.free_pages) * page;
     usage.reserve = std::min(free, usage.reserve + (held - std::min(held, usage.used)));
     return usage;
 }

@@ -60,7 +60,11 @@ def volume(binary, legs=2, size=4 << 20, layout=None, large=False):
                     yield daemon
                 return
             with dispatch(binary / "shorafs_dispatch", members, *logs, *opts, **kwargs) as send:
-                initialize(send)
+                if large:
+                    # FUSE_MAX_PAGES allows the kernel to send 1 MiB WRITEs.
+                    initialize(send, transport["NO_OPEN"] | transport["NO_OPENDIR"] | (1 << 22))
+                else:
+                    initialize(send)
                 yield send
 
         def detach():
@@ -314,6 +318,70 @@ def overlap():
                     send(1, 1, name + b"\0", error=errno.ENOENT)
         detach()
         print("PASS foreground across", count, "member barriers, replay and detach", flush=True)
+
+
+def backlog():
+    """Queue the burst behind a small checkpoint, then stall the large one."""
+    with volume(args.bindir, 1, 128 << 20, large=True) as (mount, member, detach):
+        rng = Random(args.seed)
+        count = 2048
+        expected = bytearray((64 + 2 * count - 1) * PAGE)
+
+        def latency(send, file, positions):
+            elapsed = []
+            for pos in positions:
+                data = rng.randbytes(PAGE)
+                start = time.monotonic_ns()
+                write(send, file, pos, data)
+                sync(send, file)
+                elapsed.append((time.monotonic_ns() - start) // 1000)
+                expected[pos:pos+PAGE] = data
+            elapsed.sort()
+            return elapsed[49], elapsed[98], elapsed[-1]
+
+        with mount("--workers", "4", "--drain-log") as send:
+            # Keep the control below the cold wakeup threshold.
+            file = create(send)
+            control = latency(send, file, [i % 32 * PAGE for i in range(100)])
+        parent, child = socket.socketpair()
+        parent.settimeout(60)
+        link = member.with_name("barrier")
+        with parent, child, mount("--workers", "4", barrier=(link, child), crash=True) as send:
+            file = opened(send, flags=os.O_RDWR)
+
+            def put(pos):
+                data = rng.randbytes(PAGE)
+                write(send, file, pos, data)
+                expected[pos:pos+PAGE] = data
+
+            link.symlink_to(member)
+            for i in range(64):
+                put(i * PAGE)
+            require(parent.recv(1) == b"B", "missing first barrier")
+            for i in rng.sample(range(count), count):
+                put((64 + 2 * i) * PAGE)
+            sync(send, file)
+            while not log_stats(send, file)[9]:
+                os.write(parent.fileno(), b"R")
+                require(parent.recv(1) == b"B", "missing backlog barrier")
+
+            # Publication cannot finish while we hold this descriptor.
+            # Replacing selected pages also tests the frozen prefix.
+            pending = latency(send, file, [(64 + 2 * i) * PAGE for i in rng.sample(range(count), 100)])
+            stats = log_stats(send, file)
+            require(stats[9] == 1 and not stats[8], ("unexpected progress or retry", stats))
+            link.unlink()
+            os.write(parent.fileno(), b"R")
+            deadline = time.monotonic() + 60
+            while log_stats(send, file)[9] < 2:
+                require(time.monotonic() < deadline, "backlog did not retire")
+                time.sleep(.005)
+            stats = log_stats(send, file)
+            require(stats[6] >= count + 64 and not stats[8], ("short backlog installation", stats))
+        with mount("--drain-log") as send:
+            compare(send, opened(send), expected)
+        detach()
+        print("PASS 4 KiB write + sync us p50 p99 max, control", *control, "backlog", *pending)
 
 
 def crashes():
@@ -702,6 +770,75 @@ def buffered(binary, legs, depth, sequential, trial, kernel=False):
               flush=True)
 
 
+def stream():
+    mib = 1 << 20
+    total = args.stream_mib * mib
+    for legs in (0, 1, 2):
+        with volume(args.bindir, legs, large=True) as (mount, member, detach):
+            for flags in (os.O_RDWR | os.O_DIRECT, os.O_RDWR):
+                expected = Random(args.seed + flags).randbytes(total)
+                opts = [] if legs else ["--stage", member.with_name(f"scratch-{flags}"), 16 * mib]
+                if not flags & os.O_DIRECT:
+                    opts.append("--kernel-cache")
+                name = str(flags).encode()
+                with mount("--workers", "4", *map(str, opts), crash=True) as send:
+                    file = create(send, name, flags)
+                    start = time.monotonic()
+                    for base in range(0, len(expected), 16 * mib):
+                        pending = {write(send, file, at, expected[at:at+mib], flags=flags, wait=False)
+                                   for at in range(base, base + 16 * mib, mib)}
+                        while pending:
+                            length, code, seq, count = unpack_from("IiQI", send.receive())
+                            require((length, code, count) == (24, 0, mib), ("stream write", code, count))
+                            pending.remove(seq)
+                    written = time.monotonic()
+                    sync(send, file)
+                    elapsed = time.monotonic() - start
+                    if legs:
+                        stats = log_stats(send, file)
+                        require(not stats[0] and not stats[6] and stats[3] < mib, ("payload in log", stats))
+                    print(f"stream legs={legs} direct={bool(flags & os.O_DIRECT)} "
+                          f"{args.stream_mib/elapsed:.1f} MiB/s through sync, {1000*(elapsed-(written-start)):.1f} ms sync", flush=True)
+                with mount("--read-only") as send:
+                    compare(send, opened(send, name), expected)
+            if legs:
+                with mount("--drain-log") as send:
+                    compare(send, opened(send, name), expected)
+                detach()
+                with mount("--read-only") as send:
+                    for flags in (os.O_RDWR | os.O_DIRECT, os.O_RDWR):
+                        compare(send, opened(send, str(flags).encode()), Random(args.seed + flags).randbytes(total))
+    print("PASS stream SIGKILL, replay and detach", flush=True)
+
+
+def latency():
+    """Queue an independent O_DSYNC overwrite alongside each stream burst."""
+    for trial in range(args.rounds):
+        with volume(args.bindir, 1, large=True) as (mount, member, detach):
+            flags = os.O_RDWR | os.O_DSYNC
+            with mount("--workers", "4", "--kernel-cache") as send:
+                file, small = create(send), create(send, b"small", flags)
+                write(send, small, 0, bytes(PAGE), flags=flags)
+                samples = []
+                size = args.packet
+                packet = bytes([41]) * size
+                for i in range(args.count):
+                    pending = {write(send, file, i * (1 << 20) + pos, packet, wait=False)
+                               for pos in range(0, 1 << 20, size)}
+                    start = time.monotonic_ns()
+                    other = write(send, small, 0, bytes([i % 251]) * PAGE, flags=flags, wait=False)
+                    pending.add(other)
+                    while pending:
+                        length, code, seq, count = unpack_from("IiQI", send.receive())
+                        if seq == other:
+                            samples.append((time.monotonic_ns() - start) / 1000)
+                        require((length, code, count) == (24, 0, PAGE if seq == other else size), "mixed write")
+                        pending.remove(seq)
+                sync(send, file)
+                print(f"trial={trial} packet={size} O_DSYNC n={len(samples)} median={median(samples):.1f} "
+                      f"p99={sorted(samples)[int(.99*len(samples))]:.1f} us", flush=True)
+
+
 def measure(legs, trial):
     rng = Random(args.seed + trial)
     with volume(args.bindir, legs) as (mount, member, detach):
@@ -872,10 +1009,12 @@ if __name__ == "__main__":
     parser.add_argument("--buffered", action="store_true")
     parser.add_argument("--mounted", action="store_true", help="run --buffered through a real mount and SIGKILL")
     parser.add_argument("--bench", action="store_true")
-    parser.add_argument("--case", choices=("namespace", "background_commit", "groups", "overlap", "crashes", "credits", "segment", "pressure", "layouts"))
+    parser.add_argument("--case", choices=("stream", "latency", "namespace", "background_commit", "groups", "overlap", "backlog", "crashes", "credits", "segment", "pressure", "layouts"))
     parser.add_argument("--seed", type=int, default=4701)
     parser.add_argument("--cuts", type=int, default=6)
     parser.add_argument("--rounds", type=int, default=3)
+    parser.add_argument("--stream-mib", type=int, choices=(32, 64), default=32)
+    parser.add_argument("--packet", type=int, choices=(65536, 131072, 1048576), default=65536)
     parser.add_argument("--count", type=int, default=100)
     args = parser.parse_args()
     args.bindir = args.bindir.resolve()
@@ -898,7 +1037,9 @@ if __name__ == "__main__":
         for trial in range(args.rounds):
             for legs in ((1, 0) if trial % 2 else (0, 1)):
                 measure(legs, trial)
+    elif args.case == "latency":
+        latency()
     else:
-        for test in (namespace, background_commit, groups, overlap, crashes, credits, segment, pressure, layouts):
+        for test in (stream, namespace, background_commit, groups, overlap, backlog, crashes, credits, segment, pressure, layouts):
             if not args.case or args.case == test.__name__:
                 test()

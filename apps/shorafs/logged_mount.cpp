@@ -41,6 +41,10 @@ logged_mount::logged_mount(
     , max_write_(session_.max_write())
     , cache_(cache_bytes, automatic)
 {
+    if (writable)
+    {
+        session_.enable_pipeline(mutex_);
+    }
 }
 
 void logged_mount::open_directory(std::uint64_t ino, std::uint64_t handle)
@@ -176,10 +180,15 @@ byte_buffer logged_mount::read(std::uint64_t ino, std::uint64_t offset, std::siz
     return cache_.read(source, offset, std::min(length, source.size - offset));
 }
 
-void logged_mount::write(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes)
+void logged_mount::write(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes, bool buffered)
 {
-    session_.write(ino, offset, bytes);
     cache_.invalidate(ino);
+    const bool streaming = bytes.size() > logged_session::inline_limit || buffered;
+    if (streaming)
+    {
+        stream_until_ = monotonic_ns() + 200000000;
+    }
+    session_.write(ino, offset, bytes, buffered);
 }
 
 void logged_mount::punch_hole(std::uint64_t ino, std::uint64_t offset, std::uint64_t length)
@@ -190,7 +199,7 @@ void logged_mount::punch_hole(std::uint64_t ino, std::uint64_t offset, std::uint
 
 void logged_mount::zero_range(std::uint64_t ino, std::uint64_t offset, std::uint64_t length, bool keep_size)
 {
-    if (length > max_write_ && length <= 8_MiB)
+    if (length > std::min(max_write_, logged_session::inline_limit) && length <= 8_MiB)
     {
         if (serving_)
         {
@@ -326,12 +335,6 @@ log_maintenance::log_maintenance(logged_mount& fs)
 {
     if (fs.writable())
     {
-        // Double the budget only when the frames and copy reserve
-        // together fit in a quarter ring. Leave room for racing writes.
-        if (fs.session_.stats().ring_bytes / 4 >= 2 * batch_pages_ * 3 * 4_KiB)
-        {
-            batch_pages_ *= 2;
-        }
         worker_ = std::jthread([this](std::stop_token stop) { run(stop); });
     }
 }
@@ -374,7 +377,20 @@ std::unique_lock<std::mutex> log_maintenance::acquire(bool barrier, bool write)
 {
     trace_wait("guard");
     auto lock = write ? fs_.group_.acquire(fs_.mutex_) : std::unique_lock(fs_.mutex_);
+    fs_.require_live();
     trace_wait("locked");
+    if (write && fs_.writable() && !failure_)
+    {
+        // Pace only writes. A wake at retirement or the time limit
+        // returns to ordinary credit admission. Never delay a barrier.
+        const auto used = fs_.session_.pressure_percent();
+        if (used > 70 && fs_.session_.stats().reserved_pages)
+        {
+            const auto before = turns_;
+            const auto excess = std::min(used - 70, 30U);
+            fs_.wake_.wait_for(lock, std::chrono::microseconds(2 * excess * excess), [&] { return turns_ != before; });
+        }
+    }
     if (!barrier)
     {
         // Retirement can publish credits just before off-lock reader
@@ -389,7 +405,7 @@ std::unique_lock<std::mutex> log_maintenance::acquire(bool barrier, bool write)
     {
         std::rethrow_exception(failure_);
     }
-    if (!fs_.serving_ && fs_.writable() && !pressure_ && fs_.session_.needs_service(batch_pages_))
+    if (!fs_.serving_ && fs_.writable() && !pressure_ && fs_.session_.needs_service())
     {
         pressure_ = true;
         fs_.wake_.notify_all();
@@ -416,15 +432,21 @@ void log_maintenance::run(std::stop_token stop)
         }
         try
         {
+            // Amortize the native checkpoint over a stream. Barriers
+            // and requests waiting for credits bypass the idle timer.
+            if (!waiting_ && monotonic_ns() < fs_.stream_until_ && !fs_.session_.needs_service())
+            {
+                continue;
+            }
             started_ = fs_.session_.stats().applied;
             fs_.serving_ = true;
             trace_wait("turn");
-            const auto result = fs_.session_.background_step(lock, batch_pages_, waiting_ != 0);
+            const auto result = fs_.session_.background_step(lock, fs_.session_.background_budget(), waiting_ != 0);
             trace_wait("done");
             fs_.account(result);
             fs_.background_ += result.edits;
-            more = ((result.edits || result.remap) && fs_.session_.needs_service(batch_pages_))
-                   || fs_.session_.read_repair_pending();
+            more =
+                ((result.edits || result.remap) && fs_.session_.needs_service()) || fs_.session_.read_repair_pending();
         }
         catch (...)
         {

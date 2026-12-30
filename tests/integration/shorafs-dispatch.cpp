@@ -172,11 +172,6 @@ ssize_t dispatch_write(int fd, const void* bytes, size_t size, off_t offset)
     return fail_member(fd, "write") ? -1 : real_write(fd, bytes, size, offset);
 }
 
-ssize_t dispatch_fua(int fd, const iovec* data, int count, off_t offset, int flags)
-{
-    return fail_member(fd, "fua") ? -1 : real_fua(fd, data, count, offset, flags);
-}
-
 // The crash test arms a symlink to one member or log leg after
 // bootstrapping. Stop at its next barrier until the driver kills us.
 // Never turn a failed or interrupted barrier into a successful one.
@@ -220,6 +215,14 @@ bool wait_for_driver(int fd, const char* variable)
     return true;
 }
 } // namespace
+
+// A fenced inline certificate replaces the second flush with FUA.
+ssize_t dispatch_fua(int fd, const iovec* data, int count, off_t offset, int flags)
+{
+    return !wait_for_driver(fd, "SHORAFS_TEST_BARRIER") || fail_member(fd, "fua")
+               ? -1
+               : real_fua(fd, data, count, offset, flags);
+}
 
 ssize_t dispatch_read(int fd, void* bytes, size_t size, off_t offset)
 {

@@ -499,7 +499,7 @@ void refusals()
         rejects([&] { fs.rename("p", "cycle", 1, 4); });
         rejects([&] { fs.rmdir("p"); });
         rejects([&] { fs.rename("base", "p"); });
-        fails(errc::unsupported, [&] { fs.write(2, 0, byte_buffer(64_KiB + 1)); });
+        fails(errc::unsupported, [&] { fs.write(2, 0, byte_buffer(1_MiB + 1)); });
         check(fs.stats().visible == 2, "refusal changed V");
         fs.truncate(2, 4098);
         fs.truncate(2, 10_KiB);
@@ -3705,7 +3705,824 @@ void step_cuts(bool mirror, bool tight)
         }
     );
 }
+
+constexpr std::array direct_layouts{raid_layout::raid10, raid_layout::raid5, raid_layout::raid6};
+
+void direct_run(images& disk, history& expected)
+{
+    auto m = expected.cuts.front();
+    session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return 101 + m.lsn; });
+    // Fill a zone, then retain a new partial stripe on both 4 KiB
+    // and 64 KiB layouts. Cut through an old mapping.
+    const byte_buffer data(51 * 4_KiB, 123);
+    fs.write(2, 0, data);
+    m.write(2, 0, data);
+    expected.cuts.push_back(m);
+    fs.sync();
+    expected.ack = m.lsn;
+    fs.write(2, 8191, byte_buffer(3, 39));
+    m.write(2, 8191, byte_buffer(3, 39));
+    expected.cuts.push_back(m);
+    fs.sync();
+    expected.ack = m.lsn;
+    fs.drain();
+}
+
+void direct_recovery(images& disk, const history& expected)
+{
+    for (unsigned lost = 0; lost <= (disk.binding.legs == 2 ? 2U : 0U); ++lost)
+    {
+        auto logs = disk.devices();
+        std::optional<std::uint64_t> size;
+        if (lost)
+        {
+            size = logs[lost - 1]->size();
+            logs[lost - 1].reset();
+        }
+        const session fs(disk.members(), "vol", logs, mode::read_only, size);
+        expected.verify(fs);
+    }
+    session fs(disk.members(), "vol", disk.devices(), mode::writable);
+    expected.verify(fs);
+    const auto old = fs.stats().committed;
+    fs.drain();
+    check(fs.stats().applied == old, "uninstalled direct cut");
+    expected.verify(fs);
+}
+
+void direct_mixed(raid_layout layout, unsigned unit)
+{
+    images disk(true, 4_MiB, 512, {layout, 4}, 4096, 512, 4, 0, false, unit);
+    std::mt19937 rng(4707); // NOLINT(bugprone-random-generator-seed) Reproducible trace.
+    std::array<byte_buffer, 2> files{};
+    auto verify = [&](const session& fs)
+    {
+        for (std::size_t i = 0; i < files.size(); ++i)
+        {
+            check(fs.read(3 + i, 0, files[i].size() + 1) == files[i], "mixed direct data");
+        }
+    };
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        fs.create("a");
+        fs.create("b");
+        for (unsigned i = 0; i < 80; ++i)
+        {
+            const auto index = rng() % files.size();
+            auto& data = files[index];
+            const auto ino = 3 + index;
+            const auto pos = rng() % 512_KiB;
+            if (i % 13 == 7)
+            {
+                fs.truncate(ino, pos);
+                data.resize(pos);
+            }
+            else if (i % 11 == 3 && data.size() > pos)
+            {
+                const auto n = std::min(data.size() - pos, 71_KiB);
+                fs.punch_hole(ino, pos, n);
+                std::ranges::fill(std::span(data).subspan(pos, n), 0);
+            }
+            else
+            {
+                const byte_buffer part(i % 3 ? 4_KiB : 129_KiB + rng() % 64_KiB, static_cast<std::uint8_t>(i + 1));
+                fs.write(ino, pos, part);
+                data.resize(std::max(data.size(), pos + part.size()));
+                std::ranges::copy(part, data.data() + pos);
+            }
+            if (i % 3)
+            {
+                fs.sync();
+            }
+            if (i % 10 == 9)
+            {
+                fs.drain_step(3, true);
+                verify(fs);
+            }
+        }
+        fs.exchange(3, 4);
+        fs.sync();
+        verify(fs);
+        fails(errc::resource, [&] { fs.collect(); });
+    }
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        verify(fs);
+        fs.rename("b", "a");
+        fs.create("c");
+        fs.write(5, 0, byte_buffer(128_KiB, 14));
+        fs.unlink("c");
+        fs.drain();
+        check(fs.lookup("a")->ino == 3 && !fs.stat(4) && !fs.stat(5), "direct victim survived");
+    }
+    fence::detach(disk.members(), "vol", disk.devices());
+    auto a = disk.rig.open(false);
+    const shora_fs fs(*a, "vol", shora_fs::mode::check);
+    check(fs.read(3, 0, files[0].size()) == files[0], "mixed detached data");
+}
+
+void direct_full()
+{
+    images disk(true, 512_KiB, 128, {raid_layout::raid10, 4}, 4096, 128, 4, 0, false, 64_KiB);
+    const byte_buffer data(1_MiB, 31);
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        const auto file = fs.create("stream").ino;
+        for (unsigned i = 0; i < 3; ++i)
+        {
+            fs.append(file, data);
+        }
+        fs.append(file, std::span(data).subspan(8192));
+        check(!fs.stats().free_pages && !fs.stats().reserved_pages, "charged a reference twice");
+        const auto s = fs.usage();
+        check(s.capacity == s.used + s.reserve, "statfs overstates space");
+        const auto end = fs.stats().visible;
+        fails(errc::no_space, [&] { fs.append(file, data); });
+        fails(errc::no_space, [&] { fs.write(file, 0, data); });
+        check(fs.stats().visible == end, "failed direct write changed V");
+        fs.sync();
+        fails(errc::resource, [&] { fs.collect(); });
+        check(fs.drain().pages == 0, "copied a direct extent");
+        fs.unlink("stream");
+        fs.drain();
+        check(fs.collect() && fs.stats().free_pages, "failed to reclaim direct zones");
+    }
+    fence::detach(disk.members(), "vol", disk.devices());
+}
+
+void direct_overlap()
+{
+    using namespace std::chrono_literals;
+    images disk(false, 4_MiB, 2048, {raid_layout::raid10, 4}, 4096, 256, 4, 0, false, 64_KiB);
+    auto lane = std::make_shared<native_io_counts>();
+    disk.rig.devices[0] = std::make_shared<counted_zoned_device>(disk.rig.devices[0], lane);
+    std::mutex mutex;
+    session fs(disk.members(), "vol", disk.devices(), mode::writable);
+    fs.enable_pipeline(mutex);
+    const auto ino = fs.create("stream").ino;
+    const auto before = fs.stats().visible;
+    std::promise<void> entered;
+    std::promise<void> release;
+    const auto resume = release.get_future().share();
+    std::atomic_bool first = true;
+    std::atomic_bool stalled = false;
+    lane->before_write = [&]
+    {
+        if (first.exchange(false))
+        {
+            entered.set_value();
+            stalled = resume.wait_for(5s) != std::future_status::ready;
+        }
+    };
+    const auto append = [&](std::uint8_t pattern)
+    {
+        const byte_buffer data(1_MiB, pattern);
+        const std::scoped_lock lock(mutex);
+        return fs.append(ino, data);
+    };
+    auto a = std::async(std::launch::async, append, 23);
+    check(entered.get_future().wait_for(5s) == std::future_status::ready, "missing member write");
+    auto b = std::async(std::launch::async, append, 45);
+    bool overlapped = false;
+    for (unsigned i = 0; i < 1000 && !overlapped; ++i)
+    {
+        std::this_thread::sleep_for(1ms);
+        const std::scoped_lock lock(mutex);
+        if (fs.stats().visible == before + 2)
+        {
+            fails(errc::resource, [&] { fs.collect(); });
+            overlapped = true;
+        }
+    }
+    std::promise<void> syncing;
+    auto barrier = std::async(
+        std::launch::async,
+        [&]
+        {
+            const std::scoped_lock lock(mutex);
+            syncing.set_value();
+            fs.sync();
+        }
+    );
+    syncing.get_future().wait();
+    const auto blocked = barrier.wait_for(10ms) == std::future_status::timeout;
+    release.set_value();
+    check(a.get() == 0 && b.get() == 1_MiB && overlapped && !stalled, "serialized native writes");
+    barrier.get();
+    check(blocked && fs.stats().committed == before + 2, "sync passed an unfinished batch");
+    lane->before_write = {};
+    check(fs.read(ino, 1_MiB - 1, 2) == byte_buffer({23, 45}), "wrong append order");
+    fs.drain();
+}
+
+void direct_orphan()
+{
+    const images base(false, 1_MiB, 128, {raid_layout::raid10, 4}, 4096, 128, 4, 0, false, 64_KiB);
+    const auto run = [](images& disk)
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        fs.write(2, 0, byte_buffer(1_MiB - 8192, 33));
+        fs.write(2, 0, byte_buffer(1_MiB, 34));
+        fs.sync();
+    };
+    images control(base, policy::drop_all);
+    run(control);
+    const auto& trace = control.rig.metadata.scheduler->trace;
+    const auto first = std::ranges::find_if(trace, [](const auto& e) { return e.starts_with("log-0:write:"); });
+    check(first != trace.end(), "no reference body");
+    images live(base, policy::drop_all);
+    const auto site = static_cast<std::size_t>(first - trace.begin());
+    live.rig.metadata.scheduler->plan = fault_plan{site, fault_kind::crash_before, 0};
+    try
+    {
+        run(live);
+        check(false, "missed pre-reference crash");
+    }
+    catch (const power_cut_event&)
+    {
+        images cold(live, policy::drop_all);
+        session fs(cold.members(), "vol", cold.devices(), mode::writable);
+        check(!fs.stats().visible && fs.usage().written == 2_MiB, "orphan not accounted");
+        const auto before = fs.stats().free_pages;
+        check(fs.collect() && fs.stats().free_pages > before, "orphaned zone unavailable");
+        check(fs.read(2, 4096, 1) == byte_buffer{77}, "collection lost base");
+    }
+}
+
+void direct_failure()
+{
+    images disk(false, 1_MiB, 128, {raid_layout::raid10, 4}, 4096, 128, 4, 0, false, 64_KiB);
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        fs.write(2, 0, byte_buffer(1_MiB, 33));
+        auto& barrier = disk.rig.metadata.simulated[0]->before_barrier;
+        barrier = [] { throw error(errc::io, "member barrier"); };
+        fails(errc::io, [&] { fs.sync(); });
+        barrier = {};
+        fails(errc::io, [&] { fs.write(2, 0, byte_buffer{1}); });
+        fails(errc::io, [&] { fs.sync(); });
+    }
+    images cold(disk, policy::drop_all);
+    session fs(cold.members(), "vol", cold.devices(), mode::writable);
+    check(!fs.stats().visible && fs.read(2, 4096, 1) == byte_buffer{77}, "inferred uncommitted reference");
+}
+
+std::size_t direct_stream(unsigned packet)
+{
+    constexpr auto mib = 32;
+    v9_rig rig({raid_layout::raid10, 4}, 9, 64_MiB, {4096, 8192, 8192, 0, 0});
+    const byte_buffer data(1_MiB, 42);
+    const zoned_file_set members{rig.metadata.devices, rig.devices};
+    std::size_t calls = 0;
+    std::size_t bytes = 0;
+    const auto measure = [&](auto& fs)
+    {
+        for (auto& lane : rig.simulated)
+        {
+            lane->data.observe_write = [&](auto, auto n)
+            {
+                ++calls;
+                bytes += n;
+            };
+        }
+        const auto begin = std::chrono::steady_clock::now();
+        for (auto at = 0_KiB; at < mib * 1_MiB; at += packet ? packet : data.size())
+        {
+            if constexpr (std::is_same_v<std::remove_cvref_t<decltype(fs)>, session>)
+            {
+                fs.write(2, at, std::span(data).first(packet), true);
+            }
+            else
+            {
+                fs.write(2, at, data);
+            }
+        }
+        fs.sync();
+        const std::chrono::duration<double> elapsed = std::chrono::steady_clock::now() - begin;
+        check(calls != 0, "missing member traffic");
+        std::cout << (packet ? "logged" : "stage") << " " << (packet ? packet : 1_MiB) << " bytes, "
+                  << mib / elapsed.count() << " MiB/s through sync, " << calls << " member writes, " << bytes / calls
+                  << " mean bytes\n";
+        for (auto& lane : rig.simulated)
+        {
+            lane->data.observe_write = {};
+        }
+    };
+    {
+        auto array = rig.create(6, 64_KiB);
+        array->create_volume("vol", 6);
+        shora_fs fs(*array, "vol", shora_fs::mode::format, 1024, 3);
+        fs.create("stream");
+        fs.sync();
+        if (!packet)
+        {
+            auto scratch = std::make_shared<v9_media>("scratch", 16_MiB);
+            fs.enable_staging(std::make_shared<v9_device>(scratch, std::make_shared<simulation_scheduler>()));
+            measure(fs);
+        }
+    }
+    if (packet)
+    {
+        const wl::devices logs{
+            std::make_shared<memory_device>(std::make_shared<media_image>("log", 4_MiB), rig.metadata.scheduler)
+        };
+        fence::bind(members, "vol", logs, fence::mode::single);
+        session fs(members, "vol", logs, mode::writable);
+        measure(fs);
+        check(
+            fs.stats().dirty_bytes == (packet > session::inline_limit ? 0 : packet),
+            "buffered continuation stayed inline"
+        );
+        fs.drain();
+        check(fs.read(2, (mib - 1) * 1_MiB, 1_MiB) == data, "bad stream tail");
+    }
+    check(bytes <= mib * 2_MiB && bytes >= (mib - 1) * 2_MiB, "unexpected member data");
+    return calls;
+}
+
+void direct_counts()
+{
+    images disk(true, 1_MiB, 1024, {raid_layout::raid10, 4}, 4096, 256, 4, 0, false, 64_KiB);
+    const byte_buffer data(1_MiB, 47);
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        const auto ino = fs.create("stream").ino;
+        const auto start = fs.stats();
+        fs.write(ino, 0, data);
+        check(
+            fs.stats().visible == start.visible + 1 && !fs.stats().dirty_bytes
+                && fs.stats().occupied_bytes == start.occupied_bytes + 4096,
+            "direct write logged images"
+        );
+        check(fs.read(ino, 0, data.size()) == data, "pending direct read");
+        fs.sync();
+        auto hint = fs.prepare_read_hint(ino, 512_KiB, 4_KiB);
+        check(static_cast<bool>(hint), "no direct read hint");
+        hint();
+        const auto reads = fs.read_stats().member_reads;
+        check(
+            fs.read(ino, 512_KiB, 4_KiB) == byte_buffer(4_KiB, 47) && fs.read_stats().member_reads == reads,
+            "guarded direct member read"
+        );
+        const auto& scheduler = *disk.rig.metadata.scheduler;
+        const auto before = scheduler.events;
+        fs.write(2, 4096, byte_buffer(4096, 34));
+        fs.sync();
+        for (auto i = before; i < scheduler.events; ++i)
+        {
+            check(scheduler.trace.at(i).starts_with("log-"), "independent small sync accessed members");
+        }
+    }
+    auto frames = 0;
+    wl::inspect(
+        disk.binding,
+        disk.devices(),
+        {},
+        [&](const auto&, wl::operation op, auto items)
+        {
+            if (op == wl::operation::write && ++frames == 1)
+            {
+                check(
+                    items.size() == 1 && items.front().type == wl::item_type::metadata
+                        && items.front().bytes.size() < 4096,
+                    "direct frame contains payload"
+                );
+            }
+        }
+    );
+    check(frames == 2, "missing reference or small overwrite");
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        fs.drain();
+        fs.write(3, data.size(), data);
+        fs.sync();
+        for (const auto& member : disk.rig.simulated)
+        {
+            member->data.fail_reads = true;
+        }
+        check(!fs.drain().appends, "direct install resubmitted data");
+        for (const auto& member : disk.rig.simulated)
+        {
+            member->data.fail_reads = false;
+        }
+        fs.audit();
+    }
+    fence::detach(disk.members(), "vol", disk.devices());
+}
+
+void mixed_slices()
+{
+    images disk(false, 4_MiB, 2048, {raid_layout::raid10, 4}, 4096, 512, 4, 0, false, 64_KiB);
+    byte_buffer expected(1_MiB, 17);
+    const byte_buffer page(4_KiB, 31);
+    const auto verify = [&](const session& fs)
+    {
+        check(fs.read(3, 0, 2_MiB) == expected && fs.read(6, 0, 4_KiB) == page, "wrong mixed images");
+        check(!fs.stat(4) && !fs.stat(5) && fs.lookup("victim")->ino == 6, "resurrected a retired inode");
+    };
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        std::mutex mutex;
+        std::unique_lock guard(mutex);
+        for (const auto* name : {"keep", "remove", "victim", "source"})
+        {
+            fs.create(name);
+        }
+        // Two installed singletons. Only the second is eligible for
+        // the leaf rewrite when the first file also gets a reference.
+        fs.write(3, 0, page);
+        fs.write(6, 0, page);
+        fs.drain();
+        const auto clean = fs.stats();
+        for (unsigned i = 3; i <= 5; ++i)
+        {
+            fs.write(i, 0, expected);
+        }
+        fs.write(3, 0, page);
+        fs.write(6, 0, page);
+        fs.punch_hole(3, 4_KiB, 4_KiB);
+        std::ranges::copy(page, expected.begin());
+        std::fill_n(expected.begin() + 4096, 4096, 0);
+        fs.sync();
+        const auto cut = fs.stats();
+        unsigned slices = 0;
+        auto between = [&]
+        {
+            const std::scoped_lock lock(mutex);
+            const auto before = fs.stats();
+            check(before.applied == clean.applied && before.referenced_pages == 3ULL * 256, "early reference credit");
+            check(before.free_frames + before.visible - before.applied == clean.free_frames, "early frame credit");
+            const auto usage = fs.usage();
+            check(usage.used + usage.reserve <= usage.capacity, "statfs overflow during retirement");
+            fails(errc::resource, [&] { fs.collect(); });
+            ++slices;
+            if (slices == 2)
+            {
+                check(fs.read(3, 0, expected.size()) == expected, "read across retirement slice");
+                fs.write(3, 0, page);
+                fs.punch_hole(3, 516_KiB, 4_KiB);
+                std::fill_n(expected.begin() + 516_KiB, 4096, 0);
+            }
+            if (slices == 4)
+            {
+                fs.unlink("remove");
+                fs.rename("source", "victim");
+                fs.truncate(3, 900_KiB + 7);
+                expected.resize(900_KiB + 7);
+                fs.sync();
+            }
+            if (slices >= 5)
+            {
+                // The first reference has popped. Replace the suffix
+                // again and extend the surviving clip chain.
+                fs.write(3, 0, page);
+                fs.punch_hole(3, 12_KiB, 4_KiB);
+                std::fill_n(expected.begin() + 12_KiB, 4096, 0);
+                verify(fs);
+            }
+        };
+        const auto edit = fs.background_step(guard, 512, true, between);
+        const auto after = fs.stats();
+        check(slices >= 5 && edit.edits == 1 && edit.pages == 2, "unsliced mixed installation");
+        check(after.applied == cut.visible && !after.referenced_pages, "wrong retired reference count");
+        check(after.free_frames + after.visible - after.applied == clean.free_frames, "double frame credit");
+        verify(fs);
+        fs.sync();
+    }
+    session cold(disk.members(), "vol", disk.devices(), mode::writable);
+    verify(cold);
+    cold.drain();
+    const auto end = cold.stats();
+    check(
+        !end.reserved_pages && !end.reserved_copies && !end.referenced_pages && end.free_frames == 16384,
+        "retirement leaked credits"
+    );
+    verify(cold);
+    cold.check();
+}
+
+void queued_stream()
+{
+    using namespace std::chrono_literals;
+    images disk(true, 8_MiB, 4096, {raid_layout::raid10, 4}, 4096, 512, 4, 0, false, 64_KiB);
+    auto lane = std::make_shared<native_io_counts>();
+    disk.rig.devices[0] = std::make_shared<counted_zoned_device>(disk.rig.devices[0], lane);
+    const byte_buffer chunk(1_MiB, 43);
+    const byte_buffer page(4_KiB, 53);
+    {
+        std::mutex mutex;
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        fs.enable_pipeline(mutex);
+        fs.create("stream");
+        fs.drain();
+        fs.write(2, 0, page);
+        fs.sync();
+        const auto cut = fs.stats();
+        std::promise<void> entered;
+        std::promise<void> release;
+        const auto resume = release.get_future().share();
+        std::atomic_bool first = true;
+        auto& barrier = disk.rig.metadata.simulated[0]->before_barrier;
+        barrier = [&]
+        {
+            if (first.exchange(false))
+            {
+                entered.set_value();
+                check(resume.wait_for(10s) == std::future_status::ready, "foreground blocked by member");
+            }
+        };
+        auto worker = std::async(
+            std::launch::async,
+            [&]
+            {
+                std::unique_lock guard(mutex);
+                return fs.background_step(guard, 64, true);
+            }
+        );
+        check(entered.get_future().wait_for(5s) == std::future_status::ready, "missing installer barrier");
+        {
+            const std::scoped_lock lock(mutex);
+            // Commit an inline replacement above R before admitting
+            // the queue. Its D must survive the subsequent F update.
+            fs.write(2, 4_KiB, byte_buffer(4_KiB, 75));
+            fs.sync();
+            for (unsigned i = 0; i < 16; ++i)
+            {
+                check(fs.append(3, chunk) == i * 1_MiB, "queued append order");
+            }
+            fails(errc::no_space, [&] { fs.append(3, chunk); });
+            fs.write(3, 1_MiB, page);
+            check(fs.read(3, 0, chunk.size()) == chunk && fs.read(3, 1_MiB, page.size()) == page, "queued read");
+            const auto pending = fs.stats();
+            check(
+                pending.committed == cut.committed + 1 && pending.visible == cut.visible + 18
+                    && pending.queued_pages == 4096 && pending.referenced_pages == 4096 && pending.direct_retries == 1,
+                "wrong reserved span"
+            );
+        }
+        std::promise<void> syncing;
+        auto sync = std::async(
+            std::launch::async,
+            [&]
+            {
+                const std::scoped_lock lock(mutex);
+                syncing.set_value();
+                fs.sync();
+            }
+        );
+        syncing.get_future().wait();
+        const auto held = sync.wait_for(10ms) == std::future_status::timeout;
+        std::promise<void> writing;
+        std::promise<void> proceed;
+        const auto ready = proceed.get_future().share();
+        std::atomic_bool started = false;
+        std::atomic_bool stalled = false;
+        lane->before_write = [&]
+        {
+            if (!started.exchange(true))
+            {
+                writing.set_value();
+                stalled = ready.wait_for(10s) != std::future_status::ready;
+            }
+        };
+        release.set_value();
+        check(writing.get_future().wait_for(5s) == std::future_status::ready, "missing queued submission");
+        {
+            const std::scoped_lock lock(mutex);
+            check(fs.stats().applied == cut.visible && fs.read(2, 0, page.size()) == page, "stale pack reader");
+            check(fs.read(3, 0, chunk.size()) == chunk, "lost staged data during submission");
+            fs.write(3, 1_MiB, page);
+        }
+        proceed.set_value();
+        check(worker.get().pages == 1 && held, "sync passed a queued dependency");
+        sync.get();
+        lane->before_write = {};
+        check(!stalled, "foreground blocked by queued submission");
+        barrier = {};
+        const auto end = fs.stats();
+        check(
+            !end.queued_pages && end.committed == end.visible && end.applied == cut.visible
+                && end.free_pages + 4096 + 2 == cut.free_pages,
+            "charged queued pages twice"
+        );
+    }
+    session cold(disk.members(), "vol", disk.devices(), mode::writable);
+    check(cold.read(3, 15_MiB, chunk.size()) == chunk && cold.read(3, 1_MiB, page.size()) == page, "queued replay");
+    check(cold.read(2, 4_KiB, 4_KiB) == byte_buffer(4_KiB, 75), "rolled back a racing commit");
+    cold.unlink("stream");
+    fails(errc::resource, [&] { cold.collect(); });
+    cold.drain();
+    cold.check();
+}
+
+void stream_heat()
+{
+    images disk(false, 16_MiB, 16384, {raid_layout::raid10, 4}, 4096, 4096, 4, 0, false, 64_KiB);
+    session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [] { return 100; });
+    std::mutex mutex;
+    std::unique_lock guard(mutex);
+    const auto ino = fs.create("stream").ino;
+    fs.drain();
+    const byte_buffer chunk(1_MiB);
+    const byte_buffer hot(4_KiB, 65);
+    fs.write(2, 0, hot);
+    fs.write(2, 0, hot);
+    unsigned turns = 0;
+    for (unsigned i = 0; i < 256; ++i)
+    {
+        fs.append(ino, chunk);
+        if (fs.needs_service())
+        {
+            const auto edit = fs.background_step(guard, fs.background_budget());
+            const auto s = fs.stats();
+            check(edit.edits == 1 && !edit.pages && !edit.appends && edit.carried == 1, "copied stream or hot page");
+            check(s.retained_bytes == 4_KiB && !s.referenced_pages && fs.read(2, 0, 4_KiB) == hot, "evicted hot page");
+            ++turns;
+        }
+    }
+    check(turns == 4 && fs.drain().pages == 1, "wrong reference sweep threshold");
+
+    // Pause service. The hard window still includes versions hidden
+    // by subsequent overwrites of the same logical megabyte.
+    for (unsigned i = 0; i < 128; ++i)
+    {
+        fs.write(ino, 0, chunk);
+    }
+    const auto full = fs.stats();
+    check(full.referenced_pages == 128_MiB / 4096, "reference window lost hidden writes");
+    fails(errc::no_space, [&] { fs.append(ino, chunk); });
+    check(fs.stats().visible == full.visible && fs.stats().free_pages == full.free_pages, "window refusal leaked");
+    check(!fs.drain().pages && !fs.stats().referenced_pages, "hidden references survived drain");
+}
+
+void soft_reserve()
+{
+    v9_rig rig({raid_layout::raid10, 4}, 22, 64_MiB, {4096, 32, 32, 2, 4});
+    {
+        auto array = rig.create(20, 64_KiB);
+        array->create_volume("vol", 20);
+        shora_fs fs(*array, "vol", shora_fs::mode::format, 512, 3);
+        fs.create("stream");
+        fs.sync();
+    }
+    rig.restart();
+    const zoned_file_set members{rig.metadata.devices, rig.devices};
+    const wl::devices logs{
+        std::make_shared<memory_device>(std::make_shared<media_image>("log", 4_MiB), rig.metadata.scheduler)
+    };
+    fence::bind(members, "vol", logs, fence::mode::single);
+    session fs(members, "vol", logs, mode::writable);
+    const byte_buffer chunk(256_KiB, 61);
+    const byte_buffer page(4_KiB, 81);
+    check(fs.stats().free_pages == 18ULL * 64, "missing soft zone");
+    for (unsigned i = 0; i < 17; ++i)
+    {
+        fs.append(2, chunk);
+    }
+    fs.write(2, 0, page);
+    fails(errc::no_space, [&] { fs.append(2, chunk); });
+    fs.append(2, std::span(chunk).subspan(4096));
+    const auto full = fs.stats();
+    check(!full.free_pages && full.reserved_pages == 1, "lost promised pack");
+    fails(errc::no_space, [&] { fs.write(2, 4_KiB, page); });
+    fails(errc::no_space, [&] { fs.append(2, chunk); });
+    check(full.visible == fs.stats().visible && full.referenced_pages == fs.stats().referenced_pages, "refusal leaked");
+    fs.sync();
+    fails(errc::resource, [&] { fs.collect(); });
+    fs.drain();
+    check(fs.read(2, 0, page.size()) == page && !fs.stats().reserved_pages, "unfunded last inline page");
+    fs.unlink("stream");
+    fs.drain();
+    check(fs.collect() && fs.stats().free_pages, "cannot collect retired stream");
+}
+
+void mixed_run(images& disk, history& expected)
+{
+    auto m = expected.cuts.front();
+    session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return 101 + m.lsn; });
+    // Both edges are inline. Split the reference with another image.
+    const byte_buffer data(80_KiB, 37);
+    const byte_buffer page(4_KiB, 19);
+    fs.write(2, 1, data);
+    m.write(2, 1, data);
+    expected.cuts.push_back(m);
+    fs.write(2, 16_KiB, page);
+    m.write(2, 16_KiB, page);
+    expected.cuts.push_back(m);
+    fs.sync();
+    expected.ack = m.lsn;
+    const auto step = fs.drain_step(64, true);
+    check(step.pages == 3 && step.edits == 1 && step.appends == 1, "split mixed checkpoint");
+}
+
+void queued_run(images& disk, history& expected)
+{
+    auto m = expected.cuts.front();
+    std::mutex mutex;
+    session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return 101 + m.lsn; });
+    fs.enable_pipeline(mutex, io::backend::inline_only);
+    std::unique_lock guard(mutex);
+    auto put = [&](std::size_t at, const byte_buffer& data)
+    {
+        fs.write(2, at, data);
+        m.write(2, at, data);
+        expected.cuts.push_back(m);
+    };
+    put(0, byte_buffer(520_KiB, 32));
+    put(0, byte_buffer(4_KiB, 71));
+    fs.sync();
+    expected.ack = m.lsn;
+    bool queued = false;
+    fs.background_step(
+        guard,
+        64,
+        true,
+        [&]
+        {
+            const std::scoped_lock lock(mutex);
+            if (!queued)
+            {
+                put(1, byte_buffer(72_KiB, 13));
+                check(fs.stats().queued_pages == 17, "missing queued dependency");
+                queued = true;
+            }
+        }
+    );
+    check(queued && fs.stats().committed == expected.ack, "pending group committed at release");
+    fs.sync();
+    expected.ack = m.lsn;
+}
 } // namespace
+
+void logged_mixed_tests()
+{
+    if (!per_request_durability)
+    {
+        mixed_slices();
+        queued_stream();
+        stream_heat();
+        soft_reserve();
+    }
+}
+
+void logged_mixed_cuts(bool mirror)
+{
+    if (!per_request_durability)
+    {
+        for (auto run : {mixed_run, queued_run})
+        {
+            const images base(mirror, 128_KiB, 128, {raid_layout::raid10, 4}, 4096, 128, 4, 0, false, 64_KiB);
+            images control(base, policy::drop_all);
+            history expected(base);
+            run(control, expected);
+            const auto sites = control.rig.metadata.scheduler->events;
+            std::cout << sites << " mixed persistence sites\n";
+            enumerate(base, history(base), sites, run, direct_recovery);
+        }
+    }
+}
+
+void logged_direct_tests()
+{
+    if (!per_request_durability)
+    {
+        direct_counts();
+        direct_failure();
+        direct_orphan();
+        direct_overlap();
+        const auto commands = direct_stream(0);
+        for (const auto size : {1_MiB, 128_KiB, 64_KiB})
+        {
+            const auto calls = direct_stream(size);
+            check(calls * 10 <= commands * 11 && calls * 10 >= commands * 9, "unexpected command count");
+        }
+        direct_full();
+        for (const auto layout : direct_layouts)
+        {
+            for (const auto unit : {4_KiB, 64_KiB})
+            {
+                direct_mixed(layout, unit);
+            }
+        }
+    }
+}
+
+void logged_direct_cuts(unsigned layout)
+{
+    if (!per_request_durability)
+    {
+        for (const auto unit : {4_KiB, 64_KiB})
+        {
+            const images base(true, 128_KiB, 16, {direct_layouts.at(layout), 4}, 4096, 128, 4, 0, false, unit);
+            images control(base, policy::drop_all);
+            history expected(base);
+            direct_run(control, expected);
+            const auto sites = control.rig.metadata.scheduler->events;
+            std::cout << unit << " byte units, " << sites << " direct persistence sites\n";
+            enumerate(base, history(base), sites, direct_run, direct_recovery);
+        }
+    }
+}
 
 void logged_step_tests()
 {

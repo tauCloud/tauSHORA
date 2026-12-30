@@ -281,6 +281,22 @@ byte_buffer stripe_array::index_context(const std::string& id) const
     return index(id).tree->context();
 }
 
+// A bound session owns the only mutating filesystem. Keep the validated
+// working set through capture and verification. No journal replay can
+// inherit the larger batch limit. Preserve the checksum tree's share.
+void stripe_array::configure_logged_index(const std::string& id)
+{
+    auto& tree = *index(id).tree;
+    tree.set_cache_pages(paged_index::max_array_cache_pages);
+    auto& sums = *index(checksum_index).tree;
+    sums.prefer_runs_ = tree.prefer_runs_ = true;
+    sums.set_cache_pages(std::max<std::size_t>(sums.cache_limit_, 512));
+    if (indexes_.size() == 2)
+    {
+        tree.dirty_limit_ = std::min(tree.pages_, v9_overlay_pages - sums.dirty_limit_);
+    }
+}
+
 void stripe_array::set_index_cache_pages(const std::string& id, std::size_t pages)
 {
     const exclusive_section section(*this);

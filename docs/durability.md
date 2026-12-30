@@ -5,7 +5,7 @@ This page describes the durability contract on branch `s1`, including the experi
 page restates it for users and adds what failures do. Simulation backs every claim here; real-disk
 power-cut tests have not been run (see "Limits of the evidence").
 
-The experimental [inline log session](rfcs/0047-durable-write-back-log.md#inline-replay-stage-3-subset)
+The experimental [log session](rfcs/0047-durable-write-back-log.md#large-writes)
 backs Format 3 mounts with `--write-log`. While [bound](shorafs-operations.md#write-log),
 the array refuses ordinary assembly, including read-only and degraded
 access. Session sync commits a complete prefix on every log leg. Recovery
@@ -21,16 +21,35 @@ the checkpoint is in flight. They keep the old reuse floor. After
 verification, releasing the installed prefix preserves the newest
 committed end, including those syncs. Keep the log until offline
 detach verifies both banks. File and directory sync, O_SYNC and
-O_DSYNC commit through the visible change on all legs. No additional
-HDD flush is required. A clean unmount commits and stays bound, even
+O_DSYNC commit through the visible change on all legs. This includes
+fdatasync. A clean unmount commits and stays bound, even
 when `--drain-log` installs the whole prefix. After daemon loss, supply
 the same legs in binding order, including for read-only replay.
 The HDD durability and volatile staging rules below apply
 to ordinary unbound arrays.
 
+A WRITE can reference full pages appended directly to the array.
+Before submitting a log group covering any new reference, finish
+native writes and flush the array, including parity, protected tails,
+checksums, generations and write pointers. This order also applies to
+timer commits, superseded writes and sync on another file. A covered
+sync or a group with no new dependency needs no member flush. A failed
+or ambiguous barrier fences the writer. On restart, an append with no
+committed reference remains unreachable. GC can reclaim it after replay.
+
+During installation the sequencer can reserve native addresses after
+the frozen pack. Reads see queued bytes in RAM. The worker releases
+the verified prefix on every log leg at the current committed end
+before submitting these appends. A sync covering the queue waits
+for submission and the normal array barrier. A crash before that
+group commits can lose the queued writes. An older acknowledged prefix
+remains replayable even if only one floor update reached disk.
+
 ## Bound log space
 
-Admission reserves one append page per dirty page, three filesystem
+Admission charges direct appends once, before submission, and reserves
+the index edit for their spans. Holds include hidden versions until
+installation. Inline writes reserve one append page per dirty page, three filesystem
 slots for a new mapping or 25 for a rewrite, 25 per shrink or punch,
 two per create and any new name parts. A replacement racing placement
 needs its own rewrite reservation. Other replacements inherit the cost.
@@ -50,7 +69,9 @@ boundaries or carry excess images under the same recovery rules.
 Recovery reconstructs these credits before accepting writes.
 
 Available bytes deduct the evacuation reserve and outstanding page
-charges from ordinary free data space. File slots are a separate limit.
+charges, including hidden references, from ordinary free data space.
+Admission uses actual append space and can require collection first.
+File slots are a separate limit.
 On empty media with sufficient metadata and one page-aligned sequential
 writer, allow up to three zones for a shrinking evacuation reserve
 and less than one whole request at the end of the stream.
@@ -96,8 +117,10 @@ map and tail page on every member before certification. Each certificate
 contains the whole root or identifies prepared shards. Drain checks all
 certificates and any preparations, context, counts, changed slot pairs,
 inode links, changed tree paths, checksums and placement. It reads all
-shards of newly sealed stripes and all copies of the new tail, checking
-the append including EOF padding. Only then can the two log head phases
+shards sealed by the pack and all copies of its new tail, checking
+the inline pack including EOF padding. Direct mappings use their
+recorded CRC states and verified locations without copying the data
+or reading it back at installation. Only then can the two log head phases
 release space. A writable restart with a lagging floor repeats the
 last pack check and completes the checkpoint before releasing it.
 Before filling missing certificates it also checks the complete bound

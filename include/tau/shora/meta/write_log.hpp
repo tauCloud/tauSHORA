@@ -156,6 +156,9 @@ public:
     // The caller certifies that the base through this committed point is
     // durable and that no reader still needs the released segments.
     void release(const anchor& point);
+    // Advance only F. Keep the volatile group private until its native
+    // dependencies are ready. D and the pending group's positions stay put.
+    void release_committed(const anchor& point);
 
 private:
     binding config_;

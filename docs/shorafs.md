@@ -36,19 +36,36 @@ to install the remaining changes on disk at clean unmount.
 For damaged native replicas, unmount and use
 [`shora fs log-repair`](shorafs-operations.md#write-log) with the original log legs.
 
+[Writes over 64 KiB](rfcs/0047-durable-write-back-log.md#large-writes)
+append whole pages to the array. The log holds references and any
+partial edge pages. Request size is negotiated up to 1 MiB. With
+`--kernel-cache`, consecutive smaller buffered appends can share a
+native batch. Small overwrites stay in the log. A sync covering new
+references waits for the array flush before committing on every leg.
+This can include a sync on another file.
+
 The [worker](rfcs/0047-durable-write-back-log.md#mounted-service)
-installs up to 64 pages per turn, or 128 on rings of at least 6 MiB.
+grows a turn from 64 pages to at most 8,192 (32 MiB) with the
+backlog, ring size and available credits. See the
+[installation counts](shorafs-logged.md#scattered-installation).
 A timer can start placement at 64 cold pages or the 30 s deadline.
 The worker can retain rewritten pages for up to 30 minutes, with a
-60 s idle limit. Pressure can force earlier placement. Requests continue
-during background HDD checkpoints. The backlog can span zones. A
+60 s idle limit. Pressure can force earlier placement. On rings of
+at least 8 MiB cleaning starts at 50% occupancy. Above 70% the mount
+paces writes, up to 1.8 ms before credit admission. Requests continue
+during background HDD checkpoints. With references outstanding, a turn
+packs at most 512 inline pages. At 64 MiB of references the worker
+can install mappings alone, retaining hot pages. During a checkpoint
+up to 16 MiB of direct writes can queue behind its pack in the same
+zone. A full queue or a zone boundary can still cost a worker turn.
+The backlog can span zones. A
 request short of credits yields to funded requests and retries after
 each worker turn. Large reads, log commits, large ZERO_RANGE or GC can
 still stall the queue. Concurrent writes already queued at sync can
 share a log commit. See the
 [packet timings](shorafs-logged.md#mounted-request-path-over-pipes).
 Use `shorafs cache stats FILE` for live counters, also printed on exit.
-Dirty, retained (hot) and pinned bytes count whole pages.
+Dirty, retained (hot) and pinned bytes count whole inline pages.
 Occupied bytes include pending records and the held floor segment
 prefix. Batch, page, copy, background batch and space retry counts
 cover this mount. Dirty pins are unavailable,
@@ -793,6 +810,11 @@ for two interleaved sparse files, truncate, regrowth, process loss,
 replay and detach. Run `python3 tests/integration/shorafs-logged.py "$bin" --space`
 for 18,000 files created before and after binding. It reports the first
 zone crossing and the slowest append, fills to statfs and checks detach.
+Use `python3 tests/integration/shorafs-logged.py "$bin" --backlog` for
+four log capacities of scattered writes, SIGKILL, replay and detach.
+Use `python3 tests/integration/shorafs-logged.py "$bin" --stream` for
+direct and buffered writes followed by a stream with concurrent 4 KiB
+overwrites and O_DSYNC, daemon loss, replay, drain and detach.
 The logged RAID10 case in `shorafs.py` also exercises four synchronous
 writers through rename, truncation, daemon loss and remount.
 

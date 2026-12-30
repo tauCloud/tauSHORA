@@ -342,6 +342,8 @@ void intervals()
     check(fs.read_stats().member_reads == first + 1, "long run filled a neighbouring shard");
     check(!fs.prepare_read_hint(shifted, 14 * page, page), "missed the end of a shifted shard");
     warm(shifted, 15 * page);
+    check(fs.read(shifted, 0, page) == payload(0, page), "wrong shifted proof");
+    check(fs.read(shifted, unit - page, page) == payload(unit - page, page), "wrong second proof");
     check(fs.read_stats().member_reads == first + 2, "missed a shifted shard");
     const auto next = place("crossing", unit);
     place("filler", unit); // Seal the stripe.
@@ -478,21 +480,40 @@ void remap()
     check(fs.read_stats().member_reads > calls, "hit old remap source");
 }
 
-void relocation()
+void relocation(bool direct)
 {
     // One full logical zone. Move its last quarter and release it
     // while a reader still holds the old physical band.
-    fixture disk(2_MiB, {4096, 256, 256, 0, 0});
+    fixture disk(direct ? 0 : 2_MiB, {4096, 256, 256, 0, 0});
     auto fs = disk.open();
     const auto ino = disk.ino;
     constexpr auto start = 1536_KiB;
+    if (direct)
+    {
+        fs.write(ino, 0, payload(0, 1_MiB));
+        fs.write(ino, 1_MiB, payload(1_MiB, 1_MiB));
+    }
     fs.punch_hole(ino, 0, start);
-    fs.drain();
+    if (direct)
+    {
+        fs.sync();
+    }
+    else
+    {
+        fs.drain();
+    }
     during_fill(
         disk,
         fs.prepare_read_hint(ino, start, page),
         [&]
         {
+            if (direct)
+            {
+                // This fill obtained its band pin via the reference,
+                // before the mapping became part of the base tree.
+                rejects([&] { fs.collect(); });
+                fs.drain();
+            }
             check(fs.collect(), "no logged GC victim");
             const auto stats = fs.usage();
             check(stats.resets == 1 && stats.relocated == 512_KiB, "expected relocation and reset");
@@ -521,7 +542,8 @@ void logged_read_tests()
         overlays();
         checkpoint();
         remap();
-        relocation();
+        relocation(false);
+        relocation(true);
         fixture disk(256_MiB);
         scan(disk);
         points(disk, false, false);

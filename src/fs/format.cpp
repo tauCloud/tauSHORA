@@ -908,6 +908,10 @@ void shora_fs::load(mode access, log_access log, bool metadata_only, std::span<c
     require(high_ - free_.size() == live, errc::corrupt, "live slot count mismatch or orphaned metadata");
     if (version_ >= 3)
     {
+        if (log == log_access::replay)
+        {
+            replay_ownership_ = std::make_shared<detail::extent_ownership>(std::move(claims.occupied));
+        }
         validate_trees(std::move(claims), bounded != nullptr);
     }
     if (bounded)

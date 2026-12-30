@@ -78,6 +78,7 @@ public:
         // A caller may lower the ticket for this turn. A forced turn
         // can spend the remainder on a partial stripe.
         std::size_t max_pages = SIZE_MAX;
+        bool sort_writes = true;
     };
 
     struct pack

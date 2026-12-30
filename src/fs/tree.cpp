@@ -1188,6 +1188,45 @@ bool shora_fs::tree_overlaps(const inode& item, std::uint64_t first, std::uint64
     return extent_tree{*this, item.info.ino}.overlap(item.tree_root, first, end).has_value();
 }
 
+// Cold scattered replay. Group the searches at each AVL depth before
+// asking the radix index for the corresponding logical slots.
+void shora_fs::prefetch_mappings(std::uint64_t ino, std::span<const std::uint64_t> offsets) const
+{
+    auto it = nodes_.find(ino);
+    if (it == nodes_.end() || it->second.tree_root == none)
+    {
+        return;
+    }
+    const extent_tree tree{*this, ino};
+    using search = std::pair<std::uint32_t, std::span<const std::uint64_t>>;
+    std::vector<search> level{{it->second.tree_root, offsets}};
+    for (unsigned depth = 0; !level.empty() && depth < max_height; ++depth)
+    {
+        std::vector<paged_index::index_change> keys;
+        for (auto slot : std::views::keys(level))
+        {
+            keys.push_back({slot * 2ULL, {}});
+        }
+        array_.index(index_).tree->prefetch(keys);
+        std::vector<search> next;
+        for (const auto& [slot, positions] : level)
+        {
+            const auto run = tree.get(slot);
+            const auto left = std::ranges::lower_bound(positions, run.offset);
+            const auto right = std::ranges::lower_bound(positions, run.end());
+            if (run.left != none && left != positions.begin())
+            {
+                next.emplace_back(run.left, std::span(positions.begin(), left));
+            }
+            if (run.right != none && right != positions.end())
+            {
+                next.emplace_back(run.right, std::span(right, positions.end()));
+            }
+        }
+        level = std::move(next);
+    }
+}
+
 std::optional<shora_fs::extent> shora_fs::tree_mapping(const inode& item, std::uint64_t offset) const
 {
     return extent_tree{*this, item.info.ino}.overlap(item.tree_root, offset, offset + 1);
@@ -1403,7 +1442,7 @@ std::uint32_t shora_fs::logged_tree(
     const inode& item,
     std::uint64_t clip,
     const std::map<std::uint64_t, std::uint64_t>& holes,
-    std::span<const append> pages,
+    std::span<const logged_append> pages,
     std::vector<extent>& added
 ) const
 {
@@ -1417,13 +1456,48 @@ std::uint32_t shora_fs::logged_tree(
     }
     auto head = item.tree_root;
     const auto begin = added.size();
+    // Updating an entire singleton in its old logical slot changes no
+    // ordering, heights, allocation totals or proof chains. In particular
+    // a random permutation need not erase and rebuild every AVL path.
+    if (!pages.empty() && holes.empty() && head != none && clip >= nodes_.at(ino).info.size)
+    {
+        for (const auto& piece : pages)
+        {
+            if (!piece.states.empty() || piece.bytes.size() != page)
+            {
+                break;
+            }
+            auto old = prior.overlap(head, piece.logical, piece.logical + page);
+            if (!old || old->offset != piece.logical || old->length != piece.visible || old->proof != none)
+            {
+                break;
+            }
+            added.push_back(*old);
+        }
+        if (added.size() - begin == pages.size())
+        {
+            tx.logged_rewrites.insert(ino);
+            for (std::size_t i = 0; i < pages.size(); ++i)
+            {
+                auto& run = added[begin + i];
+                tx.retired_sectors[run.lba / zone_length_] += sectors_;
+                run.lba = pages[i].lba;
+                run.generation = array_.report_volume_zone(volume_, run.lba / zone_length_).generation;
+                run.proof_shift = tree.shift(run);
+                run.crc = crc32c(pages[i].bytes);
+                tx.put_tree(ino, run);
+            }
+            return head;
+        }
+        added.resize(begin);
+    }
     // A rewrite can cover part of an earlier punch. Remove the union
     // from the old tree, then insert only the surviving images.
     auto cuts = holes;
     for (const auto& piece : pages)
     {
         auto& end = cuts[piece.logical];
-        end = std::max(end, piece.logical + piece.bytes.size());
+        end = std::max(end, piece.logical + piece.physical());
     }
     for (auto it = cuts.begin(); it != cuts.end();)
     {
@@ -1528,10 +1602,10 @@ std::uint32_t shora_fs::logged_tree(
         // insert within the isolated page budget.
         run.proof_shift = tree.shift(run);
         extent_tree::states cuts{0};
-        if (pages.size() == 1 && holes.empty() && piece.logical && piece.logical == clip)
+        if (piece.states.empty() && pages.size() == 1 && holes.empty() && piece.logical && piece.logical == clip)
         {
             const auto prev = tree.overlap(head, clip - 1, clip);
-            if (prev && prev->end() == clip && prev->length + piece.bytes.size() <= max_run
+            if (prev && prev->end() == clip && prev->length + piece.physical() <= max_run
                 && prev->lba / zone_length_ == piece.lba / zone_length_ && prev->generation == run.generation
                 && prev->lba + prev->physical() / array_.block_size() == piece.lba
                 && prev->proof_shift == run.proof_shift)
@@ -1544,7 +1618,27 @@ std::uint32_t shora_fs::logged_tree(
                 run.length += prev->length;
             }
         }
-        extent_tree::extend(cuts, run, piece.logical, piece.bytes);
+        if (piece.states.empty())
+        {
+            extent_tree::extend(cuts, run, piece.logical, piece.bytes);
+        }
+        else
+        {
+            // The incoming states can span several WRITE frames or
+            // begin inside one. Rebase on the accumulated run CRC.
+            require(run.physical() == piece.physical(), errc::corrupt, "wrong direct extent size");
+            std::uint32_t crc = 0;
+            auto at = run.offset;
+            for (const auto& [before, after] : piece.states)
+            {
+                crc = extent_tree::advance(crc ^ before, page) ^ after;
+                at += page;
+                if (at == extent_tree::boundary(run, cuts.size()))
+                {
+                    cuts.push_back(crc);
+                }
+            }
+        }
         extent_tree::store(tx, run, cuts);
         added.push_back(run);
     }
@@ -1639,7 +1733,12 @@ shora_fs::extent shora_fs::history_slice(
 
 // The old graph was validated on open. Only descend through changed
 // links. Reuse the height and allocation of unchanged subtrees.
-void shora_fs::check_logged_tree(const inode& item, edit& tx, std::span<const std::uint8_t> pack) const
+void shora_fs::check_logged_tree(
+    const inode& item,
+    edit& tx,
+    std::span<const std::uint8_t> pack,
+    const std::function<const extent*(std::uint64_t)>& reference
+) const
 {
     const extent_tree tree{*this, item.info.ino};
 
@@ -1660,7 +1759,37 @@ void shora_fs::check_logged_tree(const inode& item, edit& tx, std::span<const st
         require(run.offset >= first && run.end() <= end, errc::corrupt, "invalid logged interval");
         validate_extent(run, array_.report_volume_zone(volume_, run.lba / zone_length_));
         const auto cuts = tree.proofs(run, [&](auto proof) { tx.modified.erase(proof); });
-        if (run.lba < log_pack_.lba && log_pack_.lba - run.lba < run.physical() / array_.block_size())
+        // Reconstruct every proof interval from the original WRITE
+        // records, independently of the list used to create this run.
+        // A cut can split a record or span several adjacent records.
+        if (reference(run.offset))
+        {
+            const auto end_offset = run.offset + run.physical();
+            auto at = run.offset;
+            std::uint32_t crc = 0;
+            for (std::size_t i = 1; i < cuts.size(); ++i)
+            {
+                const auto stop = run.proof == none ? end_offset : extent_tree::boundary(run, i);
+                while (at < stop)
+                {
+                    const auto* source = reference(at);
+                    require(
+                        source && source->offset <= at && at < source->end(),
+                        errc::corrupt,
+                        "missing direct image"
+                    );
+                    const auto first_page = (at - source->offset) / page;
+                    const auto next = std::min(stop, source->end());
+                    const auto last_page = (next - source->offset) / page;
+                    crc = extent_tree::advance(crc ^ source->prefixes.at(first_page), next - at)
+                          ^ source->prefixes.at(last_page);
+                    at = next;
+                }
+                require(crc == cuts[i], errc::corrupt, "invalid direct checksums");
+            }
+            require(at == end_offset, errc::corrupt, "short direct proof");
+        }
+        else if (run.lba < log_pack_.lba && log_pack_.lba - run.lba < run.physical() / array_.block_size())
         {
             const auto prefix = (log_pack_.lba - run.lba) * array_.block_size();
             const auto bytes = run.physical() - prefix;

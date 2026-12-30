@@ -13,6 +13,11 @@
 
 namespace tau::shora
 {
+namespace detail
+{
+class extent_ownership;
+} // namespace detail
+
 // RFC 0026. The owner serializes requests and keeps the array alive.
 class shora_fs
 {
@@ -724,6 +729,8 @@ private:
         std::optional<attributes> root_attributes;
         // Only the first run in an indexed append can extend an old run.
         std::optional<std::uint32_t> logged_prefix_crc;
+        // Same-size, single-page replacements keep every tree link.
+        std::set<std::uint64_t> logged_rewrites;
         std::map<std::uint32_t, std::size_t> modified;
         std::vector<std::uint32_t> released;
         std::map<std::size_t, std::uint64_t> retired_sectors;
@@ -799,6 +806,7 @@ private:
     ) const;
     bool tree_overlaps(const inode& item, std::uint64_t first, std::uint64_t end) const;
     std::function<void()> tree_read_hint(const inode& item, std::uint64_t offset, stripe_array* logged) const;
+    void prefetch_mappings(std::uint64_t ino, std::span<const std::uint64_t> offsets) const;
     std::optional<extent> tree_mapping(const inode& item, std::uint64_t offset) const;
     std::uint64_t tree_end(const inode& item, std::uint64_t offset) const;
 
@@ -812,15 +820,36 @@ private:
 
     byte_buffer read_tree(const inode& item, std::uint64_t first, std::uint64_t end, write_edge* edge = nullptr) const;
     byte_buffer read_tree_blocks(std::uint64_t lba, std::size_t size) const;
+    // During open, extend the base ownership check through every
+    // reference above H, including those hidden by a later edit.
+    std::shared_ptr<detail::extent_ownership> replay_ownership_;
+
+    struct logged_append : append
+    {
+        // Before and after CRCs for each referenced page. Empty for
+        // the inline pack, whose bytes are still in memory.
+        std::vector<std::array<std::uint32_t, 2>> states{};
+
+        std::uint64_t physical() const
+        {
+            return states.empty() ? bytes.size() : states.size() * page;
+        }
+    };
+
     std::uint32_t logged_tree(
         edit& tx,
         const inode& item,
         std::uint64_t clip,
         const std::map<std::uint64_t, std::uint64_t>& holes,
-        std::span<const append> pages,
+        std::span<const logged_append> pages,
         std::vector<extent>& added
     ) const;
-    void check_logged_tree(const inode& item, edit& tx, std::span<const std::uint8_t> pack) const;
+    void check_logged_tree(
+        const inode& item,
+        edit& tx,
+        std::span<const std::uint8_t> pack,
+        const std::function<const extent*(std::uint64_t)>& reference
+    ) const;
     void replace_tree(
         inode& item,
         std::uint64_t first,

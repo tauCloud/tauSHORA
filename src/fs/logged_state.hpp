@@ -5,6 +5,7 @@
 #include "names.hpp"
 
 #include <bit>
+#include <condition_variable>
 #include <deque>
 #include <numeric>
 #include <ranges>
@@ -26,7 +27,18 @@ inline std::uint64_t frame_limit(const wl::binding& config)
     return std::clamp<std::uint64_t>((config.segments - 1) * pairs, 16384, 1 << 20);
 }
 
+// One framing block holds the inode, both edge descriptors, up to
+// 17 zone spans and a running CRC for every page of a 1 MiB request.
+constexpr std::size_t direct_limit = 1_MiB;
+constexpr std::size_t direct_spans = 17;
+constexpr std::size_t reference_limit = 128_MiB / page;
 constexpr std::size_t step_frames = 128;
+constexpr std::size_t max_install_pages = 32_MiB / page;
+
+struct short_ticket
+{
+};
+
 constexpr std::size_t namespace_frames = wl::max_segment_bytes / page;
 // A new mapping cannot split an old run. Even extending a migrated
 // 1 MiB predecessor can add at most two missing proof records.
@@ -83,6 +95,7 @@ struct logged_session::state
         std::uint64_t since, lsn, user_lsn;
         std::uint64_t length = page;
         unsigned slots = new_slots;
+        std::shared_ptr<const shora_fs::extent> direct{};
     };
 
     struct inode
@@ -116,8 +129,9 @@ struct logged_session::state
         std::vector<std::uint64_t> previous{};
 
         std::uint64_t installing = 0;
-        byte_buffer encode() const;
-        static transaction decode(op type, items frame);
+        std::vector<shora_fs::extent> direct{};
+        byte_buffer encode(std::uint64_t zone_length) const;
+        static transaction decode(op type, items frame, std::uint64_t zone_length);
     };
 
     using key = std::pair<std::uint64_t, std::string>;
@@ -137,6 +151,28 @@ struct logged_session::state
     std::uint64_t destination = 0, span_pages = 0, ticket_pages = 0, packed = 0;
     std::uint64_t soft_reserve = 0, zone_pages = 0;
 
+    std::uint64_t referenced = 0;
+    bool pending_data = false;
+    std::uint64_t stream_ino = 0, stream_end = 0;
+    std::mutex* request_mutex = nullptr;
+    mutable std::condition_variable_any submitted;
+    bool submitting = false;
+    void progress_direct();
+
+    // The installer owns [destination, next). During its member I/O,
+    // reserve consecutive writes behind that pack in the same zone.
+    // Until F moves they are visible from RAM and cannot enter D.
+    struct append_queue
+    {
+        std::uint64_t next = 0, generation = 0, room = 0, pages = 0;
+        std::map<std::uint64_t, byte_buffer> requests;
+    } queued;
+
+    state* foreground = nullptr; // Installer only. Access under the request mutex.
+    bool speculative = false;
+    void reserve_queue(std::size_t images);
+    void submit_queued(std::unique_lock<std::mutex>& guard);
+
     // Verified anchors and the information needed to rebase the suffix
     // without rereading its payloads. One predecessor per complete image.
     struct record
@@ -149,9 +185,18 @@ struct logged_session::state
         std::uint64_t before = 0, after = 0, metadata = 0;
         std::uint64_t ino = 0, mapped_pages = 0;
         bool appending = false;
+        std::uint64_t first = 0, direct_pages = 0;
+        std::vector<band_pin> pins{};
 
         std::uint64_t tree_pairs(unsigned images, bool continuing = false) const
         {
+            if (direct_pages)
+            {
+                // One contiguous logical cut, then at most one insert
+                // per zone and two separately funded edge images.
+                const auto cut = appending ? 0 : range_pairs;
+                return std::min(mapped_pages, cut + (tree_height + new_slots) * pins.size() + image_pairs * images);
+            }
             if (appending && images)
             {
                 // Sorted inserts after EOF only touch the existing right
@@ -192,6 +237,15 @@ struct logged_session::state
     std::uint64_t ceiling(std::uint64_t slots, std::uint64_t pages, bool create) const;
 
     std::deque<record> records;
+
+    // Retirement can discard already installed records in slices.
+    // V tracks the back even while H and the old charges stay fixed.
+    record& record_at(std::uint64_t lsn)
+    {
+        valid(lsn <= space.visible && space.visible - lsn < records.size());
+        return records.at(records.size() - 1 - (space.visible - lsn));
+    }
+
     wl::inspection inspected{}; // Read-only replay, including both head copies per leg.
     std::uint64_t copies = 0, last_ms = 0;
     std::uint64_t capacity_slots = 0, capacity_pages = 0;
@@ -221,14 +275,23 @@ struct logged_session::state
     wl::recovery_points reset();
     wl::recovery_points credits();
     void reserve();
+    void reserve_data();
+    void plan_direct(transaction& tx, std::span<const std::uint8_t> bytes);
+    void append_direct(const transaction& tx, std::span<const std::uint8_t> bytes);
+    void pin_direct(record& entry, const transaction& tx);
     void limit_frames();
     bool low_credits() const;
     std::uint64_t copy_slots(std::uint64_t end) const;
     void fund(std::size_t images) const;
     void retire(std::uint64_t ino, std::uint64_t offset, const dirty& value, bool replacing);
     void carry(items frame);
-    dirty_set::pack select(std::size_t budget, bool force);
-    drain_result drain(std::size_t budget, bool force, std::unique_lock<std::mutex>* guard = nullptr);
+    dirty_set::pack select(std::size_t budget, bool force, bool trial = false);
+    drain_result drain(
+        std::size_t budget,
+        bool force,
+        std::unique_lock<std::mutex>* guard = nullptr,
+        const std::function<void()>& between_slices = {}
+    );
     void filter(const std::function<bool(dirty_set::key, std::uint64_t)>& selected);
     void verify_pack(bool require_all = true) const;
     void verify_edit(shora_fs::edit& tx, const byte_buffer& context, std::span<const std::uint8_t> pack) const;
@@ -244,8 +307,15 @@ struct logged_session::state
         const std::function<void()>& run,
         const std::function<void()>& finish = {}
     );
-    void install_step(const dirty_set::pack& plan, drain_result& result, std::unique_lock<std::mutex>* guard);
+    void install_step(
+        const dirty_set::pack& plan,
+        drain_result& result,
+        std::unique_lock<std::mutex>* guard,
+        const std::function<void()>& between_slices = {}
+    );
     void replay_step(
+        std::uint64_t start,
+        std::uint64_t span,
         wl::head prefix,
         const wl::anchor& required,
         const dirty_set::pack& plan,
@@ -253,7 +323,12 @@ struct logged_session::state
         std::unique_lock<std::mutex>* guard
     );
     void install_all(wl::writer& media, drain_result& result);
-    void rebase(const dirty_set::pack& plan, drain_result& result);
+    void rebase(
+        const dirty_set::pack& plan,
+        drain_result& result,
+        std::unique_lock<std::mutex>* guard,
+        const std::function<void()>& between_slices
+    );
     void live() const;
     void writable() const;
     const file* visible(std::uint64_t ino) const;
@@ -274,10 +349,21 @@ struct logged_session::state
     bool mapped(const inode& node, std::uint64_t offset) const;
 
     std::uint64_t allocated(const inode& node, std::uint64_t start, std::uint64_t end);
-    void submit(transaction tx, std::span<byte_buffer> images = {}, std::span<const std::uint64_t> offsets = {});
-    void apply(std::uint64_t lsn, op type, items frame, std::span<byte_buffer> images = {});
+    void submit(
+        transaction tx,
+        std::span<byte_buffer> images = {},
+        std::span<const std::uint64_t> offsets = {},
+        std::span<const std::uint8_t> payload = {}
+    );
+    void apply(
+        std::uint64_t lsn,
+        op type,
+        items frame,
+        std::span<byte_buffer> images = {},
+        std::span<const std::uint8_t> payload = {}
+    );
     void namespace_edit(transaction tx, items frame);
-    void content(transaction tx, items frame, std::span<byte_buffer> images);
+    void content(transaction tx, items frame, std::span<byte_buffer> images, std::span<const std::uint8_t> payload);
     void admit(
         op type,
         items frame,
@@ -285,7 +371,8 @@ struct logged_session::state
         std::uint64_t metadata,
         const file* data = nullptr,
         std::vector<std::uint64_t> previous = {},
-        image_charge charge = {}
+        image_charge charge = {},
+        const transaction* direct = nullptr
     );
     void prepare_native();
     void finish_native();

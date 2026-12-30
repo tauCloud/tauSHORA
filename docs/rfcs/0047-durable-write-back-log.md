@@ -3,8 +3,9 @@
 **Status** · Proposal for an opt-in mode. Stages 1 (Media) and 2 (Fence)
 are implemented. [Inline replay](#inline-replay-stage-3-subset) and
 [drain with retention](#budgeted-drain-stage-4-subset) back an experimental
-[Format 3 mount](#mounted-service). Dirty pins, direct references and
-leg replacement remain proposals. No hardware qualification.
+[Format 3 mount](#mounted-service). [Large writes](#large-writes) use
+native appends and logged extent references. Dirty pins and leg
+replacement remain proposals. No hardware qualification.
 Sizes, limits, timings and gates below are design choices
 or unmeasured targets. Source references are relative to the repository at
 `506a0f8`.
@@ -373,8 +374,9 @@ Check the native history and filesystem graph, verify the protected
 log and replay (H, D] before exposing the session or repairing heads.
 Read base data as needed to check preserved bytes. See the
 [verification boundary](../durability.md#bound-log-verification).
-The inline limit is 64 KiB per transaction. The mount negotiates smaller
-requests when required by the ring or the native ticket.
+The inline limit is 64 KiB per transaction. With room for an unaligned
+inline request the mount accepts up to 1 MiB. Smaller rings, zones or
+native tickets can lower the limit.
 
 Each user frame starts with one metadata item. Use the media integer and
 string encoding. Store u32 version 3, u64 inode and parent, name,
@@ -390,6 +392,13 @@ When replacing a page being installed, use version 4 and insert the
 u64 installation cut K immediately after the version. At least one
 nonzero predecessor must be at or below K, and K precedes this frame.
 Keep the previous LSN and dirty age for replay from the old checkpoint.
+Version 5 WRITE includes K (zero if absent). After the byte count
+store a u32 span count and an ordered list. Each span has seven u64s
+for inode, file offset, length, volume zone, generation, sector offset
+in the zone and padded length, then a u32 CRC32C and one u32 running
+CRC32C per 4 KiB page. This includes the 64 KiB cuts and permits
+rephasing and clipping at any page without reading the append.
+Only partial edge images follow the normal predecessor rules.
 Namespace edits instead add the signed Unix nanoseconds used for parent
 mtime and ctime as u64 bits and u8 keep-victim and exchange flags.
 RENAME adds u64 source parent, source name
@@ -407,13 +416,14 @@ increasing across laps. Stop before overflow.
 Close a full pending group before retrying admission. Refuse an
 unfunded mutation with ENOSPC before changing V.
 
-Sync publishes the whole visible prefix on every log leg without an
-HDD barrier. Destruction discards the pending suffix. Keep all devices.
+Sync publishes the whole visible prefix on every leg after any
+[required array flush](#large-writes). Destruction discards the pending
+suffix. Keep all devices.
 The [cut tests](../../tests/fs/logged_session_test.cpp) use a separate
 namespace and byte-vector model. The [file test](../../tests/integration/shorafs-logged.py)
 checks process restart, ordinary refusal and detached bytes after
-a cold batch with a retained hot page. The full stage 3 gate
-below still requires direct references and their barrier tests.
+a cold batch with a retained hot page. Reference cuts cover native
+writes, checkpoint and log publication, installation and floor release.
 
 ### Explicit drain (stage 4 subset)
 
@@ -432,9 +442,12 @@ or killed in the required suffix. Retain dirty age across batch cuts.
   Withhold any additional ordinary GC reserve from fresh charges.
   Recompute after publication. A delete can raise that target without
   invalidating existing reservations on replay.
-* Stop at the zone end, one indexed ticket or 64 consecutive native
-  checksum keys (at most two radix paths). If a frame straddles the
-  end, use the same funded forward copies as for a short ticket. Run
+* Stop at the zone end or one indexed ticket. Bound the latter by
+  member queue slots, write-back bytes, checksum keys and dirty paths.
+  Round the worst contiguous checksum range out at both ends at each
+  level, including a carried tail. The old 64-key cap and translated
+  block map limit need not constrain a checked file edit. If a frame
+  straddles the end, use the same funded forward copies. Run
   forced steps until the remainder fits one span before scanning for
   full drain. Extend a contiguous predecessor from its old CRC up to
   8 MiB within a zone and generation. Verify the proofs and the pack.
@@ -457,9 +470,30 @@ or killed in the required suffix. Retain dirty age across batch cuts.
   protected root before the fence blob in each 4 KiB certificate if it
   fits. No separate shard can be overwritten under an old certificate,
   so omit invalidation and preparation. Compare the flushed CoW pages
-  on every member before publishing any certificate. Read back every
-  certificate. Larger roots, bind and detach still use preparations.
-* Verify the checkpoint and changed graph and read back the pack.
+  on every member before publishing any certificate. One flush per
+  shared domain orders data, pointers and CoW pages before the inline
+  certificate. Use FUA for that certificate (write and flush where
+  needed). Compare every certificate once. Larger roots, bind and
+  detach still use preparations and their existing ordering.
+* Native v9 directory version 2 pools the two slots per map chunk.
+  Retain unchanged references. Allocate changed pages from the longest
+  free runs outside the entire previous directory. Check uniqueness,
+  bounds and logical and physical identity. Read version 1 with its
+  original slot pairs. Keep version 2 after detach. Sort slots for
+  batched reads and translate each result and retry back to the
+  authenticated directory position.
+* Keep verified file index pages in a bounded cache (65,536 nodes)
+  across checkpoints. Share immutable images with the temporary reader.
+  Group cold searches by tree depth. Fetch missing radix pages in slot
+  order in windows of at most 1 MiB and twice the required pages, with
+  per-page validation and replica fallback. Reuse the logical slot
+  and unchanged links when replacing whole single-page extents.
+  Require inline images throughout that file edit. Check direct
+  addresses, generations and every proof interval against the WRITE
+  records, advancing the pack cursor only for inline images.
+* Verify the changed pairs and reachability through the published root.
+  Read the pack back in runs of up to 2 MiB per member. Check every
+  shard CRC, stripe, tail replica and the complete pack CRC.
   Publish F = H with the existing two head phases. Keep the slot
   containing a partial segment and its header digest. No body bytes
   are reused during the drain scan. Recompute credits from the new
@@ -556,6 +590,16 @@ The sum must fit the index dirty limit and the arena space outside the
 old dense tree. Leave one spare path after publication. Recheck the
 exact batch before submission.
 
+For a background prefix of writes to existing files without clips,
+orphans or forward copies, try the actual edit outside the guard.
+The union of changed paths can be much smaller than the sum. If it
+does not fit, discard the local edit before switching the namespace or
+issuing writes. Commit racing replacements into R before trying a
+shorter cut. Halve the target down to the conservative 128-frame
+selection. Keep the original individual admission and restart bounds.
+With just the checksum and file indexes, allow the file edit the
+unused share of the 16,384 dirty pages after the checksum reservation.
+
 Fund a whole frame with at least one surviving image if any. Reserve
 single-image publication at the tail for mandatory copies. While those
 copies are outstanding, check their largest page cost against the new
@@ -583,18 +627,21 @@ Zero work means wait. Use `force = true` for progress regardless of age
 or stripe fill. A clean ENOSPC also requests pressure relief. Ordinary
 `drain()` ignores retention and uses only already funded copies.
 
-The default budget and cold target are 64 pages. Wait for that many
+The cold target is 64 pages. Wait for that many
 cold pages across the log, capped at the native ticket, and enough to
 finish a stripe. A smaller call budget limits placement. A 30 s cold
 deadline, pressure or an uncertain clock can start a short batch. With
 no dirty pages a metadata prefix can run immediately.
 Use the maximum occupancy of the ring, HDD pages, slots, frames and
-copy reserve. Clean from 70% down to 50%. At 95% include hot pages.
+copy reserve. On rings of at least 8 MiB start cleaning at 50% and
+stop at 35%. Smaller rings keep 70% and 50%. At 95% include hot pages.
 
 [Dirty selection](../shorafs-dirty-set.md) considers current versions in
 the oldest prefix. Prefer cold, then oldest. Leave trailing deferred
-frames in place. Copy live pages blocking the cut, preserving the user
-LSN and age. CARRY metadata holds u32 version 3, u64 source storage LSN,
+frames in place. Below cleaning pressure on rings of at least 8 MiB,
+shorten the prefix when a group of hot pages exceeds the copy budget.
+Copy live pages blocking the cut, preserving the user LSN and age.
+CARRY metadata holds u32 version 3, u64 source storage LSN,
 u64 last user time in milliseconds, u32 rewrite count, u8 hot flag and
 u64 visible length. Preserve a clipped page across growth and write-back.
 One page follows. A backward clock makes pages eligible. Replay can
@@ -639,7 +686,8 @@ consumed version. Its first-dirty deadline still holds.
 A synchronous step commits at most one 16 MiB pending user group.
 It may fold the pre-bind journal once. It runs one 1 MiB remap quantum
 per member or one indexed edit. Check up to 128 frames or one per
-page of a larger ticket, with at most 2,176 predecessor entries.
+page of a larger ticket. Limit predecessors to the larger of 2,176
+and the frame budget plus 16. Limit data changes to 128 files.
 A namespace-only prefix can span 2,048 frames, subject to the same
 edit bounds. One namespace frame fits one block. Copy at most 16
 pages and release once. Each frame has up to 17 predecessors. Dirty
@@ -667,19 +715,31 @@ the new budget. No RAID+XFS comparison has been made for these traces.
 regular-file log adapter. Refuse incompatible options before opening
 writable media. Require funding for an unaligned 4 KiB write before
 head repair. Split larger application writes at the negotiated FUSE
-limit. Each request has one admission decision. There is no direct
-sequential path. A ZERO_RANGE too large for one frame first drains,
-then issues one ordinary allocation and verifies its checkpoint before
-returning. GC likewise runs only at an empty, still bound cut.
+limit. Each request has one admission decision. A ZERO_RANGE too large
+for one frame first drains, then issues one ordinary allocation and
+verifies its checkpoint before returning. GC likewise runs only at an
+empty, still bound cut.
 
 The [owner](../../apps/shorafs/logged_mount.cpp) polls every 10 ms,
 1 ms after progress with more work above the wake threshold. Use
-a 64-page budget, doubled when 128 pages at three blocks each fit
-in a quarter ring. Wake early at that many cold pages, 70% ring,
-frame, page or slot use, or 128 pending frames with a namespace head.
+a minimum budget of 64 pages. Grow with dirty pages or queued frames
+up to 8,192 pages (32 MiB) and the native ticket. Limit growth to
+a power of two at three blocks per page in a quarter ring. Keep the
+other space for racing requests, copies and the held floor. Wake at
+64 cold pages, the cleaning threshold or 128 frames with a namespace
+head. Above 70% occupancy pace writes for two microseconds times the
+square of excess percentage points, up to 1.8 ms. Release the mutex
+while waiting and wake on retirement. Hard admission still applies.
 The periodic poll still commits pending writes and checks deadlines.
+During a stream defer idle polls for 200 ms following a write.
+Barriers, credit waits and pressure, including 64 MiB of referenced
+pages, bypass that delay.
 Force placement when outstanding charges leave fewer than 17 pages
-or 425 slots. One worker calls `background_step`.
+or 425 slots. One worker calls `background_step`. With references
+outstanding limit the inline budget to 512 pages and skip trials.
+At half the reference window allow a sweep even without a cold batch.
+Move retained images forward and install surviving references without
+appending their data again.
 
 1. Under the request mutex commit V, select K, commit forward copies
    and freeze R at that D. All surviving pages through K now have
@@ -700,26 +760,39 @@ or 425 slots. One worker calls `background_step`.
    Reads and partial writes resolve V first and use the old roots for
    missing bytes. They can still wait for their own verified reads and
    serialize other callbacks while doing so.
-3. Under the mutex switch back, commit any pending group, remove only
-   exact installed versions and publish the new subtree counts. Drop
-   shadows through K. For later edits on these keys rebase the root and
-   replay outstanding shrink and hole masks. Each frame counts charges it
+3. Under the mutex switch back, publish the new subtree counts, rebase
+   roots and replay outstanding shrink and hole masks. Retire only
+   exact installed versions and then frame records in slices of 128.
+   Locate surviving records from V. Through the last slice keep K and
+   the old charges. An erased page is already readable
+   on disk. Drop shadows through K. Each frame counts charges it
    transferred to successors. Subtract only untransferred charges and
-   remaining copy obligations of the retired frames. Publish F = K on
-   every leg with the **current** D, which can exceed R. No later HDD
-   checkpoint starts before release. Destroy the reader off-lock.
+   remaining copy obligations. Count direct pages against the slice
+   limit too. Look up the inode anew after each yield. Unlink or
+   replacement can remove it. Drop its physical pins with the record
+   after erasing the last matching page. Return reference, page, slot
+   and frame credits together after the last slice.
+   Commit pending writes unless the group contains queued references.
+   Publish F = K on every leg with the **current** D, which can exceed
+   R. No later HDD checkpoint starts before release. Destroy the
+   reader off-lock.
 4. Fence on uncertain log I/O or failed installation or verification.
    A foreground failure can leave an already submitted HDD cut durable.
    Check both owners before release. Reassemble from the certified H
    and its required R, replay through the selected D and repair lagging
    heads as for explicit drain. Never roll D back to R.
 
+See the [counted bursts](../shorafs-logged.md#scattered-installation).
+The [large cut tests](../../tests/fs/logged_install_test.cpp) interrupt
+a 2,048-page installation at each persistence site, including both head
+phases on two legs. Check recovered data, holes, charges and floor.
+
 The worker holds the mutex for log I/O, including up to one 16 MiB
 user group at either end. Selection and retirement visit the bounded
-prefix, 64 placements at the default budget, 16 copies and the changed
+prefix, at most 16 copies and the changed
 inode keys, including any initial orphans. Ordered lookups and clips
 on these inodes still apply. Clips can span the frame backlog.
-Reader setup scales with zones and any pre-bind index overlay.
+Reader setup scales with zones, cached references and any pre-bind index overlay.
 Statfs uses cached capacity and incremental visible allocation and
 file counts. Open directory handles save the first previous value of
 each changed name and a restart key per 64 entries read. Edits visit
@@ -843,10 +916,35 @@ survivor separately.
 
 ### Large writes
 
-Use a tunable byte threshold per resolved write request. Start testing
-with writes over 64 KiB taking the direct path, matching the current
-small-write limit. Measure the crossover by layout, alignment and sync
-frequency. No threshold is established by the media benchmark.
+The [session](../../src/fs/logged_direct.cpp) takes this path above
+64 KiB per resolved request. In kernel-cache mode a contiguous buffered
+continuation at EOF can join the native batch after a write of at least
+one page. Small rewrites and partial edge pages stay inline. The
+threshold is fixed. The crossover by layout and sync rate is unmeasured.
+
+The sequencer reserves the log frame in memory and excludes competing
+admissions through native submission. A staged write is visible in the
+native FIFO before its submitting thread drives member completions
+outside the request mutex. New requests may submit during completion.
+Zone boundaries use the synchronous native wrapper. The session bounds
+uninstalled references at 128 MiB and 17 spans per request. It excludes
+collection while any records remain and holds band pins for references,
+including hidden versions. Only inline images can be carried forward.
+
+During a background checkpoint reserve up to 16 MiB of the same zone
+immediately after the frozen pack. A speculative edit can open this
+queue only after its exact ticket fits. Accept complete spans against
+the usual credits. Keep immutable bytes by LSN for reads and later
+submission, even after overwrite or unlink. An exhausted span, remap
+or unfinished trial can require a retry after the turn. Inline writes
+can still use the remaining group and credits.
+
+When the queue is nonempty, release F without publishing or discarding
+the pending body. Until F reaches H on every leg, restart can require
+the certified pack to end exactly at the native write pointer. Only
+then submit the queue in LSN order outside the mutex and pin its band.
+Wake waiting syncs for the usual array flush and log commit. On any
+uncertain completion fence the session and wake all waiters.
 
 1. Before issuing data, reserve HDD append space, native tickets,
    reference records, RAM and the later index edit. Resolve append at
@@ -862,7 +960,7 @@ frequency. No threshold is established by the media benchmark.
    For each extent record inode, logical offset and visible length,
    volume zone, zone generation, zone offset, padded length and CRC32C
    over the padded bytes. Include the proof information needed to
-   reconstruct slices. No file data enters the log. Reads use the new
+   reconstruct slices. Only partial edge images enter the log. Reads use the new
    locations immediately. A buffered write may return at V.
 3. Before committing **any** group covering a new reference, wait for
    the native writes and a successful `array.flush()` covering their

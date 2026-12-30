@@ -892,6 +892,8 @@ private:
     // write buffers and commit_hard_bytes of pending journal state. Progresses the caller's own tickets
     // while it waits.
     void reserve_budget(std::uint64_t bytes, std::uint32_t slots);
+    std::size_t logged_write_limit() const;
+    void configure_logged_index(const std::string& id);
     bool single_append_ticket(const index_update& update, std::size_t size) const;
     void release_budget(std::uint64_t bytes, std::uint32_t slots) noexcept;
     // Admits a write or append (5.2), submits its member writes and returns; its completion fills `owner`
@@ -1238,6 +1240,7 @@ private:
     {
         std::uint64_t offset = 0, membership = 0;
         std::uint32_t physical_zones = 0;
+        bool pooled = false;
         std::vector<map_reference> directory;
         byte_buffer bytes;
     };

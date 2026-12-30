@@ -930,7 +930,16 @@ void checkpoint_store::commit_image(std::span<const std::uint8_t> payload, const
         phase(
             [&](storage_device& dev, std::size_t, member_times& sample, stage_timer& service)
             {
-                dev.write_durable(offset, cert);
+                if (d.inline_payload && !d.fence.empty())
+                {
+                    // All dependencies are already flushed and checked.
+                    // Only this sector needs persistence now.
+                    dev.write_fua(offset, cert);
+                }
+                else
+                {
+                    dev.write_durable(offset, cert);
+                }
                 if (verify_root)
                 {
                     require(

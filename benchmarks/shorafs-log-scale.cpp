@@ -1,5 +1,6 @@
 // Linux/glibc. Run each fixture in a fresh process. The wrapped mutex
 // is the actual guard passed to background_step, including retirement.
+#include <tau/shora/device/timed_device.hpp>
 #include <tau/shora/fs/logged_session.hpp>
 #include "../src/fs/ownership.hpp"
 #include "../tests/support/v9.hpp"
@@ -23,7 +24,7 @@ constexpr auto page = 4_KiB;
 constexpr unsigned turns = 64;
 thread_local pthread_mutex_t* watched = nullptr;
 thread_local std::int64_t entered = 0;
-thread_local std::int64_t held = 0;
+thread_local std::int64_t held = 0, longest = 0;
 thread_local bool opening = false;
 thread_local std::size_t allocations = 0, requested = 0;
 
@@ -64,12 +65,23 @@ struct fixture
     write_log::devices logs{};
     zoned_file_set members{};
 
+    stripe_journal_layout layout{};
+
     void build(unsigned count, bool extents, std::string_view operation = {})
     {
         {
             auto array = rig.create(20, 64_KiB);
+            layout = array->journal_layout();
             array->create_volume("bench", 20);
-            shora_fs fs(*array, "bench", shora_fs::mode::format, operation.empty() ? 512 + count / 12 : 4096, 3);
+            shora_fs fs(
+                *array,
+                "bench",
+                shora_fs::mode::format,
+                operation == "install" ? 12288 + count / 12
+                : operation.empty()    ? 512 + count / 12
+                                       : 4096,
+                3
+            );
             fs.configure_cache(0, false);
             if (extents)
             {
@@ -95,7 +107,7 @@ struct fixture
                     fs.create("f" + std::to_string(10000000 + i));
                 }
             }
-            if (!operation.empty())
+            if (!operation.empty() && !extents)
             {
                 fs.write(2, 0, byte_buffer(64 * page - (operation == "append" ? 512 : 0), 3));
             }
@@ -294,6 +306,164 @@ struct fixture
                   << " worker_guard_ns/op " << (held - foreground) / count << '\n';
     }
 
+    void install(unsigned count)
+    {
+        build(count, true, "install");
+        const auto clock = std::make_shared<timing_model>(4);
+        for (unsigned i = 0; i < 4; ++i)
+        {
+            const auto disk = make_timed_member(clock, i, members.metadata[i], members.data[i]);
+            members.metadata[i] = disk.metadata;
+            members.data[i] = disk.data;
+        }
+        session fs(members, "bench", logs, session::mode::writable);
+        std::mutex mutex;
+        // Fold any pre-bind journal and start on a stripe boundary.
+        for (unsigned i = 0; i < 32; ++i)
+        {
+            fs.write(2, i * page * 2, byte_buffer(page, 9));
+        }
+        fs.drain();
+        std::vector<unsigned> offsets(count);
+        std::iota(offsets.begin(), offsets.end(), 0U);
+        std::mt19937 rng(4701); // NOLINT(bugprone-random-generator-seed): identical positions on both builds
+        std::cout << "extents,pages,member,edits,model_ns,max_guard_ns,data_w,tail_w,sum_w,map_w,fs_w,journal_w,root_w,"
+                     "flush,fua,leaf,branch,sum_lookup,post_leaf,post_branch,post_sum,cow_compare,root_r,tail_r,data_r,"
+                     "read_bytes,meta_bytes\n";
+        for (unsigned n : {64U, 128U, 512U, 2048U, 8192U})
+        {
+            std::ranges::shuffle(offsets, rng);
+            const byte_buffer image(page, 17);
+            for (auto i : std::span(offsets).first(n))
+            {
+                fs.write(2, i * page * 2, image);
+            }
+            fs.sync();
+            const auto start = clock->sync();
+            const auto before = clock->counters();
+            std::array<std::array<unsigned, 6>, 4> writes{};
+            std::array<std::array<unsigned, 9>, 4> reads{};
+            std::array<std::map<std::uint64_t, std::size_t>, 4> pending;
+            std::array<bool, 4> published{};
+            std::array<std::uint64_t, 4> packs{};
+            for (unsigned i = 0; i < 4; ++i)
+            {
+                packs[i] = rig.simulated[i]->data.reads;
+                auto& dev = *rig.metadata.simulated[i];
+                dev.observe_write = [&, i](auto at, auto size)
+                {
+                    auto kind = region(at);
+                    ++writes[i][kind];
+                    if (kind != 5)
+                    {
+                        pending[i][at] = size;
+                    }
+                    else
+                    {
+                        published[i] = true;
+                    }
+                };
+                dev.observe_read = [&, i](auto at, std::span<const std::uint8_t> bytes)
+                {
+                    auto& r = reads[i];
+                    auto kind = region(at);
+                    if (kind == 5)
+                    {
+                        ++r[7];
+                    }
+                    else if (auto it = pending[i].find(at); it != pending[i].end() && it->second == bytes.size())
+                    {
+                        pending[i].erase(it);
+                        ++r[6];
+                    }
+                    else if (kind == 0)
+                    {
+                        ++r[8];
+                    }
+                    else
+                    {
+                        check((kind == 1 || kind == 3) && bytes.size() == page, "unexpected metadata read");
+                        const auto body = unframe(bytes);
+                        decoder d{body};
+                        check(d.string() == "tauSHORA-index-page" && d.u32() == 2, "unexpected index");
+                        (void)d.string();
+                        (void)d.string();
+                        (void)d.u32();
+                        (void)d.u64();
+                        ++r[(published[i] ? 3 : 0) + (kind == 1 ? 2 : d.u8() != 0)];
+                    }
+                };
+            }
+            unsigned edits = 0;
+            std::uint64_t placed = 0;
+            longest = 0;
+            watched = mutex.native_handle();
+            while (fs.stats().applied != fs.stats().visible)
+            {
+                published.fill(false);
+                std::unique_lock guard(mutex);
+                const auto step = fs.background_step(guard, fs.background_budget(), true);
+                check(step.edits && !step.carried, "stalled install");
+                edits += step.edits;
+                placed += step.pages;
+            }
+            watched = nullptr;
+            check(placed == n, "short install");
+            const auto duration = clock->sync() - start;
+            const auto after = clock->counters();
+            for (unsigned i = 0; i < 4; ++i)
+            {
+                rig.metadata.simulated[i]->observe_write = {};
+                rig.metadata.simulated[i]->observe_read = {};
+                const auto stats = after[i] - before[i];
+                const auto pack = rig.simulated[i]->data.reads - packs[i];
+                const auto& w = writes[i];
+                const auto& r = reads[i];
+                check(
+                    std::accumulate(w.begin(), w.end(), 0ULL) == stats.metadata_writes && pending[i].empty(),
+                    "unverified writes"
+                );
+                check(std::accumulate(r.begin(), r.end(), pack) == stats.reads, "unclassified reads");
+                std::cout << count << ',' << n << ',' << i << ',' << edits << ',' << duration << ',' << longest << ','
+                          << stats.data_writes;
+                for (auto k : w)
+                {
+                    std::cout << ',' << k;
+                }
+                std::cout << ',' << stats.flushes << ',' << stats.fua_writes;
+                for (auto k : r)
+                {
+                    std::cout << ',' << k;
+                }
+                std::cout << ',' << pack << ',' << stats.read_bytes << ',' << stats.metadata_write_bytes << '\n';
+            }
+            std::cout.flush();
+        }
+    }
+
+    unsigned region(std::uint64_t at) const
+    {
+        if (at < checkpoint_store::media_size)
+        {
+            return 5;
+        }
+        at -= checkpoint_store::media_size;
+        const auto end = layout.region_offset + layout.region_bytes;
+        if (at < 24ULL * 2 * 132_KiB)
+        {
+            return 0;
+        }
+        if (at < layout.region_offset)
+        {
+            return 1;
+        }
+        if (at < end)
+        {
+            return 4;
+        }
+        return at < end + stripe_array::map_region_size(24) ? 2 : 3;
+    }
+
     void scale(unsigned count, bool extents)
     {
         build(count, extents);
@@ -409,7 +579,9 @@ int wrap_unlock(pthread_mutex_t* mutex)
 {
     if (mutex == watched)
     {
-        held += elapsed({}) - entered;
+        const auto duration = elapsed({}) - entered;
+        held += duration;
+        longest = std::max(longest, duration);
     }
     return real_unlock(mutex);
 }
@@ -417,7 +589,7 @@ int wrap_unlock(pthread_mutex_t* mutex)
 int main(int argc, char** argv)
 try
 {
-    check(argc == 3, "usage: shora_fs_log_scale files|extents|sync COUNT, buffered PAGES or ownership TB");
+    check(argc == 3, "usage: shora_fs_log_scale files|extents|sync|install COUNT, buffered PAGES or ownership TB");
     const std::string_view mode(argv[1]);
     const auto count = std::stoul(argv[2]);
     if (mode == "ownership")
@@ -433,6 +605,12 @@ try
         {
             fixture{}.buffered(static_cast<unsigned>(count), sequential);
         }
+        return 0;
+    }
+    if (mode == "install")
+    {
+        check(count == 16384 || count == 1000000, "bad fixture");
+        fixture{}.install(static_cast<unsigned>(count));
         return 0;
     }
     if (mode == "sync")

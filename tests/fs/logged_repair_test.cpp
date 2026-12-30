@@ -117,6 +117,33 @@ void finish(logged_session& fs, std::unique_lock<std::mutex>& guard)
     check(!fs.read_repair_pending(), "logged repair stalled");
 }
 
+void repair_reference(raid_layout layout)
+{
+    disk d(layout);
+    {
+        logged_session fs(d.members(), "vol", d.logs(), mode::writable);
+        const byte_buffer bytes(80_KiB, 97);
+        fs.append(2, bytes);
+        d.expected.insert(d.expected.end(), bytes.begin(), bytes.end());
+        fs.write(2, 0, byte_buffer{19});
+        d.expected[0] = 19;
+        fs.sync();
+    }
+    d.damage(0, 2);
+    {
+        logged_session fs(d.members(), "vol", d.logs(), mode::writable);
+        std::mutex mutex;
+        std::unique_lock guard(mutex);
+        d.verify(fs);
+        check(fs.read_repair_pending(), "lost reference repair");
+        finish(fs, guard);
+        check(!fs.stats().applied && fs.read_stats().repairs[0].repaired == 1, "repair consumed reference");
+        d.verify(fs);
+        fs.drain();
+    }
+    d.detach();
+}
+
 void partial_copy(disk& d, logged_session& fs, std::unique_lock<std::mutex>& guard)
 {
     const auto& data = d.rig.simulated[0]->data;
@@ -550,6 +577,110 @@ std::uint64_t current_bank(const disk& d)
     return sequence(0) > sequence(second) ? 0 : second;
 }
 
+void refused_repair(disk& d, errc code, std::string_view message)
+{
+    try
+    {
+        d.repair();
+        check(false, "unexpected repair success");
+    }
+    catch (const error& e)
+    {
+        check(e.code == code && e.what() == message, e.what());
+    }
+}
+
+void failing_member()
+{
+    disk d(raid_layout::raid10, stripe_array::read_failure_limit);
+    {
+        logged_session fs(d.members(), "vol", d.logs(), mode::writable);
+        for (unsigned i = 0; i < stripe_array::read_failure_limit; ++i)
+        {
+            d.damage(0, i);
+        }
+        d.verify(fs);
+        check(fs.read_stats().repairs[0].failing, "member still eligible");
+        fs.close();
+    }
+    disk cold(d, policy::drop_all);
+    refused_repair(cold, errc::resource, "band repair suspended for a failing member");
+    check(!cold.rig.metadata.scheduler->events, "repair wrote to a failing roster");
+}
+
+// Retain an intact predecessor and enough valid preparations to assemble.
+// Every copy agrees on the wrong checksum of the missing first shard.
+void inconsistent_preparation()
+{
+    disk d(raid_layout::raid10);
+    const auto bank = current_bank(d);
+    const auto body = unframe(d.rig.metadata.media.front()->read(bank, unit));
+    decoder cert{body};
+    check(cert.u8() == 2, "expected certificate");
+    auto descriptor = cert.blob();
+    decoder root{descriptor};
+    (void)root.string();
+    (void)root.u8();
+    const auto members = root.u32();
+    (void)root.u64();
+    (void)root.u64();
+    check(root.u64() == 9 && members == 4, "expected bound preparations");
+    for (unsigned i = 0; i < members; ++i)
+    {
+        (void)root.string();
+    }
+    (void)root.u32();
+    (void)root.u32();
+    descriptor.at(root.pos) ^= 1;
+    encoder changed;
+    changed.u8(2);
+    changed.blob(descriptor);
+    for (unsigned i = 0; i < members; ++i)
+    {
+        auto& media = *d.rig.metadata.media[i];
+        const auto bytes = unframe(media.read(bank + unit, checkpoint_store::bank_size - unit));
+        decoder prep{bytes};
+        check(prep.u8() == 1 && prep.blob().size() == descriptor.size() && prep.u32() == i, "wrong preparation");
+        encoder updated;
+        updated.u8(1);
+        updated.blob(descriptor);
+        updated.u32(i);
+        updated.blob(prep.blob());
+        media.overwrite(bank, frame(changed.bytes));
+        media.overwrite(bank + unit, frame(updated.bytes));
+    }
+    const auto before = d.rig.metadata.simulated[0]->write_bytes;
+    refused_repair(d, errc::corrupt, "unverified checkpoint reconstruction");
+    check(d.rig.metadata.simulated[0]->write_bytes == before, "replaced an uncertified shard");
+}
+
+// The device passes the copy readback but loses the repair by the
+// time the new mapping is certified. Only a fresh scrub sees the loss.
+void lost_repair()
+{
+    disk d(raid_layout::raid10);
+    d.damage();
+    std::optional<std::uint64_t> replacement;
+    bool damaged = false;
+    d.rig.simulated[0]->data.observe_write = [&](auto at, auto)
+    {
+        if (!replacement)
+        {
+            replacement = at;
+        }
+    };
+    d.rig.metadata.simulated[0]->observe_write = [&](auto at, auto)
+    {
+        if (replacement && !damaged && (at == 0 || at == checkpoint_store::bank_size))
+        {
+            d.rig.media[0]->corrupt(*replacement + 17);
+            damaged = true;
+        }
+    };
+    refused_repair(d, errc::corrupt, "write log checkpoint failed verification");
+    check(damaged, "missed repair publication");
+}
+
 void scrub_fixture(disk& d, bool pending, bool remap)
 {
     if (pending)
@@ -669,6 +800,7 @@ void logged_repair_tests()
     {
         for (auto layout : repair_layouts)
         {
+            repair_reference(layout);
             overlap(layout);
             reset(layout);
             failures(layout);
@@ -693,6 +825,9 @@ void logged_scrub_tests()
     {
         return;
     }
+    failing_member();
+    inconsistent_preparation();
+    lost_repair();
     for (auto layout : repair_layouts)
     {
         lagging_floor(layout);

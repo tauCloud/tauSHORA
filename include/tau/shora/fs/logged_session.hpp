@@ -4,7 +4,7 @@
 
 namespace tau::shora
 {
-// RFC 0047, inline replay. The owner serializes requests and supplies
+// RFC 0047, inline and extent replay. The owner serializes requests and supplies
 // exclusive, stable media. Destroying a session discards its unsynced suffix.
 // Drain before closing the session for offline write_log_fence::detach.
 class logged_session
@@ -91,7 +91,11 @@ public:
     std::size_t max_write() const;
     void set_attributes(std::uint64_t ino, const attribute_change& update);
     void truncate(std::uint64_t ino, std::uint64_t size);
-    void write(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes);
+    // Before sharing the session, register the request mutex held by
+    // callers. Native submissions and ticket progress can then drop it.
+    // Use inline_only with a shared, deterministic power-cut scheduler.
+    void enable_pipeline(std::mutex& guard, io::backend backend = io::backend::threads);
+    void write(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes, bool buffered = false);
     std::uint64_t append(std::uint64_t ino, std::span<const std::uint8_t> bytes);
     void sync();
 
@@ -122,11 +126,13 @@ public:
     // Single maintenance owner. Enter and return holding the same
     // guard as every request. Only normal requests (including sync)
     // may run while this drops the guard for member work. An idle
-    // turn can advance one native read repair step.
+    // turn can advance one native read repair step. The optional
+    // scheduler runs without the guard between retirement slices.
     drain_result background_step(
         std::unique_lock<std::mutex>& guard,
         std::size_t max_pages = batch_pages,
-        bool force = false
+        bool force = false,
+        const std::function<void()>& between_slices = {}
     );
 
     // Commit the visible cut and install it in verified native batches.
@@ -155,6 +161,7 @@ public:
         std::uint64_t overlay_inodes = 0, range_nodes = 0;
         std::uint64_t dirty_bytes = 0, retained_bytes = 0, pinned_bytes = 0;
         std::uint32_t members = 0;
+        std::uint64_t referenced_pages = 0, queued_pages = 0, direct_retries = 0;
     };
 
     // Immutable validation counters before applying the log suffix.
@@ -165,6 +172,8 @@ public:
 
     statistics stats() const;
     bool needs_service(std::size_t cold_pages = batch_pages) const;
+    std::size_t background_budget() const;
+    unsigned pressure_percent() const;
 
 private:
     friend class write_log_fence;

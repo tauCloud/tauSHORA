@@ -54,6 +54,14 @@ paged_index::paged_index(checkpoint_store& store, const paged_index& source)
     , overlay_pages_(source.overlay_pages_)
 {
     require(!source.pending_ && !source.poisoned_, errc::io, "unstable index read root");
+    if (source.prefer_runs_)
+    {
+        {
+            const std::scoped_lock lock(source.mutex_);
+            snapshot_.assign(source.cache_.begin(), source.cache_.end());
+        }
+        std::ranges::sort(snapshot_, {}, [](const auto& item) { return item.ref.slot; });
+    }
 }
 
 void paged_index::geometry()
@@ -451,6 +459,16 @@ const std::shared_ptr<const paged_index::index_node>& paged_index::cached(
         cache_.splice(cache_.begin(), cache_, it->second);
         ++hits_;
         return n;
+    }
+    if (!snapshot_.empty())
+    {
+        const auto it = std::ranges::lower_bound(snapshot_, r.slot, {}, [](const auto& item) { return item.ref.slot; });
+        if (it != snapshot_.end() && it->ref == r)
+        {
+            require(it->node->level == level && it->node->prefix == prefix, errc::corrupt, "invalid snapshot path");
+            ++hits_;
+            return it->node;
+        }
     }
     remember(r, read_node(r, level, prefix, false));
     return cache_.front().node; // The minimum cache size is one page.
@@ -1060,10 +1078,13 @@ std::uint64_t paged_index::read_level(
         for (const auto& page : group)
         {
             const auto slot = page.ref.slot;
-            const auto bit = 1ULL << (slot % 64);
-            auto& word = seen[slot / 64];
-            require(!(word & bit), errc::corrupt, "index page is referenced more than once");
-            word |= bit;
+            if (!seen.empty())
+            {
+                const auto bit = 1ULL << (slot % 64);
+                auto& word = seen[slot / 64];
+                require(!(word & bit), errc::corrupt, "index page is referenced more than once");
+                word |= bit;
+            }
             slots.push_back(slot);
         }
         std::vector<page_visit> children;
@@ -1072,6 +1093,10 @@ std::uint64_t paged_index::read_level(
             if (!scan)
             {
                 remember(page.ref, node);
+                if (seen.empty())
+                {
+                    return; // Prefetch descends only along the requested paths.
+                }
             }
             if (!node.level)
             {
@@ -1466,10 +1491,11 @@ std::vector<std::uint32_t> paged_index::capture_slots() const
     // arena in later fills. Keep first fit unless we have room above dense
     // leaf coverage, or a compact overwrite will reuse the same paths.
     const auto leaves = (key_limit_ - 1) / 64 + 1;
-    const bool prefer = count >= 16 && (pages_ >= leaves + (leaves + 3) / 4 || compact_overlay());
+    const bool prefer =
+        (count >= 2 && prefer_runs_) || (count >= 16 && (pages_ >= leaves + (leaves + 3) / 4 || compact_overlay()));
     const auto first = cursor_ / 64;
     std::size_t available = 0;
-    const auto lookahead = std::min<std::size_t>(2048, std::max<std::size_t>(64, count));
+    const auto lookahead = prefer_runs_ ? 2048 : std::clamp<std::size_t>(count, 64, 2048);
     for (std::size_t n = 0; n < bitmap_.size(); ++n)
     {
         const auto word = (first + n) % bitmap_.size();
@@ -1491,7 +1517,8 @@ std::vector<std::uint32_t> paged_index::capture_slots() const
             bits &= bits + (std::uint64_t{1} << bit);
         }
         if (available >= count
-            && (!prefer || ranges.back().length >= count || n + 1 >= lookahead || available >= 4ULL * count))
+            && (!prefer || ranges.back().length >= count || n + 1 >= lookahead
+                || (!prefer_runs_ && available >= 4ULL * count)))
         {
             break;
         }
@@ -1684,6 +1711,72 @@ bool paged_index::stage(
 
 void paged_index::prefetch(std::span<const index_change> changes) const
 {
+    if (prefer_runs_ && changes.size() > 1)
+    {
+        const std::scoped_lock lock(mutex_);
+        require(!poisoned_, errc::unavailable, "index needs reassembly after interrupted publication");
+        if (overlay_.empty())
+        {
+            if (!root_.present() || used_ == cache_.size())
+            {
+                return;
+            }
+            // Descend one level at a time. Decode and authenticate all
+            // missing children in bounded physical windows before using
+            // their pointers. A key in a hole stops at its last ancestor.
+            std::vector<std::uint64_t> keys;
+            for (const auto& c : changes)
+            {
+                if (c.key < key_limit_)
+                {
+                    keys.push_back(c.key);
+                }
+            }
+            std::sort(keys.begin(), keys.end());
+            std::vector<page_visit> level{{root_, height_, 0}};
+            while (!level.empty())
+            {
+                std::vector<page_visit> missing;
+                for (const auto& p : level)
+                {
+                    if (!cache_index_.contains(p.ref))
+                    {
+                        missing.push_back(p);
+                    }
+                }
+                if (!missing.empty())
+                {
+                    std::vector<std::uint64_t> no_walk;
+                    read_level(missing, no_walk, nullptr);
+                }
+                if (!level.front().level)
+                {
+                    break;
+                }
+                std::vector<page_visit> next;
+                for (const auto& [ref, depth, prefix] : level)
+                {
+                    const auto shift = 6U * depth;
+                    const auto& node = cached(ref, depth, prefix);
+                    auto it = std::lower_bound(keys.begin(), keys.end(), (prefix << 6) << shift);
+                    while (it != keys.end() && (*it >> shift) >> 6 == prefix)
+                    {
+                        const auto child = *it >> shift;
+                        if (const auto& link = node->children[child % 64]; link.present())
+                        {
+                            next.push_back({link, static_cast<std::uint8_t>(depth - 1), child});
+                        }
+                        do
+                        {
+                            ++it;
+                        } while (it != keys.end() && (*it >> shift) == child);
+                    }
+                }
+                level = std::move(next);
+            }
+            return;
+        }
+    }
     // A batch visits the path to each key, so a lookup of one key per leaf loads every node it needs.
     std::uint64_t leaf = UINT64_MAX;
     for (const auto& c : changes)

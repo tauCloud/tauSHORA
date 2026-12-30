@@ -271,6 +271,9 @@ private:
     }
 
     std::vector<std::uint64_t> bitmap_;
+    // The temporary logged reader shares immutable decoded images,
+    // never the live LRU links or dirty overlay.
+    std::vector<cached_node> snapshot_;
     mutable std::list<cached_node> cache_;
     mutable std::map<page_ref, std::list<cached_node>::iterator> cache_index_;
     mutable std::uint64_t reads_ = 0, writes_ = 0, hits_ = 0;
@@ -297,7 +300,7 @@ private:
     std::uint64_t live_entries_ = 0, captures_ = 0;
     byte_buffer live_context_;
     std::optional<pending_capture> pending_;
-    bool poisoned_ = false, cache_publications_ = false;
+    bool poisoned_ = false, cache_publications_ = false, prefer_runs_ = false;
     mutable ranked_mutex mutex_{lock_rank::index};
 
     // One read-only shoraFS walk under a volume lease. A first descent

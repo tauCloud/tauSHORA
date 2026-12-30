@@ -200,6 +200,54 @@ void malformed(const v9_rig& base, std::uint64_t offset, std::size_t field, bool
     rejects([&] { broken.open(false); });
 }
 
+// Re-encode the same graph in reverse physical order. Two good copies
+// of one page must never disguise a duplicate slot in the directory.
+void pooled_map(const v9_rig& base, std::uint64_t offset)
+{
+    v9_rig rig(base);
+    const auto entries = map_root(rig, offset);
+    const auto count = static_cast<std::uint32_t>(entries.size());
+    {
+        auto store = checkpoint_store::assemble(rig.metadata.devices);
+        auto root = store.payload();
+        patch32(root, 23, 2);
+        for (unsigned i = 0; i < count; ++i)
+        {
+            auto bytes = store.read_auxiliary(0, offset + entries[i].slot * 4_KiB, 4_KiB);
+            const auto slot = 3 * count - i;
+            patch32(bytes, 88, slot);
+            store.write_auxiliary(offset + slot * 4_KiB, bytes);
+            patch32(root, 55 + i * 16 + 8, slot);
+            patch32(root, 55 + i * 16 + 12, crc32c(bytes));
+        }
+        store.commit(root);
+    }
+    rig.restart();
+    unsigned batches = 0;
+    const auto first = checkpoint_store::media_size + offset + (2 * count + 1) * 4_KiB;
+    rig.metadata.media.front()->corrupt(first + 117);
+    rig.metadata.simulated.front()->observe_read = [&](auto at, auto bytes)
+    { batches += at == first && bytes.size() == count * 4_KiB; };
+    check(rig.open(false)->has_index("user") && batches == 1, "pooled map lost batched recovery or replica retry");
+    rig.restart();
+    {
+        auto store = checkpoint_store::assemble(rig.metadata.devices);
+        auto root = store.payload();
+        patch32(root, 55 + 16 + 8, 3 * count);
+        store.commit(root);
+    }
+    rig.restart();
+    try
+    {
+        rig.open(false);
+        check(false, "accepted a shared native slot");
+    }
+    catch (const error& e)
+    {
+        check(e.code == errc::corrupt, "duplicate reached page I/O");
+    }
+}
+
 // Cover the highest legal member bit, a stale unowned open zone and
 // a failed physical FINISH after its logical journal commit.
 void reclaim_inventory()
@@ -339,6 +387,7 @@ void native_v9_map_tests()
             "v9 data and index recover"
         );
     }
+    pooled_map(rig, offset);
     for (auto at : {23U, 27U, 31U, 39U, 47U, 51U, 55U, 63U, 64U, 67U})
     {
         malformed(rig, offset, at, false);
