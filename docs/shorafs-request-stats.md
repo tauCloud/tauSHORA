@@ -95,7 +95,9 @@ The unmount report also includes `request_OP_count`, `request_OP_wait_ns`
 and `request_OP_hold_ns` for lookup, getattr, setattr, create (including
 regular mknod), open, release, rename and unlink. Wait includes enrollment.
 Writable mounts add `inline_tails` (indexed tail writes installed at
-admission), `journal_transactions` and `commit_hard_bytes`.
+admission), `journal_transactions`, `commit_hard_bytes`,
+`stripe_member_reads` and `stripe_cache_hits`. The last two are lifetime
+native data commands and shard hits, including work outside callbacks.
 The unprofiled JSON retains its existing fields. Read, write and sync gain
 `intervening` and the phases below. Each also has a `worst_` field
 paired with the largest total callback time, including when that

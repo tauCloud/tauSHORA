@@ -1893,7 +1893,8 @@ stripe_array::staged stripe_array::install(
         r.journal_tail.clear();
     }
     auto staged_result = stripe_spool::result::offline;
-    if (spool_ && !t.fua && !per_request_durability && !z.tail().empty() && r.journal_tail.empty())
+    const bool ram_tail = t.update && t.update->ram_tail;
+    if (spool_ && !t.fua && !ram_tail && !per_request_durability && !z.tail().empty() && r.journal_tail.empty())
     {
         transfer.offset = r.tail_replaced() ? 0 : r.committed_tail;
         staged_result = spool_->reserve(r.staged_patch, z.tail().size() - transfer.offset);

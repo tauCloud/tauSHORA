@@ -272,6 +272,9 @@ have separate budgets.
 
 Demand and read-ahead complete together. `--no-stripe-cache` disables
 both native caching and read-ahead. It conflicts with these options.
+On ordinary writable Format 3 and 4 mounts, a demand for one aligned
+shard can leave the verified bytes in this cache for the next page.
+`--parallel-reads` has a [separate policy](shorafs-parallel-reads.md).
 
 This mount uses the lab RAID10 read budgets.
 
@@ -283,7 +286,10 @@ This mount uses the lab RAID10 read budgets.
 ## RAID staging and dispatch
 
 See [small synchronous writes](shorafs-barriers.md) for the member
-commands, barrier counts and measurements on ordinary v9 mounts.
+commands, barrier counts and measurements on ordinary v9 mounts. See
+[RAID10 with both stages](shorafs-stage-io.md) for the SSD transfers,
+HDD dependencies and read counts. A single indexed write draining the
+file stage at sync can use the RAM tail directly.
 
 A separate `--stripe-stage NEW_FILE BYTES` on a write-back mount stages
 partial stripes in the native RAID layer. It can run alone or alongside

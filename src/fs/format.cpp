@@ -512,7 +512,8 @@ void shora_fs::edit::publish(std::span<const append> plan, bool append_group)
             fs.append_limit_ > run_bytes,
             fs.defer_band_close_,
             append_group,
-            packed_writeback
+            packed_writeback,
+            fs.stage_ && fs.stage_->syncing
         };
         if (versions)
         {

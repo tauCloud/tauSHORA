@@ -239,6 +239,10 @@ struct array_options
     // Optional reuse of a verified full-shard point hint. Keep it at
     // lowest priority after use to limit interference with hot shards.
     bool retain_read_hints = false;
+
+    // A consumer may ask for a whole shard to verify just one page.
+    // Keep single-shard demand reads in the existing cache for reuse.
+    bool retain_single_shards = false;
 };
 
 struct durability_wait_stats
@@ -589,6 +593,9 @@ public:
         // One preflighted Format 3 staging pack, never an ordinary small write.
         // Relax only the minimum payload for an otherwise eligible deferred CLOSE.
         bool packed_writeback = false;
+        // A barrier follows this drain. Use the normal RAM journal patch
+        // instead of writing scratch just to read it back at capture.
+        bool ram_tail = false;
     };
 
     void write_volume(

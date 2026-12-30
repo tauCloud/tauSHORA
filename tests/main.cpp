@@ -215,6 +215,8 @@ int main(int argc, char** argv)
             {"shoraFS sync barriers RAID10", [] { shorafs_barrier_tests(0); }},
             {"shoraFS sync barriers RAID5", [] { shorafs_barrier_tests(1); }},
             {"shoraFS sync barriers RAID6", [] { shorafs_barrier_tests(2); }},
+            {"shoraFS stage sync", shorafs_stage_sync},
+            {"shoraFS stage reads", shorafs_stage_reads},
             {"shoraFS GC and cache", shorafs_gc_tests},
             {"shoraFS staging", shorafs_staging_tests},
             {"shoraFS dirty set", shorafs_dirty_set_tests},

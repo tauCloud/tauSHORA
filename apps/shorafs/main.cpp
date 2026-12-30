@@ -2445,6 +2445,9 @@ int main(int argc, char** argv)
             require(header.string() == "shoraFS", errc::corrupt, "missing shoraFS header");
             const auto version = header.u32();
             require(version >= 1 && version <= 4, errc::unsupported, "unknown shoraFS format");
+            // A short file read can consume an entire checksum interval.
+            // Point hints already have their own retention policy.
+            options.retain_single_shards = version >= 3 && writable && op == "mount" && !frontend.parallel_reads;
             // Large file-backed rings can coalesce more index keys
             // before write admission forces a synchronous commit. Leave
             // at least half the ring for framing and previous groups.
@@ -2621,11 +2624,11 @@ int main(int argc, char** argv)
                 auto s = fs.staging_stats();
                 auto p = fs.stats();
                 const auto io = array.concurrency_stats();
+                const auto reads = array.read_stats();
                 const auto tree = fs.tree_stats();
                 auto r = external ? external->stats() : record_cache::statistics{};
                 begin_report(frontend, options);
-                std::cerr << R"(,"read_repair":)"
-                          << cli::read_repair_json(array.read_stats(), array.group_info().config.members);
+                std::cerr << R"(,"read_repair":)" << cli::read_repair_json(reads, array.group_info().config.members);
                 if (fs.format_version() == 4)
                 {
                     std::cerr << R"(,"used":)" << p.used << R"(,"kept_history":)" << p.kept_history
@@ -2633,8 +2636,10 @@ int main(int argc, char** argv)
                 }
                 if (frontend.stats && frontend.stats->profiling())
                 {
-                    std::cerr << R"(,"inline_tails":)" << io.inline_tails << R"(,"journal_transactions":)"
-                              << io.journal_transactions << R"(,"commit_hard_bytes":)" << options.commit_hard_bytes;
+                    std::cerr << R"(,"stripe_member_reads":)" << reads.member_reads << R"(,"stripe_cache_hits":)"
+                              << reads.cache_hits << R"(,"inline_tails":)" << io.inline_tails
+                              << R"(,"journal_transactions":)" << io.journal_transactions << R"(,"commit_hard_bytes":)"
+                              << options.commit_hard_bytes;
                 }
                 if (checkpoint_pages)
                 {

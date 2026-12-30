@@ -1018,7 +1018,7 @@ struct stripe_array::read_state
     // with `crc`. A prefetched shard read to its end is dropped (read-ahead is used once); one read in part is
     // demoted to the LRU end. Full-checkpoint hints with opt-in reuse move
     // to the LRU end on every demand.
-    bool lookup(const key& k, std::uint32_t crc, std::size_t offset, std::span<std::uint8_t> out);
+    bool lookup(const key& k, std::uint32_t crc, std::size_t offset, std::span<std::uint8_t> out, bool retain = false);
     // Read-ahead: true when the shard is cached with `crc`; changes nothing.
     bool contains(const key& k, std::uint32_t crc) const;
     // Allocates outside the lock, so a bad_alloc leaves the cache unchanged.

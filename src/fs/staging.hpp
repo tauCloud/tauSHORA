@@ -62,6 +62,7 @@ struct shora_fs::staging
     static constexpr std::size_t turn_bytes = 128_KiB;
 
     staging_statistics stats;
+    bool syncing = false;
     std::size_t audit_nodes = 0;
     std::unique_ptr<reference_audit> audit;
     // A steady stream of edits must not keep GC and the drain behind it

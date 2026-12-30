@@ -22,7 +22,13 @@ stripe_array::read_state::read_state(const array_options& options, std::size_t u
     require(options.readahead_streams <= 1024, errc::invalid, "at most 1024 read-ahead streams");
 }
 
-bool stripe_array::read_state::lookup(const key& k, std::uint32_t crc, std::size_t offset, std::span<std::uint8_t> out)
+bool stripe_array::read_state::lookup(
+    const key& k,
+    std::uint32_t crc,
+    std::size_t offset,
+    std::span<std::uint8_t> out,
+    bool retain
+)
 {
     const std::scoped_lock lock(mutex);
     const auto it = index.find(k);
@@ -36,7 +42,7 @@ bool stripe_array::read_state::lookup(const key& k, std::uint32_t crc, std::size
     {
         lru.splice(lru.begin(), lru, it->second);
     }
-    else if (e.policy == admission::once && offset + out.size() == e.bytes.size())
+    else if (!retain && e.policy == admission::once && offset + out.size() == e.bytes.size())
     {
         held -= e.bytes.size();
         lru.erase(it->second);
@@ -150,6 +156,14 @@ std::pair<std::uint64_t, std::uint64_t> stripe_array::read_state::advance(
     }
     if (s == streams.end())
     {
+        // Adjacent file pages can each request the same checksum interval.
+        // Another probe up to the current cursor makes no forward progress.
+        // Allocating a stream per page divides the mirror window among them.
+        if (mirrored && end - start < stripe
+            && std::ranges::any_of(streams, [&](const stream& t) { return t.used == tick && t.next == end; }))
+        {
+            return {};
+        }
         if (right != streams.end())
         {
             right->first = start;
@@ -682,6 +696,9 @@ void stripe_array::read_sealed(
     const auto band = checked_mul(zone.band, checked_mul(geometry_.zone_blocks, geometry_.block_size));
     auto& reads = *reads_;
     const bool caching = reads.limit >= unit_;
+    // Verification can expand a point read to one whole shard. A
+    // subsequent page or extent split can need exactly the same bytes.
+    const bool retain = options_.retain_single_shards && out.size() == unit_ && offset % unit_ == 0;
     const auto piece = std::max<std::size_t>(1, member_transfer / unit_);
 
     // The shards to read: their demanded part [within, within + length) goes to out at `at`.
@@ -767,7 +784,7 @@ void stripe_array::read_sealed(
                 continue;
             }
             const auto part = out.subspan(begin - offset, stop - begin);
-            if (caching && reads.lookup(key, crc, begin - logical, part))
+            if (caching && reads.lookup(key, crc, begin - logical, part, retain))
             {
                 ++reads.hits;
                 continue;
@@ -896,13 +913,13 @@ void stripe_array::read_sealed(
             );
             // Partial shards and read-ahead are kept: a later read needs the rest (verified, so any read with
             // this snapshot's generation, band and CRC may use them).
-            if (caching && w.length < unit_)
+            if (caching && (w.length < unit_ || retain))
             {
                 // Keep short hinted reads on the ordinary partial-demand
                 // LRU. A one-use prefetch could evict the shard when the
                 // last page overtakes an earlier reader of that same shard.
                 using admission = read_state::admission;
-                auto policy = admission::demand;
+                auto policy = retain && w.length == unit_ ? admission::low : admission::demand;
                 if (w.length == 0 && (!hint_bytes || hint_bytes == unit_))
                 {
                     // A 4 KiB demand can verify a whole 64 KiB interval.

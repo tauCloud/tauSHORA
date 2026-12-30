@@ -153,6 +153,8 @@ void shorafs_cut_tests();
 void shorafs_sync_tests();
 void shorafs_sync_cuts();
 void shorafs_barrier_tests(unsigned layout);
+void shorafs_stage_sync();
+void shorafs_stage_reads();
 void shorafs_gc_tests();
 void shorafs_staging_tests();
 void shorafs_dirty_set_tests();

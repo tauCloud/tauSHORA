@@ -478,7 +478,31 @@ void shora_fs::sync()
     const auto blocking = counters_.blocking_gc;
     const auto start = clock::now();
     drain_append();
-    drain_staged();
+    if (stage_)
+    {
+        struct drain_scope
+        {
+            staging& stage;
+
+            explicit drain_scope(staging& s)
+                : stage(s)
+            {
+                // Only bypass scratch for a single pending page. Larger
+                // drains can create several tails before the barrier.
+                stage.syncing = stage.stats.dirty == page;
+            }
+
+            drain_scope(const drain_scope&) = delete;
+            drain_scope& operator=(const drain_scope&) = delete;
+
+            ~drain_scope()
+            {
+                stage.syncing = false;
+            }
+        } scope{*stage_};
+
+        drain_staged();
+    }
     const auto drained = clock::now();
     array_.flush();
     const auto done = clock::now();
