@@ -4,6 +4,7 @@
 #include <tau/shora/fs/shora_fs.hpp>
 #include <tau/shora/io/engine.hpp>
 #include "../support/cases.hpp"
+#include "../support/read_timing.hpp"
 #include "../support/v9.hpp"
 
 #include <bit>
@@ -27,12 +28,13 @@ void label(byte_buffer& bytes, std::size_t offset, std::size_t stride = page)
     {
         bytes[i] = static_cast<std::uint8_t>((offset + i) / page);
         bytes[i + 1] = static_cast<std::uint8_t>((offset + i) / 1_MiB);
+        bytes[i + 2] = static_cast<std::uint8_t>((offset + i) / 256_MiB);
     }
 }
 
-v9_rig seed(unsigned version, std::size_t size = length)
+v9_rig seed(unsigned version, std::size_t size = length, physical_geometry geometry = hc620_geometry)
 {
-    v9_rig rig({raid_layout::raid10, 4}, 12, 32_MiB);
+    v9_rig rig({raid_layout::raid10, 4}, 12, 32_MiB, geometry);
     auto array = rig.create(8, unit);
     array->create_volume("files", 8);
     shora_fs fs(*array, "files", shora_fs::mode::format, 512, version);
@@ -146,7 +148,7 @@ void queued_scan(const v9_rig& image, unsigned disorder, std::size_t window)
 
     // The simulator executes a batch in random order. Replay submissions
     // in issue order, matching their lengths by member and byte address.
-    timing_model model(4);
+    timing_model model(4, scan_disk());
     const auto trace = options.io->trace();
     unsigned active = 0;
     unsigned peak = 0;
@@ -223,6 +225,131 @@ void queued_scan(const v9_rig& image, unsigned disorder, std::size_t window)
             "idle mirror in reordered scan"
         );
     }
+}
+
+void forward_skips()
+{
+    constexpr auto disk = scan_disk(200_MiB);
+    timing_model model(1, disk);
+    const auto read = [&](std::uint64_t at)
+    {
+        const auto before = model.now();
+        model.issue(0, timing_model::command::read, timing_model::region::data, at, 1_MiB);
+        return model.sync() - before - disk.command_ns - 5'000'000;
+    };
+    check(read(0) == disk.seek_ns && !read(1_MiB), "first positioning and contiguous transfer");
+    check(read(3_MiB) == 5'000'000 && model.totals().other_seeks == 1, "stream across a short gap");
+    check(
+        read(6_MiB) == disk.forward_read_ns && read(12ULL * 1024 * 1_GiB) == disk.forward_read_ns,
+        "forward seek includes settling and half a turn"
+    );
+    check(read(0) == disk.seek_ns && model.totals().other_seeks == 4, "full seek on reversal");
+}
+
+// A 1 MiB filesystem read holds the owner guard. Stop the first command
+// on each participating queue until both demand disks (then all four
+// refill disks) have entered. The timeout only lets a broken test unwind.
+void mirror_scans(const v9_rig& image, unsigned streams, std::size_t cache, std::size_t window)
+{
+    v9_rig rig(image);
+    std::array<lane, 4> lanes;
+    count_members(rig, lanes);
+    array_options options;
+    options.stripe_cache_bytes = cache;
+    options.readahead_window = window;
+    options.read_inflight_bytes = streams > 1 ? 8_MiB : 64_MiB;
+    options.io = std::make_shared<io::engine>(io::backend::threads);
+    auto array = rig.open(true, options);
+    shora_fs fs(*array, "files", shora_fs::mode::mount);
+    const auto ino = fs.lookup("large").value().ino;
+    const auto events = rig.metadata.scheduler->events;
+    std::mutex owner;
+    std::mutex devices;
+    std::condition_variable ready;
+    unsigned mask = 0;
+    int target = 0;
+    bool stalled = false;
+
+    struct run
+    {
+        std::uint64_t end = 0, length = 0, longest = 0;
+    };
+
+    std::vector<std::array<run, 4>> runs(streams);
+    unsigned reader = 0;
+    const auto size = 512_MiB / streams;
+    for (unsigned m = 0; m < 4; ++m)
+    {
+        auto& c = *lanes[m].counts;
+        c.read = 0;
+        c.trace_read = [&, m](auto at, auto n)
+        {
+            auto& r = runs[reader][m];
+            r.length = (r.end == at ? r.length : 0) + n;
+            r.end = at + n;
+            std::unique_lock lock(devices);
+            mask |= 1U << m;
+            ready.notify_all();
+            const auto entered = [&] { return std::popcount(mask) >= target || stalled; };
+            if (!ready.wait_for(lock, std::chrono::seconds(5), entered))
+            {
+                stalled = true;
+                ready.notify_all();
+            }
+        };
+    }
+    byte_buffer expected(1_MiB);
+    for (std::size_t pos = 0; pos < size; pos += expected.size())
+    {
+        for (reader = 0; reader < streams; ++reader)
+        {
+            const std::scoped_lock guard(owner);
+            mask = 0;
+            target = pos == 0 ? 2 : pos == 3_MiB ? 4 : 0;
+            const auto at = reader * size + pos;
+            label(expected, at, unit);
+            const auto before = array->read_stats();
+            check(fs.read(ino, at, expected.size()) == expected, "guarded mirror scan data");
+            check(!stalled && std::popcount(mask) >= target, "member I/O serialized under owner guard");
+            const auto now = array->read_stats();
+            if (mask == 15)
+            {
+                for (auto& r : runs[reader])
+                {
+                    r.longest = std::max(r.longest, r.length);
+                }
+            }
+            check(now.cached_bytes <= cache && !now.prefetch_dropped, "mirror cache or inflight pressure");
+            check(
+                (now.prefetched - before.prefetched) * unit <= std::min(2 * window, options.read_inflight_bytes),
+                "refill exceeded read budgets"
+            );
+            if (pos == 3_MiB)
+            {
+                check((now.prefetched - before.prefetched) * unit <= 8_MiB, "short scan filled a long run");
+            }
+            if (pos >= 4_MiB)
+            {
+                check(now.cache_hits - before.cache_hits == 1_MiB / unit, "refill missed demand");
+                check(!mask || mask == 15 || pos + expected.size() + window >= size, "idle copy on steady refill");
+            }
+        }
+    }
+    for (const auto& stream : runs)
+    {
+        for (const auto& r : stream)
+        {
+            check(r.longest == cache / 4 / streams, "unequal or short physical mirror runs");
+        }
+    }
+    std::size_t total = 0;
+    for (const auto& l : lanes)
+    {
+        check(l.counts->read >= 120_MiB && l.counts->read <= 136_MiB, "uneven member traffic");
+        total += l.counts->read;
+    }
+    check(total == 512_MiB, "overlapping mirror streams reread data");
+    check(events == rig.metadata.scheduler->events, "scan issued persistent I/O");
 }
 
 enum class probe : std::uint8_t
@@ -571,8 +698,17 @@ void read_pass(const v9_rig& image, bool staged, std::size_t size, workload kind
 
 void shorafs_stage_reads()
 {
+    forward_skips();
     if constexpr (!per_request_durability)
     {
+        {
+            const auto image = seed(3, 512_MiB);
+            mirror_scans(image, 1, 64_MiB, 8_MiB);
+            mirror_scans(image, 1, 128_MiB, 64_MiB);
+            mirror_scans(image, 1, 256_MiB, 64_MiB);
+            mirror_scans(image, 4, 64_MiB, 32_MiB);
+        }
+        mirror_scans(seed(3, 512_MiB, {4096, 16384, 16384, 0, 0}), 4, 64_MiB, 32_MiB);
         {
             const auto image = seed(3, requests * 1_MiB);
             for (auto disorder : {1U, 4U, 16U})

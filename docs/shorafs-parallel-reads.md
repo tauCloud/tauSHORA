@@ -111,8 +111,8 @@ For 32 individually synced 4 KiB overwrites both runs issued 194 writes
 The new run held a member read open throughout. No foreground write
 needed HDD I/O.
 
-It checks shifted long runs and short runs crossing two shards, including
-the next page of each interval.
+The test also covers shifted long runs and short runs crossing two
+shards, including the next page of each interval.
 
 Run `shora_fs_parallel_reads --queues` for 256 cold page reads on four
 simulated RAID10 members with 64 KiB units and 8 ms per command. The

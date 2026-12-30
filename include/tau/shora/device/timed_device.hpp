@@ -13,6 +13,9 @@ struct timing_parameters
     std::uint64_t seek_ns = 8'000'000;     // CMR<->SMR switch or non-sequential access
     std::uint64_t rotation_ns = 4'200'000; // FUA write, or flush with dirty data
     std::uint64_t command_ns = 100'000;    // every command
+    // Optional short seek including settling and rotational latency. Forward
+    // data reads can instead stream across the gap. Zero keeps the fixed seek.
+    std::uint64_t forward_read_ns = 0;
 };
 
 // Command counts of one member disk, counted once the forwarded call succeeds.

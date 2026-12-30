@@ -322,20 +322,34 @@ void intervals()
     }
     check(fs.read_stats().prefetched > filled, "point fills disabled short sequential scans");
 
-    // Place a proof one page into a stripe. Both shards have to be
-    // filled before re-entering the guard.
-    fs.write(ino, 1_MiB, byte_buffer(page, 7));
-    const auto next = fs.create("shifted").ino;
-    for (auto at = 0_KiB; at < 2 * unit - page; at += page)
+    // Place a run one page into a stripe. A long run cuts its proofs at
+    // the shards. A short one has a single proof, and both shards have
+    // to be filled before re-entering the guard.
+    const auto place = [&](const char* name, std::uint64_t size)
     {
-        fs.write(next, at, payload(at, page));
-    }
-    fs.drain();
+        fs.write(ino, 1_MiB, byte_buffer(page, 7));
+        const auto file = fs.create(name).ino;
+        for (auto at = 0_KiB; at < size; at += page)
+        {
+            fs.write(file, at, payload(at, page));
+        }
+        fs.drain();
+        return file;
+    };
+    const auto shifted = place("shifted", 2 * unit - page);
+    const auto first = fs.read_stats().member_reads;
+    warm(shifted, 0);
+    check(fs.read_stats().member_reads == first + 1, "long run filled a neighbouring shard");
+    check(!fs.prepare_read_hint(shifted, 14 * page, page), "missed the end of a shifted shard");
+    warm(shifted, 15 * page);
+    check(fs.read_stats().member_reads == first + 2, "missed a shifted shard");
+    const auto next = place("crossing", unit);
+    place("filler", unit); // Seal the stripe.
     const auto start = fs.read_stats().member_reads;
     warm(next, 0);
-    check(fs.read_stats().member_reads == start + 2, "missed a shifted shard");
-    check(fs.read(next, 0, page) == payload(0, page), "wrong shifted proof");
-    check(fs.read_stats().member_reads == start + 2, "guarded shifted read");
+    check(fs.read_stats().member_reads == start + 2, "missed a crossing shard");
+    check(fs.read(next, 0, page) == payload(0, page), "wrong crossing proof");
+    check(fs.read_stats().member_reads == start + 2, "guarded crossing read");
 }
 
 void overlays()

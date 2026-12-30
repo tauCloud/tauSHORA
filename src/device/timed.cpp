@@ -91,8 +91,24 @@ void timing_model::issue(std::uint32_t member, command kind, region where, std::
         {
             if (d.head_region != where || d.head != offset)
             {
-                service = checked_add(service, parameters_.seek_ns);
-                ++(kind == command::read && d.reads_back(where, offset, bytes) ? c.readback_seeks : c.other_seeks);
+                auto delay = parameters_.seek_ns;
+                bool seek = true;
+                if (parameters_.forward_read_ns && kind == command::read && where == region::data
+                    && d.head_region == where && offset > d.head)
+                {
+                    delay = parameters_.forward_read_ns;
+                    // Compare in bytes first. A multi-terabyte gap could overflow transfer_ns.
+                    if (offset - d.head <= checked_mul(delay, parameters_.transfer_bytes_per_second) / 1'000'000'000)
+                    {
+                        delay = transfer_ns(offset - d.head);
+                        seek = false;
+                    }
+                }
+                service = checked_add(service, delay);
+                if (seek)
+                {
+                    ++(kind == command::read && d.reads_back(where, offset, bytes) ? c.readback_seeks : c.other_seeks);
+                }
             }
             service = checked_add(service, transfer_ns(bytes));
             d.head_region = where;

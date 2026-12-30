@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Cold direct reads on four disposable RAID10 file members."""
+"""Cold direct reads on four disposable file members."""
 
 import argparse
 from concurrent.futures import ThreadPoolExecutor
 from importlib import import_module
 import json
+from mmap import mmap
 import os
 import socket
 from pathlib import Path
@@ -22,7 +23,7 @@ protocol = import_module("shorafs-kernel-cache")
 PAGE, UNIT, MIB = 4096, 65536, 1 << 20
 
 
-def trial(binary, members, point, dispatch, data, flags, depth, size, offsets, name):
+def trial(binary, members, point, dispatch, data, flags, depth, size, offsets, name="base", direct=False):
     trace = bytearray()
     if dispatch:
         with protocol.dispatch(binary / "shorafs_dispatch", members, *flags, trace=trace) as send:
@@ -46,8 +47,12 @@ def trial(binary, members, point, dispatch, data, flags, depth, size, offsets, n
                 receive()
     else:
         report = point.parent / "reads.log"
+
+        def opener(path, mode):
+            return os.open(path, mode | (os.O_DIRECT if direct else 0))
+
         with (report.open("wb") as log, mounted(binary / "shorafs", members, point, *flags, stats=log),
-              (point / name).open("rb", buffering=0) as src, ThreadPoolExecutor(depth) as pool):
+              open(point / name, "rb", buffering=0, opener=opener) as src, ThreadPoolExecutor(depth) as pool):
             start = Barrier(depth, timeout=60)
 
             def worker(i):
@@ -55,7 +60,15 @@ def trial(binary, members, point, dispatch, data, flags, depth, size, offsets, n
                 for at in offsets[i::depth]:
                     require(os.pread(src.fileno(), size, at) == data[at:at + size], f"wrong read at {at}")
 
-            list(pool.map(worker, range(depth)))
+            def aligned(at):
+                with mmap(-1, size) as buffer:
+                    require(os.preadv(src.fileno(), [buffer], at) == size, f"short read at {at}")
+                    require(buffer[:] == data[at:at + size], f"wrong read at {at}")
+
+            if direct:
+                list(pool.map(aligned, offsets))
+            else:
+                list(pool.map(worker, range(depth)))
         trace = report.read_bytes()
     stats, = [json.loads(line) for line in trace.splitlines() if line.startswith(b"{")]
     require(not stats["request_read_errors"], "read failed")
@@ -123,6 +136,61 @@ def blocked_read(binary, members, logs, data):
         fh = unpack_from("Q", send(14, ino, bytes(8)))[0]
         require(send(15, ino, pack("QQIIQII", fh, 0, PAGE, 0, 0, 0, 0)) == after, "lost synced write")
     print("PASS held member read, O_DSYNC overwrite and daemon loss")
+
+
+def scans(binary, layout, dispatch):
+    with tempfile.TemporaryDirectory(prefix="shorafs-scan-") as work:
+        root = Path(work)
+        point = root / "mnt"
+        point.mkdir()
+        members = [root / f"disk-{i}" for i in range(4)]
+        cli, fs = binary / "shora", binary / "shorafs"
+        quiet = dict(check=True, stdout=subprocess.DEVNULL, timeout=120)
+        for disk in members:
+            subprocess.run([cli, "native-member-create", disk, "128", "12", "64", "4096"], **quiet)
+        subprocess.run([cli, "native-array-create", layout, "scan", "8", "--format", "9",
+                        "--stripe-unit-kib", "64", *members], **quiet)
+        subprocess.run([cli, "native-volume-create", "files", "8", *members], **quiet)
+        subprocess.run([fs, "mkfs", "files", "--format", "3", "--metadata-pages", "1024", *members], **quiet)
+        data = b"".join(pack("I", i) * (UNIT // 4) for i in range(256 * MIB // UNIT))
+        if dispatch:
+            barriers.packets(binary / "shorafs_dispatch", members, "base", data, 0, True, False,
+                             ["--pipeline-writes"])
+        else:
+            with mounted(fs, members, point, "--pipeline-writes"), (point / "base").open("xb", buffering=0) as dst:
+                barriers.write_aligned(dst, data)
+                os.fsync(dst.fileno())
+        offsets = range(0, len(data), MIB)
+        budgets = [(64, 8), (64, 32), (128, 64), (256, 64)] if layout == "raid10" else [(64, 8)]
+        for cache, window in budgets:
+            flags = ["--workers", "4", "--path-stats", "--stripe-cache-bytes", str(cache * MIB),
+                     "--readahead-window", str(window * MIB), "--read-inflight-bytes", str(64 * MIB)]
+            if cache == 256:
+                # Some kernels split the application read. Only bound command
+                # counts for the large aligned callbacks the detector sees.
+                short = trial(binary, members, point, dispatch, data, flags, 1, MIB, offsets[:4], direct=True)
+                if short["request_read_count"] == 4:
+                    require(short["stripe_member_reads"] <= 12, "short scan trained a large refill")
+                scattered = [offsets[i * 37 % len(offsets)] for i in range(64)]
+                cold = trial(binary, members, point, dispatch, data, flags, 1, MIB, scattered, direct=True)
+                if cold["request_read_count"] == len(scattered):
+                    require(not cold["stripe_cache_hits"] and cold["stripe_member_reads"] == 2 * len(scattered),
+                            "unrelated demands trained a scan")
+                print("PASS short and scattered reads, callbacks", short["request_read_count"],
+                      cold["request_read_count"], flush=True)
+            for depth in (1, 16):
+                stats = trial(binary, members, point, dispatch, data, flags, depth, MIB, offsets, direct=True)
+                calls = stats["request_read_count"]
+                reads = stats["stripe_member_reads"]
+                hits = stats["stripe_cache_hits"]
+                require(stats["stripe_cache_bytes"] == cache * MIB and stats["readahead_window"] == window * MIB
+                        and stats["read_inflight_bytes"] == 64 * MIB, "wrong read budgets")
+                require(calls >= len(offsets) and reads > 0, "missing cold reads")
+                if depth == 1 and calls == len(offsets) and layout == "raid10":
+                    require(reads < len(offsets) and hits >= 240 * MIB // UNIT, "lost paired refills")
+                print("PASS", layout, cache, window, "depth", depth, "callbacks", calls,
+                      "commands", reads, "hits", hits, flush=True)
+        subprocess.run([fs, "check", "files", *members], **quiet)
 
 
 def mounted_races(fs, members, point, data, logs):
@@ -255,6 +323,10 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("--dispatch", action="store_true", help="use libfuse over pipes")
     parser.add_argument("--logged", action="store_true", help="bind a mirrored Format 3 write log")
+    parser.add_argument("--scans", choices=("raid10", "raid5", "raid6"), help="run only the large-read checks")
     args = parser.parse_args()
-    for fmt in ((3,) if args.logged else (3, 4)):
-        exercise(args.directory.resolve(), fmt, args.dispatch, args.logged)
+    if args.scans:
+        scans(args.directory.resolve(), args.scans, args.dispatch)
+    else:
+        for fmt in ((3,) if args.logged else (3, 4)):
+            exercise(args.directory.resolve(), fmt, args.dispatch, args.logged)

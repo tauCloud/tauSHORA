@@ -129,29 +129,28 @@ auto stripe_array::read_state::track_scan(std::uint64_t start, std::uint64_t end
     -> std::vector<stream>::iterator
 {
     const auto length = end - start;
+    // Prefer an exact continuation over bridging a gap in another
+    // stream. Sparse history only survives consecutive or alternating probes.
     auto s = std::ranges::find_if(
         streams,
         [&](const stream& t)
         {
-            // Only bridge gaps on consecutive or alternating probes.
-            if (t.step != length || t.next > bound || tick - t.used > 1)
-            {
-                return false;
-            }
-            const auto gap = end > t.next ? end - t.next : t.next - end;
-            return gap % length == 0 && gap / length < 32;
+            return t.step == length && t.next == start && tick - t.used < streams.size()
+                   && (tick - t.used <= 1 || std::countr_one(t.recent) == std::popcount(t.recent));
         }
     );
     if (s == streams.end())
     {
-        // An older, contiguous run can still resume at its exact
-        // cursor. Discard sparse evidence across unrelated probes.
         s = std::ranges::find_if(
             streams,
             [&](const stream& t)
             {
-                return t.step == length && t.next == start && tick - t.used < streams.size()
-                       && std::countr_one(t.recent) == std::popcount(t.recent);
+                if (t.step != length || t.next > bound || tick - t.used > 1)
+                {
+                    return false;
+                }
+                const auto gap = end > t.next ? end - t.next : t.next - end;
+                return gap % length == 0 && gap / length < 32;
             }
         );
     }
@@ -176,6 +175,57 @@ auto stripe_array::read_state::track_scan(std::uint64_t start, std::uint64_t end
     return s;
 }
 
+std::uint64_t stripe_array::read_state::refill_scan(
+    stream& s,
+    std::uint64_t bound,
+    std::uint64_t stripe,
+    std::uint64_t share,
+    mirror_run& mirror
+)
+{
+    // A copy can stay on one run across many refills. At the midpoint
+    // the whole second span can be resident in addition to the window.
+    const auto maximum = std::min<std::uint64_t>(share / 2, 256_MiB);
+    const bool sustained = std::popcount(s.recent) >= 8;
+    const auto cap = std::min({window_limit, maximum, inflight_limit, sustained ? maximum : 8_MiB});
+    const auto chunk = cap / (2 * stripe) * stripe;
+    // Late arrivals still need their cached shards behind the cursor.
+    const auto reserve = std::min(share / 8, 16 * s.step);
+    const auto room = std::min(cap, share - maximum - reserve);
+    if (!chunk || s.ahead >= bound || s.ahead - s.next > room - chunk)
+    {
+        return s.ahead;
+    }
+    if (s.ahead >= s.pair_end)
+    {
+        // Start small even on a large cache. Grow only after sustained
+        // demand, and never move the second span in the middle of a run.
+        const auto target = s.span && sustained ? 2 * s.span : 4_MiB;
+        s.span = std::min({target, maximum, (bound - s.ahead) / 2}) / stripe * stripe;
+        if (bound - s.ahead <= 4_MiB)
+        {
+            // One last member command can cover the tail without splitting.
+            s.span = 0;
+        }
+        s.pair_end = s.ahead + 2 * s.span;
+    }
+    const auto middle = s.pair_end - s.span;
+    const bool near = s.ahead < middle;
+    // A jump can exhaust both halves of the window. Fill both in
+    // that case, keeping enough credit for the other copy.
+    const auto available = std::min(room - (s.ahead - s.next), inflight_limit / 2);
+    auto to = s.ahead + std::min(available / chunk * chunk, bound - s.ahead);
+    if (s.span)
+    {
+        to = std::min(to, near ? middle : s.pair_end);
+        if (near && s.span <= maximum && s.span <= bound - to)
+        {
+            mirror = {s.span / stripe, true};
+        }
+    }
+    return to;
+}
+
 std::pair<std::uint64_t, std::uint64_t> stripe_array::read_state::advance(
     std::uint64_t start,
     std::uint64_t end,
@@ -183,7 +233,7 @@ std::pair<std::uint64_t, std::uint64_t> stripe_array::read_state::advance(
     std::uint64_t stripe,
     bool mirrored,
     bool join_fragments,
-    std::uint64_t& mirror_span
+    mirror_run& mirror
 )
 {
     const std::scoped_lock lock(mutex);
@@ -197,8 +247,7 @@ std::pair<std::uint64_t, std::uint64_t> stripe_array::read_state::advance(
     const bool whole = (mirrored || join_fragments) && end - start >= stripe && start % stripe == 0 && end % stripe == 0
                        && end <= bound;
     const auto length = end - start;
-    const bool scan =
-        mirrored && whole && length >= 1_MiB && length <= window_limit / 4 && window_limit <= inflight_limit;
+    const bool scan = mirrored && whole && length >= 1_MiB && length <= window_limit / 4;
     auto s = scan ? track_scan(start, end, bound)
                   : std::ranges::find_if(streams, [&](const stream& t) { return !t.step && t.next == start; });
     if (scan && s == streams.end())
@@ -263,17 +312,25 @@ std::pair<std::uint64_t, std::uint64_t> stripe_array::read_state::advance(
     }
     // Do not refill across an unresolved fragment. Its consumed cache
     // entries may already be gone, so prefetch would read them twice.
-    if (whole
-        && std::ranges::any_of(
-            streams,
-            [&](const stream& t)
-            {
-                return t.first != UINT64_MAX && t.first >= end && t.first - end < window_limit
-                       && tick - t.used < streams.size();
-            }
-        ))
+    if (whole)
     {
-        return {};
+        for (const auto& t : streams)
+        {
+            if (t.first == UINT64_MAX || t.first < end || tick - t.used >= streams.size())
+            {
+                continue;
+            }
+            if (scan)
+            {
+                // The second copy can reach a neighbouring stream even
+                // when the forward window ends well before it.
+                bound = std::min(bound, t.first);
+            }
+            else if (t.first - end < window_limit)
+            {
+                return {};
+            }
+        }
     }
     // Single probes can otherwise reserve space forever. For mirrors, share the
     // budget among streams that reached the threshold within one rotation of
@@ -283,24 +340,27 @@ std::pair<std::uint64_t, std::uint64_t> stripe_array::read_state::advance(
         streams,
         [&](const stream& t) { return mirrored ? t.run >= 3 && tick - t.used < streams.size() : t.run != 0; }
     ));
-    const auto cap = std::min<std::uint64_t>(window_limit, limit / (2 * active));
-    s->window = scan ? cap : std::min(s->window ? s->window * 2 : 2 * stripe, cap);
     s->ahead = std::max(s->ahead, end);
-    // Include the absorbed gap in the original checksum snapshot bound.
-    const auto room = window_limit - (end - s->issued);
-    auto to = std::min(end + std::min(room, s->window), bound);
-    // Keep both copies on full half-window runs even if the leading
-    // demand skips over the refill threshold.
-    if (scan && cap >= 2 * stripe && to < bound)
+    auto to = s->ahead;
+    if (scan)
     {
-        const auto refill = cap / (2 * stripe) * stripe;
-        to -= to % refill;
+        to = refill_scan(*s, bound, stripe, limit / active, mirror);
     }
-    // Refill once half the window is consumed, so each refill is a large member read.
-    // Refill mirrors and joined RAID6 runs on the half-window boundary,
-    // avoiding a short trailing member I/O on each aligned refill.
-    const auto remaining = s->ahead - end;
-    if (to <= s->ahead || (mirrored || whole ? remaining > s->window / 2 : remaining >= s->window / 2))
+    else
+    {
+        const auto cap = std::min<std::uint64_t>(window_limit, limit / (2 * active));
+        s->window = std::min(s->window ? s->window * 2 : 2 * stripe, cap);
+        // Refill mirrors and joined RAID6 runs on the half-window boundary.
+        const auto remaining = s->ahead - end;
+        if (mirrored || whole ? remaining > s->window / 2 : remaining >= s->window / 2)
+        {
+            return {};
+        }
+        // Include the absorbed gap in the original checksum snapshot bound.
+        const auto room = window_limit - (end - s->issued);
+        to = std::min(end + std::min(room, s->window), bound);
+    }
+    if (to <= s->ahead)
     {
         return {};
     }
@@ -318,11 +378,11 @@ std::pair<std::uint64_t, std::uint64_t> stripe_array::read_state::advance(
         ++dropped;
         return {};
     }
-    if (mirrored)
+    if (mirrored && !scan)
     {
         // Each active mirror stream gets two equal spans. Leave room in the
         // stripe cache for normal lookahead, partial reads and changing readers.
-        mirror_span = std::min<std::uint64_t>(limit / (4 * active), 256_MiB) / stripe;
+        mirror.stripes = std::min<std::uint64_t>(limit / (4 * active), 256_MiB) / stripe;
     }
     return {std::exchange(s->ahead, to), to};
 }
@@ -480,7 +540,7 @@ void stripe_array::read_segment(std::uint32_t index, std::uint64_t start, std::s
         std::size_t ahead = 0;
         std::size_t ahead_end = 0;
         std::size_t mirror_start = 0;
-        std::uint64_t span = 0;
+        read_state::mirror_run mirror;
         std::shared_lock state(sync_->state, std::defer_lock);
         if (!held)
         {
@@ -520,7 +580,7 @@ void stripe_array::read_segment(std::uint32_t index, std::uint64_t start, std::s
                     stripe_size,
                     layout == raid_layout::raid10,
                     join,
-                    span
+                    mirror
                 );
                 release.charged = to - from;
                 if (to != from)
@@ -544,14 +604,15 @@ void stripe_array::read_segment(std::uint32_t index, std::uint64_t start, std::s
             // Feed both heads consecutive runs over many refills. While one
             // reads the first span, its mirror reads the following span into
             // cache. Never fetch across the sealed boundary or a zone change.
-            span = std::min(span, sealed / stripe_size / 2);
+            const auto span = std::min(mirror.stripes, sealed / stripe_size / 2);
             if (span && ahead_end > ahead && ahead_end - ahead <= span)
             {
-                const auto position = ahead % (2 * span);
+                const auto position = mirror.paired ? 0 : ahead % (2 * span);
                 const auto near = position < span ? ahead : ahead + 2 * span - position;
                 const auto far = near + span;
+                const auto left = mirror.paired ? span : span - near % span;
                 const auto count = near < ahead_end && far < sealed / stripe_size
-                                       ? std::min({ahead_end - near, span - near % span, sealed / stripe_size - far})
+                                       ? std::min({ahead_end - near, left, sealed / stripe_size - far})
                                        : 0;
                 if (count * unit_ >= 1_MiB)
                 {

@@ -1,5 +1,6 @@
 #include <tau/shora/cache/record_cache.hpp>
 #include <tau/shora/fs/shora_fs.hpp>
+#include "../tests/support/read_timing.hpp"
 #include "v9-scratch.hpp"
 
 #include <iostream>
@@ -13,7 +14,7 @@ namespace
 {
 constexpr std::size_t unit = 1_MiB, default_length = 256_MiB;
 
-void label(byte_buffer& data, std::size_t i, bool marked)
+void label(byte_buffer& data, std::size_t i, bool marked, bool sparse = false)
 {
     if (marked)
     {
@@ -24,20 +25,24 @@ void label(byte_buffer& data, std::size_t i, bool marked)
         }
         return;
     }
-    for (unsigned j = 0; j < 16; ++j)
+    for (unsigned j = 0; j < (sparse ? 1U : 16U); ++j)
     {
         data[j * 64_KiB] = static_cast<std::uint8_t>(i + 17ULL * j);
+        data[j * 64_KiB + 1] = static_cast<std::uint8_t>(i >> 8);
     }
 }
 
 struct member
 {
     std::uint64_t cursor = 0, calls = 0, gaps = 0, backwards = 0, bytes = 0, batch = 0;
+    std::uint64_t run = 0, longest = 0;
 
     void record(std::uint64_t at, std::size_t n)
     {
         gaps += calls != 0 && cursor != at;
         backwards += calls != 0 && cursor > at;
+        run = (at == cursor ? run : 0) + n;
+        longest = std::max(longest, run);
         cursor = at + n;
         ++calls;
         batch += n;
@@ -207,15 +212,10 @@ void read_pass(
     }
     std::cout << '\n' << std::flush;
 }
-} // namespace
 
-int main(int argc, char** argv)
-try
+v9_rig seed(raid_layout layout, std::size_t length, bool raid6)
 {
-    const bool raid6 = argc == 2 && std::string_view(argv[1]) == "--raid6";
-    require(argc == 1 || raid6, errc::invalid, "expected [--raid6]");
-    const auto length = raid6 ? 128_MiB : default_length;
-    v9_rig rig({raid6 ? raid_layout::raid6 : raid_layout::raid10, 4});
+    v9_rig rig({layout, 4});
     {
         array_options opts;
         if (raid6)
@@ -230,12 +230,180 @@ try
         byte_buffer data(unit);
         for (std::size_t i = 0; i < length / unit; ++i)
         {
-            label(data, i, raid6);
+            // Keep the long image sparse. Bound the simulated members'
+            // volatile write caches as well as the durable page count.
+            label(data, i, raid6, length > 512_MiB);
             fs.write(ino, i * unit, data);
+            if (length > 512_MiB && (i + 1) % 128 == 0)
+            {
+                fs.sync();
+            }
         }
         fs.sync();
         a->close();
     }
+    return rig;
+}
+
+// Keep sixteen pending requests, picking among the oldest 'width' at
+// each guard acquisition. Inline queues give submission order. Each
+// read_segment waits for its entire batch, including speculative I/O.
+void scan_pass(
+    const v9_rig& image,
+    const char* layout,
+    unsigned width,
+    unsigned cache,
+    unsigned window,
+    unsigned mib = 512
+)
+{
+    v9_rig rig(image);
+    timing_model model(4, scan_disk());
+    std::array<member, 4> lanes{};
+    unsigned batches = 0;
+    unsigned full = 0;
+    unsigned mask = 0;
+    const auto finish = [&]
+    {
+        if (mask)
+        {
+            ++batches;
+            full += mask == 15;
+            mask = 0;
+            model.sync();
+        }
+    };
+    array_options opts;
+    opts.stripe_cache_bytes = cache * unit;
+    opts.readahead_window = window * unit;
+    opts.io = std::make_shared<io::engine>(io::backend::inline_only);
+    opts.test_hook = [&](std::string_view point, auto)
+    {
+        if (point == "read.issued")
+        {
+            finish();
+        }
+        return false;
+    };
+    std::array<std::shared_ptr<native_io_counts>, 4> counts;
+    for (unsigned m = 0; m < 4; ++m)
+    {
+        counts[m] = std::make_shared<native_io_counts>();
+        rig.devices[m] = std::make_shared<counted_zoned_device>(rig.devices[m], counts[m]);
+    }
+    auto array = rig.open(true, opts);
+    shora_fs fs(*array, "data", shora_fs::mode::mount);
+    fs.configure_cache(16_MiB, true);
+    const auto ino = require_value(fs.lookup("large"), errc::corrupt, "missing file").ino;
+    for (unsigned m = 0; m < 4; ++m)
+    {
+        counts[m]->trace_read = [&, m](auto at, auto n)
+        {
+            mask |= 1U << m;
+            lanes[m].record(at, n);
+            model.issue(m, timing_model::command::read, timing_model::region::data, at, n);
+        };
+    }
+    std::mt19937 rng(620); // NOLINT(bugprone-random-generator-seed) Same guard order as the stage test.
+    std::vector<unsigned> queue(16);
+    std::iota(queue.begin(), queue.end(), 0U);
+    byte_buffer expected(unit);
+    std::uint64_t peak = 0;
+    for (unsigned next = 16; !queue.empty(); ++next)
+    {
+        const auto pos =
+            queue.begin() + static_cast<std::ptrdiff_t>(rng() % std::min<std::size_t>(width, queue.size()));
+        const auto i = *pos;
+        queue.erase(pos);
+        if (next < mib)
+        {
+            queue.push_back(next);
+        }
+        label(expected, i, false, mib > 512);
+        check(fs.read(ino, i * unit, unit) == expected, "scan data mismatch");
+        fs.touch_access(ino);
+        peak = std::max(peak, array->read_stats().cached_bytes);
+    }
+    finish();
+    const auto totals = model.totals();
+    std::uint64_t gaps = 0;
+    std::uint64_t backwards = 0;
+    for (const auto& m : lanes)
+    {
+        gaps += m.gaps;
+        backwards += m.backwards;
+    }
+    std::cout << layout << ',' << width << ',' << cache << ',' << window << ',' << totals.reads << ','
+              << totals.read_bytes / 1_KiB << ',' << gaps << ',' << backwards << ',' << batches << ',' << full << ','
+              << peak / 1_KiB << ',' << model.now() << ',' << mib << ','
+              << std::ranges::max(lanes, {}, &member::longest).longest / 1_KiB << ','
+              << model.now() + batches * turn_ns;
+    for (const auto& d : model.counters())
+    {
+        std::cout << ',' << d.reads << ',' << d.read_bytes / 1_KiB << ',' << model.now() - d.busy_ns;
+    }
+    std::cout << '\n' << std::flush;
+}
+
+void scan_sweep(std::string_view mode)
+{
+    std::cout << "layout,width,cache_mib,window_mib,commands,kib,gaps,backwards,batches,full,peak_kib,ns,mib,longest_"
+                 "kib,fit_ns";
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        std::cout << ",commands" << i << ",kib" << i << ",idle_ns" << i;
+    }
+    std::cout << '\n';
+    if (mode == "--long")
+    {
+        const auto image = seed(raid_layout::raid10, 32_GiB, false);
+        scan_pass(image, "raid10", 4, 64, 8, 32768);
+        for (auto cache : {64U, 128U, 256U})
+        {
+            scan_pass(image, "raid10", 4, cache, std::min(64U, cache / 2), 32768);
+        }
+        return;
+    }
+    for (const auto& [layout, name] :
+         {std::pair{raid_layout::raid10, "raid10"},
+          {raid_layout::raid5, "raid5"},
+          {raid_layout::raid6, "raid6"},
+          {raid_layout::stripe, "raid0"}})
+    {
+        const auto image = seed(layout, 512_MiB, false);
+        for (auto width : {1U, 4U, 16U})
+        {
+            scan_pass(image, name, width, 64, 8);
+            if (mode == "--sweep" && layout == raid_layout::raid10)
+            {
+                for (auto cache : {64U, 128U, 256U})
+                {
+                    for (auto window : {4U, 8U, 16U, 32U, 64U})
+                    {
+                        if (window <= cache / 2 && (cache != 64 || window != 8))
+                        {
+                            scan_pass(image, name, width, cache, window);
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+} // namespace
+
+int main(int argc, char** argv)
+try
+{
+    const std::string_view mode = argc == 2 ? argv[1] : "";
+    if (mode == "--scan" || mode == "--sweep" || mode == "--long")
+    {
+        scan_sweep(mode);
+        return 0;
+    }
+    const bool raid6 = mode == "--raid6";
+    require(argc == 1 || raid6, errc::invalid, "expected [--raid6|--scan|--sweep|--long]");
+    const auto rig = seed(raid6 ? raid_layout::raid6 : raid_layout::raid10, raid6 ? 128_MiB : default_length, raid6);
     if (raid6)
     {
         std::cout << "join,requests,hints,cache_hits,tier_fills,fs_bytes,peak_member_kib,peak_extra_kib,";

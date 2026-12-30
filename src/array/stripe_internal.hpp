@@ -1018,6 +1018,15 @@ struct stripe_array::read_state
         // the greatest demand end (bit zero), including late arrivals.
         std::uint64_t step = 0;
         std::uint32_t run = 0, recent = 0;
+        // Two consecutive logical spans served in parallel. Keep their
+        // boundary fixed until both have passed the refill cursor.
+        std::uint64_t span = 0, pair_end = 0;
+    };
+
+    struct mirror_run
+    {
+        std::uint64_t stripes = 0;
+        bool paired = false;
     };
 
     read_state(const array_options& options, std::size_t unit, std::uint32_t members);
@@ -1040,6 +1049,13 @@ struct stripe_array::read_state
     void forget(std::uint32_t zone);
     void clear();
     std::vector<stream>::iterator track_scan(std::uint64_t start, std::uint64_t end, std::uint64_t bound);
+    std::uint64_t refill_scan(
+        stream& s,
+        std::uint64_t bound,
+        std::uint64_t stripe,
+        std::uint64_t share,
+        mirror_run& mirror
+    );
     // Records a read of array bytes [start, end) and returns the array bytes to read ahead, below `bound`
     // (the zone's sealed end); empty when none. They are charged to `inflight`, or dropped over its budget.
     // Divide half the cache among tracked streams. RAID10 counts only recent sequential streams
@@ -1051,7 +1067,7 @@ struct stripe_array::read_state
         std::uint64_t stripe,
         bool mirrored,
         bool join_fragments,
-        std::uint64_t& mirror_span
+        mirror_run& mirror
     );
     // The read-ahead [from, to) of the stream now at `next` was discarded (a retry or an error): it is read
     // again next time.
