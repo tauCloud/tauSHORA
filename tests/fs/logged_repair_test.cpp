@@ -396,7 +396,7 @@ void overflow()
 // Cross the first repair at genesis, then a repair with H < R and a
 // concurrent log commit. The selected head determines whether a cut
 // inside that sync exposed the last byte. No earlier byte is optional.
-void cuts(raid_layout layout, bool pending)
+void cuts(raid_layout layout, bool pending, bool remap = false)
 {
     disk base(layout);
     if (pending)
@@ -406,10 +406,18 @@ void cuts(raid_layout layout, bool pending)
         std::fill_n(base.expected.begin() + unit, 2 * unit, 89);
         check(fs.drain_step(1, true).carried == 1, "missing protected forward copy");
     }
-    base.damage();
-    if (layout != raid_layout::raid5)
+    if (remap)
     {
-        base.damage(layout == raid_layout::raid6 ? 3 : 1);
+        // An uncommitted stripe advanced one member past the last pack.
+        base.rig.media[0]->zones.at(base.bands[0]).wp += unit;
+    }
+    else
+    {
+        base.damage();
+        if (layout != raid_layout::raid5)
+        {
+            base.damage(layout == raid_layout::raid6 ? 3 : 1);
+        }
     }
     const auto head = write_log::inspect(base.binding, base.logs()).selected;
     const auto run = [&](disk& live, bool& ack)
@@ -417,6 +425,26 @@ void cuts(raid_layout layout, bool pending)
         logged_session fs(live.members(), "vol", live.logs(), mode::writable);
         std::mutex mutex;
         std::unique_lock guard(mutex);
+        if (remap)
+        {
+            fs.enable_pipeline(mutex, io::backend::inline_only);
+            const auto before = fs.stats();
+            check(fs.needs_service(), "recovery ignored a pending remap");
+            try
+            {
+                fs.append(2, byte_buffer(80_KiB, 51));
+                check(false, "append ran its own remap");
+            }
+            catch (const logged_session::retry&)
+            {
+                const auto after = fs.stats();
+                check(
+                    after.visible == before.visible && after.free_pages == before.free_pages
+                        && after.occupied_bytes == before.occupied_bytes && !after.referenced_pages,
+                    "remap refusal spent credits"
+                );
+            }
+        }
         live.verify(fs);
         auto& barrier = live.rig.metadata.simulated[0]->before_barrier;
         barrier = [&]
@@ -436,10 +464,30 @@ void cuts(raid_layout layout, bool pending)
                 ).get();
             }
         };
-        finish(fs, guard);
+        if (remap)
+        {
+            // Include unflushed scratch, every flush and the install.
+            // A refused caller forces each turn, even with no backlog.
+            const auto first = live.rig.metadata.scheduler->events;
+            check(fs.background_step(guard, 64, true).remap && fs.remap_pending(), "missing remap copy");
+            const auto& trace = live.rig.metadata.scheduler->trace;
+            const auto copy = std::span(trace).subspan(first);
+            // Genesis can first need a separate recovery checkpoint.
+            const auto start = std::ranges::find_if(copy, [](const auto& op) { return op.ends_with(":advance-wp"); });
+            check(
+                std::ranges::count_if(start, copy.end(), [](const auto& op) { return op.ends_with(":flush"); }) == 4,
+                "expected one scratch flush per member"
+            );
+            check(fs.background_step(guard, 64, true).remap && !fs.remap_pending(), "missing remap install");
+        }
+        else
+        {
+            finish(fs, guard);
+            check(fs.read_stats().repairs[0].repaired == 1, "no repair publication");
+            check(!live.rig.media[0]->zones.at(live.bands[0]).wp, "source not reclaimed");
+        }
         barrier = {};
-        check(fs.read_stats().repairs[0].repaired == 1 && ack == pending, "no repair publication");
-        check(!live.rig.media[0]->zones.at(live.bands[0]).wp, "source not reclaimed");
+        check(ack == pending, "missed concurrent log commit");
     };
     disk control(base, policy::drop_all);
     bool committed = false;
@@ -490,6 +538,14 @@ void cuts(raid_layout layout, bool pending)
                     {
                         std::mutex mutex;
                         std::unique_lock guard(mutex);
+                        if (fs.remap_pending())
+                        {
+                            check(
+                                fs.background_step(guard).remap && fs.background_step(guard).remap
+                                    && !fs.remap_pending(),
+                                "remap did not resume"
+                            );
+                        }
                         finish(fs, guard);
                         fs.drain();
                         cold.verify(fs);
@@ -499,8 +555,8 @@ void cuts(raid_layout layout, bool pending)
             }
         }
     }
-    std::cout << "  " << sites << " sites, " << sites * 16 << " images " << (pending ? "with suffix" : "at genesis")
-              << '\n';
+    std::cout << "  " << sites << " sites, " << sites * 16 << (remap ? " remap images " : " images ")
+              << (pending ? "with suffix" : "at genesis") << '\n';
 }
 
 void damage_pages(disk& d, unsigned member, std::string_view magic, std::size_t offset = 137)
@@ -879,6 +935,11 @@ void logged_scrub_cuts(unsigned layout, bool remap)
 {
     if (!per_request_durability)
     {
+        if (remap)
+        {
+            cuts(repair_layouts.at(layout), false, true);
+            cuts(repair_layouts.at(layout), true, true);
+        }
         scrub_cuts(repair_layouts.at(layout), false, remap);
         scrub_cuts(repair_layouts.at(layout), true, remap);
     }

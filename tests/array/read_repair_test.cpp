@@ -153,6 +153,13 @@ void interrupted(raid_config config, bool destination)
     check(spare != zones.end(), "one stripe in scratch");
     if (destination)
     {
+        // Damage durable scratch after the band flush, before verification.
+        for (unsigned i = 0; i < 100 && spare->wp == unit; ++i)
+        {
+            std::this_thread::sleep_for(1ms);
+            a->step_read_repair();
+        }
+        check(spare->wp == 3 * unit, "missing final repair run");
         flip(rig, static_cast<std::uint32_t>(spare - zones.begin()), 0, 2);
     }
     else

@@ -374,7 +374,7 @@ bool stripe_array::remap_copy(std::size_t max_bytes)
     original.sealed = job.stripes;
     original.generation = job.generation;
     original.band = job.band;
-    const auto end = std::min(job.stripes, job.cursor + std::max<std::size_t>(1, max_bytes / unit_));
+    const auto end = std::min(job.stripes, job.cursor + relocation_units(max_bytes));
     if (job.cursor == job.stripes)
     {
         return true;
@@ -386,33 +386,23 @@ bool stripe_array::remap_copy(std::size_t max_bytes)
         const band_pin target(bands_, job.spare);
         if (!job.verifying)
         {
-            std::vector<std::vector<byte_buffer>> shards;
+            std::vector<byte_buffer> runs;
             {
                 const std::shared_lock state(sync_->state);
-                for (auto stripe = job.cursor; stripe < end; ++stripe)
-                {
-                    shards.push_back(physical_shards(stripe, read_stripe(original, stripe)));
-                }
+                runs = copy_run(original, job.cursor, end, false);
             }
-            for (auto stripe = job.cursor; stripe < end; ++stripe)
-            {
-                write_stripe(job.spare, stripe, shards[stripe - job.cursor]);
-            }
+            write_scratch(job.spare, job.cursor, runs);
             manage_band(devices_, job.spare, zone_op::close);
             test_point("remap.copied", index);
+            if (end == job.stripes)
+            {
+                flush_scratch();
+            }
         }
         else
         {
             const std::shared_lock state(sync_->state);
-            const auto copy = band_view(original, job.spare);
-            for (auto stripe = job.cursor; stripe < end; ++stripe)
-            {
-                require(
-                    read_stripe(copy, stripe, true) == read_stripe(original, stripe),
-                    errc::corrupt,
-                    "native remap verification failed"
-                );
-            }
+            verify_scratch(original, job.spare, job.cursor, end);
         }
     }
     catch (const error& e)

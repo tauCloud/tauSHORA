@@ -7,6 +7,39 @@ The [CSV](evidence/shorafs-logged.csv) includes a baseline using the
 same driver and write counters with the merged library at `d542c02`.
 Budget 0 drains fully. Both builds also ran 12 and 64-page steps.
 
+## Recovery remap
+
+A direct write to a marked destination retries before spending credits.
+The maintenance worker advances the remap even with an empty log. Other
+funded requests can run during member I/O. Synchronous drains, including
+large zero ranges, truncation and native preparation, can still wait.
+
+`shora_tests 'native recovery remap faults'` counts commands across four
+simulated RAID10 members with 4 KiB units and 16 MiB physical zones.
+Recovery has one uncommitted stripe beyond 4,095 sealed stripes. Explicit
+repair moves all 4,096. Totals include zone management and exclude reports,
+metadata and barriers internal to reset.
+
+| Move | Writes | Reads | Data flushes | Zone commands | Total |
+|---|---:|---:|---:|---:|---:|
+| Recovery, one stripe per command | 16,380 | 65,520 | 16,380 | 68 | 98,348 |
+| Recovery, batched | 64 | 192 | 4 | 68 | 328 |
+| Full repair, one stripe per command | 16,384 | 65,536 | 16,384 | 8 | 98,312 |
+| Full repair, batched | 64 | 192 | 4 | 8 | 268 |
+
+Run `SHORAFS_TEST_DELAY=300 python3 tests/integration/shorafs-log-dispatch.py BINDIR --case remap --bench`.
+Kill the daemon during sync after a 2 MiB committed prefix. Restart with
+four workers and a mirrored log. With a 1 MiB append outstanding, release
+the first member write as the first 4 KiB write to another file arrives.
+The longest of 16 such writes took 35,704.380 ms before. Two runs after
+gave 0.188 and 0.201 ms. A 16 MiB prefix hit the 60 s timeout before
+batching. These libfuse packet runs used shared file storage with 300 µs
+added per barrier. They give no mounted latency bound.
+
+Omit `--bench` to hold the copy through writes, reads and sync after
+16 and 158 MiB of a usable 160 MiB. Add `--mounted` to exercise the
+restarted daemon through the kernel.
+
 ## Combined RAID10 loads
 
 Run `shora_fs_log_load MODE 32768 4096` for each mode below.

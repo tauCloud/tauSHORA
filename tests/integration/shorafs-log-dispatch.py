@@ -30,7 +30,7 @@ PAGE = 4096
 
 
 @contextmanager
-def volume(binary, legs=2, size=4 << 20, layout=None, large=False):
+def volume(binary, legs=2, size=4 << 20, layout=None, large=False, unit=64):
     with tempfile.TemporaryDirectory(prefix="shorafs-log-") as tmp:
         members = [Path(tmp) / name for name in "abcd"]
         cli = binary / "shora"
@@ -44,19 +44,20 @@ def volume(binary, legs=2, size=4 << 20, layout=None, large=False):
             geometry = (16, 16, 64, 4096)
         for path in members:
             call(cli, "native-member-create", path, *geometry)
-        unit = ["--stripe-unit-kib", 64] if large else []
-        call(cli, "native-array-create", layout or "raid10", "test", 5 if layout else 8, "--format", 9, *unit, *members)
+        stripe = ["--stripe-unit-kib", unit] if large else []
+        call(cli, "native-array-create", layout or "raid10", "test", 5 if layout else 8, "--format", 9, *stripe, *members)
         call(cli, "native-volume-create", "files", 3 if layout else 6, *members)
         arena = [] if layout else ["--metadata-pages", 1024 if large else 256]
         call(binary / "shorafs", "mkfs", "files", "--format", 3, *arena, *members)
         logs = bind_log(cli, members, 3, bool(legs), size=size, legs=legs)
 
         @contextmanager
-        def mount(*opts, kernel=False, **kwargs):
+        def mount(*opts, kernel=False, instrumented=False, **kwargs):
             if kernel:
                 point = Path(tmp) / "mnt"
                 point.mkdir(exist_ok=True)
-                with mounted(binary / "shorafs", members, point, *logs, *opts, **kwargs) as daemon:
+                program = "shorafs_dispatch" if instrumented else "shorafs"
+                with mounted(binary / program, members, point, *logs, *opts, **kwargs) as daemon:
                     yield daemon
                 return
             with dispatch(binary / "shorafs_dispatch", members, *logs, *opts, **kwargs) as send:
@@ -770,6 +771,129 @@ def buffered(binary, legs, depth, sequential, trial, kernel=False):
               flush=True)
 
 
+def wait_for_retry(retries):
+    deadline = time.monotonic() + 10
+    while not retries():
+        require(time.monotonic() < deadline, "append never waited for remap")
+        time.sleep(.001)
+
+
+def remap_mounted(point, extra, small, release):
+    def retries():
+        stats = subprocess.check_output([args.bindir / "shorafs", "cache", "stats", point / "small"], timeout=10)
+        return json.loads(stats)["log_retries"]
+
+    def foreground():
+        wait_for_retry(retries)
+        with (point / "small").open("r+b", buffering=0) as other:
+            require(other.write(small) == PAGE, "short overwrite")
+            os.fsync(other.fileno())
+            require(os.pread(other.fileno(), PAGE, 0) == small, "wrong small read")
+
+    with (point / "file").open("ab", buffering=0) as stream, ThreadPoolExecutor(2) as pool:
+        append = pool.submit(stream.write, extra)
+        try:
+            pool.submit(foreground).result(timeout=15)
+            require(not append.done(), "append crossed held copy")
+        finally:
+            release()
+        require(append.result(timeout=30) == len(extra), "short resumed append")
+        os.fsync(stream.fileno())
+
+
+def remap_packets(send, end, extra, small, parent, release):
+    file = opened(send, flags=os.O_RDWR)
+    other = opened(send, b"small", os.O_RDWR)
+    pending = write(send, file, end, extra, wait=False)
+    if args.bench:
+        # The old daemon only starts copying when the append arrives.
+        require(parent.recv(1) == b"B", "no remap")
+    else:
+        wait_for_retry(lambda: log_stats(send, other)[8])
+    samples = []
+    for i in range(16):
+        start = time.perf_counter_ns()
+        seq = write(send, other, 0, small, wait=False)
+        if args.bench and not i:
+            release()
+        while True:
+            length, code, reply, count = unpack_from("IiQI", send.receive())
+            require((length, code) == (24, 0), "write failed")
+            if reply == seq:
+                require(count == PAGE, "short small write")
+                break
+            require(args.bench and reply == pending and count == len(extra), "early append")
+            pending = None
+        samples.append(time.perf_counter_ns() - start)
+    if not args.bench:
+        sync(send, other)
+        require(read(send, other, 0, PAGE) == small and read(send, file, 0, PAGE) == b"a" * PAGE,
+                "wrong data while waiting")
+        require(not send.reply_ready(), "append crossed held copy")
+        release()
+    if pending:
+        require(unpack_from("IiQI", send.receive()) == (24, 0, pending, len(extra)), "append stalled")
+    sync(send, file)
+    print(f"{end >> 20} MiB prefix, longest of 16 small writes {max(samples)/1e6:.3f} ms", flush=True)
+
+
+def remap():
+    """Kill at a native barrier, then stop the first scratch write on restart."""
+    mib = 1 << 20
+    chunk = b"a" * mib
+    extra = b"b" * mib
+    small = b"c" * PAGE
+    for used in ((2,) if args.bench else (16, 158)):  # Six 32 MiB logical zones, one held for evacuation.
+        with volume(args.bindir, large=True, unit=4) as (mount, member, detach):
+            with mount("--drain-log") as send:
+                file = create(send)
+                create(send, b"small")
+                for i in range(used):
+                    write(send, file, i * mib, chunk)
+                sync(send, file)
+            end = used * mib
+            link = member.with_name("barrier")
+            parent, child = socket.socketpair()
+            parent.settimeout(15)
+            with parent, child, mount(barrier=(link, child), crash=True) as send:
+                file = opened(send, flags=os.O_RDWR)
+                link.symlink_to(member)
+                write(send, file, end, b"x" * mib, wait=False)
+                send(20, file[0], pack("QII", file[1], 0, 0), wait=False)
+                require(parent.recv(1) == b"B", "missing uncommitted append barrier")
+            link.unlink()
+            gate = member.with_name("copy")
+            gate.symlink_to(member)
+            parent, child = socket.socketpair()
+            parent.settimeout(15)
+
+            def release():
+                gate.unlink()
+                os.write(parent.fileno(), b"R")
+
+            opts = ("--workers", "4", "--cache-bytes", "0")
+            env = dict(SHORAFS_TEST_WRITE=str(gate), SHORAFS_TEST_SOCKET=str(child.fileno()))
+            if args.mounted:
+                env["SHORAFS_TEST_MOUNT"] = "1"
+            with parent, child, patch.dict(os.environ, env), mount(
+                    *opts, kernel=args.mounted, instrumented=True, pass_fds=(child.fileno(),)) as send:
+                if not args.bench:
+                    require(parent.recv(1) == b"B", "no idle remap")
+                if args.mounted:
+                    remap_mounted(member.with_name("mnt"), extra, small, release)
+                else:
+                    remap_packets(send, end, extra, small, parent, release)
+            with mount("--drain-log") as send:
+                compare(send, opened(send, b"small"), small)
+                file = opened(send)
+                require(unpack_from("Q", send(3, file[0], bytes(16)), 24)[0] == end + mib, "wrong resumed size")
+                require(read(send, file, end - PAGE, PAGE * 2) == chunk[-PAGE:] + extra[:PAGE], "wrong seam")
+                for offset in range(0, mib, 65536):
+                    require(read(send, file, end + offset, 65536) == extra[offset:offset+65536], "wrong resumed data")
+            detach()
+            print(f"PASS remap after {used} MiB, sync, replay and detach", flush=True)
+
+
 def stream():
     mib = 1 << 20
     total = args.stream_mib * mib
@@ -1007,9 +1131,9 @@ if __name__ == "__main__":
     parser.add_argument("--wait-trace", type=Path, help="write per-request waits for --delayed to CSV")
     parser.add_argument("--hold", action="store_true", help="hold the first barrier through all 40 replies")
     parser.add_argument("--buffered", action="store_true")
-    parser.add_argument("--mounted", action="store_true", help="run --buffered through a real mount and SIGKILL")
+    parser.add_argument("--mounted", action="store_true", help="run --buffered or --case remap through a real mount and SIGKILL")
     parser.add_argument("--bench", action="store_true")
-    parser.add_argument("--case", choices=("stream", "latency", "namespace", "background_commit", "groups", "overlap", "backlog", "crashes", "credits", "segment", "pressure", "layouts"))
+    parser.add_argument("--case", choices=("remap", "stream", "latency", "namespace", "background_commit", "groups", "overlap", "backlog", "crashes", "credits", "segment", "pressure", "layouts"))
     parser.add_argument("--seed", type=int, default=4701)
     parser.add_argument("--cuts", type=int, default=6)
     parser.add_argument("--rounds", type=int, default=3)
@@ -1018,8 +1142,10 @@ if __name__ == "__main__":
     parser.add_argument("--count", type=int, default=100)
     args = parser.parse_args()
     args.bindir = args.bindir.resolve()
-    if args.mounted and not args.buffered:
-        parser.error("--mounted requires --buffered")
+    if args.mounted and args.case == "remap" and args.bench:
+        parser.error("remap timing requires the packet transport")
+    if args.mounted and not args.buffered and args.case != "remap":
+        parser.error("--mounted requires --buffered or --case remap")
     if args.buffered:
         drain = "" if args.mounted else " drain_cpu_us"
         print(f"trial legs depth bytes ops wall_us cpu_us sync_cpu_us{drain} retries background batches pages copies")
@@ -1032,6 +1158,8 @@ if __name__ == "__main__":
             delayed(csv.writer(output, lineterminator="\n"))
     elif args.delayed or args.hold:
         delayed()
+    elif args.case == "remap":
+        remap()
     elif args.bench:
         print("trial legs workload median_us p99_us foreground_ms through_exit_ms batches", flush=True)
         for trial in range(args.rounds):

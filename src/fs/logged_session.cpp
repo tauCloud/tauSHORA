@@ -676,6 +676,10 @@ bool logged_session::needs_service(std::size_t cold_pages) const
 {
     const auto s = stats();
     const auto& view = *state_;
+    if (remap_pending())
+    {
+        return true;
+    }
     if (s.visible == s.applied)
     {
         return false;
@@ -753,6 +757,11 @@ void logged_session::close()
     require(!s.busy, errc::resource, "write-back in progress");
     s.sync();
     s.array->close();
+}
+
+bool logged_session::remap_pending() const
+{
+    return state_->array->pending_remaps() != 0;
 }
 
 bool logged_session::read_repair_pending() const
@@ -1580,24 +1589,30 @@ logged_session::drain_result logged_session::state::drain(
         budget = std::min<std::size_t>(budget, 512);
     }
     bool trial = guard && budget >= batch_pages && !referenced;
-    auto plan = backlog && budget ? select(budget, urgent, trial) : dirty_set::pack{};
     try
     {
-        if (!backlog || (budget && !plan.through))
+        // Recovery has its own work even with an empty log. Do not
+        // reserve a queue behind a pack until its band can take writes.
+        const bool remap = budget && array->pending_remaps();
+        auto plan = !remap && backlog && budget ? select(budget, urgent, trial) : dirty_set::pack{};
+        if (remap || !backlog || (budget && !plan.through))
         {
-            if (guard && !force && array->read_repair_pending())
+            if (remap || (guard && !force && array->read_repair_pending()))
             {
                 // Only between complete installs, including verification,
-                // rebase and release. Move the current physical band only.
-                // H, R, the log heads and every file mapping stay put.
+                // rebase and release. H, R and the log heads stay put.
                 busy = true;
                 member_work(
                     guard,
                     [&]
                     {
                         const auto before = array->store_.sequence();
-                        if (array->pending_remaps())
+                        if (remap)
                         {
+                            if (array->journal_layout().epoch != before)
+                            {
+                                array->recovery_checkpoint();
+                            }
                             array->step_remap(1_MiB);
                             result.remap = true;
                         }
@@ -2010,21 +2025,17 @@ void logged_session::state::install_step(
 {
     // Commit every dependency before freezing R. Until release, F
     // protects this exact prefix even when D advances on both legs.
-    const bool remap = array->pending_remaps();
     auto prefix = writer->durable();
     prefix.committed = record_at(plan.through).point;
-    if (!remap)
-    {
-        auto media = std::move(writer);
-        copy_pages(*media, plan);
-        writer = std::move(media);
-        result.carried += plan.carry.size();
-        installing = plan.through;
-    }
+    auto media = std::move(writer);
+    copy_pages(*media, plan);
+    writer = std::move(media);
+    result.carried += plan.carry.size();
+    installing = plan.through;
     const auto required = writer->durable().committed;
     const auto start = destination;
     const auto span = span_pages;
-    if (guard && request_mutex && !remap && !speculative)
+    if (guard && request_mutex && !speculative)
     {
         valid(guard->mutex() == request_mutex);
         reserve_queue(plan.write.size());
@@ -2032,12 +2043,6 @@ void logged_session::state::install_step(
     if (array->journal_layout().epoch != array->store_.sequence())
     {
         member_work(guard, [&] { array->recovery_checkpoint(); });
-    }
-    if (remap)
-    {
-        member_work(guard, [&] { array->step_remap(1_MiB); });
-        result.remap = true;
-        return;
     }
     member_work(
         guard,

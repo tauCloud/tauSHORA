@@ -142,6 +142,7 @@ public:
     // After stopping the worker, commit the log and persist any new
     // failing slots. Discard unfinished repairs on destruction.
     void close();
+    bool remap_pending() const;
     bool read_repair_pending() const;
     stripe_read_stats read_stats() const;
 

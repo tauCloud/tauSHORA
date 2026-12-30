@@ -20,8 +20,8 @@ def require(ok, what):
 
 
 @contextmanager
-def mounted(binary, members, point, *options, trace=None, stats=None, shutdown_timeout=30):
-    daemon = subprocess.Popen([binary, "mount", "files", point, *options, *members], stdout=trace, stderr=stats)
+def mounted(binary, members, point, *options, trace=None, stats=None, shutdown_timeout=30, pass_fds=()):
+    daemon = subprocess.Popen([binary, "mount", "files", point, *options, *members], stdout=trace, stderr=stats, pass_fds=pass_fds)
     stopped = False
     try:
         for _ in range(300):

@@ -4040,6 +4040,123 @@ std::size_t direct_stream(unsigned packet)
     return calls;
 }
 
+// Replay the same valid overwrite twice. The second frame has correct
+// inode state, generation, payload proofs and a fresh log chain. Only
+// ownership distinguishes it from a newly appended identical extent.
+void aliased_reference(bool installed)
+{
+    const images disk(true, 1_MiB, 256, {raid_layout::raid10, 4}, 4096, 128);
+    byte_buffer metadata;
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        fs.truncate(2, 80_KiB);
+        fs.write(2, 0, byte_buffer(80_KiB, 17));
+        fs.sync();
+        wl::inspect(
+            disk.binding,
+            disk.devices(),
+            {},
+            [&](const auto&, wl::operation op, auto items)
+            {
+                if (op == wl::operation::write)
+                {
+                    check(items.size() == 1, "expected a single direct reference");
+                    const auto bytes = items.front().bytes;
+                    metadata.assign(bytes.begin(), bytes.end());
+                }
+            }
+        );
+        if (installed)
+        {
+            fs.drain();
+        }
+    }
+    {
+        const session clean(disk.members(), "vol", disk.devices(), mode::read_only);
+        check(clean.read(2, 0, 80_KiB) == byte_buffer(80_KiB, 17), "invalid original reference");
+    }
+    {
+        wl::writer writer(disk.binding, disk.devices());
+        const wl::item item{wl::item_type::metadata, metadata};
+        writer.append(wl::operation::write, {&item, 1});
+        writer.commit();
+    }
+    for (auto access : {mode::read_only, mode::writable})
+    {
+        fails(errc::corrupt, [&] { session(disk.members(), "vol", disk.devices(), access); });
+    }
+}
+
+void buffered_overwrite()
+{
+    const images disk(false, 1_MiB, 256);
+    session fs(disk.members(), "vol", disk.devices(), mode::writable);
+    const auto ino = fs.create("stream").ino;
+    const byte_buffer page(4_KiB, 23);
+    fs.write(ino, 0, byte_buffer(64_KiB, 71), true);
+    fs.write(ino, 64_KiB, page, true);
+    check(fs.stats().referenced_pages == 1, "exact buffered continuation did not append");
+    // The second overwrite continues the first, but both are below EOF.
+    for (auto at : {8_KiB, 12_KiB, 0_KiB})
+    {
+        fs.write(ino, at, page, true);
+        check(
+            fs.stats().referenced_pages == 1 && fs.stats().dirty_bytes == 64_KiB,
+            "buffered overwrite bypassed the log"
+        );
+    }
+    fs.sync();
+}
+
+// Queue behind a pack, then let automatic repair move the band before
+// the queued record retires. Its physical pin must survive submission.
+void queued_pin()
+{
+    using namespace std::chrono_literals;
+    const images disk(false, 1_MiB, 256, {raid_layout::raid5, 3}, 4096, 256);
+    std::mutex mutex;
+    session fs(disk.members(), "vol", disk.devices(), mode::writable);
+    fs.enable_pipeline(mutex, io::backend::inline_only);
+    std::unique_lock guard(mutex);
+    fs.write(2, 32_KiB, byte_buffer(520_KiB, 17));
+    fs.sync();
+    const byte_buffer queued(80_KiB, 33);
+    bool submitted = false;
+    fs.background_step(
+        guard,
+        64,
+        true,
+        [&]
+        {
+            const std::scoped_lock lock(mutex);
+            if (!std::exchange(submitted, true))
+            {
+                fs.write(2, 1_MiB, queued);
+                check(fs.stats().queued_pages == 20, "missing queued run");
+                // Keep a hot inline page so an idle turn can service repair
+                // before selecting the queued reference for installation.
+                fs.write(2, 1_MiB, std::span(queued).first(4_KiB));
+            }
+        }
+    );
+    fs.sync();
+    check(submitted && fs.stats().referenced_pages == 20 && !fs.stats().queued_pages, "lost queued reference");
+    auto& media = *disk.rig.media[0];
+    const auto wp = media.zones[0].wp;
+    media.corrupt(17);
+    check(fs.read(2, 4096, 4096) == byte_buffer(4096, 77) && fs.read_repair_pending(), "missing repair");
+    for (unsigned i = 0; i < 256 && fs.read_repair_pending(); ++i)
+    {
+        check(!fs.background_step(guard).edits, "retired the queued record during repair");
+        std::this_thread::sleep_for(1ms);
+    }
+    check(!fs.read_repair_pending() && fs.read_stats().repairs[0].repaired == 1, "did not move queued band");
+    check(wp && media.zones[0].wp == wp && fs.stats().referenced_pages == 20, "queued band reset before retirement");
+    check(fs.read(2, 1_MiB, queued.size()) == queued, "wrong queued data after relocation");
+    fs.drain();
+    fs.audit();
+}
+
 void direct_counts()
 {
     images disk(true, 1_MiB, 1024, {raid_layout::raid10, 4}, 4096, 256, 4, 0, false, 64_KiB);
@@ -4486,6 +4603,10 @@ void logged_direct_tests()
 {
     if (!per_request_durability)
     {
+        buffered_overwrite();
+        aliased_reference(false);
+        aliased_reference(true);
+        queued_pin();
         direct_counts();
         direct_failure();
         direct_orphan();

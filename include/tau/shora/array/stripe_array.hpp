@@ -156,7 +156,7 @@ struct array_options
     std::uint32_t readahead_streams = 16;
     std::uint64_t readahead_window = 8_MiB;
     std::uint64_t read_inflight_bytes = 64_MiB;
-    // Per member. The background worker charges one unit before every copy.
+    // Per member. The background worker charges each run before copying it.
     std::uint32_t read_repair_kib_per_second = 16384;
     std::chrono::milliseconds read_failure_window{60000};
     // Tests only: called at named points of the lock split, on the thread that reaches them, so a test
@@ -846,6 +846,7 @@ private:
         std::uint64_t generation = 0;
         std::size_t stripes = 0, cursor = 0;
         bool verifying = false;
+        std::size_t charged = 0;
         std::string last_scrubbed_index{};
         paged_index::scrub_cursor index_cursor{};
         scrub_report report{};
@@ -854,12 +855,12 @@ private:
     std::optional<maintenance_scan> maintenance_scan_;
     std::chrono::steady_clock::time_point repair_due_{};
     void start_maintenance(stripe_maintenance_kind kind, std::uint32_t rate, scrub_report initial);
-    void pace_repair(std::uint32_t kib_per_second);
+    void pace_repair(std::uint32_t kib_per_second, std::size_t stripes);
     void abandon_repair(maintenance_scan& scan);
     void install_repair(std::uint32_t index, const maintenance_scan& scan);
     bool advance_maintenance(stripe_maintenance& job, std::size_t max_bytes, bool& blocked, bool background);
     void read_damage(const zone_mapping& source, std::size_t stripe, std::uint32_t members, bool lost = false) const;
-    void copy_repair_stripe(const zone_mapping& source, maintenance_scan& scan);
+    void copy_repair_run(const zone_mapping& source, maintenance_scan& scan, std::size_t end);
     physical_geometry geometry_;
     std::uint32_t physical_zones_ = 0, unit_ = 0;
     // Defined in stripe_internal.hpp (RFC 0023 5.1).
@@ -1199,8 +1200,20 @@ private:
     struct stripe_probe
     {
         std::vector<std::uint64_t> pointers;
+        std::size_t first = 0;
+        std::vector<io::buffer> runs;
         std::uint32_t bad = 0;
         std::vector<std::uint32_t> missing;
+
+        std::uint32_t missing_mask() const
+        {
+            std::uint32_t mask = 0;
+            for (auto member : missing)
+            {
+                mask |= 1U << member;
+            }
+            return mask;
+        }
     };
 
     stripe_probe probe_zone(const zone_mapping& zone) const;
@@ -1283,15 +1296,20 @@ private:
     void close_retained_band();
     // Member zone operations go through the io queues (S1-11).
     void manage_band(const std::vector<std::shared_ptr<zoned_device>>& devices, std::uint32_t band, zone_op op);
-    // A durable write flushes each member; otherwise the caller marks the members for the next barrier
-    // once the writes completed (J1).
-    void write_stripe(
-        std::uint32_t band,
-        std::size_t stripe,
-        const std::vector<byte_buffer>& shards,
-        stripe_verification verification = stripe_verification::on_commit,
-        bool durable = true
+    // Relocation uses unowned scratch. Finish every write before the
+    // band barrier and verify every member before changing ownership.
+    std::size_t relocation_units(std::size_t budget) const;
+    stripe_probe read_run(const zone_mapping& zone, std::size_t first, std::size_t end, bool strict = false);
+    std::vector<byte_buffer> copy_run(
+        const zone_mapping& source,
+        std::size_t first,
+        std::size_t end,
+        bool require_all,
+        maintenance_scan* repair = nullptr
     );
+    void write_scratch(std::uint32_t band, std::size_t first, const std::vector<byte_buffer>& runs);
+    void flush_scratch();
+    void verify_scratch(const zone_mapping& source, std::uint32_t band, std::size_t first, std::size_t end);
     // B1 reclaim and physical finish/close reconciliation. Takes each zone's L5 briefly and claims a
     // band before resetting it, so it runs inside a foreground request without L4, or under L4.
     bool reclaim(bool one_operation = false, std::uint32_t keep_open = no_band);

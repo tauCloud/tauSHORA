@@ -275,12 +275,12 @@ std::chrono::nanoseconds stripe_array::maintenance_delay() const
     );
 }
 
-void stripe_array::pace_repair(std::uint32_t kib_per_second)
+void stripe_array::pace_repair(std::uint32_t kib_per_second, std::size_t stripes)
 {
     // No saved credit across pauses, zone changes or restarts. Charge the
-    // next unit before copying it, including the first unit of a band.
+    // next run before copying it, including the first unit of a band.
     const auto rate = std::uint64_t{kib_per_second} * 1024;
-    const auto ns = (std::uint64_t{unit_} * 1'000'000'000 + rate - 1) / rate;
+    const auto ns = (std::uint64_t{unit_} * stripes * 1'000'000'000 + rate - 1) / rate;
     repair_due_ = std::chrono::steady_clock::now() + std::chrono::nanoseconds(ns);
 }
 
@@ -292,39 +292,25 @@ void stripe_array::abandon_repair(maintenance_scan& scan)
     sync_->job_reconciled = false;
 }
 
-namespace
-{
-std::uint32_t member_mask(std::span<const std::uint32_t> missing)
-{
-    std::uint32_t mask = 0;
-    for (auto member : missing)
-    {
-        mask |= 1U << member;
-    }
-    return mask;
-}
-} // namespace
-
-void stripe_array::copy_repair_stripe(const zone_mapping& source, maintenance_scan& scan)
+void stripe_array::copy_repair_run(const zone_mapping& source, maintenance_scan& scan, std::size_t end)
 {
     // Recheck under the same pins as the write. The earlier scan only
-    // justified reserving scratch; it never authorizes a later write.
-    auto probe = probe_zone(source);
-    std::vector<byte_buffer> shards;
-    const auto stripe = scan.cursor++;
-    scrub_stripe(source, stripe, probe, scan.report, &shards);
-    if (!maintenance_ && !probe.missing.empty())
-    {
-        read_damage(source, stripe, member_mask(probe.missing));
-    }
-    if (shards.empty() || sync_->repairs.failing)
+    // justified reserving scratch. It never authorizes a later write.
+    const auto first = scan.cursor;
+    const auto runs = copy_run(source, first, end, false, &scan);
+    if (runs.empty())
     {
         abandon_repair(scan);
         return;
     }
+    scan.cursor = end;
     try
     {
-        write_stripe(scan.scratch, stripe, shards);
+        write_scratch(scan.scratch, first, runs);
+        if (end == scan.stripes)
+        {
+            flush_scratch();
+        }
     }
     catch (const error& e)
     {
@@ -334,7 +320,6 @@ void stripe_array::copy_repair_stripe(const zone_mapping& source, maintenance_sc
         {
             throw;
         }
-        // A failed readback is not damage to the mapped source.
         abandon_repair(scan);
     }
 }
@@ -441,7 +426,9 @@ bool stripe_array::advance_maintenance(stripe_maintenance& job, std::size_t max_
             sync_->job_reconciled = false;
             return false;
         }
-        const auto end = std::min(scan.stripes, scan.cursor + max_bytes / unit_);
+        const auto units =
+            job.kind == stripe_maintenance_kind::scrub && !repair ? max_bytes / unit_ : relocation_units(max_bytes);
+        const auto end = std::min(scan.stripes, scan.cursor + units);
         if (scan.scratch != no_band && !scan.verifying)
         {
             const band_pin from(bands_, source.band);
@@ -452,7 +439,9 @@ bool stripe_array::advance_maintenance(stripe_maintenance& job, std::size_t max_
                 {
                     return false;
                 }
-                copy_repair_stripe(source, scan);
+                // A caller can change its budget between steps. Never
+                // write more than the previous turn charged.
+                copy_repair_run(source, scan, std::min(end, scan.cursor + scan.charged));
                 if (scan.scratch == no_band)
                 {
                     return false;
@@ -460,13 +449,11 @@ bool stripe_array::advance_maintenance(stripe_maintenance& job, std::size_t max_
             }
             else
             {
-                for (; scan.cursor < end; ++scan.cursor)
+                write_scratch(scan.scratch, scan.cursor, copy_run(source, scan.cursor, end, true));
+                scan.cursor = end;
+                if (end == scan.stripes)
                 {
-                    write_stripe(
-                        scan.scratch,
-                        scan.cursor,
-                        physical_shards(scan.cursor, read_stripe(source, scan.cursor, true))
-                    );
+                    flush_scratch();
                 }
             }
             manage_band(devices_, scan.scratch, zone_op::close);
@@ -477,11 +464,11 @@ bool stripe_array::advance_maintenance(stripe_maintenance& job, std::size_t max_
             }
             else if (repair)
             {
-                pace_repair(job.repair_kib_per_second);
+                scan.charged = std::min(units, scan.stripes - scan.cursor);
+                pace_repair(job.repair_kib_per_second, scan.charged);
             }
             return false;
         }
-        const auto checked = band_view(source, scan.scratch != no_band ? scan.scratch : source.band);
         const bool scrub = job.kind == stripe_maintenance_kind::scrub;
         const auto scan_tree = [&]
         {
@@ -528,37 +515,39 @@ bool stripe_array::advance_maintenance(stripe_maintenance& job, std::size_t max_
             return false;
         }
         const bool reading = scan.cursor < end;
-        auto probe = scrub && reading ? probe_zone(checked) : stripe_probe{};
-        for (; scan.cursor < end; ++scan.cursor)
+        if (scan.verifying && reading)
         {
-            if (repair && scan.verifying)
+            try
             {
-                // No degraded acceptance on the destination. Its errors are
-                // not findings about live file ranges.
-                scrub_report destination;
-                scrub_stripe(checked, scan.cursor, probe, destination);
-                if (!destination.clean())
-                {
-                    abandon_repair(scan);
-                    scan.cursor = scan.stripes;
-                    return false;
-                }
+                verify_scratch(source, scan.scratch, scan.cursor, end);
+                scan.cursor = end;
             }
-            else if (scrub)
+            catch (const error& e)
             {
-                scrub_stripe(checked, scan.cursor, probe, scan.report);
+                if (!repair || (e.code != errc::corrupt && e.code != errc::io && e.code != errc::unavailable))
+                {
+                    throw;
+                }
+                // A failed readback is not damage to the mapped source.
+                abandon_repair(scan);
+                scan.cursor = scan.stripes;
+                return false;
+            }
+        }
+        else if (reading)
+        {
+            auto probe = repair ? read_run(source, scan.cursor, end) : probe_zone(source);
+            for (; scan.cursor < end; ++scan.cursor)
+            {
+                scrub_stripe(source, scan.cursor, probe, scan.report);
                 if (background && !probe.missing.empty())
                 {
-                    read_damage(source, scan.cursor, member_mask(probe.missing));
+                    read_damage(source, scan.cursor, probe.missing_mask());
                     if (sync_->repairs.failing)
                     {
                         return false;
                     }
                 }
-            }
-            else
-            {
-                (void)read_stripe(checked, scan.cursor, true);
             }
         }
         if (scan.cursor < scan.stripes)
@@ -596,7 +585,9 @@ bool stripe_array::advance_maintenance(stripe_maintenance& job, std::size_t max_
             // Count the fresh copy pass once, including any newly failed
             // source shards. The preliminary pass is still tentative.
             scan.report = previous;
-            pace_repair(job.repair_kib_per_second);
+            // Start with a single unit even at a low repair rate.
+            scan.charged = 1;
+            pace_repair(job.repair_kib_per_second, scan.charged);
             return false;
         }
         if (background)

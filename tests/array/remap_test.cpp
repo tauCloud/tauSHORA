@@ -3,7 +3,7 @@
 // spare one zone at a time, reads never wait for it, and the first write to such a zone waits for it,
 // boosted. No remap fails with no_space while a spare is reserved.
 #include "../support/cases.hpp"
-#include "../support/fixtures.hpp"
+#include "../support/v9.hpp"
 
 #include <array>
 #include <chrono>
@@ -213,65 +213,76 @@ void native_recovery_remap(unsigned layout)
     }
     // Cuts at every event of the job, and an I/O error: the durable state still assembles, holds every zone's
     // contents, and a new job completes from it.
-    std::size_t before = 0;
-    std::size_t after = 0;
-    std::vector<std::uint32_t> bands;
+    // Split each band across two writes to cut unflushed scratch between turns.
+    for (auto model : {native_rig::pointer_model::durable_at_submit, native_rig::pointer_model::follows_data})
     {
-        native_rig control(base);
-        auto a = assemble(control);
-        bands = a->zone_bands();
-        before = control.metadata.scheduler->events;
-        while (!a->step_remap())
+        native_rig seed(base);
+        seed.pointers = model;
+        std::size_t before = 0;
+        std::size_t after = 0;
+        std::vector<std::uint32_t> bands;
         {
-        }
-        after = control.metadata.scheduler->events;
-    }
-    check(after > before, "the job does I/O");
-    for (const auto fault : {fault_kind::crash_before, fault_kind::torn, fault_kind::io_error})
-    {
-        for (auto point = before; point < after; ++point)
-        {
-            native_rig cut(base);
+            native_rig control(seed);
+            auto a = assemble(control);
+            bands = a->zone_bands();
+            before = control.metadata.scheduler->events;
+            while (!a->step_remap(1024))
             {
-                auto a = assemble(cut);
-                cut.metadata.scheduler->plan = fault_plan{point, fault, 511};
-                try
+            }
+            after = control.metadata.scheduler->events;
+        }
+        check(after > before, "the job does I/O");
+        for (const auto fault :
+             {fault_kind::crash_before,
+              fault_kind::crash_after,
+              fault_kind::torn,
+              fault_kind::dropped,
+              fault_kind::io_error})
+        {
+            for (auto point = before; point < after; ++point)
+            {
+                native_rig cut(seed);
                 {
-                    while (!a->step_remap())
+                    auto a = assemble(cut);
+                    cut.metadata.scheduler->plan = fault_plan{point, fault, 511};
+                    try
+                    {
+                        while (!a->step_remap(1024))
+                        {
+                        }
+                    }
+                    catch (const power_cut_event&)
                     {
                     }
+                    catch (const error& e)
+                    {
+                        check(e.code == errc::io, "a remap fails only with the injected fault");
+                    }
                 }
-                catch (const power_cut_event&)
+                native_rig recovered(cut);
+                auto a = assemble(recovered);
+                // A zone whose install committed before the cut is on its new, aligned band and unmarked; any other
+                // is still on its old band and marked again.
+                std::vector<std::uint32_t> marked;
+                const auto now = a->zone_bands();
+                for (std::uint32_t z = 0; z < logical_zones; ++z)
+                {
+                    check(zone_data(*a, z) == committed[z], "a cut remap loses nothing");
+                    if (z < dirty_zones && now[z] == bands[z])
+                    {
+                        marked.push_back(z);
+                    }
+                }
+                check(
+                    a->remap_zones() == marked && a->pending_remaps() == marked.size(),
+                    "exactly the zones not installed before the cut wait for a remap"
+                );
+                while (!a->step_remap(1024))
                 {
                 }
-                catch (const error& e)
-                {
-                    check(e.code == errc::io, "a remap fails only with the injected fault");
-                }
+                check_remapped(*a, committed, "the job completes after a cut");
+                ++scenarios;
             }
-            native_rig recovered(cut);
-            auto a = assemble(recovered);
-            // A zone whose install committed before the cut is on its new, aligned band and unmarked; any other
-            // is still on its old band and marked again.
-            std::vector<std::uint32_t> marked;
-            const auto now = a->zone_bands();
-            for (std::uint32_t z = 0; z < logical_zones; ++z)
-            {
-                check(zone_data(*a, z) == committed[z], "a cut remap loses nothing");
-                if (z < dirty_zones && now[z] == bands[z])
-                {
-                    marked.push_back(z);
-                }
-            }
-            check(
-                a->remap_zones() == marked && a->pending_remaps() == marked.size(),
-                "exactly the zones not installed before the cut wait for a remap"
-            );
-            while (!a->step_remap())
-            {
-            }
-            check_remapped(*a, committed, "the job completes after a cut");
-            ++scenarios;
         }
     }
     std::cout << "  " << scenarios << " recovery remap cut scenarios\n";
@@ -367,7 +378,7 @@ namespace tau::shora::test
 namespace
 {
 // Wraps the rig's members so a test can make every read of them fail its CRC.
-std::vector<std::shared_ptr<native_io_counts>> wrap_reads(native_rig& rig)
+std::vector<std::shared_ptr<native_io_counts>> wrap_reads(auto& rig)
 {
     std::vector<std::shared_ptr<native_io_counts>> counts;
     for (auto& d : rig.devices)
@@ -400,11 +411,127 @@ bool fails(F&& f)
     return false;
 }
 
+// A physically full zone with its last stripe uncommitted needs recovery.
+// A logically full zone can only be moved by an explicit repair or relocation.
+void remap_commands(bool recovery)
+{
+    constexpr std::size_t stripes = 4096;
+    constexpr auto unit = 4_KiB;
+    v9_rig rig({raid_layout::raid10, 4}, 6, 64_MiB, {4096, stripes, stripes, 0, 0});
+    const auto sealed = stripes - (recovery ? 1 : 0);
+    std::uint32_t old = 0;
+    {
+        auto array = rig.create(4, unit);
+        for (std::size_t first = 0; first < sealed; first += 128)
+        {
+            array->append(0, byte_buffer(std::min<std::size_t>(128, sealed - first) * array->stripe_bytes(), 43));
+        }
+        array->close();
+        old = array->zone_bands()[0];
+    }
+    if (recovery)
+    {
+        for (auto& member : rig.devices)
+        {
+            member->write((old * stripes + sealed) * unit, byte_buffer(unit, 97));
+        }
+    }
+    rig.restart();
+    const auto counts = wrap_reads(rig);
+    auto array = rig.open();
+    check(array->pending_remaps() == (recovery ? 1U : 0U), "wrong recovery mark");
+    std::size_t writes = 0;
+    for (const auto& lane : counts)
+    {
+        *lane = {};
+        lane->before_write = [&] { ++writes; };
+        lane->trace_read = [&](std::uint64_t offset, std::size_t)
+        {
+            if (offset / (stripes * unit) != old)
+            {
+                check(
+                    std::ranges::all_of(
+                        counts,
+                        [&](const auto& member)
+                        { return member->written == sealed * unit && member->data_flushes == 1; }
+                    ),
+                    "scratch read before the band barrier"
+                );
+            }
+        };
+    }
+    if (recovery)
+    {
+        while (!array->step_remap())
+        {
+        }
+    }
+    else
+    {
+        array->repair_zone(0);
+    }
+    std::size_t reads = 0;
+    std::size_t flushes = 0;
+    std::size_t management = 0;
+    for (const auto& lane : counts)
+    {
+        lane->trace_read = {};
+        reads += lane->reads;
+        flushes += lane->data_flushes;
+        management += lane->commands;
+        check(lane->written == sealed * unit, "relocation copied beyond the sealed prefix");
+        check(lane->read == 3 * sealed * unit && lane->largest == 1_MiB, "incomplete relocation verification");
+    }
+    std::cout << sealed << " stripes, " << writes << " writes, " << reads << " reads, " << flushes << " flushes, "
+              << management << " zone commands\n";
+    check(array->zone_bands()[0] != old, "relocation did not install");
+    check(writes == 64 && reads == 192 && flushes == 4 && management <= 68, "per-stripe relocation I/O");
+    array->scrub();
+    if (recovery)
+    {
+        return;
+    }
+    // Rebalance and repairing scrub also copy to disposable scratch.
+    // Scrub charges just one stripe on the first turn, then whole runs.
+    for (auto kind : {stripe_maintenance_kind::rebalance, stripe_maintenance_kind::scrub})
+    {
+        old = array->zone_bands()[0];
+        const bool repair = kind == stripe_maintenance_kind::scrub;
+        if (repair)
+        {
+            rig.media[0]->corrupt(old * stripes * unit + 17);
+        }
+        array->begin_maintenance(kind, repair ? 1U << 20 : 0);
+        writes = 0;
+        for (const auto& lane : counts)
+        {
+            *lane = {};
+            lane->before_write = [&] { ++writes; };
+        }
+        while (array->maintenance_status())
+        {
+            std::this_thread::sleep_for(array->maintenance_delay());
+            array->step_maintenance(1_MiB);
+        }
+        check(array->zone_bands()[0] != old && writes == (repair ? 68U : 64U), "unbatched maintenance copy");
+        for (const auto& lane : counts)
+        {
+            check(
+                lane->data_flushes == 1 && lane->reads <= 65 && lane->written == sealed * unit,
+                "per-stripe maintenance I/O"
+            );
+        }
+        array->scrub();
+    }
+}
+
 using zones = std::vector<std::uint32_t>;
 } // namespace
 
 void native_recovery_remap_faults()
 {
+    remap_commands(false);
+    remap_commands(true);
     const raid_config raid5{raid_layout::raid5, 3};
     // Finding 1: a source or verify read that fails ends its zone, not the array. Reads go on, the job
     // remaps the other zones, the zone's writes and opens fail until a reset, and tick() does not throw.

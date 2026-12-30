@@ -178,6 +178,9 @@ void interrupted_copy(raid_config config, bool destination)
     check(spare != zones.end() && a->zone_bands()[0] == source, "only the first stripe is copied");
     if (destination)
     {
+        step(*a);
+        step(*a);
+        check(spare->wp == 3 * unit, "damage scratch after the band flush");
         damage(rig, static_cast<std::uint32_t>(spare - zones.begin()), 0, 1);
     }
     else
@@ -224,8 +227,8 @@ void bounded_steps(raid_config config)
             *io = {};
             if (reject)
             {
-                // Fail the immediate readback, after source verification.
-                io->before_write = [&] { io->bad_shard = true; };
+                // Corrupt only reads of the flushed destination.
+                io->trace_read = [&](auto offset, auto) { io->bad_shard = offset / band_bytes != source; };
             }
             step(*a);
             check(

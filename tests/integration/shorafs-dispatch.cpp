@@ -129,17 +129,23 @@ bool fail_member(int fd, const char* op)
 }
 
 const bool measure = std::getenv("SHORAFS_DISPATCH_PROFILE") != nullptr;
+
 // Stretch every device barrier. On a memory disk the installer would
 // otherwise finish before a second request can arrive.
-const auto barrier_delay = []() noexcept
+void delay_barrier()
 {
-    unsigned us = 0;
-    if (const auto* value = std::getenv("SHORAFS_TEST_DELAY"))
+    static const auto delay = []
     {
-        std::from_chars(value, value + std::strlen(value), us);
-    }
-    return std::chrono::microseconds(us);
-}();
+        unsigned us = 0;
+        if (const auto* value = std::getenv("SHORAFS_TEST_DELAY"))
+        {
+            std::from_chars(value, value + std::strlen(value), us);
+        }
+        return std::chrono::microseconds(us);
+    }();
+    std::this_thread::sleep_for(delay);
+}
+
 const char* const trace_leg = std::getenv("SHORAFS_TRACE_LEG");
 thread_local unsigned long long packet = 0;
 const auto leg = []() noexcept
@@ -178,11 +184,6 @@ extern "C" ssize_t dispatch_write(int, const void*, size_t, off_t) asm("__wrap_p
 extern "C" ssize_t real_write(int, const void*, size_t, off_t) asm("__real_pwrite");
 extern "C" ssize_t dispatch_fua(int, const iovec*, int, off_t, int) asm("__wrap_pwritev2");
 extern "C" ssize_t real_fua(int, const iovec*, int, off_t, int) asm("__real_pwritev2");
-
-ssize_t dispatch_write(int fd, const void* bytes, size_t size, off_t offset)
-{
-    return fail_member(fd, "write") ? -1 : real_write(fd, bytes, size, offset);
-}
 
 // The crash test arms a symlink to one member or log leg after
 // bootstrapping. Stop at its next barrier until the driver kills us.
@@ -228,10 +229,18 @@ bool wait_for_driver(int fd, const char* variable)
 }
 } // namespace
 
+ssize_t dispatch_write(int fd, const void* bytes, size_t size, off_t offset)
+{
+    // The remap test arms this before mount. Let recovery flush the
+    // certificates and stop at the first write to the spare.
+    return !wait_for_driver(fd, "SHORAFS_TEST_WRITE") || fail_member(fd, "write") ? -1
+                                                                                  : real_write(fd, bytes, size, offset);
+}
+
 // A fenced inline certificate replaces the second flush with FUA.
 ssize_t dispatch_fua(int fd, const iovec* data, int count, off_t offset, int flags)
 {
-    std::this_thread::sleep_for(barrier_delay);
+    delay_barrier();
     return !wait_for_driver(fd, "SHORAFS_TEST_BARRIER") || fail_member(fd, "fua")
                ? -1
                : real_fua(fd, data, count, offset, flags);
@@ -249,7 +258,7 @@ ssize_t dispatch_read(int fd, void* bytes, size_t size, off_t offset)
 
 int dispatch_sync(int fd)
 {
-    std::this_thread::sleep_for(barrier_delay);
+    delay_barrier();
     using tau::shora::cli::trace_wait;
     if (trace_leg)
     {

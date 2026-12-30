@@ -78,6 +78,14 @@ void logged_session::state::plan_direct(transaction& tx, std::span<const std::ui
         const auto length = std::min(end - at, (zone.capacity - (zone.wp - zone.start)) * array->block_size());
         if (length)
         {
+            // Check every span before charging the frame. The exclusive
+            // lease keeps these pointers stable until submission. Skipping
+            // a partial zone could strand the active slot funding the rest.
+            if (array->pending_remaps() && array->remap_pending(zone.logical))
+            {
+                ++space.direct_retries;
+                throw retry("direct append waiting for recovery remap");
+            }
             if (tx.direct.size() == direct_spans)
             {
                 throw retry("too many direct spans");

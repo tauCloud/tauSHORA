@@ -345,7 +345,7 @@ log_maintenance::log_maintenance(logged_mount& fs)
 bool log_maintenance::advance(std::unique_lock<std::mutex>& guard, bool& collected)
 {
     const auto s = fs_.session_.stats();
-    if (!fs_.serving_ && s.visible == s.applied)
+    if (!fs_.serving_ && s.visible == s.applied && !fs_.session_.remap_pending())
     {
         if (collected || !fs_.session_.collect())
         {

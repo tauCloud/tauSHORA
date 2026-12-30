@@ -309,17 +309,21 @@ The remap job holds only L3d and takes `state_lock_` shared for its reads, like 
 |---|---|---|---|
 | Member rebuild after replacement or repair | `step_rebuild`, in quanta | Progress published by checkpoints | RFC 0007, 0021 |
 | Maintenance: scrub and intra-group relocation (`rebalance`) | `step_maintenance`, in quanta | Completed zones and pause state in checkpoints | RFC 0009 |
-| Recovery remap | Commit thread, or `tick()` / `step_remap` in inline mode | None: recomputed at each writable assembly | RFC 0023 5.4 (S1-13) |
+| Recovery remap | Commit thread, inline `tick()` / `step_remap` or logged maintenance worker | Recomputed at each writable assembly | RFC 0023 5.4 (S1-13) |
 | Pool zone move and balance | `storage_pool` steps | Pool catalog | RFC 0010, 0019, 0022 |
 | Block segment GC | `block_volume` steps, or a deferred write | Restarts from the durable map | RFC 0006, 0015 |
 
 **Recovery remap.** A writable assembly marks every non-full zone whose band some member holds at a
-pointer other than `sealed × unit`, or has finished. The remap job copies one marked zone at a time
-into a spare band, in quanta of `max_bytes` per member (default 1 MiB, rebuild's budget), verifies the
-copy, installs the new band and commits it at once, then reclaims the old band. Reads continue from
-the old band. A write to a marked zone boosts it to the front and waits. A copy that cannot read the
-old band or verify the spare fails only that zone. The job is not persistent and has no journal entry
-of its own.
+pointer other than `sealed × unit`, or has finished. The job copies one marked zone at a time to a
+spare. Each step copies or verifies at most 1 MiB per member in whole stripes. After the last write
+it flushes each member once, then rereads both bands in runs. Only a verified spare can be installed.
+The job commits the mapping before reclaiming the old band. A copy or verification failure fails
+only that zone. Reads continue from the old band.
+
+A native write to a marked zone boosts it and waits. A logged direct write checks every destination
+before admission and retries after a worker turn. The worker runs even with an empty log and drops
+the request guard for each step. In the [RAID10 recovery test](shorafs-logged.md#recovery-remap)
+the copy and verification took 328 member commands, down from 98,348.
 
 A pool move or balance step flushes the source group before the catalog freezes the zone and the
 destination before the catalog points to it. Block GC on a pool flushes the pool before it resets a

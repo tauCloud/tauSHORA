@@ -420,6 +420,18 @@ Each zone's band is then compared with the member write pointers:
   background remap (S1-13). The remap copies the verified data to a spare band before the zone takes
   writes again. Reads go on from the old band meanwhile.
 
+Recovery remap, explicit zone repair, rebalance and sealed-band repair
+all write unowned scratch. No partial copy cursor survives. A cut during
+the writes or the band flush leaves the old owner in force. Reuse starts
+by resetting stale scratch. Each member flush must finish before readback.
+The [RAID10 recovery test](shorafs-logged.md#recovery-remap) reduced data
+flushes from 16,380 to four. Rebuild still flushes each run on the assigned
+replacement member, whose verified prefix can be reused after restart.
+
+A simulator test cuts the remap during writes, flush and installation.
+It checks replay on 4,608 RAID10, RAID5 and RAID6 images, both at log
+genesis and with a protected suffix and a concurrent sync.
+
 A writable assembly then writes one recovery checkpoint before it accepts requests. A crash during it
 replays the same journal again. Repeated recovery gives the same state.
 
@@ -508,8 +520,9 @@ Reconstruction must agree with all surviving mirrors or parity and the stored
 CRC of every re-encoded shard. A stripe without a verified reconstruction
 leaves the whole source band mapped.
 
-The copy goes sequentially to a spare band. Each durable member write and
-readback precedes a separate verification pass. The normal checkpoint drains
+After the band flush, verification rereads the source and every spare
+shard. It checks the CRCs, requires all destination shards and compares
+the decoded stripes. The normal checkpoint drains
 data before certifying the new mapping and scrub progress together. A cut
 before publication leaves the source authoritative and scratch disposable.
 During publication recovery selects the old or the new checkpoint. Only the

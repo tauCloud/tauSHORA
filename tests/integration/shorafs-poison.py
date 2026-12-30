@@ -149,13 +149,15 @@ def packets(daemon, fail, cached, eof):
             expected = errno.EIO if fail and op != 38 else 0
             require(error == expected, f"shutdown opcode {op} returned {error}, expected {expected}")
 
+    # Linux closes the connection or sends DESTROY after its last caller
+    # has returned. On EOF libfuse drops a packet that a worker has read
+    # but not started.
+    settle()
     if eof:
         daemon.stdin.close()
     else:
         # DESTROY must terminate the loop even if other receivers still
         # have an open connection. Do not give them EOF or send a signal.
-        # Linux sends it after its last caller has returned.
-        settle()
         wire.send(38, 0)
     settle()
     result = daemon.wait(timeout=TIMEOUT)

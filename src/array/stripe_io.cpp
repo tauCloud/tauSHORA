@@ -78,12 +78,24 @@ byte_buffer stripe_array::read_stripe(
         if (!shards[i] && devices_[i] && i != exclude && (require_all || !pending_target(index, i))
             && (!probe || probe->pointers.empty() || probe->pointers[i] >= checked_mul(stripe + 1, unit_)))
         {
+            if (probe && !probe->runs.empty() && probe->runs[i].size())
+            {
+                const auto shard = probe->runs[i].span().subspan((stripe - probe->first) * unit_, unit_);
+                if (crc32c(shard) == sums[i])
+                {
+                    shards[i].emplace(shard.begin(), shard.end());
+                }
+                continue;
+            }
             bytes[i] = io::buffer(unit_);
             batch.add_read(engine.queue_for(devices_[i]), offset, bytes[i].span());
             slots.push_back(i);
         }
     }
-    batch.run_each();
+    if (!slots.empty())
+    {
+        batch.run_each();
+    }
     for (std::size_t j = 0; j < slots.size(); ++j)
     {
         const auto& result = batch.result(j);
@@ -123,29 +135,140 @@ byte_buffer stripe_array::read_stripe(
     return decode_shards(store_.config(), shards, static_cast<std::size_t>(stripe_bytes()));
 }
 
-void stripe_array::write_stripe(
-    std::uint32_t band,
-    std::size_t stripe,
-    const std::vector<byte_buffer>& shards,
-    stripe_verification verification,
-    bool durable
+std::size_t stripe_array::relocation_units(std::size_t budget) const
+{
+    return std::max<std::size_t>(1, std::min({budget, max_io, max_member_run, member_transfer}) / unit_);
+}
+
+// Read the physical prefix directly, bypassing the stripe cache. A failed
+// source run falls back to individual reads: different stripes can have
+// erasures on different members. Never retry a failed scratch read as good.
+stripe_array::stripe_probe stripe_array::read_run(
+    const zone_mapping& zone,
+    std::size_t first,
+    std::size_t end,
+    bool strict
 )
 {
-    auto offset = checked_add(
-        checked_mul(band, checked_mul(geometry_.zone_blocks, geometry_.block_size)),
-        checked_mul(stripe, unit_)
+    auto probe = probe_zone(zone);
+    probe.first = first;
+    probe.runs.resize(devices_.size());
+    const auto offset = checked_add(
+        checked_mul(zone.band, checked_mul(geometry_.zone_blocks, geometry_.block_size)),
+        checked_mul(first, unit_)
     );
-    member_phase(
-        devices_,
-        [&](zoned_device& dev, std::size_t i)
+    io::batch batch(store_.io());
+    std::vector<std::uint32_t> slots;
+    for (std::uint32_t i = 0; i < devices_.size(); ++i)
+    {
+        const auto stop = std::min<std::size_t>(end, probe.pointers[i] / unit_);
+        if (stop > first && (strict || !pending_target(zone.logical, i)))
         {
-            dev.write_run(offset, shards[i], durable);
-            if (verification == stripe_verification::on_commit)
+            probe.runs[i] = io::buffer((stop - first) * unit_);
+            batch.add_read(store_.io().queue_for(devices_[i]), offset, probe.runs[i].span());
+            slots.push_back(i);
+        }
+    }
+    batch.run_each();
+    for (std::size_t j = 0; j < slots.size(); ++j)
+    {
+        const auto& result = batch.result(j);
+        if (!result)
+        {
+            if (strict || (result.code() != errc::io && result.code() != errc::unavailable))
             {
-                dev.verify_run(offset, shards[i]);
+                throw error(result.code(), result.message());
+            }
+            probe.runs[slots[j]] = {};
+        }
+    }
+    return probe;
+}
+
+std::vector<byte_buffer> stripe_array::copy_run(
+    const zone_mapping& source,
+    std::size_t first,
+    std::size_t end,
+    bool require_all,
+    maintenance_scan* repair
+)
+{
+    auto probe = read_run(source, first, end, require_all);
+    std::vector<byte_buffer> runs(devices_.size());
+    for (auto& run : runs)
+    {
+        run.reserve((end - first) * unit_);
+    }
+    for (auto stripe = first; stripe < end; ++stripe)
+    {
+        std::vector<byte_buffer> shards;
+        if (repair)
+        {
+            scrub_stripe(source, stripe, probe, repair->report, &shards);
+            if (!maintenance_ && !probe.missing.empty())
+            {
+                read_damage(source, stripe, probe.missing_mask());
+            }
+            if (shards.empty() || sync_->repairs.failing)
+            {
+                repair->cursor = stripe + 1;
+                return {};
             }
         }
+        else
+        {
+            const auto sums = stripe_checksums(source, stripe);
+            const auto bytes = read_stripe(source, stripe, require_all, UINT32_MAX, sums, {}, &probe);
+            shards = physical_shards(stripe, bytes);
+            for (std::size_t i = 0; i < shards.size(); ++i)
+            {
+                require(crc32c(shards[i]) == sums[i], errc::corrupt, "native relocation checksum mismatch");
+            }
+        }
+        for (std::size_t i = 0; i < runs.size(); ++i)
+        {
+            runs[i].insert(runs[i].end(), shards[i].begin(), shards[i].end());
+        }
+    }
+    return runs;
+}
+
+void stripe_array::write_scratch(std::uint32_t band, std::size_t first, const std::vector<byte_buffer>& runs)
+{
+    const auto offset = checked_add(
+        checked_mul(band, checked_mul(geometry_.zone_blocks, geometry_.block_size)),
+        checked_mul(first, unit_)
     );
+    member_phase(devices_, [&](zoned_device& dev, std::size_t i) { dev.write_run(offset, runs[i], false); });
+}
+
+void stripe_array::flush_scratch()
+{
+    // No cursor or mapping can survive a cut before this barrier.
+    // Leave ordinary dirty marks alone, including concurrent writes.
+    io::batch batch(store_.io());
+    for (auto& member : devices_)
+    {
+        batch.add(store_.io().queue_for(member), io::opcode::flush);
+    }
+    batch.run();
+}
+
+void stripe_array::verify_scratch(const zone_mapping& source, std::uint32_t band, std::size_t first, std::size_t end)
+{
+    const auto copy = band_view(source, band);
+    auto from = read_run(source, first, end);
+    auto to = read_run(copy, first, end, true);
+    for (auto stripe = first; stripe < end; ++stripe)
+    {
+        const auto sums = stripe_checksums(source, stripe);
+        require(
+            read_stripe(copy, stripe, true, UINT32_MAX, sums, {}, &to)
+                == read_stripe(source, stripe, false, UINT32_MAX, sums, {}, &from),
+            errc::corrupt,
+            "native remap verification failed"
+        );
+    }
 }
 
 void stripe_array::close_retained_band()
@@ -439,18 +562,16 @@ void stripe_array::remap(std::uint32_t index, std::unique_lock<ranked_shared_mut
         const band_pin source(bands_, band);
         const band_pin target(bands_, spare);
         reset_stale(spare);
-        for (std::size_t stripe = 0; stripe < stripe_count(original); ++stripe)
+        const auto units = relocation_units(max_io);
+        const auto count = stripe_count(original);
+        for (std::size_t first = 0; first < count; first += units)
         {
-            write_stripe(spare, stripe, physical_shards(stripe, read_stripe(original, stripe)));
+            write_scratch(spare, first, copy_run(original, first, std::min(count, first + units), false));
         }
-        const auto copy = band_view(original, spare);
-        for (std::size_t stripe = 0; stripe < stripe_count(original); ++stripe)
+        flush_scratch();
+        for (std::size_t first = 0; first < count; first += units)
         {
-            require(
-                read_stripe(copy, stripe, true) == read_stripe(original, stripe),
-                errc::corrupt,
-                "native remap verification failed"
-            );
+            verify_scratch(original, spare, first, std::min(count, first + units));
         }
         manage_band(devices_, spare, zone_op::close);
     }

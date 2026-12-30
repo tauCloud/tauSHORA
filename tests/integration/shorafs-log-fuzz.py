@@ -228,7 +228,7 @@ class Run:
         cli = binary / "shora"
         for path in self.members:
             self.command(cli, "native-member-create", path, setup["zone_mib"], 16, 64, 4096)
-        self.command(cli, "native-array-create", setup["layout"], "test", setup["zones"] + 2, "--format", 9,
+        self.command(cli, "native-array-create", setup["layout"], "test", setup["bands"], "--format", 9,
                      "--stripe-unit-kib", setup["unit"], *self.members)
         self.command(cli, "native-volume-create", "files", setup["zones"], *self.members)
         self.command(binary / "shorafs", "mkfs", "files", "--format", 3, "--metadata-pages", 1024, *self.members)
@@ -770,6 +770,7 @@ def configure(rng):
     return dict(layout=rng.choice(("raid10", "raid10", "raid5", "raid6", "raid0")), legs=rng.choice((1, 2)),
                 unit=rng.choice((4, 64)), zone_mib=rng.choice((2, 4)) if fill else 16,
                 log=rng.choice((4, 4, 8, 16)) << 20, zones=rng.choice((4, 6, 10)), fill=fill,
+                bands=rng.choice((12, 14, 15)),  # of 16, so one to four are spare
                 delay=rng.choice((0, 0, 300, 2000)), options=options)
 
 
