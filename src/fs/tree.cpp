@@ -1127,7 +1127,9 @@ std::optional<std::uint64_t> shora_fs::seek(std::uint64_t ino, std::uint64_t off
 std::function<void()> shora_fs::prepare_read_hint(std::uint64_t ino, std::uint64_t offset, std::size_t length) const
 try
 {
-    if (version_ != 3 || !writable_ || enrolling_ || job_failed_ || stop_waiters_ || length != page || offset % page
+    // Formats 3 and 4 share the live extent tree. History views have
+    // their own selection and loss checks and never prepare these hints.
+    if (version_ < 3 || !writable_ || enrolling_ || job_failed_ || stop_waiters_ || length != page || offset % page
         || (ino == append_ino_ && !appending_.empty()) || (stage_ && stage_->dirty.contains({ino, offset})))
     {
         return {};

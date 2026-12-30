@@ -34,7 +34,8 @@ struct fixture
         array_options options = threaded(),
         raid_layout layout = raid_layout::raid10,
         std::uint32_t block = 4096,
-        std::uint32_t version = 3
+        std::uint32_t version = 3,
+        const byte_buffer& data = byte_buffer(512_KiB, 13)
     )
         : rig({layout, 4}, 16, 64_MiB, {block, 256_KiB / block, 256_KiB / block, 0, 0})
         , array(rig.create(12, unit, std::move(options)))
@@ -43,7 +44,7 @@ struct fixture
         mount = std::make_unique<shora_fs>(*array, "files", mode::format, 384, version);
         mount->configure_cache(0, false);
         ino = mount->create("file").ino;
-        mount->write(ino, 0, byte_buffer(512_KiB, 13));
+        mount->write(ino, 0, data);
         mount->sync();
     }
 
@@ -256,11 +257,11 @@ void damaged_shard(bool recoverable)
     }
 }
 
-void invalid_proof(bool retain = false)
+void invalid_proof(unsigned version, bool retain = false)
 {
     auto options = threaded();
     options.retain_read_hints = retain;
-    fixture r(options);
+    fixture r(options, raid_layout::raid10, 4096, version);
     r.mount.reset();
     // Preserve both native data and its CRC. Modify only a file checksum
     // checkpoint, with the metadata slot's outer checksum recomputed.
@@ -333,7 +334,153 @@ void job_changes()
     );
 }
 
-void gc_race()
+byte_buffer numbered_pages()
+{
+    byte_buffer bytes(512_KiB);
+    for (std::size_t i = 0; i < bytes.size(); i += page)
+    {
+        std::fill_n(bytes.data() + i, page, static_cast<std::uint8_t>(i / page + 1));
+    }
+    return bytes;
+}
+
+// Pause a fill after the native snapshot, before member I/O. The
+// only unlocked work is the returned task. The file read always runs
+// against the model at the second admission.
+enum class change
+{
+    overwrite,
+    truncate,
+    relocate,
+    replace
+};
+
+void race(unsigned version, change action)
+{
+    std::promise<void> started;
+    std::promise<void> release;
+    auto go = release.get_future();
+    std::atomic<bool> armed{};
+    auto options = threaded();
+    options.retain_single_shards = true;
+    options.test_hook = [&](const char* point, auto)
+    {
+        if (std::string_view(point) == "read.issued" && armed.exchange(false))
+        {
+            started.set_value();
+            go.wait_for(30s);
+        }
+        return false;
+    };
+    const auto original = numbered_pages();
+    fixture r(options, raid_layout::raid10, 4096, version, original);
+    auto& fs = *r.mount;
+    const auto ino = r.ino;
+    auto model = original;
+    std::uint64_t point = 0;
+    std::uint64_t keep = 0;
+    if (version == 4)
+    {
+        point = fs.sample(1).id;
+        keep = fs.keep(point, ino).kept.value().id;
+    }
+    fs.configure_cache(2 * page, false);
+    constexpr auto at = 4 * unit;
+    auto delayed = r.hint(6 * unit);
+    auto task = r.hint(at);
+    check(task && delayed, "live file ineligible with a history point");
+    armed = true;
+    auto pending = std::async(std::launch::async, std::move(task));
+    check(started.get_future().wait_for(10s) == std::future_status::ready, "read did not take a snapshot");
+    const bool replace = action == change::replace;
+    if (action == change::overwrite || action == change::truncate)
+    {
+        if (action == change::overwrite)
+        {
+            fs.write(ino, at, byte_buffer(page, 42));
+            std::fill_n(model.begin() + at, page, 42);
+        }
+        else
+        {
+            fs.truncate(ino, at + 19);
+            model.resize(at + 19);
+        }
+        fs.cache_file(ino, select::pin, at, std::min(page, model.size() - at));
+        release.set_value();
+        pending.get();
+        check(!r.hint(at) && fs.cache_stats().pinned_bytes == page, "missed pin during unlocked fill");
+    }
+    else
+    {
+        const auto bands = r.array->zone_bands();
+        std::promise<void> entering;
+        if (replace)
+        {
+            r.rig.add_replacement(0);
+        }
+        auto job = std::async(
+            std::launch::async,
+            [&]
+            {
+                entering.set_value();
+                if (replace)
+                {
+                    fs_jobs(fs).begin_replacement(r.rig.replacements);
+                }
+                else
+                {
+                    r.array->begin_maintenance(stripe_maintenance_kind::rebalance);
+                }
+            }
+        );
+        entering.get_future().wait();
+        const bool waited = job.wait_for(25ms) != std::future_status::ready;
+        release.set_value();
+        pending.get();
+        job.get();
+        check(waited && !r.hint(2 * unit), "job raced past an admitted reader");
+        for (unsigned i = 0; !(replace ? fs_jobs(fs).step() : r.array->step_maintenance()); ++i)
+        {
+            check(i < 128, "job failed to finish");
+        }
+        check(replace ? r.array->redundancy_restored() : bands != r.array->zone_bands(), "job did not move data");
+        const auto reads = r.array->read_stats().member_reads;
+        delayed();
+        check(reads == r.array->read_stats().member_reads, "hint crossed a band or membership change");
+    }
+    auto verify = [&](const shora_fs& current)
+    {
+        check(
+            std::ranges::equal(
+                current.read(ino, at, page),
+                std::span(model).subspan(at, std::min(page, model.size() - at))
+            ),
+            "stale point read"
+        );
+        check(current.read(ino, 0, SIZE_MAX) == model, "live bytes after racing fill");
+        if (version == 4)
+        {
+            check(
+                current.open_point(point).read(ino, 0, SIZE_MAX) == original
+                    && current.open_keep(keep).read(ino, 0, SIZE_MAX) == original,
+                "history selected live bytes"
+            );
+        }
+    };
+    verify(fs);
+    fs.cache_file(ino, select::drop);
+    verify(fs);
+    fs.sync();
+    auto restart = r.rig.fork(power_cut_policy::drop_all);
+    if (replace)
+    {
+        restart.restart({0});
+    }
+    auto array = restart.open(false);
+    verify(shora_fs(*array, "files", mode::check));
+}
+
+void gc_race(unsigned version, std::size_t overwritten)
 {
     std::promise<void> started;
     std::promise<void> release;
@@ -350,8 +497,10 @@ void gc_race()
         }
         return false;
     };
-    fixture r(options);
+    auto model = numbered_pages();
+    fixture r(options, raid_layout::raid10, 4096, version, model);
     auto& fs = *r.mount;
+    const auto point = version == 4 ? fs.sample(1).id : 0;
     auto late = r.hint(2 * unit);
     auto busy = r.hint(unit);
     armed = true;
@@ -359,7 +508,8 @@ void gc_race()
     check(started.get_future().wait_for(5s) == std::future_status::ready, "hint failed to start");
     busy();
     check(r.array->read_stats().prefetch_dropped == 1, "over-budget hint issued");
-    fs.write(r.ino, 0, byte_buffer(512_KiB, 27));
+    std::fill_n(model.begin(), overwritten, 211);
+    fs.write(r.ino, 0, std::span(model).first(overwritten));
     fs.sync();
     // Batch reset drains active native operations. The hint finishes
     // without needing to reacquire the owner held by this collection.
@@ -380,12 +530,25 @@ void gc_race()
     auto before = r.array->read_stats();
     late();
     check(r.array->read_stats().member_reads == before.member_reads, "hint read recycled zone");
-    check(fs.read(r.ino, 0, page) == byte_buffer(page, 27), "stale bytes across reset");
+    check(fs.stats().relocated >= model.size() - overwritten && fs.stats().resets, "GC missed the live suffix");
+    check(fs.read(r.ino, 0, SIZE_MAX) == model, "stale bytes across reset");
+    if (point)
+    {
+        auto old = fs.open_point(point);
+        rejects([&] { old.read(r.ino, 0, page); });
+        if (overwritten < model.size())
+        {
+            check(
+                std::ranges::equal(old.read(r.ino, overwritten, page), std::span(model).subspan(overwritten, page)),
+                "lost live historical suffix"
+            );
+        }
+    }
     fs.sync();
     auto restart = r.rig.fork(power_cut_policy::drop_all);
     auto array = restart.open();
     shora_fs reader(*array, "files", mode::check);
-    check(reader.read(r.ino, 0, 512_KiB) == byte_buffer(512_KiB, 27), "GC race changed recovered payload");
+    check(reader.read(r.ino, 0, 512_KiB) == model, "GC race changed recovered payload");
 }
 
 void full_proof_reuse()
@@ -566,11 +729,19 @@ void shorafs_read_hint_tests()
     damaged_shard(true);
     damaged_shard(false);
     full_proof_reuse();
-    invalid_proof();
-    invalid_proof(true);
+    invalid_proof(3, true);
     join(outcome::warm, true);
     job_changes();
-    gc_race();
+    for (auto version : {3U, 4U})
+    {
+        invalid_proof(version);
+        gc_race(version, 512_KiB);
+        gc_race(version, 384_KiB);
+        for (auto action : {change::overwrite, change::truncate, change::relocate, change::replace})
+        {
+            race(version, action);
+        }
+    }
     packed_pages();
     for (auto result : {outcome::warm, outcome::fail, outcome::cut, outcome::stopping})
     {

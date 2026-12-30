@@ -1009,7 +1009,10 @@ struct stripe_array::read_state
     struct stream
     {
         std::uint64_t next = UINT64_MAX, ahead = 0, window = 0, used = 0, first = UINT64_MAX, issued = 0;
-        std::uint32_t run = 0;
+        // Large mirror reads track the last 32 aligned requests behind
+        // the greatest demand end (bit zero), including late arrivals.
+        std::uint64_t step = 0;
+        std::uint32_t run = 0, recent = 0;
     };
 
     read_state(const array_options& options, std::size_t unit, std::uint32_t members);
@@ -1030,6 +1033,7 @@ struct stripe_array::read_state
     );
     void forget(std::uint32_t zone);
     void clear();
+    std::vector<stream>::iterator track_scan(std::uint64_t start, std::uint64_t end, std::uint64_t bound);
     // Records a read of array bytes [start, end) and returns the array bytes to read ahead, below `bound`
     // (the zone's sealed end); empty when none. They are charged to `inflight`, or dropped over its budget.
     // Divide half the cache among tracked streams. RAID10 counts only recent sequential streams

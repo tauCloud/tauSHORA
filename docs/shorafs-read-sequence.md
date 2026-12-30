@@ -10,7 +10,11 @@ For example, the ordered pairs 1, 0, 3, 2, 5, 4 never look like a long
 forward stream if the reader only checks the end of the last request.
 Independent short windows can read the same shards twice.
 
-For whole sealed stripes of a RAID10 stream, the reader now remembers
+The paired results below describe the contiguous-run detector. See
+[queued scans](shorafs-stage-io.md#queued-scans) for the subsequent
+large-request policy.
+
+For whole sealed stripes of a RAID10 stream, this detector remembers
 the start of a contiguous run and the last actual demand end. Filling
 a gap can join a recent right-hand fragment. A prepend alone cannot
 train a forward stream. An unresolved nearby fragment defers refill.
@@ -42,6 +46,11 @@ shuffle reduced byte traffic with a 2% increase in commands. The
 job. They do not establish individual request order or explain the
 multi-second latencies. The probe excludes FUSE and drive timing.
 
+The [queued scan policy](shorafs-stage-io.md#queued-scans) on the
+same 1 MiB traces averaged 138.2 commands within four and 206.6
+within sixteen. Each trace read 256 MiB. Reverse and all ten random
+permutations issued 512 commands each with no prefetches.
+
 ## Replay
 
 Build `shora_fs_read_sequence` with benchmarks enabled. The
@@ -53,7 +62,6 @@ Other standard library implementations can generate a different
 permutation from the same seed.
 
 ```sh
-xmake build shora_fs_read_sequence
-build/linux/x86_64/release/shora_fs_read_sequence > local/read-sequence.csv
-sed -n '1s/^variant,//p;s/^after,//p' benchmarks/results/s6-read-sequence.csv | cmp - local/read-sequence.csv
+xmake -P . -j 4 shora_fs_read_sequence
+"$bin/shora_fs_read_sequence"
 ```

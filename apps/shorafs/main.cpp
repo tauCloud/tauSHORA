@@ -64,6 +64,8 @@ struct session_state
     cli::fair_requests* fair = nullptr;
     cli::request_stats* stats = nullptr;
     bool parallel_reads = false;
+    bool queued_only = false;
+    std::atomic<unsigned> readers{};
     std::uint64_t handle = 0;
     bool trace = false;
     bool kernel_cache = false;
@@ -285,7 +287,8 @@ void callbacks<State>::request(fuse_req_t req, F fn, bool writes, interruption p
         state.fs.require_live();
         if constexpr (op == cli::request_op::read && !State::logged)
         {
-            if (state.parallel_reads && range.offset >= 0 && range.length == 4_KiB)
+            if (state.parallel_reads && range.offset >= 0 && range.length == 4_KiB
+                && (!state.queued_only || state.readers.load(std::memory_order_relaxed) > 1))
             {
                 if (interrupted())
                 {
@@ -1203,6 +1206,23 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
     };
     ops.read = [](fuse_req_t req, fuse_ino_t ino, size_t n, off_t off, fuse_file_info* fi)
     {
+        // Count callbacks waiting for admission too. An isolated request
+        // on the automatic path need not walk the tree twice.
+        auto& mount = *static_cast<mount_state*>(fuse_req_userdata(req));
+        bool counted = mount.queued_only && n == 4_KiB;
+        if (counted)
+        {
+            mount.readers.fetch_add(1, std::memory_order_relaxed);
+        }
+        // A depth-one issuer may submit its next read as soon as the
+        // reply reaches the pipe, before this callback returns.
+        const auto done = [&]
+        {
+            if (std::exchange(counted, false))
+            {
+                mount.readers.fetch_sub(1, std::memory_order_relaxed);
+            }
+        };
         request<cli::request_op::read>(
             req,
             [&](mount_state& state, auto reject)
@@ -1221,6 +1241,7 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
                     [&](std::span<const std::uint8_t> bytes)
                     {
                         state.fs.touch_access(ino);
+                        done();
                         result = fuse_reply_buf(req, reinterpret_cast<const char*>(bytes.data()), bytes.size());
                     }
                 );
@@ -1230,6 +1251,7 @@ fuse_lowlevel_ops callbacks<State>::operations(bool plus)
             interruption::allowed,
             {ino, off, n}
         );
+        done(); // Includes failures and interrupted admission.
     };
     ops.write = [](fuse_req_t req, fuse_ino_t ino, const char* buf, size_t n, off_t off, fuse_file_info* fi)
     {
@@ -1604,6 +1626,7 @@ struct frontend_options
     bool fuse_debug = false;
     bool trace = false;
     bool parallel_reads = false;
+    bool queued_only = false;
     bool retain_read_hints = false;
     bool bounded = false;
     bool nearby_mirror_reads = false;
@@ -1697,6 +1720,7 @@ fs_read_ahead::statistics serve(
     state.fair = options.fair.get();
     state.stats = options.stats.get();
     state.parallel_reads = options.parallel_reads;
+    state.queued_only = options.queued_only;
     std::optional<cli::fs_admin> service;
     if constexpr (!mount_state::logged)
     {
@@ -1843,7 +1867,7 @@ fs_read_ahead::statistics serve(
             throw;
         }
         state.session = session.get();
-        // Only reception and dispatch overlap. Filesystem operations and
+        // Native cache fills can overlap. Filesystem operations and
         // trace samples still run under the maintenance guard.
 #if FUSE_VERSION >= 312
         result = pool ? fuse_session_loop_mt(session.get(), pool.get()) : fuse_session_loop(session.get());
@@ -1912,6 +1936,7 @@ int main(int argc, char** argv)
         file_writeback_options writeback;
         std::vector<std::string> logs;
         bool drain_log = false;
+        bool no_parallel = false;
         std::string tier;
         std::string scratch;
         std::uint64_t scratch_bytes = 0;
@@ -2168,10 +2193,11 @@ int main(int argc, char** argv)
                 require(!frontend.join_raid6_reads, errc::invalid, "duplicate --join-raid6-reads");
                 frontend.join_raid6_reads = true;
             }
-            else if (op == "mount" && option == "--parallel-reads")
+            else if (op == "mount" && (option == "--parallel-reads" || option == "--no-parallel-reads"))
             {
-                require(!frontend.parallel_reads, errc::invalid, "duplicate --parallel-reads");
-                frontend.parallel_reads = true;
+                require(!frontend.parallel_reads && !no_parallel, errc::invalid, "duplicate parallel read policy");
+                no_parallel = option == "--no-parallel-reads";
+                frontend.parallel_reads = !no_parallel;
             }
             else if (op == "mount" && option == "--retain-read-hints")
             {
@@ -2292,8 +2318,10 @@ int main(int argc, char** argv)
             errc::invalid,
             "--join-raid6-reads requires the stripe cache"
         );
+        const bool can_overlap =
+            op == "mount" && frontend.workers > 1 && !frontend.read_ahead && !no_stripes && !read_only;
         require(
-            !frontend.parallel_reads || (frontend.workers > 1 && !frontend.read_ahead && !no_stripes && !read_only),
+            !frontend.parallel_reads || can_overlap,
             errc::invalid,
             "--parallel-reads requires a writable mount, multiple workers, stripe cache and no --read-ahead"
         );
@@ -2366,7 +2394,8 @@ int main(int argc, char** argv)
             "[--member-stats] [--workers N] "
             "[--fuse-uring-depth "
             "N] "
-            "[--fair-requests|--adaptive-requests] [--read-ahead BYTES|--parallel-reads [--retain-read-hints]] "
+            "[--fair-requests|--adaptive-requests] [--read-ahead BYTES|--parallel-reads "
+            "[--retain-read-hints]|--no-parallel-reads] "
             "[--no-stripe-cache | [--stripe-cache-bytes N] [--read-inflight-bytes N] [--readahead-window N]] "
             "[--nearby-mirror-reads|--join-raid6-reads] MEMBERS..."
         );
@@ -2389,7 +2418,7 @@ int main(int argc, char** argv)
                 "--write-log excludes staging, external tiers and native write scheduling"
             );
             require(
-                !frontend.bounded && !frontend.parallel_reads && !frontend.nearby_mirror_reads
+                !frontend.bounded && !frontend.parallel_reads && !no_parallel && !frontend.nearby_mirror_reads
                     && !frontend.join_raid6_reads && !index_pages && !split_bytes && !no_stripes && !native_reads
                     && !frontend.members && frontend.admin.empty(),
                 errc::invalid,
@@ -2445,9 +2474,16 @@ int main(int argc, char** argv)
             require(header.string() == "shoraFS", errc::corrupt, "missing shoraFS header");
             const auto version = header.u32();
             require(version >= 1 && version <= 4, errc::unsupported, "unknown shoraFS format");
-            // A short file read can consume an entire checksum interval.
-            // Point hints already have their own retention policy.
-            options.retain_single_shards = version >= 3 && writable && op == "mount" && !frontend.parallel_reads;
+            // A short file read can consume an entire checksum interval,
+            // including when it follows a speculative fill.
+            options.retain_single_shards = version >= 3 && writable && op == "mount";
+            require(!frontend.parallel_reads || version >= 3, errc::invalid, "--parallel-reads requires Format 3 or 4");
+            if (!frontend.parallel_reads && !no_parallel && can_overlap && version >= 3)
+            {
+                const auto unit = source.stripe_bytes() / source.group_info().config.data_members();
+                frontend.queued_only = options.stripe_cache_bytes >= unit && options.read_inflight_bytes >= unit;
+                frontend.parallel_reads = frontend.queued_only;
+            }
             // Large file-backed rings can coalesce more index keys
             // before write admission forces a synchronous commit. Leave
             // at least half the ring for framing and previous groups.
@@ -2475,7 +2511,6 @@ int main(int argc, char** argv)
                 errc::invalid,
                 "--nearby-mirror-reads requires Format 3 on RAID10"
             );
-            require(!frontend.parallel_reads || version == 3, errc::invalid, "--parallel-reads requires Format 3");
             require(
                 !frontend.join_raid6_reads
                     || (version == 3 && source.format_version() == 9

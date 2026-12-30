@@ -79,7 +79,7 @@ awaiting completion. Both formats gave the same counts.
 
 | Demand | Useful | HDD bytes | Commands on 0,1,2,3 | Size in KiB | Peak per disk / array |
 |---|---:|---:|---|---:|---:|
-| Scan 1 MiB, both | 64 MiB | 64 MiB | 15,15,8,8 | 512–2048 | 2 / 8 |
+| Scan 1 MiB, now | 64 MiB | 64 MiB | 12,12,7,7 | 512–2048 | 3 / 10 |
 | Scan 128 KiB, both | 64 MiB | 64 MiB | 13,13,13,13 | 64–2048 | 2 / 8 |
 | Scan 4 KiB, before | 64 MiB | 1 GiB | 3843,3905,3904,3842 | 64–512 | 1 / 2 |
 | Scan 4 KiB, now | 64 MiB | 64 MiB | 14,11,9,12 | 64–2048 | 1 / 4 |
@@ -98,11 +98,41 @@ verified shard and repeated probes leave the last cursor alone.
 The file proof still checks 1 GiB
 in memory for the page scan. Reuse competes with other cache entries.
 
-Large scans wait for each batch including speculative reads. The default
-single worker and the guard serialize independent misses even with
-many clients. Extra workers alone still take the guard. Format 3 offers
-[unlocked hints](shorafs-parallel-reads.md). These counts cannot assign
-a hardware throughput or latency gap to any one cause.
+With four workers, [unlocked fills](shorafs-parallel-reads.md) let
+four different member queues reach a barrier together on 32 distinct
+cold 4 KiB reads. The serial control reached one. Both formats used
+32 commands of 64 KiB each. At depth one, both policies used 32 for
+distinct reads and 16 for adjacent pairs.
+
+## Queued scans
+
+The test keeps 16 requests of 1 MiB pending over 256 MiB. Four workers
+choose among the oldest four in guard order (seed 620). Format 3 uses
+both stages, a clean tier, 64 MiB split cache and default native budgets.
+Replay member submissions through the [timing model](../src/device/timed.cpp)
+and wait at each batch boundary. Idle time is model elapsed minus disk
+busy time. Counts are per disk. Pairs are 0/2 and 1/3.
+
+| Disk | Commands | MiB | KiB per command | Peak depth | Model seeks | Model idle ms |
+|---|---:|---:|---:|---:|---:|---:|
+| 0 or 1 before | 185 | 105 | 128–2048 | 3 | 131 | 83.2 |
+| 2 or 3 before | 24 | 23 | 128–2048 | 2 | 11 | 1401.0 |
+| 0 or 1 now | 38 | 67 | 512 or 2048 | 3 | 13 | 12.4 |
+| 2 or 3 now | 32 | 61 | 512 or 2048 | 2 | 9 | 70.0 |
+
+With ordered arrivals the old detector issued 142 commands. Gaps in
+the run delayed refills and raised this to 418, with only 10 of 173
+batches using all four disks. Doubling the window to 16 MiB still
+took 312 commands. Tracking the last 32 request positions lets dense
+forward runs use the existing 8 MiB window and refill on half-window
+boundaries. The same copy policy now gives 140 commands, 124 of them
+2 MiB, with all four disks in 29 of 38 batches. Choosing among all
+16 requests instead gives 518 commands before and 194 now.
+
+The four-worker trace read and checked 256 MiB both ways, with zero
+synchronous index reads. The guard still serializes large requests,
+including copies and CRCs. The model excludes this CPU work, FUSE
+and drive firmware. It cannot predict mounted throughput.
 
 ## Reproduce
 

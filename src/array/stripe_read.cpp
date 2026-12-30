@@ -5,6 +5,7 @@
 #include "stripe_internal.hpp"
 
 #include <algorithm>
+#include <bit>
 #include <numeric>
 
 namespace tau::shora
@@ -121,6 +122,59 @@ void stripe_array::read_state::clear()
     std::ranges::fill(streams, stream{});
 }
 
+// A busy reader can leave several holes open at once. Measure density
+// behind the leading request. Only the leading edge can issue a refill.
+auto stripe_array::read_state::track_scan(std::uint64_t start, std::uint64_t end, std::uint64_t bound)
+    -> std::vector<stream>::iterator
+{
+    const auto length = end - start;
+    auto s = std::ranges::find_if(
+        streams,
+        [&](const stream& t)
+        {
+            // Only bridge gaps on consecutive or alternating probes.
+            if (t.step != length || t.next > bound || tick - t.used > 1)
+            {
+                return false;
+            }
+            const auto gap = end > t.next ? end - t.next : t.next - end;
+            return gap % length == 0 && gap / length < 32;
+        }
+    );
+    if (s == streams.end())
+    {
+        // An older, contiguous run can still resume at its exact
+        // cursor. Discard sparse evidence across unrelated probes.
+        s = std::ranges::find_if(
+            streams,
+            [&](const stream& t)
+            {
+                return t.step == length && t.next == start && tick - t.used < streams.size()
+                       && std::countr_one(t.recent) == std::popcount(t.recent);
+            }
+        );
+    }
+    if (s == streams.end())
+    {
+        s = std::ranges::min_element(streams, {}, &stream::used);
+        *s = {.next = end, .ahead = end, .used = ++tick, .first = start, .step = length, .recent = 1};
+        return streams.end();
+    }
+    if (end <= s->next)
+    {
+        s->first = std::min(s->first, start);
+        s->recent |= 1U << ((s->next - end) / length);
+        s->used = ++tick;
+        return streams.end();
+    }
+    s->recent = (s->recent << ((end - s->next) / length)) | 1U;
+    // Require adjacent demands to exclude strides. A short dense
+    // run starts promptly. A wider permutation needs more evidence.
+    const bool dense = std::popcount(s->recent & 0xffU) >= 4 || std::popcount(s->recent) >= 12;
+    s->run = dense && (s->recent & (s->recent >> 1)) ? 3 : 0;
+    return s;
+}
+
 std::pair<std::uint64_t, std::uint64_t> stripe_array::read_state::advance(
     std::uint64_t start,
     std::uint64_t end,
@@ -136,20 +190,28 @@ std::pair<std::uint64_t, std::uint64_t> stripe_array::read_state::advance(
     {
         return {};
     }
-    auto s = std::ranges::find(streams, start, &stream::next);
     // Concurrent requests can reach us in a different order. Track contiguous
     // runs of whole, sealed stripes. A prepend fills prior history only:
     // a reverse scan never trains a forward window.
     const bool whole = (mirrored || join_fragments) && end - start >= stripe && start % stripe == 0 && end % stripe == 0
                        && end <= bound;
+    const auto length = end - start;
+    const bool scan =
+        mirrored && whole && length >= 1_MiB && length <= window_limit / 4 && window_limit <= inflight_limit;
+    auto s = scan ? track_scan(start, end, bound)
+                  : std::ranges::find_if(streams, [&](const stream& t) { return !t.step && t.next == start; });
+    if (scan && s == streams.end())
+    {
+        return {};
+    }
     auto right = streams.end();
-    if (whole)
+    if (whole && !scan)
     {
         right = std::ranges::find_if(
             streams,
             [&](const stream& t)
             {
-                return t.first == end && t.next <= bound && t.next - end <= window_limit
+                return !t.step && t.first == end && t.next <= bound && t.next - end <= window_limit
                        && tick - t.used < streams.size();
             }
         );
@@ -190,7 +252,11 @@ std::pair<std::uint64_t, std::uint64_t> stripe_array::read_state::advance(
     }
     s->next = end;
     s->used = ++tick;
-    if (++s->run < 3)
+    if (!scan)
+    {
+        ++s->run;
+    }
+    if (s->run < 3)
     {
         return {};
     }
@@ -217,11 +283,18 @@ std::pair<std::uint64_t, std::uint64_t> stripe_array::read_state::advance(
         [&](const stream& t) { return mirrored ? t.run >= 3 && tick - t.used < streams.size() : t.run != 0; }
     ));
     const auto cap = std::min<std::uint64_t>(window_limit, limit / (2 * active));
-    s->window = std::min(s->window ? s->window * 2 : 2 * stripe, cap);
+    s->window = scan ? cap : std::min(s->window ? s->window * 2 : 2 * stripe, cap);
     s->ahead = std::max(s->ahead, end);
     // Include the absorbed gap in the original checksum snapshot bound.
     const auto room = window_limit - (end - s->issued);
-    const auto to = std::min(end + std::min(room, s->window), bound);
+    auto to = std::min(end + std::min(room, s->window), bound);
+    // Keep both copies on full half-window runs even if the leading
+    // demand skips over the refill threshold.
+    if (scan && cap >= 2 * stripe && to < bound)
+    {
+        const auto refill = cap / (2 * stripe) * stripe;
+        to -= to % refill;
+    }
     // Refill once half the window is consumed, so each refill is a large member read.
     // Refill mirrors and joined RAID6 runs on the half-window boundary,
     // avoiding a short trailing member I/O on each aligned refill.

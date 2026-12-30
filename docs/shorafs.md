@@ -274,7 +274,7 @@ Demand and read-ahead complete together. `--no-stripe-cache` disables
 both native caching and read-ahead. It conflicts with these options.
 On ordinary writable Format 3 and 4 mounts, a demand for one aligned
 shard can leave the verified bytes in this cache for the next page.
-`--parallel-reads` has a [separate policy](shorafs-parallel-reads.md).
+This also applies after a [parallel fill](shorafs-parallel-reads.md).
 
 This mount uses the lab RAID10 read budgets.
 
@@ -314,9 +314,11 @@ drains, contention, corruption and device errors. See the
 
 The default request loop has one worker. Opt in with `--workers 4` and
 test a bounded sequential read window with `--read-ahead 65536`.
-For random reads on writable Format 3, try
-[`--parallel-reads`](shorafs-parallel-reads.md) with multiple workers
-and no FUSE `--read-ahead`. [Request statistics](shorafs-request-stats.md)
+With multiple workers and no FUSE `--read-ahead`, ordinary writable
+Format 3 and 4 mounts can [overlap queued 4 KiB misses](shorafs-parallel-reads.md)
+in the stripe cache. Use `--no-parallel-reads` to disable this or
+`--parallel-reads` to include isolated requests.
+[Request statistics](shorafs-request-stats.md)
 measure the unlocked interval separately. On Format 3 RAID10,
 [`--nearby-mirror-reads`](native-read-choice.md) can choose between
 two idle members using their last issued read positions.

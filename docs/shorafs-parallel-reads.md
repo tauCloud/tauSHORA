@@ -1,30 +1,28 @@
 # Overlapping random reads on shoraFS
 
-Use `--workers 4 --parallel-reads --request-stats` on a writable Format 3
-mount. The default keeps one admission per read. The option requires
-two to 32 workers, the native stripe cache and no sequential read-ahead.
-It is independent of the optional FIFO queue and clean Optane tier.
+On writable Format 3 and 4 mounts, `--workers 4 --request-stats`
+allows queued 4 KiB reads to warm the native cache concurrently.
+A single outstanding read takes the guard once. Use `--no-parallel-reads`
+for a serialized control or `--parallel-reads` to try a hint even on
+an isolated miss. Overlap requires multiple workers, a stripe cache
+and in-flight budget of at least one shard each, and no FUSE
+`--read-ahead`. Logged mounts use a separate read path.
 
-Add `--retain-read-hints` to try reusing verified point reads for nearby
-pages. The flag requires `--parallel-reads` and defaults off. When the
-proof interval occupies a whole shard, consuming a speculative entry
-moves it to the eviction end of the same bounded cache on every demand.
-The next page can reuse it while it survives. Small proofs, ordinary
-demand fills and sequential read-ahead keep their previous policies.
-The cache still checks its key and checksum, and the filesystem still
-validates the current file proof. The unmount report includes
-`retain_read_hints: 1` only when enabled. See the [fixed traces](s6-seeded-read.md)
-for the difference between adjacent and independent addresses.
+A full-shard demand for a single checksum interval can leave the
+verified shard at the eviction end of the bounded cache, including
+after a hint. `--retain-read-hints` requires explicit `--parallel-reads`
+and also retains a full-shard hint consumed by a larger demand.
+The unmount report includes `retain_read_hints: 1` only for this flag.
 
 ## What can overlap
 
 For an aligned 4 KiB read, the daemon checks the current inode, extent
 and checksum interval under the filesystem guard. It skips holes,
 partial final pages, dirty staging entries, a pending append on the
-same inode, potential file-cache hits and intervals crossing a shard
-boundary. Native recovery, missing members and insufficient cache
-budget also limit eligibility. A miss on the ordinary native read path
-can still reconstruct data.
+same inode, potential file-cache hits (including pins and tier
+entries) and intervals crossing a shard boundary. Native recovery,
+missing members and insufficient cache budget also limit eligibility.
+A miss on the ordinary native read path can still reconstruct data.
 
 For eligible reads the daemon drops the guard, attempts to fill one
 native cache entry and acquires the guard again. Different shards can
@@ -44,14 +42,23 @@ error handling. A changed mapping, failed fill or eviction can cost an
 additional read. A hint that found a cached shard can also waste a
 second admission. Small hot workloads can slow down.
 
+Format 4 uses the live extent tree for these reads. Historical point
+and keep reads stay under the guard for version selection, undo and
+loss checks. They never use a live mapping as a substitute. Large
+reads and reads through the frontend window also keep the guard.
+
 ## Checking the result
 
-On clean unmount, `parallel_reads` records that the option was enabled.
+On clean unmount, `parallel_reads` records the enabled policy.
 [`request_read_hints`](shorafs-request-stats.md) counts attempts. For the
 slowest callback, add its two admissions' combined wait and hold times
 to the unlocked hint time. fio also includes delays outside the daemon.
 Keep the worker count, request size, queue policy and cache state fixed
 for paired runs.
+
+Run `python3 tests/integration/shorafs-reads.py "$bin"` with the
+release binary directory. Add `--dispatch` for libfuse over pipes.
+The test compares automatic, disabled and forced hints on both formats.
 
 The [unit cases](../tests/fs/read_hint_test.cpp) cover overlays, damaged
 shards, a rejected file proof, maintenance and GC races, and coalesced
