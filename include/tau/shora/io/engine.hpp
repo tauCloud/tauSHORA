@@ -38,7 +38,7 @@ enum class backend : std::uint8_t
     automatic,
     // Executes on submit; completions run on reap, on the caller's thread. Deterministic.
     inline_only,
-    // One worker thread per device calling the synchronous API.
+    // Synchronous calls with up to eight readers on concurrent zoned devices.
     threads,
     // Executes nothing on submit. Each reap(true) on any queue of the engine executes and completes one
     // of the calling thread's requests on any of them, chosen in a seeded order, so a reap may complete
@@ -168,7 +168,7 @@ class engine
 {
 public:
     // `depth` is what a simulated queue reports and the number of requests an io_uring queue keeps in the
-    // ring; the inline and thread backends execute one request at a time.
+    // ring. It also caps the threaded backend's concurrent readers.
     explicit engine(
         backend kind = backend::automatic,
         std::uint64_t seed = 0,

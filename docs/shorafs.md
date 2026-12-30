@@ -278,8 +278,9 @@ have separate budgets.
 
 Demand and read-ahead complete together. `--no-stripe-cache` disables
 both native caching and read-ahead. It conflicts with these options.
-On writable Format 3 and 4 mounts, a demand for one aligned
-shard can leave the verified bytes in this cache for the next page.
+On writable Format 3 and 4 mounts, a demand for one checksum
+interval up to 64 KiB can leave all its verified shards in this cache
+for the next page.
 This also applies after a [parallel fill](shorafs-parallel-reads.md).
 
 This mount uses the lab RAID10 read budgets.
@@ -323,7 +324,8 @@ test a bounded sequential read window with `--read-ahead 65536`.
 With multiple workers and no FUSE `--read-ahead`, ordinary writable
 Format 3 and 4 mounts can [overlap queued 4 KiB misses](shorafs-parallel-reads.md)
 in the stripe cache. Use `--no-parallel-reads` to disable this or
-`--parallel-reads` to include isolated requests.
+`--parallel-reads` to include isolated requests. The latter selects
+32 workers unless an explicit `--workers` count is supplied.
 [Request statistics](shorafs-request-stats.md)
 measure the unlocked interval separately. On Format 3 RAID10,
 [`--nearby-mirror-reads`](native-read-choice.md) can choose between
@@ -432,7 +434,10 @@ reported format and rerun the command. There is no in-place downgrade.
 An ordinary mount never converts the format.
 
 Formats 3 and 4 use an on-disk extent tree, runs of up to 8 MiB and checksums
-at 64 KiB boundaries for new long runs. Lookups load tree paths on
+at 64 KiB intervals for new long runs. On arrays with a stripe unit
+that is a multiple of 64 KiB, these intervals follow physical shards.
+An extent can start with a short interval, without padding the write.
+See the [extent record](rfcs/0041-shorafs-format3.md). Lookups load tree paths on
 demand. Mount scans metadata for ownership, ordering and overlaps.
 The ordinary [overlap check](shorafs-tree.md#physical-overlap-on-large-volumes)
 reuses an 8 MiB maximum bitmap and tracks address order at eight bytes

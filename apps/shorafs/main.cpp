@@ -1937,6 +1937,7 @@ int main(int argc, char** argv)
         std::vector<std::string> logs;
         bool drain_log = false;
         bool no_parallel = false;
+        bool workers_set = false;
         std::string tier;
         std::string scratch;
         std::uint64_t scratch_bytes = 0;
@@ -2248,6 +2249,7 @@ int main(int argc, char** argv)
                 const auto count = number(argv[first++]);
                 require(count && count <= 32, errc::invalid, "expected 1 to 32 FUSE workers");
                 frontend.workers = static_cast<unsigned>(count);
+                workers_set = true;
             }
             else if (option == "--read-ahead" && first < argc)
             {
@@ -2297,6 +2299,11 @@ int main(int argc, char** argv)
         if (frontend.uring_depth && !frontend.stats)
         {
             frontend.stats = std::make_unique<cli::request_stats>();
+        }
+        // Each unlocked hint occupies its callback until the fill completes.
+        if (frontend.parallel_reads && !workers_set)
+        {
+            frontend.workers = 32;
         }
         require(
             !frontend.fair || frontend.workers > 1,

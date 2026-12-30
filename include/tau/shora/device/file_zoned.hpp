@@ -52,6 +52,12 @@ public:
         return geometry_;
     }
 
+    // Payload reads use pread on the open file with immutable bounds.
+    bool concurrent_reads() const override
+    {
+        return true;
+    }
+
     bool concurrent_reset() const noexcept override
     {
         return true;

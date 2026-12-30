@@ -11,6 +11,7 @@
 #include <future>
 #include <iomanip>
 #include <iostream>
+#include <mutex>
 #include <span>
 #include <stdexcept>
 #include <thread>
@@ -25,6 +26,9 @@ constexpr unsigned requests = 256;
 constexpr std::uint64_t unit = 64_KiB, page = 4_KiB;
 enum class pattern
 {
+    aligned,
+    shifted,
+    crossing,
     cold,
     packed,
     pinned,
@@ -33,6 +37,10 @@ enum class pattern
 
 const char* name(pattern p)
 {
+    if (p <= pattern::crossing)
+    {
+        return p == pattern::aligned ? "aligned" : (p == pattern::shifted ? "shifted" : "crossing");
+    }
     if (p == pattern::replay)
     {
         return "replay";
@@ -42,6 +50,12 @@ const char* name(pattern p)
 
 std::uint64_t address(pattern p, unsigned i)
 {
+    if (p <= pattern::crossing)
+    {
+        // Three units apart: even two-shard intervals never share a member read.
+        const auto slot = (i * 137U + 27) % requests;
+        return slot * unit * (p == pattern::crossing ? 6 : 3) + i % 8 * page;
+    }
     if (p == pattern::packed)
     {
         return i * (2 * page);
@@ -55,23 +69,51 @@ byte_buffer data(std::uint64_t offset)
     return out;
 }
 
-void trial(const v9_rig& image, unsigned rep, bool t1, pattern workload, unsigned depth, bool hint)
+auto scratch()
+{
+    return std::make_shared<v9_device>(
+        std::make_shared<v9_media>("stage", 1_MiB),
+        std::make_shared<simulation_scheduler>()
+    );
+}
+
+void trial(
+    const v9_rig& image,
+    unsigned rep,
+    bool t1,
+    pattern workload,
+    unsigned depth,
+    bool hint,
+    unsigned limit = 4,
+    bool serial = false
+)
 {
     v9_rig rig(image);
     std::array<std::shared_ptr<native_io_counts>, 4> devices;
-    std::atomic<unsigned> active{};
-    std::atomic<unsigned> maximum{};
+    const bool sweep = workload <= pattern::crossing;
+    std::mutex mutex;
+    std::array<std::mutex, 4> spindles;
+    std::array<unsigned, 4> active{};
+    std::array<unsigned, 4> peak{};
+    unsigned total_active = 0;
+    unsigned maximum = 0;
     for (unsigned i = 0; i < devices.size(); ++i)
     {
         devices[i] = std::make_shared<native_io_counts>();
+        devices[i]->subrange_reads = sweep;
         rig.devices[i] = std::make_shared<counted_zoned_device>(rig.devices[i], devices[i]);
     }
     array_options options;
     options.io = std::make_shared<io::engine>(io::backend::threads);
-    options.stripe_cache_bytes = 512_KiB;
+    options.stripe_cache_bytes = sweep ? 64_MiB : 512_KiB;
+    options.retain_single_shards = sweep;
     options.readahead_streams = 0;
     auto array = rig.open(true, options);
     shora_fs fs(*array, "files", shora_fs::mode::mount);
+    if (sweep)
+    {
+        fs.enable_staging(scratch());
+    }
     const auto file = fs.lookup(workload == pattern::packed ? "packed" : "cold");
     if (!file)
     {
@@ -96,18 +138,28 @@ void trial(const v9_rig& image, unsigned rep, bool t1, pattern workload, unsigne
             require(fs.read(ino, off, page) == data(off), errc::corrupt, "verification failed");
         }
     }
-    for (auto& m : devices)
+    for (unsigned i = 0; i < devices.size(); ++i)
     {
+        auto& m = devices[i];
         m->read = m->reads = 0;
-        m->before_read = [&]
+        m->before_read = [&, i]
         {
-            auto n = ++active;
-            auto peak = maximum.load();
-            while (peak < n && !maximum.compare_exchange_weak(peak, n))
             {
+                const std::scoped_lock lock(mutex);
+                peak[i] = std::max(peak[i], ++active[i]);
+                maximum = std::max(maximum, ++total_active);
             }
-            std::this_thread::sleep_for(std::chrono::milliseconds(2));
-            --active;
+            // Count outstanding commands before service. A serial disk
+            // can queue them but serves only one at a time, without NCQ.
+            std::unique_lock service(spindles[i], std::defer_lock);
+            if (serial)
+            {
+                service.lock();
+            }
+            std::this_thread::sleep_for(std::chrono::milliseconds(sweep ? 8 : 2));
+            const std::scoped_lock lock(mutex);
+            --active[i];
+            --total_active;
         };
     }
     fs_maintenance owner(fs);
@@ -168,10 +220,10 @@ void trial(const v9_rig& image, unsigned rep, bool t1, pattern workload, unsigne
         }
     };
     std::vector<std::future<void>> workers;
-    workers.reserve(4);
+    workers.reserve(limit);
     try
     {
-        for (unsigned i = 0; i < std::min(4U, depth); ++i)
+        for (unsigned i = 0; i < std::min(limit, depth); ++i)
         {
             workers.push_back(std::async(std::launch::async, work));
         }
@@ -198,6 +250,7 @@ void trial(const v9_rig& image, unsigned rep, bool t1, pattern workload, unsigne
     std::size_t total = 0;
     for (auto& dev : devices)
     {
+        require(!sweep || dev->read == dev->reads * unit, errc::io, "unexpected command size");
         total += dev->reads;
     }
     require(s.member_reads - before.member_reads == total, errc::io, "unaccounted I/O");
@@ -218,6 +271,17 @@ void trial(const v9_rig& image, unsigned rep, bool t1, pattern workload, unsigne
         require(total == requests, errc::io, "amplified cold reads");
     }
     constexpr unsigned percentile = (99 * requests + 99) / 100 - 1;
+    if (sweep)
+    {
+        std::cout << name(workload) << ',' << depth << ',' << limit << ',' << requests / seconds << ','
+                  << response[percentile] << ',' << hints << ',' << total << ',' << maximum;
+        for (auto n : peak)
+        {
+            std::cout << ',' << n;
+        }
+        std::cout << '\n';
+        return;
+    }
     std::cout << rep << ',' << t1 << ',' << name(workload) << ',' << depth << ',' << hint << ',' << requests / seconds
               << ',' << response[percentile] << ',' << response.back() << ',' << hold_ms[percentile] << ',' << maximum
               << ',' << total << ',' << hints << ',' << (s.prefetched - before.prefetched) << ','
@@ -228,6 +292,44 @@ void trial(const v9_rig& image, unsigned rep, bool t1, pattern workload, unsigne
         std::cout << ',' << dev->reads;
     }
     std::cout << '\n';
+}
+
+void queues(bool serial)
+{
+    std::cout << "layout,depth,workers,iops,p99_ms,hints,commands,peak,p0,p1,p2,p3\n";
+    for (auto layout : {pattern::aligned, pattern::shifted, pattern::crossing})
+    {
+        v9_rig rig({raid_layout::raid10, 4}, 12, 64_MiB);
+        {
+            auto array = rig.create(8, unit);
+            array->create_volume("files", 8);
+            shora_fs fs(*array, "files", shora_fs::mode::format, 512, 3);
+            fs.enable_staging(scratch());
+            if (layout != pattern::aligned)
+            {
+                fs.write(fs.create("prefix").ino, 0, byte_buffer(page, 1));
+            }
+            const auto ino = fs.create("cold").ino;
+            // Leave holes between short runs to prevent extent merging.
+            byte_buffer buf(layout == pattern::crossing ? unit : 1_MiB);
+            for (std::size_t pos = 0; pos < 3 * unit * requests; pos += buf.size())
+            {
+                const auto at = layout == pattern::crossing ? 2 * pos : pos;
+                for (std::size_t j = 0; j < buf.size(); j += page)
+                {
+                    std::ranges::copy(data(at + j), std::span(buf).subspan(j).begin());
+                }
+                fs.write(ino, at, buf);
+            }
+            fs.sync();
+            array->close();
+        }
+        trial(rig, 0, false, layout, 1, true, 4, serial);
+        for (unsigned workers : {4U, 8U, 16U, 32U})
+        {
+            trial(rig, 0, false, layout, 32, true, workers, serial);
+        }
+    }
 }
 
 void run(unsigned rep)
@@ -278,14 +380,20 @@ void run(unsigned rep)
 
 int main(int argc, char** argv)
 {
-    std::cout << std::unitbuf << std::fixed << std::setprecision(4)
-              << "rep,t1,workload,depth,hint,iops,p99_ms,max_ms,hold_p99_ms,peak,members,plans,prefetched,hits,tier_"
-                 "eligible,tier_hits,ram_hits,r0,r1,r2,r3\n";
+    std::cout << std::unitbuf << std::fixed << std::setprecision(4);
     try
     {
+        if (argc == 2 && (std::string_view(argv[1]) == "--queues" || std::string_view(argv[1]) == "--serial"))
+        {
+            queues(std::string_view(argv[1]) == "--serial");
+            return 0;
+        }
+        std::cout
+            << "rep,t1,workload,depth,hint,iops,p99_ms,max_ms,hold_p99_ms,peak,members,plans,prefetched,hits,tier_"
+               "eligible,tier_hits,ram_hits,r0,r1,r2,r3\n";
         if (argc != 2 || argv[1][0] < '1' || argv[1][0] > '6' || argv[1][1] != '\0')
         {
-            std::cerr << "usage: shora_fs_parallel_reads REP (1..6)\n";
+            std::cerr << "usage: shora_fs_parallel_reads REP (1..6) | --queues | --serial\n";
             return 2;
         }
         run(static_cast<unsigned>(argv[1][0] - '0'));

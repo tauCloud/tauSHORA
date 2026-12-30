@@ -6,3 +6,4 @@ __pycache__/
 docs/PLAN.md
 # Local-only material (baselines with device identities, scratch data), never committed
 local/
+bld/

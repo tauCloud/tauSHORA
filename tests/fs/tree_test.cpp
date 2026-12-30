@@ -925,6 +925,7 @@ void corruption()
     corrupt(2, 1, 1);        // owner
     corrupt(2, 53, 3);       // wrong height
     corrupt(2, 54, 1);       // proof now points to the owning node
+    corrupt(2, 58, 16);      // invalid checksum shift
     corrupt(3, 1, 1);        // wrong proof owner
     corrupt(3, 9, 1);        // invalid checkpoint count
     corrupt(3, 10, 1, true); // invalid partial checksum with intact payload and full CRC

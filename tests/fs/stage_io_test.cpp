@@ -280,15 +280,17 @@ void unrelated_reads(const v9_rig& image, probe kind)
     check(array->read_stats().prefetched == before.prefetched, "unrelated reads trained a mirror window");
 }
 
-// Four callbacks take the first four of 32 requests. Delay the first
-// command on each member until all four have reached the devices.
-// A serialized guard, or two fills sent to the same member queue, cannot
-// pass the rendezvous. The timeout only lets a broken test unwind.
-void point_pass(const v9_rig& image, bool staged, bool hints, bool queued, bool adjacent)
+// Hold the first wave inside the counted adapters. On concurrent
+// members require all 32 calls, eight per disk, before releasing any.
+void point_pass(const v9_rig& image, bool staged, bool hints, unsigned workers, bool adjacent)
 {
     v9_rig rig(image);
     std::array<lane, 4> lanes;
     count_members(rig, lanes);
+    for (auto& l : lanes)
+    {
+        l.counts->subrange_reads = workers == clients;
+    }
     array_options options;
     options.retain_single_shards = true;
     options.io = std::make_shared<io::engine>(io::backend::threads);
@@ -311,7 +313,7 @@ void point_pass(const v9_rig& image, bool staged, bool hints, bool queued, bool 
     std::mutex devices;
     std::mutex owner;
     std::condition_variable ready;
-    const unsigned target = queued && hints ? 4 : 1;
+    const unsigned target = hints ? workers : 1;
     unsigned arrived = 0;
     bool stalled = false;
     std::size_t next = 0;
@@ -323,6 +325,7 @@ void point_pass(const v9_rig& image, bool staged, bool hints, bool queued, bool 
             std::unique_lock lock(devices);
             if (arrived < target)
             {
+                ++l.peak;
                 ++arrived;
                 ready.notify_all();
                 if (!ready.wait_for(lock, std::chrono::seconds(10), [&] { return arrived == target || stalled; }))
@@ -353,6 +356,13 @@ void point_pass(const v9_rig& image, bool staged, bool hints, bool queued, bool 
                 if (auto hint = fs.prepare_read_hint(ino, at, page))
                 {
                     lock.unlock();
+                    if (workers == clients)
+                    {
+                        // Make the preceding load visible for mirror choice.
+                        // All earlier requests remain blocked in the device.
+                        std::unique_lock order(devices);
+                        ready.wait_for(order, std::chrono::seconds(10), [&] { return arrived >= i || stalled; });
+                    }
                     hint();
                     lock.lock();
                 }
@@ -362,12 +372,12 @@ void point_pass(const v9_rig& image, bool staged, bool hints, bool queued, bool 
             fs.touch_access(ino);
         }
     };
-    std::vector<std::future<void>> workers(queued ? 4 : 1);
-    for (auto& task : workers)
+    std::vector<std::future<void>> tasks(workers);
+    for (auto& task : tasks)
     {
         task = std::async(std::launch::async, worker);
     }
-    for (auto& done : workers)
+    for (auto& done : tasks)
     {
         done.get();
     }
@@ -376,10 +386,14 @@ void point_pass(const v9_rig& image, bool staged, bool hints, bool queued, bool 
     for (const auto& l : lanes)
     {
         bytes += l.counts->read;
+        if (target == clients)
+        {
+            check(l.peak == clients / lanes.size(), "uneven member queue");
+        }
     }
-    std::cout << "  point format " << fs.format_version() << " depth " << (queued ? clients : 1) << " hints " << hints
-              << " pairs " << adjacent << " commands " << calls << " KiB " << bytes / 1_KiB << " simultaneous "
-              << arrived << '\n';
+    std::cout << "  point format " << fs.format_version() << " depth " << (workers > 1 ? clients : 1) << " workers "
+              << workers << " hints " << hints << " pairs " << adjacent << " commands " << calls << " KiB "
+              << bytes / 1_KiB << " simultaneous " << arrived << '\n';
     check(calls == (adjacent ? clients / 2 : clients) && bytes == calls * unit, "point read amplification");
     check(!stalled && arrived == target, "point reads did not overlap");
     check(events == rig.metadata.scheduler->events, "point read issued persistent I/O");
@@ -576,10 +590,11 @@ void shorafs_stage_reads()
             const auto image = seed(version);
             for (bool hints : {false, true})
             {
-                point_pass(image, version == 3, hints, true, false);
-                point_pass(image, version == 3, hints, false, false);
-                point_pass(image, version == 3, hints, false, true);
+                point_pass(image, version == 3, hints, 4, false);
+                point_pass(image, version == 3, hints, 1, false);
+                point_pass(image, version == 3, hints, 1, true);
             }
+            point_pass(image, version == 3, true, clients, false);
             for (auto size : {1_MiB, 128_KiB, page})
             {
                 read_pass(image, version == 3, size, workload::scan);

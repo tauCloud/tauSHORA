@@ -918,6 +918,33 @@ void dense_arena()
     ordinary(cold, expected);
 }
 
+void shifted_install()
+{
+    // The base leaves two pages before the first installed extent.
+    const images disk(true, 2_MiB, 512, {raid_layout::raid10, 4}, 4096, 128, 4, 0, false, 64_KiB);
+    byte_buffer data;
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        for (unsigned i = 0; i < 5; ++i)
+        {
+            const byte_buffer piece(64_KiB, static_cast<std::uint8_t>(i + 10));
+            fs.write(2, data.size(), piece);
+            data.insert(data.end(), piece.begin(), piece.end());
+            check(fs.drain().pages == 16, "shifted log extension changed page charges");
+        }
+    }
+    images cold(disk, policy::drop_all);
+    fence::detach(cold.members(), "vol", cold.devices());
+    auto array = cold.rig.open();
+    shora_fs fs(*array, "vol", shora_fs::mode::mount);
+    const auto before = array->read_stats().member_reads;
+    check(
+        fs.read(2, 64_KiB, 4_KiB) == byte_buffer(4_KiB, 11) && array->read_stats().member_reads == before + 1,
+        "installed proof crossed a shard"
+    );
+    check(fs.read(2, 0, data.size()) == data, "shifted log drain changed bytes");
+}
+
 void split_extents(raid_config layout)
 {
     const images disk(true, 1_MiB, 96, layout, 4096, 128);
@@ -3764,6 +3791,7 @@ void logged_drain_tests()
     {
         return;
     }
+    shifted_install();
     read_cost(128);
     read_cost(2048);
     delayed_damage();

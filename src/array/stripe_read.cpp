@@ -618,6 +618,70 @@ void stripe_array::enable_logged_reads(std::size_t point_bytes)
     reads_->point_bytes = point_bytes;
 }
 
+// Claim all cold keys under one lock. A hint can lead one fill and
+// follow another. Release its own slots before waiting on any other.
+struct stripe_array::read_state::fill
+{
+    using waiters = std::vector<std::pair<flight*, std::uint64_t>>;
+    read_state& reads;
+    std::vector<flight*> slots;
+    std::size_t charged = 0;
+
+    fill(read_state& state, std::size_t count)
+        : reads(state)
+    {
+        slots.reserve(count);
+    }
+
+    fill(const fill&) = delete;
+    fill& operator=(const fill&) = delete;
+    fill(fill&&) = delete;
+    fill& operator=(fill&&) = delete;
+
+    ~fill()
+    {
+        reads.inflight -= charged;
+        for (auto* slot : slots)
+        {
+            ++slot->sequence;
+            slot->sequence.notify_all();
+        }
+    }
+
+    // Both vectors have room for every shard before we take the lock.
+    bool claim(const key& k, waiters& followers, std::size_t bytes, std::size_t& requested)
+    {
+        if (reads.index.contains(k))
+        {
+            return true;
+        }
+        flight* vacant = nullptr;
+        for (auto& slot : reads.warming)
+        {
+            const auto token = slot.sequence.load();
+            if (!(token & 1))
+            {
+                vacant = &slot;
+            }
+            else if (slot.k == k)
+            {
+                followers.emplace_back(&slot, token);
+                return true;
+            }
+        }
+        if (!vacant)
+        {
+            ++reads.dropped;
+            return false;
+        }
+        vacant->k = k;
+        ++vacant->sequence;
+        slots.push_back(vacant);
+        requested = bytes;
+        return true;
+    }
+};
+
 std::function<void()> stripe_array::prepare_shard_hint(
     const std::string& id,
     std::uint64_t generation,
@@ -644,23 +708,45 @@ std::function<void()> stripe_array::prepare_shard_hint(
     const auto logical = lba / zone_blocks();
     const auto start = checked_mul(lba % zone_blocks(), geometry_.block_size);
     const auto zone = source.snapshot(source.volume(id).at(logical));
-    const auto stripe = start / stripe_bytes();
-    if (generation != zone.generation || stripe >= stripe_count(zone) || !bytes || bytes > unit_ - start % unit_)
+    const auto sealed = checked_mul(stripe_count(zone), stripe_bytes());
+    if (generation != zone.generation || !bytes || start >= sealed || bytes > sealed - start)
     {
         return {};
     }
-    const auto shard = static_cast<std::uint32_t>((start % stripe_bytes()) / unit_);
-    const read_state::key key{zone.logical, zone.band, shard, generation, stripe};
+    const auto first = start - start % unit_;
+    const auto end = start + bytes;
+    const auto count = (end - first - 1) / unit_ + 1;
+    if (count > reads_->warming.size() || count > reads_->limit / unit_ || count > reads_->inflight_limit / unit_)
     {
-        // A candidate hit need not release the guard. The real lookup
-        // still requires the current shard CRC.
+        return {};
+    }
+    const auto key_at =
+        [first, unit = unit_, width = stripe_bytes(), zone_id = zone.logical, band = zone.band, generation](
+            std::size_t i
+        )
+    {
+        const auto at = first + i * unit;
+        return read_state::key{zone_id, band, static_cast<std::uint32_t>(at % width / unit), generation, at / width};
+    };
+    {
+        // A candidate hit need not release the guard. Demand still checks
+        // every shard against the current CRC.
         const std::scoped_lock lock(reads_->mutex);
-        if (const auto it = reads_->index.find(key); it != reads_->index.end())
+        bool cached = true;
+        for (std::size_t i = 0; i < count; ++i)
         {
-            if (logged_view)
+            const auto it = reads_->index.find(key_at(i));
+            if (it == reads_->index.end())
+            {
+                cached = false;
+            }
+            else if (logged_view)
             {
                 it->second->point = true;
             }
+        }
+        if (cached)
+        {
             return {};
         }
         if (logged_view && !reads_->logged_fills)
@@ -673,132 +759,125 @@ std::function<void()> stripe_array::prepare_shard_hint(
     // the following checkpoint can reuse its checksum pages. Freeze
     // the checksums here and pin the band in the session allocator.
     // The bound roster and member queues live until callbacks retire.
-    struct frozen_shard
+    struct frozen_shards
     {
         band_pin pin;
         zone_mapping zone;
         std::vector<std::uint32_t> sums;
     };
 
-    std::shared_ptr<frozen_shard> frozen;
+    const auto collect = [first = key_at(0).stripe,
+                          stop = key_at(count - 1).stripe + 1](const stripe_array& from, const zone_mapping& where)
+    {
+        std::vector<std::uint32_t> sums;
+        for (auto s = first; s < stop; ++s)
+        {
+            const auto stripe = from.stripe_checksums(where, s);
+            sums.insert(sums.end(), stripe.begin(), stripe.end());
+        }
+        return sums;
+    };
+    std::shared_ptr<frozen_shards> frozen;
     if (logged_view)
     {
-        frozen = std::make_shared<frozen_shard>(
+        frozen = std::make_shared<frozen_shards>(
             band_pin(bands_, zone.band),
             band_view(zone, zone.band),
-            source.stripe_checksums(zone, stripe)
+            collect(source, zone)
         );
     }
-    return
-        [this, id, logical, key, bytes, epoch = source.store_.membership_epoch(), frozen = std::move(frozen)]() mutable
+    return [this,
+            id,
+            logical,
+            first,
+            start,
+            end,
+            count,
+            key_at,
+            collect,
+            epoch = source.store_.membership_epoch(),
+            frozen = std::move(frozen)]() mutable
     {
         auto saved = std::move(frozen);
         try
         {
-            // The array owns these slots until the last callback exits.
-            // Never wait with an operation or mutex. A follower needs
-            // no result. Cache eviction, failure or a reset simply leaves
-            // the demand path to do its own lookup and verified read.
-            read_state::flight* vacant = nullptr;
+            read_state::fill::waiters followers;
+            followers.reserve(count);
+            const auto key = key_at(0);
             {
-                std::unique_lock lock(reads_->mutex);
-                if (reads_->index.contains(key))
+                read_state::fill budget(*reads_, count);
+                std::vector<std::size_t> hint(count);
                 {
-                    return;
-                }
-                for (auto& slot : reads_->warming)
-                {
-                    const auto token = slot.sequence.load();
-                    if (!(token & 1))
+                    const std::scoped_lock lock(reads_->mutex);
+                    for (std::size_t i = 0; i < count; ++i)
                     {
-                        vacant = &slot;
+                        const auto at = first + i * unit_;
+                        const auto covered = std::min(end, at + unit_) - std::max(start, at);
+                        if (!budget.claim(key_at(i), followers, covered, hint[i]))
+                        {
+                            return;
+                        }
                     }
-                    else if (slot.k == key)
+                }
+                if (!budget.slots.empty())
+                {
+                    // Admit here, never in the owner. A delayed or discarded
+                    // hint must not prevent a job from draining the array.
+                    // A frozen logged hint needs neither admission nor a live tree.
+                    std::optional<operation> op;
+                    band_pin pin;
+                    read_view seen;
+                    std::vector<std::uint32_t> sums;
+                    const auto stop = key_at(count - 1).stripe + 1;
+                    if (!saved)
                     {
-                        lock.unlock();
-                        saved.reset();
-                        test_point("read.join", key.zone);
-                        slot.sequence.wait(token);
+                        op.emplace(*this);
+                        const std::shared_lock lock(sync_->state);
+                        require_live();
+                        const auto& extents = volume(id);
+                        if (maintenance_ || rebuild_ || epoch != store_.membership_epoch() || logical >= extents.size()
+                            || extents[logical] != key.zone)
+                        {
+                            return;
+                        }
+                        seen = view(key.zone, 0, 0, &pin);
+                        if (seen.zone.generation != key.generation || seen.zone.band != key.band
+                            || stop > stripe_count(seen.zone))
+                        {
+                            return;
+                        }
+                        sums = collect(*this, seen.zone);
+                    }
+                    budget.charged = budget.slots.size() * unit_;
+                    if (reads_->inflight.fetch_add(budget.charged) + budget.charged > reads_->inflight_limit)
+                    {
+                        ++reads_->dropped;
                         return;
                     }
+                    test_point("read.issued", key.zone);
+                    read_sealed(
+                        saved ? saved->zone : seen.zone,
+                        first,
+                        {},
+                        key.stripe,
+                        stop,
+                        0,
+                        saved ? saved->sums : sums,
+                        hint
+                    );
                 }
-                if (!vacant)
-                {
-                    ++reads_->dropped;
-                    return;
-                }
-                vacant->k = key;
-                ++vacant->sequence;
             }
-            struct finish
+            // No operation, pin, owned slot or lock survives to this point.
+            // A reset, failed fill or eviction simply leaves demand to retry.
+            saved.reset();
+            if (!followers.empty())
             {
-                read_state& reads;
-                read_state::flight& slot;
-                std::size_t charged = 0;
-
-                finish(read_state& state, read_state::flight& leader)
-                    : reads(state)
-                    , slot(leader)
+                test_point("read.join", key.zone);
+                for (const auto& [slot, token] : followers)
                 {
+                    slot->sequence.wait(token);
                 }
-                finish(const finish&) = delete;
-                finish& operator=(const finish&) = delete;
-                finish(finish&&) = delete;
-                finish& operator=(finish&&) = delete;
-
-                ~finish()
-                {
-                    reads.inflight -= charged;
-                    ++slot.sequence;
-                    slot.sequence.notify_all();
-                }
-            } budget{*reads_, *vacant};
-            // Ordinary hints must revalidate after job admission. A
-            // frozen logged hint needs neither admission nor a live tree.
-            std::optional<operation> op;
-            band_pin pin;
-            read_view seen;
-            std::vector<std::uint32_t> sums;
-            if (!saved)
-            {
-                op.emplace(*this);
-                const std::shared_lock lock(sync_->state);
-                require_live();
-                const auto& extents = volume(id);
-                if (maintenance_ || rebuild_ || epoch != store_.membership_epoch() || logical >= extents.size()
-                    || extents[logical] != key.zone)
-                {
-                    return;
-                }
-                seen = view(key.zone, 0, 0, &pin);
-                if (seen.zone.generation != key.generation || seen.zone.band != key.band
-                    || key.stripe >= stripe_count(seen.zone))
-                {
-                    return;
-                }
-                sums = stripe_checksums(seen.zone, key.stripe);
             }
-            budget.charged = unit_;
-            if (reads_->inflight.fetch_add(unit_) + unit_ > reads_->inflight_limit)
-            {
-                ++reads_->dropped;
-                return;
-            }
-            test_point("read.issued", key.zone);
-            // Use ordinary read-ahead with a single shard and no demand
-            // bytes. No reconstruction or retry. Only a CRC-verified entry
-            // keyed by this generation and band can survive a racing reset.
-            const auto at = key.stripe * stripe_bytes() + key.shard * std::uint64_t{unit_};
-            read_sealed(
-                saved ? saved->zone : seen.zone,
-                at,
-                {},
-                key.stripe,
-                key.stripe + 1,
-                0,
-                saved ? saved->sums : sums,
-                bytes
-            );
         }
         catch (const error&)
         {
@@ -820,7 +899,7 @@ void stripe_array::read_sealed(
     std::size_t ahead_end,
     std::size_t mirror_start,
     std::span<const std::uint32_t> sums,
-    std::size_t hint_bytes
+    std::span<const std::size_t> hint
 ) const
 {
     const auto& config = store_.config();
@@ -833,9 +912,9 @@ void stripe_array::read_sealed(
     const auto band = checked_mul(zone.band, checked_mul(geometry_.zone_blocks, geometry_.block_size));
     auto& reads = *reads_;
     const bool caching = reads.limit >= unit_;
-    // Verification can expand a point read to one whole shard. A
-    // subsequent page or extent split can need exactly the same bytes.
-    const bool retain = options_.retain_single_shards && out.size() == unit_ && offset % unit_ == 0;
+    // A page can require a full checksum interval, including several
+    // complete shards on arrays with small units.
+    const bool retain = options_.retain_single_shards && (out.size() <= 64_KiB || out.size() == unit_);
     const auto piece = std::max<std::size_t>(1, member_transfer / unit_);
 
     // The shards to read: their demanded part [within, within + length) goes to out at `at`.
@@ -860,8 +939,9 @@ void stripe_array::read_sealed(
     };
 
     std::vector<mirror_choice> chosen(config.layout == raid_layout::raid10 ? k : 0);
-    const bool nearby = !chosen.empty() && options_.nearby_mirror_reads
-                        && (hint_bytes || (ahead == ahead_end && !out.empty() && offset / unit_ == (end - 1) / unit_));
+    const bool nearby =
+        !chosen.empty() && options_.nearby_mirror_reads
+        && (!hint.empty() || (ahead == ahead_end && !out.empty() && offset / unit_ == (end - 1) / unit_));
     std::uint64_t demand = 0;
     for (auto slot = lo; slot < stop_stripe + extra; ++slot)
     {
@@ -870,7 +950,8 @@ void stripe_array::read_sealed(
         for (std::uint32_t d = 0; d < k; ++d)
         {
             const auto logical = s * stripe_size + std::uint64_t{d} * unit_;
-            if (hint_bytes && logical != offset)
+            if (!hint.empty()
+                && (logical < offset || (logical - offset) / unit_ >= hint.size() || !hint[(logical - offset) / unit_]))
             {
                 continue;
             }
@@ -958,7 +1039,8 @@ void stripe_array::read_sealed(
         runs.push_back({i, 1, {}});
     }
     // Reads change nothing the store guards; its engine is shared by every queue user.
-    auto& engine = hint_bytes && reads.logged_fills ? *reads.logged_fills : const_cast<checkpoint_store&>(store_).io();
+    auto& engine =
+        !hint.empty() && reads.logged_fills ? *reads.logged_fills : const_cast<checkpoint_store&>(store_).io();
     io::batch batch(engine);
     for (auto& r : runs)
     {
@@ -1057,19 +1139,20 @@ void stripe_array::read_sealed(
                 // last page overtakes an earlier reader of that same shard.
                 using admission = read_state::admission;
                 auto policy = retain && w.length == unit_ ? admission::low : admission::demand;
-                if (w.length == 0 && (!hint_bytes || hint_bytes == unit_))
+                const auto at = w.stripe * stripe_size + w.shard * std::uint64_t{unit_};
+                if (w.length == 0 && (hint.empty() || hint[(at - offset) / unit_] == unit_))
                 {
                     // A 4 KiB demand can verify a whole 64 KiB interval.
                     // Let the next page reuse it without promoting the
                     // first demand's hit on its own speculative read.
-                    policy = hint_bytes && options_.retain_read_hints ? admission::low : admission::once;
+                    policy = !hint.empty() && options_.retain_read_hints ? admission::low : admission::once;
                 }
                 reads.insert(
                     {zone.logical, zone.band, w.shard, zone.generation, w.stripe},
                     crc,
                     shard,
                     policy,
-                    hint_bytes && reads.logged_fills
+                    !hint.empty() && reads.logged_fills
                 );
                 reads.prefetched += w.length == 0 ? 1 : 0;
             }

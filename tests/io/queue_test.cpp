@@ -511,10 +511,60 @@ void io_queue_tests()
     engine_member_release();
 }
 
-// thread_queue: one worker per device in submission order, completions on the reaping thread, waits,
-// stop, and a power cut in the worker.
+// Two reads can execute together, but neither can overlap a mutation.
+// A waiting writer also fences subsequent readers.
+static void read_barriers()
+{
+    native_rig rig({raid_layout::mirror, 2});
+    auto counts = std::make_shared<native_io_counts>();
+    counts->subrange_reads = true;
+    std::mutex mutex;
+    std::condition_variable ready;
+    unsigned arrived = 0;
+    counts->before_read = [&]
+    {
+        std::unique_lock lock(mutex);
+        ++arrived;
+        ready.notify_all();
+        ready.wait_for(lock, std::chrono::seconds(5), [&] { return arrived >= 2; });
+    };
+    io::engine engine(io::backend::threads, 0, 2);
+    auto& q = engine.queue_for(std::make_shared<counted_zoned_device>(rig.devices[0], counts));
+    check(q.depth() == 2, "thread readers ignored engine depth");
+    io::batch batch(engine);
+    std::array<io::request_timing, 7> times{};
+    std::array<std::array<std::uint8_t, 512>, 4> reads{};
+    const byte_buffer data(512, 7);
+    batch.add_read(q, 0, reads[0]);
+    batch.time_last(times[0]);
+    batch.add_read(q, 0, reads[1]);
+    batch.time_last(times[1]);
+    batch.add_write(q, 0, data, false);
+    batch.time_last(times[2]);
+    batch.add(q, io::opcode::flush);
+    batch.time_last(times[3]);
+    batch.add_read(q, 0, reads[2]);
+    batch.time_last(times[4]);
+    batch.add(q, io::opcode::zone_reset);
+    batch.time_last(times[5]);
+    batch.add_read(q, 0, reads[3]);
+    batch.time_last(times[6]);
+    batch.run();
+    check(
+        std::max(times[0].started, times[1].started) < std::min(times[0].finished, times[1].finished)
+            && times[0].finished <= times[2].started && std::ranges::equal(reads[2], data),
+        "expected overlapping reads followed by a write"
+    );
+    for (std::size_t i = 2; i < times.size(); ++i)
+    {
+        check(times[i - 1].finished <= times[i].started, "member operation overtook a barrier");
+    }
+}
+
+// Completions on the reaping thread, waits, stop and a power cut in the worker.
 void io_thread_queue_tests()
 {
+    read_barriers();
     {
         auto slow = std::make_shared<scripted_device>(
             memory("timing", std::make_shared<simulation_scheduler>()),

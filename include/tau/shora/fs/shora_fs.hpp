@@ -600,6 +600,7 @@ private:
         // Format 3 pages are resolved through the current index root.
         std::uint32_t left = none, right = none, proof = none;
         std::uint8_t height = 1;
+        std::uint8_t proof_shift = 0; // Pages added to file offsets before cutting at 64 KiB.
 
         bool operator==(const extent&) const = default;
 
@@ -737,6 +738,7 @@ private:
 
     static encoder encode_tree(std::uint64_t ino, const extent& run);
     struct extent_tree;
+    void relocate_proofs(edit& tx, std::uint64_t ino, extent& run, std::span<const std::uint8_t> data) const;
     mutable tree_statistics tree_stats_;
     detail::split_cache split_;
 

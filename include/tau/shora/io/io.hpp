@@ -116,7 +116,7 @@ public:
     virtual std::size_t reap(bool wait) noexcept = 0;
     // Abandons queued requests and stops the backend's threads; nothing completes after it returns.
     virtual void stop() noexcept = 0;
-    // How many requests the backend has in progress at once (1 for inline and thread queues; for simulated
+    // How many requests the backend has in progress at once (1 for inline, up to 8 for threaded reads; for simulated
     // ones the configured depth, the window of each submitter's oldest pending requests it reorders; the
     // ring size for io_uring); more may be submitted and wait their turn. Owners bound what they submit separately
     // (stripe_array: array_options::queue_depth, S1-12a).

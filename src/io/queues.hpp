@@ -208,7 +208,7 @@ struct engine::shared_state
     }
 };
 
-// One worker thread executing the device's requests in submission order.
+// Worker threads serialize mutations and may overlap adjacent reads.
 std::unique_ptr<hosted_queue> make_thread_queue(
     engine::shared_state& state,
     std::shared_ptr<storage_device> device,

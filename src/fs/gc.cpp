@@ -1164,6 +1164,20 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
                 replacements.push_back(std::move(next));
             }
         }
+        if (version_ >= 3)
+        {
+            auto remaining = std::span(pack);
+            for (std::size_t i = 0; i < replacements.size(); ++i)
+            {
+                auto& run = replacements[i];
+                const auto& ref = moves[begin + i];
+                if (!ref.held && run.proof != none)
+                {
+                    relocate_proofs(tx, ref.owner, run, remaining.first(run.physical()));
+                }
+                remaining = remaining.subspan(run.physical());
+            }
+        }
         if (sliced && total >= run_bytes)
         {
             const auto sample =

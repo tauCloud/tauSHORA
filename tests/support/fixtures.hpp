@@ -76,6 +76,11 @@ struct test_rig
         restart();
     }
 
+    test_rig(test_rig&&) = default;
+    test_rig& operator=(const test_rig&) = default;
+    test_rig& operator=(test_rig&&) = default;
+    ~test_rig() = default;
+
     void restart(const std::set<std::uint32_t>& missing = {})
     {
         devices.clear();
@@ -119,10 +124,8 @@ struct test_rig
     }
 };
 
-inline const std::vector<raid_config> layouts{
-    {raid_layout::mirror, 2},
-    {raid_layout::raid5, 3},
-    {raid_layout::raid6, 4}
+inline constexpr std::array<raid_config, 3> layouts{
+    {{raid_layout::mirror, 2}, {raid_layout::raid5, 3}, {raid_layout::raid6, 4}}
 };
 
 struct temp_directory
@@ -132,13 +135,18 @@ struct temp_directory
     temp_directory()
     {
         std::string pattern = (std::filesystem::temp_directory_path() / "taushora-XXXXXX").string();
-        auto result = ::mkdtemp(pattern.data());
+        auto* result = ::mkdtemp(pattern.data());
         if (!result)
         {
             throw std::runtime_error("mkdtemp failed");
         }
         path = result;
     }
+
+    temp_directory(const temp_directory&) = delete;
+    temp_directory& operator=(const temp_directory&) = delete;
+    temp_directory(temp_directory&&) = delete;
+    temp_directory& operator=(temp_directory&&) = delete;
 
     ~temp_directory()
     {
@@ -150,6 +158,7 @@ struct temp_directory
 inline std::vector<std::shared_ptr<media_image>> copy_images(const std::vector<std::shared_ptr<media_image>>& source)
 {
     std::vector<std::shared_ptr<media_image>> out;
+    out.reserve(source.size());
     for (const auto& image : source)
     {
         out.push_back(std::make_shared<media_image>(*image));
@@ -227,6 +236,11 @@ struct native_rig
         restart();
     }
 
+    native_rig(native_rig&&) = default;
+    native_rig& operator=(const native_rig&) = default;
+    native_rig& operator=(native_rig&&) = default;
+    ~native_rig() = default;
+
     void restart(const std::set<std::uint32_t>& missing = {})
     {
         metadata.restart(missing);
@@ -290,8 +304,8 @@ struct native_replacement_rig
     std::vector<std::shared_ptr<storage_device>> metadata;
     std::vector<std::shared_ptr<zoned_device>> data;
 
-    explicit native_replacement_rig(const native_rig& source)
-        : base(source)
+    explicit native_replacement_rig(native_rig source)
+        : base(std::move(source))
     {
         for (std::uint32_t slot = 0; slot < base.metadata.config.parity(); ++slot)
         {
@@ -325,6 +339,11 @@ struct native_replacement_rig
         }
         restart();
     }
+
+    native_replacement_rig(native_replacement_rig&&) = default;
+    native_replacement_rig& operator=(const native_replacement_rig&) = default;
+    native_replacement_rig& operator=(native_replacement_rig&&) = default;
+    ~native_replacement_rig() = default;
 
     void restart(const std::set<std::string>& missing = {})
     {
@@ -424,6 +443,7 @@ class counted_zoned_device final : public zoned_device
 {
     std::shared_ptr<zoned_device> device_;
     std::shared_ptr<native_io_counts> counts_;
+    mutable std::mutex counters_;
 
 public:
     counted_zoned_device(std::shared_ptr<zoned_device> device, std::shared_ptr<native_io_counts> counts)
@@ -492,9 +512,12 @@ public:
         {
             counts_->trace_read(offset, length);
         }
-        ++counts_->reads;
-        counts_->read += length;
-        counts_->largest = std::max(counts_->largest, length);
+        {
+            const std::scoped_lock lock(counters_);
+            ++counts_->reads;
+            counts_->read += length;
+            counts_->largest = std::max(counts_->largest, length);
+        }
         auto data = device_->read(offset, length);
         if (counts_->zero_past_wp)
         {
@@ -718,6 +741,11 @@ struct pool_rig
         restart();
     }
 
+    pool_rig(pool_rig&&) = default;
+    pool_rig& operator=(const pool_rig&) = default;
+    pool_rig& operator=(pool_rig&&) = default;
+    ~pool_rig() = default;
+
     void restart(const std::set<std::string>& missing = {})
     {
         scheduler = std::make_shared<simulation_scheduler>();
@@ -762,6 +790,7 @@ struct pool_rig
     std::unique_ptr<storage_pool> pool(std::size_t count = 2, bool repair = false, bool allow_writes = true)
     {
         std::vector<std::shared_ptr<stripe_array>> arrays;
+        arrays.reserve(count);
         for (std::size_t i = 0; i < count; ++i)
         {
             arrays.push_back(open(i, repair, allow_writes));

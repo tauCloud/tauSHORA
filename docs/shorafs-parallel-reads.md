@@ -1,40 +1,45 @@
 # Overlapping random reads on shoraFS
 
-On writable Format 3 and 4 mounts, `--workers 4 --request-stats`
-allows queued 4 KiB reads to warm the native cache concurrently.
-On ordinary mounts a single outstanding read takes the guard once.
-Use `--no-parallel-reads` for a serialized control or `--parallel-reads`
-to try a hint even on an isolated miss. Overlap requires multiple
-workers, a stripe cache and in-flight budget of at least one shard
-each, and no FUSE `--read-ahead`. [Log mounts](#write-log-mounts) also
-unlock on the first miss.
+On writable Format 3 and 4 mounts, use `--parallel-reads --request-stats`
+to try a native cache fill on each eligible 4 KiB miss. This selects
+32 workers. Each fill occupies one callback, so an explicit `--workers 4`
+still limits overlap to four callbacks.
 
-A full-shard demand for a single checksum interval can leave the
-verified shard at the eviction end of the bounded cache, including
-after a hint. On ordinary mounts `--retain-read-hints` requires explicit
-`--parallel-reads` and also retains a full-shard hint consumed by a
-larger demand.
+With multiple workers and no policy flag, only queued requests try a
+fill on ordinary mounts. An isolated read takes the guard once. Use
+`--no-parallel-reads` for a serialized control. Overlap requires cache
+and in-flight budgets large enough for the shards covering the interval
+and no FUSE `--read-ahead`. [Log mounts](#write-log-mounts) also unlock
+on the first miss.
+
+A demand of up to 64 KiB retains partial shards on the normal LRU
+and full shards at the eviction end, including after a hint. On ordinary
+mounts `--retain-read-hints` requires explicit `--parallel-reads`
+and also retains a full-shard hint consumed by a larger demand.
 The unmount report includes `retain_read_hints: 1` only for this flag.
 
 ## What can overlap
 
 For an aligned 4 KiB read on an ordinary mount, the daemon checks the
 current inode, extent and checksum interval under the filesystem guard.
-It skips holes, partial final pages, dirty staging entries, pending
-appends on the same inode, potential file-cache hits (including pins
-and tier entries) and intervals crossing a shard boundary. Native recovery,
+It skips holes, partial final pages, dirty staging entries, a pending
+append on the same inode, potential file-cache hits (including pins and
+tier entries) and intervals extending past sealed data. Native recovery,
 missing members and insufficient cache budget also limit eligibility.
 A miss on the ordinary native read path can still reconstruct data.
 
-For eligible reads the daemon drops the guard, attempts to fill one
-native cache entry and acquires the guard again. Different shards can
-overlap on independent members. The holder of a fill slot rechecks volume
-mapping, membership epoch, zone generation, physical band and stripe
-bounds before I/O. It pins the band for the transfer and checks the
-shard CRC. There are 32 shared slots. A worker seeing the same key waits
-on the slot sequence without a filesystem lock, array operation or band
-pin. The owner wakes waiters even on an error. A full table or exhausted
-byte budget can skip the fill.
+After dropping the guard the worker claims missing shards together.
+It rechecks the volume mapping, membership epoch, zone generation,
+physical band and stripe bounds. It pins the band, charges the full
+shard sizes, issues one batch and checks each shard CRC. There
+are 128 shared slots. A worker finishes its own fills before waiting
+on any shared keys, without a filesystem lock, array operation or band
+pin. Errors also wake waiters. A full table or exhausted budget can
+skip the fill.
+
+The thread backend grows to eight concurrent reads per capable zoned
+device, subject to engine depth. A write, flush or zone operation waits
+for earlier reads and excludes later reads until it finishes.
 
 No inode reference, open handle or cache entry is carried across the
 unlocked interval. The fill returns no file data. After reacquiring the
@@ -105,6 +110,28 @@ For 32 individually synced 4 KiB overwrites both runs issued 194 writes
 (1,056,768 bytes, 128 FUA) and 64 flushes across two log legs.
 The new run held a member read open throughout. No foreground write
 needed HDD I/O.
+
+It checks shifted long runs and short runs crossing two shards, including
+the next page of each interval.
+
+Run `shora_fs_parallel_reads --queues` for 256 cold page reads on four
+simulated RAID10 members with 64 KiB units and 8 ms per command. The
+staged file uses 48 MiB of data written in 1 MiB requests. A 4 KiB
+prefix shifts the sequential file or the separate 64 KiB runs.
+`--serial` queues the same calls but services one at a time per member.
+Peaks count outstanding member calls. The baseline used four workers.
+
+| Layout | Commands per page, before → after | Peak at depth 1, before → after | Peak at depth 32, before / after with 4 workers / after with 32 |
+|---|---:|---:|---:|
+| Aligned | 1 → 1 | 1 → 1 | 4 / 4 / 32 |
+| Shifted | 2 → 1 | 2 → 1 | 2 / 4 / 32 |
+| Short crossing runs | 2 → 2 | 2 → 2 | 2 / 8 / 32 |
+
+At depth 32 on the shifted file, 4, 8, 16 and 32 workers gave 448,
+875, 1575 and 2910 reads/s with independent delays. With serial service
+the medians were 433, 479, 475 and 479 reads/s. P99 rose from 76 ms at
+8 workers to 124 ms at 32 with serial service. These are medians of
+three simulator runs. Neither model predicts seek scheduling on a drive.
 
 The [unit cases](../tests/fs/read_hint_test.cpp) cover overlays, damaged
 shards, a rejected file proof, maintenance and GC races, and coalesced

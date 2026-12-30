@@ -10,7 +10,7 @@ command in the emulator example with the following command.
 
 | Option | Default | Limit |
 |---|---:|---|
-| `--workers N` | 1 | 1–32 classic FUSE workers. Multiple workers require libfuse 3.12 or newer. |
+| `--workers N` | 1, or 32 with `--parallel-reads` | 1–32 classic FUSE workers. Multiple workers require libfuse 3.12 or newer. |
 | [`--fuse-uring-depth N`](shorafs-fuse-uring.md) | off | Request a separate ring per configured CPU, 1–32 entries each and at most 512 in total. Requires libfuse 3.18 or newer. |
 | [`--fair-requests`](s6-fair-requests.md) | off | Order foreground callbacks at the guard with 2–32 workers. |
 | [`--adaptive-requests`](s6-adaptive-requests.md) | off | Allow guard competition for up to 20 ms of queue age with 2–32 workers. Mutually exclusive with strict FIFO. |

@@ -35,10 +35,11 @@ struct fixture
         raid_layout layout = raid_layout::raid10,
         std::uint32_t block = 4096,
         std::uint32_t version = 3,
-        const byte_buffer& data = byte_buffer(512_KiB, 13)
+        const byte_buffer& data = byte_buffer(512_KiB, 13),
+        std::uint32_t shard = unit
     )
         : rig({layout, 4}, 16, 64_MiB, {block, 256_KiB / block, 256_KiB / block, 0, 0})
-        , array(rig.create(12, unit, std::move(options)))
+        , array(rig.create(12, shard, std::move(options)))
     {
         array->create_volume("files", 10);
         mount = std::make_unique<shora_fs>(*array, "files", mode::format, 384, version);
@@ -92,7 +93,14 @@ void eligibility()
         const auto shifted = fs.create("shifted").ino;
         fs.write(shifted, 0, byte_buffer(512_KiB, 23));
         fs.sync();
-        check(!fs.prepare_read_hint(shifted, 0, page), "proof crossed a shard");
+        auto fill = fs.prepare_read_hint(shifted, unit, page);
+        const auto prior = r.array->read_stats().member_reads;
+        check(static_cast<bool>(fill), "shifted extent lost its hint");
+        fill();
+        check(
+            fs.read(shifted, unit, page) == byte_buffer(page, 23) && r.array->read_stats().member_reads == prior + 1,
+            "shifted long run crossed a shard"
+        );
     }
     auto options = threaded();
     options.stripe_cache_bytes = 0;
@@ -102,6 +110,209 @@ void eligibility()
     check(!fixture(options).hint(), "insufficient budget accepted hint");
     check(!fixture(array_options{}).hint(), "serialized adapter accepted hint");
     check(!fixture(threaded(), raid_layout::raid10, 4096, 2).hint(), "legacy format accepted hint");
+}
+
+// Two short, logically disjoint runs share one physical shard. The
+// first interval also crosses a stripe. Hold it while the second reader
+// fills its private shard and joins the first reader on the shared one.
+void crossing()
+{
+    std::promise<void> started;
+    std::promise<void> joined;
+    std::promise<void> release;
+    auto go = release.get_future();
+    std::atomic<bool> armed{};
+    auto options = threaded();
+    options.retain_single_shards = true;
+    options.stripe_cache_bytes = options.read_inflight_bytes = 3 * unit;
+    options.test_hook = [&](const char* point, auto)
+    {
+        if (std::string_view(point) == "read.issued" && armed.exchange(false))
+        {
+            started.set_value();
+            go.wait_for(10s);
+        }
+        if (std::string_view(point) == "read.join")
+        {
+            joined.set_value();
+        }
+        return false;
+    };
+    fixture r(options);
+    auto& fs = *r.mount;
+    fs.write(fs.create("prefix").ino, 0, byte_buffer(unit + page, 3));
+    const auto ino = fs.create("cross").ino;
+    fs.write(ino, 0, byte_buffer(unit, 11));
+    fs.sync();
+    check(!fs.prepare_read_hint(ino, 0, page), "hint crossed the sealed end");
+    fs.write(ino, 2 * unit, byte_buffer(unit, 12));
+    fs.write(fs.create("seal").ino, 0, byte_buffer(unit - page, 7));
+    fs.sync();
+    const auto before = r.array->read_stats();
+    auto a = fs.prepare_read_hint(ino, 0, page);
+    auto b = fs.prepare_read_hint(ino, 2 * unit, page);
+    check(a && b, "missing crossing hint");
+    armed = true;
+    auto first = std::async(std::launch::async, std::move(a));
+    check(started.get_future().wait_for(5s) == std::future_status::ready, "missing first fill");
+    auto second = std::async(std::launch::async, std::move(b));
+    const auto waiting = joined.get_future().wait_for(5s) == std::future_status::ready;
+    const auto during = r.array->read_stats();
+    release.set_value();
+    first.get();
+    second.get();
+    check(waiting && during.member_reads == before.member_reads + 1, "overlap stalled or duplicated the shared key");
+    for (auto at : {0 * page, page, unit - page, 2 * unit, 2 * unit + page})
+    {
+        check(
+            !fs.prepare_read_hint(ino, at, page) && fs.read(ino, at, page) == byte_buffer(page, at < unit ? 11 : 12),
+            "lost a crossing neighbour"
+        );
+    }
+    const auto after = r.array->read_stats();
+    check(
+        after.member_reads == before.member_reads + 3 && after.prefetched == before.prefetched + 3
+            && after.cached_bytes == 3 * unit,
+        "crossing hint admission"
+    );
+    {
+        auto restart = r.rig.fork(power_cut_policy::drop_all);
+        auto array = restart.open(true, threaded());
+        shora_fs cold(*array, "files", mode::mount);
+        // Both copies of one shard fail. The other member's verified
+        // result must survive and the failed slot must be reusable.
+        const auto prior = array->read_stats();
+        restart.simulated[0]->data.fail_reads = restart.simulated[2]->data.fail_reads = true;
+        cold.prepare_read_hint(ino, 0, page)();
+        const auto partial = array->read_stats();
+        check(
+            partial.prefetched == prior.prefetched + 1 && partial.member_reads == prior.member_reads + 2
+                && partial.degraded == prior.degraded,
+            "crossing hint reconstructed or cached an error"
+        );
+        restart.simulated[0]->data.fail_reads = restart.simulated[2]->data.fail_reads = false;
+        cold.prepare_read_hint(ino, 0, page)();
+        check(
+            cold.read(ino, 0, page) == byte_buffer(page, 11)
+                && array->read_stats().member_reads == partial.member_reads + 1,
+            "crossing retry reissued the good shard"
+        );
+    }
+    for (bool cache : {false, true})
+    {
+        auto limited = threaded();
+        (cache ? limited.stripe_cache_bytes : limited.read_inflight_bytes) = 2 * unit - 1;
+        auto restart = r.rig.fork(power_cut_policy::drop_all);
+        auto array = restart.open(true, limited);
+        shora_fs cold(*array, "files", mode::mount);
+        check(
+            !cold.prepare_read_hint(ino, 0, page) && cold.read(ino, 0, page) == byte_buffer(page, 11),
+            "insufficient multi-shard budget"
+        );
+    }
+}
+
+void small_shards()
+{
+    auto options = threaded();
+    options.retain_single_shards = true;
+    options.stripe_cache_bytes = options.read_inflight_bytes = unit;
+    fixture r(options, raid_layout::raid10, 4096, 3, byte_buffer(512_KiB, 13), page);
+    const auto before = r.array->read_stats();
+    auto fill = r.hint();
+    check(static_cast<bool>(fill), "small shards rejected");
+    fill();
+    const auto done = r.array->read_stats();
+    check(
+        done.prefetched == before.prefetched + 16 && done.member_reads == before.member_reads + 2,
+        "expected two coalesced eight-stripe runs"
+    );
+    check(
+        r.mount->read(r.ino, 0, page) == byte_buffer(page, 13)
+            && r.mount->read(r.ino, page, page) == byte_buffer(page, 13)
+            && r.array->read_stats().member_reads == done.member_reads,
+        "short demand discarded whole shards"
+    );
+}
+
+// The new LBA, shift and intermediate proofs must switch together.
+void move_cuts(const v9_rig& image, std::uint64_t ino, const byte_buffer& data)
+{
+    const auto move = [&](v9_rig& rig, std::optional<fault_plan> fault)
+    {
+        auto array = rig.open();
+        shora_fs fs(*array, "files", mode::mount);
+        auto& scheduler = *rig.metadata.scheduler;
+        const auto start = scheduler.events;
+        if (fault)
+        {
+            fault->event += start;
+            scheduler.plan = fault;
+        }
+        check(fs.collect() && fs.stats().relocated == data.size(), "missing shifted evacuation");
+        fs.sync();
+        return scheduler.events - start;
+    };
+    v9_rig control(image);
+    const auto events = move(control, {});
+    check(events > 0, "empty relocation trace");
+    for (auto kind : {fault_kind::crash_before, fault_kind::crash_after, fault_kind::torn, fault_kind::dropped})
+    {
+        for (std::size_t i = 0; i < events; ++i)
+        {
+            v9_rig live(image);
+            try
+            {
+                move(live, fault_plan{i, kind, 511});
+                check(false, "missed relocation cut");
+            }
+            catch (const power_cut_event&)
+            {
+                auto restart = live.fork(power_cut_policy::random_subset, i + 1);
+                auto array = restart.open(false);
+                shora_fs fs(*array, "files", mode::check);
+                check(fs.read(ino, 0, data.size()) == data, "mixed proofs after interrupted relocation");
+            }
+        }
+    }
+}
+
+void moved_proofs(unsigned version)
+{
+    fixture r(threaded(), raid_layout::raid10, 4096, version);
+    auto& fs = *r.mount;
+    fs.write(fs.create("prefix").ino, 0, byte_buffer(page, 17));
+    const auto ino = fs.create("shifted").ino;
+    byte_buffer data(384_KiB);
+    for (std::size_t i = 0; i < data.size(); ++i)
+    {
+        data[i] = static_cast<std::uint8_t>(i / page);
+    }
+    fs.write(ino, 0, data);
+    fs.sync();
+    check(
+        fs.stats().written == 512_KiB + page + data.size() && fs.stats().written == fs.stats().live,
+        "alignment consumed append space"
+    );
+    auto stale = fs.prepare_read_hint(ino, unit, page);
+    check(static_cast<bool>(stale), "missing pre-move hint");
+    fs.unlink("prefix");
+    fs.sync();
+    move_cuts(r.rig.fork(power_cut_policy::drop_all), ino, data);
+    check(fs.collect() && fs.stats().relocated == data.size(), "shifted GC did not run");
+    const auto before = r.array->read_stats().member_reads;
+    stale();
+    check(r.array->read_stats().member_reads == before, "late hint crossed a reset");
+    fs.sync();
+    auto restart = r.rig.fork(power_cut_policy::drop_all);
+    auto array = restart.open(true, threaded());
+    shora_fs cold(*array, "files", mode::mount);
+    const auto prior = array->read_stats().member_reads;
+    check(
+        cold.read(ino, unit, page) == byte_buffer(page, 16) && array->read_stats().member_reads == prior + 1,
+        "GC lost physical interval alignment"
+    );
+    check(cold.read(ino, 0, data.size()) == data, "relocated proofs changed data");
 }
 
 void overlays()
@@ -724,6 +935,8 @@ void join(outcome result, bool retain = false)
 void shorafs_read_hint_tests()
 {
     eligibility();
+    crossing();
+    small_shards();
     overlays();
     faults();
     damaged_shard(true);
@@ -734,6 +947,7 @@ void shorafs_read_hint_tests()
     job_changes();
     for (auto version : {3U, 4U})
     {
+        moved_proofs(version);
         invalid_proof(version);
         gc_race(version, 512_KiB);
         gc_race(version, 384_KiB);

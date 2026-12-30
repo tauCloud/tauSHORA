@@ -8,6 +8,7 @@ import json
 import os
 import socket
 from pathlib import Path
+import stat
 from struct import pack, unpack_from
 import subprocess
 import tempfile
@@ -21,12 +22,12 @@ protocol = import_module("shorafs-kernel-cache")
 PAGE, UNIT, MIB = 4096, 65536, 1 << 20
 
 
-def trial(binary, members, point, dispatch, data, flags, depth, size, offsets):
+def trial(binary, members, point, dispatch, data, flags, depth, size, offsets, name):
     trace = bytearray()
     if dispatch:
         with protocol.dispatch(binary / "shorafs_dispatch", members, *flags, trace=trace) as send:
             protocol.initialize(send)
-            ino = unpack_from("Q", send(1, 1, b"base\0"))[0]
+            ino = unpack_from("Q", send(1, 1, name.encode() + b"\0"))[0]
             fh = unpack_from("Q", send(14, ino, bytes(8)))[0]
             pending = {}
 
@@ -46,7 +47,7 @@ def trial(binary, members, point, dispatch, data, flags, depth, size, offsets):
     else:
         report = point.parent / "reads.log"
         with (report.open("wb") as log, mounted(binary / "shorafs", members, point, *flags, stats=log),
-              (point / "base").open("rb", buffering=0) as src, ThreadPoolExecutor(depth) as pool):
+              (point / name).open("rb", buffering=0) as src, ThreadPoolExecutor(depth) as pool):
             start = Barrier(depth, timeout=60)
 
             def worker(i):
@@ -59,6 +60,36 @@ def trial(binary, members, point, dispatch, data, flags, depth, size, offsets):
     stats, = [json.loads(line) for line in trace.splitlines() if line.startswith(b"{")]
     require(not stats["request_read_errors"], "read failed")
     return stats
+
+
+def seed_shifted(binary, members, point, dispatch, data, options):
+    # Start one page into the second shard. After 8 MiB the next zone
+    # has the same shift. Holes prevent the short runs from merging.
+    def pieces():
+        yield "prefix", [(0, data[:UNIT + PAGE])]
+        yield "shifted", [(i, data[i:i + UNIT]) for i in range(0, 8 * MIB, UNIT)]
+        yield "crossing", [(i, data[i:i + UNIT]) for i in range(0, 12 * MIB, 2 * UNIT)]
+
+    if dispatch:
+        with protocol.dispatch(binary / "shorafs_dispatch", members, *options) as send:
+            protocol.initialize(send)
+            for name, ranges in pieces():
+                create = pack("IIII", os.O_RDWR, stat.S_IFREG | 0o600, 0, 0)
+                entry = send(35, 1, create + name.encode() + b"\0")
+                ino = unpack_from("Q", entry)[0]
+                fh = unpack_from("Q", entry, 128)[0]
+                for at, part in ranges:
+                    request = pack("QQIIQII", fh, at, len(part), 0, 0, os.O_RDWR, 0)
+                    require(unpack_from("I", send(16, ino, request + part))[0] == len(part), "short seed")
+                send(20, ino, pack("QII", fh, 0, 0))
+    else:
+        with mounted(binary / "shorafs", members, point, *options):
+            for name, ranges in pieces():
+                with (point / name).open("xb", buffering=0) as dst:
+                    for at, part in ranges:
+                        dst.seek(at)
+                        barriers.write_aligned(dst, part)
+                    os.fsync(dst.fileno())
 
 
 def blocked_read(binary, members, logs, data):
@@ -155,20 +186,24 @@ def exercise(binary, version, dispatch, logged):
                 barriers.write_aligned(dst, data)
                 os.fsync(dst.fileno())
 
+        stage = ["--stage", root / "seed-stage", str(MIB)] if version == 3 else []
+        seed_shifted(binary, members, point, dispatch, data, stage)
         logs = bind_log(binary / "shora", members, version, logged)
 
-        def cold(depth, size, offsets, options=()):
-            flags = [*logs, "--workers", "4", "--path-stats", *options]
+        def cold(depth, size, offsets, options=(), name="base", workers=4):
+            flags = [*logs, "--path-stats", *options]
+            if workers:
+                flags.extend(["--workers", str(workers)])
             if version == 3 and not logged:
                 tier = root / "tier"
                 subprocess.run([binary / "shora", "cache-file-create", tier, "64"],
                                check=True, stdout=subprocess.DEVNULL, timeout=60)
                 flags.extend(barriers.stages(root))
                 flags.extend(["--split-cache-bytes", str(64 * MIB), "--tier", tier])
-            report = trial(binary, members, point, dispatch, data, flags, depth, size, offsets)
+            report = trial(binary, members, point, dispatch, data, flags, depth, size, offsets, name)
             if version == 3 and not logged:
-                for name in ("file", "stripe", "tier"):
-                    (root / name).unlink()
+                for scratch in ("file", "stripe", "tier"):
+                    (root / scratch).unlink()
             return report
 
         scattered = [(i * 61 % 512) * UNIT + i % 16 * PAGE for i in range(32)]
@@ -196,6 +231,18 @@ def exercise(binary, version, dispatch, logged):
         require(not stats.get("request_read_hints"), "large read took a point hint")
         print("PASS", version, "depth 16 scan, callbacks", stats["request_read_count"],
               "commands", stats["stripe_member_reads"])
+        for name, stride, cost in (("shifted", 3, 1), ("crossing", 6, 2)):
+            # Keep requests disjoint even when two shards are required.
+            points = [(i * 13 % 32) * stride * UNIT + i % 8 * PAGE for i in range(32)]
+            for depth, offsets in ((1, points), (32, points), (1, [a + j * PAGE for a in points for j in range(2)])):
+                stats = cold(depth, PAGE, offsets, ["--parallel-reads"], name, workers=None)
+                commands = stats["stripe_member_reads"]
+                hints = stats.get("request_read_hints", 0)
+                print("READ", version, name, "depth", depth, "pages", len(offsets),
+                      "commands", commands, "hints", hints, flush=True)
+                require(stats["workers"] == 32, "missing parallel worker default")
+                require(commands == cost * len(points), f"{name} repeated or amplified member reads")
+                require(hints == len(points), f"{name} missed a cold interval or refilled its neighbour")
         if not dispatch:
             mounted_races(fs, members, point, data, logs)
         elif logged:

@@ -1,7 +1,9 @@
-// thread_queue (RFC 0023 7.2): one worker per device calling the synchronous API, the fallback without
-// io_uring that gives file members concurrency. Completions run on the submitting thread's reap.
+// thread_queue (RFC 0023 7.2): synchronous API fallback without io_uring.
+// Only adjacent reads on capable devices may overlap. Completions
+// run on the submitting thread's reap.
 #include "queues.hpp"
 
+#include <array>
 #include <condition_variable>
 #include <new>
 #include <thread>
@@ -17,8 +19,9 @@ public:
         : state_(state)
         , device_(std::move(device))
         , zoned_(zoned)
-        , worker_([this] { work(); })
+        , limit_(zoned && device_->concurrent_reads() ? std::min(state.depth, max_readers) : 1)
     {
+        workers_[0] = std::thread([this] { work(); });
     }
 
     thread_queue(const thread_queue&) = delete;
@@ -49,6 +52,25 @@ public:
                 return;
             }
             inbox_.push(r);
+            ++queued_;
+            // Grow on contention only. A shortage of helper threads
+            // leaves the original worker available for every request.
+            if (r.op == opcode::read && started_ < limit_ && busy_ + queued_ > started_)
+            {
+                try
+                {
+                    workers_[started_] = std::thread([this] { work(); });
+                    ++started_;
+                }
+                catch (const std::system_error&)
+                {
+                    limit_ = started_;
+                }
+                catch (const std::bad_alloc&)
+                {
+                    limit_ = started_;
+                }
+            }
         }
         wake_.notify_one();
     }
@@ -89,15 +111,18 @@ public:
             drop();
         }
         wake_.notify_all();
-        if (worker_.joinable() && worker_.get_id() != std::this_thread::get_id())
+        for (auto& worker : workers_)
         {
-            worker_.join();
+            if (worker.joinable() && worker.get_id() != std::this_thread::get_id())
+            {
+                worker.join();
+            }
         }
     }
 
     std::uint32_t depth() const noexcept override
     {
-        return 1;
+        return limit_;
     }
 
     const void* flush_domain() const noexcept override
@@ -110,6 +135,7 @@ private:
     void drop()
     {
         inbox_ = {};
+        queued_ = 0;
         boxes_.clear();
         ++generation_;
         completed_.notify_all();
@@ -120,14 +146,23 @@ private:
         std::unique_lock lock(mutex_);
         for (;;)
         {
-            wake_.wait(lock, [&] { return stopped_ || !inbox_.empty(); });
+            wake_.wait(
+                lock,
+                [&]
+                {
+                    return stopped_
+                           || (!inbox_.empty() && (!busy_ || (!exclusive_ && inbox_.head->op == opcode::read)));
+                }
+            );
             if (stopped_)
             {
                 return;
             }
             request& r = *inbox_.pop();
             const auto generation = generation_;
-            busy_ = true;
+            --queued_;
+            ++busy_;
+            exclusive_ = r.op != opcode::read;
             lock.unlock();
             std::exception_ptr cut;
             try
@@ -143,8 +178,14 @@ private:
                 state_.record(cut);
             }
             lock.lock();
-            busy_ = false;
-            idle_.notify_all();
+            if (!--busy_)
+            {
+                idle_.notify_all();
+                if (!inbox_.empty())
+                {
+                    wake_.notify_all();
+                }
+            }
             if (cut)
             {
                 drop(); // the cut abandons this queue's requests
@@ -167,9 +208,12 @@ private:
     request_list inbox_;
     mailboxes boxes_;              // completed requests by submitter, and what each has in flight
     std::uint64_t generation_ = 0; // advanced by every drop
-    bool busy_ = false;            // the worker executes a request outside the lock
-    bool stopped_ = false;
-    std::thread worker_; // last: it starts once everything above is initialized
+    static constexpr std::uint32_t max_readers = 8;
+    std::atomic<std::uint32_t> limit_;
+    std::array<std::thread, max_readers> workers_;
+    std::uint32_t started_ = 1, busy_ = 0;
+    std::size_t queued_ = 0;
+    bool exclusive_ = false, stopped_ = false;
 };
 } // namespace
 

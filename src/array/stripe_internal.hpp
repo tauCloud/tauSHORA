@@ -1068,7 +1068,10 @@ struct stripe_array::read_state
         std::atomic<std::uint64_t> sequence{};
     };
 
-    std::array<flight, 32> warming{};
+    struct fill;
+
+    // A 64 KiB interval can span 128 minimum-size shards.
+    std::array<flight, 128> warming{};
     // Bound sessions keep unlocked fills off the installer's queues.
     std::unique_ptr<io::engine> logged_fills;
     std::size_t point_bytes = 0;

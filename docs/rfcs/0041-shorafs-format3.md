@@ -48,7 +48,7 @@ nor a torn record may be interpreted as a free slot during recovery.
 |---|---|
 | 1 regular, 2 directory | u64 inode, u64 size, u64 parent, next inode slot, extent tree root, attribute slot, u8 name length, up to 22 inline name bytes |
 | 3 name continuation | u64 inode, next continuation slot, up to 47 name bytes |
-| 5 extent | u64 inode, u64 file offset, u64 visible length, u64 volume LBA, u64 zone generation, u32 data CRC32C, left slot, right slot, u8 height, first proof slot |
+| 5 extent | u64 inode, u64 file offset, u64 visible length, u64 volume LBA, u64 zone generation, u32 data CRC32C, left slot, right slot, u8 height, first proof slot, u8 proof shift |
 | 6 proof | owning extent slot, next proof slot, u8 count, up to 12 cumulative u32 CRC32C values |
 | 7 attributes | u64 inode, first name continuation slot, 36 bytes of attributes |
 
@@ -71,14 +71,24 @@ ranges. Directories have null extent roots. A node covers up to 8 MiB
 in a single logical zone. Starts are 4 KiB aligned and physical lengths
 are rounded up to 4 KiB. Holes have no nodes. Tag 4 is reserved for format 2.
 
-Each stored proof is the running CRC32C from the start of the extent to
-a 64 KiB logical file boundary strictly inside its physical length.
+Each proof is the running CRC32C from the start of the extent to an
+internal boundary where (file offset in pages + proof shift) is a
+multiple of 16. The shift uses one former padding byte (0 to 15).
+Older readers reject a nonzero shift. For stripe units divisible by
+64 KiB, new runs use the zone-relative physical page minus the file
+page, modulo 16. Other units use zero. This keeps consecutive writes
+packed and needs at most 128 internal proofs in 11 slots per 8 MiB.
 Proof slots carry these values in increasing order, filling every slot
 before starting another. The initial state is zero and the final state
 is the node's data checksum. Verify the affected intervals on a partial
 read. An extent of at most 1 MiB may omit the entire chain so that old
 extents can migrate without rewriting file data. A read then verifies
 the full extent. Splitting or extending it can derive new checkpoints.
+New runs up to 64 KiB omit the chain. Splits inherit the shift. GC
+can recalculate the shift and proofs from verified bytes if the chain
+length in slots stays the same and the edits fit the index transaction.
+Otherwise the original shift and proofs remain valid at the new LBA.
+The mapping and any changed proofs publish together.
 
 ## Publication and mount costs
 

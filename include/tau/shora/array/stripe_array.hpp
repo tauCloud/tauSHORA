@@ -241,7 +241,7 @@ struct array_options
     bool retain_read_hints = false;
 
     // A consumer may ask for a whole shard to verify just one page.
-    // Keep single-shard demand reads in the existing cache for reuse.
+    // Keep the shards of short verification reads for reuse.
     bool retain_single_shards = false;
 };
 
@@ -1360,8 +1360,8 @@ private:
     // The member part of a zone read: bytes [offset, offset + out.size()) of sealed stripes, from the cache or
     // the members in one parallel batch together with the stripes [ahead, ahead_end) read ahead; a stripe
     // whose shard fails its CRC or cannot be read is decoded with read_stripe. `sums` holds the members' CRCs
-    // of every stripe from offset's to ahead_end. A nonzero hint_bytes
-    // restricts prefetch to one shard for a pending request of that size.
+    // of every stripe from offset's to ahead_end. For a point hint, each
+    // entry gives bytes covered in one shard from offset, zero to skip.
     // No lock held.
     void read_sealed(
         const zone_mapping& zone,
@@ -1371,7 +1371,7 @@ private:
         std::size_t ahead_end,
         std::size_t mirror_start,
         std::span<const std::uint32_t> sums,
-        std::size_t hint_bytes = 0
+        std::span<const std::size_t> hint = {}
     ) const;
     stripe_zone_report volume_zone_report(const std::vector<std::uint32_t>& extents, std::size_t zone) const;
     void manage_zone_op(std::uint32_t index, zone_op kind, const std::shared_ptr<void>& lease = {});

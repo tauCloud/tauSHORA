@@ -418,7 +418,7 @@ def stripe_staging(directory):
         reject_recent(["--nearby-mirror-reads", "--stage", stage, "2097152"])
         reject_recent(["--join-raid6-reads", "--stage", stage, "2097152"])  # Format 3 on v8.
         retain = "--retain-read-hints"
-        for flags in (parallel[:1], [parallel[0], *parallel], ["--read-only", *parallel],
+        for flags in (["--workers", "1", parallel[0]], [parallel[0], *parallel], ["--read-only", *parallel],
                       [retain], [retain, retain, *parallel], [retain, "--read-ahead", "65536"],
                       ["--no-stripe-cache", *parallel], ["--read-ahead", "65536", *parallel]):
             rejected = subprocess.run([fs, "mount", "files", point, *flags, *members], capture_output=True, timeout=15)
