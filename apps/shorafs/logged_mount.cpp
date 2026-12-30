@@ -45,31 +45,17 @@ logged_mount::logged_mount(
 
 void logged_mount::open_directory(std::uint64_t ino, std::uint64_t handle)
 {
-    const auto self = require_value(stat(ino), errc::invalid, "missing directory");
-    auto& current = current_[ino];
-    if (!current)
-    {
-        listing entries{{ino, true, "."}, {self.parent, true, ".."}};
-        for (auto& f : session_.list(ino))
-        {
-            entries.push_back({f.ino, f.directory, std::move(f.name)});
-        }
-        current = std::make_shared<const listing>(std::move(entries));
-    }
-    directories_.emplace(std::pair{ino, handle}, current);
+    session_.open_directory(ino, handle);
 }
 
 void logged_mount::read_directory(std::uint64_t ino, std::uint64_t handle, std::uint64_t offset, listing& out) const
 {
-    const auto& entries = *directories_.at({ino, handle});
-    auto page = std::span(entries).subspan(std::min(offset, entries.size()));
-    page = page.first(std::min<std::size_t>(page.size(), 64));
-    out.assign(page.begin(), page.end());
+    session_.read_directory(ino, handle, offset, out);
 }
 
 void logged_mount::close_directory(std::uint64_t ino, std::uint64_t handle)
 {
-    directories_.erase({ino, handle});
+    session_.close_directory(ino, handle);
 }
 
 logged_mount::file logged_mount::create(
@@ -78,7 +64,6 @@ logged_mount::file logged_mount::create(
     std::optional<shora_fs::attributes> attrs
 )
 {
-    current_.erase(parent);
     return session_.create(name, parent, attrs);
 }
 
@@ -88,23 +73,16 @@ logged_mount::file logged_mount::mkdir(
     std::optional<shora_fs::attributes> attrs
 )
 {
-    current_.erase(parent);
     return session_.mkdir(name, parent, attrs);
 }
 
 void logged_mount::rmdir(const std::string& name, std::uint64_t parent)
 {
-    current_.erase(parent);
-    if (const auto old = lookup(name, parent))
-    {
-        current_.erase(old->ino);
-    }
     session_.rmdir(name, parent);
 }
 
 void logged_mount::unlink(const std::string& name, std::uint64_t parent, bool keep)
 {
-    current_.erase(parent);
     const auto old = lookup(name, parent);
     session_.unlink(name, parent, keep);
     if (old && !keep)
@@ -121,17 +99,7 @@ void logged_mount::rename(
     bool keep
 )
 {
-    current_.erase(parent);
-    current_.erase(dest);
-    if (const auto file = lookup(from, parent); file && file->directory)
-    {
-        current_.erase(file->ino);
-    }
     const auto old = lookup(to, dest);
-    if (old)
-    {
-        current_.erase(old->ino);
-    }
     session_.rename(from, to, parent, dest, keep);
     if (old && !keep && (from != to || parent != dest))
     {
@@ -141,14 +109,6 @@ void logged_mount::rename(
 
 void logged_mount::exchange(std::uint64_t first, std::uint64_t second)
 {
-    for (auto ino : {first, second})
-    {
-        current_.erase(ino);
-        if (const auto f = stat(ino))
-        {
-            current_.erase(f->parent);
-        }
-    }
     session_.exchange(first, second);
 }
 
@@ -406,7 +366,9 @@ bool log_maintenance::advance(std::unique_lock<std::mutex>& guard, bool& collect
 
 std::unique_lock<std::mutex> log_maintenance::acquire(bool barrier, bool write)
 {
+    trace_wait("guard");
     auto lock = write ? fs_.group_.acquire(fs_.mutex_) : std::unique_lock(fs_.mutex_);
+    trace_wait("locked");
     if (!barrier)
     {
         // Retirement can publish credits just before off-lock reader
@@ -416,6 +378,7 @@ std::unique_lock<std::mutex> log_maintenance::acquire(bool barrier, bool write)
             [&] { return !resuming_ && (!waiting_ || !fs_.serving_ || fs_.session_.stats().applied == started_); }
         );
     }
+    trace_wait("ready");
     if (failure_)
     {
         std::rethrow_exception(failure_);
@@ -449,7 +412,9 @@ void log_maintenance::run(std::stop_token stop)
         {
             started_ = fs_.session_.stats().applied;
             fs_.serving_ = true;
+            trace_wait("turn");
             const auto result = fs_.session_.background_step(lock, logged_session::batch_pages, waiting_ != 0);
+            trace_wait("done");
             fs_.account(result);
             fs_.background_ += result.edits;
             more = result.edits || result.remap || fs_.session_.read_repair_pending();

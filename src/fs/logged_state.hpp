@@ -129,7 +129,7 @@ struct logged_session::state
     shora_fs* reader = nullptr;
     std::uint64_t installing = 0;
     shora_fs::statistics disk_usage{};
-    std::uint64_t visible_bytes = 0;
+    std::uint64_t visible_bytes = 0, visible_files = 0;
     const shora_fs& physical(const inode& node) const;
     std::unique_ptr<wl::writer> writer;
     wl::binding config;
@@ -204,6 +204,17 @@ struct logged_session::state
     // visible name. At a cut only entries newer than H stay in the overlay.
     std::map<std::uint64_t, std::uint64_t> touched;
 
+    struct directory
+    {
+        std::uint64_t parent;
+        // First value of each edited name since open. Zero means absent.
+        using saved = std::map<std::string, std::pair<std::uint64_t, bool>>;
+        saved original{};
+        std::map<std::uint64_t, std::string> starts{{2, {}}};
+    };
+
+    std::map<std::pair<std::uint64_t, std::uint64_t>, directory> directories;
+
     statistics space;
     mutable bool failed = false;
 
@@ -221,7 +232,12 @@ struct logged_session::state
     void filter(const std::function<bool(dirty_set::key, std::uint64_t)>& selected);
     void verify_pack() const;
     void verify_edit(shora_fs::edit& tx, const byte_buffer& context, std::span<const std::uint8_t> pack) const;
-    void publish(const wl::anchor& applied, const wl::anchor& required, drain_result& result);
+    void publish(
+        const wl::anchor& applied,
+        const wl::anchor& required,
+        drain_result& result,
+        std::unique_lock<std::mutex>* guard = nullptr
+    );
     void copy_pages(wl::writer& media, const dirty_set::pack& plan);
     void member_work(
         std::unique_lock<std::mutex>* guard,
@@ -229,12 +245,27 @@ struct logged_session::state
         const std::function<void()>& finish = {}
     );
     void install_step(const dirty_set::pack& plan, drain_result& result, std::unique_lock<std::mutex>* guard);
-    void replay_step(wl::head prefix, const wl::anchor& required, const dirty_set::pack& plan, drain_result& result);
+    void replay_step(
+        wl::head prefix,
+        const wl::anchor& required,
+        const dirty_set::pack& plan,
+        drain_result& result,
+        std::unique_lock<std::mutex>* guard
+    );
     void install_all(wl::writer& media, drain_result& result);
-    void rebase(const dirty_set::pack& plan, drain_result& result, bool background);
+    void rebase(const dirty_set::pack& plan, drain_result& result);
     void live() const;
     void writable() const;
-    const inode& get(std::uint64_t ino) const;
+    const file* visible(std::uint64_t ino) const;
+    const file& info(std::uint64_t ino) const;
+    const inode& view(std::uint64_t ino, inode& clean) const;
+    void shadow(std::uint64_t ino);
+    void forget(std::uint64_t ino);
+    void children(
+        std::uint64_t parent,
+        const std::function<bool(const file&)>& visit,
+        const std::string& start = {}
+    ) const;
     std::uint64_t find(const key& name) const;
     bool empty(std::uint64_t ino) const;
     byte_buffer read(const inode& node, std::uint64_t offset, std::size_t length) const;
@@ -242,7 +273,7 @@ struct logged_session::state
     void remove(bool directory, const key& name, bool keep = false);
     bool mapped(const inode& node, std::uint64_t offset) const;
 
-    std::uint64_t allocated(const inode& node, std::uint64_t start, std::uint64_t end) const;
+    std::uint64_t allocated(const inode& node, std::uint64_t start, std::uint64_t end);
     void submit(
         transaction tx,
         const std::vector<byte_buffer>& images = {},

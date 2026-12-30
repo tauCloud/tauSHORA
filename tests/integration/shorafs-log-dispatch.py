@@ -1,7 +1,8 @@
 #!/usr/bin/env python3
 """Logged FUSE replay, pressure and per-operation wall time on disposable file members."""
 import argparse
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
+import csv
 import errno
 import json
 import os
@@ -17,6 +18,7 @@ import subprocess
 import tempfile
 from threading import Thread
 import time
+from unittest.mock import patch
 
 from shorafs import bind_log, require
 
@@ -385,6 +387,42 @@ def resume_writes(send, parent, pending, start):
     return barriers, elapsed
 
 
+def wait_events(trace):
+    events = []
+    for line in trace.decode().splitlines():
+        if line.startswith("wait "):
+            _, ns, tid, packet, event = line.split(" ", 4)
+            events.append((int(ns), tid, int(packet), event))
+    return sorted(events)
+
+
+@contextmanager
+def trace_leg(member):
+    with patch.dict(os.environ, {"SHORAFS_TRACE_LEG": str(member.with_name("write-log-0"))}):
+        yield bytearray()
+
+
+def check_turns(trace, packets, reason, count):
+    """Positive controls for refusal, member completion and worker handoff."""
+    events = wait_events(trace)
+    for request in packets:
+        waiting = False
+        turns = resumes = retries = 0
+        for _, _, packet, event in events:
+            if packet == request and event == reason:
+                waiting = True
+                turns = resumes = 0
+            elif waiting and event == "resume":
+                resumes += 1
+            elif waiting and event == "done":
+                turns += 1
+            elif packet == request and event == "retry":
+                require(waiting and resumes and turns == 1, (request, reason, resumes, turns))
+                waiting = False
+                retries += 1
+        require(not waiting and retries == count, ("wrong retry trace", request, retries))
+
+
 def credits():
     """Exhaust slot credits while holding the first 64-page checkpoint."""
     with volume(args.bindir, 1, 64 << 20) as (mount, member, detach):
@@ -394,7 +432,8 @@ def credits():
         parent.settimeout(60)
         link = member.with_name("slow-member")
         expected = bytearray()
-        with parent, child, mount("--workers", "4", barrier=(link, child), crash=True) as send:
+        with parent, child, trace_leg(member) as trace, mount(
+                "--workers", "4", barrier=(link, child), crash=True, trace=trace) as send:
             file = opened(send, flags=os.O_RDWR)
             link.symlink_to(member)
 
@@ -437,6 +476,7 @@ def credits():
             sync(send, file)
             after = log_stats(send, file)
             require(after[5:] == (1, 64, 0, len(pending), 1), ("waited past first funded turn", after))
+        check_turns(trace, pending, "shoraFS log credits exhausted", 1)
         with mount("--drain-log") as send:
             compare(send, opened(send), expected)
         detach()
@@ -457,7 +497,8 @@ def segment():
         parent.settimeout(60)
         link = member.with_name("slow-member")
         expected = bytearray()
-        with parent, child, mount("--workers", "4", barrier=(link, child), crash=True) as send:
+        with parent, child, trace_leg(member) as trace, mount(
+                "--workers", "4", barrier=(link, child), crash=True, trace=trace) as send:
             file = opened(send, flags=os.O_RDWR)
             link.symlink_to(member)
             for i in range(512):
@@ -477,6 +518,7 @@ def segment():
             sync(send, file)
             after = log_stats(send, file)
             require(after[5:] == (2, 128, 0, 2, 2), ("waited past segment release", after))
+        check_turns(trace, [pending], "log ring full", 2)
         with mount("--drain-log") as send:
             compare(send, opened(send), expected)
         detach()
@@ -585,8 +627,58 @@ def measure(legs, trial):
             compare(send, opened(send), expected)
 
 
-def delayed():
+def wait_rows(output, trace, windows, kind, trial):
+    """Match events by thread and packet. Time on another thread is overlap only."""
+    intervals = []
+    started = {}
+    # A retry carries the actual admission error through the wait.
+    for ns, tid, packet, event in wait_events(trace):
+        if event in ("turn", "done"):
+            continue
+        if event == "delay":
+            started[tid, "delay"] = ns, packet, event
+        elif event in ("flushed", "locked", "ready", "retry", "resume"):
+            begin, owner, cause = started.pop((tid, "delay" if event == "resume" else "wait"))
+            require(owner == packet, "wait crossed packets")
+            intervals.append((begin, ns, packet, cause))
+            if event == "locked":
+                started[tid, "wait"] = ns, packet, "priority"
+        else:
+            started[tid, "wait"] = ns, packet, event
+    require(not started and intervals, "incomplete wait trace")
+    for i, (start, stop) in enumerate(windows):
+        waits = {}
+        guards = []
+        logs = 0
+        for a, b, packet, cause in intervals:
+            if packet and start <= a < stop:
+                require(b <= stop, "reply before end of wait")
+                waits[cause] = waits.get(cause, 0) + b - a
+                if cause == "guard":
+                    guards.append((a, b))
+                logs += cause == "log"
+        require(guards, "missing request guard")
+        # Worker commits and floor releases take the guard. Count only
+        # the part of their leg barriers inside a foreground lock wait.
+        behind = sum(max(0, min(b, end) - max(a, begin))
+                     for begin, end in guards for a, b, packet, cause in intervals
+                     if not packet and cause == "log")
+        delay = sum(max(0, min(b, stop) - max(a, start))
+                    for a, b, packet, cause in intervals if cause == "delay")
+        values = [waits.pop(key, 0) for key in ("guard", "priority", "log", "member")]
+        output.writerow([kind, trial, i, stop-start, *values, logs, behind, delay,
+                         sum(waits.values()), "|".join(waits)])
+        require(not waits and not values[3], ("unexpected credit or member wait", i, waits, values))
+        if args.hold:
+            require(delay == stop-start and logs == 3, ("lost held barrier or log commit", i, delay, logs))
+
+
+def delayed(output=None):
     """Start each 40-request burst at a real member barrier, with space to finish it."""
+    if output:
+        output.writerow(["kind", "trial", "request", "wall_ns", "guard_ns", "priority_ns", "log_ns",
+                         "member_ns", "log_flushes", "guard_worker_log_ns", "delay_overlap_ns",
+                         "retry_ns", "refusal"])
     print("workload samples median_us p99_us max_us barriers")
     for kind in ("overwrite", "create", "append"):
         rng = Random(args.seed)
@@ -602,8 +694,10 @@ def delayed():
                 parent, child = socket.socketpair()
                 parent.settimeout(60)
                 link = member.with_name("delay")
-                with parent, child:
-                    with mount("--drain-log", barrier=(link, child)) as send:
+                windows = []
+                capture = trace_leg(member) if output else nullcontext(bytearray())
+                with parent, child, capture as trace:
+                    with mount("--drain-log", barrier=(link, child), trace=trace) as send:
                         child.close()
                         driver = opened(send, b"driver", os.O_RDWR)
                         file = opened(send, flags=os.O_RDWR)
@@ -621,24 +715,32 @@ def delayed():
                                     return
 
                         pump = Thread(target=resume, daemon=True)
-                        pump.start()
+                        if not args.hold:
+                            pump.start()
                         created = {}
                         for i in range(40):
                             pos = rng.randrange(64) * PAGE if kind == "overwrite" else len(expected)
                             data = rng.randbytes(512 if kind == "append" else PAGE)
                             name = str(i).encode()
-                            start = time.perf_counter_ns()
+                            start = time.monotonic_ns()
                             target = create(send, name) if kind == "create" else file
                             write(send, target, 0 if kind == "create" else pos, data)
                             sync(send, target)
                             if kind == "create":
                                 send(18, target[0], pack("QIIQ", target[1], os.O_RDWR, 0, 0))
-                            samples.append((time.perf_counter_ns() - start) / 1000)
+                            stop = time.monotonic_ns()
+                            windows.append((start, stop))
+                            samples.append((stop - start) / 1000)
                             if kind == "create":
                                 created[name] = data
                             else:
                                 expected[pos:pos+len(data)] = data
+                        if args.hold:
+                            pump.start()
                     pump.join()
+                require(not json.loads(trace.splitlines()[-1])["log_retries"], "funded burst retried")
+                if output:
+                    wait_rows(output, trace, windows, kind, trial)
                 with mount("--read-only") as send:
                     compare(send, opened(send), expected)
                     for name, data in created.items():
@@ -651,6 +753,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bindir", type=Path)
     parser.add_argument("--delayed", action="store_true")
+    parser.add_argument("--wait-trace", type=Path, help="write per-request waits for --delayed to CSV")
+    parser.add_argument("--hold", action="store_true", help="hold the first barrier through all 40 replies")
     parser.add_argument("--bench", action="store_true")
     parser.add_argument("--case", choices=("namespace", "background_commit", "groups", "overlap", "crashes", "credits", "segment", "pressure", "layouts"))
     parser.add_argument("--seed", type=int, default=4701)
@@ -659,7 +763,10 @@ if __name__ == "__main__":
     parser.add_argument("--count", type=int, default=100)
     args = parser.parse_args()
     args.bindir = args.bindir.resolve()
-    if args.delayed:
+    if args.wait_trace:
+        with args.wait_trace.open("w", newline="") as output:
+            delayed(csv.writer(output, lineterminator="\n"))
+    elif args.delayed or args.hold:
         delayed()
     elif args.bench:
         print("trial legs workload median_us p99_us foreground_ms through_exit_ms batches", flush=True)

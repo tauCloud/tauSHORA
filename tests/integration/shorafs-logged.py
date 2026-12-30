@@ -184,12 +184,78 @@ def space(bindir, root, ordinary):
     print("PASS 18,000 files", "before bind" if ordinary else "after bind", stats.f_bavail, "appended pages")
 
 
+def extents(bindir, root):
+    """Interleave physical owners, clip a mapped page and regrow over holes."""
+    cli, fs = bindir / "shora", bindir / "shorafs"
+    disks = [root / name for name in "abcd"]
+    point = root / "mnt"
+    point.mkdir()
+
+    def run(*args):
+        subprocess.run(list(map(str, args)), check=True, stdout=subprocess.DEVNULL, timeout=120)
+
+    for disk in disks:
+        run(cli, "native-member-create", disk, 4, 16, 32, 4096)
+    run(cli, "native-array-create", "raid10", "logged", 8, "--format", 9, *disks)
+    run(cli, "native-volume-create", "files", 6, *disks)
+    run(fs, "mkfs", "files", "--format", 3, "--metadata-pages", 512, *disks)
+    page, count = 4096, 512
+    paths = [point / "left", point / "right"]
+    expected = [bytearray((2 * count - 1) * page) for _ in paths]
+    blocks = [count, count]
+
+    def verify():
+        for path, data, pages in zip(paths, expected, blocks):
+            require(path.stat().st_blocks == pages * 8, ("wrong allocation", path, path.stat(), pages))
+            require(path.read_bytes() == data, ("wrong sparse data", path))
+
+    with mounted(fs, disks, point):
+        with paths[0].open("xb", buffering=0) as left, paths[1].open("xb", buffering=0) as right:
+            for i in range(count):
+                at = (i * 37 % count) * 2 * page
+                for j, f in enumerate((left, right)):
+                    data = bytes([1 + (i + j) % 251]) * page
+                    require(os.pwrite(f.fileno(), data, at) == page, "short sparse write")
+                    expected[j][at:at+page] = data
+            os.fsync(right.fileno())
+        verify()
+
+    logs = bind_log(cli, disks, 3, True, size=16 << 20)
+    with mounted(fs, disks, point, *logs, "--workers", "4") as daemon:
+        verify()
+        with paths[0].open("r+b", buffering=0) as f:
+            cut = count * page + 17
+            f.truncate(cut)
+            f.truncate(len(expected[0]))
+            expected[0][cut:] = bytes(len(expected[0]) - cut)
+            blocks[0] = count // 2 + 1
+            os.fsync(f.fileno())
+        verify()
+        daemon.kill()
+        daemon.wait(timeout=30)
+    for option in ("--read-only", "--drain-log"):
+        with mounted(fs, disks, point, *logs, option, shutdown_timeout=120):
+            verify()
+    run(cli, "fs", "log-detach", "files", *logs[1::2], *disks)
+    run(fs, "check", "files", *disks)
+    with mounted(fs, disks, point, "--read-only"):
+        verify()
+    print("PASS interleaved sparse mappings, clipped allocation, restart and detach")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bindir", type=Path)
     parser.add_argument("--offline", action="store_true", help="skip the ordinary FUSE mounts")
     parser.add_argument("--space", action="store_true", help="mount large namespaces and fill to statfs")
+    parser.add_argument("--extents", action="store_true", help="check logged sparse allocation across restart")
     args = parser.parse_args()
+    if args.extents:
+        if args.offline or args.space:
+            parser.error("--extents is a separate mounted test")
+        with tempfile.TemporaryDirectory(prefix="shorafs-extents-") as root:
+            extents(args.bindir.resolve(), Path(root))
+        return
     if args.space:
         if args.offline:
             parser.error("--space needs FUSE")

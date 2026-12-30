@@ -19,9 +19,83 @@ void logged_session::check() const
     );
 }
 
+void logged_session::open_directory(std::uint64_t ino, std::uint64_t handle)
+{
+    const auto& self = state_->info(ino);
+    require(self.directory, errc::invalid, "not a directory");
+    state_->directories.emplace(std::pair{ino, handle}, state::directory{self.parent});
+}
+
+void logged_session::close_directory(std::uint64_t ino, std::uint64_t handle)
+{
+    state_->directories.erase({ino, handle});
+}
+
+// An ordinal cookie can resume part way through a reply. Keep one name
+// per 64 children reached, and merge saved names with the current view.
+void logged_session::read_directory(
+    std::uint64_t ino,
+    std::uint64_t handle,
+    std::uint64_t offset,
+    std::vector<shora_fs::directory_entry>& out
+) const
+{
+    state_->live();
+    auto& dir = state_->directories.at({ino, handle});
+    out.clear();
+    if (!offset)
+    {
+        out.push_back({ino, true, "."});
+    }
+    if (offset < 2)
+    {
+        out.push_back({dir.parent, true, ".."});
+    }
+    constexpr unsigned span = 64;
+    const auto& [index, first] = *std::prev(dir.starts.upper_bound(std::max<std::uint64_t>(offset, 2)));
+    auto pos = index;
+    auto emit = [&](std::uint64_t id, bool folder, const std::string& name)
+    {
+        if (pos >= offset)
+        {
+            out.push_back({id, folder, name});
+        }
+        if ((++pos - 2) % span == 0)
+        {
+            dir.starts.try_emplace(pos, name + '\0');
+        }
+        return out.size() < span;
+    };
+    auto saved = dir.original.lower_bound(first);
+    auto restore = [&]
+    {
+        const auto& [name, entry] = *saved++;
+        return !entry.first || emit(entry.first, entry.second, name);
+    };
+    state_->children(
+        ino,
+        [&](const file& f)
+        {
+            while (saved != dir.original.end() && saved->first < f.name)
+            {
+                if (!restore())
+                {
+                    return false;
+                }
+            }
+            return saved != dir.original.end() && saved->first == f.name ? restore() : emit(f.ino, f.directory, f.name);
+        },
+        first
+    );
+    while (out.size() < span && saved != dir.original.end())
+    {
+        restore();
+    }
+}
+
 bool logged_session::directory_empty(std::uint64_t ino) const
 {
-    require(state_->get(ino).info.directory, errc::invalid, "not a directory");
+    require(state_->info(ino).directory, errc::invalid, "not a directory");
     return state_->empty(ino);
 }
 
@@ -29,14 +103,14 @@ std::vector<std::uint64_t> logged_session::orphans() const
 {
     state_->live();
     std::vector<std::uint64_t> result;
-    for (const auto& [key, ino] : state_->names)
-    {
-        if (key.first != shora_fs::unlinked)
+    state_->children(
+        shora_fs::unlinked,
+        [&](const file& f)
         {
-            break;
+            result.push_back(f.ino);
+            return true;
         }
-        result.push_back(ino);
-    }
+    );
     return result;
 }
 
@@ -44,7 +118,7 @@ void logged_session::reclaim(std::uint64_t ino)
 {
     auto& s = *state_;
     s.writable();
-    const auto& f = s.get(ino).info;
+    const auto& f = s.info(ino);
     require(f.parent == shora_fs::unlinked && ino != root, errc::invalid, "expected orphan");
     s.submit({op::unlink, f});
 }
@@ -53,8 +127,8 @@ void logged_session::exchange(std::uint64_t first, std::uint64_t second)
 {
     auto& s = *state_;
     s.writable();
-    const auto& a = s.get(first).info;
-    const auto& b = s.get(second).info;
+    const auto& a = s.info(first);
+    const auto& b = s.info(second);
     require(first != root && second != root && a.parent && b.parent, errc::invalid, "expected two linked entries");
     if (first == second)
     {
@@ -75,11 +149,11 @@ void logged_session::touch_access(std::uint64_t ino)
 {
     auto& s = *state_;
     s.live();
-    if (!s.writer || !s.nodes.contains(ino))
+    if (!s.writer || !s.visible(ino))
     {
         return;
     }
-    auto f = s.get(ino).info;
+    auto f = s.info(ino);
     auto& a = f.attrs;
     const auto now = s.now();
     constexpr std::int64_t day = 86'400'000'000'000LL;
@@ -131,7 +205,7 @@ bool logged_session::state::mapped(const inode& node, std::uint64_t offset) cons
 
 // Count the union of visible mappings and new pages, even for a sparse
 // punch spanning terabytes. Never walk the unallocated pages in a gap.
-std::uint64_t logged_session::state::allocated(const inode& node, std::uint64_t start, std::uint64_t end) const
+std::uint64_t logged_session::state::allocated(const inode& node, std::uint64_t start, std::uint64_t end)
 {
     std::uint64_t bytes = 0;
     const auto limit = std::min(end, node.base_end);
@@ -142,13 +216,15 @@ std::uint64_t logged_session::state::allocated(const inode& node, std::uint64_t 
         if (!hole)
         {
             const auto& fs = physical(node);
-            fs.walk_tree(
-                fs.nodes_.at(node.info.ino),
-                [&](const auto& run)
-                { bytes += aligned(std::min(stop, run.end()) - std::max(pos, run.offset) + page - 1); },
-                pos,
-                stop
-            );
+            const auto& item = fs.nodes_.at(node.info.ino);
+            const auto& counts = *base->counts_;
+            const auto before = fs.tree_stats_.nodes_read;
+            // Only the base inode has the verified EOF. The temporary
+            // reader's size may already reflect an outstanding clip.
+            const auto through =
+                !reader && stop == item.info.size ? counts.get(item.tree_root) : fs.tree_bytes(item, stop, counts);
+            bytes += through - fs.tree_bytes(item, pos, counts);
+            space.range_nodes += fs.tree_stats_.nodes_read - before;
         }
         pos = stop;
     }
@@ -170,7 +246,8 @@ std::optional<std::uint64_t> logged_session::seek(
 ) const
 {
     const auto& s = *state_;
-    const auto& node = s.get(ino);
+    state::inode clean{};
+    const auto& node = s.view(ino, clean);
     require(!node.info.directory, errc::invalid, "not a regular file");
     const auto size = node.info.size;
     if (offset >= size)
@@ -200,6 +277,10 @@ std::optional<std::uint64_t> logged_session::seek(
                 stop = std::min(stop, node.base_end);
                 const auto data = s.physical(node).seek(ino, offset, kind::data);
                 hole = data != offset;
+                if (!hole && target == kind::data)
+                {
+                    return offset;
+                }
                 const auto next = hole ? data : s.physical(node).seek(ino, offset, kind::hole);
                 stop = std::min(stop, next.value_or(stop));
             }
@@ -224,7 +305,8 @@ void logged_session::punch_hole(std::uint64_t ino, std::uint64_t offset, std::ui
     s.writable();
     require(length, errc::invalid, "empty punch");
     require(offset <= INT64_MAX && length <= INT64_MAX - offset, errc::bounds, "file offset overflow");
-    const auto& node = s.get(ino);
+    state::inode clean{};
+    const auto& node = s.view(ino, clean);
     const auto end = std::min(node.info.size, offset + length);
     using kind = shora_fs::seek_target;
     if (seek(ino, offset, kind::data).value_or(end) >= end)
@@ -262,7 +344,7 @@ void logged_session::zero_range(std::uint64_t ino, std::uint64_t offset, std::ui
     state_->writable();
     require(length, errc::invalid, "empty zero range");
     require(offset <= INT64_MAX && length <= INT64_MAX - offset, errc::bounds, "file offset overflow");
-    require(!keep_size || offset + length <= state_->get(ino).info.size, errc::unsupported, "allocation beyond EOF");
+    require(!keep_size || offset + length <= state_->info(ino).size, errc::unsupported, "allocation beyond EOF");
     require(length <= 8_MiB, errc::unsupported, "zero range exceeds one write window");
     if (length <= max_write())
     {
@@ -273,7 +355,7 @@ void logged_session::zero_range(std::uint64_t ino, std::uint64_t offset, std::ui
     // range larger than a frame use the ordinary Format 3 operation
     // between two barriers with H = R = D = V and no pending overlay.
     auto& s = *state_;
-    require(!s.get(ino).info.directory, errc::invalid, "not a regular file");
+    require(!s.info(ino).directory, errc::invalid, "not a regular file");
     require(s.records.empty(), errc::no_space, "large zero range needs a drained log");
     s.prepare_native();
     try
@@ -288,9 +370,6 @@ void logged_session::zero_range(std::uint64_t ino, std::uint64_t offset, std::ui
         }
         throw;
     }
-    const auto& info = s.base->nodes_.at(ino).info;
-    s.visible_bytes = s.visible_bytes - s.nodes.at(ino).info.allocated + info.allocated;
-    s.nodes.at(ino) = state::inode{info, info.size, s.base->nodes_.at(ino).tree_root};
     s.finish_native();
 }
 
@@ -303,8 +382,8 @@ std::size_t logged_session::copy_range(
 )
 {
     state_->writable();
-    const auto& input = state_->get(source).info;
-    require(!input.directory && !state_->get(dest).info.directory, errc::invalid, "not a regular file");
+    const auto& input = state_->info(source);
+    require(!input.directory && !state_->info(dest).directory, errc::invalid, "not a regular file");
     require(from <= INT64_MAX && to <= INT64_MAX, errc::bounds, "file offset overflow");
     if (from >= input.size || !length)
     {
@@ -337,7 +416,7 @@ shora_fs::statistics logged_session::usage() const
     usage.live = s.visible_bytes;
     usage.used = usage.live;
     usage.free_files = s.space.free_slots / 2;
-    usage.files = s.nodes.size() + usage.free_files;
+    usage.files = s.visible_files + usage.free_files;
     const auto free = usage.capacity - std::min(usage.capacity, usage.used);
     // A new page already counts in visible_bytes. A replacement
     // needs a second location until its old mapping can be retired.
@@ -370,15 +449,7 @@ void logged_session::state::finish_native()
 {
     array->flush();
     write_log_fence::verify_checkpoint(*array);
-    // Native allocation can run GC and move other files too.
-    for (auto& [ino, node] : nodes)
-    {
-        if (ino != root)
-        {
-            node.tree_root = base->nodes_.at(ino).tree_root;
-        }
-    }
-    credits();
+    reset();
     limit_frames();
     failed = false;
 }

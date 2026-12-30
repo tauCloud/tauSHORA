@@ -226,3 +226,180 @@ under pressure. These timings give no evidence of faster sync.
 | Overwrite | 182.2 | 386.7 | 1,367.1 | 309.0 | 1,539.4 | 1,601.2 |
 | Create | 167.4 | 404.5 | 704.2 | 343.7 | 1,312.1 | 1,800.9 |
 | Append | 197.9 | 1,389.2 | 1,714.1 | 329.6 | 2,057.8 | 2,157.0 |
+
+## Scale and barrier counts
+
+Build `shora_fs_log_scale` with `--benchmarks=y` on Linux with glibc.
+Use sparse simulated RAID10 members, a 64 KiB strip and one 4 GiB
+log. The benchmark wraps the actual request mutex. Sum held intervals
+and exclude time acquiring it and time unlocked.
+
+### Synced requests
+
+Run `shora_fs_log_scale sync 1000`. Hold the first member barrier of
+a 64-page step. Issue each workload separately from another thread.
+Include the edit and sync in one guard interval. Overwrites cycle
+through 64 pages. The first 512-byte append fills a partial page.
+Create includes a 4 KiB write. This measures the session without FUSE.
+Alternate versions for 20 runs. Report medians of run percentiles in µs.
+
+| Operation | Log writes per sync | Log barriers | fa388a1 guard p50 / p99 | Updated p50 / p99 |
+|---|---:|---:|---:|---:|
+| Overwrite | 3.002 | 3 | 12.8 / 54.2 | 13.3 / 61.9 |
+| Create | 4.002 | 3 | 13.6 / 53.1 | 14.2 / 66.6 |
+| Append | 3.002 | 3 | 10.1 / 37.7 | 10.2 / 34.0 |
+
+Counts matched exactly. One operation per thousand crossed a segment
+and issued two extra writes. Every operation finished with **zero**
+waits for member barriers or batches. Each worker used 20 member
+barriers in total. Placement can change that count. In a separate
+half-stripe test the new allocator sealed the stripe (20 barriers).
+The older version started a second tail (16).
+
+Overwrite p99 ranged from 32 to 238 µs before and 44 to 183 µs
+after. These shared-host samples cannot separate scheduling
+from extra CPU work. The counts exclude extra commit I/O in this test.
+They give no bound on an Optane commit or a cold metadata or data read.
+Even a funded request can queue behind a read, a log group or an
+exclusive native operation. Large ZERO_RANGE and collection drain
+under the guard. Credit or ring pressure can require worker turns,
+remap or collection. Recovery and explicit drain also wait for members.
+
+Repeat the packet `--delayed --rounds 3` experiment against fa388a1
+with 20 ms added to one member. These are end-to-end times in ms for
+120 operations per row. Members and log again shared a disk. Other
+tests and builds ran concurrently.
+
+| Operation | fa388a1 p50 / p99 / max | Updated p50 / p99 / max | Delayed barriers each, including drain |
+|---|---:|---:|---:|
+| Overwrite | 188.9 / 1,008.0 / 1,538.2 | 257.0 / 1,457.9 / 1,756.5 | 17 |
+| Create | 168.1 / 1,047.8 / 1,063.7 | 419.3 / 2,287.9 / 2,531.4 | 18 |
+| Append | 153.2 / 314.1 / 330.7 | 458.4 / 2,250.7 / 3,283.4 | 15 |
+
+All three medians, p99s and maxima worsened. An earlier run
+before optimizing the inode switch had medians of 98.5,
+104.8 and 110.3 ms. Shared-disk timing cannot isolate the change.
+A delayed barrier can overlap a request. The held-barrier runs test
+that dependency directly.
+
+### Namespace and extent cost
+
+Compare b4c838f with the updated session. Run `shora_fs_log_scale files N`
+with 10,000, 100,000 and 1,000,000 empty files in one directory, then
+`shora_fs_log_scale extents 1000000` with alternating 4 KiB mappings
+and holes in one file. Each process makes an ordinary filesystem,
+restarts, binds and opens a writable logged session. Issue 64 dispersed
+4 KiB writes, each followed by sync and a forced one-page background
+step. Sync is separate from admission. Each pair is **before / after**.
+Use medians of three runs on a shared host, except for maxima over
+all three runs. Heap is the change in glibc allocated bytes on open
+and the amount freed on close after stepping, in decimal MB. These
+estimates exclude most simulated media and temporary validation
+storage. The original logged bitmap needed 4 KiB per occupied 128 MiB
+interval during open, about 855 MB for 28 TB fully populated.
+
+| Fixture | Logged open ms | First step elapsed ms | Heap on open MB | Heap after steps MB |
+|---|---:|---:|---:|---:|
+| 10k files | 43.9 / 21.0 | 8.66 / 0.40 | 7.6 / 3.7 | 11.7 / 4.0 |
+| 100k files | 554.7 / 294.2 | 271.54 / 1.44 | 69.6 / 31.2 | 108.3 / 31.5 |
+| 1M files | 5,225.2 / 2,177.1 | 2,610.84 / 1.76 | 675.4 / 291.4 | 1,060.0 / 292.0 |
+| 1M extents | 977.3 / 1,518.3 | 0.98 / 1.14 | 50.8 / 58.9 | 51.0 / 59.1 |
+
+Times in µs. Stats includes stat of the written inode, usage and log stats.
+
+| Fixture | Step guard p50 | Guard max | Admission p50 | Admission max | Stats p50 |
+|---|---:|---:|---:|---:|---:|
+| 10k files | 7.8 / 6.6 | 52.3 / 142.0 | 9.9 / 7.4 | 112.2 / 54.4 | 0.19 / 0.14 |
+| 100k files | 13.9 / 8.1 | 116.1 / 54.3 | 15.6 / 11.3 | 106.1 / 264.3 | 0.28 / 0.18 |
+| 1M files | 20.2 / 13.1 | 217.6 / 4,115.1 | 17.2 / 14.5 | 4,084.8 / 840.5 | 0.36 / 0.20 |
+| 1M extents | 22.5 / 16.1 | 4,101.9 / 8,057.8 | 112.5 / 87.9 | 4,407.7 / 12,243.5 | 0.56 / 0.25 |
+
+The removed namespace copies ran on open and in first-step setup
+outside the guard. Format 3 still follows the inode chain, builds the
+name index, checks parents and walks the trees and proofs to establish
+ownership and free slots. Separately timing ordinary mount after native
+assembly gave 17 / 7, 380 / 250, 3,868 / 1,840 and 722 / 554 ms in row
+order. These controls include validation and mount setup. They vary
+independently of logged open.
+
+The million-extent logged open was slower and used 8 MB more for
+subtree counts. Admitting a truncate to half that file fell from
+242.6 to 0.31 ms. Installation still releases each removed mapping
+and proof outside the guard.
+
+### Logged open profile
+
+Instrument the `shora_fs_log_scale extents 1000000` driver across
+the parent, log scale and the updated tree walk. Run the three
+processes together in [two batches](evidence/shorafs-log-open.csv)
+on a shared host. Each time is a median over four fresh opens of
+the same clean fixture per process. Split process CPU at fence
+open and base reset. Sample PCs and scalar operator new call sites
+on a separate open with the session on the stack.
+
+| Per open | fdd425b | c5a5b82 | Updated |
+|---|---:|---:|---:|
+| Wall ms, batches 1 / 2 | 671 / 411 | 680 / 420 | 552 / 334 |
+| Fence CPU ms | 203 / 114 | 192 / 115 | 189 / 111 |
+| Base CPU ms | 471 / 300 | 487 / 309 | 361 / 224 |
+| Allocations on opening thread | 1,750,543 | 1,752,525 | 752,525 |
+| Index hits during reset | 3,967,275 | 3,967,275 | 1,201,647 |
+| Subtree block searches | 0 | 1,000,000 | 6,836 |
+| Ownership map searches | 0 | 1,000,000 | 1,000,000 |
+
+All three loaded a million nodes, zero proof slots and 32,730
+index pages. Of 273 CPU samples on c5a5b82, 57 landed in
+`decoder::u8` and 21 in hardware CRC.
+Both older versions allocated a pair of CRC endpoints per
+mapping even when unused. Check the proof requirement directly,
+reuse the last verified index leaf and the leased zone reports,
+and remember the last subtree block. Keep all 1,954 blocks
+(8.08 MB) for range queries. The earlier 541 ms gap did not repeat.
+
+Batch 2 also used the root total at verified EOF. After 64 single-page
+steps, half-file truncate admission took 112.1 / 0.132 / 0.077 ms
+in column order. Three separate runs of the updated benchmark took
+47, 66 and 57 µs. Each visited 20 nodes, down from 40. Check one
+page and one inode per step and one search path for this truncate.
+
+Logged open tracks one physical run per occupied 128 MiB interval.
+A gap converts the run to exact page bits until the interval fills.
+`shora_fs_log_scale ownership 28` feeds the checker 28 decimal TB
+in adjacent runs up to 8 MiB. The 208,617 intervals used 16.69 MB
+of glibc heap and no bitmap. This excludes the rest of mount.
+Simultaneous gaps in every interval can still need 855 MB of
+bitmaps plus the interval records.
+
+### Packet wait trace
+
+Run `python3 tests/integration/shorafs-log-dispatch.py "$bin" --delayed
+--rounds 1 --wait-trace waits.csv`. Use the same dispatch probes on
+both revisions. [Request rows](evidence/shorafs-log-waits.csv) cover
+three 40-operation bursts per workload, seed 4701, in parent/child,
+child/parent, parent/child order. One leg, 20 ms delay, shared disk.
+Each cell gives median / p99 in ms. The remainder subtracts the
+callback's log fsyncs and the part of guard acquisition spent behind
+worker log fsyncs. It includes transport and scheduling.
+
+| Operation | fdd425b | c5a5b82 | Parent remainder | Child remainder |
+|---|---:|---:|---:|---:|
+| Overwrite | 176.2 / 727.5 | 169.4 / 1,051.4 | 0.73 / 16.67 | 0.44 / 13.69 |
+| Create | 177.4 / 611.0 | 255.6 / 727.3 | 0.65 / 3.86 | 0.68 / 49.71 |
+| Append | 170.1 / 556.2 | 271.6 / 1,096.5 | 1.45 / 10.42 | 0.44 / 22.46 |
+
+Log fsyncs accounted for 99.33% / 99.38% of total time. Of 705
+requests over 100 ms, 704 spent at least 90% there. In 13 / 23
+operations a worker log flush overlapped a guard wait. The longest
+create spent 1,690 ms flushing its leg and 778 ms acquiring the guard,
+including 684 ms of worker log flushes. A worker can also commit a
+write before its sync callback. No request flushed a member or retried
+for credits. The trace separates the priority wait after locking
+from `retry_ns`, the wait for the worker after a refusal. The
+`credits` and `segment` controls check metadata and ring refusals
+and handoff after one and two turns respectively.
+
+With `--hold` the first member barrier stayed blocked through all 120
+operations on each revision. Every operation completed three log
+flushes. Delay overlap is concurrent time. These results point to
+shared storage timing variation. They cannot reconstruct the earlier
+runs or exclude a smaller CPU or scheduling effect.

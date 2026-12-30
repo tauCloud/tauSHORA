@@ -1,4 +1,5 @@
 #include <tau/shora/base/byte_io.hpp>
+#include "ownership.hpp"
 #include "staging.hpp"
 
 #include <algorithm>
@@ -172,6 +173,13 @@ struct shora_fs::extent_tree
                       : std::min(run.offset + run.physical(), (run.offset / region_size + i) * region_size);
     }
 
+    static bool has_proofs(const extent& run)
+    {
+        // Migrated format 2 mappings only have a whole-run CRC.
+        require(run.proof != none || run.physical() <= run_bytes, errc::corrupt, "missing extent checkpoints");
+        return run.proof != none;
+    }
+
     states proofs(
         const extent& run,
         const std::function<void(std::uint32_t)>& mark = {},
@@ -180,10 +188,8 @@ struct shora_fs::extent_tree
     {
         auto left = region(run, run.offset + run.physical() - 1);
         auto slot = run.proof;
-        if (slot == none)
+        if (!has_proofs(run))
         {
-            // Migrated format 2 mappings only have a whole-run CRC.
-            require(run.physical() <= run_bytes, errc::corrupt, "missing extent checkpoints");
             return {0, run.crc};
         }
         states cuts{0};
@@ -748,12 +754,67 @@ std::array<std::uint8_t, 60> shora_fs::tree_slot(std::uint32_t slot, stripe_arra
     return entry.bytes;
 }
 
+void detail::extent_ownership::insert(region& part, unsigned first, unsigned end)
+{
+    if (!part.bits)
+    {
+        if (!part.used || first == part.end || end == part.first)
+        {
+            part.first = part.used ? std::min(part.first, first) : first;
+            part.end = std::max(part.end, end);
+            part.used = part.end - part.first;
+            return;
+        }
+        require(end < part.first || first > part.end, errc::corrupt, "overlapping physical tree extents");
+        part.bits = std::make_unique<bitmap>();
+        bytes_ += sizeof(bitmap);
+        claim_pages(*part.bits, 0, part.first, part.used);
+    }
+    claim_pages(*part.bits, 0, first, end - first);
+    part.used += end - first;
+    if (part.used == pages)
+    {
+        // Every insertion was disjoint. Keep the full run so any
+        // subsequent claim in this region still fails.
+        part.bits.reset();
+        bytes_ -= sizeof(bitmap);
+        part.first = 0;
+        part.end = pages;
+    }
+}
+
+void detail::extent_ownership::claim(std::uint64_t first, std::uint64_t count)
+{
+    while (count)
+    {
+        const auto begin = static_cast<unsigned>(first % pages);
+        const auto size = static_cast<unsigned>(std::min<std::uint64_t>(count, pages - begin));
+        insert(regions_[first / pages], begin, begin + size);
+        first += size;
+        count -= size;
+    }
+}
+
 void shora_fs::claim_extent(tree_claims& claims, const extent& run, bool live)
 {
     const auto zone = run.lba / zone_length_;
-    validate_extent(run, array_.report_volume_zone(volume_, zone));
+    // The volume lease keeps the reports from the start of load
+    // stable for the whole ownership walk.
+    require(zone < claims.zones.size(), errc::corrupt, "invalid extent zone");
+    validate_extent(run, claims.zones[zone]);
     const auto first = run.lba / sectors_;
     const auto count = run.physical() / page;
+    if (live)
+    {
+        live_.at(zone) += run.physical() / array_.block_size();
+    }
+    if (counts_)
+    {
+        claims.occupied.claim(first, count);
+        auto& peak = tree_stats_.overlap_bitmap_bytes;
+        peak = std::max(peak, claims.occupied.bitmap_bytes());
+        return;
+    }
     if (claims.bits.empty())
     {
         // Start with the first occupied window, even for a sparse file
@@ -776,10 +837,76 @@ void shora_fs::claim_extent(tree_claims& claims, const extent& run, bool live)
         auto& limit = claims.ends.at(zone);
         limit = first >= limit ? first + count : UINT64_MAX;
     }
-    if (live)
+}
+
+std::uint64_t shora_fs::subtree_counts::get(std::uint32_t slot) const
+{
+    return slot == none ? 0 : blocks.at(slot / width)[slot % width];
+}
+
+void shora_fs::subtree_counts::set(std::uint32_t slot, std::uint64_t bytes)
+{
+    // The validated walk usually consumes adjacent slots. Map
+    // insertions and the later merge leave existing blocks in place.
+    if (recent == blocks.end() || recent->first != slot / width)
     {
-        live_.at(zone) += run.physical() / array_.block_size();
+        recent = blocks.try_emplace(slot / width).first;
     }
+    recent->second[slot % width] = bytes;
+}
+
+// Readers still use blocks. Resolve the addresses now and allocate any
+// new blocks privately. Existing blocks never move or disappear.
+void shora_fs::subtree_counts::stage(std::uint32_t slot, std::uint64_t bytes)
+{
+    const auto it = blocks.find(slot / width);
+    if (it == blocks.end())
+    {
+        fresh[slot / width][slot % width] = bytes;
+        return;
+    }
+    auto& value = it->second[slot % width];
+    if (value != bytes)
+    {
+        pending.emplace_back(&value, bytes);
+    }
+}
+
+void shora_fs::subtree_counts::commit()
+{
+    blocks.merge(fresh);
+    for (const auto& [value, bytes] : pending)
+    {
+        *value = bytes;
+    }
+    pending.clear();
+}
+
+// Count mapped pages starting before end, including a clipped last
+// page. Each left subtree on the search path contributes in one lookup.
+std::uint64_t shora_fs::tree_bytes(const inode& item, std::uint64_t end, const subtree_counts& counts) const
+{
+    const extent_tree tree{*this, item.info.ino};
+    auto slot = item.tree_root;
+    std::uint64_t bytes = 0;
+    for (unsigned depth = 0; slot != none && end; ++depth)
+    {
+        require(depth < max_height, errc::corrupt, "extent tree too deep");
+        const auto run = tree.get(slot);
+        if (end <= run.offset)
+        {
+            slot = run.left;
+            continue;
+        }
+        bytes += counts.get(run.left);
+        if (end <= run.end())
+        {
+            return bytes + (end - run.offset + page - 1) / page * page;
+        }
+        bytes += run.physical();
+        slot = run.right;
+    }
+    return bytes;
 }
 
 void shora_fs::load_tree(
@@ -791,6 +918,7 @@ void shora_fs::load_tree(
 )
 {
     extent_tree tree{*this, item.info.ino};
+    tree.scan = &claims.scan;
     std::uint64_t end = 0;
     auto load = [&](auto&& self, std::uint32_t current, unsigned depth) -> unsigned
     {
@@ -801,6 +929,7 @@ void shora_fs::load_tree(
         require(depth < max_height && !item.info.directory, errc::corrupt, "invalid extent tree");
         mark(current);
         auto run = tree.get(current);
+        const auto before = item.info.allocated;
         const auto left = self(self, run.left, depth + 1);
         require(run.offset >= end && run.end() <= item.info.size, errc::corrupt, "invalid logical tree extent");
         end = run.end();
@@ -845,7 +974,7 @@ void shora_fs::load_tree(
                 tree.audit(run, cuts, slots);
             }
         }
-        else
+        else if (check_data || extent_tree::has_proofs(run))
         {
             auto cuts = tree.proofs(run, mark);
             if (check_data)
@@ -855,6 +984,10 @@ void shora_fs::load_tree(
         }
         item.info.allocated = checked_add(item.info.allocated, run.physical());
         const auto right = self(self, run.right, depth + 1);
+        if (counts_)
+        {
+            counts_->set(current, item.info.allocated - before);
+        }
         require(left <= right + 1 && right <= left + 1, errc::corrupt, "unbalanced extent tree");
         const auto height = 1 + std::max(left, right);
         if (run.height != height)
@@ -1416,16 +1549,22 @@ shora_fs::extent shora_fs::history_slice(
 }
 
 // The old graph was validated on open. Only descend through changed
-// links. An unchanged subtree contributes its previously checked height.
+// links. Reuse the height and allocation of unchanged subtrees.
 void shora_fs::check_logged_tree(const inode& item, edit& tx, std::span<const std::uint8_t> pack) const
 {
     const extent_tree tree{*this, item.info.ino};
-    auto check =
-        [&](auto&& self, std::uint32_t slot, std::uint64_t first, std::uint64_t end, unsigned depth) -> unsigned
+
+    struct subtree
+    {
+        unsigned height;
+        std::uint64_t bytes;
+    };
+
+    auto check = [&](auto&& self, std::uint32_t slot, std::uint64_t first, std::uint64_t end, unsigned depth) -> subtree
     {
         if (!tx.modified.erase(slot))
         {
-            return tree.height(slot);
+            return {tree.height(slot), counts_->get(slot)};
         }
         require(depth < max_height && !item.info.directory, errc::corrupt, "invalid logged tree");
         const auto run = tree.get(slot);
@@ -1455,14 +1594,16 @@ void shora_fs::check_logged_tree(const inode& item, edit& tx, std::span<const st
             extent_tree::extend(actual, run.offset, pack.subspan(offset, run.physical()));
             require(actual == cuts, errc::corrupt, "invalid logged checksums");
         }
-        const auto left = self(self, run.left, first, run.offset, depth + 1);
-        const auto right = self(self, run.right, run.end(), end, depth + 1);
+        const auto [left, left_bytes] = self(self, run.left, first, run.offset, depth + 1);
+        const auto [right, right_bytes] = self(self, run.right, run.end(), end, depth + 1);
         require(
             left <= right + 1 && right <= left + 1 && run.height == 1 + std::max(left, right),
             errc::corrupt,
             "invalid logged AVL height"
         );
-        return run.height;
+        const auto bytes = left_bytes + run.physical() + right_bytes;
+        counts_->stage(slot, bytes);
+        return {run.height, bytes};
     };
     check(check, item.tree_root, 0, item.info.size, 0);
 }
@@ -1717,6 +1858,22 @@ void shora_fs::replace_tree(
     else
     {
         tx.publish(plan);
+    }
+    if (counts_)
+    {
+        // A drained native ZERO_RANGE can change the shape too. Include
+        // ancestors even when their encoded pointers did not change.
+        auto refresh = [&](auto&& self, std::uint32_t slot) -> void
+        {
+            if (auto it = tree.dirty.find(slot); it != tree.dirty.end())
+            {
+                const auto& run = it->second;
+                self(self, run.left);
+                self(self, run.right);
+                counts_->set(slot, counts_->get(run.left) + run.physical() + counts_->get(run.right));
+            }
+        };
+        refresh(refresh, head);
     }
     hints.retained = retained;
     auto hint = checksums.begin();

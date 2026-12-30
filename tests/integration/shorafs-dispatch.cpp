@@ -1,6 +1,8 @@
 // Test transport for shorafs-kernel-cache.py. Only the shorafs_dispatch
 // target substitutes pipes for the mount. libfuse runs its regular loop.
 #define FUSE_USE_VERSION 312 // NOLINT(readability-identifier-naming) Required by libfuse.
+#include "../../apps/shorafs/logged_mount.hpp"
+
 #include <array>
 #include <atomic>
 #include <cerrno>
@@ -126,7 +128,33 @@ bool fail_member(int fd, const char* op)
 }
 
 const bool measure = std::getenv("SHORAFS_DISPATCH_PROFILE") != nullptr;
+const char* const trace_leg = std::getenv("SHORAFS_TRACE_LEG");
+thread_local unsigned long long packet = 0;
+const auto leg = []() noexcept
+{
+    struct stat file{};
+    if (trace_leg && ::stat(trace_leg, &file))
+    {
+        std::abort();
+    }
+    return file;
+}();
 } // namespace
+
+// Single-leg packet experiment. The first leg runs on the caller.
+// Zero identifies work outside a callback, including the installer.
+namespace tau::shora::cli
+{
+void trace_wait(const char* event)
+{
+    if (trace_leg)
+    {
+        const auto now = std::chrono::steady_clock::now().time_since_epoch();
+        const auto ns = std::chrono::duration_cast<std::chrono::nanoseconds>(now).count();
+        std::fprintf(stderr, "wait %lld %d %llu %s\n", static_cast<long long>(ns), ::gettid(), packet, event);
+    }
+}
+} // namespace tau::shora::cli
 
 // GNU ld's --wrap convention applies only to the linker symbols.
 extern "C" int dispatch_mount(fuse_session*, const char*) asm("__wrap_fuse_session_mount");
@@ -157,6 +185,13 @@ extern "C" int real_sync(int) asm("__real_fsync");
 
 int dispatch_sync(int fd)
 {
+    using tau::shora::cli::trace_wait;
+    if (trace_leg)
+    {
+        struct stat file{};
+        const bool log = !::fstat(fd, &file) && file.st_dev == leg.st_dev && file.st_ino == leg.st_ino;
+        trace_wait(log ? "log" : "member");
+    }
     if (const auto* path = std::getenv("SHORAFS_TEST_BARRIER"))
     {
         struct stat target{};
@@ -167,6 +202,7 @@ int dispatch_sync(int fd)
             const auto* env = std::getenv("SHORAFS_TEST_SOCKET");
             if (env)
             {
+                trace_wait("delay");
                 const std::string_view value(env);
                 int socket = -1;
                 const auto parsed = std::from_chars(value.data(), value.data() + value.size(), socket);
@@ -178,11 +214,16 @@ int dispatch_sync(int fd)
                         errno = EIO;
                         return -1;
                     }
+                    trace_wait("resume");
                 }
             }
         }
     }
-    return fail_member(fd, "flush") ? -1 : real_sync(fd);
+    const auto result = fail_member(fd, "flush") ? -1 : real_sync(fd);
+    const auto saved = errno;
+    trace_wait("flushed");
+    errno = saved;
+    return result;
 }
 
 int dispatch_mount(fuse_session* session, const char* directory)
@@ -216,6 +257,7 @@ int dispatch_mount(fuse_session* session, const char* directory)
     };
     io.read = [](int, void* data, std::size_t size, void*) -> ssize_t
     {
+        packet = 0;
         static thread_local profile timing;
         if (measure)
         {
@@ -243,6 +285,10 @@ int dispatch_mount(fuse_session* session, const char* directory)
             return -1;
         }
         std::memcpy(data, &length, sizeof(length));
+        if (trace_leg && length >= 16)
+        {
+            std::memcpy(&packet, static_cast<char*>(data) + 8, sizeof(packet));
+        }
         if (measure && length >= 8)
         {
             timing.begin(data);

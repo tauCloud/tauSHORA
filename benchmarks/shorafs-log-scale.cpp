@@ -1,0 +1,376 @@
+// Linux/glibc. Run each fixture in a fresh process. The wrapped mutex
+// is the actual guard passed to background_step, including retirement.
+#include <tau/shora/fs/logged_session.hpp>
+#include "../src/fs/ownership.hpp"
+#include "../tests/support/v9.hpp"
+
+#include <atomic>
+#include <chrono>
+#include <future>
+#include <numeric>
+
+#include <malloc.h>
+
+namespace
+{
+using namespace tau::shora;
+using namespace tau::shora::test;
+using timer = std::chrono::steady_clock;
+using session = logged_session;
+constexpr auto page = 4_KiB;
+constexpr unsigned turns = 64;
+thread_local pthread_mutex_t* watched = nullptr;
+thread_local std::int64_t entered = 0;
+thread_local std::int64_t held = 0;
+thread_local bool opening = false;
+thread_local std::size_t allocations = 0, requested = 0;
+
+std::int64_t elapsed(timer::time_point start)
+{
+    return std::chrono::duration_cast<std::chrono::nanoseconds>(timer::now() - start).count();
+}
+
+std::int64_t heap()
+{
+    const auto info = mallinfo2();
+    return static_cast<std::int64_t>(info.uordblks + info.hblkhd);
+}
+
+// Run just the production ownership check, without any simulated media.
+void ownership(std::uint64_t tb)
+{
+    const auto pages = tb * 1'000'000'000'000ULL / page;
+    const auto before = heap();
+    detail::extent_ownership claims;
+    const auto run = 8_MiB / page;
+    opening = true;
+    for (std::uint64_t first = 0; first < pages; first += run)
+    {
+        claims.claim(first, std::min<std::uint64_t>(pages - first, run));
+        check(!claims.bitmap_bytes(), "bitmap for contiguous run");
+    }
+    opening = false;
+    const auto retained = heap() - before;
+    std::cout << "pages " << pages << " allocations " << allocations << " requested_bytes " << requested
+              << " heap_bytes " << retained << " bitmap_bytes " << claims.bitmap_bytes() << '\n';
+}
+
+struct fixture
+{
+    v9_rig rig{{raid_layout::raid10, 4}, 24, 16_GiB, hc620_geometry};
+    std::shared_ptr<v9_device> leg;
+    write_log::devices logs{};
+    zoned_file_set members{};
+
+    void build(unsigned count, bool extents, std::string_view operation = {})
+    {
+        {
+            auto array = rig.create(20, 64_KiB);
+            array->create_volume("bench", 20);
+            shora_fs fs(*array, "bench", shora_fs::mode::format, operation.empty() ? 512 + count / 12 : 4096, 3);
+            fs.configure_cache(0, false);
+            if (extents)
+            {
+                array->set_index_cache_pages("fs/bench", 65536);
+                fs.enable_append_batching(true);
+                const auto ino = fs.create("map").ino;
+                const byte_buffer zeros(page);
+                for (unsigned i = 0; i < count; ++i)
+                {
+                    fs.write(ino, i * page * 2, zeros);
+                    if (!(i % 10000))
+                    {
+                        rig.metadata.scheduler->trace.clear();
+                    }
+                }
+                fs.sync();
+                check(fs.extent_count(ino) == count, "wrong extent fixture");
+            }
+            else
+            {
+                for (unsigned i = 0; i < count; ++i)
+                {
+                    fs.create("f" + std::to_string(10000000 + i));
+                }
+            }
+            if (!operation.empty())
+            {
+                fs.write(2, 0, byte_buffer(64 * page - (operation == "append" ? 512 : 0), 3));
+            }
+            fs.sync();
+            array->checkpoint();
+        }
+        rig.restart();
+        if (operation.empty())
+        {
+            auto start = timer::now();
+            auto array = rig.open();
+            auto native = elapsed(start);
+            start = timer::now();
+            const shora_fs fs(*array, "bench", shora_fs::mode::mount);
+            std::cout << "native_us " << native / 1000 << " ordinary_mount_us " << elapsed(start) / 1000 << '\n';
+        }
+        rig.restart();
+        members = {rig.metadata.devices, rig.devices};
+        leg = std::make_shared<v9_device>(std::make_shared<v9_media>("log", 4_GiB), rig.metadata.scheduler);
+        logs[0] = leg;
+        write_log_fence::bind(members, "bench", logs, write_log_fence::mode::single);
+        rig.metadata.scheduler->trace.clear();
+    }
+
+    // Park one real batch at its first member barrier. All operations,
+    // including the first partial-page append, must finish before it returns.
+    void synced(std::string_view operation, unsigned count)
+    {
+        build(2, false, operation);
+        session fs(members, "bench", logs, session::mode::writable);
+        for (unsigned i = 0; i < 4; ++i)
+        {
+            fs.write(3, i * page * 16, byte_buffer(16 * page, 6));
+        }
+        fs.sync();
+        std::mutex mutex;
+        std::atomic<unsigned> members_seen = 0;
+        std::atomic<unsigned> batches = 0;
+        std::promise<void> parked;
+        std::promise<void> release;
+        auto gate = release.get_future();
+        auto barrier = [&]
+        {
+            if (++members_seen == 1)
+            {
+                parked.set_value();
+                gate.wait();
+            }
+        };
+        for (auto& device : rig.metadata.simulated)
+        {
+            device->before_barrier = barrier;
+        }
+        for (auto& device : rig.simulated)
+        {
+            device->data.before_barrier = barrier;
+        }
+        auto worker = std::async(
+            std::launch::async,
+            [&]
+            {
+                std::unique_lock lock(mutex);
+                const auto step = fs.background_step(lock, 64, true);
+                check(step.pages == 64, "short worker batch");
+                batches += step.edits;
+            }
+        );
+        std::atomic<unsigned> writes = 0;
+        std::atomic<unsigned> barriers = 0;
+        std::vector<std::int64_t> times;
+        std::map<std::pair<unsigned, unsigned>, unsigned> traffic;
+        const byte_buffer payload(operation == "append" ? 512 : page, 11);
+        try
+        {
+            check(
+                parked.get_future().wait_for(std::chrono::seconds(15)) == std::future_status::ready,
+                "no member barrier"
+            );
+            leg->observe_write = [&](auto, auto) { ++writes; };
+            leg->before_barrier = [&] { ++barriers; };
+            watched = mutex.native_handle();
+            for (unsigned i = 0; i < count; ++i)
+            {
+                held = 0;
+                const auto before = std::pair{writes.load(), barriers.load()};
+                {
+                    std::unique_lock lock(mutex, std::try_to_lock);
+                    entered = elapsed({}); // try_lock bypasses the lock wrapper.
+                    check(lock.owns_lock(), "guard held at member barrier");
+                    if (operation == "append")
+                    {
+                        fs.append(2, payload);
+                    }
+                    else
+                    {
+                        const auto ino = operation == "create" ? fs.create(std::to_string(i)).ino : 2;
+                        fs.write(ino, operation == "create" ? 0 : i % 64 * page, payload);
+                    }
+                    fs.sync();
+                }
+                times.push_back(held);
+                check(members_seen == 1 && !batches, "member progress during request");
+                ++traffic[{writes - before.first, barriers - before.second}];
+            }
+            watched = nullptr;
+        }
+        catch (...)
+        {
+            release.set_value();
+            worker.wait();
+            throw;
+        }
+        const auto member_waits = members_seen.load() - 1;
+        const auto batch_waits = batches.load();
+        leg->observe_write = {};
+        leg->before_barrier = {};
+        release.set_value();
+        worker.get();
+        std::ranges::sort(times);
+        check(batches == 1 && times.front() > 0, "missing batch or guard measurement");
+        std::cout << operation << " ops " << count << " (writes,barriers)";
+        for (const auto& [calls, n] : traffic)
+        {
+            std::cout << " (" << calls.first << ',' << calls.second << ")x" << n;
+        }
+        std::cout << " member_waits " << member_waits << " batch_waits " << batch_waits << " batch_barriers "
+                  << members_seen << " guard_ns_p50 " << times[(count - 1) / 2] << " p99 "
+                  << times[count - 1 - count / 100] << " max " << times.back() << '\n';
+    }
+
+    void scale(unsigned count, bool extents)
+    {
+        build(count, extents);
+        const auto bytes = heap();
+        opening = true;
+        auto start = timer::now();
+        auto owner = std::make_unique<session>(members, "bench", logs, session::mode::writable);
+        auto& fs = *owner;
+        const auto open = elapsed(start);
+        opening = false;
+        const auto retained = heap() - bytes;
+        const auto& tree = fs.open_tree_stats();
+        std::cout << "open_allocations " << allocations << " requested_bytes " << requested << " nodes "
+                  << tree.nodes_read << " slot_loads " << tree.slot_loads << " proofs " << tree.proofs_read
+                  << " bitmap_peak " << tree.overlap_bitmap_bytes << '\n';
+        if (extents)
+        {
+            check(tree.nodes_read == count && !tree.proofs_read, "extra extent walk");
+            check(count < 1000000 || allocations < count, "per-extent allocation on open");
+            check(!tree.overlap_bitmap_bytes, "contiguous placement needed a bitmap");
+        }
+        std::mutex mutex;
+        const byte_buffer image(page, 17);
+        std::array<std::int64_t, turns> admit{};
+        std::array<std::int64_t, turns> guard{};
+        std::array<std::int64_t, turns> stats{};
+        std::int64_t first = 0;
+        std::int64_t other = 0;
+        for (unsigned turn = 0; turn < turns; ++turn)
+        {
+            const unsigned index = (turn * 7919U) % count;
+            const auto ino = extents ? 2U : index + 2;
+            start = timer::now();
+            fs.write(ino, extents ? index * page * 2 : 0, image);
+            admit[turn] = elapsed(start);
+            start = timer::now();
+            check(fs.stat(ino) && fs.usage().files && fs.stats().dirty_bytes, "missing page");
+            stats[turn] = elapsed(start);
+            fs.sync();
+            watched = mutex.native_handle();
+            held = 0;
+            start = timer::now();
+            {
+                std::unique_lock lock(mutex);
+                const auto step = fs.background_step(lock, 1, true);
+                check(step.pages == 1 && step.rewound == 1 && step.rebased == 1, "unbounded single-page step");
+            }
+            (turn ? other : first) += elapsed(start);
+            guard[turn] = held;
+            watched = nullptr;
+        }
+        const auto final_heap = heap();
+        std::cout << "open_us " << open / 1000 << " heap_bytes " << retained << " first_us " << first / 1000
+                  << " later_us " << other / (turns - 1) / 1000;
+        const auto report = [](std::string_view name, auto& samples)
+        {
+            std::ranges::sort(samples);
+            std::cout << ' ' << name << "_ns "
+                      << std::accumulate(samples.begin(), samples.end(), std::int64_t{}) / turns << " " << name
+                      << "_p50 " << samples[(turns - 1) / 2] << " " << name << "_max " << samples.back();
+        };
+        report("guard", guard);
+        report("admit", admit);
+        report("stats", stats);
+        std::cout << '\n';
+        if (extents)
+        {
+            start = timer::now();
+            fs.truncate(2, count * page);
+            std::cout << "truncate_admission_us " << elapsed(start) / 1000 << " range_nodes " << fs.stats().range_nodes
+                      << '\n';
+            check(fs.stats().range_nodes <= tree.max_height, "clean truncate took a second path");
+            const auto clipped = fs.stat(2);
+            check(clipped && clipped->allocated == (count + 1) / 2 * page, "wrong clipped allocation");
+        }
+        owner.reset();
+        std::cout << "retained_after_steps " << final_heap - heap() << '\n';
+    }
+};
+} // namespace
+
+// LP64 Linux. Count scalar operator new calls on the opening thread,
+// including temporaries freed before the retained heap sample.
+extern "C" void* wrap_new(std::size_t) asm("__wrap__Znwm");
+extern "C" void* real_new(std::size_t) asm("__real__Znwm");
+
+void* wrap_new(std::size_t size)
+{
+    if (opening)
+    {
+        ++allocations;
+        requested += size;
+    }
+    return real_new(size);
+}
+
+extern "C" int wrap_lock(pthread_mutex_t*) asm("__wrap_pthread_mutex_lock");
+extern "C" int wrap_unlock(pthread_mutex_t*) asm("__wrap_pthread_mutex_unlock");
+extern "C" int real_lock(pthread_mutex_t*) asm("__real_pthread_mutex_lock");
+extern "C" int real_unlock(pthread_mutex_t*) asm("__real_pthread_mutex_unlock");
+
+int wrap_lock(pthread_mutex_t* mutex)
+{
+    const int code = real_lock(mutex);
+    if (mutex == watched)
+    {
+        entered = elapsed({});
+    }
+    return code;
+}
+
+int wrap_unlock(pthread_mutex_t* mutex)
+{
+    if (mutex == watched)
+    {
+        held += elapsed({}) - entered;
+    }
+    return real_unlock(mutex);
+}
+
+int main(int argc, char** argv)
+try
+{
+    check(argc == 3, "usage: shora_fs_log_scale files|extents|sync COUNT or ownership TB");
+    const std::string_view mode(argv[1]);
+    const auto count = std::stoul(argv[2]);
+    if (mode == "ownership")
+    {
+        check(count && count <= 100, "bad volume size");
+        ownership(count);
+        return 0;
+    }
+    if (mode == "sync")
+    {
+        check(count && count <= 1000, "bad operation count");
+        for (const auto* op : {"overwrite", "create", "append"})
+        {
+            fixture{}.synced(op, static_cast<unsigned>(count));
+        }
+        return 0;
+    }
+    check((mode == "files" || mode == "extents") && count >= 10000 && count <= 1000000, "bad fixture");
+    fixture bench;
+    bench.scale(static_cast<unsigned>(count), mode == "extents");
+}
+catch (const std::exception& e)
+{
+    std::cerr << e.what() << '\n';
+    return 1;
+}

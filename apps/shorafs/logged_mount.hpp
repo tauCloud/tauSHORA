@@ -12,6 +12,14 @@ namespace tau::shora::cli
 {
 void report_log(std::ostream& out, const fs_log_stats& stats);
 
+#if defined(TAU_SHORA_DISPATCH)
+void trace_wait(const char* event);
+#else
+inline void trace_wait(const char*)
+{
+}
+#endif
+
 // The FUSE callbacks use the same operations and handle rules for both
 // filesystems. Keep request retries, RAM copies and directory handles here.
 class logged_mount
@@ -23,9 +31,6 @@ class logged_mount
     file_cache cache_;
     using file = shora_fs::file;
     using listing = std::vector<shora_fs::directory_entry>;
-    using view = std::shared_ptr<const listing>;
-    std::map<std::pair<std::uint64_t, std::uint64_t>, view> directories_;
-    std::map<std::uint64_t, view> current_;
     std::mutex mutex_;
     log_group group_;
     std::condition_variable_any wake_;
@@ -205,12 +210,14 @@ public:
                 invoke();
                 return;
             }
-            catch (const logged_session::retry&)
+            catch (const logged_session::retry& refusal)
             {
+                trace_wait(refusal.what());
                 if (!advance(guard, collected))
                 {
                     throw;
                 }
+                trace_wait("retry");
             }
         }
     }

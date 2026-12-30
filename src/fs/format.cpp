@@ -1,6 +1,7 @@
 #include <tau/shora/io/path_timing.hpp>
 #include "history.hpp"
 #include "names.hpp"
+#include "ownership.hpp"
 #include "staging.hpp"
 
 #include <algorithm>
@@ -150,15 +151,15 @@ shora_fs::shora_fs(
     live_.assign(streams_.size(), 0);
     require(!bounded_ || (!writable_ && !scan_), errc::invalid, "invalid bounded read mode");
     require(!metadata_only || !writable_, errc::invalid, "damage attribution requires read-only metadata");
-    load(bounded_.get(), log, metadata_only);
+    load(bounded_.get(), log, metadata_only, zones);
     if (version_ < 3)
     {
         live_ = live_sectors();
-    }
-    for (auto& entry : nodes_)
-    {
-        counters_.live += entry.second.info.allocated;
-        entry.second.version = transaction_;
+        for (auto& entry : nodes_)
+        {
+            counters_.live += entry.second.info.allocated;
+            entry.second.version = transaction_;
+        }
     }
     if (access != mode::check && !bounded_)
     {
@@ -199,6 +200,10 @@ void shora_fs::free_slots::prepare(std::uint32_t high)
 
 void shora_fs::free_slots::release(std::uint32_t slot)
 {
+    if (nonempty && !words[slot / 64])
+    {
+        (*nonempty)[slot / 4096] |= 1ULL << (slot / 64 % 64);
+    }
     words[slot / 64] |= 1ULL << (slot % 64);
     ++count;
     top = std::max(top, slot + 1);
@@ -210,6 +215,15 @@ void shora_fs::free_slots::claim(std::uint32_t slot)
     auto& word = words[slot / 64];
     require(word & bit, errc::corrupt, "duplicate metadata slot");
     word &= ~bit;
+    if (nonempty && !word)
+    {
+        const auto it = nonempty->find(slot / 4096);
+        it->second &= ~(1ULL << (slot / 64 % 64));
+        if (!it->second)
+        {
+            nonempty->erase(it);
+        }
+    }
     --count;
 }
 
@@ -222,6 +236,24 @@ std::uint32_t shora_fs::free_slots::previous(std::uint32_t cursor) const
         if (word)
         {
             return index * 64 + 63 - std::countl_zero(word);
+        }
+        if (nonempty)
+        {
+            auto it = nonempty->upper_bound(index / 64);
+            require(it != nonempty->begin(), errc::corrupt, "missing free slots");
+            --it;
+            auto mask = it->second;
+            if (it->first == index / 64)
+            {
+                mask &= (1ULL << (index % 64)) - 1;
+                if (!mask)
+                {
+                    require(it != nonempty->begin(), errc::corrupt, "missing lower free slots");
+                    mask = (--it)->second;
+                }
+            }
+            index = it->first * 64 + 63 - std::countl_zero(mask);
+            return index * 64 + 63 - std::countl_zero(words[index]);
         }
         cursor = index * 64;
     }
@@ -671,7 +703,7 @@ shora_fs::inode shora_fs::decode_inode(
     return item;
 }
 
-void shora_fs::load(read_index* bounded, log_access log, bool metadata_only)
+void shora_fs::load(read_index* bounded, log_access log, bool metadata_only, std::span<const stripe_zone_report> zones)
 {
     auto encoded = array_.index_context(index_);
     auto raw = unframe(encoded);
@@ -750,6 +782,10 @@ void shora_fs::load(read_index* bounded, log_access log, bool metadata_only)
         errc::corrupt,
         "invalid slot accounting"
     );
+    if (log == log_access::replay)
+    {
+        counts_ = std::make_unique<subtree_counts>();
+    }
     free_.prepare(high_);
     std::ranges::fill(free_.words, UINT64_MAX);
     if (high_ % 64)
@@ -773,12 +809,12 @@ void shora_fs::load(read_index* bounded, log_access log, bool metadata_only)
         scratch = read_slot(slot);
         return decoder{scratch};
     };
-    tree_claims claims;
     auto previous = next_;
     // Only the initial, immutable chain walk can share this weak
     // reference across inodes. Every slot still passes mark and CRC.
     stripe_array::pair_scan chain{transaction_, (high_ + 31ULL) / 32};
     chain.sequential = stripe_array::pair_scan::last_leaf{};
+    tree_claims claims{zones, chain};
     for (auto slot = head_; slot != none;)
     {
         auto parsed = decode_inode(slot, previous, mark, &chain);
@@ -792,10 +828,8 @@ void shora_fs::load(read_index* bounded, log_access log, bool metadata_only)
         if (version_ >= 3)
         {
             load_tree(item, data, mark, claims, !metadata_only && !writable_ && log != log_access::replay);
-            if (bounded)
-            {
-                counters_.live = checked_add(counters_.live, item.info.allocated);
-            }
+            counters_.live = checked_add(counters_.live, item.info.allocated);
+            item.version = transaction_;
             continue;
         }
         while (data != none)
@@ -823,6 +857,17 @@ void shora_fs::load(read_index* bounded, log_access log, bool metadata_only)
             scan_->ino = 0;
         }
         check_history(mark, claims);
+    }
+    if (counts_)
+    {
+        auto& blocks = free_.nonempty.emplace();
+        for (std::uint32_t i = 0; i < free_.words.size(); ++i)
+        {
+            if (free_.words[i])
+            {
+                blocks[i / 64] |= 1ULL << (i % 64);
+            }
+        }
     }
     free_.consume_to(free_.size());
     if (scan_)

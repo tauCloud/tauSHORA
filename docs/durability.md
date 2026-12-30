@@ -68,6 +68,13 @@ protected log on each supplied leg. Replay checks base bytes needed
 by partial updates. Recovery still reads metadata proportional to the
 graph and log bytes proportional to the backlog.
 
+The validated name index, free-word summaries and subtree allocation
+counts are volatile. During installation the visible log edits hide
+every changed base name and inode. A brief index switch can precede
+HDD publication. Reads keep the old certified roots and allocation
+counts until verification and retirement. Rebuild these indexes on
+restart. No in-memory switch authorizes log reuse.
+
 Each drain batch publishes its mappings and exact log dependencies
 together. The native checkpoint flushes and compares every new index,
 map and tail page on every member before certification. Each certificate

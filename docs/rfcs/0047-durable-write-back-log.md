@@ -625,10 +625,12 @@ consumed version. Its first-dirty deadline still holds.
   check all preserved bytes against the composed base. With the old H
   the original image is still in the chain and must match as usual.
 * Track the last modifying LSN per inode, including parents and victims.
-  A private interpreter resets its changed keys to H, removing their
-  names together before restoring any. It checks the prefix on every
-  leg and packs only selected (inode, offset, storage LSN) triples.
-  The visible namespace and dirty set stay in place.
+  Both interpreters borrow the validated inode and name indexes at H.
+  Each keeps root and its own changed keys. An edited inode hides its
+  base name, even after deletion or a second rename. Prepare shadows
+  before admission and discard them on refusal. The installer checks the
+  prefix on each leg and packs selected (inode, offset, storage LSN)
+  triples. Discard its previous prefix outside the request mutex.
 
 A synchronous step commits at most one 16 MiB pending user group.
 It may fold the pre-bind journal once. It runs one 1 MiB remap quantum
@@ -679,16 +681,21 @@ or 425 slots. One worker calls `background_step`.
 2. Outside the mutex build a reader with its own I/O queue, caches,
    zone mappings, tails and the old file and checksum index roots.
    Switch readers under the mutex between requests. The installer
-   alone mutates the physical graph. Run replay, HDD publication, flush,
-   verification and capacity accounting outside the mutex. One CoW
+   alone mutates the physical graph. Stage replacements off-lock. Under
+   the mutex swap inode values in place for unchanged keys. Remove
+   deleted and moved keys before inserting any new ones. V shadows
+   every affected inode except unchanged successors needed for chain
+   links, so the in-memory switch cannot change a request result. HDD
+   publication, flush, verification and accounting run off-lock. One CoW
    checkpoint preserves the old roots. Use separate reader lifetimes
    for a journal fold, remap or edit. Pin old bands through a remap.
    Reads and partial writes resolve V first and use the old roots for
    missing bytes. They can still wait for their own verified reads and
    serialize other callbacks while doing so.
 3. Under the mutex switch back, commit any pending group, remove only
-   exact installed versions and rebase changed roots. Replay outstanding
-   shrink and hole masks on those inodes. Each frame counts charges it
+   exact installed versions and publish the new subtree counts. Drop
+   shadows through K. For later edits on these keys rebase the root and
+   replay outstanding shrink and hole masks. Each frame counts charges it
    transferred to successors. Subtract only untransferred charges and
    remaining copy obligations of the retired frames. Publish F = K on
    every leg with the **current** D, which can exceed R. No later HDD
@@ -704,11 +711,31 @@ user group at either end. Selection and retirement visit the bounded
 prefix, 64 placements at the default budget, 16 copies and the changed
 inode keys, including any initial orphans. Ordered lookups and clips
 on these inodes still apply. Clips can span the frame backlog.
-First interpreter setup walks the namespace outside the mutex. Reader
-setup scales with zones and any pre-bind index overlay. Statfs uses
-cached capacity and incremental visible allocation. Directory opens
-share one listing per unchanged directory. Construction and last
-release scale with its size.
+Reader setup scales with zones and any pre-bind index overlay.
+Statfs uses cached capacity and incremental visible allocation and
+file counts. Open directory handles save the first previous value of
+each changed name and a restart key per 64 entries read. Edits visit
+open handles of the affected directories. Replies merge the saved and
+current names, skipping hidden keys. Close frees that handle's history.
+
+Format 3 open follows the entire inode chain, name and attribute slots,
+AVL links and proofs. It must check reachability, parents, unique names
+and allocation ownership. Split physical claims at 128 MiB boundaries.
+Track a single run per occupied interval until a gap requires a 4 KiB
+bitmap. Seed it with the entire run and reject every repeated page
+across all owners. A full bitmap becomes a full run. Discard this
+state after open. Index nonempty free words in groups of 4,096 slots.
+Keep subtree byte totals in RAM in 4 KiB blocks per group of 512
+slots containing mappings. A clip counts each unmasked base range
+with at most two AVL paths, plus overlapping dirty images. Use the
+root total for the upper bound at the verified base EOF. A temporary
+reader can have a clipped EOF, so use both paths there. Compute changed
+totals bottom up during verification. Allocate missing blocks privately.
+Existing blocks stay at fixed addresses. Once the old reader retires,
+link new blocks and store only changed counts at the prepared addresses.
+Native ZERO_RANGE refreshes its edited paths. GC moves preserve lengths and
+links. Actual removal still visits every freed mapping and proof on
+the installer. [Scale and barrier counts](../shorafs-logged.md#scale-and-barrier-counts).
 
 A [sync group](../../apps/shorafs/log_group.hpp) takes a fixed count of
 WRITE callbacks already waiting at the request mutex. Yield for that
@@ -730,8 +757,9 @@ retires at least one frame and can add only copies already paid for by
 that frame. Stop at the first sufficient turn. Releasing a segment may
 take several edits. Remap adds separate turns. Try collection once at
 an empty cut. There is no time bound or fixed turn bound under contention.
-A synchronous step still checks all outstanding overlay keys. Large
-ZERO_RANGE and GC need exclusive native allocation and a drained log.
+Large ZERO_RANGE and GC need exclusive native allocation and a drained
+log. Other requests can wait behind these operations, including a
+collection triggered by an earlier refusal.
 These paths can stall requests on member barriers.
 
 The [packet test](../../tests/integration/shorafs-log-dispatch.py)

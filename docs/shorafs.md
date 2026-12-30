@@ -428,9 +428,10 @@ An ordinary mount never converts the format.
 Formats 3 and 4 use an on-disk extent tree, runs of up to 8 MiB and checksums
 at 64 KiB boundaries for new long runs. Lookups load tree paths on
 demand. Mount scans metadata for ownership, ordering and overlaps.
-The [overlap check](shorafs-tree.md#physical-overlap-on-large-volumes)
+The ordinary [overlap check](shorafs-tree.md#physical-overlap-on-large-volumes)
 reuses an 8 MiB maximum bitmap and tracks address order at eight bytes
-per zone for volumes larger than 256 GiB.
+per zone for volumes larger than 256 GiB. Logged open checks
+[physical runs and gaps](shorafs-logged.md#logged-open-profile) in one pass.
 The namespace, free-slot bitmap and zone accounting still grow with
 their respective sizes. The [inode attributes](shorafs-attributes.md)
 include UID, GID, mode and three timestamps. Attribute and checksum
@@ -701,10 +702,10 @@ exchange and unsupported operations.
   while the old file is open. The [regression](../tests/integration/shorafs-unlink.py)
   covers concurrent opens and process loss.
 - Ordinary mounts share [paged listing snapshots](shorafs-directory.md)
-  until the namespace changes. Logged handles share a complete listing
-  until that directory changes. A long-lived handle can retain every old
-  name if changes span all pages. Formats 1 and 2 keep all extent records
-  in RAM.
+  until the namespace changes. Each logged handle saves the first old
+  value of each name changed since open and a restart key per 64 entries
+  read. A long-lived handle can retain every old name. Formats 1 and 2
+  keep all extent records in RAM.
 - Direct FUSE I/O is the default. Ordinary writes may be volatile.
   Use file fsync, rename, then fsync the affected directories for durable
   replacement. A [file or directory sync](shorafs-sync.md) covers all
@@ -756,7 +757,9 @@ Split the packet tests with `--case` and one of `namespace`,
 three zone crossings, then waits one checkpoint for slots. The `segment`
 case needs two checkpoints to release a log segment.
 
-With FUSE, run `python3 tests/integration/shorafs-logged.py "$bin" --space`
+With FUSE, run `python3 tests/integration/shorafs-logged.py "$bin" --extents`
+for two interleaved sparse files, truncate, regrowth, process loss,
+replay and detach. Run `python3 tests/integration/shorafs-logged.py "$bin" --space`
 for 18,000 files created before and after binding. It reports the first
 zone crossing and the slowest append, fills to statfs and checks detach.
 The logged RAID10 case in `shorafs.py` also exercises four synchronous

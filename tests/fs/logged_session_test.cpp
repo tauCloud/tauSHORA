@@ -1,5 +1,6 @@
 #include <tau/shora/fs/logged_session.hpp>
 #include "../../apps/shorafs/log_group.hpp"
+#include "../../src/fs/ownership.hpp"
 #include "../support/cases.hpp"
 #include "../support/v9.hpp"
 
@@ -1962,6 +1963,148 @@ void namespace_backlog()
     check(fs.list().size() == 18000 && fs.read(2, 0, length) == byte_buffer(length, 77), "lost mixed backlog");
 }
 
+// Hold two directory snapshots across namespace edits and physical
+// retirement. Read the first one for the first time after draining.
+void sparse_namespace()
+{
+    const images disk(false, 4_MiB, 512, {raid_layout::mirror, 2}, 4096, 512, 4, 0, false, 0, 300);
+    session fs(disk.members(), "vol", disk.devices(), mode::writable);
+    const auto original = fs.list();
+    const auto read = [&](std::uint64_t handle, const std::vector<file>& expected)
+    {
+        std::vector<shora_fs::directory_entry> out;
+        fs.read_directory(1, handle, 0, out);
+        check(out.size() == 64 && out[0].name == "." && out[1].name == "..", "bad directory header");
+        for (std::size_t offset = 0; offset < expected.size(); offset += 23)
+        {
+            fs.read_directory(1, handle, offset + 2, out);
+            check(out.size() == std::min<std::size_t>(64, expected.size() - offset), "short page");
+            for (std::size_t i = 0; i < out.size(); ++i)
+            {
+                const auto& f = expected[offset + i];
+                check(out[i].name == f.name && out[i].ino == f.ino && out[i].directory == f.directory, "stale cookie");
+            }
+        }
+        fs.read_directory(1, handle, expected.size() + 2, out);
+        check(out.empty(), "extra directory entries");
+        fs.read_directory(1, handle, 65, out);
+        check(out.front().name == expected[63].name, "backward directory seek");
+        fs.close_directory(1, handle);
+    };
+    fs.open_directory(1, 3);
+    check(!fs.stats().overlay_inodes, "open copied clean namespace");
+    fs.rename("29", "20");
+    fs.unlink("123");
+    fs.mkdir("21a");
+    fs.open_directory(1, 4);
+    const auto middle = fs.list();
+    fs.exchange(2, fs.lookup("1")->ino);
+    fs.create("123");
+    fs.rmdir("21a");
+    fs.sync();
+    std::mutex mutex;
+    std::unique_lock lock(mutex);
+    check(fs.background_step(lock, 1, true).edits == 1, "missing namespace edit");
+    fs.rename("base", "new");
+    fs.drain();
+    read(3, original);
+    read(4, middle);
+    check(!fs.stats().overlay_inodes && fs.list().size() == 300, "clean name leaked");
+    check(fs.usage().files - fs.usage().free_files == 301, "wrong visible inode count");
+}
+
+void physical_claims()
+{
+    constexpr auto span = 128_MiB / 4_KiB;
+    constexpr auto high = 1ULL << 32;
+    detail::extent_ownership claims;
+    claims.claim(high + span - 1, 3);
+    claims.claim(high + span - 3, 2);
+    claims.claim(high + span + 2, 3);
+    check(!claims.bitmap_bytes(), "adjacent runs needed bitmaps");
+    rejects([&] { claims.claim(high + span - 4, 2); });
+    rejects([&] { claims.claim(high + span + 4, 1); });
+    claims.claim(high, 1);
+    claims.claim(high + span + 63, 2);
+    check(claims.bitmap_bytes() == 8_KiB, "missing exact ownership after gaps");
+    rejects([&] { claims.claim(high + span - 1, 1); });
+    rejects([&] { claims.claim(high + span + 64, 1); });
+    claims.claim(high + 1, span - 4);
+    check(claims.bitmap_bytes() == 4_KiB, "full region kept its bitmap");
+    rejects([&] { claims.claim(high + span / 2, 1); });
+
+    // Compare shuffled page runs against a dense oracle. Include
+    // overlaps at both ends and runs spanning two regions.
+    std::mt19937 rng(4721); // NOLINT(bugprone-random-generator-seed) Reproducible claims.
+    for (unsigned trial = 0; trial < 100; ++trial)
+    {
+        detail::extent_ownership actual;
+        std::vector<bool> used(3 * span);
+        for (;;)
+        {
+            const std::size_t size = rng() % 256 + 1;
+            const std::size_t first = rng() % (used.size() - size);
+            const auto start = used.begin() + first;
+            if (std::find(start, start + size, true) != start + size)
+            {
+                rejects([&] { actual.claim(first, size); });
+                break;
+            }
+            actual.claim(first, size);
+            std::fill_n(start, size, true);
+        }
+    }
+}
+
+void sparse_allocation()
+{
+    images disk(false, 16_MiB, 4096, {raid_layout::mirror, 2}, 4096, 1024);
+    constexpr auto page = 4_KiB;
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        fs.create("islands");
+        for (unsigned i = 0; i < 512; ++i)
+        {
+            fs.write(3, i * page * 2, byte_buffer(page, 7));
+        }
+        fs.drain();
+    }
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        check(fs.stat(3)->allocated == 512 * page && !fs.stats().overlay_inodes, "bad sparse open");
+        const auto& open = fs.open_tree_stats();
+        check(open.nodes_read == 513 && !open.overlap_bitmap_bytes, "extra walk or bitmap for adjacent mappings");
+        fs.write(3, page, byte_buffer(page, 2));
+        fs.sync();
+        std::mutex mutex;
+        std::unique_lock lock(mutex);
+        check(fs.background_step(lock, 1, true).pages == 1, "missing island");
+        fs.punch_hole(3, 64 * page, 896 * page);
+        check(fs.stat(3)->allocated == 65 * page && fs.stats().range_nodes <= 24, "punch scanned sparse tree");
+        fs.drain();
+        fs.zero_range(3, 32 * page, 64 * page, true);
+        check(fs.stat(3)->allocated == 113 * page, "bad native range");
+        const auto before = fs.stats().range_nodes;
+        fs.truncate(3, 80 * page);
+        check(fs.stat(3)->allocated == 65 * page && fs.stats().range_nodes - before <= 12, "extra truncate path");
+        // The dirty EOF now hides 48 pages from the original tree.
+        fs.truncate(3, 96 * page);
+        fs.truncate(3, 79 * page);
+        check(fs.stat(3)->allocated == 64 * page, "counted the clipped tail twice");
+        fs.write(3, 79 * page, byte_buffer(page));
+        fs.sync();
+    }
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        check(fs.stat(3)->allocated == 65 * page, "logged counts changed on replay");
+        fs.drain();
+    }
+    fence::detach(disk.members(), "vol", disk.devices());
+    const auto array = disk.rig.open(false);
+    const shora_fs fs(*array, "vol", shora_fs::mode::check);
+    check(fs.stat(3)->allocated == 65 * page, "detached allocation disagrees");
+}
+
 void step_namespace()
 {
     images disk(false, 96_MiB, 256, {raid_layout::mirror, 2}, 4096, 2200);
@@ -1997,9 +2140,11 @@ void step_namespace()
             }
             fs.set_attributes(3, {});
             const auto first = fs.drain_step(1, true);
-            check(first.edits && first.rewound == 2 && first.rebased == 2, "step visited unrelated inodes");
+            check(first.edits && first.rewound == 1 && first.rebased == 1, "step visited unrelated inodes");
+            check(fs.stats().overlay_inodes == 1, "step kept clean shadows");
             check_credits(disk, fs);
             const auto last = fs.drain_step(1, true);
+            check(!fs.stats().overlay_inodes, "step retained namespace");
             check(last.edits && last.rewound == 1 && last.rebased == 1, "step retained historical touches");
             check(fs.list().size() == files && fs.stats().applied == fs.stats().visible, "lost untouched names");
             std::cout << files << " files, rewind/rebase " << first.rewound << '/' << first.rebased << " then "
@@ -3458,6 +3603,9 @@ void logged_step_tests()
     {
         stale_replica();
         large_root();
+        physical_claims();
+        sparse_namespace();
+        sparse_allocation();
         step_namespace();
         namespace_backlog();
         ordinary_arena();

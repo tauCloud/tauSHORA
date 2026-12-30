@@ -750,11 +750,26 @@ private:
     mutable std::vector<verified_slot> tree_cache_;
     std::array<std::uint8_t, 60> tree_slot(std::uint32_t slot, stripe_array::pair_scan* scan = nullptr) const;
 
-    struct tree_claims
+    // Volatile, logged mounts only. Format 3 does not store subtree
+    // allocation totals. Allocate blocks only where there are mappings.
+    struct subtree_counts
     {
-        std::uint64_t start = 0;
-        std::vector<std::uint64_t> bits, ends;
+        static constexpr unsigned width = 512;
+        using table = std::map<std::uint32_t, std::array<std::uint64_t, width>>;
+        table blocks, fresh;
+        table::iterator recent = blocks.end();
+        std::vector<std::pair<std::uint64_t*, std::uint64_t>> pending;
+
+        std::uint64_t get(std::uint32_t slot) const;
+        void set(std::uint32_t slot, std::uint64_t bytes);
+        void stage(std::uint32_t slot, std::uint64_t bytes);
+        void commit();
     };
+
+    std::unique_ptr<subtree_counts> counts_;
+    std::uint64_t tree_bytes(const inode& item, std::uint64_t end, const subtree_counts& counts) const;
+
+    struct tree_claims;
 
     void claim_extent(tree_claims& claims, const extent& run, bool live = true);
     void load_history(decoder& d);
@@ -933,6 +948,8 @@ private:
         std::vector<std::uint64_t> words;
         std::size_t count = 0;
         std::uint32_t top = 0;
+        // Logged allocation skips even a long gap between reusable slots.
+        std::optional<std::map<std::uint32_t, std::uint64_t>> nonempty{};
 
         std::size_t size() const
         {
@@ -957,7 +974,7 @@ private:
     static bool valid_name(const std::string& name);
     static std::uint32_t first_run(const inode& item);
     std::uint32_t next_slot(std::uint64_t ino) const;
-    void load(read_index* bounded, log_access log, bool metadata_only);
+    void load(read_index* bounded, log_access log, bool metadata_only, std::span<const stripe_zone_report> zones);
 
     inode decode_inode(
         std::uint32_t& slot,

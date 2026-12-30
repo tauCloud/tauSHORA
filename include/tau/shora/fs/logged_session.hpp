@@ -40,6 +40,14 @@ public:
     std::optional<file> stat(std::uint64_t ino) const;
     std::optional<file> lookup(const std::string& name, std::uint64_t parent = root) const;
     std::vector<file> list(std::uint64_t parent = root) const;
+    void open_directory(std::uint64_t ino, std::uint64_t handle);
+    void close_directory(std::uint64_t ino, std::uint64_t handle);
+    void read_directory(
+        std::uint64_t ino,
+        std::uint64_t handle,
+        std::uint64_t offset,
+        std::vector<shora_fs::directory_entry>& out
+    ) const;
     byte_buffer read(std::uint64_t ino, std::uint64_t offset, std::size_t length) const;
 
     file create(const std::string& name, std::uint64_t parent = root, std::optional<attributes> initial = {});
@@ -135,14 +143,23 @@ public:
         std::uint64_t free_slots = 0, free_pages = 0, free_frames = 0;
         std::uint64_t reserved_pages = 0, reserved_copies = 0;
         std::uint64_t ring_bytes = 0, occupied_bytes = 0;
+        // Live non-root shadows and nodes visited to count clipped ranges.
+        std::uint64_t overlay_inodes = 0, range_nodes = 0;
         std::uint64_t dirty_bytes = 0, retained_bytes = 0, pinned_bytes = 0;
         std::uint32_t members = 0;
     };
+
+    // Immutable validation counters before applying the log suffix.
+    const shora_fs::tree_statistics& open_tree_stats() const
+    {
+        return open_tree_;
+    }
 
     statistics stats() const;
     bool needs_service() const;
 
 private:
+    shora_fs::tree_statistics open_tree_{};
     struct state;
     std::unique_ptr<state> state_;
 };
