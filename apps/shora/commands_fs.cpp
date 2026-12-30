@@ -253,7 +253,7 @@ void media(const invocation& in)
     require(result.clean(), errc::corrupt, "unresolved native media errors");
 }
 
-void log_transition(const invocation& in, const std::string& id, bool bind)
+void log_operation(const invocation& in, const std::string& id, std::string_view op)
 {
     const bool single = std::string_view(in.argv[4]) == "--single";
     require(in.argc >= 7, errc::invalid, "expected two log files or --single FILE, then native members");
@@ -264,6 +264,14 @@ void log_transition(const invocation& in, const std::string& id, bool bind)
     {
         logs[1] = file_device::open(in.argv[5], true);
     }
+    if (op == "log-repair")
+    {
+        const auto report = write_log_fence::repair(devices, id, logs);
+        std::cout << scrub_json(report) << '\n';
+        require(report.resolved(), errc::corrupt, "unresolved native media errors");
+        return;
+    }
+    const bool bind = op == "log-bind";
     if (bind)
     {
         using mode = write_log_fence::mode;
@@ -303,9 +311,9 @@ void filesystem(const invocation& in)
     }
     require(in.argc >= 5, errc::invalid, "expected a filesystem command and member list");
     const std::string id = in.argv[3];
-    if (op == "log-bind" || op == "log-detach")
+    if (op == "log-bind" || op == "log-detach" || op == "log-repair")
     {
-        log_transition(in, id, op == "log-bind");
+        log_operation(in, id, op);
         return;
     }
     if (op == "list" || op == "read")

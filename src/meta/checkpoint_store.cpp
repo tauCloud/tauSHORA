@@ -1215,6 +1215,46 @@ void checkpoint_store::verify_bound_predecessor(const byte_buffer& fence) const
     }
 }
 
+// Only the offline bound scrub may replace a missing prepared shard.
+// Keep every source and the predecessor intact. Reconstruct from this
+// read, then check even the missing shards against the certified CRCs.
+void checkpoint_store::repair_bound_preparations()
+{
+    const auto root = decode_descriptor(descriptor_);
+    require(!root.fence.empty() && own_writers(members_), errc::read_only, "expected exclusive bound repair");
+    if (root.inline_payload)
+    {
+        return;
+    }
+    const auto devices = current_devices();
+    std::vector<std::optional<byte_buffer>> shards(devices.size());
+    for (std::uint32_t i = 0; i < devices.size(); ++i)
+    {
+        shards[i] = read_shard(*devices[i], descriptor_, i, root);
+    }
+    require(decode_shards(config_, shards, root.length) == payload_, errc::corrupt, "changed checkpoint source");
+    const auto expected = encode_shards(config_, payload_);
+    for (std::uint32_t i = 0; i < devices.size(); ++i)
+    {
+        require(
+            crc32c(expected[i]) == root.shard_checksums[i] && (!shards[i] || shards[i] == expected[i]),
+            errc::corrupt,
+            "unverified checkpoint reconstruction"
+        );
+    }
+    const auto offset = sequence_ % 2 * bank_size + page_size;
+    for (std::uint32_t i = 0; i < devices.size(); ++i)
+    {
+        if (!shards[i])
+        {
+            auto bytes = preparation(descriptor_, i, expected[i]);
+            bytes.resize((bytes.size() + page_size - 1) / page_size * page_size);
+            devices[i]->write_durable(offset, bytes);
+            require(read_shard(*devices[i], descriptor_, i, root) == expected[i], errc::io, "bad repaired preparation");
+        }
+    }
+}
+
 // Check the selected root or its duplicate on an adjacent bank during
 // offline bind or detach. Verify even shards assembly could reconstruct.
 // A cut can interrupt the final certificate phase. Finish only that phase,
@@ -1277,6 +1317,9 @@ void checkpoint_store::verify_bank(std::uint64_t sequence, const byte_buffer& fe
             dev->write_durable(bank * bank_size, cert);
         }
         verify_bank(sequence, fence);
+    }
+    if (finish)
+    {
         healthy_ = true;
     }
 }
@@ -1309,10 +1352,11 @@ void checkpoint_store::scrub_copies(scrub_report& report) const
 {
     // Retain selection's checks for conflicting certificates and stale rosters.
     // Reconstructability requires an independent selection of the same root.
+    const auto root = decode_descriptor(descriptor_);
     bool recoverable = false;
     try
     {
-        const auto selected = select(devices_, false, false);
+        const auto selected = select(devices_, false, !root.fence.empty());
         recoverable = selected.descriptor_ == descriptor_ && selected.payload_ == payload_;
         if (recoverable && selected.healthy())
         {
@@ -1323,7 +1367,6 @@ void checkpoint_store::scrub_copies(scrub_report& report) const
     {
         recoverable = false;
     }
-    const auto root = decode_descriptor(descriptor_);
     const auto expected = encode_shards(config_, payload_);
     const auto before = report.errors;
     for (std::uint32_t member = 0; member < members_.size(); ++member)

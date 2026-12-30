@@ -192,7 +192,8 @@ byte_buffer stripe_array::recover_tail(
         std::optional<byte_buffer> candidate;
         try
         {
-            auto payload = unframe(store_.read_auxiliary(member, offset, static_cast<std::size_t>(tail_record_size())));
+            const auto record = store_.read_auxiliary(member, offset, static_cast<std::size_t>(tail_record_size()));
+            auto payload = unframe(record);
             decoder d{payload};
             require(
                 d.string() == "tauSHORA-tail" && d.u32() == 1 && d.u32() == index && d.u64() == tail.generation
@@ -207,6 +208,18 @@ byte_buffer stripe_array::recover_tail(
                 errc::corrupt,
                 "partial-stripe record checksum mismatch"
             );
+            if (report)
+            {
+                // The offline media audit also compares the zero padding
+                // through the last written page. Ignore the unused slot suffix.
+                const auto expected = encode_tail(index, tail.generation, tail.version, bytes);
+                require(
+                    record.size() >= expected.size()
+                        && std::ranges::equal(expected, std::span(record).first(expected.size())),
+                    errc::corrupt,
+                    "bad partial-stripe record padding"
+                );
+            }
             candidate = std::move(bytes);
         }
         catch (const error&)

@@ -23,20 +23,24 @@ struct disk
     byte_buffer expected;
     std::vector<std::uint32_t> bands;
 
-    explicit disk(raid_layout layout, unsigned stripes = 2, unsigned zones = 5)
+    explicit disk(raid_layout layout, unsigned stripes = 2, unsigned zones = 5, bool tail = false)
         : rig({layout, 4}, zones + 2, 24_MiB, geometry)
     {
         {
             auto a = rig.create(zones, unit);
             a->create_volume("vol", zones);
             shora_fs fs(*a, "vol", shora_fs::mode::format, 128, 3);
-            expected.resize(stripes * a->stripe_bytes());
+            expected.resize(stripes * a->stripe_bytes() + (tail ? unit : 0));
             for (std::size_t i = 0; i < expected.size(); ++i)
             {
                 expected[i] = static_cast<std::uint8_t>(i / unit + 7 * i + 23);
             }
             fs.write(fs.create("file").ino, 0, expected);
             fs.sync();
+            if (tail)
+            {
+                a->checkpoint();
+            }
             bands = a->zone_bands();
         }
         rig.restart();
@@ -79,6 +83,11 @@ struct disk
     void verify(const logged_session& fs) const
     {
         check(fs.read(2, 0, expected.size() + 1) == expected, "wrong logged file after repair");
+    }
+
+    scrub_report repair() const
+    {
+        return write_log_fence::repair(members(), "vol", logs());
     }
 
     void detach()
@@ -466,6 +475,192 @@ void cuts(raid_layout layout, bool pending)
     std::cout << "  " << sites << " sites, " << sites * 16 << " images " << (pending ? "with suffix" : "at genesis")
               << '\n';
 }
+
+void damage_pages(disk& d, unsigned member, std::string_view magic, std::size_t offset = 137)
+{
+    auto& media = *d.rig.metadata.media.at(member);
+    bool found = false;
+    for (const auto& [number, page] : media.pages)
+    {
+        const std::string_view bytes(reinterpret_cast<const char*>(page->data()), 64);
+        if (bytes.find(magic) != std::string_view::npos)
+        {
+            media.corrupt(number * unit + offset);
+            found = true;
+        }
+    }
+    check(found, "missing metadata fixture");
+}
+
+void lagging_floor(raid_layout layout)
+{
+    disk d(layout);
+    {
+        logged_session fs(d.members(), "vol", d.logs(), mode::writable);
+        fs.write(2, 0, byte_buffer{92});
+        fs.sync();
+        d.expected[0] = 92;
+    }
+    // Keep the committed log as it was just before the floor update.
+    disk before(d, policy::drop_all);
+    {
+        logged_session fs(d.members(), "vol", d.logs(), mode::writable);
+        fs.drain();
+    }
+    const auto head = write_log::inspect(d.binding, before.logs()).selected;
+    check(head.floor != head.committed, "no lagging floor");
+    damage_pages(d, 0, "tauSHORA-tail", 2 * unit - 1);
+    damage_pages(d, 1, "tauSHORA-tail");
+    const auto repair = [&] { return write_log_fence::repair(d.members(), "vol", before.logs()); };
+    {
+        disk corrupt(before, policy::drop_all);
+        corrupt.legs[1]->write_fua(3 * unit, byte_buffer(unit));
+        const auto events = d.rig.metadata.scheduler->events;
+        rejects([&] { write_log_fence::repair(d.members(), "vol", corrupt.logs()); });
+        check(d.rig.metadata.scheduler->events == events, "repaired over damaged protected frame");
+    }
+    const auto report = repair();
+    check(report.resolved() && report.repaired_metadata == 2, "missed a damaged tail or its padding");
+    check(write_log::inspect(d.binding, before.logs()).selected == head, "scrub released the last pack");
+    {
+        logged_session fs(d.members(), "vol", before.logs(), mode::writable);
+        check(fs.stats().applied == head.committed.lsn, "lost installed pack");
+        d.verify(fs);
+        fs.audit();
+    }
+    d.legs = before.legs;
+    d.detach();
+}
+
+std::uint64_t current_bank(const disk& d)
+{
+    const auto sequence = [&](std::uint64_t offset)
+    {
+        const auto cert = unframe(d.rig.metadata.devices.front()->read(offset, unit));
+        decoder record{cert};
+        check(record.u8() == 2, "expected certificate");
+        const auto raw = record.blob();
+        decoder root{raw};
+        (void)root.string();
+        (void)root.u8();
+        (void)root.u32();
+        return root.u64();
+    };
+    constexpr auto second = checkpoint_store::bank_size;
+    return sequence(0) > sequence(second) ? 0 : second;
+}
+
+void scrub_fixture(disk& d, bool pending, bool remap)
+{
+    if (pending)
+    {
+        logged_session fs(d.members(), "vol", d.logs(), mode::writable);
+        fs.write(2, unit, byte_buffer(2 * unit, 89));
+        std::fill_n(d.expected.begin() + unit, 2 * unit, 89);
+        check(fs.drain_step(1, true).carried == 1, "expected a protected forward copy");
+    }
+    if (remap)
+    {
+        // A cut after a member advanced its write pointer. The entire
+        // committed prefix still verifies, so only remap moves this band.
+        d.rig.media[0]->zones.at(d.bands[0]).wp += unit;
+        return;
+    }
+    // At genesis bind prepared both banks. After a step the small
+    // checkpoint is inline. Exercise both kinds of incomplete root.
+    d.rig.metadata.media[0]->corrupt(current_bank(d) + (pending ? 0 : unit) + 137);
+    damage_pages(d, 1, "tauSHORA-native-page");
+    damage_pages(d, 2, "tauSHORA-index-page");
+    damage_pages(d, 3, "tauSHORA-tail");
+    const auto layout = d.rig.metadata.config.layout;
+    d.damage(layout == raid_layout::raid5 ? 3 : 0);
+    if (layout != raid_layout::raid5)
+    {
+        d.damage(layout == raid_layout::raid6 ? 3 : 1);
+    }
+}
+
+void verify_scrub(const disk& d, const disk& original, const write_log::head& head)
+{
+    rejects([&] { checkpoint_store::assemble(d.rig.metadata.devices, false); });
+    for (unsigned i = 0; i < d.legs.size(); ++i)
+    {
+        const auto bytes = d.legs[i]->size();
+        check(d.legs[i]->read(0, bytes) == original.legs[i]->read(0, bytes), "scrub changed log bytes");
+    }
+    const logged_session fs(d.members(), "vol", d.logs(), mode::read_only);
+    const auto s = fs.stats();
+    check(
+        s.applied == head.floor.lsn && s.committed == head.committed.lsn && s.visible == s.committed
+            && s.next_inode == 3,
+        "scrub changed replay positions"
+    );
+    d.verify(fs);
+}
+
+void scrub_cuts(raid_layout layout, bool pending, bool remap)
+{
+    disk base(layout, 2, 5, !pending);
+    scrub_fixture(base, pending, remap);
+    const auto head = write_log::inspect(base.binding, base.logs()).selected;
+    check((head.floor != head.committed) == pending, "wrong log fixture");
+    disk control(base, policy::drop_all);
+    const auto report = control.repair();
+    const auto sites = control.rig.metadata.scheduler->events;
+    check(sites && report.resolved() && report.repaired_zones == 1, "missed bound relocation");
+    if (remap)
+    {
+        check(!report.errors, "remap reported a damaged shard");
+    }
+    else
+    {
+        check(
+            report.repaired_metadata >= 4 && report.repaired_shards == (layout == raid_layout::raid5 ? 1U : 2U),
+            "missed bound repair"
+        );
+        for (const auto kind : {damage_kind::checkpoint_copy, damage_kind::index_page, damage_kind::tail_copy})
+        {
+            check(report.counts.at(static_cast<std::size_t>(kind)), "missing metadata finding");
+        }
+    }
+    verify_scrub(control, base, head);
+    check(control.repair().clean() && sites == control.rig.metadata.scheduler->events, "clean retry issued I/O");
+    for (std::size_t site = 0; site < sites; ++site)
+    {
+        for (auto fault : {fault_kind::crash_before, fault_kind::crash_after, fault_kind::torn, fault_kind::dropped})
+        {
+            disk live(base, policy::drop_all);
+            auto& scheduler = *live.rig.metadata.scheduler;
+            scheduler.plan = fault_plan{site, fault, 127};
+            try
+            {
+                live.repair();
+                check(false, "missed bound scrub cut");
+            }
+            catch (const power_cut_event&)
+            {
+                check(scheduler.events == site + 1, "wrong bound scrub cut");
+            }
+            for (auto how : {policy::drop_all, policy::persist_all, policy::prefix, policy::random_subset})
+            {
+                disk cold(live, how, site * 73 + 11);
+                verify_scrub(cold, base, head);
+                check(cold.repair().resolved(), "bound scrub retry failed");
+                verify_scrub(cold, base, head);
+                if (pending)
+                {
+                    logged_session fs(cold.members(), "vol", cold.logs(), mode::writable);
+                    fs.audit();
+                    fs.drain();
+                    cold.verify(fs);
+                }
+                cold.detach();
+            }
+        }
+    }
+    std::cout << "  " << sites << " sites, " << sites * 16 << " bound scrub images "
+              << (pending ? "with suffix" : "at genesis") << '\n';
+}
 } // namespace
 
 void logged_repair_tests()
@@ -489,6 +684,68 @@ void logged_repair_cuts(unsigned layout)
     {
         cuts(repair_layouts.at(layout), false);
         cuts(repair_layouts.at(layout), true);
+    }
+}
+
+void logged_scrub_tests()
+{
+    if (per_request_durability)
+    {
+        return;
+    }
+    for (auto layout : repair_layouts)
+    {
+        lagging_floor(layout);
+        disk base(layout, 2, 5, true);
+        damage_pages(base, 1, "tauSHORA-native-page");
+        const auto before = base.rig.metadata.scheduler->events;
+        const auto members = base.members();
+        const auto logs = base.logs();
+        rejects([&] { write_log_fence::detach(members, "vol", logs); });
+        rejects([&] { write_log_fence::repair(members, "other", logs); });
+        rejects([&] { write_log_fence::repair(members, "vol", {logs[1], logs[0]}); });
+        rejects([&] { write_log_fence::repair(members, "vol", {logs[0], nullptr}); });
+        {
+            const auto lease = logs[1]->try_acquire_writer();
+            rejects([&] { base.repair(); });
+        }
+        check(before == base.rig.metadata.scheduler->events, "bad binding or lease changed media");
+        for (const auto* magic : {"tauSHORA-index-page", "tauSHORA-tail", "tauSHORA-native-page"})
+        {
+            disk bad(base, policy::drop_all);
+            for (unsigned i = 0; i < 4; ++i)
+            {
+                if (i != 1 || std::string_view(magic) != "tauSHORA-native-page")
+                {
+                    damage_pages(bad, i, magic);
+                }
+            }
+            rejects([&] { bad.repair(); });
+            check(!bad.rig.metadata.scheduler->events, "replaced a lost metadata page");
+        }
+        disk lost(base, policy::drop_all);
+        for (unsigned i = 0; i < 3; ++i)
+        {
+            lost.damage(i, 1);
+        }
+        const auto report = lost.repair();
+        check(
+            report.unrepairable && !report.resolved() && !lost.rig.metadata.scheduler->events,
+            "mutated media before checking the last stripe"
+        );
+        const auto clean = base.repair();
+        check(clean.resolved() && clean.repaired_metadata, "bound metadata not replaced");
+        base.detach();
+        rejects([&] { base.repair(); });
+    }
+}
+
+void logged_scrub_cuts(unsigned layout, bool remap)
+{
+    if (!per_request_durability)
+    {
+        scrub_cuts(repair_layouts.at(layout), false, remap);
+        scrub_cuts(repair_layouts.at(layout), true, remap);
     }
 }
 } // namespace tau::shora::test

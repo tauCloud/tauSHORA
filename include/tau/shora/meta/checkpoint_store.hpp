@@ -207,6 +207,7 @@ private:
     byte_buffer detaching_; // Only for the two final offline checkpoints.
     void verify_bank(std::uint64_t sequence, const byte_buffer& fence, bool finish = false);
     void verify_bound_predecessor(const byte_buffer& fence) const;
+    void repair_bound_preparations();
     void audit_history() const;
     void scrub_copies(scrub_report& report) const;
 

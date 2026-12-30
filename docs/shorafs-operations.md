@@ -37,7 +37,7 @@ took place. See [RFC 0043](rfcs/0043-native-repair.md) and the
 require Format 3 on a healthy native v9 array in the write-back build.
 **Binding blocks ordinary assembly of the entire array** until detach.
 This includes other volumes, read-only mounts, raw access, fsck,
-growth, repair and replacement.
+growth, ordinary media repair and replacement.
 Use `--write-log FILE` once per leg in binding order, also with
 `--read-only` and `check`. The mount requires the complete log roster.
 
@@ -56,7 +56,7 @@ Use new regular files on separate storage. The size is in bytes,
 excluding the file adapter headers, with a media minimum of 24576.
 A writable mount also needs room for an unaligned 4 KiB request and
 its reserved copy. The small ring test uses 131072 bytes. For one leg
-pass `--single log-a` to bind and detach, and `--write-log log-a` to
+pass `--single log-a` to bind, repair and detach, and `--write-log log-a` to
 mount and check.
 There is no log-device redundancy in that mode. The adapters check
 identities and locks. The operator must ensure physical independence,
@@ -71,6 +71,23 @@ mount writable with `--drain-log` and unmount cleanly. Repeat after an
 interruption. Both modes stay bound. Detach requires agreement across
 legs and a complete HDD base. There is no force option.
 Detach leaves the files intact. Use fresh files for a new binding.
+
+If detach reports damaged native media, stop all users and supply the
+same log files in binding order and every array member.
+
+```sh
+shora fs log-repair data log-a log-b a b c d
+shorafs check data --write-log log-a --write-log log-b a b c d
+```
+
+This [repairing scrub](durability.md#bound-log-verification) checks the
+whole native array, the bound filesystem and the committed log. It can
+run with a backlog. It leaves the log intact and the array bound.
+If any damaged object lacks a verified source, repair stops before writes.
+Check the exit status and `resolved`, `repaired_metadata`, `repaired_shards` and
+`repaired_zones` in the JSON report. After interruption repeat the same
+command. Drain any remaining backlog before detach. A damaged log or
+incomplete log heads require separate recovery.
 
 The [process regression](../tests/integration/shorafs-logged.py) needs
 the test helper, CLI and frontend in the same binary directory.

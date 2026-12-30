@@ -25,6 +25,8 @@ void logged_drain_tests();
 void logged_step_tests();
 void logged_repair_tests();
 void logged_repair_cuts(unsigned layout);
+void logged_scrub_tests();
+void logged_scrub_cuts(unsigned layout, bool remap = false);
 void logged_arena_tests();
 void logged_step_cuts(bool mirror);
 void logged_drain_cuts(bool mirror, bool detach);

@@ -192,7 +192,7 @@ struct logged_session::state
     std::uint64_t ceiling(std::uint64_t slots, std::uint64_t pages, bool create) const;
 
     std::deque<record> records;
-    std::uint64_t floor_end = 0, head_end = 0;
+    wl::inspection inspected{}; // Read-only replay, including both head copies per leg.
     std::uint64_t copies = 0, last_ms = 0;
     std::uint64_t capacity_slots = 0, capacity_pages = 0;
     std::unique_ptr<dirty_set> heat;
@@ -230,7 +230,7 @@ struct logged_session::state
     dirty_set::pack select(std::size_t budget, bool force);
     drain_result drain(std::size_t budget, bool force, std::unique_lock<std::mutex>* guard = nullptr);
     void filter(const std::function<bool(dirty_set::key, std::uint64_t)>& selected);
-    void verify_pack() const;
+    void verify_pack(bool require_all = true) const;
     void verify_edit(shora_fs::edit& tx, const byte_buffer& context, std::span<const std::uint8_t> pack) const;
     void publish(
         const wl::anchor& applied,

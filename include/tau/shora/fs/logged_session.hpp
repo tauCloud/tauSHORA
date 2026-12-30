@@ -167,6 +167,7 @@ public:
     bool needs_service(std::size_t cold_pages = batch_pages) const;
 
 private:
+    friend class write_log_fence;
     shora_fs::tree_statistics open_tree_{};
     struct state;
     std::unique_ptr<state> state_;

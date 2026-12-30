@@ -61,6 +61,21 @@ Bind, offline detach and an explicit `logged_session::audit()` on a
 writable session check native replicas, stripes including parity and
 all mapped filesystem data. Audit leaves pending log writes pending.
 
+Offline [log repair](shorafs-operations.md#write-log) holds every writer
+lease. It checks all native sources, both heads on each log leg, replay
+and the mapped base data before writing. An incomplete pass or a missing
+verified source stops repair. It never writes the log. The binding,
+filesystem context and replay positions stay fixed.
+
+The [repairing scrub](#repairing-metadata-copies) publishes native
+checkpoints in the usual order. Its cursor is volatile. A retry checks
+the whole array again. To complete a partial publication it requires a
+complete bound predecessor and verifies the selected graph, including
+sources for any remaining repairs. It restores a missing preparation in
+the selected bank only after reconstruction matches every certified shard
+checksum. It reads that preparation back before completing certificates.
+Success requires a fresh assembly and verification under the leases.
+
 Open checks the checkpoint and journal, rebuilds the native and
 filesystem allocators, validates ownership, counts, extent trees,
 proof chains, zone generations and address bounds, and verifies the
@@ -489,7 +504,7 @@ select the new root with fewer certificates. Resume completes a degraded
 checkpoint before continuing the job.
 
 - **Checkpoint copies.** Reselect the root from media and require the same
-  descriptor and checked payload. The offline command first completes any
+  descriptor and checked payload. On an ordinary array, first complete any
   same-roster checkpoint repair in the other bank. Repair publications
   check prepared shards before certification and read back each certificate.
   A small root can be carried in the certificate itself.

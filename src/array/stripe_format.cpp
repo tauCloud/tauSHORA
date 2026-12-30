@@ -94,7 +94,10 @@ byte_buffer stripe_array::encode() const
         auto suffix = encode_rebuild(*rebuild_);
         e.bytes.insert(e.bytes.end(), suffix.begin(), suffix.end());
     }
-    if (maintenance_)
+    // Bound repair checkpoints carry the same log dependency throughout.
+    // Keep the cursor volatile so a cut never strands a native job behind
+    // the fence. An offline retry verifies the entire array again.
+    if (maintenance_ && !checkpoint_only_)
     {
         auto suffix = encode_maintenance();
         e.bytes.insert(e.bytes.end(), suffix.begin(), suffix.end());
@@ -373,7 +376,7 @@ stripe_checkpoint_budget stripe_array::checkpoint_budget_locked(std::uint32_t zo
     // per zone. The fixed 256 bytes cover both headers, directory counts and a maintenance job
     // (which may still be present when the store appends the replacement annotation).
     auto bytes = checked_add(256, checked_mul(zones, 200));
-    if (maintenance_ && maintenance_->kind == stripe_maintenance_kind::scrub)
+    if (maintenance_ && !checkpoint_only_ && maintenance_->kind == stripe_maintenance_kind::scrub)
     {
         bytes += 4_KiB; // Bounded findings carried with the durable zone frontier.
     }

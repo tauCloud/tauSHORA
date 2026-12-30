@@ -112,7 +112,9 @@ logged_session::logged_session(
     auto& s = *state_;
     s.now = std::move(now);
     s.logs = logs;
-    s.array = write_log_fence::open(members, volume, logs, access == mode::writable, lost_leg_bytes, s.config);
+    using purpose = write_log_fence::access;
+    const auto request = access == mode::writable ? purpose::writer : purpose::inspect;
+    s.array = write_log_fence::open(members, volume, logs, request, lost_leg_bytes, s.config);
     const auto points = s.reset();
     open_tree_ = s.base->tree_stats();
     require(max_write() >= minimum_write, errc::unsupported, "write log cannot fund the minimum unaligned request");
@@ -151,15 +153,11 @@ logged_session::logged_session(
     else if (lost_leg_bytes)
     {
         const auto leg = logs[0] ? 0U : 1U;
-        const auto head = wl::inspect_survivor(s.config, leg, logs[leg], points, replay).selected;
-        s.floor_end = head.floor.end;
-        s.head_end = head.committed.end;
+        s.inspected = wl::inspect_survivor(s.config, leg, logs[leg], points, replay);
     }
     else
     {
-        const auto head = wl::inspect(s.config, logs, points, replay).selected;
-        s.floor_end = head.floor.end;
-        s.head_end = head.committed.end;
+        s.inspected = wl::inspect(s.config, logs, points, replay);
     }
     if (access == mode::writable)
     {
@@ -540,8 +538,9 @@ logged_session::statistics logged_session::stats() const
     const auto& s = *state_;
     result.members = s.array->store_.config().members;
     const auto segment = s.config.segment_bytes;
-    const auto floor = s.writer ? s.writer->durable().floor.end : s.floor_end;
-    const auto end = s.writer ? s.writer->durable().committed.end : s.head_end;
+    const auto& head = s.writer ? s.writer->durable() : s.inspected.selected;
+    const auto floor = head.floor.end;
+    const auto end = head.committed.end;
     result.ring_bytes = segment * s.config.segments;
     result.occupied_bytes = (s.records.empty() ? end : s.records.back().point.end) - floor + floor % segment;
     result.overlay_inodes = s.nodes.size() - 1;
@@ -674,7 +673,9 @@ void logged_session::audit()
 // Check every shard of every newly sealed stripe without using the read
 // cache. Include the previous partial stripe and the new replicated tail.
 // The context CRC covers the exact append, including all EOF padding.
-void logged_session::state::verify_pack() const
+// Only offline repair preflight may use reconstructed bytes, after a
+// full scrub verified every reconstruction. Release always needs all copies.
+void logged_session::state::verify_pack(bool require_all) const
 {
     const auto& pack = base->log_pack_;
     if (!pack.bytes)
@@ -693,7 +694,7 @@ void logged_session::state::verify_pack() const
     valid(array->valid_bytes(z) == checked_add(start, pack.bytes));
     const auto stripe = array->stripe_bytes();
     const auto sealed = array->stripe_count(z);
-    if (sealed)
+    if (sealed && require_all)
     {
         for (const auto& device : array->devices_)
         {
@@ -704,17 +705,20 @@ void logged_session::state::verify_pack() const
     std::uint32_t crc = 0;
     for (auto i = start / stripe; i < sealed; ++i)
     {
-        const auto bytes = array->read_stripe(z, i, true);
+        const auto bytes = array->read_stripe(z, i, require_all);
         crc = extend_crc32c(crc, std::span(bytes).subspan(skip));
         skip = 0;
     }
     if (!z.tail().empty())
     {
-        const auto bytes = array->encode_tail(index, z.generation, z.tail_version, z.tail());
-        const auto offset = array->tail_offset(index, z.tail_version, z.tail_slot);
-        for (std::uint32_t i = 0; i < array->devices_.size(); ++i)
+        if (require_all)
         {
-            valid(array->store_.read_auxiliary(i, offset, bytes.size()) == bytes);
+            const auto bytes = array->encode_tail(index, z.generation, z.tail_version, z.tail());
+            const auto offset = array->tail_offset(index, z.tail_version, z.tail_slot);
+            for (std::uint32_t i = 0; i < array->devices_.size(); ++i)
+            {
+                valid(array->store_.read_auxiliary(i, offset, bytes.size()) == bytes);
+            }
         }
         crc = extend_crc32c(crc, std::span(z.tail()).subspan(skip));
     }

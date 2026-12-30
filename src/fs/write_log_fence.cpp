@@ -1,9 +1,10 @@
-#include <tau/shora/fs/logged_session.hpp>
 #include <tau/shora/fs/write_log_fence.hpp>
 #include "../meta/write_log_format.hpp"
 #include "../meta/write_log_hash.hpp"
+#include "logged_state.hpp"
 
 #include <algorithm>
+#include <thread>
 
 namespace tau::shora
 {
@@ -128,6 +129,31 @@ void check_devices(const zoned_file_set& members, const checkpoint_store& store,
     }
 }
 
+auto acquire_logs(const wl::devices& logs)
+{
+    std::array<std::shared_ptr<void>, 2> leases{};
+    for (std::size_t i = 0; i < logs.size(); ++i)
+    {
+        if (logs[i])
+        {
+            leases[i] = logs[i]->try_acquire_writer();
+            require(leases[i] != nullptr, errc::resource, "write log device unavailable");
+        }
+    }
+    return leases;
+}
+
+void require_complete(const wl::binding& config, const wl::inspection& checked)
+{
+    for (unsigned leg = 0; leg < config.legs; ++leg)
+    {
+        for (auto generation : checked.generations[leg])
+        {
+            require(generation == checked.selected.generation, errc::corrupt, "incomplete write log heads");
+        }
+    }
+}
+
 // Only a zero-to-genesis tear is a candidate for finishing format.
 // Validate every copy before changing any. Never repair a bound log.
 bool check_heads(const wl::binding& config, const wl::devices& logs, bool preparing)
@@ -212,12 +238,13 @@ std::unique_ptr<stripe_array> write_log_fence::open(
     const zoned_file_set& members,
     const std::string& volume,
     const wl::devices& logs,
-    bool writable,
+    access purpose,
     std::optional<std::uint64_t> lost_leg_bytes,
     wl::binding& config
 )
 {
     require(!per_request_durability, errc::unsupported, "write log requires the write-back build");
+    const bool writable = purpose != access::inspect;
     require(
         lost_leg_bytes ? !writable && *lost_leg_bytes && (logs[0] == nullptr) != (logs[1] == nullptr)
                        : logs[0] != nullptr,
@@ -257,7 +284,7 @@ std::unique_ptr<stripe_array> write_log_fence::open(
     if (writable)
     {
         require(
-            !report.journal_errors && members.metadata.size() == store.members().size()
+            (!report.journal_errors || purpose == access::repair) && members.metadata.size() == store.members().size()
                 && members.data.size() == store.members().size(),
             errc::resource,
             "write log needs a healthy native roster"
@@ -268,7 +295,7 @@ std::unique_ptr<stripe_array> write_log_fence::open(
         {
             require(item.tree->membership_ready(), errc::resource, "incomplete native index membership");
         }
-        if (store.sequence() == base + 2)
+        if (store.sequence() == base + 2 && purpose != access::repair)
         {
             require(store.healthy(), errc::resource, "finish write log binding");
         }
@@ -328,6 +355,110 @@ void write_log_fence::verify(stripe_array& array)
     require(report.clean(), errc::corrupt, "write log checkpoint failed verification");
 }
 
+scrub_report write_log_fence::repair(const zoned_file_set& members, const std::string& volume, const wl::devices& logs)
+{
+    wl::binding config;
+    auto array = open(members, volume, logs, access::repair, {}, config);
+    auto& store = array->store_;
+    const auto leases = acquire_logs(logs);
+    const auto fence = store.log_fence();
+    const auto index = "fs/" + volume;
+    const auto context = array->index_context(index);
+
+    // A writer could repair heads or release a prefix during open. Replay
+    // read-only under our leases, checking even base data hidden by the log.
+    const auto replay = [&](bool final)
+    {
+        const logged_session view(members, volume, logs, logged_session::mode::read_only);
+        const auto& s = *view.state_;
+        require_complete(config, s.inspected);
+        auto& cold = *s.array;
+        require(
+            cold.store_.log_fence() == fence && cold.store_.sequence() == store.sequence()
+                && cold.index_context(index) == context,
+            errc::corrupt,
+            "bound repair changed the filesystem checkpoint"
+        );
+        if (final)
+        {
+            verify(cold);
+        }
+        view.check();
+        // A cut between an install and its release still needs the
+        // ordinary pack check, including bytes past EOF. Leave F behind.
+        if (s.inspected.selected.floor.lsn != s.space.applied)
+        {
+            s.verify_pack(final);
+        }
+        return s.inspected.selected;
+    };
+    auto report = array->scrub_media();
+    if (!report.complete || report.unrepairable)
+    {
+        return report;
+    }
+    const bool clean = !report.errors && !array->pending_remaps();
+    const auto head = replay(clean);
+    if (clean)
+    {
+        return report;
+    }
+    const auto shards = report.counts[static_cast<std::size_t>(damage_kind::data_shard)]
+                        + report.counts[static_cast<std::size_t>(damage_kind::parity)];
+    if (shards || array->pending_remaps())
+    {
+        for (const auto& member : array->read_stats().repairs)
+        {
+            require(!member.failing, errc::resource, "band repair suspended for a failing member");
+        }
+    }
+
+    // An interrupted scrub can still reference other damaged copies.
+    // Require a complete bound predecessor and a verified source for
+    // every object before completing the selected bank. Never release F.
+    if (!store.healthy())
+    {
+        store.verify_bound_predecessor(fence);
+    }
+    for (const auto& device : members.metadata)
+    {
+        device->flush();
+    }
+    if (!store.healthy())
+    {
+        store.repair_bound_preparations();
+    }
+    store.verify_bank(store.sequence(), fence, true);
+    require(array->writable(), errc::resource, "write log needs healthy native members");
+
+    array->begin_maintenance(stripe_maintenance_kind::scrub, array->options_.read_repair_kib_per_second);
+    while (array->maintenance_status())
+    {
+        std::this_thread::sleep_for(array->maintenance_delay());
+        array->step_maintenance();
+    }
+    auto result = array->maintenance_report();
+    if (!result.resolved())
+    {
+        return result;
+    }
+    // A pointer ahead of the sealed prefix needs remap even if every
+    // committed shard verified. A scrub relocation already clears its mark.
+    const auto remaps = array->pending_remaps();
+    while (array->pending_remaps())
+    {
+        array->step_remap();
+    }
+
+    // Reassemble with fresh caches before crediting the original findings.
+    // A single checkpoint can retire several pages and journal copies.
+    require(replay(true) == head, errc::corrupt, "write log changed during repair");
+    report.repaired_metadata = report.errors - report.interrupted - shards;
+    report.repaired_shards = shards;
+    report.repaired_zones = result.repaired_zones + remaps;
+    return report;
+}
+
 write_log::binding write_log_fence::detach_drained(shora_fs& fs, const wl::devices& logs)
 {
     auto& array = fs.array_;
@@ -362,14 +493,7 @@ write_log::binding write_log_fence::detach_drained(shora_fs& fs, const wl::devic
         errc::invalid,
         "write log needs drain"
     );
-    for (unsigned leg = 0; leg < config.legs; ++leg)
-    {
-        require(
-            checked.generations[leg][0] == head.generation && checked.generations[leg][1] == head.generation,
-            errc::corrupt,
-            "incomplete write log heads"
-        );
-    }
+    require_complete(config, checked);
     encoder record;
     record.u64(origin);
     record.u64(target);
@@ -441,16 +565,7 @@ write_log::binding write_log_fence::transition(
         "write log requires an idle native v9 array"
     );
     check_devices(members, store, logs);
-    std::array<std::shared_ptr<void>, 2> leases{};
-    for (std::size_t i = 0; i < logs.size(); ++i)
-    {
-        if (!logs[i])
-        {
-            continue;
-        }
-        leases[i] = logs[i]->try_acquire_writer();
-        require(leases[i] != nullptr, errc::resource, "write log device unavailable");
-    }
+    const auto leases = acquire_logs(logs);
 
     array.audit_replicas(report, false);
     array.audit_stripes(report);

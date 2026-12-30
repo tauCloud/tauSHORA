@@ -33,6 +33,8 @@ on every leg. Keep the log files through restart. A single leg can
 lose acknowledged writes on device failure regardless of RAID level.
 Clean unmount leaves the log bound. Add `--drain-log` at writable mount
 to install the remaining changes on disk at clean unmount.
+For damaged native replicas, unmount and use
+[`shora fs log-repair`](shorafs-operations.md#write-log) with the original log legs.
 
 The [worker](rfcs/0047-durable-write-back-log.md#mounted-service)
 installs up to 64 pages per turn, or 128 on rings of at least 6 MiB.
@@ -753,12 +755,16 @@ unshare --map-root-user --mount --propagation private \
 
 For a bound mirrored log run the eight common commands above with
 `f=3` and `--logged` on each. The offline operations test also checks
-refusals against byte snapshots. For libfuse packets without a mount,
+refusals against byte snapshots. With `shora_test_logged_session` built,
+run `python3 tests/integration/shorafs-log-scrub.py "$bin" --mounted`
+for native repair before and after drain. Omit `--mounted` to use the
+session helper throughout. For libfuse packets without a mount,
 build `shorafs_dispatch` and run
 
 ```sh
 python3 tests/integration/shorafs-reads.py "$bin" --logged --dispatch
 python3 tests/integration/shorafs-kernel-cache.py --bin-dir "$bin" --logged --dispatch
+python3 tests/integration/shorafs-log-scrub.py "$bin" --dispatch
 python3 tests/integration/shorafs-log-dispatch.py "$bin"
 python3 tests/integration/shorafs-log-dispatch.py "$bin" --bench
 ```

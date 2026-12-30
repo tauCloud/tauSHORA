@@ -150,6 +150,30 @@ void refused(const v9_rig& rig)
     }
 }
 
+void repair_journal()
+{
+    auto rig = fresh();
+    populate(rig);
+    const auto offset = checkpoint_store::media_size + rig.open(false)->journal_layout().region_offset;
+    const log_set logs(rig, false);
+    const auto config = bind_log(rig, logs);
+    const auto head = wl::inspect(config, logs.devices()).selected;
+    rig.metadata.media[0]->corrupt(offset + journal_format::header_bytes + 1);
+    v9_rig lost(rig);
+    const log_set copy(lost, logs);
+    lost.metadata.media[1]->corrupt(offset + journal_format::header_bytes + 1);
+    rejects([&] { fence::repair(members(lost), "vol", copy.devices()); });
+    check(!lost.metadata.scheduler->events, "folded a lost journal group");
+    const auto report = fence::repair(members(rig), "vol", logs.devices());
+    check(
+        report.resolved() && report.counts.at(static_cast<std::size_t>(damage_kind::journal_copy)),
+        "missed the damaged pre-bind journal"
+    );
+    check(wl::inspect(config, logs.devices()).selected == head, "journal repair moved single log head");
+    detach(rig, logs);
+    verify_data(rig);
+}
+
 void cuts(bool mirror, bool binding)
 {
     auto base = fresh();
@@ -266,6 +290,7 @@ void write_log_fence_tests()
         rejects([&] { bind_log(old, logs); });
         check(!old.metadata.scheduler->events, "changed incompatible volume");
     }
+    repair_journal();
     const auto original = checkpoint_store::assemble(rig.metadata.devices, false).payload();
     const auto group = members(rig);
     rejects([&] { fence::bind(group, "vol", {devices[0], nullptr}); });
@@ -304,6 +329,8 @@ void write_log_fence_tests()
     returned.restart();
     refused(returned);
     const log_set corresponding(returned, logs);
+    rejects([&] { fence::repair(members(returned), "vol", corresponding.devices()); });
+    check(!returned.metadata.scheduler->events, "certified stale member");
     rejects([&] { detach(returned, corresponding); });
     rejects([&] { bind_log(returned, corresponding); });
     auto recreated = fresh();
@@ -332,6 +359,9 @@ void write_log_fence_tests()
     rejects([&] { fence::detach(group, "vol", {blank.legs[0], stale.legs[1]}); });
     auto corrupt = blank.devices();
     corrupt[1]->write_durable(4096, byte_buffer(4096));
+    const auto torn = rig.metadata.scheduler->events;
+    rejects([&] { fence::repair(group, "vol", corrupt); });
+    check(rig.metadata.scheduler->events == torn, "scrub changed torn heads");
     rejects([&] { detach(rig, blank); });
     rejects([&] { bind_log(rig, blank); });
     {
@@ -340,6 +370,9 @@ void write_log_fence_tests()
         writer.append(wl::operation::write, {&item, 1});
         writer.commit();
     }
+    const auto invalid = rig.metadata.scheduler->events;
+    rejects([&] { fence::repair(group, "vol", corrupt); });
+    check(rig.metadata.scheduler->events == invalid, "scrub accepted an invalid filesystem transaction");
     rejects([&] { detach(rig, blank); });
     refused(rig);
 }
