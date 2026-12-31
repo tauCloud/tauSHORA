@@ -62,6 +62,7 @@ struct session_state
     std::atomic<bool> retry_reclaim = false;
     fs_read_ahead window;
     cli::fair_requests* fair = nullptr;
+    cli::fair_requests large_reads{};
     cli::request_stats* stats = nullptr;
     bool parallel_reads = false;
     bool queued_only = false;
@@ -201,9 +202,19 @@ void callbacks<State>::request(fuse_req_t req, F fn, bool writes, interruption p
         stats = nullptr;
     }
     const auto entered = state.trace || stats ? monotonic_ns() : 0;
-    cli::request_timer timer{stats, op, {entered, state.fair ? 0 : entered}};
+    auto* fair = state.fair;
+    if constexpr (State::logged && op == cli::request_op::read)
+    {
+        // A synchronous refill holds the guard. Keep a scan worker
+        // from repeatedly retaking it ahead of older large reads.
+        if (!fair && state.parallel_reads && range.length >= 128_KiB)
+        {
+            fair = &state.large_reads;
+        }
+    }
+    cli::request_timer timer{stats, op, {entered, fair ? 0 : entered}};
     auto& sample = timer.sample;
-    const bool profile = op < cli::request_op::lookup && stats && stats->profiling();
+    auto* profile = op < cli::request_op::lookup && stats && stats->profiling() ? stats : nullptr;
 #if FUSE_VERSION >= 318
     if (stats)
     {
@@ -230,14 +241,14 @@ void callbacks<State>::request(fuse_req_t req, F fn, bool writes, interruption p
         };
         const auto acquire = [&](const auto& on_head)
         {
-            const auto before = profile ? stats->turns() : 0;
+            const auto before = profile ? profile->turns() : 0;
             if constexpr (State::logged && op == cli::request_op::sync)
             {
                 on_head();
                 return state.maintenance.acquire(true);
             }
             const auto enter = [&](auto& owner)
-            { return state.fair ? state.fair->acquire(owner, interrupted, on_head) : owner.acquire(); };
+            { return fair ? fair->acquire(owner, interrupted, on_head) : owner.acquire(); };
             std::unique_lock<std::mutex> guard;
             if constexpr (State::logged && op == cli::request_op::write)
             {
@@ -250,7 +261,7 @@ void callbacks<State>::request(fuse_req_t req, F fn, bool writes, interruption p
             }
             if (profile && guard.owns_lock())
             {
-                sample.intervening += stats->acquired_since(before);
+                sample.intervening += profile->acquired_since(before);
             }
             return guard;
         };
@@ -310,7 +321,7 @@ void callbacks<State>::request(fuse_req_t req, F fn, bool writes, interruption p
                     if (stats)
                     {
                         sample.hinted = monotonic_ns();
-                        sample.again = state.fair ? 0 : sample.hinted;
+                        sample.again = fair ? 0 : sample.hinted;
                     }
                     hold = acquire(
                         [&]
@@ -334,7 +345,7 @@ void callbacks<State>::request(fuse_req_t req, F fn, bool writes, interruption p
                     // Revalidate after any intervening transaction. The
                     // ordinary window and read callbacks run exactly once.
                     state.fs.require_live();
-                    if (!state.fair && interrupted())
+                    if (!fair && interrupted())
                     {
                         reject(EINTR);
                         return;
@@ -344,7 +355,7 @@ void callbacks<State>::request(fuse_req_t req, F fn, bool writes, interruption p
         }
         // An interrupt can arrive while acquiring the maintenance guard
         // or waiting for enrollment. Never cancel after mutation begins.
-        if (state.fair && interrupted())
+        if (fair && interrupted())
         {
             reject(EINTR);
             return;
@@ -2436,13 +2447,14 @@ int main(int argc, char** argv)
             );
             require(
                 !frontend.bounded && !frontend.retain_read_hints && !frontend.nearby_mirror_reads
-                    && !frontend.join_raid6_reads && !index_pages && !split_bytes && !no_stripes && !native_reads
-                    && !frontend.members && frontend.admin.empty(),
+                    && !frontend.join_raid6_reads && !split_bytes && !no_stripes && !native_reads && !frontend.members
+                    && frontend.admin.empty(),
                 errc::invalid,
                 "--write-log excludes --bounded, native read tuning, --member-stats and --admin"
             );
             auto devices = open_members(paths, physical, writable, op == "mount");
-            cli::logged_mount fs(devices, argv[2], logs, writable, cache_bytes, automatic);
+            const auto cache = index_pages ? logged_index_cache{index_pages, index_pages} : logged_index_cache{};
+            cli::logged_mount fs(devices, argv[2], logs, writable, cache_bytes, automatic, cache);
             if (op == "check")
             {
                 fs.check();

@@ -50,7 +50,8 @@ public:
         const std::vector<std::string>& legs,
         bool writable,
         std::size_t cache_bytes,
-        bool automatic
+        bool automatic,
+        logged_index_cache cache
     );
 
     void check() const

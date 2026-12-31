@@ -343,6 +343,9 @@ struct logged_session::state
     ) const;
     std::uint64_t find(const key& name) const;
     bool empty(std::uint64_t ino) const;
+    mutable stripe_array::page_probe::table loading{};
+    std::function<void()> hint(std::uint64_t ino, std::uint64_t offset, stripe_array::page_probe* probe) const;
+    void fill_hint(std::uint64_t ino, std::uint64_t offset, stripe_array::page_probe& pages) const;
     byte_buffer read(const inode& node, std::uint64_t offset, std::size_t length) const;
     file add(bool directory, const key& name, std::optional<attributes> initial);
     void remove(bool directory, const key& name, bool keep = false);

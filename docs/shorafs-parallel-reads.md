@@ -60,17 +60,48 @@ On writable Format 3 with `--write-log`, the first cold 4 KiB read
 also releases the guard so a following sync can commit. The default
 and `--parallel-reads` use the same policy. `--no-parallel-reads` keeps
 the guard. File-cache hits, dirty pages, holes and bytes beyond the
-base file need no fill. An unaligned request can touch two pages.
+base file need no base data fill. An unaligned request can touch two pages.
 A packed checksum interval can span several shards.
 
-Under the guard the daemon captures the sealed stripe mapping and
-CRCs and pins the physical band in the session allocator. The roster
-is fixed while bound. The pin prevents physical reset and reuse through I/O.
-No temporary reader or checksum page has to survive a checkpoint.
-Fills use separate member queues and share the verified cache and scan
-cursors with both readers. A warm point skips native read-ahead to
-avoid a second batch under the guard. Cold sequential reads still
-train the forward window.
+The daemon probes the live extent path, the file proof chain and the
+native checksums under the guard. On a missing clean page it saves the
+member handles, address, generation, CRC and radix path. The callback
+drops the guard and all index locks, reads 4 KiB and checks the CRC.
+A 128-entry table lets concurrent misses share a read. Collisions only
+lose sharing. No waiter holds the guard or depends on the first callback
+running its hint.
+
+After each page the callback takes the guard and starts again from the
+visible inode. Only a matching reference reached from the current root
+can admit the page. Normal decoding checks the incarnation, index, slot,
+generation, CRC, level and prefix. The installer can retire a temporary
+reader and reuse the slot during I/O. After 16 metadata rounds or a failed
+hint the guarded read makes progress. The library needs the request mutex
+registered with `enable_pipeline` for these retries.
+
+Once the checksums are resident the daemon freezes them and pins the
+physical band through unlocked data I/O. Both readers share the verified
+shard cache and scan cursors. A warm point skips native read-ahead.
+Sequential reads still train the forward window.
+
+The default limits are 8,192 native checksum pages from assembly and
+65,536 file index pages from filesystem open. On four-member RAID10
+with 64 KiB units, a 64-key leaf covers 8 MiB. A dense 32 GiB file needs
+4,096 leaves plus ancestors, about 15 MiB decoded. The [measured
+ceilings](shorafs-v9-index-cache.md#memory-and-lookup-cost) are about
+29 and 234 MiB respectively. Both grow on demand. Temporary readers
+share immutable images and can cache additional misses independently.
+
+Full checksum coverage would cost about 476 MiB per TiB of dense data.
+Keep the limits independent of volume size. Use `--index-cache-pages N`
+to set both limits to N, up to 65,536 per tree. A small value also evicts
+file mappings and proofs. A hint holds one pending page per path plus
+member handles. An unaligned request can prepare two paths.
+
+With parallel reads enabled, logged read callbacks of at least 128 KiB
+queue in arrival order among themselves. A reader finishing a synchronous
+refill can otherwise retake the guard ahead of older reads. An explicit
+`--fair-requests` or `--adaptive-requests` still selects the shared queue.
 
 Only the guarded read supplies bytes. It resolves the current inode,
 EOF, holes and logged pages again, including edits made during installation.
@@ -79,12 +110,75 @@ shard and expected CRC. The file proof still has to pass. A stale or
 failed fill can leave a guarded demand miss. The log commit, checkpoint
 verification and recovery rules are unchanged.
 
+## Timed logged reads
+
+With `--benchmarks=y`, build `xmake -P . -j 4 shora_fs_logged_reads`
+and run `"$bin/shora_fs_logged_reads"`. The [probe](../benchmarks/shorafs-logged-reads.cpp)
+reopens the same installed 32 GiB Format 3 file on four HC620 simulators
+with 64 KiB RAID10 units and 130 logical zones. Stage has 8,192 pages per
+index. Log has one 4 GiB leg. Before each random run it reads one shard per
+checksum leaf, then times distinct other shards. Setup and FUSE are excluded.
+
+Each drive serializes conventional and zoned reads together at 250 MiB/s
+with 0.1 ms per command and 10 ms per discontinuity or region switch.
+A dirty flush costs one 8.33 ms turn. No flush occurs during these reads.
+The model omits drive reordering. One run gave the following counts.
+
+| 4 KiB job | IOPS | 64 KiB data reads | 4 KiB checksum reads | Peak outstanding data reads |
+|---|---:|---:|---:|---:|
+| Depth 1, old log | 41.89 | 128 | 162 | 1 |
+| Depth 1, log | 93.64 | 128 | 0 | 1 |
+| Depth 1, stage | 93.52 | 128 | 0 | 1 |
+| Depth 32, old log | 74.11 | 512 | 518 | 3 |
+| Depth 32, log | 368.98 | 512 | 0 | 30 |
+| Depth 32, stage | 368.92 | 512 | 0 | 30 |
+
+At depth 32 the logged data reads split 123, 133, 122 and 134.
+Previously assembly kept 64 pages. Raising the limit to 512 after the
+walk left most pages on disk. Holding the first checksum read blocked
+the guard.
+
+The 1 GiB scan used 1 MiB requests at depth 16. The old log took 133
+checksum reads. The new run took none. With ordinary admission the slowest
+request spent 1,864 of 1,867 ms waiting for the guard. FIFO reduced the
+maximum to 92 ms at 517 MiB/s, down from 549 (stage 530). Both mirrors
+participated in 520 data reads with 84 seeks. Synchronous refills still
+hold the guard. Combined drive service was 4.99 seconds over 1.98 seconds,
+63% utilization. Host load and request order affect these timings.
+
+### Working sets larger than the cache
+
+`--cold` caps the checksum tree at 256 pages for 4,096 leaves. `--both`
+also caps the file tree at 256. The same caps apply to stage and to both
+earlier log builds before warmup. Each request read one 64 KiB shard.
+The last two columns count additional 4 KiB commands for 512 requests.
+
+| Probe | Mode | Depth 1 IOPS | Depth 32 IOPS | Checksum | Other metadata |
+|---|---|---:|---:|---:|---:|
+| `--cold` | Original log | 40.13 | 69.90 | 562 | 0 |
+| | Cache-only change | 39.99 | 71.56 | 559 | 0 |
+| | Unlocked misses | 40.30 | 182.60 | 557 | 0 |
+| | Stage | 40.57 | 70.91 | 562 | 0 |
+| `--both` | Original log | 15.28 | 16.58 | 569 | 2,295 |
+| | Cache-only change | 15.25 | 15.84 | 560 | 2,472 |
+| | Unlocked misses | 15.27 | 65.46 | 560 | 1,637 |
+| | Stage | 15.52 | 17.14 | 562 | 2,432 |
+
+One seek per command gives 10.35 ms for data and 10.116 ms for a page.
+Four drives allow 195.45 pairs/s. With `--cold` the log reached 93% of
+that rate. Peak outstanding metadata reads rose from 1 to 28, with 32
+total reads outstanding. None of the 557 pages needed guarded demand.
+With `--both` there were 5.29 commands per request. One of 2,197 metadata
+reads ran under the outer guard. Total drive service was 27.52 seconds
+in 7.82 seconds elapsed, 88% utilization. File index misses can dominate
+even with parallel I/O.
+
 ## Checking the result
 
 On clean unmount, `parallel_reads` records the enabled policy.
 [`request_read_hints`](shorafs-request-stats.md) counts attempts. For the
 slowest callback, add its two admissions' combined wait and hold times
-to the unlocked hint time. fio also includes delays outside the daemon.
+to the hint time. fio also includes delays outside the daemon.
 Keep the worker count, request size, queue policy and cache state fixed
 for paired runs.
 
@@ -94,22 +188,28 @@ The test compares automatic, disabled and forced hints on both formats.
 Add `--logged` for a mirrored Format 3 log. The packet test holds a member
 read across an `O_DSYNC` overwrite and checks replay after daemon loss.
 The mounted test races direct readers with writes and truncate, then
-checks collection and a cold remount.
+checks collection and a cold remount. Combine `--logged --scans raid10`
+for 160 direct page reads in 80 shards of a 640 MiB file at depths 1
+and 32, then a 1 MiB scan at depth 16. This uses 16 pages per index.
+With `--dispatch` it also holds a metadata read across another read,
+an unrelated `O_DSYNC` overwrite, fsync and a conflicting overwrite.
 
 Run `"$bin/shora_tests" "write log reads"` for the
 [simulator](../tests/fs/logged_reads_test.cpp).
-With four workers and 64 KiB shards, 32 distinct cold pages at depth 32
-took 32 commands and 2 MiB before and after. Simultaneous member reads
-rose from one to four. For 16 adjacent page pairs, retaining single
-shards cut serialized reads from 32 commands and 2 MiB to 16 and 1 MiB.
+On remount the test holds the first device read and requires a data
+command with the guard free. With a small cache it holds eight checksum
+reads per member across writes, sync, installation and truncate. Separate
+races cover GC and reuse of a file index slot. With the default limits
+and 32 workers it holds 28 data calls before any complete.
+The 32 cold points take 32 commands and 2 MiB. The 16 adjacent pairs
+take 16 commands and 1 MiB.
 The [reordered scan](shorafs-read-sequence.md) already used both copies.
-With 1 MiB requests at depth 16, both runs read 256 MiB in 140
-commands, split 38, 38, 32 and 32 across the four members.
+With 1 MiB requests at depth 16 the test read 256 MiB in 140
+commands, split 37, 37, 33 and 33 across the four members.
 
-For 32 individually synced 4 KiB overwrites both runs issued 194 writes
-(1,056,768 bytes, 128 FUA) and 64 flushes across two log legs.
-The new run held a member read open throughout. No foreground write
-needed HDD I/O.
+The test holds a member read across 32 individually synced 4 KiB
+overwrites. They issued 194 writes (1,056,768 bytes, 128 FUA) and 64
+flushes across two log legs. No foreground write needed HDD I/O.
 
 The test also covers shifted long runs and short runs crossing two
 shards, including the next page of each interval.

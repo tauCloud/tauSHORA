@@ -81,7 +81,11 @@ void stripe_array::create_checksum_index()
     it->second.tree->set_publication(index_publication::deferred, journal_.dirty_page_limit);
 }
 
-std::vector<std::uint32_t> stripe_array::stripe_checksums(const zone_mapping& zone, std::size_t stripe) const
+std::vector<std::uint32_t> stripe_array::stripe_checksums(
+    const zone_mapping& zone,
+    std::size_t stripe,
+    page_probe* probe
+) const
 {
     require(stripe < stripe_count(zone), errc::bounds, "native checksum stripe out of bounds");
     std::vector<std::uint32_t> sums;
@@ -89,7 +93,7 @@ std::vector<std::uint32_t> stripe_array::stripe_checksums(const zone_mapping& zo
     for (std::uint32_t slot = 0; slot < checksum_slots(); ++slot)
     {
         const auto value = require_value(
-            index(checksum_index).tree->get(checksum_key(zone.logical, stripe, slot)),
+            index(checksum_index).tree->lookup(checksum_key(zone.logical, stripe, slot), nullptr, nullptr, probe),
             errc::corrupt,
             "sealed native stripe lacks protected checksums"
         );

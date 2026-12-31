@@ -215,6 +215,7 @@ public:
     mutable std::uint64_t read_bytes = 0, reads = 0;
     std::uint64_t write_bytes = 0;
     std::function<void(std::uint64_t, std::span<const std::uint8_t>)> observe_read{};
+    std::function<void(std::uint64_t, std::size_t)> before_read{};
     std::function<void()> before_write{};
     std::function<void(std::uint64_t, std::size_t)> observe_write{};
     // Allow member delays to overlap outside the shared scheduler lock.
@@ -271,6 +272,10 @@ public:
     byte_buffer read(std::uint64_t offset, std::size_t n) const override
     {
         require(n <= member_transfer, errc::bounds, "oversized sparse I/O");
+        if (before_read)
+        {
+            before_read(offset, n);
+        }
         const std::scoped_lock lock(scheduler_->mutex);
         require(!fail_reads, errc::io, "injected sparse member read failure");
         auto out = image_->read(offset, n);

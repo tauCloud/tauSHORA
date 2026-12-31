@@ -577,9 +577,11 @@ lookups. A cold page with no trusted proof bypasses that lookup, so the
 sum is smaller than the number of file reads in a cold run.
 
 Both `mount` and `check` accept [`--index-cache-pages N`](shorafs-v9-index-cache.md).
-The limit applies independently to the filesystem metadata tree and the
-native checksum tree from the first recovery read. Each defaults to 64
-decoded pages. Values from 1 through 65,536 are accepted. This RAM
+The limit applies independently to the file index and native checksums.
+Ordinary opens default to 64 decoded pages each from the recovery walk.
+[Logged opens](shorafs-parallel-reads.md#write-log-mounts) default to
+65,536 file pages from filesystem open and 8,192 checksum pages from
+assembly. Values from 1 through 65,536 are accepted. This RAM
 budget is independent of file pages, stripe read-ahead and Optane.
 Format 3 can also hold [verified records during open](shorafs-open.md).
 That temporary allocation ends when the filesystem walk returns.

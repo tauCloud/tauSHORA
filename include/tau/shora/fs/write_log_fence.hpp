@@ -53,7 +53,8 @@ private:
         const write_log::devices& logs,
         access purpose,
         std::optional<std::uint64_t> lost_leg_bytes,
-        write_log::binding& config
+        write_log::binding& config,
+        std::size_t checksum_pages = 64
     );
     static write_log::binding transition(
         const zoned_file_set& members,

@@ -248,8 +248,9 @@ ssize_t dispatch_fua(int fd, const iovec* data, int count, off_t offset, int fla
 
 ssize_t dispatch_read(int fd, void* bytes, size_t size, off_t offset)
 {
-    // Stop a full data shard only, leaving index lookups alone.
-    if (size == 65536 && !wait_for_driver(fd, "SHORAFS_TEST_READ"))
+    // Arm a data shard or a metadata page independently after mount.
+    if ((size == 65536 && !wait_for_driver(fd, "SHORAFS_TEST_READ"))
+        || (size == 4096 && !wait_for_driver(fd, "SHORAFS_TEST_METADATA")))
     {
         return -1;
     }

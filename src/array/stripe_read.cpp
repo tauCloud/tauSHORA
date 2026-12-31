@@ -748,7 +748,8 @@ std::function<void()> stripe_array::prepare_shard_hint(
     std::uint64_t generation,
     std::uint64_t lba,
     std::size_t bytes,
-    const stripe_array* logged_view
+    const stripe_array* logged_view,
+    page_probe* probe
 ) const
 {
     const auto& source = logged_view ? *logged_view : *this;
@@ -789,11 +790,11 @@ std::function<void()> stripe_array::prepare_shard_hint(
         const auto at = first + i * unit;
         return read_state::key{zone_id, band, static_cast<std::uint32_t>(at % width / unit), generation, at / width};
     };
+    bool cached = true;
     {
         // A candidate hit need not release the guard. Demand still checks
         // every shard against the current CRC.
         const std::scoped_lock lock(reads_->mutex);
-        bool cached = true;
         for (std::size_t i = 0; i < count; ++i)
         {
             const auto it = reads_->index.find(key_at(i));
@@ -806,11 +807,11 @@ std::function<void()> stripe_array::prepare_shard_hint(
                 it->second->point = true;
             }
         }
-        if (cached)
+        if (cached && !probe)
         {
             return {};
         }
-        if (logged_view && !reads_->logged_fills)
+        if (!cached && logged_view && !reads_->logged_fills)
         {
             reads_->logged_fills = std::make_unique<io::engine>(io::backend::threads);
         }
@@ -827,13 +828,14 @@ std::function<void()> stripe_array::prepare_shard_hint(
         std::vector<std::uint32_t> sums;
     };
 
-    const auto collect = [first = key_at(0).stripe,
-                          stop = key_at(count - 1).stripe + 1](const stripe_array& from, const zone_mapping& where)
+    const auto collect =
+        [first = key_at(0).stripe,
+         stop = key_at(count - 1).stripe + 1](const stripe_array& from, const zone_mapping& where, page_probe* path)
     {
         std::vector<std::uint32_t> sums;
         for (auto s = first; s < stop; ++s)
         {
-            const auto stripe = from.stripe_checksums(where, s);
+            const auto stripe = from.stripe_checksums(where, s, path);
             sums.insert(sums.end(), stripe.begin(), stripe.end());
         }
         return sums;
@@ -841,11 +843,15 @@ std::function<void()> stripe_array::prepare_shard_hint(
     std::shared_ptr<frozen_shards> frozen;
     if (logged_view)
     {
-        frozen = std::make_shared<frozen_shards>(
-            band_pin(bands_, zone.band),
-            band_view(zone, zone.band),
-            collect(source, zone)
-        );
+        // A cached data shard can outlive its checksum leaf. Finish
+        // the resident probe before pinning a band for actual data I/O.
+        auto sums = collect(source, zone, probe);
+        if (cached)
+        {
+            return {};
+        }
+        frozen =
+            std::make_shared<frozen_shards>(band_pin(bands_, zone.band), band_view(zone, zone.band), std::move(sums));
     }
     return [this,
             id,
@@ -907,7 +913,7 @@ std::function<void()> stripe_array::prepare_shard_hint(
                         {
                             return;
                         }
-                        sums = collect(*this, seen.zone);
+                        sums = collect(*this, seen.zone, nullptr);
                     }
                     budget.charged = budget.slots.size() * unit_;
                     if (reads_->inflight.fetch_add(budget.charged) + budget.charged > reads_->inflight_limit)

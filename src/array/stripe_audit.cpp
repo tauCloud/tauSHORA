@@ -36,6 +36,11 @@ stripe_array::stripe_array(
     {
         current.audit_history();
     }
+    else
+    {
+        // Retain verified checksum pages from the initial walk.
+        options_.index_cache_pages = request.checksum_pages;
+    }
     store_.healthy_ = current.healthy_;
     store_.maintenance_ = std::move(current.maintenance_);
     request.report.checkpoint_errors = !store_.healthy() || store_.maintenance();

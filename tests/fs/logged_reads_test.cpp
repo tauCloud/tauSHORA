@@ -87,13 +87,13 @@ struct fixture
         }
     }
 
-    session open()
+    session open(logged_index_cache cache = {})
     {
         for (auto& lane : lanes)
         {
             *lane = {};
         }
-        return {members(), "files", logs, session::mode::writable};
+        return {members(), "files", logs, session::mode::writable, {}, shora_fs::unix_ns, 0, cache};
     }
 };
 
@@ -135,12 +135,15 @@ void points(fixture& disk, bool parallel, bool pairs)
     std::mutex guard;
     std::mutex mutex;
     std::condition_variable ready;
-    const unsigned target = parallel ? 4 : 1;
+    // Eight readers per member. Leave room for concurrent mirror
+    // choices to observe the same load, but require all four queues.
+    const unsigned target = parallel ? 28 : 1;
     unsigned arrived = 0;
     unsigned next = 0;
     bool stalled = false;
     for (auto& lane : disk.lanes)
     {
+        lane->subrange_reads = parallel;
         lane->before_read = [&]
         {
             std::unique_lock lock(mutex);
@@ -179,7 +182,7 @@ void points(fixture& disk, bool parallel, bool pairs)
             check(fs.read(disk.ino, at, page) == payload(at, page), "logged point mismatch");
         }
     };
-    std::array<std::future<void>, 4> tasks;
+    std::array<std::future<void>, 32> tasks;
     for (auto& task : tasks)
     {
         task = std::async(std::launch::async, worker);
@@ -192,6 +195,7 @@ void points(fixture& disk, bool parallel, bool pairs)
     std::size_t bytes = 0;
     for (const auto& lane : disk.lanes)
     {
+        check(!parallel || lane->reads >= 4, "idle mirror in point reads");
         calls += lane->reads;
         bytes += lane->read;
     }
@@ -199,6 +203,361 @@ void points(fixture& disk, bool parallel, bool pairs)
               << " simultaneous " << arrived << '\n';
     check(!stalled && arrived == target, "serialized logged hints");
     check(calls == (pairs ? 16U : 32U) && bytes == calls * unit, "logged point amplification");
+}
+
+// Prime one common radix path, then hold all 32 different leaves before
+// the simulator lock. Neither the guard nor an index lock may span I/O.
+void lost_residency(fixture& disk)
+{
+    std::mutex guard;
+    auto fs = disk.open({16});
+    fs.enable_pipeline(guard);
+    const auto ino = disk.ino;
+    constexpr auto step = 8_MiB;
+    for (auto i = 32U; i < 52; ++i)
+    {
+        fs.read(ino, i * step, page);
+    }
+    // Two preparations before submission share one cold page, even if
+    // the second callback executes first.
+    std::atomic<unsigned> calls{};
+    for (const auto& member : disk.rig.metadata.simulated)
+    {
+        member->before_read = [&](auto, auto) { ++calls; };
+    }
+    {
+        std::unique_lock lock(guard);
+        auto first = fs.prepare_read_hint(ino, 52 * step, page);
+        auto second = fs.prepare_read_hint(ino, 52 * step + unit, page);
+        check(first && second && !calls, "metadata I/O during preparation");
+        lock.unlock();
+        second();
+        first();
+        check(calls == 1, "failed to share a cold leaf");
+    }
+
+    // A bad replica must not supply a page to the cache.
+    {
+        std::unique_lock lock(guard);
+        const auto at = 53 * step;
+        auto hint = fs.prepare_read_hint(ino, at, page);
+        lock.unlock();
+        const auto& member = disk.rig.metadata.simulated[1];
+        member->fail_reads = true;
+        hint();
+        member->fail_reads = false;
+        lock.lock();
+        check(calls == 3 && fs.read(ino, at, page) == payload(at, page) && calls == 3, "bad checksum replica");
+    }
+
+    std::mutex mutex;
+    std::condition_variable ready;
+    std::array<unsigned, 4> held{};
+    unsigned arrived = 0;
+    bool release = false;
+    bool stalled = false;
+    for (unsigned m = 0; m < held.size(); ++m)
+    {
+        disk.rig.metadata.simulated[m]->before_read = [&, m](auto, auto)
+        {
+            std::unique_lock lock(mutex);
+            if (arrived < 32)
+            {
+                ++held[m];
+                ++arrived;
+                ready.notify_all();
+                if (!ready.wait_for(lock, 15s, [&] { return release; }))
+                {
+                    stalled = true;
+                }
+            }
+        };
+    }
+    std::array<std::future<byte_buffer>, 32> tasks;
+    for (unsigned i = 0; i < tasks.size(); ++i)
+    {
+        tasks[i] = std::async(
+            std::launch::async,
+            [&, at = i * step + 2 * page]
+            {
+                std::unique_lock lock(guard);
+                auto fill = fs.prepare_read_hint(ino, at, page);
+                lock.unlock();
+                fill();
+                lock.lock();
+                return fs.read(ino, at, page);
+            }
+        );
+    }
+    {
+        std::unique_lock lock(mutex);
+        if (!ready.wait_for(lock, 10s, [&] { return arrived == 32; }))
+        {
+            release = true;
+            ready.notify_all();
+            std::cout << "  held only " << arrived << " checksum reads\n";
+            check(false, "serialized metadata reads");
+        }
+    }
+    std::cout << "  held checksum pages";
+    for (auto count : held)
+    {
+        std::cout << ' ' << count;
+        check(count == 8, "unbalanced checksum reads");
+    }
+    std::cout << '\n';
+    const byte_buffer newer(page, 37);
+    {
+        std::unique_lock lock(guard);
+        const auto other = 55 * step + page;
+        check(fs.read(ino, other, page) == payload(other, page), "independent read failed");
+        fs.write(ino, other, newer);
+        fs.sync();
+        check(fs.read(ino, other, page) == newer, "unrelated sync lost");
+        fs.write(ino, 2 * page, newer);
+        fs.sync();
+        check(fs.background_step(lock, 2, true).pages == 2, "install waited for checksum pages");
+        fs.truncate(ino, 31 * step);
+        fs.sync();
+        const std::scoped_lock gate(mutex);
+        release = true;
+        ready.notify_all();
+        check(!stalled, "foreground operation waited for metadata");
+    }
+    for (unsigned i = 0; i < tasks.size(); ++i)
+    {
+        auto bytes = tasks[i].get();
+        check(
+            bytes
+                == (!i        ? newer
+                    : i == 31 ? byte_buffer{}
+                              : payload(i * step + 2 * page, page)),
+            "stale read after installation or truncate"
+        );
+    }
+    for (const auto& member : disk.rig.metadata.simulated)
+    {
+        member->before_read = {};
+    }
+    fs.drain();
+}
+
+// Stop one metadata request before the simulator lock. A checkpoint
+// can retire the old reader and recycle the slot before the read starts.
+void during_metadata(
+    fixture& disk,
+    session& fs,
+    std::mutex& guard,
+    std::uint64_t at,
+    const std::function<void(std::unique_lock<std::mutex>&, std::uint64_t)>& race,
+    const byte_buffer& expected
+)
+{
+    std::promise<std::uint64_t> entered;
+    std::promise<void> release;
+    auto resume = release.get_future();
+    std::atomic<bool> first = true;
+    bool stalled = false;
+    for (const auto& member : disk.rig.metadata.simulated)
+    {
+        member->before_read = [&](auto offset, auto)
+        {
+            if (first.exchange(false))
+            {
+                entered.set_value(offset);
+                stalled = resume.wait_for(15s) != std::future_status::ready;
+            }
+        };
+    }
+    auto pending = std::async(
+        std::launch::async,
+        [&]
+        {
+            std::unique_lock lock(guard);
+            auto hint = fs.prepare_read_hint(disk.ino, at, page);
+            lock.unlock();
+            hint();
+            lock.lock();
+            return fs.read(disk.ino, at, page);
+        }
+    );
+    auto address = entered.get_future();
+    check(address.wait_for(10s) == std::future_status::ready, "no metadata miss");
+    {
+        std::unique_lock lock(guard, std::try_to_lock);
+        check(lock.owns_lock(), "metadata read held the guard");
+        race(lock, address.get());
+    }
+    release.set_value();
+    check(pending.get() == expected && !stalled, "stale metadata completion");
+    for (const auto& member : disk.rig.metadata.simulated)
+    {
+        member->before_read = {};
+    }
+}
+
+void metadata_gc()
+{
+    fixture disk(2_MiB, {4096, 256, 256, 0, 0});
+    std::mutex guard;
+    auto fs = disk.open({1});
+    fs.enable_pipeline(guard);
+    constexpr auto start = 1536_KiB;
+    fs.punch_hole(disk.ino, 0, start);
+    fs.drain();
+    during_metadata(
+        disk,
+        fs,
+        guard,
+        start,
+        [&](auto&, auto) { check(fs.collect() && fs.usage().relocated == 512_KiB, "no GC during metadata read"); },
+        payload(start, page)
+    );
+}
+
+void cold_file_tree(fixture& disk)
+{
+    std::mutex guard;
+    auto fs = disk.open({8192, 1});
+    fs.enable_pipeline(guard);
+    // Put the allocator into a steady cycle on the far end of the file.
+    // A one-page LRU evicts the radix root on the unrelated read.
+    const byte_buffer installed(page, 53);
+    for (unsigned i = 0; i < 6; ++i)
+    {
+        fs.write(disk.ino, 600_MiB, byte_buffer(page, 49));
+        fs.drain();
+    }
+    fs.read(disk.ino, 400_MiB, page);
+    during_metadata(
+        disk,
+        fs,
+        guard,
+        page,
+        [&](auto& lock, auto offset)
+        {
+            const auto& media = disk.rig.metadata.media[0];
+            const auto original = media->read(offset, page);
+            for (unsigned i = 1; i <= 16; ++i)
+            {
+                fs.write(disk.ino, 600_MiB, installed);
+                fs.sync();
+                check(fs.background_step(lock, 1, true).pages == 1, "no installation during file index read");
+                if (media->read(offset, page) != original)
+                {
+                    fs.write(disk.ino, page, installed);
+                    fs.drain();
+                    check(media->read(offset, page) != original, "held slot unchanged");
+                    std::cout << "  file index slot reused after " << i << " installs\n";
+                    return;
+                }
+            }
+            check(false, "did not reuse held file index slot");
+        },
+        installed
+    );
+}
+
+// A checksum leaf covers 8 MiB. Install more than the old 64-page
+// assembly cache could hold. Keep the simulator sparse between probes.
+void installed()
+{
+    fixture disk(0);
+    const auto ino = disk.ino;
+    constexpr auto size = 640_MiB;
+    {
+        auto fs = disk.open();
+        byte_buffer data(1_MiB);
+        for (auto at = 0_MiB; at < size; at += 1_MiB)
+        {
+            if (at % 8_MiB == 0)
+            {
+                std::ranges::copy(payload(at, 3 * page), data.begin());
+            }
+            fs.write(ino, at, data);
+            std::fill_n(data.begin(), 3 * page, 0);
+            if ((at + 1_MiB) % 16_MiB == 0)
+            {
+                fs.drain();
+            }
+        }
+        fs.close();
+    }
+    {
+        std::mutex guard;
+        auto fs = disk.open();
+        fs.enable_pipeline(guard);
+        // The default index budget should leave only data I/O on remount.
+        std::promise<bool> first;
+        std::promise<void> release;
+        auto resume = release.get_future();
+        std::atomic<bool> held = false;
+        const auto stop = [&](bool data)
+        {
+            if (!held.exchange(true))
+            {
+                first.set_value(data);
+                resume.wait_for(10s);
+            }
+        };
+        for (const auto& member : disk.rig.metadata.simulated)
+        {
+            member->reads = 0;
+            member->observe_read = [&](auto, auto) { stop(false); };
+        }
+        for (auto& lane : disk.lanes)
+        {
+            lane->before_read = [&] { stop(true); };
+        }
+        const auto point = [&](auto at)
+        {
+            std::unique_lock lock(guard);
+            if (auto hint = fs.prepare_read_hint(ino, at, page))
+            {
+                lock.unlock();
+                hint();
+                lock.lock();
+            }
+            return fs.read(ino, at, page);
+        };
+        auto pending = std::async(std::launch::async, point, page);
+        auto entered = first.get_future();
+        check(entered.wait_for(10s) == std::future_status::ready, "no cold command");
+        std::unique_lock probe(guard, std::try_to_lock);
+        release.set_value();
+        const bool data = entered.get();
+        std::cout << "  first command " << (data ? "data" : "metadata") << " guard free " << probe.owns_lock() << '\n';
+        check(data, "expected data first");
+        check(probe.owns_lock(), "first member command held the guard");
+        probe.unlock();
+        check(pending.get() == payload(page, page), "bad first installed read");
+        for (auto at = 0_MiB; at < size; at += 8_MiB)
+        {
+            check(point(at + page) == payload(at + page, page), "wrong installed page");
+            check(point(at + 2 * page) == payload(at + 2 * page, page), "wrong warm neighbour");
+        }
+        for (const auto& member : disk.rig.metadata.simulated)
+        {
+            check(!member->reads, "cold or warm point fetched metadata");
+        }
+        check(fs.read_stats().member_reads == size / 8_MiB, "expected one read per cold shard");
+
+        // Corrupt the last byte of the requested page on every attempt,
+        // including the unlocked fill. The other copy must verify.
+        disk.lanes[0]->bad_shard = true;
+        const auto mirror = disk.lanes[2]->reads;
+        constexpr auto damaged = 5 * unit - page;
+        check(point(damaged) == byte_buffer(page) && disk.lanes[2]->reads > mirror, "bad mirror recovery");
+        check(fs.read_repair_pending(), "lost logged repair");
+        disk.lanes[2]->bad_shard = true;
+        rejects([&] { point(9 * unit - page); });
+        for (const auto& member : disk.rig.metadata.simulated)
+        {
+            member->observe_read = {};
+        }
+    }
+    cold_file_tree(disk);
+    lost_residency(disk);
 }
 
 void sync_counts(fixture& disk, session& fs)
@@ -544,6 +903,8 @@ void logged_read_tests()
         remap();
         relocation(false);
         relocation(true);
+        metadata_gc();
+        installed();
         fixture disk(256_MiB);
         scan(disk);
         points(disk, false, false);

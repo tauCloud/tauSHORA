@@ -164,7 +164,8 @@ logged_session::logged_session(
     mode access,
     std::optional<std::uint64_t> lost_leg_bytes,
     std::function<std::int64_t()> now,
-    std::size_t minimum_write
+    std::size_t minimum_write,
+    logged_index_cache cache
 )
     : state_(std::make_unique<state>())
 {
@@ -175,8 +176,8 @@ logged_session::logged_session(
     s.logs = logs;
     using purpose = write_log_fence::access;
     const auto request = access == mode::writable ? purpose::writer : purpose::inspect;
-    s.array = write_log_fence::open(members, volume, logs, request, lost_leg_bytes, s.config);
-    s.array->configure_logged_index("fs/" + volume);
+    s.array = write_log_fence::open(members, volume, logs, request, lost_leg_bytes, s.config, cache.checksums);
+    s.array->configure_logged_index("fs/" + volume, cache.files);
     const auto points = s.reset();
     open_tree_ = s.base->tree_stats();
     require(max_write() >= minimum_write, errc::unsupported, "write log cannot fund the minimum unaligned request");
@@ -2720,6 +2721,77 @@ byte_buffer logged_session::state::read(const inode& node, std::uint64_t offset,
     return out;
 }
 
+std::function<void()> logged_session::state::hint(
+    std::uint64_t ino,
+    std::uint64_t offset,
+    stripe_array::page_probe* probe
+) const
+{
+    state::inode clean{};
+    const auto& node = view(ino, clean);
+    bool hole = false;
+    node.next_boundary(offset, hole);
+    if (node.info.directory || offset >= node.info.size)
+    {
+        return {};
+    }
+    if (const auto it = node.pages.find(offset); it != node.pages.end())
+    {
+        if (!it->second.direct || queued.requests.contains(it->second.lsn))
+        {
+            return {};
+        }
+        const auto& run = *it->second.direct;
+        const auto lba = run.lba + (offset - run.offset) / array->block_size();
+        return array->prepare_shard_hint(config.volume, run.generation, lba, page, &physical(node).array_, probe);
+    }
+    if (offset >= node.base_end || hole)
+    {
+        return {};
+    }
+    // Only consult the current physical view under the guard. Neither
+    // its tree nor the installer's temporary reader may escape.
+    const auto& fs = physical(node);
+    return fs.tree_read_hint(fs.nodes_.at(ino), offset, array.get(), probe);
+}
+
+// The caller runs this without the guard. A cold path carries only a
+// device request, never an inode or a transient index. Restart from the
+// current roots after each page. Churn or a tiny LRU can prevent progress,
+// so limit speculative work and leave the authoritative read to demand.
+void logged_session::state::fill_hint(std::uint64_t ino, std::uint64_t offset, stripe_array::page_probe& pages) const
+try
+{
+    for (unsigned round = 0; round < 16; ++round)
+    {
+        pages.pending->fetch();
+        std::function<void()> fill;
+        try
+        {
+            const std::scoped_lock guard(*request_mutex);
+            fill = hint(ino, offset, &pages);
+        }
+        catch (const stripe_array::page_probe::miss&)
+        {
+            continue;
+        }
+        if (fill)
+        {
+            fill();
+        }
+        return;
+    }
+}
+catch (const error&)
+{
+    // Demand retries failed replicas and reports any persistent error.
+    return;
+}
+catch (const std::bad_alloc&)
+{
+    return;
+}
+
 std::function<void()> logged_session::prepare_read_hint(
     std::uint64_t ino,
     std::uint64_t offset,
@@ -2732,32 +2804,21 @@ try
     {
         return {};
     }
-    state::inode clean{};
-    const auto& node = s.view(ino, clean);
-    bool hole = false;
-    node.next_boundary(offset, hole);
-    if (node.info.directory || offset >= node.info.size)
+    if (!s.request_mutex)
     {
-        return {};
+        return s.hint(ino, offset, nullptr);
     }
-    if (const auto it = node.pages.find(offset); it != node.pages.end())
+
+    using probe = stripe_array::page_probe;
+    probe pages{s.loading};
+    try
     {
-        if (!it->second.direct || s.queued.requests.contains(it->second.lsn))
-        {
-            return {};
-        }
-        const auto& run = *it->second.direct;
-        const auto lba = run.lba + (offset - run.offset) / s.array->block_size();
-        return s.array->prepare_shard_hint(s.config.volume, run.generation, lba, page, &s.physical(node).array_);
+        return s.hint(ino, offset, &pages);
     }
-    if (offset >= node.base_end || hole)
+    catch (const probe::miss&)
     {
-        return {};
+        return [&s, ino, offset, pages = std::move(pages)]() mutable { s.fill_hint(ino, offset, pages); };
     }
-    // Only consult the current physical view under the guard. Neither
-    // its tree nor the installer's temporary reader may escape.
-    const auto& fs = s.physical(node);
-    return fs.tree_read_hint(fs.nodes_.at(ino), offset, s.array.get());
 }
 catch (const error&)
 {

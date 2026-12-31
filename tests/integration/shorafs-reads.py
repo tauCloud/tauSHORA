@@ -105,26 +105,37 @@ def seed_shifted(binary, members, point, dispatch, data, options):
                     os.fsync(dst.fileno())
 
 
-def blocked_read(binary, members, logs, data):
+def blocked_read(binary, members, logs, data, metadata=False):
     """An O_DSYNC overwrite must reply before we allow the member read to finish."""
     parent, child = socket.socketpair()
     parent.settimeout(10)
     link = members[0].with_name("held")
     options = [*logs, "--workers", "4"]
     after = b"W" * PAGE
+    barrier = {"metadata_barrier" if metadata else "read_barrier": (link, child)}
+    if metadata:
+        options.extend(["--index-cache-pages", "16"])
     with (parent, child, protocol.dispatch(binary / "shorafs_dispatch", members, *options,
-                                           read_barrier=(link, child), crash=True) as send):
+                                           **barrier, crash=True) as send):
         protocol.initialize(send)
         ino = unpack_from("Q", send(1, 1, b"base\0"))[0]
         flags = os.O_RDWR | os.O_DSYNC
         fh = unpack_from("Q", send(14, ino, pack("II", flags, 0)))[0]
         packet = pack("QQIIQII", fh, 0, PAGE, 0, 0, flags, 0)
+        if metadata:
+            for at in range(8 * MIB, 256 * MIB, 8 * MIB):
+                warm = pack("QQIIQII", fh, at, PAGE, 0, 0, flags, 0)
+                require(send(15, ino, warm) == data[at:at + PAGE], "bad eviction read")
         link.symlink_to(members[0])
         pending = send(15, ino, packet, wait=False)
         require(parent.recv(1) == b"B", "no cold member read")
         link.unlink()
-        other = pack("QQIIQII", fh, UNIT, PAGE, 0, 0, flags, 0)
-        require(send(15, ino, other) == data[UNIT:UNIT + PAGE], "independent reader stalled")
+        offset = 512 * MIB if metadata else UNIT
+        other = pack("QQIIQII", fh, offset, PAGE, 0, 0, flags, 0)
+        require(send(15, ino, other) == data[offset:offset + PAGE], "independent reader stalled")
+        if metadata:
+            require(unpack_from("I", send(16, ino, other + after))[0] == PAGE, "short unrelated overwrite")
+            send(20, ino, pack("QII", fh, 0, 0))
         require(unpack_from("I", send(16, ino, packet + after))[0] == PAGE, "short overwrite")
         require(send(15, ino, packet) == after, "missed pending log page")
         os.write(parent.fileno(), b"R")
@@ -135,10 +146,10 @@ def blocked_read(binary, members, logs, data):
         ino = unpack_from("Q", send(1, 1, b"base\0"))[0]
         fh = unpack_from("Q", send(14, ino, bytes(8)))[0]
         require(send(15, ino, pack("QQIIQII", fh, 0, PAGE, 0, 0, 0, 0)) == after, "lost synced write")
-    print("PASS held member read, O_DSYNC overwrite and daemon loss")
+    print("PASS held", "metadata" if metadata else "data", "read, O_DSYNC overwrite and daemon loss")
 
 
-def scans(binary, layout, dispatch):
+def scans(binary, layout, dispatch, logged):
     with tempfile.TemporaryDirectory(prefix="shorafs-scan-") as work:
         root = Path(work)
         point = root / "mnt"
@@ -152,7 +163,8 @@ def scans(binary, layout, dispatch):
                         "--stripe-unit-kib", "64", *members], **quiet)
         subprocess.run([cli, "native-volume-create", "files", "8", *members], **quiet)
         subprocess.run([fs, "mkfs", "files", "--format", "3", "--metadata-pages", "1024", *members], **quiet)
-        data = b"".join(pack("I", i) * (UNIT // 4) for i in range(256 * MIB // UNIT))
+        length = (640 if logged else 256) * MIB
+        data = b"".join(pack("I", i) * (UNIT // 4) for i in range(length // UNIT))
         if dispatch:
             barriers.packets(binary / "shorafs_dispatch", members, "base", data, 0, True, False,
                              ["--pipeline-writes"])
@@ -161,6 +173,29 @@ def scans(binary, layout, dispatch):
                 barriers.write_aligned(dst, data)
                 os.fsync(dst.fileno())
         offsets = range(0, len(data), MIB)
+        if logged:
+            logs = bind_log(cli, members, 3, True)
+            flags = [*logs, "--parallel-reads", "--path-stats", "--index-cache-pages", "16"]
+            # Visit a different checksum leaf each time on RAID10.
+            # Return for a second page of each still-resident shard.
+            count = length // (8 * MIB)
+            points = [(i * 37 % count) * 8 * MIB + i % 4 * UNIT for i in range(count)]
+            for depth in (1, 32):
+                pairs = points + [at + PAGE for at in points]
+                stats = trial(binary, members, point, dispatch, data, flags, depth, PAGE, pairs, direct=True)
+                require(stats["workers"] == 32 and stats["stripe_member_reads"] == count,
+                        "logged point amplification")
+                print("PASS logged", layout, "depth", depth, "pages", len(pairs), "commands", count, flush=True)
+            stats = trial(binary, members, point, dispatch, data, flags, 16, MIB, offsets, direct=True)
+            calls = stats["request_read_count"]
+            if calls == len(offsets):
+                require(stats["request_read_queue_ns"] > 0, "large reads bypassed the queue")
+            print("PASS logged", layout, "scan callbacks", calls, "commands", stats["stripe_member_reads"],
+                  "max ns", stats["request_read_total_max_ns"], flush=True)
+            if dispatch and layout == "raid10":
+                blocked_read(binary, members, logs, data, metadata=True)
+            subprocess.run([fs, "check", "files", *logs, "--index-cache-pages", "16", *members], **quiet)
+            return
         budgets = [(64, 8), (64, 32), (128, 64), (256, 64)] if layout == "raid10" else [(64, 8)]
         for cache, window in budgets:
             flags = ["--workers", "4", "--path-stats", "--stripe-cache-bytes", str(cache * MIB),
@@ -326,7 +361,7 @@ if __name__ == "__main__":
     parser.add_argument("--scans", choices=("raid10", "raid5", "raid6"), help="run only the large-read checks")
     args = parser.parse_args()
     if args.scans:
-        scans(args.directory.resolve(), args.scans, args.dispatch)
+        scans(args.directory.resolve(), args.scans, args.dispatch, args.logged)
     else:
         for fmt in ((3,) if args.logged else (3, 4)):
             exercise(args.directory.resolve(), fmt, args.dispatch, args.logged)

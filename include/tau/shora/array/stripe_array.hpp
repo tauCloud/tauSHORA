@@ -754,6 +754,7 @@ private:
     friend class block_volume;
     friend class volume_view;
     using pair_scan = paged_index::pair_scan;
+    using page_probe = paged_index::page_probe;
     std::shared_ptr<const void> begin_index_scan(const std::string& id, std::size_t pages) const;
     std::optional<paged_index::index_pair> scan_index_pair(
         const std::string& id,
@@ -894,7 +895,7 @@ private:
     // while it waits.
     void reserve_budget(std::uint64_t bytes, std::uint32_t slots);
     std::size_t logged_write_limit() const;
-    void configure_logged_index(const std::string& id);
+    void configure_logged_index(const std::string& id, std::size_t pages);
     bool single_append_ticket(const index_update& update, std::size_t size) const;
     void release_budget(std::uint64_t bytes, std::uint32_t slots) noexcept;
     // Admits a write or append (5.2), submits its member writes and returns; its completion fills `owner`
@@ -1154,7 +1155,11 @@ private:
     std::uint64_t checksum_key(std::uint32_t zone, std::size_t stripe, std::uint32_t slot) const;
     bool checksum_ready() const;
     void create_checksum_index();
-    std::vector<std::uint32_t> stripe_checksums(const zone_mapping& zone, std::size_t stripe) const;
+    std::vector<std::uint32_t> stripe_checksums(
+        const zone_mapping& zone,
+        std::size_t stripe,
+        page_probe* probe = nullptr
+    ) const;
     // staged::full when the checksum overlay is full (J7): a retry after a checkpoint reapplies the same
     // values; staged::cold only for a resident source.
     staged persist_checksums(
@@ -1233,6 +1238,7 @@ private:
         native_media_audit& report;
         bool repair = false;
         bool log_transition = false;
+        std::size_t checksum_pages = 64;
     };
 
     stripe_array(audit_tag request, checkpoint_store store, std::vector<std::shared_ptr<zoned_device>> devices);
@@ -1377,7 +1383,8 @@ private:
         std::uint64_t generation,
         std::uint64_t lba,
         std::size_t bytes,
-        const stripe_array* logged_view = nullptr
+        const stripe_array* logged_view = nullptr,
+        page_probe* probe = nullptr
     ) const;
     // The member part of a zone read: bytes [offset, offset + out.size()) of sealed stripes, from the cache or
     // the members in one parallel batch together with the stripes [ahead, ahead_end) read ahead; a stripe

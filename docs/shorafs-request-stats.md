@@ -66,15 +66,15 @@ release, background maintenance and the final unmount sync.
 | `count` | FUSE callbacks including failures and cancellations |
 | `errors`, `interrupted` | Replies with an errno, with EINTR counted as a subset |
 | `reply_errors` | Negative libfuse reply returns, independent of the requested errno |
-| `queue_ns` | Time through strict or adaptive admission, zero when both policies are disabled |
+| `queue_ns` | Time through strict or adaptive admission, including the [large logged read queue](shorafs-parallel-reads.md#write-log-mounts) |
 | `lock_ns` | Time acquiring the maintenance guard, including departure from the admission queue |
 | `enroll_ns` | Write admission check including any unlock and reacquisition while waiting for native enrollment |
 | `wait_ns` | Sum of queue, lock and enrollment times |
-| `hold_ns` | Service under the guard, summed over both critical sections for a hinted read |
-| `hints`, `hint_ns`, `hint_max_ns`, `hint_1s` | Unlocked read hints, total and maximum duration, and number lasting at least one second. Emitted only when a hint ran |
+| `hold_ns` | Service under the guard, summed over both outer critical sections for a hinted read |
+| `hints`, `hint_ns`, `hint_max_ns`, `hint_1s` | Read hints, total and maximum duration, and number lasting at least one second. Emitted only when a hint ran |
 | `wait_max_ns`, `hold_max_ns` | Independent phase maxima, potentially from different callbacks |
 | `wait_1s`, `hold_1s`, `total_1s` | Counts at or above one second in each phase and the complete callback |
-| `total_max_ns` | Maximum observed wait plus hold plus optional unlocked hint for **one** callback |
+| `total_max_ns` | Maximum observed wait plus hold plus optional hint time for **one** callback |
 | `worst_entered_ns` | Its monotonic callback entry timestamp |
 | `worst_wait_ns`, `worst_hold_ns`, optional `worst_hint_ns` | Its phases, whose sum equals `total_max_ns` |
 | `worst_queue_ns`, `worst_lock_ns`, `worst_enroll_ns` | Its admission breakdown |
@@ -82,8 +82,9 @@ release, background maintenance and the final unmount sync.
 
 For `--parallel-reads`, the queue and lock durations include both
 admissions if the callback issues a hint. Timing starts before the first
-admission. Unlocked hint time runs from releasing the first guard through
-the end of the native cache fill attempt. A hint can fail or become stale.
+admission. Hint time runs from releasing the first guard through the end
+of the native cache fill attempt. It includes brief guard reacquisitions
+between logged metadata reads. A hint can fail or become stale.
 The callback then enters the queue again for an ordinary validated read.
 The hint count measures attempts, including those that produced no hit.
 

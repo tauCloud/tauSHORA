@@ -4,6 +4,13 @@
 
 namespace tau::shora
 {
+// Clean decoded pages per tree. Leave headroom for the radix paths.
+struct logged_index_cache
+{
+    std::size_t checksums = 8192;
+    std::size_t files = paged_index::max_array_cache_pages;
+};
+
 // RFC 0047, inline and extent replay. The owner serializes requests and supplies
 // exclusive, stable media. Destroying a session discards its unsynced suffix.
 // Drain before closing the session for offline write_log_fence::detach.
@@ -31,7 +38,8 @@ public:
         mode access,
         std::optional<std::uint64_t> lost_leg_bytes = {},
         std::function<std::int64_t()> now = shora_fs::unix_ns,
-        std::size_t minimum_write = 0
+        std::size_t minimum_write = 0,
+        logged_index_cache cache = {}
     );
     ~logged_session();
     logged_session(const logged_session&) = delete;
@@ -49,8 +57,10 @@ public:
         std::vector<shora_fs::directory_entry>& out
     ) const;
     // Prepare under the request guard. Run once outside it and discard
-    // before session close. A fill serves no file bytes. Always reacquire
-    // the guard and read the current visible file, even after success.
+    // before session close. With enable_pipeline, a cold index path can
+    // briefly retake the registered mutex between member reads. A fill
+    // serves no file bytes. Reacquire the guard and read the current
+    // visible file even after success.
     [[nodiscard]] std::function<void()> prepare_read_hint(
         std::uint64_t ino,
         std::uint64_t offset,

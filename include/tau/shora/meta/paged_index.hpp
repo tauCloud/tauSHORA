@@ -303,6 +303,31 @@ private:
     bool poisoned_ = false, cache_publications_ = false, prefer_runs_ = false;
     mutable ranked_mutex mutex_{lock_rank::index};
 
+    // A speculative lookup stops at its first missing clean page. The
+    // device and authenticated reference survive retirement of the reader.
+    // Only another walk from a current root may admit the returned bytes.
+    struct page_read
+    {
+        page_visit visit;
+        std::uint64_t offset;
+        std::vector<std::shared_ptr<storage_device>> devices;
+        std::once_flag once{};
+        byte_buffer bytes{};
+        void fetch();
+    };
+
+    struct page_probe
+    {
+        struct miss
+        {
+        };
+
+        // Accessed under the request guard. Collisions only lose sharing.
+        using table = std::array<std::weak_ptr<page_read>, 128>;
+        table& loading;
+        std::shared_ptr<page_read> pending{};
+    };
+
     // One read-only shoraFS walk under a volume lease. A first descent
     // always authenticates the full route from the current root.
     struct pair_scan
@@ -310,6 +335,7 @@ private:
         std::uint64_t transaction;
         std::size_t limit;
         unsigned warmup = 128;
+        page_probe* probe = nullptr;
 
         struct shortcut
         {
@@ -333,7 +359,12 @@ private:
 
     std::optional<index_pair> read_pair(std::uint64_t first, pair_scan* scan) const;
     pair_scan::shortcut* scan_slot(pair_scan& scan, std::uint64_t prefix) const;
-    std::optional<index_payload> lookup(std::uint64_t key, index_payload* next, pair_scan* scan = nullptr) const;
+    std::optional<index_payload> lookup(
+        std::uint64_t key,
+        index_payload* next,
+        pair_scan* scan = nullptr,
+        page_probe* probe = nullptr
+    ) const;
     void geometry();
     void check_growth(std::uint64_t limit, std::uint32_t pages) const;
     void grow_arena(std::uint64_t limit, std::uint32_t pages);
@@ -368,7 +399,8 @@ private:
     const std::shared_ptr<const index_node>& cached(
         const page_ref& ref,
         std::uint8_t level,
-        std::uint64_t prefix
+        std::uint64_t prefix,
+        page_probe* probe = nullptr
     ) const;
     index_node load(const page_ref& ref, std::uint8_t level, std::uint64_t prefix, bool strict = false) const;
     static void put_ref(encoder& e, const page_ref& ref);

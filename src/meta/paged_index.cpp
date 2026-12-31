@@ -446,10 +446,36 @@ paged_index::index_node paged_index::load(
     return strict ? read_node(r, level, prefix, true) : *cached(r, level, prefix);
 }
 
+void paged_index::page_read::fetch()
+{
+    // Any waiter can issue the read. A dropped hint never strands others.
+    std::call_once(
+        once,
+        [&]
+        {
+            for (std::size_t i = 0; i < devices.size(); ++i)
+            {
+                const auto& device = devices[(visit.prefix + i) % devices.size()];
+                if (!device)
+                {
+                    continue;
+                }
+                auto candidate = try_or_none([&] { return device->read_range(offset, page_size); });
+                if (candidate && candidate->size() == page_size && crc32c(*candidate) == visit.ref.checksum)
+                {
+                    bytes = std::move(*candidate);
+                    return;
+                }
+            }
+        }
+    );
+}
+
 const std::shared_ptr<const paged_index::index_node>& paged_index::cached(
     const page_ref& r,
     std::uint8_t level,
-    std::uint64_t prefix
+    std::uint64_t prefix,
+    page_probe* probe
 ) const
 {
     if (auto it = cache_index_.find(r); it != cache_index_.end())
@@ -470,7 +496,35 @@ const std::shared_ptr<const paged_index::index_node>& paged_index::cached(
             return it->node;
         }
     }
-    remember(r, read_node(r, level, prefix, false));
+    if (probe)
+    {
+        const auto offset = checkpoint_store::media_size + offset_ + std::uint64_t{r.slot} * page_size;
+        const auto matches = [&](const std::shared_ptr<page_read>& p)
+        {
+            return p && p->offset == offset && p->visit.ref == r && p->visit.level == level
+                   && p->visit.prefix == prefix;
+        };
+        if (!matches(probe->pending))
+        {
+            auto& entry = probe->loading[offset / page_size % probe->loading.size()];
+            auto next = entry.lock();
+            if (!matches(next))
+            {
+                next = std::make_shared<page_read>(page_visit{r, level, prefix}, offset, store_.current_devices());
+                entry = next;
+                ++reads_;
+            }
+            probe->pending = std::move(next);
+            throw page_probe::miss{};
+        }
+        // A later checkpoint may have reused this slot. Decode against
+        // the current incarnation, role, generation, CRC and radix path.
+        remember(r, decode(probe->pending->bytes, r, level, prefix));
+    }
+    else
+    {
+        remember(r, read_node(r, level, prefix, false));
+    }
     return cache_.front().node; // The minimum cache size is one page.
 }
 
@@ -705,7 +759,7 @@ std::optional<paged_index::index_pair> paged_index::get_pair(std::uint64_t first
 std::optional<paged_index::index_pair> paged_index::read_pair(std::uint64_t first, pair_scan* scan) const
 {
     index_payload second{};
-    auto value = lookup(first, &second, scan);
+    auto value = lookup(first, &second, scan, scan ? scan->probe : nullptr);
     if (!value)
     {
         return {};
@@ -772,7 +826,8 @@ struct paged_index::open_scan
 std::optional<paged_index::index_payload> paged_index::lookup(
     std::uint64_t key,
     index_payload* next,
-    pair_scan* scan
+    pair_scan* scan,
+    page_probe* probe
 ) const
 {
     std::scoped_lock lock(mutex_);
@@ -857,7 +912,7 @@ std::optional<paged_index::index_payload> paged_index::lookup(
         {
             // Copy only the selected child reference or payload before
             // the next iteration could evict this node.
-            const auto& page = cached(ref, at, prefix);
+            const auto& page = cached(ref, at, prefix, probe);
             n = page.get();
             if (!level && entry)
             {

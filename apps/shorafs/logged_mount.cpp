@@ -26,7 +26,8 @@ logged_mount::logged_mount(
     const std::vector<std::string>& legs,
     bool writable,
     std::size_t cache_bytes,
-    bool automatic
+    bool automatic,
+    logged_index_cache cache
 )
     : session_(
           members,
@@ -35,7 +36,8 @@ logged_mount::logged_mount(
           writable ? logged_session::mode::writable : logged_session::mode::read_only,
           {},
           shora_fs::unix_ns,
-          writable ? 4_KiB : 0
+          writable ? 4_KiB : 0,
+          cache
       )
     , writable_(writable)
     , max_write_(session_.max_write())

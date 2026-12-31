@@ -221,7 +221,7 @@ struct shora_fs::extent_tree
             {
                 mark(slot);
             }
-            auto raw = fs.tree_slot(slot);
+            auto raw = fs.tree_slot(slot, scan && scan->probe ? scan : nullptr);
             decoder d{raw};
             ++fs.tree_stats_.proofs_read;
             require(d.u8() == checkpoints && d.u32() == run.slot, errc::corrupt, "invalid checkpoint owner");
@@ -1351,9 +1351,21 @@ catch (const std::bad_alloc&)
     return {};
 }
 
-std::function<void()> shora_fs::tree_read_hint(const inode& item, std::uint64_t offset, stripe_array* logged) const
+std::function<void()> shora_fs::tree_read_hint(
+    const inode& item,
+    std::uint64_t offset,
+    stripe_array* logged,
+    stripe_array::page_probe* probe
+) const
 {
-    const auto run = tree_mapping(item, offset);
+    extent_tree tree{*this, item.info.ino};
+    stripe_array::pair_scan path{transaction_, 0};
+    if (probe)
+    {
+        path.probe = probe;
+        tree.scan = &path;
+    }
+    const auto run = tree.overlap(item.tree_root, offset, offset + 1);
     if (!run || (!logged && run->end() < offset + page))
     {
         return {};
@@ -1362,13 +1374,18 @@ std::function<void()> shora_fs::tree_read_hint(const inode& item, std::uint64_t 
     // A point read checks an entire CRC interval. Legacy mappings lacking
     // internal checkpoints require the complete physical extent.
     const auto i = extent_tree::region(*run, offset);
+    if (probe && run->proof != none)
+    {
+        // Demand needs the prefix chain through the end of this interval.
+        (void)tree.proofs(*run, {}, i + 1);
+    }
     const auto start = run->proof == none ? run->offset : extent_tree::boundary(*run, i);
     const auto end = run->proof == none ? run->offset + run->physical() : extent_tree::boundary(*run, i + 1);
     const auto lba = run->lba + (start - run->offset) / array_.block_size();
     // A logged pack can start in the middle of a shard. The fill covers
     // every shard of the proof interval.
     const auto& owner = logged ? *logged : array_;
-    return owner.prepare_shard_hint(volume_, run->generation, lba, end - start, logged ? &array_ : nullptr);
+    return owner.prepare_shard_hint(volume_, run->generation, lba, end - start, logged ? &array_ : nullptr, probe);
 }
 
 byte_buffer shora_fs::read_tree_blocks(std::uint64_t lba, std::size_t size) const
