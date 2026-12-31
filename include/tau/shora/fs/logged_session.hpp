@@ -117,6 +117,15 @@ public:
         }
     };
 
+    // A direct append needs its place in the append stream back.
+    struct append_retry : retry
+    {
+        using retry::retry;
+    };
+
+    // Refuse direct appends while an older one waits for a retry.
+    void hold_appends(bool hold);
+
     struct drain_result
     {
         std::uint64_t edits = 0, appends = 0, pages = 0;

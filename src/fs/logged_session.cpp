@@ -869,6 +869,11 @@ void logged_session::close()
     s.array->close();
 }
 
+void logged_session::hold_appends(bool hold)
+{
+    state_->hold_appends = hold;
+}
+
 bool logged_session::remap_pending() const
 {
     return state_->folding || state_->array->pending_remaps() != 0;

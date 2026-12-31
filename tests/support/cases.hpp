@@ -28,6 +28,7 @@ void logged_session_cuts(bool mirror);
 void logged_drain_tests();
 void logged_step_tests();
 void logged_install_tests();
+void logged_turn_tests();
 void logged_install_cuts(unsigned layout);
 void logged_repair_tests();
 void logged_repair_cuts(unsigned layout);

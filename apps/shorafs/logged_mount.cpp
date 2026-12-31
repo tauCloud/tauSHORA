@@ -4,6 +4,8 @@
 #include "../common/scrub_json.hpp"
 #include "request_stats.hpp"
 
+#include <ranges>
+
 namespace tau::shora::cli
 {
 namespace
@@ -383,16 +385,72 @@ bool log_maintenance::advance(std::unique_lock<std::mutex>& guard, bool& collect
         ++fs_.retries_;
         fs_.wake_.notify_all();
         fs_.wake_.wait(guard, [&] { return turns_ != before; });
-        if (!--resuming_)
-        {
-            fs_.wake_.notify_all();
-        }
+        resumed();
         if (failure_)
         {
             std::rethrow_exception(failure_);
         }
     }
     return true;
+}
+
+void log_maintenance::resumed()
+{
+    if (!--resuming_)
+    {
+        fs_.wake_.notify_all();
+    }
+}
+
+bool log_maintenance::retry_append(std::unique_lock<std::mutex>& guard, std::uint64_t arrival, bool& collected)
+{
+    const auto self = refused_.try_emplace(arrival).first;
+    const auto leave = [&]
+    {
+        const bool pending = self->second.resumed;
+        refused_.erase(self);
+        // The next append can enter once this one yields the guard,
+        // before its I/O completes. A new refusal keeps the arrival.
+        fs_.wake_.notify_all();
+        if (pending)
+        {
+            resumed();
+        }
+    };
+    bool progress = true;
+    try
+    {
+        if (self == refused_.begin())
+        {
+            // No one behind the oldest can enter before another turn.
+            for (auto& item : refused_ | std::views::values)
+            {
+                if (std::exchange(item.resumed, false))
+                {
+                    resumed();
+                }
+            }
+            self->second.waiting = true;
+            progress = advance(guard, collected);
+            self->second.waiting = false;
+        }
+        else
+        {
+            ++fs_.retries_;
+        }
+        fs_.wake_.wait(guard, [&] { return failure_ || self == refused_.begin(); });
+        if (failure_)
+        {
+            std::rethrow_exception(failure_);
+        }
+    }
+    catch (...)
+    {
+        leave();
+        throw;
+    }
+    leave();
+    return progress;
 }
 
 std::unique_lock<std::mutex> log_maintenance::acquire(bool barrier, bool write)
@@ -529,6 +587,14 @@ void log_maintenance::run(std::stop_token stop)
         fs_.serving_ = false;
         ++turns_;
         resuming_ = std::exchange(waiting_, 0);
+        for (auto& item : refused_ | std::views::values)
+        {
+            if (!item.waiting && !item.resumed)
+            {
+                item.resumed = true;
+                ++resuming_;
+            }
+        }
         fs_.wake_.notify_all();
         if (failure_)
         {

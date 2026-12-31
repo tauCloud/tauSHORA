@@ -209,8 +209,12 @@ void renewed_flush()
         );
         lock.unlock();
         ready.get_future().get();
-        // It holds the guard until it waits for the queue.
-        lock.lock();
+        // It holds the guard until it waits for the queue. This hook
+        // runs below the array lock, so it must not block on the guard.
+        while (!lock.try_lock())
+        {
+            std::this_thread::yield();
+        }
     };
     fs.background_step(guard, 64, true);
     barrier = {};

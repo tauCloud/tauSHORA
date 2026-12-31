@@ -115,6 +115,7 @@ int main(int argc, char** argv)
             {"write log drain", logged_drain_tests},
             {"write log steps", logged_step_tests},
             {"write log large turns", logged_install_tests},
+            {"write log shared turns", logged_turn_tests},
             {"write log large cuts RAID10", [] { logged_install_cuts(0); }},
             {"write log large cuts RAID5", [] { logged_install_cuts(1); }},
             {"write log large cuts RAID6", [] { logged_install_cuts(2); }},

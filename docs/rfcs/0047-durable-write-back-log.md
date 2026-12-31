@@ -749,6 +749,14 @@ Force placement when outstanding charges leave fewer than 17 pages
 or 425 slots. One worker calls `background_step`. With no inline
 images, a prefix of up to 2,048 aligned reference frames can try the
 exact index edit. Fall back to conservative bounds on a short ticket.
+
+A direct append can find the native barrier running or the space
+behind the pack used up. Queue refused appends by arrival. Only the
+oldest waits for the flush or turn, then each enters as the previous
+one yields the mutex. Later direct appends queue up behind them even
+if they would fit. The next turn starts after all of them have retried.
+Inline writes do not wait for this queue.
+
 In the last 64 MiB allow a sweep even without a cold batch.
 Move retained images forward and install surviving references without
 appending their data again.

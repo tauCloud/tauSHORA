@@ -365,6 +365,7 @@ if has_config("tests") then
         for _, module in ipairs({"base", "raid", "device", "io", "meta", "array", "pool", "block", "cache", "control", "fs"}) do
             add_files("tests/" .. module .. "/*.cpp")
         end
+        add_files("apps/shorafs/logged_mount.cpp")
         add_deps("tau_shora")
         add_links("pthread")
         if has_config("ublk_lab") then

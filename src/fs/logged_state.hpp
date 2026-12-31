@@ -167,6 +167,7 @@ struct logged_session::state
     mutable std::condition_variable_any submitted;
     bool submitting = false, folding = false, flushing = false;
     std::uint64_t inline_until = 0, bypass_pages = 0;
+    bool hold_appends = false;
     bool inline_append(std::size_t bytes) const;
     // Callbacks completing visible references outside the guard.
     unsigned landing = 0;

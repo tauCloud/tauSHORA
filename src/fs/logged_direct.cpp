@@ -116,22 +116,26 @@ bool logged_session::state::inline_append(std::size_t bytes) const
 // serve any remaining partial zone, then all but one empty zone.
 void logged_session::state::plan_direct(transaction& tx, std::span<const std::uint8_t> bytes)
 {
+    if (hold_appends)
+    {
+        throw append_retry("behind an older direct append");
+    }
     if (folding || flushing)
     {
-        throw retry("native log barrier in progress");
+        throw append_retry("native log barrier in progress");
     }
     auto at = aligned(tx.offset + page - 1);
     const auto end = aligned(tx.offset + tx.length);
     if (space.free_pages < (end - at) / page + soft_reserve || !span_pages)
     {
-        throw retry("no space for direct append");
+        throw append_retry("no space for direct append");
     }
     if (busy)
     {
         if ((end - at) / page > queued.room)
         {
             ++space.direct_retries;
-            throw retry("direct append outside reserved span");
+            throw append_retry("direct append outside reserved span");
         }
         auto& run = tx.direct.emplace_back(shora_fs::extent{at, end - at, queued.next, queued.generation});
         run.extend(bytes.subspan(at - tx.offset, end - at));
@@ -149,11 +153,11 @@ void logged_session::state::plan_direct(transaction& tx, std::span<const std::ui
             if (array->pending_remaps() && array->remap_pending(zone.logical))
             {
                 ++space.direct_retries;
-                throw retry("direct append waiting for recovery remap");
+                throw append_retry("direct append waiting for recovery remap");
             }
             if (tx.direct.size() == direct_spans)
             {
-                throw retry("too many direct spans");
+                throw append_retry("too many direct spans");
             }
             auto& run = tx.direct.emplace_back(shora_fs::extent{at, length, zone.wp, zone.generation});
             run.extend(bytes.subspan(at - tx.offset, length));

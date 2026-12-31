@@ -5,6 +5,7 @@
 #include "log_group.hpp"
 
 #include <condition_variable>
+#include <map>
 #include <ostream>
 #include <thread>
 
@@ -241,6 +242,19 @@ class log_maintenance
     unsigned waiting_ = 0, resuming_ = 0;
     std::uint64_t next_write_ = 0, frame_ns_ = 4'000'000;
     bool advance(std::unique_lock<std::mutex>& guard, bool& collected);
+
+    // Refused direct appends in order of arrival. Only the oldest waits
+    // on the worker. The rest follow one by one as it leaves, so no
+    // later append can take the space which a turn or flush releases.
+    struct refused_append
+    {
+        bool waiting = false, resumed = false;
+    };
+
+    std::uint64_t arrivals_ = 0;
+    std::map<std::uint64_t, refused_append> refused_;
+    void resumed();
+    bool retry_append(std::unique_lock<std::mutex>& guard, std::uint64_t arrival, bool& collected);
     std::exception_ptr failure_;
     std::jthread worker_;
     void run(std::stop_token stop);
@@ -255,13 +269,24 @@ public:
     void request(std::unique_lock<std::mutex>& guard, F invoke)
     {
         bool collected = false;
+        const auto arrival = ++arrivals_;
         for (;;)
         {
             try
             {
+                fs_.session_.hold_appends(!refused_.empty() && refused_.begin()->first < arrival);
                 invoke();
                 reschedule();
                 return;
+            }
+            catch (const logged_session::append_retry& refusal)
+            {
+                trace_wait(refusal.what());
+                if (!retry_append(guard, arrival, collected))
+                {
+                    throw;
+                }
+                trace_wait("retry");
             }
             catch (const logged_session::retry& refusal)
             {
