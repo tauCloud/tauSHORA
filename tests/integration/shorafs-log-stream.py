@@ -4,9 +4,11 @@ import argparse
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from itertools import count
+import json
 import mmap
 import os
 from pathlib import Path
+from random import Random
 import subprocess
 import tempfile
 from threading import Barrier, Event
@@ -27,9 +29,9 @@ def pattern(index, width):
     return (index + 1).to_bytes(4, "little") * (width // 4)
 
 
-def stream(point, name, size):
+def stream(point, name, size, rewrite=False):
     mixed = name == "mixed"
-    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL
+    flags = os.O_WRONLY if rewrite else os.O_WRONLY | os.O_CREAT | os.O_EXCL
     start = Barrier(DEPTH + 1)
     stop = Event()
     offsets = count()
@@ -45,7 +47,7 @@ def stream(point, name, size):
             with mmap.mmap(-1, MIB) as data:
                 start.wait(timeout=30)
                 while (i := next(offsets)) < size:
-                    data[:] = pattern(i, MIB)
+                    data[:] = pattern(i + (size if rewrite else 0), MIB)
                     begin = monotonic_ns()
                     require(os.pwrite(fd, data, i*MIB) == MIB, "short stream write")
                     samples.append(monotonic_ns() - begin)
@@ -74,6 +76,8 @@ def stream(point, name, size):
             seconds = (monotonic_ns() - begin) / 1e9
             require(len(writes) == size, "missing stream writes")
             print(f"{name} {size/seconds:.2f} MiB/s through sync, write p50/p99/max ms {percentiles(writes)}")
+            if rewrite:
+                return max(writes)
             if mixed:
                 waits = sync.result()
                 require(waits, "no concurrent sync")
@@ -81,14 +85,14 @@ def stream(point, name, size):
                 return len(waits)
 
 
-def verify(point, name, size):
+def verify(point, name, size, rewrite=False):
     with (point / name).open("rb") as src:
         for i in range(size):
-            require(src.read(MIB) == pattern(i, MIB), ("wrong stream data", name, i))
+            require(src.read(MIB) == pattern(i + (size if rewrite else 0), MIB), ("wrong stream data", name, i))
         require(not src.read(1), "long stream")
 
 
-def prepare(bindir, root, size, logged):
+def prepare(bindir, root, size, logged, rewrite=False):
     cli, fs = bindir / "shora", bindir / "shorafs"
     members = [root / name for name in "abcd"]
     zones = max(8, (3*size + 511)//512 + 4)
@@ -97,11 +101,57 @@ def prepare(bindir, root, size, logged):
         subprocess.run(list(map(str, args)), check=True, stdout=subprocess.DEVNULL, timeout=180)
 
     for disk in members:
-        run(cli, "native-member-create", disk, 256, zones + 4, 512, 4096)
+        run(cli, "native-member-create", disk, 256, zones + 4, 4096 if rewrite else 512, 4096)
     run(cli, "native-array-create", "raid10", "test", zones, "--format", 9, "--stripe-unit-kib", 64, *members)
     run(cli, "native-volume-create", "files", zones, *members)
-    run(fs, "mkfs", "files", "--format", 3, "--metadata-pages", 8192, *members)
+    run(fs, "mkfs", "files", "--format", 3, "--metadata-pages", 655360 if rewrite else 8192, *members)
     return members, bind_log(cli, members, 3, logged, size=4 << 30, legs=1)
+
+
+def backlog(bindir, root, size, requests):
+    fs = bindir / "shorafs"
+    point = root / "mnt"
+    point.mkdir()
+    path = point / "rewrite"
+    members, logs = prepare(bindir, root, size, True, rewrite=True)
+    with mounted(fs, members, point, *logs, "--workers", "32", "--drain-log", shutdown_timeout=300):
+        stream(point, path.name, size)
+
+    def stats():
+        return json.loads(subprocess.check_output([fs, "cache", "stats", path]))
+
+    with mounted(fs, members, point, *logs, "--workers", "32", shutdown_timeout=300):
+        with ExitStack() as stack:
+            fd = os.open(path, os.O_WRONLY | os.O_DIRECT)
+            stack.callback(os.close, fd)
+
+            def random_writes(worker):
+                rng = Random(47011 + worker)
+                with mmap.mmap(-1, 4096) as data:
+                    data[:] = pattern(2*size + worker, 4096)
+                    for _ in range(requests):
+                        offset = rng.randrange(size * MIB // 4096) * 4096
+                        require(os.pwrite(fd, data, offset) == 4096, "short random write")
+
+            with ThreadPoolExecutor(max_workers=32) as pool:
+                for n, phase in enumerate(("fill", "sustained")):
+                    before = stats()
+                    start = monotonic_ns()
+                    list(pool.map(random_writes, range(n*32, (n+1)*32)))
+                    seconds = (monotonic_ns() - start) / 1e9
+                    after = stats()
+                    pages = after["log_pages"] - before["log_pages"]
+                    dirty = after["log_dirty_bytes"]
+                    occupied = 100*after["log_occupied_bytes"]/after["log_capacity_bytes"]
+                    print(f"{phase} {32*requests/seconds:.1f} writes/s, {pages/seconds:.1f} placed pages/s,"
+                          f" {dirty/MIB:.1f} MiB dirty, {occupied:.1f}% occupied", flush=True)
+            require(dirty > 0 and pages > 0, "missing active backlog")
+        longest = stream(point, path.name, size, rewrite=True)
+        stop = monotonic_ns()
+    print(f"unmount {(monotonic_ns()-stop)/1e6:.1f} ms", flush=True)
+    with mounted(fs, members, point, *logs, "--read-only", shutdown_timeout=180):
+        verify(point, path.name, size, rewrite=True)
+    require(longest <= 2_000_000_000, "rewrite stalled behind the backlog")
 
 
 def exercise(bindir, root, size, logged):
@@ -126,9 +176,16 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bindir", type=Path)
     parser.add_argument("--mib", type=int, default=512)
+    parser.add_argument("--rewrite", type=int, metavar="WRITES_PER_WORKER",
+                        help="two rounds of 32 random writers, then overwrite the same file at QD16")
     args = parser.parse_args()
     require(64 <= args.mib <= 32768, "expected 64..32768 MiB")
-    for logged in (False, True):
+    if args.rewrite is not None:
+        require(args.rewrite > 0 and args.mib >= 4096, "expected a positive count and at least 4096 MiB")
         with tempfile.TemporaryDirectory(prefix="shorafs-stream-") as tmp:
-            exercise(args.bindir.resolve(), Path(tmp), args.mib, logged)
+            backlog(args.bindir.resolve(), Path(tmp), args.mib, args.rewrite)
+    else:
+        for logged in (False, True):
+            with tempfile.TemporaryDirectory(prefix="shorafs-stream-") as tmp:
+                exercise(args.bindir.resolve(), Path(tmp), args.mib, logged)
     print("PASS QD16 write, sync and remount")

@@ -40,6 +40,72 @@ v9_rig dense_file(std::uint64_t& arena)
     return rig;
 }
 
+// Repeat exactly the same prefix at each budget. Charge all member I/O
+// from the first placement through retirement, excluding the initial fold.
+void model_turns(const v9_rig& image, unsigned budget, unsigned pages)
+{
+    check(budget && budget <= 8192 && pages && pages <= 500000, "bad model size");
+    v9_rig rig(image);
+    zoned_file_set members{rig.metadata.devices, rig.devices};
+    const auto leg = std::make_shared<v9_device>(std::make_shared<v9_media>("log", 4_GiB), rig.metadata.scheduler);
+    const write_log::devices logs{leg};
+    write_log_fence::bind(members, "files", logs, write_log_fence::mode::single);
+    const auto clock = std::make_shared<timing_model>(4, log_member(false));
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        const auto disk = make_timed_member(clock, i, members.metadata[i], members.data[i]);
+        members.metadata[i] = disk.metadata;
+        members.data[i] = disk.data;
+    }
+    std::mutex mutex;
+    logged_session fs(members, "files", logs, logged_session::mode::writable);
+    fs.enable_pipeline(mutex, io::backend::inline_only);
+    std::unique_lock guard(mutex);
+    while (fs.remap_pending())
+    {
+        fs.background_step(guard, budget, true);
+    }
+    std::mt19937 rng(12345); // NOLINT(bugprone-random-generator-seed) Match the full log.
+    std::vector<bool> used(size / page);
+    const byte_buffer block(page, 17);
+    while (fs.stats().visible < pages)
+    {
+        const auto slot = rng() % used.size();
+        if (!used[slot])
+        {
+            used[slot] = true;
+            fs.write(2, slot * page, block);
+        }
+    }
+    fs.sync();
+    const auto before = clock->totals();
+    const auto scans = fs.stats().selection_scans;
+    const auto start = clock->sync();
+    std::uint64_t turns = 0;
+    std::uint64_t placed = 0;
+    std::uint64_t longest = 0;
+    while (fs.stats().visible != fs.stats().applied)
+    {
+        const auto at = clock->sync();
+        const auto step = fs.background_step(guard, std::min<std::size_t>(budget, fs.background_budget()), true);
+        check(step.edits && !step.carried, "stalled random placement");
+        turns += step.edits;
+        placed += step.pages;
+        longest = std::max(longest, clock->sync() - at);
+    }
+    const auto ns = clock->sync() - start;
+    const auto io = clock->totals() - before;
+    check(placed == pages && !io.data_reads, "wrong random placement");
+    std::cout << "model budget=" << budget << " pages=" << placed << " turns=" << turns
+              << " selections=" << fs.stats().selection_scans - scans << " model_ms=" << ns / 1000000
+              << " max_ms=" << longest / 1000000
+              << " pages_per_second=" << static_cast<double>(placed) * 1e9 / static_cast<double>(ns)
+              << " member_meta_MiB=" << static_cast<double>(io.metadata_write_bytes) / (4 * 1_MiB)
+              << " member_read_MiB=" << static_cast<double>(io.read_bytes) / (4 * 1_MiB)
+              << " seeks=" << io.other_seeks + io.readback_seeks << " flush=" << io.flushes << '\n'
+              << std::flush;
+}
+
 void run(
     const v9_rig& image,
     std::uint64_t arena,
@@ -49,6 +115,11 @@ void run(
     unsigned seed_value
 )
 {
+    if (mode == "model")
+    {
+        model_turns(image, capacity, requests);
+        return;
+    }
     const bool first = mode == "first" || mode == "stop";
     const bool full = mode == "full" || mode == "full-mixed";
     const bool mixed = mode == "mixed" || mode == "full-mixed";
@@ -235,10 +306,13 @@ void run(
     report("work");
     const auto shutdown = timer::now();
     worker.reset();
+    const auto joined = elapsed(shutdown);
     const auto install = elapsed(begin_work);
     report("join");
+    // Exclude writing the join counters to stdout from shutdown time.
+    const auto close = timer::now();
     fs.finish(false);
-    const auto unmount = elapsed(shutdown);
+    const auto unmount = joined + elapsed(close);
     report("close");
     const auto s = fs.log_stats();
     std::cout << "dirty=" << s.dirty << " occupied=" << s.occupied << " capacity=" << s.capacity

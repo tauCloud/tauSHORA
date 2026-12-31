@@ -49,6 +49,10 @@ void logged_session::state::reserve_queue(std::size_t images)
         queued.generation = zone.generation;
         queued.room = std::min<std::uint64_t>(16_MiB / page, span_pages - images);
     }
+    // A trial only learns its final span after replay. Let the head
+    // retry against it while the pack still has its member I/O ahead.
+    speculative = false;
+    submitted.notify_all();
 }
 
 // A short burst arriving behind cold split reads or recovery can use
@@ -126,6 +130,20 @@ void logged_session::state::plan_direct(transaction& tx, std::span<const std::ui
     }
     auto at = aligned(tx.offset + page - 1);
     const auto end = aligned(tx.offset + tx.length);
+    // H may be many turns short of the oldest reference. Spread the
+    // window over the peak depth of this stream, leaving initial room
+    // and releasing at most two pages per retired frame. Count up to
+    // the last reference so later inline writes cannot delay a waiter.
+    if (request_mutex)
+    {
+        const auto limit = reference_limit();
+        const auto frames = referenced && heat->size() ? reference_tail - space.applied : 0;
+        const auto held = frames * limit / std::max(limit / 2, reference_depth + reference_headroom);
+        if (referenced + (end - at) / page + held > limit)
+        {
+            throw append_retry("waiting for direct reference credits");
+        }
+    }
     if (space.free_pages < (end - at) / page + soft_reserve || !span_pages)
     {
         throw append_retry("no space for direct append");

@@ -1864,22 +1864,30 @@ bool paged_index::fits_clean_overlay(std::span<const index_change> input) const
         return true;
     }
 
-    std::vector<index_change> changes(input.begin(), input.end());
-    std::sort(changes.begin(), changes.end(), [](const auto& a, const auto& b) { return a.key < b.key; });
     // A radix node covers 64 keys. Count shared paths before calling
     // stage() so an oversized visit is a normal refusal, not a bounds fault.
-    std::size_t visited = changes.empty() ? 0 : levels;
-    for (std::size_t i = 0; i < changes.size(); ++i)
+    // Only the tight arena fallback needs the payloads.
+    std::size_t visited = input.empty() ? 0 : levels;
     {
-        require(
-            changes[i].key < key_limit_ && (!i || changes[i - 1].key != changes[i].key),
-            errc::invalid,
-            "invalid or duplicate index key"
-        );
-        if (i)
+        std::vector<std::uint64_t> keys;
+        keys.reserve(input.size());
+        for (const auto& change : input)
         {
-            const auto differing = (changes[i - 1].key ^ changes[i].key) >> 6;
-            visited += (std::bit_width(differing) + 5) / 6;
+            keys.push_back(change.key);
+        }
+        std::ranges::sort(keys);
+        for (std::size_t i = 0; i < keys.size(); ++i)
+        {
+            require(
+                keys[i] < key_limit_ && (!i || keys[i - 1] != keys[i]),
+                errc::invalid,
+                "invalid or duplicate index key"
+            );
+            if (i)
+            {
+                const auto differing = (keys[i - 1] ^ keys[i]) >> 6;
+                visited += (std::bit_width(differing) + 5) / 6;
+            }
         }
     }
     if (visited > dirty_limit_)
@@ -1893,6 +1901,8 @@ bool paged_index::fits_clean_overlay(std::span<const index_change> input) const
 
     // On a tight arena distinguish unchanged links from actual COW
     // pages. stage() works on local copies, leaving all roots untouched.
+    std::vector<index_change> changes(input.begin(), input.end());
+    std::ranges::sort(changes, {}, &index_change::key);
     stage_batch batch;
     batch.entries = live_entries_;
     batch.limit = dirty_limit_;

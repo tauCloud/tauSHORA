@@ -894,13 +894,23 @@ void checkpoint_store::commit_image(std::span<const std::uint8_t> payload, const
                 }
                 dev.flush();
                 sample.flush_ns = service.lap();
-                for (auto& page : std::views::reverse(serial))
+                const auto verify_page = [&](const auto& page)
                 {
                     require(
                         std::ranges::equal(dev.read_range(media_size + page.offset, page.bytes.size()), page.bytes),
                         errc::io,
                         "checkpoint page write verification failed"
                     );
+                };
+                if (d.fence.empty())
+                {
+                    std::ranges::for_each(std::views::reverse(serial), verify_page);
+                }
+                else
+                {
+                    // A log install often spans several adjacent 1 MiB
+                    // runs. Verify them in media order as in transfer_runs.
+                    std::ranges::for_each(serial, verify_page);
                 }
                 if (!runs.empty())
                 {

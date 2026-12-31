@@ -99,6 +99,52 @@ progress in every full second, kills the daemon and checks both synced
 prefixes and the entire backlog on reopen. Add `--mounted` for kernel
 writers. SIGKILL leaves the host page cache intact.
 
+## Placement behind random writes
+
+`shora_fs_log_stalls model 1024 65536 model 4096 65536` places the
+same 65,536 distinct 4 KiB overwrites of a dense 32 GiB file at each
+page budget. The clock counts member commands through retirement,
+excluding setup, the recovery fold, log I/O and CPU time.
+
+| Record cap | Verification order | Installs | Metadata MiB/member | Seeks | Pages/s |
+|---:|---|---:|---:|---:|---:|
+| 1,024 at `382a5b2` | Reverse serial runs | 64 | 655.3 | 4,732 | 3,037 |
+| 1,024 | Media order | 64 | 655.3 | 2,820 | 3,902 |
+| 4,096 | Reverse serial runs | 33 | 448.7 | 1,984 | 5,749 |
+| 4,096 | Media order | 33 | 448.7 | 1,456 | 6,502 |
+| 2,560 | Media order | 27 | 385.8 | 1,192 | 7,628 |
+
+Replay already groups images by file and offset. A wider prefix
+shares more index paths, but an edit exceeding the index budget
+can require another replay. At 2,560 records all 27 selections fit.
+The longest modeled turn took 376 ms. With 196,608 distinct writes,
+placement rose from 3,204 to 6,247 pages/s. All four members still
+flush and compare every new metadata page before certification.
+
+In `shora_fs_log_stalls full 4096 32768` the 32 writers completed
+1,303 writes/s at `382a5b2` and 2,644 writes/s with these changes.
+Placement rose from 1,351 to 3,020 pages/s. The longest write took
+716 and 600 ms respectively. Shutdown took 104 and 566 ms.
+
+Run `shora_fs_log_stream 3072 --model 196608 --rewrite` for a FIFO
+of 16 clients rewriting the first 3 GiB of the same 32 GiB file
+after 196,608 random writes with replacement. At `382a5b2` the
+head waited 22.95 s across 72 turns with a full reference window.
+Retiring inline frames could not release a reference. With admission
+paced against the remaining prefix and the wider turns, the maximum
+fell to 1.09 s and throughput rose from 36.9 to 60.6 MiB/s.
+With 393,216 random writes (1,500 MiB dirty), the maximum was
+1.83 s. Both modes check a 2 s maximum. The threaded run
+(`--realtime 196608 --rewrite`) missed it on a shared host. The
+slowest write took 2.83 s with one retry. A turn replays up to
+128 MiB of direct overwrites, including superseded versions.
+
+For a mounted test on disposable files, run
+`python3 tests/integration/shorafs-log-stream.py BINDIR --mib 32768 --rewrite 16384`.
+Each of 32 writers issues 16,384 random overwrites twice. The test
+reports placement during both rounds, rewrites the full file at
+depth 16, syncs and checks all bytes after remount.
+
 ## Recovery remap
 
 A direct write to a marked destination retries before spending credits.

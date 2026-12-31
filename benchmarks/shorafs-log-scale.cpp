@@ -520,7 +520,7 @@ struct fixture
                   << " worker_guard_ns/op " << (held - foreground) / count << '\n';
     }
 
-    void install(unsigned count)
+    void install(unsigned count, bool shared)
     {
         build(count, true, "install");
         const auto clock = std::make_shared<timing_model>(4);
@@ -538,6 +538,10 @@ struct fixture
             fs.write(2, i * page * 2, byte_buffer(page, 9));
         }
         fs.drain();
+        if (shared)
+        {
+            fs.enable_pipeline(mutex, io::backend::inline_only);
+        }
         std::vector<unsigned> offsets(count);
         std::iota(offsets.begin(), offsets.end(), 0U);
         std::mt19937 rng(4701); // NOLINT(bugprone-random-generator-seed): identical positions on both builds
@@ -805,7 +809,8 @@ try
 {
     check(
         argc == 3,
-        "usage: shora_fs_log_scale files|extents|sync|install|pending|spread|hidden|overwrites COUNT, buffered PAGES "
+        "usage: shora_fs_log_scale files|extents|sync|install|shared|pending|spread|hidden|overwrites COUNT, buffered "
+        "PAGES "
         "or ownership TB"
     );
     const std::string_view mode(argv[1]);
@@ -831,10 +836,10 @@ try
         }
         return 0;
     }
-    if (mode == "install")
+    if (mode == "install" || mode == "shared")
     {
         check(count == 16384 || count == 1000000, "bad fixture");
-        fixture{}.install(static_cast<unsigned>(count));
+        fixture{}.install(static_cast<unsigned>(count), mode == "shared");
         return 0;
     }
     if (mode == "sync")

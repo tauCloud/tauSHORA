@@ -774,11 +774,12 @@ std::vector<logged_session::file> logged_session::list(std::uint64_t parent) con
 bool logged_session::wait_for_flush()
 {
     auto& s = *state_;
-    if (!s.flushing)
+    const auto pending = [&] { return s.flushing || (s.request_mutex && s.installing && s.speculative); };
+    if (!pending())
     {
         return false;
     }
-    s.submitted.wait(*s.request_mutex, [&] { return s.failed || !s.flushing; });
+    s.submitted.wait(*s.request_mutex, [&] { return s.failed || !pending(); });
     s.live();
     return true;
 }
@@ -1284,7 +1285,12 @@ void logged_session::state::publish(
         }
     }
     tx.head = fs.next_slot(UINT64_MAX);
-    valid(bytes.size() <= std::min(span_pages, ticket_pages) * page && array->index_batch_fits(fs.index_, tx.changes));
+    valid(bytes.size() <= std::min(span_pages, ticket_pages) * page);
+    // A stable worker edit has already checked these exact keys.
+    if (!stable || !guard)
+    {
+        valid(array->index_batch_fits(fs.index_, tx.changes));
+    }
     fs.log_pack_ = {bytes.empty() ? 0 : destination, bytes.size(), crc32c(bytes)};
     valid(tx.remaining + tx.released.size() <= tx.high);
     const auto live_slots = static_cast<std::uint32_t>(tx.high - tx.remaining - tx.released.size());
@@ -1552,13 +1558,19 @@ dirty_set::pack logged_session::state::select(std::size_t budget, bool force, bo
     std::size_t pages = 0;
     // A wider ticket can take more single-page frames. Bound replay
     // even when replacements have killed most of the prefix.
-    const auto frames =
-        std::clamp(turn.max_pages, step_frames, request_mutex && heat->size() ? inline_frames : max_install_pages);
+    auto frames = std::max(turn.max_pages, step_frames);
+    if (request_mutex && heat->size())
+    {
+        // An inline append burst shares the pack with waiting writers.
+        const bool small = bypass_pages || heat->size() < inline_pages;
+        frames = std::min(frames, small ? small_turn_frames : inline_frames);
+    }
     std::size_t images = 0;
     edit_size width;
     // Allow a wider prefix of small edits to release space sooner.
     bool names_only = true;
     bool references_only = true;
+    std::uint64_t rewrites = 0;
     bool contiguous = index.high == index.slots - capacity_slots && !index.orphans;
     // A trial may exceed the pessimistic bound only for images
     // of already linked files, with no namespace or clipping edits.
@@ -1594,6 +1606,17 @@ dirty_set::pack logged_session::state::select(std::size_t budget, bool force, bo
         }
         names_only &= !entry.ino;
         references_only &= entry.direct_pages && entry.previous.empty();
+        // One direct frame can replay 256 pages and remove as many
+        // fragmented mappings. Bound that work even for hidden versions
+        // and for the turn crossing from inline data to references.
+        if (request_mutex && !entry.appending)
+        {
+            rewrites += entry.direct_pages;
+            if (rewrites > 128_MiB / page)
+            {
+                break;
+            }
+        }
         data_only &= entry.ino && (entry.previous.empty() ? entry.direct_pages != 0 : !entry.slots);
         images += entry.previous.size();
         if (through - space.applied >= (names_only || references_only ? segment_frames : frames)
@@ -1972,7 +1995,19 @@ logged_session::drain_result logged_session::state::drain(
                     installing = 0;
                     reap(space.applied, guard, between_slices);
                     sync();
-                    budget = std::min(budget, std::max(step_frames, plan.write.size() / 2));
+                    // When a full run of scattered records misses the
+                    // index bound, back off in 1 MiB steps. Keep the
+                    // smaller cap to avoid repeating the failed trial.
+                    if (request_mutex && plan.through - space.applied == inline_frames
+                        && plan.write.size() >= small_turn_frames && inline_frames > 2 * small_turn_frames)
+                    {
+                        inline_frames -= 1_MiB / page;
+                        budget = std::min(budget, inline_frames);
+                    }
+                    else
+                    {
+                        budget = std::min(budget, std::max(step_frames, plan.write.size() / 2));
+                    }
                     trial = budget > step_frames;
                     plan = select(budget, true, trial);
                 }
@@ -2610,7 +2645,12 @@ void logged_session::state::admit(
         records.pop_back();
         throw;
     }
-    referenced += records.back().direct_pages;
+    if (records.back().direct_pages)
+    {
+        reference_tail = space.visible + 1;
+        reference_depth = std::max(referenced ? reference_depth : 0, reference_tail - space.applied);
+        referenced += records.back().direct_pages;
+    }
     carry_pairs = tail;
     if (count > 1)
     {
@@ -3423,6 +3463,9 @@ void logged_session::state::content(
     {
         f.allocated -= allocated(node, first_hole, end_hole);
     }
+    // The visible allocation counts whole pages. A dense file has
+    // no holes to distinguish from rewrites, even during placement.
+    const bool dense = old.allocated == aligned(old.size + page - 1);
     image_charge charge;
     decltype(node.pages) replacement;
     for (const auto& item : frame.subspan(1))
@@ -3445,9 +3488,6 @@ void logged_session::state::content(
         );
         const auto it = node.pages.find(at);
         const bool inherited = it != node.pages.end() && !it->second.direct && it->second.lsn > installing;
-        // The visible allocation counts whole pages. A dense file has
-        // no holes to distinguish from rewrites, even during placement.
-        const bool dense = old.allocated == aligned(old.size + page - 1);
         const bool existing = it != node.pages.end() || (dense && at < old.size) || mapped(node, at);
         const auto cost = inherited ? it->second.slots : existing ? rewrite_slots : new_slots;
         charge.add(cost, inherited);
@@ -3540,8 +3580,12 @@ void logged_session::state::content(
                 }
             }
             const auto source = std::make_shared<shora_fs::extent>(run);
-            const auto covered = run.offset >= old.size ? 0 : allocated(node, run.offset, run.end());
-            f.allocated += run.length - covered;
+            f.allocated += run.length;
+            if (run.offset < old.size)
+            {
+                f.allocated -=
+                    dense ? std::min(old.allocated, run.end()) - run.offset : allocated(node, run.offset, run.end());
+            }
             for (auto pos = run.offset; pos < run.end(); pos += page)
             {
                 replacement.emplace_hint(

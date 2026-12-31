@@ -103,8 +103,8 @@ public:
     std::uint64_t append(std::uint64_t ino, std::span<const std::uint8_t> bytes);
     void sync();
 
-    // A native barrier can finish before a background turn. Return
-    // true if a refused callback waited for it and should retry now.
+    // A native barrier or a trial edit can release the append queue
+    // before the turn ends. Return true if the caller waited for it.
     bool wait_for_flush();
 
     // Only a clean pre-admission refusal may restart a callback.

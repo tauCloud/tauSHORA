@@ -20,9 +20,9 @@ struct volume
     std::shared_ptr<v9_media> media;
     std::shared_ptr<v9_device> leg;
 
-    volume()
+    explicit volume(std::uint64_t log_bytes = 1_GiB)
         : rig({raid_layout::raid10, 4}, 7, 128_MiB, {4096, 8192, 8192, 0, 0})
-        , media(std::make_shared<v9_media>("leg", 1_GiB))
+        , media(std::make_shared<v9_media>("leg", log_bytes))
     {
         {
             auto array = rig.create(5, 64_KiB);
@@ -229,6 +229,144 @@ void bounded_bypass()
     check(s.dirty_bytes - before <= 16_MiB && s.referenced_pages >= 24_MiB / page, "stream stayed in the log");
 }
 
+// The first direct reference is still thousands of frames away. A
+// single turn retiring only inline pages must let the first waiter in.
+void rewrite_window()
+{
+    const volume disk(64_MiB);
+    const byte_buffer chunk(1_MiB, 93);
+    {
+        std::mutex mutex;
+        logged_session fs(disk.members(), "vol", disk.logs(), mode::writable);
+        start(fs, mutex);
+        std::unique_lock guard(mutex);
+        for (std::size_t i = 0; i < 2 * backlog; ++i)
+        {
+            fs.write(other, i * page, image(i));
+        }
+        fs.sync();
+        const auto reads = fs.stats().range_nodes;
+        std::uint64_t accepted = 0;
+        try
+        {
+            for (; accepted < 129; ++accepted)
+            {
+                fs.write(old_file, 0, chunk);
+            }
+        }
+        catch (const logged_session::append_retry&)
+        {
+            // This refusal must use the ordered direct queue.
+            check(fs.stats().visible == 2 * backlog + accepted, "refused rewrite changed the prefix");
+        }
+        const auto before = fs.stats();
+        check(accepted >= 96 && accepted < 128, "no room left for a waiting rewrite");
+        check(before.range_nodes == reads, "walked the dense tree on direct rewrite");
+        // Later inline writes may pass the waiter, but cannot spend the
+        // allowance returned by the original prefix.
+        for (std::size_t i = 0; i < 1024; ++i)
+        {
+            fs.write(stream, i * page, image(i));
+        }
+        const auto result = fs.background_step(guard, 1024, true);
+        check(result.pages == 1024 && fs.stats().referenced_pages == before.referenced_pages, "reached a reference");
+        fs.write(old_file, 12_MiB - 512_KiB, chunk);
+        fs.sync();
+        check(fs.stat(old_file)->allocated == 12_MiB + 512_KiB, "charged the covered half twice");
+        check(fs.stats().referenced_pages == (accepted + 1) * 256, "lost hidden reference charges");
+    }
+    const volume cut(disk, policy::drop_all);
+    logged_session replay(cut.members(), "vol", cut.logs(), mode::writable);
+    check(replay.read(old_file, 12_MiB - 512_KiB, chunk.size()) == chunk, "lost retried rewrite");
+    check(replay.read(other, 1024 * page, page) == image(1024), "lost inline suffix");
+    replay.drain();
+    replay.audit();
+}
+
+// A reference-only sweep can otherwise expand a whole window in one
+// turn. Even hidden versions have to be replayed and retired.
+void rewrite_turn()
+{
+    const volume disk;
+    std::mutex mutex;
+    logged_session fs(disk.members(), "vol", disk.logs(), mode::writable);
+    start(fs, mutex);
+    std::unique_lock guard(mutex);
+    const byte_buffer chunk(1_MiB, 94);
+    for (unsigned i = 0; i < 144; ++i)
+    {
+        fs.write(old_file, 0, chunk);
+    }
+    fs.sync();
+    const auto result = fs.background_step(guard, fs.background_budget(), true);
+    check(result.edits == 1 && !result.pages, "expected a reference sweep");
+    check(fs.stats().referenced_pages == 16_MiB / page, "unbounded direct rewrite turn");
+    fs.drain();
+    check(fs.read(old_file, 0, chunk.size()) == chunk, "lost last rewrite");
+    fs.audit();
+}
+
+void wide_turn()
+{
+    using namespace std::chrono_literals;
+    const volume disk;
+    std::mutex mutex;
+    logged_session fs(disk.members(), "vol", disk.logs(), mode::writable);
+    start(fs, mutex);
+    std::unique_lock guard(mutex);
+    for (std::size_t i = 0; i < 4 * backlog; ++i)
+    {
+        fs.write(target(i), (i * 7919 % (4 * backlog)) / 2 * page, image(i));
+    }
+    fs.sync();
+    // During replay the destination of a trial is still provisional.
+    // The first waiter must get its place when the edit fits, before
+    // verification finishes and the queue closes again.
+    std::future<bool> client;
+    std::promise<void> entered;
+    const byte_buffer chunk(1_MiB, 92);
+    disk.leg->observe_read = [&](auto, auto)
+    {
+        if (!client.valid())
+        {
+            client = std::async(
+                std::launch::async,
+                [&]
+                {
+                    const std::scoped_lock lock(mutex);
+                    entered.set_value();
+                    if (!fs.wait_for_flush())
+                    {
+                        return false;
+                    }
+                    fs.write(old_file, 0, chunk);
+                    return fs.stats().queued_pages == chunk.size() / page;
+                }
+            );
+            check(entered.get_future().wait_for(10s) == std::future_status::ready, "locked trial replay");
+        }
+    };
+    auto& barrier = disk.rig.metadata.simulated.front()->before_barrier;
+    barrier = [&]
+    {
+        if (client.valid())
+        {
+            client.wait_for(10s);
+        }
+    };
+    unsigned slices = 0;
+    const auto result = fs.background_step(guard, fs.background_budget(), true, [&] { ++slices; });
+    barrier = {};
+    disk.leg->observe_read = {};
+    guard.unlock();
+    check(client.valid() && client.get(), "missed the reserved queue");
+    guard.lock();
+    check(result.edits == 1 && result.pages >= 2048 && slices >= result.pages / 128, "short or unsliced shared turn");
+    fs.drain();
+    check(fs.read(old_file, 0, chunk.size()) == chunk, "lost queued rewrite");
+    fs.audit();
+}
+
 // Leave a little reserved space behind a refused append. A later and
 // smaller one would fit, but it must not overtake. Inline writes may.
 void ordered_retry()
@@ -354,6 +492,9 @@ void logged_turn_tests()
     mixed_turn();
     hot_backlog();
     bounded_bypass();
+    rewrite_window();
+    rewrite_turn();
+    wide_turn();
     ordered_retry();
 }
 } // namespace tau::shora::test

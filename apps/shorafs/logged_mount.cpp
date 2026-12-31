@@ -361,7 +361,7 @@ log_maintenance::log_maintenance(logged_mount& fs)
 // allowing another turn or letting new requests spend the credits.
 bool log_maintenance::advance(std::unique_lock<std::mutex>& guard, bool& collected)
 {
-    // During a native flush the next pack has no destination yet.
+    // During a native flush or trial the pack has no final span yet.
     // Retry as soon as it can accept queued references.
     if (fs_.session_.wait_for_flush())
     {
@@ -443,6 +443,10 @@ bool log_maintenance::retry_append(std::unique_lock<std::mutex>& guard, std::uin
         {
             std::rethrow_exception(failure_);
         }
+        // As on first admission, only the head may wait for a submission
+        // to finish. Dropping our place before this wait lets all the
+        // followers race for the same newly returned credits.
+        fs_.session_.stats();
     }
     catch (...)
     {
@@ -468,7 +472,8 @@ std::unique_lock<std::mutex> log_maintenance::acquire(bool barrier, bool write)
         // would multiply the offered rate by queue depth. Ramp up to the
         // observed retirement cost while a whole segment is still free.
         const auto used = fs_.session_.pressure_percent();
-        if (used > 50 && fs_.session_.stats().reserved_pages)
+        const auto space = fs_.session_.stats();
+        if (used > 50 && space.reserved_pages && space.free_frames)
         {
             const auto excess = std::min(used - 50, 35U);
             const auto now = monotonic_ns();
@@ -564,8 +569,13 @@ void log_maintenance::run(std::stop_token stop)
             // The first credits can cost a recovery fold plus a pack.
             // A mixed turn can need a native barrier on either side
             // of placement. Leave room for both at shutdown.
-            const bool short_turn = waiting_ && !fs_.session_.stats().free_frames;
-            const auto budget = short_turn ? logged_session::batch_pages : fs_.session_.background_budget();
+            const auto space = fs_.session_.stats();
+            const bool short_turn = waiting_ && !space.free_frames;
+            auto budget = short_turn ? logged_session::batch_pages : fs_.session_.background_budget();
+            if ((!fs_.background_ || space.free_frames <= logged_session::batch_pages) && space.dirty_bytes)
+            {
+                budget = std::min<std::size_t>(budget, 1024);
+            }
             const auto result = fs_.session_.background_step(lock, budget, waiting_ != 0);
             trace_wait("done");
             const auto frames = fs_.session_.stats().applied - started_;

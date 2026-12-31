@@ -54,7 +54,11 @@ committing on every leg. This can include a sync on another file.
 
 The [worker](rfcs/0047-durable-write-back-log.md#mounted-service)
 handles the recovery checkpoint and remap before installing log data.
-A mounted turn takes up to 1,024 records with 16 MiB of inline pages.
+Mounted turns with inline data take up to 1,024 records, or up to
+2,560 with at least 16 MiB dirty and no inline append burst. The pack
+still holds at most 16 MiB. The first installation after mount starts
+with at most 1,024 inline pages. Each turn replays at most 128 MiB
+of direct overwrites, including superseded versions.
 The first pending write schedules a log commit
 after 29 s, even for hot pages. Use fsync for a durability guarantee.
 Placement can start at 64 cold pages or after 30 s. The worker can
@@ -68,6 +72,9 @@ Requests continue during background HDD checkpoints. The reference
 window counts superseded versions and scales with ring size from
 128 MiB to 2 GiB. With 64 MiB left the worker can install mappings
 alone, retaining hot pages.
+While inline data is pending, direct writes leave room in this window
+for later requests. Retiring the inline prefix releases this allowance
+even before the oldest reference retires.
 Up to 16 MiB of direct writes can queue behind a funded pack in the
 same zone. Refused direct writes retry in order of arrival. Any other
 request short of credits yields to funded requests and

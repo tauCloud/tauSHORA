@@ -39,9 +39,7 @@ constexpr std::size_t direct_limit = 1_MiB;
 constexpr std::size_t direct_spans = 17;
 constexpr std::size_t reference_headroom = 64_MiB / page;
 constexpr std::size_t step_frames = 128;
-// The cost of a concurrent turn follows its records. Neighbouring
-// pages of one record share their index edits and a single extent.
-constexpr std::size_t inline_frames = 1024;
+constexpr std::size_t small_turn_frames = 1024;
 constexpr std::size_t inline_pages = 16_MiB / page;
 constexpr std::size_t max_install_pages = 32_MiB / page;
 
@@ -170,6 +168,7 @@ struct logged_session::state
     }
 
     std::uint64_t referenced = 0;
+    std::uint64_t reference_tail = 0, reference_depth = 0;
     bool pending_data = false;
     std::uint64_t stream_ino = 0, stream_end = 0;
     std::mutex* request_mutex = nullptr;
@@ -194,6 +193,9 @@ struct logged_session::state
 
     state* foreground = nullptr; // Installer only. Access under the request mutex.
     bool speculative = false;
+    // Scattered writes need more paths as the file fragments. Remember
+    // a smaller trial width after hitting the index limit.
+    std::size_t inline_frames = 10_MiB / page;
     void reserve_queue(std::size_t images);
     void submit_queued(std::unique_lock<std::mutex>& guard);
 

@@ -759,10 +759,13 @@ can commit sooner. An empty selection alone issues no barrier.
 Scheduling and device stalls can delay completion. Only an explicit
 sync guarantees durability to the caller.
 
-Use a minimum budget of 64 pages. Grow with the backlog and native ticket,
-up to 16 MiB in 1,024 records with inline data. Records bound the
-index edits of scattered pages, while a stream can fill the pack. Use
-64 pages when writers wait on an exhausted frame budget. Wake at 64 cold pages, the cleaning threshold
+Use a minimum budget of 64 pages. Grow with the backlog and native
+ticket, up to 16 MiB of inline data. Limit scattered edits to 1,024
+records or up to 2,560 behind a full pack of dirty pages without an
+inline append burst. Reduce the limit in steps of 256 when a full
+scattered prefix exceeds the index budget. Start with at most 1,024
+pages after mount or with at most 64 free frames. Use 64 pages when
+writers wait on an exhausted frame budget. Wake at 64 cold pages, the cleaning threshold
 or 128 frames with a namespace head. Admit writers in FIFO order.
 With inline pages reserved, start spacing admissions at 50% pressure
 on a shared clock. Scale with the cube of the excess, reaching the
@@ -771,17 +774,26 @@ Release the mutex while waiting. Hard admission still applies.
 Force placement when outstanding charges leave fewer than 17 pages
 or 425 slots. One worker calls `background_step`. A prefix of page
 images and aligned references for linked files can try the exact index
-edit, with up to 2,048 frames if it has only references. Fall back to
+edit, with up to 2,048 frames if it has only references. Limit replay
+of direct overwrites to 128 MiB per turn, including hidden versions.
+Each can cut many old mappings in a fragmented file. Fall back to
 conservative bounds on a short ticket. A trial has no room for forward
 copies. Place hot pages with it if they are at most a quarter of the
 others, or fall back. Pinned pages always stay in the log.
 
 A direct append can find the native barrier running or the space
 behind the pack used up. Queue refused appends by arrival. Only the
-oldest waits for the flush or turn, then each enters as the previous
-one yields the mutex. Later direct appends queue up behind them even
+oldest waits for the flush, trial edit or turn. Keep its place until
+the previous submission finishes. Later direct appends queue up behind them even
 if they would fit. The next turn starts after all of them have retried.
 Inline writes do not wait for this queue.
+
+While inline data is pending, pace direct writes over the frames from
+H through the last reference. Divide the reference window by the peak
+depth in frames plus 16,384, capped at two pages per frame. Withhold
+that share for each pending frame through the reference. Later inline
+writes cannot extend this wait. All versions keep their actual charges
+and pins until retirement.
 
 In the last 64 MiB allow a sweep even without a cold batch.
 Move retained images forward and install surviving references without
