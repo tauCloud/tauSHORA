@@ -59,7 +59,7 @@ wl::anchor page(wl::writer& log, std::uint64_t lsn)
 std::string image_hash(const byte_buffer& image)
 {
     std::string result;
-    for (auto byte : wl::format_v1::sha256({image}))
+    for (auto byte : wl::format_v2::sha256({image}))
     {
         result += "0123456789abcdef"[byte >> 4];
         result += "0123456789abcdef"[byte & 15];
@@ -72,15 +72,15 @@ void golden_images(std::uint32_t legs)
     // write_log_vectors.py hashes complete images, including unused bytes,
     // for genesis, a two-frame group with PAD, and a mid-segment release.
     constexpr const char* golden[] = {
-        "ea233e81d8bcd3f0db33fd990954cbf38e4e9dabd21c556c5d6e80fa70251b69",
-        "dca5bf68dd14a2baef525364fed63e75af1920c6bb38abace8158826a747ccfd",
-        "4db5aae282aee0cb793bf4371a75a7247bf0de362bd83372ae2a55ebfcb5bf53",
-        "ea0d394bd699b03f7efd71cf97d9c668491a7ab8587d4aad5f3b88761732e53d",
-        "f91f5386914c55833c9ee6774dd1b017f60cf930abf8593d776f4ab4ab1432a8",
-        "14ffb9393474a34f594c2f814d175d9aaec24453e902044825a00762652de01a",
-        "f1258f4a6b7f136f4e714b7f8bb7d740af9361d5942047a9d9507cc01aa9ba7e",
-        "daec9ad7acc4a9e3ddce69b19c5ea580f5c005811035470c7d7b5092762bc3e2",
-        "e017ac990c671aeca1c3e103ecb35e89bbad59f0762db14a8c56b6884fe94d62"
+        "27604d4d6a01026f0cee2681717eb11ad6bfede253f89a9db021ce5005f8262a",
+        "02d0ad075546592ece2320319ec4d198847e538a3e685dcc511837eb83fc2844",
+        "224ee5da9d7737f9eb24f78615f914e413850125fa1595e80fa91376946659d6",
+        "51f54316901fc4be6b0a92adbad45991e95a741ddb395d410bdab69942bd2a37",
+        "f8d71e4a2531c6c8b4337d7c230fc3f9125dce9abaf26a70fd00e7f72902f681",
+        "4eb1d0aa51bef6479b12dd260411b93b0eb101b90e9422be7029f1b6861aee3f",
+        "cdc3ea001d9ad7b5b80362b3979b3ddbdb01f440882d8b6eb2884bf43cea11c1",
+        "bdbc623302601e63ac22f3c846973dc89b8c24133bfb09ee3f945a7ef42f001c",
+        "07302873716a40ddab56f2b1aeb0970220cea1848ead76093892b272e903dfb2"
     };
     auto config = binding_for(legs);
     auto rig = blank(legs);
@@ -282,8 +282,8 @@ void damage_fields()
     };
     // Common head fields, both anchors, reserved space, copy and device
     // identity. A valid CRC must not hide a second incompatible head.
-    for (auto offset : {0,   8,   12,  16,  32,  48,  64,  80,  112, 120, 124,  128,  132,
-                        135, 143, 175, 183, 191, 223, 231, 239, 271, 303, 4068, 4072, 4076})
+    for (auto offset : {0,    8,    12,   16,   32,   48,   64,   80,   112,  120,  124,  128,  132, 135,
+                        3584, 3592, 3624, 3632, 3640, 3672, 3680, 3688, 3720, 3752, 4068, 4072, 4076})
     {
         image[offset] ^= 1;
         reseal(std::span(image).first(block));
@@ -332,12 +332,12 @@ void damage_fields()
         reseal(frame.first(128));
         std::array<std::uint8_t, 4> metadata_sum{};
         store_u32(metadata_sum, crc32c(frame.subspan(136, 3)));
-        auto chain = wl::format_v1::sha256({frame.first(136), metadata_sum, frame.subspan(139, 44)});
+        auto chain = wl::format_v2::sha256({frame.first(136), metadata_sum, frame.subspan(139, 44)});
         std::ranges::copy(chain, frame.last(32).begin());
         for (unsigned copy = 0; copy < 2; ++copy)
         {
             auto head = std::span(image).subspan(copy * block, block);
-            std::ranges::copy(chain, head.subspan(191).begin());
+            std::ranges::copy(chain, head.subspan(3640).begin());
             reseal(head);
         }
         refused();
@@ -474,7 +474,7 @@ void history()
     refused(media);
     image = good;
     std::copy_n(old.media[1]->bytes.begin() + block, block, image.begin() + block);
-    image[block + 143] ^= 1;
+    image[block + 3592] ^= 1;
     reseal(std::span(image).subspan(block, block));
     refused(media);
     image = good;
@@ -496,7 +496,9 @@ void history()
     }
 }
 
-class faulty_device final : public storage_device
+class faulty_device final
+    : public storage_device
+    , public direct_access
 {
 public:
     std::shared_ptr<storage_device> device;
@@ -504,6 +506,58 @@ public:
     std::uint64_t bad_read = UINT64_MAX;
     bool eio = false, short_write = false, short_head = false;
     bool independent = false;
+    std::uint32_t unit = block;
+
+    // Separate physical geometry from the direct I/O constraint. This
+    // synchronous test adapter never submits through a descriptor.
+    std::uint32_t physical_block_size() const override
+    {
+        return device->physical_block_size();
+    }
+
+    std::uint32_t alignment() const override
+    {
+        return unit;
+    }
+
+    int descriptor() const override
+    {
+        return -1;
+    }
+
+    std::uint32_t write_band(std::uint64_t) const override
+    {
+        return no_band;
+    }
+
+    std::uint64_t begin_read(std::uint64_t offset, std::size_t) const override
+    {
+        return offset;
+    }
+
+    std::uint64_t begin_write(std::uint64_t offset, std::size_t) override
+    {
+        return offset;
+    }
+
+    void end_write(std::uint64_t, bool) noexcept override
+    {
+    }
+
+    std::uint64_t begin_flush() override
+    {
+        return 0;
+    }
+
+    void end_flush(std::uint64_t, bool) noexcept override
+    {
+    }
+
+    void aligned(std::uint64_t offset, std::size_t length) const
+    {
+        require(offset % unit == 0 && length % unit == 0, errc::invalid, "unaligned log IO");
+    }
+
     std::function<void(char)> before = [](char) {};
 
     bool independent_member_io() const override
@@ -523,17 +577,19 @@ public:
 
     byte_buffer read(std::uint64_t offset, std::size_t length) const override
     {
+        aligned(offset, length);
         ++reads;
         if (offset <= bad_read && bad_read - offset < length)
         {
             require(!eio, errc::io, "injected log read EIO");
-            --length;
+            length = bad_read - offset;
         }
         return device->read(offset, length);
     }
 
     void write(std::uint64_t offset, std::span<const std::uint8_t> bytes) override
     {
+        aligned(offset, bytes.size());
         before('W');
         device->write(offset, short_write ? bytes.first(1) : bytes);
     }
@@ -546,10 +602,152 @@ public:
 
     void write_fua(std::uint64_t offset, std::span<const std::uint8_t> bytes) override
     {
-        before(offset ? 'B' : 'A');
-        device->write_fua(offset, short_head ? bytes.first(1024) : bytes);
+        aligned(offset, bytes.size());
+        before(offset >= block ? 'B' : 'A');
+        device->write_fua(offset, short_head ? bytes.first(bytes.size() / 4) : bytes);
     }
 };
+
+void mixed_legs()
+{
+    auto config = binding_for(2);
+    auto rig = blank(2);
+    auto first = std::make_shared<faulty_device>();
+    auto second = std::make_shared<faulty_device>();
+    first->device = rig.devices[0];
+    first->unit = wl::sector_bytes;
+    second->device = rig.devices[1];
+    const wl::devices media{first, second};
+    config.alignment = wl::frame_alignment(media);
+    check(config.alignment == block, "a 4 KiB leg sets the alignment for both");
+    wl::format(config, media);
+    wl::writer log(config, media);
+    const auto point = page(log, 1);
+    check(point.end == 3 * block, "misaligned mixed mirror");
+    log.commit();
+    check(wl::inspect_survivor(config, 0, first).selected.committed == point, "wrong survivor alignment");
+}
+
+// One 512-byte PAD between two mixed groups. Release through the
+// preceding frame, then overwrite the same positions a lap later.
+void compact_frames()
+{
+    auto config = binding_for(2);
+    auto rig = blank(2);
+    auto first = std::make_shared<faulty_device>();
+    auto second = std::make_shared<faulty_device>();
+    first->device = rig.devices[0];
+    second->device = rig.devices[1];
+    const wl::devices media{first, second};
+    first->unit = wl::sector_bytes;
+    config.alignment = wl::sector_bytes;
+    rejects([&] { wl::format(config, media); });
+    rejects([&] { wl::frame_alignment(media, wl::sector_bytes); });
+    second->unit = wl::sector_bytes;
+    check(wl::frame_alignment(media) == wl::sector_bytes, "missed the smaller transfer unit");
+    wl::format(config, media);
+    auto old = config;
+    old.alignment = block;
+    rejects([&] { wl::inspect(old, media); });
+
+    constexpr std::size_t sector = wl::sector_bytes;
+    constexpr auto length = block + sector;
+    const auto segment = config.segment_bytes;
+    wl::anchor start;
+    wl::anchor last;
+    for (std::uint64_t lap = 0; lap < 2; ++lap)
+    {
+        wl::writer log(config, media, {}, true);
+        start = small(log, std::string(5 * sector, 'a'));
+        const auto point = page(log, start.lsn + 1);
+        check(point.end == start.end + length && point.end % segment == segment - sector, "wrong page charge");
+        log.commit();
+        log.release(point);
+        const auto next = page(log, point.lsn + 1);
+        check(next.end - point.end == sector + block + length, "missed one-sector PAD");
+        last = small(log, std::string(6 * sector, 'b'));
+        check(last.end == (lap + 1) * 2 * segment, "missed exact ring end");
+        rejects([&] { small(log, "full"); });
+        log.commit();
+        unsigned seen = 0;
+        wl::inspect(
+            config,
+            media,
+            {},
+            [&](const auto& anchor, auto op, auto items)
+            {
+                if (!seen++)
+                {
+                    check(anchor == next && op == wl::operation::write && items.size() == 2, "missing wrapped write");
+                }
+                else
+                {
+                    check(anchor == last && op == wl::operation::create && items.size() == 1, "missing metadata tail");
+                }
+            }
+        );
+        check(seen == 2, "short replay from PAD");
+        log.release(last);
+    }
+
+    // Reuse the page address above. A complete head must never make
+    // a short or stale suffix acceptable, even on the second leg.
+    const auto offset = 3 * block + 6 * sector;
+    const auto stale = first->read(offset, length);
+    {
+        wl::writer log(config, media);
+        start = small(log, std::string(5 * sector, 'z'));
+        last = page(log, start.lsn + 1);
+        log.commit();
+    }
+    const auto good = first->read(offset, length);
+    check(good.back() != stale.back(), "stale tail fixture needs a different last byte");
+    auto target = std::span(rig.media[1]->bytes).subspan(offset, length);
+    unsigned seen = 0;
+    auto inspect = [&] { wl::inspect(config, media, {}, [&](auto&, auto, auto) { ++seen; }); };
+    for (std::size_t n = 0; n < length; ++n)
+    {
+        second->bad_read = offset + n;
+        rejects(inspect);
+        second->bad_read = UINT64_MAX;
+        std::ranges::copy(std::span(stale).subspan(n), target.subspan(n).begin());
+        rejects(inspect);
+        std::ranges::copy(good, target.begin());
+    }
+    check(!seen, "partial replay on a damaged mirror");
+    inspect();
+    check(seen == 2 && wl::inspect_survivor(config, 1, second).selected.committed == last, "short intact replay");
+
+    // Publication writes one sector of a head. Repair must restore
+    // damage in the other seven as well.
+    {
+        auto& bytes = rig.media[1]->bytes;
+        const byte_buffer intact(bytes.begin(), bytes.begin() + 2 * block);
+        for (const auto copy : {0, 1})
+        {
+            bytes[copy * block + 16] ^= 1;
+            const wl::writer repaired(config, media);
+            check(std::ranges::equal(std::span(bytes).first(2 * block), intact), "head repair left old damage");
+        }
+    }
+
+    // A checksum-valid old head is evidence even beside a current sibling.
+    auto head = std::span(rig.media[0]->bytes).first(block);
+    store_u32(head.subspan(8), 1);
+    reseal(head);
+    try
+    {
+        inspect();
+        check(false, "version 1 accepted");
+    }
+    catch (const error& e)
+    {
+        check(
+            e.code == errc::unsupported && std::string_view(e.what()).find("version") != std::string_view::npos,
+            "missing log version diagnostic"
+        );
+    }
+}
 
 void fenced(wl::writer& log)
 {
@@ -1090,6 +1288,8 @@ void write_log_media_tests()
 
 void write_log_corruption_tests()
 {
+    mixed_legs();
+    compact_frames();
     damage_fields();
     history();
     short_io();

@@ -2470,7 +2470,8 @@ int main(int argc, char** argv)
             if (op == "check")
             {
                 fs.check();
-                std::cout << "shoraFS check passed, entries=" << fs.entries() << ", format=3\n";
+                std::cout << "shoraFS check passed, entries=" << fs.entries()
+                          << ", format=3, log_block=" << fs.log_block() << '\n';
                 return 0;
             }
             // A log sync may arrive behind the very first cold read.

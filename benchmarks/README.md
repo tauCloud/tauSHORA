@@ -36,10 +36,10 @@ Build the standalone [RFC 0047](../docs/rfcs/0047-durable-write-back-log.md)
 media benchmark in release mode.
 
 ```sh
-xmake f -m release --benchmarks=y
-xmake build -j 4 shora_write_log
-xmake run shora_write_log
-xmake run shora_write_log --file
+xmake f -P . -m release --benchmarks=y
+xmake build -P . -j 3 shora_write_log
+xmake run -P . shora_write_log
+xmake run -P . shora_write_log --file
 ```
 
 The default uses `memory_device` with a shared simulator scheduler for
@@ -49,14 +49,22 @@ new temporary regular files under the system temporary directory. Set
 `TMPDIR` to choose the filesystem. The file adapter uses a write and
 flush for FUA. It does not request parallel dispatch.
 
-One group contains one frame of 1, 16 or 256 pages. Each run uses five
+Each case explicitly selects both 512 and 4096 bytes, shown in
+`log_block`, regardless of the backing filesystem. Depth counts
+separate mutations per commit. Run one-page writes at
+depths 1, 8 and 32 and 16- and 256-page writes at depth 1. Each mutation
+includes a 128-byte metadata item. Each run uses five
 8 MiB segments and releases through the latest commit every 20 groups.
 Exclude format, open and 20 warm-up groups. Each CSV row reports
 process CPU in microseconds per commit across threads, elapsed append
 and commit percentiles in microseconds, user MiB/s and mean adapter
 calls per commit on the indicated leg. The CPU, throughput and call
 counts include periodic release. The latency samples exclude it.
-FUA counts as one adapter call. Writes include PAD and segment headers.
+FUA counts as one adapter call. Per-leg bytes per payload byte include
+frames, PAD and segment headers in `ring_bytes_per_byte`. The
+`total_bytes_per_byte` column adds both commit and release head writes.
+These are adapter transfers. Filesystem and device write amplification
+can change the physical byte count.
 The 256-page case measures the media codec with inline data. The
 proposed filesystem would normally send a write that large to HDD.
 These runs include no filesystem replay, destage or physical power cut.

@@ -304,7 +304,7 @@ wl::recovery_points logged_session::state::credits()
 {
     const auto& fs = *base;
     disk_usage = fs.stats();
-    const auto zero = wl::format_v1::genesis(config);
+    const auto zero = wl::format_v2::genesis(config);
     const auto points = fs.log_points_.value_or(wl::recovery_points{zero, zero});
     space = {};
     pending_ms = idle_ms = blocked_at = 0;
@@ -663,6 +663,7 @@ logged_session::statistics logged_session::stats() const
     const auto floor = head.floor.end;
     const auto end = head.committed.end;
     result.ring_bytes = segment * s.config.segments;
+    result.log_block = s.config.alignment;
     result.occupied_bytes = (s.records.empty() ? end : s.records.back().point.end) - floor + floor % segment;
     result.overlay_inodes = s.nodes.size() - 1;
     result.directory_visits = s.directory_visits;
@@ -701,7 +702,7 @@ unsigned logged_session::state::pressure_percent() const
     // Small rings use the actual occupied segments. Holding a whole
     // extra segment there can force a checkpoint on every short batch.
     const auto used = ring < 8_MiB ? percent(bytes + head.floor.end % segment, ring)
-                                   : percent(bytes + copies * 2 * page, ring - segment);
+                                   : percent(bytes + copies * copy_bytes(config), ring - segment);
     return std::max(
         {std::min(100U, used),
          percent(frames - space.free_frames + copies, frames),
@@ -1312,8 +1313,7 @@ void logged_session::state::publish(
     ++result.edits;
 }
 
-// The log stores a single-page CARRY in two blocks. Count exactly the
-// copies that fit after end, including a short first segment, PAD and
+// Count the copies that fit after end, including a short first segment, PAD and
 // headers. The segment containing a partial F remains occupied.
 std::uint64_t logged_session::state::copy_slots(std::uint64_t end) const
 {
@@ -1326,26 +1326,19 @@ std::uint64_t logged_session::state::copy_slots(std::uint64_t end) const
     }
     const auto offset = end % segment;
     const auto rest = segment - (offset ? offset : page);
-    const auto per = (segment - page) / (2 * page);
-    return std::min((UINT64_MAX - end) / (4 * page), rest / (2 * page) + (config.segments - used - 1) * per);
+    const auto length = copy_bytes(config);
+    const auto per = (segment - page) / length;
+    // The largest PAD before a copy is one page. Include the next header too.
+    return std::min((UINT64_MAX - end) / (length + 2 * page), rest / length + (config.segments - used - 1) * per);
 }
 
-void logged_session::state::fund(std::size_t images) const
+void logged_session::state::fund(items frame) const
 {
-    // Up to 17 images. Their item headers, metadata, frame header and
-    // trailer together fit in one more block. Include pending appends.
-    const auto length = (images + 1) * page;
-    const auto segment = config.segment_bytes;
-    const auto end_position = records.empty() ? writer->durable().committed.end : records.back().point.end;
-    const auto left = segment - end_position % segment;
-    const auto overhead = left < length ? left + page : left == segment ? page : 0;
+    const auto end = records.empty() ? writer->durable().committed.end : records.back().point.end;
+    const auto next = wl::format_v2::frame_end(config, end, frame);
+    const auto images = frame.size() - 1;
     const auto held = copies + (images ? images - 1 : 0);
-    require(
-        length + overhead <= UINT64_MAX - end_position && held < space.free_frames
-            && held <= copy_slots(end_position + overhead + length),
-        errc::no_space,
-        "no room for logged copies"
-    );
+    require(held < space.free_frames && held <= copy_slots(next), errc::no_space, "no room for logged copies");
 }
 
 void logged_session::state::retire(std::uint64_t ino, std::uint64_t offset, const dirty& value, bool replacing)
@@ -1563,8 +1556,7 @@ dirty_set::pack logged_session::state::select(std::size_t budget, bool force, bo
         std::clamp(turn.max_pages, step_frames, request_mutex && heat->size() ? inline_frames : max_install_pages);
     std::size_t images = 0;
     edit_size width;
-    // A segment of one-block namespace edits can otherwise need
-    // sixteen member checkpoints before the first byte is reusable.
+    // Allow a wider prefix of small edits to release space sooner.
     bool names_only = true;
     bool references_only = true;
     bool contiguous = index.high == index.slots - capacity_slots && !index.orphans;
@@ -2307,7 +2299,7 @@ void logged_session::state::replay_step(
         {
             replay = [&](const auto& point, op type, items frame) { apply(point.lsn, type, frame); };
         }
-        wl::format_v1::scan(config, *logs[leg], prefix, prefix, {prefix.floor, cut}, replay);
+        wl::format_v2::scan(config, *logs[leg], prefix, prefix, {prefix.floor, cut}, replay);
     }
     filter(
         [&](auto id, auto lsn)
@@ -2589,7 +2581,7 @@ void logged_session::state::admit(
         require(referenced + entry.direct_pages <= reference_limit(), errc::no_space, "reference window full");
         const auto needed = pages + entry.direct_pages;
         require(!needed || space.free_pages >= needed + soft_reserve, errc::no_space, "reserved GC space");
-        fund(frame.size() - 1);
+        fund(frame);
     }
     records.push_back(std::move(entry));
     try

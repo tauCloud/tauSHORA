@@ -593,7 +593,10 @@ void sync_counts(fixture& disk, session& fs)
     }
     std::cout << "  32 synced overwrites, log writes " << calls << " bytes " << bytes << " flushes " << flushes
               << " FUA " << fua << '\n';
-    check(calls == 194 && bytes == 1056768 && flushes == 64 && fua == 128, "foreground log I/O changed");
+    // Per leg, one segment header and 32 frames with two head updates each.
+    constexpr std::size_t sector = write_log::sector_bytes;
+    constexpr auto expected = 2 * (page + 32 * (page + 3 * sector));
+    check(calls == 194 && bytes == expected && flushes == 64 && fua == 128, "foreground log I/O changed");
     for (const auto& metadata : disk.rig.metadata.simulated)
     {
         check(!metadata->reads, "foreground metadata read");

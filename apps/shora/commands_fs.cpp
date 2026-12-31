@@ -255,14 +255,24 @@ void media(const invocation& in)
 
 void log_operation(const invocation& in, const std::string& id, std::string_view op)
 {
-    const bool single = std::string_view(in.argv[4]) == "--single";
-    require(in.argc >= 7, errc::invalid, "expected two log files or --single FILE, then native members");
-    offline_set members(in, 6);
+    const bool bind = op == "log-bind";
+    std::optional<std::uint32_t> block;
+    int first = 4;
+    if (bind && std::string_view(in.argv[first]) == "--log-block")
+    {
+        require(in.argc > first + 1, errc::invalid, "expected --log-block 512 or 4096");
+        block = small_number(in.argv[first + 1]);
+        require(*block == 512 || *block == 4096, errc::invalid, "expected --log-block 512 or 4096");
+        first += 2;
+    }
+    require(in.argc >= first + 3, errc::invalid, "expected two log files or --single FILE, then native members");
+    const bool single = std::string_view(in.argv[first]) == "--single";
+    offline_set members(in, first + 2);
     auto devices = open_zoned_members(members.paths, true);
-    write_log::devices logs{file_device::open(in.argv[single ? 5 : 4], true), nullptr};
+    write_log::devices logs{file_device::open(in.argv[single ? first + 1 : first], true), nullptr};
     if (!single)
     {
-        logs[1] = file_device::open(in.argv[5], true);
+        logs[1] = file_device::open(in.argv[first + 1], true);
     }
     if (op == "log-repair")
     {
@@ -271,17 +281,22 @@ void log_operation(const invocation& in, const std::string& id, std::string_view
         require(report.resolved(), errc::corrupt, "unresolved native media errors");
         return;
     }
-    const bool bind = op == "log-bind";
     if (bind)
     {
         using mode = write_log_fence::mode;
-        write_log_fence::bind(devices, id, logs, single ? mode::single : mode::mirror);
+        const auto config = write_log_fence::bind(devices, id, logs, single ? mode::single : mode::mirror, block);
+        block = config.alignment;
     }
     else
     {
         write_log_fence::detach(devices, id, logs);
     }
-    std::cout << std::boolalpha << R"({"volume":)" << json_quote(id) << R"(,"bound":)" << bind << "}\n";
+    std::cout << std::boolalpha << R"({"volume":)" << json_quote(id) << R"(,"bound":)" << bind;
+    if (block)
+    {
+        std::cout << R"(,"log_block":)" << *block;
+    }
+    std::cout << "}\n";
 }
 
 void filesystem(const invocation& in)

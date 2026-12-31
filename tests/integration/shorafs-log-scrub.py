@@ -79,7 +79,7 @@ def exercise(binary, root, layout, frontend):
     run(fs, "mkfs", "files", "--format", 3, "--metadata-pages", 128, *members)
     for log in logs:
         run(cli, "fs", "log-create", log, 131072)
-    run(cli, "fs", "log-bind", "files", *logs, *members)
+    run(cli, "fs", "log-bind", "files", "--log-block", 512, *logs, *members)
     run(helper, "seed")
     run(helper, "step")
     damage_map(members[0])

@@ -741,7 +741,8 @@ void untouched_links()
 void wrap(const images& disk, model& m, unsigned laps)
 {
     session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return 101 + m.lsn; });
-    const auto count = disk.binding.segments * (disk.binding.segment_bytes / 4096 - 1);
+    const auto count =
+        disk.binding.segments * ((disk.binding.segment_bytes - wl::block_bytes) / disk.binding.alignment);
     for (unsigned lap = 0; lap < laps; ++lap)
     {
         for (std::uint64_t i = 0; i < count; ++i)
@@ -759,7 +760,8 @@ void wrap(const images& disk, model& m, unsigned laps)
 
 void reuse(bool mirror)
 {
-    const images disk(mirror, 48_KiB);
+    // Leave room for four images after a partial floor segment.
+    const images disk(mirror, 56_KiB);
     model m(disk);
     wrap(disk, m, 12);
     const images old(disk, policy::drop_all);
@@ -852,13 +854,20 @@ void exhaustion(bool slots)
         else
         {
             fs.write(3, 0, byte_buffer(4096, 13));
+            // Two 12 KiB segments, each with 16 sectors after its header.
+            // Fill the remaining six sectors here and all 16 in the next.
+            for (unsigned i = 0; i < 22; ++i)
+            {
+                fs.set_attributes(3, {});
+            }
+            check(fs.stats().occupied_bytes == fs.stats().ring_bytes, "loose ring fixture");
             fails(errc::no_space, [&] { fs.create("lost"); });
             check(!fs.lookup("lost"), "namespace changed on ring refusal");
         }
         check(fs.needs_service(), "refused request did not trigger service");
         full = fs.stats();
         check(
-            full.visible == 2 + padding && full.committed == (slots ? 1 + padding : 0)
+            full.visible == 2 + (slots ? padding : 22) && full.committed == (slots ? 1 + padding : 0)
                 && full.next_inode == 4 + padding,
             "ENOSPC changed prefix"
         );
@@ -1602,6 +1611,45 @@ void check_credits(const images& disk, const session& fs)
     );
 }
 
+// Two 16 KiB segments have 48 sectors after headers. One two-page
+// transaction uses 17. Leave exactly nine for its mandatory CARRY.
+void last_copy()
+{
+    const images disk(true, 40_KiB);
+    const byte_buffer value(8_KiB, 37);
+    {
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        fs.write(2, 0, value);
+        for (unsigned i = 0; i < 22; ++i)
+        {
+            fs.set_attributes(2, {});
+        }
+        const auto full = fs.stats();
+        check(full.reserved_copies == 1 && full.occupied_bytes + 4608 == full.ring_bytes, "loose copy reserve");
+        fails(errc::no_space, [&] { fs.set_attributes(2, {}); });
+        check(fs.stats().visible == full.visible && fs.stats().free_frames == full.free_frames, "charged refusal");
+        fs.sync();
+        check_credits(disk, fs);
+    }
+    const images cold(disk, policy::drop_all);
+    {
+        session fs(cold.members(), "vol", cold.devices(), mode::writable);
+        fails(errc::no_space, [&] { fs.set_attributes(2, {}); });
+        const auto result = fs.drain_step(1, true);
+        check(result.pages == 1 && result.carried == 1 && !fs.stats().reserved_copies, "lost final copy");
+        check(wl::inspect(cold.binding, cold.devices()).selected.committed.end == 32_KiB, "copy missed ring end");
+        check_credits(cold, fs);
+    }
+    for (unsigned leg : {0, 1})
+    {
+        auto logs = cold.devices();
+        const auto bytes = logs[leg]->size();
+        logs[leg].reset();
+        const session fs(cold.members(), "vol", logs, mode::read_only, bytes);
+        check(fs.read(2, 0, value.size()) == value, "lost copied page on survivor");
+    }
+}
+
 // The same bound must work if ordinary allocation already passed the
 // former logged ceiling. A scattered edit here cannot assume every
 // radix leaf can be replaced in the remaining CoW space.
@@ -1690,7 +1738,7 @@ void serial_zones()
     const byte_buffer data(39 * 32_KiB, 17);
     {
         session fs(members, "vol", logs, mode::writable);
-        check(fs.stats().free_frames == 510ULL * 1023, "small frame index on a 4 GiB log");
+        check(fs.stats().free_frames == 510ULL * 1819, "small frame index on a 4 GiB log");
         check(fs.stats().free_pages == 36ULL * 8 && fs.usage().reserve == 4 * 32_KiB, "lost soft GC reserve");
         fs.create("serial");
         for (unsigned i = 0; i < 18; ++i)
@@ -2402,7 +2450,7 @@ void buffered_cuts()
                 want.verify(fs);
             }
         },
-        64_KiB + 511 // Tear inside the ninth frame of a joined body.
+        8 * (4_KiB + wl::sector_bytes) + 511 // Tear inside the ninth frame of a joined body.
     );
 }
 
@@ -2924,7 +2972,7 @@ void covered_page()
 // Count the actual log reads separately from the write/flush trace.
 void backlog_step()
 {
-    images disk(false, 144_MiB);
+    images disk(false, 80_MiB + 8192);
     const auto& source = disk.logs.front();
     auto media = std::make_shared<v9_media>(source->identity(), source->size());
     media->overwrite(0, source->read(0, 8192));
@@ -2937,6 +2985,7 @@ void backlog_step()
             fs.write(2, 0, byte_buffer(4096, static_cast<std::uint8_t>(i)));
         }
         fails(errc::no_space, [&] { fs.set_attributes(2, {}); });
+        fs.sync(); // Exclude readback of the final group from the step.
         const auto before = log->read_bytes;
         const auto events = disk.rig.metadata.scheduler->events;
         const auto start = std::chrono::steady_clock::now();
@@ -2958,7 +3007,8 @@ void backlog_step()
 std::ptrdiff_t step_measurement(std::size_t budget)
 {
     const bool retain = budget != 0;
-    const images disk(false, 768_KiB, 256, {raid_layout::mirror, 2}, 4096, 160);
+    // Reach cleaning pressure within two rounds of single-page frames.
+    const images disk(false, 512_KiB, 256, {raid_layout::mirror, 2}, 4096, 160);
     model m(disk);
     const auto& trace = disk.rig.metadata.scheduler->trace;
     const auto first = trace.size();
@@ -3076,7 +3126,7 @@ void widest_step()
         session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return 101 + m.lsn; });
         // Fill the pending group exactly. The first 128 frames belong
         // to one file. All 17 of its final images survive that cut.
-        for (unsigned i = 0; i < 226; ++i)
+        for (unsigned i = 0; i < 234; ++i)
         {
             if (i == 128)
             {
@@ -3088,7 +3138,9 @@ void widest_step()
             fs.write(ino, 1, data);
             m.write(ino, 1, data);
         }
-        for (unsigned i = 0; i < 12; ++i)
+        // Each segment takes 117 frames of 139 sectors. In the second
+        // segment CREATE has used one of the remaining 113 sectors.
+        for (unsigned i = 0; i < 112; ++i)
         {
             fs.set_attributes(3, {});
             m.files.at(3).attrs.ctime_ns = m.tick();
@@ -3102,7 +3154,7 @@ void widest_step()
         std::cout << "16 MiB pending, 128 maximum frames, 16 copies, " << disk.rig.metadata.scheduler->events - events
                   << " events, " << elapsed.count() << " us\n";
         const auto head = wl::inspect(disk.binding, disk.devices()).selected;
-        check(head.committed.end == 16_MiB + 4_KiB + 128_KiB, "short pending group");
+        check(head.committed.end == 16_MiB + 4_KiB + 16 * (4_KiB + wl::sector_bytes), "short pending group");
         check(step.pages == 1 && step.carried == 16 && fs.stats().applied == 128, "wrong maximum split");
         m.lsn += 16;
         m.verify(fs);
@@ -3876,7 +3928,8 @@ void random_overlap()
 
 void step_cuts(bool mirror, bool tight)
 {
-    const images disk(mirror, tight ? 128_KiB : 192_KiB, tight ? 4 : 60);
+    // Fill even the tight ring within one 128-frame selection.
+    const images disk(mirror, tight ? 80_KiB : 128_KiB, tight ? 4 : 60);
     history start(disk);
     auto& m = start.cuts.front();
     wrap(disk, m, 3);
@@ -3925,9 +3978,9 @@ void step_cuts(bool mirror, bool tight)
         }
         else
         {
-            // Leave one block after the pending edit. CARRY crosses
-            // PAD and the next header, over intact earlier-lap bytes.
-            for (unsigned i = 0; i < 14; ++i)
+            // Of 112 sectors leave one after 83 metadata frames, three
+            // pages and the pending edit. CARRY crosses PAD and a header.
+            for (unsigned i = 0; i < 83; ++i)
             {
                 fs.set_attributes(2, {});
                 m.files.at(2).attrs.ctime_ns = m.tick();
@@ -4542,7 +4595,7 @@ void direct_counts()
         fs.write(ino, 0, data);
         check(
             fs.stats().visible == start.visible + 1 && !fs.stats().dirty_bytes
-                && fs.stats().occupied_bytes == start.occupied_bytes + 4096,
+                && fs.stats().occupied_bytes == start.occupied_bytes + 3ULL * wl::sector_bytes,
             "direct write logged images"
         );
         check(fs.read(ino, 0, data.size()) == data, "pending direct read");
@@ -5193,7 +5246,7 @@ void logged_drain_tests()
         reuse(mirror);
     }
     {
-        const images disk(false, 4_MiB);
+        const images disk(false, 512_KiB);
         model m(disk);
         wrap(disk, m, 17);
         check(m.lsn > 16384, "short lifetime regression");
@@ -5303,9 +5356,9 @@ void logged_drain_cuts(bool mirror, bool detach)
         // first floor update before A and after A, then cut recovery
         // itself before proceeding with the next write and drain.
         const auto& trace = control.rig.metadata.scheduler->trace;
-        const auto commit = std::ranges::find(trace, "log-0:fua:0");
+        const auto commit = std::ranges::find(trace, "log-0:fua:3584");
         check(commit != trace.end(), "missing initial sync");
-        const auto floor = std::find(commit + 1, trace.end(), "log-0:fua:0");
+        const auto floor = std::find(commit + 1, trace.end(), "log-0:fua:3584");
         check(floor != trace.end(), "missing floor phase");
         for (auto fault : {fault_kind::crash_before, fault_kind::crash_after})
         {
@@ -5400,9 +5453,9 @@ void logged_session_cuts(bool mirror)
     images control(base, policy::drop_all);
     exercise(control, complete);
     const auto& trace = control.rig.metadata.scheduler->trace;
-    const auto first = std::ranges::find(trace, "log-0:fua:0");
+    const auto first = std::ranges::find(trace, "log-0:fua:3584");
     check(first != trace.end(), "missing log commit");
-    const auto head = std::find(first + 1, trace.end(), "log-0:fua:0");
+    const auto head = std::find(first + 1, trace.end(), "log-0:fua:3584");
     check(head != trace.end(), "missing second commit");
     const auto events = trace.size();
     auto start = wrapped;
@@ -5451,6 +5504,7 @@ void logged_session_tests()
     untouched_links();
     group_limit();
     damaged_body();
+    last_copy();
     exhaustion(false);
     exhaustion(true);
 }

@@ -45,7 +45,7 @@ def mounted(binary, members, point, *options, trace=None, stats=None, shutdown_t
                 daemon.wait()
 
 
-def bind_log(cli, members, version, logged, *, size=4 << 20, legs=2):
+def bind_log(cli, members, version, logged, *, size=4 << 20, legs=2, log_block=512):
     if not logged:
         return []
     require(version == 3, "--logged requires --format 3")
@@ -54,7 +54,9 @@ def bind_log(cli, members, version, logged, *, size=4 << 20, legs=2):
     for log in logs:
         subprocess.run([cli, "fs", "log-create", log, str(size)], **quiet)
     single = ["--single"] if legs == 1 else []
-    subprocess.run([cli, "fs", "log-bind", "files", *single, *logs, *members], **quiet)
+    result = subprocess.check_output([cli, "fs", "log-bind", "files", "--log-block", str(log_block),
+                                      *single, *logs, *members], timeout=90)
+    require(json.loads(result)["log_block"] == log_block, "wrong bound log block size")
     return [arg for log in logs for arg in ("--write-log", str(log))]
 
 

@@ -781,6 +781,11 @@ public:
         }
     }
 
+    std::uint32_t physical_block_size() const override
+    {
+        return state_->layout.physical_sector;
+    }
+
     int descriptor() const override
     {
         return state_->fd;
@@ -1134,6 +1139,11 @@ void linux_zoned_device::manage_zone(std::uint32_t index, zone_op operation)
         state_->forget(index);
         throw;
     }
+}
+
+std::uint32_t linux_zoned_device::physical_block_size() const
+{
+    return state_->layout.physical_sector;
 }
 
 int linux_zoned_device::descriptor() const

@@ -37,6 +37,14 @@ public:
     virtual const std::string& identity() const = 0;
     virtual std::uint64_t size() const = 0;
     virtual byte_buffer read(std::uint64_t offset, std::size_t length) const = 0;
+
+    // Physical unit that a write may rewrite, even for a smaller transfer.
+    // Unknown storage must not opt into sub-page log frames.
+    virtual std::uint32_t physical_block_size() const
+    {
+        return 4096;
+    }
+
     // Exact zero check, including unflushed bytes. Sparse adapters may skip
     // proven holes. The fallback validates all bytes in bounded transfers.
     virtual bool is_zero(std::uint64_t offset, std::uint64_t length) const;
@@ -207,6 +215,7 @@ class memory_device final : public storage_device
 
     std::shared_ptr<media_image> media_;
     std::shared_ptr<simulation_scheduler> scheduler_;
+    std::uint32_t physical_block_size_;
     std::vector<pending_write> pending_;
     // Offsets of writes that left the cache only partially since the last completed
     // flush or power cut.
@@ -216,11 +225,21 @@ class memory_device final : public storage_device
     void discard_cached(std::uint64_t offset, std::size_t length);
 
 public:
-    memory_device(std::shared_ptr<media_image> media, std::shared_ptr<simulation_scheduler> scheduler);
+    memory_device(
+        std::shared_ptr<media_image> media,
+        std::shared_ptr<simulation_scheduler> scheduler,
+        std::uint32_t physical_block_size = 512
+    );
     const std::string& identity() const override;
     std::uint64_t size() const override;
     byte_buffer read(std::uint64_t offset, std::size_t length) const override;
     void write(std::uint64_t offset, std::span<const std::uint8_t> bytes) override;
+
+    std::uint32_t physical_block_size() const override
+    {
+        return physical_block_size_;
+    }
+
     // Persists only this write. Older cached bytes in its range are superseded.
     void write_fua(std::uint64_t offset, std::span<const std::uint8_t> bytes) override;
     void flush() override;

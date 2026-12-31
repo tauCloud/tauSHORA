@@ -11,7 +11,7 @@ namespace tau::shora
 namespace
 {
 namespace wl = write_log;
-namespace codec = wl::format_v1;
+namespace codec = wl::format_v2;
 
 // The same interrupted format must regenerate the same bytes, even if
 // neither head survived. The store incarnation is random and the sequence
@@ -93,6 +93,7 @@ byte_buffer manifest(std::uint64_t base, const wl::binding& config)
 {
     encoder e;
     e.u64(base);
+    e.u32(config.alignment);
     e.string(config.volume);
     e.blob(config.geometry);
     e.blob(codec::genesis(config).chain);
@@ -101,6 +102,27 @@ byte_buffer manifest(std::uint64_t base, const wl::binding& config)
         e.string(config.roster[i].identity);
     }
     return std::move(e.bytes);
+}
+
+// Version 1 stored a volume length (at most 256) here. The chosen
+// alignment belongs to the set, even when its stricter leg is absent.
+std::uint32_t bound_alignment(decoder& d)
+{
+    const auto alignment = d.u32();
+    require(
+        alignment == wl::sector_bytes || alignment == wl::block_bytes,
+        errc::unsupported,
+        "unsupported write log binding (expected version 2)"
+    );
+    return alignment;
+}
+
+// A detach retry may have no fence left. Read the original layout
+// from A before checking both complete heads and the detach receipt.
+std::uint32_t detached_alignment(const wl::devices& logs)
+{
+    const auto block = codec::read_exact(*logs[0], 0, wl::block_bytes);
+    return require_value(codec::head_alignment(block), errc::corrupt, "missing detached log head");
 }
 
 wl::head empty_head(const wl::binding& config)
@@ -216,7 +238,8 @@ write_log::binding write_log_fence::bind(
     const zoned_file_set& members,
     const std::string& volume,
     const wl::devices& logs,
-    mode layout
+    mode layout,
+    std::optional<std::uint32_t> log_block
 )
 {
     require(
@@ -224,7 +247,7 @@ write_log::binding write_log_fence::bind(
         errc::invalid,
         "expected both write log legs or explicit single-device mode"
     );
-    return transition(members, volume, logs, true);
+    return transition(members, volume, logs, true, log_block);
 }
 
 void write_log_fence::detach(const zoned_file_set& members, const std::string& volume, const wl::devices& logs)
@@ -272,6 +295,7 @@ std::unique_ptr<stripe_array> write_log_fence::open(
     decoder d{fence};
     const auto base = d.u64();
     require(base && base < store.sequence() && store.sequence() - base >= 2, errc::invalid, "incomplete binding");
+    const auto alignment = bound_alignment(d);
     std::string lost;
     if (lost_leg_bytes)
     {
@@ -284,6 +308,7 @@ std::unique_ptr<stripe_array> write_log_fence::open(
         lost = logs[0] ? d.string() : first;
     }
     config = configuration(store, volume, *array, logs, base, lost, lost_leg_bytes.value_or(0));
+    config.alignment = alignment;
     require(fence == manifest(base, config), errc::invalid, "wrong volume, array or write log roster");
     if (writable)
     {
@@ -483,7 +508,8 @@ write_log::binding write_log_fence::detach_drained(shora_fs& fs, const wl::devic
         errc::corrupt,
         "bad detach sequence"
     );
-    const auto config = configuration(store, fs.volume_, array, logs, origin);
+    auto config = configuration(store, fs.volume_, array, logs, origin);
+    config.alignment = converting ? bound_alignment(d) : detached_alignment(logs);
     const auto required = manifest(origin, config);
     require(!converting || fence == required, errc::invalid, "wrong write log binding");
     const auto checked = wl::inspect(config, logs, fs.log_points_);
@@ -544,7 +570,8 @@ write_log::binding write_log_fence::transition(
     const zoned_file_set& members,
     const std::string& volume,
     const wl::devices& logs,
-    bool binding
+    bool binding,
+    std::optional<std::uint32_t> log_block
 )
 {
     require(!per_request_durability, errc::unsupported, "write log requires the write-back build");
@@ -585,7 +612,6 @@ write_log::binding write_log_fence::transition(
         errc::unsupported,
         "write log requires shoraFS Format 3"
     );
-    auto at = [&](std::uint64_t base) { return configuration(store, volume, array, logs, base); };
     const auto fence = store.log_fence();
     // A native repair can advance the checkpoint before the first
     // filesystem edit. Use the receipt protocol for that cut too.
@@ -596,28 +622,39 @@ write_log::binding write_log_fence::transition(
         return detach_drained(fs, logs);
     }
     auto base = store.sequence();
+    std::uint32_t alignment = 0;
     if (!fence.empty())
     {
         decoder d{fence};
         base = d.u64();
+        alignment = bound_alignment(d);
+        require(!log_block || *log_block == alignment, errc::invalid, "different bound log block size");
         require(
             base && base < store.sequence() && store.sequence() - base <= 2,
             errc::corrupt,
             "invalid write log checkpoint sequence"
         );
     }
-    else if (!binding)
+    else if (binding)
     {
+        alignment = wl::frame_alignment(logs, log_block);
+    }
+    else
+    {
+        alignment = detached_alignment(logs);
         // The last detach certificate can reach disk before its reply.
         // No tombstone is needed: both untouched heads name the old cut.
         require(base > 3, errc::invalid, "no write log binding");
         base -= 3;
-        if (!check_heads(at(base), logs, false))
+        auto prior = configuration(store, volume, array, logs, base);
+        prior.alignment = alignment;
+        if (!check_heads(prior, logs, false))
         {
             --base;
         }
     }
-    const auto config = at(base);
+    auto config = configuration(store, volume, array, logs, base);
+    config.alignment = wl::frame_alignment(logs, alignment);
     const auto required = manifest(base, config);
     const auto step = store.sequence() - base;
     const byte_buffer ordinary;

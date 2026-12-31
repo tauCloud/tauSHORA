@@ -66,8 +66,25 @@ hosts remain caller obligations.
    on any error. `inspect_survivor` is read-only and requires the caller
    to identify a known current mirror leg.
 
-### Version 1 choices and differences from the proposal
+### Version 2 choices and differences from the proposal
 
+Version 2 rejects version 1 logs and bindings. Drain and detach with
+the old writer before changing versions. Bind fresh log files.
+
+* A later append sharing a physical block with an acknowledged frame
+  can tear its tail during read-modify-write. Bind at 512 bytes only
+  when every leg reports 512-byte physical blocks and permits those
+  transfers. Otherwise use 4096. For a Linux regular file follow
+  `st_dev` to the block queue, using the parent for a partition and
+  the reported queue for a stack. An explicit `--log-block` overrides
+  detection but must satisfy every transfer alignment. Keep the bound
+  value across restart, repair and survivor reads.
+* Keep one LSN and one frame per atomic mutation. With 512-byte alignment
+  a 4 KiB image and up to 280 bytes of metadata fit in 4608 bytes.
+  At 4 KiB alignment, eight such writes with 128 bytes of metadata
+  each could share a 36 KiB frame. An isolated write still needs 8 KiB.
+  Separate frames allow replay and release at each mutation. Group the
+  transfers instead.
 * Geometry is explicit. Use at least two segments of 8 KiB to 8 MiB in
   4 KiB multiples. Each device must fit 8192 bytes plus the ring. The
   larger device's surplus is unused. Bound a pending group to 16 MiB
@@ -80,7 +97,7 @@ hosts remain caller obligations.
   error before repairing heads or exposing the session.
   Each append adds its anchor and the segment header digest needed for
   release. Drop entries only after F is durable. At most one entry per
-  4 KiB of ring space can be live, including pending frames.
+  alignment unit of ring space can be live, including pending frames.
 * The caller closes each group. There are no timers or sync waiters.
   Logical metadata is opaque, including any future extent references.
   The offline fence is separate. The filesystem interpreter and credit
@@ -96,10 +113,13 @@ hosts remain caller obligations.
   in one segment can share a body transfer and readback up to 128 KiB.
   Wait for both legs before writing A with FUA, then wait for every
   A before writing B with FUA. A release needs only the head phases.
-  Both legs must report
-  `independent_member_io()` for parallel dispatch. Queue the second leg
-  to one worker. If the first leg finishes before the worker starts,
-  the caller takes the queued work. Drain the current phase on error.
+  Format and repair write full 4 KiB slots. Ordinary updates write
+  the last alignment unit of each slot. It holds all changing fields
+  and the CRC over the entire slot. Readback checks the complete slot.
+  Both legs must report `independent_member_io()` for parallel dispatch.
+  Queue the second leg to one worker. If the first leg finishes before
+  the worker starts, the caller takes the queued work. Drain the
+  current phase on error.
   Fence the writer even for a covered commit until reassembly.
 * Open validates the device identities, per-copy UUIDs and ordinals,
   binding and protected data before repair. Normal publication checks
@@ -150,7 +170,7 @@ the same phase rules. Reuse cannot have started under a partially
 published F. These arguments assume honest durability, a stable current
 image and detection of torn writes by the checksums.
 
-### Version 1 bytes
+### Version 2 bytes
 
 Positions start at zero after the two head blocks and increase across
 laps. All integers are little-endian. Reserved bytes are zero. An anchor
@@ -160,20 +180,21 @@ cover just their data bytes.
 
 | Region | Contents in order |
 |---|---|
-| Immutable head prefix | `TSWBLOG1`, u32 version 1, u32 zero flags, array, filesystem, log-set and epoch UUIDs, 32 geometry digest bytes, u64 segment count, u32 segment bytes, u32 leg count, u32 volume length and 1–256 volume bytes |
-| Remaining common head | u64 generation, 32 previous digest bytes, D and F anchors, 32 floor header digest bytes, zeros through byte 4067 |
+| Immutable head prefix | `TSWBLOG1`, u32 version 2, u32 alignment, array, filesystem, log-set and epoch UUIDs, 32 geometry digest bytes, u64 segment count, u32 segment bytes, u32 leg count, u32 volume length and 1–256 volume bytes, zeros through byte 3583 |
+| Head bytes 3584–4067 | u64 generation, 32 previous digest bytes, D and F anchors, 32 floor header digest bytes, zeros through byte 4067 |
 | Head bytes 4068–4095 | u32 copy (A = 0), u32 ordinal, device UUID, CRC |
 | Segment header, 4096 bytes | `TSWBSEG1`, epoch, u64 absolute segment, u64 slot, u64 first LSN, predecessor digest, zeros and CRC |
 | PAD to segment end | `TSWBPAD1`, u32 total bytes, zeros and CRC |
-| Frame header, 128 bytes | `TSWBTXN1`, u32 version 1, u32 operation, u32 zero flags, epoch, u64 segment, u64 absolute start, u64 LSN, predecessor digest, u32 body bytes, u32 padded frame bytes, u32 item count, zeros and CRC |
+| Frame header, 128 bytes | `TSWBTXN1`, u32 version 2, u32 operation, u32 zero flags, epoch, u64 segment, u64 absolute start, u64 LSN, predecessor digest, u32 body bytes, u32 padded frame bytes, u32 item count, zeros and CRC |
 | Body and alignment | Items with u32 type and u32 value length, then zero fill up to the trailer |
 | Trailer, 52 bytes | u32 padded frame bytes, u64 LSN, `TSWBEND1`, chain digest |
 
 Operation numbers 1–10 follow the public `operation` enumeration. Item
 1 is nonempty metadata. Item 2 holds u64 inode, aligned file offset,
 user LSN and first-dirty time, u32 page CRC and 4096 bytes. Genesis
-hashes the immutable prefix. The common head digest covers the prefix
-through all 32 floor header digest bytes, excluding reserved padding.
+hashes the immutable prefix through the volume bytes. The common head
+digest covers that prefix followed by bytes 3584–3751, from generation
+through the floor header digest. Omit both zero-filled gaps.
 The chain hashes the 128-byte frame header (including the predecessor
 and header CRC) followed in order by each item's type and length, its four u64
 fields for a page, and a u32 CRC32C of that item's data. The metadata
@@ -304,10 +325,11 @@ shards and 11 for a self-contained root (feature 3 plus the fence bit).
 Older readers reject either word in either certificate bank before
 selection. The earlier feature 5 is unsupported. Append one
 length-prefixed blob under the certificate CRC. Its fields are the u64
-pre-bind store sequence S, volume string, geometry digest blob, genesis
-chain digest blob and one or two ordered device identity strings. The
-descriptor already carries the array UUID, native roster and membership
-epoch. Only the private fence and replay paths accept 9 and 11.
+pre-bind store sequence S, u32 log alignment, volume string, geometry
+digest blob, genesis chain digest blob and one or two ordered device
+identity strings. The descriptor already carries the array UUID, native
+roster and membership epoch. Only the private fence and replay paths
+accept 9 and 11.
 
 The geometry digest covers the string `shoraFS-inline-log-v2`,
 incarnation string, S, u64 membership epoch, u8 layout, u32 native count
@@ -408,10 +430,12 @@ and u64 expected victim (zero for absence). Creation consumes exactly
 the current next inode. Retain the lowest base EOF after shrink.
 
 The same interpreter prepares visibility and reconstructs credits on
-restart. For S segments of B blocks limit frames plus reserved copies
-to (S−1) × floor((B−1)/2), clamped to [16,384, 1,048,576]. This allows
-a partial floor and counts two blocks per single image. A 4 GiB leg
-has 521,730 credits. Check actual ring space separately.
+restart. For S segments of B bytes and alignment A, one CARRY costs
+4096 + A bytes. Limit frames plus reserved copies to
+(S−1) × floor((B−4096)/(4096+A)), clamped to [16,384, 1,048,576].
+This discounts one partial floor. A 4 GiB leg has 927,690 credits at
+512 bytes or 521,730 at 4096. Separately check the exact padded frame
+end and count copies that fit in the remaining tail and whole segments.
 An installed batch returns only the consumed frame credits. The suffix
 and any copies still count. LSNs, byte positions and generations keep
 increasing across laps. Stop before overflow.
@@ -871,7 +895,9 @@ These paths can stall requests on member barriers.
 
 The [packet test](../../tests/integration/shorafs-log-dispatch.py)
 holds member barriers while serving requests and compares bytes after
-restart and detach. Simulator cuts commit a replacement before each
+restart and detach. Its `--case packed` checks both block sizes at
+depths 1, 8 and 32. Add `--mounted` to run through the kernel.
+Simulator cuts commit a replacement before each
 member write and drop caches at each persistence site. SIGKILL alone
 does not simulate volatile media loss.
 
@@ -887,16 +913,17 @@ superblocks A and B, then the same ring of N equal segments (suggested
 
 | Object | Fields and validation |
 |---|---|
-| A or B, also the commit record | Magic, version, copy index, array incarnation, volume ID, filesystem and log UUIDs, E, geometry digest, N and segment size, own ordinal and device UUID, mode, generation, previous common commit digest, D and absolute end position, digest at D, reuse floor F with absolute end position and digest, optional sweep target, whole-block CRC32C |
+| A or B, also the commit record | Magic, version, copy index, array incarnation, volume ID, filesystem and log UUIDs, E, geometry digest, alignment, N and segment size, own ordinal and device UUID, mode, generation, previous common commit digest, D and absolute end position, digest at D, reuse floor F with absolute end position and digest, optional sweep target, whole-block CRC32C |
 | Segment header | Magic, E, absolute segment number s, physical slot s mod N, first LSN, predecessor digest, header CRC32C |
 | Transaction header | Magic, version, type, flags, E, s, absolute position, LSN, predecessor digest, payload and padded lengths, item count, header CRC32C |
 | Body and trailer | Typed, length-delimited items, each page's CRC32C, repeated LSN and total length, end magic and chain digest |
 
-Use the checksums and digest inputs in [Version 1 bytes](#version-1-bytes).
+Use the checksums and digest inputs in [Version 2 bytes](#version-2-bytes).
 Generation one has a zero predecessor. Keep the mutable device roster
 on HDD so replacing a leg leaves the common chain intact.
 
-Start frames on 4 KiB boundaries. One frame holds one atomic mutation.
+Start and end frames on the bound 512-byte or 4 KiB alignment.
+One frame holds one atomic mutation. Segment headers stay 4 KiB.
 Never split a frame across segments. End a short segment with checked PAD
 to the boundary, then write the next header. PAD has no LSN. Record
 absolute positions across laps. Check the containing header even

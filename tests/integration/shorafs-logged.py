@@ -55,7 +55,7 @@ def exercise(bindir, root, offline):
     run(fs, "check", "files", *disks)
     for log in logs:
         run(cli, "fs", "log-create", log, 131072)
-    run(cli, "fs", "log-bind", "files", *logs, *disks)
+    run(cli, "fs", "log-bind", "files", "--log-block", 4096, *logs, *disks)
     before = snapshot()
     run(helper, "seed" if offline else "publish")
     for roster in (disks, disks[1:]):
@@ -100,7 +100,7 @@ def exercise(bindir, root, offline):
     logs = [root / name for name in ("left", "right")]
     for log in logs:
         run(cli, "fs", "log-create", log, 4194304)
-    run(cli, "fs", "log-bind", "files", *logs, *disks)
+    run(cli, "fs", "log-bind", "files", "--log-block", 512, *logs, *disks)
     run(helper, "batch")
     run(fs, "mount", "files", point, "--read-only", *disks, refusal=b"write log required")
     run(cli, "fs", "log-detach", "files", *logs, *disks, refusal=b"write log needs drain")

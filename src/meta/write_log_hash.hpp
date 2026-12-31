@@ -5,7 +5,7 @@
 #include <bit>
 #include <initializer_list>
 
-namespace tau::shora::write_log::format_v1
+namespace tau::shora::write_log::format_v2
 {
 // FIPS 180-4 SHA-256 for the media checksum. Feed the frame and item
 // headers in order without concatenating the two buffers.
@@ -101,4 +101,4 @@ inline digest sha256(std::initializer_list<std::span<const std::uint8_t>> parts)
     }
     return result;
 }
-} // namespace tau::shora::write_log::format_v1
+} // namespace tau::shora::write_log::format_v2

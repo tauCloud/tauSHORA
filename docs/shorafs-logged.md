@@ -603,6 +603,29 @@ Use sparse simulated RAID10 members, a 64 KiB strip and one 4 GiB
 log. The benchmark wraps the actual request mutex. Sum held intervals
 and exclude time acquiring it and time unlocked.
 
+### Memory at the frame limit
+
+For a writable 4 GiB log, assume one new, distinct 4 KiB page per
+frame in one file, enough filesystem slots and append space, and no
+installation in progress. The frame limit discounts one of 511
+segments. Mirrored legs share the same in-memory view.
+
+| Log block | Frames | Page images | Estimated log heap |
+|---:|---:|---:|---:|
+| 4096 B | 521,730 | 1.99 GiB | 2.28 GiB |
+| 512 B | 927,690 | 3.54 GiB | 4.06 GiB |
+
+On x86-64, `shora_fs_log_scale overwrites 32000` freed 147,185,392
+heap bytes on close above the empty session, about 4,600 bytes per
+page including frame records and the writer index. Add 96 bytes per
+dirty-set node reserved at open. Peak daemon RSS also depends on the
+base filesystem, caches, pending group and installer scratch.
+
+The session keeps the latest inline image for each dirty file offset.
+Overwriting it drops the old image. Frames above the floor still need
+anchors and replay bookkeeping. Direct references carry no inline
+image for whole pages. Repeated overwrites can use much less RAM.
+
 ### Pending files
 
 Run `shora_fs_log_scale MODE COUNT` with `pending` (one directory),

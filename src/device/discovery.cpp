@@ -60,6 +60,27 @@ struct file_descriptor
 };
 } // namespace
 
+std::uint32_t backing_block_size(std::uint32_t device_major, std::uint32_t device_minor, const std::string& sysfs)
+{
+    if (!device_major)
+    {
+        return 4096; // Anonymous filesystems have no backing queue.
+    }
+    const auto name = std::to_string(device_major) + ":" + std::to_string(device_minor);
+    std::error_code ec;
+    auto device = std::filesystem::canonical(std::filesystem::path(sysfs) / name, ec);
+    if (ec)
+    {
+        return 4096;
+    }
+    if (std::filesystem::exists(device / "partition", ec))
+    {
+        device = device.parent_path();
+    }
+    // Stacked devices advertise their own effective physical unit.
+    return !ec && read_text(device / "queue/physical_block_size") == "512" ? 512 : 4096;
+}
+
 std::string inventory_json(const std::string& sysfs)
 {
     struct utsname u{};

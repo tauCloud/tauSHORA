@@ -19,12 +19,18 @@ using op = wl::operation;
 using items = std::span<const wl::item>;
 constexpr auto page = wl::block_bytes;
 
+// A CARRY contains a 33-byte descriptor and one page. All framing
+// and both item headers fit in one sector.
+inline std::uint64_t copy_bytes(const wl::binding& config)
+{
+    return page + config.alignment;
+}
+
 inline std::uint64_t frame_limit(const wl::binding& config)
 {
-    // A one-page frame or CARRY occupies two blocks. Discount one
-    // partial floor. Byte and copy funding still check exact positions.
-    const auto pairs = (config.segment_bytes / page - 1) / 2;
-    return std::clamp<std::uint64_t>((config.segments - 1) * pairs, 16384, 1 << 20);
+    // Discount one partial floor. Byte and copy funding still check exact positions.
+    const auto per = (config.segment_bytes - page) / copy_bytes(config);
+    return std::clamp<std::uint64_t>((config.segments - 1) * per, 16384, 1 << 20);
 }
 
 // One framing block holds the inode, both edge descriptors, up to
@@ -319,7 +325,7 @@ struct logged_session::state
     bool low_credits() const;
     unsigned pressure_percent() const;
     std::uint64_t copy_slots(std::uint64_t end) const;
-    void fund(std::size_t images) const;
+    void fund(items frame) const;
     void retire(std::uint64_t ino, std::uint64_t offset, const dirty& value, bool replacing);
     void carry(items frame);
     dirty_set::request turn_request(std::size_t budget, bool force) const;

@@ -62,6 +62,8 @@ public:
         return range_writes_.load();
     }
 
+    std::uint32_t physical_block_size() const override;
+
     // Buffered descriptor access; a direct flush keeps the counters below.
     int descriptor() const override
     {

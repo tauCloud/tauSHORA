@@ -1,3 +1,4 @@
+#include <tau/shora/device/discovery.hpp>
 #include <tau/shora/device/file_device.hpp>
 
 #include <algorithm>
@@ -14,6 +15,9 @@
 #include <sys/file.h>
 #include <sys/random.h>
 #include <sys/stat.h>
+#ifdef __linux__
+#include <sys/sysmacros.h>
+#endif
 #include <sys/uio.h>
 #include <unistd.h>
 
@@ -452,6 +456,18 @@ file_device::file_device(int fd, std::string identity, std::uint64_t size, bool 
     , writable_(writable)
     , owner_pid_(::getpid())
 {
+}
+
+std::uint32_t file_device::physical_block_size() const
+{
+#ifdef __linux__
+    struct stat st{};
+    if (::fstat(fd_, &st) == 0 && S_ISREG(st.st_mode))
+    {
+        return backing_block_size(major(st.st_dev), minor(st.st_dev));
+    }
+#endif
+    return 4096;
 }
 
 bool file_device::write_enabled() const

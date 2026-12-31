@@ -90,7 +90,7 @@ bool logged_session::state::inline_append(std::size_t bytes) const
     }
     // An optional burst must not consume the segment needed by
     // ordinary writes while the worker is retiring the floor.
-    const auto spare = window ? 0 : segment / (2 * page);
+    const auto spare = window ? 0 : (segment - page) / copy_bytes(config);
     if (ticket_pages < step_copies || segment < 2_MiB || space.free_pages < soft_reserve + pages
         || space.free_slots < slots || space.free_frames < copies + pages + spare)
     {
@@ -104,9 +104,9 @@ bool logged_session::state::inline_append(std::size_t bytes) const
     }
     const auto& head = writer->durable();
     const auto end = records.empty() ? head.committed.end : records.back().point.end;
-    // At most one boundary. A short remainder and the next header
-    // cost at most one maximum frame together.
-    const auto charge = (pages + frames + step_copies + 1) * page;
+    // At most one boundary. Allow one framing page per request,
+    // a short remainder (less than a maximum frame) and a header.
+    const auto charge = (pages + frames + step_copies + 2) * page - config.alignment;
     return end <= UINT64_MAX - charge && end + charge - head.committed.end <= wl::max_group_bytes
            && copy_slots(end + charge) >= copies + pages - frames + spare;
 }

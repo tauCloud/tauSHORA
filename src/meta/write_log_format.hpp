@@ -1,17 +1,21 @@
 #pragma once
 #include <tau/shora/meta/write_log.hpp>
 
-namespace tau::shora::write_log::format_v1
+namespace tau::shora::write_log::format_v2
 {
 using frame_index = std::deque<std::pair<anchor, digest>>;
 
 anchor genesis(const binding& config);
 digest common_digest(const binding& config, const head& value);
 byte_buffer encode_head(const binding& config, const head& value, std::uint32_t leg, std::uint32_t copy);
+std::optional<std::uint32_t> head_alignment(const byte_buffer& block);
 std::optional<head> decode_head(const binding& config, const byte_buffer& block, std::uint32_t leg, std::uint32_t copy);
 
 std::uint64_t physical(const binding& config, std::uint64_t position);
 byte_buffer read_exact(const storage_device& device, std::uint64_t offset, std::size_t length);
+
+// Includes the next segment header and any PAD needed before the frame.
+std::uint64_t frame_end(const binding& config, std::uint64_t previous, std::span<const item> items);
 
 anchor encode(
     const binding& config,
@@ -34,4 +38,4 @@ void scan(
     const visitor& visit = {},
     frame_index* retained = nullptr
 );
-} // namespace tau::shora::write_log::format_v1
+} // namespace tau::shora::write_log::format_v2

@@ -249,7 +249,7 @@ class Run:
         for i in range(2):
             self.members[0].with_name(f"write-log-{i}").unlink(missing_ok=True)
         self.logs = bind_log(self.binary / "shora", self.members, 3, True,
-                             size=self.setup["log"], legs=self.setup["legs"])
+                             size=self.setup["log"], legs=self.setup["legs"], log_block=self.setup.get("log_block", 4096))
 
     def start(self, extra):
         self.daemon = Daemon(self.binary, self.members, [*self.logs, *self.setup["options"], *extra],
@@ -791,9 +791,10 @@ def execute(binary, setup, events, name):
             return text, run.trace if run else [], run.count if run else {}
 
 
-def fuzz(binary, seed, steps, deadline, out):
+def fuzz(binary, seed, steps, deadline, out, log_block):
     rng = Random(seed)
     setup = configure(rng)
+    setup["log_block"] = log_block or (512 if seed % 2 else 4096)
 
     def events(run):
         generator = Generator(rng, run)
@@ -841,6 +842,7 @@ def main():
     parser.add_argument("bindir", type=Path)
     parser.add_argument("--seed", type=int, default=1)
     parser.add_argument("--runs", type=int, default=6)
+    parser.add_argument("--log-block", type=int, choices=(512, 4096), help="default alternates by seed")
     parser.add_argument("--steps", type=int, default=400)
     parser.add_argument("--jobs", type=int, default=3)
     parser.add_argument("--seconds", type=float, default=45, help="time limit of all runs")
@@ -860,20 +862,22 @@ def main():
         return sys.exit(bool(failure))
     deadline = time.monotonic() + args.seconds
     total, failed, done = {}, 0, 0
+    blocks = set()
     with ThreadPoolExecutor(args.jobs) as pool:
-        jobs = [pool.submit(lambda s: time.monotonic() < deadline and fuzz(binary, s, args.steps, deadline, args.out), s)
+        jobs = [pool.submit(lambda s: time.monotonic() < deadline and fuzz(binary, s, args.steps, deadline, args.out, args.log_block), s)
                 for s in range(args.seed, args.seed + args.runs)]
         for job in as_completed(jobs):
             if not job.result():
                 continue
             seed, setup, failure, count = job.result()
             done += 1
+            blocks.add(setup["log_block"])
             for key, value in count.items():
                 total[key] = max(total.get(key, 0), value) if key == "fullest" else total.get(key, 0) + value
             if failure:
                 failed += 1
                 print(f"FAIL seed {seed} {setup}\n{failure}", flush=True)
-    print("FAIL" if failed else "PASS", f"{done} runs, {failed} failed,", total, flush=True)
+    print("FAIL" if failed else "PASS", f"{done} runs, {failed} failed, log blocks {sorted(blocks)},", total, flush=True)
     sys.exit(bool(failed))
 
 

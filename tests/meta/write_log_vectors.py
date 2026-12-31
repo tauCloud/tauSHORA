@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Independent RFC 0047 v1 images for write_log_test.cpp. Print SHA-256 of every byte."""
+"""Independent RFC 0047 v2 images for write_log_test.cpp. Print SHA-256 of every byte."""
 
 import hashlib
 from struct import pack, unpack_from
@@ -25,7 +25,7 @@ def frame(before, segment, offset, op, body, count, size, pad=b""):
     lsn = before[0] + 1
     prefix = pad + seal(b"TSWBSEG1" + EPOCH + pack("<QQQ", segment, segment, lsn) + before[2])
     start = segment * SEGMENT + offset
-    header = b"TSWBTXN1" + pack("<III", 1, op, 0) + EPOCH + pack("<QQQ", segment, start, lsn)
+    header = b"TSWBTXN1" + pack("<III", 2, op, 0) + EPOCH + pack("<QQQ", segment, start, lsn)
     header += before[2] + pack("<III", len(body), size, count)
     data = (seal(header, 128) + body).ljust(size - 52, b"\0")
     data += pack("<IQ", size, lsn) + b"TSWBEND1"
@@ -44,7 +44,7 @@ def frame(before, segment, offset, op, body, count, size, pad=b""):
 
 
 def images(legs):
-    fixed = b"TSWBLOG1" + pack("<II16s16s16s", 1, 0, b"\1", b"\2", b"\3") + EPOCH
+    fixed = b"TSWBLOG1" + pack("<II16s16s16s", 2, BLOCK, b"\1", b"\2", b"\3") + EPOCH
     fixed += pack("<32sQIII", b"\5", 2, SEGMENT, legs, 3) + b"vol"
     zero = (0, 0, sha(fixed))
     a, one = frame(zero, 0, BLOCK, 3, pack("<II", 1, 3) + b"foo", 1, BLOCK)
@@ -60,6 +60,7 @@ def images(legs):
     ]:
         common = fixed + pack("<Q32s", gen, previous) + pack("<QQ32sQQ32s", *last, *floor) + header
         previous = sha(common)
+        common = fixed.ljust(BLOCK - 512, b"\0") + common[len(fixed):]
         common = common.ljust(BLOCK - 28, b"\0")
         for leg in range(legs):
             heads = b"".join(seal(common + pack("<II16s", i, leg, bytes([6 + leg]))) for i in (0, 1))

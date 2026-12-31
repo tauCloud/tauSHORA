@@ -17,6 +17,7 @@ using timer = std::chrono::steady_clock;
 struct counts
 {
     std::size_t reads = 0, writes = 0, flushes = 0, fua = 0;
+    std::uint64_t body_bytes = 0, head_bytes = 0;
 };
 
 struct counted_device final : storage_device
@@ -49,6 +50,7 @@ struct counted_device final : storage_device
     void write(std::uint64_t offset, std::span<const std::uint8_t> data) override
     {
         ++calls.writes;
+        calls.body_bytes += data.size();
         device->write(offset, data);
     }
 
@@ -61,6 +63,7 @@ struct counted_device final : storage_device
     void write_fua(std::uint64_t offset, std::span<const std::uint8_t> data) override
     {
         ++calls.fua;
+        calls.head_bytes += data.size();
         device->write_fua(offset, data);
     }
 };
@@ -72,7 +75,15 @@ double cpu_us()
     return static_cast<double>(t.tv_sec) * 1e6 + static_cast<double>(t.tv_nsec) / 1e3;
 }
 
-void run(std::uint32_t legs, unsigned pages, unsigned commits, bool independent, bool files)
+void run(
+    std::uint32_t log_block,
+    std::uint32_t legs,
+    unsigned pages,
+    unsigned depth,
+    unsigned commits,
+    bool independent,
+    bool files
+)
 {
     wl::binding config{
         .array = {1},
@@ -83,7 +94,8 @@ void run(std::uint32_t legs, unsigned pages, unsigned commits, bool independent,
         .volume = "bench",
         .segments = 5,
         .legs = legs,
-        .roster = {}
+        .roster = {},
+        .alignment = log_block
     };
     auto capacity = 2 * wl::block_bytes + config.segments * config.segment_bytes;
     std::optional<test::temp_directory> dir;
@@ -116,7 +128,9 @@ void run(std::uint32_t legs, unsigned pages, unsigned commits, bool independent,
         media[leg] = counted[leg] = counter;
     }
     byte_buffer data(pages * wl::block_bytes, 0x5a);
-    std::vector<wl::item> items;
+    // A separate metadata item and page image for each small mutation.
+    byte_buffer metadata(128, 0x17);
+    std::vector<wl::item> items{{wl::item_type::metadata, metadata}};
     for (unsigned i = 0; i < pages; ++i)
     {
         auto offset = i * wl::block_bytes;
@@ -127,12 +141,15 @@ void run(std::uint32_t legs, unsigned pages, unsigned commits, bool independent,
     auto commit = [&]
     {
         auto lsn = log.durable().committed.lsn + 1;
-        for (auto& item : items)
+        for (unsigned i = 0; i < depth; ++i)
         {
-            item.user_lsn = lsn;
+            for (auto& item : std::span(items).subspan(1))
+            {
+                item.user_lsn = lsn;
+            }
+            data[0] = static_cast<std::uint8_t>(lsn++);
+            log.append(wl::operation::write, items);
         }
-        data[0] = static_cast<std::uint8_t>(lsn);
-        log.append(wl::operation::write, items);
         return log.commit();
     };
     for (unsigned i = 0; i < 20; ++i)
@@ -161,7 +178,8 @@ void run(std::uint32_t legs, unsigned pages, unsigned commits, bool independent,
     cpu = (cpu_us() - cpu) / commits;
     std::ranges::sort(samples);
     auto percentile = [&](unsigned p) { return samples[(commits * p + 99) / 100 - 1]; };
-    auto rate = data.size() * static_cast<double>(commits) / 1_MiB / seconds;
+    const auto payload = data.size() * depth * static_cast<double>(commits);
+    auto rate = payload / 1_MiB / seconds;
     for (unsigned leg = 0; leg < legs; ++leg)
     {
         auto c = counted[leg]->calls;
@@ -170,9 +188,11 @@ void run(std::uint32_t legs, unsigned pages, unsigned commits, bool independent,
             << (files         ? "file"
                 : independent ? "ram-independent"
                               : "ram")
-            << ',' << legs << ',' << pages << ',' << commits << ',' << cpu << ',' << percentile(50) << ','
-            << percentile(95) << ',' << percentile(99) << ',' << rate << ',' << leg << ',' << c.reads / n << ','
-            << c.writes / n << ',' << c.flushes / n << ',' << c.fua / n << '\n';
+            << ',' << log_block << ',' << legs << ',' << pages << ',' << depth << ',' << commits << ',' << cpu << ','
+            << percentile(50) << ',' << percentile(95) << ',' << percentile(99) << ',' << rate << ',' << leg << ','
+            << c.reads / n << ',' << c.writes / n << ',' << c.flushes / n << ',' << c.fua / n << ','
+            << static_cast<double>(c.body_bytes) / payload << ','
+            << static_cast<double>(c.body_bytes + c.head_bytes) / payload << '\n';
     }
 }
 } // namespace
@@ -184,15 +204,20 @@ int main(int argc, char** argv)
         bool files = argc == 2 && std::string_view(argv[1]) == "--file";
         require(argc == 1 || files, errc::invalid, "usage: shora_write_log [--file]");
         std::cout << std::fixed << std::setprecision(4)
-                  << "device,legs,pages,commits,cpu_us,p50_us,p95_us,p99_us,MiB_s,leg,reads,writes,flushes,fua\n";
-        for (unsigned pages : {1, 16, 256})
+                  << "device,log_block,legs,pages,depth,commits,cpu_us,p50_us,p95_us,p99_us,MiB_s,leg,reads,writes,"
+                     "flushes,fua,"
+                     "ring_bytes_per_byte,total_bytes_per_byte\n";
+        for (auto [pages, depth] : {std::pair{1U, 1U}, {1U, 8U}, {1U, 32U}, {16U, 1U}, {256U, 1U}})
         {
-            unsigned commits = files ? 100 : pages == 1 ? 20000 : pages == 16 ? 4000 : 500;
-            run(1, pages, commits, false, files);
-            run(2, pages, commits, false, files);
-            if (!files)
+            unsigned commits = files ? 100 : pages == 1 ? 20000 / depth : pages == 16 ? 4000 : 500;
+            for (auto block : {512U, 4096U})
             {
-                run(2, pages, commits, true, false);
+                run(block, 1, pages, depth, commits, false, files);
+                run(block, 2, pages, depth, commits, false, files);
+                if (!files)
+                {
+                    run(block, 2, pages, depth, commits, true, false);
+                }
             }
         }
     }

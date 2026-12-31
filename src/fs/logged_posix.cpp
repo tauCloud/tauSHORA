@@ -437,8 +437,11 @@ std::size_t logged_session::max_write() const
     const auto blocks = s.config.segment_bytes / page;
     // Even after draining, the partial floor segment might have no
     // space. Fund N images plus N-1 copies in the next whole segment(s).
-    const auto images =
-        std::min({s.ticket_pages, blocks - 2, (blocks + (s.config.segments - 2) * ((blocks - 1) / 2 * 2)) / 3});
+    // The first needs a header and at most one extra page for framing.
+    const auto copy = copy_bytes(s.config);
+    const auto per = (s.config.segment_bytes - page) / copy;
+    const auto room = (blocks - 2) * page + (s.config.segments - 2) * per * copy;
+    const auto images = std::min({s.ticket_pages, blocks - 2, (room + copy) / (page + copy)});
     if (images > inline_limit / page)
     {
         return std::min(direct_limit, (direct_spans - 1) * s.zone_pages * page);

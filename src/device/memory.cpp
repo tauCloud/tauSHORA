@@ -77,9 +77,14 @@ std::optional<fault_plan> simulation_scheduler::next(const std::string& operatio
     return {};
 }
 
-memory_device::memory_device(std::shared_ptr<media_image> m, std::shared_ptr<simulation_scheduler> s)
+memory_device::memory_device(
+    std::shared_ptr<media_image> m,
+    std::shared_ptr<simulation_scheduler> s,
+    std::uint32_t physical_block_size
+)
     : media_(std::move(m))
     , scheduler_(std::move(s))
+    , physical_block_size_(physical_block_size)
 {
 }
 

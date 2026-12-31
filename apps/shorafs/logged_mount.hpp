@@ -69,6 +69,11 @@ public:
         session_.check();
     }
 
+    std::uint32_t log_block() const
+    {
+        return session_.stats().log_block;
+    }
+
     std::size_t entries() const
     {
         const auto s = session_.usage();

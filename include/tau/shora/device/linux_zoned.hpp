@@ -64,6 +64,7 @@ public:
     void merge_inventory(std::span<reclaim_observation> bands, std::uint16_t bit) const override;
     void manage_zone(std::uint32_t index, zone_op operation) override;
 
+    std::uint32_t physical_block_size() const override;
     int descriptor() const override;
     std::uint32_t alignment() const override;
     std::uint32_t write_band(std::uint64_t offset) const override;

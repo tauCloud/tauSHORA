@@ -176,6 +176,7 @@ public:
         std::uint64_t free_slots = 0, free_pages = 0, free_frames = 0;
         std::uint64_t reserved_pages = 0, reserved_copies = 0;
         std::uint64_t ring_bytes = 0, occupied_bytes = 0;
+        std::uint32_t log_block = 0;
         // Live non-root shadows and nodes visited to count clipped ranges.
         std::uint64_t overlay_inodes = 0, range_nodes = 0;
         // Live or saved entries examined by listing and emptiness checks.

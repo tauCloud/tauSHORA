@@ -12,6 +12,38 @@ namespace tau::shora::test
 {
 namespace
 {
+void backing_blocks()
+{
+    namespace fs = std::filesystem;
+    temp_directory dir;
+    const auto root = dir.path.string();
+    const auto disk = dir.path / "disk";
+    const auto queue = disk / "queue";
+    fs::create_directories(queue);
+    fs::create_directories(disk / "part");
+    fs::create_directory_symlink(disk, dir.path / "8:0");
+    fs::create_directory_symlink(disk / "part", dir.path / "8:1");
+    std::ofstream(disk / "part/partition") << "1\n";
+    std::ofstream(queue / "logical_block_size") << "512\n";
+    check(backing_block_size(8, 0, root) == 4096, "logical sector selected without physical geometry");
+    std::ofstream(queue / "physical_block_size") << "4096\n";
+    check(backing_block_size(8, 1, root) == 4096, "512e partition");
+    std::ofstream(queue / "physical_block_size") << "512\n";
+    check(backing_block_size(8, 0, root) == 512 && backing_block_size(8, 1, root) == 512, "parent queue");
+    fs::create_directory_symlink(disk, dir.path / "0:1");
+    check(backing_block_size(0, 1, root) == 4096 && backing_block_size(8, 2, root) == 4096, "unknown storage");
+    const auto stacked = dir.path / "253:0";
+    fs::create_directories(stacked / "queue");
+    fs::create_directories(stacked / "slaves");
+    fs::create_directory_symlink(disk, stacked / "slaves/disk");
+    std::ofstream(stacked / "queue/physical_block_size") << "4096\n";
+    check(backing_block_size(253, 0, root) == 4096, "used a lower queue");
+    std::ofstream(stacked / "queue/physical_block_size") << "512\n";
+    check(backing_block_size(253, 0, root) == 512, "ignored stacked queue");
+    std::ofstream(queue / "physical_block_size") << "512x\n";
+    check(backing_block_size(8, 1, root) == 4096, "unrecognized physical geometry");
+}
+
 void transfer_limits(storage_device& device)
 {
     const byte_buffer bytes(2_MiB + 4_KiB, 19);
@@ -44,6 +76,7 @@ void transfer_limits(storage_device& device)
 
 void device_tests()
 {
+    backing_blocks();
     auto m = std::make_shared<media_image>("m", 128);
     auto s = std::make_shared<simulation_scheduler>();
     memory_device dev(m, s);

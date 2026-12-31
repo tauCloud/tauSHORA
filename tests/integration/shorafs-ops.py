@@ -80,13 +80,17 @@ def exercise(bindir, array_format, version, logged):
                 fs("log-create", log, 1 << 20)
             run("fs", "log-bind", "data", *logs, *files[1:], ok=False)
             assert snapshot() == before
-            assert fs("log-bind", "data", *logs, *files)["bound"]
+            run("fs", "log-bind", "data", "--log-block", 1024, *logs, *files, ok=False)
+            bound = fs("log-bind", "data", "--log-block", 512, *logs, *files)
+            assert bound["bound"] and bound["log_block"] == 512
+            run("fs", "log-bind", "data", "--log-block", 4096, *logs, *files, ok=False)
+            assert fs("log-bind", "data", *logs, *files)["log_block"] == 512
             (Path(root) / "block").write_bytes(bytes(4096))
             run("native-member-create", "spare", 1, 16, 32, 4096)
             bound = snapshot([*logs, "spare"])
             if logged:
                 flags = ["--write-log", logs[0], "--write-log", logs[1]]
-                assert b"format=3" in run("check", "data", *flags, *files, program="shorafs")
+                assert b"format=3, log_block=512" in run("check", "data", *flags, *files, program="shorafs")
                 for invalid in (flags[:2], flags[2:] + flags[:2], flags + flags[:2], [*flags, "--bounded"]):
                     run("check", "data", *invalid, *files, program="shorafs", ok=False)
                 for invalid in (["--stage", "scratch", 65536], ["--pipeline-writes"], ["--tier", "tier"],
@@ -111,8 +115,9 @@ def exercise(bindir, array_format, version, logged):
             assert not fs("log-detach", "data", *logs, *reversed(files))["bound"]
             assert fs("fsck", "data", *files) == clean
             fs("log-create", "single", 1 << 20)
-            for action in ("log-bind", "log-detach"):
-                assert fs(action, "data", "--single", "single", *files)["bound"] == (action == "log-bind")
+            bound = fs("log-bind", "data", "--log-block", 4096, "--single", "single", *files)
+            assert bound["bound"] and bound["log_block"] == 4096
+            assert not fs("log-detach", "data", "--single", "single", *files)["bound"]
             before = snapshot()
         if version == 4:
             fs("log-create", "refused", 1 << 20)

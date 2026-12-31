@@ -31,7 +31,8 @@ public:
         const zoned_file_set& members,
         const std::string& volume,
         const write_log::devices& logs,
-        mode layout = mode::mirror
+        mode layout = mode::mirror,
+        std::optional<std::uint32_t> log_block = {}
     );
     static void detach(const zoned_file_set& members, const std::string& volume, const write_log::devices& logs);
 
@@ -68,7 +69,8 @@ private:
         const zoned_file_set& members,
         const std::string& volume,
         const write_log::devices& logs,
-        bool binding
+        bool binding,
+        std::optional<std::uint32_t> log_block = {}
     );
 };
 } // namespace tau::shora

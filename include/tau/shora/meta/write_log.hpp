@@ -14,9 +14,13 @@ using digest = std::array<std::uint8_t, 32>;
 using devices = std::array<std::shared_ptr<storage_device>, 2>;
 
 inline constexpr std::size_t block_bytes = 4_KiB;
+inline constexpr std::uint32_t sector_bytes = 512;
 inline constexpr std::size_t max_segment_bytes = 8_MiB;
 inline constexpr std::size_t max_group_bytes = 2 * max_segment_bytes;
 inline constexpr std::size_t max_items = 4096;
+
+// Select once at format and retain in the binding, including for survivor reads.
+std::uint32_t frame_alignment(const devices& media, std::optional<std::uint32_t> requested = {});
 
 struct member
 {
@@ -33,6 +37,7 @@ struct binding
     std::uint32_t segment_bytes = max_segment_bytes;
     std::uint32_t legs = 2;
     std::array<member, 2> roster;
+    std::uint32_t alignment = block_bytes;
 };
 
 struct anchor
@@ -169,7 +174,7 @@ private:
     anchor visible_;
     std::vector<byte_buffer> pending_;
     // One entry per frame above F, including pending appends. Each
-    // occupies at least one block on media, even after a short release.
+    // occupies at least one alignment unit, even after a short release.
     std::deque<std::pair<anchor, digest>> retained_;
     bool verify_writes_, failed_ = false;
 

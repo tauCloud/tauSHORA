@@ -62,6 +62,13 @@ There is no log-device redundancy in that mode. The adapters check
 identities and locks. The operator must ensure physical independence,
 disjoint storage and exclusive access across hosts.
 
+Bind and logged `check` report `log_block` in bytes. Bind selects 512
+only if every leg reports 512-byte physical blocks. Unknown backing
+storage gets 4096. To override detection put `--log-block 512` or
+`--log-block 4096` immediately after the volume ID at bind. Forcing
+512 on storage that rewrites 4 KiB can damage an earlier synced frame
+on power loss. A leg's transfer alignment still applies.
+
 Finish all jobs, sync, unmount and stop other users first. Both
 transitions check the native media and the filesystem. After an
 interruption keep the array offline and repeat the same command with

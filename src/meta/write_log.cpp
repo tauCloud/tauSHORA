@@ -7,9 +7,41 @@
 
 namespace tau::shora::write_log
 {
+std::uint32_t frame_alignment(const devices& media, std::optional<std::uint32_t> requested)
+{
+    require(
+        !requested || *requested == sector_bytes || *requested == block_bytes,
+        errc::invalid,
+        "expected a log block of 512 or 4096 bytes"
+    );
+    auto alignment = requested.value_or(sector_bytes);
+    for (const auto& device : media)
+    {
+        if (!device)
+        {
+            continue;
+        }
+        if (!requested && device->physical_block_size() != sector_bytes)
+        {
+            alignment = block_bytes;
+        }
+        if (const auto* direct = dynamic_cast<const direct_access*>(device.get()))
+        {
+            const auto unit = direct->alignment();
+            require(unit && block_bytes % unit == 0, errc::unsupported, "unsupported log transfer alignment");
+            if (alignment % unit)
+            {
+                require(!requested, errc::invalid, "log block smaller than leg transfer alignment");
+                alignment = block_bytes;
+            }
+        }
+    }
+    return alignment;
+}
+
 namespace
 {
-namespace codec = format_v1;
+namespace codec = format_v2;
 
 void validate(const binding& config, const devices& media, bool survivor = false)
 {
@@ -19,6 +51,7 @@ void validate(const binding& config, const devices& media, bool survivor = false
         errc::invalid,
         "invalid log geometry"
     );
+    frame_alignment(media, config.alignment);
     require(
         config.array != uuid{} && config.filesystem != uuid{} && config.log_set != uuid{} && config.epoch != uuid{}
             && config.geometry != digest{} && !config.volume.empty() && config.volume.size() <= 256,
@@ -318,17 +351,26 @@ public:
 
 namespace
 {
-void install(const binding& config, mirror_io& io, const head& value, bool read_back, const inspection& current = {})
+void install(
+    const binding& config,
+    mirror_io& io,
+    const head& value,
+    bool read_back,
+    const inspection* current = nullptr
+)
 {
     for (std::uint32_t copy = 0; copy < 2; ++copy)
     {
         io.run(
             [&](storage_device& device, std::uint32_t leg)
             {
-                if (current.generations[leg][copy] != value.generation)
+                if (!current || current->generations[leg][copy] != value.generation)
                 {
                     auto bytes = codec::encode_head(config, value, leg, copy);
-                    device.write_fua(copy * block_bytes, bytes);
+                    // Format and repair the entire slot. In ordinary publication
+                    // only the final sector changes, including the full-slot CRC.
+                    const auto length = current || value.generation == 1 ? block_bytes : config.alignment;
+                    device.write_fua((copy + 1) * block_bytes - length, std::span(bytes).last(length));
                     if (read_back)
                     {
                         verify(device, copy * block_bytes, bytes);
@@ -396,7 +438,7 @@ writer::writer(
     // A previous process may have seen a failed FUA. Make the verified
     // image durable before relying on it during repair or segment reuse.
     io_->run([](storage_device& device, std::uint32_t) { device.flush(); });
-    install(config_, *io_, current.selected, true, current);
+    install(config_, *io_, current.selected, true, &current);
     head_ = current.selected;
     visible_ = head_.committed;
 }

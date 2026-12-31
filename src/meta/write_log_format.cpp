@@ -5,7 +5,7 @@
 #include <algorithm>
 #include <cstring>
 
-namespace tau::shora::write_log::format_v1
+namespace tau::shora::write_log::format_v2
 {
 namespace
 {
@@ -15,7 +15,8 @@ constexpr std::uint64_t segment_magic = 0x3147455342575354; // TSWBSEG1
 constexpr std::uint64_t pad_magic = 0x3144415042575354;     // TSWBPAD1
 constexpr std::uint64_t frame_magic = 0x314e585442575354;   // TSWBTXN1
 constexpr std::uint64_t end_magic = 0x31444e4542575354;     // TSWBEND1
-constexpr std::uint32_t version = 1;
+constexpr std::uint32_t version = 2;
+constexpr std::size_t mutable_offset = block_bytes - sector_bytes;
 constexpr std::size_t common_bytes = block_bytes - 28; // copy, ordinal, device UUID and CRC follow
 constexpr std::size_t header_bytes = 128, trailer_bytes = 52;
 
@@ -58,7 +59,7 @@ encoder immutable(const binding& config)
     e.bytes.reserve(block_bytes);
     e.u64(head_magic);
     e.u32(version);
-    e.u32(0);
+    e.u32(config.alignment);
     put(e, config.array);
     put(e, config.filesystem);
     put(e, config.log_set);
@@ -83,9 +84,13 @@ anchor read_anchor(decoder& d)
     return {d.u64(), d.u64(), read_digest(d)};
 }
 
-encoder common(const binding& config, const head& value)
+encoder common(const binding& config, const head& value, bool on_media)
 {
     auto e = immutable(config);
+    if (on_media)
+    {
+        e.bytes.resize(mutable_offset);
+    }
     e.u64(value.generation);
     put(e, value.previous);
     put_anchor(e, value.committed);
@@ -103,7 +108,8 @@ void check_anchor(const binding& config, const anchor& point)
     }
     auto within = point.end % config.segment_bytes;
     require(
-        point.end % block_bytes == 0 && within != block_bytes && point.lsn < point.end / block_bytes
+        point.end > block_bytes && point.end % config.alignment == 0 && (!within || within > block_bytes)
+            && point.lsn <= (point.end - block_bytes) / config.alignment
             && (point.end - 1) / config.segment_bytes < point.lsn,
         errc::corrupt,
         "invalid log anchor"
@@ -130,9 +136,40 @@ byte_buffer padding(std::size_t length)
     return seal(std::move(e), length);
 }
 
-std::uint64_t frame_size(std::uint64_t payload)
+std::uint64_t frame_size(const binding& config, std::uint64_t payload)
 {
-    return (header_bytes + payload + trailer_bytes + block_bytes - 1) / block_bytes * block_bytes;
+    const auto unit = config.alignment;
+    return (header_bytes + payload + trailer_bytes + unit - 1) / unit * unit;
+}
+
+struct layout
+{
+    std::uint64_t payload, length, skip, position, end;
+};
+
+layout measure(const binding& config, std::uint64_t previous, std::span<const item> items)
+{
+    std::size_t payload = 0;
+    for (const auto& value : items)
+    {
+        require(value.bytes.size() <= config.segment_bytes, errc::no_space, "log item too large");
+        payload += 8 + value.bytes.size() + (value.type == item_type::page ? 36 : 0);
+        require(
+            frame_size(config, payload) <= config.segment_bytes - block_bytes,
+            errc::no_space,
+            "log frame too large"
+        );
+    }
+    auto length = frame_size(config, payload);
+    auto remaining = config.segment_bytes - previous % config.segment_bytes;
+    auto skip = length > remaining ? remaining : 0;
+    auto position = checked_add(previous, skip);
+    bool starts_segment = position % config.segment_bytes == 0;
+    if (starts_segment)
+    {
+        position = checked_add(position, block_bytes);
+    }
+    return {payload, length, skip, position, checked_add(position, length)};
 }
 
 struct frame_fields
@@ -263,7 +300,7 @@ frame_fields parse_header(const binding& config, const anchor& previous, std::ui
     frame_fields fields{type, d.u32(), d.u32(), d.u32()};
     require(
         type >= operation::write && type <= operation::carry && fields.count > 0 && fields.count <= max_items
-            && fields.count <= fields.payload / 8 && fields.length == frame_size(fields.payload)
+            && fields.count <= fields.payload / 8 && fields.length == frame_size(config, fields.payload)
             && fields.length <= config.segment_bytes - position % config.segment_bytes
             && std::ranges::equal(block.first(header_bytes), frame_header(config, previous, position, fields)),
         errc::corrupt,
@@ -317,19 +354,18 @@ anchor read_frame(segment_reader& input, const anchor& previous, digest& header_
 {
     const auto& config = input.config;
     auto position = previous.end;
-    auto block = input.peek(position, block_bytes);
     std::size_t skip = 0;
-    if (position % config.segment_bytes && decoder{block}.u64() == pad_magic)
+    if (position % config.segment_bytes && decoder{input.peek(position, config.alignment)}.u64() == pad_magic)
     {
         skip = config.segment_bytes - position % config.segment_bytes;
         require(skip < input.end - position, errc::corrupt, "log padding reaches head");
         require(std::ranges::equal(input.peek(position, skip), padding(skip)), errc::corrupt, "log padding");
         input.consume(skip);
         position += skip;
-        block = input.peek(position, block_bytes);
     }
     if (position % config.segment_bytes == 0)
     {
+        const auto block = input.peek(position, block_bytes);
         const auto segment = position / config.segment_bytes;
         require(
             std::ranges::equal(block, segment_header(config, segment, previous)),
@@ -339,9 +375,8 @@ anchor read_frame(segment_reader& input, const anchor& previous, digest& header_
         header_hash = sha256({block});
         input.consume(block_bytes);
         position += block_bytes;
-        block = input.peek(position, block_bytes);
     }
-    const auto fields = parse_header(config, previous, position, block);
+    const auto fields = parse_header(config, previous, position, input.peek(position, config.alignment));
     require(fields.length > skip, errc::corrupt, "unnecessary log padding");
     const auto frame = input.peek(position, fields.length);
     input.consume(fields.length);
@@ -378,12 +413,12 @@ anchor genesis(const binding& config)
 
 digest common_digest(const binding& config, const head& value)
 {
-    return sha256({common(config, value).bytes});
+    return sha256({common(config, value, false).bytes});
 }
 
 byte_buffer encode_head(const binding& config, const head& value, std::uint32_t leg, std::uint32_t copy)
 {
-    auto e = common(config, value);
+    auto e = common(config, value, true);
     e.bytes.resize(common_bytes);
     e.u32(copy);
     e.u32(leg);
@@ -391,7 +426,7 @@ byte_buffer encode_head(const binding& config, const head& value, std::uint32_t 
     return seal(std::move(e), block_bytes);
 }
 
-std::optional<head> decode_head(const binding& config, const byte_buffer& block, std::uint32_t leg, std::uint32_t copy)
+std::optional<std::uint32_t> head_alignment(const byte_buffer& block)
 {
     require(block.size() == block_bytes, errc::io, "short log head read");
     if (!intact(block))
@@ -400,7 +435,21 @@ std::optional<head> decode_head(const binding& config, const byte_buffer& block,
     }
     // A checksum-valid block is evidence, even if it names another
     // binding or a version this reader does not understand.
-    decoder d{block, immutable(config).bytes.size()};
+    decoder d{block};
+    require(d.u64() == head_magic, errc::corrupt, "wrong log head magic");
+    require(d.u32() == version, errc::unsupported, "unsupported write log version (expected 2)");
+    const auto unit = d.u32();
+    require(unit == sector_bytes || unit == block_bytes, errc::corrupt, "invalid log block size");
+    return unit;
+}
+
+std::optional<head> decode_head(const binding& config, const byte_buffer& block, std::uint32_t leg, std::uint32_t copy)
+{
+    if (!head_alignment(block))
+    {
+        return {};
+    }
+    decoder d{block, mutable_offset};
     head result{d.u64(), read_digest(d), read_anchor(d), read_anchor(d), read_digest(d)};
     require(block == encode_head(config, result, leg, copy), errc::corrupt, "wrong log binding or head format");
     const auto& f = result.floor;
@@ -432,6 +481,11 @@ byte_buffer read_exact(const storage_device& device, std::uint64_t offset, std::
     return data;
 }
 
+std::uint64_t frame_end(const binding& config, std::uint64_t previous, std::span<const item> items)
+{
+    return measure(config, previous, items).end;
+}
+
 anchor encode(
     const binding& config,
     const head& durable,
@@ -449,24 +503,12 @@ anchor encode(
         errc::invalid,
         "invalid log transaction"
     );
-    std::size_t payload = 0;
     for (const auto& value : items)
     {
         check_item(type, value, lsn, errc::invalid);
-        require(value.bytes.size() <= config.segment_bytes, errc::no_space, "log item too large");
-        payload += 8 + value.bytes.size() + (value.type == item_type::page ? 36 : 0);
-        require(frame_size(payload) <= config.segment_bytes - block_bytes, errc::no_space, "log frame too large");
     }
-    auto length = frame_size(payload);
-    auto remaining = config.segment_bytes - previous.end % config.segment_bytes;
-    auto skip = length > remaining ? remaining : 0;
-    auto position = checked_add(previous.end, skip);
-    bool starts_segment = position % config.segment_bytes == 0;
-    if (starts_segment)
-    {
-        position = checked_add(position, block_bytes);
-    }
-    auto end = checked_add(position, length);
+    const auto [payload, length, skip, position, end] = measure(config, previous.end, items);
+    const bool starts_segment = position % config.segment_bytes == block_bytes;
     // Charge the entire slot containing F. Even the tail PAD there is
     // part of the chain up to the first frame in the following segment.
     require(
@@ -615,4 +657,4 @@ void scan(
         point = read_frame(input, point, header_hash, point.lsn >= points.applied.lsn ? visit : skip);
     }
 }
-} // namespace tau::shora::write_log::format_v1
+} // namespace tau::shora::write_log::format_v2

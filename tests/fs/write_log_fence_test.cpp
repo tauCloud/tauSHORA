@@ -1,3 +1,4 @@
+#include <tau/shora/fs/logged_session.hpp>
 #include <tau/shora/fs/shora_fs.hpp>
 #include <tau/shora/fs/write_log_fence.hpp>
 #include "../support/cases.hpp"
@@ -282,6 +283,37 @@ void write_log_fence_tests()
     {
         rejects([&] { bind_log(rig, logs); });
         return;
+    }
+    for (const auto physical : {512U, 4096U})
+    {
+        auto base = fresh();
+        populate(base);
+        auto pair = log_set(base, true);
+        pair.legs[1] = std::make_shared<memory_device>(
+            std::make_shared<media_image>("log-1", 32_KiB),
+            base.metadata.scheduler,
+            physical
+        );
+        const auto media = pair.devices();
+        const auto group = members(base);
+        check(wl::frame_alignment(media) == physical, "ignored physical block on second leg");
+        const auto requested = physical == 512 ? 4096U : 512U;
+        auto bind = [&](std::uint32_t block) { return fence::bind(group, "vol", media, fence::mode::mirror, block); };
+        rejects([&] { bind(1024); });
+        check(bind(requested).alignment == requested, "ignored explicit log block");
+        rejects([&] { bind(physical); });
+        check(bind_log(base, pair).alignment == requested, "retry changed log block");
+        {
+            // A used log keeps a receipt on detach. The retry below then
+            // has only the heads to tell which layout was bound.
+            logged_session fs(group, "vol", media, logged_session::mode::writable);
+            fs.set_attributes(2, {});
+            fs.drain();
+        }
+        detach(base, pair);
+        detach(base, pair);
+        const log_set automatic(base, true);
+        check(bind_log(base, automatic).alignment == 512, "missed automatic compact layout");
     }
     for (bool legacy : {false, true})
     {

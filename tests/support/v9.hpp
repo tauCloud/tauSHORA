@@ -245,6 +245,11 @@ public:
         return image_->bytes;
     }
 
+    std::uint32_t physical_block_size() const override
+    {
+        return 512;
+    }
+
     std::optional<fault_plan> begin(const std::string& operation) const
     {
         auto fault = scheduler_->next(identity() + operation);

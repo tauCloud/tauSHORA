@@ -31,7 +31,7 @@ PAGE = 4096
 
 
 @contextmanager
-def volume(binary, legs=2, size=4 << 20, layout=None, large=False, unit=64, dirty=False):
+def volume(binary, legs=2, size=4 << 20, layout=None, large=False, unit=64, dirty=False, log_block=512):
     with tempfile.TemporaryDirectory(prefix="shorafs-log-") as tmp:
         members = [Path(tmp) / name for name in "abcd"]
         cli = binary / "shora"
@@ -56,7 +56,7 @@ def volume(binary, legs=2, size=4 << 20, layout=None, large=False, unit=64, dirt
         call(cli, "native-volume-create", "files", volume_zones, *members)
         arena = [] if layout else ["--metadata-pages", pages]
         call(binary / "shorafs", "mkfs", "files", "--format", 3, *arena, *members)
-        logs = bind_log(cli, members, 3, bool(legs), size=size, legs=legs)
+        logs = bind_log(cli, members, 3, bool(legs), size=size, legs=legs, log_block=log_block)
 
         @contextmanager
         def mount(*opts, kernel=False, instrumented=False, **kwargs):
@@ -577,13 +577,73 @@ def credits():
               f"one batch, {barriers} delayed barriers, {elapsed:.3f}s", flush=True)
 
 
-def segment():
+def packed(log_block):
+    """Keep the synced suffix below the cold target and inside one segment."""
+    rng = Random(args.seed)
+    expected = bytearray(41 * PAGE)
+    positions = rng.sample(range(41), 41)
+    with volume(args.bindir, log_block=log_block) as (mount, member, detach):
+        path = member.parent / "mnt" / "file"
+        with mount("--workers", "8", kernel=args.mounted, **({} if args.mounted else {"crash": True})) as client:
+            if args.mounted:
+                handle = path.open("xb", buffering=0)
+            else:
+                file = create(client)
+                handle = nullcontext()
+
+            def occupied():
+                if not args.mounted:
+                    return log_stats(client, file)[3]
+                stats = subprocess.check_output([args.bindir / "shorafs", "cache", "stats", path])
+                return json.loads(stats)["log_occupied_bytes"]
+
+            with handle as stream, ThreadPoolExecutor(32) as pool:
+                for depth in (1, 8, 32):
+                    before = occupied()
+                    batch = [(positions.pop() * PAGE, rng.randbytes(PAGE)) for _ in range(depth)]
+                    for pos, data in batch:
+                        expected[pos:pos+PAGE] = data
+                    if args.mounted:
+                        jobs = [pool.submit(os.pwrite, stream.fileno(), data, pos) for pos, data in batch]
+                        require(all(job.result() == PAGE for job in jobs), "short mounted write")
+                        os.fsync(stream.fileno())
+                    else:
+                        pending = {write(client, file, pos, data, wait=False) for pos, data in batch}
+                        while pending:
+                            length, code, seq, count = unpack_from("IiQI", client.receive())
+                            require((length, code, count) == (24, 0, PAGE), "bad page reply")
+                            pending.remove(seq)
+                        sync(client, file)
+                    used = occupied() - before
+                    require(used == depth * (PAGE + log_block), ("wrong ring charge", depth, used))
+            if args.mounted:
+                client.kill()
+                client.wait(timeout=30)
+
+        def verify(option):
+            with mount(option, kernel=args.mounted) as client:
+                if args.mounted:
+                    require(path.read_bytes() == expected, ("wrong synced prefix", option))
+                else:
+                    compare(client, opened(client), expected)
+
+        verify("--read-only")
+        verify("--drain-log")
+        detach()
+        verify("--read-only")
+    print(f"PASS mirrored {PAGE + log_block}-byte frames at depths 1, 8 and 32, crash, replay and detach", flush=True)
+
+
+def segment(log_block):
     """The first 64 pages retire half a segment. Only the next 64 free space."""
-    # Two heads and four segments. Header and create leave exactly 128
-    # two-block frames in the first. The others each have a spare block.
-    with volume(args.bindir, 1, (2 + 4 * 258) * PAGE) as (mount, member, detach):
+    # A page of creates and a header leave exactly 128 frames. The other
+    # three segments have a spare page each.
+    size = 2 * PAGE + 4 * (2 * PAGE + 128 * (PAGE + log_block))
+    with volume(args.bindir, 1, size, log_block=log_block) as (mount, member, detach):
         with mount("--drain-log") as send:
             create(send)
+            for i in range(PAGE // log_block - 1):
+                create(send, f"other{i}".encode())
         parent, child = socket.socketpair()
         parent.settimeout(60)
         link = member.with_name("slow-member")
@@ -613,7 +673,7 @@ def segment():
         with mount("--drain-log") as send:
             compare(send, opened(send), expected)
         detach()
-        print(f"PASS one segment, two batches, {barriers} delayed barriers, {elapsed:.3f}s", flush=True)
+        print(f"PASS block {log_block}, one segment, two batches, {barriers} delayed barriers, {elapsed:.3f}s", flush=True)
 
 
 def pressure():
@@ -1398,9 +1458,9 @@ if __name__ == "__main__":
     parser.add_argument("--wait-trace", type=Path, help="write per-request waits for --delayed to CSV")
     parser.add_argument("--hold", action="store_true", help="hold the first barrier through all 40 replies")
     parser.add_argument("--buffered", action="store_true")
-    parser.add_argument("--mounted", action="store_true", help="use a real mount for --buffered or --case first/remap/dirty/slices")
+    parser.add_argument("--mounted", action="store_true", help="use a real mount for --buffered or --case first/remap/dirty/slices/packed")
     parser.add_argument("--bench", action="store_true")
-    parser.add_argument("--case", choices=("remap", "first", "dirty", "slices", "stream", "latency", "namespace", "background_commit", "groups", "overlap", "backlog", "crashes", "credits", "segment", "pressure", "layouts"))
+    parser.add_argument("--case", choices=("packed", "remap", "first", "dirty", "slices", "stream", "latency", "namespace", "background_commit", "groups", "overlap", "backlog", "crashes", "credits", "segment", "pressure", "layouts"))
     parser.add_argument("--seed", type=int, default=4701)
     parser.add_argument("--cuts", type=int, default=6)
     parser.add_argument("--rounds", type=int, default=3)
@@ -1411,8 +1471,8 @@ if __name__ == "__main__":
     args.bindir = args.bindir.resolve()
     if args.mounted and args.case == "remap" and args.bench:
         parser.error("remap timing requires the packet transport")
-    if args.mounted and not args.buffered and args.case not in ("first", "remap", "dirty", "slices"):
-        parser.error("--mounted requires --buffered or --case first/remap/dirty/slices")
+    if args.mounted and not args.buffered and args.case not in ("first", "remap", "dirty", "slices", "packed"):
+        parser.error("--mounted requires --buffered or --case first/remap/dirty/slices/packed")
     if args.buffered:
         drain = "" if args.mounted else " drain_cpu_us"
         print(f"trial legs depth bytes ops wall_us cpu_us sync_cpu_us{drain} retries background batches pages copies")
@@ -1441,6 +1501,10 @@ if __name__ == "__main__":
     elif args.case == "latency":
         latency()
     else:
-        for test in (stream, namespace, background_commit, groups, overlap, backlog, crashes, credits, segment, pressure, layouts):
+        for test in (stream, namespace, background_commit, groups, overlap, backlog, crashes, credits, packed, segment, pressure, layouts):
             if not args.case or args.case == test.__name__:
-                test()
+                if test in (packed, segment):
+                    for block in (512, 4096):
+                        test(block)
+                else:
+                    test()
