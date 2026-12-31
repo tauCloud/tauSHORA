@@ -229,8 +229,8 @@ logged_session::logged_session(
     }
     if (access == mode::writable)
     {
-        // Let smaller appends share a full native request.
-        s.array->options_.zone_batch_bytes = direct_limit;
+        // Match the largest Format 3 append group, including writes queued behind an install.
+        s.array->options_.zone_batch_bytes = 8_MiB;
         // An unaligned page can span two proof intervals.
         s.array->enable_logged_reads(2 * shora_fs::region_size);
     }
@@ -685,7 +685,8 @@ bool logged_session::needs_service(std::size_t cold_pages) const
     {
         return false;
     }
-    return view.referenced >= reference_limit / 2 || pressure_percent() >= (s.ring_bytes >= 8_MiB ? 50U : 70U)
+    return view.referenced + reference_headroom >= view.reference_limit()
+           || pressure_percent() >= (s.ring_bytes >= 8_MiB ? 50U : 70U)
            || (s.dirty_bytes - s.retained_bytes) / page >= cold_pages || view.low_credits()
            || (view.records.size() >= step_frames && !view.records.front().ino);
 }
@@ -1375,7 +1376,8 @@ dirty_set::pack logged_session::state::select(std::size_t budget, bool force, bo
     turn.sort_writes = false;
     turn.drain = force || pressure;
     turn.clock_uncertain = turn.now_ms < last_ms;
-    turn.sweep = referenced >= reference_limit / 2 || !dirty || (!records.front().ino && records.size() >= step_frames);
+    turn.sweep = referenced + reference_headroom >= reference_limit() || !dirty
+                 || (!records.front().ino && records.size() >= step_frames);
     // Look ahead for colder neighbours only while their copies are
     // funded. On a full ring a single indivisible frame may exceed the
     // budget. Its other survivors have their own reserved copy slots.
@@ -1388,16 +1390,17 @@ dirty_set::pack logged_session::state::select(std::size_t budget, bool force, bo
         const auto frames = std::max(step_frames, turn.max_pages);
         std::size_t images = 0;
         edit_size width;
-        // A segment of one-block namespace edits can otherwise need
-        // sixteen member checkpoints before the first byte is reusable.
+        // One-block namespace edits and aligned references can each
+        // fill a segment without spending the inline image budget.
         bool names_only = true;
+        bool references_only = true;
         bool contiguous = index.high == index.slots - capacity_slots && !index.orphans;
-        // A trial may exceed the pessimistic bound only for images
-        // of already linked files, with no namespace or clipping edits.
+        // A trial can check the exact paths for an already linked
+        // file. Keep namespace and clipping edits out of the trial.
         bool data_only = trial && !index.orphans;
         speculative = false;
         std::set<std::uint64_t> files;
-        const auto limit = std::max(frames, namespace_frames);
+        const auto limit = std::max(frames, segment_frames);
         for (const auto& entry : records | std::views::take(limit))
         {
             // Also bound the namespace switch under the guard.
@@ -1407,9 +1410,10 @@ dirty_set::pack logged_session::state::select(std::size_t budget, bool force, bo
                 break;
             }
             names_only &= !entry.ino;
-            data_only &= entry.ino && !entry.slots && !entry.previous.empty();
+            references_only &= entry.direct_pages && entry.previous.empty();
+            data_only &= entry.ino && (referenced ? references_only : !entry.slots && !entry.previous.empty());
             images += entry.previous.size();
-            if (through - space.applied >= (names_only ? namespace_frames : frames)
+            if (through - space.applied >= (names_only || references_only ? segment_frames : frames)
                 || images > std::max(step_frames * (step_copies + 1), frames + step_copies))
             {
                 break;
@@ -1589,7 +1593,9 @@ logged_session::drain_result logged_session::state::drain(
     {
         budget = std::min<std::size_t>(budget, 512);
     }
-    bool trial = guard && budget >= batch_pages && !referenced;
+    // A pure reference trial packs no images and needs no copies.
+    // A short ticket falls back to the conservative frame bounds.
+    bool trial = guard && budget >= batch_pages && (!referenced || !heat->size());
     try
     {
         // Recovery has its own work even with an empty log. Do not
@@ -2223,7 +2229,7 @@ void logged_session::state::admit(
     );
     if (writer)
     {
-        require(referenced + entry.direct_pages <= reference_limit, errc::no_space, "reference window full");
+        require(referenced + entry.direct_pages <= reference_limit(), errc::no_space, "reference window full");
         const auto needed = pages + entry.direct_pages;
         require(!needed || space.free_pages >= needed + soft_reserve, errc::no_space, "reserved GC space");
         fund(frame.size() - 1);

@@ -31,7 +31,7 @@ inline std::uint64_t frame_limit(const wl::binding& config)
 // 17 zone spans and a running CRC for every page of a 1 MiB request.
 constexpr std::size_t direct_limit = 1_MiB;
 constexpr std::size_t direct_spans = 17;
-constexpr std::size_t reference_limit = 128_MiB / page;
+constexpr std::size_t reference_headroom = 64_MiB / page;
 constexpr std::size_t step_frames = 128;
 constexpr std::size_t max_install_pages = 32_MiB / page;
 
@@ -39,7 +39,7 @@ struct short_ticket
 {
 };
 
-constexpr std::size_t namespace_frames = wl::max_segment_bytes / page;
+constexpr std::size_t segment_frames = wl::max_segment_bytes / page;
 // A new mapping cannot split an old run. Even extending a migrated
 // 1 MiB predecessor can add at most two missing proof records.
 constexpr unsigned new_slots = 3, rewrite_slots = 25;
@@ -150,6 +150,13 @@ struct logged_session::state
     wl::devices logs;
     std::uint64_t destination = 0, span_pages = 0, ticket_pages = 0, packed = 0;
     std::uint64_t soft_reserve = 0, zone_pages = 0;
+
+    // Keep the small-ring allowance and cap the number of page
+    // references, including hidden versions, on larger rings.
+    std::uint64_t reference_limit() const
+    {
+        return std::clamp<std::uint64_t>(config.segment_bytes * config.segments / page, 128_MiB / page, 2_GiB / page);
+    }
 
     std::uint64_t referenced = 0;
     bool pending_data = false;

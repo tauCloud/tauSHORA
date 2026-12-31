@@ -217,6 +217,44 @@ storage, 100 samples with one leg gave median / p99 of 610 / 3,055 ms
 before and 427 / 1,322 ms after. The packet harness uses the maximum
 as p99 at this count. These runs do not predict device latency.
 
+## Timed streams
+
+Run [`shora_fs_log_stream 32768`](../benchmarks/shorafs-log-stream.cpp)
+with `--benchmarks=y`. The sequencer serves a FIFO of 16 one-MiB
+requests, replacing each on completion. One worker turn can accept
+another 16 behind its frozen pack. Submit member I/O inline because
+the timing model starts a new phase on each decrease in member index.
+Rates include final sync. Virtual time excludes CPU, kernel writeback,
+FUSE and stage scratch latency.
+
+Four serial disks in parallel, RAID10, 64 KiB units, 256 MiB zones,
+130 logical zones. Each disk costs 0.1 ms per command, 250 MiB/s,
+10 ms per seek, 14 ms per dirty flush or FUA and an assumed 8.33 ms
+extra per zone command. The adapter advertises 16 MiB runs and counts
+an extra REPORT per write run. One 4 GiB log leg costs 2 GiB/s and
+50 µs per barrier. Counts sum all members before block-layer splitting.
+
+| 32 GiB stream | MiB/s | Mean data write | Commands/MiB | Flushes/MiB | Write p50/p99/max, ms |
+|---|---:|---:|---:|---:|---:|
+| Stage | 489.8 | 4 MiB | 1.023 | 0.00049 | 32.4/32.6/443.2 |
+| Logged direct or buffered at `2ddcde9` | 72.3 | 512 KiB | 16.930 | 0.12512 | 171.7/353.6/353.7 |
+| Logged direct or buffered | 466.7 | 4 MiB | 1.052 | 0.00415 | 32.4/58.7/251.8 |
+
+In 4 GiB, raising only the native batch from 1 to 8 MiB took the
+logged rate from 72.2 to 160.9 MiB/s. Retaining the band between
+batches reached 189.7. All three issued 516 flushes and 516 FUAs in
+64 installation turns plus final sync. The larger reference window
+and edit took two turns, 24 flushes and 24 FUAs at 458.5 MiB/s.
+No direct request retried in these FIFO runs. Removing the extra zone
+command cost gave 180.9 MiB/s before and 459.4 MiB/s after.
+
+With a 4 KiB O_DSYNC on another file every 16 completions, 32 GiB
+gave 102.5 MiB/s. Stream p50/p99/max was 150.3/359.4/373.6 ms.
+O_DSYNC covered new references and took 107.9/121.9/132.1 ms.
+A subsequent inline-only sync took 169 µs with no member command.
+Use `python3 tests/integration/shorafs-log-stream.py BINDIR --mib 4096`
+for mounted file members, a concurrent sync writer and remount checks.
+
 ## Cost of one edit
 
 Two-member v9 mirror, 4 KiB stripes, one log leg. Force 1, 1, 8, 32

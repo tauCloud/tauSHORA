@@ -732,12 +732,14 @@ square of excess percentage points, up to 1.8 ms. Release the mutex
 while waiting and wake on retirement. Hard admission still applies.
 The periodic poll still commits pending writes and checks deadlines.
 During a stream defer idle polls for 200 ms following a write.
-Barriers, credit waits and pressure, including 64 MiB of referenced
-pages, bypass that delay.
+Barriers, credit waits and pressure, including the last 64 MiB of
+reference space, bypass that delay.
 Force placement when outstanding charges leave fewer than 17 pages
 or 425 slots. One worker calls `background_step`. With references
-outstanding limit the inline budget to 512 pages and skip trials.
-At half the reference window allow a sweep even without a cold batch.
+outstanding limit the inline budget to 512 pages. With no inline
+images, a prefix of up to 2,048 aligned reference frames can try the
+exact index edit. Fall back to conservative bounds on a short ticket.
+In the last 64 MiB allow a sweep even without a cold batch.
 Move retained images forward and install surviving references without
 appending their data again.
 
@@ -926,10 +928,13 @@ The sequencer reserves the log frame in memory and excludes competing
 admissions through native submission. A staged write is visible in the
 native FIFO before its submitting thread drives member completions
 outside the request mutex. New requests may submit during completion.
-Zone boundaries use the synchronous native wrapper. The session bounds
-uninstalled references at 128 MiB and 17 spans per request. It excludes
-collection while any records remain and holds band pins for references,
-including hidden versions. Only inline images can be carried forward.
+Zone boundaries use the synchronous native wrapper. The native FIFO
+groups up to 8 MiB and can [defer CLOSE](../shorafs-band-close.md)
+between batches. Allow up to 17 spans per request. Bound uninstalled
+references by the usable ring size, with a minimum of 128 MiB and a
+maximum of 2 GiB of referenced data. The session excludes collection
+while any records remain and holds band pins for references, including
+hidden versions. Only inline images can be carried forward.
 
 During a background checkpoint reserve up to 16 MiB of the same zone
 immediately after the frozen pack. A speculative edit can open this

@@ -763,11 +763,11 @@ bool stripe_array::try_submit_write(
         // Only the submitted bytes count toward the minimum. A tail
         // from a previous ticket cannot qualify a short staging pack.
         const bool packed_stripe = update && update->packed_writeback && bytes.size() >= stripe_size;
+        const bool pipeline =
+            update && update->defer_band_close && update->pipeline && (bytes.size() >= max_io || packed_stripe);
         t->defer_close =
-            update && update->defer_band_close && update->pipeline && lease && !fua
-            && verification == stripe_verification::on_read && !per_request_durability
-            && format_version_ == native_format_version_v9 && (bytes.size() >= max_io || packed_stripe) && !rebuild_
-            && !maintenance_
+            (pipeline || (checkpoint_only_ && batch)) && lease && !fua && verification == stripe_verification::on_read
+            && !per_request_durability && format_version_ == native_format_version_v9 && !rebuild_ && !maintenance_
             && std::ranges::count_if(volume_leases_, [](const auto& entry) { return !entry.second.expired(); }) == 1
             && (!geometry_.max_open || journal_.logical_max_open < geometry_.max_open)
             && (!geometry_.max_active || journal_.logical_max_active < geometry_.max_active);
@@ -1109,6 +1109,16 @@ bool stripe_array::try_submit_write(
                 }
                 save_tail(b->tail);
                 b->state_after = t->state_after;
+                // Logged appends have one leased stream. Its staged
+                // successor now owns the CLOSE, even if a barrier
+                // forces the batch before it fills.
+                b->defer_close = t->defer_close && b->verification == stripe_verification::on_read
+                                 && b->sums.size() * stripe_size >= max_io;
+                if (handoff.owns_lock())
+                {
+                    sync_->retained = no_band;
+                    handoff.unlock();
+                }
                 if (verification == stripe_verification::on_commit)
                 {
                     b->verification = verification;

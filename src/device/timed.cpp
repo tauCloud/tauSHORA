@@ -1,6 +1,7 @@
 #include <tau/shora/device/timed_device.hpp>
 
 #include <algorithm>
+#include <bit>
 
 namespace tau::shora
 {
@@ -52,6 +53,12 @@ timing_model::timing_model(std::uint32_t members, timing_parameters parameters)
     , disks_(members)
 {
     require(members > 0 && members <= 64, errc::bounds, "timing model needs 1 to 64 members");
+    require(
+        std::has_single_bit(parameters.queued_write_bytes) && parameters.queued_write_bytes >= member_transfer
+            && parameters.queued_write_bytes <= max_member_run,
+        errc::bounds,
+        "invalid queued write size"
+    );
     require(parameters.transfer_bytes_per_second > 0, errc::invalid, "timing model needs a transfer rate");
 }
 
@@ -161,6 +168,7 @@ void timing_model::issue(std::uint32_t member, command kind, region where, std::
             break;
         case command::zone_management:
             ++c.zone_commands;
+            service = checked_add(service, parameters_.zone_management_ns);
             break;
         case command::zone_report:
             ++c.drive_zone_reports;

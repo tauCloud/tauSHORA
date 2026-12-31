@@ -38,9 +38,11 @@ For damaged native replicas, unmount and use
 
 [Writes over 64 KiB](rfcs/0047-durable-write-back-log.md#large-writes)
 append whole pages to the array. The log holds references and any
-partial edge pages. Request size is negotiated up to 1 MiB. With
-`--kernel-cache`, consecutive smaller buffered appends can share a
-native batch. Small overwrites stay in the log. A sync covering new
+partial edge pages. Request size is negotiated up to 1 MiB. Consecutive
+writes can share an 8 MiB native batch, including smaller buffered
+appends with `--kernel-cache`.
+See the [timed comparison](shorafs-logged.md#timed-streams).
+Small overwrites stay in the log. A sync covering new
 references waits for the array flush before committing on every leg.
 This can include a sync on another file.
 
@@ -54,8 +56,10 @@ The worker can retain rewritten pages for up to 30 minutes, with a
 at least 8 MiB cleaning starts at 50% occupancy. Above 70% the mount
 paces writes, up to 1.8 ms before credit admission. Requests continue
 during background HDD checkpoints. With references outstanding, a turn
-packs at most 512 inline pages. At 64 MiB of references the worker
-can install mappings alone, retaining hot pages. During a checkpoint
+packs at most 512 inline pages. The reference limit counts data bytes,
+including superseded versions. It scales with usable ring size from
+128 MiB to 2 GiB. With 64 MiB left the worker can install mappings
+alone, retaining hot pages. During a checkpoint
 up to 16 MiB of direct writes can queue behind its pack in the same
 zone. A full queue or a zone boundary can still cost a worker turn.
 The backlog can span zones. A

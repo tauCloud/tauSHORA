@@ -43,9 +43,10 @@ struct images
         bool orphan = false,
         std::uint32_t unit = 0,
         unsigned files = 0,
-        unsigned indexes = 0
+        unsigned indexes = 0,
+        std::uint32_t open = 2
     )
-        : rig(config, 7, capacity > 2048 ? 256_MiB : 16_MiB, {sector, std::bit_ceil(capacity), capacity, 2, active})
+        : rig(config, 7, capacity > 2048 ? 256_MiB : 16_MiB, {sector, std::bit_ceil(capacity), capacity, open, active})
     {
         {
             auto array = rig.create(5, unit ? unit : sector);
@@ -3860,6 +3861,13 @@ void direct_overlap()
     session fs(disk.members(), "vol", disk.devices(), mode::writable);
     fs.enable_pipeline(mutex);
     const auto ino = fs.create("stream").ino;
+    // The eighth request closes the native batch. A ninth can
+    // enter the next batch while the first member write is blocked.
+    for (unsigned i = 0; i < 7; ++i)
+    {
+        const std::scoped_lock lock(mutex);
+        fs.append(ino, byte_buffer(1_MiB));
+    }
     const auto before = fs.stats().visible;
     std::promise<void> entered;
     std::promise<void> release;
@@ -3907,11 +3915,11 @@ void direct_overlap()
     syncing.get_future().wait();
     const auto blocked = barrier.wait_for(10ms) == std::future_status::timeout;
     release.set_value();
-    check(a.get() == 0 && b.get() == 1_MiB && overlapped && !stalled, "serialized native writes");
+    check(a.get() == 7_MiB && b.get() == 8_MiB && overlapped && !stalled, "serialized native writes");
     barrier.get();
     check(blocked && fs.stats().committed == before + 2, "sync passed an unfinished batch");
     lane->before_write = {};
-    check(fs.read(ino, 1_MiB - 1, 2) == byte_buffer({23, 45}), "wrong append order");
+    check(fs.read(ino, 8_MiB - 1, 2) == byte_buffer({23, 45}), "wrong append order");
     fs.drain();
 }
 
@@ -3946,6 +3954,56 @@ void direct_orphan()
         const auto before = fs.stats().free_pages;
         check(fs.collect() && fs.stats().free_pages > before, "orphaned zone unavailable");
         check(fs.read(2, 4096, 1) == byte_buffer{77}, "collection lost base");
+    }
+}
+
+void direct_close()
+{
+    // Four open slots leave the recovery margin needed for retention.
+    const images base(false, 1_MiB, 4096, {raid_layout::raid10, 4}, 4096, 256, 4, 0, false, 64_KiB, 0, 0, 4);
+    const byte_buffer data(1_MiB, 37);
+    for (auto fault : {fault_kind::crash_before, fault_kind::crash_after, fault_kind::io_error})
+    {
+        images live(base, policy::drop_all);
+        session fs(live.members(), "vol", live.devices(), mode::writable);
+        auto& scheduler = *live.rig.metadata.scheduler;
+        for (unsigned i = 0; i < 16; ++i)
+        {
+            fs.write(2, i * 1_MiB, data);
+            if (i == 7 || i == 8)
+            {
+                // Cut on either side of handing the CLOSE to an
+                // incomplete successor. Neither batch has a log body.
+                images cold(live, policy::persist_all);
+                const session reader(cold.members(), "vol", cold.devices(), mode::read_only);
+                check(reader.read(2, 4096, 1) == byte_buffer{77}, "uncommitted batch visible");
+            }
+        }
+        const auto first = scheduler.events;
+        scheduler.plan = fault_plan{first + 2, fault};
+        if (fault == fault_kind::io_error)
+        {
+            fails(errc::io, [&] { fs.sync(); });
+            fails(errc::io, [&] { fs.sync(); });
+        }
+        else
+        {
+            try
+            {
+                fs.sync();
+                check(false, "missed CLOSE cut");
+            }
+            catch (const power_cut_event&)
+            {
+            }
+        }
+        check(scheduler.trace.at(first + 2).ends_with(":zone-management"), "missing deferred CLOSE");
+        for (auto how : {policy::drop_all, policy::persist_all})
+        {
+            images cold(live, how);
+            const session reader(cold.members(), "vol", cold.devices(), mode::read_only);
+            check(!reader.stats().visible && reader.read(2, 4096, 1) == byte_buffer{77}, "reference before CLOSE");
+        }
     }
 }
 
@@ -4018,6 +4076,7 @@ std::size_t direct_stream(unsigned packet)
         {
             auto scratch = std::make_shared<v9_media>("scratch", 16_MiB);
             fs.enable_staging(std::make_shared<v9_device>(scratch, std::make_shared<simulation_scheduler>()));
+            fs.enable_append_batching(true, 8_MiB, true);
             measure(fs);
         }
     }
@@ -4543,10 +4602,10 @@ void queued_run(images& disk, history& expected)
     {
         fs.write(2, at, data);
         m.write(2, at, data);
-        expected.cuts.push_back(m);
     };
     put(0, byte_buffer(520_KiB, 32));
     put(0, byte_buffer(4_KiB, 71));
+    expected.cuts.push_back(m);
     fs.sync();
     expected.ack = m.lsn;
     bool queued = false;
@@ -4560,12 +4619,15 @@ void queued_run(images& disk, history& expected)
             if (!queued)
             {
                 put(1, byte_buffer(72_KiB, 13));
-                check(fs.stats().queued_pages == 17, "missing queued dependency");
+                put(80_KiB, byte_buffer(96_KiB, 25));
+                put(80_KiB, byte_buffer(96_KiB, 26));
+                check(fs.stats().queued_pages == 65, "missing queued dependency");
                 queued = true;
             }
         }
     );
     check(queued && fs.stats().committed == expected.ack, "pending group committed at release");
+    expected.cuts.push_back(m);
     fs.sync();
     expected.ack = m.lsn;
 }
@@ -4608,6 +4670,7 @@ void logged_direct_tests()
         aliased_reference(true);
         queued_pin();
         direct_counts();
+        direct_close();
         direct_failure();
         direct_orphan();
         direct_overlap();

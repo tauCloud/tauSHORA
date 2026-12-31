@@ -11,9 +11,9 @@ the original schedule throughout.
 ## Mount policy
 
 With neither CLOSE flag, a writable `--linux --pipeline-writes` mount
-of Format 3 on native v9 defers member CLOSE. Other mounts, including
-file emulators, default to immediate CLOSE. The pipeline remains opt-in
-and requires a write-back build. Deferral needs no append window or
+of Format 3 on native v9 defers member CLOSE. Other ordinary mounts,
+including file emulators, default to immediate CLOSE. The pipeline
+remains opt-in and requires a write-back build. Deferral needs no append window or
 additional payload buffer.
 
 Use `--no-defer-band-close` for the previous schedule. An explicit
@@ -61,6 +61,11 @@ and member snapshots together to distinguish these costs.
   next validated physical write to the same ready band takes over the
   close only once submitted. A full zone uses normal finish handling.
   A pre-admission error leaves the existing slot available to drain.
+* With a write log, native batches of at least 1 MiB of sealed stripes
+  can retain the band automatically. Admission of a contiguous successor
+  with at least one sealed stripe transfers the CLOSE to its FIFO batch.
+  The array barrier forces even a partial batch before publishing any
+  dependent reference. The ordinary pipeline flags do not apply.
 * Under a zone lock the slot mutex is acquired only by try-lock.
   Switching streams and managing the retained zone drop the state and
   zone locks before waiting for CLOSE, then revalidate. A contending

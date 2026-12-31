@@ -16,11 +16,15 @@ struct timing_parameters
     // Optional short seek including settling and rotational latency. Forward
     // data reads can instead stream across the gap. Zero keeps the fixed seek.
     std::uint64_t forward_read_ns = 0;
+    // Additional service for zone management, e.g. one rotation on CLOSE.
+    std::uint64_t zone_management_ns = 0;
+    // Advertise larger single-zone commands on adapters like Linux.
+    std::size_t queued_write_bytes = member_transfer;
 };
 
 // Command counts of one member disk, counted once the forwarded call succeeds.
-// All but the seeks and busy_ns are exact and do not depend on the timing
-// parameters; those are model output.
+// For a given adapter transfer limit, only seeks and busy_ns depend on
+// the timing model.
 struct member_io_counters
 {
     std::uint64_t commands = 0; // drive commands, hidden zone reports included
@@ -194,6 +198,12 @@ public:
     const void* flush_domain() const override;
     bool write_enabled() const override;
     const physical_geometry& geometry() const override;
+
+    std::size_t queued_write_bytes() const noexcept override
+    {
+        return model_->parameters().queued_write_bytes;
+    }
+
     void write_run(std::uint64_t offset, std::span<const std::uint8_t> bytes, bool durable) override;
     void verify_run(std::uint64_t offset, std::span<const std::uint8_t> expected) const override;
     std::vector<physical_zone> report_zones() const override;
