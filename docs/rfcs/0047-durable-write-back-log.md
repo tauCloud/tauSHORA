@@ -736,19 +736,21 @@ Scheduling and device stalls can delay completion. Only an explicit
 sync guarantees durability to the caller.
 
 Use a minimum budget of 64 pages. Grow with the backlog and native ticket,
-up to 128 pages with inline data. Use 64 when writers wait on an
-exhausted frame budget or when the backlog mixes references and
-inline pages. Without inline data allow the larger
-reference trial below. Wake at 64 cold pages, the cleaning threshold
+up to 16 MiB in 1,024 records with inline data. Records bound the
+index edits of scattered pages, while a stream can fill the pack. Use
+64 pages when writers wait on an exhausted frame budget. Wake at 64 cold pages, the cleaning threshold
 or 128 frames with a namespace head. Admit writers in FIFO order.
 With inline pages reserved, start spacing admissions at 50% pressure
 on a shared clock. Scale with the cube of the excess, reaching the
 estimated time per retired frame at 85%. Cap spacing at 10 ms.
 Release the mutex while waiting. Hard admission still applies.
 Force placement when outstanding charges leave fewer than 17 pages
-or 425 slots. One worker calls `background_step`. With no inline
-images, a prefix of up to 2,048 aligned reference frames can try the
-exact index edit. Fall back to conservative bounds on a short ticket.
+or 425 slots. One worker calls `background_step`. A prefix of page
+images and aligned references for linked files can try the exact index
+edit, with up to 2,048 frames if it has only references. Fall back to
+conservative bounds on a short ticket. A trial has no room for forward
+copies. Place hot pages with it if they are at most a quarter of the
+others, or fall back. Pinned pages always stay in the log.
 
 A direct append can find the native barrier running or the space
 behind the pack used up. Queue refused appends by arrival. Only the

@@ -44,7 +44,7 @@ and any partial edge pages. Request size is negotiated up to 1 MiB. With
 native batch of [up to 8 MiB](shorafs-logged.md#timed-streams).
 Small overwrites stay in the log. During remap or behind at least
 64 dirty pages, aligned appends can use up to 8 MiB of inline frames.
-Behind dirty pages the limit rises to 128 MiB if the native queue
+Behind dirty pages the limit rises to 16 MiB if the native queue
 fills, the worker is flushing or 8 MiB was already dirty before the
 burst. Both limits are capped at 1/32 of the ring.
 At the hard reference limit, aligned appends can continue inline
@@ -54,8 +54,8 @@ committing on every leg. This can include a sync on another file.
 
 The [worker](rfcs/0047-durable-write-back-log.md#mounted-service)
 handles the recovery checkpoint and remap before installing log data.
-A mounted turn packs up to 128 inline pages, or 64 when references
-also need service. The first pending write schedules a log commit
+A mounted turn takes up to 1,024 records with 16 MiB of inline pages.
+The first pending write schedules a log commit
 after 29 s, even for hot pages. Use fsync for a durability guarantee.
 Placement can start at 64 cold pages or after 30 s. The worker can
 retain rewritten pages for 30 minutes, with a 60 s idle limit. Pressure can force

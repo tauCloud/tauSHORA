@@ -33,7 +33,10 @@ constexpr std::size_t direct_limit = 1_MiB;
 constexpr std::size_t direct_spans = 17;
 constexpr std::size_t reference_headroom = 64_MiB / page;
 constexpr std::size_t step_frames = 128;
-constexpr std::size_t inline_pages = 1024;
+// The cost of a concurrent turn follows its records. Neighbouring
+// pages of one record share their index edits and a single extent.
+constexpr std::size_t inline_frames = 1024;
+constexpr std::size_t inline_pages = 16_MiB / page;
 constexpr std::size_t max_install_pages = 32_MiB / page;
 
 struct short_ticket

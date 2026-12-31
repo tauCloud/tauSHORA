@@ -43,26 +43,38 @@ for requests, elapsed for shutdown.
 
 | Workload | Random | Stream | Unmount | Random IOPS |
 |---|---:|---:|---:|---:|
-| 1,331 MiB dirty, first append | — | 3.9 | 728 | — |
-| Stop during cold reads | — | — | 759 | — |
-| 32 MiB log, 4,800 writes | 222 | — | 480 | 381 |
-| Same with 59 MiB appended | 343 | 539 | 643 | 212 |
-| Full 4 GiB log, 4,800 writes | 822 | — | 620 | 99 |
-| Same with 77 MiB appended | 874 | 865 | 869 | 76 |
-| Empty 4 GiB log, 525,000 writes | 341 | — | 217 | 587 |
+| 1,331 MiB dirty, first append | — | 2.5 | 40 | — |
+| Stop during the installation | — | — | 41 | — |
+| 32 MiB log, 4,800 writes | 85 | — | 391 | 1,978 |
+| Same with 10 MiB appended | 148 | 735 | 595 | 1,107 |
+| Full 4 GiB log, 4,800 writes | 531 | — | 164 | 1,569 |
+| Same with 7 MiB appended | 680 | 755 | 553 | 993 |
+| Empty 4 GiB log, 525,000 writes | 110 | — | 109 | 6,959 |
 
-The first concurrent 4 MiB buffered write and fsync took 38.7 ms.
-The 64-page mixed budget leaves time for a native barrier before
-placement and another for queued references. At 128 pages, a full
-mixed run reached 91 random IOPS but took 1,045 ms for one request
-and 1,298 ms to unmount.
+The first concurrent 4 MiB buffered write and fsync took 28.2 ms.
+With a 64-page budget for backlogs with references, the full mixed
+case reached 109 random IOPS and took 1,036 ms for one append. A turn
+costs about the same seeks and flushes for 64 pages as for 1,024.
 
-The long run took 894.5 s and ended 82% occupied. It placed 90,688
-pages in 1,499 installs, with 90,784 data read seeks and 18,000
-member flushes. The log absorbed writes faster than the worker
-placed pages. Before FIFO admission, 289 requests exceeded one second
-with zero credit retries. The worst spent 3,792.49 of 3,792.62 ms
-in admission. The earlier 7.71 s event had no such trace.
+A stream behind such a backlog suffers most. Let 4 GiB of 1 MiB
+appends at depth 16 follow random 4 KiB overwrites of a 1 GiB file:
+`shora_fs_log_stream 4096 --realtime PAGES`.
+
+| Random writes before | MiB/s | Longest append, ms | Installs |
+|---|---:|---:|---:|
+| 64 | 266 | 1,421 | 6 |
+| 8,192 | 205 | 1,898 | 15 |
+| 32,768 | 122 | 2,137 | 40 |
+
+With 64-page turns the last case had not finished after 110 s
+including setup. Each number is from one run.
+
+The long run took 75.4 s and ended 82% occupied. It placed 95,172
+pages in 99 installs with 1,200 member flushes and no data reads. The
+log absorbed writes faster than the worker placed pages, so this rate
+is not sustained. Before FIFO admission, 289 requests exceeded one
+second with zero credit retries. The worst spent 3,792.49 of
+3,792.62 ms in admission.
 
 Before [proof slices](rfcs/0051-shorafs-proof-slices.md) a random
 4 KiB replacement could split a different 64 KiB checksum interval on
@@ -70,20 +82,7 @@ every page. The full random run admitted 98.8 writes/s
 with pacing and placed 170.5 pages/s. In 66 installs, 8,384 pages
 cost 8,371 data read seeks and 804 member flushes including recovery.
 Of 139.55 drive-seconds, 86.64 went to data reads and 11.34 to
-flushes. Overall drive utilization was 71%.
-
-With one cold interval per replacement, four members can read at
-most 386 intervals/s before any checkpoint work. The worker fills up
-to 16 concurrently in file offset order. It verifies and releases
-each turn before the next. The model charges the same 10 ms for every
-nonsequential seek. Sorting by distance would not reduce that cost.
-
-In a separate full-log comparison, doubling the number of concurrent
-fills from 16 to 32 gave 168 versus 181 pages/s. A 256-page trial
-placed 210 pages/s with 516 flushes for 10,432 pages. Its slowest
-request took 1,138 ms and stopping during an install took 1,201 ms.
-Keep the 128-page bound. More overlap would need a way to cancel
-speculative reads and revalidate them against the next checkpoint.
+flushes. These reads limited a turn to 128 pages.
 
 Proof slices keep the old interval and need no data read. Two runs of
 the full random case on the same shared host gave 1,845 and 1,874

@@ -564,9 +564,7 @@ void log_maintenance::run(std::stop_token stop)
             // The first credits can cost a recovery fold plus a pack.
             // A mixed turn can need a native barrier on either side
             // of placement. Leave room for both at shutdown.
-            const auto credits = fs_.session_.stats();
-            const bool short_turn =
-                (waiting_ && !credits.free_frames) || (credits.dirty_bytes && credits.referenced_pages);
+            const bool short_turn = waiting_ && !fs_.session_.stats().free_frames;
             const auto budget = short_turn ? logged_session::batch_pages : fs_.session_.background_budget();
             const auto result = fs_.session_.background_step(lock, budget, waiting_ != 0);
             trace_wait("done");

@@ -79,7 +79,7 @@ bool logged_session::state::inline_append(std::size_t bytes) const
         const bool blocked = backlog && (flushing || (!queued.requests.empty() && pages > queued.room));
         const auto share = segment * config.segments / 32;
         const bool deep = heat->size() >= bypass_pages + 8_MiB / page;
-        const auto limit = std::min<std::size_t>(share, blocked || deep ? 128_MiB : 8_MiB);
+        const auto limit = std::min<std::size_t>(share, blocked || deep ? 16_MiB : 8_MiB);
         // A clean fold has no old data to move. Wait for that single
         // checkpoint instead of turning a new stream into inline packs.
         if ((!blocked && (pending_data || !queued.requests.empty())) || (bypass_pages + pages) * page > limit

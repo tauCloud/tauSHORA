@@ -4865,7 +4865,8 @@ void stream_start()
     }
     check(fs.background_budget() > 128 && !fs.stats().dirty_bytes, "short reference ticket");
     fs.write(2, 0, std::span(chunk).first(4_KiB));
-    check(fs.background_budget() == 128, "wide turn with inline data");
+    const auto mixed = fs.stats();
+    check(fs.background_budget() == mixed.visible - mixed.applied, "inline data cut the turn");
 }
 
 void stream_window()

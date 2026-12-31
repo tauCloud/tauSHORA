@@ -717,10 +717,9 @@ std::size_t logged_session::background_budget() const
     // frames as well, so a hot stream can quickly free whole segments.
     const auto backlog = std::max(s.dirty_bytes / page, s.visible - s.applied);
     const auto room = std::bit_floor(s.ring_bytes / (12 * page));
-    // Inline replacements only need old metadata. Keep the short mixed
-    // budget for turns which can also have a native barrier on each side.
-    const auto limit =
-        state_->request_mutex && s.dirty_bytes ? (s.referenced_pages ? step_frames : inline_pages) : max_install_pages;
+    // A mounted turn with images shares the session with requests.
+    // Selection also bounds its records.
+    const auto limit = state_->request_mutex && s.dirty_bytes ? inline_pages : max_install_pages;
     return std::max(batch_pages, std::min({room, backlog, state_->ticket_pages, limit}));
 }
 
@@ -1560,7 +1559,8 @@ dirty_set::pack logged_session::state::select(std::size_t budget, bool force, bo
     std::size_t pages = 0;
     // A wider ticket can take more single-page frames. Bound replay
     // even when replacements have killed most of the prefix.
-    const auto frames = std::max(step_frames, turn.max_pages);
+    const auto frames =
+        std::clamp(turn.max_pages, step_frames, request_mutex && heat->size() ? inline_frames : max_install_pages);
     std::size_t images = 0;
     edit_size width;
     // A segment of one-block namespace edits can otherwise need
@@ -1602,10 +1602,10 @@ dirty_set::pack logged_session::state::select(std::size_t budget, bool force, bo
         }
         names_only &= !entry.ino;
         references_only &= entry.direct_pages && entry.previous.empty();
-        data_only &= entry.ino && (referenced ? references_only : !entry.slots && !entry.previous.empty());
+        data_only &= entry.ino && (entry.previous.empty() ? entry.direct_pages != 0 : !entry.slots);
         images += entry.previous.size();
         if (through - space.applied >= (names_only || references_only ? segment_frames : frames)
-            || images > std::max(step_frames * (step_copies + 1), frames + step_copies))
+            || images > std::max(step_frames * (step_copies + 1), turn.max_pages + step_copies))
         {
             break;
         }
@@ -1621,7 +1621,8 @@ dirty_set::pack logged_session::state::select(std::size_t budget, bool force, bo
         contiguous &= names_only && entry.metadata == entry.slots;
         const auto high = contiguous ? index.high + width.pairs : entry.after;
         const bool fits = index.fits(index.high, high, width.pairs, contiguous);
-        if (speculative && !data_only)
+        // A trial cannot carry copies either, so end it at the ticket.
+        if (speculative && (!data_only || pages + count > turn.max_pages))
         {
             break;
         }
@@ -1670,6 +1671,16 @@ dirty_set::pack logged_session::state::select(std::size_t budget, bool force, bo
         return plan;
     };
     auto plan = select_prefix();
+    if (speculative && !plan.carry.empty() && plan.carry.size() <= plan.write.size() / 4)
+    {
+        // A few hot pages must not shrink the whole trial to its
+        // conservative cut. Place them along with their neighbours,
+        // but leave the hot run behind the last selected page alone.
+        turn.through = plan.through;
+        const auto drain = std::exchange(turn.drain, true);
+        plan = select_prefix();
+        turn.drain = drain;
+    }
     if (speculative && !plan.carry.empty())
     {
         speculative = false;
@@ -1886,14 +1897,14 @@ logged_session::drain_result logged_session::state::drain(
             }
             if (guard && request_mutex && heat->size())
             {
-                budget = std::min(budget, referenced ? step_frames : inline_pages);
+                budget = std::min(budget, inline_pages);
             }
             else if (guard && referenced && heat->size())
             {
                 budget = std::min<std::size_t>(budget, 512);
             }
-            // A pure reference trial packs no images and needs no copies.
-            trial = guard && budget >= batch_pages && (!referenced || !heat->size());
+            // Only a data prefix without copies can try the exact edit.
+            trial = guard && budget >= batch_pages;
             return select(budget, force || (guard && low_credits()), trial);
         };
         auto plan = prepare();

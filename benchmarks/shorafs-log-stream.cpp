@@ -8,6 +8,7 @@
 
 #include <future>
 #include <latch>
+#include <random>
 
 namespace
 {
@@ -16,6 +17,7 @@ using namespace tau::shora::test;
 
 constexpr unsigned depth = 16;
 constexpr unsigned zones = 130;
+constexpr auto backlog_bytes = 1_GiB;
 
 void report(std::string_view name, std::vector<std::uint64_t>& samples)
 {
@@ -38,7 +40,14 @@ struct result
 
 // Assign offsets before admission, just like independent pwrite callers.
 // Keep all worker turns and the final sync in the wall clock interval.
-result threaded(v9_rig& rig, timing_model& model, shora_fs* stage, std::string_view mode, unsigned count)
+result threaded(
+    v9_rig& rig,
+    timing_model& model,
+    shora_fs* stage,
+    std::string_view mode,
+    unsigned count,
+    unsigned backlog
+)
 {
     std::unique_ptr<cli::logged_mount> fs;
     std::unique_ptr<cli::log_maintenance> worker;
@@ -55,9 +64,26 @@ result threaded(v9_rig& rig, timing_model& model, shora_fs* stage, std::string_v
         fs = std::make_unique<cli::logged_mount>(members, "vol", logs, true, 16_MiB, true);
         worker = std::make_unique<cli::log_maintenance>(*fs);
     }
+    // Let the stream start behind small random writes which the worker
+    // still has to place.
+    if (fs && backlog)
+    {
+        const byte_buffer page(4_KiB, 42);
+        std::mt19937_64 random(47011); // NOLINT(bugprone-random-generator-seed) Reproducible trace.
+        for (unsigned i = 0; i < backlog; ++i)
+        {
+            auto lock = worker->acquire(false, true);
+            worker->request(lock, [&] { fs->write(4, random() % (backlog_bytes / 4_KiB) * 4_KiB, page, false); });
+        }
+        auto lock = worker->acquire(true);
+        fs->sync();
+    }
     const byte_buffer chunk(1_MiB);
     std::vector<std::uint64_t> writes(count);
     std::vector<std::uint64_t> waits(count);
+    // Count later arrivals which completed before each request.
+    std::vector<unsigned> overtakes(count);
+    std::atomic<unsigned> completed = 0;
 
     struct stage_queue
     {
@@ -85,6 +111,7 @@ result threaded(v9_rig& rig, timing_model& model, shora_fs* stage, std::string_v
                     for (auto index = next++; index < count; index = next++)
                     {
                         const auto arrival = cli::monotonic_ns();
+                        const auto earlier = completed.load();
                         if (stage)
                         {
                             auto lock = gate.acquire(owner, [] { return false; });
@@ -98,6 +125,7 @@ result threaded(v9_rig& rig, timing_model& model, shora_fs* stage, std::string_v
                             worker->request(lock, [&] { fs->write(2, index * 1_MiB, chunk, mode == "buffered"); });
                         }
                         writes[index] = cli::monotonic_ns() - arrival;
+                        overtakes[index] = completed++ - earlier;
                     }
                 }
             )
@@ -121,28 +149,39 @@ result threaded(v9_rig& rig, timing_model& model, shora_fs* stage, std::string_v
     }
     const auto ns = cli::monotonic_ns() - start;
     const auto io = model.totals() - before;
-    worker.reset();
     const auto stats = fs ? fs->log_stats() : fs_log_stats{};
-    check(io.data_write_bytes >= count * 2_MiB && io.data_writes, "missing threaded data");
+    worker.reset();
+    check((backlog || io.data_write_bytes >= count * 2_MiB) && io.data_writes, "missing threaded data");
     std::cout << "threaded " << mode << " MiB " << count << " MiB/s " << count * 1e9 / static_cast<double>(ns)
               << " commands " << io.commands << " data " << io.data_writes << " mean_KiB "
               << io.data_write_bytes / io.data_writes / 1024 << " seeks " << io.other_seeks << " flush " << io.flushes
-              << " fua " << io.fua_writes << " installs " << stats.batches << " retries " << stats.retries;
+              << " fua " << io.fua_writes << " installs " << stats.batches << " retries " << stats.retries << " packed "
+              << stats.pages << " dirty_MiB " << stats.dirty / 1_MiB;
     report("write", writes);
     report("acquire", waits);
-    std::cout << '\n' << std::flush;
+    std::cout << " passed_max " << std::ranges::max(overtakes) << '\n' << std::flush;
     return {io, ns};
 }
 
-result measure(unsigned count, std::string_view mode, bool realtime)
+result measure(unsigned count, std::string_view mode, bool realtime, unsigned backlog = 0)
 {
     v9_rig rig({raid_layout::raid10, 4}, zones + 4);
     {
         auto array = rig.create(zones);
         array->create_volume("vol", zones);
-        shora_fs fs(*array, "vol", shora_fs::mode::format, 8192, 3);
+        shora_fs fs(*array, "vol", shora_fs::mode::format, backlog ? 65536 : 8192, 3);
         fs.create("stream");
         fs.create("sync");
+        if (backlog)
+        {
+            const byte_buffer chunk(1_MiB, 17);
+            const auto old = fs.create("old").ino;
+            check(old == 4, "unexpected inode");
+            for (std::uint64_t at = 0; at < backlog_bytes; at += chunk.size())
+            {
+                fs.write(old, at, chunk);
+            }
+        }
         fs.sync();
         array->checkpoint();
     }
@@ -173,7 +212,7 @@ result measure(unsigned count, std::string_view mode, bool realtime)
     }
     if (realtime)
     {
-        return threaded(rig, *model, stage.get(), mode, count);
+        return threaded(rig, *model, stage.get(), mode, count, backlog);
     }
     if (!stage)
     {
@@ -315,11 +354,17 @@ result measure(unsigned count, std::string_view mode, bool realtime)
 int main(int argc, char** argv)
 try
 {
-    const bool realtime = argc == 3 && std::string_view(argv[2]) == "--realtime";
-    check(argc == 2 || realtime, "usage: shora_fs_log_stream MiB [--realtime]");
+    const bool realtime = argc >= 3 && std::string_view(argv[2]) == "--realtime";
+    check(argc == 2 || (realtime && argc <= 4), "usage: shora_fs_log_stream MiB [--realtime [BACKLOG_PAGES]]");
     const auto n = std::stoul(argv[1]);
-    check(n >= 4096 && n <= 32768, "expected 4096..32768 MiB");
+    const auto backlog = argc == 4 ? static_cast<unsigned>(std::stoul(argv[3])) : 0;
+    check(n >= (backlog ? 256UL : 4096UL) && n <= 32768, "expected 4096..32768 MiB");
     const auto count = static_cast<unsigned>(n);
+    if (backlog)
+    {
+        measure(count, "direct", true, backlog);
+        return 0;
+    }
     const auto stage = measure(count, "stage", realtime);
     const auto direct = measure(count, "direct", realtime);
     const auto buffered = measure(count, "buffered", realtime);

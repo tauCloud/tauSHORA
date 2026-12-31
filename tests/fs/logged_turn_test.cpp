@@ -9,8 +9,10 @@ namespace tau::shora::test
 namespace
 {
 using mode = logged_session::mode;
+using policy = power_cut_policy;
 constexpr auto page = 4_KiB;
 constexpr std::uint64_t old_file = 2, stream = 3, other = 4;
+constexpr std::size_t backlog = 1536;
 
 struct volume
 {
@@ -31,7 +33,7 @@ struct volume
                 fs.create(name);
             }
             const byte_buffer chunk(1_MiB, 200);
-            for (unsigned i = 0; i < 12; ++i)
+            for (unsigned i = 0; i < 2 * backlog * page / chunk.size(); ++i)
             {
                 fs.write(old_file, i * chunk.size(), chunk);
                 fs.write(other, i * chunk.size(), chunk);
@@ -46,6 +48,14 @@ struct volume
         fs.close();
     }
 
+    volume(const volume& live, policy how, std::size_t seed = 0)
+        : rig(live.rig.fork(how, seed))
+        , media(std::make_shared<v9_media>(*live.media))
+    {
+        live.leg->cut_into(*media, how, device_seed(seed, 2, 0));
+        leg = std::make_shared<v9_device>(media, rig.metadata.scheduler);
+    }
+
     zoned_file_set members() const
     {
         return {rig.metadata.devices, rig.devices};
@@ -56,6 +66,168 @@ struct volume
         return {leg};
     }
 };
+
+// A mounted log can need its recovery checkpoint first.
+void start(logged_session& fs, std::mutex& mutex)
+{
+    fs.enable_pipeline(mutex, io::backend::inline_only);
+    std::unique_lock guard(mutex);
+    while (fs.remap_pending())
+    {
+        fs.background_step(guard, fs.background_budget(), true);
+    }
+}
+
+std::uint64_t place(std::size_t i)
+{
+    return i * 7919 % backlog * 2 * page;
+}
+
+// Changing files widens the pessimistic bound of a turn at once. Only
+// a trial with the exact paths can then take more than a few pages.
+std::uint64_t target(std::size_t i)
+{
+    return i % 2 ? other : old_file;
+}
+
+byte_buffer image(std::size_t i)
+{
+    byte_buffer result(page, static_cast<std::uint8_t>(1 + i % 199));
+    return result;
+}
+
+// References split a random backlog into three runs. The first comes
+// before the backlog could divert it. Rewrite a few early pages, so
+// that they are hot in the middle run.
+void fill(logged_session& fs)
+{
+    const byte_buffer chunk(1_MiB, 77);
+    for (std::size_t i = 0; i < backlog; ++i)
+    {
+        if (i == logged_session::batch_pages / 2 || i == backlog / 2)
+        {
+            fs.append(stream, chunk);
+        }
+        if (i == backlog / 4)
+        {
+            for (std::size_t hot = 0; hot < 8; ++hot)
+            {
+                fs.write(target(hot), place(hot), image(hot + 100));
+            }
+        }
+        fs.write(target(i), place(i), image(i));
+    }
+}
+
+void verify(const logged_session& fs)
+{
+    for (std::size_t i = 0; i < backlog; ++i)
+    {
+        check(fs.read(target(i), place(i), page) == image(i < 8 ? i + 100 : i), "lost page of a mixed turn");
+        check(fs.read(target(i), place(i) + page, page) == byte_buffer(page, 200), "changed a neighbour");
+    }
+    for (std::uint64_t at = 0; at < 2_MiB; at += 1_MiB)
+    {
+        check(fs.read(stream, at, 1_MiB) == byte_buffer(1_MiB, 77), "lost reference of a mixed turn");
+    }
+}
+
+// One turn takes the images, both references and the few hot pages.
+// Cut the power at each native barrier of it, then after the turn.
+void mixed_turn()
+{
+    volume disk;
+    std::vector<volume> cuts;
+    {
+        std::mutex mutex;
+        logged_session fs(disk.members(), "vol", disk.logs(), mode::writable);
+        start(fs, mutex);
+        std::unique_lock guard(mutex);
+        fill(fs);
+        fs.sync();
+        const auto before = fs.stats();
+        check(before.referenced_pages == 512, "references did not reach the log");
+        auto& barrier = disk.rig.metadata.simulated.front()->before_barrier;
+        barrier = [&]
+        {
+            cuts.emplace_back(disk, policy::drop_all);
+            cuts.emplace_back(disk, policy::random_subset, cuts.size());
+        };
+        const auto result = fs.background_step(guard, fs.background_budget());
+        barrier = {};
+        const auto after = fs.stats();
+        check(after.applied - before.applied >= 1000 && result.pages >= 990, "short mixed turn");
+        check(after.referenced_pages < before.referenced_pages && !result.carried, "a hot page cut the turn");
+        cuts.emplace_back(disk, policy::drop_all);
+        verify(fs);
+    }
+    check(cuts.size() >= 5, "missing power cuts");
+    for (const auto& cut : cuts)
+    {
+        logged_session fs(cut.members(), "vol", cut.logs(), mode::writable);
+        verify(fs);
+        fs.drain();
+        verify(fs);
+        fs.audit();
+    }
+}
+
+// Many hot pages stay in the log, even if that means a shorter turn.
+void hot_backlog()
+{
+    const volume disk;
+    std::mutex mutex;
+    logged_session fs(disk.members(), "vol", disk.logs(), mode::writable);
+    start(fs, mutex);
+    std::unique_lock guard(mutex);
+    for (std::size_t i = 0; i < 1024; ++i)
+    {
+        fs.write(target(i), place(i), image(i));
+        if (i % 3 == 2)
+        {
+            fs.write(target(i), place(i), image(i + 1));
+        }
+    }
+    fs.sync();
+    const auto before = fs.stats();
+    check(before.retained_bytes == 341 * page, "pages are not hot");
+    for (unsigned turn = 0; turn < 8; ++turn)
+    {
+        fs.background_step(guard, fs.background_budget());
+    }
+    check(fs.stats().retained_bytes == before.retained_bytes, "placed a large hot set");
+}
+
+// A large stream behind a deep backlog may put one worker turn into
+// the log. After that it waits for a place on the members.
+void bounded_bypass()
+{
+    const volume disk;
+    std::mutex mutex;
+    logged_session fs(disk.members(), "vol", disk.logs(), mode::writable);
+    start(fs, mutex);
+    const std::scoped_lock guard(mutex);
+    // The remaining backlog has to look deep even behind the burst.
+    for (std::size_t i = 0; i < 2 * backlog; ++i)
+    {
+        fs.write(old_file, i * page, image(i));
+    }
+    for (std::size_t i = 0; i < 3 * backlog; ++i)
+    {
+        fs.write(other, 2 * i * page, image(i));
+    }
+    fs.sync();
+    const auto before = fs.stats().dirty_bytes;
+    const byte_buffer chunk(1_MiB, 91);
+    for (unsigned i = 0; i < 40; ++i)
+    {
+        fs.append(stream, chunk);
+        // A new group can hold more inline frames.
+        fs.sync();
+    }
+    const auto s = fs.stats();
+    check(s.dirty_bytes - before <= 16_MiB && s.referenced_pages >= 24_MiB / page, "stream stayed in the log");
+}
 
 // Leave a little reserved space behind a refused append. A later and
 // smaller one would fit, but it must not overtake. Inline writes may.
@@ -179,6 +351,9 @@ void logged_turn_tests()
     {
         return;
     }
+    mixed_turn();
+    hot_backlog();
+    bounded_bypass();
     ordered_retry();
 }
 } // namespace tau::shora::test
