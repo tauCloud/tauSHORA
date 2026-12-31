@@ -838,6 +838,57 @@ void remap()
     check(fs.read_stats().member_reads > calls, "hit old remap source");
 }
 
+void scan_remap()
+{
+    fixture disk(32_MiB);
+    const auto& dev = disk.rig.devices.front();
+    const auto wp = dev->report_zone(0).wp;
+    dev->write(wp, byte_buffer(unit, 33));
+    dev->flush();
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto resume = release.get_future();
+    std::atomic<bool> first = true;
+    std::atomic<bool> stalled = false;
+    std::mutex mutex;
+    auto fs = disk.open();
+    fs.enable_pipeline(mutex);
+    std::unique_lock guard(mutex);
+    for (auto& lane : disk.lanes)
+    {
+        lane->subrange_reads = true;
+    }
+    const auto demand = [&](std::size_t at)
+    { check(fs.read(disk.ino, at, 1_MiB) == payload(at, 1_MiB), "bad logged scan across remap"); };
+    for (auto at = 0_MiB; at < 7_MiB; at += 1_MiB)
+    {
+        demand(at);
+    }
+    for (auto& lane : disk.lanes)
+    {
+        lane->trace_read = [&](auto, auto n)
+        {
+            if (n == 2_MiB && first.exchange(false))
+            {
+                entered.set_value();
+                stalled = resume.wait_for(30s) != std::future_status::ready;
+            }
+        };
+    }
+    demand(7_MiB);
+    check(entered.get_future().wait_for(5s) == std::future_status::ready, "no logged refill");
+    check(fs.remap_pending(), "missing recovery remap");
+    for (unsigned i = 0; i < 64 && fs.remap_pending(); ++i)
+    {
+        check(fs.background_step(guard, 1, true).remap, "logged remap stalled");
+    }
+    check(!fs.remap_pending() && dev->report_zone(0).wp == wp + unit, "lost logged scan pin");
+    const auto calls = fs.read_stats().member_reads;
+    demand(12_MiB);
+    release.set_value();
+    check(!stalled && fs.read_stats().member_reads > calls, "demand joined an obsolete refill");
+}
+
 void relocation(bool direct)
 {
     // One full logical zone. Move its last quarter and release it
@@ -900,6 +951,7 @@ void logged_read_tests()
         overlays();
         checkpoint();
         remap();
+        scan_remap();
         relocation(false);
         relocation(true);
         metadata_gc();

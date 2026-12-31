@@ -955,6 +955,27 @@ inline bool same_geometry(const physical_geometry& a, const physical_geometry& b
            && a.max_open == b.max_open && a.max_active == b.max_active;
 }
 
+// A paired refill owns no caller buffer or index. A logged checkpoint
+// can discard its private read view as soon as the demand returns.
+struct stripe_array::scan_refill
+{
+    std::optional<operation> admission;
+    band_pin pin;
+    zone_mapping zone;
+    std::uint64_t offset = 0, charged = 0;
+    std::size_t first = 0, stop = 0, far = 0;
+    std::vector<std::uint32_t> sums;
+    bool cancelled = false; // under read_state::mutex
+
+    bool overlaps(const zone_mapping& where, std::size_t begin, std::size_t end, std::size_t stripe) const
+    {
+        return !cancelled && zone.logical == where.logical && zone.band == where.band
+               && zone.generation == where.generation
+               && ((begin < stop * stripe && end > offset)
+                   || (begin < (far + stop - first) * stripe && end > far * stripe));
+    }
+};
+
 // The read path's shared state (RFC 0023 8, S1-15). Its mutex is an unranked leaf, like io::buffer_pool's:
 // never held across I/O, nothing is taken under it, and it may be taken under any array lock.
 //
@@ -1027,10 +1048,10 @@ struct stripe_array::read_state
     struct mirror_run
     {
         std::uint64_t stripes = 0;
-        bool paired = false;
+        bool paired = false, pipeline = false;
     };
 
-    read_state(const array_options& options, std::size_t unit, std::uint32_t members);
+    explicit read_state(stripe_array& array);
 
     // A demand read: copies bytes [offset, offset + out.size()) of the cached shard into `out` when it is there
     // with `crc`. A prefetched shard read to its end is dropped (read-ahead is used once); one read in part is
@@ -1046,7 +1067,8 @@ struct stripe_array::read_state
         std::uint32_t crc,
         std::span<const std::uint8_t> bytes,
         admission policy = admission::demand,
-        bool point = false
+        bool point = false,
+        const scan_refill* refill = nullptr
     );
     void forget(std::uint32_t zone);
     void clear();
@@ -1077,6 +1099,26 @@ struct stripe_array::read_state
     stripe_read_stats stats() const;
 
     mutable std::mutex mutex;
+
+    // Each issuer submits and reaps on the same thread. The two slots
+    // let the next batch reach the queues before the first one retires.
+    struct issuer
+    {
+        std::unique_ptr<scan_refill> job;
+        std::thread thread;
+    };
+
+    stripe_array& owner;
+    std::array<issuer, 2> issuers;
+    std::condition_variable changed;
+    std::atomic<unsigned> pending{}, running{};
+    std::atomic<std::uint64_t> member_bytes{}, refills{}, overlapping{};
+    bool stopping = false;
+    bool charge(std::uint64_t bytes);
+    bool queue(std::unique_ptr<scan_refill> job);
+    void issue(issuer& slot);
+    void join(const zone_mapping& zone, std::size_t first, std::size_t stop);
+    void shutdown();
 
     // One leader per cold shard. Slot keys are written under mutex.
     // Odd = busy. Even = free. Each leader wakes only its own followers.

@@ -10,17 +10,146 @@
 
 namespace tau::shora
 {
-stripe_array::read_state::read_state(const array_options& options, std::size_t unit, std::uint32_t members)
-    : limit(static_cast<std::size_t>(std::min<std::uint64_t>(options.stripe_cache_bytes, SIZE_MAX)))
-    , streams(limit >= unit ? options.readahead_streams : 0)
-    , window_limit(std::min<std::uint64_t>(options.readahead_window, limit / 2))
-    , inflight_limit(options.read_inflight_bytes)
-    , member_reads(std::make_unique<std::atomic<std::uint32_t>[]>(members))
-    , last_end(std::make_unique<std::atomic<std::uint64_t>[]>(members))
-    , buffers(static_cast<std::size_t>(std::min<std::uint64_t>(options.read_inflight_bytes / 4, 16_MiB)))
+stripe_array::read_state::read_state(stripe_array& array)
+    : owner(array)
+    , limit(static_cast<std::size_t>(std::min<std::uint64_t>(array.options_.stripe_cache_bytes, SIZE_MAX)))
+    , streams(limit >= array.unit_ ? array.options_.readahead_streams : 0)
+    , window_limit(std::min<std::uint64_t>(array.options_.readahead_window, limit / 2))
+    , inflight_limit(array.options_.read_inflight_bytes)
+    , member_reads(std::make_unique<std::atomic<std::uint32_t>[]>(array.store_.config().members))
+    , last_end(std::make_unique<std::atomic<std::uint64_t>[]>(array.store_.config().members))
+    , buffers(static_cast<std::size_t>(std::min<std::uint64_t>(inflight_limit / 4, 16_MiB)))
 {
+    const auto& options = array.options_;
     require(options.read_failure_window.count() > 0, errc::invalid, "expected positive read failure window");
     require(options.readahead_streams <= 1024, errc::invalid, "at most 1024 read-ahead streams");
+}
+
+bool stripe_array::read_state::charge(std::uint64_t bytes)
+{
+    auto used = inflight.load();
+    while (bytes <= inflight_limit && used <= inflight_limit - bytes)
+    {
+        if (inflight.compare_exchange_weak(used, used + bytes))
+        {
+            return true;
+        }
+    }
+    ++dropped;
+    return false;
+}
+
+bool stripe_array::read_state::queue(std::unique_ptr<scan_refill> job)
+try
+{
+    // Extend the current admission without waiting for a draining job.
+    // A logged installer can already hold the source exclusively.
+    if (!point_bytes)
+    {
+        job->admission.emplace(owner, operation::observe_batch{});
+    }
+    const std::scoped_lock lock(mutex);
+    auto* it = std::ranges::find_if(issuers, [](const issuer& slot) { return !slot.job; });
+    if (stopping || it == issuers.end())
+    {
+        return false;
+    }
+    if (point_bytes && !logged_fills)
+    {
+        logged_fills = std::make_unique<io::engine>(io::backend::threads);
+    }
+    if (!it->thread.joinable())
+    {
+        it->thread = std::thread([this, it] { issue(*it); });
+    }
+    it->job = std::move(job);
+    ++pending;
+    changed.notify_all();
+    return true;
+}
+catch (const std::system_error&)
+{
+    return false; // No issuer thread available.
+}
+catch (const error&)
+{
+    return false; // Admission failed. Demand still checks its own view.
+}
+catch (const std::bad_alloc&)
+{
+    return false;
+}
+
+void stripe_array::read_state::issue(issuer& slot)
+{
+    std::unique_lock lock(mutex);
+    for (;;)
+    {
+        changed.wait(lock, [&] { return stopping || slot.job; });
+        if (!slot.job)
+        {
+            return;
+        }
+        auto& job = *slot.job;
+        lock.unlock();
+        try
+        {
+            // Ordinary admission holds the roster. Logged sessions
+            // keep a fixed roster and supply a frozen checksum view.
+            if (!job.admission || owner.unchanged(job.zone.logical, job.zone))
+            {
+                owner.read_sealed(job.zone, job.offset, {}, job.first, job.stop, job.far, job.sums, {}, &job);
+            }
+        }
+        catch (...)
+        {
+            // No speculative failure substitutes for a demand result.
+            ++dropped;
+        }
+        inflight -= job.charged;
+        job.pin.reset();
+        job.admission.reset();
+        lock.lock();
+        slot.job.reset();
+        --pending;
+        changed.notify_all();
+    }
+}
+
+void stripe_array::read_state::join(const zone_mapping& zone, std::size_t first, std::size_t stop)
+{
+    if (!pending)
+    {
+        return;
+    }
+    const auto stripe = owner.stripe_bytes();
+    std::unique_lock lock(mutex);
+    changed.wait(
+        lock,
+        [&]
+        {
+            return std::ranges::none_of(
+                issuers,
+                [&](const issuer& slot) { return slot.job && slot.job->overlaps(zone, first, stop, stripe); }
+            );
+        }
+    );
+}
+
+void stripe_array::read_state::shutdown()
+{
+    {
+        const std::scoped_lock lock(mutex);
+        stopping = true;
+    }
+    changed.notify_all();
+    for (auto& slot : issuers)
+    {
+        if (slot.thread.joinable())
+        {
+            slot.thread.join();
+        }
+    }
 }
 
 bool stripe_array::read_state::lookup(
@@ -69,7 +198,8 @@ void stripe_array::read_state::insert(
     std::uint32_t crc,
     std::span<const std::uint8_t> bytes,
     admission policy,
-    bool point
+    bool point,
+    const scan_refill* refill
 )
 {
     if (bytes.size() > limit)
@@ -79,6 +209,10 @@ void stripe_array::read_state::insert(
     std::list<entry> node;
     node.push_back({k, crc, byte_buffer(bytes.begin(), bytes.end()), policy, point});
     const std::scoped_lock lock(mutex);
+    if (refill && refill->cancelled)
+    {
+        return;
+    }
     // The only allocation under the lock is the hash node; when it fails nothing has changed.
     const auto [it, inserted] = index.try_emplace(k, node.begin());
     if (!inserted)
@@ -100,6 +234,13 @@ void stripe_array::read_state::insert(
 void stripe_array::read_state::forget(std::uint32_t zone)
 {
     const std::scoped_lock lock(mutex);
+    for (auto& slot : issuers)
+    {
+        if (slot.job && slot.job->zone.logical == zone)
+        {
+            slot.job->cancelled = true;
+        }
+    }
     for (auto it = lru.begin(); it != lru.end();)
     {
         if (it->k.zone == zone)
@@ -118,6 +259,13 @@ void stripe_array::read_state::forget(std::uint32_t zone)
 void stripe_array::read_state::clear()
 {
     const std::scoped_lock lock(mutex);
+    for (auto& slot : issuers)
+    {
+        if (slot.job)
+        {
+            slot.job->cancelled = true;
+        }
+    }
     lru.clear();
     index.clear();
     held = 0;
@@ -194,7 +342,30 @@ std::uint64_t stripe_array::read_state::refill_scan(
     // Late arrivals still need their cached shards behind the cursor.
     const auto reserve = std::min(share / 8, 16 * s.step);
     const auto room = std::min(cap, share - maximum - reserve);
-    if (!chunk || s.ahead >= bound || s.ahead - s.next > room - chunk)
+    // Require a dense leading window before committing a second
+    // batch. A fragmented file can fill the history with older reads.
+    mirror.pipeline &= sustained && std::popcount(s.recent & 0xffU) >= 6 && inflight_limit / 4 >= chunk;
+    if (mirror.pipeline && pending == issuers.size())
+    {
+        return s.ahead;
+    }
+    auto remaining = s.ahead - s.next;
+    // Once the near span has been submitted, the entire far span
+    // is already covered. Start the next pair before waiting for the
+    // last near command. Count both pairs against the cache share.
+    if (mirror.pipeline && s.span && s.ahead >= s.pair_end - s.span && s.ahead < s.pair_end && s.pair_end <= bound
+        && remaining <= room - chunk && s.pair_end - s.next + 2 * chunk <= share - reserve)
+    {
+        s.ahead = s.pair_end;
+    }
+    else if (
+        mirror.pipeline && s.ahead < s.pair_end - s.span && s.next < s.pair_end - 2 * s.span
+        && remaining + 2 * chunk <= share - reserve
+    )
+    {
+        remaining = s.ahead - (s.pair_end - 2 * s.span);
+    }
+    if (!chunk || s.ahead >= bound || remaining > room - chunk)
     {
         return s.ahead;
     }
@@ -215,14 +386,15 @@ std::uint64_t stripe_array::read_state::refill_scan(
     const bool near = s.ahead < middle;
     // A jump can exhaust both halves of the window. Fill both in
     // that case, keeping enough credit for the other copy.
-    const auto available = std::min(room - (s.ahead - s.next), inflight_limit / 2);
+    const auto available = mirror.pipeline ? chunk : std::min(room - remaining, inflight_limit / 2);
     auto to = s.ahead + std::min(available / chunk * chunk, bound - s.ahead);
     if (s.span)
     {
         to = std::min(to, near ? middle : s.pair_end);
         if (near && s.span <= maximum && s.span <= bound - to)
         {
-            mirror = {s.span / stripe, true};
+            mirror.stripes = s.span / stripe;
+            mirror.paired = true;
         }
     }
     return to;
@@ -373,6 +545,9 @@ std::pair<std::uint64_t, std::uint64_t> stripe_array::read_state::advance(
         streams,
         [&](const stream& t) { return mirrored ? t.run >= 3 && tick - t.used < streams.size() : t.run != 0; }
     ));
+    // A jump beyond the window still benefits from combining the
+    // demand with the following stripes in a single member command.
+    mirror.pipeline &= active == 1 && end <= s->ahead;
     s->ahead = std::max(s->ahead, end);
     auto to = s->ahead;
     if (scan)
@@ -405,10 +580,8 @@ std::pair<std::uint64_t, std::uint64_t> stripe_array::read_state::advance(
     {
         return {};
     }
-    if (inflight.fetch_add(bytes) + bytes > inflight_limit)
+    if (!charge(bytes))
     {
-        inflight -= bytes;
-        ++dropped;
         return {};
     }
     if (mirrored && !scan)
@@ -441,6 +614,9 @@ stripe_read_stats stripe_array::read_state::stats() const
         .prefetch_dropped = dropped,
         .degraded = degraded,
         .retries = retries,
+        .member_read_bytes = member_bytes,
+        .scan_refills = refills,
+        .overlapping_refills = overlapping,
     };
     const std::scoped_lock lock(mutex);
     out.cached_bytes = held;
@@ -573,6 +749,7 @@ void stripe_array::read_segment(std::uint32_t index, std::uint64_t start, std::s
         std::size_t ahead = 0;
         std::size_t ahead_end = 0;
         std::size_t mirror_start = 0;
+        std::unique_ptr<scan_refill> refill;
         read_state::mirror_run mirror;
         std::shared_lock state(sync_->state, std::defer_lock);
         if (!held)
@@ -603,6 +780,20 @@ void stripe_array::read_segment(std::uint32_t index, std::uint64_t start, std::s
             if (attempt == 0 && !point)
             {
                 const auto layout = store_.config().layout;
+                if (!held && layout == raid_layout::raid10 && out.size() == max_io && !maintenance_ && !rebuild_)
+                {
+                    const auto kind = reads_->point_bytes ? io::backend::threads : reads_->owner.store_.io().kind();
+                    mirror.pipeline =
+                        (kind == io::backend::threads || kind == io::backend::automatic || kind == io::backend::uring)
+                        && std::ranges::all_of(
+                            devices_,
+                            [&](const auto& d)
+                            {
+                                return d && d->concurrent_reads()
+                                       && (kind == io::backend::threads || d->independent_member_io());
+                            }
+                        );
+                }
                 const bool join = layout == raid_layout::stripe
                                   || (options_.join_raid6_reads && format_version_ == native_format_version_v9
                                       && layout == raid_layout::raid6);
@@ -623,21 +814,22 @@ void stripe_array::read_segment(std::uint32_t index, std::uint64_t start, std::s
                 }
             }
             const auto lo = start / stripe_size;
-            const auto stop = std::max<std::size_t>(end > start ? (end - 1) / stripe_size + 1 : lo, ahead_end);
-            auto snapshot = [&](std::size_t first, std::size_t last)
+            const auto hi = end > start ? (end - 1) / stripe_size + 1 : lo;
+            auto snapshot = [&](auto& target, std::size_t first, std::size_t last)
             {
-                sums.reserve(sums.size() + (last - first) * members);
+                target.reserve(target.size() + (last - first) * members);
                 for (auto s = first; s < last; ++s)
                 {
                     const auto stripe = stripe_checksums(seen.zone, s);
-                    sums.insert(sums.end(), stripe.begin(), stripe.end());
+                    target.insert(target.end(), stripe.begin(), stripe.end());
                 }
             };
-            snapshot(lo, stop);
+            snapshot(sums, lo, hi);
             // Feed both heads consecutive runs over many refills. While one
             // reads the first span, its mirror reads the following span into
             // cache. Never fetch across the sealed boundary or a zone change.
             const auto span = std::min(mirror.stripes, sealed / stripe_size / 2);
+            std::size_t extra = 0;
             if (span && ahead_end > ahead && ahead_end - ahead <= span)
             {
                 const auto position = mirror.paired ? 0 : ahead % (2 * span);
@@ -650,17 +842,54 @@ void stripe_array::read_segment(std::uint32_t index, std::uint64_t start, std::s
                 if (count * unit_ >= 1_MiB)
                 {
                     const auto bytes = count * stripe_size;
-                    if (reads_->inflight.fetch_add(bytes) + bytes <= reads_->inflight_limit)
+                    if (reads_->charge(bytes))
                     {
                         release.charged += bytes;
                         mirror_start = far;
-                        snapshot(far, far + count);
+                        extra = count;
+                    }
+                }
+            }
+            // Only the demand snapshot above is mandatory. In particular
+            // a cold checksum page for a later stripe can itself fail.
+            if (ahead_end)
+            {
+                const auto discard = [&]
+                {
+                    refill.reset();
+                    sums.resize((hi - lo) * members);
+                    reads_->rewind(base + start + out.size(), from, to);
+                    ahead = ahead_end = mirror_start = 0;
+                    ++reads_->dropped;
+                };
+                try
+                {
+                    if (mirror.pipeline && mirror.paired && extra == ahead_end - ahead)
+                    {
+                        refill = std::make_unique<scan_refill>();
+                        refill->zone = seen.zone;
+                        refill->pin = band_pin(reads_->owner.bands_, seen.zone.band);
+                        refill->offset = std::max(end, ahead * stripe_size);
+                        refill->first = ahead;
+                        refill->stop = ahead_end;
+                        refill->far = mirror_start;
+                        refill->charged = release.charged;
+                        snapshot(refill->sums, ahead, ahead_end);
+                        snapshot(refill->sums, mirror_start, mirror_start + extra);
                     }
                     else
                     {
-                        reads_->inflight -= bytes;
-                        ++reads_->dropped;
+                        snapshot(sums, hi, std::max(hi, ahead_end));
+                        snapshot(sums, mirror_start, mirror_start + extra);
                     }
+                }
+                catch (const error&)
+                {
+                    discard();
+                }
+                catch (const std::bad_alloc&)
+                {
+                    discard();
                 }
             }
         }
@@ -669,6 +898,19 @@ void stripe_array::read_segment(std::uint32_t index, std::uint64_t start, std::s
             state.unlock();
         }
         test_point("read.issued", index);
+        if (refill)
+        {
+            if (reads_->queue(std::move(refill)))
+            {
+                release.charged = 0;
+            }
+            else
+            {
+                reads_->rewind(base + start + out.size(), from, to);
+                ++reads_->dropped;
+            }
+            ahead = ahead_end = mirror_start = 0;
+        }
         std::ranges::fill(out, std::uint8_t{0});
         // Completed bytes beyond the installed stripes come from RAM (8), copied in the snapshot.
         if (!seen.bytes.empty())
@@ -680,6 +922,10 @@ void stripe_array::read_segment(std::uint32_t index, std::uint64_t start, std::s
         {
             if (end > start || ahead < ahead_end)
             {
+                if (store_.config().layout == raid_layout::raid10 && end > start)
+                {
+                    reads_->join(seen.zone, start, end);
+                }
                 read_sealed(seen.zone, start, out.first(end - start), ahead, ahead_end, mirror_start, sums);
             }
             done = unchanged(index, seen.zone);
@@ -904,6 +1150,12 @@ std::function<void()> stripe_array::prepare_shard_hint(
             read_state::fill::waiters followers;
             followers.reserve(count);
             const auto key = key_at(0);
+            const auto stop = key_at(count - 1).stripe + 1;
+            zone_mapping where;
+            where.logical = key.zone;
+            where.generation = key.generation;
+            where.band = key.band;
+            reads_->join(where, start, end);
             {
                 read_state::fill budget(*reads_, count);
                 std::vector<std::size_t> hint(count);
@@ -928,7 +1180,6 @@ std::function<void()> stripe_array::prepare_shard_hint(
                     band_pin pin;
                     read_view seen;
                     std::vector<std::uint32_t> sums;
-                    const auto stop = key_at(count - 1).stripe + 1;
                     if (!saved)
                     {
                         op.emplace(*this);
@@ -948,12 +1199,12 @@ std::function<void()> stripe_array::prepare_shard_hint(
                         }
                         sums = collect(*this, seen.zone, nullptr);
                     }
-                    budget.charged = budget.slots.size() * unit_;
-                    if (reads_->inflight.fetch_add(budget.charged) + budget.charged > reads_->inflight_limit)
+                    const auto charge = budget.slots.size() * unit_;
+                    if (!reads_->charge(charge))
                     {
-                        ++reads_->dropped;
                         return;
                     }
+                    budget.charged = charge;
                     test_point("read.issued", key.zone);
                     read_sealed(
                         saved ? saved->zone : seen.zone,
@@ -999,7 +1250,8 @@ void stripe_array::read_sealed(
     std::size_t ahead_end,
     std::size_t mirror_start,
     std::span<const std::uint32_t> sums,
-    std::span<const std::size_t> hint
+    std::span<const std::size_t> hint,
+    const scan_refill* refill
 ) const
 {
     const auto& config = store_.config();
@@ -1079,9 +1331,10 @@ void stripe_array::read_sealed(
                 if (copy.demand == UINT32_MAX)
                 {
                     copy.demand = read_copy(zone, s, d, nullptr, nearby);
-                    copy.split = extra && devices_[m] && devices_[m + k] && !pending_target(zone.logical, m)
-                                 && !pending_target(zone.logical, m + k) && !reads.member_reads[m]
-                                 && !reads.member_reads[m + k];
+                    copy.split = refill
+                                 || (extra && devices_[m] && devices_[m + k] && !pending_target(zone.logical, m)
+                                     && !pending_target(zone.logical, m + k) && !reads.member_reads[m]
+                                     && !reads.member_reads[m + k]);
                 }
                 if (remote && !copy.split)
                 {
@@ -1119,6 +1372,10 @@ void stripe_array::read_sealed(
             demand += unit_;
         }
     }
+    if (wants.empty() && std::ranges::all_of(failed, [](auto mask) { return !mask; }))
+    {
+        return;
+    }
     // Member runs: each member's shards of consecutive stripes, contiguous on the member, in pieces of at most
     // member_transfer, issued together in ascending member order.
     std::vector<std::size_t> order(wants.size());
@@ -1147,8 +1404,8 @@ void stripe_array::read_sealed(
         runs.push_back({i, 1, {}});
     }
     // Reads change nothing the store guards; its engine is shared by every queue user.
-    auto& engine =
-        !hint.empty() && reads.logged_fills ? *reads.logged_fills : const_cast<checkpoint_store&>(store_).io();
+    auto& engine = (!hint.empty() || refill) && reads.logged_fills ? *reads.logged_fills
+                                                                   : const_cast<checkpoint_store&>(store_).io();
     io::batch batch(engine);
     for (auto& r : runs)
     {
@@ -1169,9 +1426,22 @@ void stripe_array::read_sealed(
         ++reads.member_reads[wants[order[r.first]].member];
     }
     reads.member_requests += runs.size();
+    reads.member_bytes += wants.size() * unit_;
     reads.inflight += demand;
+    if (refill && !runs.empty())
+    {
+        ++reads.refills;
+        if (reads.running.fetch_add(1))
+        {
+            ++reads.overlapping;
+        }
+    }
     const auto settle = [&]() noexcept
     {
+        if (refill && !runs.empty())
+        {
+            --reads.running;
+        }
         for (const auto& r : runs)
         {
             --reads.member_reads[wants[order[r.first]].member];
@@ -1206,7 +1476,7 @@ void stripe_array::read_sealed(
                 failed[w.stripe - lo] |= 1U << (finding ? w.member : members);
                 failure = batch.result(i) ? errc::corrupt : batch.result(i).code();
             }
-            else if (!w.verified && finding)
+            else if (!refill && !scan && !w.verified && finding)
             {
                 // A speculative miss has no caller to retry it. Qualification
                 // at the worker still requires a verified reconstruction.
@@ -1255,7 +1525,7 @@ void stripe_array::read_sealed(
                     // first demand's hit on its own speculative read.
                     policy = !hint.empty() && options_.retain_read_hints ? admission::low : admission::once;
                 }
-                if (scan && (!w.length || shared(w.at)))
+                if (refill || (scan && (!w.length || shared(w.at))))
                 {
                     policy = admission::scan;
                 }
@@ -1264,7 +1534,8 @@ void stripe_array::read_sealed(
                     crc,
                     shard,
                     policy,
-                    !hint.empty() && reads.logged_fills
+                    !hint.empty() && reads.logged_fills,
+                    refill
                 );
                 reads.prefetched += w.length == 0 ? 1 : 0;
             }

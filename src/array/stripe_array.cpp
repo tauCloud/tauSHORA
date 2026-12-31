@@ -175,7 +175,7 @@ void stripe_array::attach(std::vector<std::shared_ptr<zoned_device>> devices, bo
                 options_.zone_batch_bytes = run * store_.config().data_members();
             }
         }
-        reads_ = std::make_shared<read_state>(options_, unit_, store_.config().members);
+        reads_ = std::make_shared<read_state>(*this);
     }
     reads_->clear();
     (void)store_.io(); // created now: const reads only look it up
@@ -400,6 +400,10 @@ stripe_array::stripe_array(const stripe_array& source, const std::string& volume
 // not pin closed members (their worker threads and file locks).
 stripe_array::~stripe_array()
 {
+    if (reads_ && &reads_->owner == this)
+    {
+        reads_->shutdown();
+    }
     stop_commit_thread();
     stop_resets();
     // Staged batches belong to their zones; every other ticket has ended with its thread's requests.

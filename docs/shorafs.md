@@ -308,7 +308,10 @@ The in-flight limit controls admission of speculative reads. Demand can
 exceed it. File caches, index pages and the FUSE `--read-ahead` window
 have separate budgets.
 
-Demand and read-ahead complete together. `--no-stripe-cache` disables
+On concurrent members, a sustained single RAID10 scan can
+[queue two paired refills](shorafs-read-sequence.md#queued-refills).
+A read waits for a refill covering its range. Other streams and
+layouts keep synchronous read-ahead. `--no-stripe-cache` disables
 both native caching and read-ahead. It conflicts with these options.
 On writable Format 3 and 4 mounts, a demand for one checksum
 interval up to 64 KiB can leave all its verified shards in this cache

@@ -383,11 +383,140 @@ void mirror_scans(const v9_rig& image, unsigned streams, std::size_t cache, std:
     check(events == rig.metadata.scheduler->events, "scan issued persistent I/O");
 }
 
+// Stop two successive transfers on every drive. Neither demand that
+// queued them needs their bytes yet. A synchronous refill times out.
+void outstanding_scans(bool reset)
+{
+    using namespace std::chrono_literals;
+    v9_rig rig({raid_layout::raid10, 4}, 12, 32_MiB);
+    byte_buffer expected(1_MiB);
+    {
+        auto array = rig.create(8, unit);
+        for (auto at = 0_MiB; at < length; at += expected.size())
+        {
+            label(expected, at);
+            array->append(0, expected);
+        }
+        array->close();
+    }
+    rig.restart();
+    std::array<lane, 4> lanes;
+    count_members(rig, lanes);
+    for (auto& l : lanes)
+    {
+        l.counts->subrange_reads = true;
+    }
+    std::mutex mutex;
+    std::condition_variable changed;
+    std::array<unsigned, 4> entered{};
+    bool released = false;
+    bool stalled = false;
+    array_options options;
+    options.read_inflight_bytes = 16_MiB;
+    options.io = std::make_shared<io::engine>(io::backend::threads);
+    auto array = rig.open(true, options);
+    const auto band = array->zone_bands()[0];
+    const auto demand = [&](std::uint64_t at)
+    {
+        label(expected, at);
+        check(array->read(at / page, expected.size() / page) == expected, "wrong queued scan data");
+    };
+    for (auto at = 0_MiB; at < 7_MiB; at += expected.size())
+    {
+        demand(at);
+    }
+    for (unsigned m = 0; m < lanes.size(); ++m)
+    {
+        auto& counts = *lanes[m].counts;
+        counts.corrupt_subrange_bytes = !reset && m == 1 ? 2_MiB : 0;
+        counts.trace_read = [&, m](auto, auto n)
+        {
+            std::unique_lock lock(mutex);
+            if (released)
+            {
+                return;
+            }
+            ++entered[m];
+            changed.notify_all();
+            if (!changed.wait_for(lock, 10s, [&] { return released; }))
+            {
+                stalled = released = true;
+                changed.notify_all();
+            }
+            if (!reset && m == 0 && n == 2_MiB)
+            {
+                throw error(errc::io, "failed speculative command");
+            }
+        };
+    }
+    demand(7_MiB);
+    demand(8_MiB);
+    {
+        std::unique_lock lock(mutex);
+        check(
+            changed.wait_for(lock, 5s, [&] { return stalled || std::ranges::min(entered) >= 2; }) && !stalled
+                && std::ranges::max(entered) == 2,
+            "two refills must reach every member before demand waits"
+        );
+    }
+    if (reset)
+    {
+        array->manage(0, zone_op::reset);
+        check(rig.devices.front()->report_zone(band).wp != 0, "reset reused a pinned scan band");
+        check(array->read(12_MiB / page, unit / page) == byte_buffer(unit), "stale refill after reset");
+    }
+    auto waiter = std::async(
+        std::launch::async,
+        [&]
+        {
+            if (reset)
+            {
+                array->close();
+            }
+            else
+            {
+                demand(12_MiB);
+            }
+        }
+    );
+    check(waiter.wait_for(20ms) == std::future_status::timeout, "close or overlapping demand escaped the refill");
+    {
+        const std::scoped_lock lock(mutex);
+        released = true;
+        changed.notify_all();
+    }
+    waiter.get();
+    if (reset)
+    {
+        check(!array->read_stats().cached_bytes, "late completion repopulated a reset band");
+    }
+    else
+    {
+        for (auto at = 13_MiB; at < 28_MiB; at += expected.size())
+        {
+            demand(at);
+        }
+        array->close();
+        const auto stats = array->read_stats();
+        check(!stats.repair_depth && !stats.degraded, "speculative damage escaped to demand");
+    }
+}
+
 // A second program can read the same file some way behind the first.
-void trailing_scan(const v9_rig& image, std::size_t lag)
+void trailing_scan(const v9_rig& image, std::size_t lag, bool concurrent)
 {
     v9_rig rig(image);
     array_options options;
+    std::array<lane, 4> lanes;
+    if (concurrent)
+    {
+        count_members(rig, lanes);
+        for (auto& l : lanes)
+        {
+            l.counts->subrange_reads = true;
+        }
+        options.io = std::make_shared<io::engine>(io::backend::threads);
+    }
     options.stripe_cache_bytes = 64_MiB;
     options.readahead_window = 8_MiB;
     options.retain_single_shards = true;
@@ -410,6 +539,14 @@ void trailing_scan(const v9_rig& image, std::size_t lag)
             check(fs.read(ino, at, expected.size()) == expected, "trailing scan data");
             commands[reader] += array->read_stats().member_reads - before;
         }
+    }
+    if (concurrent)
+    {
+        // An asynchronous submission can be counted during either read.
+        const auto stats = array->read_stats();
+        check(stats.member_reads < 2ULL * requests - lag / 1_MiB, "lost paired runs with a trailing reader");
+        check(stats.cached_bytes <= options.stripe_cache_bytes, "trailing scan exceeded cache");
+        return;
     }
     std::cout << "  trailing scan by " << lag / 1_MiB << " MiB, commands " << commands[0] << '/' << commands[1] << '\n';
     check(commands[0] < requests && commands[1] < requests - lag / 1_MiB, "a trailing reader lost its refills");
@@ -764,6 +901,8 @@ void shorafs_stage_reads()
     forward_skips();
     if constexpr (!per_request_durability)
     {
+        outstanding_scans(false);
+        outstanding_scans(true);
         {
             const auto image = seed(3, 512_MiB);
             mirror_scans(image, 1, 64_MiB, 8_MiB);
@@ -776,7 +915,8 @@ void shorafs_stage_reads()
             const auto image = seed(3, requests * 1_MiB);
             for (auto lag : {48_MiB, 100_MiB})
             {
-                trailing_scan(image, lag);
+                trailing_scan(image, lag, false);
+                trailing_scan(image, lag, true);
             }
         }
         for (auto prefix : {page, unit, shifted})

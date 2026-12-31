@@ -1666,6 +1666,13 @@ struct frontend_options
     std::string admin;
 };
 
+void report_reads(const stripe_read_stats& reads)
+{
+    std::cerr << R"(,"stripe_member_reads":)" << reads.member_reads << R"(,"stripe_cache_hits":)" << reads.cache_hits
+              << R"(,"stripe_member_read_bytes":)" << reads.member_read_bytes << R"(,"scan_refills":)"
+              << reads.scan_refills << R"(,"overlapping_refills":)" << reads.overlapping_refills;
+}
+
 void begin_report(const frontend_options& frontend, const array_options& options)
 {
     std::ostringstream out;
@@ -2474,9 +2481,7 @@ int main(int argc, char** argv)
             begin_report(frontend, options);
             if (frontend.stats && frontend.stats->profiling())
             {
-                const auto reads = fs.read_stats();
-                std::cerr << R"(,"stripe_member_reads":)" << reads.member_reads << R"(,"stripe_cache_hits":)"
-                          << reads.cache_hits;
+                report_reads(fs.read_stats());
             }
             fs.report(std::cerr);
             std::cerr << "}\n";
@@ -2715,10 +2720,9 @@ int main(int argc, char** argv)
                 }
                 if (frontend.stats && frontend.stats->profiling())
                 {
-                    std::cerr << R"(,"stripe_member_reads":)" << reads.member_reads << R"(,"stripe_cache_hits":)"
-                              << reads.cache_hits << R"(,"inline_tails":)" << io.inline_tails
-                              << R"(,"journal_transactions":)" << io.journal_transactions << R"(,"commit_hard_bytes":)"
-                              << options.commit_hard_bytes;
+                    report_reads(reads);
+                    std::cerr << R"(,"inline_tails":)" << io.inline_tails << R"(,"journal_transactions":)"
+                              << io.journal_transactions << R"(,"commit_hard_bytes":)" << options.commit_hard_bytes;
                 }
                 if (checkpoint_pages)
                 {

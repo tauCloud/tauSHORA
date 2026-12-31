@@ -185,9 +185,46 @@ def shifted_scan(binary, members, point, dispatch, logged, data):
     subprocess.run([binary / "shorafs", "check", "files", *logs, *members], check=True, timeout=120)
 
 
+def refill_scan(binary, members, point, dispatch, logged, data):
+    # Bind before writing, so the logged case installs direct references.
+    logs = bind_log(binary / "shora", members, 3, logged, size=64 * MIB)
+    options = [*logs, "--drain-log"] if logged else []
+    writes = ((at, data[at:at + MIB]) for at in range(0, len(data), MIB))
+    seed_files(binary, members, point, dispatch, [("base", writes)], options)
+    flags = [*logs, "--workers", "16", "--fair-requests", "--path-stats"]
+    offsets = range(0, len(data), MIB)
+    # The short mount stops with lookahead unconsumed.
+    for depth, positions in ((1, offsets[:9]), (1, offsets), (16, offsets)):
+        stats = trial(binary, members, point, dispatch, data, flags, depth, MIB, positions, direct=True)
+        calls = stats["request_read_count"]
+        reads = stats["stripe_member_reads"]
+        if calls != len(positions):
+            require(calls > len(positions), "missing callbacks")
+            print("SKIP refill counts, kernel split the 1 MiB reads")
+            continue
+        queued = stats.get("scan_refills", 0)
+        require(queued, "no asynchronous mirror refills")
+        issued = stats["stripe_member_read_bytes"]
+        if len(positions) == len(offsets):
+            require(reads < len(offsets) and issued >= len(data), "lost mirror runs")
+            if depth == 1:
+                require(issued == len(data), "ordered scan repeated a shard")
+        print("PASS refill depth", depth, "callbacks", calls, "commands", reads, "data bytes", issued,
+              "refills", queued, "overlap", stats["overlapping_refills"], flush=True)
+    if not logged:
+        limited = [*flags, "--read-inflight-bytes", str(8 * MIB)]
+        stats = trial(binary, members, point, dispatch, data, limited, 1, MIB, offsets, direct=True)
+        if stats["request_read_count"] == len(offsets):
+            require(not stats["scan_refills"], "two batches admitted on a one-batch budget")
+            require(stats["stripe_member_read_bytes"] == len(data), "limited scan repeated a shard")
+            print("PASS refill with 8 MiB in flight", flush=True)
+    subprocess.run([binary / "shorafs", "check", "files", *logs, *members], check=True, timeout=120)
+
+
 def scans(binary, layout, dispatch, logged):
     shifted = layout == "shifted"
-    if shifted:
+    refill = layout == "refill"
+    if shifted or refill:
         layout = "raid10"
     with tempfile.TemporaryDirectory(prefix="shorafs-scan-") as work:
         root = Path(work)
@@ -202,8 +239,11 @@ def scans(binary, layout, dispatch, logged):
                         "--stripe-unit-kib", "64", *members], **quiet)
         subprocess.run([cli, "native-volume-create", "files", "8", *members], **quiet)
         subprocess.run([fs, "mkfs", "files", "--format", "3", "--metadata-pages", "1024", *members], **quiet)
-        length = (640 if logged and not shifted else 256) * MIB
+        length = (640 if logged and not (shifted or refill) else 256) * MIB
         data = b"".join(pack("I", i) * (UNIT // 4) for i in range(length // UNIT))
+        if refill:
+            refill_scan(binary, members, point, dispatch, logged, data)
+            return
         if shifted:
             shifted_scan(binary, members, point, dispatch, logged, data)
             return
@@ -401,7 +441,8 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("--dispatch", action="store_true", help="use libfuse over pipes")
     parser.add_argument("--logged", action="store_true", help="bind a mirrored Format 3 write log")
-    parser.add_argument("--scans", choices=("raid10", "shifted", "raid5", "raid6"), help="run only the large-read checks")
+    parser.add_argument("--scans", choices=("raid10", "refill", "shifted", "raid5", "raid6"),
+                        help="run only the large-read checks")
     args = parser.parse_args()
     if args.scans:
         scans(args.directory.resolve(), args.scans, args.dispatch, args.logged)

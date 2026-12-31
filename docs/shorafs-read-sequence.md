@@ -83,8 +83,75 @@ The [guard test](../tests/fs/stage_io_test.cpp) stops member callbacks
 until both demand disks, then all four refill disks, have entered.
 After training, ordered 1 MiB requests hit the cache through the end.
 Four interleaved streams shared 64 MiB with 4 MiB runs per disk.
-The guard still serializes filesystem calls. Refills are synchronous.
-Idle time on hardware remains unknown.
+These replay results used synchronous refills.
+
+## Queued refills
+
+On a single RAID10 stream with eight recent positions, concurrent
+members can take two paired batches through the normal I/O queues.
+The 1 MiB demand must stay within the window with at least six of
+the last eight positions present.
+Each issuer submits and reaps its own batch. At the defaults each
+batch charges 8 MiB. The far span already covered by the second copy
+can stay resident while the next pair starts. Small budgets, degraded
+pairs and multiple active scans retain the synchronous path.
+
+Demand joins an overlapping batch and checks the current generation,
+band and CRC. The issuer owns a band pin and frozen checksums. On a
+logged mount these survive a checkpoint reader switch. A failed
+prefetch leaves a miss. A reset or move cancels cache insertion and
+the old band stays pinned until I/O completes. Shutdown joins both
+issuers. No persistence barrier or on-disk format changes.
+
+### Empty queues
+
+The [logged read probe](../benchmarks/shorafs-logged-reads.cpp)
+with `--rotation` runs the same ordered 1 GiB scan at depth 16 with
+and without concurrent member reads. With concurrency disabled the
+guarded demand waits for the paired batch, CRCs and copies. The next
+refill reaches the drives after the batch completes.
+
+Each simulated drive streams at 250 MiB/s. A contiguous command that
+arrives after completion waits to the next whole turn from completion.
+A queued one pays no extra turn. Other gaps use the seek model above.
+A 2 MiB command costs 8.1 ms. Adding one turn gives 487 MiB/s for four
+drives before seeks and startup. The probe runs the disk clock eight
+times slower than wall time to allow for simulator overhead. Rates use
+disk time. Host scheduling affects the result.
+
+With concurrent members, the same probe linked against `382a5b2`
+and the queued reader gave the following results. Queued counts
+contiguous commands arriving before their predecessor completed.
+Each run issued 520 commands for exactly 1 GiB.
+
+| Mount | MiB/s before | MiB/s after | Queued before | Queued after |
+|---|---:|---:|---:|---:|
+| Ordinary | 472 | 837 | 4/436 | 424/436 |
+| Logged | 459 | 843 | 4/436 | 428/436 |
+
+Disabling concurrency on the queued build gave 472 and 474 MiB/s.
+The missed-turn assumption fits the 477 MiB/s ordinary drive result.
+It does not establish the cause or predict a measured hardware gain.
+
+### Logged placement
+
+Binding a log to the ordered file did not reproduce the extra commands.
+`--placement` writes a fresh logged file in shuffled groups of 1 MiB
+writes, drains it and reads 256 MiB in order. Direct references keep
+their append addresses. The installer can join adjacent logical pages
+only at consecutive native addresses in the same zone. File order
+can therefore jump outside the scan window. Shifted intervals also
+share edge shards that may have been consumed or evicted.
+
+With synchronous reads, ordered writes took 134 data commands with no
+repeated shards. Shuffling groups of 32 after a 196 KiB prefix took
+405 commands and reread 4,160 KiB. Groups of 64 took 515 commands and
+reread 3,840 KiB. The queued build took 414 and 515 commands and
+reread 3,904 and 3,840 KiB. There were no index reads in these scans.
+To distinguish placement from additional I/O on an existing file, compare
+`--path-stats` data commands and bytes to the drive totals, then trace
+member offsets and completion times on the same file before and after
+binding. The drive totals include metadata.
 
 ## Replay results
 
@@ -140,22 +207,31 @@ traces of member offsets and time between batches.
 
 Build with benchmarks and shoraFS enabled. Set `bin` to the release
 binary directory. The sweep uses 4, 8, 16, 32 and 64 MiB windows up to
-half the cache. To repeat the control, link the same probe and timing
-model with the array reader and internal header from `f32dd10`.
+half the cache. The original sweep control uses the array reader and
+internal header from `f32dd10`. For the empty-queue comparison, build
+the current logged read probe against the headers and library from
+`382a5b2` as well. Compare the `concurrent=1` rows of `--rotation`.
 
 ```sh
-xmake -P . -j 4 shora_fs_read_sequence
+xmake -P . -j 3 shora_fs_read_sequence
+xmake -P . -j 3 shora_fs_logged_reads
+"$bin/shora_fs_logged_reads" --rotation
+"$bin/shora_fs_logged_reads" --placement
 "$bin/shora_fs_read_sequence"
 "$bin/shora_fs_read_sequence" --sweep
 "$bin/shora_fs_read_sequence" --long
 "$bin/shora_fs_read_sequence" --shifted
 "$bin/shora_fs_read_sequence" --shifted-long
 "$bin/shora_tests" 'shoraFS stage reads'
+"$bin/shora_tests" 'write log reads'
+python3 tests/integration/shorafs-reads.py "$bin" --scans refill
+python3 tests/integration/shorafs-reads.py "$bin" --scans refill --logged
 python3 tests/integration/shorafs-reads.py "$bin" --scans shifted
 python3 tests/integration/shorafs-reads.py "$bin" --scans shifted --logged
 for layout in raid10 raid5 raid6; do
     python3 tests/integration/shorafs-reads.py "$bin" --scans "$layout"
 done
+python3 tests/integration/shorafs-reads.py "$bin" --scans raid10 --logged
 ```
 
 The shifted probes use the aligned 8 MiB append window. The suffix

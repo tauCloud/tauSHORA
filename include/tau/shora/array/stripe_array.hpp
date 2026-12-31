@@ -328,7 +328,9 @@ struct stripe_read_stats
     std::uint64_t degraded =
         0;                     // stripes decoded with parity or the other copy after a CRC mismatch or a missing member
     std::uint64_t retries = 0; // zone reads redone after a racing reset or band change (6.2)
-    std::uint64_t cached_bytes = 0; // what the stripe cache holds now
+    std::uint64_t cached_bytes = 0;                          // what the stripe cache holds now
+    std::uint64_t member_read_bytes = 0;                     // same requests as member_reads
+    std::uint64_t scan_refills = 0, overlapping_refills = 0; // queued pairs, those issued during another pair
     std::array<member_repair_stats, 10> repairs{};
     std::uint32_t repair_depth = 0, repair_kib_per_second = 0;
 };
@@ -800,6 +802,7 @@ private:
         std::uint32_t tail_slot = no_band; // V9 assigns a record only at checkpoint.
     };
     // The read path's state (8, S1-15): the verified stripe cache, read-ahead streams, read budgets.
+    struct scan_refill;
     struct read_state;
     std::shared_ptr<read_state> reads_;
     std::uint32_t read_member(const zone_mapping& zone, std::size_t stripe, std::uint32_t logical) const;
@@ -1403,7 +1406,8 @@ private:
         std::size_t ahead_end,
         std::size_t mirror_start,
         std::span<const std::uint32_t> sums,
-        std::span<const std::size_t> hint = {}
+        std::span<const std::size_t> hint = {},
+        const scan_refill* refill = nullptr
     ) const;
     stripe_zone_report volume_zone_report(const std::vector<std::uint32_t>& extents, std::size_t zone) const;
     void manage_zone_op(std::uint32_t index, zone_op kind, const std::shared_ptr<void>& lease = {});

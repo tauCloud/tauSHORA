@@ -3,6 +3,7 @@
 #include <tau/shora/fs/logged_session.hpp>
 #include <tau/shora/io/engine.hpp>
 #include "../apps/shorafs/fair_requests.hpp"
+#include "../tests/support/read_timing.hpp"
 #include "../tests/support/v9.hpp"
 #include "log-timing.hpp"
 
@@ -10,6 +11,7 @@
 #include <iomanip>
 #include <numeric>
 #include <random>
+#include <set>
 
 namespace
 {
@@ -18,14 +20,22 @@ using namespace tau::shora::test;
 using timer = std::chrono::steady_clock;
 using region = timing_model::region;
 constexpr auto page = 4_KiB, unit = 64_KiB, size = 32_GiB;
+// Give the sparse simulator time to copy and verify the bytes. The
+// rate and missed-turn test use the same scaled clock on both paths.
+constexpr unsigned stretch = 8;
 
 // One head and one queue per drive, shared by CMR and SMR. Reserve
 // service in arrival order, then wait outside the scheduling lock.
 struct spindle
 {
-    timing_model model{1, log_member(false)};
+    timing_model model;
     timer::time_point free{};
-    std::uint64_t sums = 0, other = 0;
+    std::uint64_t sums = 0, other = 0, cursor = 0, late = 0, queued = 0;
+
+    explicit spindle(bool rotation)
+        : model(1, rotation ? scan_disk(250_MiB) : log_member(false))
+    {
+    }
 };
 
 struct workload
@@ -41,7 +51,20 @@ struct workload
     std::mutex guard;
     std::uint64_t journal = 0;
     bool fifo = false, fragmented = false;
+    bool rotation = false, concurrent = true;
+    unsigned placement = 0, prefix = 0;
+    std::array<std::set<std::uint64_t>, 2> fetched;
+    std::uint64_t repeated = 0;
     cli::fair_requests queue;
+    std::size_t requests = 0;
+    timer::duration longest{}, wait{};
+    double seconds = 0;
+
+    explicit workload(bool turns = false)
+        : disks{spindle(turns), spindle(turns), spindle(turns), spindle(turns)}
+        , rotation(turns)
+    {
+    }
 
     std::unique_lock<std::mutex> acquire()
     {
@@ -71,14 +94,41 @@ struct workload
         else
         {
             peak = std::max(peak, ++active);
+            if (placement || rotation)
+            {
+                for (auto p = at; p < at + n; p += unit)
+                {
+                    repeated += fetched[m % 2].insert(p).second ? 0 : unit;
+                }
+            }
         }
         peak_total = std::max(peak_total, active + metadata);
         const auto before = d.model.sync();
         d.model.issue(0, timing_model::command::read, view, at, n);
         const auto service = std::chrono::nanoseconds(d.model.sync() - before);
-        const auto end = d.free = std::max(timer::now(), d.free) + service;
+        const auto now = timer::now();
+        if (rotation && view == region::data && at == d.cursor && d.free != timer::time_point{})
+        {
+            // An empty queue misses the next sector. Charge the rest
+            // of the turn, including time already spent on the host.
+            if (now > d.free)
+            {
+                const std::chrono::nanoseconds turn(stretch * turn_ns);
+                d.free += ((now - d.free) / turn + 1) * turn;
+                ++d.late;
+            }
+            else
+            {
+                ++d.queued;
+            }
+        }
+        d.cursor = view == region::data ? at + n : UINT64_MAX;
+        const auto end = d.free = std::max(now, d.free) + service * (rotation ? stretch : 1);
         lock.unlock();
-        std::this_thread::sleep_until(end);
+        if (!placement)
+        {
+            std::this_thread::sleep_until(end);
+        }
         lock.lock();
         --(view == region::data ? active : metadata);
     }
@@ -108,7 +158,7 @@ struct workload
             }
             std::ranges::shuffle(offsets, rng);
         }
-        offsets.resize(scan ? 1024 : depth == 1 ? 128 : 512);
+        offsets.resize(placement ? 256 : scan ? 1024 : depth == 1 ? 128 : 512);
         for (auto& at : offsets)
         {
             // The fragmented fixture replaces page seven in every
@@ -125,13 +175,17 @@ struct workload
         }
 
         std::atomic<unsigned> next{};
-        timer::duration longest{};
-        timer::duration wait{};
+        unsigned issued = 0;
         std::vector<std::future<void>> tasks;
         tasks.reserve(depth);
         const auto begin = timer::now();
         const auto worker = [&]
         {
+            byte_buffer tag;
+            if (placement)
+            {
+                tag.resize(length);
+            }
             for (;;)
             {
                 const auto i = next++;
@@ -139,10 +193,12 @@ struct workload
                 {
                     return;
                 }
-                const auto at = offsets[i];
                 const auto arrival = timer::now();
                 auto lock = fifo ? queue.acquire(*this, [] { return false; }) : acquire();
                 auto waiting = timer::now() - arrival;
+                // Compare identical ordered demands even if workers
+                // race to join the FIFO in a different order.
+                const auto at = offsets[rotation ? issued++ : i];
                 if (!scan)
                 {
                     if (auto hint = fs.prepare_read_hint(ino, at, length))
@@ -156,7 +212,11 @@ struct workload
                         waiting += timer::now() - retry;
                     }
                 }
-                check(fs.read(ino, at, length) == expected, "wrong file data");
+                if (placement)
+                {
+                    tag.front() = static_cast<std::uint8_t>(i);
+                }
+                check(fs.read(ino, at, length) == (placement ? tag : expected), "wrong file data");
                 fs.touch_access(ino);
                 const auto elapsed = timer::now() - arrival;
                 if (elapsed > longest)
@@ -174,7 +234,13 @@ struct workload
         {
             t.get();
         }
-        const auto seconds = std::chrono::duration<double>(timer::now() - begin).count();
+        seconds = std::chrono::duration<double>(timer::now() - begin).count();
+        requests = offsets.size();
+    }
+
+    // Read the device counters only after the last speculative callback.
+    void report(unsigned depth, bool scan)
+    {
         member_io_counters total;
         std::uint64_t sums = 0;
         std::uint64_t other = 0;
@@ -192,12 +258,27 @@ struct workload
             bytes += lane->read;
         }
         check(total.reads == sums + other + data, "unaccounted member read");
-        check(scan || (data == offsets.size() && bytes == data * unit), "unexpected shard reads");
+        check(scan || (data == requests && bytes == data * unit), "unexpected shard reads");
+        if (rotation || placement)
+        {
+            std::uint64_t late = 0;
+            std::uint64_t queued = 0;
+            for (const auto& d : disks)
+            {
+                late += d.late;
+                queued += d.queued;
+            }
+            check(!rotation || (!repeated && bytes == requests * 1_MiB), "ordered scan repeated a shard");
+            std::cout << concurrent << ',' << placement << ',' << prefix << ',' << requests << ',' << data << ','
+                      << bytes / 1_KiB << ',' << repeated / 1_KiB << ',' << sums << ',' << other << ',' << late << ','
+                      << queued << ',' << (rotation ? stretch * requests / seconds : 0) << '\n';
+            return;
+        }
         std::cout
             << (fifo   ? "fifo"
                 : scan ? "scan"
                        : "point")
-            << ',' << depth << ',' << offsets.size() << ',' << offsets.size() / seconds << ','
+            << ',' << depth << ',' << requests << ',' << requests / seconds << ','
             << std::chrono::duration<double, std::milli>(longest).count() << ','
             << std::chrono::duration<double, std::milli>(wait).count() << ',' << data << ',' << bytes / 1_KiB << ','
             << sums << ',' << other << ',' << (total.read_bytes - bytes) / 1_KiB << ',' << total.other_seeks << ','
@@ -215,7 +296,7 @@ struct workload
         for (unsigned m = 0; m < disks.size(); ++m)
         {
             lanes[m] = std::make_shared<native_io_counts>();
-            lanes[m]->subrange_reads = true;
+            lanes[m]->subrange_reads = concurrent;
             rig.devices[m] = std::make_shared<counted_zoned_device>(rig.devices[m], lanes[m]);
         }
         if (logs[0])
@@ -260,16 +341,75 @@ struct workload
                     array->set_index_cache_pages("fs/files", 256);
                 }
             }
-            fs.enable_staging(
-                std::make_shared<v9_device>(std::make_shared<v9_media>("stage", 16_MiB), rig.metadata.scheduler)
-            );
-            std::cout << "stage,";
+            if (!rotation)
+            {
+                fs.enable_staging(
+                    std::make_shared<v9_device>(std::make_shared<v9_media>("stage", 16_MiB), rig.metadata.scheduler)
+                );
+            }
+            std::cout << (rotation ? "ordinary," : "stage,");
             run(fs, rig, depth, scan);
         }
+        report(depth, scan);
     }
 };
 
-void compare(bool cold, bool both, bool fragmented)
+// Change only write order. A logged direct WRITE records the native
+// address allocated in that order. Demand still walks the file in order.
+void placement_pass(unsigned width, unsigned prefix)
+{
+    v9_rig rig({raid_layout::raid10, 4}, 12);
+    std::uint64_t journal = 0;
+    {
+        auto array = rig.create(8, unit);
+        journal = checkpoint_store::media_size + array->journal_layout().region_offset;
+        array->create_volume("files", 8);
+        shora_fs fs(*array, "files", shora_fs::mode::format, 8192, 3);
+        fs.create("large");
+        fs.sync();
+        array->close();
+    }
+    rig.restart();
+    write_log::devices logs{};
+    logs[0] = std::make_shared<v9_device>(std::make_shared<v9_media>("log", 4_GiB), rig.metadata.scheduler);
+    const zoned_file_set members{rig.metadata.devices, rig.devices};
+    write_log_fence::bind(members, "files", logs, write_log_fence::mode::single);
+    {
+        logged_session fs(members, "files", logs, logged_session::mode::writable);
+        const auto ino = require_value(fs.lookup("large"), errc::corrupt, "missing file").ino;
+        if (prefix)
+        {
+            fs.write(fs.create("prefix").ino, 0, byte_buffer(prefix * 1_KiB));
+        }
+        byte_buffer data(1_MiB);
+        std::mt19937 rng(620); // NOLINT(bugprone-random-generator-seed) Repeat the same placement.
+        std::vector<unsigned> order(256);
+        std::iota(order.begin(), order.end(), 0U);
+        for (unsigned i = 0; i < order.size(); i += width)
+        {
+            std::shuffle(order.begin() + i, order.begin() + i + width, rng);
+        }
+        for (auto i : order)
+        {
+            data.front() = static_cast<std::uint8_t>(i);
+            fs.write(ino, i * 1_MiB, data);
+        }
+        fs.sync();
+        fs.drain();
+    }
+    rig.restart();
+    for (bool concurrent : {false, true})
+    {
+        workload job;
+        job.placement = width;
+        job.journal = journal;
+        job.prefix = prefix;
+        job.concurrent = concurrent;
+        job.trial(rig, logs, 1, true);
+    }
+}
+
+void compare(bool cold, bool both, bool fragmented, bool rotation)
 {
     v9_rig rig({raid_layout::raid10, 4});
     std::uint64_t journal = 0;
@@ -280,7 +420,7 @@ void compare(bool cold, bool both, bool fragmented)
         shora_fs fs(*array, "files", shora_fs::mode::format, 393216, 3);
         const auto ino = fs.create("large").ino;
         const byte_buffer zeros(1_MiB);
-        for (std::uint64_t at = 0; at < size; at += zeros.size())
+        for (std::uint64_t at = 0; at < (rotation ? 1_GiB : size); at += zeros.size())
         {
             fs.write(ino, at, zeros);
             if ((at + zeros.size()) % 128_MiB == 0)
@@ -316,6 +456,18 @@ void compare(bool cold, bool both, bool fragmented)
             logs[0] = std::make_shared<v9_device>(std::make_shared<v9_media>("log", 4_GiB), rig.metadata.scheduler);
             write_log_fence::bind({rig.metadata.devices, rig.devices}, "files", logs, write_log_fence::mode::single);
         }
+        if (rotation)
+        {
+            for (bool concurrent : {false, true})
+            {
+                workload job(true);
+                job.concurrent = concurrent;
+                job.journal = journal;
+                job.fifo = true;
+                job.trial(rig, logs, 16, true);
+            }
+            continue;
+        }
         for (unsigned depth : {1U, 32U, 16U})
         {
             if (cold && depth == 16)
@@ -343,15 +495,33 @@ void compare(bool cold, bool both, bool fragmented)
 int main(int argc, char** argv)
 try
 {
-    std::cout << std::unitbuf << std::fixed << std::setprecision(2)
-              << "mode,job,depth,requests,iops,max_ms,wait_at_max_ms,data,data_KiB,sums,other,meta_KiB,seeks,busy_ns,"
-                 "peak_data,peak_meta,peak_total,guarded_meta,m0,m1,m2,m3\n";
     const std::string_view option = argc == 2 ? argv[1] : "";
+    std::cout << std::unitbuf << std::fixed << std::setprecision(2);
+    if (option == "--rotation" || option == "--placement")
+    {
+        std::cout << "mode,concurrent,write_width,prefix_KiB,MiB,commands,data_KiB,repeated_KiB,sums,other,late,queued,"
+                     "MiB_s\n";
+        if (option == "--rotation")
+        {
+            compare(false, false, false, true);
+        }
+        else
+        {
+            for (auto width : {1U, 4U, 16U, 32U, 64U})
+            {
+                placement_pass(width, 0);
+                placement_pass(width, 196);
+            }
+        }
+        return 0;
+    }
+    std::cout << "mode,job,depth,requests,iops,max_ms,wait_at_max_ms,data,data_KiB,sums,other,meta_KiB,seeks,busy_ns,"
+                 "peak_data,peak_meta,peak_total,guarded_meta,m0,m1,m2,m3\n";
     check(
         argc == 1 || option == "--cold" || option == "--both" || option == "--fragmented",
-        "expected --cold, --both or --fragmented"
+        "expected --cold, --both, --fragmented, --rotation or --placement"
     );
-    compare(option == "--cold" || option == "--both", option == "--both", option == "--fragmented");
+    compare(option == "--cold" || option == "--both", option == "--both", option == "--fragmented", false);
 }
 catch (const std::exception& e)
 {

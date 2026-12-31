@@ -99,6 +99,11 @@ Writable mounts add `inline_tails` (indexed tail writes installed at
 admission), `journal_transactions`, `commit_hard_bytes`,
 `stripe_member_reads` and `stripe_cache_hits`. The last two are lifetime
 native data commands and shard hits, including work outside callbacks.
+`stripe_member_read_bytes` counts bytes requested by those commands.
+These three counters exclude index I/O. On ordinary and logged mounts
+`scan_refills` counts asynchronous paired batches. `overlapping_refills`
+counts those started while another was submitting or waiting for I/O.
+Neither counter measures the queue inside a drive.
 The unprofiled JSON retains its existing fields. Read, write and sync gain
 `intervening` and the phases below. Each also has a `worst_` field
 paired with the largest total callback time, including when that
