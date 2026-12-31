@@ -171,6 +171,94 @@ void held_flush()
     check(fs.read(2, chunk.size(), chunk.size()) == chunk, "lost inline append");
 }
 
+// A sync passes a submitted queue and yields again to a direct write.
+// The worker can start its own flush there, which only it may end.
+void renewed_flush()
+{
+    using namespace std::chrono_literals;
+    installation disk(raid_layout::raid10);
+    const byte_buffer chunk(1_MiB, 25);
+    std::mutex mutex;
+    logged_session fs(disk.members(), "vol", disk.logs(), mode::writable);
+    fs.enable_pipeline(mutex);
+    std::unique_lock guard(mutex);
+    scatter(fs, 48, 0);
+    std::future<void> client;
+    std::atomic<bool> synced = false;
+    bool queued = false;
+    auto& barrier = disk.rig.metadata.simulated.front()->before_barrier;
+    barrier = [&]
+    {
+        std::unique_lock lock(mutex, std::try_to_lock);
+        if (!lock || queued)
+        {
+            return;
+        }
+        fs.append(2, chunk);
+        queued = fs.stats().queued_pages == chunk.size() / page;
+        std::promise<void> ready;
+        client = std::async(
+            std::launch::async,
+            [&]
+            {
+                const std::scoped_lock own(mutex);
+                ready.set_value();
+                fs.sync();
+                synced = true;
+            }
+        );
+        lock.unlock();
+        ready.get_future().get();
+        // It holds the guard until it waits for the queue.
+        lock.lock();
+    };
+    fs.background_step(guard, 64, true);
+    barrier = {};
+    check(queued, "append was not queued");
+    check(!fs.stats().queued_pages, "missing submission");
+    // Each append yields the guard only while it submits. They collect in
+    // one zone batch, so none of them has to wait for a device after that.
+    for (unsigned i = 0; i < 6; ++i)
+    {
+        fs.append(2, chunk);
+    }
+    // It may also commit by itself in one of these gaps.
+    const bool passed = synced;
+    std::future<bool> waiter;
+    std::atomic<bool> first = true;
+    bool early = false;
+    barrier = [&]
+    {
+        if (first.exchange(false))
+        {
+            std::this_thread::sleep_for(50ms);
+            waiter = std::async(
+                std::launch::async,
+                [&]
+                {
+                    const std::scoped_lock own(mutex);
+                    return fs.wait_for_flush();
+                }
+            );
+            early = waiter.wait_for(50ms) == std::future_status::ready || (synced && !passed);
+        }
+    };
+    fs.background_step(guard, 64, true);
+    barrier = {};
+    guard.unlock();
+    check(waiter.valid(), "missing flush");
+    check(waiter.get() && !early, "a waiting sync ended the flush of the worker");
+    client.get();
+    guard.lock();
+    check(fs.stats().committed == fs.stats().visible, "missing commit");
+    fs.drain();
+    const auto size = fs.stat(2)->size;
+    check(size == 95 * page + 7 * chunk.size(), "wrong size after the flush");
+    check(fs.read(2, size - 7 * chunk.size(), chunk.size()) == chunk, "lost queued append");
+    check(fs.read(2, size - chunk.size(), chunk.size()) == chunk, "lost last append");
+    fs.audit();
+}
+
 void held_readback()
 {
     using namespace std::chrono_literals;
@@ -343,6 +431,7 @@ void logged_install_tests()
         return;
     }
     held_flush();
+    renewed_flush();
     held_readback();
     superseded_damage(64_KiB);
     superseded_damage(4_KiB); // The failed page is in a different native shard.

@@ -786,11 +786,13 @@ bool logged_session::wait_for_flush()
 void logged_session::state::sync(std::unique_lock<std::mutex>* guard)
 {
     live();
-    if (flushing || !queued.requests.empty())
+    // A worker can commit our cut and open another queue before this
+    // waiter reacquires the guard. Do not chase that queue. Waiting for
+    // a submission also yields the guard, and a worker can start its own
+    // flush there. Look again, since only that worker may end its flush.
+    const auto target = space.visible;
+    while (flushing || !queued.requests.empty())
     {
-        // A worker can commit our cut and open another queue before
-        // this waiter reacquires the guard. Do not chase that queue.
-        const auto target = space.visible;
         submitted.wait(
             *request_mutex,
             [&] { return failed || space.committed >= target || (!flushing && queued.requests.empty()); }
@@ -818,14 +820,14 @@ void logged_session::state::sync(std::unique_lock<std::mutex>* guard)
             // from H. No log body may precede its native checkpoint.
             if (pending_data)
             {
-                flushing = request_mutex && guard;
-                if (flushing)
+                const bool unlocked = request_mutex && guard;
+                if (unlocked)
                 {
-                    busy = true;
+                    busy = flushing = true;
                     settle_direct();
                 }
                 member_work(
-                    flushing ? guard : nullptr,
+                    unlocked ? guard : nullptr,
                     [&]
                     {
                         array->flush();
@@ -833,7 +835,7 @@ void logged_session::state::sync(std::unique_lock<std::mutex>* guard)
                     }
                 );
                 pending_data = false;
-                if (flushing)
+                if (unlocked)
                 {
                     busy = flushing = false;
                     submitted.notify_all();
