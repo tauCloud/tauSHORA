@@ -39,11 +39,12 @@ bool stripe_array::read_state::lookup(
     }
     auto& e = *it->second;
     std::copy_n(e.bytes.begin() + static_cast<std::ptrdiff_t>(offset), out.size(), out.begin());
-    if (e.policy == admission::demand)
+    const bool consumed = !retain && offset + out.size() == e.bytes.size();
+    if (e.policy == admission::demand || (e.policy == admission::scan && !consumed))
     {
         lru.splice(lru.begin(), lru, it->second);
     }
-    else if (!retain && e.policy == admission::once && offset + out.size() == e.bytes.size())
+    else if (consumed && e.policy != admission::low)
     {
         held -= e.bytes.size();
         lru.erase(it->second);
@@ -120,6 +121,7 @@ void stripe_array::read_state::clear()
     lru.clear();
     index.clear();
     held = 0;
+    scan_end = UINT64_MAX;
     std::ranges::fill(streams, stream{});
 }
 
@@ -241,13 +243,33 @@ std::pair<std::uint64_t, std::uint64_t> stripe_array::read_state::advance(
     {
         return {};
     }
+    // A shifted checksum interval can add a short read after a full
+    // request. It belongs to that request, even on a late arrival.
+    const auto length = end - start;
+    const bool scan = mirrored && length >= 1_MiB && length <= window_limit / 4 && length % stripe == 0 && end <= bound;
+    const auto last = std::exchange(scan_end, scan ? end : UINT64_MAX);
+    if (last == start && length <= 64_KiB)
+    {
+        split_scan = true;
+        return {};
+    }
+    if (scan && last != UINT64_MAX)
+    {
+        split_scan = false;
+    }
+    // Predict on stripe boundaries. Keep the actual end for rewind.
+    // read_sealed skips the demanded shards of the first refill stripe.
+    const auto issued = end;
+    if (scan)
+    {
+        start -= start % stripe;
+        end -= end % stripe;
+    }
     // Concurrent requests can reach us in a different order. Track contiguous
     // runs of whole, sealed stripes. A prepend fills prior history only:
     // a reverse scan never trains a forward window.
     const bool whole = (mirrored || join_fragments) && end - start >= stripe && start % stripe == 0 && end % stripe == 0
                        && end <= bound;
-    const auto length = end - start;
-    const bool scan = mirrored && whole && length >= 1_MiB && length <= window_limit / 4;
     auto s = scan ? track_scan(start, end, bound)
                   : std::ranges::find_if(streams, [&](const stream& t) { return !t.step && t.next == start; });
     if (scan && s == streams.end())
@@ -289,7 +311,7 @@ std::pair<std::uint64_t, std::uint64_t> stripe_array::read_state::advance(
     {
         s->first = UINT64_MAX;
     }
-    s->issued = end;
+    s->issued = issued;
     // Closing the exact gap absorbs the right cursor and its lookahead.
     // This is a prediction only. A later demand still verifies its own data.
     if (right != streams.end())
@@ -316,8 +338,19 @@ std::pair<std::uint64_t, std::uint64_t> stripe_array::read_state::advance(
     {
         for (const auto& t : streams)
         {
-            if (t.first == UINT64_MAX || t.first < end || tick - t.used >= streams.size())
+            if (t.first == UINT64_MAX || tick - t.used >= streams.size())
             {
+                continue;
+            }
+            if (t.first < end)
+            {
+                // A late request can resume an older cursor after a
+                // second one has already consumed shards ahead of it.
+                // A separate reader farther behind keeps its refills.
+                if (scan && t.step && t.next > end && t.next <= bound && t.next - end < 32 * t.step)
+                {
+                    return {};
+                }
                 continue;
             }
             if (scan)
@@ -982,6 +1015,14 @@ void stripe_array::read_sealed(
     // A page can require a full checksum interval, including several
     // complete shards on arrays with small units.
     const bool retain = options_.retain_single_shards && (out.size() <= 64_KiB || out.size() == unit_);
+    // The first shard of a full request can also be the checksum
+    // interval at the end of its predecessor. Either can arrive first.
+    // Without such suffixes a retained edge would only displace refills.
+    // A request clipped at the sealed end can also arrive before
+    // a refill from the preceding request covers that last fragment.
+    const bool scan = options_.retain_single_shards && config.layout == raid_layout::raid10 && !out.empty()
+                      && (out.size() == max_io || end == stripe_count(zone) * stripe_size);
+    const auto shared = [&](std::size_t at) { return scan && (out.size() < max_io || (!at && reads.split_scan)); };
     const auto piece = std::max<std::size_t>(1, member_transfer / unit_);
 
     // The shards to read: their demanded part [within, within + length) goes to out at `at`.
@@ -1069,7 +1110,7 @@ void stripe_array::read_sealed(
                 continue;
             }
             const auto part = out.subspan(begin - offset, stop - begin);
-            if (caching && reads.lookup(key, crc, begin - logical, part, retain))
+            if (caching && reads.lookup(key, crc, begin - logical, part, retain || shared(begin - offset)))
             {
                 ++reads.hits;
                 continue;
@@ -1199,13 +1240,13 @@ void stripe_array::read_sealed(
             );
             // Partial shards and read-ahead are kept: a later read needs the rest (verified, so any read with
             // this snapshot's generation, band and CRC may use them).
-            if (caching && (w.length < unit_ || retain))
+            if (caching && (w.length < unit_ || retain || shared(w.at)))
             {
                 // Keep short hinted reads on the ordinary partial-demand
                 // LRU. A one-use prefetch could evict the shard when the
                 // last page overtakes an earlier reader of that same shard.
                 using admission = read_state::admission;
-                auto policy = retain && w.length == unit_ ? admission::low : admission::demand;
+                auto policy = w.length == unit_ ? admission::low : admission::demand;
                 const auto at = w.stripe * stripe_size + w.shard * std::uint64_t{unit_};
                 if (w.length == 0 && (hint.empty() || hint[(at - offset) / unit_] == unit_))
                 {
@@ -1213,6 +1254,10 @@ void stripe_array::read_sealed(
                     // Let the next page reuse it without promoting the
                     // first demand's hit on its own speculative read.
                     policy = !hint.empty() && options_.retain_read_hints ? admission::low : admission::once;
+                }
+                if (scan && (!w.length || shared(w.at)))
+                {
+                    policy = admission::scan;
                 }
                 reads.insert(
                     {zone.logical, zone.band, w.shard, zone.generation, w.stripe},

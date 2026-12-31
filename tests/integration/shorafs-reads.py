@@ -83,10 +83,14 @@ def seed_shifted(binary, members, point, dispatch, data, options):
         yield "shifted", [(i, data[i:i + UNIT]) for i in range(0, 8 * MIB, UNIT)]
         yield "crossing", [(i, data[i:i + UNIT]) for i in range(0, 12 * MIB, 2 * UNIT)]
 
+    seed_files(binary, members, point, dispatch, pieces(), options)
+
+
+def seed_files(binary, members, point, dispatch, files, options):
     if dispatch:
         with protocol.dispatch(binary / "shorafs_dispatch", members, *options) as send:
-            protocol.initialize(send)
-            for name, ranges in pieces():
+            protocol.initialize(send, protocol.NO_OPEN | protocol.NO_OPENDIR | (1 << 22))  # FUSE_MAX_PAGES
+            for name, ranges in files:
                 create = pack("IIII", os.O_RDWR, stat.S_IFREG | 0o600, 0, 0)
                 entry = send(35, 1, create + name.encode() + b"\0")
                 ino = unpack_from("Q", entry)[0]
@@ -97,7 +101,7 @@ def seed_shifted(binary, members, point, dispatch, data, options):
                 send(20, ino, pack("QII", fh, 0, 0))
     else:
         with mounted(binary / "shorafs", members, point, *options):
-            for name, ranges in pieces():
+            for name, ranges in files:
                 with (point / name).open("xb", buffering=0) as dst:
                     for at, part in ranges:
                         dst.seek(at)
@@ -149,7 +153,42 @@ def blocked_read(binary, members, logs, data, metadata=False):
     print("PASS held", "metadata" if metadata else "data", "read, O_DSYNC overwrite and daemon loss")
 
 
+def shifted_scan(binary, members, point, dispatch, logged, data):
+    # Whole-MiB writes cannot clear this partial stripe. Each interior
+    # read needs one more shard for the file checksum.
+    files = [("prefix", [(0, data[:3 * UNIT + PAGE])]),
+             ("base", ((at, data[at:at + MIB]) for at in range(0, len(data), MIB)))]
+    pipeline = ["--pipeline-writes", "--append-window-mib", "8", "--align-append-window"]
+    seed_files(binary, members, point, dispatch, files, pipeline)
+    logs = bind_log(binary / "shora", members, 3, logged)
+    offsets = range(0, len(data), MIB)
+    for depth in (1, 16):
+        flags = [*logs, "--workers", "32", "--parallel-reads", "--fair-requests", "--path-stats"]
+        if not logged:
+            root = point.parent / str(depth)
+            root.mkdir()
+            tier = root / "tier"
+            subprocess.run([binary / "shora", "cache-file-create", tier, "64"],
+                           check=True, stdout=subprocess.DEVNULL, timeout=60)
+            flags.extend([*pipeline, "--pace-resets", "--split-cache-bytes", str(64 * MIB),
+                          "--index-cache-pages", "65536", "--tier", tier, "--tier-direct", "--tier-random",
+                          *barriers.stages(root)])
+        stats = trial(binary, members, point, dispatch, data, flags, depth, MIB, offsets, direct=True)
+        calls, reads = stats["request_read_count"], stats["stripe_member_reads"]
+        hits = stats["stripe_cache_hits"]
+        print("shifted RAID10 depth", depth, "callbacks", calls, "commands", reads, "hits", hits, flush=True)
+        require(calls >= len(offsets) and reads > 0, "missing cold reads")
+        if calls == len(offsets):
+            require(reads < len(offsets) and hits >= 224 * MIB // UNIT, "lost shifted mirror refills")
+        else:
+            print("SKIP refill counts, kernel split the 1 MiB reads")
+    subprocess.run([binary / "shorafs", "check", "files", *logs, *members], check=True, timeout=120)
+
+
 def scans(binary, layout, dispatch, logged):
+    shifted = layout == "shifted"
+    if shifted:
+        layout = "raid10"
     with tempfile.TemporaryDirectory(prefix="shorafs-scan-") as work:
         root = Path(work)
         point = root / "mnt"
@@ -163,8 +202,11 @@ def scans(binary, layout, dispatch, logged):
                         "--stripe-unit-kib", "64", *members], **quiet)
         subprocess.run([cli, "native-volume-create", "files", "8", *members], **quiet)
         subprocess.run([fs, "mkfs", "files", "--format", "3", "--metadata-pages", "1024", *members], **quiet)
-        length = (640 if logged else 256) * MIB
+        length = (640 if logged and not shifted else 256) * MIB
         data = b"".join(pack("I", i) * (UNIT // 4) for i in range(length // UNIT))
+        if shifted:
+            shifted_scan(binary, members, point, dispatch, logged, data)
+            return
         if dispatch:
             barriers.packets(binary / "shorafs_dispatch", members, "base", data, 0, True, False,
                              ["--pipeline-writes"])
@@ -359,7 +401,7 @@ if __name__ == "__main__":
     parser.add_argument("directory", type=Path)
     parser.add_argument("--dispatch", action="store_true", help="use libfuse over pipes")
     parser.add_argument("--logged", action="store_true", help="bind a mirrored Format 3 write log")
-    parser.add_argument("--scans", choices=("raid10", "raid5", "raid6"), help="run only the large-read checks")
+    parser.add_argument("--scans", choices=("raid10", "shifted", "raid5", "raid6"), help="run only the large-read checks")
     args = parser.parse_args()
     if args.scans:
         scans(args.directory.resolve(), args.scans, args.dispatch, args.logged)

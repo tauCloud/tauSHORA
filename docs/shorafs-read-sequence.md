@@ -45,11 +45,31 @@ byte. With four balanced disks, 2 MiB commands and one equal gap per
 run, the disk model gives 820, 853 and 871 MiB/s for 16, 32 and 64 MiB
 runs per disk. Zone ends, startup and batch waits reduce these rates.
 
-For RAID10 requests covering whole sealed stripes from 1 MiB through
-a quarter of the window, the [reader](../src/array/stripe_read.cpp)
+For sealed RAID10 requests a whole number of stripes long, from 1 MiB
+through a quarter of the window, the [reader](../src/array/stripe_read.cpp)
 tracks 32 positions. It requires forward progress, density and adjacent
-demands. Exact continuations take priority over bridging gaps. A refill
-stops at the next recent stream or the sealed end.
+demands. Exact continuations take priority over bridging gaps. If two
+scans overlap within 32 requests, only the leading one can refill.
+A refill stops at the next recent stream or the sealed end.
+
+An 8 MiB append window can carry a partial stripe through every group.
+For example, after a 196 KiB prefix, an interior 1 MiB file read checks
+17 shards of 64 KiB. The tree submits 1 MiB starting on the second
+shard of a stripe, then 64 KiB. Requiring stripe-aligned starts excluded
+the large request. The short read overlapped the next request and
+interrupted training. With large callbacks serialized, the same idle
+copy could win each successive demand.
+
+The reader rounds down only the prediction and ignores a contiguous
+suffix up to 64 KiB for training. While such suffixes arrive, writable
+mounts keep verified shared edges in the stripe cache for reordered
+requests, as well as clipped final fragments. Each file read still
+verifies its whole checksum interval.
+
+With the 196 KiB prefix, the ordered 32 GiB replay went from 285 to
+784 MiB/s in the disk model. Batches using all four members went from
+0 of 65,535 to 4,032 of 4,480. Picking among the oldest four gave
+752 MiB/s. Neither new run fetched a shard twice.
 
 The first pair covers up to 4 MiB of logical data per copy. With eight
 recent positions, subsequent spans double to half the active stream's
@@ -128,11 +148,20 @@ xmake -P . -j 4 shora_fs_read_sequence
 "$bin/shora_fs_read_sequence"
 "$bin/shora_fs_read_sequence" --sweep
 "$bin/shora_fs_read_sequence" --long
+"$bin/shora_fs_read_sequence" --shifted
+"$bin/shora_fs_read_sequence" --shifted-long
 "$bin/shora_tests" 'shoraFS stage reads'
+python3 tests/integration/shorafs-reads.py "$bin" --scans shifted
+python3 tests/integration/shorafs-reads.py "$bin" --scans shifted --logged
 for layout in raid10 raid5 raid6; do
     python3 tests/integration/shorafs-reads.py "$bin" --scans "$layout"
 done
 ```
 
-The last three checks use disposable file members and require FUSE.
+The shifted probes use the aligned 8 MiB append window. The suffix
+after `raid10+` gives the prefix in KiB. `segments` counts native zone
+reads, `prefetched` counts shards and `repeated_kib` counts repeated
+shards by offset across both copies. The long probe uses 32 GiB.
+
+The Python checks use disposable file members and require FUSE.
 Add `--dispatch` for libfuse over pipes with `shorafs_dispatch`.

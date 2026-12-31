@@ -995,6 +995,7 @@ struct stripe_array::read_state
     {
         demand,
         once,
+        scan,
         low
     };
 
@@ -1014,8 +1015,8 @@ struct stripe_array::read_state
     struct stream
     {
         std::uint64_t next = UINT64_MAX, ahead = 0, window = 0, used = 0, first = UINT64_MAX, issued = 0;
-        // Large mirror reads track the last 32 aligned requests behind
-        // the greatest demand end (bit zero), including late arrivals.
+        // Large mirror reads track the last 32 positions behind the
+        // leading stripe (bit zero), including late arrivals.
         std::uint64_t step = 0;
         std::uint32_t run = 0, recent = 0;
         // Two consecutive logical spans served in parallel. Keep their
@@ -1033,7 +1034,8 @@ struct stripe_array::read_state
 
     // A demand read: copies bytes [offset, offset + out.size()) of the cached shard into `out` when it is there
     // with `crc`. A prefetched shard read to its end is dropped (read-ahead is used once); one read in part is
-    // demoted to the LRU end. Full-checkpoint hints with opt-in reuse move
+    // demoted to the LRU end. Keep shared mirror scan edges recent for
+    // the adjacent demand. Full-checkpoint hints with opt-in reuse move
     // to the LRU end on every demand.
     bool lookup(const key& k, std::uint32_t crc, std::size_t offset, std::span<std::uint8_t> out, bool retain = false);
     // Read-ahead: true when the shard is cached with `crc`; changes nothing.
@@ -1095,6 +1097,10 @@ struct stripe_array::read_state
     std::unordered_map<key, std::list<entry>::iterator, key_hash> index;
     std::size_t held = 0, limit = 0;
     std::vector<stream> streams;
+    // End of the last request if it was a full scan request. Expect a
+    // checksum suffix until two follow each other. Only a caching hint.
+    std::uint64_t scan_end = UINT64_MAX;
+    std::atomic<bool> split_scan = true;
     std::uint64_t window_limit = 0, inflight_limit = 0, tick = 0;
     std::atomic<std::uint64_t> inflight{0}; // read buffers in flight, bytes
     // Per member slot: reads in flight, and the device byte where its last read ended (RAID10 choice).

@@ -14,6 +14,7 @@
 #include <iostream>
 #include <latch>
 #include <numeric>
+#include <set>
 
 namespace tau::shora::test
 {
@@ -32,12 +33,22 @@ void label(byte_buffer& bytes, std::size_t offset, std::size_t stride = page)
     }
 }
 
-v9_rig seed(unsigned version, std::size_t size = length, physical_geometry geometry = hc620_geometry)
+v9_rig seed(
+    unsigned version,
+    std::size_t size = length,
+    physical_geometry geometry = hc620_geometry,
+    std::size_t prefix = 0
+)
 {
     v9_rig rig({raid_layout::raid10, 4}, 12, 32_MiB, geometry);
     auto array = rig.create(8, unit);
     array->create_volume("files", 8);
     shora_fs fs(*array, "files", shora_fs::mode::format, 512, version);
+    if (prefix)
+    {
+        fs.enable_append_batching(true, 8_MiB, true, true);
+        fs.write(fs.create("prefix").ino, 0, byte_buffer(prefix, 1));
+    }
     const auto ino = fs.create("large").ino;
     byte_buffer data(1_MiB);
     for (std::size_t pos = 0; pos < size; pos += data.size())
@@ -75,8 +86,9 @@ auto scratch(const char* id)
 // the four oldest (a worker per callback), or shuffle the whole queue
 // for a more severe permutation. Assign offsets in guard order.
 constexpr unsigned requests = 256;
+constexpr auto shifted = 3 * unit + page;
 
-void queued_scan(const v9_rig& image, unsigned disorder, std::size_t window)
+void queued_scan(const v9_rig& image, unsigned disorder, std::size_t window, std::size_t prefix = 0)
 {
     v9_rig rig(image);
     std::array<lane, 4> lanes;
@@ -92,7 +104,8 @@ void queued_scan(const v9_rig& image, unsigned disorder, std::size_t window)
     fs.configure_cache(16_MiB, true, tier.cache);
     fs.configure_split_cache(64_MiB);
     fs.enable_staging(scratch("file"));
-    const auto ino = fs.lookup("large").value().ino;
+    const auto file = fs.lookup("large").value();
+    const auto count = file.size / 1_MiB;
     const auto first = options.io->trace().size();
     const auto before = array->read_stats();
     const auto prior = fs.tree_stats();
@@ -110,6 +123,12 @@ void queued_scan(const v9_rig& image, unsigned disorder, std::size_t window)
     }
 
     std::mt19937 rng(620); // NOLINT(bugprone-random-generator-seed) Repeat the same arrivals.
+    if (prefix == shifted && disorder == 4)
+    {
+        // Replay the 2 GiB crossing of the long probe at 256 MiB.
+        // Two late requests in the old zone interrupt the new scan.
+        rng.discard(2048 - 256);
+    }
     std::mutex guard;
     std::vector<unsigned> queue(16);
     std::iota(queue.begin(), queue.end(), 0U);
@@ -122,7 +141,7 @@ void queued_scan(const v9_rig& image, unsigned disorder, std::size_t window)
             [&]
             {
                 byte_buffer expected(1_MiB);
-                for (unsigned i = 0; i < requests / workers.size(); ++i)
+                for (unsigned i = 0; i < count / workers.size(); ++i)
                 {
                     const std::scoped_lock lock(guard);
                     const auto it =
@@ -131,9 +150,9 @@ void queued_scan(const v9_rig& image, unsigned disorder, std::size_t window)
                     const auto at = *it * 1_MiB;
                     queue.erase(it);
                     label(expected, at, unit);
-                    check(fs.read(ino, at, expected.size()) == expected, "reordered scan data");
-                    fs.touch_access(ino);
-                    if (next < requests)
+                    check(fs.read(file.ino, at, expected.size()) == expected, "reordered scan data");
+                    fs.touch_access(file.ino);
+                    if (next < count)
                     {
                         queue.push_back(next++);
                     }
@@ -154,6 +173,7 @@ void queued_scan(const v9_rig& image, unsigned disorder, std::size_t window)
     unsigned peak = 0;
     unsigned batches = 0;
     std::array<unsigned, 5> width{};
+    std::array<std::set<std::uint64_t>, 2> fetched;
     unsigned mask = 0;
     for (const auto& e : std::span(trace).subspan(first))
     {
@@ -172,6 +192,10 @@ void queued_scan(const v9_rig& image, unsigned disorder, std::size_t window)
                 mask |= 1U << m;
                 auto& lengths = l.lengths.at(e.offset);
                 check(!lengths.empty(), "missing read length");
+                for (std::size_t i = 0; i < lengths.front(); i += unit)
+                {
+                    check(fetched[m % 2].insert(e.offset + i).second, "scan reread a shard from either copy");
+                }
                 model.issue(m, timing_model::command::read, timing_model::region::data, e.offset, lengths.front());
                 lengths.pop_front();
             }
@@ -192,10 +216,11 @@ void queued_scan(const v9_rig& image, unsigned disorder, std::size_t window)
     const auto totals = model.totals();
     const auto stats = array->read_stats();
     const auto disks = model.counters();
-    std::cout << "  scan reorder " << disorder << " window " << window / 1_MiB << " MiB, batches " << batches
-              << " on two/four " << width[2] << '/' << width[4] << " peak " << peak << " reads " << totals.reads
-              << " KiB " << totals.read_bytes / 1_KiB << " seeks " << totals.other_seeks << " model ns " << model.now()
-              << " checked KiB " << (fs.tree_stats().payload_read - prior.payload_read) / 1_KiB << '\n';
+    std::cout << "  scan prefix " << prefix / 1_KiB << " KiB reorder " << disorder << " window " << window / 1_MiB
+              << " MiB, batches " << batches << " on two/four " << width[2] << '/' << width[4] << " peak " << peak
+              << " reads " << totals.reads << " KiB " << totals.read_bytes / 1_KiB << " seeks " << totals.other_seeks
+              << " model ns " << model.now() << " checked KiB "
+              << (fs.tree_stats().payload_read - prior.payload_read) / 1_KiB << '\n';
     for (unsigned m = 0; m < 4; ++m)
     {
         const auto& l = lanes[m];
@@ -208,7 +233,7 @@ void queued_scan(const v9_rig& image, unsigned disorder, std::size_t window)
             std::cout << ' ' << count << 'x' << n / 1_KiB;
             // Demands take half a request from each mirror. Refills stay
             // on whole half windows while arrivals are nearly in order.
-            check(disorder > 4 || n == 512_KiB || n == 2_MiB, "split a mirror refill");
+            check(prefix || disorder > 4 || n == 512_KiB || n == 2_MiB, "split a mirror refill");
         }
         std::cout << '\n';
         check(d.reads == l.counts->reads && d.read_bytes == l.counts->read, "unmatched model command");
@@ -216,12 +241,17 @@ void queued_scan(const v9_rig& image, unsigned disorder, std::size_t window)
     check(!active && totals.reads == stats.member_reads - before.member_reads, "unaccounted reads");
     check(stats.cached_bytes <= options.stripe_cache_bytes, "scan exceeded cache budget");
     check(events == rig.metadata.scheduler->events, "scan issued persistent I/O");
-    check(totals.read_bytes == requests * 1_MiB, "reordered scan reread data");
-    check(width[4] >= 12 && totals.reads < requests && totals.other_seeks < 160, "lost the paired mirror refills");
+    // Skip whole shards before the file. The unsealed suffix comes from RAM.
+    const auto skipped = prefix % (2 * unit) >= unit ? unit : 0;
+    check(totals.read_bytes == file.size - skipped, "wrong scan bytes");
+    check(
+        width[4] >= 12 && totals.reads < count && totals.other_seeks < 160 * count / requests,
+        "lost the paired mirror refills"
+    );
     for (const auto& disk : disks)
     {
         check(
-            disk.read_bytes >= 40_MiB && disk.busy_ns * (disorder > 4 ? 3 : 2) >= model.now(),
+            disk.read_bytes >= 40_MiB * count / requests && disk.busy_ns * (disorder > 4 ? 3 : 2) >= model.now(),
             "idle mirror in reordered scan"
         );
     }
@@ -257,6 +287,7 @@ void mirror_scans(const v9_rig& image, unsigned streams, std::size_t cache, std:
     array_options options;
     options.stripe_cache_bytes = cache;
     options.readahead_window = window;
+    options.retain_single_shards = true;
     options.read_inflight_bytes = streams > 1 ? 8_MiB : 64_MiB;
     options.io = std::make_shared<io::engine>(io::backend::threads);
     auto array = rig.open(true, options);
@@ -350,6 +381,38 @@ void mirror_scans(const v9_rig& image, unsigned streams, std::size_t cache, std:
     }
     check(total == 512_MiB, "overlapping mirror streams reread data");
     check(events == rig.metadata.scheduler->events, "scan issued persistent I/O");
+}
+
+// A second program can read the same file some way behind the first.
+void trailing_scan(const v9_rig& image, std::size_t lag)
+{
+    v9_rig rig(image);
+    array_options options;
+    options.stripe_cache_bytes = 64_MiB;
+    options.readahead_window = 8_MiB;
+    options.retain_single_shards = true;
+    auto array = rig.open(true, options);
+    shora_fs fs(*array, "files", shora_fs::mode::mount);
+    const auto ino = fs.lookup("large").value().ino;
+    std::array<std::uint64_t, 2> commands{};
+    byte_buffer expected(1_MiB);
+    for (std::size_t pos = 0; pos < requests * 1_MiB; pos += expected.size())
+    {
+        for (unsigned reader = 0; reader < 2; ++reader)
+        {
+            if (reader && pos < lag)
+            {
+                continue;
+            }
+            const auto at = pos - reader * lag;
+            label(expected, at, unit);
+            const auto before = array->read_stats().member_reads;
+            check(fs.read(ino, at, expected.size()) == expected, "trailing scan data");
+            commands[reader] += array->read_stats().member_reads - before;
+        }
+    }
+    std::cout << "  trailing scan by " << lag / 1_MiB << " MiB, commands " << commands[0] << '/' << commands[1] << '\n';
+    check(commands[0] < requests && commands[1] < requests - lag / 1_MiB, "a trailing reader lost its refills");
 }
 
 enum class probe : std::uint8_t
@@ -709,6 +772,24 @@ void shorafs_stage_reads()
             mirror_scans(image, 4, 64_MiB, 32_MiB);
         }
         mirror_scans(seed(3, 512_MiB, {4096, 16384, 16384, 0, 0}), 4, 64_MiB, 32_MiB);
+        {
+            const auto image = seed(3, requests * 1_MiB);
+            for (auto lag : {48_MiB, 100_MiB})
+            {
+                trailing_scan(image, lag);
+            }
+        }
+        for (auto prefix : {page, unit, shifted})
+        {
+            // Cross a zone and keep reading until the cache has evicted
+            // old checksum intervals. Arrivals can straddle either edge.
+            const auto geometry = prefix == shifted ? physical_geometry{4096, 32768, 32768, 0, 0} : hc620_geometry;
+            const auto image = seed(3, 512_MiB, geometry, prefix);
+            for (auto disorder : {1U, 4U, 16U})
+            {
+                queued_scan(image, disorder, 8_MiB, prefix);
+            }
+        }
         {
             const auto image = seed(3, requests * 1_MiB);
             for (auto disorder : {1U, 4U, 16U})

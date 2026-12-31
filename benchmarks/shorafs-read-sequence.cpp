@@ -5,7 +5,9 @@
 
 #include <iostream>
 #include <numeric>
+#include <optional>
 #include <random>
+#include <set>
 
 using namespace tau::shora;
 using namespace tau::shora::test;
@@ -213,7 +215,7 @@ void read_pass(
     std::cout << '\n' << std::flush;
 }
 
-v9_rig seed(raid_layout layout, std::size_t length, bool raid6)
+v9_rig seed(raid_layout layout, std::size_t length, bool raid6, std::optional<std::size_t> prefix = {})
 {
     v9_rig rig({layout, 4});
     {
@@ -225,7 +227,12 @@ v9_rig seed(raid_layout layout, std::size_t length, bool raid6)
         auto a = rig.create(130, 64_KiB, opts);
         a->create_volume("data", 130);
         shora_fs fs(*a, "data", shora_fs::mode::format, 393216, 3);
-        fs.enable_append_batching(true, raid6 ? 8_MiB : 0, raid6);
+        const bool grouped = raid6 || prefix.has_value();
+        fs.enable_append_batching(true, grouped ? 8_MiB : 0, grouped, prefix.has_value());
+        if (prefix && *prefix)
+        {
+            fs.write(fs.create("prefix").ino, 0, byte_buffer(*prefix, 1));
+        }
         const auto ino = fs.create("large").ino;
         byte_buffer data(unit);
         for (std::size_t i = 0; i < length / unit; ++i)
@@ -260,7 +267,12 @@ void scan_pass(
     v9_rig rig(image);
     timing_model model(4, scan_disk());
     std::array<member, 4> lanes{};
+    // Count a second read of the same shard even on the other copy.
+    const auto pairs = image.metadata.config.layout == raid_layout::raid10 ? 2U : 4U;
+    std::array<std::set<std::uint64_t>, 4> fetched;
+    std::uint64_t repeated = 0;
     unsigned batches = 0;
+    unsigned segments = 0;
     unsigned full = 0;
     unsigned mask = 0;
     const auto finish = [&]
@@ -276,11 +288,13 @@ void scan_pass(
     array_options opts;
     opts.stripe_cache_bytes = cache * unit;
     opts.readahead_window = window * unit;
+    opts.retain_single_shards = true;
     opts.io = std::make_shared<io::engine>(io::backend::inline_only);
     opts.test_hook = [&](std::string_view point, auto)
     {
         if (point == "read.issued")
         {
+            ++segments;
             finish();
         }
         return false;
@@ -299,6 +313,13 @@ void scan_pass(
     {
         counts[m]->trace_read = [&, m](auto at, auto n)
         {
+            for (std::size_t i = 0; i < n; i += 64_KiB)
+            {
+                if (!fetched[m % pairs].insert(at + i).second)
+                {
+                    repeated += 64_KiB;
+                }
+            }
             mask |= 1U << m;
             lanes[m].record(at, n);
             model.issue(m, timing_model::command::read, timing_model::region::data, at, n);
@@ -342,6 +363,7 @@ void scan_pass(
     {
         std::cout << ',' << d.reads << ',' << d.read_bytes / 1_KiB << ',' << model.now() - d.busy_ns;
     }
+    std::cout << ',' << segments << ',' << array->read_stats().prefetched << ',' << repeated / 1_KiB;
     std::cout << '\n' << std::flush;
 }
 
@@ -353,7 +375,29 @@ void scan_sweep(std::string_view mode)
     {
         std::cout << ",commands" << i << ",kib" << i << ",idle_ns" << i;
     }
-    std::cout << '\n';
+    std::cout << ",segments,prefetched,repeated_kib\n";
+    if (mode == "--shifted-long")
+    {
+        const auto image = seed(raid_layout::raid10, 32_GiB, false, 196_KiB);
+        for (auto width : {4U, 1U})
+        {
+            scan_pass(image, "raid10+196", width, 64, 8, 32768);
+        }
+        return;
+    }
+    if (mode == "--shifted")
+    {
+        for (auto prefix : {0_KiB, 4_KiB, 64_KiB, 68_KiB, 196_KiB})
+        {
+            const auto image = seed(raid_layout::raid10, 512_MiB, false, prefix);
+            const auto name = "raid10+" + std::to_string(prefix / 1_KiB);
+            for (auto width : {1U, 4U, 16U})
+            {
+                scan_pass(image, name.c_str(), width, 64, 8);
+            }
+        }
+        return;
+    }
     if (mode == "--long")
     {
         const auto image = seed(raid_layout::raid10, 32_GiB, false);
@@ -396,13 +440,13 @@ int main(int argc, char** argv)
 try
 {
     const std::string_view mode = argc == 2 ? argv[1] : "";
-    if (mode == "--scan" || mode == "--sweep" || mode == "--long")
+    if (mode == "--scan" || mode == "--sweep" || mode == "--long" || mode == "--shifted" || mode == "--shifted-long")
     {
         scan_sweep(mode);
         return 0;
     }
     const bool raid6 = mode == "--raid6";
-    require(argc == 1 || raid6, errc::invalid, "expected [--raid6|--scan|--sweep|--long]");
+    require(argc == 1 || raid6, errc::invalid, "expected [--raid6|--scan|--sweep|--long|--shifted|--shifted-long]");
     const auto rig = seed(raid6 ? raid_layout::raid6 : raid_layout::raid10, raid6 ? 128_MiB : default_length, raid6);
     if (raid6)
     {
