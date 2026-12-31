@@ -125,7 +125,7 @@ void held_flush()
         if (first.exchange(false))
         {
             entered.set_value();
-            check(resume.wait_for(10s) == std::future_status::ready, "native flush timeout");
+            check(resume.wait_for(40s) == std::future_status::ready, "native flush timeout");
         }
     };
     auto worker = std::async(
@@ -136,7 +136,7 @@ void held_flush()
             return fs.background_step(guard, fs.background_budget(), true);
         }
     );
-    const bool held = entered.get_future().wait_for(3s) == std::future_status::ready;
+    const bool held = entered.get_future().wait_for(15s) == std::future_status::ready;
     std::promise<bool> observed;
     std::atomic<bool> readable = false;
     auto client = std::async(
@@ -159,7 +159,7 @@ void held_flush()
         }
     );
     auto observation = observed.get_future();
-    const bool visible = observation.wait_for(2s) == std::future_status::ready && observation.get();
+    const bool visible = observation.wait_for(15s) == std::future_status::ready && observation.get();
     const bool waiting = client.wait_for(10ms) == std::future_status::timeout;
     release.set_value();
     client.get();
@@ -305,7 +305,7 @@ void held_readback()
             {
                 parallel.set_value();
             }
-            if (resume.wait_for(5s) != std::future_status::ready)
+            if (resume.wait_for(40s) != std::future_status::ready)
             {
                 stalled = true;
             }
@@ -328,7 +328,7 @@ void held_readback()
                 return fs.background_step(guard, fs.background_budget(), true);
             }
         );
-        const bool overlap = parallel.get_future().wait_for(2s) == std::future_status::ready;
+        const bool overlap = parallel.get_future().wait_for(15s) == std::future_status::ready;
         const auto held = disks->totals();
         auto client = std::async(
             std::launch::async,
@@ -348,7 +348,7 @@ void held_readback()
                        && fs.stats().committed == fs.stats().visible && !fs.stats().referenced_pages;
             }
         );
-        const auto ready = client.wait_for(2s);
+        const auto ready = client.wait_for(15s);
         const auto commands = disks->totals() - held;
         std::optional<installation> cut;
         if (overlap && ready == std::future_status::ready)

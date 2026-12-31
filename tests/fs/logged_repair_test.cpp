@@ -15,6 +15,15 @@ constexpr std::array repair_layouts{raid_layout::raid10, raid_layout::raid5, rai
 constexpr physical_geometry geometry{4096, 8, 8, 0, 0};
 constexpr auto unit = 4_KiB;
 
+// These cases drive every turn themselves. On a slow host a real clock
+// would let a page grow old and add its placement to a repair turn.
+// Stay ahead of files created on the real clock. Going back is due too.
+std::int64_t still()
+{
+    static std::atomic<std::int64_t> time = shora_fs::unix_ns() + 3'600'000'000'000;
+    return ++time;
+}
+
 struct disk
 {
     v9_rig rig;
@@ -121,7 +130,7 @@ void repair_reference(raid_layout layout)
 {
     disk d(layout);
     {
-        logged_session fs(d.members(), "vol", d.logs(), mode::writable);
+        logged_session fs(d.members(), "vol", d.logs(), mode::writable, {}, still);
         const byte_buffer bytes(80_KiB, 97);
         fs.append(2, bytes);
         d.expected.insert(d.expected.end(), bytes.begin(), bytes.end());
@@ -131,7 +140,7 @@ void repair_reference(raid_layout layout)
     }
     d.damage(0, 2);
     {
-        logged_session fs(d.members(), "vol", d.logs(), mode::writable);
+        logged_session fs(d.members(), "vol", d.logs(), mode::writable, {}, still);
         std::mutex mutex;
         std::unique_lock guard(mutex);
         d.verify(fs);
@@ -164,13 +173,13 @@ void overlap(raid_layout layout)
     disk d(layout);
     const auto stripe = d.expected.size() / 2;
     {
-        logged_session fs(d.members(), "vol", d.logs(), mode::writable);
+        logged_session fs(d.members(), "vol", d.logs(), mode::writable, {}, still);
         fs.create("marker");
         fs.drain();
     }
     d.damage();
     {
-        logged_session fs(d.members(), "vol", d.logs(), mode::writable);
+        logged_session fs(d.members(), "vol", d.logs(), mode::writable, {}, still);
         std::mutex mutex;
         std::unique_lock guard(mutex);
         const auto append = [&](std::uint8_t value)
@@ -242,7 +251,7 @@ void overlap(raid_layout layout)
     }
     disk cold(d, policy::drop_all);
     {
-        logged_session fs(cold.members(), "vol", cold.logs(), mode::writable);
+        logged_session fs(cold.members(), "vol", cold.logs(), mode::writable, {}, still);
         cold.verify(fs);
         fs.drain();
         fs.audit();
@@ -255,7 +264,7 @@ void reset(raid_layout layout)
     disk d(layout, 8);
     d.damage();
     {
-        logged_session fs(d.members(), "vol", d.logs(), mode::writable);
+        logged_session fs(d.members(), "vol", d.logs(), mode::writable, {}, still);
         std::mutex mutex;
         std::unique_lock guard(mutex);
         d.verify(fs);
@@ -288,7 +297,7 @@ void failures(raid_layout layout)
         check(!fs.read_repair_pending() && fs.read_stats().repairs[0].dropped, "read-only queued repair");
     }
     {
-        logged_session fs(d.members(), "vol", d.logs(), mode::writable);
+        logged_session fs(d.members(), "vol", d.logs(), mode::writable, {}, still);
         d.verify(fs);
         fs.close();
         check(fs.read_stats().repair_depth == 1 && !fs.read_stats().repairs[0].repaired, "close drained repair");
@@ -298,7 +307,7 @@ void failures(raid_layout layout)
     std::unique_lock guard(mutex);
     {
         disk bad(d, policy::drop_all);
-        logged_session fs(bad.members(), "vol", bad.logs(), mode::writable);
+        logged_session fs(bad.members(), "vol", bad.logs(), mode::writable, {}, still);
         bad.verify(fs);
         for (auto member : {0U, 1U, 2U})
         {
@@ -312,7 +321,7 @@ void failures(raid_layout layout)
     {
         disk live(d, policy::drop_all);
         {
-            logged_session fs(live.members(), "vol", live.logs(), mode::writable);
+            logged_session fs(live.members(), "vol", live.logs(), mode::writable, {}, still);
             live.verify(fs);
             for (unsigned i = 1; i < stripe_array::read_failure_limit; ++i)
             {
@@ -329,7 +338,7 @@ void failures(raid_layout layout)
             check(!live.rig.simulated[0]->data.write_bytes, "wrote to failing member");
         }
         disk cold(live, policy::drop_all);
-        logged_session fs(cold.members(), "vol", cold.logs(), mode::writable);
+        logged_session fs(cold.members(), "vol", cold.logs(), mode::writable, {}, still);
         cold.verify(fs);
         const auto r = fs.read_stats().repairs[0];
         check(r.failing && r.dropped && !r.queued && !fs.read_repair_pending(), "forgot failing slot");
@@ -344,7 +353,7 @@ void damaged_certificate(raid_layout layout)
     base.damage();
     const auto run = [](disk& live)
     {
-        logged_session fs(live.members(), "vol", live.logs(), mode::writable);
+        logged_session fs(live.members(), "vol", live.logs(), mode::writable, {}, still);
         std::mutex mutex;
         std::unique_lock guard(mutex);
         live.verify(fs);
@@ -355,7 +364,7 @@ void damaged_certificate(raid_layout layout)
     disk control(base, policy::drop_all);
     {
         auto& dev = *control.rig.metadata.simulated.back();
-        logged_session fs(control.members(), "vol", control.logs(), mode::writable);
+        logged_session fs(control.members(), "vol", control.logs(), mode::writable, {}, still);
         std::mutex mutex;
         std::unique_lock guard(mutex);
         control.verify(fs);
@@ -371,7 +380,7 @@ void damaged_certificate(raid_layout layout)
         live.rig.metadata.simulated.back()->silent = v9_device::damage{event, 137};
         rejects([&] { run(live); });
         disk cold(live, policy::drop_all);
-        logged_session fs(cold.members(), "vol", cold.logs(), mode::writable);
+        logged_session fs(cold.members(), "vol", cold.logs(), mode::writable, {}, still);
         // One bad copy may remain on the media. Reads use the others.
         cold.verify(fs);
         fs.drain();
@@ -383,7 +392,7 @@ void overflow()
 {
     constexpr auto count = stripe_array::repair_queue_limit + 1;
     disk d(raid_layout::raid5, count * 8, count + 3);
-    logged_session fs(d.members(), "vol", d.logs(), mode::writable);
+    logged_session fs(d.members(), "vol", d.logs(), mode::writable, {}, still);
     for (unsigned zone = 0; zone < count; ++zone)
     {
         d.damage(zone % 3, 0, zone);
@@ -401,7 +410,7 @@ void cuts(raid_layout layout, bool pending, bool remap = false)
     disk base(layout);
     if (pending)
     {
-        logged_session fs(base.members(), "vol", base.logs(), mode::writable);
+        logged_session fs(base.members(), "vol", base.logs(), mode::writable, {}, still);
         fs.write(2, unit, byte_buffer(2 * unit, 89));
         std::fill_n(base.expected.begin() + unit, 2 * unit, 89);
         check(fs.drain_step(1, true).carried == 1, "missing protected forward copy");
@@ -422,7 +431,7 @@ void cuts(raid_layout layout, bool pending, bool remap = false)
     const auto head = write_log::inspect(base.binding, base.logs()).selected;
     const auto run = [&](disk& live, bool& ack)
     {
-        logged_session fs(live.members(), "vol", live.logs(), mode::writable);
+        logged_session fs(live.members(), "vol", live.logs(), mode::writable, {}, still);
         std::mutex mutex;
         std::unique_lock guard(mutex);
         if (remap)
@@ -531,7 +540,7 @@ void cuts(raid_layout layout, bool pending, bool remap = false)
                 }
                 for (auto access : {mode::read_only, mode::writable})
                 {
-                    logged_session fs(cold.members(), "vol", cold.logs(), access);
+                    logged_session fs(cold.members(), "vol", cold.logs(), access, {}, still);
                     check(fs.stats().applied == head.floor.lsn && fs.stats().committed == end, "wrong replay cut");
                     cold.verify(fs);
                     if (access == mode::writable)
@@ -579,7 +588,7 @@ void lagging_floor(raid_layout layout)
 {
     disk d(layout);
     {
-        logged_session fs(d.members(), "vol", d.logs(), mode::writable);
+        logged_session fs(d.members(), "vol", d.logs(), mode::writable, {}, still);
         fs.write(2, 0, byte_buffer{92});
         fs.sync();
         d.expected[0] = 92;
@@ -587,7 +596,7 @@ void lagging_floor(raid_layout layout)
     // Keep the committed log as it was just before the floor update.
     disk before(d, policy::drop_all);
     {
-        logged_session fs(d.members(), "vol", d.logs(), mode::writable);
+        logged_session fs(d.members(), "vol", d.logs(), mode::writable, {}, still);
         fs.drain();
     }
     const auto head = write_log::inspect(d.binding, before.logs()).selected;
@@ -606,7 +615,7 @@ void lagging_floor(raid_layout layout)
     check(report.resolved() && report.repaired_metadata == 2, "missed a damaged tail or its padding");
     check(write_log::inspect(d.binding, before.logs()).selected == head, "scrub released the last pack");
     {
-        logged_session fs(d.members(), "vol", before.logs(), mode::writable);
+        logged_session fs(d.members(), "vol", before.logs(), mode::writable, {}, still);
         check(fs.stats().applied == head.committed.lsn, "lost installed pack");
         d.verify(fs);
         fs.audit();
@@ -650,7 +659,7 @@ void failing_member()
 {
     disk d(raid_layout::raid10, stripe_array::read_failure_limit);
     {
-        logged_session fs(d.members(), "vol", d.logs(), mode::writable);
+        logged_session fs(d.members(), "vol", d.logs(), mode::writable, {}, still);
         for (unsigned i = 0; i < stripe_array::read_failure_limit; ++i)
         {
             d.damage(0, i);
@@ -741,7 +750,7 @@ void scrub_fixture(disk& d, bool pending, bool remap)
 {
     if (pending)
     {
-        logged_session fs(d.members(), "vol", d.logs(), mode::writable);
+        logged_session fs(d.members(), "vol", d.logs(), mode::writable, {}, still);
         fs.write(2, unit, byte_buffer(2 * unit, 89));
         std::fill_n(d.expected.begin() + unit, 2 * unit, 89);
         check(fs.drain_step(1, true).carried == 1, "expected a protected forward copy");
@@ -836,7 +845,7 @@ void scrub_cuts(raid_layout layout, bool pending, bool remap)
                 verify_scrub(cold, base, head);
                 if (pending)
                 {
-                    logged_session fs(cold.members(), "vol", cold.logs(), mode::writable);
+                    logged_session fs(cold.members(), "vol", cold.logs(), mode::writable, {}, still);
                     fs.audit();
                     fs.drain();
                     cold.verify(fs);
