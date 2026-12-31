@@ -138,7 +138,8 @@ void crossing()
         }
         return false;
     };
-    fixture r(options);
+    // Format 4 still omits checkpoints for short crossing runs.
+    fixture r(options, raid_layout::raid10, 4096, 4);
     auto& fs = *r.mount;
     fs.write(fs.create("prefix").ino, 0, byte_buffer(unit + page, 3));
     const auto ino = fs.create("cross").ino;

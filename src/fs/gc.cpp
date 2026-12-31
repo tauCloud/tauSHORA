@@ -1042,10 +1042,23 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
         const auto budget = std::max<std::uint64_t>(budget_for(dest), moves[at].run->physical());
         auto end = at;
         std::size_t total = 0;
+        std::size_t proofs = 0;
         while (end < moves.size() && moves[end].dest == dest && end - begin < max_moves
                && total + moves[end].run->physical() <= budget)
         {
-            total += moves[end++].run->physical();
+            // Budget mandatory recuts within the ordinary 256-pair
+            // ticket. Only mapping-only packs can use the wider probe.
+            const auto& run = *moves[end].run;
+            if (run.sliced())
+            {
+                proofs += proof_slots(run);
+            }
+            if (proofs && end - begin + 1 + proofs > ordinary_moves)
+            {
+                break;
+            }
+            total += run.physical();
+            ++end;
         }
         if (catalogue_ || end - begin > ordinary_moves)
         {
@@ -1110,11 +1123,11 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
             const auto& zone = zones.at(first.lba / zone_length_);
             validate_extent(first, zone);
             auto last = at + 1;
-            auto size = first.physical();
-            while (last < end && incremental_gc())
+            auto size = first.proof_bytes();
+            while (last < end && incremental_gc() && !first.sliced())
             {
                 const auto& next = *moves[last].run;
-                if (next.lba != first.lba + size / array_.block_size()
+                if (next.sliced() || next.lba != first.lba + size / array_.block_size()
                     || next.lba / zone_length_ != first.lba / zone_length_ || size + next.physical() > run_bytes)
                 {
                     break;
@@ -1126,7 +1139,7 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
             const auto reading = timer::now();
             auto bytes =
                 format_version() >= 3
-                    ? read_tree_blocks(first.lba, size)
+                    ? read_tree_blocks(first.proof_lba(sectors_), size)
                     : array_.read_volume(volume_, first.lba, static_cast<std::uint32_t>(size / array_.block_size()));
             require(bytes.size() == size, errc::corrupt, "short GC read");
             counters_.gc_read_us +=
@@ -1137,13 +1150,18 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
             {
                 auto& ref = moves[at++];
                 auto next = *ref.run;
-                const auto part = data.first(next.physical());
-                require(crc32c(part) == next.crc, errc::corrupt, "bad GC extent checksum");
+                const auto proof = data.first(next.proof_bytes());
+                require(crc32c(proof) == next.crc, errc::corrupt, "bad GC extent checksum");
+                const auto part = proof.subspan(next.leading * page, next.physical());
                 ++counters_.gc_extents;
                 next.lba = pos + pack.size() / array_.block_size();
                 next.generation = zones[dest].generation;
                 pack.insert(pack.end(), part.begin(), part.end());
-                data = data.subspan(part.size());
+                data = data.subspan(proof.size());
+                if (next.sliced())
+                {
+                    relocate_proofs(tx, ref.owner, next, part);
+                }
                 if (ref.held)
                 {
                     auto moved = *ref.held;
@@ -1171,7 +1189,7 @@ bool shora_fs::evacuate(std::size_t limit, bool proactive, gc_trigger trigger)
             {
                 auto& run = replacements[i];
                 const auto& ref = moves[begin + i];
-                if (!ref.held && run.proof != none)
+                if (!ref.held && !ref.run->sliced() && run.proof != none)
                 {
                     relocate_proofs(tx, ref.owner, run, remaining.first(run.physical()));
                 }

@@ -72,11 +72,12 @@ byte_buffer shora_fs::fetch(const extent& run) const
 
 void shora_fs::validate_extent(const extent& run, const stripe_zone_report& zone) const
 {
-    auto sectors = static_cast<std::uint32_t>(run.physical() / array_.block_size());
+    const auto sectors = run.proof_bytes() / array_.block_size();
+    const auto first = run.proof_lba(sectors_);
     require(
-        run.lba % sectors_ == 0 && zone.generation == run.generation && run.lba >= zone.start && run.lba < zone.wp
-            && sectors <= zone.wp - run.lba && run.lba - zone.start < zone.capacity
-            && sectors <= zone.capacity - (run.lba - zone.start),
+        run.lba % sectors_ == 0 && zone.generation == run.generation && first <= run.lba && first >= zone.start
+            && first < zone.wp && sectors <= zone.wp - first && first - zone.start < zone.capacity
+            && sectors <= zone.capacity - (first - zone.start),
         errc::corrupt,
         "invalid or stale physical extent"
     );

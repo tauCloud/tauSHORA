@@ -20,13 +20,14 @@ double elapsed(timer::time_point start)
     return std::chrono::duration<double, std::milli>(timer::now() - start).count();
 }
 
-v9_rig dense_file()
+v9_rig dense_file(std::uint64_t& arena)
 {
     v9_rig rig({raid_layout::raid10, 4});
     const byte_buffer chunk(1_MiB);
     {
         auto array = rig.create();
         array->create_volume("files", 130);
+        arena = array->metadata_bytes();
         shora_fs fs(*array, "files", shora_fs::mode::format, 655360, 3);
         fs.create("random");
         for (std::uint64_t at = 0; at < size; at += chunk.size())
@@ -39,7 +40,14 @@ v9_rig dense_file()
     return rig;
 }
 
-void run(const v9_rig& image, std::string_view mode, unsigned capacity, unsigned requests, unsigned seed_value)
+void run(
+    const v9_rig& image,
+    std::uint64_t arena,
+    std::string_view mode,
+    unsigned capacity,
+    unsigned requests,
+    unsigned seed_value
+)
 {
     const bool first = mode == "first" || mode == "stop";
     const bool full = mode == "full" || mode == "full-mixed";
@@ -111,6 +119,16 @@ void run(const v9_rig& image, std::string_view mode, unsigned capacity, unsigned
     report("mount");
     const auto stream = fs.create("stream", 1, {}).ino;
     const auto buffered = fs.create("buffered", 1, {}).ino;
+    // The file index follows the native map and is the final arena.
+    // Count a single replica of each 4 KiB tree page.
+    std::uint64_t tree_pages = 0;
+    rig.metadata.simulated.front()->observe_write = [&](auto at, auto bytes)
+    {
+        if (at >= arena)
+        {
+            tree_pages += bytes / page;
+        }
+    };
     std::promise<void> cold;
     std::atomic<bool> started = false;
     if (first)
@@ -147,8 +165,8 @@ void run(const v9_rig& image, std::string_view mode, unsigned capacity, unsigned
     double maximum = 0;
     if (first)
     {
-        // Start inside an install, after the first cold split read.
-        check(cold.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready, "no cold read");
+        // Start inside an install, during verification of the new pack.
+        check(cold.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready, "no pack readback");
         if (mode == "first")
         {
             auto one = std::async(std::launch::async, [&] { return write(stream, 0, chunk); });
@@ -228,15 +246,17 @@ void run(const v9_rig& image, std::string_view mode, unsigned capacity, unsigned
               << std::flush;
     const auto totals = disks->totals() - mounted;
     std::cout << "unmount_ms=" << unmount << " iops=" << requests * 1000.0 / work
-              << " pages_per_second=" << static_cast<double>(s.pages) * 1000 / install
+              << " pages_per_second=" << static_cast<double>(s.pages) * 1000 / install << " tree_pages=" << tree_pages
+              << " metadata_bytes=" << totals.metadata_write_bytes << " data_reads=" << totals.data_reads
               << " data_read_seeks=" << totals.data_read_seeks << " data_read_ms=" << totals.data_read_ns / 1000000
               << " busy_ms=" << totals.busy_ns / 1000000 << " flush=" << totals.flushes << " fua=" << totals.fua_writes
               << '\n';
+    check(!totals.data_reads, "installation read old data");
     check(unmount < 1000, "slow unmount");
     check(maximum < (first ? 200 : 1000), "request stalled");
     if (first)
     {
-        check(s.batches == 1 && s.pages <= 128 && s.dirty >= 1330_MiB, "drained past one turn");
+        check(s.batches == 1 && s.pages <= 1024 && s.dirty >= 1327_MiB, "drained past one turn");
     }
     if (capacity == 32 && requests == 4800)
     {
@@ -249,13 +269,14 @@ int main(int argc, char** argv)
 try
 {
     check(argc >= 4 && argc % 3 == 1, "usage: shora_fs_log_stalls MODE LOG_MIB REQUESTS [...]");
-    const auto image = dense_file();
+    std::uint64_t arena = 0;
+    const auto image = dense_file(arena);
     bool passed = true;
     for (int i = 1; i < argc; i += 3)
     {
         try
         {
-            run(image, argv[i], std::stoul(argv[i + 1]), std::stoul(argv[i + 2]), 12345);
+            run(image, arena, argv[i], std::stoul(argv[i + 1]), std::stoul(argv[i + 2]), 12345);
         }
         catch (const std::exception& e)
         {

@@ -388,6 +388,7 @@ void callbacks<State>::request(fuse_req_t req, F fn, bool writes, interruption p
     }
     catch (const error& e)
     {
+        std::fprintf(stderr, "test error %s\n", e.what());
         int code = EIO;
         // A failed mutation can report the original adapter error before
         // subsequent requests see the poison latch. Neither is a caller error.
@@ -413,6 +414,12 @@ void callbacks<State>::request(fuse_req_t req, F fn, bool writes, interruption p
         }
         timer.stop();
         reject(code);
+    }
+    catch (const std::exception& e)
+    {
+        std::fprintf(stderr, "test exception %s\n", e.what());
+        timer.stop();
+        reject(EIO);
     }
     catch (...)
     {

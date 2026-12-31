@@ -40,7 +40,7 @@ struct workload
     bool cold = false, both = false;
     std::mutex guard;
     std::uint64_t journal = 0;
-    bool fifo = false;
+    bool fifo = false, fragmented = false;
     cli::fair_requests queue;
 
     std::unique_lock<std::mutex> acquire()
@@ -102,12 +102,20 @@ struct workload
                 check(fs.read(ino, pos, page) == expected, "bad warmup");
             }
             std::erase_if(offsets, [](auto i) { return i % (leaf / unit) == 0; });
+            if (fragmented)
+            {
+                std::erase_if(offsets, [](auto i) { return i % 16 != 1 + (i / 16) % 2; });
+            }
             std::ranges::shuffle(offsets, rng);
         }
         offsets.resize(scan ? 1024 : depth == 1 ? 128 : 512);
         for (auto& at : offsets)
         {
-            at = scan ? at * length : at * unit + (at % 16) * page;
+            // The fragmented fixture replaces page seven in every
+            // one MiB window. Probe surviving pages on both sides.
+            at = scan         ? at * length
+                 : fragmented ? at * unit + (at / 16 % 2 ? 8 : 6) * page
+                              : at * unit + (at % 16) * page;
         }
         for (unsigned m = 0; m < disks.size(); ++m)
         {
@@ -261,7 +269,7 @@ struct workload
     }
 };
 
-void compare(bool cold, bool both)
+void compare(bool cold, bool both, bool fragmented)
 {
     v9_rig rig({raid_layout::raid10, 4});
     std::uint64_t journal = 0;
@@ -280,6 +288,18 @@ void compare(bool cold, bool both)
                 fs.sync();
             }
         }
+        if (fragmented)
+        {
+            // The same shuffled 4 KiB replacements on both builds.
+            std::vector<std::uint64_t> positions(size / 1_MiB);
+            std::iota(positions.begin(), positions.end(), 0ULL);
+            std::mt19937 rng(12345); // NOLINT(bugprone-random-generator-seed) Fixed layout.
+            std::ranges::shuffle(positions, rng);
+            for (auto i : positions)
+            {
+                fs.write(ino, i * 1_MiB + (1 + i % 2) * unit + 7 * page, std::span(zeros).first(page));
+            }
+        }
         fs.sync();
         array->close();
     }
@@ -287,6 +307,10 @@ void compare(bool cold, bool both)
     write_log::devices logs{};
     for (bool logged : {false, true})
     {
+        if (fragmented && !logged)
+        {
+            continue;
+        }
         if (logged)
         {
             logs[0] = std::make_shared<v9_device>(std::make_shared<v9_media>("log", 4_GiB), rig.metadata.scheduler);
@@ -299,12 +323,13 @@ void compare(bool cold, bool both)
                 continue;
             }
             workload job;
+            job.fragmented = fragmented;
             job.cold = cold;
             job.both = both;
             job.journal = journal;
             job.trial(rig, logs, depth, depth == 16);
         }
-        if (logged && !cold)
+        if (logged && !cold && !fragmented)
         {
             workload job;
             job.journal = journal;
@@ -322,8 +347,11 @@ try
               << "mode,job,depth,requests,iops,max_ms,wait_at_max_ms,data,data_KiB,sums,other,meta_KiB,seeks,busy_ns,"
                  "peak_data,peak_meta,peak_total,guarded_meta,m0,m1,m2,m3\n";
     const std::string_view option = argc == 2 ? argv[1] : "";
-    check(argc == 1 || option == "--cold" || option == "--both", "expected --cold or --both");
-    compare(argc == 2, option == "--both");
+    check(
+        argc == 1 || option == "--cold" || option == "--both" || option == "--fragmented",
+        "expected --cold, --both or --fragmented"
+    );
+    compare(option == "--cold" || option == "--both", option == "--both", option == "--fragmented");
 }
 catch (const std::exception& e)
 {

@@ -681,9 +681,8 @@ void intervals()
     }
     check(fs.read_stats().prefetched > filled, "point fills disabled short sequential scans");
 
-    // Place a run one page into a stripe. A long run cuts its proofs at
-    // the shards. A short one has a single proof, and both shards have
-    // to be filled before re-entering the guard.
+    // Both long and short runs starting one page into a stripe
+    // cut their proofs at shard boundaries.
     const auto place = [&](const char* name, std::uint64_t size)
     {
         fs.write(ino, 1_MiB, byte_buffer(page, 7));
@@ -708,9 +707,9 @@ void intervals()
     place("filler", unit); // Seal the stripe.
     const auto start = fs.read_stats().member_reads;
     warm(next, 0);
-    check(fs.read_stats().member_reads == start + 2, "missed a crossing shard");
+    check(fs.read_stats().member_reads == start + 1, "short proof fetched a neighbouring shard");
     check(fs.read(next, 0, page) == payload(0, page), "wrong crossing proof");
-    check(fs.read_stats().member_reads == start + 2, "guarded crossing read");
+    check(fs.read_stats().member_reads == start + 1, "guarded crossing read");
 }
 
 void overlays()

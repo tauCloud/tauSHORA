@@ -499,7 +499,7 @@ void large_extent(bool cache)
     stripe_array array(checkpoint_store::assemble(rig.metadata.devices, false), rig.devices);
     shora_fs fs(array, "vol", mode::check);
     check(
-        fs.tree_stats().payload_read == fs.stats().live && fs.read(2, 0, expected.size()) == expected,
+        fs.tree_stats().payload_read >= fs.stats().live && fs.read(2, 0, expected.size()) == expected,
         "check reads all data and a sparse extension never exposes clipped bytes"
     );
 }
@@ -521,6 +521,7 @@ void split_steps()
         shora_fs fs(array, "vol", mode::format, 0, 3);
         const auto ino = fs.create("split").ino;
         fs.write(ino, 0, expected);
+        const auto before = fs.tree_stats().payload_read;
         for (unsigned i = 0; i < 16; ++i)
         {
             const auto offset = i * (128_KiB + 4_KiB);
@@ -529,10 +530,15 @@ void split_steps()
             std::ranges::copy(patch, std::span(expected).subspan(offset).begin());
         }
         fs.sync();
+        check(fs.tree_stats().payload_read == before, "aligned overwrite read old data");
+        check(fs.stats().live == expected.size() && fs.collect(), "mixed slice victim not eligible");
+        check(fs.stats().relocated == expected.size() - 16 * 4_KiB, "GC copied superseded pages");
+        fs.sync();
     }
     rig.restart();
     stripe_array array(checkpoint_store::assemble(rig.metadata.devices, false), rig.devices);
     shora_fs fs(array, "vol", mode::check);
+    check(fs.tree_stats().payload_read == expected.size(), "relocated extents retained old proof margins");
     check(fs.read(2, 0, expected.size()) == expected, "rebased suffix proofs after all page-aligned splits");
 }
 
@@ -934,6 +940,9 @@ void corruption()
     corrupt(7, 17, 1 ^ 254); // parent does not exist
     corrupt(7, 37, 252);     // length 3 -> 255 without continuation slots
     corrupt(2, 1, 1);        // owner
+    corrupt(2, 21, 1);       // proof before file start
+    corrupt(2, 22, 16);      // unmapped whole interval
+    corrupt(6, 22, 1);       // proof beyond write pointer
     corrupt(2, 53, 3);       // wrong height
     corrupt(2, 54, 1);       // proof now points to the owning node
     corrupt(2, 58, 16);      // invalid checksum shift
@@ -1350,8 +1359,8 @@ void packed_splice(bool cache_edits = false)
         }
         fs.sync();
         check(
-            fs.staging_stats().packed_runs == 1 && fs.tree_stats().payload_read - payload == 64_KiB,
-            "a packed edit checks a shared source region once"
+            fs.staging_stats().packed_runs == 1 && fs.tree_stats().payload_read == payload,
+            "a packed edit reread a shared source region"
         );
         for (unsigned i = 0; i < 64; ++i)
         {

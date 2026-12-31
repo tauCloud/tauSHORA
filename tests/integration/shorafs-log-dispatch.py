@@ -388,7 +388,7 @@ def backlog():
                 require(time.monotonic() < deadline, "backlog did not retire")
                 time.sleep(.005)
             stats = log_stats(send, file)
-            require(64 < stats[6] <= 64 + (stats[9] - 1) * 128 and not stats[8],
+            require(64 < stats[6] <= 64 + (stats[9] - 1) * 1024 and not stats[8],
                     ("unbounded or stalled backlog installation", stats))
         with mount("--drain-log") as send:
             compare(send, opened(send), expected)
@@ -905,19 +905,71 @@ def remap():
             print(f"PASS remap after {used} MiB, sync, replay and detach", flush=True)
 
 
+def slices():
+    """One 64-page pack reads back 128 KiB per member. No individual old shard is needed."""
+    rng = Random(args.seed)
+    mib = 1 << 20
+    expected = bytearray(rng.randbytes(8 * mib))
+    with volume(args.bindir, 1, 64 * mib, large=True) as (mount, member, detach):
+        point = member.with_name("mnt")
+        with mount("--drain-log", kernel=args.mounted) as send:
+            if args.mounted:
+                (point / "file").write_bytes(expected)
+            else:
+                file = create(send)
+                for pos in range(0, len(expected), mib):
+                    write(send, file, pos, expected[pos:pos+mib])
+                sync(send, file)
+
+        gate = member.with_name("old-shard")
+        parent, child = socket.socketpair()
+        env = dict(SHORAFS_TEST_READ=str(gate), SHORAFS_TEST_SOCKET=str(child.fileno()))
+        if args.mounted:
+            env["SHORAFS_TEST_MOUNT"] = "1"
+        with parent, child, patch.dict(os.environ, env):
+            # Let unexpected reads finish and report their count after shutdown.
+            os.write(parent.fileno(), b"R" * 256)
+            with mount("--workers", "4", "--drain-log", kernel=args.mounted, instrumented=True,
+                       pass_fds=(child.fileno(),)) as send:
+                with (point / "file").open("r+b", buffering=0) if args.mounted else nullcontext() as fd:
+                    if not args.mounted:
+                        file = opened(send, flags=os.O_RDWR)
+                    gate.symlink_to(member)
+                    for i in rng.sample(range(64), 64):
+                        at = i * 128 * 1024 + (1 + i % 14) * PAGE
+                        data = rng.randbytes(PAGE)
+                        if args.mounted:
+                            require(os.pwrite(fd.fileno(), data, at) == PAGE, "short page")
+                        else:
+                            write(send, file, at, data)
+                        expected[at:at+PAGE] = data
+                    if args.mounted:
+                        os.fsync(fd.fileno())
+                    else:
+                        sync(send, file)
+            require(not select.select([parent], [], [], 0)[0], "installation read old shards")
+        detach()
+        with mount("--read-only", kernel=args.mounted) as send:
+            if args.mounted:
+                require((point / "file").read_bytes() == expected, "wrong retained data")
+            else:
+                compare(send, opened(send), expected)
+        print("PASS cold overwrites, retained pages and detached check", flush=True)
+
+
 def first():
-    """Stop cold split reads after a clean close. Both new files must reach the log."""
+    """Hold the first member write after a clean close. Both new files must reach the log."""
     mib = 1 << 20
     direct = b"a" * mib
     buffered = b"b" * (4 * mib)
     with volume(args.bindir, 1, 256 * mib, large=True) as (mount, member, detach):
         subprocess.run([args.bindir / "shora_test_logged_session", "backlog"],
                        cwd=member.parent, check=True, timeout=90)
-        gate = member.with_name("split")
+        gate = member.with_name("install")
         gate.symlink_to(member)
         parent, child = socket.socketpair()
         parent.settimeout(15)
-        env = dict(SHORAFS_TEST_READ=str(gate), SHORAFS_TEST_SOCKET=str(child.fileno()))
+        env = dict(SHORAFS_TEST_WRITE=str(gate), SHORAFS_TEST_SOCKET=str(child.fileno()))
         if args.mounted:
             env["SHORAFS_TEST_MOUNT"] = "1"
         opts = ("--workers", "32", "--parallel-reads", "--kernel-cache")
@@ -957,7 +1009,7 @@ def first():
 
             with ThreadPoolExecutor(2) as pool:
                 try:
-                    require(parent.recv(1) == b"B", "no cold split read")
+                    require(parent.recv(1) == b"B", "no installation write")
                     tasks = (append, barrier) if args.mounted else (packets,)
                     for job in [pool.submit(task) for task in tasks]:
                         job.result(timeout=10)
@@ -968,7 +1020,7 @@ def first():
             compare(send, opened(send, b"direct"), direct)
             compare(send, opened(send, b"buffered"), buffered)
         detach()
-        print("PASS first writes and fsync during held reads, clean reopen and detach", flush=True)
+        print("PASS first writes and fsync during held installation, clean reopen and detach", flush=True)
 
 
 def dirty():
@@ -1346,9 +1398,9 @@ if __name__ == "__main__":
     parser.add_argument("--wait-trace", type=Path, help="write per-request waits for --delayed to CSV")
     parser.add_argument("--hold", action="store_true", help="hold the first barrier through all 40 replies")
     parser.add_argument("--buffered", action="store_true")
-    parser.add_argument("--mounted", action="store_true", help="use a real mount for --buffered or --case first/remap/dirty")
+    parser.add_argument("--mounted", action="store_true", help="use a real mount for --buffered or --case first/remap/dirty/slices")
     parser.add_argument("--bench", action="store_true")
-    parser.add_argument("--case", choices=("remap", "first", "dirty", "stream", "latency", "namespace", "background_commit", "groups", "overlap", "backlog", "crashes", "credits", "segment", "pressure", "layouts"))
+    parser.add_argument("--case", choices=("remap", "first", "dirty", "slices", "stream", "latency", "namespace", "background_commit", "groups", "overlap", "backlog", "crashes", "credits", "segment", "pressure", "layouts"))
     parser.add_argument("--seed", type=int, default=4701)
     parser.add_argument("--cuts", type=int, default=6)
     parser.add_argument("--rounds", type=int, default=3)
@@ -1359,8 +1411,8 @@ if __name__ == "__main__":
     args.bindir = args.bindir.resolve()
     if args.mounted and args.case == "remap" and args.bench:
         parser.error("remap timing requires the packet transport")
-    if args.mounted and not args.buffered and args.case not in ("first", "remap", "dirty"):
-        parser.error("--mounted requires --buffered or --case first/remap/dirty")
+    if args.mounted and not args.buffered and args.case not in ("first", "remap", "dirty", "slices"):
+        parser.error("--mounted requires --buffered or --case first/remap/dirty/slices")
     if args.buffered:
         drain = "" if args.mounted else " drain_cpu_us"
         print(f"trial legs depth bytes ops wall_us cpu_us sync_cpu_us{drain} retries background batches pages copies")
@@ -1373,6 +1425,8 @@ if __name__ == "__main__":
             delayed(csv.writer(output, lineterminator="\n"))
     elif args.delayed or args.hold:
         delayed()
+    elif args.case == "slices":
+        slices()
     elif args.case == "dirty":
         dirty()
     elif args.case == "first":

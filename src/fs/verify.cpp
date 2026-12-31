@@ -59,13 +59,15 @@ shora_fs::verification shora_fs::verify_file(
     result.plan_bytes = overhead + plan.size() * sizeof(segment);
     const auto sector = array.block_size();
     auto aligned = [](const segment& piece) { return (piece.length + page - 1) / page * page; };
+    auto coverage = [&](const segment& piece)
+    { return aligned(piece) + (std::uint64_t{piece.leading} + piece.trailing) * page; };
     auto jumps = [&]()
     {
         std::uint64_t count = 0;
         for (std::size_t i = 1; i < plan.size(); ++i)
         {
             const auto& previous = plan[i - 1];
-            const auto end = previous.lba + aligned(previous) / sector;
+            const auto end = previous.lba + coverage(previous) / sector;
             count += previous.band != plan[i].band || plan[i].lba < end || plan[i].lba - end > 64_KiB / sector;
         }
         return count;
@@ -85,7 +87,7 @@ shora_fs::verification shora_fs::verify_file(
         const auto first = i;
         const auto start = plan[i].lba;
         const auto zone = start / checked.zone_length_;
-        auto end = start + aligned(plan[i]) / sector;
+        auto end = start + coverage(plan[i]) / sector;
         ++i;
         // Coalesce short gaps inside a zone, capping read amplification
         // at 25 percent of live bytes per window. Never cross a zone.
@@ -93,9 +95,10 @@ shora_fs::verification shora_fs::verify_file(
         while (i < plan.size() && plan[i].lba / checked.zone_length_ == zone)
         {
             const auto& next = plan[i];
-            require(next.lba >= end, errc::corrupt, "overlapping verification intervals");
-            const auto gap = next.lba - end;
-            const auto stop = next.lba + aligned(next) / sector;
+            // Mapped pages were checked for disjoint ownership on open.
+            // Neighbouring slices can share some or all proof bytes.
+            const auto gap = next.lba > end ? next.lba - end : 0;
+            const auto stop = std::max(end, next.lba + coverage(next) / sector);
             if (gap > 64_KiB / sector || stop - start > 8_MiB / sector || (gaps + gap) * 5 > stop - start)
             {
                 break;
@@ -110,7 +113,7 @@ shora_fs::verification shora_fs::verify_file(
         for (auto j = first; j < i; ++j)
         {
             const auto& piece = plan[j];
-            const auto bytes = std::span(window).subspan((piece.lba - start) * sector, aligned(piece));
+            const auto bytes = std::span(window).subspan((piece.lba - start) * sector, coverage(piece));
             // The first interval starts at zero. Each later interval
             // continues its predecessor. The final one ends at run.crc.
             require(
@@ -118,11 +121,11 @@ shora_fs::verification shora_fs::verify_file(
                 errc::corrupt,
                 "offline extent checksum mismatch"
             );
-            checked_bytes += bytes.size();
+            checked_bytes += aligned(piece);
             if (piece.ino == target.ino)
             {
-                sink.accept(piece.offset, bytes.first(piece.length));
-                delivered += bytes.size();
+                sink.accept(piece.offset, bytes.subspan(piece.leading * page, piece.length));
+                delivered += aligned(piece);
             }
         }
     }

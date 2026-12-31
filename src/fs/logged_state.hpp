@@ -33,6 +33,7 @@ constexpr std::size_t direct_limit = 1_MiB;
 constexpr std::size_t direct_spans = 17;
 constexpr std::size_t reference_headroom = 64_MiB / page;
 constexpr std::size_t step_frames = 128;
+constexpr std::size_t inline_pages = 1024;
 constexpr std::size_t max_install_pages = 32_MiB / page;
 
 struct short_ticket
@@ -167,7 +168,6 @@ struct logged_session::state
     bool submitting = false, folding = false, flushing = false;
     std::uint64_t inline_until = 0, bypass_pages = 0;
     bool inline_append(std::size_t bytes) const;
-    void warm_splits() const;
     // Callbacks completing visible references outside the guard.
     unsigned landing = 0;
     void settle_direct();

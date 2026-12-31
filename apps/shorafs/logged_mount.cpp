@@ -412,7 +412,7 @@ std::unique_lock<std::mutex> log_maintenance::acquire(bool barrier, bool write)
         const auto used = fs_.session_.pressure_percent();
         if (used > 50 && fs_.session_.stats().reserved_pages)
         {
-            const auto excess = std::min(used - 50, 50U);
+            const auto excess = std::min(used - 50, 35U);
             const auto now = monotonic_ns();
             const auto due = std::max(now, next_write_);
             // Do not accumulate seconds of timer debt behind a slow
@@ -505,7 +505,7 @@ void log_maintenance::run(std::stop_token stop)
             const auto start = monotonic_ns();
             // The first credits can cost a recovery fold plus a pack.
             // A mixed turn can need a native barrier on either side
-            // of the split reads. Leave room for both at shutdown.
+            // of placement. Leave room for both at shutdown.
             const auto credits = fs_.session_.stats();
             const bool short_turn =
                 (waiting_ && !credits.free_frames) || (credits.dirty_bytes && credits.referenced_pages);
@@ -516,7 +516,8 @@ void log_maintenance::run(std::stop_token stop)
             if (result.edits && frames)
             {
                 const auto cost = (monotonic_ns() - start) / frames;
-                frame_ns_ = (3 * frame_ns_ + std::clamp<std::uint64_t>(cost, 10000, 20000000)) / 4;
+                const auto sample = std::clamp<std::uint64_t>(cost, 10000, 20000000);
+                frame_ns_ = frames >= 512 ? sample : (3 * frame_ns_ + sample) / 4;
             }
             fs_.account(result);
             fs_.background_ += result.edits;

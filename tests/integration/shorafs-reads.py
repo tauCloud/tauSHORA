@@ -334,7 +334,8 @@ def exercise(binary, version, dispatch, logged):
         require(not stats.get("request_read_hints"), "large read took a point hint")
         print("PASS", version, "depth 16 scan, callbacks", stats["request_read_count"],
               "commands", stats["stripe_member_reads"])
-        for name, stride, cost in (("shifted", 3, 1), ("crossing", 6, 2)):
+        # Format 3 also cuts the proof of a short run at the shard edge.
+        for name, stride, cost in (("shifted", 3, 1), ("crossing", 6, 1 if version == 3 else 2)):
             # Keep requests disjoint even when two shards are required.
             points = [(i * 13 % 32) * stride * UNIT + i % 8 * PAGE for i in range(32)]
             for depth, offsets in ((1, points), (32, points), (1, [a + j * PAGE for a in points for j in range(2)])):

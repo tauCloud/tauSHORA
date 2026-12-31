@@ -512,6 +512,7 @@ private:
         {
             std::uint64_t ino, offset, lba;
             std::uint32_t length, band, before, after;
+            std::uint8_t leading, trailing;
         };
 
         std::vector<std::uint32_t> bands;
@@ -610,6 +611,30 @@ private:
         std::uint32_t left = none, right = none, proof = none;
         std::uint8_t height = 1;
         std::uint8_t proof_shift = 0; // Pages added to file offsets before cutting at 64 KiB.
+
+        // Format 3 checks full intervals at either edge. Only the mapped
+        // pages count towards ownership, allocation and relocation space.
+        std::uint8_t leading = 0, trailing = 0;
+
+        bool sliced() const
+        {
+            return leading || trailing;
+        }
+
+        std::uint64_t proof_start() const
+        {
+            return offset - leading * page;
+        }
+
+        std::uint64_t proof_bytes() const
+        {
+            return physical() + (std::uint64_t{leading} + trailing) * page;
+        }
+
+        std::uint64_t proof_lba(std::uint32_t sectors) const
+        {
+            return lba - std::uint64_t{leading} * sectors;
+        }
 
         bool operator==(const extent&) const = default;
 
@@ -749,6 +774,7 @@ private:
 
     static encoder encode_tree(std::uint64_t ino, const extent& run);
     struct extent_tree;
+    static std::size_t proof_slots(const extent& run);
     void relocate_proofs(edit& tx, std::uint64_t ino, extent& run, std::span<const std::uint8_t> data) const;
     mutable tree_statistics tree_stats_;
     detail::split_cache split_;

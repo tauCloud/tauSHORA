@@ -21,11 +21,11 @@ struct installation
     std::array<std::shared_ptr<v9_device>, 2> legs;
     write_log::binding binding;
 
-    explicit installation(raid_layout layout)
+    explicit installation(raid_layout layout, std::uint32_t unit = 64_KiB)
         : rig({layout, 4}, 7, 128_MiB, {4096, 4096, 4096, 0, 0})
     {
         {
-            auto array = rig.create(5, 64_KiB);
+            auto array = rig.create(5, unit);
             array->create_volume("vol", 5);
             shora_fs fs(*array, "vol", shora_fs::mode::format, 12288, 3);
             fs.create("file");
@@ -171,7 +171,7 @@ void held_flush()
     check(fs.read(2, chunk.size(), chunk.size()) == chunk, "lost inline append");
 }
 
-void held_splits()
+void held_readback()
 {
     using namespace std::chrono_literals;
     installation disk(raid_layout::raid10);
@@ -271,12 +271,13 @@ void held_splits()
         const auto result = worker.get();
         check(
             overlap && !stalled && ready == std::future_status::ready && client.get(),
-            "held split blocked foreground"
+            "held pack verification blocked foreground"
         );
         check(!commands.commands, "foreground used a held member");
         logged_session recovery(cut->members(), "vol", cut->logs(), mode::read_only);
         check(recovery.read(3, 8_MiB, chunk.size()) == chunk && recovery.read(2, 0, page) == replacement, "lost sync");
-        check(result.pages && result.pages <= 128 && fs.stats().dirty_bytes >= chunk.size(), "unbounded turn");
+        check(result.pages && result.pages <= 1024 && fs.stats().dirty_bytes >= chunk.size(), "unbounded turn");
+        check(!disks->totals().data_reads, "scattered placement read old data");
         fs.close();
     }
     const installation cold(disk, policy::drop_all);
@@ -284,6 +285,54 @@ void held_splits()
     check(replay.read(3, 0, chunk.size()) == chunk && replay.read(2, 0, page) == replacement, "lost racing group");
     replay.drain();
     replay.check();
+}
+
+// The only damaged bytes are in the overwritten page. The old mapping
+// still needs that shard for the two retained pieces.
+void superseded_damage(std::uint32_t unit)
+{
+    const installation disk(raid_layout::raid10, unit);
+    const byte_buffer patch(page, 29);
+    byte_buffer data(128_KiB, 83);
+    {
+        logged_session fs(disk.members(), "vol", disk.logs(), mode::writable);
+        fs.write(2, 0, data);
+        fs.drain();
+        fs.write(2, 2 * page, patch);
+        fs.drain();
+        std::ranges::copy(patch, data.begin() + 2 * page);
+    }
+    installation lost(disk, policy::drop_all);
+    for (auto i : {0U, 2U})
+    {
+        auto& member = *lost.rig.media[i];
+        check(!member.pages.empty(), "missing old mirror");
+        const auto at = member.pages.begin()->first * page + (unit == page ? page : 2 * page) + 17;
+        check(member.read(at, 1).front() == 83, "wrong old page");
+        member.corrupt(at);
+        if (i == 0)
+        {
+            disk.rig.media[i]->corrupt(at);
+        }
+    }
+    {
+        const logged_session fs(disk.members(), "vol", disk.logs(), mode::read_only);
+        check(fs.read(2, 0, data.size()) == data, "retained slice did not recover from mirror");
+    }
+    const auto report = write_log_fence::repair(disk.members(), "vol", disk.logs());
+    check(report.resolved() && report.repaired_shards == 1, "missed superseded damage");
+    {
+        logged_session fs(disk.members(), "vol", disk.logs(), mode::writable);
+        fs.audit();
+        check(fs.read(2, 0, data.size()) == data, "repair lost retained data");
+    }
+    {
+        const logged_session fs(lost.members(), "vol", lost.logs(), mode::read_only);
+        check(fs.read(2, 2 * page, page) == patch, "lost replacement with damaged old proof");
+        rejects([&] { fs.read(2, page, page); });
+    }
+    const logged_session fs(lost.members(), "vol", lost.logs(), mode::read_only);
+    rejects([&] { fs.check(); });
 }
 } // namespace
 
@@ -294,7 +343,9 @@ void logged_install_tests()
         return;
     }
     held_flush();
-    held_splits();
+    held_readback();
+    superseded_damage(64_KiB);
+    superseded_damage(4_KiB); // The failed page is in a different native shard.
     const installation disk(raid_layout::raid10);
     {
         const installation warm(disk, policy::drop_all);
@@ -375,19 +426,45 @@ void logged_install_tests()
     verify(fs, large, 3);
 }
 
-void logged_install_cuts(unsigned layout)
+namespace
 {
-    if (per_request_durability)
-    {
-        return;
-    }
+void install_cuts(unsigned layout, bool slices)
+{
     constexpr std::array layouts{raid_layout::raid10, raid_layout::raid5, raid_layout::raid6};
-    constexpr unsigned count = 2048;
+    const unsigned count = slices ? 64 : 2048;
+    byte_buffer expected;
+    if (slices)
+    {
+        expected.resize(2ULL * count * page + 256_KiB - 17, 67);
+    }
+    const auto verify_cut = [&](const logged_session& fs)
+    {
+        if (slices)
+        {
+            check(fs.read(2, 0, expected.size() + page) == expected, "lost slice or partial tail across cut");
+        }
+        else
+        {
+            verify(fs, count, 1);
+        }
+    };
     const installation base(layouts.at(layout));
     {
         logged_session fs(base.members(), "vol", base.logs(), mode::writable);
-        scatter(fs, count, 0);
-        step(fs, count);
+        if (slices)
+        {
+            fs.write(2, 0, expected);
+            fs.drain();
+            for (unsigned i = 0; i < count; ++i)
+            {
+                std::ranges::fill(std::span(expected).subspan(2ULL * i * page, page), static_cast<std::uint8_t>(2 + i));
+            }
+        }
+        else
+        {
+            scatter(fs, count, 0);
+            step(fs, count);
+        }
         scatter(fs, count, 1);
     }
     // Both legs have acknowledged the new bytes. The first cut is
@@ -429,7 +506,7 @@ void logged_install_cuts(unsigned layout)
             {
                 const installation cold(live, how, site + 13);
                 logged_session fs(cold.members(), "vol", cold.logs(), mode::writable);
-                verify(fs, count, 1);
+                verify_cut(fs);
                 const auto stats = fs.stats();
                 check(
                     (stats.reserved_pages == 0 || stats.reserved_pages == count)
@@ -439,12 +516,22 @@ void logged_install_cuts(unsigned layout)
                 if (how == policy::drop_all && fault == fault_kind::crash_before)
                 {
                     fs.drain();
-                    verify(fs, count, 1);
+                    verify_cut(fs);
                     fs.audit();
                 }
             }
         }
     }
     std::cout << trace.size() - first << " sites, " << (trace.size() - first) * 16 << " images\n";
+}
+} // namespace
+
+void logged_install_cuts(unsigned layout)
+{
+    if (!per_request_durability)
+    {
+        install_cuts(layout, true);
+        install_cuts(layout, false);
+    }
 }
 } // namespace tau::shora::test

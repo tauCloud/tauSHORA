@@ -357,6 +357,7 @@ struct cuts
                               << metadata.read_bytes / 1_KiB << '/' << metadata.write_bytes / 1_KiB;
                     check(data.write_bytes == (edit.seal ? 64_KiB : 0), "wrong seal size");
                     const unsigned old = !warmed && !edit.seal && edit.op != operation::create
+                                         && (edit.op == operation::append || fs.format_version() == 4)
                                          && i == (edit.op == operation::append ? 1U : 0U);
                     check(data.reads == old && data.read_bytes == old * 64_KiB, "extra old data read");
                     const auto journal = edit.seal ? 4_KiB : prefix ? 12_KiB : 8_KiB;

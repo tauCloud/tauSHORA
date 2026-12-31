@@ -27,7 +27,9 @@ shora_fs_log_stalls random 4096 525000
 
 Each workload starts with a private copy of the dense 32 GiB file.
 `first` and `stop` reopen 1,331 MiB of distinct 4 KiB overwrites.
-Start the requests or unmount at the first cold split read. Assembly
+Start the requests or unmount at the first installation. A placed
+page [keeps the old checksum interval](rfcs/0051-shorafs-proof-slices.md)
+of its neighbours, so installation reads no old data. Assembly
 keeps up to 8,192 authenticated checksum pages and 65,536 file index
 pages. Writable open replays while validating the last log leg.
 All legs and anchors must pass before head repair. Mount took 116
@@ -62,8 +64,9 @@ placed pages. Before FIFO admission, 289 requests exceeded one second
 with zero credit retries. The worst spent 3,792.49 of 3,792.62 ms
 in admission. The earlier 7.71 s event had no such trace.
 
-A random 4 KiB replacement can split a different 64 KiB checksum
-interval on every page. The full random run admitted 98.8 writes/s
+Before [proof slices](rfcs/0051-shorafs-proof-slices.md) a random
+4 KiB replacement could split a different 64 KiB checksum interval on
+every page. The full random run admitted 98.8 writes/s
 with pacing and placed 170.5 pages/s. In 66 installs, 8,384 pages
 cost 8,371 data read seeks and 804 member flushes including recovery.
 Of 139.55 drive-seconds, 86.64 went to data reads and 11.34 to
@@ -81,6 +84,13 @@ placed 210 pages/s with 516 flushes for 10,432 pages. Its slowest
 request took 1,138 ms and stopping during an install took 1,201 ms.
 Keep the 128-page bound. More overlap would need a way to cancel
 speculative reads and revalidate them against the next checkpoint.
+
+Proof slices keep the old interval and need no data read. Two runs of
+the full random case on the same shared host gave 1,845 and 1,874
+writes/s, against 100 without slices. The worker placed about 2,030
+pages/s instead of 192 with zero data reads instead of 23,000. The
+slowest request took 526 ms instead of 718. The model charges the same
+seek cost to both. This is not a measurement of real drives.
 
 Run `python3 tests/integration/shorafs-log-dispatch.py BINDIR --case first`
 to hold cold reads across first writes and sync. Use `--case dirty` for

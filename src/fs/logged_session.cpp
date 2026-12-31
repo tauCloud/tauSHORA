@@ -716,12 +716,11 @@ std::size_t logged_session::background_budget() const
     // A small ring keeps the old 64-page quantum. Count obsolete
     // frames as well, so a hot stream can quickly free whole segments.
     const auto backlog = std::max(s.dirty_bytes / page, s.visible - s.applied);
-    // A random replacement may need a different old checksum interval
-    // for every page. Bound the mounted turn even on multi-GiB rings.
     const auto room = std::bit_floor(s.ring_bytes / (12 * page));
-    // A reference-only prefix needs no inline placement or split reads
-    // for a stream. Keep its wide speculative metadata ticket.
-    const auto limit = state_->request_mutex && s.dirty_bytes ? step_frames : max_install_pages;
+    // Inline replacements only need old metadata. Keep the short mixed
+    // budget for turns which can also have a native barrier on each side.
+    const auto limit =
+        state_->request_mutex && s.dirty_bytes ? (s.referenced_pages ? step_frames : inline_pages) : max_install_pages;
     return std::max(batch_pages, std::min({room, backlog, state_->ticket_pages, limit}));
 }
 
@@ -1074,7 +1073,7 @@ void logged_session::state::verify_edit(
                 // though the ancestors themselves needed no slot edits.
                 valid(
                     run->offset == offset && run->length == value.length && run->proof == shora_fs::none
-                    && run->crc == value.crc && tx.modified.erase(run->slot)
+                    && !run->sliced() && run->crc == value.crc && tx.modified.erase(run->slot)
                 );
                 fs.validate_extent(*run, array->report_volume_zone(config.volume, run->lba / fs.zone_length_));
             }
@@ -1880,7 +1879,7 @@ logged_session::drain_result logged_session::state::drain(
             }
             if (guard && request_mutex && heat->size())
             {
-                budget = std::min(budget, step_frames);
+                budget = std::min(budget, referenced ? step_frames : inline_pages);
             }
             else if (guard && referenced && heat->size())
             {
@@ -2245,68 +2244,6 @@ void logged_session::state::rebase(
     }
 }
 
-// The old AVL paths and the native checksum roots are stable here.
-// Warm the proof intervals cut by isolated replacements through the
-// same verified shard cache as a cold foreground read. Demand still
-// checks every retained slice, including after eviction or a failed fill.
-void logged_session::state::warm_splits() const
-{
-    if (packed < 2 || !std::ranges::all_of(array->devices_, [](const auto& d) { return d->independent_member_io(); }))
-    {
-        return;
-    }
-    std::vector<std::function<void()>> fills;
-    for (const auto& [ino, node] : nodes)
-    {
-        auto old = base->nodes_.find(ino);
-        if (old == base->nodes_.end())
-        {
-            continue;
-        }
-        for (const auto& [at, value] : node.pages)
-        {
-            if (at >= node.base_end || value.direct)
-            {
-                continue;
-            }
-            const auto run = base->tree_mapping(old->second, at);
-            if (run && run->physical() > page
-                && ((at > run->offset && !node.pages.contains(at - page))
-                    || (at + page < run->end() && !node.pages.contains(at + page))))
-            {
-                if (auto hint = base->tree_read_hint(old->second, at, array.get()))
-                {
-                    fills.push_back(std::move(hint));
-                }
-            }
-        }
-    }
-    if (!fills.empty())
-    {
-        std::atomic<std::size_t> next = 0;
-        // Shards in adjacent tasks can select the same disk. Leave
-        // enough requests outstanding to keep the other disks busy.
-        std::vector<std::future<void>> workers;
-        const auto width = std::min({fills.size(), 4 * array->devices_.size(), std::size_t{16}});
-        auto fill = [&]
-        {
-            for (auto i = next++; i < fills.size(); i = next++)
-            {
-                fills[i]();
-            }
-        };
-        for (std::size_t i = 1; i < width; ++i)
-        {
-            workers.emplace_back(std::async(std::launch::async, fill));
-        }
-        fill();
-        for (auto& worker : workers)
-        {
-            worker.get();
-        }
-    }
-}
-
 // Never consult V, the live writer or its dirty index in this phase.
 void logged_session::state::replay_step(
     std::uint64_t start,
@@ -2362,10 +2299,6 @@ void logged_session::state::replay_step(
         }
     );
     valid(packed == plan.write.size());
-    if (guard)
-    {
-        warm_splits();
-    }
     publish(cut, required, result, guard);
     const auto recovered = credits();
     valid(recovered.applied == cut && recovered.required == required);

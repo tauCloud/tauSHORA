@@ -1074,10 +1074,11 @@ void staged_gc_fragments()
             // This counts path lookups and the CoW publication as well
             // as discovery. The two-edit case retired one candidate.
             check(overflow ? reads >= 140 : reads <= (edits <= 65 ? 6 : 8) * edits + 12, "bounded fragment probes");
-            // The foreground publication limit is 256 moves. A full
-            // walk cannot pack the 257th fragment into the same turn.
+            // The foreground publication limit is 256 pairs. The tail
+            // after the last patch also rewrites both of its checksum
+            // slots, so it only fits behind at most 253 fragments.
             const auto bytes = expected.size() - edits * patch.size();
-            check(overflow ? after.relocated < bytes : after.relocated == bytes, "fragment publication budget");
+            check(edits > 254 ? after.relocated < bytes : after.relocated == bytes, "fragment publication budget");
             if (edits == 2)
             {
                 check(fs.work_counters().gc_stale_hints == 1, "missed retired fragment");
@@ -1405,7 +1406,12 @@ void late_pressure()
         for (unsigned i = 0; i < 40 && fs.staging_stats().dirty; ++i)
         {
             fs.rename(i % 2 ? "renamed" : "empty-0", i % 2 ? "empty-0" : "renamed");
-            check(fs.writeback_step(), "missing worker turn between edits");
+            if (!fs.writeback_step())
+            {
+                // Below the measured threshold only old pages are due.
+                std::this_thread::sleep_for(std::chrono::milliseconds(110));
+                check(fs.writeback_step(), "missing worker turn between edits");
+            }
         }
         const auto now = fs.work_counters();
         check(now.gc_audit_invalidations == 4 && now.gc_audit_yields == 4, "expected a bounded number of discards");
@@ -1581,7 +1587,7 @@ void dense_writeback()
             options.stripe_cache_bytes = 0;
             options.test_hook = [&](const char* point, std::uint64_t)
             {
-                if (std::string_view(point) == "read.issued" && delay.exchange(false))
+                if (std::string_view(point) == "ticket.written" && delay.exchange(false))
                 {
                     // One wait guarantees a 4 MiB watermark regardless of host speed.
                     std::this_thread::sleep_for(std::chrono::milliseconds(20));

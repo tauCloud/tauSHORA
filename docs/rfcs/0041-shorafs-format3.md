@@ -83,8 +83,9 @@ before starting another. The initial state is zero and the final state
 is the node's data checksum. Verify the affected intervals on a partial
 read. An extent of at most 1 MiB may omit the entire chain so that old
 extents can migrate without rewriting file data. A read then verifies
-the full extent. Splitting or extending it can derive new checkpoints.
-New runs up to 64 KiB omit the chain. Splits inherit the shift. GC
+the full extent. A new run without an internal boundary omits the chain.
+Splits inherit the shift and keep whole intervals at both cuts, see
+[RFC 0051](0051-shorafs-proof-slices.md). GC
 can recalculate the shift and proofs from verified bytes if the chain
 length in slots stays the same and the edits fit the index transaction.
 Otherwise the original shift and proofs remain valid at the new LBA.

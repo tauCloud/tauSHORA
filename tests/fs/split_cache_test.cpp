@@ -90,10 +90,7 @@ void lifecycle(raid_layout layout, std::uint32_t block)
         fs.configure_split_cache(128);
         write(140_KiB, 0x57);
         auto cold = fs.tree_stats();
-        check(
-            cold.split_cache_misses == 1 && cold.payload_read == fast.payload_read + 64_KiB,
-            "missing hint bypassed verification"
-        );
+        check(cold.split_cache_misses && cold.payload_read == fast.payload_read, "cold split read its source");
         fs.configure_split_cache(4_KiB);
         check(fs.read(ino, 0, expected.size()) == expected, "split changed retained pages");
         prior = fs.tree_stats();
@@ -105,7 +102,7 @@ void lifecycle(raid_layout layout, std::uint32_t block)
         );
         fs.configure_split_cache(0);
         write(400_KiB, 0x39);
-        check(fs.tree_stats().payload_read == prior.payload_read + 64_KiB, "disabled cache still served a proof");
+        check(fs.tree_stats().payload_read == prior.payload_read, "cacheless split read its source");
         fs.sync();
     }
     rig.restart();
