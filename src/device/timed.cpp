@@ -2,6 +2,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <thread>
 
 namespace tau::shora
 {
@@ -10,6 +11,9 @@ member_io_counters& member_io_counters::operator+=(const member_io_counters& oth
     commands += other.commands;
     reads += other.reads;
     read_bytes += other.read_bytes;
+    data_reads += other.data_reads;
+    data_read_seeks += other.data_read_seeks;
+    data_read_ns += other.data_read_ns;
     metadata_writes += other.metadata_writes;
     metadata_write_bytes += other.metadata_write_bytes;
     data_writes += other.data_writes;
@@ -32,6 +36,9 @@ member_io_counters member_io_counters::operator-(const member_io_counters& other
     out.commands -= other.commands;
     out.reads -= other.reads;
     out.read_bytes -= other.read_bytes;
+    out.data_reads -= other.data_reads;
+    out.data_read_seeks -= other.data_read_seeks;
+    out.data_read_ns -= other.data_read_ns;
     out.metadata_writes -= other.metadata_writes;
     out.metadata_write_bytes -= other.metadata_write_bytes;
     out.data_writes -= other.data_writes;
@@ -79,7 +86,7 @@ std::uint64_t timing_model::transfer_ns(std::uint64_t bytes) const
 
 void timing_model::issue(std::uint32_t member, command kind, region where, std::uint64_t offset, std::uint64_t bytes)
 {
-    std::scoped_lock lock(mutex_);
+    std::unique_lock lock(mutex_);
     require(member < disks_.size(), errc::bounds, "timed member out of range");
     if (!queued_ && last_member_ && member < *last_member_)
     {
@@ -96,6 +103,8 @@ void timing_model::issue(std::uint32_t member, command kind, region where, std::
         case command::write:
         case command::write_fua:
         {
+            const bool readback = kind == command::read && d.reads_back(where, offset, bytes);
+            const auto seeks = c.other_seeks;
             if (d.head_region != where || d.head != offset)
             {
                 auto delay = parameters_.seek_ns;
@@ -114,7 +123,7 @@ void timing_model::issue(std::uint32_t member, command kind, region where, std::
                 service = checked_add(service, delay);
                 if (seek)
                 {
-                    ++(kind == command::read && d.reads_back(where, offset, bytes) ? c.readback_seeks : c.other_seeks);
+                    ++(readback ? c.readback_seeks : c.other_seeks);
                 }
             }
             service = checked_add(service, transfer_ns(bytes));
@@ -122,6 +131,12 @@ void timing_model::issue(std::uint32_t member, command kind, region where, std::
             d.head = checked_add(offset, bytes);
             if (kind == command::read)
             {
+                if (where == region::data && !readback)
+                {
+                    ++c.data_reads;
+                    c.data_read_seeks += c.other_seeks - seeks;
+                    c.data_read_ns += service;
+                }
                 ++c.reads;
                 c.read_bytes += bytes;
                 break;
@@ -159,10 +174,13 @@ void timing_model::issue(std::uint32_t member, command kind, region where, std::
         }
         case command::flush:
             ++c.flushes;
+            if (d.dirty || parameters_.realtime || parameters_.flush_ns)
+            {
+                service = checked_add(service, parameters_.flush_ns ? parameters_.flush_ns : parameters_.rotation_ns);
+            }
             if (d.dirty)
             {
                 ++c.dirty_flushes;
-                service = checked_add(service, parameters_.rotation_ns);
                 d.dirty = false;
             }
             break;
@@ -173,6 +191,15 @@ void timing_model::issue(std::uint32_t member, command kind, region where, std::
         case command::zone_report:
             ++c.drive_zone_reports;
             break;
+    }
+    if (parameters_.realtime)
+    {
+        d.available = std::max(d.available, std::chrono::steady_clock::now()) + std::chrono::nanoseconds(service);
+        const auto done = d.available;
+        c.busy_ns += service;
+        lock.unlock();
+        std::this_thread::sleep_until(done);
+        return;
     }
     const auto start = std::max(issue_at_, d.free_at);
     d.free_at = checked_add(start, service);

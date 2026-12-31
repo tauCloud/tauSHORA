@@ -81,6 +81,16 @@ public:
         bool sort_writes = true;
     };
 
+    struct readiness
+    {
+        std::uint64_t due_ms = UINT64_MAX;
+        bool cleaning = false, force = false, ready = false;
+    };
+
+    // Check the same triggers as select without walking the log. Crossing
+    // the low watermark ends cleaning even when no prefix needs a visit.
+    readiness service(const request& turn, std::size_t cold_pages = 0);
+
     struct pack
     {
         bool cleaning = false;
@@ -98,6 +108,8 @@ public:
     std::size_t size() const;
     std::size_t hot_pages() const;
     std::size_t pinned_pages() const;
+    // Total and hot pages for a whole inode, from subtree summaries.
+    std::pair<std::size_t, std::size_t> counts(std::uint64_t ino) const;
     std::optional<page> find(key id, std::uint64_t now_ms) const;
 
     // Supply the recorded first dirty time when replay starts mid-life.

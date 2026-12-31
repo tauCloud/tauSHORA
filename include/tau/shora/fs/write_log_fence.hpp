@@ -1,5 +1,6 @@
 #pragma once
 #include <tau/shora/device/file_zoned.hpp>
+#include <tau/shora/meta/paged_index.hpp>
 #include <tau/shora/meta/scrub.hpp>
 #include <tau/shora/meta/write_log.hpp>
 
@@ -7,6 +8,13 @@ namespace tau::shora
 {
 class stripe_array;
 class shora_fs;
+
+// Clean decoded pages per tree. Leave headroom for the radix paths.
+struct logged_index_cache
+{
+    std::size_t checksums = 8192;
+    std::size_t files = paged_index::max_array_cache_pages;
+};
 
 // RFC 0047 stage 2. Supply the whole offline array and ordered, exclusive
 // log devices. A missing mirror leg must never select single-device mode.
@@ -54,7 +62,7 @@ private:
         access purpose,
         std::optional<std::uint64_t> lost_leg_bytes,
         write_log::binding& config,
-        std::size_t checksum_pages = 64
+        logged_index_cache cache = {64, 64}
     );
     static write_log::binding transition(
         const zoned_file_set& members,

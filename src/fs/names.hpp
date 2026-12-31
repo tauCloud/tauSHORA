@@ -75,8 +75,19 @@ public:
     cursor lower_bound(key wanted) const noexcept;
     const file* find(key wanted) const noexcept;
     bool load(const file& f);
-    table::node_type prepare(const file& f, bool moving = false) const;
+    using spare = table::node_type;
+    spare prepare(const file& f, bool moving = false) const;
     void insert(const file& f, table::node_type spare) noexcept;
     void erase(const file& f) noexcept;
+
+    // Switch between a clean inode and its logged shadow. The key,
+    // including the routing key at the end of the leaf, stays equal.
+    void replace(const file& f) noexcept
+    {
+        auto pos = lower_bound(view(&f));
+        auto node = pages_.extract(pos.page);
+        node.value().entries[pos.offset] = &f;
+        pages_.insert(std::move(node));
+    }
 };
 } // namespace tau::shora

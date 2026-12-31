@@ -1,12 +1,13 @@
 #pragma once
 #include <tau/shora/device/zoned_device.hpp>
 
+#include <chrono>
 #include <mutex>
 #include <optional>
 
 namespace tau::shora
 {
-// Parameters of the RFC 0023 10.4 disk model. Times are virtual nanoseconds.
+// Parameters of the RFC 0023 10.4 disk model. Times are in nanoseconds.
 struct timing_parameters
 {
     std::uint64_t transfer_bytes_per_second = 240 * 1_MiB;
@@ -20,6 +21,12 @@ struct timing_parameters
     std::uint64_t zone_management_ns = 0;
     // Advertise larger single-zone commands on adapters like Linux.
     std::size_t queued_write_bytes = member_transfer;
+    // For threaded latency tests, sleep for actual service time on each
+    // disk, charge clean flushes too and allow independent member I/O.
+    // Requires thread-safe backing devices. Measure elapsed wall time.
+    bool realtime = false;
+    // Explicit flush cost. Zero uses the FUA rotation cost.
+    std::uint64_t flush_ns = 0;
 };
 
 // Command counts of one member disk, counted once the forwarded call succeeds.
@@ -29,6 +36,8 @@ struct member_io_counters
 {
     std::uint64_t commands = 0; // drive commands, hidden zone reports included
     std::uint64_t reads = 0, read_bytes = 0;
+    // Data reads excluding verification of recent member writes.
+    std::uint64_t data_reads = 0, data_read_seeks = 0, data_read_ns = 0;
     std::uint64_t metadata_writes = 0, metadata_write_bytes = 0; // CMR view, FUA included
     std::uint64_t data_writes = 0, data_write_bytes = 0;         // SMR view, FUA included
     std::uint64_t fua_writes = 0;
@@ -51,7 +60,8 @@ struct member_io_counters
 // trends and relative comparisons, not a measurement: it ignores drive caches,
 // firmware and the HBA, and is calibrated only against a single disk's 231 MiB/s.
 //
-// Commands on one disk run one at a time. The host issues commands in program order
+// Commands on one disk run one at a time. In the default virtual mode
+// the host issues commands in program order
 // and overlaps commands on different members: commands with increasing member
 // indices form one phase that starts together, as member_phase runs them on
 // independent members. A command for a lower member index than the previous one
@@ -132,6 +142,7 @@ private:
     struct disk
     {
         std::uint64_t free_at = 0;
+        std::chrono::steady_clock::time_point available{};
         region head_region = region::metadata;
         std::uint64_t head = 0;
         bool dirty = false;
@@ -172,6 +183,11 @@ public:
     const void* flush_domain() const override;
     bool write_enabled() const override;
 
+    bool independent_member_io() const override
+    {
+        return model_->parameters().realtime;
+    }
+
 private:
     std::shared_ptr<timing_model> model_;
     std::uint32_t member_;
@@ -197,6 +213,12 @@ public:
     void flush() override;
     const void* flush_domain() const override;
     bool write_enabled() const override;
+
+    bool independent_member_io() const override
+    {
+        return model_->parameters().realtime;
+    }
+
     const physical_geometry& geometry() const override;
 
     std::size_t queued_write_bytes() const noexcept override

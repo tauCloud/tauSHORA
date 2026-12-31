@@ -14,6 +14,44 @@ int main(int argc, char** argv)
         const std::string_view phase(argv[1]);
         const std::vector<std::string> paths{"a", "b", "c", "d"};
         using mode = logged_session::mode;
+        if (phase == "dirty")
+        {
+            const auto members = open_zoned_files(paths, true);
+            const write_log::devices logs{file_device::open("write-log-0", true)};
+            logged_session fs(members, "files", logs, mode::writable);
+            const auto ino = fs.create("backlog").ino;
+            // No mounted worker during seeding. Interleave distant pages
+            // so every install edits scattered parts of the same file.
+            constexpr auto pages = 1331_MiB / 4_KiB;
+            byte_buffer block(4_KiB);
+            for (std::size_t i = 0; i < pages; ++i)
+            {
+                const auto pos = i * 7919 % pages;
+                std::ranges::fill(block, static_cast<std::uint8_t>(1 + pos % 251));
+                fs.write(ino, pos * block.size(), block);
+            }
+            fs.close();
+            check(fs.stats().dirty_bytes == 1331_MiB, "short dirty log");
+            return 0;
+        }
+        if (phase == "backlog")
+        {
+            const auto members = open_zoned_files(paths, true);
+            const write_log::devices logs{file_device::open("write-log-0", true)};
+            logged_session fs(members, "files", logs, mode::writable);
+            const auto ino = fs.create("file").ino;
+            for (unsigned i = 0; i < 16; ++i)
+            {
+                fs.append(ino, byte_buffer(1_MiB, 61));
+            }
+            fs.drain();
+            for (unsigned i = 0; i < 256; ++i)
+            {
+                fs.write(ino, i * 64_KiB, byte_buffer(4_KiB, 62));
+            }
+            fs.close();
+            return 0;
+        }
         if (phase == "batch" || phase == "finish")
         {
             const auto members = open_zoned_files(paths, true);

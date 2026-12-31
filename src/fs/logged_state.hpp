@@ -107,8 +107,9 @@ struct logged_session::state
         // Disjoint page-aligned masks over the base. New images take precedence.
         std::map<std::uint64_t, std::uint64_t> holes{};
         // Outstanding clip records for this inode, in storage order.
-        std::uint64_t first_clip = 0, last_clip = 0;
-        void mask(std::uint64_t start, std::uint64_t end);
+        std::uint64_t first_clip = 0, last_clip = 0, clipped = UINT64_MAX;
+        std::uint64_t copies = 0;
+        void mask(std::uint64_t start, std::uint64_t end, const std::function<void()>& visit = {});
         std::uint64_t next_boundary(std::uint64_t pos, bool& hole) const;
     };
 
@@ -163,7 +164,13 @@ struct logged_session::state
     std::uint64_t stream_ino = 0, stream_end = 0;
     std::mutex* request_mutex = nullptr;
     mutable std::condition_variable_any submitted;
-    bool submitting = false;
+    bool submitting = false, folding = false, flushing = false;
+    std::uint64_t inline_until = 0, bypass_pages = 0;
+    bool inline_append(std::size_t bytes) const;
+    void warm_splits() const;
+    // Callbacks completing visible references outside the guard.
+    unsigned landing = 0;
+    void settle_direct();
     void progress_direct();
 
     // The installer owns [destination, next). During its member I/O,
@@ -260,7 +267,16 @@ struct logged_session::state
     bool pressure = false, busy = false;
     std::function<std::int64_t()> now;
     std::map<std::uint64_t, inode> nodes;
-    std::map<key, std::uint64_t> names;
+    // Removed inodes keep their already charged pages until the next
+    // worker slices. Inode numbers are never reused.
+    decltype(nodes) discarded;
+    std::size_t discarded_pages = 0, discarded_hot = 0;
+    void reap(std::uint64_t through, std::unique_lock<std::mutex>* guard, const std::function<void()>& between);
+    void pause(std::unique_lock<std::mutex>& guard, const std::function<void()>& between);
+    // V indexes exactly the visible file pointers. The installer has
+    // no heat table and indexes only its own replayed prefix.
+    shora_fs::name_index names;
+    mutable std::uint64_t directory_visits = 0;
     // Last modifying frame, including victims that no longer have a
     // visible name. At a cut only entries newer than H stay in the overlay.
     std::map<std::uint64_t, std::uint64_t> touched;
@@ -268,9 +284,18 @@ struct logged_session::state
     struct directory
     {
         std::uint64_t parent;
-        // First value of each edited name since open. Zero means absent.
-        using saved = std::map<std::string, std::pair<std::uint64_t, bool>>;
-        saved original{};
+
+        // [first, key] replaces a changed range by its one original
+        // successor, or EOF. New names inside the gap cost nothing.
+        struct saved
+        {
+            std::string first;
+            std::uint64_t ino;
+            bool folder;
+        };
+
+        std::map<std::string, saved> original{};
+        void preserve(const std::string& name, const file* next);
         std::map<std::uint64_t, std::string> starts{{2, {}}};
     };
 
@@ -279,7 +304,7 @@ struct logged_session::state
     statistics space;
     mutable bool failed = false;
 
-    wl::recovery_points reset();
+    wl::recovery_points reset(bool visible_index = false);
     wl::recovery_points credits();
     void reserve();
     void reserve_data();
@@ -288,10 +313,18 @@ struct logged_session::state
     void pin_direct(record& entry, const transaction& tx);
     void limit_frames();
     bool low_credits() const;
+    unsigned pressure_percent() const;
     std::uint64_t copy_slots(std::uint64_t end) const;
     void fund(std::size_t images) const;
     void retire(std::uint64_t ino, std::uint64_t offset, const dirty& value, bool replacing);
     void carry(items frame);
+    dirty_set::request turn_request(std::size_t budget, bool force) const;
+    std::uint64_t pending_ms = 0;
+    std::uint64_t commit_wait_ms(std::uint64_t stamp) const;
+    std::uint64_t wait_ms(const dirty_set::request& turn, std::size_t cold_pages = 0) const;
+    // A summary can trigger a batch whose prefix cannot fund its copies.
+    std::uint64_t idle_ms = 0, blocked_at = 0, retry_ms = 0;
+    bool blocked_cleaning = false, blocked_sweep = false;
     dirty_set::pack select(std::size_t budget, bool force, bool trial = false);
     drain_result drain(
         std::size_t budget,
@@ -336,6 +369,7 @@ struct logged_session::state
         std::unique_lock<std::mutex>* guard,
         const std::function<void()>& between_slices
     );
+    void check_health() const;
     void live() const;
     void writable() const;
     const file* visible(std::uint64_t ino) const;
@@ -343,11 +377,7 @@ struct logged_session::state
     const inode& view(std::uint64_t ino, inode& clean) const;
     void shadow(std::uint64_t ino);
     void forget(std::uint64_t ino);
-    void children(
-        std::uint64_t parent,
-        const std::function<bool(const file&)>& visit,
-        const std::string& start = {}
-    ) const;
+    void children(std::uint64_t parent, const std::function<bool(const file&)>& visit) const;
     std::uint64_t find(const key& name) const;
     bool empty(std::uint64_t ino) const;
     mutable stripe_array::page_probe::table loading{};
@@ -386,6 +416,6 @@ struct logged_session::state
     );
     void prepare_native();
     void finish_native();
-    void sync();
+    void sync(std::unique_lock<std::mutex>* guard = nullptr);
 };
 } // namespace tau::shora

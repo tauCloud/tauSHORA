@@ -317,6 +317,12 @@ std::size_t dirty_set::pinned_pages() const
     return impl_->pinned_count;
 }
 
+std::pair<std::size_t, std::size_t> dirty_set::counts(std::uint64_t ino) const
+{
+    const auto total = impl_->range(impl_->root, {ino, 0}, {ino, UINT64_MAX});
+    return {total.count, total.count - total.cold};
+}
+
 std::optional<page> dirty_set::find(key id, std::uint64_t now_ms) const
 {
     auto i = impl_->lookup(id);
@@ -430,30 +436,41 @@ std::span<const interval> dirty_set::pins() const
     return impl_->pins;
 }
 
-dirty_set::pack dirty_set::select(const request& turn)
+dirty_set::readiness dirty_set::service(const request& turn, std::size_t cold_pages)
 {
     auto& s = *impl_;
     const auto& p = s.options;
-    auto pressure = std::max(turn.ring_percent, turn.reserved_percent);
+    const auto pressure = std::max(turn.ring_percent, turn.reserved_percent);
     require(pressure <= 100 && turn.tail_pages < p.stripe_pages, errc::invalid, "invalid write-back request");
-    pack result;
-    result.cleaning = pressure >= p.high_percent || (s.cleaning && pressure > p.low_percent);
-    bool force = turn.drain || turn.clock_uncertain || pressure >= p.critical_percent;
-    auto fill = p.stripe_pages - turn.tail_pages;
-
-    // Look past this segment. A hot or pinned prefix can otherwise
-    // prevent even an overdue page in the next segment from running.
-    auto ready = s.unpinned(s.pins);
-    const auto limit = std::min(p.ticket_pages, turn.max_pages);
-    const auto target = std::max(fill, std::min(p.batch_pages, p.ticket_pages));
-    const bool batch = ready.cold >= target && limit >= fill;
-    bool triggered = ready.count && (force || ready.due <= turn.now_ms || batch);
-    if (!turn.sweep && !result.cleaning && !triggered)
+    if (pressure <= p.low_percent)
     {
         s.cleaning = false;
-        return result;
     }
+    const bool cleaning = pressure >= p.high_percent || s.cleaning;
+    const bool force = turn.drain || turn.clock_uncertain || pressure >= p.critical_percent;
+    // Look past this segment. A hot or pinned prefix can otherwise
+    // prevent even an overdue page in the next segment from running.
+    const auto ready = s.unpinned(s.pins);
+    const auto fill = p.stripe_pages - turn.tail_pages;
+    const auto target = std::max({fill, cold_pages, std::min(p.batch_pages, p.ticket_pages)});
+    const bool batch = ready.cold >= target && std::min(p.ticket_pages, turn.max_pages) >= fill;
+    const bool triggered = ready.count && (force || ready.due <= turn.now_ms || batch);
+    return {ready.due, cleaning, force, turn.sweep || cleaning || triggered};
+}
 
+dirty_set::pack dirty_set::select(const request& turn)
+{
+    const auto [due_ms, cleaning, force, ready] = service(turn);
+    if (!ready)
+    {
+        return {};
+    }
+    auto& s = *impl_;
+    const auto& p = s.options;
+    const auto fill = p.stripe_pages - turn.tail_pages;
+    const auto limit = std::min(p.ticket_pages, turn.max_pages);
+    pack result;
+    result.cleaning = cleaning;
     result.through = turn.through;
     if (!turn.sort_writes)
     {

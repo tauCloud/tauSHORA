@@ -3,8 +3,8 @@
 #include <tau/shora/fs/logged_session.hpp>
 #include <tau/shora/io/engine.hpp>
 #include "../apps/shorafs/fair_requests.hpp"
-#include "../tests/support/read_timing.hpp"
 #include "../tests/support/v9.hpp"
+#include "log-timing.hpp"
 
 #include <future>
 #include <iomanip>
@@ -18,17 +18,12 @@ using namespace tau::shora::test;
 using timer = std::chrono::steady_clock;
 using region = timing_model::region;
 constexpr auto page = 4_KiB, unit = 64_KiB, size = 32_GiB;
-constexpr timing_parameters parameters{
-    .transfer_bytes_per_second = 250_MiB,
-    .seek_ns = 10'000'000,
-    .rotation_ns = turn_ns
-};
 
 // One head and one queue per drive, shared by CMR and SMR. Reserve
 // service in arrival order, then wait outside the scheduling lock.
 struct spindle
 {
-    timing_model model{1, parameters};
+    timing_model model{1, log_member(false)};
     timer::time_point free{};
     std::uint64_t sums = 0, other = 0;
 };

@@ -241,7 +241,7 @@ std::unique_ptr<stripe_array> write_log_fence::open(
     access purpose,
     std::optional<std::uint64_t> lost_leg_bytes,
     wl::binding& config,
-    std::size_t checksum_pages
+    logged_index_cache cache
 )
 {
     require(!per_request_durability, errc::unsupported, "write log requires the write-back build");
@@ -255,9 +255,11 @@ std::unique_ptr<stripe_array> write_log_fence::open(
     auto selected = checkpoint_store::select(members.metadata, writable, true);
     require(!selected.log_fence().empty(), errc::invalid, "no write log binding");
     native_media_audit report{};
-    auto array = std::unique_ptr<stripe_array>(
-        new stripe_array({report, writable, true, checksum_pages}, std::move(selected), members.data)
-    );
+    auto array = std::unique_ptr<stripe_array>(new stripe_array(
+        {report, writable, true, cache.checksums, "fs/" + volume, cache.files},
+        std::move(selected),
+        members.data
+    ));
     auto& store = array->store_;
     require(
         array->format_version() == 9 && !store.maintenance() && !report.uncorrectable

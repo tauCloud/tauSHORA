@@ -153,20 +153,29 @@ inspection recover(
         errc::corrupt,
         "log does not cover required interval"
     );
-    // When replaying, grow the writer index only as the visitor
-    // accepts frames. Its admission limits also bound recovery RAM.
-    auto* index = visit ? nullptr : retained;
-    for (const auto& device : media)
+    // A writer owns the leases and builds a disposable view. Replay
+    // while checking the last leg. A failure (even at the final anchor)
+    // discards the view before any head repair. Offline visitors can
+    // publish changes, so still validate every leg before invoking them.
+    for (unsigned leg = 0; leg < config.legs; ++leg)
     {
-        if (device)
+        if (media[leg])
         {
-            codec::scan(config, *device, older ? *older : selected, selected, points, {}, index);
-            index = nullptr;
+            auto* index = leg + 1 == config.legs ? retained : nullptr;
+            codec::scan(
+                config,
+                *media[leg],
+                older ? *older : selected,
+                selected,
+                points,
+                index ? visit : visitor{},
+                index
+            );
         }
     }
-    if (visit)
+    if (visit && !retained)
     {
-        codec::scan(config, *(media[0] ? media[0] : media[1]), selected, selected, points, visit, retained);
+        codec::scan(config, *(media[0] ? media[0] : media[1]), selected, selected, points, visit);
     }
     return result;
 }

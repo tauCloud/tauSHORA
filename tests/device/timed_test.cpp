@@ -123,6 +123,17 @@ smoke_result native_smoke_run()
 
 void timed_device_tests()
 {
+    {
+        timing_parameters distinct{.rotation_ns = 8'333'333, .zone_management_ns = 8'333'333, .flush_ns = 14'000'000};
+        timing_model drive(1, distinct);
+        drive.issue(0, timing_model::command::write_fua);
+        drive.issue(0, timing_model::command::flush);
+        drive.issue(0, timing_model::command::zone_management);
+        check(
+            drive.sync() == 3 * distinct.command_ns + 2 * distinct.rotation_ns + distinct.flush_ns,
+            "flush, FUA and zone service costs merged"
+        );
+    }
     const timing_parameters p;
     const auto transfer = [&](std::uint64_t bytes)
     { return (bytes * 1'000'000'000ULL + p.transfer_bytes_per_second - 1) / p.transfer_bytes_per_second; };

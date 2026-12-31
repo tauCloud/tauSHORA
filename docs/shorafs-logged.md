@@ -7,6 +7,89 @@ The [CSV](evidence/shorafs-logged.csv) includes a baseline using the
 same driver and write counters with the merged library at `d542c02`.
 Budget 0 drains fully. Both builds also ran 12 and 64-page steps.
 
+## Mounted worker latency
+
+Build with `--benchmarks=y`. The [worker](../benchmarks/shorafs-log-stalls.cpp),
+[stream](#timed-streams) and [read](shorafs-parallel-reads.md#timed-logged-reads)
+drivers share [one model](../benchmarks/log-timing.hpp). Four RAID10
+members have 256 MiB zones and 64 KiB stripe units. Each serializes
+commands at 250 MiB/s with 10 ms seeks, 0.1 ms commands, 8.33 ms
+rotations and zone management, and 14 ms flushes. A single log leg
+uses 2 GiB/s, no seek, 5 µs commands and 50 µs barriers. The worker
+runs on real threads without FUSE. Wall time includes host scheduling.
+
+```
+shora_fs_log_stalls first 4096 0 stop 4096 0
+shora_fs_log_stalls random 32 4800 mixed 32 4800
+shora_fs_log_stalls full 4096 4800 full-mixed 4096 4800
+shora_fs_log_stalls random 4096 525000
+```
+
+Each workload starts with a private copy of the dense 32 GiB file.
+`first` and `stop` reopen 1,331 MiB of distinct 4 KiB overwrites.
+Start the requests or unmount at the first cold split read. Assembly
+keeps up to 8,192 authenticated checksum pages and 65,536 file index
+pages. Writable open replays while validating the last log leg.
+All legs and anchors must pass before head repair. Mount took 116
+member commands and read 2,794,049,536 log bytes.
+
+Random jobs use 32 writers. Mixed jobs add a 1 MiB append 10 ms
+after each previous append completes. The full cases leave two frame
+credits for the two creates. Unmount includes the worker join, final
+sync and close. One run on a shared host. Times in ms are maxima
+for requests, elapsed for shutdown.
+
+| Workload | Random | Stream | Unmount | Random IOPS |
+|---|---:|---:|---:|---:|
+| 1,331 MiB dirty, first append | — | 3.9 | 728 | — |
+| Stop during cold reads | — | — | 759 | — |
+| 32 MiB log, 4,800 writes | 222 | — | 480 | 381 |
+| Same with 59 MiB appended | 343 | 539 | 643 | 212 |
+| Full 4 GiB log, 4,800 writes | 822 | — | 620 | 99 |
+| Same with 77 MiB appended | 874 | 865 | 869 | 76 |
+| Empty 4 GiB log, 525,000 writes | 341 | — | 217 | 587 |
+
+The first concurrent 4 MiB buffered write and fsync took 38.7 ms.
+The 64-page mixed budget leaves time for a native barrier before
+placement and another for queued references. At 128 pages, a full
+mixed run reached 91 random IOPS but took 1,045 ms for one request
+and 1,298 ms to unmount.
+
+The long run took 894.5 s and ended 82% occupied. It placed 90,688
+pages in 1,499 installs, with 90,784 data read seeks and 18,000
+member flushes. The log absorbed writes faster than the worker
+placed pages. Before FIFO admission, 289 requests exceeded one second
+with zero credit retries. The worst spent 3,792.49 of 3,792.62 ms
+in admission. The earlier 7.71 s event had no such trace.
+
+A random 4 KiB replacement can split a different 64 KiB checksum
+interval on every page. The full random run admitted 98.8 writes/s
+with pacing and placed 170.5 pages/s. In 66 installs, 8,384 pages
+cost 8,371 data read seeks and 804 member flushes including recovery.
+Of 139.55 drive-seconds, 86.64 went to data reads and 11.34 to
+flushes. Overall drive utilization was 71%.
+
+With one cold interval per replacement, four members can read at
+most 386 intervals/s before any checkpoint work. The worker fills up
+to 16 concurrently in file offset order. It verifies and releases
+each turn before the next. The model charges the same 10 ms for every
+nonsequential seek. Sorting by distance would not reduce that cost.
+
+In a separate full-log comparison, doubling the number of concurrent
+fills from 16 to 32 gave 168 versus 181 pages/s. A 256-page trial
+placed 210 pages/s with 516 flushes for 10,432 pages. Its slowest
+request took 1,138 ms and stopping during an install took 1,201 ms.
+Keep the 128-page bound. More overlap would need a way to cancel
+speculative reads and revalidate them against the next checkpoint.
+
+Run `python3 tests/integration/shorafs-log-dispatch.py BINDIR --case first`
+to hold cold reads across first writes and sync. Use `--case dirty` for
+a 1,331 MiB backlog, concurrent 1 MiB direct writes with fsync every
+64 MiB and 4 KiB writes with fdatasync. The test requires stream
+progress in every full second, kills the daemon and checks both synced
+prefixes and the entire backlog on reopen. Add `--mounted` for kernel
+writers. SIGKILL leaves the host page cache intact.
+
 ## Recovery remap
 
 A direct write to a marked destination retries before spending credits.
@@ -97,8 +180,8 @@ one 4 GiB log leg. Start with one file of single-page extents separated
 by one-page holes. Overwrite 32 pages and drain. Shuffle the offsets
 (seed 4701) before each successive burst of distinct 4 KiB overwrites.
 Measure after sync through release of the last frame. Force placement
-with the old mounted budget of 128 pages at `279b25d` and the current
-worker budget after. A burst can take several checkpoints.
+with the mounted budget of 128 pages at `279b25d` and the larger
+library budget after. A burst can take several checkpoints.
 
 [Counts by member](evidence/shorafs-log-install.csv) include total reads,
 writes and bytes. Below are commands per member, averaged over four
@@ -146,7 +229,7 @@ slot without rotating the tree. A 32 MiB turn still writes 30.4 MiB of
 replicated metadata **per member** at one million extents.
 
 Here the old ticket stopped at 1,024 translated pages or 64 checksum
-keys, before the worker and index limits. The worker can now use
+keys, before the worker and index limits. The library can use
 8,192 pages and 8,208 predecessors. The native ticket charges the
 actual checksum paths, queue slots and member buffers. The file
 index can exceed 4,096 dirty nodes within the shared 16,384-node
@@ -220,38 +303,30 @@ as p99 at this count. These runs do not predict device latency.
 ## Timed streams
 
 Run [`shora_fs_log_stream 32768`](../benchmarks/shorafs-log-stream.cpp)
-with `--benchmarks=y`. The sequencer serves a FIFO of 16 one-MiB
-requests, replacing each on completion. One worker turn can accept
-another 16 behind its frozen pack. Submit member I/O inline because
-the timing model starts a new phase on each decrease in member index.
-Rates include final sync. Virtual time excludes CPU, kernel writeback,
-FUSE and stage scratch latency.
+for a virtual FIFO of 16 one-MiB requests. Replace each on completion.
+Charge queued appends, initial recovery, worker turns and final sync
+to the [same disks](#mounted-worker-latency). Virtual time excludes
+CPU, FUSE, kernel writeback and stage scratch latency.
 
-Four serial disks in parallel, RAID10, 64 KiB units, 256 MiB zones,
-130 logical zones. Each disk costs 0.1 ms per command, 250 MiB/s,
-10 ms per seek, 14 ms per dirty flush or FUA and an assumed 8.33 ms
-extra per zone command. The adapter advertises 16 MiB runs and counts
-an extra REPORT per write run. One 4 GiB log leg costs 2 GiB/s and
-50 µs per barrier. Counts sum all members before block-layer splitting.
+Add `--realtime` for 16 independent submitters and the mounted worker.
+Reserve offsets before admission. Sleep until each member command
+completes and include host scheduling in the wall time. Both drivers
+check that direct and buffered streams reach 90% of stage.
 
-| 32 GiB stream | MiB/s | Mean data write | Commands/MiB | Flushes/MiB | Write p50/p99/max, ms |
-|---|---:|---:|---:|---:|---:|
-| Stage | 489.8 | 4 MiB | 1.023 | 0.00049 | 32.4/32.6/443.2 |
-| Logged direct or buffered at `2ddcde9` | 72.3 | 512 KiB | 16.930 | 0.12512 | 171.7/353.6/353.7 |
-| Logged direct or buffered | 466.7 | 4 MiB | 1.052 | 0.00415 | 32.4/58.7/251.8 |
+One 32 GiB run on a shared host. Rates include final sync.
 
-In 4 GiB, raising only the native batch from 1 to 8 MiB took the
-logged rate from 72.2 to 160.9 MiB/s. Retaining the band between
-batches reached 189.7. All three issued 516 flushes and 516 FUAs in
-64 installation turns plus final sync. The larger reference window
-and edit took two turns, 24 flushes and 24 FUAs at 458.5 MiB/s.
-No direct request retried in these FIFO runs. Removing the extra zone
-command cost gave 180.9 MiB/s before and 459.4 MiB/s after.
+| Driver | Stage MiB/s | Direct MiB/s | Buffered MiB/s | Direct / buffered installs |
+|---|---:|---:|---:|---:|
+| FIFO | 489.9 | 467.9 | 467.9 | 16 / 16 |
+| Threaded | 175.6 | 307.5 | 297.0 | 16 / 16 |
 
-With a 4 KiB O_DSYNC on another file every 16 completions, 32 GiB
-gave 102.5 MiB/s. Stream p50/p99/max was 150.3/359.4/373.6 ms.
-O_DSYNC covered new references and took 107.9/121.9/132.1 ms.
-A subsequent inline-only sync took 169 µs with no member command.
+Each logged FIFO stream issued 16,384 member data writes averaging
+4 MiB, 136 flushes and 136 FUAs. Neither retried. Each threaded stream
+retried 528 times. Maximum write times were 7,211 ms for stage and
+2,066 / 2,082 ms for the logged streams. A writer can wait first
+for a native barrier and then for room behind the frozen pack.
+Absolute threaded rates depend on callback order and host load.
+
 Use `python3 tests/integration/shorafs-log-stream.py BINDIR --mib 4096`
 for mounted file members, a concurrent sync writer and remount checks.
 
@@ -518,6 +593,118 @@ Build `shora_fs_log_scale` with `--benchmarks=y` on Linux with glibc.
 Use sparse simulated RAID10 members, a 64 KiB strip and one 4 GiB
 log. The benchmark wraps the actual request mutex. Sum held intervals
 and exclude time acquiring it and time unlocked.
+
+### Pending files
+
+Run `shora_fs_log_scale MODE COUNT` with `pending` (one directory),
+`spread` (100 directories) and `hidden` (unlink a prefix of the base).
+Create and write one 4 KiB page per file in the first two modes. Sync,
+reopen and sample with installation stopped. These are medians of three
+run means in µs of process CPU on a shared host. Open includes lookup
+and stat. List covers all directories, including open and close.
+
+| Files | Directories | Stat | Open | Create | Rename | Unlink | List |
+|---:|---:|---:|---:|---:|---:|---:|---:|
+| 1,000 | 1 | 0.05 | 0.24 | 1.92 | 2.50 | 2.36 | 27 |
+| 1,000 | 100 | 0.05 | 0.19 | 2.00 | 2.55 | 2.84 | 46 |
+| 10,000 | 1 | 0.30 | 0.71 | 1.90 | 2.32 | 2.36 | 462 |
+| 10,000 | 100 | 0.48 | 0.90 | 2.50 | 2.91 | 3.02 | 872 |
+| 100,000 | 1 | 1.64 | 2.35 | 2.07 | 2.48 | 2.67 | 7,549 |
+| 100,000 | 100 | 1.90 | 3.33 | 4.33 | 4.62 | 4.76 | 11,165 |
+
+One baseline run at `2ddcde9` took 1.10 / 1.05 µs for stat and 1.95 /
+3.10 µs for create at 100,000 files. The point calls already used
+ordered indexes. The hardware slowdown did not reproduce. Full listings
+took 28,703 / 60,998 µs. With 1k, 10k and 100k hidden names before
+one survivor, the first reply took 19, 360 and 8,502 µs. It now takes
+0.16, 0.16 and 0.13 µs. `state::children` used to walk hidden names.
+The live index holds pointers to visible files. Old handles skip entire
+gaps in `read_directory`. Edits update each handle on the affected parent.
+
+The glibc heap freed on close after sync, less an empty session on the
+same base, was 5,290 bytes per file at 100k, including data. At 300k
+pages in one file it was 4,598 bytes per page. The small base cost
+50.2 MB including preallocated dirty slots. Copying the packed index
+on open added about 17 bytes per clean name at 100k. Background steps
+replay only the selected prefix and keep a separate physical reader.
+
+On removal, `state::namespace_edit` used to visit every pending page
+of the victim. Above 128 pages and hole ranges combined, detach the
+inode and use dirty subtree counts for the visible totals. Keep the
+page and slot charges. The worker removes discarded entries in groups
+of at most 128 before selection or at the end of a racing installation.
+`state::rebase` also yields while rebuilding masks, retiring records
+and dropping inode shadows. An exclusive drain still runs to completion.
+
+Use `overwrites` with 1k, 100k and 300k pending pages. Two bursts each
+replace 1,024 random pages. One submitter used 3.76, 9.22 and 17.72 µs
+per write. With 32 submitters sharing the mutex the costs were 6.69,
+11.24 and 11.68 µs. Both bursts together including their syncs issued
+142 log reads, 138 writes and six barriers. The file samples through
+32 individual create and sync pairs issued 214, 148 and 99. All issued
+zero member commands. The single 4 GiB simulated log has no device delay.
+The samples exclude FUSE and concurrent installation.
+
+Then force one step on four timed RAID10 members with 64 KiB units,
+130 logical zones and 256 MiB sequential zones. Each disk serializes
+commands at 250 MiB/s with a 12 ms seek, 100 µs per command and one
+8.33 ms rotation for FUA or a dirty flush. At 300k the step installed
+8,140 pages and rebased one inode in 369.34 ms of model time. Its 152
+commands included 64 reads, 28 metadata writes, 32 data writes and
+eight flushes. Retirement yielded 127 times. The longest mutex hold
+over three steps was 2.14 ms of wall time. The `write log steps` tests
+count visits and check progress between slices, including unlink and
+rename over a dirty file.
+
+### Idle installation
+
+The worker and `needs_service` use the same dirty counts, stripe fill,
+earliest expiry and pressure thresholds. Ring use includes uncommitted
+frames. A batch of 64 cold pages can run early. A short first stripe
+followed by more hot pages than the copy budget can still block it.
+The worker remembers that cut until expiry or a change and coalesces
+new frames for up to 10 ms after a rejection. Pressure, refusals,
+remaps and repairs can wake it sooner. Selection saves narrower cuts
+during the same record walk.
+
+An empty selection no longer commits the log. Independently of
+placement, the first pending frame schedules a commit at 29 s.
+This leaves 1 s of the 30 s batch interval for scheduling and I/O.
+Explicit sync and drain keep their barriers. Unsynced writes can be
+lost until the commit completes.
+
+Run `shorafs-log-service.py` with the binary directory, using tmpfs for
+temporary files. It kills an idle daemon at 30 s after a create, a
+one-page write and a hot overwrite in separate runs. Each must
+survive replay without another request. The selection test puts 17
+hot pages after the first cold page.
+At 100 cold pages, 1,000 lookups triggered 668 worker turns before and
+one after. At 10,000 and 100,000 cold pages the count stayed at one.
+After the first rejection the session test counted zero more record
+visits. The worker started installation at expiry without a request.
+
+With `--bench`, send 32 buffered 64 KiB writes and sync, 600 random
+4 KiB overwrites with fdatasync, 600 synced 512-byte appends and 300
+creates with fsync. Use 32 libfuse workers, parallel reads, 130 logical
+zones of 256 MiB and one 4 GiB log. These are medians of run means in
+µs of daemon CPU, including maintenance. Run 20 pairs, alternating the
+order. Both builds had the directory changes. A test adapter opened
+fresh anonymous tmpfs copies of the same images. The probe left at
+least 64 cold pages in 20 runs before and 19 after.
+
+| Operation | Before | After |
+|---|---:|---:|
+| Stat | 114.0 | 14.9 |
+| Create and fsync | 247.1 | 57.9 |
+| Unlink | 180.3 | 26.5 |
+| Random overwrite | 168.1 | 34.9 |
+| Random overwrite and fdatasync | 140.4 | 76.7 |
+| List 301 names | 1,407.5 | 237.3 |
+
+The remaining backlog depends on scheduling. In nine earlier pairs on
+the shared host, seven baseline runs finished below 64 cold pages.
+Stat took 4.4 / 5.8 µs and create with fsync 37.8 / 39.9 µs there.
+Neither series measures mounted latency or media time.
 
 ### Buffered requests
 

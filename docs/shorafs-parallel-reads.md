@@ -121,7 +121,8 @@ checksum leaf, then times distinct other shards. Setup and FUSE are excluded.
 
 Each drive serializes conventional and zoned reads together at 250 MiB/s
 with 0.1 ms per command and 10 ms per discontinuity or region switch.
-A dirty flush costs one 8.33 ms turn. No flush occurs during these reads.
+The [shared model](../benchmarks/log-timing.hpp) charges 14 ms per
+flush. No flush occurs during these reads.
 The model omits drive reordering. One run gave the following counts.
 
 | 4 KiB job | IOPS | 64 KiB data reads | 4 KiB checksum reads | Peak outstanding data reads |

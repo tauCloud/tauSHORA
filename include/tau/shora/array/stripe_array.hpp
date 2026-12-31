@@ -895,7 +895,7 @@ private:
     // while it waits.
     void reserve_budget(std::uint64_t bytes, std::uint32_t slots);
     std::size_t logged_write_limit() const;
-    void configure_logged_index(const std::string& id, std::size_t pages);
+    void configure_logged_index(const std::string& id);
     bool single_append_ticket(const index_update& update, std::size_t size) const;
     void release_budget(std::uint64_t bytes, std::uint32_t slots) noexcept;
     // Admits a write or append (5.2), submits its member writes and returns; its completion fills `owner`
@@ -1068,6 +1068,7 @@ private:
     bool compact_tails_ = false, rotate_ = false;
     std::uint32_t format_version_ = 8;
     array_options options_;
+    std::optional<std::size_t> logged_file_pages_;
     stripe_journal_layout journal_;
     std::atomic<std::uint64_t> journal_commits_{0}; // journal transactions this object committed
     // One past every LSN replay saw; the next checkpoint starts its epoch there (4.6 step 3).
@@ -1239,6 +1240,8 @@ private:
         bool repair = false;
         bool log_transition = false;
         std::size_t checksum_pages = 64;
+        std::string logged_index{};
+        std::size_t file_pages = 64;
     };
 
     stripe_array(audit_tag request, checkpoint_store store, std::vector<std::shared_ptr<zoned_device>> devices);

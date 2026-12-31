@@ -31,8 +31,30 @@ void logged_session::close_directory(std::uint64_t ino, std::uint64_t handle)
     state_->directories.erase({ino, handle});
 }
 
+// Save the first old entry at or after the edit. All intervening
+// names were absent at open. Extend an existing gap if the next live
+// entry is itself in that gap or already beyond the saved successor.
+void logged_session::state::directory::preserve(const std::string& name, const file* next)
+{
+    const auto it = original.lower_bound(name);
+    if (it != original.end())
+    {
+        if (it->second.first <= name)
+        {
+            return;
+        }
+        if (!next || it->second.first <= next->name)
+        {
+            it->second.first = name;
+            return;
+        }
+    }
+    static const std::string end(shora_fs::max_name + 1, static_cast<char>(0xff));
+    original.emplace(next ? next->name : end, saved{name, next ? next->ino : 0, next && next->directory});
+}
+
 // An ordinal cookie can resume part way through a reply. Keep one name
-// per 64 children reached, and merge saved names with the current view.
+// per 64 children reached, and merge saved ranges with the current view.
 void logged_session::read_directory(
     std::uint64_t ino,
     std::uint64_t handle,
@@ -60,36 +82,42 @@ void logged_session::read_directory(
         {
             out.push_back({id, folder, name});
         }
-        if ((++pos - 2) % span == 0)
+        if (++pos % span == 0)
         {
             dir.starts.try_emplace(pos, name + '\0');
         }
-        return out.size() < span;
     };
+    const auto& names = state_->names;
+    auto cursor = names.lower_bound({ino, first});
     auto saved = dir.original.lower_bound(first);
-    auto restore = [&]
+    while (out.size() < span)
     {
-        const auto& [name, entry] = *saved++;
-        return !entry.first || emit(entry.first, entry.second, name);
-    };
-    state_->children(
-        ino,
-        [&](const file& f)
+        const auto* current = cursor.get();
+        const bool live = current && current->parent == ino;
+        if (saved != dir.original.end() && (!live || saved->second.first <= current->name))
         {
-            while (saved != dir.original.end() && saved->first < f.name)
+            ++state_->directory_visits;
+            const auto& [name, entry] = *saved++;
+            if (!entry.ino)
             {
-                if (!restore())
-                {
-                    return false;
-                }
+                break;
             }
-            return saved != dir.original.end() && saved->first == f.name ? restore() : emit(f.ino, f.directory, f.name);
-        },
-        first
-    );
-    while (out.size() < span && saved != dir.original.end())
-    {
-        restore();
+            emit(entry.ino, entry.folder, name);
+            if (live && current->name <= name)
+            {
+                cursor = names.lower_bound({ino, name + '\0'});
+            }
+        }
+        else if (live)
+        {
+            ++state_->directory_visits;
+            emit(current->ino, current->directory, current->name);
+            cursor.advance();
+        }
+        else
+        {
+            break;
+        }
     }
 }
 
@@ -160,11 +188,13 @@ void logged_session::touch_access(std::uint64_t ino)
     if (a.atime_ns <= a.mtime_ns || a.atime_ns <= a.ctime_ns || (now >= INT64_MIN + day && a.atime_ns <= now - day))
     {
         a.atime_ns = now;
-        s.submit({op::setattr, f, f.size});
+        state::transaction tx{op::setattr, f, f.size};
+        tx.time = now;
+        s.submit(tx);
     }
 }
 
-void logged_session::state::inode::mask(std::uint64_t start, std::uint64_t end)
+void logged_session::state::inode::mask(std::uint64_t start, std::uint64_t end, const std::function<void()>& visit)
 {
     auto it = holes.lower_bound(start);
     if (it != holes.begin() && std::prev(it)->second >= start)
@@ -176,6 +206,10 @@ void logged_session::state::inode::mask(std::uint64_t start, std::uint64_t end)
         start = std::min(start, it->first);
         end = std::max(end, it->second);
         it = holes.erase(it);
+        if (visit)
+        {
+            visit();
+        }
     }
     holes.emplace_hint(it, start, end);
 }
@@ -314,7 +348,7 @@ void logged_session::punch_hole(std::uint64_t ino, std::uint64_t offset, std::ui
         return;
     }
     state::transaction tx{op::setattr, node.info, node.info.size, offset, end - offset};
-    tx.result.attrs.ctime_ns = tx.result.attrs.mtime_ns = s.now();
+    tx.result.attrs.ctime_ns = tx.result.attrs.mtime_ns = tx.time = s.now();
     tx.result.attrs.mode &= ~06000U;
     std::vector<byte_buffer> images;
     std::vector<std::uint64_t> offsets;
@@ -454,7 +488,7 @@ void logged_session::state::finish_native()
 {
     array->flush();
     write_log_fence::verify_checkpoint(*array);
-    reset();
+    reset(true);
     limit_frames();
     failed = false;
 }

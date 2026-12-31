@@ -6,6 +6,7 @@
 #include "../tests/support/v9.hpp"
 
 #include <atomic>
+#include <barrier>
 #include <chrono>
 #include <ctime>
 #include <future>
@@ -56,6 +57,219 @@ void ownership(std::uint64_t tb)
     const auto retained = heap() - before;
     std::cout << "pages " << pages << " allocations " << allocations << " requested_bytes " << requested
               << " heap_bytes " << retained << " bitmap_bytes " << claims.bitmap_bytes() << '\n';
+}
+
+// Keep the installer stopped until after the CPU sample. The sparse
+// log device owns its media independently of each session.
+void overlay(std::string_view mode, unsigned count)
+{
+    const bool pages = mode == "overwrites";
+    const bool hidden = mode == "hidden";
+    const unsigned dirs = mode == "spread" ? 100 : 1;
+    const auto name = [](unsigned i) { return "f" + std::to_string(1000000 + i); };
+    v9_rig rig({raid_layout::raid10, 4}, 134);
+    {
+        auto array = rig.create(130);
+        array->create_volume("bench", 130);
+        shora_fs fs(*array, "bench", shora_fs::mode::format, 65536, 3);
+        fs.create("map");
+        if (hidden)
+        {
+            for (unsigned i = 0; i < count; ++i)
+            {
+                fs.create(name(i));
+            }
+        }
+        fs.sync();
+        array->checkpoint();
+    }
+    rig.restart();
+    zoned_file_set members{rig.metadata.devices, rig.devices};
+    const auto log = std::make_shared<v9_device>(std::make_shared<v9_media>("log", 4_GiB), rig.metadata.scheduler);
+    const write_log::devices logs{log, nullptr};
+    write_log_fence::bind(members, "bench", logs, write_log_fence::mode::single);
+    const auto model = std::make_shared<timing_model>(4, timing_parameters{250_MiB, 12'000'000, 8'333'333});
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        const auto disk = make_timed_member(model, i, members.metadata[i], members.data[i]);
+        members.metadata[i] = disk.metadata;
+        members.data[i] = disk.data;
+    }
+    const auto open = [&] { return std::make_unique<session>(members, "bench", logs, session::mode::writable); };
+    auto owner = open();
+    const auto empty = heap();
+    owner.reset();
+    const auto fixed = empty - heap();
+    owner = open();
+    const byte_buffer data(page, 13);
+    std::vector<std::uint64_t> parents;
+    std::vector<std::uint64_t> files;
+    auto& fs = *owner;
+    for (unsigned i = 0; i < dirs && !pages && !hidden; ++i)
+    {
+        parents.push_back(fs.mkdir(name(i)).ino);
+    }
+    for (unsigned i = 0; i < count; ++i)
+    {
+        if (pages)
+        {
+            fs.write(2, i * page, data);
+        }
+        else if (hidden)
+        {
+            fs.unlink(name(i));
+        }
+        else
+        {
+            files.push_back(fs.create(name(i), parents[i % dirs]).ino);
+            fs.write(files.back(), 0, data);
+        }
+    }
+    fs.sync();
+    const auto bytes = heap();
+    owner.reset();
+    std::cout << mode << " count " << count << " fixed_heap " << fixed << " extra_heap " << bytes - heap() - fixed;
+    owner = open();
+    auto& view = *owner;
+    const auto start = model->totals();
+    unsigned writes = 0;
+    unsigned barriers = 0;
+    log->observe_write = [&](auto, auto) { ++writes; };
+    log->before_barrier = [&] { ++barriers; };
+    const auto reads = log->reads;
+    auto measure = [](const char* label, unsigned n, auto op)
+    {
+        const auto before = std::clock();
+        for (unsigned i = 0; i < n; ++i)
+        {
+            op(i);
+        }
+        const auto ns = (std::clock() - before) * 1'000'000'000LL / CLOCKS_PER_SEC;
+        std::cout << ' ' << label << "_ns " << ns / n;
+    };
+    std::vector<shora_fs::directory_entry> out;
+    if (pages)
+    {
+        std::mt19937 rng(4701); // NOLINT(bugprone-random-generator-seed): same offsets across builds
+        check(view.stats().dirty_bytes == count * page, "missing dirty pages");
+        measure("overwrite", 1024, [&](unsigned) { view.write(2, rng() % count * page, data); });
+    }
+    else if (hidden)
+    {
+        view.open_directory(1, 1);
+        measure("first", 32, [&](unsigned) { view.read_directory(1, 1, 0, out); });
+        check(out.size() == 3, "hidden names listed");
+        view.close_directory(1, 1);
+    }
+    else
+    {
+        const auto index = [=](unsigned i) { return i * 7919U % count; };
+        measure("stat", 16384, [&](unsigned i) { check(view.stat(files[index(i)]).has_value(), "missing file"); });
+        measure(
+            "lookup_open",
+            16384,
+            [&](unsigned i)
+            {
+                const auto k = index(i);
+                const auto f = view.lookup(name(k), parents[k % dirs]);
+                check(f && view.stat(f->ino) && !f->directory, "bad open");
+            }
+        );
+        measure("service", 16384, [&](unsigned) { check(view.needs_service(), "lost backlog"); });
+        measure("read", 1024, [&](unsigned i) { check(view.read(files[index(i)], 0, page) == data, "bad data"); });
+        measure(
+            "readdir",
+            dirs,
+            [&](unsigned i)
+            {
+                view.open_directory(parents[i], 1);
+                std::size_t off = 0;
+                do
+                {
+                    view.read_directory(parents[i], 1, off, out);
+                    off += out.size();
+                } while (!out.empty());
+                check(off == count / dirs + 2, "wrong child count");
+                view.close_directory(parents[i], 1);
+            }
+        );
+        measure("create", 512, [&](unsigned i) { view.create(name(count + i), parents[i % dirs]); });
+        measure(
+            "rename",
+            512,
+            [&](unsigned i)
+            { view.rename(name(count + i), name(count + 512 + i), parents[i % dirs], parents[i % dirs]); }
+        );
+        measure("unlink", 512, [&](unsigned i) { view.unlink(name(i), parents[i % dirs]); });
+    }
+    std::cout << " member_commands " << (model->totals() - start).commands << " log_r/w/barrier " << log->reads - reads
+              << '/' << writes << '/' << barriers;
+    view.sync();
+    if (pages)
+    {
+        // Same serialization as the mount, excluding transport and the
+        // background worker. Park 32 submitters before sampling process CPU.
+        std::mutex guard;
+        std::barrier ready(33);
+        std::array<std::future<void>, 32> jobs;
+        unsigned offset = 0;
+        for (auto& job : jobs)
+        {
+            job = std::async(
+                std::launch::async,
+                [&, seed = ++offset]
+                {
+                    std::mt19937 rng(seed);
+                    ready.arrive_and_wait();
+                    for (unsigned i = 0; i < 32; ++i)
+                    {
+                        const std::scoped_lock hold(guard);
+                        view.write(2, rng() % count * page, data);
+                    }
+                }
+            );
+        }
+        const auto cpu = std::clock();
+        ready.arrive_and_wait();
+        for (auto& job : jobs)
+        {
+            job.get();
+        }
+        const auto ns = (std::clock() - cpu) * 1'000'000'000LL / CLOCKS_PER_SEC;
+        std::cout << " qd32_cpu_ns " << ns / 1024;
+        view.sync();
+    }
+    else if (!hidden)
+    {
+        measure(
+            "create_sync",
+            32,
+            [&](unsigned i)
+            {
+                view.create(name(count + 1024 + i), parents[i % dirs]);
+                view.sync();
+            }
+        );
+    }
+    std::cout << " through_sync_member " << (model->totals() - start).commands << " log_r/w/barrier "
+              << log->reads - reads << '/' << writes << '/' << barriers;
+    const auto before = model->totals();
+    const auto at = model->sync();
+    std::mutex mutex;
+    longest = held = 0;
+    watched = mutex.native_handle();
+    unsigned slices = 0;
+    session::drain_result step;
+    {
+        std::unique_lock lock(mutex);
+        step = view.background_step(lock, view.background_budget(), true, [&] { ++slices; });
+    }
+    watched = nullptr;
+    std::cout << " rewound " << step.rewound << " rebased " << step.rebased << " installed " << step.pages;
+    const auto io = model->totals() - before;
+    std::cout << " slices " << slices << " max_guard_ns " << longest << " model_ns " << model->sync() - at
+              << " commands " << io.commands << " r/meta/data/flush " << io.reads << '/' << io.metadata_writes << '/'
+              << io.data_writes << '/' << io.flushes << '\n';
 }
 
 struct fixture
@@ -589,9 +803,19 @@ int wrap_unlock(pthread_mutex_t* mutex)
 int main(int argc, char** argv)
 try
 {
-    check(argc == 3, "usage: shora_fs_log_scale files|extents|sync|install COUNT, buffered PAGES or ownership TB");
+    check(
+        argc == 3,
+        "usage: shora_fs_log_scale files|extents|sync|install|pending|spread|hidden|overwrites COUNT, buffered PAGES "
+        "or ownership TB"
+    );
     const std::string_view mode(argv[1]);
     const auto count = std::stoul(argv[2]);
+    if (mode == "pending" || mode == "spread" || mode == "hidden" || mode == "overwrites")
+    {
+        check(count >= 1000 && count <= (mode == "overwrites" ? 400000U : 100000U) && count % 100 == 0, "bad count");
+        overlay(mode, static_cast<unsigned>(count));
+        return 0;
+    }
     if (mode == "ownership")
     {
         check(count && count <= 100, "bad volume size");

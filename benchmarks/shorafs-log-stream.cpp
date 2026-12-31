@@ -1,8 +1,13 @@
 // Model a full FIFO at the filesystem sequencer. Refill each of the 16
 // client slots at completion. Charge worker turns to the same disks.
-#include <tau/shora/device/timed_device.hpp>
 #include <tau/shora/fs/logged_session.hpp>
+#include "../apps/shorafs/logged_mount.hpp"
+#include "../apps/shorafs/request_stats.hpp"
+#include "log-timing.hpp"
 #include "v9-scratch.hpp"
+
+#include <future>
+#include <latch>
 
 namespace
 {
@@ -11,7 +16,6 @@ using namespace tau::shora::test;
 
 constexpr unsigned depth = 16;
 constexpr unsigned zones = 130;
-constexpr timing_parameters parameters{250_MiB, 10'000'000, 14'000'000, 100'000, 0, 8'333'333, 16_MiB};
 
 void report(std::string_view name, std::vector<std::uint64_t>& samples)
 {
@@ -32,7 +36,105 @@ struct result
     std::uint64_t ns = 0;
 };
 
-result measure(unsigned count, std::string_view mode)
+// Assign offsets before admission, just like independent pwrite callers.
+// Keep all worker turns and the final sync in the wall clock interval.
+result threaded(v9_rig& rig, timing_model& model, shora_fs* stage, std::string_view mode, unsigned count)
+{
+    std::unique_ptr<cli::logged_mount> fs;
+    std::unique_ptr<cli::log_maintenance> worker;
+    std::mutex mutex;
+    if (!stage)
+    {
+        const zoned_file_set members{rig.metadata.devices, rig.devices};
+        auto leg = std::make_shared<v9_device>(std::make_shared<v9_media>("log", 4_GiB), rig.metadata.scheduler);
+        write_log::devices logs{leg};
+        write_log_fence::bind(members, "vol", logs, write_log_fence::mode::single);
+        auto dummy =
+            std::make_shared<v9_zoned>(std::make_shared<v9_media>("unused", hc620_geometry, 1), rig.metadata.scheduler);
+        logs[0] = make_timed_member(std::make_shared<timing_model>(1, log_leg), 0, leg, dummy).metadata;
+        fs = std::make_unique<cli::logged_mount>(members, "vol", logs, true, 16_MiB, true);
+        worker = std::make_unique<cli::log_maintenance>(*fs);
+    }
+    const byte_buffer chunk(1_MiB);
+    std::vector<std::uint64_t> writes(count);
+    std::vector<std::uint64_t> waits(count);
+
+    struct stage_queue
+    {
+        std::mutex& guard;
+
+        auto acquire() const
+        {
+            return std::unique_lock(guard);
+        }
+    } owner{mutex};
+
+    cli::fair_requests gate;
+    std::latch ready(depth + 1);
+    std::atomic<unsigned> next = 0;
+    std::vector<std::future<void>> clients;
+    clients.reserve(depth);
+    for (unsigned i = 0; i < depth; ++i)
+    {
+        clients.push_back(
+            std::async(
+                std::launch::async,
+                [&]
+                {
+                    ready.arrive_and_wait();
+                    for (auto index = next++; index < count; index = next++)
+                    {
+                        const auto arrival = cli::monotonic_ns();
+                        if (stage)
+                        {
+                            auto lock = gate.acquire(owner, [] { return false; });
+                            waits[index] = cli::monotonic_ns() - arrival;
+                            stage->write(2, index * 1_MiB, chunk);
+                        }
+                        else
+                        {
+                            auto lock = worker->acquire(false, true);
+                            waits[index] = cli::monotonic_ns() - arrival;
+                            worker->request(lock, [&] { fs->write(2, index * 1_MiB, chunk, mode == "buffered"); });
+                        }
+                        writes[index] = cli::monotonic_ns() - arrival;
+                    }
+                }
+            )
+        );
+    }
+    const auto before = model.totals();
+    const auto start = cli::monotonic_ns();
+    ready.arrive_and_wait();
+    for (auto& client : clients)
+    {
+        client.get();
+    }
+    if (stage)
+    {
+        stage->sync();
+    }
+    else
+    {
+        auto lock = worker->acquire(true);
+        fs->sync();
+    }
+    const auto ns = cli::monotonic_ns() - start;
+    const auto io = model.totals() - before;
+    worker.reset();
+    const auto stats = fs ? fs->log_stats() : fs_log_stats{};
+    check(io.data_write_bytes >= count * 2_MiB && io.data_writes, "missing threaded data");
+    std::cout << "threaded " << mode << " MiB " << count << " MiB/s " << count * 1e9 / static_cast<double>(ns)
+              << " commands " << io.commands << " data " << io.data_writes << " mean_KiB "
+              << io.data_write_bytes / io.data_writes / 1024 << " seeks " << io.other_seeks << " flush " << io.flushes
+              << " fua " << io.fua_writes << " installs " << stats.batches << " retries " << stats.retries;
+    report("write", writes);
+    report("acquire", waits);
+    std::cout << '\n' << std::flush;
+    return {io, ns};
+}
+
+result measure(unsigned count, std::string_view mode, bool realtime)
 {
     v9_rig rig({raid_layout::raid10, 4}, zones + 4);
     {
@@ -45,7 +147,7 @@ result measure(unsigned count, std::string_view mode)
         array->checkpoint();
     }
     rig.restart();
-    const auto model = std::make_shared<timing_model>(4, parameters);
+    const auto model = std::make_shared<timing_model>(4, log_member(realtime));
     for (unsigned i = 0; i < 4; ++i)
     {
         const auto member = make_timed_member(model, i, rig.metadata.devices[i], rig.devices[i]);
@@ -59,12 +161,21 @@ result measure(unsigned count, std::string_view mode)
     std::unique_ptr<logged_session> log;
     if (mode == "stage")
     {
-        array = rig.open();
+        array_options options;
+        if (realtime)
+        {
+            options.io = std::make_shared<io::engine>(io::backend::threads);
+        }
+        array = rig.open(true, options);
         stage = std::make_unique<shora_fs>(*array, "vol", shora_fs::mode::mount);
         stage->enable_staging(std::make_shared<v9_scratch>("scratch", 64_MiB));
         stage->enable_append_batching(true, 8_MiB, true);
     }
-    else
+    if (realtime)
+    {
+        return threaded(rig, *model, stage.get(), mode, count);
+    }
+    if (!stage)
     {
         const zoned_file_set members{rig.metadata.devices, rig.devices};
         auto leg = std::make_shared<v9_device>(std::make_shared<v9_media>("log", 4_GiB), rig.metadata.scheduler);
@@ -77,10 +188,10 @@ result measure(unsigned count, std::string_view mode)
         // One 2 GiB/s leg, 50 us per flush or FUA. Its work is serial
         // with the member barriers that precede log body submission.
         auto transfer = [model](std::uint64_t bytes)
-        { model->wait_until(model->sync() + bytes * 1'000'000'000 / 2_GiB); };
+        { model->wait_until(model->sync() + log_leg.command_ns + bytes * 1'000'000'000 / 2_GiB); };
         leg->observe_read = [transfer](auto, auto bytes) { transfer(bytes.size()); };
         leg->observe_write = [transfer](auto, auto bytes) { transfer(bytes); };
-        leg->before_barrier = [&] { model->wait_until(model->sync() + 50'000); };
+        leg->before_barrier = [&] { model->wait_until(model->sync() + log_leg.rotation_ns + log_leg.command_ns); };
     }
 
     const byte_buffer chunk(1_MiB);
@@ -94,6 +205,12 @@ result measure(unsigned count, std::string_view mode)
     const auto before = model->totals();
     std::array<std::uint64_t, depth> submitted{};
     submitted.fill(start);
+    // A freshly bound array may still need its recovery checkpoint.
+    // Charge it here as the mounted worker does on the first refusal.
+    if (log && log->remap_pending())
+    {
+        check(log->background_step(guard, log->background_budget(), true).remap, "missing recovery checkpoint");
+    }
     unsigned completed = 0;
     unsigned queued = 0;
     auto write = [&]
@@ -198,14 +315,18 @@ result measure(unsigned count, std::string_view mode)
 int main(int argc, char** argv)
 try
 {
-    check(argc == 2, "usage: shora_fs_log_stream MiB");
+    const bool realtime = argc == 3 && std::string_view(argv[2]) == "--realtime";
+    check(argc == 2 || realtime, "usage: shora_fs_log_stream MiB [--realtime]");
     const auto n = std::stoul(argv[1]);
     check(n >= 4096 && n <= 32768, "expected 4096..32768 MiB");
     const auto count = static_cast<unsigned>(n);
-    const auto stage = measure(count, "stage");
-    const auto direct = measure(count, "direct");
-    const auto buffered = measure(count, "buffered");
-    measure(count, "mixed");
+    const auto stage = measure(count, "stage", realtime);
+    const auto direct = measure(count, "direct", realtime);
+    const auto buffered = measure(count, "buffered", realtime);
+    if (!realtime)
+    {
+        measure(count, "mixed", false);
+    }
     for (const auto& run : {direct, buffered})
     {
         check(run.io.data_writes * 10 <= stage.io.data_writes * 11, "short logged member writes");

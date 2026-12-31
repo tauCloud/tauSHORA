@@ -29,10 +29,23 @@ logged_mount::logged_mount(
     bool automatic,
     logged_index_cache cache
 )
+    : logged_mount(members, volume, open_logs(legs, writable), writable, cache_bytes, automatic, cache)
+{
+}
+
+logged_mount::logged_mount(
+    const zoned_file_set& members,
+    const std::string& volume,
+    const write_log::devices& logs,
+    bool writable,
+    std::size_t cache_bytes,
+    bool automatic,
+    logged_index_cache cache
+)
     : session_(
           members,
           volume,
-          open_logs(legs, writable),
+          logs,
           writable ? logged_session::mode::writable : logged_session::mode::read_only,
           {},
           shora_fs::unix_ns,
@@ -185,11 +198,6 @@ byte_buffer logged_mount::read(std::uint64_t ino, std::uint64_t offset, std::siz
 void logged_mount::write(std::uint64_t ino, std::uint64_t offset, std::span<const std::uint8_t> bytes, bool buffered)
 {
     cache_.invalidate(ino);
-    const bool streaming = bytes.size() > logged_session::inline_limit || buffered;
-    if (streaming)
-    {
-        stream_until_ = monotonic_ns() + 200000000;
-    }
     session_.write(ino, offset, bytes, buffered);
 }
 
@@ -329,6 +337,11 @@ void logged_mount::report(std::ostream& out) const
 {
     out << R"(,"syncs":)" << counters_.syncs << R"(,"barrier_ns":)" << counters_.barrier_ns;
     report_log(out, log_stats());
+#if defined(TAU_SHORA_DISPATCH)
+    const auto work = session_.stats();
+    out << R"(,"log_selection_scans":)" << work.selection_scans << R"(,"log_selection_records":)"
+        << work.selection_records;
+#endif
     out << R"(,"read_repair":)" << read_repair_json(session_.read_stats(), session_.stats().members);
 }
 
@@ -346,6 +359,13 @@ log_maintenance::log_maintenance(logged_mount& fs)
 // allowing another turn or letting new requests spend the credits.
 bool log_maintenance::advance(std::unique_lock<std::mutex>& guard, bool& collected)
 {
+    // During a native flush the next pack has no destination yet.
+    // Retry as soon as it can accept queued references.
+    if (fs_.session_.wait_for_flush())
+    {
+        ++fs_.retries_;
+        return true;
+    }
     const auto s = fs_.session_.stats();
     if (!fs_.serving_ && s.visible == s.applied && !fs_.session_.remap_pending())
     {
@@ -378,19 +398,28 @@ bool log_maintenance::advance(std::unique_lock<std::mutex>& guard, bool& collect
 std::unique_lock<std::mutex> log_maintenance::acquire(bool barrier, bool write)
 {
     trace_wait("guard");
-    auto lock = write ? fs_.group_.acquire(fs_.mutex_) : std::unique_lock(fs_.mutex_);
-    fs_.require_live();
+    auto lock = write ? fs_.group_.acquire(fs_.mutex_, fs_.session_) : std::unique_lock(fs_.mutex_);
+    if (!write)
+    {
+        fs_.require_live();
+    }
     trace_wait("locked");
     if (write && fs_.writable() && !failure_)
     {
-        // Pace only writes. A wake at retirement or the time limit
-        // returns to ordinary credit admission. Never delay a barrier.
+        // Space writes on one clock. Independent sleeps per callback
+        // would multiply the offered rate by queue depth. Ramp up to the
+        // observed retirement cost while a whole segment is still free.
         const auto used = fs_.session_.pressure_percent();
-        if (used > 70 && fs_.session_.stats().reserved_pages)
+        if (used > 50 && fs_.session_.stats().reserved_pages)
         {
-            const auto before = turns_;
-            const auto excess = std::min(used - 70, 30U);
-            fs_.wake_.wait_for(lock, std::chrono::microseconds(2 * excess * excess), [&] { return turns_ != before; });
+            const auto excess = std::min(used - 50, 50U);
+            const auto now = monotonic_ns();
+            const auto due = std::max(now, next_write_);
+            // Do not accumulate seconds of timer debt behind a slow
+            // checkpoint. Actual shortages still wait for retirement.
+            const auto delay = frame_ns_ * excess * excess * excess / (35ULL * 35 * 35);
+            next_write_ = due + std::min(delay, 10'000'000ULL);
+            fs_.wake_.wait_for(lock, std::chrono::nanoseconds(due - now), [&] { return failure_ != nullptr; });
         }
     }
     if (!barrier)
@@ -407,48 +436,90 @@ std::unique_lock<std::mutex> log_maintenance::acquire(bool barrier, bool write)
     {
         std::rethrow_exception(failure_);
     }
-    if (!fs_.serving_ && fs_.writable() && !pressure_ && fs_.session_.needs_service())
-    {
-        pressure_ = true;
-        fs_.wake_.notify_all();
-    }
     return lock;
+}
+
+auto log_maintenance::next_turn() const -> clock::time_point
+{
+    const auto delay = fs_.session_.service_delay_ms();
+    if (!delay)
+    {
+        return clock::time_point::min();
+    }
+    if (delay == UINT64_MAX)
+    {
+        return clock::time_point::max();
+    }
+    return clock::now() + std::chrono::milliseconds(delay);
+}
+
+// Check after the callback, including the last write before an idle
+// interval. Reads can queue repairs. Only an earlier deadline needs a wake.
+void log_maintenance::reschedule()
+{
+    if (!fs_.serving_ && fs_.writable() && !failure_ && deadline_ != clock::time_point::min())
+    {
+        const auto next = next_turn();
+        if (next < deadline_)
+        {
+            deadline_ = next;
+            fs_.wake_.notify_all();
+        }
+    }
 }
 
 void log_maintenance::run(std::stop_token stop)
 {
     std::unique_lock lock(fs_.mutex_);
-    bool more = false;
     while (!stop.stop_requested())
     {
-        fs_.wake_.wait_for(
-            lock,
-            stop,
-            std::chrono::milliseconds(more ? 1 : 10),
-            [&] { return !resuming_ && (waiting_ || pressure_); }
-        );
-        pressure_ = false;
-        if (stop.stop_requested() || resuming_ || (!waiting_ && fs_.group_.gathering()))
-        {
-            continue;
-        }
         try
         {
-            // Amortize the native checkpoint over a stream. Barriers
-            // and requests waiting for credits bypass the idle timer.
-            if (!waiting_ && monotonic_ns() < fs_.stream_until_ && !fs_.session_.needs_service())
+            deadline_ = next_turn();
+            if (resuming_)
+            {
+                fs_.wake_.wait(lock, stop, [&] { return !resuming_; });
+                continue;
+            }
+            const auto until = deadline_;
+            if (until > clock::now())
+            {
+                fs_.wake_.wait_until(lock, stop, until, [&] { return waiting_ || deadline_ < until; });
+            }
+            if (stop.stop_requested())
+            {
+                return;
+            }
+            if (!waiting_ && fs_.group_.gathering())
+            {
+                fs_.wake_.wait_for(lock, stop, std::chrono::milliseconds(1), [&] { return waiting_ != 0; });
+                continue;
+            }
+            if (!waiting_ && !fs_.session_.needs_service())
             {
                 continue;
             }
             started_ = fs_.session_.stats().applied;
             fs_.serving_ = true;
             trace_wait("turn");
-            const auto result = fs_.session_.background_step(lock, fs_.session_.background_budget(), waiting_ != 0);
+            const auto start = monotonic_ns();
+            // The first credits can cost a recovery fold plus a pack.
+            // A mixed turn can need a native barrier on either side
+            // of the split reads. Leave room for both at shutdown.
+            const auto credits = fs_.session_.stats();
+            const bool short_turn =
+                (waiting_ && !credits.free_frames) || (credits.dirty_bytes && credits.referenced_pages);
+            const auto budget = short_turn ? logged_session::batch_pages : fs_.session_.background_budget();
+            const auto result = fs_.session_.background_step(lock, budget, waiting_ != 0);
             trace_wait("done");
+            const auto frames = fs_.session_.stats().applied - started_;
+            if (result.edits && frames)
+            {
+                const auto cost = (monotonic_ns() - start) / frames;
+                frame_ns_ = (3 * frame_ns_ + std::clamp<std::uint64_t>(cost, 10000, 20000000)) / 4;
+            }
             fs_.account(result);
             fs_.background_ += result.edits;
-            more =
-                ((result.edits || result.remap) && fs_.session_.needs_service()) || fs_.session_.read_repair_pending();
         }
         catch (...)
         {
@@ -461,6 +532,11 @@ void log_maintenance::run(std::stop_token stop)
         if (failure_)
         {
             return;
+        }
+        if (!resuming_ && fs_.session_.read_repair_pending())
+        {
+            // A rate-limited repair can make no progress yet.
+            fs_.wake_.wait_for(lock, stop, std::chrono::milliseconds(1), [&] { return waiting_ != 0; });
         }
     }
 }

@@ -35,7 +35,6 @@ class logged_mount
     log_group group_;
     std::condition_variable_any wake_;
     bool serving_ = false;
-    std::uint64_t stream_until_ = 0;
     shora_fs::statistics counters_{};
     static inline thread_local std::uint64_t thread_barrier_ns = 0;
     std::uint64_t batches_ = 0, pages_ = 0, copies_ = 0, retries_ = 0, background_ = 0;
@@ -52,6 +51,16 @@ public:
         std::size_t cache_bytes,
         bool automatic,
         logged_index_cache cache
+    );
+
+    logged_mount(
+        const zoned_file_set& members,
+        const std::string& volume,
+        const write_log::devices& logs,
+        bool writable,
+        std::size_t cache_bytes,
+        bool automatic,
+        logged_index_cache cache = {}
     );
 
     void check() const
@@ -224,9 +233,13 @@ public:
 class log_maintenance
 {
     logged_mount& fs_;
-    bool pressure_ = false;
+    using clock = std::chrono::steady_clock;
+    clock::time_point deadline_ = clock::time_point::max();
+    clock::time_point next_turn() const;
+    void reschedule();
     std::uint64_t turns_ = 0, started_ = 0;
     unsigned waiting_ = 0, resuming_ = 0;
+    std::uint64_t next_write_ = 0, frame_ns_ = 4'000'000;
     bool advance(std::unique_lock<std::mutex>& guard, bool& collected);
     std::exception_ptr failure_;
     std::jthread worker_;
@@ -247,6 +260,7 @@ public:
             try
             {
                 invoke();
+                reschedule();
                 return;
             }
             catch (const logged_session::retry& refusal)

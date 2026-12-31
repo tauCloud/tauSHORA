@@ -7,6 +7,7 @@ import csv
 import ctypes
 import errno
 import json
+import mmap
 import os
 from pathlib import Path
 from random import Random
@@ -18,7 +19,7 @@ from statistics import median
 from struct import pack, unpack_from
 import subprocess
 import tempfile
-from threading import Thread
+from threading import Event, Thread
 import time
 from unittest.mock import patch
 
@@ -30,7 +31,7 @@ PAGE = 4096
 
 
 @contextmanager
-def volume(binary, legs=2, size=4 << 20, layout=None, large=False, unit=64):
+def volume(binary, legs=2, size=4 << 20, layout=None, large=False, unit=64, dirty=False):
     with tempfile.TemporaryDirectory(prefix="shorafs-log-") as tmp:
         members = [Path(tmp) / name for name in "abcd"]
         cli = binary / "shora"
@@ -42,12 +43,18 @@ def volume(binary, legs=2, size=4 << 20, layout=None, large=False, unit=64):
         geometry = (4, 8, 16) if layout else (1, 16, 32, 4096)
         if large:
             geometry = (16, 16, 64, 4096)
+        if dirty:
+            geometry = (256, 40, 1024, 4096)
         for path in members:
             call(cli, "native-member-create", path, *geometry)
         stripe = ["--stripe-unit-kib", unit] if large else []
-        call(cli, "native-array-create", layout or "raid10", "test", 5 if layout else 8, "--format", 9, *stripe, *members)
-        call(cli, "native-volume-create", "files", 3 if layout else 6, *members)
-        arena = [] if layout else ["--metadata-pages", 1024 if large else 256]
+        zones, volume_zones = (5, 3) if layout else (8, 6)
+        pages = 1024 if large else 256
+        if dirty:
+            zones, volume_zones, pages = 36, 32, 131072
+        call(cli, "native-array-create", layout or "raid10", "test", zones, "--format", 9, *stripe, *members)
+        call(cli, "native-volume-create", "files", volume_zones, *members)
+        arena = [] if layout else ["--metadata-pages", pages]
         call(binary / "shorafs", "mkfs", "files", "--format", 3, *arena, *members)
         logs = bind_log(cli, members, 3, bool(legs), size=size, legs=legs)
 
@@ -177,7 +184,10 @@ def background_commit():
                 now = log_stats(send, file)
                 state, quiet = now, quiet + 1 if now == state else 0
             link.symlink_to(member.with_name("write-log-0"))
-            write(send, file, 0, bytes(PAGE))
+            # A short, unexpired batch stays volatile until a sync.
+            # Fill the cold target to make the worker own this commit.
+            for i in range(4):
+                write(send, file, i * 16 * PAGE, bytes(16 * PAGE))
             require(parent.recv(1) == b"B", "missing background commit")
             send(20, file[0], pack("QII", file[1], 0, 0), wait=False)
             time.sleep(.3)
@@ -322,7 +332,7 @@ def overlap():
 
 
 def backlog():
-    """Queue the burst behind a small checkpoint, then stall the large one."""
+    """Queue a burst behind one checkpoint and hold the next bounded turn."""
     with volume(args.bindir, 1, 128 << 20, large=True) as (mount, member, detach):
         rng = Random(args.seed)
         count = 2048
@@ -378,7 +388,8 @@ def backlog():
                 require(time.monotonic() < deadline, "backlog did not retire")
                 time.sleep(.005)
             stats = log_stats(send, file)
-            require(stats[6] >= count + 64 and not stats[8], ("short backlog installation", stats))
+            require(64 < stats[6] <= 64 + (stats[9] - 1) * 128 and not stats[8],
+                    ("unbounded or stalled backlog installation", stats))
         with mount("--drain-log") as send:
             compare(send, opened(send), expected)
         detach()
@@ -894,6 +905,210 @@ def remap():
             print(f"PASS remap after {used} MiB, sync, replay and detach", flush=True)
 
 
+def first():
+    """Stop cold split reads after a clean close. Both new files must reach the log."""
+    mib = 1 << 20
+    direct = b"a" * mib
+    buffered = b"b" * (4 * mib)
+    with volume(args.bindir, 1, 256 * mib, large=True) as (mount, member, detach):
+        subprocess.run([args.bindir / "shora_test_logged_session", "backlog"],
+                       cwd=member.parent, check=True, timeout=90)
+        gate = member.with_name("split")
+        gate.symlink_to(member)
+        parent, child = socket.socketpair()
+        parent.settimeout(15)
+        env = dict(SHORAFS_TEST_READ=str(gate), SHORAFS_TEST_SOCKET=str(child.fileno()))
+        if args.mounted:
+            env["SHORAFS_TEST_MOUNT"] = "1"
+        opts = ("--workers", "32", "--parallel-reads", "--kernel-cache")
+        with parent, child, patch.dict(os.environ, env), mount(
+                *opts, kernel=args.mounted, instrumented=True, pass_fds=(child.fileno(),)) as send:
+            point = member.with_name("mnt")
+
+            def append():
+                with mmap.mmap(-1, mib) as data:
+                    data[:] = direct
+                    fd = os.open(point / "direct", os.O_CREAT | os.O_APPEND | os.O_WRONLY | os.O_DIRECT, 0o600)
+                    try:
+                        require(os.write(fd, data) == mib, "short direct append")
+                    finally:
+                        os.close(fd)
+
+            def barrier():
+                with (point / "buffered").open("w+b", buffering=0) as f:
+                    require(f.write(buffered) == len(buffered), "short buffered write")
+                    os.fsync(f.fileno())
+                    require(os.pread(f.fileno(), PAGE, 0) == buffered[:PAGE], "wrong buffered data")
+
+            def packets():
+                flags = os.O_RDWR | os.O_DIRECT
+                one = create(send, b"direct", flags)
+                four = create(send, b"buffered")
+                pending = {write(send, one, 0, direct, flags=flags, wait=False),
+                           write(send, four, 0, buffered[:mib], wait=False)}
+                while pending:
+                    length, code, seq, count = unpack_from("IiQI", send.receive())
+                    require((length, code, count) == (24, 0, mib), ("first write", code, count))
+                    pending.remove(seq)
+                for at in range(mib, len(buffered), mib):
+                    write(send, four, at, buffered[at:at+mib])
+                sync(send, four)
+                require(read(send, four, 0, PAGE) == buffered[:PAGE], "wrong page during install")
+
+            with ThreadPoolExecutor(2) as pool:
+                try:
+                    require(parent.recv(1) == b"B", "no cold split read")
+                    tasks = (append, barrier) if args.mounted else (packets,)
+                    for job in [pool.submit(task) for task in tasks]:
+                        job.result(timeout=10)
+                finally:
+                    gate.unlink()
+                    os.write(parent.fileno(), b"R" * 32)
+        with mount("--drain-log") as send:
+            compare(send, opened(send, b"direct"), direct)
+            compare(send, opened(send, b"buffered"), buffered)
+        detach()
+        print("PASS first writes and fsync during held reads, clean reopen and detach", flush=True)
+
+
+def dirty():
+    """Kill both writers with a committed backlog and check every acknowledged prefix."""
+    mib = 1 << 20
+    flags = os.O_RDWR | os.O_DIRECT
+    names = (b"stream", b"side")
+    sizes = (mib, PAGE)
+    written = [0, 0]
+    synced = [0, 0]
+    barriers = [0, 0]
+    progress = []
+    longest = [0., 0.]
+
+    def pattern(lane, index):
+        return pack("<II", lane + 1, index) * (sizes[lane] // 8)
+
+    def complete(lane, cut):
+        barriers[lane] += 1
+        # Either sync covers earlier completions on both files.
+        for i in range(2):
+            synced[i] = max(synced[i], cut[i])
+
+    def packets(send):
+        handles = (create(send, names[0], flags), create(send, names[1]))
+        pending = {}
+
+        def submit(lane, barrier=False):
+            handle = handles[lane]
+            before = time.monotonic()
+            if barrier:
+                # FUSE_FSYNC_FDATASYNC is bit zero.
+                seq = send(20, handle[0], pack("QII", handle[1], lane, 0), wait=False)
+                pending[seq] = lane, tuple(written), before
+            else:
+                i = written[lane]
+                seq = write(send, handle, i * sizes[lane], pattern(lane, i),
+                            flags=os.O_RDWR if lane else flags, wait=False)
+                pending[seq] = lane, None, before
+
+        start = time.monotonic()
+        submit(0)
+        submit(1)
+        while True:
+            reply = send.receive()
+            length, error, seq = unpack_from("IiQ", reply)
+            lane, cut, before = pending.pop(seq)
+            require(not error, ("concurrent I/O", lane, error))
+            if not lane:
+                i = int(cut is not None)
+                longest[i] = max(longest[i], time.monotonic() - before)
+            if cut:
+                require(length == 16, "sync reply")
+                complete(lane, cut)
+                submit(lane)
+            else:
+                require(length == 24 and unpack_from("I", reply, 16)[0] == sizes[lane], "short write")
+                written[lane] += 1
+                if not lane:
+                    progress.append(time.monotonic() - start)
+                submit(lane, lane or written[lane] % 64 == 0)
+            elapsed = time.monotonic() - start
+            if elapsed >= 5 and all(barriers):
+                # Both lanes still have a packet outstanding at SIGKILL.
+                return elapsed
+            require(elapsed < 45, ("missing concurrent sync", written, barriers))
+
+    def kernel(daemon, point):
+        start = time.monotonic()
+        stopping = Event()
+
+        def writer(lane):
+            fd = os.open(point / names[lane].decode(), os.O_EXCL | os.O_CREAT | (os.O_RDWR if lane else flags), 0o600)
+            try:
+                with os.fdopen(fd, "r+b", buffering=0), mmap.mmap(-1, sizes[lane]) as data:
+                    while not stopping.is_set():
+                        i = written[lane]
+                        data[:] = pattern(lane, i)
+                        before = time.monotonic()
+                        require(os.pwrite(fd, data, i * sizes[lane]) == len(data), "short write")
+                        written[lane] += 1
+                        if not lane:
+                            progress.append(time.monotonic() - start)
+                            longest[0] = max(longest[0], time.monotonic() - before)
+                        if lane or written[lane] % 64 == 0:
+                            before = time.monotonic()
+                            (os.fdatasync if lane else os.fsync)(fd)
+                            if not lane:
+                                longest[1] = max(longest[1], time.monotonic() - before)
+                            # Buffered data on another inode may still
+                            # be in the kernel and absent from V.
+                            synced[lane] = written[lane]
+                            barriers[lane] += 1
+            except OSError as e:
+                if not stopping.is_set() or e.errno not in (errno.EIO, errno.ENOTCONN, errno.ECONNABORTED):
+                    raise
+
+        with ThreadPoolExecutor(2) as pool:
+            jobs = [pool.submit(writer, lane) for lane in range(2)]
+            while time.monotonic() - start < 45 and not any(job.done() for job in jobs):
+                time.sleep(.01)
+                if time.monotonic() - start >= 5 and all(barriers):
+                    break
+            elapsed = time.monotonic() - start
+            stopping.set()
+            daemon.kill()
+            require(daemon.wait(timeout=10) == -9, "daemon did not stop")
+            for job in jobs:
+                job.result()
+        return elapsed
+
+    with volume(args.bindir, 1, 4096 * mib, large=True, dirty=True) as (mount, member, _):
+        subprocess.run([args.bindir / "shora_test_logged_session", "dirty"],
+                       cwd=member.parent, check=True, timeout=600)
+        with mount("--workers", "32", "--kernel-cache", "--parallel-reads",
+                   kernel=args.mounted, **({} if args.mounted else {"crash": True})) as send:
+            elapsed = kernel(send, member.with_name("mnt")) if args.mounted else packets(send)
+
+        per_second = [0] * int(elapsed)
+        for t in progress:
+            if int(t) < len(per_second):
+                per_second[int(t)] += 1
+        print("MiB per full second", per_second, "syncs", barriers, "synced writes", synced, flush=True)
+        print(f"stream max ms write={longest[0]*1000:.1f} fsync={longest[1]*1000:.1f}", flush=True)
+        with mount("--read-only") as send:
+            for lane, name in enumerate(names):
+                handle = opened(send, name)
+                for i in range(synced[lane]):
+                    require(read(send, handle, i * sizes[lane], sizes[lane]) == pattern(lane, i),
+                            ("lost synced write", name, i))
+            handle = opened(send, b"backlog")
+            pages = [bytes([i + 1]) * PAGE for i in range(251)]
+            for i in range(1331):
+                expected = b"".join(pages[(i * 256 + j) % 251] for j in range(256))
+                require(read(send, handle, i * mib, mib) == expected, ("lost backlog MiB", i))
+        require(all(barriers) and synced[0] >= 64, "no acknowledged stream or side sync")
+        require(elapsed >= 5 and all(per_second), ("stream stalled", per_second))
+    print("PASS dirty mount, direct stream, fdatasync, SIGKILL and replay", flush=True)
+
+
 def stream():
     mib = 1 << 20
     total = args.stream_mib * mib
@@ -1131,9 +1346,9 @@ if __name__ == "__main__":
     parser.add_argument("--wait-trace", type=Path, help="write per-request waits for --delayed to CSV")
     parser.add_argument("--hold", action="store_true", help="hold the first barrier through all 40 replies")
     parser.add_argument("--buffered", action="store_true")
-    parser.add_argument("--mounted", action="store_true", help="run --buffered or --case remap through a real mount and SIGKILL")
+    parser.add_argument("--mounted", action="store_true", help="use a real mount for --buffered or --case first/remap/dirty")
     parser.add_argument("--bench", action="store_true")
-    parser.add_argument("--case", choices=("remap", "stream", "latency", "namespace", "background_commit", "groups", "overlap", "backlog", "crashes", "credits", "segment", "pressure", "layouts"))
+    parser.add_argument("--case", choices=("remap", "first", "dirty", "stream", "latency", "namespace", "background_commit", "groups", "overlap", "backlog", "crashes", "credits", "segment", "pressure", "layouts"))
     parser.add_argument("--seed", type=int, default=4701)
     parser.add_argument("--cuts", type=int, default=6)
     parser.add_argument("--rounds", type=int, default=3)
@@ -1144,8 +1359,8 @@ if __name__ == "__main__":
     args.bindir = args.bindir.resolve()
     if args.mounted and args.case == "remap" and args.bench:
         parser.error("remap timing requires the packet transport")
-    if args.mounted and not args.buffered and args.case != "remap":
-        parser.error("--mounted requires --buffered or --case remap")
+    if args.mounted and not args.buffered and args.case not in ("first", "remap", "dirty"):
+        parser.error("--mounted requires --buffered or --case first/remap/dirty")
     if args.buffered:
         drain = "" if args.mounted else " drain_cpu_us"
         print(f"trial legs depth bytes ops wall_us cpu_us sync_cpu_us{drain} retries background batches pages copies")
@@ -1158,6 +1373,10 @@ if __name__ == "__main__":
             delayed(csv.writer(output, lineterminator="\n"))
     elif args.delayed or args.hold:
         delayed()
+    elif args.case == "dirty":
+        dirty()
+    elif args.case == "first":
+        first()
     elif args.case == "remap":
         remap()
     elif args.bench:

@@ -38,8 +38,10 @@ stripe_array::stripe_array(
     }
     else
     {
-        // Retain verified checksum pages from the initial walk.
+        // Retain both authenticated trees from the allocator walk.
         options_.index_cache_pages = request.checksum_pages;
+        options_.index_cache_id = std::move(request.logged_index);
+        logged_file_pages_ = request.file_pages;
     }
     store_.healthy_ = current.healthy_;
     store_.maintenance_ = std::move(current.maintenance_);

@@ -35,6 +35,7 @@ void logged_session::enable_pipeline(std::mutex& guard, io::backend backend)
     require(!s.request_mutex && !s.pending_data, errc::invalid, "active log pipeline");
     s.array->store_.set_io(std::make_shared<io::engine>(backend));
     s.request_mutex = &guard;
+    s.folding = s.array->journal_layout().epoch != s.array->store_.sequence();
 }
 
 void logged_session::state::reserve_queue(std::size_t images)
@@ -50,11 +51,75 @@ void logged_session::state::reserve_queue(std::size_t images)
     }
 }
 
+// A short burst arriving behind cold split reads or recovery can use
+// ordinary inline frames. Preflight the entire aligned append, including
+// the maximum padding and all mandatory copies, before publishing any
+// part of it. Keep it in one volatile group until the last frame.
+bool logged_session::state::inline_append(std::size_t bytes) const
+{
+    if (!request_mutex)
+    {
+        return false;
+    }
+    const auto pages = bytes / page;
+    const auto frames = (bytes + inline_limit - 1) / inline_limit;
+    const auto slots = pages * new_slots;
+    const auto segment = config.segment_bytes;
+    // The oldest reference may sit behind an entire ring of random
+    // writes. At the hard window use any fully funded inline space
+    // instead of waiting for that particular record to retire.
+    const bool backlog = heat->size() >= batch_pages;
+    const bool window = backlog && referenced + pages > reference_limit();
+    if (!window)
+    {
+        // A sync behind a queued reference has to wait for both
+        // placement and the following native barrier. Use the funded
+        // share from the outset behind a large backlog. Exclude the
+        // burst itself when deciding whether the backlog qualifies.
+        const bool blocked = backlog && (flushing || (!queued.requests.empty() && pages > queued.room));
+        const auto share = segment * config.segments / 32;
+        const bool deep = heat->size() >= bypass_pages + 8_MiB / page;
+        const auto limit = std::min<std::size_t>(share, blocked || deep ? 128_MiB : 8_MiB);
+        // A clean fold has no old data to move. Wait for that single
+        // checkpoint instead of turning a new stream into inline packs.
+        if ((!blocked && (pending_data || !queued.requests.empty())) || (bypass_pages + pages) * page > limit
+            || (!backlog && !array->pending_remaps()))
+        {
+            return false;
+        }
+    }
+    // An optional burst must not consume the segment needed by
+    // ordinary writes while the worker is retiring the floor.
+    const auto spare = window ? 0 : segment / (2 * page);
+    if (ticket_pages < step_copies || segment < 2_MiB || space.free_pages < soft_reserve + pages
+        || space.free_slots < slots || space.free_frames < copies + pages + spare)
+    {
+        return false;
+    }
+    const auto high = ceiling(slots, pages, false);
+    const auto pairs = std::max(carry_pairs, 2 + image_pairs);
+    if (!index.fits(high, high, pairs + (records.empty() ? 2 * index.orphans : 0)))
+    {
+        return false;
+    }
+    const auto& head = writer->durable();
+    const auto end = records.empty() ? head.committed.end : records.back().point.end;
+    // At most one boundary. A short remainder and the next header
+    // cost at most one maximum frame together.
+    const auto charge = (pages + frames + step_copies + 1) * page;
+    return end <= UINT64_MAX - charge && end + charge - head.committed.end <= wl::max_group_bytes
+           && copy_slots(end + charge) >= copies + pages - frames + spare;
+}
+
 // The same single append stream funds packs and direct writes. Once
 // the first eligible span fills, its open, active and tail slots can
 // serve any remaining partial zone, then all but one empty zone.
 void logged_session::state::plan_direct(transaction& tx, std::span<const std::uint8_t> bytes)
 {
+    if (folding || flushing)
+    {
+        throw retry("native log barrier in progress");
+    }
     auto at = aligned(tx.offset + page - 1);
     const auto end = aligned(tx.offset + tx.length);
     if (space.free_pages < (end - at) / page + soft_reserve || !span_pages)
@@ -154,7 +219,7 @@ void logged_session::state::append_direct(const transaction& tx, std::span<const
             request_mutex,
             [&]
             {
-                if (!pending_data && array->journal_layout().epoch != array->store_.sequence())
+                if (!request_mutex && !pending_data && array->journal_layout().epoch != array->store_.sequence())
                 {
                     array->recovery_checkpoint();
                 }
@@ -258,12 +323,40 @@ void logged_session::state::submit_queued(std::unique_lock<std::mutex>& guard)
 
 // V now includes the entire resolved write. A later append can submit
 // while we drive our tickets. A racing barrier drains the same FIFO.
+// References already visible at V can still sit in a zone batch, or in
+// tickets of a callback completing them off-lock. A private read view
+// copies only completed stripes, so finish both before taking one. The
+// caller admits no further reference meanwhile. The live array keeps
+// serving reads until then.
+void logged_session::state::settle_direct()
+{
+    valid(request_mutex && busy);
+    outside(
+        request_mutex,
+        [&]
+        {
+            array->submit_staged(UINT64_MAX, nullptr);
+            while (array->progress(true))
+            {
+            }
+        }
+    );
+    submitted.wait(*request_mutex, [&] { return failed || !landing; });
+    live();
+}
+
 void logged_session::state::progress_direct()
 {
     if (!request_mutex || !array->owns_tickets())
     {
         return;
     }
+    ++landing;
+    const auto land = [&]
+    {
+        --landing;
+        submitted.notify_all();
+    };
     try
     {
         outside(
@@ -279,8 +372,12 @@ void logged_session::state::progress_direct()
     catch (...)
     {
         failed = true;
+        land();
         throw error(errc::io, "logged write completion failed");
     }
-    live();
+    land();
+    // Our write is visible and our tickets have completed. Do not
+    // wait for a succession of later submissions to leave V idle.
+    check_health();
 }
 } // namespace tau::shora

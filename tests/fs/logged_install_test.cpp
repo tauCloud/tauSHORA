@@ -1,6 +1,9 @@
+#include <tau/shora/device/timed_device.hpp>
 #include <tau/shora/fs/logged_session.hpp>
 #include "../support/cases.hpp"
 #include "../support/v9.hpp"
+
+#include <future>
 
 namespace tau::shora::test
 {
@@ -95,6 +98,193 @@ void step(logged_session& fs, unsigned count)
     check(result.pages == count && result.edits == 1 && result.appends == 1 && !result.carried, "short large turn");
     check(fs.stats().applied == fs.stats().visible && !fs.stats().reserved_pages, "incomplete retirement");
 }
+
+// A preceding native reference changes what a sync can acknowledge.
+// Leave the sequencer free even while that checkpoint is stuck.
+void held_flush()
+{
+    using namespace std::chrono_literals;
+    installation disk(raid_layout::raid10);
+    const byte_buffer chunk(1_MiB, 25);
+    const byte_buffer small(page, 37);
+    std::mutex mutex;
+    logged_session fs(disk.members(), "vol", disk.logs(), mode::writable);
+    fs.enable_pipeline(mutex);
+    {
+        const std::scoped_lock lock(mutex);
+        fs.append(2, chunk);
+    }
+    const auto before = fs.stats().committed;
+    std::promise<void> entered;
+    std::promise<void> release;
+    auto resume = release.get_future().share();
+    std::atomic<bool> first = true;
+    auto& barrier = disk.rig.metadata.simulated.front()->before_barrier;
+    barrier = [&]
+    {
+        if (first.exchange(false))
+        {
+            entered.set_value();
+            check(resume.wait_for(10s) == std::future_status::ready, "native flush timeout");
+        }
+    };
+    auto worker = std::async(
+        std::launch::async,
+        [&]
+        {
+            std::unique_lock guard(mutex);
+            return fs.background_step(guard, fs.background_budget(), true);
+        }
+    );
+    const bool held = entered.get_future().wait_for(3s) == std::future_status::ready;
+    std::promise<bool> observed;
+    std::atomic<bool> readable = false;
+    auto client = std::async(
+        std::launch::async,
+        [&]
+        {
+            const std::scoped_lock guard(mutex);
+            // The reference still sat in a zone batch when the worker
+            // took its read view for the checkpoint.
+            readable = fs.read(2, 0, chunk.size()) == chunk;
+            for (unsigned i = 0; i < logged_session::batch_pages; ++i)
+            {
+                fs.write(2, i * page, small);
+            }
+            // A funded append can join the inline group while the
+            // previous reference still waits for its native barrier.
+            fs.append(2, chunk);
+            observed.set_value(fs.read(2, 0, page) == small && fs.stats().committed == before);
+            fs.sync();
+        }
+    );
+    auto observation = observed.get_future();
+    const bool visible = observation.wait_for(2s) == std::future_status::ready && observation.get();
+    const bool waiting = client.wait_for(10ms) == std::future_status::timeout;
+    release.set_value();
+    client.get();
+    worker.get();
+    barrier = {};
+    check(readable, "native flush hid a visible reference");
+    check(held && visible && waiting, "native flush stalled a write or let sync pass");
+    check(fs.stats().committed == fs.stats().visible && fs.read(2, 0, page) == small, "lost replacement");
+    check(fs.read(2, chunk.size(), chunk.size()) == chunk, "lost inline append");
+}
+
+void held_splits()
+{
+    using namespace std::chrono_literals;
+    installation disk(raid_layout::raid10);
+    const byte_buffer block(page, 41);
+    const byte_buffer replacement(page, 83);
+    const byte_buffer chunk(1_MiB, 72);
+    {
+        logged_session seed(disk.members(), "vol", disk.logs(), mode::writable);
+        for (unsigned i = 0; i < 16; ++i)
+        {
+            seed.append(2, chunk);
+        }
+        seed.drain();
+        for (unsigned i = 0; i < 2048; ++i)
+        {
+            seed.write(2, i * 8_KiB, block);
+        }
+        seed.close();
+    }
+    const auto before = disk.legs.front()->read_bytes;
+    const auto disks = std::make_shared<timing_model>(
+        4,
+        timing_parameters{
+            .transfer_bytes_per_second = 250_MiB,
+            .seek_ns = 0,
+            .rotation_ns = 0,
+            .command_ns = 0,
+            .realtime = true
+        }
+    );
+    auto members = disk.members();
+    std::promise<void> parallel;
+    std::promise<void> release;
+    auto resume = release.get_future().share();
+    std::atomic<unsigned> arrived = 0;
+    std::atomic<bool> stalled = false;
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        auto lane = std::make_shared<native_io_counts>();
+        lane->before_read = [&]
+        {
+            if (++arrived == 2)
+            {
+                parallel.set_value();
+            }
+            if (resume.wait_for(5s) != std::future_status::ready)
+            {
+                stalled = true;
+            }
+        };
+        auto data = std::make_shared<counted_zoned_device>(members.data[i], lane);
+        const auto timed = make_timed_member(disks, i, members.metadata[i], data);
+        members.data[i] = timed.data;
+        members.metadata[i] = timed.metadata;
+    }
+    {
+        std::mutex mutex;
+        logged_session fs(members, "vol", disk.logs(), mode::writable);
+        check(disk.legs.front()->read_bytes - before < 17_MiB, "writable open reread the suffix");
+        fs.enable_pipeline(mutex);
+        auto worker = std::async(
+            std::launch::async,
+            [&]
+            {
+                std::unique_lock guard(mutex);
+                return fs.background_step(guard, fs.background_budget(), true);
+            }
+        );
+        const bool overlap = parallel.get_future().wait_for(2s) == std::future_status::ready;
+        const auto held = disks->totals();
+        auto client = std::async(
+            std::launch::async,
+            [&]
+            {
+                const std::scoped_lock guard(mutex);
+                const auto file = fs.create("first").ino;
+                // Cross the ordinary burst limit. Even a single queued
+                // reference here would make sync wait for the pack.
+                for (unsigned i = 0; i < 9; ++i)
+                {
+                    fs.append(file, chunk);
+                }
+                fs.write(2, 0, replacement);
+                fs.sync();
+                return fs.read(2, 0, page) == replacement && fs.read(file, 8_MiB, chunk.size()) == chunk
+                       && fs.stats().committed == fs.stats().visible && !fs.stats().referenced_pages;
+            }
+        );
+        const auto ready = client.wait_for(2s);
+        const auto commands = disks->totals() - held;
+        std::optional<installation> cut;
+        if (overlap && ready == std::future_status::ready)
+        {
+            cut.emplace(disk, policy::drop_all);
+        }
+        release.set_value();
+        const auto result = worker.get();
+        check(
+            overlap && !stalled && ready == std::future_status::ready && client.get(),
+            "held split blocked foreground"
+        );
+        check(!commands.commands, "foreground used a held member");
+        logged_session recovery(cut->members(), "vol", cut->logs(), mode::read_only);
+        check(recovery.read(3, 8_MiB, chunk.size()) == chunk && recovery.read(2, 0, page) == replacement, "lost sync");
+        check(result.pages && result.pages <= 128 && fs.stats().dirty_bytes >= chunk.size(), "unbounded turn");
+        fs.close();
+    }
+    const installation cold(disk, policy::drop_all);
+    logged_session replay(cold.members(), "vol", cold.logs(), mode::writable);
+    check(replay.read(3, 0, chunk.size()) == chunk && replay.read(2, 0, page) == replacement, "lost racing group");
+    replay.drain();
+    replay.check();
+}
 } // namespace
 
 void logged_install_tests()
@@ -103,6 +293,8 @@ void logged_install_tests()
     {
         return;
     }
+    held_flush();
+    held_splits();
     const installation disk(raid_layout::raid10);
     {
         const installation warm(disk, policy::drop_all);

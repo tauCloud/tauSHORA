@@ -75,7 +75,9 @@ hosts remain caller obligations.
   after one segment header. Inspection reads ahead up to 256 KiB
   within a protected segment. Finish a split frame or PAD before
   advancing. Verify each frame before delivery.
-  Writable open indexes the verified frames above F on the first leg.
+  Writable open indexes the verified frames above F on the last leg.
+  Replay into a disposable view during that scan. Discard it on any
+  error before repairing heads or exposing the session.
   Each append adds its anchor and the segment header digest needed for
   release. Drop entries only after F is durable. At most one entry per
   4 KiB of ring space can be live, including pending frames.
@@ -720,31 +722,43 @@ for one frame first drains, then issues one ordinary allocation and
 verifies its checkpoint before returning. GC likewise runs only at an
 empty, still bound cut.
 
-The [owner](../../apps/shorafs/logged_mount.cpp) polls every 10 ms,
-1 ms after progress with more work above the wake threshold. Use
-a minimum budget of 64 pages. Grow with dirty pages or queued frames
-up to 8,192 pages (32 MiB) and the native ticket. Limit growth to
-a power of two at three blocks per page in a quarter ring. Keep the
-other space for racing requests, copies and the held floor. Wake at
-64 cold pages, the cleaning threshold or 128 frames with a namespace
-head. Above 70% occupancy pace writes for two microseconds times the
-square of excess percentage points, up to 1.8 ms. Release the mutex
-while waiting and wake on retirement. Hard admission still applies.
-The periodic poll still commits pending writes and checks deadlines.
-During a stream defer idle polls for 200 ms following a write.
-Barriers, credit waits and pressure, including the last 64 MiB of
-reference space, bypass that delay.
+The [owner](../../apps/shorafs/logged_mount.cpp) sleeps until the
+earliest service deadline. Recheck after each request and turn. Wake
+on an earlier deadline, a refused request, recovery work or repair.
+With no inline pages, coalesce names for 10 ms and wait for 200 ms
+idle after a reference append. Pressure and credit waits bypass both.
+
+Start a log commit 29 s after the first pending frame, allowing 1 s
+of the 30 s batch interval for a running turn and log I/O. Later
+writes and heat cannot extend that deadline. Installation and remap
+can commit sooner. An empty selection alone issues no barrier.
+Scheduling and device stalls can delay completion. Only an explicit
+sync guarantees durability to the caller.
+
+Use a minimum budget of 64 pages. Grow with the backlog and native ticket,
+up to 128 pages with inline data. Use 64 when writers wait on an
+exhausted frame budget or when the backlog mixes references and
+inline pages. Without inline data allow the larger
+reference trial below. Wake at 64 cold pages, the cleaning threshold
+or 128 frames with a namespace head. Admit writers in FIFO order.
+With inline pages reserved, start spacing admissions at 50% pressure
+on a shared clock. Scale with the cube of the excess, reaching the
+estimated time per retired frame at 85%. Cap spacing at 10 ms.
+Release the mutex while waiting. Hard admission still applies.
 Force placement when outstanding charges leave fewer than 17 pages
-or 425 slots. One worker calls `background_step`. With references
-outstanding limit the inline budget to 512 pages. With no inline
+or 425 slots. One worker calls `background_step`. With no inline
 images, a prefix of up to 2,048 aligned reference frames can try the
 exact index edit. Fall back to conservative bounds on a short ticket.
 In the last 64 MiB allow a sweep even without a cold batch.
 Move retained images forward and install surviving references without
 appending their data again.
 
-1. Under the request mutex commit V, select K, commit forward copies
-   and freeze R at that D. All surviving pages through K now have
+1. Select K against V, saving conservative cuts in the same walk.
+   Flush outstanding references and verify the native checkpoint
+   outside the request mutex. Refuse new references during this flush.
+   Inline writes can join the pending group. Under the mutex commit V.
+   If V changed, recheck the budget and select again. Commit forward
+   copies and freeze R at that D. All surviving pages through K now have
    either a placement or a newer storage LSN. Keep F fixed. Appends,
    PAD, copies and pending groups above R still pay against this floor.
    Every later log commit preserves F. No copy can follow a racing kill.
@@ -918,11 +932,13 @@ survivor separately.
 
 ### Large writes
 
-The [session](../../src/fs/logged_direct.cpp) takes this path above
+The [session](../../src/fs/logged_direct.cpp) normally takes this path above
 64 KiB per resolved request. In kernel-cache mode a contiguous buffered
 continuation at EOF can join the native batch after a write of at least
-one page. Small rewrites and partial edge pages stay inline. The
-threshold is fixed. The crossover by layout and sync rate is unmeasured.
+one page. Small rewrites and partial edge pages stay inline. A funded
+[inline burst](../shorafs.md#format-3-write-log) can also absorb aligned appends at EOF
+during remap or behind dirty pages. Reserve the complete group,
+including padding and copies, before publishing its first frame.
 
 The sequencer reserves the log frame in memory and excludes competing
 admissions through native submission. A staged write is visible in the

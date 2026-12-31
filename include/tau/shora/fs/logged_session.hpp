@@ -4,13 +4,6 @@
 
 namespace tau::shora
 {
-// Clean decoded pages per tree. Leave headroom for the radix paths.
-struct logged_index_cache
-{
-    std::size_t checksums = 8192;
-    std::size_t files = paged_index::max_array_cache_pages;
-};
-
 // RFC 0047, inline and extent replay. The owner serializes requests and supplies
 // exclusive, stable media. Destroying a session discards its unsynced suffix.
 // Drain before closing the session for offline write_log_fence::detach.
@@ -23,6 +16,7 @@ public:
     static constexpr auto root = shora_fs::root;
     static constexpr std::size_t inline_limit = 64_KiB;
     static constexpr std::size_t batch_pages = 64;
+    static constexpr std::uint64_t batch_ms = 30000;
     enum class mode
     {
         writable,
@@ -109,6 +103,10 @@ public:
     std::uint64_t append(std::uint64_t ino, std::span<const std::uint8_t> bytes);
     void sync();
 
+    // A native barrier can finish before a background turn. Return
+    // true if a refused callback waited for it and should retry now.
+    bool wait_for_flush();
+
     // Only a clean pre-admission refusal may restart a callback.
     // No handle, inode or name lookup survives the wait.
     struct retry : error
@@ -136,7 +134,8 @@ public:
     // Single maintenance owner. Enter and return holding the same
     // guard as every request. Only normal requests (including sync)
     // may run while this drops the guard for member work. An idle
-    // turn can advance one native read repair step. The optional
+    // turn can advance one native read repair step. Commit on a selected
+    // install, a remap or expiry of the pending group. The optional
     // scheduler runs without the guard between retirement slices.
     drain_result background_step(
         std::unique_lock<std::mutex>& guard,
@@ -170,6 +169,12 @@ public:
         std::uint64_t ring_bytes = 0, occupied_bytes = 0;
         // Live non-root shadows and nodes visited to count clipped ranges.
         std::uint64_t overlay_inodes = 0, range_nodes = 0;
+        // Live or saved entries examined by listing and emptiness checks.
+        std::uint64_t directory_visits = 0;
+        // Inline and direct page entries examined on victim removal.
+        std::uint64_t removal_visits = 0;
+        // Actual selection passes and records inspected under the guard.
+        std::uint64_t selection_scans = 0, selection_records = 0;
         std::uint64_t dirty_bytes = 0, retained_bytes = 0, pinned_bytes = 0;
         std::uint32_t members = 0;
         std::uint64_t referenced_pages = 0, queued_pages = 0, direct_retries = 0;
@@ -182,7 +187,9 @@ public:
     }
 
     statistics stats() const;
-    bool needs_service(std::size_t cold_pages = batch_pages) const;
+    // Zero means ready, UINT64_MAX means wait for a change.
+    std::uint64_t service_delay_ms(std::size_t cold_pages = 0) const;
+    bool needs_service(std::size_t cold_pages = 0) const;
     std::size_t background_budget() const;
     unsigned pressure_percent() const;
 

@@ -855,6 +855,7 @@ void exhaustion(bool slots)
             fails(errc::no_space, [&] { fs.create("lost"); });
             check(!fs.lookup("lost"), "namespace changed on ring refusal");
         }
+        check(fs.needs_service(), "refused request did not trigger service");
         full = fs.stats();
         check(
             full.visible == 2 + padding && full.committed == (slots ? 1 + padding : 0)
@@ -2043,6 +2044,157 @@ void sparse_namespace()
     check(fs.usage().files - fs.usage().free_files == 301, "wrong visible inode count");
 }
 
+// Hide a long base prefix, then insert a new prefix in reverse order
+// while an old handle still sees only the suffix.
+void directory_work()
+{
+    constexpr unsigned count = 1536;
+    const images disk(false, 32_MiB, 2048, {raid_layout::mirror, 2}, 4096, 1024, 4, 0, false, 0, count);
+    session fs(disk.members(), "vol", disk.devices(), mode::writable);
+    for (unsigned i = 0; i < count; ++i)
+    {
+        fs.unlink(std::to_string(i));
+    }
+    const auto before = fs.stats();
+    check(fs.list().size() == 1 && !fs.directory_empty(1), "wrong surviving child");
+    check(fs.stats().directory_visits - before.directory_visits == 2, "walked deleted names");
+    fs.open_directory(1, 7);
+    for (unsigned i = count; i; --i)
+    {
+        fs.create(std::to_string(i + 10000));
+    }
+    fs.rename("base", "z");
+    fs.create("base");
+    fs.mkdir("y");
+    fs.open_directory(1, 8);
+    std::vector<shora_fs::directory_entry> out;
+    const auto old = [&]
+    {
+        const auto start = fs.stats().directory_visits;
+        fs.read_directory(1, 7, 0, out);
+        check(out.size() == 3 && out[2].ino == 2 && out[2].name == "base", "lost saved successor");
+        check(fs.stats().directory_visits - start <= 2, "walked a gap in an old view");
+    };
+    old();
+    auto visits = fs.stats().directory_visits;
+    std::size_t pos = 0;
+    do
+    {
+        fs.read_directory(1, 8, pos, out);
+        pos += out.size();
+        const auto current = fs.stats().directory_visits;
+        check(current - visits <= 64, "rescanned an earlier directory block");
+        visits = current;
+    } while (!out.empty());
+    check(pos == count + 5, "short paged listing");
+    const auto start = fs.stats();
+    check(fs.lookup("base")->ino != 2 && fs.stat(2)->name == "z", "wrong replacement");
+    fs.rename("z", "target");
+    fs.unlink("target");
+    check(fs.stats().directory_visits == start.directory_visits, "point operation enumerated siblings");
+    std::mutex mutex;
+    std::unique_lock lock(mutex);
+    unsigned slices = 0;
+    const auto step = fs.background_step(
+        lock,
+        64,
+        true,
+        [&]
+        {
+            const std::scoped_lock request(mutex);
+            ++slices;
+            old();
+        }
+    );
+    check(step.edits && slices >= 2 * (count / 128) - 1, "unsliced namespace retirement");
+    fs.drain();
+    old();
+    fs.read_directory(1, 8, pos - 1, out);
+    check(out.size() == 1 && out.front().name == "z" && out.front().ino == 2, "stale last cookie");
+    fs.close_directory(1, 7);
+    fs.close_directory(1, 8);
+}
+
+// One unlink must not retire a large file synchronously. Repeat with
+// rename over a victim halfway through removing the installed pages.
+void removal_work()
+{
+    const images disk(false, 16_MiB, 2048, {raid_layout::mirror, 2}, 4096, 1024);
+    session fs(disk.members(), "vol", disk.devices(), mode::writable);
+    const auto populate = [&]
+    {
+        const auto ino = fs.create("victim").ino;
+        for (unsigned i = 0; i < 32; ++i)
+        {
+            fs.write(ino, i * 64_KiB, byte_buffer(64_KiB, 11));
+        }
+        fs.write(ino, 0, byte_buffer(4_KiB, 22));
+        check(fs.stats().reserved_copies == 32 * 15 - 1 && fs.stats().retained_bytes == 4_KiB, "bad victim charges");
+        return ino;
+    };
+    const auto gone = [&](std::uint64_t ino)
+    {
+        const auto s = fs.stats();
+        check(!fs.stat(ino) && !s.dirty_bytes && !s.retained_bytes && !s.reserved_copies, "dead page visible");
+    };
+    auto victim = populate();
+    fs.unlink("victim");
+    gone(victim);
+    check(!fs.stats().removal_visits, "unlink walked the victim");
+    fs.sync();
+    check_credits(disk, fs);
+    std::mutex mutex;
+    std::unique_lock lock(mutex);
+    std::uint64_t visits = 0;
+    auto progress = [&]
+    {
+        const auto current = fs.stats().removal_visits;
+        check(current - visits <= 128, "unbounded removal slice");
+        visits = current;
+        gone(victim);
+    };
+    const auto first = fs.background_step(
+        lock,
+        512,
+        true,
+        [&]
+        {
+            const std::scoped_lock request(mutex);
+            progress();
+        }
+    );
+    progress();
+    check(first.edits && !first.pages && visits == 512, "installed a dead page");
+    const auto winner = fs.create("winner").ino;
+    victim = populate();
+    std::uint64_t pending = 0;
+    const auto second = fs.background_step(
+        lock,
+        512,
+        true,
+        [&]
+        {
+            const std::scoped_lock request(mutex);
+            if (fs.stat(victim))
+            {
+                pending = fs.stats().dirty_bytes / 4_KiB;
+                fs.rename("winner", "victim");
+                check(fs.stats().removal_visits == visits, "rename walked its victim");
+            }
+            progress();
+        }
+    );
+    progress();
+    check(
+        second.pages > 128 && pending > 128 && visits == 512 + pending && fs.lookup("victim")->ino == winner,
+        "wrong racing retirement"
+    );
+    fs.sync();
+    check_credits(disk, fs);
+    fs.drain();
+    check(!fs.stats().reserved_pages && fs.lookup("victim")->ino == winner, "lost replacement");
+}
+
 void physical_claims()
 {
     constexpr auto span = 128_MiB / 4_KiB;
@@ -2517,6 +2669,80 @@ void partial_stripes()
     ordinary(disk, m);
 }
 
+// One cold page, then more hot pages than can be copied in one
+// turn. The cold suffix meets the batch target but the prefix cannot
+// complete a stripe until the first page ages out.
+void service_work()
+{
+    v9_rig rig({raid_layout::raid10, 4}, 134);
+    {
+        auto array = rig.create(130);
+        array->create_volume("vol", 130);
+        shora_fs fs(*array, "vol", shora_fs::mode::format, 65536, 3);
+        fs.create("base");
+        fs.sync();
+        array->checkpoint();
+    }
+    rig.restart();
+    const zoned_file_set members{rig.metadata.devices, rig.devices};
+    const auto log = std::make_shared<v9_device>(std::make_shared<v9_media>("log", 4_GiB), rig.metadata.scheduler);
+    const wl::devices logs{log, nullptr};
+    fence::bind(members, "vol", logs, fence::mode::single);
+    std::int64_t now = 0;
+    session fs(members, "vol", logs, mode::writable, {}, [&] { return now; });
+    std::mutex mutex;
+    std::unique_lock guard(mutex);
+    auto step = [&] { return fs.background_step(guard, fs.background_budget()); };
+    const byte_buffer data(4_KiB, 42);
+    fs.write(2, 0, data);
+    const auto start = rig.metadata.scheduler->events;
+    check(fs.service_delay_ms() == 29000 && !step().edits, "early cold turn");
+    check(!fs.stats().committed && rig.metadata.scheduler->events == start, "idle worker committed a write");
+    check(!fs.stats().selection_scans, "idle worker scanned the log");
+    for (unsigned i = 1; i <= 17; ++i)
+    {
+        fs.write(2, i * 4_KiB, data);
+        fs.write(2, i * 4_KiB, data);
+    }
+    unsigned cold = 1;
+    for (auto count : {100U, 10000U, 100000U})
+    {
+        while (cold < count)
+        {
+            fs.write(2, (17 + cold) * 4_KiB, data);
+            ++cold;
+        }
+        now += 20'000'000;
+        const auto before = fs.stats();
+        check(before.dirty_bytes - before.retained_bytes == count * 4_KiB, "wrong cold backlog");
+        check(fs.needs_service() && !step().edits, "missed unfunded prefix");
+        const auto blocked = fs.stats();
+        check(blocked.committed == before.committed, "empty selection committed the suffix");
+        check(
+            blocked.selection_scans == before.selection_scans + 1
+                && blocked.selection_records - before.selection_records <= 8193,
+            "rescanned trial prefix"
+        );
+        for (unsigned i = 0; i < 1000; ++i)
+        {
+            check(fs.lookup("base")->ino == 2 && !fs.needs_service(), "lookup requested another scan");
+        }
+        check(
+            !step().edits && fs.stats().selection_records == blocked.selection_records
+                && fs.stats().selection_scans == blocked.selection_scans,
+            "unchanged prefix scanned again"
+        );
+    }
+    now = 29'500'000'000;
+    const auto before = fs.stats();
+    check(fs.needs_service() && !step().edits && fs.stats().committed == before.visible, "missed pending group");
+    check(fs.stats().selection_scans == before.selection_scans, "commit scanned blocked prefix");
+    now = 29'999'000'000;
+    check(fs.service_delay_ms() == 1, "missed first placement deadline");
+    now += 1'000'000;
+    check(fs.needs_service() && step().pages && fs.stats().applied, "expired prefix did not leave");
+}
+
 // Isolate the high watermark for each short resource. With a roomy
 // ring and arena the same request rate should hit the age limit first.
 void batch_triggers()
@@ -2537,6 +2763,7 @@ void batch_triggers()
             const bool high = count * 100ULL >= 70 * start.free_pages
                               || (start.free_slots - fs.stats().free_slots) * 100 >= 70 * start.free_slots
                               || head.committed.end * 100 >= 70 * ring;
+            check(!high || fs.needs_service(), "worker missed high watermark");
             const auto step = fs.drain_step();
             if (high)
             {
@@ -2558,6 +2785,36 @@ void batch_triggers()
     check(run(4_MiB, 8, 256) < 30, "missing page pressure");
     check(run(4_MiB, 512, 32) < 30, "missing slot pressure");
     check(run(4_MiB, 512, 256) == 30, "missing age trigger");
+
+    const images disk(false, 4_MiB, 512, {raid_layout::mirror, 2}, 4096, 256);
+    std::int64_t stamp = 0;
+    session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return stamp; });
+    std::mutex mutex;
+    std::unique_lock guard(mutex);
+    fs.create("name");
+    check(fs.service_delay_ms() == 10 && !fs.background_step(guard).edits, "early namespace turn");
+    stamp = 10'000'000;
+    check(fs.needs_service() && fs.background_step(guard).edits, "missed namespace deadline");
+    check(fs.stats().committed == fs.stats().visible, "namespace group still volatile");
+
+    // Heat may delay placement, never the first unsynced frame. Keep
+    // rewriting the page until one millisecond before the group expires.
+    const auto before = fs.stats();
+    const auto deadline = stamp + 29'000'000'000;
+    const byte_buffer data(4_KiB, 37);
+    for (; stamp < deadline; stamp += 5'000'000'000)
+    {
+        fs.write(2, 0, data);
+    }
+    stamp = deadline - 1'000'000;
+    fs.write(2, 0, data);
+    check(fs.service_delay_ms() == 1 && !fs.background_step(guard).edits, "hot group deadline moved");
+    check(fs.stats().committed == before.committed, "early hot commit");
+    stamp = deadline;
+    check(fs.needs_service() && !fs.background_step(guard).edits, "hot expiry forced placement");
+    const auto after = fs.stats();
+    check(after.committed == after.visible && after.applied == before.applied, "missed hot group commit");
+    check(after.selection_scans == before.selection_scans && !fs.needs_service(), "scanned hot prefix on expiry");
 }
 
 void step_age()
@@ -3371,7 +3628,7 @@ void group_commit(bool fail)
     std::mutex mutex;
     {
         session fs(disk.members(), "vol", disk.devices(), mode::writable);
-        auto guard = group.acquire(mutex);
+        auto guard = group.acquire(mutex, fs);
         fs.write(2, 0, byte_buffer{7});
         group.sync(fs, mutex);
         check(wl::inspect(disk.binding, disk.devices()).selected.generation == 2, "lone writer deferred");
@@ -3396,7 +3653,7 @@ void group_commit(bool fail)
                     std::launch::async,
                     [&, i]
                     {
-                        const auto lock = group.acquire(mutex);
+                        const auto lock = group.acquire(mutex, fs);
                         fs.write(2, i, byte_buffer{9});
                         return sync();
                     }
@@ -3471,6 +3728,52 @@ void pending_clip()
     }
     fence::detach(disk.members(), "vol", disk.devices());
     ordinary(disk, m);
+}
+
+// A prefix of punches leaves a long suffix on one inode. Race a
+// truncate with rebuilding that suffix, then check the installed tree.
+void clip_slices()
+{
+    const images disk(false, 16_MiB, 2048, {raid_layout::mirror, 2}, 4096, 1024);
+    session fs(disk.members(), "vol", disk.devices(), mode::writable);
+    for (unsigned i = 0; i < 32; ++i)
+    {
+        fs.write(2, i * 64_KiB, byte_buffer(64_KiB, 11));
+    }
+    fs.drain();
+    for (unsigned i = 0; i < 256; ++i)
+    {
+        fs.punch_hole(2, i * 8_KiB, 4_KiB);
+    }
+    const auto verify = [&](bool truncated)
+    {
+        check(fs.read(2, 0, 4_KiB) == byte_buffer(4_KiB), "lost installed punch");
+        check(fs.read(2, 4_KiB, 4_KiB) == byte_buffer(4_KiB, 11), "lost intact page");
+        check(fs.read(2, 2_MiB - 8_KiB, 4_KiB) == byte_buffer(4_KiB), "lost pending punch");
+        check(fs.read(2, 2_MiB - 4_KiB, 4_KiB) == byte_buffer(4_KiB, truncated ? 0 : 11), "lost racing clip");
+    };
+    std::mutex mutex;
+    std::unique_lock lock(mutex);
+    unsigned slices = 0;
+    const auto step = fs.background_step(
+        lock,
+        1,
+        true,
+        [&]
+        {
+            const std::scoped_lock request(mutex);
+            verify(slices != 0);
+            if (!slices++)
+            {
+                fs.truncate(2, 2_MiB - 4_KiB);
+                fs.truncate(2, 2_MiB);
+            }
+        }
+    );
+    check(step.edits && slices >= 2, "unsliced clip retirement");
+    verify(true);
+    fs.drain();
+    verify(true);
 }
 
 // Hold the first metadata write in each step. The second thread uses
@@ -3860,6 +4163,14 @@ void direct_overlap()
     std::mutex mutex;
     session fs(disk.members(), "vol", disk.devices(), mode::writable);
     fs.enable_pipeline(mutex);
+    {
+        std::unique_lock guard(mutex);
+        check(fs.remap_pending(), "missing recovery fold");
+        const auto before = fs.stats().visible;
+        fails(errc::no_space, [&] { fs.write(2, 0, byte_buffer(1_MiB)); });
+        check(fs.stats().visible == before, "refused append changed V");
+        check(fs.background_step(guard, 64, true).remap && !fs.remap_pending(), "recovery fold");
+    }
     const auto ino = fs.create("stream").ino;
     // The eighth request closes the native batch. A ninth can
     // enter the next batch while the first member write is blocked.
@@ -4177,6 +4488,10 @@ void queued_pin()
     session fs(disk.members(), "vol", disk.devices(), mode::writable);
     fs.enable_pipeline(mutex, io::backend::inline_only);
     std::unique_lock guard(mutex);
+    if (fs.remap_pending())
+    {
+        fs.background_step(guard, 64, true);
+    }
     fs.write(2, 32_KiB, byte_buffer(520_KiB, 17));
     fs.sync();
     const byte_buffer queued(80_KiB, 33);
@@ -4531,6 +4846,64 @@ void stream_heat()
     check(!fs.drain().pages && !fs.stats().referenced_pages, "hidden references survived drain");
 }
 
+void stream_start()
+{
+    images disk(false, 64_MiB, 16384, {raid_layout::raid10, 4}, 4096, 4096, 4, 0, false, 64_KiB);
+    std::mutex mutex;
+    session fs(disk.members(), "vol", disk.devices(), mode::writable);
+    fs.enable_pipeline(mutex, io::backend::inline_only);
+    std::unique_lock guard(mutex);
+    const auto ino = fs.create("stream").ino;
+    const byte_buffer chunk(1_MiB, 42);
+    const auto before = fs.stats();
+    fails(errc::no_space, [&] { fs.append(ino, chunk); });
+    check(fs.stats().visible == before.visible && !fs.stats().dirty_bytes, "clean fold started an inline burst");
+    check(fs.background_step(guard, fs.background_budget(), true).remap, "missing fold");
+    for (unsigned i = 0; i < 160; ++i)
+    {
+        fs.append(ino, std::span(chunk).first(256_KiB));
+    }
+    check(fs.background_budget() > 128 && !fs.stats().dirty_bytes, "short reference ticket");
+    fs.write(2, 0, std::span(chunk).first(4_KiB));
+    check(fs.background_budget() == 128, "wide turn with inline data");
+}
+
+void stream_window()
+{
+    images disk(false, 16_MiB, 16384, {raid_layout::raid10, 4}, 4096, 4096, 4, 0, false, 64_KiB);
+    const byte_buffer chunk(1_MiB, 76);
+    {
+        std::mutex mutex;
+        session fs(disk.members(), "vol", disk.devices(), mode::writable);
+        const auto ino = fs.create("stream").ino;
+        for (unsigned i = 0; i < 64; ++i)
+        {
+            fs.write(2, i * 4_KiB, byte_buffer(4_KiB, 14));
+        }
+        for (unsigned i = 0; i < 128; ++i)
+        {
+            fs.append(ino, chunk);
+        }
+        fs.sync();
+        fs.enable_pipeline(mutex, io::backend::inline_only);
+        const std::scoped_lock guard(mutex);
+        const auto before = fs.stats();
+        check(fs.append(ino, chunk) == 128_MiB, "append waited for oldest reference");
+        const auto after = fs.stats();
+        check(
+            after.applied == before.applied && after.referenced_pages == 128_MiB / 4096
+                && after.dirty_bytes == before.dirty_bytes + chunk.size(),
+            "reference window exceeded"
+        );
+        fs.close();
+    }
+    const images cold(disk, policy::drop_all);
+    session replay(cold.members(), "vol", cold.devices(), mode::writable);
+    check(replay.read(3, 128_MiB, chunk.size()) == chunk, "lost append beyond reference window");
+    replay.drain();
+    replay.check();
+}
+
 void soft_reserve()
 {
     v9_rig rig({raid_layout::raid10, 4}, 22, 64_MiB, {4096, 32, 32, 2, 4});
@@ -4598,6 +4971,10 @@ void queued_run(images& disk, history& expected)
     session fs(disk.members(), "vol", disk.devices(), mode::writable, {}, [&] { return 101 + m.lsn; });
     fs.enable_pipeline(mutex, io::backend::inline_only);
     std::unique_lock guard(mutex);
+    if (fs.remap_pending())
+    {
+        fs.background_step(guard, 64, true);
+    }
     auto put = [&](std::size_t at, const byte_buffer& data)
     {
         fs.write(2, at, data);
@@ -4640,6 +5017,8 @@ void logged_mixed_tests()
         mixed_slices();
         queued_stream();
         stream_heat();
+        stream_start();
+        stream_window();
         soft_reserve();
     }
 }
@@ -4716,6 +5095,8 @@ void logged_step_tests()
         large_root();
         physical_claims();
         sparse_namespace();
+        directory_work();
+        removal_work();
         sparse_allocation();
         step_namespace();
         namespace_backlog();
@@ -4732,6 +5113,7 @@ void logged_step_tests()
         check(step_measurement(12) < full, "narrow steps increased member writes");
         check(step_measurement(session::batch_pages) < full, "default steps increased member writes");
         partial_stripes();
+        service_work();
         batch_triggers();
         step_age();
         widest_step();
@@ -4744,6 +5126,7 @@ void logged_step_tests()
         random_steps(false);
         random_steps(true);
         pending_clip();
+        clip_slices();
         random_overlap();
         for (bool fail : {false, true})
         {

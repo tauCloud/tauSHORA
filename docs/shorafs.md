@@ -31,42 +31,50 @@ readers, write-back log binding, growth and upgrade.
 Read-only and writable opens replay the committed suffix. Sync commits
 on every leg. Keep the log files through restart. A single leg can
 lose acknowledged writes on device failure regardless of RAID level.
-Clean unmount leaves the log bound. Add `--drain-log` at writable mount
+Ordinary unmount joins the current worker turn, commits outstanding
+writes and leaves the log bound. Add `--drain-log` at writable mount
 to install the remaining changes on disk at clean unmount.
 For damaged native replicas, unmount and use
 [`shora fs log-repair`](shorafs-operations.md#write-log) with the original log legs.
 
 [Writes over 64 KiB](rfcs/0047-durable-write-back-log.md#large-writes)
-append whole pages to the array. The log holds references and any
-partial edge pages. Request size is negotiated up to 1 MiB. Consecutive
-writes can share an 8 MiB native batch, including smaller buffered
-appends with `--kernel-cache`.
-See the [timed comparison](shorafs-logged.md#timed-streams).
-Small overwrites stay in the log. A sync covering new
-references waits for the array flush before committing on every leg.
-This can include a sync on another file.
+normally append whole pages to the array. The log holds references
+and any partial edge pages. Request size is negotiated up to 1 MiB. With
+`--kernel-cache`, consecutive smaller buffered appends can share a
+native batch of [up to 8 MiB](shorafs-logged.md#timed-streams).
+Small overwrites stay in the log. During remap or behind at least
+64 dirty pages, aligned appends can use up to 8 MiB of inline frames.
+Behind dirty pages the limit rises to 128 MiB if the native queue
+fills, the worker is flushing or 8 MiB was already dirty before the
+burst. Both limits are capped at 1/32 of the ring.
+At the hard reference limit, aligned appends can continue inline
+behind this backlog. Preflight covers every frame and mandatory copy.
+A sync covering new references waits for the array flush before
+committing on every leg. This can include a sync on another file.
 
 The [worker](rfcs/0047-durable-write-back-log.md#mounted-service)
-grows a turn from 64 pages to at most 8,192 (32 MiB) with the
-backlog, ring size and available credits. See the
-[installation counts](shorafs-logged.md#scattered-installation).
-A timer can start placement at 64 cold pages or the 30 s deadline.
-The worker can retain rewritten pages for up to 30 minutes, with a
-60 s idle limit. Pressure can force earlier placement. On rings of
-at least 8 MiB cleaning starts at 50% occupancy. Above 70% the mount
-paces writes, up to 1.8 ms before credit admission. Requests continue
-during background HDD checkpoints. With references outstanding, a turn
-packs at most 512 inline pages. The reference limit counts data bytes,
-including superseded versions. It scales with usable ring size from
+handles the recovery checkpoint and remap before installing log data.
+A mounted turn packs up to 128 inline pages, or 64 when references
+also need service. The first pending write schedules a log commit
+after 29 s, even for hot pages. Use fsync for a durability guarantee.
+Placement can start at 64 cold pages or after 30 s. The worker can
+retain rewritten pages for 30 minutes, with a 60 s idle limit. Pressure can force
+earlier placement. Above 50% pressure, writes sharing the log with
+inline data take turns on one admission clock. At 85% the spacing
+reaches the estimated cost of retiring a frame, capped at 10 ms
+between writes. Reads and barriers skip this delay.
+
+Requests continue during background HDD checkpoints. The reference
+window counts superseded versions and scales with ring size from
 128 MiB to 2 GiB. With 64 MiB left the worker can install mappings
-alone, retaining hot pages. During a checkpoint
-up to 16 MiB of direct writes can queue behind its pack in the same
-zone. A full queue or a zone boundary can still cost a worker turn.
-The backlog can span zones. A
-request short of credits yields to funded requests and retries after
-each worker turn. Large reads, log commits, large ZERO_RANGE or GC can
-still stall the queue. Concurrent writes already queued at sync can
-share a log commit. See the
+alone, retaining hot pages.
+Up to 16 MiB of direct writes can queue behind a funded pack in the
+same zone. A request short of credits yields to funded requests and
+retries after each turn. A full ring can require several turns to
+release a segment. Large reads, log commits, large ZERO_RANGE or GC
+can still stall the queue. Concurrent writes already queued at sync
+can share a log commit. See the
+[latency model](shorafs-logged.md#mounted-worker-latency) and
 [packet timings](shorafs-logged.md#mounted-request-path-over-pipes).
 Use `shorafs cache stats FILE` for live counters, also printed on exit.
 Dirty, retained (hot) and pinned bytes count whole inline pages.
@@ -746,10 +754,10 @@ exchange and unsupported operations.
   while the old file is open. The [regression](../tests/integration/shorafs-unlink.py)
   covers concurrent opens and process loss.
 - Ordinary mounts share [paged listing snapshots](shorafs-directory.md)
-  until the namespace changes. Each logged handle saves the first old
-  value of each name changed since open and a restart key per 64 entries
-  read. A long-lived handle can retain every old name. Formats 1 and 2
-  keep all extent records in RAM.
+  until the namespace changes. Each [logged handle](shorafs-logged.md#pending-files)
+  saves the original successor of each changed range and a restart key
+  every 64 entries read. A long-lived handle can retain every old name.
+  Formats 1 and 2 keep all extent records in RAM.
 - Direct FUSE I/O is the default. Ordinary writes may be volatile.
   Use file fsync, rename, then fsync the affected directories for durable
   replacement. A [file or directory sync](shorafs-sync.md) covers all
@@ -793,8 +801,12 @@ For a bound mirrored log run the eight common commands above with
 refusals against byte snapshots. With `shora_test_logged_session` built,
 run `python3 tests/integration/shorafs-log-scrub.py "$bin" --mounted`
 for native repair before and after drain. Omit `--mounted` to use the
-session helper throughout. For libfuse packets without a mount,
-build `shorafs_dispatch` and run
+session helper throughout. With `shorafs_dispatch` built, run
+`python3 tests/integration/shorafs-log-overlay.py "$bin" --mounted`
+to list a changing directory while a member checkpoint waits.
+Run `python3 tests/integration/shorafs-log-service.py "$bin" --mounted`
+for the 32-worker probe on a fresh mount with one 4 GiB log.
+For libfuse packets without a mount, run
 
 ```sh
 python3 tests/integration/shorafs-reads.py "$bin" --logged --dispatch
@@ -802,6 +814,9 @@ python3 tests/integration/shorafs-kernel-cache.py --bin-dir "$bin" --logged --di
 python3 tests/integration/shorafs-log-scrub.py "$bin" --dispatch
 python3 tests/integration/shorafs-log-dispatch.py "$bin"
 python3 tests/integration/shorafs-log-dispatch.py "$bin" --bench
+python3 tests/integration/shorafs-log-overlay.py "$bin"
+python3 tests/integration/shorafs-log-service.py "$bin"
+python3 tests/integration/shorafs-log-service.py "$bin" --bench
 python3 tests/integration/shorafs-log-fuzz.py "$bin"
 ```
 
