@@ -66,6 +66,8 @@ public:
     explicit paged_index(checkpoint_store store, std::size_t cache_pages = 64);
     using root_publisher = std::function<void(const byte_buffer&)>;
 
+    struct dense_fold;
+
     struct page_arena
     {
         std::uint64_t offset{}, key_limit{};
@@ -422,7 +424,15 @@ private:
     std::uint32_t allocate(index_transaction& tx);
     std::uint64_t free_word(const std::vector<std::uint64_t>& bits, std::size_t word) const;
     bool compact_overlay() const;
-    std::vector<std::uint32_t> capture_slots() const;
+    std::vector<std::uint32_t> capture_slots(std::uint32_t count) const;
+    // Exclusive, checkpoint-only replacement of the whole dense prefix.
+    bool replace_dense(
+        std::shared_ptr<dense_fold>& job,
+        std::uint32_t pairs,
+        const std::function<index_pair(std::uint32_t)>& read,
+        const byte_buffer& context,
+        bool sliced
+    );
     std::uint32_t next_free(const std::vector<std::uint64_t>& bits) const;
 
     struct staged_node

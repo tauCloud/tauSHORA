@@ -131,10 +131,10 @@ public:
     {
         std::uint64_t edits = 0, appends = 0, pages = 0;
         std::uint64_t carried = 0;
-        bool remap = false, stopped = false;
+        bool remap = false, stopped = false, deltas = false, fold = false;
         // Non-root overlay keys rewound and live inodes rebased by a step.
         std::uint64_t rewound = 0, rebased = 0;
-        // File index keys submitted and the largest refused trial.
+        // Logical file index keys edited and the largest refused trial.
         std::uint64_t keys = 0, refused_keys = 0, refusals = 0;
         // File radix cache hits and page reads during published path checks.
         std::uint64_t verification_probes = 0;
@@ -142,7 +142,7 @@ public:
     };
 
     // Commit pending requests. Service at most one remap quantum or
-    // one verified edit with at most max_pages HDD pages. A zero result
+    // one fold slice or one verified edit with at most max_pages HDD pages. A zero result
     // means idle. Force ignores batching and heat, including after ENOSPC.
     drain_result drain_step(std::size_t max_pages = batch_pages, bool force = false);
 

@@ -122,7 +122,7 @@ def compare(send, handle, expected):
 def log_stats(send, file, collect=False, profile=False):
     # Restricted FUSE_IOCTL, fs_control v3. Check the live view as
     # well as the independent shutdown report used by pressure().
-    size = 784
+    size = 800
     cmd = (3 << 30) | (size << 16) | (ord("S") << 8) | 0xb4
     control = pack("IIQQ", 3, 5 if collect else 0, 0, 2**64 - 1).ljust(size, b"\0")
     reply = send(39, file[0], pack("QIIQII", file[1], 0, cmd, 0, size, size) + control)

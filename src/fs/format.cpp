@@ -17,6 +17,7 @@ namespace
 constexpr std::uint8_t regular = 1, folder = 2, continuation = 3, mapping = 4, attribute = 7;
 // Format 3 with log anchors, only while a write log is bound.
 constexpr std::uint32_t logged_context = 6;
+constexpr std::uint32_t delta_context = 7;
 } // namespace
 
 shora_fs::shora_fs(
@@ -178,7 +179,8 @@ shora_fs::shora_fs(
 }
 
 shora_fs::shora_fs(stripe_array& reader, const shora_fs& source)
-    : version_(source.version_)
+    : delta_table_(source.delta_table_)
+    , version_(source.version_)
     , array_(reader)
     , volume_(source.volume_)
     , index_(source.index_)
@@ -193,7 +195,14 @@ shora_fs::shora_fs(stripe_array& reader, const shora_fs& source)
 }
 
 shora_fs::~shora_fs() = default;
-shora_fs::edit::~edit() = default;
+
+shora_fs::edit::~edit()
+{
+    if (widened)
+    {
+        fs.array_.store_.install_.file = nullptr;
+    }
+}
 
 void shora_fs::free_slots::prepare(std::uint32_t high)
 {
@@ -481,7 +490,7 @@ byte_buffer shora_fs::context(
     encoder e;
     e.bytes.reserve(96 + volume_.size());
     e.string("shoraFS");
-    e.u32(log_points_ ? logged_context : version);
+    e.u32(delta_slots_ ? delta_context : log_points_ ? logged_context : version);
     e.string(volume_);
     e.u64(checked_add(transaction_, 1));
     e.u64(next);
@@ -508,6 +517,11 @@ byte_buffer shora_fs::context(
         e.u64(log_pack_.lba);
         e.u64(log_pack_.bytes);
         e.u32(log_pack_.crc);
+        if (delta_slots_)
+        {
+            e.u32(delta_base_);
+            e.u32(delta_slots_);
+        }
     }
     if (versions)
     {
@@ -519,22 +533,42 @@ byte_buffer shora_fs::context(
 void shora_fs::edit::publish(std::span<const append> plan, bool append_group)
 {
     const io::path_timing::scope timing(io::path_timing::phase::publish);
+    // Collection and native range edits have no log installer. They
+    // enter here with a complete logical edit and a clean file tree.
+    const bool native = fs.delta_slots_ && !encoded;
+    if (native)
+    {
+        const auto extra = static_cast<std::uint32_t>((modified.size() + 15) / 16 * 17);
+        if (fs.fold_ || !fs.delta_room(extra))
+        {
+            fs.array_.flush();
+            fs.fold_deltas();
+        }
+        else
+        {
+            pack_deltas();
+        }
+    }
     // Native completion runs after the device write. A change set that
     // cannot fit even a clean overlay must never enter that queue.
     if (versions ? !versions->store(*this)
-                 : version >= 3 && !plan.empty() && !fs.array_.index_batch_fits(fs.index_, changes))
+                 : version >= 3 && !plan.empty() && !fs.array_.index_batch_fits(fs.index_, publication()))
     {
         throw staging::edit_too_wide{};
     }
     const auto limit =
         fs.array_.store_.install_.file ? paged_index::max_install_changes : paged_index::max_deferred_changes;
-    require(changes.size() <= limit, errc::no_space, "extent edit exceeds publication budget");
+    require(publication().size() <= limit, errc::no_space, "extent edit exceeds publication budget");
+    if (native && encoded)
+    {
+        seal_deltas();
+    }
     fs.free_.prepare(high);
     auto context = fs.context(
         version,
         next,
         head,
-        high,
+        high - trimmed,
         static_cast<std::uint32_t>(high - remaining - released.size()),
         root_attributes,
         versions.get()
@@ -543,7 +577,7 @@ void shora_fs::edit::publish(std::span<const append> plan, bool append_group)
     {
         stripe_array::index_update update{
             fs.index_,
-            changes,
+            publication(),
             std::move(context),
             fs.append_limit_ > run_bytes,
             fs.defer_band_close_,
@@ -573,7 +607,7 @@ void shora_fs::edit::publish(std::span<const append> plan, bool append_group)
         {
             fs.array_.test_point("history.before");
         }
-        fs.array_.index_apply(fs.volume_, fs.index_, changes, context, fs.lease_);
+        fs.array_.index_apply(fs.volume_, fs.index_, publication(), context, fs.lease_);
     }
     if (versions)
     {
@@ -605,18 +639,27 @@ void shora_fs::edit::publish(std::span<const append> plan, bool append_group)
     {
         fs.free_.release(slot);
     }
+    if (trimmed)
+    {
+        fs.free_.consume_to(fs.free_.size() - trimmed);
+        fs.high_ -= trimmed;
+    }
+    // The log installer times and verifies its own checkpoint.
+    if (native && encoded)
+    {
+        fs.array_.flush();
+        if (!deltas.empty() || trimmed)
+        {
+            fs.load_deltas(previous_delta);
+        }
+    }
 }
 
 std::array<std::uint8_t, 60> shora_fs::read_slot(std::uint32_t slot, stripe_array::pair_scan* scan) const
 {
     require(slot < high_, errc::corrupt, "out of range slot");
     // Every slot starts on an even key, so both halves share one radix leaf.
-    const auto key = std::uint64_t{slot} * 2;
-    const auto record = require_value(
-        scan ? array_.scan_index_pair(index_, key, *scan) : array_.index_get_pair(index_, key),
-        errc::corrupt,
-        "missing slot"
-    );
+    const auto record = slot_pair(slot, scan);
     std::array<std::uint8_t, 64> scratch{};
     static_assert(sizeof(record) == scratch.size());
     std::ranges::copy(record[0], scratch.begin());
@@ -717,7 +760,8 @@ void shora_fs::load(mode access, log_access log, bool metadata_only, std::span<c
     decoder d{raw};
     require(d.string() == "shoraFS", errc::corrupt, "wrong filesystem");
     version_ = d.u32();
-    const bool anchored = log != log_access::ordinary && version_ == logged_context;
+    const bool deltas = log != log_access::ordinary && version_ == delta_context;
+    const bool anchored = deltas || (log != log_access::ordinary && version_ == logged_context);
     if (anchored)
     {
         version_ = 3;
@@ -766,6 +810,11 @@ void shora_fs::load(mode access, log_access log, bool metadata_only, std::span<c
         };
         log_points_ = write_log::recovery_points{anchor(), anchor()};
         log_pack_ = {d.u64(), d.u64(), d.u32()};
+        if (deltas)
+        {
+            delta_base_ = d.u32();
+            delta_slots_ = d.u32();
+        }
         require(log_points_->applied.lsn, errc::corrupt, "invalid logged context");
     }
     if (version_ == 4)
@@ -784,10 +833,14 @@ void shora_fs::load(mode access, log_access log, bool metadata_only, std::span<c
     }
     require(
         stats.total_pages >= 32 && array_.index_limit(index_) == std::uint64_t{limit_} * 2 && high_ <= limit_
-            && stats.entries == std::uint64_t{high_} * 2 && live <= high_,
+            && stats.entries == stored_keys() && live <= high_,
         errc::corrupt,
         "invalid slot accounting"
     );
+    if (deltas)
+    {
+        load_deltas(0);
+    }
     if (log == log_access::replay)
     {
         counts_ = std::make_unique<subtree_counts>();
@@ -795,7 +848,7 @@ void shora_fs::load(mode access, log_access log, bool metadata_only, std::span<c
     // Inodes, AVL nodes and proof chains share the same radix leaves.
     // Read those pages in physical order, then follow the links in the
     // original validation order. Drop both working sets on every exit.
-    const bool batch = version_ == 3 && !bounded && !scan_ && live;
+    const bool batch = version_ == 3 && !bounded && !scan_ && live && !deltas;
     const auto records = batch ? array_.begin_index_scan(index_, 65536) : nullptr;
     const bool check_data = verify_data && !metadata_only;
     const auto sums = batch && check_data ? array_.begin_index_scan(stripe_array::checksum_index, 16384) : nullptr;

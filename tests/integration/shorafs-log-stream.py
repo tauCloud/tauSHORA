@@ -85,7 +85,7 @@ def stream(point, name, size, rewrite=False):
                 return len(waits)
 
 
-def verify(point, name, size, rewrite=False, owners=None):
+def verify(point, name, size, rewrite=False, owners=None, patched=False):
     patches = [pattern(2*size + worker, 4096) for worker in range(64)] if owners is not None else []
     with (point / name).open("rb") as src:
         for i in range(size):
@@ -95,6 +95,8 @@ def verify(point, name, size, rewrite=False, owners=None):
                 for page, owner in enumerate(owners[i*256:(i+1)*256]):
                     if owner:
                         expected[page*4096:(page+1)*4096] = patches[owner-1]
+                if not i and patched:
+                    expected[4089:4112] = b"x" * 23
             require(src.read(MIB) == expected, ("wrong stream data", name, i))
         require(not src.read(1), "long stream")
 
@@ -203,7 +205,39 @@ def backlog(bindir, root, size, requests, fragmented, group_stop=False):
         if fragmented:
             require((point / "sync").read_bytes() == pattern(len(waits), 4096), "lost sync write")
     require(not fragmented or unmount < 1_000_000_000, "slow unmount")
-    if not group_stop:
+    if group_stop:
+        # Leave the acknowledged suffix in place for offline validation.
+        # A partial overwrite across two old pages must survive conversion
+        # to an ordinary volume, including both unchanged ends.
+        cli = bindir / "shora"
+
+        def offline(operation):
+            subprocess.run([cli, "fs", operation, "files", "--single", logs[1], *members],
+                           check=True, timeout=600)
+
+        offline("log-repair")
+        with mounted(fs, members, point, *logs, "--drain-log", shutdown_timeout=600):
+            with path.open("r+b", buffering=0) as dst:
+                require(os.pwrite(dst.fileno(), b"x" * 23, 4089) == 23, "short cross-page write")
+                os.fsync(dst.fileno())
+            side = point / "temporary"
+            side.write_bytes(pattern(31, 16384))
+            side.rename(point / "kept")
+            with (point / "kept").open("ab", buffering=0) as dst:
+                require(dst.write(pattern(32, 65536)) == 65536, "short append")
+                dst.truncate(32771)
+                os.fsync(dst.fileno())
+            side.write_bytes(pattern(33, 16384))
+            side.unlink()
+        expected = pattern(31, 16384) + pattern(32, 65536)[:16387]
+        with mounted(fs, members, point, *logs, "--read-only", shutdown_timeout=180):
+            require((point / "kept").read_bytes() == expected and not side.exists(), "lost mixed edit")
+        offline("log-repair")
+        offline("log-detach")
+        with mounted(fs, members, point, "--read-only", shutdown_timeout=180):
+            require((point / "kept").read_bytes() == expected and not side.exists(), "lost detached edit")
+            verify(point, path.name, size, owners=owners, patched=True)
+    else:
         require(longest <= 2_000_000_000, "rewrite stalled behind the backlog")
 
 

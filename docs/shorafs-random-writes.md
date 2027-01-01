@@ -314,7 +314,8 @@ Certificate also covers checking the preparation and certificate.
 For short synchronous commits, members can flush while peers write.
 Attribute write, flush and compare along the longest member lane.
 Queued commits have distinct wall intervals. `paths` includes pair
-checks. `refresh` includes returning to the guard. `commit_after`
+checks and reading back [slot deltas](rfcs/0053-shorafs-slot-deltas.md).
+`fold` covers one slice of an index fold. `refresh` includes returning to the guard. `commit_after`
 covers racing requests before `floor`. `cleanup` includes reader release.
 
 `shora_fs_log_stalls counters`, seven release runs, median thread CPU.

@@ -40,9 +40,12 @@ class Skip(Exception):
 class Daemon:
     """The real request loop over pipes. A thread collects replies, so large batches cannot deadlock."""
 
-    def __init__(self, binary, members, options, delay=0, gate=None):
+    def __init__(self, binary, members, options, delay=0, gate=None, trace=None):
         self.log = tempfile.TemporaryFile()
         env = dict(os.environ, SHORAFS_TEST_DELAY=str(delay))
+        self.completed = {} if trace else None
+        if trace:
+            env.update(SHORAFS_TEST_FOLD="1", SHORAFS_TRACE_LEG=str(trace))
         if gate:
             env.update(SHORAFS_TEST_BARRIER=str(gate[0]), SHORAFS_TEST_SOCKET=str(gate[1]))
         self.proc = subprocess.Popen(
@@ -65,6 +68,8 @@ class Daemon:
                 break
             if seq:  # zero marks a cache notification
                 with self.ready:
+                    if self.completed is not None:
+                        self.completed[seq] = time.monotonic_ns()
                     self.replies[seq] = (code, body)
                     self.ready.notify_all()
         with self.ready:
@@ -573,7 +578,7 @@ class Run:
                 # tail can retire before an ordinary polling loop sees
                 # the group. Edits without pages can share a sample, so
                 # require one with more than 16 MiB per batch.
-                size = 784
+                size = 800
                 cmd = (3 << 30) | (size << 16) | (ord("S") << 8) | 0xb4
                 control = pack("IIQQ", 3, 0, 0, 2**64 - 1).ljust(size, b"\0")
                 deadline = time.monotonic() + 60
@@ -594,11 +599,111 @@ class Run:
         self.reopen()
         self.count["grouped"] = 1
 
+    def fold(self, seed):
+        """Use the real worker and a small suffix budget. Time requests inside verified slices."""
+        path = "/group"
+        self.daemon.close()
+        self.settle()
+        self.daemon = d = Daemon(self.binary, self.members, [*self.logs, "--workers", "8", "--drain-log"],
+                                 delay=2000, trace=self.logs[1])
+        ino = dict(self.listing(1))["group"]
+        self.inodes[path] = ino
+        self.handles[path] = unpack_from("Q", d.call(14, ino, pack("II", os.O_RDWR, 0)))[0]
+        mode, data = self.tree[path]
+        expected = bytearray(data)
+        waits, starts = {}, {}
+        width = min(128 << 10, d.max_write)
+        require(width > 65536, "direct stream too narrow")
+        # Give the worker a cold prefix even if the last remount was clean.
+        warmup = []
+        for pos in range(128):
+            at = (16 << 20) + pos * PAGE
+            op = dict(op="write", path=path, at=at, size=PAGE, seed=pos)
+            warmup.append((op, self.issue(op)))
+            expected[at:at+PAGE] = content(op, PAGE)
+        for op, seq in warmup:
+            require(self.check_reply(op, *d.wait(seq), ()), "cold prefix refused")
+        self.count["requests"] += len(warmup)
+        # Keep the stream inside EOF so it cannot use inline append credit.
+        for i in range(64):
+            operations = dict(sync=dict(op="write", path=path, size=PAGE, at=0, seed=seed+i, sync=True),
+                              read=dict(op="read", path=path, size=PAGE, at=len(data)-(i+1)*PAGE),
+                              direct=dict(op="write", path=path, at=(i+1)*width, size=width, seed=i))
+            batch = []
+            for kind, op in operations.items():
+                start = time.monotonic_ns()
+                seq = self.issue(op)
+                starts[seq] = start
+                batch.append((kind, op, seq))
+            for kind, op, seq in batch:
+                code, body = d.wait(seq)
+                require(not code, f"{op}: {os.strerror(-code)}")
+                lo, hi = op["at"], op["at"]+op["size"]
+                if kind == "read":
+                    require(body == expected[lo:hi], "wrong concurrent read")
+                else:
+                    require(unpack_from("I", body)[0] == op["size"], "short write during fold")
+                    expected[lo:hi] = content(op, op["size"])
+                waits.setdefault(kind, []).append((starts[seq], d.completed[seq]))
+            self.count["requests"] += len(batch)
+            events = os.pread(d.log.fileno(), 8 << 20, 0)
+            if events.count(b" fold\n") > 1 and events.rsplit(b" fold\n", 1)[1].count(b" done\n") >= 2:
+                break
+        d.close()
+        d.log.seek(0)
+        slices = []
+        for line in d.log:
+            fields = line.split()
+            if len(fields) == 5 and fields[0] == b"wait":
+                if fields[4] == b"turn":
+                    begin = int(fields[1])
+                if fields[4] == b"fold":
+                    slices.append((begin, int(fields[1])))
+        require(len(slices) > 1, f"missing sliced fold: {slices}")
+        start, stop = slices[0][0], slices[-1][1]
+        longest = {}
+        for kind, samples in waits.items():
+            overlap = [b-a for a, b in samples if start <= a < stop]
+            require(overlap, f"no {kind} request in fold")
+            longest[kind] = round(max(overlap)/1e6, 3)
+            require(max(overlap) < stop-start, f"{kind} blocked for whole fold")
+        print(f"fold seed={seed} slices={len(slices)} ms={(stop-start)/1e6:.2f} longest_ms={longest}", flush=True)
+        self.count["folds"] = 1
+        self.tree = {**self.tree, path: (mode, bytes(expected))}
+        self.settle()
+        self.start(())
+        self.reopen()
+
+    def maintenance(self, kind):
+        if kind == "collect":
+            size = 800
+            cmd = (3 << 30) | (size << 16) | (ord("S") << 8) | 0xb4
+            control = pack("IIQQ", 3, 5, 0, 2**64 - 1).ljust(size, b"\0")
+            reply = self.daemon.call(39, self.inodes["/group"],
+                                     pack("QIIQII", self.handles["/group"], 0, cmd, 0, size, size) + control)
+            require(not unpack_from("Q", reply, 16 + 152)[0], "collection left dirty pages")
+        else:
+            self.daemon.close()
+            self.settle()
+            if kind == "repair":
+                single = ["--single"] if self.setup["legs"] == 1 else []
+                self.command(self.binary / "shora", "fs", "log-repair", "files", *single,
+                             *self.logs[1::2], *self.members)
+            else:
+                self.command(self.binary / "shorafs", "check", "files", *self.logs, *self.members)
+            self.start(())
+            self.reopen()
+        self.count[kind] = self.count.get(kind, 0) + 1
+
     def run(self, event):
         self.trace.append(event)
         kind = event["event"]
         if kind == "grouped":
             self.grouped(event["seed"])
+        elif kind == "fold":
+            self.fold(event["seed"])
+        elif kind in ("collect", "repair", "scrub"):
+            self.maintenance(kind)
         elif kind == "batch":
             self.batch(event["ops"], event.get("kill"))
             if event.get("kill") is not None:
@@ -878,7 +983,25 @@ def fuzz(binary, seed, steps, deadline, out, log_block, grouped):
     def events(run):
         if grouped:
             yield dict(event="grouped", seed=seed)
-            yield dict(event="detach")
+            # Keep the suffix across native maintenance, mixed edits and
+            # replay. Drain on close before the forced pressure pass.
+            actions = ["collect", "repair", "scrub", "fold", "remount"]
+            rng.shuffle(actions)
+            # Detach can come at any point once the pressure test has
+            # exercised the suffix. The next events use the new binding.
+            actions.insert(rng.randrange(actions.index("fold") + 1, len(actions) + 1), "detach")
+            for i, kind in enumerate(actions):
+                path = f"/mixed-{i}"
+                yield dict(event="batch", ops=[dict(op="create", path=path, mode=0o600)])
+                yield dict(event="batch", ops=[dict(op="append", path=path, size=rng.choice([4, 16, 32])*PAGE,
+                                                    seed=rng.getrandbits(32))])
+                yield dict(event="batch", ops=[dict(op="truncate", path=path, size=rng.randrange(1, PAGE))])
+                yield dict(event="batch", ops=[dict(op="rename", path=path, to=path+"-saved")])
+                yield dict(event="batch", ops=[dict(op="unlink", path=path+"-saved")])
+                yield dict(event="release")
+                if kind == "fold":
+                    yield dict(event="remount", mount=["--drain-log"])
+                yield dict(event=kind, seed=seed, mount=rng.choice([[], ["--drain-log"]]))
             yield dict(event="batch", ops=[dict(op="unlink", path="/group")])
             yield dict(event="release")
         generator = Generator(rng, run)

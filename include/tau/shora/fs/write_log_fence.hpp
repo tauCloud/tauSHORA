@@ -14,6 +14,8 @@ struct logged_index_cache
 {
     std::size_t checksums = 8192;
     std::size_t files = paged_index::max_logged_cache_pages;
+    // Optional lower ceiling on suffix growth. Existing roots remain readable.
+    std::uint32_t suffix_pairs = 12U << 20;
 };
 
 // RFC 0047 stage 2. Supply the whole offline array and ordered, exclusive

@@ -490,6 +490,18 @@ private:
     };
 
     log_pack log_pack_;
+    // RFC 0053. The certified file index holds a dense prefix followed
+    // by whole delta groups. Readers share only a finished table.
+    struct slot_table;
+    std::shared_ptr<paged_index::dense_fold> fold_;
+    std::shared_ptr<const slot_table> delta_table_;
+    std::uint32_t delta_base_ = 0, delta_slots_ = 0;
+    std::uint32_t delta_limit_ = 12U << 20;
+    bool delta_room(std::uint32_t extra) const;
+    void fold_deltas(bool sliced = false);
+    void load_deltas(std::uint32_t start);
+    std::uint64_t stored_keys() const;
+    paged_index::index_pair slot_pair(std::uint32_t slot, stripe_array::pair_scan* scan = nullptr) const;
     enum class log_access
     {
         ordinary,
@@ -762,6 +774,17 @@ private:
         std::vector<std::uint32_t> released;
         std::map<std::size_t, std::uint64_t> retired_sectors;
         std::vector<change> changes;
+        std::vector<change> deltas;
+        bool encoded = false, widened = false;
+        void pack_deltas();
+        std::uint32_t previous_delta = 0, trimmed = 0;
+        void seal_deltas();
+
+        const std::vector<change>& publication() const
+        {
+            return deltas.empty() ? changes : deltas;
+        }
+
         std::uint32_t allocate();
         void put(std::uint32_t slot, encoder e);
         void put_inode(const inode& item, std::uint32_t link, std::uint32_t first);

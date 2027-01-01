@@ -81,7 +81,7 @@ void scatter(logged_session& fs, unsigned count, unsigned pass)
     fs.sync();
 }
 
-void verify(const logged_session& fs, unsigned pages, unsigned pass, unsigned changed = UINT_MAX)
+void verify(const auto& fs, unsigned pages, unsigned pass, unsigned changed = UINT_MAX)
 {
     check(fs.stat(2)->allocated == pages * page, "bad allocation after installation");
     for (unsigned pos = 0; pos < pages; ++pos)
@@ -934,6 +934,7 @@ enum class shape
     moved,
     slices,
     grouped,
+    continued,
     fragmented
 };
 
@@ -941,13 +942,13 @@ void install_cuts(unsigned layout, shape tree)
 {
     constexpr std::array layouts{raid_layout::raid10, raid_layout::raid5, raid_layout::raid6};
     const bool slices = tree == shape::slices || tree == shape::fragmented;
-    const bool group = tree == shape::grouped;
+    const bool group = tree == shape::grouped || tree == shape::continued;
     const unsigned count = group                       ? 4097
                            : tree == shape::moved      ? 928
                            : tree == shape::fragmented ? 2
                            : slices                    ? 64
                                                        : 2048;
-    const unsigned seed = tree == shape::moved ? 1024 : count;
+    const unsigned seed = tree == shape::continued ? large : tree == shape::moved ? 1024 : count;
     byte_buffer expected;
     if (slices)
     {
@@ -965,6 +966,16 @@ void install_cuts(unsigned layout, shape tree)
         }
     };
     const installation base(layouts.at(layout), 64_KiB, group);
+    if (tree == shape::continued)
+    {
+        // The old root is already a suffix. Another append replaces
+        // its partial last leaf and some previously redirected slots.
+        logged_session fs(base.members(), "vol", base.logs(), mode::writable);
+        fs.truncate(2, (2ULL * seed - 1) * page);
+        fs.drain();
+        scatter(fs, seed, 0);
+        step(fs, seed, true);
+    }
     {
         logged_session fs(base.members(), "vol", base.logs(), mode::writable);
         if (slices)
@@ -989,13 +1000,13 @@ void install_cuts(unsigned layout, shape tree)
                 std::ranges::fill(std::span(expected).subspan(2ULL * i * page, page), static_cast<std::uint8_t>(2 + i));
             }
         }
-        else if (group)
+        else if (tree == shape::grouped)
         {
             // One image past the old pack size, including a partial stripe.
             fs.truncate(2, (2ULL * count - 1) * page);
             fs.drain();
         }
-        else
+        else if (!group)
         {
             scatter(fs, seed, 0);
             step(fs, seed);
@@ -1077,13 +1088,367 @@ void install_cuts(unsigned layout, shape tree)
 }
 } // namespace
 
-void logged_install_cuts(unsigned layout)
+void logged_delta_tests()
+{
+    if (per_request_durability)
+    {
+        return;
+    }
+    installation disk(raid_layout::raid10, 64_KiB, true);
+    {
+        logged_session fs(disk.members(), "vol", disk.logs(), mode::writable);
+        scatter(fs, large, 0);
+        step(fs, large);
+    }
+    std::uint64_t address = 0;
+    {
+        logged_session fs(disk.members(), "vol", disk.logs(), mode::writable);
+        // One change in every other slot, across the whole old tree.
+        constexpr unsigned count = large / 2 + 1;
+        for (unsigned i = 0; i < count; ++i)
+        {
+            fs.write(2, (i * 2 % large + i / (large / 2)) * 2ULL * page, byte_buffer(page, 253));
+        }
+        fs.sync();
+        auto& member = *disk.rig.metadata.simulated.front();
+        std::uint64_t written = 0;
+        member.observe_write = [&](auto at, auto size)
+        {
+            if (at >= disk.arena)
+            {
+                if (!address)
+                {
+                    address = at;
+                }
+                written += size;
+            }
+        };
+        step(fs, count, true);
+        member.observe_write = {};
+        check(address && written < 180 * page, "rewrote scattered leaves");
+    }
+    {
+        installation damaged(disk, policy::drop_all);
+        damaged.rig.metadata.media.front()->corrupt(address + 17);
+        const auto report = write_log_fence::repair(damaged.members(), "vol", damaged.logs());
+        check(report.resolved() && report.repaired_metadata == 1, "missed damaged slot delta");
+        write_log_fence::detach(damaged.members(), "vol", damaged.logs());
+        auto array = damaged.rig.open(false);
+        const shora_fs ordinary(*array, "vol", shora_fs::mode::check);
+        check(ordinary.read(2, 0, page) == byte_buffer(page, 253), "lost delta on detach");
+        check(ordinary.read(2, 6 * page, page) == byte_buffer(page, 4), "lost base on detach");
+    }
+    // The borrowed view must stay valid while a namespace or data edit
+    // replaces chunks. Return the highest slots, then grow through them.
+    {
+        std::mutex mutex;
+        logged_session fs(disk.members(), "vol", disk.logs(), mode::writable);
+        fs.enable_pipeline(mutex, io::backend::inline_only);
+        std::unique_lock guard(mutex);
+        const auto flush = [&]
+        {
+            fs.sync();
+            while (fs.stats().applied != fs.stats().visible)
+            {
+                const auto turn = fs.background_step(guard, 64, true);
+                check(!turn.fold && (turn.deltas || turn.remap), "ordinary turn folded slot deltas");
+            }
+        };
+        const auto ino = fs.create("new").ino;
+        fs.append(ino, byte_buffer(16_KiB, 41));
+        flush();
+        fs.rename("new", "renamed");
+        fs.append(ino, byte_buffer(256_KiB, 16));
+        flush();
+        fs.truncate(ino, 37);
+        fs.touch_access(ino);
+        flush();
+        fs.unlink("renamed");
+        flush();
+        const auto other = fs.create("other").ino;
+        fs.write(other, 0, byte_buffer(1_MiB, 67));
+        check(fs.drain().deltas, "foreground drain folded the index");
+        fs.zero_range(other, page, 128_KiB, true);
+        fs.write(other, 0, byte_buffer(2 * page, 71));
+        flush();
+        fs.audit();
+    }
+    {
+        logged_session fs(disk.members(), "vol", disk.logs(), mode::writable);
+        const auto ino = fs.lookup("other")->ino;
+        check(!fs.lookup("renamed") && !fs.lookup("new"), "revived a freed slot");
+        check(fs.read(ino, 0, 2 * page) == byte_buffer(2 * page, 71), "lost reused slot");
+        check(fs.read(ino, 2 * page, page) == byte_buffer(page), "lost native zero range");
+        check(fs.read(ino, 256_KiB, page) == byte_buffer(page, 67), "lost direct reference");
+        fs.audit();
+    }
+    // A relatime frame after each aligned two- or four-page change
+    // must not stop the trial at the ordinary width.
+    for (const unsigned width : {2, 4})
+    {
+        // Start on a fresh zone with space for the whole group.
+        const installation aligned(raid_layout::raid10, 64_KiB, true);
+        logged_session fs(aligned.members(), "vol", aligned.logs(), mode::writable);
+        fs.truncate(2, large * page);
+        fs.drain();
+        for (unsigned i = 0; i < large; i += width)
+        {
+            fs.write(2, i * page, byte_buffer(width * page, 32 + width));
+            fs.touch_access(2);
+        }
+        fs.sync();
+        step(fs, large, true);
+    }
+    const installation repeated(raid_layout::raid10, 64_KiB, true);
+    for (unsigned pass = 1; pass <= 2; ++pass)
+    {
+        logged_session fs(repeated.members(), "vol", repeated.logs(), mode::writable);
+        if (pass == 1)
+        {
+            fs.truncate(2, (2ULL * large - 1) * page);
+            fs.drain();
+        }
+        scatter(fs, large, pass);
+        step(fs, large, true);
+    }
+    const installation cold(repeated, policy::drop_all);
+    logged_session fs(cold.members(), "vol", cold.logs(), mode::writable);
+    verify(fs, large, 2);
+    fs.audit();
+    check(fs.collect(), "failed to collect superseded base");
+    fs.touch_access(2);
+    check(fs.drain().deltas, "collection folded the index");
+    fs.audit();
+    verify(fs, large, 2);
+}
+
+void logged_fold_cuts()
+{
+    if (per_request_durability)
+    {
+        return;
+    }
+    constexpr unsigned count = 512;
+    std::uint64_t address = 0;
+    const installation seed(raid_layout::raid10, 64_KiB, true);
+    {
+        logged_session fs(seed.members(), "vol", seed.logs(), mode::writable);
+        fs.truncate(2, (2ULL * count - 1) * page);
+        fs.drain();
+        scatter(fs, count, 1);
+        step(fs, count, true);
+        const auto old = fs.create("old").ino;
+        fs.write(old, 0, byte_buffer(page, 73));
+        auto& member = *seed.rig.metadata.simulated.front();
+        member.observe_write = [&](auto at, auto)
+        {
+            if (at >= seed.arena && !address)
+            {
+                address = at;
+            }
+        };
+        check(fs.drain().deltas && address, "no suffix for cut test");
+        member.observe_write = {};
+    }
+    enum class action
+    {
+        edit,
+        fold,
+        carry,
+        collect,
+        repair,
+        detach
+    };
+    for (auto task : {action::edit, action::fold, action::carry, action::collect, action::repair, action::detach})
+    {
+        const bool detach = task == action::detach;
+        const installation base(seed, policy::drop_all);
+        const bool changed = task == action::edit || task == action::fold;
+        if (task == action::repair)
+        {
+            base.rig.metadata.media.front()->corrupt(address + 17);
+        }
+        if (task == action::carry || task == action::collect)
+        {
+            logged_session fs(base.members(), "vol", base.logs(), mode::writable);
+            const auto old = fs.lookup("old")->ino;
+            if (task == action::carry)
+            {
+                fs.write(old, 0, byte_buffer(2 * page, 92));
+                fs.sync();
+            }
+            else
+            {
+                const byte_buffer empty(1_MiB);
+                for (unsigned i = 0; i < 30; ++i)
+                {
+                    fs.append(old, empty);
+                }
+                fs.drain();
+                fs.truncate(old, page);
+                check(fs.drain().deltas, "lost suffix before collection");
+            }
+        }
+        if (changed)
+        {
+            logged_session fs(base.members(), "vol", base.logs(), mode::writable);
+            fs.unlink("old");
+            const auto ino = fs.create("new").ino;
+            fs.write(ino, 0, byte_buffer(2 * page, 81));
+            fs.rename("new", "saved");
+            fs.truncate(ino, page + 17);
+            fs.sync();
+        }
+        const installation control(base, policy::drop_all);
+        std::size_t land = SIZE_MAX;
+        const auto run = [=, &land](const installation& disk)
+        {
+            if (detach)
+            {
+                write_log_fence::detach(disk.members(), "vol", disk.logs());
+                return;
+            }
+            if (task == action::repair)
+            {
+                const auto report = write_log_fence::repair(disk.members(), "vol", disk.logs());
+                check(report.resolved(), "failed bound repair");
+                return;
+            }
+            if (!changed)
+            {
+                logged_session fs(disk.members(), "vol", disk.logs(), mode::writable);
+                if (task == action::collect)
+                {
+                    check(fs.collect(), "no collectible zone");
+                }
+                else
+                {
+                    const auto step = fs.drain_step(1, true);
+                    check(step.deltas && step.pages == 1 && step.carried == 1, "lost delta split");
+                }
+                return;
+            }
+            logged_index_cache cache;
+            cache.files = 8;
+            if (task == action::fold)
+            {
+                cache.suffix_pairs = 1;
+            }
+            std::mutex mutex;
+            logged_session fs(disk.members(), "vol", disk.logs(), mode::writable, {}, shora_fs::unix_ns, 0, cache);
+            fs.enable_pipeline(mutex, io::backend::inline_only);
+            std::unique_lock guard(mutex);
+            unsigned slices = 0;
+            while (fs.stats().visible != fs.stats().applied)
+            {
+                const auto turn = fs.background_step(guard, 64, true);
+                slices += turn.fold;
+                if (turn.fold && slices == 1)
+                {
+                    // Advance the native generation between the leaves and
+                    // their parents. A restart owes the direct bytes too.
+                    fs.write(fs.lookup("saved")->ino, 2 * page, byte_buffer(128_KiB, 47));
+                    fs.sync();
+                    land = disk.rig.metadata.scheduler->events;
+                }
+                check(turn.remap || turn.fold || turn.edits, "stalled mixed edit");
+                if (turn.edits)
+                {
+                    check(turn.deltas == (task == action::edit), "unexpected delta selection");
+                }
+            }
+            check(task == action::edit ? !slices : slices > 1, "wrong fold slice count");
+        };
+        run(control);
+        const auto end = control.rig.metadata.scheduler->events;
+        check(end > 0, "no fold after image release");
+        for (std::size_t site = 0; site < end; ++site)
+        {
+            for (auto fault :
+                 {fault_kind::crash_before, fault_kind::crash_after, fault_kind::torn, fault_kind::dropped})
+            {
+                const installation live(base, policy::drop_all);
+                auto& scheduler = *live.rig.metadata.scheduler;
+                scheduler.plan = fault_plan{site, fault, 513};
+                try
+                {
+                    run(live);
+                    check(false, "missed fold cut");
+                }
+                catch (const power_cut_event&)
+                {
+                    check(scheduler.events == site + 1, "wrong fold cut");
+                }
+                for (auto how : {policy::drop_all, policy::persist_all, policy::prefix, policy::random_subset})
+                {
+                    installation cold(live, how, site + 27);
+                    if (detach)
+                    {
+                        run(cold);
+                        auto array = cold.rig.open(false);
+                        const shora_fs ordinary(*array, "vol", shora_fs::mode::check);
+                        verify(ordinary, count, 1);
+                        continue;
+                    }
+                    if (task == action::repair)
+                    {
+                        run(cold);
+                    }
+                    logged_session fs(cold.members(), "vol", cold.logs(), mode::writable);
+                    if (changed)
+                    {
+                        check(!fs.lookup("old") && !fs.lookup("new") && fs.lookup("saved"), "lost namespace edit");
+                        const auto ino = fs.lookup("saved")->ino;
+                        check(fs.read(ino, 0, page + 17) == byte_buffer(page + 17, 81), "lost clipped data");
+                        const auto stream = fs.read(ino, 2 * page, 128_KiB);
+                        check(
+                            (site < land && stream.empty()) || stream == byte_buffer(128_KiB, 47),
+                            "lost direct stream"
+                        );
+                    }
+                    else
+                    {
+                        const auto data = fs.read(fs.lookup("old")->ino, 0, 2 * page);
+                        check(
+                            data == (task == action::carry ? byte_buffer(2 * page, 92) : byte_buffer(page, 73)),
+                            "lost old file"
+                        );
+                    }
+                    check(
+                        write_log::inspect(cold.binding, cold.logs()).selected.floor.lsn == fs.stats().applied,
+                        "fold moved log floor"
+                    );
+                    verify(fs, count, 1);
+                    if (how == policy::drop_all && fault == fault_kind::crash_before)
+                    {
+                        fs.drain();
+                        fs.audit();
+                    }
+                }
+            }
+        }
+        std::cout << end << " fold sites, " << end * 16 << " images\n";
+    }
+}
+
+void logged_delta_cuts(unsigned layout)
 {
     if (!per_request_durability)
     {
         constexpr std::array layouts{raid_layout::raid10, raid_layout::raid5, raid_layout::raid6};
         grouped_replay(layouts.at(layout));
         install_cuts(layout, shape::grouped);
+        if (layouts.at(layout) == raid_layout::raid10)
+        {
+            install_cuts(layout, shape::continued);
+        }
+    }
+}
+
+void logged_install_cuts(unsigned layout)
+{
+    if (!per_request_durability)
+    {
         install_cuts(layout, shape::slices);
         install_cuts(layout, shape::fragmented);
         install_cuts(layout, shape::moved);

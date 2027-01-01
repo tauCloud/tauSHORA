@@ -18,6 +18,19 @@ std::uint64_t worker_cpu_ns()
     return t.tv_sec * 1'000'000'000ULL + t.tv_nsec;
 }
 
+logged_index_cache worker_cache(logged_index_cache cache)
+{
+#if defined(TAU_SHORA_DISPATCH)
+    // Exercise pressure on small file-backed fixtures.
+    if (std::getenv("SHORAFS_TEST_FOLD"))
+    {
+        cache.suffix_pairs = paged_index::max_deferred_changes / 32 * 17;
+        cache.files = 16;
+    }
+#endif
+    return cache;
+}
+
 write_log::devices open_logs(const std::vector<std::string>& paths, bool writable)
 {
     require(!paths.empty() && paths.size() <= 2, errc::invalid, "expected one or two --write-log files");
@@ -60,7 +73,7 @@ logged_mount::logged_mount(
           {},
           shora_fs::unix_ns,
           writable ? 4_KiB : 0,
-          cache
+          worker_cache(cache)
       )
     , writable_(writable)
     , max_write_(session_.max_write())
@@ -371,7 +384,7 @@ void report_log(std::ostream& out, const fs_log_stats& s)
                                           "tree",        "seal",          "append",        "index_build",  "invalidate",
                                           "index_write", "flush",         "index_compare", "certificate",  "paths",
                                           "pack_check",  "refresh",       "retire",        "commit_after", "floor",
-                                          "cleanup",     "maintenance"};
+                                          "cleanup",     "maintenance",   "fold"};
         static_assert(names.size() == log_stages{}.size());
         for (std::size_t i = 0; i < names.size(); ++i)
         {
@@ -639,6 +652,10 @@ void log_maintenance::run(std::stop_token stop)
                 fs_.serving_ = false;
                 fs_.stopped_ = true;
                 return;
+            }
+            if (result.fold)
+            {
+                trace_wait("fold");
             }
             trace_wait("done");
             const auto frames = fs_.session_.stats().applied - started_;

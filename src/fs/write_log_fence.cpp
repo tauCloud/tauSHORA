@@ -548,6 +548,15 @@ write_log::binding write_log_fence::detach_drained(shora_fs& fs, const wl::devic
         }
     }
     store.verify_bank(store.sequence(), fence, true);
+    if (converting && fs.delta_slots_)
+    {
+        // Keep the fence and anchors through this publication. Compute
+        // the receipt against the newly certified flat predecessor.
+        array.checkpoint_only_ = true;
+        fs.fold_deltas();
+        verify(array);
+        return detach_drained(fs, logs);
+    }
     store.detaching_ = std::move(record.bytes);
     if (converting)
     {

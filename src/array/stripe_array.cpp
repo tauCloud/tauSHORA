@@ -391,7 +391,11 @@ stripe_array::stripe_array(const stripe_array& source, const std::string& volume
     }
     for (const auto& key : {std::string(checksum_index), index})
     {
-        indexes_[key].tree.reset(new paged_index(store_, *source.index(key).tree));
+        // A reader with a complete slot table only needs checksums.
+        if (!key.empty())
+        {
+            indexes_[key].tree.reset(new paged_index(store_, *source.index(key).tree));
+        }
     }
 }
 

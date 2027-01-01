@@ -64,12 +64,21 @@ The [worker](rfcs/0047-durable-write-back-log.md#mounted-service)
 handles the recovery checkpoint and remap before installing log data.
 The first installation takes at most 1,024 inline pages.
 [Grouped installation](shorafs-logged.md#grouped-installation)
-can combine up to 16,384 aligned 4 KiB overwrites in one 64 MiB
-pack. Other inline turns take up to 1,024 records, or up to 2,560
+can combine up to 16,384 pages of aligned inline overwrites in one
+64 MiB pack. Unchanged-size attribute records can join the group.
+Other inline turns take up to 1,024 records, or up to 2,560
 with at least 16 MiB dirty and no inline append burst. Each turn
 replays at most 128 MiB of direct overwrites including hidden versions.
 Drain and detach version 2 logs with the previous writer. New bindings
-require version 3 logs and use filesystem context 6 when anchored.
+require version 3 logs. A bound filesystem uses context 6 when
+anchored and context 7 while it has [slot deltas](rfcs/0053-shorafs-slot-deltas.md).
+After an overwrite batch starts a suffix, every edit appends to it.
+Reopen reads the base and suffix into a shared table. Budget 64 bytes
+per logical slot plus directories and modified chunks. Drain and
+collection can leave the suffix in place. The worker rebuilds the
+dense tree in verified slices when the next ticket would exceed
+the arena or table limits. Offline detach finishes the conversion
+even with no dirty log bytes.
 
 The first pending write schedules a log commit
 after 29 s, even for hot pages. Use fsync for a durability guarantee.
@@ -845,13 +854,24 @@ python3 tests/integration/shorafs-log-overlay.py "$bin"
 python3 tests/integration/shorafs-log-service.py "$bin"
 python3 tests/integration/shorafs-log-service.py "$bin" --bench
 python3 tests/integration/shorafs-log-fuzz.py "$bin"
-python3 tests/integration/shorafs-log-fuzz.py "$bin" --grouped --runs 6 --jobs 1 --steps 75 --seconds 550
+python3 tests/integration/shorafs-log-fuzz.py "$bin" --grouped --runs 6 --jobs 2 --steps 75 --seconds 2400
 ```
 
 The grouped run starts each trace with two random page permutations.
 Sample the installation counters at member barriers, require a batch
 over 16 MiB and kill the daemon during the second round. Seeds 1 to 6
-cover RAID10, RAID5 and RAID6 at both log alignments.
+cover RAID10, RAID5 and RAID6 at both log alignments. Mix namespace
+changes with collection, scrub, repair and remounts in shuffled order.
+Force a fold with a smaller suffix limit. Time synchronous writes,
+direct references and reads during its slices, then compare all files.
+
+For slot deltas use the `shora_tests` filters `write log slot deltas`,
+`write log fold cuts` and `write log large cuts RAID10 deltas`.
+Repeat the last with RAID5 and RAID6. The fold test interrupts a
+mixed edit, a direct checkpoint between fold slices, a carried image,
+collection, repair and offline detach.
+For a mounted check of the dirty suffix and the detached file run
+`python3 tests/integration/shorafs-log-stream.py "$bin" --mib 4096 --rewrite 4096 --group-stop`.
 
 The default fuzz run sends concurrent requests to a small logged volume
 and compares every reply with a model of the tree. It fills some of the

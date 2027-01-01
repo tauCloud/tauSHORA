@@ -108,7 +108,8 @@ v9_rig dense_file(std::uint64_t& arena, unsigned pages)
 
 // Decode one copy of the actual CoW output. A leaf can contain several
 // kinds of slot. Attribute it once, to the first changed kind in the
-// order inode, extent, proof. Save the logical page numbers to measure
+// order inode, extent, proof. Count suffix leaves separately.
+// Save the logical page numbers to measure
 // sharing across adjacent commits, independently of physical allocation.
 struct turn_trace
 {
@@ -139,11 +140,12 @@ struct turn_trace
     std::map<std::uint64_t, byte_buffer> leaves;
     std::vector<path> paths;
     std::vector<std::uint64_t> writes;
-    std::array<unsigned, 5> file{};
+    std::array<unsigned, 6> file{};
+    std::size_t folded = 0;
     std::uint64_t data = 0, meta = 0, compare = 0, certify = 0, verify = 0;
     const std::uint64_t arena;
 
-    void decode(std::span<const std::uint8_t> bytes)
+    void decode(std::span<const std::uint8_t> bytes, bool suffix = false)
     {
         auto body = unframe(bytes);
         decoder d{body};
@@ -172,7 +174,7 @@ struct turn_trace
                 kind = std::min(kind, values[i] == 6 ? 2U : values[i] == 5 ? 1U : 0U);
             }
         }
-        ++file[kind];
+        ++file[suffix ? 5 : kind];
         prior.assign(values.begin(), values.end());
     }
 
@@ -216,6 +218,13 @@ struct turn_trace
         {
             if (!data)
             {
+                // A separate fold before the pack belongs to this
+                // turn's setup time. Keep its transfers in the totals.
+                if (certify)
+                {
+                    folded = writes.size();
+                    meta = compare = certify = 0;
+                }
                 data = clock.horizon();
             }
         };
@@ -233,14 +242,15 @@ struct turn_trace
                 }
             };
         }
-        std::cout
-            << "turn,through,records,pages,refusals,refused_keys,keys,inode,extent,proof,inner,moved,sum,map,tail,root,"
-               "meta_bytes,data_bytes,reads,read_bytes,lookup_ns,append_ns,write_ns,compare_ns,certify_ns,"
-               "verify_ns,model_ns,leaves,host_ms,data_writes,meta_writes,flushes,fua,reports,management,seeks,"
-               "busy_ns,verification_probes,leg_reads,leg_read_bytes\n";
+        std::cout << "turn,through,records,pages,refusals,refused_keys,keys,inode,extent,proof,inner,moved,delta,sum,"
+                     "map,tail,root,"
+                     "meta_bytes,data_bytes,reads,read_bytes,lookup_ns,append_ns,write_ns,compare_ns,certify_ns,"
+                     "verify_ns,model_ns,leaves,commands,host_ms,data_writes,meta_writes,flushes,fua,reports,"
+                     "management,seeks,"
+                     "busy_ns,verification_probes,leg_reads,leg_read_bytes\n";
     }
 
-    void report(v9_rig& rig, const member_io_counters& io, std::uint64_t start, std::uint64_t end)
+    void report(v9_rig& rig, const member_io_counters& io, std::uint64_t start, std::uint64_t end, bool suffix)
     {
         unsigned sums = 0;
         unsigned maps = 0;
@@ -249,15 +259,16 @@ struct turn_trace
         // Two records per tail, one stripe plus the header page.
         constexpr auto tail_bytes = 2048ULL * (128_KiB + page);
         const auto map = arena - stripe_array::map_region_size(hc620_physical);
-        for (const auto at : writes)
+        for (std::size_t pos = 0; pos < writes.size(); ++pos)
         {
+            const auto at = writes[pos];
             if (at >= arena)
             {
                 // The simulator copies shared pages on the next write.
                 // Share identical durable bytes only after the production
                 // path has flushed and verified every independent replica.
                 const auto& first = rig.metadata.media.front()->pages.at(at / page);
-                decode(*first);
+                decode(*first, suffix && pos >= folded);
                 for (std::size_t i = 1; i < rig.metadata.media.size(); ++i)
                 {
                     auto& copy = rig.metadata.media[i]->pages.at(at / page);
@@ -296,7 +307,7 @@ struct turn_trace
             std::cout << ',' << t - previous;
             previous = t;
         }
-        std::cout << ',' << end - start << ',' << leaves.size();
+        std::cout << ',' << end - start << ',' << leaves.size() << ',' << io.commands;
     }
 
     void reset()
@@ -304,6 +315,7 @@ struct turn_trace
         paths.clear();
         writes.clear();
         file = {};
+        folded = 0;
         data = meta = compare = certify = verify = 0;
     }
 };
@@ -433,7 +445,13 @@ void model_turns(const v9_rig& image, unsigned budget, unsigned pages, std::uint
         const auto old = fs.stats().applied;
         const auto at = clock->sync();
         const auto host = timer::now();
-        const auto step = fs.background_step(guard, std::min<std::size_t>(budget, fs.background_budget()), true);
+        const auto next = [&]
+        { return fs.background_step(guard, std::min<std::size_t>(budget, fs.background_budget()), true); };
+        auto step = next();
+        while (step.fold)
+        {
+            step = next();
+        }
         const auto ms = elapsed(host);
         check(step.edits && !step.carried, "stalled random placement");
         turns += step.edits;
@@ -445,7 +463,7 @@ void model_turns(const v9_rig& image, unsigned budget, unsigned pages, std::uint
             std::cout << turns << ',' << placed << ',' << fs.stats().applied - old << ',' << step.pages << ','
                       << step.refusals << ',' << step.refused_keys << ',' << step.keys;
             const auto member = clock->counters().front() - prior;
-            trace->report(rig, member, at, end);
+            trace->report(rig, member, at, end, step.deltas);
             std::cout << ',' << ms << ',' << member.data_writes << ',' << member.metadata_writes << ','
                       << member.flushes << ',' << member.fua_writes << ',' << member.drive_zone_reports << ','
                       << member.zone_commands << ',' << member.other_seeks + member.readback_seeks << ','
@@ -466,6 +484,10 @@ void model_turns(const v9_rig& image, unsigned budget, unsigned pages, std::uint
         std::cerr << "log body_writes=" << bodies << " head_fua=" << heads << " flushes=" << barriers - heads
                   << " written=" << leg->write_bytes - leg_out << " reads=" << leg->reads - leg_reads
                   << " read_bytes=" << leg->read_bytes - leg_in << '\n';
+        // Include the terminal drain. It can leave a certified suffix.
+        const auto installed = clock->sync();
+        fs.drain();
+        std::cerr << "final_drain_ms=" << (clock->sync() - installed) / 1000000 << '\n';
         for (const auto& group : trace->groups)
         {
             std::cerr << "target=" << group.target << " commits=" << group.count << " pages=" << group.total
@@ -483,6 +505,7 @@ void model_turns(const v9_rig& image, unsigned budget, unsigned pages, std::uint
                                     << static_cast<double>(placed) * 1e9 / static_cast<double>(ns)
                                     << " member_meta_MiB=" << static_cast<double>(io.metadata_write_bytes) / (4 * 1_MiB)
                                     << " member_read_MiB=" << static_cast<double>(io.read_bytes) / (4 * 1_MiB)
+                                    << " member_commands=" << io.commands / 4
                                     << " seeks=" << io.other_seeks + io.readback_seeks << " flush=" << io.flushes
                                     << '\n'
                                     << std::flush;

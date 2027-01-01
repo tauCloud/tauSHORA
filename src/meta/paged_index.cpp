@@ -1527,10 +1527,9 @@ std::size_t paged_index::dirty_pages() const
 // holes for longer free extents, never borrowing a page retired by this
 // capture. Bound the extra search on large arenas. If free space is scarce,
 // keep scanning until the request fits, just like first fit.
-std::vector<std::uint32_t> paged_index::capture_slots() const
+std::vector<std::uint32_t> paged_index::capture_slots(std::uint32_t count) const
 {
     std::vector<std::uint32_t> slots;
-    const auto count = overlay_pages_;
     if (!count)
     {
         return slots;
@@ -1635,7 +1634,7 @@ bool paged_index::checkpoint_due(std::uint32_t run_target, std::uint32_t page_ta
         return false;
     }
     std::uint32_t previous = UINT32_MAX;
-    for (auto slot : capture_slots())
+    for (auto slot : capture_slots(overlay_pages_))
     {
         if ((previous == UINT32_MAX || slot != previous + 1) && --run_target == 0)
         {
@@ -2147,7 +2146,7 @@ result<paged_index::index_capture> paged_index::capture(std::uint64_t next_seque
     index_capture out;
     out.sequence = next_sequence;
     out.id = next.id;
-    const auto slots = capture_slots();
+    const auto slots = capture_slots(overlay_pages_);
     out.page_bytes.reserve(slots.size());
     next.allocated.reserve(slots.size());
     // Children first: (level, prefix) order visits every level before its parents'.

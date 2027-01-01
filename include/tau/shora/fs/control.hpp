@@ -39,7 +39,7 @@ struct fs_control
     fs_log_stats log{};
 };
 
-static_assert(sizeof(fs_control) == 784);
+static_assert(sizeof(fs_control) == 800);
 inline constexpr unsigned fs_ioctl = _IOWR('S', 0xb4, fs_control);
 
 // An output-only command separate from the cache controls. The

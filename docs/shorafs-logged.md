@@ -203,7 +203,7 @@ a full rewrite at depth 16, shutdown timing and a read-only remount.
 
 [RFC 0052](rfcs/0052-shorafs-grouped-installation.md) keeps the
 images through one larger checkpoint. Run the trace above at
-`c6397cc` and `shora_fs_log_stalls trace 16384 1200128` now.
+`c6397cc` and `shora_fs_log_stalls trace 16384 1200128` at `ecd6fd1`.
 The input, refill and member model are identical. Bytes include
 data and metadata per user page on member zero.
 
@@ -261,7 +261,7 @@ previously 48 MiB). Allow up to 393,216 original extents per file
 edit and 393,216 published keys, previously 65,536 each. Before
 the exact fit check the [AVL bound](rfcs/0047-durable-write-back-log.md#edit-bounds)
 allows 265 slot pairs per image plus two per frame and the root.
-No trial spans more than 16,384 frames. Rejected edits are discarded
+A trial spans at most 16,384 pages and 32,768 frames including attributes. Rejected edits are discarded
 before retry. Namespace, allocation tables and normal cache costs
 still depend on the configured volume.
 
@@ -290,7 +290,86 @@ backlog verified in each run.
 
 Run `python3 tests/integration/shorafs-log-stream.py BINDIR --mib 4096 --rewrite 4096 --group-stop`
 for a mounted close with more than 16 MiB still dirty. Check grouping,
-exit under one second and every page on read-only remount.
+exit under one second and every page on read-only remount. Also run
+bound repair, overwrite across a page boundary, drain, detach and
+compare the whole file again through an ordinary mount.
+
+### Sequential slot deltas
+
+[RFC 0053](rfcs/0053-shorafs-slot-deltas.md) appends slot changes
+to the replicated file index. Every edit uses the suffix once active.
+An ordinary drain leaves it in place. A worker fold writes at most
+16 MiB per slice and accepts direct writes behind each slice.
+
+Run `shora_fs_log_mixes all` with benchmarks enabled. Compare the
+same input at `ecd6fd1`, the first delta implementation (groups only)
+and the current writer. Start each mix on a dense 32 GiB file with
+a second empty file, a 393,216-page arena and a 4 GiB log. Use
+131,072 written pages including side writes, distinct random starts,
+seed 12345 and a 32,768-page refill. Force placement and finish with
+a drain. The last row creates 100,000 files with one page each.
+
+| Workload | Grouped pages/s | Groups only | Current | Grouped metadata | Groups only | Current |
+|---|---:|---:|---:|---:|---:|---:|
+| 4 KiB | 24,883 | 27,675 | 31,045 | 0.452 | 0.297 | 0.203 |
+| + 16 KiB create per 1,000 | 1,981 | 1,981 | 2,374 | 2.953 | 2.953 | 0.344 |
+| + 64 KiB append per 1,000 | 6,389 | 6,389 | 9,428 | 1.853 | 1.853 | 0.278 |
+| 8 KiB | 12,321 | 12,321 | 33,829 | 0.805 | 0.805 | 0.121 |
+| 16 KiB | 14,176 | 14,176 | 35,583 | 0.473 | 0.473 | 0.075 |
+| 4 KiB, one read per write | 94.2 | 94.2 | 162.1 | 5.847 | 5.847 | 0.203 |
+| Small files | 774 | 774 | 774 | 0.220 | 0.220 | 0.220 |
+
+Count written user pages/s and metadata pages written per user
+page per member. Include foreground HDD reads and verification.
+The read mix checks one new relatime record after every write.
+Its 2,775 turns fell to eight. Creates still interrupt group selection
+and take 261 turns. The model excludes CPU, log service, contention
+and GC. These short runs can finish before any capacity fold.
+
+At `shora_fs_log_stalls trace 16384 1500000`, the writer folded
+once, after 1,425,408 pages. The 23 slices took 3.67 modeled
+seconds. Count them with the following pack in row 88 (4.19 s).
+The 92 installations including the final drain took 51.84 s,
+or 28,937 pages/s. Per member per user page count 0.265 metadata
+pages, 3,132 bytes written, 3,131 read and 0.00438 commands.
+The groups-only writer reached 27,505 pages/s at 0.330 metadata
+pages per page including a second fold on drain.
+
+Run `shora_fs_log_mixes profile 73` on the groups-only and current
+writers. Seed 1,196,032 overwrites and reopen the writable session
+with no dirty frames. Time the whole installation in process CPU
+milliseconds on a shared host. Alternate full and short turns.
+The full column averages three samples. Each other column has one.
+
+| Writer | 1 page | 64 | 2,560 | 16,384 |
+|---|---:|---:|---:|---:|
+| Groups only | 3,432 | 2,852 | 4,454 | 3,861 |
+| Current | 189 | 193 | 853 | 3,783 |
+
+In a side-by-side run, open took 7.276 and 7.782 wall seconds
+on simulated media. Both charged 11.495 modeled seconds. Neither
+constructor folded. The first synchronous 4 KiB write took 148
+and 135 µs after open and was the longest of 64 in each run.
+Collection and large zero ranges used to request a fold on entry.
+
+For overlap run `shora_fs_log_mixes fold 73`. Reopen after 73 groups
+with a reduced suffix limit. Start three clients under the worker's
+request mutex. Issue 4 KiB writes with sync, a sequential stream of
+128 KiB direct references and 4 KiB reads. Use real-time members
+and log timing. Count requests starting during the fold. Compare
+with the file-backed threaded dispatch in `shorafs-log-fuzz.py --grouped`,
+seeds 1 to 12. Dispatch uses a 16-page file cache, a reduced suffix
+limit and 2 ms extra delay per device barrier in the pressure pass.
+
+| Shared host | Slices | Fold seconds | Max sync ms | Max direct ms | Max read ms |
+|---|---:|---:|---:|---:|---:|
+| Real-time model | 20 | 27.80 | 6,520 | 4,901 | 80 |
+| Dispatch | 5–12 | 5.55–26.95 | 4,097 | 3,617 | 3,617 |
+
+The model served 20 synchronous writes, 977 direct writes and 2,048
+reads during the fold. These wall times include competing requests
+and host delays. Direct writes progressed between slices. A sync
+covering a queued reference still waits for its native barrier.
 
 ## Placement behind random writes
 

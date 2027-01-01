@@ -76,6 +76,16 @@ unchanged. Commit the pending log first and discard the array instance.
 A queued native dependency forces completion. On writable restart
 verify any certified range ahead of the log floor before releasing it.
 
+[Slot deltas](rfcs/0053-shorafs-slot-deltas.md) are part of that
+same replicated checkpoint. The file root covers the dense base
+and the suffix. Reserve separate space for a dense replacement
+before appending. A fold preserves both anchors and the pack CRC.
+Each slice writes and verifies unowned pages. Only the last
+checkpoint switches the file root. Until then the previous root
+owns every mapping, including during intervening data barriers.
+Restart discards unfinished slices and replays the selected tree.
+Neither image reuse nor zone reset relies on an SSD-only mapping.
+
 The installer can keep a surviving extent in its old logical slot.
 Unchanged AVL ancestors still participate in reachability, height
 and allocation checks through the published root. A verified leaf

@@ -179,6 +179,7 @@ logged_session::logged_session(
     s.array = write_log_fence::open(members, volume, logs, request, lost_leg_bytes, s.config, cache);
     s.array->configure_logged_index("fs/" + volume);
     const auto points = s.reset(true);
+    s.base->delta_limit_ = std::min(s.base->delta_limit_, cache.suffix_pairs);
     open_tree_ = s.base->tree_stats();
     require(max_write() >= minimum_write, errc::unsupported, "write log cannot fund the minimum unaligned request");
     dirty_set::policy options;
@@ -490,8 +491,8 @@ void logged_session::state::limit_frames()
     auto limit = [&](std::uint64_t counter, std::uint64_t extra)
     {
         const auto remaining = UINT64_MAX - counter;
-        const auto held = backlog + extra;
-        space.free_frames = std::min(space.free_frames, remaining > held ? remaining - held : 0);
+        const auto frames = (remaining - std::min(remaining, extra)) / 2;
+        space.free_frames = std::min(space.free_frames, frames - std::min(frames, backlog));
     };
     if (writer)
     {
@@ -501,8 +502,10 @@ void logged_session::state::limit_frames()
         const auto held = backlog + (space.visible - space.committed);
         space.free_frames = std::min(space.free_frames, remaining > held ? (remaining - held) / 2 : 0);
     }
-    limit(base->transaction_, 1);
-    limit(array->store_.sequence(), 4);
+    // Each future install may need to fold its predecessor as well.
+    // Leave one more fold for a drained detach.
+    limit(base->transaction_, 2);
+    limit(array->store_.sequence(), 5);
     pressure_percent(watermarks);
 }
 
@@ -1049,15 +1052,15 @@ void logged_session::state::verify_edit(
     // certificate against the exact encoded root. Recovery still has
     // to verify the selected bank independently.
     const auto& fs = *base;
-    valid(array->index_context(fs.index_) == context && array->index_stats(fs.index_).entries == fs.high_ * 2ULL);
+    valid(array->index_context(fs.index_) == context && array->index_stats(fs.index_).entries == fs.stored_keys());
     // Start from the published root, independent of the pre-publication
     // walk. A leaf shortcut is weak and local to this verification.
-    stripe_array::pair_scan scan{fs.transaction_, (fs.high_ + 31ULL) / 32};
+    stripe_array::pair_scan scan{fs.transaction_, (fs.stored_keys() + 63) / 64};
     for (const auto& [slot, pos] : tx.modified)
     {
         array->store_.install_.check();
-        const auto pair = array->scan_index_pair(fs.index_, slot * 2ULL, scan);
-        valid(pair && pair->front() == tx.changes.at(pos).value && pair->back() == tx.changes.at(pos + 1).value);
+        const auto pair = fs.slot_pair(slot, &scan);
+        valid(pair.front() == tx.changes.at(pos).value && pair.back() == tx.changes.at(pos + 1).value);
     }
     auto next = destination;
     for (auto ino : std::views::keys(touched))
@@ -1325,7 +1328,20 @@ void logged_session::state::publish(
         {
             tx.put_inode(item, fs.next_slot(current->info.ino), item.tree_root);
         }
-        if (guard && !array->index_batch_fits(fs.index_, tx.changes))
+        const bool wide = array->store_.install_.file;
+        if (guard && !wide && tx.changes.size() > paged_index::max_deferred_changes)
+        {
+            ++result.refusals;
+            result.refused_keys = std::max<std::uint64_t>(result.refused_keys, tx.changes.size());
+            throw short_ticket{};
+        }
+        if (fs.delta_slots_
+            || (guard && (wide || (tx.modified.size() >= 256 && std::ranges::any_of(records, &record::overwrite)))
+                && fs.delta_room(paged_index::max_install_changes / 2)))
+        {
+            tx.pack_deltas();
+        }
+        if (guard && !array->index_batch_fits(fs.index_, tx.publication()))
         {
             ++result.refusals;
             result.refused_keys = std::max<std::uint64_t>(result.refused_keys, tx.changes.size());
@@ -1377,19 +1393,27 @@ void logged_session::state::publish(
             tx.put_inode(item, fs.next_slot(ino), item.tree_root);
         }
     }
+    if (!stable && fs.delta_slots_)
+    {
+        tx.pack_deltas();
+    }
     tx.head = fs.next_slot(UINT64_MAX);
     valid(bytes.size() <= std::min(span_pages, ticket_pages) * page);
     // A stable worker edit has already checked these exact keys.
     if (!stable || !guard)
     {
-        valid(array->index_batch_fits(fs.index_, tx.changes));
+        valid(array->index_batch_fits(fs.index_, tx.publication()));
     }
     array->store_.install_.check();
     result.keys += tx.changes.size();
+    if (tx.encoded)
+    {
+        tx.seal_deltas();
+    }
     fs.log_pack_ = {bytes.empty() ? 0 : destination, bytes.size(), crc32c(bytes)};
     valid(tx.remaining + tx.released.size() <= tx.high);
     const auto live_slots = static_cast<std::uint32_t>(tx.high - tx.remaining - tx.released.size());
-    const auto context = fs.context(tx.version, tx.next, tx.head, tx.high, live_slots, tx.root_attributes);
+    const auto context = fs.context(tx.version, tx.next, tx.head, tx.high - tx.trimmed, live_slots, tx.root_attributes);
     const auto before = array->store_.sequence();
     result.timing.next(log_stage::append);
     if (bytes.empty())
@@ -1410,6 +1434,14 @@ void logged_session::state::publish(
     if (result.timing.since)
     {
         split_checkpoint(result.timing, array->concurrency_stats());
+    }
+    if (tx.encoded)
+    {
+        result.deltas = true;
+        if (!tx.deltas.empty() || tx.trimmed)
+        {
+            fs.load_deltas(tx.previous_delta);
+        }
     }
     for (const auto& run : placed)
     {
@@ -1679,6 +1711,11 @@ dirty_set::pack logged_session::state::select(std::size_t budget, bool force, bo
             frames = std::min(frames, small ? small_turn_frames : inline_frames);
         }
     }
+    const bool grouping = request_mutex && trial && budget > inline_pages;
+    if (grouping)
+    {
+        frames *= 2; // Allow an attribute frame after every page.
+    }
     std::size_t images = 0;
     edit_size width;
     // Allow a wider prefix of small edits to release space sooner.
@@ -1730,6 +1767,10 @@ dirty_set::pack logged_session::state::select(std::size_t budget, bool force, bo
             {
                 break;
             }
+        }
+        if (grouping && !entry.attributes && (!entry.overwrite || images + entry.previous.size() > budget))
+        {
+            break;
         }
         // An attribute edit at unchanged size, such as the access time
         // of a read between writes, only changes its inode's own pair.
@@ -1996,10 +2037,14 @@ void logged_session::state::reap(
     }
 }
 
-// Only enlarge a copy-free trial over single-page overwrites and
-// attribute edits between them, one key pair per inode. Never
-// expand a direct replay, a stream's inline burst or the namespace
-// switch. Count even superseded versions against the work limit.
+namespace
+{
+// Reserve the largest ordinary publication plus its directory pairs.
+constexpr auto ordinary_pairs = paged_index::max_deferred_changes / 32 * 17;
+} // namespace
+
+// Only enlarge a copy-free trial of whole overwrite frames and
+// attribute edits at unchanged size. Count even superseded images.
 std::size_t logged_session::state::group_budget(std::size_t budget) const
 {
     const auto ordinary = std::min(budget, inline_pages);
@@ -2011,20 +2056,24 @@ std::size_t logged_session::state::group_budget(std::size_t budget) const
          space.free_frames - copies,
          space.free_pages - std::min(space.free_pages, soft_reserve)}
     );
-    const auto limit = std::min({budget, group_limit, ticket_pages, span_pages, records.size(), inline_pages + room});
+    const auto limit = std::min({budget, group_limit, ticket_pages, span_pages, inline_pages + room});
     if (limit <= inline_pages || referenced || bypass_pages || index.orphans || heat->size() <= inline_pages
         || index.pages < paged_index::max_install_nodes)
     {
         return ordinary;
     }
     std::size_t count = 0;
-    for (const auto& entry : records | std::views::take(limit))
+    for (const auto& entry : records | std::views::take(2 * limit))
     {
-        if (!entry.overwrite && !entry.attributes)
+        if (entry.attributes)
+        {
+            continue;
+        }
+        if (!entry.overwrite || count + entry.previous.size() > limit)
         {
             break;
         }
-        ++count;
+        count += entry.previous.size();
     }
     return count > inline_pages ? count : ordinary;
 }
@@ -2162,6 +2211,28 @@ logged_session::drain_result logged_session::state::drain(
         if (budget)
         {
             busy = true;
+            const auto reserve = guard && request_mutex && budget > inline_pages && plan.write.size() > inline_pages
+                                     ? paged_index::max_install_changes / 2
+                                     : ordinary_pairs;
+            if (guard && base->delta_slots_ && (base->fold_ || !base->delta_room(reserve)))
+            {
+                speculative = false;
+                if (request_mutex)
+                {
+                    reserve_queue(0);
+                }
+                result.timing.next(log_stage::fold);
+                member_work(guard, [&] { base->fold_deltas(true); });
+                queued.room = 0;
+                if (!queued.requests.empty())
+                {
+                    submit_queued(*guard);
+                }
+                busy = false;
+                result.fold = true;
+                limit_frames();
+                return result;
+            }
             for (;;)
             {
                 try
@@ -2538,7 +2609,7 @@ void logged_session::state::replay_step(
         chosen.emplace(p.id, p.lsn);
     }
     const auto stats = array->index_stats(base->index_);
-    if (stats.cached_pages < stats.used_pages && chosen.size() >= batch_pages)
+    if (!base->delta_table_ && stats.cached_pages < stats.used_pages && chosen.size() >= batch_pages)
     {
         for (auto it = chosen.begin(); it != chosen.end();)
         {
@@ -2600,7 +2671,7 @@ void logged_session::state::member_work(
     }
     guard->unlock();
     {
-        stripe_array snapshot(*array, config.volume, base->index_);
+        stripe_array snapshot(*array, config.volume, base->delta_table_ ? std::string{} : base->index_);
         shora_fs view(snapshot, *base);
         std::vector<band_pin> pins;
         if (array->pending_remaps())
@@ -2666,6 +2737,12 @@ void logged_session::state::install_step(
     if (array->journal_layout().epoch != array->store_.sequence())
     {
         member_work(guard, [&] { array->recovery_checkpoint(); });
+    }
+    // The worker makes room before freezing the prefix. An exclusive
+    // foreground step can finish the same job synchronously.
+    if (!guard && base->delta_slots_ && (base->fold_ || !base->delta_room(ordinary_pairs)))
+    {
+        base->fold_deltas();
     }
     member_work(
         guard,
@@ -2803,6 +2880,10 @@ void logged_session::state::install_all(wl::writer& media, drain_result& result)
                         return true;
                     }
                 );
+                if (base->delta_slots_ && (base->fold_ || !base->delta_room(ordinary_pairs)))
+                {
+                    base->fold_deltas();
+                }
                 publish(point, target, result);
                 base->counts_->commit();
                 for (auto ino : std::views::keys(touched))
@@ -3887,7 +3968,7 @@ void logged_session::state::content(
     }
     admit(tx.type, frame, slots, 2, &f, std::move(tx.previous), charge, tx.direct.empty() ? nullptr : &tx);
     records.back().overwrite =
-        writing && tx.offset % page == 0 && tx.length == page && f.size == old.size && tx.direct.empty();
+        writing && tx.offset % page == 0 && tx.length % page == 0 && f.size == old.size && tx.direct.empty();
     records.back().attributes = !writing && !punching && f.size == old.size;
     if (!images.empty())
     {

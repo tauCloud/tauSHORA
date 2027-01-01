@@ -62,6 +62,7 @@ enum class log_stage
     floor,
     cleanup,
     maintenance,
+    fold,
     count
 };
 

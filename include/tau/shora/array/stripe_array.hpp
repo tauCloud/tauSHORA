@@ -899,6 +899,15 @@ private:
     void reserve_budget(std::uint64_t bytes, std::uint32_t slots);
     std::size_t logged_write_limit() const;
     void configure_logged_index(const std::string& id);
+    bool fold_logged_index(
+        const std::string& id,
+        const std::shared_ptr<void>& lease,
+        std::shared_ptr<paged_index::dense_fold>& job,
+        std::uint32_t pairs,
+        const std::function<paged_index::index_pair(std::uint32_t)>& read,
+        const byte_buffer& context,
+        bool sliced
+    );
     bool single_append_ticket(const index_update& update, std::size_t size) const;
     void release_budget(std::uint64_t bytes, std::uint32_t slots) noexcept;
     // Admits a write or append (5.2), submits its member writes and returns; its completion fills `owner`
