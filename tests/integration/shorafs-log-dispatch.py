@@ -1205,7 +1205,9 @@ def dirty():
                 per_second[int(t)] += 1
         print("MiB per full second", per_second, "syncs", barriers, "synced writes", synced, flush=True)
         print(f"stream max ms write={longest[0]*1000:.1f} fsync={longest[1]*1000:.1f}", flush=True)
+        start_replay = time.monotonic()
         with mount("--read-only") as send:
+            print(f"read-only replay through INIT {time.monotonic()-start_replay:.3f} s", flush=True)
             for lane, name in enumerate(names):
                 handle = opened(send, name)
                 for i in range(synced[lane]):

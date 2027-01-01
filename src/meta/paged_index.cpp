@@ -1849,7 +1849,9 @@ bool paged_index::fits_clean_overlay(std::span<const index_change> input) const
     std::scoped_lock lock(mutex_);
     require(publication_ == index_publication::deferred, errc::invalid, "index is not deferred");
     require(!poisoned_, errc::unavailable, "index needs reassembly after interrupted publication");
-    if (input.size() > max_deferred_changes)
+    const bool installing = store_.install_.file == this;
+    const auto limit = installing ? std::min(pages_, max_install_nodes) : dirty_limit_;
+    if (input.size() > (installing ? max_install_changes : max_deferred_changes))
     {
         return false;
     }
@@ -1859,7 +1861,7 @@ bool paged_index::fits_clean_overlay(std::span<const index_change> input) const
     const auto room = pages_ - used;
     const auto levels = height_ + 1U;
     const auto bound = input.size() * levels;
-    if (bound <= dirty_limit_ && bound + levels <= room)
+    if (bound <= limit && bound + levels <= room)
     {
         return true;
     }
@@ -1890,7 +1892,7 @@ bool paged_index::fits_clean_overlay(std::span<const index_change> input) const
             }
         }
     }
-    if (visited > dirty_limit_)
+    if (visited > limit)
     {
         return false;
     }
@@ -1905,7 +1907,7 @@ bool paged_index::fits_clean_overlay(std::span<const index_change> input) const
     std::ranges::sort(changes, {}, &index_change::key);
     stage_batch batch;
     batch.entries = live_entries_;
-    batch.limit = dirty_limit_;
+    batch.limit = limit;
     (void)stage(batch, height_, 0, root_, changes);
     std::size_t fresh = 0;
     std::size_t replaced = 0;
@@ -1974,8 +1976,10 @@ bool paged_index::apply_deferred(
     std::scoped_lock lock(mutex_);
     require(publication_ == index_publication::deferred, errc::invalid, "index is not in deferred publication");
     require(!poisoned_, errc::unavailable, "index needs reassembly after interrupted publication");
+    const bool installing = store_.install_.file == this && source != deferred_source::replay;
     require(
-        (!input.empty() || context.has_value()) && input.size() <= max_deferred_changes,
+        (!input.empty() || context.has_value())
+            && input.size() <= (installing ? max_install_changes : max_deferred_changes),
         errc::bounds,
         "index transaction exceeds mutation budget"
     );
@@ -1995,7 +1999,8 @@ bool paged_index::apply_deferred(
     // overlay can be the dirty limit plus the capture that was in flight (J7), so only the arena bounds
     // it, on a writable assembly as on a read-only one.
     const bool replay = source == deferred_source::replay;
-    const std::uint64_t limit = replay ? pages_ : dirty_limit_;
+    const auto request_limit = installing ? std::min(pages_, max_install_nodes) : dirty_limit_;
+    const std::uint64_t limit = replay ? pages_ : request_limit;
     stage_batch batch;
     batch.entries = live_entries_;
     batch.limit = limit;
@@ -2148,6 +2153,7 @@ result<paged_index::index_capture> paged_index::capture(std::uint64_t next_seque
     // Children first: (level, prefix) order visits every level before its parents'.
     for (auto& [key, e] : overlay_)
     {
+        store_.install_.check();
         const auto [level, prefix] = key;
         if (level)
         {

@@ -248,7 +248,7 @@ struct turn_trace
 // from the first placement through retirement, excluding the initial fold.
 void model_turns(const v9_rig& image, unsigned budget, unsigned pages, std::uint64_t arena)
 {
-    check(budget && budget <= 8192 && pages && pages <= (arena ? 1500000U : 500000U), "bad model size");
+    check(budget && budget <= 16384 && pages && pages <= (arena ? 1500000U : 500000U), "bad model size");
     v9_rig rig(image);
     zoned_file_set members{rig.metadata.devices, rig.devices};
     const auto leg = std::make_shared<v9_device>(std::make_shared<v9_media>("log", 4_GiB), rig.metadata.scheduler);
@@ -299,6 +299,7 @@ void model_turns(const v9_rig& image, unsigned budget, unsigned pages, std::uint
     std::uint64_t turns = 0;
     std::uint64_t placed = 0;
     std::uint64_t longest = 0;
+    std::uint64_t peak = 0;
     while (placed < pages)
     {
         if (trace)
@@ -307,6 +308,7 @@ void model_turns(const v9_rig& image, unsigned budget, unsigned pages, std::uint
             rig.metadata.scheduler->trace.clear();
             trace->reset();
         }
+        peak = std::max(peak, fs.stats().occupied_bytes);
         const auto prior = clock->counters().front();
         const auto old = fs.stats().applied;
         const auto at = clock->sync();
@@ -345,6 +347,7 @@ void model_turns(const v9_rig& image, unsigned budget, unsigned pages, std::uint
     const auto io = clock->totals() - before;
     check(placed == pages && (trace || !io.data_reads), "wrong random placement");
     (trace ? std::cerr : std::cout) << "model budget=" << budget << " pages=" << placed << " turns=" << turns
+                                    << " peak_log_bytes=" << peak
                                     << " selections=" << fs.stats().selection_scans - scans
                                     << " model_ms=" << ns / 1000000 << " max_ms=" << longest / 1000000
                                     << " pages_per_second="
@@ -370,7 +373,8 @@ void run(
         model_turns(image, capacity, requests, mode == "trace" ? arena : 0);
         return;
     }
-    const bool first = mode == "first" || mode == "stop";
+    const bool grouped = mode == "group-stop";
+    const bool first = mode == "first" || mode == "stop" || grouped;
     const bool full = mode == "full" || mode == "full-mixed";
     const bool mixed = mode == "mixed" || mode == "full-mixed";
     check(first || full || mixed || mode == "random", "unknown workload");
@@ -378,8 +382,8 @@ void run(
     v9_rig rig(image);
     const byte_buffer chunk(1_MiB);
     zoned_file_set members{rig.metadata.devices, rig.devices};
-    const auto leg =
-        std::make_shared<v9_device>(std::make_shared<v9_media>("log", capacity * 1_MiB), rig.metadata.scheduler);
+    const auto backing = std::make_shared<v9_media>("log", capacity * 1_MiB);
+    const auto leg = std::make_shared<v9_device>(backing, rig.metadata.scheduler);
     write_log::devices logs{leg};
     write_log_fence::bind(members, "files", logs, write_log_fence::mode::single);
     const byte_buffer block(page, 17);
@@ -388,8 +392,15 @@ void run(
         logged_session seed(members, "files", logs, logged_session::mode::writable);
         std::mt19937 rng(seed_value);
         std::vector<bool> used(size / page);
-        // Leave room for the two creates, then start 32 writers.
-        while (full ? seed.stats().free_frames > 2 : seed.stats().dirty_bytes < 1331_MiB)
+        // Each new overwrite needs 25 file slots. At 512-byte log
+        // alignment these can run out before the ring. Leave two
+        // frames and four slots for the two short-name creates.
+        const auto fill = [&]
+        {
+            const auto s = seed.stats();
+            return full ? s.free_frames > 2 && s.free_slots >= 25 + 4 : s.dirty_bytes < 1331_MiB;
+        };
+        while (fill())
         {
             auto slot = rng() % used.size();
             if (!used[slot])
@@ -400,7 +411,7 @@ void run(
         }
         seed.close();
         std::cout << "seed_dirty=" << seed.stats().dirty_bytes << " seed_occupied=" << seed.stats().occupied_bytes
-                  << " free_frames=" << seed.stats().free_frames << '\n'
+                  << " free_frames=" << seed.stats().free_frames << " free_slots=" << seed.stats().free_slots << '\n'
                   << std::flush;
     }
     const auto disks = std::make_shared<timing_model>(4, log_member(true));
@@ -437,22 +448,34 @@ void run(
         start = timer::now();
     };
     cli::logged_mount fs(members, "files", logs, true, 16_MiB, true);
+    fs.allow_fast_close();
     report("mount");
     const auto stream = fs.create("stream", 1, {}).ino;
     const auto buffered = fs.create("buffered", 1, {}).ino;
     // The file index follows the native map and is the final arena.
     // Count a single replica of each 4 KiB tree page.
+    std::promise<void> cold;
+    std::atomic<bool> started = false;
+    std::atomic<std::uint64_t> written = 0;
     std::uint64_t tree_pages = 0;
     rig.metadata.simulated.front()->observe_write = [&](auto at, auto bytes)
     {
         if (at >= arena)
         {
             tree_pages += bytes / page;
+            if (grouped && written > 16_MiB && !started.exchange(true))
+            {
+                cold.set_value();
+            }
         }
     };
-    std::promise<void> cold;
-    std::atomic<bool> started = false;
-    if (first)
+    if (grouped)
+    {
+        // Stop at the CoW writes of the first large installation,
+        // after the short startup turn. Count data on one member.
+        rig.simulated.front()->data.observe_write = [&](auto, auto n) { written += n; };
+    }
+    else if (first)
     {
         for (auto& disk : rig.simulated)
         {
@@ -486,8 +509,7 @@ void run(
     double maximum = 0;
     if (first)
     {
-        // Start inside an install, during verification of the new pack.
-        check(cold.get_future().wait_for(std::chrono::seconds(10)) == std::future_status::ready, "no pack readback");
+        check(cold.get_future().wait_for(std::chrono::seconds(20)) == std::future_status::ready, "no pack I/O");
         if (mode == "first")
         {
             auto one = std::async(std::launch::async, [&] { return write(stream, 0, chunk); });
@@ -576,6 +598,32 @@ void run(
               << " busy_ms=" << totals.busy_ns / 1000000 << " flush=" << totals.flushes << " fua=" << totals.fua_writes
               << '\n';
     check(!totals.data_reads, "installation read old data");
+    if (grouped)
+    {
+        // Lose volatile media and time a new reader through replay of
+        // the acknowledged suffix. Include the log scan and cold open.
+        auto cold_rig = rig.fork(power_cut_policy::drop_all, seed_value);
+        const auto medium = std::make_shared<v9_media>(*backing);
+        leg->cut_into(*medium, power_cut_policy::drop_all, seed_value);
+        const write_log::devices survivors{std::make_shared<v9_device>(medium, cold_rig.metadata.scheduler)};
+        const zoned_file_set cold_members{cold_rig.metadata.devices, cold_rig.devices};
+        const auto reopen = timer::now();
+        const logged_session replay(cold_members, "files", survivors, logged_session::mode::read_only);
+        std::cout << "reopen_ms=" << elapsed(reopen) << " dirty_bytes=" << replay.stats().dirty_bytes << '\n';
+        const auto stats = replay.stats();
+        // Certification can win the race. Every image must then be
+        // accounted for by the new base or by the surviving suffix.
+        check(stats.applied * page + stats.dirty_bytes == 1331_MiB, "lost dirty group");
+        std::mt19937 rng(seed_value);
+        for (unsigned i = 0; i < 32768; ++i)
+        {
+            const auto offset = rng() % (size / page) * page;
+            if (!(i % 256))
+            {
+                check(replay.read(2, offset, page) == block, "wrong grouped bytes after shutdown");
+            }
+        }
+    }
     check(unmount < 1000, "slow unmount");
     check(maximum < (first ? 200 : 1000), "request stalled");
     if (first)

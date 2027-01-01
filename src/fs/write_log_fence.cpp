@@ -11,7 +11,7 @@ namespace tau::shora
 namespace
 {
 namespace wl = write_log;
-namespace codec = wl::format_v2;
+namespace codec = wl::format_v3;
 
 // The same interrupted format must regenerate the same bytes, even if
 // neither head survived. The store incarnation is random and the sequence
@@ -31,7 +31,7 @@ wl::binding configuration(
     config.volume = volume;
     config.legs = logs[1] || lost_bytes ? 2 : 1;
     encoder e;
-    e.string("shoraFS-inline-log-v2");
+    e.string("shoraFS-inline-log-v3");
     e.string(store.incarnation());
     e.u64(base);
     e.u64(store.membership_epoch());
@@ -93,6 +93,7 @@ byte_buffer manifest(std::uint64_t base, const wl::binding& config)
 {
     encoder e;
     e.u64(base);
+    e.u32(3); // Binding version. A certified range can now span 64 MiB.
     e.u32(config.alignment);
     e.string(config.volume);
     e.blob(config.geometry);
@@ -104,15 +105,16 @@ byte_buffer manifest(std::uint64_t base, const wl::binding& config)
     return std::move(e.bytes);
 }
 
-// Version 1 stored a volume length (at most 256) here. The chosen
-// alignment belongs to the set, even when its stricter leg is absent.
+// The alignment belongs to the set, even when its stricter leg is absent.
+// Version 2 put the alignment directly after the base sequence.
 std::uint32_t bound_alignment(decoder& d)
 {
+    require(d.u32() == 3, errc::unsupported, "unsupported write log binding (expected version 3)");
     const auto alignment = d.u32();
     require(
         alignment == wl::sector_bytes || alignment == wl::block_bytes,
         errc::unsupported,
-        "unsupported write log binding (expected version 2)"
+        "bad write log alignment"
     );
     return alignment;
 }

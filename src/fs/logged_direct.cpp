@@ -128,6 +128,13 @@ void logged_session::state::plan_direct(transaction& tx, std::span<const std::ui
     {
         throw append_retry("native log barrier in progress");
     }
+    if (grouped && speculative)
+    {
+        // Do not make a new stream wait for a large private tree edit.
+        // The installer will retry at the ordinary width before publishing.
+        group_stop.request_stop();
+        throw append_retry("direct append behind grouped trial");
+    }
     auto at = aligned(tx.offset + page - 1);
     const auto end = aligned(tx.offset + tx.length);
     // H may be many turns short of the oldest reference. Spread the

@@ -5,6 +5,7 @@
 #include <tau/shora/raid/layout.hpp>
 
 #include <map>
+#include <stop_token>
 
 namespace tau::shora
 {
@@ -196,6 +197,30 @@ private:
     friend class paged_index;
     friend class stripe_array;
     friend class write_log_fence;
+    friend class logged_session;
+    friend class shora_fs;
+
+    // Exclusively leased, checkpoint-only installation. The shutdown
+    // signal is checked only between synchronous operations. An interrupted
+    // publisher is discarded, never resumed or closed with pending state.
+    struct interrupted
+    {
+    };
+
+    struct installation
+    {
+        const class paged_index* file = nullptr;
+        std::stop_token stop{};
+
+        void check() const
+        {
+            if (stop.stop_requested())
+            {
+                throw interrupted{};
+            }
+        }
+    } install_;
+
     // Sorted, unique slots in an auxiliary arena. An empty span means
     // the run failed or was short. The owner verifies and retries by page.
     using page_reader = std::function<void(std::size_t, std::uint32_t, std::span<const std::uint8_t>)>;

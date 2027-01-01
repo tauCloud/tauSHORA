@@ -4,6 +4,8 @@
 #include "../support/v9.hpp"
 
 #include <future>
+#include <numeric>
+#include <random>
 
 namespace tau::shora::test
 {
@@ -22,14 +24,14 @@ struct installation
     write_log::binding binding;
     std::uint64_t arena;
 
-    explicit installation(raid_layout layout, std::uint32_t unit = 64_KiB)
-        : rig({layout, 4}, 7, 128_MiB, {4096, 4096, 4096, 0, 0})
+    explicit installation(raid_layout layout, std::uint32_t unit = 64_KiB, bool groups = false)
+        : rig({layout, 4}, 7, groups ? 512_MiB : 128_MiB, {4096, 4096, 4096, 0, 0})
     {
         {
             auto array = rig.create(5, unit);
             array->create_volume("vol", 5);
             arena = array->metadata_bytes();
-            shora_fs fs(*array, "vol", shora_fs::mode::format, 12288, 3);
+            shora_fs fs(*array, "vol", shora_fs::mode::format, groups ? 49152 : 12288, 3);
             fs.create("file");
             fs.sync();
         }
@@ -93,10 +95,18 @@ void verify(const logged_session& fs, unsigned pages, unsigned pass, unsigned ch
     }
 }
 
-void step(logged_session& fs, unsigned count)
+void step(logged_session& fs, unsigned count, bool group = false)
 {
     std::mutex mutex;
     std::unique_lock guard(mutex);
+    if (group)
+    {
+        fs.enable_pipeline(mutex, io::backend::inline_only);
+        while (fs.remap_pending())
+        {
+            fs.background_step(guard, count, true);
+        }
+    }
     const auto result = fs.background_step(guard, fs.background_budget(), count != large);
     check(result.pages == count && result.edits == 1 && result.appends == 1 && !result.carried, "short large turn");
     check(fs.stats().applied == fs.stats().visible && !fs.stats().reserved_pages, "incomplete retirement");
@@ -140,6 +150,242 @@ void scattered_paths()
         replay.read(2, page, page) == byte_buffer(page) && replay.read(2, 1537 * page, page) == patch,
         "lost sparse edits"
     );
+}
+
+// Reads between writes log access times. They must neither split a
+// group nor get lost, also on a second inode and after a crash.
+void grouped_attributes()
+{
+    constexpr unsigned count = 5120;
+    const installation disk(raid_layout::raid10, 64_KiB, true);
+    std::optional<logged_session::file> last;
+    {
+        std::mutex mutex;
+        logged_session fs(disk.members(), "vol", disk.logs(), mode::writable);
+        const byte_buffer chunk(1_MiB, 29);
+        for (unsigned i = 0; i < 32; ++i)
+        {
+            fs.append(2, chunk);
+        }
+        const auto other = fs.create("other").ino;
+        fs.drain();
+        fs.enable_pipeline(mutex, io::backend::inline_only);
+        std::unique_lock guard(mutex);
+        while (fs.remap_pending())
+        {
+            fs.background_step(guard, count, true);
+        }
+        for (unsigned i = 0; i < count; ++i)
+        {
+            fs.write(2, i * 7919ULL % 8192 * page, byte_buffer(page, static_cast<std::uint8_t>(1 + i % 251)));
+            if (i % 100 == 50)
+            {
+                const auto before = fs.stats().visible;
+                fs.touch_access(2);
+                check(fs.stats().visible == before + 1, "no access time logged");
+            }
+            if (i % 1000 == 500)
+            {
+                shora_fs::attribute_change change{};
+                change.mode = 0600U + i / 1000;
+                fs.set_attributes(other, change);
+            }
+        }
+        fs.sync();
+        const auto result = fs.background_step(guard, fs.background_budget(), true);
+        check(result.pages == count && result.edits == 1, "attributes split a group");
+        check(fs.stats().applied == fs.stats().visible, "attribute edits left behind");
+        last = *fs.stat(2);
+        check(last->attrs.atime_ns > 0 && (fs.stat(other)->attrs.mode & 0777U) == 0604, "lost attributes");
+    }
+    logged_session fs(disk.members(), "vol", disk.logs(), mode::writable);
+    check(fs.stat(2)->attrs == last->attrs, "lost grouped access time");
+    for (unsigned i = 0; i < count; ++i)
+    {
+        check(
+            fs.read(2, i * 7919ULL % 8192 * page, page) == byte_buffer(page, static_cast<std::uint8_t>(1 + i % 251)),
+            "lost page beside an attribute edit"
+        );
+    }
+    fs.audit();
+}
+
+// The last non-reserve zone has room for 8,192 pages. Charge all
+// but 512 so racing writers cannot fund another whole group.
+void grouped_pressure()
+{
+    const installation disk(raid_layout::raid10, 64_KiB, true);
+    std::mutex mutex;
+    logged_session fs(disk.members(), "vol", disk.logs(), mode::writable);
+    const byte_buffer chunk(1_MiB, 29);
+    for (unsigned i = 0; i < 96; ++i)
+    {
+        fs.append(2, chunk);
+    }
+    fs.drain();
+    fs.enable_pipeline(mutex, io::backend::inline_only);
+    std::unique_lock guard(mutex);
+    constexpr unsigned spare = 512;
+    scatter(fs, large - spare, 1);
+    check(fs.stats().free_pages == spare, "wrong group headroom");
+    const auto step = fs.background_step(guard, fs.background_budget(), true);
+    check(step.pages == 4096 + spare && step.edits == 1, "group ignored racing write budget");
+    fs.drain();
+    fs.audit();
+}
+
+// Model a random permutation plus replacements and partial writes over
+// a dense base. Interrupt before publication, after native submission
+// and during the checkpoint. Keep the same byte oracle for every restart.
+void grouped_replay(raid_layout layout)
+{
+    constexpr std::size_t count = 5120;
+    const auto size = layout == raid_layout::raid5 ? 48_MiB : 32_MiB;
+    const installation seed(layout, 64_KiB, true);
+    {
+        logged_session fs(seed.members(), "vol", seed.logs(), mode::writable);
+        const byte_buffer chunk(1_MiB, 29);
+        for (unsigned i = 0; i < size / chunk.size(); ++i)
+        {
+            fs.append(2, chunk);
+        }
+        fs.drain();
+    }
+    std::mt19937 rng(7159); // NOLINT(bugprone-random-generator-seed) Reproducible recovery trace.
+    for (unsigned phase = 0; phase < 7; ++phase)
+    {
+        const installation disk(seed, policy::drop_all);
+        byte_buffer expected(size, 29);
+        std::vector<unsigned> order(large);
+        std::iota(order.begin(), order.end(), 0U);
+        std::shuffle(order.begin(), order.end(), rng);
+        {
+            std::mutex mutex;
+            logged_session fs(disk.members(), "vol", disk.logs(), mode::writable);
+            fs.enable_pipeline(mutex, io::backend::inline_only);
+            std::unique_lock guard(mutex);
+            while (fs.remap_pending())
+            {
+                fs.background_step(guard, count, true);
+            }
+            const auto put = [&](std::size_t at, std::size_t n)
+            {
+                const byte_buffer bytes(n, static_cast<std::uint8_t>(rng()));
+                fs.write(2, at, bytes);
+                std::ranges::copy(bytes, std::span(expected).subspan(at).begin());
+            };
+            for (auto pos : std::span(order).first(count))
+            {
+                put(pos * page, page);
+            }
+            fs.sync();
+            std::stop_source stop;
+            if (!phase)
+            {
+                stop.request_stop();
+            }
+            if (phase == 1)
+            {
+                disk.legs.front()->before_read = [&](auto, auto)
+                {
+                    if (!stop.stop_requested())
+                    {
+                        // Close must commit this overlapping suffix even
+                        // if the installer never reaches certification.
+                        const std::scoped_lock lock(mutex);
+                        put(order.front() * page + 5, 123);
+                        stop.request_stop();
+                    }
+                };
+            }
+            if (phase == 2)
+            {
+                disk.rig.metadata.simulated.front()->observe_write = [&](auto at, auto)
+                {
+                    if (at >= disk.arena)
+                    {
+                        stop.request_stop();
+                    }
+                };
+            }
+            bool refused = false;
+            if (phase == 4)
+            {
+                disk.legs.front()->before_read = [&](auto, auto)
+                {
+                    if (!refused)
+                    {
+                        const std::scoped_lock lock(mutex);
+                        try
+                        {
+                            put(0, 1_MiB);
+                        }
+                        catch (const logged_session::append_retry&)
+                        {
+                            refused = true;
+                        }
+                    }
+                };
+            }
+            if (phase == 5)
+            {
+                disk.rig.simulated.front()->data.before_read = [&](auto, auto)
+                {
+                    if (!stop.stop_requested())
+                    {
+                        const std::scoped_lock lock(mutex);
+                        put(0, 1_MiB);
+                        check(fs.stats().queued_pages == 256, "no queued dependency");
+                        put(0, page);
+                        stop.request_stop();
+                    }
+                };
+            }
+            if (phase == 6)
+            {
+                // The certificate is durable. Recovery must verify the
+                // whole range again before either lagging floor moves.
+                disk.rig.simulated.front()->data.before_read = [&](auto, auto) { stop.request_stop(); };
+            }
+            const auto result = fs.background_step(guard, count, true, {}, stop.get_token());
+            disk.legs.front()->before_read = {};
+            disk.rig.simulated.front()->data.before_read = {};
+            disk.rig.metadata.simulated.front()->observe_write = {};
+            check(result.stopped == (phase < 3 || phase == 6), "missed group shutdown");
+            if (phase == 4)
+            {
+                check(refused && result.edits == 1 && result.pages <= 2560, "direct waiter behind a large group");
+                put(0, 1_MiB);
+                fs.sync();
+            }
+            else if (phase == 5)
+            {
+                check(result.pages == count && stop.stop_requested(), "abandoned a promised LBA");
+                fs.sync();
+            }
+            else if (!result.stopped)
+            {
+                check(result.pages == count && result.edits == 1, "split grouped overwrite");
+                for (unsigned i = 0; i < 128; ++i)
+                {
+                    put(order[rng() % count] * page + rng() % 32, 33 + rng() % (page - 64));
+                }
+                fs.sync();
+            }
+        }
+        const installation cold(disk, policy::random_subset, rng());
+        {
+            auto legs = cold.logs();
+            legs[phase % 2].reset();
+            const logged_session degraded(cold.members(), "vol", legs, mode::read_only, 4_GiB);
+            check(degraded.read(2, 0, expected.size()) == expected, "lost grouped bytes on survivor");
+        }
+        logged_session recovered(cold.members(), "vol", cold.logs(), mode::writable);
+        check(recovered.read(2, 0, expected.size()) == expected, "lost grouped bytes on restart");
+        recovered.drain();
+        recovered.audit();
+        check(recovered.read(2, 0, expected.size()) == expected, "lost grouped bytes on drain");
+    }
 }
 
 // A preceding native reference changes what a sync can acknowledge.
@@ -478,6 +724,8 @@ void logged_install_tests()
         return;
     }
     scattered_paths();
+    grouped_pressure();
+    grouped_attributes();
     held_flush();
     renewed_flush();
     held_readback();
@@ -570,6 +818,7 @@ enum class shape
     singletons,
     moved,
     slices,
+    grouped,
     fragmented
 };
 
@@ -577,7 +826,12 @@ void install_cuts(unsigned layout, shape tree)
 {
     constexpr std::array layouts{raid_layout::raid10, raid_layout::raid5, raid_layout::raid6};
     const bool slices = tree == shape::slices || tree == shape::fragmented;
-    const unsigned count = tree == shape::moved ? 928 : tree == shape::fragmented ? 2 : slices ? 64 : 2048;
+    const bool group = tree == shape::grouped;
+    const unsigned count = group                       ? 4097
+                           : tree == shape::moved      ? 928
+                           : tree == shape::fragmented ? 2
+                           : slices                    ? 64
+                                                       : 2048;
     const unsigned seed = tree == shape::moved ? 1024 : count;
     byte_buffer expected;
     if (slices)
@@ -595,7 +849,7 @@ void install_cuts(unsigned layout, shape tree)
             verify(fs, seed, 1, count);
         }
     };
-    const installation base(layouts.at(layout));
+    const installation base(layouts.at(layout), 64_KiB, group);
     {
         logged_session fs(base.members(), "vol", base.logs(), mode::writable);
         if (slices)
@@ -620,6 +874,12 @@ void install_cuts(unsigned layout, shape tree)
                 std::ranges::fill(std::span(expected).subspan(2ULL * i * page, page), static_cast<std::uint8_t>(2 + i));
             }
         }
+        else if (group)
+        {
+            // One image past the old pack size, including a partial stripe.
+            fs.truncate(2, (2ULL * count - 1) * page);
+            fs.drain();
+        }
         else
         {
             scatter(fs, seed, 0);
@@ -643,7 +903,7 @@ void install_cuts(unsigned layout, shape tree)
                 bytes += size;
             }
         };
-        step(fs, count);
+        step(fs, count, group);
         member.observe_write = {};
         if (tree == shape::moved)
         {
@@ -671,7 +931,7 @@ void install_cuts(unsigned layout, shape tree)
             try
             {
                 logged_session fs(live.members(), "vol", live.logs(), mode::writable);
-                step(fs, count);
+                step(fs, count, group);
                 check(false, "missed large install cut");
             }
             catch (const power_cut_event&)
@@ -706,6 +966,9 @@ void logged_install_cuts(unsigned layout)
 {
     if (!per_request_durability)
     {
+        constexpr std::array layouts{raid_layout::raid10, raid_layout::raid5, raid_layout::raid6};
+        grouped_replay(layouts.at(layout));
+        install_cuts(layout, shape::grouped);
         install_cuts(layout, shape::slices);
         install_cuts(layout, shape::fragmented);
         install_cuts(layout, shape::moved);

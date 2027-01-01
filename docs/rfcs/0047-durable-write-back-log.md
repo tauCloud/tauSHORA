@@ -6,6 +6,9 @@ are implemented. [Inline replay](#inline-replay-stage-3-subset) and
 [Format 3 mount](#mounted-service). [Large writes](#large-writes) use
 native appends and logged extent references. Dirty pins and leg
 replacement remain proposals. No hardware qualification.
+[RFC 0052](0052-shorafs-grouped-installation.md) supersedes the
+version 2 log, fence and context numbers and extends the mounted
+edit limits for full-page overwrites.
 Sizes, limits, timings and gates below are design choices
 or unmeasured targets. Source references are relative to the repository at
 `506a0f8`.

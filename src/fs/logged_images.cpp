@@ -36,7 +36,7 @@ void logged_session::state::fetch(std::span<const dirty* const> batch) const
         }
         try
         {
-            const auto bytes = wl::format_v2::read_exact(*log, wl::format_v2::physical(config, first), length);
+            const auto bytes = wl::format_v3::read_exact(*log, wl::format_v3::physical(config, first), length);
             for (const auto* value : batch)
             {
                 const auto& ref = std::get<location>(value->data);

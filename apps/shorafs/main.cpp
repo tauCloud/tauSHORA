@@ -2547,6 +2547,10 @@ int main(int argc, char** argv)
             // A log sync may arrive behind the very first cold read.
             // Drop the guard for that miss too, even at depth one.
             frontend.parallel_reads = can_overlap && !no_parallel;
+            if (!drain_log)
+            {
+                fs.allow_fast_close();
+            }
             serve(fs, nullptr, argv[2], argv[3], frontend, physical);
             fs.finish(drain_log);
             begin_report(frontend, options);

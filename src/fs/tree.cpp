@@ -1551,7 +1551,8 @@ std::uint32_t shora_fs::logged_tree(
     if (pages.size() > 1)
     {
         tree.original.emplace();
-        tree.original_limit = paged_index::max_deferred_changes;
+        tree.original_limit =
+            array_.store_.install_.file ? paged_index::max_install_changes : paged_index::max_deferred_changes;
         prior.original.emplace();
     }
     auto head = item.tree_root;
@@ -1693,6 +1694,7 @@ std::uint32_t shora_fs::logged_tree(
     };
     for (const auto& [start, stop] : cuts)
     {
+        array_.store_.install_.check();
         if (start >= clip)
         {
             break;
@@ -1757,6 +1759,7 @@ std::uint32_t shora_fs::logged_tree(
     }
     for (const auto& run : std::span(added).subspan(begin))
     {
+        array_.store_.install_.check();
         head = tree.insert(head, run);
     }
     added.insert(added.end(), replacements.begin(), replacements.end());
@@ -1904,6 +1907,7 @@ void shora_fs::check_logged_tree(
         {
             return {tree.height(slot), counts_->get(slot)};
         }
+        array_.store_.install_.check();
         require(depth < max_height && !item.info.directory, errc::corrupt, "invalid logged tree");
         const auto run = tree.get(slot);
         require(run.offset >= first && run.end() <= end, errc::corrupt, "invalid logged interval");

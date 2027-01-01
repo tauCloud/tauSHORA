@@ -294,6 +294,11 @@ void logged_mount::sync()
 
 void logged_mount::finish(bool drain)
 {
+    if (stopped_)
+    {
+        require(!drain, errc::invalid, "interrupted log installation cannot drain");
+        return;
+    }
     require_live();
     if (writable_)
     {
@@ -576,7 +581,15 @@ void log_maintenance::run(std::stop_token stop)
             {
                 budget = std::min<std::size_t>(budget, 1024);
             }
-            const auto result = fs_.session_.background_step(lock, budget, waiting_ != 0);
+            const auto result =
+                fs_.session_
+                    .background_step(lock, budget, waiting_ != 0, {}, fs_.interruptible_ ? stop : std::stop_token{});
+            if (result.stopped)
+            {
+                fs_.serving_ = false;
+                fs_.stopped_ = true;
+                return;
+            }
             trace_wait("done");
             const auto frames = fs_.session_.stats().applied - started_;
             if (result.edits && frames)

@@ -130,7 +130,7 @@ public:
     {
         std::uint64_t edits = 0, appends = 0, pages = 0;
         std::uint64_t carried = 0;
-        bool remap = false;
+        bool remap = false, stopped = false;
         // Non-root overlay keys rewound and live inodes rebased by a step.
         std::uint64_t rewound = 0, rebased = 0;
         // File index keys submitted and the largest refused trial.
@@ -148,11 +148,15 @@ public:
     // turn can advance one native read repair step. Commit on a selected
     // install, a remap or expiry of the pending group. The optional
     // scheduler runs without the guard between retirement slices.
+    // Signal shutdown only after the final request, for a non-draining
+    // close. A stopped result has committed the log and discarded the
+    // installation. Only statistics and destruction are then allowed.
     drain_result background_step(
         std::unique_lock<std::mutex>& guard,
         std::size_t max_pages = batch_pages,
         bool force = false,
-        const std::function<void()>& between_slices = {}
+        const std::function<void()>& between_slices = {},
+        std::stop_token shutdown = {}
     );
 
     // Commit the visible cut and install it in verified native batches.

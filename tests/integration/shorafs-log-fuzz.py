@@ -14,8 +14,10 @@ import json
 import os
 from pathlib import Path
 from random import Random
+import select
 import shutil
 import signal
+import socket
 import stat
 from struct import pack, unpack_from
 import subprocess
@@ -38,12 +40,15 @@ class Skip(Exception):
 class Daemon:
     """The real request loop over pipes. A thread collects replies, so large batches cannot deadlock."""
 
-    def __init__(self, binary, members, options, delay=0):
+    def __init__(self, binary, members, options, delay=0, gate=None):
         self.log = tempfile.TemporaryFile()
+        env = dict(os.environ, SHORAFS_TEST_DELAY=str(delay))
+        if gate:
+            env.update(SHORAFS_TEST_BARRIER=str(gate[0]), SHORAFS_TEST_SOCKET=str(gate[1]))
         self.proc = subprocess.Popen(
             [binary / "shorafs_dispatch", "mount", "files", "-", *options, *members],
             stdin=subprocess.PIPE, stdout=subprocess.PIPE, stderr=self.log,
-            env=dict(os.environ, SHORAFS_TEST_DELAY=str(delay)))
+            env=env, pass_fds=(gate[1],) if gate else ())
         self.seq, self.replies, self.ended, self.killed = 0, {}, False, False
         self.ready = Condition()
         self.reader = Thread(target=self.collect, daemon=True)
@@ -227,11 +232,13 @@ class Run:
         self.count = dict(requests=0, no_space=0, kills=0, partial=0, detaches=0, lost=0, fullest=0)
         cli = binary / "shora"
         for path in self.members:
-            self.command(cli, "native-member-create", path, setup["zone_mib"], 16, 64, 4096)
+            self.command(cli, "native-member-create", path, setup["zone_mib"], 16,
+                         512 if setup.get("grouped") else 64, 4096)
         self.command(cli, "native-array-create", setup["layout"], "test", setup["bands"], "--format", 9,
                      "--stripe-unit-kib", setup["unit"], *self.members)
         self.command(cli, "native-volume-create", "files", setup["zones"], *self.members)
-        self.command(binary / "shorafs", "mkfs", "files", "--format", 3, "--metadata-pages", 1024, *self.members)
+        self.command(binary / "shorafs", "mkfs", "files", "--format", 3, "--metadata-pages",
+                     49152 if setup.get("grouped") else 1024, *self.members)
         self.logs, self.daemon = [], None
         self.bind()
         # After a kill `base` must survive, plus the acknowledged
@@ -239,7 +246,9 @@ class Run:
         # of edits and the tree after it (None if a kill cut it short).
         self.tree, self.base, self.steps, self.owed = {}, {}, [], []
         self.inodes, self.handles, self.orphans = {"": 1}, {}, []
-        self.start(())
+        # Start the installation probe on a stable file. A racing
+        # create or truncate can otherwise take its own counted turn.
+        self.start(["--drain-log"] if setup.get("grouped") else ())
 
     def command(self, *args, fail=False):
         done = subprocess.run(list(map(str, args)), stdout=subprocess.DEVNULL, stderr=subprocess.PIPE, timeout=120)
@@ -251,9 +260,9 @@ class Run:
         self.logs = bind_log(self.binary / "shora", self.members, 3, True,
                              size=self.setup["log"], legs=self.setup["legs"], log_block=self.setup.get("log_block", 4096))
 
-    def start(self, extra):
+    def start(self, extra, gate=None):
         self.daemon = Daemon(self.binary, self.members, [*self.logs, *self.setup["options"], *extra],
-                             self.setup.get("delay", 0))
+                             self.setup.get("delay", 0), gate)
 
     # -- requests ---------------------------------------------------------
     def issue(self, op):
@@ -520,10 +529,77 @@ class Run:
     def settle(self):
         self.base, self.steps, self.owed = self.tree, [], []
 
+    def grouped(self, seed):
+        """Hold one member to build a backlog, then race the next group with a kill."""
+        rng = Random(seed)
+        path = "/group"
+        self.batch([dict(op="create", path=path, mode=0o600)])
+        self.batch([dict(op="truncate", path=path, size=8192*PAGE)])
+        self.daemon.close()
+        self.settle()
+        gate = self.root / "gate"
+        parent, child = socket.socketpair()
+        with parent, child:
+            self.start((), (gate, child.fileno()))
+            self.reopen()
+            parent.settimeout(30)
+            ino, fh = self.inodes[path], self.handles[path]
+            gate.symlink_to(self.members[0])
+            for phase in range(2):
+                # The edits commute. Keep only the synced tree instead of
+                # one 32 MiB snapshot for each of the 7,168 requests.
+                mode, data = self.tree[path]
+                expected = bytearray(data)
+                pending = []
+                for pos in rng.sample(range(8192), 7168):
+                    op = dict(op="write", path=path, at=pos*PAGE, size=PAGE, seed=rng.getrandbits(32))
+                    pending.append((op, self.issue(op)))
+                    expected[pos*PAGE:(pos+1)*PAGE] = content(op, PAGE)
+                for op, seq in pending:
+                    require(self.check_reply(op, *self.daemon.wait(seq), ()), "grouped write refused")
+                self.count["requests"] += len(pending)
+                self.daemon.call(20, ino, pack("QII", fh, 0, 0))
+                self.tree = {**self.tree, path: (mode, bytes(expected))}
+                self.settle()
+                if phase:
+                    require(parent.recv(1) == b"B", "no placement")
+                    gate.unlink()
+                    os.write(parent.fileno(), b"R")
+                    time.sleep(rng.uniform(0, .2))
+                    self.daemon.kill()
+                    self.count["kills"] += 1
+                    break
+                # Sample fs_control v2 at every member barrier. A short
+                # tail can retire before an ordinary polling loop sees
+                # the group. Edits without pages can share a sample, so
+                # require one with more than 16 MiB per batch.
+                size = 232
+                cmd = (3 << 30) | (size << 16) | (ord("S") << 8) | 0xb4
+                control = pack("IIQQ", 2, 0, 0, 2**64 - 1).ljust(size, b"\0")
+                deadline = time.monotonic() + 60
+                seen = placed = 0
+                while True:
+                    held = select.select([parent], [], [], .05)[0]
+                    reply = self.daemon.call(39, ino, pack("QIIQII", fh, 0, cmd, 0, size, size) + control)
+                    dirty, _, _, _, _, batches, pages = unpack_from("7Q", reply, 16 + 152)
+                    if held:
+                        require(parent.recv(1) == b"B", "no member barrier")
+                        os.write(parent.fileno(), b"R")
+                    if pages - placed > 4096*(batches - seen):
+                        break
+                    seen, placed = batches, pages
+                    require(pages < len(pending) and time.monotonic() < deadline,
+                            ("no large installation", dirty, batches, pages))
+        self.start(())
+        self.reopen()
+        self.count["grouped"] = 1
+
     def run(self, event):
         self.trace.append(event)
         kind = event["event"]
-        if kind == "batch":
+        if kind == "grouped":
+            self.grouped(event["seed"])
+        elif kind == "batch":
             self.batch(event["ops"], event.get("kill"))
             if event.get("kill") is not None:
                 self.start(event["mount"])
@@ -791,12 +867,20 @@ def execute(binary, setup, events, name):
             return text, run.trace if run else [], run.count if run else {}
 
 
-def fuzz(binary, seed, steps, deadline, out, log_block):
+def fuzz(binary, seed, steps, deadline, out, log_block, grouped):
     rng = Random(seed)
     setup = configure(rng)
+    if grouped:
+        setup.update(grouped=True, layout=("raid6", "raid10", "raid5")[seed % 3], unit=64, zone_mib=32,
+                     log=512 << 20, zones=10, fill=False, delay=0, options=["--workers", "8"])
     setup["log_block"] = log_block or (512 if seed % 2 else 4096)
 
     def events(run):
+        if grouped:
+            yield dict(event="grouped", seed=seed)
+            yield dict(event="detach")
+            yield dict(event="batch", ops=[dict(op="unlink", path="/group")])
+            yield dict(event="release")
         generator = Generator(rng, run)
         for _ in range(steps):
             if time.monotonic() > deadline:
@@ -841,6 +925,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("bindir", type=Path)
     parser.add_argument("--seed", type=int, default=1)
+    parser.add_argument("--grouped", action="store_true", help="start with two random groups and a kill")
     parser.add_argument("--runs", type=int, default=6)
     parser.add_argument("--log-block", type=int, choices=(512, 4096), help="default alternates by seed")
     parser.add_argument("--steps", type=int, default=400)
@@ -864,7 +949,8 @@ def main():
     total, failed, done = {}, 0, 0
     blocks = set()
     with ThreadPoolExecutor(args.jobs) as pool:
-        jobs = [pool.submit(lambda s: time.monotonic() < deadline and fuzz(binary, s, args.steps, deadline, args.out, args.log_block), s)
+        jobs = [pool.submit(lambda s: time.monotonic() < deadline and fuzz(
+            binary, s, args.steps, deadline, args.out, args.log_block, args.grouped), s)
                 for s in range(args.seed, args.seed + args.runs)]
         for job in as_completed(jobs):
             if not job.result():

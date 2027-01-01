@@ -16,7 +16,7 @@ namespace
 {
 constexpr std::uint8_t regular = 1, folder = 2, continuation = 3, mapping = 4, attribute = 7;
 // Format 3 with log anchors, only while a write log is bound.
-constexpr std::uint32_t logged_context = 5;
+constexpr std::uint32_t logged_context = 6;
 } // namespace
 
 shora_fs::shora_fs(
@@ -526,7 +526,9 @@ void shora_fs::edit::publish(std::span<const append> plan, bool append_group)
     {
         throw staging::edit_too_wide{};
     }
-    require(changes.size() <= paged_index::max_deferred_changes, errc::no_space, "extent edit exceeds journal budget");
+    const auto limit =
+        fs.array_.store_.install_.file ? paged_index::max_install_changes : paged_index::max_deferred_changes;
+    require(changes.size() <= limit, errc::no_space, "extent edit exceeds publication budget");
     fs.free_.prepare(high);
     auto context = fs.context(
         version,

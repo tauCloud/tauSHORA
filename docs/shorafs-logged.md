@@ -36,8 +36,10 @@ All legs and anchors must pass before head repair. Mount took 116
 member commands and read 2,794,049,536 log bytes.
 
 Random jobs use 32 writers. Mixed jobs add a 1 MiB append 10 ms
-after each previous append completes. The full cases leave two frame
-credits for the two creates. Unmount includes the worker join, final
+after each previous append completes. The full cases reserve two
+frames and four file slots for the two creates. With 512-byte log
+alignment file slots run out first at 4 GiB. The older runs below
+filled the ring. Unmount includes the worker join, final
 sync and close. One run on a shared host. Times in ms are maxima
 for requests, elapsed for shutdown.
 
@@ -166,11 +168,9 @@ without simulating a larger transaction. The old turns give 5.31,
 three old turns. Even 8,192 would average 28,457 file pages,
 over twice the dirty budget and about 111 MiB per replica before
 verification. Revised turns give 3.70, 2.99, 1.61 and 0.98 at mean
-group sizes of 2,571, 7,713, 33,400 and 65,422. The mounted pack
-holds 16 MiB and the native ticket at most 32 MiB. One checkpoint
-records one pack ending at the zone write pointer. Larger groups
-would need recovery coverage across
-packs, a larger overlay and a longer worker join.
+group sizes of 2,571, 7,713, 33,400 and 65,422. At `c6397cc` the
+mounted pack held 16 MiB and the native ticket at most 32 MiB.
+One checkpoint recorded one pack ending at the zone write pointer.
 
 Keep the FIFO cut. Replay already sorts by inode and offset. Skipping
 an older live image pins the floor or needs a durable forward copy.
@@ -198,6 +198,99 @@ runs. In four threaded `first` trials per build the median buffered
 Run `python3 tests/integration/shorafs-log-stream.py BINDIR --mib 32768 --rewrite 32768 --fragmented`
 for 32 writers, concurrent O_DSYNC samples,
 a full rewrite at depth 16, shutdown timing and a read-only remount.
+
+### Grouped installation
+
+[RFC 0052](rfcs/0052-shorafs-grouped-installation.md) keeps the
+images through one larger checkpoint. Run the trace above at
+`c6397cc` and `shora_fs_log_stalls trace 16384 1200128` now.
+The input, refill and member model are identical. Bytes include
+data and metadata per user page on member zero.
+
+| Budget | Turns | Pages/s | Index pages/page | Bytes written | Bytes read | Max ms |
+|---:|---:|---:|---:|---:|---:|---:|
+| 4,096 | 478 | 5,339 | 3.32 | 15,645 | 15,643 | 723 |
+| 16,384 | 76 | 12,033 | 1.78 | 9,343 | 9,342 | 1,782 |
+
+All 73 full groups fit. The largest edit had 209,800 keys.
+Peak file plus checksum output was 41,795 pages. Writes per
+member fell from 17.49 to 10.44 GiB. Modeled retirement rose
+2.25× overall and from 4,974 to 9,976 pages/s over the last
+593,920 pages. In the final 151,552 pages it rose from 4,875 to
+9,062 pages/s with 3.84 and 2.53 index pages per overwrite.
+The model excludes CPU, log service and contention. It does
+not predict five-minute mounted IOPS.
+
+After this trace we capped the extra pages by free overwrite credits.
+The trace had at most 80,592 file leaves and 32,768 pending writes,
+well below the slot limit. The cap needs 12,288 spare credits for
+the full group.
+
+For `shora_fs_log_stalls full 4096 32768` stop seeding at the same
+slot limit on both builds. A 655,360-page arena left 11 slots and
+300,511 frame credits after 627,179 writes. On a shared host the
+32 writers completed 1,068 and 2,170 writes/s. Placement including
+join rose from 1,171 to 2,653 pages/s. Shutdown took 588 and 268 ms.
+Both missed the one-second request limit at 1,438 and 1,128 ms.
+One run each. These short runs include host delays and start on a
+dense base.
+
+Each trace kept up to 128 MiB dirty. A 4 GiB leg has 511 segments
+of 8 MiB. With 1,819 frames of 4,608 bytes per segment, the
+1,200,128 images span 5,534,580,224 bytes including headers and
+padding, excluding heads. Peak occupied space including the held
+floor prefix was 152.11 MiB before (from the CSV cuts) and 148.17
+MiB after. No redirect storage. Peak RSS from `time -v` was 7.05
+and 8.05 GiB including the simulated media and trace tables.
+
+For a RAM budget count objects separately from allocator overhead.
+The same log allows 927,690 outstanding records, one 4 KiB buffer
+per live image, a 16 MiB pending log group and a 16 MiB direct
+queue. At 25 slots per distinct rewrite the 393,216-page arena
+can fund at most 377,487 such images even before base allocations.
+Keep the default 131,072 file and 8,192 checksum clean cache limits.
+The reference window including hidden data is at most 524,288 pages
+of addresses and checksum state.
+
+One installer holds up to 64 MiB each of replay images and packed
+data, up from 16 MiB. The native writeback budget stays at 256 MiB.
+On four RAID10 members the 64 MiB ticket charges 128 MiB plus a
+stripe. Bound the file overlay, staging copy, capture and serial
+transfer copy each by 49,152 pages (192 MiB of page payload each,
+previously 48 MiB). Allow up to 393,216 original extents per file
+edit and 393,216 published keys, previously 65,536 each. Before
+the exact fit check the [AVL bound](rfcs/0047-durable-write-back-log.md#edit-bounds)
+allows 265 slot pairs per image plus two per frame and the root.
+No trial spans more than 16,384 frames. Rejected edits are discarded
+before retry. Namespace, allocation tables and normal cache costs
+still depend on the configured volume.
+
+`shora_fs_log_stalls group-stop 4096 0` stops at file metadata I/O
+after the short startup turn. One run with 1,331 MiB initially dirty
+took 37 ms to join and close. After dropping volatile media a cold
+read-only open on the sparse simulator took 3.64 s for 1,327 MiB
+still dirty. This excludes FUSE, process teardown and device delay
+on reopen. A writable restart can also need pack verification and
+a remap. Device stalls and queued dependencies can extend both times.
+
+For `shora_fs_log_stream 3072 --model N --rewrite` the maximum
+waits stayed at 1,018 and 1,582 ms behind 196,608 and 393,216
+writes. Independent sync took 217 µs. Throughput stayed at
+63.24 MiB/s on the smaller backlog. On the larger one it went
+from 32.81 to 32.72 MiB/s with 169 installs against 168 at
+`c6397cc`. The model starts the stream before selecting the next
+group.
+
+The file-backed `--case dirty` appends to another file. On a shared
+host both builds missed the one-write-per-second check. The longest
+write took 2.02 s at `c6397cc` and 1.80 and 3.06 s with grouping.
+After SIGKILL read-only startup through INIT took 4.94, 5.80 and
+6.00 s respectively. Both synced prefixes and the entire 1,331 MiB
+backlog verified in each run.
+
+Run `python3 tests/integration/shorafs-log-stream.py BINDIR --mib 4096 --rewrite 4096 --group-stop`
+for a mounted close with more than 16 MiB still dirty. Check grouping,
+exit under one second and every page on read-only remount.
 
 ## Placement behind random writes
 

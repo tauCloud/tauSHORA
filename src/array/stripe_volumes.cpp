@@ -425,7 +425,7 @@ std::size_t stripe_array::logged_write_limit() const
 {
     const auto stripe = stripe_bytes();
     const auto& sums = *index(checksum_index).tree;
-    for (std::size_t bytes = 32_MiB; bytes >= 4_KiB; bytes /= 2)
+    for (std::size_t bytes = 64_MiB; bytes >= 4_KiB; bytes /= 2)
     {
         const auto cost = ticket_budget(bytes, stripe, unit_, devices_.size());
         const auto keys = cost.run / unit_ * checksum_slots();

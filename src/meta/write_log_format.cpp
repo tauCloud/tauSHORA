@@ -6,7 +6,7 @@
 #include <cstring>
 #include <future>
 
-namespace tau::shora::write_log::format_v2
+namespace tau::shora::write_log::format_v3
 {
 namespace
 {
@@ -16,7 +16,7 @@ constexpr std::uint64_t segment_magic = 0x3147455342575354; // TSWBSEG1
 constexpr std::uint64_t pad_magic = 0x3144415042575354;     // TSWBPAD1
 constexpr std::uint64_t frame_magic = 0x314e585442575354;   // TSWBTXN1
 constexpr std::uint64_t end_magic = 0x31444e4542575354;     // TSWBEND1
-constexpr std::uint32_t version = 2;
+constexpr std::uint32_t version = 3;
 constexpr std::size_t mutable_offset = block_bytes - sector_bytes;
 constexpr std::size_t common_bytes = block_bytes - 28; // copy, ordinal, device UUID and CRC follow
 constexpr std::size_t header_bytes = 128, trailer_bytes = 52;
@@ -517,7 +517,7 @@ std::optional<std::uint32_t> head_alignment(const byte_buffer& block)
     // binding or a version this reader does not understand.
     decoder d{block};
     require(d.u64() == head_magic, errc::corrupt, "wrong log head magic");
-    require(d.u32() == version, errc::unsupported, "unsupported write log version (expected 2)");
+    require(d.u32() == version, errc::unsupported, "unsupported write log version (expected 3)");
     const auto unit = d.u32();
     require(unit == sector_bytes || unit == block_bytes, errc::corrupt, "invalid log block size");
     return unit;
@@ -747,4 +747,4 @@ void scan(
         point = read_frame(input, point, header_hash);
     }
 }
-} // namespace tau::shora::write_log::format_v2
+} // namespace tau::shora::write_log::format_v3

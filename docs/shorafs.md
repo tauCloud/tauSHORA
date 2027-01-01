@@ -31,8 +31,9 @@ readers, write-back log binding, growth and upgrade.
 Read-only and writable opens replay the committed suffix. Sync commits
 on every leg. Keep the log files through restart. A single leg can
 lose acknowledged writes on device failure regardless of RAID level.
-Ordinary unmount joins the current worker turn, commits outstanding
-writes and leaves the log bound. Add `--drain-log` at writable mount
+Ordinary unmount joins the worker, commits outstanding writes and
+leaves the log bound. It can interrupt a grouped overwrite with
+no queued native dependency. Add `--drain-log` at writable mount
 to install the remaining changes on disk at clean unmount.
 For damaged native replicas, unmount and use
 [`shora fs log-repair`](shorafs-operations.md#write-log) with the original log legs.
@@ -61,11 +62,15 @@ configured leg on a writable open.
 
 The [worker](rfcs/0047-durable-write-back-log.md#mounted-service)
 handles the recovery checkpoint and remap before installing log data.
-Mounted turns with inline data take up to 1,024 records, or up to
-2,560 with at least 16 MiB dirty and no inline append burst. The pack
-still holds at most 16 MiB. The first installation after mount starts
-with at most 1,024 inline pages. Each turn replays at most 128 MiB
-of direct overwrites, including superseded versions.
+The first installation takes at most 1,024 inline pages.
+[Grouped installation](shorafs-logged.md#grouped-installation)
+can combine up to 16,384 aligned 4 KiB overwrites in one 64 MiB
+pack. Other inline turns take up to 1,024 records, or up to 2,560
+with at least 16 MiB dirty and no inline append burst. Each turn
+replays at most 128 MiB of direct overwrites including hidden versions.
+Drain and detach version 2 logs with the previous writer. New bindings
+require version 3 logs and use filesystem context 6 when anchored.
+
 The first pending write schedules a log commit
 after 29 s, even for hot pages. Use fsync for a durability guarantee.
 Placement can start at 64 cold pages or after 30 s. The worker can
@@ -840,9 +845,15 @@ python3 tests/integration/shorafs-log-overlay.py "$bin"
 python3 tests/integration/shorafs-log-service.py "$bin"
 python3 tests/integration/shorafs-log-service.py "$bin" --bench
 python3 tests/integration/shorafs-log-fuzz.py "$bin"
+python3 tests/integration/shorafs-log-fuzz.py "$bin" --grouped --runs 6 --jobs 1 --steps 75 --seconds 550
 ```
 
-The last one sends random concurrent requests to a small logged volume
+The grouped run starts each trace with two random page permutations.
+Sample the installation counters at member barriers, require a batch
+over 16 MiB and kill the daemon during the second round. Seeds 1 to 6
+cover RAID10, RAID5 and RAID6 at both log alignments.
+
+The default fuzz run sends concurrent requests to a small logged volume
 and compares every reply with a model of the tree. It fills some of the
 volumes, kills the daemon and requires the replayed tree to equal some
 prefix of the request order that includes everything a sync has

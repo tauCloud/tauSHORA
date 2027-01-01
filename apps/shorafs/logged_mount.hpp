@@ -35,7 +35,7 @@ class logged_mount
     std::mutex mutex_;
     log_group group_;
     std::condition_variable_any wake_;
-    bool serving_ = false;
+    bool serving_ = false, interruptible_ = false, stopped_ = false;
     shora_fs::statistics counters_{};
     static inline thread_local std::uint64_t thread_barrier_ns = 0;
     std::uint64_t batches_ = 0, pages_ = 0, copies_ = 0, retries_ = 0, background_ = 0;
@@ -229,6 +229,14 @@ public:
     );
     void collect_batch();
     void sync();
+
+    // Set before starting the worker. Shutdown may abandon a private
+    // installation only when the mount will leave its log attached.
+    void allow_fast_close()
+    {
+        interruptible_ = true;
+    }
+
     void finish(bool drain);
     fs_log_stats log_stats() const;
     void report(std::ostream& out) const;

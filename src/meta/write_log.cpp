@@ -41,7 +41,7 @@ std::uint32_t frame_alignment(const devices& media, std::optional<std::uint32_t>
 
 namespace
 {
-namespace codec = format_v2;
+namespace codec = format_v3;
 
 void validate(const binding& config, const devices& media, bool survivor = false)
 {

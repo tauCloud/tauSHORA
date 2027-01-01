@@ -57,6 +57,9 @@ public:
     static constexpr std::size_t max_context = 32_KiB;
     // One apply_deferred() batch: the change bound of one journal index_delta (4.3).
     static constexpr std::size_t max_deferred_changes = 65536;
+    // One exclusive, checkpoint-only file installation (RFC 0052).
+    static constexpr std::size_t max_install_changes = 6 * max_deferred_changes;
+    static constexpr std::uint32_t max_install_nodes = 49152;
     // The default overlay limit (array_options::dirty_page_limit, 7.3).
     static constexpr std::uint32_t default_dirty_page_limit = 4096;
     paged_index(checkpoint_store store, std::uint64_t key_limit, std::uint32_t pages, std::size_t cache_pages = 64);
@@ -148,8 +151,9 @@ public:
         ~index_capture() = default;
     };
 
-    // Atomic batch into the overlay: the apply() rules, up to max_deferred_changes changes. Nothing is
-    // written; works on a read-only assembly too. A refused batch changes nothing.
+    // Atomic batch into the overlay. Only the file index of an exclusive
+    // installation can exceed max_deferred_changes. Journal replay and
+    // ordinary requests retain the original bound. A refusal changes nothing.
     //
     // A request is admitted against the dirty page limit and the COW reserve:
     // - errc::bounds: the batch alone visits more nodes than the dirty page limit, or needs more

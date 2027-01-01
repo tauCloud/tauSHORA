@@ -61,12 +61,20 @@ target cannot revoke a promise. Recovery and explicit drain can split
 a frame at a zone end by committing its excess images on every log
 leg before publishing the new HDD checkpoint.
 
-The full Format 3 arena supplies slots. The 65,536-key edit limit applies
-to changed pairs, including AVL paths, rotations, proofs and links.
+The full Format 3 arena supplies slots. Admission uses a 65,536-key
+limit on changed pairs, including AVL paths, rotations, proofs and links.
 [Radix and copy bounds](rfcs/0047-durable-write-back-log.md#edit-bounds)
 fund a minimum step before append. Larger batches split at frame
 boundaries or carry excess images under the same recovery rules.
 Recovery reconstructs these credits before accepting writes.
+
+A [grouped overwrite](rfcs/0052-shorafs-grouped-installation.md)
+can use 393,216 keys and 49,152 dirty file pages for one verified
+checkpoint. Keep every log image until the entire range passes
+verification. Ordinary close can abandon the group with its floor
+unchanged. Commit the pending log first and discard the array instance.
+A queued native dependency forces completion. On writable restart
+verify any certified range ahead of the log floor before releasing it.
 
 The installer can keep a surviving extent in its old logical slot.
 Unchanged AVL ancestors still participate in reachability, height

@@ -59,7 +59,7 @@ wl::anchor page(wl::writer& log, std::uint64_t lsn)
 std::string image_hash(const byte_buffer& image)
 {
     std::string result;
-    for (auto byte : wl::format_v2::sha256({image}))
+    for (auto byte : wl::format_v3::sha256({image}))
     {
         result += "0123456789abcdef"[byte >> 4];
         result += "0123456789abcdef"[byte & 15];
@@ -72,15 +72,15 @@ void golden_images(std::uint32_t legs)
     // write_log_vectors.py hashes complete images, including unused bytes,
     // for genesis, a two-frame group with PAD, and a mid-segment release.
     constexpr const char* golden[] = {
-        "27604d4d6a01026f0cee2681717eb11ad6bfede253f89a9db021ce5005f8262a",
-        "02d0ad075546592ece2320319ec4d198847e538a3e685dcc511837eb83fc2844",
-        "224ee5da9d7737f9eb24f78615f914e413850125fa1595e80fa91376946659d6",
-        "51f54316901fc4be6b0a92adbad45991e95a741ddb395d410bdab69942bd2a37",
-        "f8d71e4a2531c6c8b4337d7c230fc3f9125dce9abaf26a70fd00e7f72902f681",
-        "4eb1d0aa51bef6479b12dd260411b93b0eb101b90e9422be7029f1b6861aee3f",
-        "cdc3ea001d9ad7b5b80362b3979b3ddbdb01f440882d8b6eb2884bf43cea11c1",
-        "bdbc623302601e63ac22f3c846973dc89b8c24133bfb09ee3f945a7ef42f001c",
-        "07302873716a40ddab56f2b1aeb0970220cea1848ead76093892b272e903dfb2"
+        "364edeb2bac5e775895f658072c7ebe728b46d8f28c7a94498a75f65e7f3247f",
+        "a96d40465e60d1a570948476fd7c453f5d3355a6f7918161a3320828f2e9b676",
+        "b673cf25de92bc285ddd56f4700ce1bcbd8055bb510ffcb21159f528161931c6",
+        "c74d085985c4ca8d18a47b86e59026622bb1f577f40339f2f994eeb83b127b0f",
+        "17bb611c13875069ec4866ce635d630c3d6e287c26d535d24339cac5195b8c91",
+        "8cc9bda209f73f5998704f176ac856dea38c244a879abf9554d3d4c3b9f7da8c",
+        "16826cb8a6c6190a6632d62deec1d2208dc60a651a8083fc698bfd6ac1fe2e08",
+        "d956a084fc7f8c3ed19263140e87f009ede901d9e366ff72c12978eb1294ff6f",
+        "336f537d45909915a5e222dbdd9ffd924a164086f36f745f9e0e10f79ffea84a"
     };
     auto config = binding_for(legs);
     auto rig = blank(legs);
@@ -332,7 +332,7 @@ void damage_fields()
         reseal(frame.first(128));
         std::array<std::uint8_t, 4> metadata_sum{};
         store_u32(metadata_sum, crc32c(frame.subspan(136, 3)));
-        auto chain = wl::format_v2::sha256({frame.first(136), metadata_sum, frame.subspan(139, 44)});
+        auto chain = wl::format_v3::sha256({frame.first(136), metadata_sum, frame.subspan(139, 44)});
         std::ranges::copy(chain, frame.last(32).begin());
         for (unsigned copy = 0; copy < 2; ++copy)
         {
@@ -733,12 +733,12 @@ void compact_frames()
 
     // A checksum-valid old head is evidence even beside a current sibling.
     auto head = std::span(rig.media[0]->bytes).first(block);
-    store_u32(head.subspan(8), 1);
+    store_u32(head.subspan(8), 2);
     reseal(head);
     try
     {
         inspect();
-        check(false, "version 1 accepted");
+        check(false, "version 2 accepted");
     }
     catch (const error& e)
     {

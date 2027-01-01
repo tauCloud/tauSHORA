@@ -85,10 +85,17 @@ def stream(point, name, size, rewrite=False):
                 return len(waits)
 
 
-def verify(point, name, size, rewrite=False):
+def verify(point, name, size, rewrite=False, owners=None):
+    patches = [pattern(2*size + worker, 4096) for worker in range(64)] if owners is not None else []
     with (point / name).open("rb") as src:
         for i in range(size):
-            require(src.read(MIB) == pattern(i + (size if rewrite else 0), MIB), ("wrong stream data", name, i))
+            expected = pattern(i + (size if rewrite else 0), MIB)
+            if owners is not None:
+                expected = bytearray(expected)
+                for page, owner in enumerate(owners[i*256:(i+1)*256]):
+                    if owner:
+                        expected[page*4096:(page+1)*4096] = patches[owner-1]
+            require(src.read(MIB) == expected, ("wrong stream data", name, i))
         require(not src.read(1), "long stream")
 
 
@@ -109,11 +116,13 @@ def prepare(bindir, root, size, logged, rewrite=False, fragmented=False):
     return members, bind_log(cli, members, 3, logged, size=4 << 30, legs=1)
 
 
-def backlog(bindir, root, size, requests, fragmented):
+def backlog(bindir, root, size, requests, fragmented, group_stop=False):
     fs = bindir / "shorafs"
     point = root / "mnt"
     point.mkdir()
     path = point / "rewrite"
+    # One owner per page. Both rounds use disjoint offsets.
+    owners = bytearray(size * 256) if group_stop else None
     members, logs = prepare(bindir, root, size, True, rewrite=True, fragmented=fragmented)
     with mounted(fs, members, point, *logs, "--workers", "32", "--drain-log", shutdown_timeout=300):
         stream(point, path.name, size)
@@ -149,6 +158,8 @@ def backlog(bindir, root, size, requests, fragmented):
                     for i, pos in enumerate(positions):
                         offset = pos * 4096
                         require(os.pwrite(fd, data, offset) == 4096, "short random write")
+                        if owners is not None:
+                            owners[pos] = worker + 1
                         if fragmented and worker % 32 == 0 and i % 256 == 0:
                             value = pattern(len(waits) + 1, 4096)
                             start_sync = monotonic_ns()
@@ -177,17 +188,23 @@ def backlog(bindir, root, size, requests, fragmented):
             require(dirty > 0 and pages > 0, "missing active backlog")
             if fragmented:
                 print(f"O_DSYNC n={len(waits)} p50/p99/max ms {percentiles(waits)}", flush=True)
-                require(after["log_pages"] >= 1200000, "short fragmented run")
-        longest = stream(point, path.name, size, rewrite=True)
+                if group_stop:
+                    require(dirty > 16*MIB, "no large group left at shutdown")
+                else:
+                    require(after["log_pages"] >= 1200000, "short fragmented run")
+                require(batches and pages > 4096*batches, "no sustained grouping of 16 MiB packs")
+        if not group_stop:
+            longest = stream(point, path.name, size, rewrite=True)
         stop = monotonic_ns()
     unmount = monotonic_ns() - stop
     print(f"unmount {unmount/1e6:.1f} ms", flush=True)
     with mounted(fs, members, point, *logs, "--read-only", shutdown_timeout=180):
-        verify(point, path.name, size, rewrite=True)
+        verify(point, path.name, size, rewrite=not group_stop, owners=owners)
         if fragmented:
             require((point / "sync").read_bytes() == pattern(len(waits), 4096), "lost sync write")
     require(not fragmented or unmount < 1_000_000_000, "slow unmount")
-    require(longest <= 2_000_000_000, "rewrite stalled behind the backlog")
+    if not group_stop:
+        require(longest <= 2_000_000_000, "rewrite stalled behind the backlog")
 
 
 def exercise(bindir, root, size, logged):
@@ -216,14 +233,19 @@ if __name__ == "__main__":
                         help="two rounds of 32 random writers, then overwrite the same file at QD16")
     parser.add_argument("--fragmented", action="store_true",
                         help="use 393216 metadata pages and distinct random offsets with concurrent O_DSYNC")
+    parser.add_argument("--group-stop", action="store_true",
+                        help="unmount with grouped overwrites outstanding and check every page on restart")
     args = parser.parse_args()
     require(64 <= args.mib <= 32768, "expected 64..32768 MiB")
     require(not args.fragmented or (args.mib == 32768 and args.rewrite == 32768),
             "--fragmented needs --mib 32768 --rewrite 32768")
+    require(not args.group_stop or (args.rewrite and not args.fragmented and args.rewrite <= 4*args.mib),
+            "--group-stop needs --rewrite with disjoint samples and excludes --fragmented")
     if args.rewrite is not None:
         require(args.rewrite > 0 and args.mib >= 4096, "expected a positive count and at least 4096 MiB")
         with tempfile.TemporaryDirectory(prefix="shorafs-stream-") as tmp:
-            backlog(args.bindir.resolve(), Path(tmp), args.mib, args.rewrite, args.fragmented)
+            backlog(args.bindir.resolve(), Path(tmp), args.mib, args.rewrite,
+                    args.fragmented or args.group_stop, args.group_stop)
     else:
         for logged in (False, True):
             with tempfile.TemporaryDirectory(prefix="shorafs-stream-") as tmp:

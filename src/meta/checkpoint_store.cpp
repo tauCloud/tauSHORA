@@ -121,7 +121,8 @@ void transfer_runs(
     const std::vector<std::shared_ptr<storage_device>>& devices,
     const auto& runs,
     checkpoint_store::commit_times& times,
-    std::span<member_times> members = {}
+    std::span<member_times> members = {},
+    const std::function<void()>& check = {}
 )
 {
     stage_timer timer;
@@ -135,6 +136,10 @@ void transfer_runs(
     {
         for (auto left = std::span(runs); !left.empty();)
         {
+            if (check)
+            {
+                check();
+            }
             std::size_t bytes = 0;
             std::size_t count = 0;
             while (count < left.size() && count < 32)
@@ -886,6 +891,7 @@ void checkpoint_store::commit_image(std::span<const std::uint8_t> payload, const
                 }
                 for (const auto& page : serial)
                 {
+                    install_.check();
                     dev.write_range(media_size + page.offset, page.bytes);
                 }
                 if (!d.inline_payload || !runs.empty())
@@ -896,6 +902,7 @@ void checkpoint_store::commit_image(std::span<const std::uint8_t> payload, const
                 sample.flush_ns = service.lap();
                 const auto verify_page = [&](const auto& page)
                 {
+                    install_.check();
                     require(
                         std::ranges::equal(dev.read_range(media_size + page.offset, page.bytes.size()), page.bytes),
                         errc::io,
@@ -921,7 +928,7 @@ void checkpoint_store::commit_image(std::span<const std::uint8_t> payload, const
         times.prepare_ns = timer.lap();
         if (queued)
         {
-            transfer_runs(io(), devices, runs, times, *members);
+            transfer_runs(io(), devices, runs, times, *members, [&] { install_.check(); });
             timer.lap();
         }
         if (verify_root && !d.inline_payload)
@@ -1504,6 +1511,7 @@ std::size_t checkpoint_store::read_pages(
     std::size_t pages = 0;
     while (next < slots.size())
     {
+        install_.check();
         std::vector<run> runs;
         io::batch batch(engine);
         std::size_t remaining = 4_MiB / page_size;

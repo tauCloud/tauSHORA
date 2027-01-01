@@ -471,7 +471,6 @@ void ordered_retry()
     check(held && !stalled, "no installation");
     const auto older = large.get();
     const auto later = small.get();
-    barrier = {};
     check(!passed && older < later, "a later append overtook a refused one");
     check(inlined, "an inline write waited for the appends");
     {
@@ -479,6 +478,8 @@ void ordered_retry()
         fs.sync();
     }
     worker.reset();
+    // The worker may still have been flushing until here.
+    barrier = {};
     fs.finish(true);
 }
 } // namespace

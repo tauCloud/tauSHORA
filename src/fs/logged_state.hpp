@@ -44,6 +44,7 @@ constexpr std::size_t step_frames = 128;
 constexpr std::size_t small_turn_frames = 1024;
 constexpr std::size_t inline_pages = 16_MiB / page;
 constexpr std::size_t max_install_pages = 32_MiB / page;
+constexpr std::size_t group_pages = 64_MiB / page;
 
 struct short_ticket
 {
@@ -236,6 +237,11 @@ struct logged_session::state
     // Scattered writes need more paths as the file fragments. Remember
     // a smaller trial width after hitting the index limit.
     std::size_t inline_frames = 10_MiB / page;
+    std::size_t group_limit = group_pages;
+    bool grouped = false, stopped = false;
+    std::stop_token shutdown;
+    std::stop_source group_stop{std::nostopstate};
+    std::size_t group_budget(std::size_t budget) const;
     void reserve_queue(std::size_t images);
     void submit_queued(std::unique_lock<std::mutex>& guard);
 
@@ -250,7 +256,7 @@ struct logged_session::state
         std::uint64_t hole_end = 0;
         std::uint64_t before = 0, after = 0, metadata = 0;
         std::uint64_t ino = 0, mapped_pages = 0;
-        bool appending = false;
+        bool appending = false, overwrite = false, attributes = false;
         std::uint64_t first = 0, direct_pages = 0;
         std::vector<band_pin> pins{};
 
