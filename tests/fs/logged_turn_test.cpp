@@ -42,8 +42,18 @@ struct volume
         }
         rig.restart();
         leg = std::make_shared<v9_device>(media, rig.metadata.scheduler);
-        write_log_fence::bind(members(), "vol", logs(), write_log_fence::mode::single);
+        write_log_fence::arena_plan plan;
+        write_log_fence::bind(members(), "vol", logs(), write_log_fence::mode::single, {}, &plan);
         logged_session fs(members(), "vol", logs(), mode::writable);
+        check(
+            plan.pages == 12288 && plan.live_slots == plan.pages * 24 - fs.stats().free_slots,
+            "wrong live slot allowance"
+        );
+        const auto frames = (log_bytes / 8_MiB - 2) * 1819;
+        check(
+            plan.overwrites == frames && plan.recommended_pages == (plan.live_slots + 25 * frames + 23) / 24,
+            "wrong overwrite arena allowance"
+        );
         fs.drain();
         fs.close();
     }
@@ -153,8 +163,49 @@ void mixed_turn()
             cuts.emplace_back(disk, policy::drop_all);
             cuts.emplace_back(disk, policy::random_subset, cuts.size());
         };
-        const auto result = fs.background_step(guard, fs.background_budget());
+        const auto now = []
+        {
+            using namespace std::chrono;
+            return static_cast<std::uint64_t>(
+                duration_cast<nanoseconds>(steady_clock::now().time_since_epoch()).count()
+            );
+        };
+        const auto begin = now();
+        auto result = fs.background_step(guard, fs.background_budget(), false, {}, {}, begin);
+        const auto end = now();
+        result.timing.end(end);
         barrier = {};
+        std::uint64_t sum = 0;
+        for (const auto& stage : result.timing.stages)
+        {
+            sum += stage.ns;
+        }
+        check(
+            sum >= (end - begin) * 98 / 100 && sum <= (end - begin) * 102 / 100,
+            "turn time double counted or missing"
+        );
+        for (auto stage :
+             {log_stage::select,
+              log_stage::commit_before,
+              log_stage::freeze,
+              log_stage::replay,
+              log_stage::pack,
+              log_stage::tree,
+              log_stage::seal,
+              log_stage::append,
+              log_stage::index_build,
+              log_stage::index_write,
+              log_stage::index_compare,
+              log_stage::flush,
+              log_stage::certificate,
+              log_stage::paths,
+              log_stage::pack_check,
+              log_stage::retire,
+              log_stage::floor})
+        {
+            const auto& sample = result.timing.stages[static_cast<std::size_t>(stage)];
+            check(sample.count && sample.ns, "missed an installation phase");
+        }
         const auto after = fs.stats();
         check(after.applied - before.applied >= 1000 && result.pages >= 990, "short mixed turn");
         check(after.referenced_pages < before.referenced_pages && !result.carried, "a hot page cut the turn");
@@ -480,6 +531,9 @@ void ordered_retry()
     worker.reset();
     // The worker may still have been flushing until here.
     barrier = {};
+    const auto stats = fs.log_stats();
+    check(stats.profile.refused.count >= 2 && stats.profile.refused.ns, "missed credit waits");
+    check(stats.profile.turns.count >= stats.background && stats.profile.cpu_ns, "missed worker time");
     fs.finish(true);
 }
 } // namespace

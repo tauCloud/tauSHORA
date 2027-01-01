@@ -3,9 +3,12 @@
 #include "../tests/support/v9.hpp"
 #include "log-timing.hpp"
 
+#include <ctime>
 #include <future>
 #include <latch>
 #include <set>
+
+#include <malloc.h>
 
 namespace
 {
@@ -21,7 +24,67 @@ double elapsed(timer::time_point start)
     return std::chrono::duration<double, std::milli>(timer::now() - start).count();
 }
 
-v9_rig dense_file(std::uint64_t& arena, bool trace)
+// Isolate the clocks and accounting from the much larger variation
+// in worker scheduling and storage latencies. Include a pacing wake
+// and one refusal per admission, even though the latter is rare.
+void counters()
+{
+    const auto cpu = []
+    {
+        timespec t{};
+        clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+        return t.tv_sec * 1'000'000'000ULL + t.tv_nsec;
+    };
+    const auto wall = []
+    { return std::chrono::duration_cast<std::chrono::nanoseconds>(timer::now().time_since_epoch()).count(); };
+    constexpr unsigned requests = 2'000'000;
+    constexpr unsigned turns = 100'000;
+    log_credits credits;
+    log_profile profile;
+    auto start = cpu();
+    for (unsigned i = 0; i < requests; ++i)
+    {
+        const auto before = wall();
+        profile.pacing.add(wall() - before);
+        const auto wait = wall();
+        profile.refused.add(wall() - wait);
+        // Vary capacities too, to keep the divisions in the timed loop.
+        const auto n = i % 800'000;
+        const auto extra = static_cast<unsigned>(before % 128);
+        credits.frames.observe(n, 927690 + extra);
+        credits.ring_bytes.observe(n * 4608ULL, 4080_MiB + extra);
+        credits.append_pages.observe(n, 8126464 + extra);
+        credits.slots.observe(25ULL * n, 25116670 + extra);
+    }
+    const auto admission = cpu() - start;
+    start = cpu();
+    for (unsigned i = 0; i < turns; ++i)
+    {
+        const auto thread = cpu();
+        const auto begin = wall();
+        log_turn turn;
+        turn.since = begin;
+        for (std::size_t j = 1; j < turn.stages.size(); ++j)
+        {
+            turn.next(static_cast<log_stage>(j));
+        }
+        const auto end = wall();
+        turn.end(end);
+        profile.add(turn, end - begin, cpu() - thread, 16384);
+    }
+    const auto worker = cpu() - start;
+    std::cout << "admission_ns=" << static_cast<double>(admission) / requests
+              << " turn_ns=" << static_cast<double>(worker) / turns << '\n';
+    fs_log_stats stats;
+    stats.capacity = 4_GiB;
+    stats.profile = profile;
+    stats.credits = credits;
+    std::cout << R"({"samples":)" << requests;
+    cli::report_log(std::cout, stats);
+    std::cout << "}\n";
+}
+
+v9_rig dense_file(std::uint64_t& arena, unsigned pages)
 {
     v9_rig rig({raid_layout::raid10, 4});
     const byte_buffer chunk(1_MiB);
@@ -31,7 +94,7 @@ v9_rig dense_file(std::uint64_t& arena, bool trace)
         arena = array->metadata_bytes();
         // At 512-byte alignment a 4 GiB log can reserve 25 slots for
         // each of 927,690 scattered overwrites before any installation.
-        shora_fs fs(*array, "files", shora_fs::mode::format, trace ? 393216 : 1048576, 3);
+        shora_fs fs(*array, "files", shora_fs::mode::format, pages, 3);
         fs.create("random");
         for (std::uint64_t at = 0; at < size; at += chunk.size())
         {
@@ -173,7 +236,8 @@ struct turn_trace
         std::cout
             << "turn,through,records,pages,refusals,refused_keys,keys,inode,extent,proof,inner,moved,sum,map,tail,root,"
                "meta_bytes,data_bytes,reads,read_bytes,lookup_ns,append_ns,write_ns,compare_ns,certify_ns,"
-               "verify_ns,model_ns,leaves,host_ms\n";
+               "verify_ns,model_ns,leaves,host_ms,data_writes,meta_writes,flushes,fua,reports,management,seeks,"
+               "busy_ns,verification_probes,leg_reads,leg_read_bytes\n";
     }
 
     void report(v9_rig& rig, const member_io_counters& io, std::uint64_t start, std::uint64_t end)
@@ -246,7 +310,7 @@ struct turn_trace
 
 // Repeat exactly the same prefix at each budget. Charge all member I/O
 // from the first placement through retirement, excluding the initial fold.
-void model_turns(const v9_rig& image, unsigned budget, unsigned pages, std::uint64_t arena)
+void model_turns(const v9_rig& image, unsigned budget, unsigned pages, std::uint64_t arena, bool credits)
 {
     check(budget && budget <= 16384 && pages && pages <= (arena ? 1500000U : 500000U), "bad model size");
     v9_rig rig(image);
@@ -262,6 +326,64 @@ void model_turns(const v9_rig& image, unsigned budget, unsigned pages, std::uint
         members.data[i] = disk.data;
     }
     std::mutex mutex;
+    auto open = [&]
+    { return std::make_unique<logged_session>(members, "files", logs, logged_session::mode::writable); };
+    auto heap = []
+    {
+        const auto info = mallinfo2();
+        return static_cast<std::int64_t>(info.uordblks + info.hblkhd);
+    };
+    auto measure = [&](const char* label)
+    {
+        const auto start = clock->sync();
+        const auto io = clock->totals();
+        const auto reads = leg->read_bytes;
+        const auto host = timer::now();
+        auto session = open();
+        const auto ms = elapsed(host);
+        const auto ns = clock->sync() - start;
+        const auto held = heap();
+        const auto space = session->stats();
+        session.reset();
+        std::cerr << label << " heap=" << held - heap() << " host_ms=" << ms << " member_ns=" << ns
+                  << " read_bytes=" << (clock->totals() - io).read_bytes << " leg_bytes=" << leg->read_bytes - reads
+                  << " free_slots=" << space.free_slots << " free_frames=" << space.free_frames
+                  << " free_pages=" << space.free_pages << '\n';
+    };
+    std::mt19937 rng(12345); // NOLINT(bugprone-random-generator-seed) Match the full log.
+    std::vector<bool> used(size / page);
+    const byte_buffer block(page, arena ? 0 : 17);
+    bool paced = false;
+    auto refill = [&](logged_session& fs)
+    {
+        const auto target = std::min<std::uint64_t>(pages, fs.stats().applied + (arena ? 32768 : pages));
+        while (credits ? fs.pressure_percent() < 85 : fs.stats().visible < target)
+        {
+            const auto slot = rng() % used.size();
+            if (!used[slot])
+            {
+                used[slot] = true;
+                fs.write(2, slot * page, block);
+                if (credits && !paced && fs.pressure_percent() > 50)
+                {
+                    paced = true;
+                    std::cerr << "pace=" << fs.stats().visible << " occupied=" << fs.stats().occupied_bytes << '\n';
+                }
+            }
+        }
+        fs.sync();
+    };
+    if (credits)
+    {
+        measure("clean");
+        {
+            auto seed = open();
+            refill(*seed);
+            std::cerr << "backlog=" << seed->stats().visible << " occupied=" << seed->stats().occupied_bytes << '\n';
+            seed->close();
+        }
+        measure("dirty");
+    }
     logged_session fs(members, "files", logs, logged_session::mode::writable);
     fs.enable_pipeline(mutex, io::backend::inline_only);
     std::unique_lock guard(mutex);
@@ -269,24 +391,20 @@ void model_turns(const v9_rig& image, unsigned budget, unsigned pages, std::uint
     {
         fs.background_step(guard, budget, true);
     }
-    std::mt19937 rng(12345); // NOLINT(bugprone-random-generator-seed) Match the full log.
-    std::vector<bool> used(size / page);
-    const byte_buffer block(page, arena ? 0 : 17);
-    auto refill = [&]
+    // Count the producer as well as replay and floor publication. A
+    // full group can commit inside write(), before the explicit sync.
+    const auto leg_reads = leg->reads;
+    const auto leg_in = leg->read_bytes;
+    const auto leg_out = leg->write_bytes;
+    std::uint64_t bodies = 0;
+    std::uint64_t heads = 0;
+    std::uint64_t barriers = 0;
+    if (arena)
     {
-        const auto target = std::min<std::uint64_t>(pages, fs.stats().applied + (arena ? 32768 : pages));
-        while (fs.stats().visible < target)
-        {
-            const auto slot = rng() % used.size();
-            if (!used[slot])
-            {
-                used[slot] = true;
-                fs.write(2, slot * page, block);
-            }
-        }
-        fs.sync();
-    };
-    refill();
+        leg->observe_write = [&](auto at, auto) { ++(at < 2 * write_log::block_bytes ? heads : bodies); };
+        leg->before_barrier = [&] { ++barriers; };
+    }
+    refill(fs);
     std::optional<turn_trace> trace;
     if (arena)
     {
@@ -304,12 +422,14 @@ void model_turns(const v9_rig& image, unsigned budget, unsigned pages, std::uint
     {
         if (trace)
         {
-            refill();
+            refill(fs);
             rig.metadata.scheduler->trace.clear();
             trace->reset();
         }
         peak = std::max(peak, fs.stats().occupied_bytes);
         const auto prior = clock->counters().front();
+        const auto reads = leg->reads;
+        const auto bytes = leg->read_bytes;
         const auto old = fs.stats().applied;
         const auto at = clock->sync();
         const auto host = timer::now();
@@ -324,8 +444,14 @@ void model_turns(const v9_rig& image, unsigned budget, unsigned pages, std::uint
         {
             std::cout << turns << ',' << placed << ',' << fs.stats().applied - old << ',' << step.pages << ','
                       << step.refusals << ',' << step.refused_keys << ',' << step.keys;
-            trace->report(rig, clock->counters().front() - prior, at, end);
-            std::cout << ',' << ms << '\n' << std::flush;
+            const auto member = clock->counters().front() - prior;
+            trace->report(rig, member, at, end);
+            std::cout << ',' << ms << ',' << member.data_writes << ',' << member.metadata_writes << ','
+                      << member.flushes << ',' << member.fua_writes << ',' << member.drive_zone_reports << ','
+                      << member.zone_commands << ',' << member.other_seeks + member.readback_seeks << ','
+                      << member.busy_ns << ',' << step.verification_probes << ',' << leg->reads - reads << ','
+                      << leg->read_bytes - bytes << '\n'
+                      << std::flush;
             if (old >= pages / 2)
             {
                 for (auto& group : trace->groups)
@@ -337,6 +463,9 @@ void model_turns(const v9_rig& image, unsigned budget, unsigned pages, std::uint
     }
     if (trace)
     {
+        std::cerr << "log body_writes=" << bodies << " head_fua=" << heads << " flushes=" << barriers - heads
+                  << " written=" << leg->write_bytes - leg_out << " reads=" << leg->reads - leg_reads
+                  << " read_bytes=" << leg->read_bytes - leg_in << '\n';
         for (const auto& group : trace->groups)
         {
             std::cerr << "target=" << group.target << " commits=" << group.count << " pages=" << group.total
@@ -345,7 +474,7 @@ void model_turns(const v9_rig& image, unsigned budget, unsigned pages, std::uint
     }
     const auto ns = clock->sync() - start;
     const auto io = clock->totals() - before;
-    check(placed == pages && (trace || !io.data_reads), "wrong random placement");
+    check((credits || placed == pages) && (trace || !io.data_reads), "wrong random placement");
     (trace ? std::cerr : std::cout) << "model budget=" << budget << " pages=" << placed << " turns=" << turns
                                     << " peak_log_bytes=" << peak
                                     << " selections=" << fs.stats().selection_scans - scans
@@ -368,14 +497,21 @@ void run(
     unsigned seed_value
 )
 {
-    if (mode == "model" || mode == "trace")
+    if (mode == "model" || mode == "trace" || mode == "credits")
     {
-        model_turns(image, capacity, requests, mode == "trace" ? arena : 0);
+        model_turns(
+            image,
+            mode == "credits" ? 16384 : capacity,
+            requests,
+            mode == "model" ? 0 : arena,
+            mode == "credits"
+        );
         return;
     }
     const bool grouped = mode == "group-stop";
     const bool first = mode == "first" || mode == "stop" || grouped;
-    const bool full = mode == "full" || mode == "full-mixed";
+    const bool queued = mode == "queue";
+    const bool full = mode == "full" || mode == "full-mixed" || queued;
     const bool mixed = mode == "mixed" || mode == "full-mixed";
     check(first || full || mixed || mode == "random", "unknown workload");
     std::cout << mode << " log_mib=" << capacity << " requests=" << requests << '\n' << std::flush;
@@ -397,6 +533,10 @@ void run(
         // frames and four slots for the two short-name creates.
         const auto fill = [&]
         {
+            if (queued)
+            {
+                return seed.pressure_percent() < 85;
+            }
             const auto s = seed.stats();
             return full ? s.free_frames > 2 && s.free_slots >= 25 + 4 : s.dirty_bytes < 1331_MiB;
         };
@@ -590,6 +730,12 @@ void run(
     std::cout << "dirty=" << s.dirty << " occupied=" << s.occupied << " capacity=" << s.capacity
               << " batches=" << s.batches << " pages=" << s.pages << " retries=" << s.retries << '\n'
               << std::flush;
+    if (queued)
+    {
+        std::cout << R"({"arena_offset":)" << arena;
+        cli::report_log(std::cout, s);
+        std::cout << "}\n";
+    }
     const auto totals = disks->totals() - mounted;
     std::cout << "unmount_ms=" << unmount << " iops=" << requests * 1000.0 / work
               << " pages_per_second=" << static_cast<double>(s.pages) * 1000 / install << " tree_pages=" << tree_pages
@@ -640,20 +786,31 @@ void run(
 int main(int argc, char** argv)
 try
 {
+    if (argc == 2 && std::string_view(argv[1]) == "counters")
+    {
+        counters();
+        return 0;
+    }
     check(argc >= 4 && argc % 3 == 1, "usage: shora_fs_log_stalls MODE LOG_MIB REQUESTS [...]");
     std::uint64_t arena = 0;
     bool trace = false;
     for (int i = 1; i < argc; i += 3)
     {
         trace |= std::string_view(argv[i]) == "trace";
+        if (std::string_view(argv[i]) == "credits" || std::string_view(argv[i]) == "queue")
+        {
+            check(argc == 4, "run credits or queue ARENA_PAGES REQUESTS separately");
+        }
     }
-    const auto image = dense_file(arena, trace);
+    const bool queued = std::string_view(argv[1]) == "queue";
+    const bool custom = queued || std::string_view(argv[1]) == "credits";
+    const auto image = dense_file(arena, custom ? std::stoul(argv[2]) : trace ? 393216 : 1048576);
     bool passed = true;
     for (int i = 1; i < argc; i += 3)
     {
         try
         {
-            run(image, arena, argv[i], std::stoul(argv[i + 1]), std::stoul(argv[i + 2]), 12345);
+            run(image, arena, argv[i], queued ? 4096 : std::stoul(argv[i + 1]), std::stoul(argv[i + 2]), 12345);
         }
         catch (const std::exception& e)
         {

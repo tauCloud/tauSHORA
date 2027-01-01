@@ -503,6 +503,7 @@ void logged_session::state::limit_frames()
     }
     limit(base->transaction_, 1);
     limit(array->store_.sequence(), 4);
+    pressure_percent(watermarks);
 }
 
 void logged_session::state::check_health() const
@@ -696,11 +697,20 @@ unsigned logged_session::pressure_percent() const
     return state_->pressure_percent();
 }
 
+log_credits logged_session::credit_stats() const
+{
+    return state_->watermarks;
+}
+
 unsigned logged_session::state::pressure_percent() const
 {
+    log_credits sample;
+    return pressure_percent(sample);
+}
+
+unsigned logged_session::state::pressure_percent(log_credits& sample) const
+{
     const auto frames = frame_limit(config);
-    auto percent = [](std::uint64_t used, std::uint64_t total)
-    { return total ? static_cast<unsigned>(used * 100 / total) : 0U; };
     // Discount the unusable prefix of the floor, but leave a whole
     // segment for rollover. Include funded copies before they are made.
     const auto segment = config.segment_bytes;
@@ -710,13 +720,14 @@ unsigned logged_session::state::pressure_percent() const
     const auto ring = segment * config.segments;
     // Small rings use the actual occupied segments. Holding a whole
     // extra segment there can force a checkpoint on every short batch.
-    const auto used = ring < 8_MiB ? percent(bytes + head.floor.end % segment, ring)
-                                   : percent(bytes + copies * copy_bytes(config), ring - segment);
+    const auto used = ring < 8_MiB ? sample.ring_bytes.observe(bytes + head.floor.end % segment, ring)
+                                   : sample.ring_bytes.observe(bytes + copies * copy_bytes(config), ring - segment);
+    const auto pages = capacity_pages - std::min(space.free_pages, soft_reserve);
     return std::max(
         {std::min(100U, used),
-         percent(frames - space.free_frames + copies, frames),
-         percent(capacity_pages - space.free_pages, capacity_pages - std::min(space.free_pages, soft_reserve)),
-         percent(capacity_slots - space.free_slots, capacity_slots)}
+         sample.frames.observe(frames - space.free_frames + copies, frames),
+         sample.append_pages.observe(capacity_pages - space.free_pages, pages),
+         sample.slots.observe(capacity_slots - space.free_slots, capacity_slots)}
     );
 }
 
@@ -1008,10 +1019,17 @@ void logged_session::state::verify_pack(bool require_all) const
         {
             const auto bytes = array->encode_tail(index, z.generation, z.tail_version, z.tail());
             const auto offset = array->tail_offset(index, z.tail_version, z.tail_slot);
-            for (std::uint32_t i = 0; i < array->devices_.size(); ++i)
-            {
-                valid(array->store_.read_auxiliary(i, offset, bytes.size()) == bytes);
-            }
+            const auto members = array->store_.current_devices();
+            require(
+                !members.empty() && std::ranges::all_of(members, [](const auto& dev) { return dev != nullptr; }),
+                errc::unavailable,
+                "auxiliary member missing"
+            );
+            member_phase(
+                members,
+                [&](storage_device&, std::size_t i)
+                { valid(array->store_.read_auxiliary(static_cast<std::uint32_t>(i), offset, bytes.size()) == bytes); }
+            );
         }
         crc = extend_crc32c(crc, std::span(z.tail()).subspan(skip));
     }
@@ -1032,10 +1050,13 @@ void logged_session::state::verify_edit(
     // to verify the selected bank independently.
     const auto& fs = *base;
     valid(array->index_context(fs.index_) == context && array->index_stats(fs.index_).entries == fs.high_ * 2ULL);
+    // Start from the published root, independent of the pre-publication
+    // walk. A leaf shortcut is weak and local to this verification.
+    stripe_array::pair_scan scan{fs.transaction_, (fs.high_ + 31ULL) / 32};
     for (const auto& [slot, pos] : tx.modified)
     {
         array->store_.install_.check();
-        const auto pair = array->index_get_pair(fs.index_, slot * 2ULL);
+        const auto pair = array->scan_index_pair(fs.index_, slot * 2ULL, scan);
         valid(pair && pair->front() == tx.changes.at(pos).value && pair->back() == tx.changes.at(pos + 1).value);
     }
     auto next = destination;
@@ -1061,6 +1082,7 @@ void logged_session::state::verify_edit(
             const auto& pages = nodes.at(ino).pages;
             fs.check_logged_tree(
                 item,
+                scan,
                 tx,
                 pack,
                 [&](auto offset)
@@ -1076,7 +1098,7 @@ void logged_session::state::verify_edit(
             array->store_.install_.check();
             if (!run || offset >= run->end())
             {
-                run = fs.tree_mapping(item, offset);
+                run = fs.tree_mapping(item, offset, &scan);
             }
             const auto expected_lba =
                 value.direct ? value.direct->lba + (offset - value.direct->offset) / array->block_size() : next;
@@ -1109,6 +1131,52 @@ void logged_session::state::verify_edit(
         && (next - destination) * array->block_size() == pack.size()
     );
 }
+
+namespace
+{
+// Attribute the existing non-overlapping native wall samples inside
+// array.flush(). Keep capture, encoding and finalization in index_build.
+void split_checkpoint(log_turn& turn, const stripe_concurrency_stats& stats)
+{
+    auto& build = turn.stages[static_cast<std::size_t>(log_stage::index_build)].ns;
+    auto charge = [&](log_stage stage, std::uint64_t ns)
+    {
+        if (ns)
+        {
+            const auto elapsed = std::min(ns, build);
+            turn.stages[static_cast<std::size_t>(stage)].add(elapsed);
+            build -= elapsed;
+        }
+    };
+    const auto& t = stats.last_commit;
+    charge(log_stage::flush, stats.last_barrier_ns);
+    if (t.members && !t.members->empty() && t.members->front().invalidate_ns)
+    {
+        charge(log_stage::invalidate, t.invalidate_ns);
+    }
+    if (t.flush_ns)
+    {
+        charge(log_stage::index_write, t.prepare_ns + t.write_ns);
+        charge(log_stage::flush, t.flush_ns);
+        charge(log_stage::index_compare, t.verify_ns);
+    }
+    else if (t.members && !t.members->empty())
+    {
+        // Short commits overlap writes, barriers and reads across
+        // members. Take the longest lane once, leaving dispatch and
+        // join overhead in index_build.
+        const auto longest = std::ranges::max_element(
+            *t.members,
+            {},
+            [](const auto& m) { return m.write_ns + m.flush_ns + m.verify_ns; }
+        );
+        charge(log_stage::index_write, longest->write_ns);
+        charge(log_stage::flush, longest->flush_ns);
+        charge(log_stage::index_compare, longest->verify_ns);
+    }
+    charge(log_stage::certificate, t.certificate_ns);
+}
+} // namespace
 
 void logged_session::state::publish(
     const wl::anchor& applied,
@@ -1240,13 +1308,16 @@ void logged_session::state::publish(
                     );
                 }
             }
+            result.timing.next(log_stage::tree);
             item.tree_root = fs.logged_tree(tx, item, node.base_end, node.holes, plan, placed);
+            result.timing.next(log_stage::pack);
         }
     }
     // A data-only prefix can try the exact union of paths, beyond
     // the pessimistic admission bound. All changes are still local to
     // tx. Links of existing files are stable. No member writes or
     // namespace switches have occurred if we need a shorter ticket.
+    result.timing.next(log_stage::seal);
     const bool stable = removed.empty() && updates.empty();
     if (stable)
     {
@@ -1320,6 +1391,7 @@ void logged_session::state::publish(
     const auto live_slots = static_cast<std::uint32_t>(tx.high - tx.remaining - tx.released.size());
     const auto context = fs.context(tx.version, tx.next, tx.head, tx.high, live_slots, tx.root_attributes);
     const auto before = array->store_.sequence();
+    result.timing.next(log_stage::append);
     if (bytes.empty())
     {
         tx.publish();
@@ -1331,15 +1403,26 @@ void logged_session::state::publish(
         ++result.appends;
         result.pages += bytes.size() / page;
     }
+    result.timing.next(log_stage::index_build);
     array->flush();
     valid(array->store_.sequence() > before);
+    result.timing.next(log_stage::paths);
+    if (result.timing.since)
+    {
+        split_checkpoint(result.timing, array->concurrency_stats());
+    }
     for (const auto& run : placed)
     {
         fs.account(run, true);
     }
     valid(fs.counters_.live == live_bytes && fs.high_ - fs.free_.size() == live_slots);
+    const auto prior = array->index_stats(fs.index_);
     verify_edit(tx, context, bytes);
+    const auto checked = array->index_stats(fs.index_);
+    result.verification_probes += (checked.hits - prior.hits) + (checked.reads - prior.reads);
+    result.timing.next(log_stage::pack_check);
     verify_pack();
+    result.timing.next(log_stage::refresh);
     ++result.edits;
 }
 
@@ -1834,12 +1917,13 @@ logged_session::drain_result logged_session::background_step(
     std::size_t max_pages,
     bool force,
     const std::function<void()>& between_slices,
-    std::stop_token shutdown
+    std::stop_token shutdown,
+    std::uint64_t start_ns
 )
 {
     require(guard.owns_lock() && max_pages, errc::invalid, "invalid background step");
     state_->shutdown = std::move(shutdown);
-    return state_->drain(max_pages, force, &guard, between_slices);
+    return state_->drain(max_pages, force, &guard, between_slices, start_ns);
 }
 
 logged_session::drain_result logged_session::drain()
@@ -1949,7 +2033,8 @@ logged_session::drain_result logged_session::state::drain(
     std::size_t budget,
     bool force,
     std::unique_lock<std::mutex>* guard,
-    const std::function<void()>& between_slices
+    const std::function<void()>& between_slices,
+    std::uint64_t start_ns
 )
 {
     writable();
@@ -1976,6 +2061,7 @@ logged_session::drain_result logged_session::state::drain(
         yield();
     }
     drain_result result;
+    result.timing.since = start_ns;
     try
     {
         if (!guard)
@@ -2019,12 +2105,14 @@ logged_session::drain_result logged_session::state::drain(
         auto plan = prepare();
         if (guard && (remap || plan.through || !commit_wait_ms(millis(now()))))
         {
+            result.timing.next(log_stage::commit_before);
             const auto cut = space.visible;
             sync(guard);
             // The native flush releases the guard. New inline writes or
             // unlinks can invalidate both the budget and the chosen cut.
             if (space.visible != cut)
             {
+                result.timing.next(log_stage::select);
                 plan = prepare();
             }
         }
@@ -2034,6 +2122,7 @@ logged_session::drain_result logged_session::state::drain(
             {
                 // Only between complete installs, including verification,
                 // rebase and release. H, R and the log heads stay put.
+                result.timing.next(log_stage::maintenance);
                 busy = true;
                 member_work(
                     guard,
@@ -2083,6 +2172,7 @@ logged_session::drain_result logged_session::state::drain(
                         speculative = true;
                         group_stop = std::stop_source{};
                     }
+                    result.timing.next(log_stage::freeze);
                     install_step(plan, result, guard, between_slices);
                     grouped = false;
                     break;
@@ -2096,6 +2186,7 @@ logged_session::drain_result logged_session::state::drain(
                     installing = 0;
                     const bool waiter = grouped && group_stop.stop_requested();
                     grouped = false;
+                    result.timing.next(log_stage::commit_before);
                     reap(space.applied, guard, between_slices);
                     sync();
                     // When a full run of scattered records misses the
@@ -2122,6 +2213,7 @@ logged_session::drain_result logged_session::state::drain(
                         budget = std::min(budget, std::max(step_frames, plan.write.size() / 2));
                     }
                     trial = budget > step_frames;
+                    result.timing.next(log_stage::select);
                     plan = select(budget, true, trial);
                 }
             }
@@ -2460,6 +2552,7 @@ void logged_session::state::replay_step(
             base->prefetch_mappings(ino, offsets);
         }
     }
+    result.timing.next(log_stage::replay);
     for (unsigned leg = 0; leg < config.legs; ++leg)
     {
         wl::visitor replay;
@@ -2481,6 +2574,7 @@ void logged_session::state::replay_step(
         }
     );
     valid(packed == plan.write.size());
+    result.timing.next(log_stage::pack);
     publish(cut, required, result, guard);
     const auto recovered = credits();
     valid(recovered.applied == cut && recovered.required == required);
@@ -2558,6 +2652,7 @@ void logged_session::state::install_step(
     auto media = std::move(writer);
     copy_pages(*media, plan);
     writer = std::move(media);
+    pressure_percent(watermarks);
     result.carried += plan.carry.size();
     installing = plan.through;
     const auto required = writer->durable().committed;
@@ -2626,13 +2721,16 @@ void logged_session::state::install_step(
         },
         [&]
         {
+            result.timing.next(log_stage::retire);
             base->counts_->commit();
             rebase(plan, result, guard, between_slices);
             installing = 0;
             queued.room = 0;
             if (queued.requests.empty())
             {
+                result.timing.next(log_stage::commit_after);
                 sync();
+                result.timing.next(log_stage::floor);
                 writer->release(prefix.committed);
             }
             else
@@ -2640,9 +2738,12 @@ void logged_session::state::install_step(
                 // Recovery with F < H requires the pack to end at WP.
                 // Keep the new group volatile until both heads release it.
                 valid(guard != nullptr);
+                result.timing.next(log_stage::floor);
                 writer->release_committed(prefix.committed);
+                result.timing.next(log_stage::append);
                 submit_queued(*guard);
             }
+            result.timing.next(log_stage::cleanup);
             limit_frames();
         }
     );
@@ -2880,6 +2981,7 @@ void logged_session::state::submit(
     try
     {
         apply(space.visible + 1, tx.type, frame, images, payload);
+        pressure_percent(watermarks);
         if (space.visible == space.committed + 1)
         {
             pending_ms = millis(tx.time);

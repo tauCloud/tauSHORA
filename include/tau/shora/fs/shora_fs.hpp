@@ -840,7 +840,11 @@ private:
         stripe_array::page_probe* probe = nullptr
     ) const;
     void prefetch_mappings(std::uint64_t ino, std::span<const std::uint64_t> offsets) const;
-    std::optional<extent> tree_mapping(const inode& item, std::uint64_t offset) const;
+    std::optional<extent> tree_mapping(
+        const inode& item,
+        std::uint64_t offset,
+        stripe_array::pair_scan* scan = nullptr
+    ) const;
     std::uint64_t tree_end(const inode& item, std::uint64_t offset) const;
 
     // One checksum interval borrowed by the alignment and split steps
@@ -879,6 +883,7 @@ private:
     ) const;
     void check_logged_tree(
         const inode& item,
+        stripe_array::pair_scan& scan,
         edit& tx,
         std::span<const std::uint8_t> pack,
         const std::function<const extent*(std::uint64_t)>& reference

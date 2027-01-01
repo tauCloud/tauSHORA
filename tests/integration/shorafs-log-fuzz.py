@@ -569,13 +569,13 @@ class Run:
                     self.daemon.kill()
                     self.count["kills"] += 1
                     break
-                # Sample fs_control v2 at every member barrier. A short
+                # Sample fs_control v3 at every member barrier. A short
                 # tail can retire before an ordinary polling loop sees
                 # the group. Edits without pages can share a sample, so
                 # require one with more than 16 MiB per batch.
-                size = 232
+                size = 784
                 cmd = (3 << 30) | (size << 16) | (ord("S") << 8) | 0xb4
-                control = pack("IIQQ", 2, 0, 0, 2**64 - 1).ljust(size, b"\0")
+                control = pack("IIQQ", 3, 0, 0, 2**64 - 1).ljust(size, b"\0")
                 deadline = time.monotonic() + 60
                 seen = placed = 0
                 while True:

@@ -56,7 +56,14 @@ def bind_log(cli, members, version, logged, *, size=4 << 20, legs=2, log_block=5
     single = ["--single"] if legs == 1 else []
     result = subprocess.check_output([cli, "fs", "log-bind", "files", "--log-block", str(log_block),
                                       *single, *logs, *members], timeout=90)
-    require(json.loads(result)["log_block"] == log_block, "wrong bound log block size")
+    bound = json.loads(result)
+    require(bound["log_block"] == log_block, "wrong bound log block size")
+    if size == 4 << 30:
+        frames = 510 * (1819 if log_block == 512 else 1023)
+        require(bound["log_overwrites"] == frames, bound)
+        pages = (bound["live_slots"] + 25 * frames + 23) // 24
+        require(bound["recommended_metadata_pages"] == pages, bound)
+        require(("hint" in bound) == (bound["metadata_pages"] < pages), bound)
     return [arg for log in logs for arg in ("--write-log", str(log))]
 
 

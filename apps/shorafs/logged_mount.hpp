@@ -30,6 +30,7 @@ class logged_mount
     const bool writable_;
     const std::size_t max_write_;
     file_cache cache_;
+    log_profile profile_;
     using file = shora_fs::file;
     using listing = std::vector<shora_fs::directory_entry>;
     std::mutex mutex_;
@@ -256,6 +257,25 @@ class log_maintenance
     std::uint64_t next_write_ = 0, frame_ns_ = 4'000'000;
     bool advance(std::unique_lock<std::mutex>& guard, bool& collected);
 
+    struct refusal_timer
+    {
+        log_interval& total;
+        clock::time_point start = clock::now();
+
+        explicit refusal_timer(log_interval& interval)
+            : total(interval)
+        {
+        }
+
+        refusal_timer(const refusal_timer&) = delete;
+        refusal_timer& operator=(const refusal_timer&) = delete;
+
+        ~refusal_timer()
+        {
+            total.add(std::chrono::duration_cast<std::chrono::nanoseconds>(clock::now() - start).count());
+        }
+    };
+
     // Refused direct appends in order of arrival. Only the oldest waits
     // on the worker. The rest follow one by one as it leaves, so no
     // later append can take the space which a turn or flush releases.
@@ -294,6 +314,7 @@ public:
             }
             catch (const logged_session::append_retry& refusal)
             {
+                const refusal_timer timer{fs_.profile_.refused};
                 trace_wait(refusal.what());
                 if (!retry_append(guard, arrival, collected))
                 {
@@ -303,6 +324,7 @@ public:
             }
             catch (const logged_session::retry& refusal)
             {
+                const refusal_timer timer{fs_.profile_.refused};
                 trace_wait(refusal.what());
                 if (!advance(guard, collected))
                 {

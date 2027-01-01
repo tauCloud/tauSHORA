@@ -69,6 +69,12 @@ storage gets 4096. To override detection put `--log-block 512` or
 512 on storage that rewrites 4 KiB can damage an earlier synced frame
 on power loss. A leg's transfer alignment still applies.
 
+Bind reports the [file arena estimate](shorafs-random-writes.md#file-arena-for-a-log)
+for distinct 4 KiB overwrites at the current base. A hint means file
+slots could start pacing before the log. Allow extra room for growth.
+Drain and detach before changing the arena. Use a matching client for
+`shorafs cache stats FILE` to inspect [worker and credit counters](shorafs-random-writes.md#measuring-a-mount).
+
 Finish all jobs, sync, unmount and stop other users first. Both
 transitions check the native media and the filesystem. After an
 interruption keep the array offline and repeat the same command with

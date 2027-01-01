@@ -241,7 +241,8 @@ write_log::binding write_log_fence::bind(
     const std::string& volume,
     const wl::devices& logs,
     mode layout,
-    std::optional<std::uint32_t> log_block
+    std::optional<std::uint32_t> log_block,
+    arena_plan* plan
 )
 {
     require(
@@ -249,7 +250,7 @@ write_log::binding write_log_fence::bind(
         errc::invalid,
         "expected both write log legs or explicit single-device mode"
     );
-    return transition(members, volume, logs, true, log_block);
+    return transition(members, volume, logs, true, log_block, plan);
 }
 
 void write_log_fence::detach(const zoned_file_set& members, const std::string& volume, const wl::devices& logs)
@@ -573,7 +574,8 @@ write_log::binding write_log_fence::transition(
     const std::string& volume,
     const wl::devices& logs,
     bool binding,
-    std::optional<std::uint32_t> log_block
+    std::optional<std::uint32_t> log_block,
+    arena_plan* plan
 )
 {
     require(!per_request_durability, errc::unsupported, "write log requires the write-back build");
@@ -710,6 +712,15 @@ write_log::binding write_log_fence::transition(
     }
     store.verify_bank(target - 1, next);
     store.verify_bank(target, next);
+    if (plan)
+    {
+        // Pressure is a fraction of free slots at the last installed
+        // base. Fund the entire ring so slots reach 51% no earlier.
+        const auto per = shora_fs::slots_per_page;
+        const auto live = fs.high_ - fs.free_.size();
+        const auto frames = std::min(ring_frames(config), frame_limit(config));
+        *plan = {fs.limit_ / per, live, frames, (live + frames * rewrite_slots + per - 1) / per};
+    }
     return config;
 }
 } // namespace tau::shora

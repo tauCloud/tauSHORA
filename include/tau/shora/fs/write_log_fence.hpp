@@ -27,12 +27,19 @@ public:
         single
     };
 
+    // File arena for distinct, aligned 4 KiB overwrites at this binding.
+    struct arena_plan
+    {
+        std::uint64_t pages = 0, live_slots = 0, overwrites = 0, recommended_pages = 0;
+    };
+
     static write_log::binding bind(
         const zoned_file_set& members,
         const std::string& volume,
         const write_log::devices& logs,
         mode layout = mode::mirror,
-        std::optional<std::uint32_t> log_block = {}
+        std::optional<std::uint32_t> log_block = {},
+        arena_plan* plan = nullptr
     );
     static void detach(const zoned_file_set& members, const std::string& volume, const write_log::devices& logs);
 
@@ -70,7 +77,8 @@ private:
         const std::string& volume,
         const write_log::devices& logs,
         bool binding,
-        std::optional<std::uint32_t> log_block = {}
+        std::optional<std::uint32_t> log_block = {},
+        arena_plan* plan = nullptr
     );
 };
 } // namespace tau::shora

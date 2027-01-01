@@ -1305,9 +1305,15 @@ void shora_fs::prefetch_mappings(std::uint64_t ino, std::span<const std::uint64_
     }
 }
 
-std::optional<shora_fs::extent> shora_fs::tree_mapping(const inode& item, std::uint64_t offset) const
+std::optional<shora_fs::extent> shora_fs::tree_mapping(
+    const inode& item,
+    std::uint64_t offset,
+    stripe_array::pair_scan* scan
+) const
 {
-    return extent_tree{*this, item.info.ino}.overlap(item.tree_root, offset, offset + 1);
+    extent_tree tree{*this, item.info.ino};
+    tree.scan = scan;
+    return tree.overlap(item.tree_root, offset, offset + 1);
 }
 
 std::uint64_t shora_fs::tree_end(const inode& item, std::uint64_t offset) const
@@ -1547,9 +1553,14 @@ std::uint32_t shora_fs::logged_tree(
 {
     const auto ino = item.info.ino;
     extent_tree tree{*this, ino};
-    const extent_tree prior{*this, ino};
+    extent_tree prior{*this, ino};
+    // Both walkers read the same immutable index. Only tree sees the
+    // private AVL edits, which it checks before consulting the index.
+    stripe_array::pair_scan scan{transaction_, (high_ + 31ULL) / 32};
     if (pages.size() > 1)
     {
+        prior.scan = &scan;
+        tree.scan = &scan;
         tree.original.emplace();
         tree.original_limit =
             array_.store_.install_.file ? paged_index::max_install_changes : paged_index::max_deferred_changes;
@@ -1888,12 +1899,14 @@ shora_fs::extent shora_fs::history_slice(
 // links. Reuse the height and allocation of unchanged subtrees.
 void shora_fs::check_logged_tree(
     const inode& item,
+    stripe_array::pair_scan& scan,
     edit& tx,
     std::span<const std::uint8_t> pack,
     const std::function<const extent*(std::uint64_t)>& reference
 ) const
 {
-    const extent_tree tree{*this, item.info.ino};
+    extent_tree tree{*this, item.info.ino};
+    tree.scan = &scan;
 
     struct subtree
     {

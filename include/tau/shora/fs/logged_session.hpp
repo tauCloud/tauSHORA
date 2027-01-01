@@ -1,4 +1,5 @@
 #pragma once
+#include <tau/shora/fs/log_profile.hpp>
 #include <tau/shora/fs/shora_fs.hpp>
 #include <tau/shora/fs/write_log_fence.hpp>
 
@@ -135,6 +136,9 @@ public:
         std::uint64_t rewound = 0, rebased = 0;
         // File index keys submitted and the largest refused trial.
         std::uint64_t keys = 0, refused_keys = 0, refusals = 0;
+        // File radix cache hits and page reads during published path checks.
+        std::uint64_t verification_probes = 0;
+        log_turn timing{};
     };
 
     // Commit pending requests. Service at most one remap quantum or
@@ -156,7 +160,8 @@ public:
         std::size_t max_pages = batch_pages,
         bool force = false,
         const std::function<void()>& between_slices = {},
-        std::stop_token shutdown = {}
+        std::stop_token shutdown = {},
+        std::uint64_t start_ns = 0
     );
 
     // Commit the visible cut and install it in verified native batches.
@@ -208,6 +213,7 @@ public:
     bool needs_service(std::size_t cold_pages = 0) const;
     std::size_t background_budget() const;
     unsigned pressure_percent() const;
+    log_credits credit_stats() const;
 
 private:
     friend class write_log_fence;

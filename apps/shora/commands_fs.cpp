@@ -281,10 +281,12 @@ void log_operation(const invocation& in, const std::string& id, std::string_view
         require(report.resolved(), errc::corrupt, "unresolved native media errors");
         return;
     }
+    write_log_fence::arena_plan plan;
     if (bind)
     {
         using mode = write_log_fence::mode;
-        const auto config = write_log_fence::bind(devices, id, logs, single ? mode::single : mode::mirror, block);
+        const auto config =
+            write_log_fence::bind(devices, id, logs, single ? mode::single : mode::mirror, block, &plan);
         block = config.alignment;
     }
     else
@@ -294,7 +296,22 @@ void log_operation(const invocation& in, const std::string& id, std::string_view
     std::cout << std::boolalpha << R"({"volume":)" << json_quote(id) << R"(,"bound":)" << bind;
     if (block)
     {
-        std::cout << R"(,"log_block":)" << *block;
+        std::cout << R"(,"log_block":)" << *block << R"(,"metadata_pages":)" << plan.pages << R"(,"live_slots":)"
+                  << plan.live_slots << R"(,"log_overwrites":)" << plan.overwrites
+                  << R"(,"recommended_metadata_pages":)" << plan.recommended_pages;
+        if (plan.pages < plan.recommended_pages)
+        {
+            std::cout << R"(,"hint":"File slots can pace distinct 4 KiB overwrites early. )";
+            if (plan.recommended_pages > paged_index::max_pages)
+            {
+                std::cout << R"(The estimate exceeds the arena limit. Consider a smaller log.")";
+            }
+            else
+            {
+                std::cout << R"(Allow --metadata-pages )" << plan.recommended_pages
+                          << R"( plus file growth. Drain and detach before growing.")";
+            }
+        }
     }
     std::cout << "}\n";
 }

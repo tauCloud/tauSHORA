@@ -4,12 +4,20 @@
 #include "../common/scrub_json.hpp"
 #include "request_stats.hpp"
 
+#include <ctime>
 #include <ranges>
 
 namespace tau::shora::cli
 {
 namespace
 {
+std::uint64_t worker_cpu_ns()
+{
+    timespec t{};
+    clock_gettime(CLOCK_THREAD_CPUTIME_ID, &t);
+    return t.tv_sec * 1'000'000'000ULL + t.tv_nsec;
+}
+
 write_log::devices open_logs(const std::vector<std::string>& paths, bool writable)
 {
     require(!paths.empty() && paths.size() <= 2, errc::invalid, "expected one or two --write-log files");
@@ -324,7 +332,9 @@ fs_log_stats logged_mount::log_stats() const
         pages_,
         copies_,
         retries_,
-        background_
+        background_,
+        profile_,
+        session_.credit_stats()
     };
 }
 
@@ -337,6 +347,38 @@ void report_log(std::ostream& out, const fs_log_stats& s)
             << R"(,"log_capacity_bytes":)" << s.capacity << R"(,"log_batches":)" << s.batches << R"(,"log_pages":)"
             << s.pages << R"(,"log_copies":)" << s.copies << R"(,"log_retries":)" << s.retries
             << R"(,"log_background_batches":)" << s.background;
+        const auto& p = s.profile;
+        out << R"(,"log_turns":)" << p.turns.count << R"(,"log_turn_ns":)" << p.turns.ns << R"(,"log_worker_cpu_ns":)"
+            << p.cpu_ns << R"(,"log_gaps":)" << p.gap.count << R"(,"log_gap_ns":)" << p.gap.ns
+            << R"(,"log_pacing_waits":)" << p.pacing.count << R"(,"log_pacing_ns":)" << p.pacing.ns
+            << R"(,"log_refused_waits":)" << p.refused.count << R"(,"log_refused_ns":)" << p.refused.ns;
+        const auto credit = [&](const char* name, log_credit c)
+        {
+            out << R"(,"log_min_free_)" << name << R"(":)" << c.minimum << R"(,"log_peak_)" << name << R"(_percent":)"
+                << c.peak_percent;
+        };
+        credit("ring_bytes", s.credits.ring_bytes);
+        credit("frames", s.credits.frames);
+        credit("append_pages", s.credits.append_pages);
+        credit("slots", s.credits.slots);
+        out << R"(,"log_turn_sizes":{)";
+        for (std::size_t i = 0; i < log_profile::limits.size(); ++i)
+        {
+            out << (i ? "," : "") << '"' << log_profile::limits[i] << R"(":)" << p.sizes[i];
+        }
+        out << R"(,"larger":)" << p.sizes.back() << R"(},"log_stages":{)";
+        static constexpr std::array names{"select",      "commit_before", "freeze",        "replay",       "pack",
+                                          "tree",        "seal",          "append",        "index_build",  "invalidate",
+                                          "index_write", "flush",         "index_compare", "certificate",  "paths",
+                                          "pack_check",  "refresh",       "retire",        "commit_after", "floor",
+                                          "cleanup",     "maintenance"};
+        static_assert(names.size() == log_stages{}.size());
+        for (std::size_t i = 0; i < names.size(); ++i)
+        {
+            out << (i ? "," : "") << '"' << names[i] << R"(":{"count":)" << p.stages[i].count << R"(,"ns":)"
+                << p.stages[i].ns << '}';
+        }
+        out << '}';
     }
 }
 
@@ -488,6 +530,7 @@ std::unique_lock<std::mutex> log_maintenance::acquire(bool barrier, bool write)
             const auto delay = frame_ns_ * excess * excess * excess / (35ULL * 35 * 35);
             next_write_ = due + std::min(delay, 10'000'000ULL);
             fs_.wake_.wait_for(lock, std::chrono::nanoseconds(due - now), [&] { return failure_ != nullptr; });
+            fs_.profile_.pacing.add(monotonic_ns() - now);
         }
     }
     if (!barrier)
@@ -538,6 +581,7 @@ void log_maintenance::reschedule()
 
 void log_maintenance::run(std::stop_token stop)
 {
+    std::uint64_t previous = 0;
     std::unique_lock lock(fs_.mutex_);
     while (!stop.stop_requested())
     {
@@ -570,6 +614,7 @@ void log_maintenance::run(std::stop_token stop)
             started_ = fs_.session_.stats().applied;
             fs_.serving_ = true;
             trace_wait("turn");
+            const auto cpu = worker_cpu_ns();
             const auto start = monotonic_ns();
             // The first credits can cost a recovery fold plus a pack.
             // A mixed turn can need a native barrier on either side
@@ -581,9 +626,14 @@ void log_maintenance::run(std::stop_token stop)
             {
                 budget = std::min<std::size_t>(budget, 1024);
             }
-            const auto result =
-                fs_.session_
-                    .background_step(lock, budget, waiting_ != 0, {}, fs_.interruptible_ ? stop : std::stop_token{});
+            auto result = fs_.session_.background_step(
+                lock,
+                budget,
+                waiting_ != 0,
+                {},
+                fs_.interruptible_ ? stop : std::stop_token{},
+                start
+            );
             if (result.stopped)
             {
                 fs_.serving_ = false;
@@ -592,9 +642,17 @@ void log_maintenance::run(std::stop_token stop)
             }
             trace_wait("done");
             const auto frames = fs_.session_.stats().applied - started_;
+            const auto end = monotonic_ns();
+            result.timing.end(end);
+            if (previous)
+            {
+                fs_.profile_.gap.add(start - previous);
+            }
+            previous = end;
+            fs_.profile_.add(result.timing, end - start, worker_cpu_ns() - cpu, result.pages);
             if (result.edits && frames)
             {
-                const auto cost = (monotonic_ns() - start) / frames;
+                const auto cost = (end - start) / frames;
                 const auto sample = std::clamp<std::uint64_t>(cost, 10000, 20000000);
                 frame_ns_ = frames >= 512 ? sample : (3 * frame_ns_ + sample) / 4;
             }

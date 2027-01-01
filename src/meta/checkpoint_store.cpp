@@ -935,14 +935,17 @@ void checkpoint_store::commit_image(std::span<const std::uint8_t> payload, const
         {
             // A retry can finish this certificate phase only if every
             // shard was prepared under the identical descriptor.
-            for (std::size_t i = 0; i < devices.size(); ++i)
-            {
-                require(
-                    devices[i]->read(offset + page_size, prepared[i].size()) == prepared[i],
-                    errc::io,
-                    "checkpoint preparation failed verification"
-                );
-            }
+            member_phase(
+                devices,
+                [&](storage_device& dev, std::size_t i)
+                {
+                    require(
+                        dev.read(offset + page_size, prepared[i].size()) == prepared[i],
+                        errc::io,
+                        "checkpoint preparation failed verification"
+                    );
+                }
+            );
         }
         phase(
             [&](storage_device& dev, std::size_t, member_times& sample, stage_timer& service)

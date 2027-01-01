@@ -36,8 +36,8 @@ def volume(binary, legs=2, size=4 << 20, layout=None, large=False, unit=64, dirt
         members = [Path(tmp) / name for name in "abcd"]
         cli = binary / "shora"
 
-        def call(*args):
-            subprocess.run(list(map(str, args)), check=True, stdout=subprocess.DEVNULL, timeout=90)
+        def call(*args, timeout=90):
+            subprocess.run(list(map(str, args)), check=True, stdout=subprocess.DEVNULL, timeout=timeout)
 
         # The multi-layout check uses the same geometry as shorafs.py.
         geometry = (4, 8, 16) if layout else (1, 16, 32, 4096)
@@ -75,10 +75,11 @@ def volume(binary, legs=2, size=4 << 20, layout=None, large=False, unit=64, dirt
                     initialize(send)
                 yield send
 
-        def detach():
-            call(cli, "fs", "log-detach", "files", *(["--single"] if legs == 1 else []), *logs[1::2], *members)
+        def detach(*, timeout=90):
+            call(cli, "fs", "log-detach", "files", *(["--single"] if legs == 1 else []),
+                 *logs[1::2], *members, timeout=timeout)
             logs.clear()
-            call(binary / "shorafs", "check", "files", *members)
+            call(binary / "shorafs", "check", "files", *members, timeout=timeout)
 
         yield mount, members[0], detach
 
@@ -118,13 +119,15 @@ def compare(send, handle, expected):
         require(reply == expected[pos:pos+65536], f"wrong data in inode {ino} at {pos}")
 
 
-def log_stats(send, file, collect=False):
-    # Restricted FUSE_IOCTL, fs_control v2. Check the live view as
+def log_stats(send, file, collect=False, profile=False):
+    # Restricted FUSE_IOCTL, fs_control v3. Check the live view as
     # well as the independent shutdown report used by pressure().
-    size = 232
+    size = 784
     cmd = (3 << 30) | (size << 16) | (ord("S") << 8) | 0xb4
-    control = pack("IIQQ", 2, 5 if collect else 0, 0, 2**64 - 1).ljust(size, b"\0")
+    control = pack("IIQQ", 3, 5 if collect else 0, 0, 2**64 - 1).ljust(size, b"\0")
     reply = send(39, file[0], pack("QIIQII", file[1], 0, cmd, 0, size, size) + control)
+    if profile:
+        return unpack_from("9Q", reply, 16 + 152 + 80)
     return unpack_from("10Q", reply, 16 + 152)
 
 
@@ -669,6 +672,9 @@ def segment(log_block):
             sync(send, file)
             after = log_stats(send, file)
             require(after[5:] == (2, 128, 0, 2, 2), ("waited past segment release", after))
+            turns, wall, gaps, gap, paced, pacing, waits, refused, cpu = log_stats(send, file, profile=True)
+            require(turns >= 2 and gaps == turns - 1 and wall and gap and cpu, "missing worker clocks")
+            require(paced and pacing and waits == 2 and refused, "missing pacing or refusal time")
         check_turns(trace, [pending], "log ring full", 2)
         with mount("--drain-log") as send:
             compare(send, opened(send), expected)
@@ -702,6 +708,7 @@ def pressure():
         # Scheduling may let the worker win every race against the next
         # admission. In either case the input spans many complete laps.
         require(stats["log_batches"] and (stats["log_retries"] or stats["log_background_batches"]), stats)
+        require(stats["log_min_free_append_pages"] == 0 and stats["log_peak_append_pages_percent"] == 100, stats)
         with mount("--read-only") as send:
             compare(send, opened(send), expected)
         with mount("--drain-log") as send:

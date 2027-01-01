@@ -28,11 +28,16 @@ inline std::uint64_t copy_bytes(const wl::binding& config)
     return page + config.alignment;
 }
 
-inline std::uint64_t frame_limit(const wl::binding& config)
+inline std::uint64_t ring_frames(const wl::binding& config)
 {
     // Discount one partial floor. Byte and copy funding still check exact positions.
     const auto per = (config.segment_bytes - page) / copy_bytes(config);
-    return std::clamp<std::uint64_t>((config.segments - 1) * per, 16384, 1 << 20);
+    return (config.segments - 1) * per;
+}
+
+inline std::uint64_t frame_limit(const wl::binding& config)
+{
+    return std::clamp<std::uint64_t>(ring_frames(config), 16384, 1 << 20);
 }
 
 // One framing block holds the inode, both edge descriptors, up to
@@ -361,6 +366,7 @@ struct logged_session::state
     std::map<std::pair<std::uint64_t, std::uint64_t>, directory> directories;
 
     statistics space;
+    log_credits watermarks;
     mutable bool failed = false;
 
     wl::recovery_points reset(bool visible_index = false);
@@ -372,6 +378,7 @@ struct logged_session::state
     void pin_direct(record& entry, const transaction& tx);
     void limit_frames();
     bool low_credits() const;
+    unsigned pressure_percent(log_credits& sample) const;
     unsigned pressure_percent() const;
     std::uint64_t copy_slots(std::uint64_t end) const;
     void fund(items frame) const;
@@ -389,7 +396,8 @@ struct logged_session::state
         std::size_t budget,
         bool force,
         std::unique_lock<std::mutex>* guard = nullptr,
-        const std::function<void()>& between_slices = {}
+        const std::function<void()>& between_slices = {},
+        std::uint64_t start_ns = 0
     );
     void filter(const std::function<bool(dirty_set::key, std::uint64_t)>& selected);
     void verify_pack(bool require_all = true) const;

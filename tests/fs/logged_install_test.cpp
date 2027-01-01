@@ -112,6 +112,112 @@ void step(logged_session& fs, unsigned count, bool group = false)
     check(fs.stats().applied == fs.stats().visible && !fs.stats().reserved_pages, "incomplete retirement");
 }
 
+// Use the full map so the certificate needs a prepared shard. Leave
+// one page past a seal to exercise the separate pack tail check too.
+void parallel_install_reads(bool fail_tail)
+{
+    v9_rig disk({raid_layout::raid10, 4});
+    {
+        auto array = disk.create();
+        array->create_volume("vol", 5);
+        shora_fs fs(*array, "vol", shora_fs::mode::format, 12288, 3);
+        fs.create("file");
+        fs.sync();
+    }
+    disk.restart();
+    zoned_file_set members{disk.metadata.devices, disk.devices};
+    const auto log = std::make_shared<v9_device>(std::make_shared<v9_media>("leg", 64_MiB), disk.metadata.scheduler);
+    const write_log::devices logs{log};
+    write_log_fence::bind(members, "vol", logs, write_log_fence::mode::single);
+    const auto clock = std::make_shared<timing_model>(
+        4,
+        timing_parameters{.seek_ns = 0, .rotation_ns = 0, .command_ns = 0, .realtime = true}
+    );
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        const auto timed = make_timed_member(clock, i, members.metadata[i], members.data[i]);
+        members.data[i] = timed.data;
+        members.metadata[i] = timed.metadata;
+    }
+    logged_session fs(members, "vol", logs, mode::writable);
+    const byte_buffer block(page, 42);
+    for (unsigned i = 0; i < 33; ++i)
+    {
+        fs.write(2, i * page, block);
+    }
+    fs.sync();
+
+    struct rendezvous
+    {
+        std::atomic<unsigned> count = 0;
+        std::promise<void> all;
+        bool overlap = false;
+
+        void arrive()
+        {
+            const auto index = ++count;
+            if (index == 4)
+            {
+                all.set_value();
+            }
+            if (index == 1)
+            {
+                overlap = all.get_future().wait_for(std::chrono::seconds(5)) == std::future_status::ready;
+            }
+        }
+    };
+
+    rendezvous preparation;
+    rendezvous tail;
+    // Ignore the initial recovery checkpoint before the data append.
+    std::atomic<bool> appended = false;
+    std::atomic<bool> pack = false;
+    auto prepared = [](auto at)
+    { return at < 2 * checkpoint_store::bank_size && at % checkpoint_store::bank_size == page; };
+    for (unsigned i = 0; i < 4; ++i)
+    {
+        disk.simulated[i]->data.before_write = [&] { appended = true; };
+        disk.simulated[i]->data.before_read = [&](auto, auto) { pack = true; };
+        disk.metadata.simulated[i]->before_read = [&](auto at, auto)
+        {
+            if (appended && prepared(at))
+            {
+                preparation.arrive();
+            }
+            else if (pack && at >= checkpoint_store::media_size)
+            {
+                tail.arrive();
+            }
+        };
+    }
+    step(fs, 33);
+    check(preparation.count == 4 && preparation.overlap, "serialized preparation readback");
+    check(tail.count == 4 && tail.overlap, "serialized pack tail readback");
+    check(fs.read(2, 32 * page, page) == block, "lost verified tail");
+
+    // Fail a sibling on the next turn, before or after certification.
+    // Neither failure permits even the first log head to advance.
+    for (unsigned i = 33; i < 65; ++i)
+    {
+        fs.write(2, i * page, block);
+    }
+    fs.sync();
+    const auto written = log->write_bytes;
+    pack = false;
+    bool injected = false;
+    disk.metadata.simulated.back()->before_read = [&](auto at, auto)
+    {
+        if (fail_tail ? pack && at >= checkpoint_store::media_size : prepared(at))
+        {
+            injected = true;
+            throw error(errc::io, "injected install verification failure");
+        }
+    };
+    rejects([&] { step(fs, 32); });
+    check(injected && log->write_bytes == written, "failed verification moved log floor");
+    rejects([&] { fs.sync(); });
+}
+
 // Insert in the gaps on opposite sides of a large tree. A new leaf
 // can change the allocation below an otherwise unchanged ancestor.
 void scattered_paths()
@@ -123,7 +229,14 @@ void scattered_paths()
     fs.enable_pipeline(mutex, io::backend::inline_only);
     std::unique_lock guard(mutex);
     scatter(fs, count, 0);
-    check(fs.background_step(guard, count, true).pages == count, "short sparse seed");
+    const auto seed = fs.background_step(guard, count, true);
+    check(seed.pages == count, "short sparse seed");
+    // Up to 32 singleton slots share a leaf. Allow initial
+    // descents, scan warmup and verified slot cache collisions.
+    check(
+        seed.verification_probes && seed.verification_probes < 6ULL * count,
+        "repeated radix descent in verification"
+    );
     const byte_buffer patch(page, 72);
     // Grow the sibling paths first so the next two inserts leave
     // the common ancestors at their old heights.
@@ -724,6 +837,8 @@ void logged_install_tests()
         return;
     }
     scattered_paths();
+    parallel_install_reads(false);
+    parallel_install_reads(true);
     grouped_pressure();
     grouped_attributes();
     held_flush();
